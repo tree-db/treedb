@@ -1,6 +1,6 @@
 {
   "domain": "oracle_bridge",
-  "lean_module": "OracleJSON",
+  "lean_module": "TreedbProofs.OracleJSON",
   "theorems": [],
   "go_symbols": [
     {
@@ -18,12 +18,36 @@
   ],
   "diff_tests": [
     {
-      "package": "internal/proofs",
+      "package": "treedb.dev/internal/proofs",
       "test_name": "TestOracleBridgePingAndRoundTrip"
     },
     {
-      "package": "internal/proofs",
+      "package": "treedb.dev/internal/proofs",
       "test_name": "TestCommittedPingGoldenVectors"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestProofContracts"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestMutationSuiteKillsAll13Defects"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestMutationGateDetectsUncaughtMutant"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestProofContractGuardDetectsOrphanGoSymbol"
+    },
+    {
+      "package": "treedb.dev/internal/proofs",
+      "test_name": "TestProofContractGuardWithLiveLeanCompiler"
     }
+  ],
+  "mutation_tests": [
+    "TestMutationSuiteKillsAll13Defects",
+    "TestMutationGateDetectsUncaughtMutant"
   ]
 }

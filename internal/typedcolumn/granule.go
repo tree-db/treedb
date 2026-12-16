@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/colsimd"
 	"treedb.dev/internal/typedcolumn/pco"
 )
@@ -1495,7 +1495,7 @@ func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression
 			dst = dst[:need]
 		}
 		start := time.Now()
-		out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+		out, err := minlz.Encode(dst, raw, typedColumnMinLZEncodeLevel(len(raw)))
 		report.CompressionNanos = time.Since(start).Nanoseconds()
 		report.CompressionAttempted = true
 		if err != nil {

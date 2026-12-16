@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,12 +13,12 @@ import (
 	"unicode"
 
 	"github.com/buger/jsonparser"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/workstats"
-	"treedb.dev/internal/tree"
 	"github.com/tidwall/gjson"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/tree"
+	"treedb.dev/internal/workstats"
 )
 
 // TextIndexBackfillStats reports durable root entries produced by CreateTextIndex.
@@ -910,14 +911,23 @@ func mustBackendTextRootStoragePolicy(policy RootStoragePolicy) backenddb.Ordere
 }
 
 func inspectTextIndexStorage(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
+	return inspectTextIndexStorageContext(context.Background(), snap, catalog, def)
+}
+
+func inspectTextIndexStorageContext(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
 	var stats TextIndexStorageStats
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+	}
 	if snap == nil {
 		return stats, backenddb.ErrClosed
 	}
 	if catalog == nil {
 		return stats, errCollectionNotFound
 	}
-	return inspectTextV2IndexStorage(snap, catalog, def)
+	return inspectTextV2IndexStorageWithOptionsContext(ctx, snap, catalog, def, nil, true)
 }
 
 func inspectTextV2IndexStorage(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
@@ -925,10 +935,18 @@ func inspectTextV2IndexStorage(snap *backenddb.Snapshot, catalog *collectionCata
 }
 
 func inspectTextV2IndexStorageWithBudget(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget) (TextIndexStorageStats, error) {
-	return inspectTextV2IndexStorageWithOptions(snap, catalog, def, budget, false)
+	return inspectTextV2IndexStorageWithOptionsContext(context.Background(), snap, catalog, def, budget, false)
+}
+
+func inspectTextV2IndexStorageWithBudgetContext(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget) (TextIndexStorageStats, error) {
+	return inspectTextV2IndexStorageWithOptionsContext(ctx, snap, catalog, def, budget, false)
 }
 
 func inspectTextV2IndexStorageWithOptions(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget, validatePositions bool) (TextIndexStorageStats, error) {
+	return inspectTextV2IndexStorageWithOptionsContext(context.Background(), snap, catalog, def, budget, validatePositions)
+}
+
+func inspectTextV2IndexStorageWithOptionsContext(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget, validatePositions bool) (TextIndexStorageStats, error) {
 	stats := TextIndexStorageStats{Version: TextIndexVersionV2}
 	var positionValidation *textV2PositionValidation
 	if def.StorePositions && validatePositions {
@@ -955,11 +973,16 @@ func inspectTextV2IndexStorageWithOptions(snap *backenddb.Snapshot, catalog *col
 	}
 
 	for _, rootName := range collectionTextV2RootNames(catalog.meta.Name, def.Name) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+		}
 		family, ok := textV2RootFamilyForName(catalog.meta.Name, def.Name, rootName)
 		if !ok {
 			return stats, errMalformedTextStorage("unknown text-v2 root %q", rootName)
 		}
-		if err := inspectTextV2Root(snap, catalog, def, rootName, family, status, &stats, budget, positionValidation, validatePositions); err != nil {
+		if err := inspectTextV2RootContext(ctx, snap, catalog, def, rootName, family, status, &stats, budget, positionValidation, validatePositions); err != nil {
 			return stats, err
 		}
 	}
@@ -1016,6 +1039,15 @@ func readTextV2StatusAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog
 }
 
 func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation, validatePositions bool) error {
+	return inspectTextV2RootContext(context.Background(), snap, catalog, def, rootName, family, status, stats, budget, positionValidation, validatePositions)
+}
+
+func inspectTextV2RootContext(ctx context.Context, snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation, validatePositions bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, false)
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return errMalformedTextStorage("missing text-v2 root %q", rootName)
@@ -1037,7 +1069,14 @@ func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def
 		fieldSet[field] = struct{}{}
 	}
 	var termStatsScanned uint64
+	var scanned uint64
 	for it.Valid() {
+		if ctx != nil && scanned&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		scanned++
 		if budget != nil {
 			if err := budget.check(); err != nil {
 				return err

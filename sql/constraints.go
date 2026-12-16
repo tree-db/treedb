@@ -1460,11 +1460,28 @@ func (c *sqlConn) tableInvolvesConstraints(tableName string, checkIncoming bool)
 	return false
 }
 
+// A standalone DML statement can require an internal transaction. Honor
+// the session default also for RETURNING. Embedded SQL without a session
+// lookup keeps the collection manager's default (repeatable read).
+func autocommitOptions(ctx context.Context) (opts collections.TransactionOptions) {
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if level, ok := lookup("default_transaction_isolation"); ok {
+			switch level {
+			case "read committed", "read uncommitted":
+				opts.Isolation = collections.IsolationReadCommitted
+			case "serializable":
+				opts.Isolation = collections.IsolationSerializable
+			}
+		}
+	}
+	return opts
+}
+
 // execAutocommitInConstraintTx wraps a single autocommit DML statement in an
 // internal MVCC transaction so CHECK/FK validation and CASCADE/SET NULL actions
 // are 100% atomic.
 func (c *sqlConn) execAutocommitInConstraintTx(ctx context.Context, fn func() (driver.Result, error)) (driver.Result, error) {
-	tx, err := c.connector.mgr.BeginTransaction()
+	tx, err := c.connector.mgr.BeginTransaction(autocommitOptions(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -1484,7 +1501,7 @@ func (c *sqlConn) execAutocommitInConstraintTx(ctx context.Context, fn func() (d
 }
 
 func (c *sqlConn) execAutocommitQueryInConstraintTx(ctx context.Context, fn func() (driver.Rows, error)) (driver.Rows, error) {
-	tx, err := c.connector.mgr.BeginTransaction()
+	tx, err := c.connector.mgr.BeginTransaction(autocommitOptions(ctx))
 	if err != nil {
 		return nil, err
 	}

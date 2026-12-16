@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
-	"treedb.dev/engine/page"
 )
 
 // groupedRecordBatchRun returns the maximal contiguous run starting at i that
@@ -33,6 +33,10 @@ func groupedRecordBatchRun(ptrs []page.ValuePtr, i int) int {
 }
 
 func (f *File) readUnsafeAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
+	return f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) readUnsafeAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow) (bool, error) {
 	if f == nil || f.readerAt() == nil {
 		return true, errors.New("valuelog: nil file")
 	}
@@ -64,7 +68,7 @@ func (f *File) readUnsafeAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCR
 		f.mmapReadMissDeadMappingCap.Add(1)
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return true, f.readAtAppendGroupedRecordBatch(ptrs, verifyCRC, dst)
+	return true, f.readAtAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, win)
 }
 
 func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
@@ -108,14 +112,25 @@ func (f *File) readViaMmapAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyC
 }
 
 func (f *File) readAtAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) error {
+	return f.readAtAppendGroupedRecordBatchWithWindow(ptrs, verifyCRC, dst, nil)
+}
+
+func (f *File) readAtAppendGroupedRecordBatchWithWindow(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte, win *ReadAheadWindow) error {
 	ptr := ptrs[0]
 	if ptr.Offset < valueLogRecordCRCPrefixBytes {
 		return ErrCorrupt
 	}
 	start := int64(ptr.Offset - valueLogRecordCRCPrefixBytes)
+	ra := f.readerAt()
+	if ra == nil {
+		return errors.New("valuelog: nil file")
+	}
+	if win != nil {
+		ra = win.bind(ptr.FileID, ra)
+	}
 	header := getHeaderScratch()
 	defer putHeaderScratch(header)
-	if _, err := f.readAt(header[:], start); err != nil {
+	if _, err := ra.ReadAt(header[:], start); err != nil {
 		return err
 	}
 	if header[4] != Version || header[5]&recordFlagGrouped == 0 {
@@ -134,7 +149,7 @@ func (f *File) readAtAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bo
 	}
 	payloadScratch := getDecodeScratch(int(valueLen))
 	payload := payloadScratch[:int(valueLen)]
-	if _, err := f.readAt(payload, start+HeaderSize); err != nil {
+	if _, err := ra.ReadAt(payload, start+HeaderSize); err != nil {
 		putDecodeScratch(payloadScratch)
 		return err
 	}

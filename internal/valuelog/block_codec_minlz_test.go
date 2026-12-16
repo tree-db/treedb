@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -11,8 +12,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
+	"github.com/tree-db/minlz"
 	"treedb.dev/engine/page"
 )
 
@@ -289,4 +290,231 @@ func TestBlockCodecMinLZ_ConcurrentRace(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
+}
+
+func makeSyntheticLeafPage4KiB() []byte {
+	buf := make([]byte, 0, 4096)
+	// Simulate a 4 KiB B-tree leaf page header + sorted prefix-compressed index
+	// entries (e.g. secondary email/id keys + 16-byte value pointers).
+	header := make([]byte, 32)
+	binary.LittleEndian.PutUint32(header[0:4], 0x54444231)
+	binary.LittleEndian.PutUint16(header[4:6], 120)
+	buf = append(buf, header...)
+	for i := 0; len(buf) < 4096; i++ {
+		entry := fmt.Sprintf("idx:email:user.%06d@example-domain.test\x00%016x", 100000+i, uint64(i*7919+17))
+		if len(buf)+len(entry) > 4096 {
+			buf = append(buf, entry[:4096-len(buf)]...)
+			break
+		}
+		buf = append(buf, entry...)
+	}
+	return buf
+}
+
+func TestBlockCodecMinLZ_SmallBlockLevelCalibration(t *testing.T) {
+	levelCases := []struct {
+		rawLen int
+		want   int
+	}{
+		{rawLen: 0, want: minlz.LevelFastest},
+		{rawLen: 4096, want: minlz.LevelFastest},
+		{rawLen: 32 << 10, want: minlz.LevelFastest},
+		{rawLen: 8*4096 + 104, want: minlz.LevelFastest}, // K=8 grouped leaf_vlog frame (~32.8 KiB)
+		{rawLen: blockMinLZSIMDMinBytes - 1, want: minlz.LevelFastest},
+		{rawLen: blockMinLZSIMDMinBytes, want: minlz.LevelFastestSIMD},
+		{rawLen: 128 << 10, want: minlz.LevelFastestSIMD},
+	}
+	for _, tc := range levelCases {
+		if got := blockMinLZEncodeLevel(tc.rawLen); got != tc.want {
+			t.Fatalf("blockMinLZEncodeLevel(%d)=%d, want %d", tc.rawLen, got, tc.want)
+		}
+	}
+
+	leaf4KiB := makeSyntheticLeafPage4KiB()
+	if len(leaf4KiB) != 4096 {
+		t.Fatalf("leaf4KiB len=%d, want 4096", len(leaf4KiB))
+	}
+	leafGrouped32KiB := bytes.Repeat(leaf4KiB, 8)
+	grouped64KiB := bytes.Repeat(leaf4KiB, 16)
+
+	cowDec, err := NewCOWBlockDecoder(BlockCodecMinLZ, 1<<20, 1<<20, func(COWDecoderAllocationSizes) error { return nil })
+	if err != nil {
+		t.Fatalf("NewCOWBlockDecoder: %v", err)
+	}
+	defer cowDec.Close()
+	frame := FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: 1, Reserved: uint8(BlockCodecMinLZ)}
+
+	for _, tc := range []struct {
+		name     string
+		raw      []byte
+		wantSIMD bool
+	}{
+		{name: "leaf_4KiB_scalar", raw: leaf4KiB, wantSIMD: false},
+		{name: "leaf_32KiB_K8_scalar", raw: leafGrouped32KiB, wantSIMD: false},
+		{name: "grouped_64KiB_simd", raw: grouped64KiB, wantSIMD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc, err := encodeBlockPayload(BlockCodecMinLZ, tc.raw, nil)
+			if err != nil {
+				t.Fatalf("encodeBlockPayload: %v", err)
+			}
+			if len(enc) < 2 || enc[0] != 0 {
+				t.Fatalf("unexpected MinLZ header: len=%d first=%#x", len(enc), enc[0])
+			}
+			v, n := binary.Uvarint(enc[1:])
+			if n <= 0 {
+				t.Fatalf("invalid MinLZ length varint")
+			}
+			gotSIMD := v >= 1<<24
+			if gotSIMD != tc.wantSIMD {
+				t.Fatalf("encoded SIMD header=%v (varint=%d), want %v", gotSIMD, v, tc.wantSIMD)
+			}
+
+			dec, err := decodeBlockPayload(uint8(BlockCodecMinLZ), enc, uint32(len(tc.raw)), nil)
+			if err != nil {
+				t.Fatalf("decodeBlockPayload: %v", err)
+			}
+			if !bytes.Equal(dec, tc.raw) {
+				t.Fatalf("decodeBlockPayload mismatch: got %d bytes, want %d", len(dec), len(tc.raw))
+			}
+
+			cowOut, err := cowDec.Decode(frame, enc, make([]byte, len(tc.raw)))
+			if err != nil {
+				t.Fatalf("COWBlockDecoder.Decode: %v", err)
+			}
+			if !bytes.Equal(cowOut, tc.raw) {
+				t.Fatalf("COWBlockDecoder.Decode mismatch: got %d bytes, want %d", len(cowOut), len(tc.raw))
+			}
+		})
+	}
+}
+
+func BenchmarkBlockCodecMinLZSmall4KiB(b *testing.B) {
+	benchBlockCodecMinLZPayload(b, makeSyntheticLeafPage4KiB())
+}
+
+func BenchmarkBlockCodecMinLZGrouped32KiB(b *testing.B) {
+	leaf := makeSyntheticLeafPage4KiB()
+	raw := make([]byte, 0, 8*len(leaf))
+	for i := 0; i < 8; i++ {
+		page := append([]byte(nil), leaf...)
+		binary.LittleEndian.PutUint32(page[8:12], uint32(i+1))
+		raw = append(raw, page...)
+	}
+	benchBlockCodecMinLZPayload(b, raw)
+}
+
+func benchBlockCodecMinLZPayload(b *testing.B, raw []byte) {
+	b.Helper()
+
+	var lz4Scratch blockCodecScratch
+	encFastest, err := encodeBlockPayload(BlockCodecMinLZ, raw, nil)
+	if err != nil {
+		b.Fatalf("encode BlockCodecMinLZ(%dB): %v", len(raw), err)
+	}
+	encSIMD, err := minlz.Encode(nil, raw, minlz.LevelFastestSIMD)
+	if err != nil {
+		b.Fatalf("encode MinLZ LevelFastestSIMD(%dB): %v", len(raw), err)
+	}
+	encLZ4, err := encodeBlockPayloadWithScratch(BlockCodecLZ4, raw, nil, &lz4Scratch)
+	if err != nil {
+		b.Fatalf("encode BlockCodecLZ4(%dB): %v", len(raw), err)
+	}
+
+	b.Run("Encode/MinLZ_LevelFastest", func(b *testing.B) {
+		dst := make([]byte, minlz.MaxEncodedLen(len(raw)))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := encodeBlockPayload(BlockCodecMinLZ, raw, dst[:0])
+			if err != nil || len(out) == 0 {
+				b.Fatalf("encode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encFastest)), "comp_bytes")
+		b.ReportMetric(float64(len(encFastest))/float64(len(raw)), "ratio")
+	})
+
+	b.Run("Encode/MinLZ_LevelFastestSIMD", func(b *testing.B) {
+		dst := make([]byte, minlz.MaxEncodedLen(len(raw)))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+			if err != nil || len(out) == 0 {
+				b.Fatalf("encode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encSIMD)), "comp_bytes")
+		b.ReportMetric(float64(len(encSIMD))/float64(len(raw)), "ratio")
+	})
+
+	b.Run("Encode/BlockCodecLZ4", func(b *testing.B) {
+		var scratch blockCodecScratch
+		dst := ensureBlockEncodeScratch(nil, BlockCodecLZ4, len(raw))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := encodeBlockPayloadWithScratch(BlockCodecLZ4, raw, dst[:0], &scratch)
+			if err != nil || len(out) == 0 {
+				b.Fatalf("encode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encLZ4)), "comp_bytes")
+		b.ReportMetric(float64(len(encLZ4))/float64(len(raw)), "ratio")
+	})
+
+	b.Run("Decode/MinLZ_LevelFastest", func(b *testing.B) {
+		dst := make([]byte, len(raw))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := decodeBlockPayload(uint8(BlockCodecMinLZ), encFastest, uint32(len(raw)), dst)
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("decode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encFastest)), "comp_bytes")
+		b.ReportMetric(float64(len(encFastest))/float64(len(raw)), "ratio")
+	})
+
+	b.Run("Decode/MinLZ_LevelFastestSIMD", func(b *testing.B) {
+		dst := make([]byte, len(raw))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := decodeBlockPayload(uint8(BlockCodecMinLZ), encSIMD, uint32(len(raw)), dst)
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("decode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encSIMD)), "comp_bytes")
+		b.ReportMetric(float64(len(encSIMD))/float64(len(raw)), "ratio")
+	})
+
+	b.Run("Decode/BlockCodecLZ4", func(b *testing.B) {
+		dst := make([]byte, len(raw))
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := decodeBlockPayload(uint8(BlockCodecLZ4), encLZ4, uint32(len(raw)), dst)
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("decode failed: len=%d err=%v", len(out), err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(len(encLZ4)), "comp_bytes")
+		b.ReportMetric(float64(len(encLZ4))/float64(len(raw)), "ratio")
+	})
 }

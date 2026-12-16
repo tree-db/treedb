@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -99,6 +100,15 @@ func nativeTextViewRead(view *CollectionReadView) (*NativeJSONRead, error) {
 // Storage inspection borrows the same complete cut for all V1/V2 roots and
 // retains decoded-record/workspace admission until the maintained validator ends.
 func (c *Collection) nativeTextStorageStats(indexName string) (stats TextIndexStorageStats, resultErr error) {
+	return c.nativeTextStorageStatsContext(context.Background(), indexName)
+}
+
+func (c *Collection) nativeTextStorageStatsContext(ctx context.Context, indexName string) (stats TextIndexStorageStats, resultErr error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+	}
 	read, err := c.nativeJSON.Capture(c.name)
 	if err != nil {
 		return stats, err
@@ -128,7 +138,7 @@ func (c *Collection) nativeTextStorageStats(indexName string) (stats TextIndexSt
 	if err != nil {
 		return stats, err
 	}
-	return inspectTextIndexStorage(read.capture.Snapshot(), catalog, def)
+	return inspectTextIndexStorageContext(ctx, read.capture.Snapshot(), catalog, def)
 }
 
 func (c *Collection) nativeTextIndexStatus(indexName string) (status TextIndexStatus, resultErr error) {

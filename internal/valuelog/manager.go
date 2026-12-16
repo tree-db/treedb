@@ -1123,35 +1123,40 @@ func (f *File) ReadUnsafeToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []b
 		return val, usedDst, nil
 	}
 	if !f.usesPersistentMmap() {
-		if f.tryEnableSealedLazyMmap() {
-			if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
-				f.recordMmapReadHit(ptr.Offset)
-				if err != nil {
-					return nil, false, err
+		// When the caller supplies a ReadAheadWindow (e.g. bulk maintenance scans),
+		// avoid faulting/evicting sealed lazy mmaps or issuing unbuffered
+		// grouped-frame preads that bypass the window.
+		if win == nil {
+			if f.tryEnableSealedLazyMmap() {
+				if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
+					f.recordMmapReadHit(ptr.Offset)
+					if err != nil {
+						return nil, false, err
+					}
+					val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
+					if err != nil {
+						return nil, false, err
+					}
+					if compactDecoded {
+						return val, compactUsedDst, nil
+					}
+					return val, usedDst, nil
 				}
-				val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
-				if err != nil {
-					return nil, false, err
-				}
-				if compactDecoded {
-					return val, compactUsedDst, nil
-				}
-				return val, usedDst, nil
 			}
-		}
-		if !verifyCRC {
-			if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
-				if err != nil {
-					return nil, false, err
+			if !verifyCRC {
+				if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
+					if err != nil {
+						return nil, false, err
+					}
+					val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
+					if err != nil {
+						return nil, false, err
+					}
+					if compactDecoded {
+						return val, compactUsedDst, nil
+					}
+					return val, usedDst, nil
 				}
-				val, compactUsedDst, compactDecoded, err := f.maybeDecodeLeafLogPayloadTo(val, dst)
-				if err != nil {
-					return nil, false, err
-				}
-				if compactDecoded {
-					return val, compactUsedDst, nil
-				}
-				return val, usedDst, nil
 			}
 		}
 		f.mmapReadFallbackReadAt.Add(1)
@@ -1810,6 +1815,14 @@ func (s *Set) ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, error) {
 // ReadUnsafeAppendBatch resolves pointers in order, reusing file lookups for
 // contiguous same-file runs to reduce scan-path overhead.
 func (s *Set) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error) {
+	return s.ReadUnsafeAppendBatchWithWindow(ptrs, dst, nil)
+}
+
+// ReadUnsafeAppendBatchWithWindow resolves pointers in order like
+// ReadUnsafeAppendBatch and optionally uses a caller-owned ReadAheadWindow on
+// unmapped ReadAt paths to coalesce sequential reads across grouped frames and
+// singleton records.
+func (s *Set) ReadUnsafeAppendBatchWithWindow(ptrs []page.ValuePtr, dst [][]byte, win *ReadAheadWindow) ([][]byte, error) {
 	if len(ptrs) == 0 {
 		return dst[:0], nil
 	}
@@ -1835,7 +1848,7 @@ func (s *Set) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byt
 		}
 		runEnd := groupedRecordBatchRun(ptrs, i)
 		if runEnd-i > 1 {
-			ok, err := f.readUnsafeAppendGroupedRecordBatch(ptrs[i:runEnd], verifyCRC, dst[i:runEnd])
+			ok, err := f.readUnsafeAppendGroupedRecordBatchWithWindow(ptrs[i:runEnd], verifyCRC, dst[i:runEnd], win)
 			if err != nil {
 				return nil, err
 			}
@@ -1844,10 +1857,22 @@ func (s *Set) ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byt
 				continue
 			}
 		}
-		var err error
-		dst[i], err = f.ReadUnsafeAppend(ptr, verifyCRC, dst[i][:0])
-		if err != nil {
-			return nil, err
+		if win != nil {
+			val, usedDst, err := f.ReadUnsafeToWithWindow(ptr, verifyCRC, dst[i][:0], win)
+			if err != nil {
+				return nil, err
+			}
+			if usedDst {
+				dst[i] = val
+			} else {
+				dst[i] = append(dst[i][:0], val...)
+			}
+		} else {
+			var err error
+			dst[i], err = f.ReadUnsafeAppend(ptr, verifyCRC, dst[i][:0])
+			if err != nil {
+				return nil, err
+			}
 		}
 		i++
 	}

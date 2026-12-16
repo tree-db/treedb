@@ -8,8 +8,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 )
 
 // AutoCodecProfile selects the throughput-vs-density tradeoff used by
@@ -300,6 +300,21 @@ func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (Compression, []byt
 	return encodeAutoBlock(dst, raw, opts, nil)
 }
 
+const (
+	// typedColumnMinLZSIMDMinBytes matches MinLZ's 64 KiB SIMD crossover
+	// (valuelog.MinLZSIMDMinBytes): payloads < 64 KiB use scalar LevelFastest
+	// so cold reads and 4 KiB compressibility probes avoid pivco table decode
+	// overhead, while >= 64 KiB use LevelFastestSIMD.
+	typedColumnMinLZSIMDMinBytes = 64 << 10
+)
+
+func typedColumnMinLZEncodeLevel(rawLen int) int {
+	if rawLen < typedColumnMinLZSIMDMinBytes {
+		return minlz.LevelFastest
+	}
+	return minlz.LevelFastestSIMD
+}
+
 func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, error) {
 	cfg, err := normalizeAutoCodecOptions(opts)
 	if err != nil {
@@ -328,7 +343,7 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 		if stats != nil {
 			stats.minlzTrials++
 		}
-		minlzOut, err := minlz.Encode(minlzBuf, raw, minlz.LevelFastestSIMD)
+		minlzOut, err := minlz.Encode(minlzBuf, raw, typedColumnMinLZEncodeLevel(len(raw)))
 		if err != nil && !errors.Is(err, minlz.ErrTooLarge) {
 			return CompressionNone, nil, fmt.Errorf("typedcolumn: autocodec minlz encode: %w", err)
 		}
@@ -402,7 +417,7 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 			if stats != nil {
 				stats.minlzTrials++
 			}
-			sampleOut, err := minlz.Encode(sampleBuf, sample, minlz.LevelFastestSIMD)
+			sampleOut, err := minlz.Encode(sampleBuf, sample, typedColumnMinLZEncodeLevel(len(sample)))
 			putAutoCodecScratch(scratch)
 			if err != nil && !errors.Is(err, minlz.ErrTooLarge) {
 				return CompressionNone, nil, fmt.Errorf("typedcolumn: autocodec minlz probe: %w", err)

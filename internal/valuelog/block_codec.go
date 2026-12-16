@@ -49,16 +49,83 @@ func normalizeDictCodec(codec BlockCodec) BlockCodec {
 	return BlockCodecNone
 }
 
-const blockZstdSmallMaxBytes = 256 << 10
+const (
+	blockZstdSmallMaxBytes = 256 << 10
+	// MinLZSIMDMinBytes is the minimum raw payload length that uses MinLZ's
+	// SIMD-dict (pivco) stream (matching MinLZ's 64 KiB SIMD crossover).
+	// Smaller payloads — including single 4 KiB pages and grouped K<=8 (~32.8 KiB)
+	// leaf_vlog frames — use scalar LevelFastest so cold reads avoid rebuilding
+	// pivco tables on decode while keeping MinLZ's compression ratio and
+	// wire-format compatibility.
+	MinLZSIMDMinBytes      = 64 << 10
+	blockMinLZSIMDMinBytes = MinLZSIMDMinBytes
+)
+
+// MinLZEncodeLevel returns the calibrated MinLZ encode level for a raw payload
+// of rawLen bytes: scalar LevelFastest below MinLZSIMDMinBytes (64 KiB), and
+// LevelFastestSIMD at or above 64 KiB.
+func MinLZEncodeLevel(rawLen int) int {
+	if rawLen < MinLZSIMDMinBytes {
+		return minlz.LevelFastest
+	}
+	return minlz.LevelFastestSIMD
+}
+
+// EncodeMinLZAuto encodes raw into dst using MinLZ with the calibrated 64 KiB
+// SIMD crossover (scalar LevelFastest for <64 KiB, LevelFastestSIMD for
+// >=64 KiB). dst is resized or grown to minlz.MaxEncodedLen(len(raw)) as needed.
+// Returns minlz.ErrTooLarge when len(raw) exceeds minlz.MaxBlockSize.
+func EncodeMinLZAuto(dst, raw []byte) ([]byte, error) {
+	need := minlz.MaxEncodedLen(len(raw))
+	if need < 0 {
+		return nil, minlz.ErrTooLarge
+	}
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	return minlz.Encode(dst, raw, MinLZEncodeLevel(len(raw)))
+}
+
+func blockMinLZEncodeLevel(rawLen int) int {
+	return MinLZEncodeLevel(rawLen)
+}
+
+const blockZstdLevelCount = 3
+
+func normalizeBlockZSTDLevel(level zstd.EncoderLevel) zstd.EncoderLevel {
+	switch level {
+	case zstd.SpeedFastest, zstd.SpeedDefault, zstd.SpeedBetterCompression:
+		return level
+	default:
+		return zstd.SpeedFastest
+	}
+}
+
+func blockZSTDLevelIndex(level zstd.EncoderLevel) int {
+	switch level {
+	case zstd.SpeedDefault:
+		return 1
+	case zstd.SpeedBetterCompression:
+		return 2
+	default:
+		return 0
+	}
+}
 
 var (
-	blockZstdEncoderPool      sync.Pool
-	blockZstdSmallEncoderPool sync.Pool
+	blockZstdEncoderPools      [blockZstdLevelCount]sync.Pool
+	blockZstdSmallEncoderPools [blockZstdLevelCount]sync.Pool
 )
 
 func newBlockZstdEncoder(window int) (*zstd.Encoder, error) {
+	return newBlockZstdEncoderWithLevel(window, zstd.SpeedFastest)
+}
+
+func newBlockZstdEncoderWithLevel(window int, level zstd.EncoderLevel) (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderLevel(normalizeBlockZSTDLevel(level)),
 		zstd.WithWindowSize(window),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
@@ -66,58 +133,86 @@ func newBlockZstdEncoder(window int) (*zstd.Encoder, error) {
 }
 
 func getBlockZstdEncoder() (*zstd.Encoder, error) {
-	if v := blockZstdEncoderPool.Get(); v != nil {
-		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
-			return enc, nil
-		}
-	}
-	return newBlockZstdEncoder(1 << 20)
+	return getBlockZstdEncoderWithLevel(zstd.SpeedFastest)
 }
 
 func putBlockZstdEncoder(enc *zstd.Encoder) {
-	if enc == nil {
-		return
-	}
-	blockZstdEncoderPool.Put(enc)
+	putBlockZstdEncoderWithLevel(zstd.SpeedFastest, enc)
 }
 
-func getBlockZstdSmallEncoder() (*zstd.Encoder, error) {
-	if v := blockZstdSmallEncoderPool.Get(); v != nil {
+func getBlockZstdEncoderWithLevel(level zstd.EncoderLevel) (*zstd.Encoder, error) {
+	level = normalizeBlockZSTDLevel(level)
+	idx := blockZSTDLevelIndex(level)
+	if v := blockZstdEncoderPools[idx].Get(); v != nil {
 		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
 			return enc, nil
 		}
 	}
-	return newBlockZstdEncoder(blockZstdSmallMaxBytes)
+	return newBlockZstdEncoderWithLevel(1<<20, level)
 }
 
-func putBlockZstdSmallEncoder(enc *zstd.Encoder) {
+func putBlockZstdEncoderWithLevel(level zstd.EncoderLevel, enc *zstd.Encoder) {
 	if enc == nil {
 		return
 	}
-	blockZstdSmallEncoderPool.Put(enc)
+	idx := blockZSTDLevelIndex(normalizeBlockZSTDLevel(level))
+	blockZstdEncoderPools[idx].Put(enc)
+}
+
+func getBlockZstdSmallEncoderWithLevel(level zstd.EncoderLevel) (*zstd.Encoder, error) {
+	level = normalizeBlockZSTDLevel(level)
+	idx := blockZSTDLevelIndex(level)
+	if v := blockZstdSmallEncoderPools[idx].Get(); v != nil {
+		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
+			return enc, nil
+		}
+	}
+	return newBlockZstdEncoderWithLevel(blockZstdSmallMaxBytes, level)
+}
+
+func putBlockZstdSmallEncoderWithLevel(level zstd.EncoderLevel, enc *zstd.Encoder) {
+	if enc == nil {
+		return
+	}
+	idx := blockZSTDLevelIndex(normalizeBlockZSTDLevel(level))
+	blockZstdSmallEncoderPools[idx].Put(enc)
 }
 
 // blockCodecScratch holds per-writer/preparer codec state. It is intentionally
 // caller-owned and not safe for concurrent use.
 type blockCodecScratch struct {
-	lz4Compressor *lz4.Compressor
-	zstdSmallEnc  *zstd.Encoder
-	splitScratch  []byte
-	planeScratch  []byte
+	lz4Compressor      *lz4.Compressor
+	zstdSmallEnc       *zstd.Encoder
+	zstdSmallExtraEncs [blockZstdLevelCount - 1]*zstd.Encoder
+	splitScratch       []byte
+	planeScratch       []byte
 }
 
-func (s *blockCodecScratch) zstdSmall() (*zstd.Encoder, error) {
+func (s *blockCodecScratch) zstdSmall(level zstd.EncoderLevel) (*zstd.Encoder, error) {
 	if s == nil {
 		return nil, nil
 	}
-	if s.zstdSmallEnc == nil {
-		enc, err := newBlockZstdEncoder(blockZstdSmallMaxBytes)
+	level = normalizeBlockZSTDLevel(level)
+	idx := blockZSTDLevelIndex(level)
+	if idx == 0 {
+		if s.zstdSmallEnc == nil {
+			enc, err := newBlockZstdEncoderWithLevel(blockZstdSmallMaxBytes, level)
+			if err != nil {
+				return nil, err
+			}
+			s.zstdSmallEnc = enc
+		}
+		return s.zstdSmallEnc, nil
+	}
+	slot := idx - 1
+	if s.zstdSmallExtraEncs[slot] == nil {
+		enc, err := newBlockZstdEncoderWithLevel(blockZstdSmallMaxBytes, level)
 		if err != nil {
 			return nil, err
 		}
-		s.zstdSmallEnc = enc
+		s.zstdSmallExtraEncs[slot] = enc
 	}
-	return s.zstdSmallEnc, nil
+	return s.zstdSmallExtraEncs[slot], nil
 }
 
 func (s *blockCodecScratch) lz4() *lz4.Compressor {
@@ -159,6 +254,10 @@ func ensureBlockEncodeScratch(dst []byte, codec BlockCodec, rawLen int) []byte {
 }
 
 func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scratch *blockCodecScratch) ([]byte, error) {
+	return encodeBlockPayloadWithLevelAndScratch(codec, zstd.SpeedFastest, raw, dst, scratch)
+}
+
+func encodeBlockPayloadWithLevelAndScratch(codec BlockCodec, zstdLevel zstd.EncoderLevel, raw []byte, dst []byte, scratch *blockCodecScratch) ([]byte, error) {
 	if len(raw) == 0 {
 		if dst == nil {
 			return nil, nil
@@ -201,42 +300,34 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		}
 		return dst[:n], nil
 	case BlockCodecZSTD:
+		level := normalizeBlockZSTDLevel(zstdLevel)
 		if len(raw) <= blockZstdSmallMaxBytes {
 			if scratch != nil {
-				enc, err := scratch.zstdSmall()
+				enc, err := scratch.zstdSmall(level)
 				if err != nil {
 					return nil, err
 				}
 				return enc.EncodeAll(raw, dst[:0]), nil
 			}
-			enc, err := getBlockZstdSmallEncoder()
+			enc, err := getBlockZstdSmallEncoderWithLevel(level)
 			if err != nil {
 				return nil, err
 			}
-			defer putBlockZstdSmallEncoder(enc)
+			defer putBlockZstdSmallEncoderWithLevel(level, enc)
 			return enc.EncodeAll(raw, dst[:0]), nil
 		}
-		enc, err := getBlockZstdEncoder()
+		enc, err := getBlockZstdEncoderWithLevel(level)
 		if err != nil {
 			return nil, err
 		}
-		defer putBlockZstdEncoder(enc)
+		defer putBlockZstdEncoderWithLevel(level, enc)
 		return enc.EncodeAll(raw, dst[:0]), nil
 	case BlockCodecZSTDByteSplit4:
 		mode := detectByteSplit4Mode(raw)
 		rot1 := mode == byteSplit4Rot1
 		return encodeByteSplit4PayloadWithScratch(raw, dst, rot1, scratch)
 	case BlockCodecMinLZ:
-		need := minlz.MaxEncodedLen(len(raw))
-		if need < 0 {
-			return nil, errEncodedTooLarge
-		}
-		if cap(dst) < need {
-			dst = make([]byte, need)
-		} else {
-			dst = dst[:need]
-		}
-		out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+		out, err := EncodeMinLZAuto(dst, raw)
 		if err != nil {
 			if errors.Is(err, minlz.ErrTooLarge) {
 				return nil, errEncodedTooLarge

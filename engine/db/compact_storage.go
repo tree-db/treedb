@@ -183,6 +183,14 @@ type CompactStorageOptions struct {
 	// DryRun reports the current compaction plan without mutating storage.
 	DryRun bool
 
+	// AllowStaleAuditSnapshot allows advisory compaction audits (DryRun
+	// CompactStoragePlan and non-fenced initial/final debt audits inside
+	// CompactStorage) to accept a completed pinned-snapshot audit when
+	// concurrent writes advance CommitSeq during the scan. Fenced deletion
+	// audits always require exact revalidation, and stale-accepted audits
+	// never update valueLogRefTracker or populate the audit reuse session.
+	AllowStaleAuditSnapshot bool
+
 	// SyncEachPhase asks rewrite/pack phases to fsync each durable batch.
 	SyncEachPhase bool
 
@@ -2286,7 +2294,8 @@ func compactStorageRememberLeafPackCreatedFileIDs(ignoredRawFileIDs map[uint32]s
 func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, fencedIDsOut *[]uint32, ignoredLeafPackRawFileIDs map[uint32]struct{}, session *compactStorageAuditSession) (CompactStorageDebt, error) {
 	var debt CompactStorageDebt
 	_ = lockMaintenance
-	in, raw, auditStats, err := db.compactStorageSharedAudit(ctx, opts, session)
+	allowStale := opts.AllowStaleAuditSnapshot && fencedIDsOut == nil
+	in, raw, auditStats, err := db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, allowStale)
 	if err != nil {
 		return debt, err
 	}

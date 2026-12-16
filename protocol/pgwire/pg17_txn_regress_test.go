@@ -240,14 +240,73 @@ func TestPGWire_PG17_TransactionsRegress(t *testing.T) {
 				mustExecOK(t, c, `COMMIT`, 'I')
 				mustScalarEq(t, c, `SELECT COUNT(*) FROM tx_ro`, "2")
 
-				// SET TRANSACTION outside tx fails with 25P01 and stays idle.
-				mustExecErrCode(t, c, `SET TRANSACTION READ ONLY`, SQLStateNoActiveSQLTransaction, 'I')
+				// SET TRANSACTION outside tx has no effect and stays idle.
+				mustExecOK(t, c, `SET TRANSACTION READ ONLY`, 'I')
 
 				// SET TRANSACTION after first query fails with 25001 and enters 'E'.
 				mustExecOK(t, c, `BEGIN`, 'T')
 				mustScalarEq(t, c, `SELECT 1`, "1")
 				mustExecErrCode(t, c, `SET TRANSACTION READ ONLY`, SQLStateActiveSQLTransaction, 'E')
 				mustExecOK(t, c, `ROLLBACK`, 'I')
+			})
+
+			t.Run("PlainBeginReadCommitted", func(t *testing.T) {
+				env := startPG17TestEnv(t, eng)
+				a := dialPG(t, "tcp", env.addr, false)
+				defer a.close()
+				b := dialPG(t, "tcp", env.addr, false)
+				defer b.close()
+				mustExecOK(t, a, eng.createDDL("tx_default"), 'I')
+				mustExecOK(t, a, eng.insertSQL("tx_default", "k1", 10), 'I')
+				read := fmt.Sprintf("SELECT v FROM tx_default WHERE %s = 'k1'", eng.pkCol)
+				mustExecOK(t, a, "BEGIN", 'T')
+				mustScalarEq(t, a, read, "10")
+				mustExecOK(t, b, fmt.Sprintf("UPDATE tx_default SET v=42 WHERE %s = 'k1'", eng.pkCol), 'I')
+				mustScalarEq(t, a, read, "42")
+				mustScalarEq(t, a, "SHOW transaction_isolation", "read committed")
+				mustExecOK(t, a, "COMMIT", 'I')
+			})
+
+			t.Run("SessionIsolation", func(t *testing.T) {
+				env := startPG17TestEnv(t, eng)
+				c := dialPG(t, "tcp", env.addr, false)
+				defer c.close()
+				const current = "SHOW transaction_isolation"
+				const def = "SHOW default_transaction_isolation"
+				mustScalarEq(t, c, current, "read committed")
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ", 'I')
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, current, "repeatable read")
+				mustExecOK(t, c, "SET LOCAL transaction_isolation TO 'read uncommitted'", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustExecOK(t, c, "SET SESSION default_transaction_isolation TO 'serializable'", 'T')
+				mustExecOK(t, c, "SAVEPOINT sp", 'T')
+				mustExecOK(t, c, "RESET default_transaction_isolation", 'T')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "ROLLBACK TO sp", 'T')
+				mustScalarEq(t, c, def, "serializable")
+				mustExecOK(t, c, "ROLLBACK AND CHAIN", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustScalarEq(t, c, def, "repeatable read")
+				mustExecOK(t, c, "SET default_transaction_isolation='serializable'", 'T')
+				mustExecOK(t, c, "SET LOCAL default_transaction_isolation='read committed'", 'T')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "COMMIT AND CHAIN", 'T')
+				mustScalarEq(t, c, current, "read uncommitted")
+				mustScalarEq(t, c, def, "serializable")
+				mustExecOK(t, c, "COMMIT", 'I')
+				mustScalarEq(t, c, current, "serializable")
+				mustExecOK(t, c, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", 'I')
+				mustExecOK(t, c, "SET LOCAL default_transaction_isolation='read committed'", 'I')
+				mustScalarEq(t, c, def, "serializable")
+				mustExecErrCode(t, c, "SET default_transaction_isolation='invalid'", "22023", 'I')
+				mustExecOK(t, c, "RESET ALL", 'I')
+				mustScalarEq(t, c, def, "read committed")
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, "SELECT 1", "1")
+				mustExecErrCode(t, c, "SET LOCAL transaction_isolation='serializable'", "25001", 'E')
+				mustExecOK(t, c, "ROLLBACK", 'I')
 			})
 
 			t.Run("IsolationLevel_ReadCommitted_vs_RepeatableRead", func(t *testing.T) {
@@ -913,6 +972,242 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 				}
 				mustScalarEq(t, s1, fmt.Sprintf(`SELECT v FROM ic_conc WHERE %s = 'counter'`, eng.pkCol), fmt.Sprintf("%d", clients*iters))
 			})
+		})
+	}
+}
+
+// Statement refresh must preserve local DDL, including a table with no
+// committed handle yet. Exercise both rollback and durable reopen.
+func TestPGWire_PG17_ReadCommittedDDLReopen(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{DefaultEngine: "row"}
+	const ddl = "CREATE TABLE rc_ddl (id TEXT PRIMARY KEY NOT NULL, v INT NOT NULL) ENGINE = row"
+	const read = "SELECT v FROM rc_ddl WHERE id='foo'"
+	if !t.Run("rollbackAndCommit", func(t *testing.T) {
+		env := startNativeTestServerInDir(t, cfg, dir)
+		c := dialPG(t, "tcp", env.addr, false)
+		defer c.close()
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, ddl, 'T')
+		mustExecOK(t, c, "INSERT INTO rc_ddl VALUES ('foo', 1)", 'T')
+		mustScalarEq(t, c, read, "1")
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, ddl, 'T')
+		mustExecOK(t, c, "INSERT INTO rc_ddl VALUES ('foo', 2)", 'T')
+		mustScalarEq(t, c, read, "2")
+		mustExecOK(t, c, "COMMIT", 'I')
+		mustExecOK(t, c, "BEGIN", 'T')
+		mustExecOK(t, c, "DROP TABLE rc_ddl", 'T')
+		mustExecOK(t, c, "ROLLBACK", 'I')
+		mustScalarEq(t, c, read, "2")
+	}) {
+		return
+	}
+	env := startNativeTestServerInDir(t, cfg, dir)
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustScalarEq(t, c, read, "2")
+}
+
+func TestPGWire_PG17_ConcurrentDDLRefresh(t *testing.T) {
+	env := startNativeTestServer(t, Config{})
+	a := dialPG(t, "tcp", env.addr, false)
+	defer a.close()
+	b := dialPG(t, "tcp", env.addr, false)
+	defer b.close()
+	mustExecOK(t, a, "CREATE TABLE rc_meta (id BIGINT, name TEXT) ENGINE = document WITH (document_format = 'json')", 'I')
+	mustExecOK(t, a, "BEGIN", 'T')
+	mustExecOK(t, a, "ALTER TABLE rc_meta ADD COLUMN a TEXT NULL", 'T')
+	mustExecOK(t, b, "BEGIN", 'T')
+	mustExecOK(t, b, "ALTER TABLE rc_meta ADD COLUMN b TEXT NULL", 'T')
+	mustExecOK(t, b, "COMMIT", 'I')
+	mustExecOK(t, a, "ALTER TABLE rc_meta ADD COLUMN c TEXT NULL", 'T')
+	mustExecErrCode(t, a, "COMMIT", "40001", 'I')
+	mustExecOK(t, b, "SELECT b FROM rc_meta", 'I')
+}
+
+func TestPGWire_PG17_ImplicitIsolationAfterDML(t *testing.T) {
+	for _, stmt := range []string{
+		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"SET transaction_isolation = 'repeatable read'",
+		"SET LOCAL transaction_isolation = 'serializable'",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			mustExecOK(t, c, "CREATE TABLE pipe_iso (id bigint PRIMARY KEY)", 'I')
+			c.writeParse("ins", "INSERT INTO pipe_iso (id) VALUES (1)", nil)
+			c.writeBind("", "ins", nil, nil, nil)
+			c.writeExecute("", 0)
+			c.writeParse("iso", stmt, nil)
+			c.writeBind("", "iso", nil, nil, nil)
+			c.writeExecute("", 0)
+			c.writeSync()
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			expectCommandComplete(t, c, "INSERT 0 1")
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			typ, payload, err := c.readMsg()
+			if err != nil || typ != respError {
+				t.Fatalf("expected ErrorResponse, got %q %v", typ, err)
+			}
+			if pe := parseErrorPayload(payload); pe.Code != "25001" {
+				t.Fatalf("expected late transaction change, got %v", pe)
+			}
+			expectReady(t, c, 'I')
+			mustScalarEq(t, c, "SELECT count(*) FROM pipe_iso", "0")
+			mustScalarEq(t, c, "SHOW transaction_isolation", "read committed")
+		})
+	}
+}
+
+func TestPGWire_PG17_IsolationSessionReset(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "SET default_transaction_isolation='repeatable read'", 'I')
+	mustExecOK(t, c, "DISCARD ALL", 'I')
+	mustExecOK(t, c, "BEGIN", 'T')
+	mustScalarEq(t, c, "SHOW transaction_isolation", "read committed")
+	mustExecErrCode(t, c, "DISCARD ALL", "25001", 'E')
+	mustExecOK(t, c, "ROLLBACK", 'I')
+}
+
+func TestPGWire_PG17_IsolationSessionPipeline(t *testing.T) {
+	for _, tc := range []struct{ stmt, tag, before, after string }{
+		{"SET default_transaction_isolation='serializable'", "SET", "repeatable read", "serializable"},
+		{"RESET default_transaction_isolation", "RESET", "repeatable read", "read committed"},
+		{"SET LOCAL default_transaction_isolation='serializable'", "SET", "repeatable read", "repeatable read"},
+	} {
+		t.Run(tc.stmt, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			mustExecOK(t, c, "SET default_transaction_isolation='repeatable read'", 'I')
+			for _, fail := range []bool{true, false} {
+				c.writeParse("", tc.stmt, nil)
+				c.writeBind("", "", nil, nil, nil)
+				c.writeExecute("", 0)
+				if fail {
+					c.writeParse("", "SET default_transaction_isolation='invalid'", nil)
+					c.writeBind("", "", nil, nil, nil)
+					c.writeExecute("", 0)
+				}
+				c.writeSync()
+				expectMsg(t, c, respParseComplete)
+				expectMsg(t, c, respBindComplete)
+				expectCommandComplete(t, c, tc.tag)
+				want := tc.after
+				if fail {
+					expectMsg(t, c, respParseComplete)
+					expectMsg(t, c, respBindComplete)
+					typ, payload, err := c.readMsg()
+					if err != nil || typ != respError || parseErrorPayload(payload).Code != "22023" {
+						t.Fatalf("wanted 22023 after Execute, got %q %s %v", typ, payload, err)
+					}
+					want = tc.before
+				}
+				expectReady(t, c, 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", want)
+				mustExecOK(t, c, "BEGIN", 'T')
+				mustScalarEq(t, c, "SHOW transaction_isolation", want)
+				mustExecOK(t, c, "ROLLBACK", 'I')
+			}
+		})
+	}
+}
+
+func TestPGWire_PG17_IsolationSessionQuoted(t *testing.T) {
+	for _, key := range []string{"default_transaction_isolation", "transaction_isolation"} {
+		for _, invalid := range []string{"'default'", "''", "'\"serializable\"'", "\"default\""} {
+			t.Run(key+"/"+invalid, func(t *testing.T) {
+				env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+				c := dialPG(t, "tcp", env.addr, false)
+				defer c.close()
+				mustExecOK(t, c, "SET default_transaction_isolation='serializable'", 'I')
+				mustExecErrCode(t, c, "SET "+key+"="+invalid, "22023", 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", "serializable")
+				mustExecOK(t, c, "SET default_transaction_isolation TO DEFAULT", 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", "read committed")
+			})
+		}
+	}
+}
+
+func TestPGWire_PG17_IsolationSessionSimpleCycle(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	const set = "SET default_transaction_isolation='serializable'"
+	const invalid = "SET default_transaction_isolation='invalid'"
+	const show = "SHOW default_transaction_isolation"
+	mustExecErrCode(t, c, set+"; "+invalid, "22023", 'I')
+	mustScalarEq(t, c, show, "read committed")
+	mustExecOK(t, c, set+"; ROLLBACK", 'I')
+	mustScalarEq(t, c, show, "read committed")
+	mustExecErrCode(t, c, set+"; COMMIT; RESET default_transaction_isolation; "+invalid, "22023", 'I')
+	mustScalarEq(t, c, show, "serializable")
+	mustExecOK(t, c, "RESET default_transaction_isolation; SELECT 1", 'I')
+	mustScalarEq(t, c, show, "read committed")
+}
+
+func TestPGWire_PG17_IsolationSessionStorageRetry(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE legacy_t (id TEXT PRIMARY KEY, v INT NOT NULL) ENGINE = row", 'I')
+	// Force an implicit storage attempt even when Sync is already buffered.
+	// The single-row optimization bypasses that transaction.
+	for _, q := range []string{"SET default_transaction_isolation='serializable'", "INSERT INTO legacy_t VALUES ('first', 1), ('second', 2)"} {
+		c.writeParse("", q, nil)
+		c.writeBind("", "", nil, nil, nil)
+		c.writeExecute("", 0)
+	}
+	c.writeSync()
+	for _, tag := range []string{"SET", "INSERT 0 2"} {
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		expectCommandComplete(t, c, tag)
+	}
+	expectReady(t, c, 'I')
+	mustScalarEq(t, c, "SHOW default_transaction_isolation", "serializable")
+	mustScalarEq(t, c, "SELECT count(*) FROM legacy_t", "2")
+}
+
+// A Query can arrive after Execute without an intervening Sync. PG17.12
+// commits the pending SET only when the Query itself succeeds.
+func TestPGWire_PG17_IsolationSessionMixed(t *testing.T) {
+	for _, tc := range []struct{ query, code, want string }{
+		{"SET default_transaction_isolation='invalid'", "22023", "read committed"},
+		{"ROLLBACK", "", "read committed"},
+		{"SELECT 1", "", "serializable"},
+		{"", "", "serializable"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			c.writeParse("", "SET default_transaction_isolation='serializable'", nil)
+			c.writeBind("", "", nil, nil, nil)
+			c.writeExecute("", 0)
+			if err := c.writeMsg(msgFlush, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			expectCommandComplete(t, c, "SET")
+			if tc.code != "" {
+				mustExecErrCode(t, c, tc.query, tc.code, 'I')
+			} else {
+				mustExecOK(t, c, tc.query, 'I')
+			}
+			mustScalarEq(t, c, "SHOW default_transaction_isolation", tc.want)
 		})
 	}
 }

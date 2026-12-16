@@ -56,9 +56,15 @@ const (
 	mkLocalEarlyCheck    = 256             // bail early on near-unique streams
 	mkSlabSmallCap       = 4 << 10         // 4 KiB first chunk per partition
 	mkSlabLargeCap       = 64 << 10        // 64 KiB subsequent chunks per partition
-	mkTopKMaxKeep        = 65536
-	mkMaxPooledP2Mem     = 4 << 20
-	mkDictRefMaxPinBytes = int64(32 << 20)
+	mkTopKMaxKeep         = 65536
+	mkMaxPooledP2Mem      = 4 << 20
+	mkDictRefMaxPinBytes  = int64(256 << 20)
+	mkWordMaxKeys         = 8
+	mkWordLocalBuckets    = 8192 // 32 KiB -> L1/L2 resident
+	mkWordLocalMaxEntries = 4096 // 50% load factor -> ~1.1 avg probe
+	mkWordLocalEarlyCheck = 512  // per-part adaptive bailout threshold
+	mkWordSlabSmallWords  = 512  // 4 KiB
+	mkWordSlabLargeWords  = 8192 // 64 KiB
 )
 
 var (
@@ -70,13 +76,17 @@ var (
 	mkDictRefForceDisable        atomic.Bool
 	mkDictRefLastPassRefs        atomic.Int64
 	mkDictRefLastPassPinnedBytes atomic.Int64
+	mkWordFastForceDisable       atomic.Bool
+	mkWordFastExecHits           atomic.Int64
 )
 
 // mkDictRef holds an immutable per-part flat string dictionary backing slice
-// pair pinned for the duration of a single multi-key GROUP BY query pass.
+// pair (plus optional precomputed XXH3 hashes) pinned for the duration of a
+// single multi-key GROUP BY query pass.
 type mkDictRef struct {
 	arena   []byte
 	offsets []uint32
+	hashes  []uint64
 }
 
 type mkDictRefKey struct {
@@ -124,6 +134,10 @@ func newMKDictRefRegistry(maxPinBytes, maxMem int64, curMem, peakMem *atomic.Int
 }
 
 func (r *mkDictRefRegistry) register(arena []byte, offsets []uint32) (uint32, bool) {
+	return r.registerWithHashes(arena, offsets, nil)
+}
+
+func (r *mkDictRefRegistry) registerWithHashes(arena []byte, offsets []uint32, hashes []uint64) (uint32, bool) {
 	if r == nil || len(offsets) < 2 || len(offsets)-1 > math.MaxUint32 {
 		return 0, false
 	}
@@ -169,9 +183,14 @@ func (r *mkDictRefRegistry) register(arena []byte, offsets []uint32) (uint32, bo
 		r.refs = grown
 	}
 	id := uint32(len(r.refs))
+	var refHashes []uint64
+	if len(hashes) >= len(offsets)-1 {
+		refHashes = hashes[:len(offsets)-1]
+	}
 	r.refs = append(r.refs, mkDictRef{
 		arena:   arena,
 		offsets: offsets,
+		hashes:  refHashes,
 	})
 	snapCopy := r.refs
 	r.snap.Store(&snapCopy)
@@ -1642,8 +1661,7 @@ const (
 )
 
 func mkMixKeyHash(h, eh uint64) uint64 {
-	hi, lo := bits.Mul64(h^0xa0761d6478bd642f, eh^0xe7037ed1a0b428db)
-	return hi ^ lo ^ (h*0x94d049bb133111eb + eh*mkHashMul)
+	return (bits.RotateLeft64(h, 27) ^ eh) * mkHashMul
 }
 
 func appendMKCaseValWithHash(dst []byte, nullMask []byte, keyIdx int, cv *mkCaseVal, cols []collections.ProjectedColumnSlice, strCols []mkBatchStrCol, r int) ([]byte, uint64) {
@@ -4273,6 +4291,2142 @@ func mkNextPow2Buckets(items int64) int {
 }
 
 // ============================================================================
+// Fixed-Word [K]uint64 Fast Path (Non-Null Int/Bool/DictRef/CASE + COUNT(*))
+// ============================================================================
+//
+// When a COUNT(*) multi-key GROUP BY has 1 <= K <= mkWordMaxKeys keys and all
+// keys in a batch are non-null int64, bool, immutable flat-dict string, or
+// 1-branch eq1/eq2 CASE(flat-dict, ''), every key fits in a single uint64 word
+// (with 0 representing "" for string keys and (refID<<32)|code for non-empty
+// dict entries). Phase 1 pre-aggregates per part in code space without reading
+// DictHashes on duplicate rows and scatters aligned []uint64 records; Phase 2
+// aggregates directly in a flat word-addressed hash table with zero byte
+// arena parsing or keyOffs indirection. Any batch that is nullable, non-dict,
+// or exceeds the dict pin budget seamlessly drains to the canonical byte path.
+
+type mkWordKeyKind uint8
+
+const (
+	mkWordKeyInt64 mkWordKeyKind = iota
+	mkWordKeyBool
+	mkWordKeyConst
+	mkWordKeyDictU32
+	mkWordKeyDictI64
+	mkWordKeyCaseEq1U32
+	mkWordKeyCaseEq2U32
+	mkWordKeyCaseEq1I64
+	mkWordKeyCaseEq2I64
+)
+
+type mkWordBoundKey struct {
+	kind      mkWordKeyKind
+	ints      []int64
+	bools     []bool
+	codesU32  []uint32
+	codesI64  []int64
+	eq0       []int64
+	eq1       []int64
+	v0, v1    int64
+	thenIsCol bool
+	uDict     uint64
+	refIDHi   uint64
+	emptyCode uint64
+	constWord uint64
+	constHash uint64
+	hashes    []uint64
+	arena     []byte
+	offs      []uint32
+}
+
+func bindMKWordBatchKeys(
+	dst []mkWordBoundKey,
+	plan *mkPlan,
+	cols []collections.ProjectedColumnSlice,
+	strCols []mkBatchStrCol,
+	caseConjNN [][]bool,
+	rows int,
+) ([]mkWordBoundKey, bool) {
+	n := len(plan.keys)
+	if n == 0 || n > mkWordMaxKeys {
+		return dst[:0], false
+	}
+	if cap(dst) < n {
+		dst = make([]mkWordBoundKey, n)
+	} else {
+		dst = dst[:n]
+	}
+	for ki := 0; ki < n; ki++ {
+		ks := &plan.keys[ki]
+		switch ks.kind {
+		case mkKeyDirectInt64:
+			col := &cols[ks.slot]
+			if col.Valid != nil || col.Missing != nil || len(col.Int64s) < rows {
+				return dst[:0], false
+			}
+			dst[ki] = mkWordBoundKey{
+				kind: mkWordKeyInt64,
+				ints: col.Int64s[:rows],
+			}
+		case mkKeyDirectBool:
+			col := &cols[ks.slot]
+			if col.Valid != nil || col.Missing != nil || len(col.Bools) < rows {
+				return dst[:0], false
+			}
+			dst[ki] = mkWordBoundKey{
+				kind:  mkWordKeyBool,
+				bools: col.Bools[:rows],
+			}
+		case mkKeyConst:
+			switch ks.constVal.kind {
+			case mkCaseValConstInt64:
+				w := uint64(ks.constVal.intVal)
+				dst[ki] = mkWordBoundKey{kind: mkWordKeyConst, constWord: w, constHash: w}
+			case mkCaseValConstBool:
+				if ks.constVal.boolVal {
+					dst[ki] = mkWordBoundKey{kind: mkWordKeyConst, constWord: 1, constHash: mkHashBoolTrue}
+				} else {
+					dst[ki] = mkWordBoundKey{kind: mkWordKeyConst, constWord: 0, constHash: mkHashBoolFalse}
+				}
+			case mkCaseValConstString:
+				if len(ks.constVal.strBytes) != 0 {
+					return dst[:0], false
+				}
+				dst[ki] = mkWordBoundKey{kind: mkWordKeyConst, constWord: 0, constHash: radixEmptyStrHash}
+			default:
+				return dst[:0], false
+			}
+		case mkKeyDirectString:
+			sc := &strCols[ks.slot]
+			if sc.dictRefID == 0 || sc.repr != mkStrReprFlatDict || sc.nullable || !sc.hasCodes(rows) || len(sc.dictOffsets) < 2 {
+				return dst[:0], false
+			}
+			dLen := len(sc.dictOffsets) - 1
+			var hashes []uint64
+			if len(sc.dictHashes) >= dLen {
+				hashes = sc.dictHashes[:dLen]
+			}
+			if len(sc.dictCodesU32) >= rows {
+				dst[ki] = mkWordBoundKey{
+					kind:      mkWordKeyDictU32,
+					codesU32:  sc.dictCodesU32[:rows],
+					uDict:     uint64(dLen),
+					refIDHi:   uint64(sc.dictRefID) << 32,
+					emptyCode: sc.emptyCode,
+					hashes:    hashes,
+					arena:     sc.dictArena,
+					offs:      sc.dictOffsets[:dLen+1],
+				}
+			} else {
+				dst[ki] = mkWordBoundKey{
+					kind:      mkWordKeyDictI64,
+					codesI64:  sc.dictCodes[:rows],
+					uDict:     uint64(dLen),
+					refIDHi:   uint64(sc.dictRefID) << 32,
+					emptyCode: sc.emptyCode,
+					hashes:    hashes,
+					arena:     sc.dictArena,
+					offs:      sc.dictOffsets[:dLen+1],
+				}
+			}
+		case mkKeyCase:
+			if len(ks.branches) != 1 || !caseConjNN[ki][0] {
+				return dst[:0], false
+			}
+			br := &ks.branches[0]
+			if !br.isSimpleEq1 && !br.isSimpleEq2 {
+				return dst[:0], false
+			}
+			tv := &br.thenVal
+			ev := &ks.elseVal
+			var sc *mkBatchStrCol
+			var thenIsCol bool
+			if tv.kind == mkCaseValColString && ev.kind == mkCaseValConstString && len(ev.strBytes) == 0 {
+				sc = &strCols[tv.slot]
+				thenIsCol = true
+			} else if tv.kind == mkCaseValConstString && len(tv.strBytes) == 0 && ev.kind == mkCaseValColString {
+				sc = &strCols[ev.slot]
+				thenIsCol = false
+			} else {
+				return dst[:0], false
+			}
+			if sc.dictRefID == 0 || sc.repr != mkStrReprFlatDict || sc.nullable || !sc.hasCodes(rows) || len(sc.dictOffsets) < 2 {
+				return dst[:0], false
+			}
+			dLen := len(sc.dictOffsets) - 1
+			var hashes []uint64
+			if len(sc.dictHashes) >= dLen {
+				hashes = sc.dictHashes[:dLen]
+			}
+			wk := mkWordBoundKey{
+				eq0:       cols[br.eqSlot0].Int64s[:rows],
+				v0:        br.eqVal0,
+				thenIsCol: thenIsCol,
+				uDict:     uint64(dLen),
+				refIDHi:   uint64(sc.dictRefID) << 32,
+				emptyCode: sc.emptyCode,
+				constWord: 0,
+				hashes:    hashes,
+				arena:     sc.dictArena,
+				offs:      sc.dictOffsets[:dLen+1],
+			}
+			if br.isSimpleEq2 {
+				wk.eq1 = cols[br.eqSlot1].Int64s[:rows]
+				wk.v1 = br.eqVal1
+				if len(sc.dictCodesU32) >= rows {
+					wk.kind = mkWordKeyCaseEq2U32
+					wk.codesU32 = sc.dictCodesU32[:rows]
+				} else {
+					wk.kind = mkWordKeyCaseEq2I64
+					wk.codesI64 = sc.dictCodes[:rows]
+				}
+			} else {
+				if len(sc.dictCodesU32) >= rows {
+					wk.kind = mkWordKeyCaseEq1U32
+					wk.codesU32 = sc.dictCodesU32[:rows]
+				} else {
+					wk.kind = mkWordKeyCaseEq1I64
+					wk.codesI64 = sc.dictCodes[:rows]
+				}
+			}
+			dst[ki] = wk
+		default:
+			return dst[:0], false
+		}
+	}
+	return dst, true
+}
+
+func extractMKWordRow(dst *[mkWordMaxKeys]uint64, wordKeys []mkWordBoundKey, r int) bool {
+	for ki := range wordKeys {
+		wk := &wordKeys[ki]
+		switch wk.kind {
+		case mkWordKeyInt64:
+			dst[ki] = uint64(wk.ints[r])
+		case mkWordKeyBool:
+			if wk.bools[r] {
+				dst[ki] = 1
+			} else {
+				dst[ki] = 0
+			}
+		case mkWordKeyConst:
+			dst[ki] = wk.constWord
+		case mkWordKeyDictU32:
+			c := uint64(wk.codesU32[r])
+			if c >= wk.uDict {
+				return false
+			}
+			if c == wk.emptyCode {
+				dst[ki] = 0
+			} else {
+				dst[ki] = wk.refIDHi | c
+			}
+		case mkWordKeyDictI64:
+			c := uint64(wk.codesI64[r])
+			if c >= wk.uDict {
+				return false
+			}
+			if c == wk.emptyCode {
+				dst[ki] = 0
+			} else {
+				dst[ki] = wk.refIDHi | c
+			}
+		case mkWordKeyCaseEq2U32:
+			if (wk.eq0[r] == wk.v0 && wk.eq1[r] == wk.v1) == wk.thenIsCol {
+				c := uint64(wk.codesU32[r])
+				if c >= wk.uDict {
+					return false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+				} else {
+					dst[ki] = wk.refIDHi | c
+				}
+			} else {
+				dst[ki] = wk.constWord
+			}
+		case mkWordKeyCaseEq1U32:
+			if (wk.eq0[r] == wk.v0) == wk.thenIsCol {
+				c := uint64(wk.codesU32[r])
+				if c >= wk.uDict {
+					return false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+				} else {
+					dst[ki] = wk.refIDHi | c
+				}
+			} else {
+				dst[ki] = wk.constWord
+			}
+		case mkWordKeyCaseEq2I64:
+			if (wk.eq0[r] == wk.v0 && wk.eq1[r] == wk.v1) == wk.thenIsCol {
+				c := uint64(wk.codesI64[r])
+				if c >= wk.uDict {
+					return false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+				} else {
+					dst[ki] = wk.refIDHi | c
+				}
+			} else {
+				dst[ki] = wk.constWord
+			}
+		case mkWordKeyCaseEq1I64:
+			if (wk.eq0[r] == wk.v0) == wk.thenIsCol {
+				c := uint64(wk.codesI64[r])
+				if c >= wk.uDict {
+					return false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+				} else {
+					dst[ki] = wk.refIDHi | c
+				}
+			} else {
+				dst[ki] = wk.constWord
+			}
+		}
+	}
+	return true
+}
+
+func extractAndHashMKWordRow(dst *[mkWordMaxKeys]uint64, wordKeys []mkWordBoundKey, r int) (uint64, bool) {
+	h := mkHashInit
+	for ki := range wordKeys {
+		wk := &wordKeys[ki]
+		var eh uint64
+		switch wk.kind {
+		case mkWordKeyInt64:
+			v := uint64(wk.ints[r])
+			dst[ki] = v
+			eh = v
+		case mkWordKeyBool:
+			if wk.bools[r] {
+				dst[ki] = 1
+				eh = mkHashBoolTrue
+			} else {
+				dst[ki] = 0
+				eh = mkHashBoolFalse
+			}
+		case mkWordKeyConst:
+			dst[ki] = wk.constWord
+			eh = wk.constHash
+		case mkWordKeyDictU32:
+			c := uint64(wk.codesU32[r])
+			if c >= wk.uDict {
+				return 0, false
+			}
+			if c == wk.emptyCode {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			} else {
+				dst[ki] = wk.refIDHi | c
+				if wk.hashes != nil {
+					eh = wk.hashes[c]
+				} else {
+					eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+				}
+			}
+		case mkWordKeyDictI64:
+			c := uint64(wk.codesI64[r])
+			if c >= wk.uDict {
+				return 0, false
+			}
+			if c == wk.emptyCode {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			} else {
+				dst[ki] = wk.refIDHi | c
+				if wk.hashes != nil {
+					eh = wk.hashes[c]
+				} else {
+					eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+				}
+			}
+		case mkWordKeyCaseEq2U32:
+			if (wk.eq0[r] == wk.v0 && wk.eq1[r] == wk.v1) == wk.thenIsCol {
+				c := uint64(wk.codesU32[r])
+				if c >= wk.uDict {
+					return 0, false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+					eh = radixEmptyStrHash
+				} else {
+					dst[ki] = wk.refIDHi | c
+					if wk.hashes != nil {
+						eh = wk.hashes[c]
+					} else {
+						eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+					}
+				}
+			} else {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			}
+		case mkWordKeyCaseEq1U32:
+			if (wk.eq0[r] == wk.v0) == wk.thenIsCol {
+				c := uint64(wk.codesU32[r])
+				if c >= wk.uDict {
+					return 0, false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+					eh = radixEmptyStrHash
+				} else {
+					dst[ki] = wk.refIDHi | c
+					if wk.hashes != nil {
+						eh = wk.hashes[c]
+					} else {
+						eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+					}
+				}
+			} else {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			}
+		case mkWordKeyCaseEq2I64:
+			if (wk.eq0[r] == wk.v0 && wk.eq1[r] == wk.v1) == wk.thenIsCol {
+				c := uint64(wk.codesI64[r])
+				if c >= wk.uDict {
+					return 0, false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+					eh = radixEmptyStrHash
+				} else {
+					dst[ki] = wk.refIDHi | c
+					if wk.hashes != nil {
+						eh = wk.hashes[c]
+					} else {
+						eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+					}
+				}
+			} else {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			}
+		case mkWordKeyCaseEq1I64:
+			if (wk.eq0[r] == wk.v0) == wk.thenIsCol {
+				c := uint64(wk.codesI64[r])
+				if c >= wk.uDict {
+					return 0, false
+				}
+				if c == wk.emptyCode {
+					dst[ki] = 0
+					eh = radixEmptyStrHash
+				} else {
+					dst[ki] = wk.refIDHi | c
+					if wk.hashes != nil {
+						eh = wk.hashes[c]
+					} else {
+						eh = radixHashStrBytes(wk.arena[wk.offs[c]:wk.offs[c+1]])
+					}
+				}
+			} else {
+				dst[ki] = 0
+				eh = radixEmptyStrHash
+			}
+		}
+		h = mkMixKeyHash(h, eh)
+	}
+	return fmix64(h), true
+}
+
+func mkWordCanonicalHash(words []uint64, keyKinds []mkValKind, dictRefs []mkDictRef) uint64 {
+	h := mkHashInit
+	for ki, kind := range keyKinds {
+		w := words[ki]
+		var eh uint64
+		switch kind {
+		case mkValInt64:
+			eh = w
+		case mkValBool:
+			if w != 0 {
+				eh = mkHashBoolTrue
+			} else {
+				eh = mkHashBoolFalse
+			}
+		case mkValString:
+			if w == 0 {
+				eh = radixEmptyStrHash
+			} else {
+				refID := uint32(w >> 32)
+				code := uint32(w)
+				d := &dictRefs[refID]
+				if uint64(code) < uint64(len(d.hashes)) {
+					eh = d.hashes[code]
+				} else {
+					eh = radixHashStrBytes(d.arena[d.offsets[code]:d.offsets[code+1]])
+				}
+			}
+		}
+		h = mkMixKeyHash(h, eh)
+	}
+	return fmix64(h)
+}
+
+func mkWordLocalHash(k int, rec *[mkWordMaxKeys]uint64) uint64 {
+	var h uint64
+	switch k {
+	case 2:
+		h = rec[0]*0x9e3779b97f4a7c15 ^ rec[1]*0xbf58476d1ce4e5b9
+	case 3:
+		h = rec[0]*0x9e3779b97f4a7c15 ^ rec[1]*0xbf58476d1ce4e5b9 ^ rec[2]*0x94d049bb133111eb
+	case 4:
+		h = rec[0]*0x9e3779b97f4a7c15 ^ rec[1]*0xbf58476d1ce4e5b9 ^ rec[2]*0x94d049bb133111eb ^ rec[3]*0xff51afd7ed558ccd
+	case 5:
+		h = rec[0]*0x9e3779b97f4a7c15 ^ rec[1]*0xbf58476d1ce4e5b9 ^ rec[2]*0x94d049bb133111eb ^ rec[3]*0xff51afd7ed558ccd ^ rec[4]*0xc4ceb9fe1a85ec53
+	default:
+		h = mkHashInit
+		for i := 0; i < k; i++ {
+			h = (bits.RotateLeft64(h, 27) ^ rec[i]) * mkHashMul
+		}
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	return h ^ (h >> 33)
+}
+
+func encodeMKWordTupleToBytes(dst []byte, words []uint64, plan *mkPlan) []byte {
+	nb := plan.nullBytes
+	hdr := nb + plan.dictRefBytes
+	if cap(dst) < hdr {
+		dst = make([]byte, hdr)
+	} else {
+		dst = dst[:hdr]
+		clear(dst)
+	}
+	for ki := range plan.keys {
+		w := words[ki]
+		switch plan.keys[ki].valKind {
+		case mkValInt64:
+			dst = binary.LittleEndian.AppendUint64(dst, w)
+		case mkValBool:
+			dst = append(dst, byte(w&1))
+		case mkValString:
+			if w == 0 {
+				dst = append(dst, 0)
+			} else {
+				si := plan.strKeyIdx[ki]
+				dst[nb+(si>>3)] |= byte(1 << uint(si&7))
+				dst = binary.LittleEndian.AppendUint64(dst, w)
+			}
+		}
+	}
+	return dst
+}
+
+func decodeMKWordKeyBorrowed(words []uint64, plan *mkPlan, dictRefs []mkDictRef, dst []Value) {
+	for ki := range plan.keys {
+		w := words[ki]
+		switch plan.keys[ki].valKind {
+		case mkValInt64:
+			dst[ki] = Int64Value(int64(w))
+		case mkValBool:
+			dst[ki] = BoolValue(w != 0)
+		case mkValString:
+			if w == 0 {
+				dst[ki] = StringBytesValue(mkEmptyNonNilBytes)
+			} else {
+				sb := resolveMKDictRef(dictRefs, w)
+				if len(sb) == 0 {
+					dst[ki] = StringBytesValue(mkEmptyNonNilBytes)
+				} else {
+					dst[ki] = StringBytesValue(sb)
+				}
+			}
+		}
+	}
+}
+
+func mkWordKeysEqualCrossDict(a, b []uint64, isStr []bool, dictRefs []mkDictRef) bool {
+	for i := range isStr {
+		if !isStr[i] && a[i] != b[i] {
+			return false
+		}
+	}
+	for i := range isStr {
+		if !isStr[i] || a[i] == b[i] {
+			continue
+		}
+		ra, rb := a[i], b[i]
+		idA, cA := uint32(ra>>32), uint32(ra)
+		idB, cB := uint32(rb>>32), uint32(rb)
+		var sa, sb []byte
+		if idA != 0 && int(idA) < len(dictRefs) {
+			d := &dictRefs[idA]
+			s0, s1 := d.offsets[cA], d.offsets[cA+1]
+			if s0 != s1 {
+				sa = d.arena[s0:s1]
+			}
+		}
+		if idB != 0 && int(idB) < len(dictRefs) {
+			d := &dictRefs[idB]
+			s0, s1 := d.offsets[cB], d.offsets[cB+1]
+			if s0 != s1 {
+				sb = d.arena[s0:s1]
+			}
+		}
+		if len(sa) != len(sb) || (len(sa) > 0 && !dictEvalBytesEqualSameLen(sa, sb)) {
+			return false
+		}
+	}
+	return true
+}
+
+const mkVecBatch = 256
+
+// extractAndHashMKWordBlock extracts and hashes bn (<= mkVecBatch) rows
+// column-at-a-time so the per-key kind switch runs ONCE per 256 rows instead
+// of K times per row. Returns (-1) on success, or the first local index j
+// where an out-of-range dictionary code requires nullable byte fallback.
+func extractAndHashMKWordBlock(
+	colBuf *[mkWordMaxKeys][mkVecBatch]uint64,
+	hBuf *[mkVecBatch]uint64,
+	wordKeys []mkWordBoundKey,
+	useMatched bool,
+	matched []int,
+	baseIdx int,
+	bn int,
+) int {
+	for j := 0; j < bn; j++ {
+		hBuf[j] = mkHashInit
+	}
+	if !useMatched {
+		for ki := range wordKeys {
+			wk := &wordKeys[ki]
+			cb := &colBuf[ki]
+			switch wk.kind {
+			case mkWordKeyInt64:
+				ints := wk.ints[baseIdx : baseIdx+bn]
+				for j := 0; j < bn; j++ {
+					v := uint64(ints[j])
+					cb[j] = v
+					hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ v) * mkHashMul
+				}
+			case mkWordKeyBool:
+				bools := wk.bools[baseIdx : baseIdx+bn]
+				for j := 0; j < bn; j++ {
+					if bools[j] {
+						cb[j] = 1
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ mkHashBoolTrue) * mkHashMul
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ mkHashBoolFalse) * mkHashMul
+					}
+				}
+			case mkWordKeyConst:
+				cw := wk.constWord
+				ch := wk.constHash
+				for j := 0; j < bn; j++ {
+					cb[j] = cw
+					hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ ch) * mkHashMul
+				}
+			case mkWordKeyDictU32:
+				codes := wk.codesU32[baseIdx : baseIdx+bn]
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				if hashes := wk.hashes; hashes != nil {
+					for j := 0; j < bn; j++ {
+						c := uint64(codes[j])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ hashes[c]) * mkHashMul
+						}
+					}
+				} else {
+					arena, offs := wk.arena, wk.offs
+					for j := 0; j < bn; j++ {
+						c := uint64(codes[j])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							eh := radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					}
+				}
+			case mkWordKeyDictI64:
+				codes := wk.codesI64[baseIdx : baseIdx+bn]
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				if hashes := wk.hashes; hashes != nil {
+					for j := 0; j < bn; j++ {
+						c := uint64(codes[j])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ hashes[c]) * mkHashMul
+						}
+					}
+				} else {
+					arena, offs := wk.arena, wk.offs
+					for j := 0; j < bn; j++ {
+						c := uint64(codes[j])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							eh := radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					}
+				}
+			case mkWordKeyCaseEq2U32:
+				eq0 := wk.eq0[baseIdx : baseIdx+bn]
+				eq1 := wk.eq1[baseIdx : baseIdx+bn]
+				v0, v1 := wk.v0, wk.v1
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesU32[baseIdx : baseIdx+bn]
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				if hashes := wk.hashes; hashes != nil {
+					for j := 0; j < bn; j++ {
+						if (eq0[j] == v0 && eq1[j] == v1) == thenIsCol {
+							c := uint64(codes[j])
+							if c >= uDict {
+								return j
+							}
+							if c == emptyCode {
+								cb[j] = 0
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+							} else {
+								cb[j] = refIDHi | c
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ hashes[c]) * mkHashMul
+							}
+						} else {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						}
+					}
+				} else {
+					arena, offs := wk.arena, wk.offs
+					for j := 0; j < bn; j++ {
+						if (eq0[j] == v0 && eq1[j] == v1) == thenIsCol {
+							c := uint64(codes[j])
+							if c >= uDict {
+								return j
+							}
+							if c == emptyCode {
+								cb[j] = 0
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+							} else {
+								cb[j] = refIDHi | c
+								eh := radixHashStrBytes(arena[offs[c]:offs[c+1]])
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+							}
+						} else {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						}
+					}
+				}
+			case mkWordKeyCaseEq1U32:
+				eq0 := wk.eq0[baseIdx : baseIdx+bn]
+				v0 := wk.v0
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesU32[baseIdx : baseIdx+bn]
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				hashes := wk.hashes
+				arena, offs := wk.arena, wk.offs
+				for j := 0; j < bn; j++ {
+					if (eq0[j] == v0) == thenIsCol {
+						c := uint64(codes[j])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							var eh uint64
+							if hashes != nil {
+								eh = hashes[c]
+							} else {
+								eh = radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							}
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+					}
+				}
+			case mkWordKeyCaseEq2I64, mkWordKeyCaseEq1I64:
+				eq0, eq1 := wk.eq0, wk.eq1
+				v0, v1 := wk.v0, wk.v1
+				isEq2 := wk.kind == mkWordKeyCaseEq2I64
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesI64
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				hashes := wk.hashes
+				arena, offs := wk.arena, wk.offs
+				for j := 0; j < bn; j++ {
+					r := baseIdx + j
+					hit := eq0[r] == v0
+					if isEq2 && hit {
+						hit = eq1[r] == v1
+					}
+					if hit == thenIsCol {
+						c := uint64(codes[r])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							var eh uint64
+							if hashes != nil {
+								eh = hashes[c]
+							} else {
+								eh = radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							}
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+					}
+				}
+			}
+		}
+	} else {
+		rows := matched[baseIdx : baseIdx+bn]
+		for ki := range wordKeys {
+			wk := &wordKeys[ki]
+			cb := &colBuf[ki]
+			switch wk.kind {
+			case mkWordKeyInt64:
+				ints := wk.ints
+				for j, r := range rows {
+					v := uint64(ints[r])
+					cb[j] = v
+					hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ v) * mkHashMul
+				}
+			case mkWordKeyBool:
+				bools := wk.bools
+				for j, r := range rows {
+					if bools[r] {
+						cb[j] = 1
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ mkHashBoolTrue) * mkHashMul
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ mkHashBoolFalse) * mkHashMul
+					}
+				}
+			case mkWordKeyConst:
+				cw := wk.constWord
+				ch := wk.constHash
+				for j := 0; j < bn; j++ {
+					cb[j] = cw
+					hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ ch) * mkHashMul
+				}
+			case mkWordKeyDictU32:
+				codes := wk.codesU32
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				if hashes := wk.hashes; hashes != nil {
+					for j, r := range rows {
+						c := uint64(codes[r])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ hashes[c]) * mkHashMul
+						}
+					}
+				} else {
+					arena, offs := wk.arena, wk.offs
+					for j, r := range rows {
+						c := uint64(codes[r])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							eh := radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					}
+				}
+			case mkWordKeyDictI64:
+				codes := wk.codesI64
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				hashes := wk.hashes
+				arena, offs := wk.arena, wk.offs
+				for j, r := range rows {
+					c := uint64(codes[r])
+					if c >= uDict {
+						return j
+					}
+					if c == emptyCode {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+					} else {
+						cb[j] = refIDHi | c
+						var eh uint64
+						if hashes != nil {
+							eh = hashes[c]
+						} else {
+							eh = radixHashStrBytes(arena[offs[c]:offs[c+1]])
+						}
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+					}
+				}
+			case mkWordKeyCaseEq2U32:
+				eq0, eq1 := wk.eq0, wk.eq1
+				v0, v1 := wk.v0, wk.v1
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesU32
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				if hashes := wk.hashes; hashes != nil {
+					for j, r := range rows {
+						if (eq0[r] == v0 && eq1[r] == v1) == thenIsCol {
+							c := uint64(codes[r])
+							if c >= uDict {
+								return j
+							}
+							if c == emptyCode {
+								cb[j] = 0
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+							} else {
+								cb[j] = refIDHi | c
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ hashes[c]) * mkHashMul
+							}
+						} else {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						}
+					}
+				} else {
+					arena, offs := wk.arena, wk.offs
+					for j, r := range rows {
+						if (eq0[r] == v0 && eq1[r] == v1) == thenIsCol {
+							c := uint64(codes[r])
+							if c >= uDict {
+								return j
+							}
+							if c == emptyCode {
+								cb[j] = 0
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+							} else {
+								cb[j] = refIDHi | c
+								eh := radixHashStrBytes(arena[offs[c]:offs[c+1]])
+								hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+							}
+						} else {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						}
+					}
+				}
+			case mkWordKeyCaseEq1U32:
+				eq0 := wk.eq0
+				v0 := wk.v0
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesU32
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				hashes := wk.hashes
+				arena, offs := wk.arena, wk.offs
+				for j, r := range rows {
+					if (eq0[r] == v0) == thenIsCol {
+						c := uint64(codes[r])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							var eh uint64
+							if hashes != nil {
+								eh = hashes[c]
+							} else {
+								eh = radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							}
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+					}
+				}
+			case mkWordKeyCaseEq2I64, mkWordKeyCaseEq1I64:
+				eq0, eq1 := wk.eq0, wk.eq1
+				v0, v1 := wk.v0, wk.v1
+				isEq2 := wk.kind == mkWordKeyCaseEq2I64
+				thenIsCol := wk.thenIsCol
+				codes := wk.codesI64
+				uDict := wk.uDict
+				emptyCode := wk.emptyCode
+				refIDHi := wk.refIDHi
+				hashes := wk.hashes
+				arena, offs := wk.arena, wk.offs
+				for j, r := range rows {
+					hit := eq0[r] == v0
+					if isEq2 && hit {
+						hit = eq1[r] == v1
+					}
+					if hit == thenIsCol {
+						c := uint64(codes[r])
+						if c >= uDict {
+							return j
+						}
+						if c == emptyCode {
+							cb[j] = 0
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+						} else {
+							cb[j] = refIDHi | c
+							var eh uint64
+							if hashes != nil {
+								eh = hashes[c]
+							} else {
+								eh = radixHashStrBytes(arena[offs[c]:offs[c+1]])
+							}
+							hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ eh) * mkHashMul
+						}
+					} else {
+						cb[j] = 0
+						hBuf[j] = (bits.RotateLeft64(hBuf[j], 27) ^ radixEmptyStrHash) * mkHashMul
+					}
+				}
+			}
+		}
+	}
+	for j := 0; j < bn; j++ {
+		hBuf[j] = fmix64(hBuf[j])
+	}
+	return -1
+}
+
+// mkWordTopKEntry is a 72-byte pointer-free entry for zero-allocation Phase-2
+// Top-K harvesting on single-ORDER-BY COUNT(*) fixed-word queries. Keys are
+// decoded into owned Values ONLY for the final <= Limit output rows!
+type mkWordTopKEntry struct {
+	cnt   int64
+	words [mkWordMaxKeys]uint64
+}
+
+type mkWordSlabBuf struct {
+	data []uint64
+}
+
+var (
+	mkWordSlabSmallPool = sync.Pool{New: func() any { return &mkWordSlabBuf{data: make([]uint64, 0, mkWordSlabSmallWords)} }}
+	mkWordSlabLargePool = sync.Pool{New: func() any { return &mkWordSlabBuf{data: make([]uint64, 0, mkWordSlabLargeWords)} }}
+)
+
+func acquireMKWordSlab(large bool) *mkWordSlabBuf {
+	if large {
+		s := mkWordSlabLargePool.Get().(*mkWordSlabBuf)
+		s.data = s.data[:0]
+		return s
+	}
+	s := mkWordSlabSmallPool.Get().(*mkWordSlabBuf)
+	s.data = s.data[:0]
+	return s
+}
+
+func releaseMKWordSlab(s *mkWordSlabBuf) {
+	if s == nil {
+		return
+	}
+	c := cap(s.data)
+	s.data = s.data[:0]
+	if c == mkWordSlabSmallWords {
+		mkWordSlabSmallPool.Put(s)
+	} else if c == mkWordSlabLargeWords {
+		mkWordSlabLargePool.Put(s)
+	}
+}
+
+type mkWordPartBuf struct {
+	chunks       []*mkWordSlabBuf // records of [h, cnt, k0..k_{K-1}] (recWords = k+2)
+	cur          *mkWordSlabBuf
+	singleChunks []*mkWordSlabBuf // compact count-1 records of [h, k0..k_{K-1}] (recWords = k+1)
+	curSingle    *mkWordSlabBuf
+	count        int64
+	accounted    int64
+}
+
+func (pb *mkWordPartBuf) sealCur() {
+	if pb.cur != nil && len(pb.cur.data) > 0 {
+		pb.chunks = append(pb.chunks, pb.cur)
+		pb.cur = nil
+	} else if pb.cur != nil {
+		releaseMKWordSlab(pb.cur)
+		pb.cur = nil
+	}
+	if pb.curSingle != nil && len(pb.curSingle.data) > 0 {
+		pb.singleChunks = append(pb.singleChunks, pb.curSingle)
+		pb.curSingle = nil
+	} else if pb.curSingle != nil {
+		releaseMKWordSlab(pb.curSingle)
+		pb.curSingle = nil
+	}
+}
+
+func (pb *mkWordPartBuf) release(curMem *atomic.Int64) {
+	for i := range pb.chunks {
+		releaseMKWordSlab(pb.chunks[i])
+		pb.chunks[i] = nil
+	}
+	if pb.cur != nil {
+		releaseMKWordSlab(pb.cur)
+		pb.cur = nil
+	}
+	for i := range pb.singleChunks {
+		releaseMKWordSlab(pb.singleChunks[i])
+		pb.singleChunks[i] = nil
+	}
+	if pb.curSingle != nil {
+		releaseMKWordSlab(pb.curSingle)
+		pb.curSingle = nil
+	}
+	pb.chunks = pb.chunks[:0]
+	pb.singleChunks = pb.singleChunks[:0]
+	pb.count = 0
+	if pb.accounted > 0 && curMem != nil {
+		curMem.Add(-pb.accounted)
+		pb.accounted = 0
+	}
+}
+
+func (pb *mkWordPartBuf) ensureSingleSpace(needWords int, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	if pb.curSingle != nil && cap(pb.curSingle.data)-len(pb.curSingle.data) >= needWords {
+		return true
+	}
+	if pb.curSingle != nil {
+		pb.singleChunks = append(pb.singleChunks, pb.curSingle)
+		pb.curSingle = nil
+	}
+	var slab *mkWordSlabBuf
+	switch {
+	case len(pb.singleChunks) == 0 && needWords <= mkWordSlabSmallWords:
+		bytesNeed := int64(mkWordSlabSmallWords) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		slab = acquireMKWordSlab(false)
+	case largeSlabOK && needWords <= mkWordSlabLargeWords:
+		bytesNeed := int64(mkWordSlabLargeWords) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		slab = acquireMKWordSlab(true)
+	default:
+		words := mkWordSlabSmallWords
+		if needWords > words {
+			words = needWords
+		}
+		bytesNeed := int64(words) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		if words == mkWordSlabSmallWords {
+			slab = acquireMKWordSlab(false)
+		} else {
+			slab = &mkWordSlabBuf{data: make([]uint64, 0, words)}
+		}
+	}
+	pb.curSingle = slab
+	return true
+}
+
+func (pb *mkWordPartBuf) ensureSpace(needWords int, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	if pb.cur != nil && cap(pb.cur.data)-len(pb.cur.data) >= needWords {
+		return true
+	}
+	if pb.cur != nil {
+		pb.chunks = append(pb.chunks, pb.cur)
+		pb.cur = nil
+	}
+	var slab *mkWordSlabBuf
+	switch {
+	case len(pb.chunks) == 0 && needWords <= mkWordSlabSmallWords:
+		bytesNeed := int64(mkWordSlabSmallWords) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		slab = acquireMKWordSlab(false)
+	case largeSlabOK && needWords <= mkWordSlabLargeWords:
+		bytesNeed := int64(mkWordSlabLargeWords) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		slab = acquireMKWordSlab(true)
+	default:
+		words := mkWordSlabSmallWords
+		if needWords > words {
+			words = needWords
+		}
+		bytesNeed := int64(words) * 8
+		if !mkTryReserveMem(curMem, peakMem, bytesNeed, maxMem) {
+			return false
+		}
+		pb.accounted += bytesNeed
+		if words == mkWordSlabSmallWords {
+			slab = acquireMKWordSlab(false)
+		} else {
+			slab = &mkWordSlabBuf{data: make([]uint64, 0, words)}
+		}
+	}
+	pb.cur = slab
+	return true
+}
+
+func (pb *mkWordPartBuf) appendWordRec(h, cnt uint64, k int, words []uint64, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	recWords := k + 2
+	if pb.cur == nil || cap(pb.cur.data)-len(pb.cur.data) < recWords {
+		if !pb.ensureSpace(recWords, largeSlabOK, maxMem, curMem, peakMem) {
+			return false
+		}
+	}
+	off := len(pb.cur.data)
+	d := pb.cur.data[:off+recWords]
+	d[off] = h
+	d[off+1] = cnt
+	switch k {
+	case 2:
+		d[off+2] = words[0]
+		d[off+3] = words[1]
+	case 3:
+		d[off+2] = words[0]
+		d[off+3] = words[1]
+		d[off+4] = words[2]
+	case 4:
+		d[off+2] = words[0]
+		d[off+3] = words[1]
+		d[off+4] = words[2]
+		d[off+5] = words[3]
+	case 5:
+		d[off+2] = words[0]
+		d[off+3] = words[1]
+		d[off+4] = words[2]
+		d[off+5] = words[3]
+		d[off+6] = words[4]
+	default:
+		copy(d[off+2:off+recWords], words[:k])
+	}
+	pb.cur.data = d
+	pb.count++
+	return true
+}
+
+type mkWordLocalTable struct {
+	buckets   []uint32 // mkWordLocalBuckets (32 KiB)
+	keys      []uint64 // flat stride k
+	counts    []uint64
+	k         int
+	rowsSeen  int
+	accounted int64
+}
+
+var mkWordLocalTablePool sync.Pool
+
+func acquireMKWordLocalTable(k int) *mkWordLocalTable {
+	if p := mkWordLocalTablePool.Get(); p != nil {
+		t := p.(*mkWordLocalTable)
+		t.k = k
+		if cap(t.keys) < mkWordLocalMaxEntries*k {
+			t.keys = make([]uint64, 0, mkWordLocalMaxEntries*k)
+		}
+		t.reset()
+		return t
+	}
+	return &mkWordLocalTable{
+		buckets: make([]uint32, mkWordLocalBuckets),
+		keys:    make([]uint64, 0, mkWordLocalMaxEntries*k),
+		counts:  make([]uint64, 0, mkWordLocalMaxEntries),
+		k:       k,
+	}
+}
+
+func releaseMKWordLocalTable(t *mkWordLocalTable) {
+	if t == nil {
+		return
+	}
+	t.reset()
+	mkWordLocalTablePool.Put(t)
+}
+
+func (t *mkWordLocalTable) approxBytes() int64 {
+	return int64(len(t.buckets))*4 + int64(cap(t.keys))*8 + int64(cap(t.counts))*8
+}
+
+func (t *mkWordLocalTable) reset() {
+	clear(t.buckets)
+	t.keys = t.keys[:0]
+	t.counts = t.counts[:0]
+	t.rowsSeen = 0
+}
+
+func (t *mkWordLocalTable) insert(k int, rec *[mkWordMaxKeys]uint64) int {
+	lh := mkWordLocalHash(k, rec)
+	mask := uint32(mkWordLocalBuckets - 1)
+	tag := uint32((lh >> 56) << 24)
+	pos := uint32(lh) & mask
+	buckets := t.buckets
+	keys := t.keys
+	for {
+		b := buckets[pos]
+		if b == 0 {
+			idx := len(t.counts)
+			t.counts = append(t.counts, 1)
+			t.keys = append(t.keys, rec[:k]...)
+			buckets[pos] = tag | uint32(idx+1)
+			t.rowsSeen++
+			return idx + 1
+		}
+		if (b & 0xFF000000) == tag {
+			gi := int((b & 0x00FFFFFF) - 1)
+			off := gi * k
+			var eq bool
+			switch k {
+			case 2:
+				s := keys[off : off+2 : off+2]
+				eq = s[0] == rec[0] && s[1] == rec[1]
+			case 3:
+				s := keys[off : off+3 : off+3]
+				eq = s[0] == rec[0] && s[1] == rec[1] && s[2] == rec[2]
+			case 4:
+				s := keys[off : off+4 : off+4]
+				eq = s[0] == rec[0] && s[1] == rec[1] && s[2] == rec[2] && s[3] == rec[3]
+			case 5:
+				s := keys[off : off+5 : off+5]
+				eq = s[0] == rec[0] && s[1] == rec[1] && s[2] == rec[2] && s[3] == rec[3] && s[4] == rec[4]
+			default:
+				eq = true
+				for j := 0; j < k; j++ {
+					if keys[off+j] != rec[j] {
+						eq = false
+						break
+					}
+				}
+			}
+			if eq {
+				t.counts[gi]++
+				t.rowsSeen++
+				return len(t.counts)
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *mkWordLocalTable) flushToWordParts(
+	parts *[mkPartCount]mkWordPartBuf,
+	keyKinds []mkValKind,
+	dictRefs []mkDictRef,
+	largeSlabOK bool,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) bool {
+	n := len(t.counts)
+	if n == 0 {
+		return true
+	}
+	k := t.k
+	keys := t.keys
+	counts := t.counts
+	for gi := 0; gi < n; gi++ {
+		off := gi * k
+		kw := keys[off : off+k]
+		h := mkWordCanonicalHash(kw, keyKinds, dictRefs)
+		if !parts[h>>mkPartShift].appendWordRec(h, counts[gi], k, kw, largeSlabOK, maxMem, curMem, peakMem) {
+			return false
+		}
+	}
+	t.reset()
+	return true
+}
+
+func (t *mkWordLocalTable) flushToByteParts(
+	parts *[mkPartCount]mkPartBuf,
+	plan *mkPlan,
+	keyKinds []mkValKind,
+	dictRefs []mkDictRef,
+	keyBuf []byte,
+	largeSlabOK bool,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) ([]byte, bool) {
+	n := len(t.counts)
+	if n == 0 {
+		return keyBuf, true
+	}
+	k := t.k
+	keys := t.keys
+	counts := t.counts
+	for gi := 0; gi < n; gi++ {
+		off := gi * k
+		kw := keys[off : off+k]
+		h := mkWordCanonicalHash(kw, keyKinds, dictRefs)
+		keyBuf = encodeMKWordTupleToBytes(keyBuf[:0], kw, plan)
+		if !parts[h>>mkPartShift].appendCountStarRec(h, keyBuf, counts[gi], largeSlabOK, maxMem, curMem, peakMem) {
+			return keyBuf, false
+		}
+	}
+	t.reset()
+	return keyBuf, true
+}
+
+func drainMKWordPartsToByteParts(
+	wordParts *[mkPartCount]mkWordPartBuf,
+	byteParts *[mkPartCount]mkPartBuf,
+	plan *mkPlan,
+	keyBuf []byte,
+	largeSlabOK bool,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) ([]byte, bool) {
+	k := len(plan.keys)
+	recWords := k + 2
+	for p := 0; p < mkPartCount; p++ {
+		wpb := &wordParts[p]
+		wpb.sealCur()
+		if wpb.count == 0 {
+			wpb.release(curMem)
+			continue
+		}
+		bpb := &byteParts[p]
+		for ci := range wpb.chunks {
+			data := wpb.chunks[ci].data
+			for pos := 0; pos+recWords <= len(data); pos += recWords {
+				h := data[pos]
+				cnt := data[pos+1]
+				keyBuf = encodeMKWordTupleToBytes(keyBuf[:0], data[pos+2:pos+recWords], plan)
+				if !bpb.appendCountStarRec(h, keyBuf, cnt, largeSlabOK, maxMem, curMem, peakMem) {
+					return keyBuf, false
+				}
+			}
+		}
+		singleRecWords := k + 1
+		for ci := range wpb.singleChunks {
+			data := wpb.singleChunks[ci].data
+			for pos := 0; pos+singleRecWords <= len(data); pos += singleRecWords {
+				h := data[pos]
+				keyBuf = encodeMKWordTupleToBytes(keyBuf[:0], data[pos+1:pos+singleRecWords], plan)
+				if !bpb.appendCountStarRec(h, keyBuf, 1, largeSlabOK, maxMem, curMem, peakMem) {
+					return keyBuf, false
+				}
+			}
+		}
+		wpb.release(curMem)
+	}
+	return keyBuf, true
+}
+
+type mkWordPhase2Table struct {
+	buckets       []uint32 // 0=empty; else (tag8<<24) | (gi+1)
+	activeBuckets int
+	hashes        []uint64
+	counts        []uint64
+	keys          []uint64 // flat stride k
+	k             int
+	accounted     int64
+}
+
+var mkWordPhase2TablePool sync.Pool
+
+func newMKWordPhase2Table(initBuckets, k int) *mkWordPhase2Table {
+	if initBuckets < 64 {
+		initBuckets = 64
+	}
+	entCap := (initBuckets * 7) / 10
+	if entCap < 32 {
+		entCap = 32
+	}
+	return &mkWordPhase2Table{
+		buckets:       make([]uint32, initBuckets),
+		activeBuckets: initBuckets,
+		hashes:        make([]uint64, 0, entCap),
+		counts:        make([]uint64, 0, entCap),
+		keys:          make([]uint64, 0, entCap*k),
+		k:             k,
+	}
+}
+
+func acquireMKWordPhase2Table(k int, maxBudget int64) *mkWordPhase2Table {
+	if p := mkWordPhase2TablePool.Get(); p != nil {
+		t := p.(*mkWordPhase2Table)
+		t.k = k
+		t.reset(64)
+		if maxBudget <= 0 || t.approxBytes() <= maxBudget {
+			return t
+		}
+		mkWordPhase2TablePool.Put(t)
+	}
+	return newMKWordPhase2Table(256, k)
+}
+
+func releaseMKWordPhase2Table(t *mkWordPhase2Table) {
+	if t == nil {
+		return
+	}
+	if t.approxBytes() <= mkMaxPooledP2Mem {
+		t.reset(64)
+		mkWordPhase2TablePool.Put(t)
+	}
+}
+
+func (t *mkWordPhase2Table) approxBytes() int64 {
+	return int64(len(t.buckets))*4 +
+		int64(cap(t.hashes))*8 +
+		int64(cap(t.counts))*8 +
+		int64(cap(t.keys))*8
+}
+
+func (t *mkWordPhase2Table) reset(wantBuckets int) {
+	if wantBuckets < 64 {
+		wantBuckets = 64
+	}
+	if wantBuckets > len(t.buckets) {
+		wantBuckets = len(t.buckets)
+	}
+	clear(t.buckets[:wantBuckets])
+	t.activeBuckets = wantBuckets
+	t.hashes = t.hashes[:0]
+	t.counts = t.counts[:0]
+	t.keys = t.keys[:0]
+}
+
+func (t *mkWordPhase2Table) syncMem(maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	cur := t.approxBytes()
+	if cur > t.accounted {
+		if !mkTryReserveMem(curMem, peakMem, cur-t.accounted, maxMem) {
+			return false
+		}
+		t.accounted = cur
+	} else if cur < t.accounted {
+		curMem.Add(cur - t.accounted)
+		t.accounted = cur
+	}
+	return true
+}
+
+func (t *mkWordPhase2Table) preSizeEmpty(wantBuckets, wantGroups int, maxMem int64, curMem, peakMem *atomic.Int64) {
+	if wantBuckets < 64 {
+		wantBuckets = 64
+	}
+	t.hashes = t.hashes[:0]
+	t.counts = t.counts[:0]
+	t.keys = t.keys[:0]
+	if wantBuckets <= len(t.buckets) {
+		clear(t.buckets[:wantBuckets])
+		t.activeBuckets = wantBuckets
+	} else {
+		delta := int64(wantBuckets-len(t.buckets)) * 4
+		if mkTryReserveMem(curMem, peakMem, delta, maxMem) {
+			t.buckets = make([]uint32, wantBuckets)
+			t.activeBuckets = wantBuckets
+			t.accounted += delta
+		} else {
+			clear(t.buckets)
+			t.activeBuckets = len(t.buckets)
+		}
+	}
+	if wantGroups > cap(t.hashes) || wantGroups > cap(t.counts) || wantGroups*t.k > cap(t.keys) {
+		hCap := max(cap(t.hashes), wantGroups)
+		cCap := max(cap(t.counts), wantGroups)
+		kCap := max(cap(t.keys), wantGroups*t.k)
+		newTotal := int64(len(t.buckets))*4 + int64(hCap)*8 + int64(cCap)*8 + int64(kCap)*8
+		delta := newTotal - t.accounted
+		if delta <= 0 || mkTryReserveMem(curMem, peakMem, delta, maxMem) {
+			if hCap > cap(t.hashes) {
+				t.hashes = make([]uint64, 0, hCap)
+			}
+			if cCap > cap(t.counts) {
+				t.counts = make([]uint64, 0, cCap)
+			}
+			if kCap > cap(t.keys) {
+				t.keys = make([]uint64, 0, kCap)
+			}
+			if delta > 0 {
+				t.accounted += delta
+			}
+		}
+	}
+}
+
+func (t *mkWordPhase2Table) grow(maxMem int64, curMem, peakMem *atomic.Int64) error {
+	newCap := t.activeBuckets * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	var nb []uint32
+	if newCap <= len(t.buckets) {
+		nb = t.buckets[:newCap]
+		clear(nb)
+	} else {
+		delta := int64(newCap-len(t.buckets)) * 4
+		if !mkTryReserveMem(curMem, peakMem, delta, maxMem) {
+			return errMultiKeyFallback
+		}
+		nb = make([]uint32, newCap)
+		t.buckets = nb
+		t.accounted += delta
+	}
+	mask := uint32(newCap - 1)
+	for gi, h := range t.hashes {
+		tag := uint32(((h >> 48) & 0xFF) << 24)
+		pos := uint32(h) & mask
+		for nb[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		nb[pos] = tag | uint32(gi+1)
+	}
+	t.activeBuckets = newCap
+	return nil
+}
+
+// consumeSingleChunk consumes compact count-1 records [h, k0..k_{K-1}]
+// with hoisted width-specialized inner loops for common multi-key widths.
+func (t *mkWordPhase2Table) consumeSingleChunk(
+	chunk []uint64,
+	k int,
+	isStr []bool,
+	dictRefs []mkDictRef,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	if k == 5 {
+		return t.consumeSingleChunk5(chunk, isStr, dictRefs, maxMem, curMem, peakMem)
+	}
+	recWords := k + 1
+	n := len(chunk)
+	buckets := t.buckets[:t.activeBuckets]
+	mask := uint32(len(buckets) - 1)
+	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	counts := t.counts
+	keys := t.keys
+
+	for pos := 0; pos+recWords <= n; pos += recWords {
+		h := chunk[pos]
+		recKeys := chunk[pos+1 : pos+recWords]
+
+		tag := uint32(((h >> 48) & 0xFF) << 24)
+		bi := uint32(h) & mask
+		found := -1
+		for {
+			b := buckets[bi]
+			if b == 0 {
+				break
+			}
+			if (b & 0xFF000000) == tag {
+				gi := int((b & 0x00FFFFFF) - 1)
+				if hashes[gi] == h {
+					off := gi * k
+					eq := true
+					for j := 0; j < k; j++ {
+						if keys[off+j] != recKeys[j] {
+							eq = false
+							break
+						}
+					}
+					if eq {
+						found = gi
+						break
+					}
+					if mkWordKeysEqualCrossDict(keys[off:off+k], recKeys, isStr, dictRefs) {
+						copy(keys[off:off+k], recKeys)
+						found = gi
+						break
+					}
+				}
+			}
+			bi = (bi + 1) & mask
+		}
+		if found >= 0 {
+			counts[found]++
+			continue
+		}
+
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			return errMultiKeyFallback
+		}
+		if len(hashes)+1 > growAt {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if err := t.grow(maxMem, curMem, peakMem); err != nil {
+				return err
+			}
+			buckets = t.buckets[:t.activeBuckets]
+			mask = uint32(len(buckets) - 1)
+			growAt = (len(buckets) * 7) / 10
+			bi = uint32(h) & mask
+			for buckets[bi] != 0 {
+				bi = (bi + 1) & mask
+			}
+		}
+
+		gi := len(hashes)
+		prevKeysCap := cap(keys)
+		hashes = append(hashes, h)
+		counts = append(counts, 1)
+		keys = append(keys, recKeys...)
+		buckets[bi] = tag | uint32(gi+1)
+
+		if maxMem > 0 && (gi&63 == 0 || cap(keys) != prevKeysCap) {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if !t.syncMem(maxMem, curMem, peakMem) {
+				return errMultiKeyFallback
+			}
+		}
+	}
+	t.hashes, t.counts, t.keys = hashes, counts, keys
+	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
+		return errMultiKeyFallback
+	}
+	return nil
+}
+
+func (t *mkWordPhase2Table) consumeSingleChunk5(
+	chunk []uint64,
+	isStr []bool,
+	dictRefs []mkDictRef,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	n := len(chunk)
+	buckets := t.buckets[:t.activeBuckets]
+	mask := uint32(len(buckets) - 1)
+	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	counts := t.counts
+	keys := t.keys
+
+	for pos := 0; pos+6 <= n; pos += 6 {
+		rec := chunk[pos : pos+6 : pos+6]
+		h := rec[0]
+		k0, k1, k2, k3, k4 := rec[1], rec[2], rec[3], rec[4], rec[5]
+
+		tag := uint32(((h >> 48) & 0xFF) << 24)
+		bi := uint32(h) & mask
+		found := -1
+		for {
+			b := buckets[bi]
+			if b == 0 {
+				break
+			}
+			if d := b ^ tag; d < (1 << 24) {
+				gi := int(d - 1)
+				if hashes[gi] == h {
+					off := gi * 5
+					s := keys[off : off+5 : off+5]
+					if s[0] == k0 && s[1] == k1 && s[2] == k2 && s[3] == k3 && s[4] == k4 {
+						found = gi
+						break
+					}
+					if mkWordKeysEqualCrossDict(s, rec[1:], isStr, dictRefs) {
+						s[0], s[1], s[2], s[3], s[4] = k0, k1, k2, k3, k4
+						found = gi
+						break
+					}
+				}
+			}
+			bi = (bi + 1) & mask
+		}
+		if found >= 0 {
+			counts[found]++
+			continue
+		}
+
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			return errMultiKeyFallback
+		}
+		if len(hashes)+1 > growAt {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if err := t.grow(maxMem, curMem, peakMem); err != nil {
+				return err
+			}
+			buckets = t.buckets[:t.activeBuckets]
+			mask = uint32(len(buckets) - 1)
+			growAt = (len(buckets) * 7) / 10
+			bi = uint32(h) & mask
+			for buckets[bi] != 0 {
+				bi = (bi + 1) & mask
+			}
+		}
+
+		gi := len(hashes)
+		prevKeysCap := cap(keys)
+		hashes = append(hashes, h)
+		counts = append(counts, 1)
+		off := len(keys)
+		if off+5 <= cap(keys) {
+			keys = keys[:off+5]
+			ks := keys[off : off+5 : off+5]
+			ks[0], ks[1], ks[2], ks[3], ks[4] = k0, k1, k2, k3, k4
+		} else {
+			keys = append(keys, k0, k1, k2, k3, k4)
+		}
+		buckets[bi] = tag | uint32(gi+1)
+
+		if maxMem > 0 && (gi&63 == 0 || cap(keys) != prevKeysCap) {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if !t.syncMem(maxMem, curMem, peakMem) {
+				return errMultiKeyFallback
+			}
+		}
+	}
+	t.hashes, t.counts, t.keys = hashes, counts, keys
+	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
+		return errMultiKeyFallback
+	}
+	return nil
+}
+
+func (t *mkWordPhase2Table) consumeChunk(
+	chunk []uint64,
+	k int,
+	isStr []bool,
+	dictRefs []mkDictRef,
+	maxMem int64,
+	curMem, peakMem *atomic.Int64,
+) error {
+	recWords := k + 2
+	n := len(chunk)
+	buckets := t.buckets[:t.activeBuckets]
+	mask := uint32(len(buckets) - 1)
+	growAt := (len(buckets) * 7) / 10
+	hashes := t.hashes
+	counts := t.counts
+	keys := t.keys
+
+	for pos := 0; pos+recWords <= n; pos += recWords {
+		h := chunk[pos]
+		cnt := chunk[pos+1]
+		recKeys := chunk[pos+2 : pos+recWords]
+
+		tag := uint32(((h >> 48) & 0xFF) << 24)
+		bi := uint32(h) & mask
+		found := -1
+		for {
+			b := buckets[bi]
+			if b == 0 {
+				break
+			}
+			if (b & 0xFF000000) == tag {
+				gi := int((b & 0x00FFFFFF) - 1)
+				if hashes[gi] == h {
+					off := gi * k
+					var eq bool
+					switch k {
+					case 2:
+						s := keys[off : off+2 : off+2]
+						eq = s[0] == recKeys[0] && s[1] == recKeys[1]
+					case 3:
+						s := keys[off : off+3 : off+3]
+						eq = s[0] == recKeys[0] && s[1] == recKeys[1] && s[2] == recKeys[2]
+					case 4:
+						s := keys[off : off+4 : off+4]
+						eq = s[0] == recKeys[0] && s[1] == recKeys[1] && s[2] == recKeys[2] && s[3] == recKeys[3]
+					case 5:
+						s := keys[off : off+5 : off+5]
+						eq = s[0] == recKeys[0] && s[1] == recKeys[1] && s[2] == recKeys[2] && s[3] == recKeys[3] && s[4] == recKeys[4]
+					default:
+						eq = true
+						for j := 0; j < k; j++ {
+							if keys[off+j] != recKeys[j] {
+								eq = false
+								break
+							}
+						}
+					}
+					if eq {
+						found = gi
+						break
+					}
+					if mkWordKeysEqualCrossDict(keys[off:off+k], recKeys, isStr, dictRefs) {
+						copy(keys[off:off+k], recKeys)
+						found = gi
+						break
+					}
+				}
+			}
+			bi = (bi + 1) & mask
+		}
+		if found >= 0 {
+			counts[found] += cnt
+			continue
+		}
+
+		if len(hashes) >= mkMaxGroupsPerTbl {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			return errMultiKeyFallback
+		}
+		if len(hashes)+1 > growAt {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if err := t.grow(maxMem, curMem, peakMem); err != nil {
+				return err
+			}
+			buckets = t.buckets[:t.activeBuckets]
+			mask = uint32(len(buckets) - 1)
+			growAt = (len(buckets) * 7) / 10
+			bi = uint32(h) & mask
+			for buckets[bi] != 0 {
+				bi = (bi + 1) & mask
+			}
+		}
+
+		gi := len(hashes)
+		prevKeysCap := cap(keys)
+		hashes = append(hashes, h)
+		counts = append(counts, cnt)
+		keys = append(keys, recKeys...)
+		buckets[bi] = tag | uint32(gi+1)
+
+		if maxMem > 0 && (gi&63 == 0 || cap(keys) != prevKeysCap) {
+			t.hashes, t.counts, t.keys = hashes, counts, keys
+			if !t.syncMem(maxMem, curMem, peakMem) {
+				return errMultiKeyFallback
+			}
+		}
+	}
+	t.hashes, t.counts, t.keys = hashes, counts, keys
+	if maxMem > 0 && !t.syncMem(maxMem, curMem, peakMem) {
+		return errMultiKeyFallback
+	}
+	return nil
+}
+
+// mkTopKCountItem is a 16-byte pointer-free entry for lightweight partition-local
+// count-only Top-K pre-filtering before decoding string/composite keys.
+type mkTopKCountItem struct {
+	cnt int64
+	gi  uint32
+}
+
+// mkSelectTopKCountIndices filters nGroups by primary COUNT(*)/COUNT(col)
+// before decoding keys. When singleOrderKey is true, returns at most keep
+// winning group indices directly in scratch; when false (secondary ORDER BY
+// columns exist), tightens the count cutoff to the partition's keep-th best
+// count so the caller skips all strictly-worse groups without decoding.
+func mkSelectTopKCountIndices(
+	aggWords []uint64,
+	nGroups, stride, countWordOff, keep int,
+	desc, singleOrderKey bool,
+	hasCutoff, strictEqual bool,
+	cutoff int64,
+	scratch []mkTopKCountItem,
+) (selected []mkTopKCountItem, outHasCutoff bool, outCutoff int64) {
+	heap := scratch[:0]
+	if !singleOrderKey && nGroups <= keep {
+		return nil, hasCutoff, cutoff
+	}
+
+	// worseCnt(a, b) reports whether a is worse than b (min-heap for DESC, max-heap for ASC).
+	siftUp := func(i int) {
+		for i > 0 {
+			p := (i - 1) / 2
+			if desc {
+				if heap[i].cnt >= heap[p].cnt {
+					break
+				}
+			} else if heap[i].cnt <= heap[p].cnt {
+				break
+			}
+			heap[i], heap[p] = heap[p], heap[i]
+			i = p
+		}
+	}
+	siftDown := func(i int) {
+		hn := len(heap)
+		for {
+			l := 2*i + 1
+			if l >= hn {
+				break
+			}
+			best := l
+			if r := l + 1; r < hn {
+				if desc {
+					if heap[r].cnt < heap[l].cnt {
+						best = r
+					}
+				} else if heap[r].cnt > heap[l].cnt {
+					best = r
+				}
+			}
+			if desc {
+				if heap[best].cnt >= heap[i].cnt {
+					break
+				}
+			} else if heap[best].cnt <= heap[i].cnt {
+				break
+			}
+			heap[i], heap[best] = heap[best], heap[i]
+			i = best
+		}
+	}
+
+	if stride == 1 && countWordOff == 0 {
+		for gi := 0; gi < nGroups; gi++ {
+			cnt := int64(aggWords[gi])
+			if hasCutoff {
+				if desc {
+					if strictEqual {
+						if cnt <= cutoff {
+							continue
+						}
+					} else if cnt < cutoff {
+						continue
+					}
+				} else {
+					if strictEqual {
+						if cnt >= cutoff {
+							continue
+						}
+					} else if cnt > cutoff {
+						continue
+					}
+				}
+			}
+			if len(heap) < keep {
+				heap = append(heap, mkTopKCountItem{cnt: cnt, gi: uint32(gi)})
+				siftUp(len(heap) - 1)
+				if len(heap) == keep {
+					root := heap[0].cnt
+					if !hasCutoff || (desc && root > cutoff) || (!desc && root < cutoff) {
+						hasCutoff = true
+						cutoff = root
+						if singleOrderKey {
+							strictEqual = true
+						}
+					}
+				}
+			} else if (desc && cnt > heap[0].cnt) || (!desc && cnt < heap[0].cnt) {
+				heap[0] = mkTopKCountItem{cnt: cnt, gi: uint32(gi)}
+				siftDown(0)
+				root := heap[0].cnt
+				if (desc && root > cutoff) || (!desc && root < cutoff) {
+					cutoff = root
+				}
+			}
+		}
+	} else {
+		for gi := 0; gi < nGroups; gi++ {
+			cnt := int64(aggWords[gi*stride+countWordOff])
+			if hasCutoff {
+				if desc {
+					if strictEqual {
+						if cnt <= cutoff {
+							continue
+						}
+					} else if cnt < cutoff {
+						continue
+					}
+				} else {
+					if strictEqual {
+						if cnt >= cutoff {
+							continue
+						}
+					} else if cnt > cutoff {
+						continue
+					}
+				}
+			}
+			if len(heap) < keep {
+				heap = append(heap, mkTopKCountItem{cnt: cnt, gi: uint32(gi)})
+				siftUp(len(heap) - 1)
+				if len(heap) == keep {
+					root := heap[0].cnt
+					if !hasCutoff || (desc && root > cutoff) || (!desc && root < cutoff) {
+						hasCutoff = true
+						cutoff = root
+						if singleOrderKey {
+							strictEqual = true
+						}
+					}
+				}
+			} else if (desc && cnt > heap[0].cnt) || (!desc && cnt < heap[0].cnt) {
+				heap[0] = mkTopKCountItem{cnt: cnt, gi: uint32(gi)}
+				siftDown(0)
+				root := heap[0].cnt
+				if (desc && root > cutoff) || (!desc && root < cutoff) {
+					cutoff = root
+				}
+			}
+		}
+	}
+
+	if singleOrderKey {
+		return heap, hasCutoff, cutoff
+	}
+	return nil, hasCutoff, cutoff
+}
+
+func publishMKGlobalTopKCutoff(val *atomic.Int64, candidate int64, desc bool) {
+	for {
+		cur := val.Load()
+		if desc {
+			if candidate <= cur {
+				return
+			}
+		} else if candidate >= cur {
+			return
+		}
+		if val.CompareAndSwap(cur, candidate) {
+			return
+		}
+	}
+}
+
+// ============================================================================
 // Main Entrypoint: tryExecColumnarMultiKeyGroupBy
 // ============================================================================
 
@@ -4287,6 +6441,13 @@ var mkPhase1WorkerPool = sync.Pool{
 func acquireMKPhase1Worker(numCols, numKeys, aggStride int) *mkPhase1Worker {
 	ws := mkPhase1WorkerPool.Get().(*mkPhase1Worker)
 	ws.localDisabled = false
+	ws.wordMode = false
+	ws.wordLocalDisabled = false
+	ws.wordHasPart = false
+	ws.wordLastGen = 0
+	ws.wordLastPartID = 0
+	ws.wordLastPartIdx = 0
+	clear(ws.wordPartCur[:])
 	if cap(ws.strCols) < numCols {
 		ws.strCols = make([]mkBatchStrCol, numCols)
 	} else {
@@ -4329,6 +6490,9 @@ func releaseMKPhase1Worker(ws *mkPhase1Worker) {
 	clear(ws.slotDictCache)
 	ws.dictReg = nil
 	clear(ws.boundKeys)
+	clear(ws.wordKeys)
+	ws.wordKeys = ws.wordKeys[:0]
+	clear(ws.wordPartCur[:])
 	if cap(ws.keyScratch) > 64<<10 {
 		ws.keyScratch = make([]byte, 0, 512)
 	}
@@ -4373,20 +6537,67 @@ func releaseMKLocalTable(t *mkLocalTable) {
 }
 
 type mkPhase1Worker struct {
-	parts         [mkPartCount]mkPartBuf
-	local         *mkLocalTable
-	localDisabled bool
-	selRows       []int
-	lutScratch    []uint8
-	partLUTs      columnarPartLUTCache
-	lazyLike      columnarLazyDictLikeCache
-	strCols       []mkBatchStrCol
-	slotDictCache []mkWorkerDictCacheEntry
-	dictReg       *mkDictRefRegistry
-	caseConjNN    [][]bool
-	boundKeys     []mkBoundKey
-	keyScratch    []byte
-	aggScratch    []uint64
+	parts             [mkPartCount]mkPartBuf
+	wordParts         [mkPartCount]mkWordPartBuf
+	wordPartCur       [mkPartCount][]uint64 // L1d-resident (1.5 KiB) active single-rec slab cursors
+	local             *mkLocalTable
+	localDisabled     bool
+	wordLocal         *mkWordLocalTable
+	wordLocalDisabled bool
+	wordMode          bool
+	wordHasPart       bool
+	wordLastGen       uint64
+	wordLastPartID    uint64
+	wordLastPartIdx   int
+	selRows           []int
+	lutScratch        []uint8
+	partLUTs          columnarPartLUTCache
+	lazyLike          columnarLazyDictLikeCache
+	strCols           []mkBatchStrCol
+	slotDictCache     []mkWorkerDictCacheEntry
+	dictReg           *mkDictRefRegistry
+	caseConjNN        [][]bool
+	boundKeys         []mkBoundKey
+	wordKeys          []mkWordBoundKey
+	vecCols           [mkWordMaxKeys][mkVecBatch]uint64
+	vecHashes         [mkVecBatch]uint64
+	keyScratch        []byte
+	aggScratch        []uint64
+}
+
+func (ws *mkPhase1Worker) ensureWordPartSingle(p, k int, largeSlabOK bool, maxMem int64, curMem, peakMem *atomic.Int64) bool {
+	pb := &ws.wordParts[p]
+	recWords := k + 1
+	if d := ws.wordPartCur[p]; d != nil && pb.curSingle != nil {
+		added := len(d) - len(pb.curSingle.data)
+		pb.curSingle.data = d
+		if added > 0 {
+			pb.count += int64(added / recWords)
+		}
+	}
+	if !pb.ensureSingleSpace(recWords, largeSlabOK, maxMem, curMem, peakMem) {
+		ws.wordPartCur[p] = nil
+		return false
+	}
+	ws.wordPartCur[p] = pb.curSingle.data
+	return true
+}
+
+func (ws *mkPhase1Worker) syncWordPartCurAll(k int) {
+	recWords := k + 1
+	for p := 0; p < mkPartCount; p++ {
+		if d := ws.wordPartCur[p]; d != nil {
+			pb := &ws.wordParts[p]
+			if pb.curSingle != nil {
+				added := len(d) - len(pb.curSingle.data)
+				pb.curSingle.data = d
+				if added > 0 {
+					pb.count += int64(added / recWords)
+				}
+			}
+			ws.wordPartCur[p] = nil
+		}
+	}
 }
 
 func (ws *mkPhase1Worker) tryRegisterImmutableDict(slot int, col *collections.ProjectedColumnSlice) (uint32, bool) {
@@ -4409,7 +6620,7 @@ func (ws *mkPhase1Worker) tryRegisterImmutableDict(slot int, col *collections.Pr
 			return ce.refID, true
 		}
 	}
-	id, registered := ws.dictReg.register(col.DictArena, col.DictOffsets)
+	id, registered := ws.dictReg.registerWithHashes(col.DictArena, col.DictOffsets, col.DictHashes)
 	ce.offPtr = offPtr
 	ce.offLen = len(col.DictOffsets)
 	ce.arenaPtr = arenaPtr
@@ -4504,10 +6715,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	largeSlabOK := maxMem == 0 || maxMem >= int64(workers)*mkPartCount*mkSlabLargeCap*2
 
 	var (
-		scanCount   atomic.Int64
-		curMem      atomic.Int64
-		peakMem     atomic.Int64
-		workerState = make([]*mkPhase1Worker, workers)
+		scanCount       atomic.Int64
+		curMem          atomic.Int64
+		peakMem         atomic.Int64
+		anyWordFallback atomic.Bool
+		workerState     = make([]*mkPhase1Worker, workers)
 	)
 
 	var dictReg *mkDictRefRegistry
@@ -4525,6 +6737,17 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 	}
 	useDictRef := dictReg != nil
+	planWordCapable := plan.countStarOnly && useDictRef && len(plan.keys) >= 1 && len(plan.keys) <= mkWordMaxKeys && !mkWordFastForceDisable.Load()
+	var keyValKinds []mkValKind
+	var keyIsStr []bool
+	if planWordCapable {
+		keyValKinds = make([]mkValKind, len(plan.keys))
+		keyIsStr = make([]bool, len(plan.keys))
+		for ki := range plan.keys {
+			keyValKinds[ki] = plan.keys[ki].valKind
+			keyIsStr[ki] = plan.keys[ki].valKind == mkValString
+		}
+	}
 
 	releaseAllPhase1 := func() {
 		for wi, ws := range workerState {
@@ -4533,6 +6756,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 			for p := 0; p < mkPartCount; p++ {
 				ws.parts[p].release(&curMem)
+				ws.wordParts[p].release(&curMem)
 			}
 			if ws.local != nil {
 				if ws.local.accounted > 0 {
@@ -4541,6 +6765,14 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 				releaseMKLocalTable(ws.local)
 				ws.local = nil
+			}
+			if ws.wordLocal != nil {
+				if ws.wordLocal.accounted > 0 {
+					curMem.Add(-ws.wordLocal.accounted)
+					ws.wordLocal.accounted = 0
+				}
+				releaseMKWordLocalTable(ws.wordLocal)
+				ws.wordLocal = nil
 			}
 			releaseMKPhase1Worker(ws)
 			workerState[wi] = nil
@@ -4566,15 +6798,28 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 			}
 		}
-		// Enable adaptive L1 local pre-agg when budget comfortably permits it.
-		lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
-		ltBytes := lt.approxBytes()
-		if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
-			lt.accounted = ltBytes
-			ws.local = lt
+		if planWordCapable && !anyWordFallback.Load() {
+			ws.wordMode = true
+			wlt := acquireMKWordLocalTable(len(plan.keys))
+			wltBytes := wlt.approxBytes()
+			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, wltBytes, maxMem) {
+				wlt.accounted = wltBytes
+				ws.wordLocal = wlt
+			} else {
+				releaseMKWordLocalTable(wlt)
+				ws.wordLocalDisabled = true
+			}
 		} else {
-			releaseMKLocalTable(lt)
-			ws.localDisabled = true
+			// Enable adaptive L1 local pre-agg when budget comfortably permits it.
+			lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+			ltBytes := lt.approxBytes()
+			if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
+				lt.accounted = ltBytes
+				ws.local = lt
+			} else {
+				releaseMKLocalTable(lt)
+				ws.localDisabled = true
+			}
 		}
 		workerState[workerID] = ws
 		return ws, nil
@@ -4758,6 +7003,251 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 
+		startRow := 0
+		var stackKey [512]byte
+		keyBuf := stackKey[:0]
+		if cap(ws.keyScratch) > len(stackKey) {
+			keyBuf = ws.keyScratch[:0]
+		}
+
+		if ws.wordMode {
+			fallbackToByte := anyWordFallback.Load()
+			var wordKeys []mkWordBoundKey
+			if !fallbackToByte {
+				var wordOK bool
+				wordKeys, wordOK = bindMKWordBatchKeys(ws.wordKeys, plan, cols, strCols, ws.caseConjNN, batch.Rows)
+				ws.wordKeys = wordKeys
+				if !wordOK {
+					fallbackToByte = true
+				}
+			}
+			if !fallbackToByte {
+				samePart := ws.wordHasPart &&
+					(batch.Generation != 0 || batch.PartID != 0) &&
+					ws.wordLastGen == batch.Generation &&
+					ws.wordLastPartID == batch.PartID &&
+					ws.wordLastPartIdx == batch.PartIdx
+				if !samePart {
+					if ws.wordLocal != nil && len(ws.wordLocal.counts) > 0 {
+						if !ws.wordLocal.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+							return errMultiKeyFallback
+						}
+					}
+					ws.wordHasPart = true
+					ws.wordLastGen = batch.Generation
+					ws.wordLastPartID = batch.PartID
+					ws.wordLastPartIdx = batch.PartIdx
+					if ws.wordLocal != nil {
+						ws.wordLocalDisabled = false
+					}
+				}
+
+				k := len(wordKeys)
+				var rec [mkWordMaxKeys]uint64
+				wi := 0
+				if !ws.wordLocalDisabled && ws.wordLocal != nil {
+					wlt := ws.wordLocal
+					for ; wi < rowCount; wi++ {
+						if wi&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						r := wi
+						if useMatched {
+							r = matched[wi]
+						}
+						if !extractMKWordRow(&rec, wordKeys, r) {
+							fallbackToByte = true
+							break
+						}
+						nEnt := wlt.insert(k, &rec)
+						if nEnt == mkWordLocalEarlyCheck && wlt.rowsSeen*100 < nEnt*115 {
+							if !wlt.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+								return errMultiKeyFallback
+							}
+							ws.wordLocalDisabled = true
+							wi++
+							break
+						} else if nEnt >= mkWordLocalMaxEntries {
+							keepLocal := wlt.rowsSeen*100 >= nEnt*115
+							if !wlt.flushToWordParts(&ws.wordParts, keyValKinds, dictReg.loadSnapshot(), largeSlabOK, maxMem, &curMem, &peakMem) {
+								return errMultiKeyFallback
+							}
+							if !keepLocal {
+								ws.wordLocalDisabled = true
+								wi++
+								break
+							}
+						}
+					}
+				}
+				if !fallbackToByte && wi < rowCount {
+					singleRecWords := k + 1
+					for wi < rowCount {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						bn := rowCount - wi
+						if bn > mkVecBatch {
+							bn = mkVecBatch
+						}
+						badJ := extractAndHashMKWordBlock(&ws.vecCols, &ws.vecHashes, wordKeys, useMatched, matched, wi, bn)
+						if badJ >= 0 {
+							// Abandon the incomplete block cleanly and resume from wi
+							// in the canonical byte fallback path.
+							fallbackToByte = true
+							break
+						}
+						hBuf := ws.vecHashes[:bn]
+						partCur := &ws.wordPartCur
+						switch k {
+						case 2:
+							c0, c1 := ws.vecCols[0][:bn], ws.vecCols[1][:bn]
+							for j := 0; j < bn; j++ {
+								h := hBuf[j]
+								p := int(h >> mkPartShift)
+								d := partCur[p]
+								if len(d)+3 > cap(d) {
+									if !ws.ensureWordPartSingle(p, 2, largeSlabOK, maxMem, &curMem, &peakMem) {
+										return errMultiKeyFallback
+									}
+									d = partCur[p]
+								}
+								off := len(d)
+								d = d[:off+3]
+								d[off] = h
+								d[off+1] = c0[j]
+								d[off+2] = c1[j]
+								partCur[p] = d
+							}
+						case 3:
+							c0, c1, c2 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn]
+							for j := 0; j < bn; j++ {
+								h := hBuf[j]
+								p := int(h >> mkPartShift)
+								d := partCur[p]
+								if len(d)+4 > cap(d) {
+									if !ws.ensureWordPartSingle(p, 3, largeSlabOK, maxMem, &curMem, &peakMem) {
+										return errMultiKeyFallback
+									}
+									d = partCur[p]
+								}
+								off := len(d)
+								d = d[:off+4]
+								d[off] = h
+								d[off+1] = c0[j]
+								d[off+2] = c1[j]
+								d[off+3] = c2[j]
+								partCur[p] = d
+							}
+						case 4:
+							c0, c1, c2, c3 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn], ws.vecCols[3][:bn]
+							for j := 0; j < bn; j++ {
+								h := hBuf[j]
+								p := int(h >> mkPartShift)
+								d := partCur[p]
+								if len(d)+5 > cap(d) {
+									if !ws.ensureWordPartSingle(p, 4, largeSlabOK, maxMem, &curMem, &peakMem) {
+										return errMultiKeyFallback
+									}
+									d = partCur[p]
+								}
+								off := len(d)
+								d = d[:off+5]
+								d[off] = h
+								d[off+1] = c0[j]
+								d[off+2] = c1[j]
+								d[off+3] = c2[j]
+								d[off+4] = c3[j]
+								partCur[p] = d
+							}
+						case 5:
+							c0, c1, c2, c3, c4 := ws.vecCols[0][:bn], ws.vecCols[1][:bn], ws.vecCols[2][:bn], ws.vecCols[3][:bn], ws.vecCols[4][:bn]
+							for j := 0; j < bn; j++ {
+								h := hBuf[j]
+								p := int(h >> mkPartShift)
+								d := partCur[p]
+								if len(d)+6 > cap(d) {
+									if !ws.ensureWordPartSingle(p, 5, largeSlabOK, maxMem, &curMem, &peakMem) {
+										return errMultiKeyFallback
+									}
+									d = partCur[p]
+								}
+								off := len(d)
+								d = d[:off+6]
+								d[off] = h
+								d[off+1] = c0[j]
+								d[off+2] = c1[j]
+								d[off+3] = c2[j]
+								d[off+4] = c3[j]
+								d[off+5] = c4[j]
+								partCur[p] = d
+							}
+						default:
+							for j := 0; j < bn; j++ {
+								h := hBuf[j]
+								p := int(h >> mkPartShift)
+								d := partCur[p]
+								if len(d)+singleRecWords > cap(d) {
+									if !ws.ensureWordPartSingle(p, k, largeSlabOK, maxMem, &curMem, &peakMem) {
+										return errMultiKeyFallback
+									}
+									d = partCur[p]
+								}
+								off := len(d)
+								d = d[:off+singleRecWords]
+								d[off] = h
+								for ki := 0; ki < k; ki++ {
+									d[off+1+ki] = ws.vecCols[ki][j]
+								}
+								partCur[p] = d
+							}
+						}
+						wi += bn
+					}
+				}
+				if !fallbackToByte {
+					return nil
+				}
+				startRow = wi
+			}
+
+			// Seamless fallback from fixed-word mode to canonical byte mode.
+			anyWordFallback.Store(true)
+			ws.wordMode = false
+			if ws.wordLocal != nil {
+				var ok bool
+				keyBuf, ok = ws.wordLocal.flushToByteParts(&ws.parts, plan, keyValKinds, dictReg.loadSnapshot(), keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				if !ok {
+					return errMultiKeyFallback
+				}
+				if ws.wordLocal.accounted > 0 {
+					curMem.Add(-ws.wordLocal.accounted)
+					ws.wordLocal.accounted = 0
+				}
+				releaseMKWordLocalTable(ws.wordLocal)
+				ws.wordLocal = nil
+			}
+			ws.syncWordPartCurAll(len(plan.keys))
+			var drainOK bool
+			keyBuf, drainOK = drainMKWordPartsToByteParts(&ws.wordParts, &ws.parts, plan, keyBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+			if !drainOK {
+				return errMultiKeyFallback
+			}
+			if ws.local == nil && !ws.localDisabled {
+				lt := acquireMKLocalTable(plan.aggStride, plan.numStrAggs)
+				ltBytes := lt.approxBytes()
+				if maxMem == 0 || mkTryReserveMem(&curMem, &peakMem, ltBytes, maxMem) {
+					lt.accounted = ltBytes
+					ws.local = lt
+				} else {
+					releaseMKLocalTable(lt)
+					ws.localDisabled = true
+				}
+			}
+		}
+
 		ws.boundKeys = bindMKBatchKeys(ws.boundKeys, plan, cols, strCols, ws.caseConjNN, batch.Rows, useDictRef)
 		boundKeys := ws.boundKeys
 
@@ -4788,16 +7278,11 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 
-		var stackKey [512]byte
-		keyBuf := stackKey[:0]
-		if cap(ws.keyScratch) > len(stackKey) {
-			keyBuf = ws.keyScratch[:0]
-		}
 		if fastFixedBound > cap(keyBuf) {
 			fastFixedBound = 0
 		}
 
-		i := 0
+		i := startRow
 		if !ws.localDisabled && ws.local != nil {
 			lt := ws.local
 			for ; i < rowCount; i++ {
@@ -4990,30 +7475,6 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		return nil, true, err
 	}
 
-	// Flush all remaining worker-local pre-agg tables into their 64 partition
-	// buffers and seal open chunks.
-	var partCounts [mkPartCount]int64
-	for _, ws := range workerState {
-		if ws == nil {
-			continue
-		}
-		if ws.local != nil {
-			if !ws.local.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
-				return nil, false, nil
-			}
-			if ws.local.accounted > 0 {
-				curMem.Add(-ws.local.accounted)
-				ws.local.accounted = 0
-			}
-			releaseMKLocalTable(ws.local)
-			ws.local = nil
-		}
-		for p := 0; p < mkPartCount; p++ {
-			ws.parts[p].sealCur()
-			partCounts[p] += ws.parts[p].count
-		}
-	}
-
 	var dictRefs []mkDictRef
 	if dictReg != nil {
 		dictRefs = dictReg.snapshot()
@@ -5026,6 +7487,78 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	} else if plan.hasStrColKey {
 		mkDictRefLastPassRefs.Store(0)
 		mkDictRefLastPassPinnedBytes.Store(0)
+	}
+
+	wordModePhase2 := planWordCapable && !anyWordFallback.Load()
+
+	// Flush all remaining worker-local pre-agg tables into their 64 partition
+	// buffers and seal open chunks.
+	var partCounts [mkPartCount]int64
+	if wordModePhase2 {
+		for _, ws := range workerState {
+			if ws == nil {
+				continue
+			}
+			if ws.wordLocal != nil {
+				if !ws.wordLocal.flushToWordParts(&ws.wordParts, keyValKinds, dictRefs, largeSlabOK, maxMem, &curMem, &peakMem) {
+					return nil, false, nil
+				}
+				if ws.wordLocal.accounted > 0 {
+					curMem.Add(-ws.wordLocal.accounted)
+					ws.wordLocal.accounted = 0
+				}
+				releaseMKWordLocalTable(ws.wordLocal)
+				ws.wordLocal = nil
+			}
+			ws.syncWordPartCurAll(len(plan.keys))
+			for p := 0; p < mkPartCount; p++ {
+				ws.wordParts[p].sealCur()
+				partCounts[p] += ws.wordParts[p].count
+			}
+		}
+	} else {
+		var drainBuf []byte
+		for _, ws := range workerState {
+			if ws == nil {
+				continue
+			}
+			if ws.wordLocal != nil {
+				var ok bool
+				drainBuf, ok = ws.wordLocal.flushToByteParts(&ws.parts, plan, keyValKinds, dictRefs, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				if !ok {
+					return nil, false, nil
+				}
+				if ws.wordLocal.accounted > 0 {
+					curMem.Add(-ws.wordLocal.accounted)
+					ws.wordLocal.accounted = 0
+				}
+				releaseMKWordLocalTable(ws.wordLocal)
+				ws.wordLocal = nil
+			}
+			if planWordCapable {
+				ws.syncWordPartCurAll(len(plan.keys))
+				var ok bool
+				drainBuf, ok = drainMKWordPartsToByteParts(&ws.wordParts, &ws.parts, plan, drainBuf, largeSlabOK, maxMem, &curMem, &peakMem)
+				if !ok {
+					return nil, false, nil
+				}
+			}
+			if ws.local != nil {
+				if !ws.local.flushToParts(&ws.parts, countStarOnly, largeSlabOK, maxMem, &curMem, &peakMem) {
+					return nil, false, nil
+				}
+				if ws.local.accounted > 0 {
+					curMem.Add(-ws.local.accounted)
+					ws.local.accounted = 0
+				}
+				releaseMKLocalTable(ws.local)
+				ws.local = nil
+			}
+			for p := 0; p < mkPartCount; p++ {
+				ws.parts[p].sealCur()
+				partCounts[p] += ws.parts[p].count
+			}
+		}
 	}
 
 	// Collect non-empty partitions sorted largest-first for balanced Phase-2 work stealing.
@@ -5047,6 +7580,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 
 		multiKeyFastExecHits.Add(1)
+	if wordModePhase2 {
+		mkWordFastExecHits.Add(1)
+	}
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
@@ -5145,19 +7681,35 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			fastTopKCountWordOff = a.wordOff
 		}
 	}
+	singleOrderKey := len(cp.orderBy) == 1
+	wordTopKFast := wordModePhase2 && fastTopKCountWordOff == 0 && cp.havingExpr == nil && useTopK && singleOrderKey
+	var workerWordTopK [][]mkWordTopKEntry
+	if wordTopKFast {
+		workerWordTopK = make([][]mkWordTopKEntry, phase2Workers)
+	}
+	var globalTopKCutoff atomic.Int64
+	if fastTopKDesc {
+		globalTopKCutoff.Store(-1)
+	} else {
+		globalTopKCutoff.Store(math.MaxInt64)
+	}
 
 	runPhase2Worker := func(pw int) {
 		var (
-			tbl         *mkPhase2Table
-			tupScratch  = make([]Value, numKeys+numAggs)
-			recAggs     []uint64
-			recStrs     [][]byte
-			recStrValid []bool
-			keyScratch  []Value
-			rowArena    ByteArena
-			heapItems   []mkTopKItem
-			outTuples   [][]Value
-			seqCounter  int
+			tbl              *mkPhase2Table
+			wtbl             *mkWordPhase2Table
+			tupScratch       = make([]Value, numKeys+numAggs)
+			recAggs          []uint64
+			recStrs          [][]byte
+			recStrValid      []bool
+			keyScratch       []Value
+			rowArena         ByteArena
+			heapItems        []mkTopKItem
+			wordTopK         []mkWordTopKEntry
+			wordTopKAcct     int64
+			countTopKScratch []mkTopKCountItem
+			outTuples        [][]Value
+			seqCounter       int
 		)
 		if !countStarOnly && aggStride > 0 {
 			recAggs = make([]uint64, aggStride)
@@ -5166,12 +7718,27 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			recStrs = make([][]byte, numStrAggs)
 			recStrValid = make([]bool, numStrAggs)
 		}
-		if useTopK {
+		if wordTopKFast {
+			initCap := min(keep, 1024)
+			if maxMem > 0 {
+				need := int64(keep) * int64(unsafe.Sizeof(mkWordTopKEntry{}))
+				if !mkTryReserveMem(&curMem, &peakMem, need, maxMem) {
+					setPhase2Err(errMultiKeyFallback)
+					return
+				}
+				wordTopKAcct = need
+			}
+			wordTopK = make([]mkWordTopKEntry, 0, initCap)
+		} else if useTopK {
 			keyScratch = make([]Value, len(cp.orderBy))
 			heapItems = make([]mkTopKItem, 0, min(keep, 1024))
 		}
 		defer func() {
 			rowArena.Release()
+			if wordTopKAcct > 0 {
+				curMem.Add(-wordTopKAcct)
+				wordTopKAcct = 0
+			}
 			if tbl != nil {
 				if tbl.accounted > 0 {
 					curMem.Add(-tbl.accounted)
@@ -5179,7 +7746,57 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				}
 				releaseMKPhase2Table(tbl)
 			}
+			if wtbl != nil {
+				if wtbl.accounted > 0 {
+					curMem.Add(-wtbl.accounted)
+					wtbl.accounted = 0
+				}
+				releaseMKWordPhase2Table(wtbl)
+			}
 		}()
+
+		siftUpWord := func(i int) {
+			for i > 0 {
+				p := (i - 1) / 2
+				if fastTopKDesc {
+					if wordTopK[i].cnt >= wordTopK[p].cnt {
+						break
+					}
+				} else if wordTopK[i].cnt <= wordTopK[p].cnt {
+					break
+				}
+				wordTopK[i], wordTopK[p] = wordTopK[p], wordTopK[i]
+				i = p
+			}
+		}
+		siftDownWord := func(i int) {
+			hn := len(wordTopK)
+			for {
+				l := 2*i + 1
+				if l >= hn {
+					break
+				}
+				best := l
+				if r := l + 1; r < hn {
+					if fastTopKDesc {
+						if wordTopK[r].cnt < wordTopK[l].cnt {
+							best = r
+						}
+					} else if wordTopK[r].cnt > wordTopK[l].cnt {
+						best = r
+					}
+				}
+				if fastTopKDesc {
+					if wordTopK[best].cnt >= wordTopK[i].cnt {
+						break
+					}
+				} else if wordTopK[best].cnt <= wordTopK[i].cnt {
+					break
+				}
+				wordTopK[i], wordTopK[best] = wordTopK[best], wordTopK[i]
+				i = best
+			}
+		}
 
 		worse := func(i, j int) bool {
 			return cp.compareTopKGroup(heapItems[i].keys, heapItems[i].seq, heapItems[j].keys, heapItems[j].seq) > 0
@@ -5213,6 +7830,128 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			}
 		}
 
+		harvestDecodedTuple := func() bool {
+			if cp.havingExpr != nil {
+				ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, semantics)
+				if err != nil {
+					setPhase2Err(err)
+					return false
+				}
+				rowArena.Reset()
+				if !ok {
+					return true
+				}
+			}
+
+			if useTopK {
+				if len(heapItems) == keep && fastTopKSlot >= 0 &&
+					tupScratch[fastTopKSlot].Kind == KindInt64 && heapItems[0].keys[0].Kind == KindInt64 {
+					v := tupScratch[fastTopKSlot].I64
+					worst := heapItems[0].keys[0].I64
+					if fastTopKDesc {
+						if singleOrderKey {
+							if v <= worst {
+								return true
+							}
+						} else if v < worst {
+							return true
+						}
+					} else {
+						if singleOrderKey {
+							if v >= worst {
+								return true
+							}
+						} else if v > worst {
+							return true
+						}
+					}
+				}
+
+				for oi, ob := range cp.orderBy {
+					v, err := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, semantics)
+					if err != nil {
+						setPhase2Err(err)
+						return false
+					}
+					keyScratch[oi] = v
+				}
+				seqCounter++
+				if len(heapItems) < keep {
+					ownedKeys := mkCloneTupleOwned(keyScratch)
+					ownedTup := mkCloneTupleOwned(tupScratch)
+					rowArena.Reset()
+					entryBytes := mkTupleOwnedApproxBytes(ownedKeys) + mkTupleOwnedApproxBytes(ownedTup)
+					if !mkTryReserveMem(&curMem, &peakMem, entryBytes, maxMem) {
+						setPhase2Err(errMultiKeyFallback)
+						return false
+					}
+					heapItems = append(heapItems, mkTopKItem{
+						seq:   seqCounter,
+						keys:  ownedKeys,
+						tuple: ownedTup,
+					})
+					siftUp(len(heapItems) - 1)
+				} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
+					oldBytes := mkTupleOwnedApproxBytes(heapItems[0].keys) + mkTupleOwnedApproxBytes(heapItems[0].tuple)
+					mkCloneTupleOwnedInto(heapItems[0].keys, keyScratch)
+					mkCloneTupleOwnedInto(heapItems[0].tuple, tupScratch)
+					rowArena.Reset()
+					newBytes := mkTupleOwnedApproxBytes(heapItems[0].keys) + mkTupleOwnedApproxBytes(heapItems[0].tuple)
+					if delta := newBytes - oldBytes; delta > 0 {
+						if !mkTryReserveMem(&curMem, &peakMem, delta, maxMem) {
+							setPhase2Err(errMultiKeyFallback)
+							return false
+						}
+					} else if delta < 0 {
+						curMem.Add(delta)
+					}
+					heapItems[0].seq = seqCounter
+					siftDown(0)
+				} else {
+					rowArena.Reset()
+				}
+				return true
+			}
+
+			ownedTup := mkCloneTupleOwned(tupScratch)
+			if maxMem > 0 {
+				entryBytes := mkTupleOwnedApproxBytes(ownedTup)
+				if !mkTryReserveMem(&curMem, &peakMem, entryBytes, maxMem) {
+					setPhase2Err(errMultiKeyFallback)
+					return false
+				}
+			}
+			outTuples = append(outTuples, ownedTup)
+			return true
+		}
+
+		currentCountCutoff := func() (hasCutoff, strictEq bool, cutoff int64) {
+			if gc := globalTopKCutoff.Load(); (fastTopKDesc && gc >= 0) || (!fastTopKDesc && gc < math.MaxInt64) {
+				hasCutoff = true
+				cutoff = gc
+			}
+			if wordTopKFast {
+				if len(wordTopK) == keep {
+					w := wordTopK[0].cnt
+					if !hasCutoff || (fastTopKDesc && w >= cutoff) || (!fastTopKDesc && w <= cutoff) {
+						hasCutoff = true
+						cutoff = w
+						strictEq = true
+					}
+				}
+				return hasCutoff, strictEq, cutoff
+			}
+			if len(heapItems) == keep && heapItems[0].keys[0].Kind == KindInt64 {
+				w := heapItems[0].keys[0].I64
+				if !hasCutoff || (fastTopKDesc && w >= cutoff) || (!fastTopKDesc && w <= cutoff) {
+					hasCutoff = true
+					cutoff = w
+					strictEq = singleOrderKey
+				}
+			}
+			return hasCutoff, strictEq, cutoff
+		}
+
 		for {
 			if cancelPhase2.Load() {
 				return
@@ -5226,6 +7965,161 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 				return
 			}
 			p := nonEmptyParts[idx]
+
+			if wordModePhase2 {
+				if wtbl == nil {
+					wtbl = acquireMKWordPhase2Table(numKeys, p2PoolBudget)
+					initBytes := wtbl.approxBytes()
+					if !mkTryReserveMem(&curMem, &peakMem, initBytes, maxMem) {
+						releaseMKWordPhase2Table(wtbl)
+						wtbl = newMKWordPhase2Table(64, numKeys)
+						initBytes = wtbl.approxBytes()
+						if !mkTryReserveMem(&curMem, &peakMem, initBytes, maxMem) {
+							wtbl = nil
+							setPhase2Err(errMultiKeyFallback)
+							return
+						}
+					}
+					wtbl.accounted = initBytes
+				}
+
+				wantBuckets := mkNextPow2Buckets(max(partCounts[p]/2, 64))
+				if wantBuckets > 65536 {
+					wantBuckets = 65536
+				}
+				wantGroups := int(min(partCounts[p], int64((wantBuckets*7)/10)))
+				wtbl.preSizeEmpty(wantBuckets, wantGroups, maxMem, &curMem, &peakMem)
+
+				for w := 0; w < workers; w++ {
+					ws := workerState[w]
+					if ws == nil || ws.wordParts[p].count == 0 {
+						continue
+					}
+					wpb := &ws.wordParts[p]
+					for ci := range wpb.chunks {
+						if err := wtbl.consumeChunk(wpb.chunks[ci].data, numKeys, keyIsStr, dictRefs, maxMem, &curMem, &peakMem); err != nil {
+							setPhase2Err(err)
+							return
+						}
+					}
+					for ci := range wpb.singleChunks {
+						if err := wtbl.consumeSingleChunk(wpb.singleChunks[ci].data, numKeys, keyIsStr, dictRefs, maxMem, &curMem, &peakMem); err != nil {
+							setPhase2Err(err)
+							return
+						}
+					}
+					wpb.release(&curMem)
+				}
+
+				nGroups := len(wtbl.hashes)
+				totalGroups.Add(int64(nGroups))
+
+				if wordTopKFast {
+					hasCut, strictEq, cut := currentCountCutoff()
+					selected, _, _ := mkSelectTopKCountIndices(
+						wtbl.counts, nGroups, 1, 0, keep,
+						fastTopKDesc, true, hasCut, strictEq, cut, countTopKScratch,
+					)
+					countTopKScratch = selected[:0]
+					keys := wtbl.keys
+					for si := range selected {
+						cnt := selected[si].cnt
+						gi := int(selected[si].gi)
+						if len(wordTopK) < keep {
+							var e mkWordTopKEntry
+							e.cnt = cnt
+							copy(e.words[:numKeys], keys[gi*numKeys:(gi+1)*numKeys])
+							wordTopK = append(wordTopK, e)
+							siftUpWord(len(wordTopK) - 1)
+						} else if (fastTopKDesc && cnt > wordTopK[0].cnt) || (!fastTopKDesc && cnt < wordTopK[0].cnt) {
+							wordTopK[0].cnt = cnt
+							copy(wordTopK[0].words[:numKeys], keys[gi*numKeys:(gi+1)*numKeys])
+							siftDownWord(0)
+						}
+					}
+					if len(wordTopK) == keep {
+						publishMKGlobalTopKCutoff(&globalTopKCutoff, wordTopK[0].cnt, fastTopKDesc)
+					}
+					continue
+				}
+
+				if fastTopKCountWordOff == 0 && cp.havingExpr == nil && useTopK {
+					hasCut, strictEq, cut := currentCountCutoff()
+					selected, outHasCut, outCut := mkSelectTopKCountIndices(
+						wtbl.counts, nGroups, 1, 0, keep,
+						fastTopKDesc, singleOrderKey, hasCut, strictEq, cut, countTopKScratch,
+					)
+					if singleOrderKey {
+						countTopKScratch = selected[:0]
+						for si := range selected {
+							if si&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									setPhase2Err(err)
+									return
+								}
+								if cancelPhase2.Load() {
+									return
+								}
+							}
+							gi := int(selected[si].gi)
+							decodeMKWordKeyBorrowed(wtbl.keys[gi*numKeys:(gi+1)*numKeys], plan, dictRefs, tupScratch[:numKeys])
+							tupScratch[numKeys] = Int64Value(int64(wtbl.counts[gi]))
+							if !harvestDecodedTuple() {
+								return
+							}
+						}
+					} else {
+						for gi := 0; gi < nGroups; gi++ {
+							if gi&1023 == 0 {
+								if err := ctx.Err(); err != nil {
+									setPhase2Err(err)
+									return
+								}
+								if cancelPhase2.Load() {
+									return
+								}
+							}
+							cnt := int64(wtbl.counts[gi])
+							if outHasCut {
+								if fastTopKDesc {
+									if cnt < outCut {
+										continue
+									}
+								} else if cnt > outCut {
+									continue
+								}
+							}
+							decodeMKWordKeyBorrowed(wtbl.keys[gi*numKeys:(gi+1)*numKeys], plan, dictRefs, tupScratch[:numKeys])
+							tupScratch[numKeys] = Int64Value(cnt)
+							if !harvestDecodedTuple() {
+								return
+							}
+						}
+					}
+					if len(heapItems) == keep && heapItems[0].keys[0].Kind == KindInt64 {
+						publishMKGlobalTopKCutoff(&globalTopKCutoff, heapItems[0].keys[0].I64, fastTopKDesc)
+					}
+					continue
+				}
+
+				for gi := 0; gi < nGroups; gi++ {
+					if gi&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							setPhase2Err(err)
+							return
+						}
+						if cancelPhase2.Load() {
+							return
+						}
+					}
+					decodeMKWordKeyBorrowed(wtbl.keys[gi*numKeys:(gi+1)*numKeys], plan, dictRefs, tupScratch[:numKeys])
+					tupScratch[numKeys] = Int64Value(int64(wtbl.counts[gi]))
+					if !harvestDecodedTuple() {
+						return
+					}
+				}
+				continue
+			}
 
 			if tbl == nil {
 				tbl = acquireMKPhase2Table(aggStride, numStrAggs, p2PoolBudget)
@@ -5283,33 +8177,7 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 			nGroups := len(tbl.hashes)
 			totalGroups.Add(int64(nGroups))
 
-			for gi := 0; gi < nGroups; gi++ {
-				if gi&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						setPhase2Err(err)
-						return
-					}
-					if cancelPhase2.Load() {
-						return
-					}
-				}
-
-				// Fast primary int64 Top-K pre-check for COUNT(*)/COUNT(col)
-				// ORDER BY queries BEFORE decoding composite string keys or
-				// finalizing string aggregates!
-				if fastTopKCountWordOff >= 0 && cp.havingExpr == nil && useTopK && len(heapItems) == keep &&
-					heapItems[0].keys[0].Kind == KindInt64 {
-					cnt := int64(tbl.aggWords[gi*aggStride+fastTopKCountWordOff])
-					worst := heapItems[0].keys[0].I64
-					if fastTopKDesc {
-						if cnt < worst {
-							continue
-						}
-					} else if cnt > worst {
-						continue
-					}
-				}
-
+			decodeByteGroup := func(gi int) {
 				kb := tbl.keyArena[tbl.keyOffs[gi]:tbl.keyOffs[gi+1]]
 				if useDictRef {
 					decodeMKKeyBorrowedWithDictRefs(kb, plan, dictRefs, tupScratch[:numKeys])
@@ -5331,92 +8199,84 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 					}
 					mkFinalizeAggs(words, sAggs, tbl.strArena, plan, semantics, exactIntSumString, tupScratch[numKeys:])
 				}
+			}
 
-				if cp.havingExpr != nil {
-					ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &rowArena, semantics)
-					if err != nil {
+			if fastTopKCountWordOff >= 0 && cp.havingExpr == nil && useTopK {
+				hasCut, strictEq, cut := currentCountCutoff()
+				selected, outHasCut, outCut := mkSelectTopKCountIndices(
+					tbl.aggWords, nGroups, aggStride, fastTopKCountWordOff, keep,
+					fastTopKDesc, singleOrderKey, hasCut, strictEq, cut, countTopKScratch,
+				)
+				if singleOrderKey {
+					countTopKScratch = selected[:0]
+					for si := range selected {
+						if si&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								setPhase2Err(err)
+								return
+							}
+							if cancelPhase2.Load() {
+								return
+							}
+						}
+						decodeByteGroup(int(selected[si].gi))
+						if !harvestDecodedTuple() {
+							return
+						}
+					}
+				} else {
+					for gi := 0; gi < nGroups; gi++ {
+						if gi&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								setPhase2Err(err)
+								return
+							}
+							if cancelPhase2.Load() {
+								return
+							}
+						}
+						cnt := int64(tbl.aggWords[gi*aggStride+fastTopKCountWordOff])
+						if outHasCut {
+							if fastTopKDesc {
+								if cnt < outCut {
+									continue
+								}
+							} else if cnt > outCut {
+								continue
+							}
+						}
+						decodeByteGroup(gi)
+						if !harvestDecodedTuple() {
+							return
+						}
+					}
+				}
+				if len(heapItems) == keep && heapItems[0].keys[0].Kind == KindInt64 {
+					publishMKGlobalTopKCutoff(&globalTopKCutoff, heapItems[0].keys[0].I64, fastTopKDesc)
+				}
+				continue
+			}
+
+			for gi := 0; gi < nGroups; gi++ {
+				if gi&1023 == 0 {
+					if err := ctx.Err(); err != nil {
 						setPhase2Err(err)
 						return
 					}
-					rowArena.Reset()
-					if !ok {
-						continue
-					}
-				}
-
-				if useTopK {
-					if len(heapItems) == keep && fastTopKSlot >= 0 &&
-						tupScratch[fastTopKSlot].Kind == KindInt64 && heapItems[0].keys[0].Kind == KindInt64 {
-						v := tupScratch[fastTopKSlot].I64
-						worst := heapItems[0].keys[0].I64
-						if fastTopKDesc {
-							if v < worst {
-								continue
-							}
-						} else if v > worst {
-							continue
-						}
-					}
-
-					for oi, ob := range cp.orderBy {
-						v, err := ob.expr.Eval(tupScratch, RowMeta{}, &rowArena, semantics)
-						if err != nil {
-							setPhase2Err(err)
-							return
-						}
-						keyScratch[oi] = v
-					}
-					seqCounter++
-					if len(heapItems) < keep {
-						ownedKeys := mkCloneTupleOwned(keyScratch)
-						ownedTup := mkCloneTupleOwned(tupScratch)
-						rowArena.Reset()
-						entryBytes := mkTupleOwnedApproxBytes(ownedKeys) + mkTupleOwnedApproxBytes(ownedTup)
-						if !mkTryReserveMem(&curMem, &peakMem, entryBytes, maxMem) {
-							setPhase2Err(errMultiKeyFallback)
-							return
-						}
-						heapItems = append(heapItems, mkTopKItem{
-							seq:   seqCounter,
-							keys:  ownedKeys,
-							tuple: ownedTup,
-						})
-						siftUp(len(heapItems) - 1)
-					} else if cp.compareTopKGroup(keyScratch, seqCounter, heapItems[0].keys, heapItems[0].seq) < 0 {
-						oldBytes := mkTupleOwnedApproxBytes(heapItems[0].keys) + mkTupleOwnedApproxBytes(heapItems[0].tuple)
-						mkCloneTupleOwnedInto(heapItems[0].keys, keyScratch)
-						mkCloneTupleOwnedInto(heapItems[0].tuple, tupScratch)
-						rowArena.Reset()
-						newBytes := mkTupleOwnedApproxBytes(heapItems[0].keys) + mkTupleOwnedApproxBytes(heapItems[0].tuple)
-						if delta := newBytes - oldBytes; delta > 0 {
-							if !mkTryReserveMem(&curMem, &peakMem, delta, maxMem) {
-								setPhase2Err(errMultiKeyFallback)
-								return
-							}
-						} else if delta < 0 {
-							curMem.Add(delta)
-						}
-						heapItems[0].seq = seqCounter
-						siftDown(0)
-					} else {
-						rowArena.Reset()
-					}
-					continue
-				}
-
-				ownedTup := mkCloneTupleOwned(tupScratch)
-				if maxMem > 0 {
-					entryBytes := mkTupleOwnedApproxBytes(ownedTup)
-					if !mkTryReserveMem(&curMem, &peakMem, entryBytes, maxMem) {
-						setPhase2Err(errMultiKeyFallback)
+					if cancelPhase2.Load() {
 						return
 					}
 				}
-				outTuples = append(outTuples, ownedTup)
+				decodeByteGroup(gi)
+				if !harvestDecodedTuple() {
+					return
+				}
 			}
 		}
 
-		if useTopK {
+		if wordTopKFast {
+			workerWordTopK[pw] = wordTopK
+		} else if useTopK {
 			res := make([][]Value, len(heapItems))
 			for i := range heapItems {
 				res[i] = heapItems[i].tuple
@@ -5449,13 +8309,52 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		return nil, true, phase2Err
 	}
 
-	totalOut := 0
-	for pw := range workerResults {
-		totalOut += len(workerResults[pw])
-	}
-	combined := make([][]Value, 0, totalOut)
-	for pw := range workerResults {
-		combined = append(combined, workerResults[pw]...)
+	var combined [][]Value
+	wordTopKSliced := false
+	if wordTopKFast {
+		totalEntries := 0
+		for pw := range workerWordTopK {
+			totalEntries += len(workerWordTopK[pw])
+		}
+		if totalEntries > 0 {
+			merged := make([]mkWordTopKEntry, 0, totalEntries)
+			for pw := range workerWordTopK {
+				merged = append(merged, workerWordTopK[pw]...)
+			}
+			if fastTopKDesc {
+				sort.Slice(merged, func(i, j int) bool { return merged[i].cnt > merged[j].cnt })
+			} else {
+				sort.Slice(merged, func(i, j int) bool { return merged[i].cnt < merged[j].cnt })
+			}
+			off := cp.plan.Offset
+			if off < 0 {
+				off = 0
+			}
+			if off < len(merged) {
+				end := off + cp.plan.Limit
+				if end > len(merged) {
+					end = len(merged)
+				}
+				page := merged[off:end]
+				combined = make([][]Value, len(page))
+				tupScratch := make([]Value, numKeys+numAggs)
+				for i := range page {
+					decodeMKWordKeyBorrowed(page[i].words[:numKeys], plan, dictRefs, tupScratch[:numKeys])
+					tupScratch[numKeys] = Int64Value(page[i].cnt)
+					combined[i] = mkCloneTupleOwned(tupScratch)
+				}
+			}
+		}
+		wordTopKSliced = true
+	} else {
+		totalOut := 0
+		for pw := range workerResults {
+			totalOut += len(workerResults[pw])
+		}
+		combined = make([][]Value, 0, totalOut)
+		for pw := range workerResults {
+			combined = append(combined, workerResults[pw]...)
+		}
 	}
 
 	// Release pinned dictionary references immediately now that all surviving
@@ -5466,6 +8365,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	}
 
 	multiKeyFastExecHits.Add(1)
+	if wordModePhase2 {
+		mkWordFastExecHits.Add(1)
+	}
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
@@ -5480,6 +8382,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 	// HAVING was already evaluated during Phase-2 harvest; avoid running it twice.
 	cpNoHaving := *cp
 	cpNoHaving.havingExpr = nil
+	if wordTopKSliced {
+		cpNoHaving.plan.Offset = 0
+	}
 	rows, err := cpNoHaving.finalizeGroupedTuples(ctx, combined, stats)
 	return rows, true, err
 }

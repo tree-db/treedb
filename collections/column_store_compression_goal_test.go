@@ -651,3 +651,170 @@ func TestColumnStoreGlobalSortMergeCompressionGoalOffIdempotent(t *testing.T) {
 		t.Fatal("expected second GlobalSortMerge(GoalOff) on lone uncompressed part to be a no-op")
 	}
 }
+
+func TestColumnStoreGoalOffRewritesNoneColumnWithZSTDAuxiliarySections(t *testing.T) {
+	ctx := context.Background()
+
+	inspectAllSections := func(t *testing.T, col *Collection) []typedcolumn.ColumnPartImageSection {
+		t.Helper()
+		state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+		if err != nil {
+			t.Fatalf("loadColumnStoreCompactionState: %v", err)
+		}
+		defer closeState()
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+			col.db.ColumnAssetRootDir(),
+			state.cfg.AssetManager.Namespace,
+			ColumnAssetReadIntegrityVerify,
+		)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+		}
+		defer func() { _ = readCache.close() }()
+		var sections []typedcolumn.ColumnPartImageSection
+		for _, rec := range state.records {
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+				continue
+			}
+			img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+			if err != nil {
+				t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+			}
+			sections = append(sections, img.Sections...)
+		}
+		return sections
+	}
+
+	for _, globalSort := range []bool{false, true} {
+		name := "window_merge"
+		if globalSort {
+			name = "global_sort_merge"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			// Lone part with uncompressed columns ("none") and ZSTD auxiliary sections.
+			cfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "")
+			cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+			cfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
+			col := ac2CreateCollection(t, mgr, "cg_off_aux_"+name, cfg)
+
+			ids, docs, _ := ac2MakeMixedDocs(0, 1024, 5105)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			secsBefore := inspectAllSections(t, col)
+			auxZSTDBefore := false
+			for _, sec := range secsBefore {
+				if sec.Kind != typedcolumn.ColumnPartImageSectionColumnData && sec.Compression == typedcolumn.CompressionZSTD {
+					auxZSTDBefore = true
+				}
+			}
+			if !auxZSTDBefore {
+				t.Fatalf("expected ZSTD auxiliary section before GoalOff compaction: %+v", secsBefore)
+			}
+
+			// First compaction under CompressionGoalOff must rewrite ZSTD auxiliary
+			// sections to CompressionNone even though TypedColumnCompression is already "none".
+			st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalOff,
+			})
+			if err != nil {
+				t.Fatalf("first ColumnStoreCompact(GoalOff): %v", err)
+			}
+			if !st1.Compacted {
+				t.Fatal("expected GoalOff compaction to rewrite ZSTD auxiliary sections")
+			}
+
+			secsAfter := inspectAllSections(t, col)
+			for _, sec := range secsAfter {
+				if sec.Compression != typedcolumn.CompressionNone {
+					t.Fatalf("after GoalOff compaction section %s/%s compression=%s want none", sec.Kind, sec.Column, sec.Compression)
+				}
+			}
+
+			// Second compaction must be an idempotent no-op.
+			st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      globalSort,
+				TargetMergedPartRows: 8192,
+				CompressionGoal:      CompressionGoalOff,
+			})
+			if err != nil {
+				t.Fatalf("second ColumnStoreCompact(GoalOff): %v", err)
+			}
+			if st2.Compacted {
+				t.Fatal("expected second GoalOff compaction to be a no-op")
+			}
+		})
+	}
+}
+
+func TestColumnStoreConcreteMinLZWithNoneSectionCompressionIdempotent(t *testing.T) {
+	ctx := context.Background()
+
+	for _, globalSort := range []bool{false, true} {
+		name := "window_merge"
+		if globalSort {
+			name = "global_sort_merge"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			// Collection with uncompressed auxiliary sections ("none") and LZ4 columns,
+			// compacted to concrete MinLZ column compression.
+			cfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "")
+			cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionLZ4
+			cfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+			col := ac2CreateCollection(t, mgr, "cg_minlz_secnone_"+name, cfg)
+
+			ids, docs, _ := ac2MakeMixedDocs(0, 1024, 6105)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        globalSort,
+				TargetMergedPartRows:   8192,
+				TypedColumnCompression: TypedColumnCompressionMinLZ,
+			})
+			if err != nil {
+				t.Fatalf("first ColumnStoreCompact(minlz): %v", err)
+			}
+			if !st1.Compacted {
+				t.Fatal("expected first MinLZ compaction to compact")
+			}
+
+			// Second compaction must be an idempotent no-op (must not mistake
+			// compressed ColumnData sections for auxiliary sections).
+			st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+				MergeInsertOnlyParts:   true,
+				GlobalSortMerge:        globalSort,
+				TargetMergedPartRows:   8192,
+				TypedColumnCompression: TypedColumnCompressionMinLZ,
+			})
+			if err != nil {
+				t.Fatalf("second ColumnStoreCompact(minlz): %v", err)
+			}
+			if st2.Compacted {
+				t.Fatal("expected second MinLZ compaction with section_compression=none to be a no-op (no infinite rewrite loop)")
+			}
+		})
+	}
+}

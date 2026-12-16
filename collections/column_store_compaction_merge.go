@@ -182,7 +182,7 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
 	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
 		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
-	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || opts.CompressionGoal == CompressionGoalOff
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
@@ -266,6 +266,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 			}
 			if !isAutoTarget && adapterOpts.SectionCompressionSet &&
 				adapterOpts.SectionCompression == typedcolumn.CompressionNone &&
+				section.Kind != typedcolumn.ColumnPartImageSectionColumnData &&
 				section.Compression != typedcolumn.CompressionNone {
 				return true, nil
 			}
@@ -468,6 +469,7 @@ func (c *Collection) typedColumnPartNeedsConcreteRecompress(
 	for _, section := range image.Sections {
 		if adapterOpts.SectionCompressionSet &&
 			adapterOpts.SectionCompression == typedcolumn.CompressionNone &&
+			section.Kind != typedcolumn.ColumnPartImageSectionColumnData &&
 			section.Compression != typedcolumn.CompressionNone {
 			return true, nil
 		}

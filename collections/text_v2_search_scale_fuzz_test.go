@@ -164,6 +164,29 @@ func TestSearchTextV2_HighFrequencyTermsExceed1024Docs(t *testing.T) {
 	}
 }
 
+func TestSearchTextV2_PhraseExplicitCandidateLimitFailsClosed(t *testing.T) {
+	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
+	// Explicit CandidateLimit=1 must fail closed when multiple docs match the phrase.
+	resp, err := col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName:      "fts",
+		Phrase:         &TextSearchPhraseQuery{Query: "storage engine"},
+		TopK:           10,
+		CandidateLimit: 1,
+	})
+	if !errors.Is(err, ErrTextIndexUnavailable) || !resp.Stats.Truncated {
+		t.Fatalf("expected ErrTextIndexUnavailable with Truncated=true for phrase CandidateLimit=1, got err=%v stats=%+v", err, resp.Stats)
+	}
+	// Unset CandidateLimit=0 must succeed unbounded.
+	resp, err = col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName: "fts",
+		Phrase:    &TextSearchPhraseQuery{Query: "storage engine"},
+		TopK:      10,
+	})
+	if err != nil || len(resp.Results) != 10 {
+		t.Fatalf("expected 10 results with unset CandidateLimit, got len=%d err=%v", len(resp.Results), err)
+	}
+}
+
 func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
 	ctx, cancel := context.WithCancel(context.Background())

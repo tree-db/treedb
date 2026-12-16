@@ -42,19 +42,25 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 		prevFields := catalog.nativeText.singleTermFields
 		prevStreaming := catalog.nativeText.servingStreaming
 		prevTerms := catalog.nativeText.servingTerms
+		prevTopK := catalog.nativeText.servingTopK
 		prevSrcHW := catalog.nativeText.servingSourceHighWater
 		prevRecHW := catalog.nativeText.servingRecordHighWater
+		prevTopIDHW := catalog.nativeText.servingTopIDHighWater
 		catalog.nativeText.singleTermFields = 0
 		catalog.nativeText.servingStreaming = false
 		catalog.nativeText.servingTerms = 0
+		catalog.nativeText.servingTopK = 0
 		catalog.nativeText.servingSourceHighWater = [8]uint64{}
 		catalog.nativeText.servingRecordHighWater = [8]uint64{}
+		catalog.nativeText.servingTopIDHighWater = 0
 		defer func() {
 			catalog.nativeText.singleTermFields = prevFields
 			catalog.nativeText.servingStreaming = prevStreaming
 			catalog.nativeText.servingTerms = prevTerms
+			catalog.nativeText.servingTopK = prevTopK
 			catalog.nativeText.servingSourceHighWater = prevSrcHW
 			catalog.nativeText.servingRecordHighWater = prevRecHW
+			catalog.nativeText.servingTopIDHighWater = prevTopIDHW
 		}()
 	}
 	if read == nil {

@@ -1106,7 +1106,15 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 				topCandidate.posting = posting
 				topCandidate.hasPosting = true
 			}
-			top.add(topCandidate)
+			pos, admitted, _ := top.addCandidate(topCandidate)
+			if admitted && docMap.known == "" {
+				if catalog != nil && catalog.nativeText != nil {
+					if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
+						return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+					}
+				}
+				top.candidates[pos].documentID = docMap.appendTo(nil)
+			}
 			afterThreshold, afterReady := top.threshold()
 			if afterReady && (!beforeReady || afterThreshold > beforeThreshold) {
 				response.Stats.TextBlockMaxThresholds++
@@ -1814,14 +1822,24 @@ func visitTextV2ANDBlockMaxOverlap(
 						if !docMap.tombstoned() {
 							topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.candidateID(), score: score}
 							pos, admitted, thresholdChanged := top.addCandidate(topCandidate)
-							if admitted && retainDetail {
-								detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.appendTo(nil), score: score}
-								for _, state := range states {
-									if err := detail.addPostingValue(state.term, state.entries[state.entryIdx].value); err != nil {
-										return false, false, err
+							if admitted {
+								if docMap.known == "" {
+									if catalog != nil && catalog.nativeText != nil {
+										if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
+											return false, false, err
+										}
 									}
+									top.candidates[pos].documentID = docMap.appendTo(nil)
 								}
-								top.candidates[pos].detail = detail
+								if retainDetail {
+									detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
+									for _, state := range states {
+										if err := detail.addPostingValue(state.term, state.entries[state.entryIdx].value); err != nil {
+											return false, false, err
+										}
+									}
+									top.candidates[pos].detail = detail
+								}
 							}
 							if stats != nil && thresholdChanged {
 								stats.TextBlockMaxThresholds++
@@ -2375,21 +2393,31 @@ func visitTextV2ORBlockMaxCandidate(
 				if !docMap.tombstoned() {
 					topCandidate := textV2SearchTopCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.candidateID(), score: score}
 					pos, admitted, thresholdChanged := top.addCandidate(topCandidate)
-					if admitted && retainDetail {
-						detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: docMap.appendTo(nil), score: score}
-						for _, state := range scoreStates {
-							if state == nil || state.exhausted || state.currentFirst() != target || state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal != target {
-								continue
+					if admitted {
+						if docMap.known == "" {
+							if catalog != nil && catalog.nativeText != nil {
+								if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
+									return false, err
+								}
 							}
-							posting := state.entries[state.entryIdx].value
-							if posting.generation != norm.Generation {
-								continue
-							}
-							if err := detail.addPostingValue(state.term, posting); err != nil {
-								return false, err
-							}
+							top.candidates[pos].documentID = docMap.appendTo(nil)
 						}
-						top.candidates[pos].detail = detail
+						if retainDetail {
+							detail := &textV2SearchCandidate{ordinal: target, generation: norm.Generation, documentID: top.candidates[pos].documentID, score: score}
+							for _, state := range scoreStates {
+								if state == nil || state.exhausted || state.currentFirst() != target || state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal != target {
+									continue
+								}
+								posting := state.entries[state.entryIdx].value
+								if posting.generation != norm.Generation {
+									continue
+								}
+								if err := detail.addPostingValue(state.term, posting); err != nil {
+									return false, err
+								}
+							}
+							top.candidates[pos].detail = detail
+						}
 					}
 					if stats != nil && thresholdChanged {
 						stats.TextBlockMaxThresholds++
@@ -3557,6 +3585,9 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 				if cache.normBlockMins == nil {
 					cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
 				}
+				if cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
+					evictTextV2SmallestBlockKey(cache.normBlockMins)
+				}
 				cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false}
 			}
 			return hasLive, false, nil
@@ -3564,6 +3595,9 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 		if fullBlock {
 			if cache.normBlockMins == nil {
 				cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
+			}
+			if cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
+				evictTextV2SmallestBlockKey(cache.normBlockMins)
 			}
 			cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: true, mins: blockMins}
 		}

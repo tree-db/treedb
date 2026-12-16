@@ -253,7 +253,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 		truncated, stale, err := visitTextV2PhraseBlockMaxOverlapWithBuffers(
 			snap, catalog, ctx, idx, states, canonicalStates, &cache, allowSet,
 			phraseTermIndexes, phrase.gaps, positionScratch, posBufs, posReader, &posKeyScratch, &posValScratch,
-			slop, maxPostingsScanned, retainDetail, first, last, &top,
+			slop, candidateLimit, maxPostingsScanned, retainDetail, first, last, &top,
 			&hasLastOrdinal, &lastOrdinal, &response.Stats,
 		)
 		if err != nil {
@@ -353,7 +353,7 @@ func visitTextV2PhraseBlockMaxOverlap(
 	return visitTextV2PhraseBlockMaxOverlapWithBuffers(
 		snap, catalog, ctx, idx, states, canonicalStates, cache, allowSet,
 		phraseTermIndexes, phraseGaps, positionScratch, nil, nil, posKeyScratch, posValScratch,
-		slop, maxPostingsScanned, retainDetail, first, last, top,
+		slop, 0, maxPostingsScanned, retainDetail, first, last, top,
 		hasLastOrdinal, lastOrdinal, stats,
 	)
 }
@@ -374,7 +374,7 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 	posReader *backenddb.SnapshotRootReader,
 	posKeyScratch, posValScratch *[]byte,
 	slop int,
-	maxPostingsScanned int,
+	candidateLimit, maxPostingsScanned int,
 	retainDetail bool,
 	first, last uint64,
 	top *textV2SearchTopK,
@@ -530,6 +530,11 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 								}
 								docMap = loaded
 							}
+							if candidateLimit > 0 && stats != nil && stats.TextCandidatesScored >= uint64(candidateLimit) {
+								stats.Truncated = true
+								stats.FailClosedReason = textSearchFailClosedCandidateLimit
+								return true, false, nil
+							}
 							if stats != nil {
 								stats.TextPhraseCandidatesMatched++
 								stats.TextCandidatesScored++
@@ -543,6 +548,11 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 							pos, admitted, thresholdChanged := top.addCandidate(topCandidate)
 							if admitted {
 								if docMap.known == "" {
+									if catalog != nil && catalog.nativeText != nil {
+										if err := catalog.nativeText.admitTopCandidateID(uint64(len(top.candidates[pos].documentID))); err != nil {
+											return false, false, err
+										}
+									}
 									// Detach admitted ID from cached docMap block so evicted blocks can be GC'd.
 									top.candidates[pos].documentID = docMap.appendTo(nil)
 								}

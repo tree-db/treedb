@@ -68,9 +68,36 @@ func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSea
 	}
 	n.singleTermFields = f
 	n.servingTerms = terms
+	n.servingTopK = max(k, 1)
 	n.servingStreaming = !opts.textV2DisableBlockMax
 	n.servingSourceHighWater = [8]uint64{}
 	n.servingRecordHighWater = [8]uint64{}
+	n.servingTopIDHighWater = 0
+	return nil
+}
+
+// admitTopCandidateID bounds detached Top-K document ID copies (at most TopK
+// live winners) so evicted docmap blocks never stay pinned in heap.
+func (n *nativeTextCatalog) admitTopCandidateID(idLen uint64) error {
+	if n == nil || !n.servingStreaming || idLen == 0 {
+		return nil
+	}
+	slots := n.servingTopK
+	if slots == 0 {
+		slots = 1
+	}
+	perID := memtable.COWAllocationCharge(idLen)
+	if perID > ^uint64(0)/slots {
+		return memtable.ErrCOWCapacity
+	}
+	want := slots * perID
+	if want <= n.servingTopIDHighWater {
+		return nil
+	}
+	if err := n.admit(want - n.servingTopIDHighWater); err != nil {
+		return err
+	}
+	n.servingTopIDHighWater = want
 	return nil
 }
 

@@ -164,11 +164,12 @@ type textV2SearchBlockCache struct {
 	allowed *textV2SearchOrdinalAllowSet
 	// Optional hard cap on retained sidecar blocks per map during monotonic
 	// streaming scans (0 = unbounded).
-	maxBlocks int
+	maxBlocks       int
+	disableNormPool bool
 }
 
 func (cache *textV2SearchBlockCache) recycleNormBlock(block textV2SearchNormBlock) {
-	if cache == nil || len(cache.normBlockPool) >= 4 {
+	if cache == nil || cache.disableNormPool || len(cache.normBlockPool) >= 4 {
 		return
 	}
 	if cap(block.Entries) == 0 && cap(block.FieldLengths) == 0 {
@@ -3394,6 +3395,26 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	if ok {
 		return block, true, nil
 	}
+	if catalog != nil && catalog.nativeText != nil {
+		cache.disableNormPool = true
+	}
+	// Evict before decoding on cache miss so at most maxBlocks (4) live blocks
+	// ever coexist (maxBlocks-1 cached + 1 in-flight decode).
+	if cache.maxBlocks > 0 && len(cache.normBlocks) >= cache.maxBlocks {
+		var oldest uint64
+		hasOldest := false
+		for k := range cache.normBlocks {
+			if !hasOldest || k < oldest {
+				oldest = k
+				hasOldest = true
+			}
+		}
+		if hasOldest {
+			evicted := cache.normBlocks[oldest]
+			delete(cache.normBlocks, oldest)
+			cache.recycleNormBlock(evicted)
+		}
+	}
 	var blockKeyBuf [10]byte
 	blockKeyBuf[0] = textV2KeyVersion
 	blockKeyBuf[1] = textV2KeyKindBlock
@@ -3469,21 +3490,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 					return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm/forward identity mismatch for ordinal %d", entry.Ordinal)
 				}
 			}
-		}
-	}
-	if cache.maxBlocks > 0 && len(cache.normBlocks) >= cache.maxBlocks {
-		var oldest uint64
-		hasOldest := false
-		for k := range cache.normBlocks {
-			if !hasOldest || k < oldest {
-				oldest = k
-				hasOldest = true
-			}
-		}
-		if hasOldest {
-			evicted := cache.normBlocks[oldest]
-			delete(cache.normBlocks, oldest)
-			cache.recycleNormBlock(evicted)
 		}
 	}
 	cache.normBlocks[blockStart] = decoded
@@ -3713,6 +3719,11 @@ func (cache *textV2SearchBlockCache) docMapBlockAtOptional(snap *backenddb.Snaps
 	if ok {
 		return block, true, nil
 	}
+	// Evict before decoding on cache miss so at most maxBlocks (4) live docmap
+	// blocks ever coexist.
+	if cache.maxBlocks > 0 && len(cache.docMapBlocks) >= cache.maxBlocks {
+		evictTextV2SmallestBlockKey(cache.docMapBlocks)
+	}
 	raw, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, ctx.docMapRootName, encodeTextV2BlockKey(blockStart), nil)
 	if err != nil {
 		return textV2SearchDocMapBlock{}, false, err
@@ -3726,9 +3737,6 @@ func (cache *textV2SearchBlockCache) docMapBlockAtOptional(snap *backenddb.Snaps
 	}
 	if decoded.BlockStart != blockStart || decoded.BlockSize != textV2DefaultDocMapBlockSize {
 		return textV2SearchDocMapBlock{}, false, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
-	}
-	if cache.maxBlocks > 0 && len(cache.docMapBlocks) >= cache.maxBlocks {
-		evictTextV2SmallestBlockKey(cache.docMapBlocks)
 	}
 	cache.docMapBlocks[blockStart] = decoded
 	return decoded, true, nil

@@ -45,6 +45,7 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 		prevTopK := catalog.nativeText.servingTopK
 		prevSrcHW := catalog.nativeText.servingSourceHighWater
 		prevRecHW := catalog.nativeText.servingRecordHighWater
+		prevCopyHW := catalog.nativeText.servingCopyHighWater
 		prevTopIDHW := catalog.nativeText.servingTopIDHighWater
 		catalog.nativeText.singleTermFields = 0
 		catalog.nativeText.servingStreaming = false
@@ -52,6 +53,7 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 		catalog.nativeText.servingTopK = 0
 		catalog.nativeText.servingSourceHighWater = [8]uint64{}
 		catalog.nativeText.servingRecordHighWater = [8]uint64{}
+		catalog.nativeText.servingCopyHighWater = [8]uint64{}
 		catalog.nativeText.servingTopIDHighWater = 0
 		defer func() {
 			catalog.nativeText.singleTermFields = prevFields
@@ -60,6 +62,7 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 			catalog.nativeText.servingTopK = prevTopK
 			catalog.nativeText.servingSourceHighWater = prevSrcHW
 			catalog.nativeText.servingRecordHighWater = prevRecHW
+			catalog.nativeText.servingCopyHighWater = prevCopyHW
 			catalog.nativeText.servingTopIDHighWater = prevTopIDHW
 		}()
 	}

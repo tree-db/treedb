@@ -72,6 +72,7 @@ func (n *nativeTextCatalog) admitV2Serving(def TextIndexDefinition, opts TextSea
 	n.servingStreaming = !opts.textV2DisableBlockMax
 	n.servingSourceHighWater = [8]uint64{}
 	n.servingRecordHighWater = [8]uint64{}
+	n.servingCopyHighWater = [8]uint64{}
 	n.servingTopIDHighWater = 0
 	return nil
 }
@@ -217,10 +218,26 @@ func (n *nativeTextCatalog) servingHighWaterSlots(family textV2RootFamily) uint6
 		}
 		return 1
 	case textV2RootFamilyNormBlocks, textV2RootFamilyDocMap:
-		return 4 // bounded by textV2SearchBlockCache.maxBlocks = 4
+		return 4 // evict-before-decode caps live blocks to maxBlocks (4) with native norm pool disabled
 	default:
 		return 1
 	}
+}
+
+func (n *nativeTextCatalog) admitServingCopyHighWater(root string, key []byte, size uint64) error {
+	family, isFormat := n.classifyServingRecord(root, key)
+	copyCharge := memtable.COWAllocationCharge(size)
+	if isFormat || int(family) >= len(n.servingCopyHighWater) {
+		return n.admit(copyCharge)
+	}
+	if copyCharge <= n.servingCopyHighWater[family] {
+		return nil
+	}
+	if err := n.admit(copyCharge - n.servingCopyHighWater[family]); err != nil {
+		return err
+	}
+	n.servingCopyHighWater[family] = copyCharge
+	return nil
 }
 
 func (n *nativeTextCatalog) admitServingSourceHighWater(family textV2RootFamily, srcCharge uint64) error {

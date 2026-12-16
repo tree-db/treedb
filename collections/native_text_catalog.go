@@ -39,6 +39,7 @@ type nativeTextCatalog struct {
 	servingTopK            uint64
 	servingSourceHighWater [8]uint64
 	servingRecordHighWater [8]uint64
+	servingCopyHighWater   [8]uint64
 	servingTopIDHighWater  uint64
 	// Only buildNativeTextPhase uses per-codec mutation allocation admission.
 	mutationCodecs bool
@@ -128,6 +129,12 @@ func (n *nativeTextCatalog) getAdmitted(root string, key, dst []byte, sourceAdmi
 	}
 	if dst == nil {
 		return entry.Value, true, nil
+	}
+	if n.servingStreaming {
+		if err = n.admitServingCopyHighWater(root, key, uint64(len(entry.Value))); err != nil {
+			return dst[:0], false, err
+		}
+		return append(dst[:0], entry.Value...), true, nil
 	}
 	if err = n.admit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
 		return dst[:0], false, err

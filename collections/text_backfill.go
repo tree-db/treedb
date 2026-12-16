@@ -425,7 +425,32 @@ func buildCreateTextV2IndexBackfillPlan(
 		plan.stats.V2NormBlockBytes += normBytes
 	}
 
-	postingBlocks, postingBytes, postingBlockCounts, err := buildTextV2PostingBatchTable(tables[postingBlocksRootName], &postingBuilder, textV2PostingBlockKindSealed, textV2PostingBlockTargetPostings, 1)
+	docMetaLookup := func(ordinal uint64) ([]uint32, []byte, bool) {
+		docBlock := docMapBlocks[textV2OrdinalBlockStart(ordinal, textV2DefaultDocMapBlockSize)]
+		normBlock := normBlocks[textV2OrdinalBlockStart(ordinal, textV2DefaultNormBlockSize)]
+		if docBlock == nil || normBlock == nil {
+			return nil, nil, false
+		}
+		var docID []byte
+		for _, e := range docBlock.Entries {
+			if e.Ordinal == ordinal {
+				docID = e.DocumentID
+				break
+			}
+		}
+		var lengths []uint32
+		for _, e := range normBlock.Entries {
+			if e.Ordinal == ordinal {
+				lengths = e.FieldLengths
+				break
+			}
+		}
+		if len(docID) == 0 || len(lengths) == 0 {
+			return nil, nil, false
+		}
+		return lengths, docID, true
+	}
+	postingBlocks, postingBytes, postingBlockCounts, err := buildTextV2PostingBatchTableWithMeta(tables[postingBlocksRootName], &postingBuilder, textV2PostingBlockKindSealed, textV2PostingBlockTargetPostings, 1, docMetaLookup)
 	if err != nil {
 		resetAll()
 		return nil, err

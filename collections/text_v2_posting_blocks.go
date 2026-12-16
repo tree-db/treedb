@@ -197,6 +197,12 @@ func encodeTextV2PostingBlockValue(value textV2PostingBlockValue) []byte {
 
 func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entries []textV2PostingBlockEntry) []byte {
 	fieldCount := uint32(len(value.Summary.MaxFieldTermFrequencies))
+	out := make([]byte, 0, estimateTextV2PostingBlockValueLen(value, entries, fieldCount))
+	return appendEncodedTextV2PostingBlockValueFromSorted(out, value, entries)
+}
+
+func appendEncodedTextV2PostingBlockValueFromSorted(dst []byte, value textV2PostingBlockValue, entries []textV2PostingBlockEntry) []byte {
+	fieldCount := uint32(len(value.Summary.MaxFieldTermFrequencies))
 	flags := value.Flags
 	hasTightSummary := value.Summary.HasTightSummary && len(value.Summary.MinFieldLengths) == int(fieldCount)
 	if hasTightSummary {
@@ -204,7 +210,8 @@ func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entr
 	} else {
 		flags &^= textV2PostingBlockFlagHasTightSummary
 	}
-	out := make([]byte, 0, estimateTextV2PostingBlockValueLen(value, entries, fieldCount))
+	baseOff := len(dst)
+	out := dst
 	out = append(out, textV2PostingBlockValueVersion)
 	out = appendTextUvarint(out, uint64(value.FormatVersion))
 	out = append(out, byte(value.Kind), flags)
@@ -239,7 +246,7 @@ func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entr
 		prev = entry.Ordinal
 	}
 	var checksum [textV2PostingBlockChecksumBytes]byte
-	binary.BigEndian.PutUint32(checksum[:], crc.Checksum(out))
+	binary.BigEndian.PutUint32(checksum[:], crc.Checksum(out[baseOff:]))
 	out = append(out, checksum[:]...)
 	return out
 }

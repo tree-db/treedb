@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
 )
@@ -108,57 +109,117 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 		_ = snap.Close()
 		return nil, emptyStats, err
 	}
-	plan, err := buildCreateTextIndexBackfillPlan(snap, catalog, normalizedDef, baseOptions)
-	if err != nil {
-		_ = snap.Close()
-		return nil, emptyStats, err
-	}
 	defer func() { _ = snap.Close() }()
-	publishTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, newMeta, plan.rootNames, plan.tables)
-	if err != nil {
-		resetCollectionTables(plan.tables)
-		return nil, emptyStats, err
-	}
-	defer cleanupPointerized()
-
-	ordered := make([]backenddb.OrderedRootDeltaPublishInput, 0, len(plan.rootNames))
-	iterators := make([]iterator.UnsafeIterator, 0, len(plan.rootNames))
-	defer func() {
-		for _, it := range iterators {
-			_ = it.Close()
-		}
-		resetCollectionTables(plan.tables)
-	}()
-	for i, rootName := range plan.rootNames {
-		iter := publishTables[i].NewIterator(nil, nil)
-		iterators = append(iterators, iter)
-		ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
-			BaseRoot:      plan.baseRootIDs[rootName],
-			Iter:          iter,
-			StoragePolicy: plan.policies[i],
-		})
-	}
 
 	if hook := testBeforeSchemaBackfillPublishHook.ptr.Load(); hook != nil && hook.fn != nil {
 		hook.fn("text_index")
 	}
-	preflight := func() error {
-		return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), snapshotSystemRoot(snap), snapshotCommitSeq(snap))
+
+	group, err := c.db.BeginRootPublicationBuildGroupFromSnapshot(snap)
+	if err != nil {
+		return nil, emptyStats, err
 	}
-	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, plan.rootNames, plan.baseRootIDs, rootIDs)
+	groupClosed := false
+	defer func() {
+		if !groupClosed {
+			_ = group.Close()
+		}
+	}()
+
+	if err := c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), snapshotSystemRoot(snap), snapshotCommitSeq(snap)); err != nil {
+		return nil, emptyStats, err
+	}
+
+	primaryRootName := collectionPrimaryRootName(baseMeta.Name)
+	var primaryIter iterator.UnsafeIterator
+	if catalog.rootID(primaryRootName) != 0 || catalog.nativeText != nil {
+		primaryIter, err = collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, nil, nil, false)
+		if err != nil {
+			return nil, emptyStats, err
+		}
+		if primaryIter != nil {
+			defer func() { _ = primaryIter.Close() }()
+		}
+	}
+
+	res, err := buildTextV2PhysicalRootsInGroup(context.Background(), group, textV2ColdBackfillInput{
+		PrimaryIter:          primaryIter,
+		Meta:                 baseMeta,
+		Def:                  normalizedDef,
+		PlannerOpts:          baseOptions,
+		CheckInlineThreshold: c.db.HasValueLogAppender(),
 	})
 	if err != nil {
-		return newMeta.copy(), plan.stats, err
+		return nil, emptyStats, err
 	}
-	if len(rootIDs) != len(plan.rootNames) {
-		return nil, emptyStats, unexpectedOrderedRootCountError(newMeta.Name, len(plan.rootNames), len(rootIDs))
+	if len(res.RootIDs) != len(res.RootNames) {
+		return nil, emptyStats, unexpectedOrderedRootCountError(newMeta.Name, len(res.RootNames), len(res.RootIDs))
+	}
+
+	baseRootIDs := make(map[string]uint64, len(res.RootNames)+1)
+	baseRootIDs[primaryRootName] = catalog.rootID(primaryRootName)
+	for _, rootName := range res.RootNames {
+		baseRootIDs[rootName] = catalog.rootID(rootName)
+	}
+	sysIter, err := c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, res.RootNames, baseRootIDs, res.RootIDs)
+	if err != nil {
+		return nil, emptyStats, err
+	}
+	system := batch.New(nil, int(^uint(0)>>1))
+	defer func() { _ = system.Close() }()
+	for sysIter.Valid() {
+		if sysIter.IsDeleted() {
+			if err := system.Delete(sysIter.UnsafeKey()); err != nil {
+				_ = sysIter.Close()
+				return nil, emptyStats, err
+			}
+		} else {
+			if err := system.Set(sysIter.UnsafeKey(), sysIter.UnsafeValue()); err != nil {
+				_ = sysIter.Close()
+				return nil, emptyStats, err
+			}
+		}
+		sysIter.Next()
+	}
+	sysErr := sysIter.Error()
+	if closeErr := sysIter.Close(); sysErr == nil && closeErr != nil {
+		sysErr = closeErr
+	}
+	if sysErr != nil {
+		return nil, emptyStats, sysErr
+	}
+	if err := group.BuildNativeSystemDelta(system); err != nil {
+		return nil, emptyStats, err
+	}
+
+	physical := c.db.NewPhysicalBatch().(*backenddb.Batch)
+	defer func() { _ = physical.Close() }()
+	if err := physical.SetRootPublicationBuildGroup(group, true); err != nil {
+		return nil, emptyStats, err
+	}
+	if c.db.DurabilityMode() == backenddb.DurabilityDurable {
+		err = physical.WriteSync()
+	} else {
+		err = physical.Write()
+	}
+	if err != nil {
+		return newMeta.copy(), res.Stats, err
+	}
+	groupClosed = true
+	if err := group.Close(); err != nil {
+		return newMeta.copy(), res.Stats, err
+	}
+
+	var newSystemRoot uint64
+	if postSnap := c.db.AcquireSnapshot(); postSnap != nil {
+		newSystemRoot = snapshotSystemRoot(postSnap)
+		_ = postSnap.Close()
 	}
 	c.setMeta(newMeta)
-	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, plan.rootNames, rootIDs)
+	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, res.RootNames, res.RootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
-	return newMeta.copy(), plan.stats, nil
+	return newMeta.copy(), res.Stats, nil
 }
 
 // DropTextIndex removes text index metadata and clears the persistent v1 and
@@ -214,7 +275,7 @@ func isRetriableTextIndexMutationError(err error) bool {
 	if isRetriableCollectionMutationError(err) {
 		return true
 	}
-	return errors.Is(err, errConcurrentSchemaModification)
+	return errors.Is(err, errConcurrentSchemaModification) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch)
 }
 
 func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {

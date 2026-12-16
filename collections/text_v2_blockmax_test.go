@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTextV2BlockMaxSingleTermExactParityAndSkips2628(t *testing.T) {
@@ -273,6 +275,7 @@ func TestTextV2BlockMaxMissingNormBlockFailsClosed2873(t *testing.T) {
 	}, ids, docs)
 
 	missingBlockStart := uint64(textV2DefaultNormBlockSize) + 1
+	stripPostingBlockTightSummaryForTest2873(t, d, "docs", "lexical", "refund", missingBlockStart)
 	normRoot := collectionTextV2NormBlocksRootName("docs", "lexical")
 	if raw := textV2ReadRootBytes2624(t, d, "docs", normRoot, encodeTextV2BlockKey(missingBlockStart)); len(raw) == 0 {
 		t.Fatalf("missing fixture norm block %d before corruption", missingBlockStart)
@@ -310,6 +313,7 @@ func TestTextV2BlockMaxMissingDocMapBlockFailsClosed2873(t *testing.T) {
 	}, ids, docs)
 
 	missingBlockStart := uint64(textV2DefaultDocMapBlockSize) + 1
+	stripPostingBlockTightSummaryForTest2873(t, d, "docs", "lexical", "refund", missingBlockStart)
 	docMapRoot := collectionTextV2DocMapRootName("docs", "lexical")
 	if raw := textV2ReadRootBytes2624(t, d, "docs", docMapRoot, encodeTextV2BlockKey(missingBlockStart)); len(raw) == 0 {
 		t.Fatalf("missing fixture docmap block %d before corruption", missingBlockStart)
@@ -347,6 +351,7 @@ func TestTextV2BlockMaxEmptyNormBlockRangeFailsClosed2873(t *testing.T) {
 	}, ids, docs)
 
 	blockStart := uint64(textV2DefaultNormBlockSize) + 1
+	stripPostingBlockTightSummaryForTest2873(t, d, "docs", "lexical", "refund", blockStart)
 	normRoot := collectionTextV2NormBlocksRootName("docs", "lexical")
 	key := encodeTextV2BlockKey(blockStart)
 	raw := textV2ReadRootBytes2624(t, d, "docs", normRoot, key)
@@ -381,6 +386,7 @@ func TestTextV2BlockMaxEmptyDocMapBlockRangeFailsClosed2873(t *testing.T) {
 	}, ids, docs)
 
 	blockStart := uint64(textV2DefaultDocMapBlockSize) + 1
+	stripPostingBlockTightSummaryForTest2873(t, d, "docs", "lexical", "refund", blockStart)
 	docMapRoot := collectionTextV2DocMapRootName("docs", "lexical")
 	key := encodeTextV2BlockKey(blockStart)
 	raw := textV2ReadRootBytes2624(t, d, "docs", docMapRoot, key)
@@ -402,6 +408,56 @@ func TestTextV2BlockMaxEmptyDocMapBlockRangeFailsClosed2873(t *testing.T) {
 	if got.Stats.FailClosed != 1 || got.Stats.FailClosedReason != textSearchFailClosedStorageCorrupt || got.Stats.DocumentsFetched != 0 {
 		t.Fatalf("block-max stats=%+v want storage-corrupt fail-closed without docs", got.Stats)
 	}
+}
+
+// stripPostingBlockTightSummaryForTest2873 re-encodes a posting block without
+// inline tight summaries so corruption tests continue exercising the fallback
+// norm-block / docmap-block lookup path.
+func stripPostingBlockTightSummaryForTest2873(t *testing.T, d *backenddb.DB, collectionName, indexName, term string, blockStart uint64) {
+	t.Helper()
+	pbRoot := collectionTextV2PostingBlocksRootName(collectionName, indexName)
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	catalog, err := loadCollectionCatalog(snap, collectionName)
+	if err != nil || catalog == nil {
+		_ = snap.Close()
+		t.Fatalf("loadCollectionCatalog: cat=%v err=%v", catalog, err)
+	}
+	prefix := encodeTextV2PostingBlockTermPrefix(term)
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, pbRoot, prefix, textSearchPrefixEnd(prefix), false)
+	if err != nil || it == nil {
+		_ = snap.Close()
+		t.Fatalf("collectionIteratorAtCatalogRoot: it=%v err=%v", it, err)
+	}
+	var targetKey, targetVal []byte
+	for it.Valid() {
+		if !it.IsDeleted() {
+			block, err := decodeTextV2PostingBlockValue(it.UnsafeValue())
+			if err != nil {
+				_ = it.Close()
+				_ = snap.Close()
+				t.Fatalf("decodeTextV2PostingBlockValue: %v", err)
+			}
+			if block.BlockStart == blockStart {
+				block.Flags &^= textV2PostingBlockFlagHasTightSummary
+				block.Summary.HasTightSummary = false
+				block.Summary.MinFieldLengths = nil
+				block.Summary.MinDocumentID = nil
+				targetKey = append([]byte(nil), it.UnsafeKey()...)
+				targetVal = encodeTextV2PostingBlockValueFromSorted(block, block.Entries)
+				break
+			}
+		}
+		it.Next()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+	if len(targetKey) == 0 {
+		t.Fatalf("missing posting block for term %q start %d", term, blockStart)
+	}
+	corruptTextRootValue(t, d, collectionName, pbRoot, targetKey, targetVal)
 }
 
 func TestTextV2BlockMaxHighDFMicroBlocksExactPruning2873(t *testing.T) {

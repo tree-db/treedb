@@ -10,6 +10,8 @@ func linkStableChildFileNoReplace(*os.File, string, string) error {
 
 func stableRelativeNamespaceSupported() bool { return false }
 
+func canShareReadOnlyPinnedFile() bool { return false }
+
 func stableNamespaceCreationPersistsThroughChild() bool { return false }
 
 func openStableParent(path string) (*os.File, error) { return os.Open(path) }

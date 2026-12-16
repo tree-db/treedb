@@ -379,15 +379,20 @@ func (root *resourceReleaseFrameV6) stepMetadata(f *resourceReleaseFrameV6) (boo
 				}
 				n.sourceRoot = nil
 				n.file = nil
+				n.sharedFile = nil
 			}
 			f.phase = 1
 		default:
-			if n.file != nil {
+			if n.sharedFile != nil {
+				if e := n.sharedFile.Release(); e != nil {
+					return false, e
+				}
+			} else if n.file != nil {
 				if e := n.file.Close(); e != nil {
 					return false, e
 				}
 			}
-			n.file, n.owner, n.registry, n.charge = nil, nil, nil, 0
+			n.file, n.sharedFile, n.owner, n.registry, n.charge = nil, nil, nil, nil, 0
 			f.value = nil
 		}
 	case *StableResourceToken:

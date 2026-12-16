@@ -3203,6 +3203,17 @@ func (db *DB) ShareValueLogGroupedFrameCacheBudget(dst *valuelog.Manager) {
 	dst.ShareGroupedFrameCacheBudget(db.valueLogManager)
 }
 
+// ShareValueLogReadHandles attaches dst to this DB's value-log manager shared
+// read-only handle pool so layered readers (such as caching.DB.valueLogReader)
+// reuse a single OS file descriptor per physical segment instead of opening
+// duplicate O_RDONLY descriptors.
+func (db *DB) ShareValueLogReadHandles(dst *valuelog.Manager) {
+	if db == nil || dst == nil || db.valueLogManager == nil {
+		return
+	}
+	dst.ShareReadHandles(db.valueLogManager)
+}
+
 func resolveInlineThresholdAndAdaptive(opts Options) (*adaptive.Controller, int) {
 	inlineThreshold := page.DefaultInlineThreshold
 	adaptiveCtrl := adaptive.New()

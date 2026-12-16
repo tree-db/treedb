@@ -94,7 +94,7 @@ func (root *resourceReleaseFrameV6) stepToken(f *resourceReleaseFrameV6, t *Stab
 				return false, e
 			}
 		}
-		t.pinned, t.pinnedRefs, t.physicalBacking = nil, nil, nil
+		t.pinned, t.sharedPinnedFile, t.pinnedRefs, t.physicalBacking = nil, nil, nil, nil
 		f.phase = 1
 	case 1:
 		if t.namespace != nil && t.importedSource == nil {

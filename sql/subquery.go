@@ -5546,6 +5546,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	}
 	var lifted []func(row []query.Value) (query.Value, error)
 	var liftedNames []string
+	var needsScalarTypes bool
 	var walk func(node Expr) (Expr, error)
 	walk = func(node Expr) (Expr, error) {
 		if node == nil {
@@ -5583,6 +5584,9 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			cp.Child = ch
 			return &cp, nil
 		case *FuncExpr:
+			if x.Name == "ARRAY_TO_STRING" {
+				needsScalarTypes = true
+			}
 			args := make([]Expr, len(x.Args))
 			for i, a := range x.Args {
 				na, err := walk(a)
@@ -5732,10 +5736,20 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extSessionLookup = tbl.sessionLookup
 		extScalarTypes = tbl.scalarTypes
 	}
+	if needsScalarTypes {
+		// Subquery predicates become identifiers after lifting. Keep their
+		// boolean type for array constructor inference.
+		types := make([]collections.RowColumnType, len(extCols))
+		copy(types, extScalarTypes)
+		extScalarTypes = types
+	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
 		extCols[slot] = name
 		extIdx[name] = slot
+		if needsScalarTypes {
+			extScalarTypes[slot] = collections.RowColBool
+		}
 	}
 	extTbl := &memTable{
 		columns:       extCols,

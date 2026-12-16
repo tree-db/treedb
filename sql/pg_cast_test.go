@@ -121,6 +121,35 @@ func TestPGArrayToStringDerivedColumnTypes(t *testing.T) {
 	}
 }
 
+func TestPGArrayToStringLiftedPredicateType(t *testing.T) {
+	db := openPGArrayTestDB(t)
+	for _, stmt := range []string{
+		`CREATE TABLE predicate_rows (id BIGINT PRIMARY KEY, candidate BIGINT)`,
+		`INSERT INTO predicate_rows VALUES (1, 1), (2, 1), (3, NULL)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct{ stmt, want string }{
+		{`SELECT array_to_string(ARRAY[id IN (SELECT candidate FROM predicate_rows WHERE id = 1),'false'], ',') FROM predicate_rows WHERE id = 1`, "t,f"},
+		{`SELECT array_to_string(ARRAY[id IN (SELECT candidate FROM predicate_rows WHERE id = 1),'true'], ',') FROM predicate_rows WHERE id = 2`, "f,t"},
+		{`SELECT array_to_string(ARRAY[id IN (SELECT candidate FROM predicate_rows WHERE id = 3),'true'], ',', 'unknown') FROM predicate_rows WHERE id = 2`, "unknown,t"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.stmt).Scan(&got); err != nil || got != tc.want {
+			t.Errorf("%s = %q, %v; want %q", tc.stmt, got, err, tc.want)
+		}
+	}
+	var got string
+	err := db.QueryRow(`SELECT array_to_string(ARRAY[id IN (SELECT candidate FROM predicate_rows WHERE id = 1),'bad'], ',') FROM predicate_rows WHERE id = 1`).Scan(&got)
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) || state.SQLState() != "22P02" {
+		t.Fatalf("invalid boolean array element = %q, %v; want 22P02", got, err)
+	}
+}
+
 func TestPGArrayToStringGroupedCast(t *testing.T) {
 	db := openPGArrayTestDB(t)
 	for _, statement := range []string{

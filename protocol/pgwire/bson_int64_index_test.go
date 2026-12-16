@@ -11,18 +11,31 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 )
 
 func bsonInt64Server(tb testing.TB) string {
 	tb.Helper()
-	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.OptionsFor(treedb.ProfileDurable, tb.TempDir()))
+	// Match cmd/treedb-pgwire -durability durable -bench-tuning.
+	// ProfileDurable would enable command WAL and reject CREATE INDEX.
+	opts := treedb.Options{Dir: tb.TempDir(), Durability: treedb.DurabilityDurable}
+	opts.ValueLog.ReadIntegrity = treedb.IntegrityVerify
+	opts.ValueLog.CurrentWritableMmap = false
+	opts.ValueLog.PointerThreshold = 1536
+	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.IndexOuterLeavesInValueLog = false
+	opts.LeafPageReadCacheEntries = -1
+	opts.MemtableShards = 1
+	backend, err := backenddb.Open(opts)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { _ = cleanup() })
+	tb.Cleanup(func() { _ = backend.Close() })
 	mgr := collections.NewCollectionManager(backend)
 	tb.Cleanup(func() { _ = mgr.Close() })
-	srv := New(mgr, Config{})
+	srv := New(mgr, Config{DefaultEngine: "document"})
 	ln, err := srv.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		_ = srv.Close()
@@ -152,9 +165,10 @@ func TestPGWireBSONInt64Twins(t *testing.T) {
 			if len(got) != n || !reflect.DeepEqual(got, simple(literal)) {
 				t.Fatalf("%s literal/bound mismatch, %d rows", name, len(got))
 			}
+			// The document result can expose raw bytes instead of BYTEA hex.
 			for i, row := range got {
 				id := 42 + i
-				if len(row) != 3 || string(row[0]) != strconv.Itoa(id) || string(row[1]) != strconv.Itoa(id%128) || !bytes.Equal(row[2], []byte("\\x"+strings.Repeat("ab", 128))) {
+				if len(row) != 3 || string(row[0]) != strconv.Itoa(id) || string(row[1]) != strconv.Itoa(id%128) || !bytes.Equal(row[2], bytes.Repeat([]byte{0xab}, 128)) && !bytes.Equal(row[2], []byte("\\x"+strings.Repeat("ab", 128))) {
 					t.Fatalf("%s row %d: %q", name, i, row)
 				}
 			}

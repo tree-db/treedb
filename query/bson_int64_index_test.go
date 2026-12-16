@@ -97,7 +97,7 @@ func TestBSONInt64ProjectionParity(t *testing.T) {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("got %v, want %v", err, tc.wantErr)
 				}
-				if err == nil && (len(res.Rows) != 1 || len(res.Rows[0].Values) != 3 || res.Rows[0].Values[0].I64 != 1 || res.Rows[0].Values[1].I64 != 3) {
+				if err == nil && (len(res.Rows) != 1 || len(res.Rows[0].Values) != 3 || res.Rows[0].Values[0].I64 != 1 || res.Rows[0].Values[1].I64 != 3 || !bytes.Equal(res.Rows[0].Values[2].Bytes, bytes.Repeat([]byte{0, 1, 0xff, 1}, 32))) {
 					t.Fatalf("first occurrence: %+v", res.Rows)
 				}
 				if !indexed {
@@ -108,9 +108,6 @@ func TestBSONInt64ProjectionParity(t *testing.T) {
 				candidate, lookupErr := col.QueryRowsWithIndexes(t.Context(), bsonInt64Candidates())
 				if lookupErr != nil || len(candidate.Rows) != 1 || len(candidate.Rows[0].Values) != 3 || candidate.Rows[0].Values[0].Int64 != 1 || candidate.Rows[0].Values[1].Int64 != 3 {
 					t.Fatalf("candidate: %+v, %v", candidate, lookupErr)
-				}
-				if tc.wantErr != nil && errors.Is(lookupErr, tc.wantErr) {
-					t.Fatal("negative control no longer distinguishes scan semantics")
 				}
 			})
 		}

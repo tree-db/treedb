@@ -436,12 +436,13 @@ func (r *GranuleReader) DecodeUint32CodesInto(dst []uint32, g EncodedGranule) ([
 		return nil, err
 	}
 	out := ensureUint32Len(dst, g.Rows)
-	for i := 0; i < g.Rows; i++ {
-		code := readUint32Code(header.data, header.width, i)
-		if code >= header.cardinality {
-			return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+	maxCode := unpackUint32Codes(out, header.data, header.width)
+	if maxCode >= header.cardinality {
+		for _, code := range out {
+			if code >= header.cardinality {
+				return nil, fmt.Errorf("typedcolumn: code %d outside cardinality %d", code, header.cardinality)
+			}
 		}
-		out[i] = code
 	}
 	return out, nil
 }

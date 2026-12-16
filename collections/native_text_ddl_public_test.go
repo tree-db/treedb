@@ -1,10 +1,12 @@
 package collections
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -520,12 +522,35 @@ func TestNativeTextIndexCommandWAL_DecodeRejectsInvalidPayload(t *testing.T) {
 
 	t.Run("v1_text_version_rejected", func(t *testing.T) {
 		before := baseJSON
+		after := baseJSON
+		after.TextIndexes = []TextIndexDefinition{validTextDef}
 		bBytes, err := encodeNormalizedCollectionMeta(before)
 		if err != nil {
 			t.Fatalf("encode before: %v", err)
 		}
-		// Craft a raw tampered after-metadata JSON containing retired text index version "v1".
-		tamperedAfter := []byte(`{"name":"docs","options":{},"text_indexes":[{"name":"fts","version":"v1","fields":[{"field":"body"}],"analyzer":"simple"}]}`)
+		validAfterBytes, err := encodeNormalizedCollectionMeta(after)
+		if err != nil {
+			t.Fatalf("encode valid after: %v", err)
+		}
+		// Control: valid v2 payload must decode cleanly.
+		validPayload, err := commitlog.EncodeCatalogIndexMutationPayload(commitlog.CatalogIndexMutationPayload{
+			Collection:     before.Name,
+			Incarnation:    1,
+			BeforeMetadata: bBytes,
+			Metadata:       validAfterBytes,
+		})
+		if err != nil {
+			t.Fatalf("encode valid payload: %v", err)
+		}
+		if _, _, _, err := decodeNativeIndexMutation(validPayload); err != nil {
+			t.Fatalf("expected valid v2 text index WAL payload to decode, got %v", err)
+		}
+		// Mutate only the nested text index version from "v2" to retired "v1"
+		// while preserving the valid top-level collectionMetaVersion envelope.
+		tamperedAfter := bytes.Replace(validAfterBytes, []byte(`"version":"v2"`), []byte(`"version":"v1"`), 1)
+		if bytes.Equal(tamperedAfter, validAfterBytes) {
+			t.Fatalf("failed to replace nested text index version in %s", validAfterBytes)
+		}
 		payload, err := commitlog.EncodeCatalogIndexMutationPayload(commitlog.CatalogIndexMutationPayload{
 			Collection:     before.Name,
 			Incarnation:    1,
@@ -533,10 +558,14 @@ func TestNativeTextIndexCommandWAL_DecodeRejectsInvalidPayload(t *testing.T) {
 			Metadata:       tamperedAfter,
 		})
 		if err != nil {
-			t.Fatalf("encode payload: %v", err)
+			t.Fatalf("encode tampered payload: %v", err)
 		}
-		if _, _, _, err := decodeNativeIndexMutation(payload); err == nil {
+		_, _, _, err = decodeNativeIndexMutation(payload)
+		if err == nil {
 			t.Fatalf("expected error for retired v1 text index version in WAL payload, got nil")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "v1") {
+			t.Fatalf("expected retired v1 text index version error, got %v", err)
 		}
 	})
 }

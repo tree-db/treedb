@@ -124,8 +124,12 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 			if !ok {
 				t.Fatalf("%s: unexpected text index %q in meta", phase, def.Name)
 			}
-			if def.Analyzer != wantDef.Analyzer || def.StorePositions != wantDef.StorePositions || len(def.Fields) != len(wantDef.Fields) {
-				t.Fatalf("%s: text index %q def=%+v want=%+v", phase, def.Name, def, wantDef)
+			normalizedWant, err := normalizeTextIndexDefinition(wantDef)
+			if err != nil {
+				t.Fatalf("%s: normalizeTextIndexDefinition(%s): %v", phase, def.Name, err)
+			}
+			if def.Analyzer != normalizedWant.Analyzer || def.StorePositions != normalizedWant.StorePositions || !reflect.DeepEqual(def.Fields, normalizedWant.Fields) {
+				t.Fatalf("%s: text index %q def=%+v want=%+v", phase, def.Name, def, normalizedWant)
 			}
 			for _, term := range vocab[:4] {
 				resp, err := col.SearchText(TextSearchOptions{IndexName: def.Name, Query: term, TopK: 64})
@@ -137,7 +141,7 @@ func runNativeTextCommandWALReplaySequence(t *testing.T, format DocumentFormat, 
 					got = append(got, string(r.DocumentID))
 				}
 				sort.Strings(got)
-				want := expectedMatches(def, term)
+				want := expectedMatches(normalizedWant, term)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s: SearchText(%s, %q) got=%v want=%v", phase, def.Name, term, got, want)
 				}

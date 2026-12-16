@@ -83,6 +83,9 @@ func (c *sqlConn) writeViewInTx(ctx context.Context, create *CreateViewStmt, dro
 		if err != nil {
 			return nil, err
 		}
+		if deleted {
+			c.txDDLOps = append(c.txDDLOps, txDDLOp{kind: txDDLOpDropView, table: drop.Name})
+		}
 		if !deleted && !drop.IfExists {
 			return nil, schemaErr("42P01", "view %q does not exist", drop.Name)
 		}
@@ -124,7 +127,113 @@ func (c *sqlConn) writeViewInTx(ctx context.Context, create *CreateViewStmt, dro
 	} else {
 		_, err = tx.Insert(reservedViewsCollection, id, doc)
 	}
+	if err == nil {
+		c.txDDLOps = append(c.txDDLOps, txDDLOp{kind: txDDLOpCreateView, table: name})
+	}
 	return driver.RowsAffected(0), err
+}
+
+// Runtime NULL values lose their cast target. Resolve known argument types
+// from the original call, including typed NULL, before applying strictness.
+func checkViewSignature(args []Expr) error {
+	var types [2]string
+	for i, arg := range args {
+		switch x := arg.(type) {
+		case *CastExpr:
+			t, err := normalizeCastTargetType(x.TargetType)
+			if err != nil {
+				return err
+			}
+			if isTextOrVarcharNormTarget(t) || strings.HasPrefix(t, "CHAR(") {
+				t = "TEXT"
+			}
+			types[i] = t
+		case *LiteralExpr:
+			switch x.Val.Kind {
+			case query.KindInt64, query.KindUint64:
+				types[i] = "INT4"
+			case query.KindBool:
+				types[i] = "BOOL"
+			}
+		}
+	}
+	switch types[0] {
+	case "", "OID", "REGCLASS", "INT2", "INT4", "INT64", "TEXT":
+	default:
+		return schemaErr("42883", "pg_get_viewdef has no overload for %s", types[0])
+	}
+	switch types[1] {
+	case "", "BOOL":
+		return nil
+	case "INT2", "INT4":
+		if types[0] != "TEXT" {
+			return nil // OID wrap width is handled at evaluation.
+		}
+	}
+	return schemaErr("42883", "pg_get_viewdef(%s,%s) does not exist", types[0], types[1])
+}
+
+func viewNameParts(rel string) ([]string, error) {
+	lexer := NewLexer(rel)
+	var parts []string
+	for {
+		t := lexer.Next()
+		switch {
+		case t.Kind == TokQuotedIdent && t.Quote == '"' && t.Raw != "":
+			parts = append(parts, unescapeSQLQuote(t.Raw, t.Quote))
+		case t.Raw != "" && t.Kind != TokError && isIdentStart(t.Raw[0]) && t.Quote == 0:
+			parts = append(parts, strings.ToLower(t.Raw))
+		default:
+			return nil, schemaErr("42602", "invalid relation name")
+		}
+		switch lexer.Next().Kind {
+		case TokEOF:
+			return parts, nil
+		case TokDot:
+			if len(parts) == 2 {
+				return nil, schemaErr("0A000", "cross-database relation names are unsupported")
+			}
+		default:
+			return nil, schemaErr("42602", "invalid relation name")
+		}
+	}
+}
+
+// Include staged tables when resolving names and deciding whether the
+// deparsed source needs a schema qualifier.
+func visibleViewRelation(ctx context.Context, mgr *collections.CollectionManager, path []string, rel string) (string, bool, error) {
+	tx := viewTx(ctx, mgr)
+	if tx == nil && !strings.Contains(rel, ".") {
+		name, found := resolveExistingRelation(ctx, mgr, path, rel)
+		return name, found, nil
+	}
+	if normalizeVirtualCatalogName(rel) != "" {
+		return rel, true, nil
+	}
+	for _, raw := range path {
+		schema := expandSearchPathEntry(raw)
+		if schema == "" || schema == "pg_catalog" {
+			continue
+		}
+		name := rel
+		if schema != "public" {
+			name = schema + "." + rel
+		}
+		if tx != nil {
+			ok, err := tx.CollectionExistsInTx(name)
+			if ok || err != nil {
+				return name, ok, err
+			}
+		} else if _, err := mgr.OpenCollection(name); err == nil {
+			return name, true, nil
+		} else if !errors.Is(err, collections.ErrCollectionNotFound) {
+			return "", false, err
+		}
+		if data, err := readViewRecord(ctx, mgr, name); len(data) > 0 || err != nil {
+			return name, len(data) > 0, err
+		}
+	}
+	return rel, false, nil
 }
 
 func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
@@ -152,16 +261,9 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 	var name string
 	if args[0].Kind == query.KindString {
 		rel := strings.TrimSpace(args[0].AsString())
-		parts := strings.Split(rel, ".")
-		if len(parts) > 2 {
-			return query.Value{}, schemaErr("0A000", "cross-database relation names are unsupported")
-		}
-		for i, p := range parts {
-			if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
-				parts[i] = strings.ReplaceAll(p[1:len(p)-1], `""`, `"`)
-			} else {
-				parts[i] = strings.ToLower(p)
-			}
+		parts, err := viewNameParts(rel)
+		if err != nil {
+			return query.Value{}, err
 		}
 		var found bool
 		if len(parts) == 2 {
@@ -171,7 +273,10 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 			}
 			found = true
 		} else {
-			name, found = resolveExistingRelation(ctx, mgr, path, parts[0])
+			name, found, err = visibleViewRelation(ctx, mgr, path, parts[0])
+			if err != nil {
+				return query.Value{}, err
+			}
 		}
 		if !found {
 			return query.Value{}, schemaErr("42P01", "relation %q does not exist", rel)
@@ -204,7 +309,15 @@ func pgViewDef(ctx context.Context, args []query.Value) (query.Value, error) {
 		if normalizeVirtualCatalogName(name) != "" {
 			return query.NullValue(), nil
 		}
-		if _, err := mgr.OpenCollection(name); err == nil {
+		if tx := viewTx(ctx, mgr); tx != nil {
+			exists, err := tx.CollectionExistsInTx(name)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if exists {
+				return query.NullValue(), nil
+			}
+		} else if _, err := mgr.OpenCollection(name); err == nil {
 			return query.NullValue(), nil
 		} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 			return query.Value{}, err
@@ -223,8 +336,33 @@ func viewIdent(s string) string {
 			break
 		}
 	}
+	// PostgreSQL REL_17_12 src/include/parser/kwlist.h. quote_identifier
+	// quotes every keyword category except UNRESERVED_KEYWORD.
 	switch s {
-	case "select", "from", "where", "group", "by", "order", "table", "as", "null", "true", "false", "user", "limit", "default", "join", "with", "distinct":
+	case "all", "analyse", "analyze", "and", "any", "array", "as",
+		"asc", "asymmetric", "authorization", "between", "bigint", "binary", "bit",
+		"boolean", "both", "case", "cast", "char", "character", "check",
+		"coalesce", "collate", "collation", "column", "concurrently", "constraint", "create",
+		"cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+		"current_user", "dec", "decimal", "default", "deferrable", "desc", "distinct",
+		"do", "else", "end", "except", "exists", "extract", "false",
+		"fetch", "float", "for", "foreign", "freeze", "from", "full",
+		"grant", "greatest", "group", "grouping", "having", "ilike", "in",
+		"initially", "inner", "inout", "int", "integer", "intersect", "interval",
+		"into", "is", "isnull", "join", "json", "json_array", "json_arrayagg",
+		"json_exists", "json_object", "json_objectagg", "json_query", "json_scalar", "json_serialize", "json_table",
+		"json_value", "lateral", "leading", "least", "left", "like", "limit",
+		"localtime", "localtimestamp", "merge_action", "national", "natural", "nchar", "none",
+		"normalize", "not", "notnull", "null", "nullif", "numeric", "offset",
+		"on", "only", "or", "order", "out", "outer", "overlaps",
+		"overlay", "placing", "position", "precision", "primary", "real", "references",
+		"returning", "right", "row", "select", "session_user", "setof", "similar",
+		"smallint", "some", "substring", "symmetric", "system_user", "table", "tablesample",
+		"then", "time", "timestamp", "to", "trailing", "treat", "trim",
+		"true", "union", "unique", "user", "using", "values", "varchar",
+		"variadic", "verbose", "when", "where", "window", "with", "xmlattributes",
+		"xmlconcat", "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
+		"xmlroot", "xmlserialize", "xmltable":
 		ok = false
 	}
 	if ok {
@@ -233,10 +371,10 @@ func viewIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
-func viewExpr(e Expr) (string, error) {
+func viewExpr(e Expr, source string) (string, error) {
 	switch x := e.(type) {
 	case *IdentExpr:
-		if len(x.Parts) > 0 {
+		if len(x.Parts) == 1 || (len(x.Parts) == 2 && x.Parts[0] == source) {
 			return viewIdent(x.Parts[len(x.Parts)-1]), nil
 		}
 	case *LiteralExpr:
@@ -271,11 +409,11 @@ func viewExpr(e Expr) (string, error) {
 		if _, nested := x.Right.(*BinaryExpr); nested {
 			return "", schemaErr("0A000", "nested view predicate")
 		}
-		l, err := viewExpr(x.Left)
+		l, err := viewExpr(x.Left, source)
 		if err != nil {
 			return "", err
 		}
-		r, err := viewExpr(x.Right)
+		r, err := viewExpr(x.Right, source)
 		if err != nil {
 			return "", err
 		}
@@ -299,14 +437,23 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 		if item.Star {
 			// Only declared columns belong in the SQL projection. pg_attribute
 			// also exposes an implicit document key on some tables.
-			col, err := mgr.OpenCollection(s.From.Name)
+			var meta collections.CollectionMeta
+			var err error
+			if tx := viewTx(ctx, mgr); tx != nil {
+				meta, err = tx.Meta(s.From.Name)
+			} else {
+				var col *collections.Collection
+				col, err = mgr.OpenCollection(s.From.Name)
+				if err == nil {
+					meta = col.Meta()
+				}
+			}
 			if errors.Is(err, collections.ErrCollectionNotFound) {
 				return "", schemaErr("0A000", "view star requires a stored table")
 			}
 			if err != nil {
 				return "", err
 			}
-			meta := col.Meta()
 			if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns == nil {
 				return "", schemaErr("0A000", "view star requires a declared schema")
 			}
@@ -319,7 +466,7 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 			}
 			continue
 		}
-		v, err := viewExpr(item.Expr)
+		v, err := viewExpr(item.Expr, source)
 		if err != nil {
 			return "", err
 		}
@@ -339,7 +486,10 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 	sql := " SELECT " + strings.Join(items, ",\n    ")
 	if full := s.From.Name; full != "" {
 		schema, rel := splitCatalogRelationName(full)
-		visible, found := resolveExistingRelation(ctx, mgr, path, rel)
+		visible, found, err := visibleViewRelation(ctx, mgr, path, rel)
+		if err != nil {
+			return "", err
+		}
 		name := viewIdent(rel)
 		if !found || visible != full {
 			name = viewIdent(schema) + "." + name
@@ -347,7 +497,7 @@ func renderView(ctx context.Context, mgr *collections.CollectionManager, path []
 		sql += "\n   FROM " + name
 	}
 	if s.Where != nil {
-		w, err := viewExpr(s.Where)
+		w, err := viewExpr(s.Where, source)
 		if err != nil {
 			return "", err
 		}

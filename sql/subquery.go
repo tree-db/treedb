@@ -5977,7 +5977,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			catalogCtx = tbl.catalogCtx
 			sessionLookup = tbl.sessionLookup
 		}
-		if qe, ok, err := lowerPGCatalogFunc(n.Name, args, sessionLookup, catalogCtx); ok {
+		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx); ok {
 			return qe, err
 		}
 		return query.Call(n.Name, args...), nil

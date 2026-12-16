@@ -159,18 +159,18 @@ func TestPGWirePopulateRecordSearchPath(t *testing.T) {
 	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "tenant_field" || res.cols[0].OID != OIDInt4 || !reflect.DeepEqual(res.rows, want) {
 		t.Fatalf("scoped description and execution disagree: error %v, columns %+v, rows %v", res.err, res.cols, res.rows)
 	}
-	res = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public.scoped_shape, '{"public_field":"explicit"}')`)
-	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "public_field" || res.cols[0].OID != OIDText || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte("explicit")}}) {
+	simple := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public.scoped_shape, '{"public_field":"explicit"}')`)
+	if simple.err != nil || len(simple.cols) != 1 || simple.cols[0].Name != "public_field" || simple.cols[0].OID != OIDText || !reflect.DeepEqual(simple.rows, [][][]byte{{[]byte("explicit")}}) {
 		t.Fatalf("explicit public type failed: %+v", res)
 	}
-	if res := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public_only_shape, '{}')`); res.err == nil || res.err.Code != "42704" {
+	if res := client.simpleQuery(`SELECT * FROM json_populate_record(NULL::public_only_shape, '{}')`); simple.err == nil || simple.err.Code != "42704" {
 		t.Fatalf("excluded public type should be absent: %+v", res)
 	}
-	if res := client.simpleQuery(`ROLLBACK`); res.err != nil {
-		t.Fatal(res.err)
+	if res := client.simpleQuery(`ROLLBACK`); simple.err != nil {
+		t.Fatal(simple.err)
 	}
-	res = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::scoped_shape, '{"public_field":"restored"}')`)
-	if res.err != nil || len(res.cols) != 1 || res.cols[0].Name != "public_field" || !reflect.DeepEqual(res.rows, [][][]byte{{[]byte("restored")}}) {
+	simple = client.simpleQuery(`SELECT * FROM json_populate_record(NULL::scoped_shape, '{"public_field":"restored"}')`)
+	if simple.err != nil || len(simple.cols) != 1 || simple.cols[0].Name != "public_field" || !reflect.DeepEqual(simple.rows, [][][]byte{{[]byte("restored")}}) {
 		t.Fatalf("restored search path failed: %+v", res)
 	}
 }

@@ -1026,3 +1026,40 @@ func TestPGWire_PG17_ConcurrentDDLRefresh(t *testing.T) {
 	mustExecErrCode(t, a, "COMMIT", "40001", 'I')
 	mustExecOK(t, b, "SELECT b FROM rc_meta", 'I')
 }
+
+func TestPGWire_PG17_ImplicitIsolationAfterDML(t *testing.T) {
+	for _, stmt := range []string{
+		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"SET transaction_isolation = 'repeatable read'",
+		"SET LOCAL transaction_isolation = 'serializable'",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			mustExecOK(t, c, "CREATE TABLE pipe_iso (id bigint PRIMARY KEY)", 'I')
+			c.writeParse("ins", "INSERT INTO pipe_iso (id) VALUES (1)", nil)
+			c.writeBind("", "ins", nil, nil, nil)
+			c.writeExecute("", 0)
+			c.writeParse("iso", stmt, nil)
+			c.writeBind("", "iso", nil, nil, nil)
+			c.writeExecute("", 0)
+			c.writeSync()
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			expectCommandComplete(t, c, "INSERT 0 1")
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			typ, payload, err := c.readMsg()
+			if err != nil || typ != respError {
+				t.Fatalf("expected ErrorResponse, got %q %v", typ, err)
+			}
+			if pe := parseErrorPayload(payload); pe.Code != "25001" {
+				t.Fatalf("expected late transaction change, got %v", pe)
+			}
+			expectReady(t, c, 'I')
+			mustScalarEq(t, c, "SELECT count(*) FROM pipe_iso", "0")
+			mustScalarEq(t, c, "SHOW transaction_isolation", "read committed")
+		})
+	}
+}

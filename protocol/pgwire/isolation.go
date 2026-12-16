@@ -90,6 +90,11 @@ func isolationName(level stdsql.IsolationLevel) string {
 }
 
 func (c *connHandler) setCurrentOptions(opts *stdsql.TxOptions, tag string) error {
+	// A pipelined write starts an implicit transaction before Sync. It has
+	// already executed a statement, even though the explicit tx is nil.
+	if c.implicitTx != nil {
+		return &PGError{Code: SQLStateActiveSQLTransaction, Message: "SET TRANSACTION must be called before any query"}
+	}
 	if c.tx == nil {
 		// Outside BEGIN PostgreSQL emits a warning and preserves session settings.
 		return c.wc.writeCommandComplete(tag)

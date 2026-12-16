@@ -134,6 +134,7 @@ func TestCurrentTimestampScopeAndReturning(t *testing.T) {
 		`ALTER TABLE stamp_scope ADD COLUMN added timestamp(0) without time zone`,
 		`ALTER TABLE stamp_scope ADD COLUMN changed timestamp`,
 		`ALTER TABLE stamp_scope ALTER COLUMN changed TYPE timestamp(4)`,
+		`CREATE TABLE stamp_scope_copy (LIKE stamp_scope)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatalf("%s: %v", ddl, err)
@@ -146,15 +147,19 @@ func TestCurrentTimestampScopeAndReturning(t *testing.T) {
 		`INSERT INTO stamp_scope (id, precise) VALUES (1,CURRENT_TIMESTAMP)`,
 		`INSERT INTO stamp_scope (id, added) VALUES (1,CURRENT_TIMESTAMP)`,
 		`INSERT INTO stamp_scope (id, changed) VALUES (1,CURRENT_TIMESTAMP)`,
+		`INSERT INTO stamp_scope_copy (id, precise) VALUES (1,CURRENT_TIMESTAMP)`,
 		`INSERT INTO stamp_scope (id, zone) VALUES (1,CURRENT_TIMESTAMP)`,
 		`INSERT INTO stamp_scope (id, text_value) VALUES (1,CURRENT_TIMESTAMP)`,
 		`INSERT INTO stamp_scope (id, plain) VALUES (1,CURRENT_TIMESTAMP(3))`,
 		`INSERT INTO stamp_scope (id, plain) VALUES (1,CURRENT_TIMESTAMP::timestamp)`,
-		`INSERT INTO stamp_scope (id, plain) SELECT 1,CURRENT_TIMESTAMP`,
 	} {
 		if _, err := db.Exec(insert); err == nil {
 			t.Fatalf("accepted unsupported case: %s", insert)
 		}
+	}
+	var selected stdsql.NullString
+	if err := db.QueryRow(`INSERT INTO stamp_scope (id, plain) SELECT -1,CURRENT_TIMESTAMP RETURNING plain`).Scan(&selected); err != nil || selected.Valid {
+		t.Fatalf("INSERT ... SELECT yielded %+v, err %v, want existing NULL result", selected, err)
 	}
 
 	before := time.Now().UTC()
@@ -182,6 +187,27 @@ func TestCurrentTimestampScopeAndReturning(t *testing.T) {
 		t.Fatalf("RETURNING rows = %d, err %v", count, err)
 	}
 	verifyCurrentTimestampWindow(t, first, before, time.Now().UTC())
+}
+
+func TestCurrentTimestampTypmodRetainsCompositeValidation(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE stamp_composite (precise timestamp(3), wide timestamp(7))`); err != nil {
+		t.Fatal(err)
+	}
+	stmt := `SELECT precise, wide FROM json_populate_record(ROW('2026-01-02 03:04:05.123456', '2026-01-02 03:04:05.654321')::stamp_composite, '{}')`
+	var precise, wide string
+	if err := db.QueryRow(stmt).Scan(&precise, &wide); err != nil || precise != "2026-01-02 03:04:05.123456" || wide != "2026-01-02 03:04:05.654321" {
+		t.Fatalf("composite fields = %q, %q (%v), want existing timestamp text", precise, wide, err)
+	}
+	stmt = `SELECT precise FROM json_populate_record(ROW('oops', NULL)::stamp_composite, '{}')`
+	err := db.QueryRow(stmt).Scan(&precise)
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) || state.SQLState() != "22007" {
+		t.Fatalf("invalid composite timestamp: got %v, want SQLSTATE 22007", err)
+	}
 }
 
 func verifyCurrentTimestampWindow(t *testing.T, stamp string, lo, hi time.Time) {

@@ -1343,7 +1343,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		if hasPreFilterGranule && !opts.IncludeDocIDs && cacheable && len(preNames) > 0 {
 			preFilterGranuleFn := opts.PreFilterGranule
 			if usedLazy && pview.sectionScoped && lc != nil {
-				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, part, lc, preNames, skipPre); err != nil {
+				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
@@ -1361,7 +1361,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 							}
 						}
 						if len(payloadNames) > 0 {
-							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, part, lc, payloadNames, skipPayload); vErr != nil {
+							if vErr := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); vErr != nil {
 								return false, fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, vErr)
 							}
 						}
@@ -1516,7 +1516,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 			if len(preNames) > 0 {
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, part, lc, preNames, skipPre); err != nil {
+					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, preNames, skipPre); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan prefilter verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
@@ -1655,7 +1655,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 			if len(payloadNames) > 0 {
 				if usedLazy && pview.sectionScoped && lc != nil {
-					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, part, lc, payloadNames, skipPayload); err != nil {
+					if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, payloadNames, skipPayload); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan payload verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return false
 					}
@@ -1725,7 +1725,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			}
 		} else {
 			if usedLazy && pview.sectionScoped && lc != nil && len(resolvedNames) > 0 {
-				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, part, lc, resolvedNames, skipResolved); err != nil {
+				if err := verifyColumnPartProjectedColumnSections(&ws.rc, task.typedRef.Ref, pview, parsed.image, part, lc, resolvedNames, skipResolved); err != nil {
 					setErr(fmt.Errorf("collections: columnar scan verify generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return false
 				}
@@ -2912,7 +2912,7 @@ func populateAndOrderProjectedPartTasksByZone(
 					lazyHeaderImg = hdrImg
 					hasLazyHeaderImg = true
 					var metaErr error
-					lc, metaErr = verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, isString && nullable, headerCacheable)
+					lc, metaErr = verifyColumnPartMetadataSections(rc, ref, pview, hdrImg, true, headerCacheable)
 					if metaErr != nil {
 						return rawScratch, fmt.Errorf("collections: columnar zone stats verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, metaErr)
 					}
@@ -2994,9 +2994,6 @@ func populateAndOrderProjectedPartTasksByZone(
 				}
 
 				if !nullable {
-					if usedLazy && pview.sectionScoped && lc != nil {
-						columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-					}
 					if image.Rows == 0 {
 						applyPartTaskZoneSummary(&tasks[taskIdx], projectedPartZoneSummary{
 							isString: true,
@@ -3063,15 +3060,9 @@ func populateAndOrderProjectedPartTasksByZone(
 						image = snap.imageHeader
 						image.Bytes = raw
 						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[taskIdx], snap.imageHeader, snap.partStats, colName) {
-							if usedLazy && pview.sectionScoped && lc != nil {
-								columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-							}
 							return rawScratch, nil
 						}
 						if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit && !s.isString {
-							if usedLazy && pview.sectionScoped && lc != nil {
-								columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-							}
 							applyPartTaskZoneSummary(&tasks[taskIdx], s)
 							return rawScratch, nil
 						}
@@ -3104,9 +3095,6 @@ func populateAndOrderProjectedPartTasksByZone(
 						return rawScratch, fmt.Errorf("collections: columnar zone stats header mismatch generation=%d part_id=%d", ref.Generation, ref.PartID)
 					}
 					if applyPartTaskZoneStats(&tasks[taskIdx], image, partStats, colName) {
-						if usedLazy && pview.sectionScoped && lc != nil {
-							columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-						}
 						return rawScratch, nil
 					}
 				}
@@ -3115,12 +3103,6 @@ func populateAndOrderProjectedPartTasksByZone(
 			// Fallback for nullable integer columns whose min/max, NullCount,
 			// and DefaultCount (missing rows) live in block granule headers
 			// rather than ColumnStats.Int64.
-			if usedLazy && pview.sectionScoped && lc != nil {
-				if err := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.descriptor); err != nil {
-					return rawScratch, fmt.Errorf("collections: columnar zone map verify generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
-				}
-				columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
-			}
 			var (
 				cp    *typedcolumn.ColumnPart
 				cpErr error

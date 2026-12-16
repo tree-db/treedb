@@ -650,7 +650,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 						lazyHeaderImg = hdrImg
 						hasLazyHeaderImg = true
 						var metaErr error
-						lc, metaErr = verifyColumnPartMetadataSections(&rc, ref, pview, hdrImg, false, hasHeaderKey)
+						lc, metaErr = verifyColumnPartMetadataSections(&rc, ref, pview, hdrImg, true, hasHeaderKey)
 						if metaErr != nil {
 							setErr(metaErr)
 							return
@@ -765,9 +765,6 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					}
 					rowCount = image.Rows
 					haveRowCount = true
-				}
-				if usedLazy && pview.sectionScoped && lc != nil {
-					columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
 				}
 			}
 
@@ -3141,7 +3138,6 @@ const (
 	columnPartLayoutContractMaxStringBytes = 1 << 20
 	columnPartLayoutContractDictFlag       = uint32(1 << 4)
 	columnPartLayoutContractValidFlagsMask = uint32(0xff)
-	columnPartLazyDictFullCRCCapBytes      = 256 << 10
 )
 
 type columnPartColumnLayoutChecksums struct {
@@ -3423,6 +3419,15 @@ func findColumnPartImageSection(image typedcolumn.ColumnPartImage, kind typedcol
 	return typedcolumn.ColumnPartImageSection{}, false
 }
 
+func findColumnPartImageColumnSection(image typedcolumn.ColumnPartImage, kind typedcolumn.ColumnPartImageSectionKind, colName string) (typedcolumn.ColumnPartImageSection, bool) {
+	for _, s := range image.Sections {
+		if s.Kind == kind && s.Column == colName {
+			return s, true
+		}
+	}
+	return typedcolumn.ColumnPartImageSection{}, false
+}
+
 // verifyColumnPartMetadataSections validates a cold demand-paged part's
 // manifest against its writer-certified layout contract and (when
 // verifyDescriptor is true) verifies the descriptor section CRC32 without
@@ -3486,14 +3491,14 @@ func verifyColumnPartMetadataSections(
 				descSec.Offset, descSec.Length, parsedLC.descriptor.Offset, parsedLC.descriptor.Length)
 		}
 		lc = parsedLC
-		if hasHK {
-			lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
-		}
 	}
 
 	if verifyDescriptor {
 		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "descriptor", lc.descriptor); err != nil {
 			return nil, err
+		}
+		if hasHK {
+			lc = globalColumnPartHeaderCache.putLayoutChecksums(hk, lc)
 		}
 		columnAssetVerifiedSectionCacheStore(rc.rootDir, ref, pview.fileIdentity, columnAssetVerifiedPartMetaSentinelOffset, 0, 0)
 	}
@@ -3504,6 +3509,7 @@ func verifyColumnPartProjectedColumnSections(
 	rc *columnPhysicalAssetReadCache,
 	ref ColumnAssetRef,
 	pview columnPhysicalAssetProjectedView,
+	image typedcolumn.ColumnPartImage,
 	part *typedColumnAdapterPart,
 	lc *columnPartLayoutChecksums,
 	colNames []string,
@@ -3527,6 +3533,22 @@ func verifyColumnPartProjectedColumnSections(
 			return fmt.Errorf("collections: column physical asset column %q missing from layout contract", physName)
 		}
 		if colLC.hasOffsetsVal {
+			offsetsSec, okOff := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnOffsets, physName)
+			if !okOff {
+				return fmt.Errorf("collections: column physical asset column %q missing manifest offsets section", physName)
+			}
+			if offsetsSec.Offset != colLC.offsets.Offset || offsetsSec.Length != colLC.offsets.Length {
+				return fmt.Errorf("collections: column physical asset column %q offsets section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+					physName, offsetsSec.Offset, offsetsSec.Length, colLC.offsets.Offset, colLC.offsets.Length)
+			}
+			valuesSec, okVal := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnValues, physName)
+			if !okVal {
+				return fmt.Errorf("collections: column physical asset column %q missing manifest values section", physName)
+			}
+			if valuesSec.Offset != colLC.values.Offset || valuesSec.Length != colLC.values.Length {
+				return fmt.Errorf("collections: column physical asset column %q values section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+					physName, valuesSec.Offset, valuesSec.Length, colLC.values.Offset, colLC.values.Length)
+			}
 			if err := verifyColumnPartSectionChecksum(rc, ref, pview, "column "+physName+" offsets", colLC.offsets); err != nil {
 				return err
 			}
@@ -3534,6 +3556,14 @@ func verifyColumnPartProjectedColumnSections(
 				return err
 			}
 			continue
+		}
+		colSec, okSec := findColumnPartImageColumnSection(image, typedcolumn.ColumnPartImageSectionColumnData, physName)
+		if !okSec {
+			return fmt.Errorf("collections: column physical asset column %q missing manifest data section", physName)
+		}
+		if colSec.Offset != colLC.section.Offset || colSec.Length != colLC.section.Length {
+			return fmt.Errorf("collections: column physical asset column %q section bounds=(%d,%d) do not match layout contract=(%d,%d)",
+				physName, colSec.Offset, colSec.Length, colLC.section.Offset, colLC.section.Length)
 		}
 		if err := verifyColumnPartSectionChecksum(rc, ref, pview, "column "+physName, colLC.section); err != nil {
 			return err
@@ -3556,20 +3586,6 @@ func verifyColumnPartDictionarySectionForContract(
 	if dictContract.Offset != dictSec.Offset || dictContract.Length != dictSec.Length {
 		return fmt.Errorf("collections: column physical asset dictionaries section bounds=(%d,%d) do not match layout contract=(%d,%d)",
 			dictSec.Offset, dictSec.Length, dictContract.Offset, dictContract.Length)
-	}
-	// Large v2 per-column indexed dictionary sections pack unrelated string
-	// columns into one section; avoid faulting unrelated columns on narrow scans
-	// while still strictly verifying compact or v1 dictionary sections.
-	if dictSec.Length > columnPartLazyDictFullCRCCapBytes &&
-		dictSec.Compression == typedcolumn.CompressionNone &&
-		dictSec.Encoding == typedcolumn.EncodingDictionaryDense &&
-		dictSec.Offset >= 0 && dictSec.Length >= 12 &&
-		dictSec.Offset+12 <= len(pview.raw) {
-		hdr := pview.raw[dictSec.Offset : dictSec.Offset+12]
-		if binary.LittleEndian.Uint32(hdr[0:4]) == columnMetaDictDenseMagic &&
-			binary.LittleEndian.Uint16(hdr[4:6]) == columnMetaDictIndexedVersion {
-			return nil
-		}
 	}
 	return verifyColumnPartSectionChecksum(rc, ref, pview, "dictionaries", dictContract)
 }

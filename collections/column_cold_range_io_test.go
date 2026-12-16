@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -98,7 +99,7 @@ func buildColdRangeIOWideCollectionInDir(tb testing.TB, dir string, numParts, ro
 				switch i % 3 {
 				case 0:
 					// High-entropy values so column payloads stay substantial after compression.
-					x := uint64(p*1_000_003+r*9176+i*2654435761) * 0x9e3779b97f4a7c15
+					x := (uint64(p)*1_000_003 + uint64(r)*9176 + uint64(i)*2654435761) * 0x9e3779b97f4a7c15
 					row[name] = int64(x ^ (x >> 31))
 				case 1:
 					row[name] = fmt.Sprintf("https://cdn.example.invalid/col_%03d/part_%02d/item_%06d/payload_%x", i, p, r%2048, (r*31+i*17)%65536)
@@ -580,9 +581,6 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 		if !ok || dictSec.Length == 0 {
 			t.Fatalf("missing dictionaries section")
 		}
-		if dictSec.Length > columnPartLazyDictFullCRCCapBytes {
-			t.Fatalf("expected compact dict section for test fixture, got %d bytes", dictSec.Length)
-		}
 		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(dictSec.Offset+dictSec.Length/2))
 		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
 
@@ -591,6 +589,239 @@ func TestColdProjectedScanCorruptionFailClosed(t *testing.T) {
 		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
 		if err == nil || !strings.Contains(err.Error(), "checksum") {
 			t.Fatalf("CachedVerify corrupt compact dict err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("corrupt_large_indexed_v2_dictionary_section", func(t *testing.T) {
+		// Build a part with an indexed-v2 dictionary section > 256 KiB and verify
+		// that flipping a byte in the dictionary payload fails closed with checksum.
+		d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupErr()
+		}()
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat: DocumentFormatJSON,
+			Columns: []ColumnStoreColumn{
+				{Name: "s_a", Path: "s_a", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				{Name: "s_b", Path: "s_b", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "large_v2_dict", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("large_v2_dict")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		const nRows = 4096
+		ids := make([][]byte, nRows)
+		docs := make([][]byte, nRows)
+		for r := 0; r < nRows; r++ {
+			h1 := (uint64(r)*0x9e3779b97f4a7c15 + 1) ^ (uint64(r) >> 3)
+			h2 := (uint64(r)*0xbf58476d1ce4e5b9 + 7) ^ (uint64(r) << 5)
+			h3 := (uint64(r)*0x94d049bb133111eb + 13) ^ (h1 >> 17)
+			h4 := (uint64(r)*0x2545f4914f6cdd1d + 29) ^ (h2 >> 19)
+			sA := fmt.Sprintf("%016x%016x%016x%016x", h1, h2, h3, h4)
+			sB := fmt.Sprintf("%016x%016x%016x%016x", h4, h3, h2, h1)
+			raw, err := json.Marshal(map[string]any{"s_a": sA, "s_b": sB})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ids[r] = []byte(fmt.Sprintf("r%06d", r))
+			docs[r] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		ref := view.TypedColumnPartRefs[0].Ref
+		closeView()
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			t.Fatalf("read part: %v", err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		dictSec, ok := findColumnPartImageSection(img, typedcolumn.ColumnPartImageSectionDictionaries)
+		if !ok || dictSec.Length <= 256<<10 {
+			t.Fatalf("expected indexed-v2 dictionaries section > 256 KiB, got ok=%v len=%d", ok, dictSec.Length)
+		}
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, int64(dictSec.Offset+dictSec.Length-1))
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"s_a"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("CachedVerify corrupt large indexed-v2 dict err=%v want checksum failure", err)
+		}
+	})
+
+	t.Run("corrupt_manifest_swapped_column_names", func(t *testing.T) {
+		// Build two equal-length, same-encoding columns ("col_a" and "col_b") so
+		// swapping their names in the manifest leaves descriptor/layout-contract
+		// CRCs and block lengths valid, and assert our manifest-binding check rejects it!
+		d, cleanupErr, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		defer func() {
+			_ = globalColumnAssetMmapPool.InvalidateRoot(d.ColumnAssetRootDir())
+			if bc := activeColumnBlockCache(); bc != nil {
+				bc.InvalidateRoot(d.ColumnAssetRootDir())
+			}
+			_ = cleanupErr()
+		}()
+		mgr := NewCollectionManager(d)
+		colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+			DocumentFormat: DocumentFormatJSON,
+			Columns: []ColumnStoreColumn{
+				{Name: "col_a", Path: "col_a", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "col_b", Path: "col_b", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			},
+			RetainedPayload:     ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "swap_manifest", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("swap_manifest")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		const nRows = 256
+		ids := make([][]byte, nRows)
+		docs := make([][]byte, nRows)
+		for r := 0; r < nRows; r++ {
+			raw, err := json.Marshal(map[string]any{"col_a": int64(1000 + r), "col_b": int64(2000 + r)})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			ids[r] = []byte(fmt.Sprintf("r%04d", r))
+			docs[r] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+		if err != nil {
+			t.Fatalf("prepare view: %v", err)
+		}
+		ref := view.TypedColumnPartRefs[0].Ref
+		closeView()
+		raw, err := readColumnPhysicalAssetFromManagerIntoWithIntegrity(d.ColumnAssetRootDir(), ref, nil, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			t.Fatalf("read part: %v", err)
+		}
+		img, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			t.Fatalf("ParseColumnPartImage: %v", err)
+		}
+		secA, okA := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "col_a")
+		secB, okB := findColumnPartImageColumnSection(img, typedcolumn.ColumnPartImageSectionColumnData, "col_b")
+		if !okA || !okB || secA.Length != secB.Length || secA.Encoding != secB.Encoding {
+			t.Fatalf("expected equal-length same-encoding col_a/col_b: a=(%v,%d,%v) b=(%v,%d,%v)", okA, secA.Length, secA.Encoding, okB, secB.Length, secB.Encoding)
+		}
+
+		assetPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+		if err != nil {
+			t.Fatalf("columnAssetSegmentPath: %v", err)
+		}
+		f, err := os.OpenFile(assetPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		manifest := make([]byte, img.ManifestBytes)
+		if _, err := f.ReadAt(manifest, ref.Offset); err != nil {
+			_ = f.Close()
+			t.Fatalf("ReadAt manifest: %v", err)
+		}
+		idxA := bytes.Index(manifest, []byte("col_a"))
+		idxB := bytes.Index(manifest, []byte("col_b"))
+		if idxA < 0 || idxB < 0 {
+			_ = f.Close()
+			t.Fatalf("expected col_a and col_b in manifest: idxA=%d idxB=%d", idxA, idxB)
+		}
+		copy(manifest[idxA:idxA+5], "col_b")
+		copy(manifest[idxB:idxB+5], "col_a")
+		if _, err := f.WriteAt(manifest, ref.Offset); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt manifest: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"col_a"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "do not match layout contract") {
+			t.Fatalf("CachedVerify swapped manifest column names err=%v want layout contract bounds mismatch", err)
+		}
+	})
+
+	t.Run("failed_descriptor_check_does_not_poison_layout_cache", func(t *testing.T) {
+		col, d, ref, img, cleanup := newFixture(t)
+		defer cleanup()
+		contractSec, err := img.LayoutContractSection()
+		if err != nil {
+			t.Fatalf("LayoutContractSection: %v", err)
+		}
+		// Descriptor CRC32 in LayoutContract sits at bytes [48:52] of the section.
+		corruptOffset := int64(contractSec.Offset + 48)
+		assetPath := corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, corruptOffset)
+		resetAllColdColumnCachesForRoot(d.ColumnAssetRootDir())
+
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"adv_engine_id"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("corrupt layout contract descriptor CRC err=%v want checksum failure", err)
+		}
+		// Ensure layoutChecksums was NOT cached in globalColumnPartHeaderCache on failure.
+		if hk, ok := columnPartHeaderCacheKeyForRef(d.ColumnAssetRootDir(), ref); ok {
+			if _, cached := globalColumnPartHeaderCache.getLayoutChecksums(hk); cached {
+				t.Fatalf("failed descriptor verification poisoned globalColumnPartHeaderCache with unverified layoutChecksums")
+			}
+		}
+
+		// Repair the byte on disk and bump mtime; subsequent scan MUST succeed!
+		corruptPartFileByteAt(t, d.ColumnAssetRootDir(), ref, corruptOffset)
+		future := time.Now().Add(2 * time.Hour).Round(0)
+		if err := os.Chtimes(assetPath, future, future); err != nil {
+			t.Fatalf("Chtimes: %v", err)
+		}
+		_, err = col.ScanProjectedColumnsParallel(ctx, []string{"adv_engine_id"}, ColumnarBatchScanOptions{
+			ReadIntegrity: ColumnAssetReadIntegrityCachedVerify,
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err != nil {
+			t.Fatalf("repaired segment scan failed unexpectedly: %v", err)
 		}
 	})
 

@@ -280,7 +280,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	verifyAlways := snap.idx.pager.VerifyOnRead()
-	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && !opts.DisableLeafSubtreeCache && !verifyAlways
+	// Only enable the bounded per-page subtree cache path when the index fits
+	// within the cache budget. On large indexes (PageCount > cache cap), the
+	// 16k-entry cache has negligible hit rate and disabling streamDirect forces
+	// single-threaded random-order leaf_vlog header reads instead of the
+	// parallel sorted-batch streamDirect scanner.
+	leafCacheEffective := !opts.DisableLeafSubtreeCache && snap.idx.pager.PageCount() <= leafSubtreeCachePagerLimit()
+	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && leafCacheEffective && !verifyAlways
 	// When no protected/explicit roots share subtrees and we are not relying on
 	// per-page subtree caching, stream outer leaves in bounded sorted batches
 	// without retaining O(internal_pages) memo/leafTotals maps.
@@ -613,9 +619,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				childStacks[depth] = children[:0]
 			} else {
+				if len(children) > 1 {
+					slices.Sort(children)
+				}
 				entry.children = append(entry.children, children...)
 				childStacks[depth] = children[:0]
-				for _, childID := range children {
+				for _, childID := range entry.children {
 					childTotals, err := walk(childID, depth+1, valueLogProjection, recordLeafFiles)
 					if err != nil {
 						return nil, err
@@ -634,7 +643,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		} else {
 			leafMemo[pageID] = entry.leafTotals
 		}
-		if collectLeafTotals && !opts.DisableLeafSubtreeCache && !verifyAlways {
+		if collectLeafTotals && leafCacheEffective && !verifyAlways {
 			db.storeLeafGenerationSubtreeStats(pageID, entry.leafTotals)
 		}
 		return entry.leafTotals, nil

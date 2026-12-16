@@ -19,6 +19,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
@@ -3927,7 +3928,12 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
 			compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
 			defer releaseRawKVDirectPayloadBuf(compScratch)
-			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadTo(compScratch, appendPayload); compressed {
+			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadWithPolicyTo(
+				compScratch,
+				appendPayload,
+				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
+				dbDurabilityToPolicy(db.durability),
+			); compressed {
 				appendPayload = compPayload
 				appendPayloadCRC = 0
 				appendHasPayloadCRC = false

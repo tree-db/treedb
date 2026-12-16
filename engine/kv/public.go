@@ -1602,12 +1602,13 @@ func applyCompressionGoalOptions(opts *Options) error {
 	}
 	durability := compressPolicyDurabilityFromOptions(opts.Durability)
 	disableGen := opts.ValueLog.Generational.Policy == ValueLogGenerationOff
-	gen0Val := compresspolicy.Resolve(compresspolicy.Intent{
+	gen0ValIntent := compresspolicy.Intent{
 		Goal:       goal,
 		Tier:       compresspolicy.TierGen0HotValue,
 		Durability: durability,
 		Override:   compresspolicy.ExplicitOverride{DisableGenerational: disableGen},
-	}, compresspolicy.StreamObservation{})
+	}
+	gen0Val := compresspolicy.Resolve(gen0ValIntent, compresspolicy.StreamObservation{})
 	gen0Leaf := compresspolicy.Resolve(compresspolicy.Intent{
 		Goal:       goal,
 		Tier:       compresspolicy.TierGen0HotLeaf,
@@ -1630,7 +1631,10 @@ func applyCompressionGoalOptions(opts *Options) error {
 		return nil
 	}
 
-	opts.ValueLog.Compression = ValueLogCompressionBlock
+	opts.ValueLog.Compression = ValueLogCompressionAuto
+	if !compresspolicy.AllowsDict(gen0ValIntent) && opts.ValueLog.DictTrain.TrainBytes == 0 {
+		opts.ValueLog.DictTrain.TrainBytes = -1
+	}
 	if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
 		opts.ValueLog.BlockCodec = valueLogBlockCodecFromPolicy(gen1.Codec)
 	} else if gen0Val.Enabled && gen0Val.Codec != valuelog.BlockCodecNone {

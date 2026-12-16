@@ -18,12 +18,12 @@ import (
 )
 
 type valueVlogCodecSummary struct {
-	files        int
-	totalBytes   int64
-	minlzFiles   int
-	zstdFiles    int
-	lz4Files     int
-	snappyFiles  int
+	files       int
+	totalBytes  int64
+	minlzFiles  int
+	zstdFiles   int
+	lz4Files    int
+	snappyFiles int
 }
 
 func scanValueVlogCodecs(t *testing.T, dir string) valueVlogCodecSummary {
@@ -168,8 +168,8 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		if !opts.ValueLog.Generational.HotBlockCodecMinLZ {
 			t.Fatalf("expected OptionsForSemantic(ProfileNoWALFast) to enable HotBlockCodecMinLZ")
 		}
-		if opts.ValueLog.Compression != ValueLogCompressionBlock || opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-			t.Fatalf("expected OptionsForSemantic to keep Block+ZSTD, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+		if opts.ValueLog.Compression != ValueLogCompressionAuto || opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
+			t.Fatalf("expected OptionsForSemantic to keep Auto+ZSTD, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
 		}
 		opts.ValueLog.PointerThreshold = 64
 		db, err := Open(opts)

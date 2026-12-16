@@ -354,15 +354,20 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts := OptionsFor(profile, dir)
 	opts.MemtableWorkload = MemtableWorkloadSemantic
 	// Semantic document/collection workloads store structured BSON/JSON
-	// payloads with repeated field names and prefixes. Use bounded Zstd block
-	// compression (no dict training overhead, ~3x-4x faster point-read decode
-	// and tighter ratio than Zstd dict on 8-16 KiB frames) as the settled
-	// codec. Tiered hot MinLZ writes (upgraded to Zstd in quiet windows and
+	// payloads with repeated field names and prefixes. Use dictionary-free
+	// ValueLogCompressionAuto with CompressionGoalAuto and Zstd as the settled
+	// target codec so the durability-aware Gen 0 auto-selector empirically
+	// competes Off vs MinLZ vs Zstd and bypasses incompressible streams cleanly.
+	// Tiered hot MinLZ writes (upgraded to Zstd in quiet windows and
 	// CompactStorageFull) are enabled by default only on ProfileNoWALFast
 	// (no fsync penalty for larger temporary MinLZ segments); fsync-backed
 	// durable/relaxed profiles keep settled Zstd by default and support opt-in
 	// via ValueLog.Generational.HotBlockCodecMinLZ=true or TREEDB_VLOG_HOT_MINLZ=1.
-	opts.ValueLog.Compression = ValueLogCompressionBlock
+	opts.ValueLog.CompressionGoal = CompressionGoalAuto
+	opts.ValueLog.Compression = ValueLogCompressionAuto
+	if opts.ValueLog.DictTrain.TrainBytes == 0 {
+		opts.ValueLog.DictTrain.TrainBytes = -1
+	}
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
@@ -506,7 +511,10 @@ func applyIndexOptimizationsProfile(opts *Options) {
 
 func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 	if opts.ValueLog.Compression == 0 {
-		opts.ValueLog.Compression = ValueLogCompressionBlock
+		opts.ValueLog.Compression = ValueLogCompressionAuto
+		if opts.ValueLog.DictTrain.TrainBytes == 0 {
+			opts.ValueLog.DictTrain.TrainBytes = -1
+		}
 	}
 	if opts.ValueLog.BlockCodec == 0 {
 		opts.ValueLog.BlockCodec = ValueLogBlockLZ4
@@ -521,7 +529,10 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 
 func applyBlockZSTDVLogCompressionProfile(opts *Options) {
 	if opts.ValueLog.Compression == 0 {
-		opts.ValueLog.Compression = ValueLogCompressionBlock
+		opts.ValueLog.Compression = ValueLogCompressionAuto
+		if opts.ValueLog.DictTrain.TrainBytes == 0 {
+			opts.ValueLog.DictTrain.TrainBytes = -1
+		}
 	}
 	if opts.ValueLog.BlockCodec == 0 {
 		opts.ValueLog.BlockCodec = ValueLogBlockZSTD

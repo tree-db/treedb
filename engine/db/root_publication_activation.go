@@ -480,7 +480,9 @@ func (db *DB) prepareRootPublicationVisibleInstallV1(
 			return nil, err
 		}
 	}
+	db.mu.RLock()
 	manifestBasis := db.leafGenerationManifest
+	db.mu.RUnlock()
 	if leafManifest != nil {
 		manifestBasis = leafManifest
 		install.leafManifest = leafManifest
@@ -506,7 +508,7 @@ func (db *DB) prepareRootPublicationVisibleInstallV1(
 		}
 	}
 	if install.leafGenerationView == nil {
-		install.leafGenerationView = db.currentLeafGenerationView()
+		install.leafGenerationView = db.leafGenerationViewForManifest(manifestBasis)
 	}
 	if db.leafPageLog != nil && len(install.post.clearLeafGenerationPendingFileIDs) == 0 {
 		install.post.drainLeafGenerationPending = true
@@ -1419,8 +1421,8 @@ func (db *DB) finalizeQueuedRootPublicationV1(
 
 		// Prepare the exact visible tuple before acceptance and the installation
 		// latch, including the filter and predicted system-root publication epoch.
-		state := install.prepareState()
 		db.mu.RLock()
+		state := install.prepareState()
 		install.preparedView = db.prepareSnapshotView(idx, state, db.valueLogManager, opts.negativeCoverage)
 		db.mu.RUnlock()
 

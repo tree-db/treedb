@@ -169,7 +169,7 @@ func TestRootDirectoryLayout(t *testing.T) {
 		}
 	}
 	slices.Sort(rootGoFiles)
-	wantGoFiles := []string{"doc.go", "treedb.go"}
+	wantGoFiles := []string{"doc.go", "example_test.go", "treedb.go"}
 	if !slices.Equal(rootGoFiles, wantGoFiles) {
 		t.Fatalf("root directory .go files = %v, want %v; place implementation and tests in engine/kv/ or internal/", rootGoFiles, wantGoFiles)
 	}

@@ -1119,3 +1119,95 @@ func TestPGWire_PG17_IsolationSessionPipeline(t *testing.T) {
 		})
 	}
 }
+
+func TestPGWire_PG17_IsolationSessionQuoted(t *testing.T) {
+	for _, key := range []string{"default_transaction_isolation", "transaction_isolation"} {
+		for _, invalid := range []string{"'default'", "''", "'\"serializable\"'", "\"default\""} {
+			t.Run(key+"/"+invalid, func(t *testing.T) {
+				env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+				c := dialPG(t, "tcp", env.addr, false)
+				defer c.close()
+				mustExecOK(t, c, "SET default_transaction_isolation='serializable'", 'I')
+				mustExecErrCode(t, c, "SET "+key+"="+invalid, "22023", 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", "serializable")
+				mustExecOK(t, c, "SET default_transaction_isolation TO DEFAULT", 'I')
+				mustScalarEq(t, c, "SHOW default_transaction_isolation", "read committed")
+			})
+		}
+	}
+}
+
+func TestPGWire_PG17_IsolationSessionSimpleCycle(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	const set = "SET default_transaction_isolation='serializable'"
+	const invalid = "SET default_transaction_isolation='invalid'"
+	const show = "SHOW default_transaction_isolation"
+	mustExecErrCode(t, c, set+"; "+invalid, "22023", 'I')
+	mustScalarEq(t, c, show, "read committed")
+	mustExecOK(t, c, set+"; ROLLBACK", 'I')
+	mustScalarEq(t, c, show, "read committed")
+	mustExecErrCode(t, c, set+"; COMMIT; RESET default_transaction_isolation; "+invalid, "22023", 'I')
+	mustScalarEq(t, c, show, "serializable")
+	mustExecOK(t, c, "RESET default_transaction_isolation; SELECT 1", 'I')
+	mustScalarEq(t, c, show, "read committed")
+}
+
+func TestPGWire_PG17_IsolationSessionStorageRetry(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	mustExecOK(t, c, "CREATE TABLE legacy_t (id TEXT PRIMARY KEY, v INT NOT NULL) ENGINE = row", 'I')
+	// Force an implicit storage attempt even when Sync is already buffered.
+	// The single-row optimization bypasses that transaction.
+	for _, q := range []string{"SET default_transaction_isolation='serializable'", "INSERT INTO legacy_t VALUES ('first', 1), ('second', 2)"} {
+		c.writeParse("", q, nil)
+		c.writeBind("", "", nil, nil, nil)
+		c.writeExecute("", 0)
+	}
+	c.writeSync()
+	for _, tag := range []string{"SET", "INSERT 0 2"} {
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		expectCommandComplete(t, c, tag)
+	}
+	expectReady(t, c, 'I')
+	mustScalarEq(t, c, "SHOW default_transaction_isolation", "serializable")
+	mustScalarEq(t, c, "SELECT count(*) FROM legacy_t", "2")
+}
+
+// A Query can arrive after Execute without an intervening Sync. PG17.12
+// commits the pending SET only when the Query itself succeeds.
+func TestPGWire_PG17_IsolationSessionMixed(t *testing.T) {
+	for _, tc := range []struct{ query, code, want string }{
+		{"SET default_transaction_isolation='invalid'", "22023", "read committed"},
+		{"ROLLBACK", "", "read committed"},
+		{"SELECT 1", "", "serializable"},
+		{"", "", "serializable"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+			c := dialPG(t, "tcp", env.addr, false)
+			defer c.close()
+			c.writeParse("", "SET default_transaction_isolation='serializable'", nil)
+			c.writeBind("", "", nil, nil, nil)
+			c.writeExecute("", 0)
+			if err := c.writeMsg(msgFlush, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			expectCommandComplete(t, c, "SET")
+			if tc.code != "" {
+				mustExecErrCode(t, c, tc.query, tc.code, 'I')
+			} else {
+				mustExecOK(t, c, tc.query, 'I')
+			}
+			mustScalarEq(t, c, "SHOW default_transaction_isolation", tc.want)
+		})
+	}
+}

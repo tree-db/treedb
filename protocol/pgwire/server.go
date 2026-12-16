@@ -963,6 +963,10 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
+	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+		c.closeAllPortals()
+		c.rollbackImplicitTx()
+	}
 	if c.txState == 'T' {
 		c.txState = 'E'
 	}
@@ -985,7 +989,15 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	if err != nil {
 		return c.failSimple(err)
 	}
+	// A simple Query can finish a pending extended cycle. Keep its
+	// settings and implicit writes provisional until this message succeeds.
+	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+		c.closeAllPortals()
+	}
 	if first == "" {
+		if err := c.commitImplicitTx(); err != nil {
+			return c.failSimple(err)
+		}
 		if err := c.wc.writeEmptyQueryResponse(); err != nil {
 			return err
 		}
@@ -994,13 +1006,6 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 		return c.wc.flush()
 	}
-	if c.implicitTx != nil || (c.tx == nil && len(c.isolation.changes) > 0) {
-		c.closeAllPortals()
-		if err := c.commitImplicitTx(); err != nil {
-			return c.failSimple(err)
-		}
-	}
-
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)
 
@@ -1017,6 +1022,9 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 	}
 
+	if err := c.commitImplicitTx(); err != nil {
+		return c.failSimple(err)
+	}
 	if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 		return err
 	}
@@ -1660,7 +1668,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		}
 		res, err := c.execPrepared(ctx, ps, p.args)
 		if err != nil && startedImplicit && (errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)) {
-			c.rollbackImplicitTx()
+			// Only the storage attempt failed. The same protocol cycle
+			// continues through the fallback and retains its SET changes.
+			c.rollbackStorageAttempt()
 			res, err = c.execPrepared(ctx, ps, p.args)
 		}
 		if err != nil {
@@ -1848,16 +1858,17 @@ func (c *connHandler) commitImplicitTx() error {
 }
 
 func (c *connHandler) rollbackImplicitTx() {
-	if c.implicitTx == nil {
-		if c.tx == nil && len(c.isolation.changes) > 0 {
-			c.finishIsolation(false)
-		}
-		return
+	if c.tx == nil {
+		c.finishIsolation(false)
 	}
-	tx := c.implicitTx
-	c.implicitTx = nil
-	c.finishIsolation(false)
-	_ = tx.Rollback()
+	c.rollbackStorageAttempt()
+}
+
+func (c *connHandler) rollbackStorageAttempt() {
+	if tx := c.implicitTx; tx != nil {
+		c.implicitTx = nil
+		_ = tx.Rollback()
+	}
 }
 
 func isDMLAST(ast tdbsql.Stmt) bool {
@@ -2614,7 +2625,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
 			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
 		}
-		if handled, err := c.handleIsolation(s, !simpleQuery); handled {
+		if handled, err := c.handleIsolation(s); handled {
 			return true, err
 		}
 		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
@@ -2665,7 +2676,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		return true, c.wc.writeCommandComplete("SHOW")
 
 	case "RESET":
-		if handled, err := c.handleIsolation(s, !simpleQuery); handled {
+		if handled, err := c.handleIsolation(s); handled {
 			return true, err
 		}
 		return true, c.wc.writeCommandComplete("RESET")
@@ -2693,7 +2704,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			}
 		}
 		if all {
-			c.setIsolationDefault(stdsql.LevelReadCommitted, false, !simpleQuery)
+			c.stageIsolationDefault(stdsql.LevelReadCommitted, false)
 		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 

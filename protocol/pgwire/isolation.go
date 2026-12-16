@@ -3,6 +3,8 @@ package pgwire
 import (
 	stdsql "database/sql"
 	"strings"
+
+	tdbsql "treedb.dev/sql"
 )
 
 // Keep the session default distinct from the level of the open transaction.
@@ -111,6 +113,8 @@ func (c *connHandler) setCurrentOptions(opts *stdsql.TxOptions, tag string) erro
 	c.tx = nil
 	tx, err := c.beginPGTx(opts)
 	if err != nil {
+		// Keep txOpts until transaction end for ROLLBACK AND CHAIN.
+		c.finishIsolation(false)
 		return err
 	}
 	c.tx = tx
@@ -118,7 +122,7 @@ func (c *connHandler) setCurrentOptions(opts *stdsql.TxOptions, tag string) erro
 	return c.wc.writeCommandComplete(tag)
 }
 
-func (c *connHandler) handleIsolation(sql string, extended bool) (bool, error) {
+func (c *connHandler) handleIsolation(sql string) (bool, error) {
 	toks, err := tokenizeSQL(sql)
 	if err != nil || len(toks) < 2 {
 		return false, nil
@@ -168,12 +172,12 @@ func (c *connHandler) handleIsolation(sql string, extended bool) (bool, error) {
 			return true, syntax
 		}
 		value := word(i + 2)
-		if value == "default" {
+		if value == "default" && toks[i+2].Kind != tdbsql.TokString && toks[i+2].Kind != tdbsql.TokQuotedIdent {
 			if key == "transaction_isolation" {
 				level = c.defaultIsolation()
 			}
 		} else {
-			switch strings.Trim(value, "'\"") {
+			switch value {
 			case "read committed":
 			case "read uncommitted":
 				level = stdsql.LevelReadUncommitted
@@ -193,17 +197,13 @@ func (c *connHandler) handleIsolation(sql string, extended bool) (bool, error) {
 		opts.Isolation = level
 		return true, c.setCurrentOptions(opts, tag)
 	}
-	c.setIsolationDefault(level, local, extended)
+	c.stageIsolationDefault(level, local)
 	return true, c.wc.writeCommandComplete(tag)
 }
 
-// Extended Execute may precede the first statement that opens a database/sql
-// transaction. Keep the setting provisional until that cycle's Sync, even
-// when there is no physical transaction to commit or roll back.
-func (c *connHandler) setIsolationDefault(level stdsql.IsolationLevel, local, extended bool) {
-	if extended || c.tx != nil || c.implicitTx != nil {
-		c.isolation.changes = append(c.isolation.changes, isolationChange{len(c.savepointNames), local, level})
-	} else if !local {
-		c.isolation.session = level
-	}
+// Settings share the SQL cycle even before the first physical transaction.
+// Successful Query completion, Sync, or an explicit COMMIT makes them durable
+// in the session. A failed cycle or explicit ROLLBACK discards them.
+func (c *connHandler) stageIsolationDefault(level stdsql.IsolationLevel, local bool) {
+	c.isolation.changes = append(c.isolation.changes, isolationChange{len(c.savepointNames), local, level})
 }

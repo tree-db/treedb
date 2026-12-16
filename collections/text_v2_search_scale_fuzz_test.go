@@ -176,6 +176,17 @@ func TestSearchTextV2_PhraseExplicitCandidateLimitFailsClosed(t *testing.T) {
 	if !errors.Is(err, ErrTextIndexUnavailable) || !resp.Stats.Truncated {
 		t.Fatalf("expected ErrTextIndexUnavailable with Truncated=true for phrase CandidateLimit=1, got err=%v stats=%+v", err, resp.Stats)
 	}
+	// Explicit CandidateLimit=1 must also fail closed BEFORE scoring/position checks
+	// when multiple docs contain both terms in non-matching order (0 phrase matches).
+	resp, err = col.SearchTextContext(context.Background(), TextSearchOptions{
+		IndexName:      "fts",
+		Phrase:         &TextSearchPhraseQuery{Query: "engine storage"},
+		TopK:           10,
+		CandidateLimit: 1,
+	})
+	if !errors.Is(err, ErrTextIndexUnavailable) || !resp.Stats.Truncated {
+		t.Fatalf("expected ErrTextIndexUnavailable with Truncated=true for non-matching phrase order with CandidateLimit=1, got err=%v stats=%+v", err, resp.Stats)
+	}
 	// Unset CandidateLimit=0 must succeed unbounded.
 	resp, err = col.SearchTextContext(context.Background(), TextSearchOptions{
 		IndexName: "fts",
@@ -191,12 +202,19 @@ func TestSearchTextContext_CancellationNonRLS(t *testing.T) {
 	_, _, col := seedHighFreqTextV2Collection(t, 200, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := col.SearchTextContext(ctx, TextSearchOptions{IndexName: "fts", Query: "the engine", TopK: 10})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled, got %v", err)
-	}
-	if errors.Is(err, ErrTextIndexUnavailable) {
-		t.Fatalf("canceled context must not be wrapped as ErrTextIndexUnavailable: %v", err)
+	for _, disableBlockMax := range []bool{false, true} {
+		_, err := col.SearchTextContext(ctx, TextSearchOptions{
+			IndexName:             "fts",
+			Query:                 "the engine",
+			TopK:                  10,
+			textV2DisableBlockMax: disableBlockMax,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("disableBlockMax=%v: expected context.Canceled, got %v", disableBlockMax, err)
+		}
+		if errors.Is(err, ErrTextIndexUnavailable) {
+			t.Fatalf("disableBlockMax=%v: canceled context must not be wrapped as ErrTextIndexUnavailable: %v", disableBlockMax, err)
+		}
 	}
 }
 

@@ -584,6 +584,9 @@ func executeTextV2SearchWithContextAtSnapshot(
 		}
 		truncated, err := scanTextV2SearchPostingBlocksTermWithCandidateFilter(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, candidateFilter, &response.Stats)
 		if err != nil {
+			if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 		if truncated {
@@ -606,7 +609,14 @@ func executeTextV2SearchWithContextAtSnapshot(
 
 	scoreStart := time.Now()
 	scored := make([]*textV2SearchCandidate, 0, len(candidates))
+	var scoreIter uint32
 	for _, candidate := range candidates {
+		if scoreIter&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return response, err
+			}
+		}
+		scoreIter++
 		norm, ok, err := cache.normEntry(snap, catalog, ctx, candidate.ordinal, &response.Stats)
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
@@ -2652,6 +2662,9 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 	var blocksSeen uint64
 	fieldCount := len(ctx.fieldNames)
 	for it.Valid() {
+		if err := ctx.reqErr(); err != nil {
+			return false, err
+		}
 		keyBytes := it.UnsafeKey()
 		if !bytes.HasPrefix(keyBytes, prefix) {
 			break
@@ -2698,7 +2711,14 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 		}
 		stats.TextPostingBlocksVisited++
 		var entry textV2PostingBlockEntry
+		var scanIter uint32
 		for scanner.remaining > 0 {
+			if scanIter&0xff == 0 {
+				if err := ctx.reqErr(); err != nil {
+					return false, err
+				}
+			}
+			scanIter++
 			if maxPostingsScanned > 0 && stats.TextPostingsScanned >= uint64(maxPostingsScanned) {
 				stats.Truncated = true
 				stats.FailClosedReason = textSearchFailClosedPostingsLimit

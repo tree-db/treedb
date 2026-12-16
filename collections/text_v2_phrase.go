@@ -178,6 +178,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 	var posValScratch []byte
 	var hasLastOrdinal bool
 	var lastOrdinal uint64
+	var phraseLiveCandidates uint64
 	retainDetail := resultMode != textSearchResultScoreOnly || response.Explain != nil
 
 	scanStart := time.Now()
@@ -254,7 +255,7 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 			snap, catalog, ctx, idx, states, canonicalStates, &cache, allowSet,
 			phraseTermIndexes, phrase.gaps, positionScratch, posBufs, posReader, &posKeyScratch, &posValScratch,
 			slop, candidateLimit, maxPostingsScanned, retainDetail, first, last, &top,
-			&hasLastOrdinal, &lastOrdinal, &response.Stats,
+			&hasLastOrdinal, &lastOrdinal, &phraseLiveCandidates, &response.Stats,
 		)
 		if err != nil {
 			if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
@@ -354,7 +355,7 @@ func visitTextV2PhraseBlockMaxOverlap(
 		snap, catalog, ctx, idx, states, canonicalStates, cache, allowSet,
 		phraseTermIndexes, phraseGaps, positionScratch, nil, nil, posKeyScratch, posValScratch,
 		slop, 0, maxPostingsScanned, retainDetail, first, last, top,
-		hasLastOrdinal, lastOrdinal, stats,
+		hasLastOrdinal, lastOrdinal, nil, stats,
 	)
 }
 
@@ -380,6 +381,7 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 	top *textV2SearchTopK,
 	hasLastOrdinal *bool,
 	lastOrdinal *uint64,
+	phraseLiveCandidates *uint64,
 	stats *TextSearchStats,
 ) (bool, bool, error) {
 	fieldCount := len(ctx.fieldNames)
@@ -470,8 +472,18 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 				if *hasLastOrdinal && target <= *lastOrdinal {
 					return false, false, errMalformedTextStorage("duplicate or non-monotonic text-v2 phrase candidate ordinal %d after %d", target, *lastOrdinal)
 				}
+				if candidateLimit > 0 && phraseLiveCandidates != nil && *phraseLiveCandidates >= uint64(candidateLimit) {
+					if stats != nil {
+						stats.Truncated = true
+						stats.FailClosedReason = textSearchFailClosedCandidateLimit
+					}
+					return true, false, nil
+				}
 				*hasLastOrdinal = true
 				*lastOrdinal = target
+				if phraseLiveCandidates != nil {
+					*phraseLiveCandidates++
+				}
 
 				score, err := scoreTextV2ANDBlockMaxCandidate(canonicalStates, ctx, norm)
 				if err != nil {
@@ -529,11 +541,6 @@ func visitTextV2PhraseBlockMaxOverlapWithBuffers(
 									goto advanceEntries
 								}
 								docMap = loaded
-							}
-							if candidateLimit > 0 && stats != nil && stats.TextCandidatesScored >= uint64(candidateLimit) {
-								stats.Truncated = true
-								stats.FailClosedReason = textSearchFailClosedCandidateLimit
-								return true, false, nil
 							}
 							if stats != nil {
 								stats.TextPhraseCandidatesMatched++
@@ -626,6 +633,9 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 		allowNewCandidates := i == 0
 		truncated, err := scanTextV2SearchPostingBlocksTerm(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, &response.Stats)
 		if err != nil {
+			if ctx.reqErr() != nil && errors.Is(err, ctx.reqErr()) {
+				return response, err
+			}
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 		if truncated {
@@ -650,7 +660,14 @@ func executeTextV2PhraseLegacySearchAtSnapshot(
 	positionScratch := make([]textV2PositionValue, len(uniqueTerms))
 	var posKeyScratch []byte
 	var posValScratch []byte
+	var legacyPhraseIter uint32
 	for _, candidate := range candidates {
+		if legacyPhraseIter&0xff == 0 {
+			if err := ctx.reqErr(); err != nil {
+				return response, err
+			}
+		}
+		legacyPhraseIter++
 		norm, ok, err := cache.normEntry(snap, catalog, ctx, candidate.ordinal, &response.Stats)
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)

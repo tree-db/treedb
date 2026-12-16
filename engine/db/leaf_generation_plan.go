@@ -209,13 +209,23 @@ const (
 	maxLeafGenerationSubtreeStatsEntries = 16384
 )
 
+// leafSubtreeCacheMaxPagerPagesOverride overrides maxLeafGenerationSubtreeStatsEntries
+// for tests exercising automatic streamDirect activation on large indexes.
+var leafSubtreeCacheMaxPagerPagesOverride atomic.Uint64
+
+func leafSubtreeCachePagerLimit() uint64 {
+	if limit := leafSubtreeCacheMaxPagerPagesOverride.Load(); limit > 0 {
+		return limit
+	}
+	return maxLeafGenerationSubtreeStatsEntries
+}
+
 type leafGenerationScanContext struct {
 	snap            *Snapshot
 	fileStateByID   map[uint32]*leafGenerationScanFileState
 	lastFileID      uint32
 	lastFileState   *leafGenerationScanFileState
 	groupedFrames   leafGenerationGroupedFrameScanCache
-	win             valuelog.ReadAheadWindow
 	headerPrefixBuf [valuelog.HeaderSize + leafGenerationMaxFramePrefixLen]byte
 }
 
@@ -1368,7 +1378,10 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	if info, ok := scan.groupedFrames.get(key); ok {
 		return info, true, nil
 	}
-	info, ok, err := db.decodeLeafGenerationGroupedFrameInfo(scan.snap, scan.lastFileState, ptr, recordLen, &scan.win, scan.headerPrefixBuf[:], nil)
+	// Non-streaming fallback visits leaves in B+Tree order (random across
+	// leaf_vlog segments/offsets). Pass win=nil so decode issues a direct
+	// prefix-sized ReadAt (~232 bytes) instead of a 128 KiB ReadAheadWindow fill.
+	info, ok, err := db.decodeLeafGenerationGroupedFrameInfo(scan.snap, scan.lastFileState, ptr, recordLen, nil, scan.headerPrefixBuf[:], nil)
 	if err != nil || !ok {
 		return info, ok, err
 	}

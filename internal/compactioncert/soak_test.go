@@ -1,7 +1,10 @@
 package compactioncert
 
 import (
+	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -260,5 +263,97 @@ func TestRenderSummaryMarkdown_IncludesSoakTelemetry(t *testing.T) {
 		if !strings.Contains(md, needle) {
 			t.Fatalf("soak markdown missing %q:\n%s", needle, md)
 		}
+	}
+}
+
+func TestObserveAndConvergeSoak_ExcludesPostWriterSettleGenerationsFromActiveFloor(t *testing.T) {
+	origMinActive := soakMinActiveDuration
+	origActive := soakActiveWindow
+	origSettle := soakSettleWindow
+	origPoll := soakPollInterval
+	defer func() {
+		soakMinActiveDuration = origMinActive
+		soakActiveWindow = origActive
+		soakSettleWindow = origSettle
+		soakPollInterval = origPoll
+	}()
+	soakMinActiveDuration = 10 * time.Millisecond
+	soakActiveWindow = 40 * time.Millisecond
+	soakSettleWindow = 60 * time.Millisecond
+	soakPollInterval = 10 * time.Millisecond
+
+	dir := t.TempDir()
+	budgets := defaultSoakBudgets()
+
+	writerStopCh := make(chan struct{})
+	writerDoneCh := make(chan struct{})
+	var writerStopped atomic.Bool
+	go func() {
+		defer close(writerDoneCh)
+		<-writerStopCh
+		writerStopped.Store(true)
+	}()
+
+	var writeOps, liveBytes, totalWritten atomic.Int64
+	writeOps.Store(budgets.MinWriteOps)
+	liveBytes.Store(1 << 20)
+	totalWritten.Store(8 << 20)
+
+	var settleCalls atomic.Int32
+	statsFn := func() map[string]string {
+		genID := uint64(128) // initialLeafGenID=1 -> 127 sealed generations during active writes
+		if writerStopped.Load() && settleCalls.Add(1) >= 2 {
+			// Simulate compaction sealing one extra generation during settlement (127 -> 128).
+			genID = 129
+		}
+		return map[string]string{
+			"treedb.bg_storage_compact.runs":               "10",
+			"treedb.bg_storage_compact.compactions":        "5",
+			"treedb.bg_storage_compact.band":               "0",
+			"treedb.leaf_generation.current_generation_id": fmt.Sprintf("%d", genID),
+		}
+	}
+
+	res := CaseResult{
+		ID:                CaseSoakAgedPlain200Gen,
+		Mode:              "soak_aged",
+		Status:            StatusPassed,
+		ExpectedLiveCount: 1,
+		ReopenLiveCount:   1,
+		ExpectedChecksum:  "ok",
+		ReopenChecksum:    "ok",
+		PeakTotalBytes:    2 << 20,
+		FinalTotalBytes:   1 << 20,
+		FinalBloatRatio:   1.0,
+		CloseDurationMS:   10,
+	}
+	err := observeAndConvergeSoak(
+		context.Background(),
+		dir,
+		budgets,
+		statsFn,
+		0,
+		1,
+		&writeOps,
+		&liveBytes,
+		&totalWritten,
+		func() error { return nil },
+		writerStopCh,
+		writerDoneCh,
+		&res,
+	)
+	if err != nil {
+		t.Fatalf("observeAndConvergeSoak: %v", err)
+	}
+	if res.SealedLeafGenerationsProduced != 127 {
+		t.Fatalf("SealedLeafGenerationsProduced=%d, want 127 (must exclude post-writer settle seal)", res.SealedLeafGenerationsProduced)
+	}
+	res.LiveLogicalBytes = 1 << 20
+	res.PeakTotalBytes = 2 << 20
+	res.FinalTotalBytes = 1 << 20
+	res.FinalBloatRatio = 1.0
+	invErr := EvaluateCaseInvariants(res, budgets)
+	if invErr == nil || !strings.Contains(invErr.Error(), "sealed_leaf_generations_produced=127 < min_sealed_leaf_generations=128") {
+		t.Fatalf("expected EvaluateCaseInvariants failure for 127 < 128, got: %v", invErr)
 	}
 }

@@ -466,6 +466,16 @@ func observeAndConvergeSoak(
 	if wErr := getWriterErr(); wErr != nil {
 		return wErr
 	}
+	// Freeze SealedLeafGenerationsProduced right when the continuous writer
+	// finishes so post-writer compaction seals during settlement cannot lift
+	// an under-target active run (e.g. 127 -> 128) past MinSealedLeafGenerations.
+	if st := statsFn(); st != nil {
+		curGenID := parseStatUint64(st, "treedb.leaf_generation.current_generation_id")
+		if sealed := sealedLeafGenerationsSpan(curGenID, initialLeafGenID); sealed > maxSealedGens {
+			maxSealedGens = sealed
+		}
+	}
+	res.SealedLeafGenerationsProduced = maxSealedGens
 
 	settleDeadline := time.Now().Add(soakSettleWindow)
 	var finalDisk diskMetrics
@@ -480,11 +490,6 @@ func observeAndConvergeSoak(
 		st := statsFn()
 		res.BGCompactionRuns = parseStatUint64(st, "treedb.bg_storage_compact.runs")
 		res.BGCompactions = parseStatUint64(st, "treedb.bg_storage_compact.compactions")
-		curGenID := parseStatUint64(st, "treedb.leaf_generation.current_generation_id")
-		if sealed := sealedLeafGenerationsSpan(curGenID, initialLeafGenID); sealed > maxSealedGens {
-			maxSealedGens = sealed
-		}
-		res.SealedLeafGenerationsProduced = maxSealedGens
 		res.LastBGBand = parseStatInt(st, "treedb.bg_storage_compact.band")
 		res.NoProgressStreak = parseStatUint64(st, "treedb.bg_storage_compact.no_progress_streak")
 		res.StaleAuditStreak = parseStatUint64(st, "treedb.bg_storage_compact.stale_audit_streak")

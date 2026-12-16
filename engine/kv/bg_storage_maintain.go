@@ -951,20 +951,29 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.compactions.Add(1)
 				w.lastCompactUnix.Store(now.Unix())
 			}
+			var staleStreak uint64
+			isStaleAudit := errors.Is(err, ErrCompactStorageAuditStale)
+			if isStaleAudit {
+				staleStreak = w.staleAuditStreak.Add(1)
+			}
 			if autonomous {
 				afterFgBytes := w.foregroundWriteBytes.Load()
 				w.stateMu.Lock()
 				w.backlogDeferCount = 0
 				w.backlogDeferSince = time.Time{}
 				w.clearBacklogRetryLocked()
-				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+				// A single transient ErrCompactStorageAuditStale during Phase 2
+				// execution under active writes is retryable on the next tick
+				// (not static irreducible debt); only engage exponential backoff
+				// once stale audits repeat (staleStreak >= 2) or on other errors.
+				if !isStaleAudit || staleStreak >= 2 {
+					w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+				}
 				w.stateMu.Unlock()
 			}
-			if errors.Is(err, ErrCompactStorageAuditStale) {
-				if streak := w.staleAuditStreak.Add(1); streak >= 2 {
-					w.lastErr.Store(err.Error())
-					return anyWork, nil
-				}
+			if isStaleAudit && staleStreak >= 2 {
+				w.lastErr.Store(err.Error())
+				return anyWork, nil
 			}
 			if isBenignBackgroundStorageCompactionError(err) {
 				w.lastErr.Store("")
@@ -1067,7 +1076,14 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// exponential backoff that would starve compaction under steady writes.
 				deferredOnContention := compactStorageHasDeferredPhase(coreStats.Phases) &&
 					(coreDidWork || reclaimedBytes > 0 || afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq)
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention)
+				// Active-write dilution: when core compaction did real work
+				// (rewrote/packed/GC'd segments) while concurrent foreground writes
+				// arrived during the pass, newly appended write debt can mask the
+				// pass's net debt reduction below minProgress. Credit it as progress
+				// so continuous writers do not stall in 10m backoff mid-convergence,
+				// while quiescent or zero-work irreducible debt still backs off.
+				activeWriteDilution := coreDidWork && afterFgBytes > beforeFgBytes
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || deferredOnContention || activeWriteDilution)
 			}
 		}
 

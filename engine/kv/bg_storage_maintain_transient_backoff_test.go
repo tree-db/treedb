@@ -1,0 +1,219 @@
+package kv
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedbdb "treedb.dev/engine/db"
+)
+
+func TestBgStorageMaintain_Phase2FirstTransientStaleAuditDoesNotTriggerBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	var step atomic.Int32
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "leaf_vlog", Bytes: 12 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				LeafPackGenerations: 6,
+				LeafPackBytes:       8 << 20,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		switch step.Add(1) {
+		case 1:
+			// Pass 1: single transient ErrCompactStorageAuditStale under active writes.
+			w.foregroundWriteBytes.Add(64 << 10)
+			return CompactStorageStats{}, ErrCompactStorageAuditStale
+		case 2:
+			// Pass 2: succeeds immediately on the next tick and reclaims debt.
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "leaf_vlog", Bytes: 12 << 20}},
+				After:  []CompactStorageUsage{{Name: "leaf_vlog", Bytes: 4 << 20}},
+				LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+					GenerationsDeleted: 4,
+					FilesDeleted:       4,
+					BytesDeleted:       8 << 20,
+				},
+			}, nil
+		default:
+			// Passes 3 & 4: persistent ErrCompactStorageAuditStale must still arm backoff on streak >= 2.
+			return CompactStorageStats{}, ErrCompactStorageAuditStale
+		}
+	}
+	w.stateMu.Unlock()
+
+	// Pass 1: single transient Phase 2 stale audit must NOT arm 10-minute backoff.
+	did1, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || did1 {
+		t.Fatalf("pass 1: didWork=%v err=%v want false, nil", did1, err)
+	}
+	if w.staleAuditStreak.Load() != 1 {
+		t.Fatalf("pass 1: staleAuditStreak=%d want 1", w.staleAuditStreak.Load())
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 1: first transient ErrCompactStorageAuditStale unexpectedly armed backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Pass 2: runs immediately 1 second later (NOT blocked by 10m backoff) and succeeds.
+	now = now.Add(time.Second)
+	did2, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !did2 {
+		t.Fatalf("pass 2: didWork=%v err=%v want true, nil", did2, err)
+	}
+	if w.staleAuditStreak.Load() != 0 || w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 2: expected clean reset, got stale=%d noProgress=%d until=%d",
+			w.staleAuditStreak.Load(), w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Passes 3 & 4: repeated ErrCompactStorageAuditStale (streak >= 2) MUST arm backoff and surface lastErr.
+	now = now.Add(time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 3: first transient stale audit armed backoff early: until=%d", w.backoffUntilUnix.Load())
+	}
+	now = now.Add(time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if w.staleAuditStreak.Load() != 2 {
+		t.Fatalf("pass 4: staleAuditStreak=%d want 2", w.staleAuditStreak.Load())
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("pass 4: repeated stale audit (streak=2) should arm backoff: noProgress=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+	if gotErr, _ := w.lastErr.Load().(string); gotErr == "" {
+		t.Fatalf("pass 4: expected lastErr populated on streak=2")
+	}
+}
+
+func TestBgStorageMaintain_ActiveWriteDilutionWithCoreWorkDoesNotTriggerBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	var step atomic.Int32
+
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogRewriteSegments: 4,
+				ValueLogRewriteBytes:    4500 << 10, // minProgress = 450 KiB
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(_ context.Context, _ *DB, _ CompactStorageOptions) (CompactStorageStats, error) {
+		switch step.Add(1) {
+		case 1:
+			// Pass 1: real core work done (rewrote records + GC'd 128 KiB < 450 KiB minProgress)
+			// while concurrent foreground writes arrived (diluting net debt reduction).
+			w.foregroundWriteBytes.Add(256 << 10)
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+				After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: (6 << 20) - (128 << 10)}},
+				ValueLogRewrite: treedbdb.ValueLogRewriteStats{
+					RecordsCopied: 32,
+				},
+				ValueLogGC: treedbdb.ValueLogGCStats{
+					SegmentsDeleted: 1,
+					BytesDeleted:    128 << 10,
+				},
+				RemainingDebt: CompactStorageDebt{
+					ValueLogRewriteSegments: 4,
+					ValueLogRewriteBytes:    4500 << 10,
+				},
+			}, nil
+		case 2:
+			// Pass 2 (quiescent negative control): same sub-threshold work with NO
+			// concurrent foreground writes -> MUST arm backoff.
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+				After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: (6 << 20) - (16 << 10)}},
+				ValueLogGC: treedbdb.ValueLogGCStats{
+					SegmentsDeleted: 1,
+					BytesDeleted:    16 << 10,
+				},
+				RemainingDebt: CompactStorageDebt{
+					ValueLogRewriteSegments: 4,
+					ValueLogRewriteBytes:    4500 << 10,
+				},
+			}, nil
+		default:
+			// Pass 3 (zero-work active-write negative control): concurrent writes arrive,
+			// but compactCore did ZERO work -> MUST still arm backoff.
+			w.foregroundWriteBytes.Add(256 << 10)
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+				After:  []CompactStorageUsage{{Name: "value_vlog", Bytes: 6 << 20}},
+				RemainingDebt: CompactStorageDebt{
+					ValueLogRewriteSegments: 4,
+					ValueLogRewriteBytes:    4500 << 10,
+				},
+			}, nil
+		}
+	}
+	w.stateMu.Unlock()
+
+	// Pass 1: active-write dilution with real core work must NOT engage backoff.
+	did1, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !did1 {
+		t.Fatalf("pass 1: didWork=%v err=%v want true, nil", did1, err)
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 1: active-write dilution with core work unexpectedly armed backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Pass 2: quiescent sub-threshold work MUST arm backoff.
+	now = now.Add(time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("pass 2: quiescent sub-threshold work should arm backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Pass 3 (after backoff expires): zero core work even with active writes MUST arm backoff.
+	now = now.Add(time.Hour)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if w.noProgressStreakAtomic.Load() != 2 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("pass 3: zero-work pass with active writes should keep escalating backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}

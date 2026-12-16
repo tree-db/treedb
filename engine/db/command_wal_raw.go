@@ -3922,7 +3922,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	appendPayload := intent.payload
 	appendPayloadCRC := intent.payloadCRC
 	appendHasPayloadCRC := intent.hasPayloadCRC
-	if intent.kind == commitlog.CommandKindRawKVBatch &&
+	if db.valueLogCompressionGoal != CompressionGoalOff &&
+		intent.kind == commitlog.CommandKindRawKVBatch &&
 		(intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV1 ||
 			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
 		if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {

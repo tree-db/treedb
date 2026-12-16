@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
@@ -326,6 +327,11 @@ type vlogCompressionSelector struct {
 
 	incompressibleStreak uint8
 
+	// Lock-free mirrors for steady-state bypass fast-path checks.
+	inHoldAtomic         atomic.Bool
+	offSamplesAtomic     atomic.Uint64
+	offBypassSkipCounter atomic.Uint64
+
 	metrics          [vlogAutoCandidateCount]vlogCandidateMetrics
 	seededCandidates [vlogAutoCandidateCount]bool
 
@@ -467,13 +473,39 @@ func (s *vlogCompressionSelector) candidateAllowed(c vlogAutoCandidate) bool {
 	return s.candidateAllowedLocked(c)
 }
 
+func (s *vlogCompressionSelector) syncFastStateLocked() {
+	s.inHoldAtomic.Store(s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak)
+	s.offSamplesAtomic.Store(s.metrics[vlogAutoCandidateOff].samples)
+}
+
+func (s *vlogCompressionSelector) inIncompressibleHoldFast() bool {
+	if s == nil {
+		return false
+	}
+	return s.inHoldAtomic.Load()
+}
+
+func (s *vlogCompressionSelector) shouldSkipBypassOffObserve() bool {
+	if s == nil {
+		return false
+	}
+	if !s.inHoldAtomic.Load() || s.offSamplesAtomic.Load() < 4 {
+		return false
+	}
+	// Sample 1 in 64 bypassed Off writes to keep Off baseline fresh without
+	// taking s.mu or running EWMA on every bypassed steady-state batch.
+	return s.offBypassSkipCounter.Add(1)&63 != 0
+}
+
 func (s *vlogCompressionSelector) inIncompressibleHold() bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
+	inHold := s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
+	s.inHoldAtomic.Store(inHold)
+	return inHold
 }
 
 func (s *vlogCompressionSelector) totalBlockSamples() uint64 {
@@ -492,17 +524,31 @@ func (s *vlogCompressionSelector) totalBlockSamples() uint64 {
 	return total
 }
 
-func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, obsCodec valuelog.BlockCodec, hasObs bool) (codec valuelog.BlockCodec, handled bool, inHold bool) {
+func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *lane, configured valuelog.BlockCodec, autoPolicy vlogAutoPolicy) (mode vlogCompressionWriteMode, codec valuelog.BlockCodec, handled bool, inHold bool) {
 	if s == nil {
-		return valuelog.BlockCodecSnappy, false, false
+		return vlogWriteBlock, configured, false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak {
-		return s.seedCodec, false, true
+	if s.holdRemaining > 0 {
+		if rawBytes < s.holdRemaining && (s.probeBytes == 0 || rawBytes < s.probeRemaining) {
+			s.holdRemaining -= rawBytes
+			if s.probeBytes > 0 {
+				s.probeRemaining -= rawBytes
+			}
+			s.bypassBytes += rawBytes
+			s.inHoldAtomic.Store(true)
+			return vlogWriteOff, s.seedCodec, true, true
+		}
+		// Hold expired or probe due: fall through to choose() to emit recovery probe.
+		return vlogWriteOff, s.seedCodec, false, true
+	}
+	if s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak {
+		s.inHoldAtomic.Store(true)
+		return vlogWriteOff, s.seedCodec, false, true
 	}
 	if s.incompressibleStreak > 0 {
-		return s.seedCodec, false, false
+		return vlogWriteOff, s.seedCodec, false, false
 	}
 	cur := s.currentCandidate
 	if isBlockCandidate(cur) && s.candidateAllowedLocked(cur) {
@@ -511,31 +557,32 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, obsCo
 			normalizeMetricRatio(curMetric.ratio) < compresspolicy.Gen0IncompressibleRatioThreshold {
 			if s.exploreBytes > 0 {
 				if s.exploreRemaining <= rawBytes {
-					return s.seedCodec, false, false
+					return vlogWriteOff, s.seedCodec, false, false
 				}
 				s.exploreRemaining -= rawBytes
 			}
 			s.modeBytes += rawBytes
-			if hasObs && s.candidateAllowedLocked(blockCandidateFromCodec(obsCodec)) {
-				return obsCodec, true, false
-			}
+			// Preserve the durability-aware Gen 0 Pareto winner directly; never
+			// overwrite it with ratio-only lane history.
 			_, curCodec := candidateWriteMode(cur, s.seedCodec)
-			return curCodec, true, false
+			return vlogWriteBlock, curCodec, true, false
 		}
 	}
-	if hasObs && s.candidateAllowedLocked(blockCandidateFromCodec(obsCodec)) {
-		var total uint64
-		for _, c := range vlogAutoCandidatesNoDict {
-			if c == vlogAutoCandidateOff {
-				continue
-			}
-			total += s.metrics[c].samples
+	// Preserve fast path only when the selector has zero samples yet and lane
+	// block ratios were externally pre-observed.
+	var total uint64
+	for _, c := range vlogAutoCandidatesNoDict {
+		if c == vlogAutoCandidateOff {
+			continue
 		}
-		if total == 0 {
-			return obsCodec, true, false
+		total += s.metrics[c].samples
+	}
+	if total == 0 {
+		if obsCodec, hasObs := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, configured, autoPolicy); hasObs && s.candidateAllowedLocked(blockCandidateFromCodec(obsCodec)) {
+			return vlogWriteBlock, obsCodec, true, false
 		}
 	}
-	return s.seedCodec, false, false
+	return vlogWriteOff, s.seedCodec, false, false
 }
 
 func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
@@ -1518,6 +1565,7 @@ func (s *vlogCompressionSelector) clearHold() {
 		s.probeRemaining = 0
 	}
 	s.incompressibleStreak = 0
+	s.syncFastStateLocked()
 }
 
 func newVlogCompressionSelectorWithSeed(policy vlogAutoPolicy, holdBytes, probeBytes uint64, seedCodec valuelog.BlockCodec) *vlogCompressionSelector {
@@ -1586,23 +1634,18 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 	if s.holdRemaining > 0 {
 		if rawBytes < s.holdRemaining {
 			s.holdRemaining -= rawBytes
-		} else {
-			s.holdRemaining = 0
-			s.holdExits++
-		}
-		if s.holdRemaining > 0 {
 			if s.probeBytes == 0 {
 				s.bypassBytes += rawBytes
 				return vlogWriteOff, s.seedCodec, false
 			}
 			if s.probeRemaining <= rawBytes {
 				nextProbe := s.probeBytes
-				if s.incompressibleStreak >= 3 && s.holdRemaining > 0 {
+				if s.incompressibleStreak >= 3 {
 					// After repeated incompressible outcomes, probe sparsely while in
 					// hold to keep overhead close to off-mode behavior.
 					nextProbe = s.holdRemaining
 				}
-				if s.holdRemaining > 0 && nextProbe > s.holdRemaining {
+				if nextProbe > s.holdRemaining {
 					nextProbe = s.holdRemaining
 				}
 				s.probeRemaining = nextProbe
@@ -1619,6 +1662,24 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			s.bypassBytes += rawBytes
 			return vlogWriteOff, s.seedCodec, false
 		}
+		// Hold expired: emit a recovery probe immediately so incompressible
+		// streams re-enter hold cleanly and newly compressible streams recover
+		// without deadlocking in Off.
+		s.holdRemaining = 0
+		s.holdExits++
+		s.syncFastStateLocked()
+		if s.probeBytes > 0 {
+			candidate := s.preferredProbeCandidate(dictAvailable)
+			if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
+				candidate = dictCand
+			}
+			candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
+			if candidate != vlogAutoCandidateOff {
+				s.probeAttempts++
+				mode, codec := candidateWriteMode(candidate, s.seedCodec)
+				return mode, codec, true
+			}
+		}
 	}
 
 	if s.exploreBytes > 0 {
@@ -1634,14 +1695,15 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 					nextInterval = s.exploreBytes * 8
 				} else if s.dwellBytes > 0 && s.currentCandidate != vlogAutoCandidateOff && s.modeBytes >= 4*s.dwellBytes {
 					// Once a non-off winner has held through multiple dwell windows,
-					// reduce exploration pressure to limit steady-state probe overhead.
+					// stretch the *next* exploration cadence while still allowing this
+					// due probe to fire.
 					nextInterval = s.exploreBytes * 4
 				}
 				if nextInterval == 0 {
 					nextInterval = s.exploreBytes
 				}
 				s.exploreRemaining = nextInterval
-				if nextInterval == s.exploreBytes && !s.shouldSkipExploration(dictAvailable) {
+				if !s.shouldSkipExploration(dictAvailable) {
 					candidate := s.preferredExplorationCandidate(dictAvailable)
 					if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
 						candidate = dictCand
@@ -1758,6 +1820,12 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 	s.framesByCandidate[candidate]++
 
 	if probe && candidate != vlogAutoCandidateOff {
+		if s.currentCandidate == vlogAutoCandidateOff && ratio < compresspolicy.Gen0IncompressibleRatioThreshold {
+			// Clear stale incompressible EWMA on a genuinely compressible
+			// recovery probe so compression resumes immediately.
+			m.ratio = ratio
+			s.metrics[candidate] = m
+		}
 		updated := s.metric(candidate)
 		if updated.ratio < compresspolicy.Gen0IncompressibleRatioThreshold && s.candidateLikelyBeneficial(candidate) {
 			s.probeSuccesses++
@@ -1769,7 +1837,7 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 				// For dict-vs-dict transitions, require the policy score to
 				// improve so AutoSize stays on the smaller dict codec and
 				// AutoThroughput stays on the faster dict codec.
-				allowSwitch := updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05
+				allowSwitch := s.currentCandidate == vlogAutoCandidateOff || updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05
 				if isDictCandidate(candidate) && isDictCandidate(s.currentCandidate) {
 					allowSwitch = allowSwitch && s.candidateScore(candidate) > s.candidateScore(s.currentCandidate)
 				}
@@ -1783,6 +1851,7 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 	}
 
 	if candidate == vlogAutoCandidateOff {
+		s.syncFastStateLocked()
 		return
 	}
 	if ratio >= compresspolicy.Gen0IncompressibleRatioThreshold {
@@ -1805,7 +1874,7 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 						s.holdEnters++
 						s.holdRemaining = holdBudget
 						nextProbe := probeBudget
-						if nextProbe == 0 || nextProbe > s.holdRemaining {
+						if s.incompressibleStreak >= 3 || nextProbe == 0 || nextProbe > s.holdRemaining {
 							nextProbe = s.holdRemaining
 						}
 						s.probeRemaining = nextProbe
@@ -1821,9 +1890,11 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 				}
 			}
 		}
+		s.syncFastStateLocked()
 		return
 	}
 	s.incompressibleStreak = 0
+	s.syncFastStateLocked()
 }
 
 func (s *vlogCompressionSelector) blockObservedRatio(codec valuelog.BlockCodec) float64 {
@@ -2409,10 +2480,11 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			if l == nil || l.vlogCompressionSelector == nil {
 				return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, autoPolicy), false
 			}
-			obsCodec, hasObs := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, db.valueLogBlockCodec, autoPolicy)
-			if fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPath(uint64(rawPayloadBytes), obsCodec, hasObs); handled {
-				return vlogWriteBlock, fastCodec, false
-			} else if inHold {
+			fastMode, fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPath(uint64(rawPayloadBytes), l, db.valueLogBlockCodec, autoPolicy)
+			if handled {
+				return fastMode, fastCodec, false
+			}
+			if inHold {
 				chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(false, rawPayloadBytes, unitPayloadBytes)
 				return chosenMode, chosenCodec, probe
 			}
@@ -2588,6 +2660,9 @@ func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, block
 	if l.vlogCompressionSelector == nil {
 		return
 	}
+	if mode == vlogWriteOff && !probe && l.vlogCompressionSelector.shouldSkipBypassOffObserve() {
+		return
+	}
 	l.vlogCompressionSelector.observe(mode, blockCodec, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
 }
 
@@ -2615,11 +2690,13 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 	case db != nil:
 		if cur := int(db.valueLogDictCurrentK.Load()); cur > 1 {
 			k = cur
-		} else if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff {
-			// Explicit compression-off mode should still coalesce records into grouped
-			// uncompressed frames (bounded by the payload-byte ceiling, max record
-			// size, durable byte target, or live leaf-log cap) instead of falling back
-			// to small default raw K=8/16.
+		} else if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff ||
+			(normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto &&
+				l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHoldFast()) {
+			// Explicit compression-off mode and selector-bypassed incompressible
+			// auto writes should coalesce records into grouped uncompressed frames
+			// (bounded by the payload-byte ceiling, max record size, durable byte
+			// target, or live leaf-log cap) instead of falling back to small raw K=8.
 			k = valuelog.MaxFrameK
 			if maxPayloadBytes > 0 && !db.isLiveLeafLogLane(l) {
 				maxKByPayload := vlogCompressionOffMaxRawFramePayloadBytes / maxPayloadBytes

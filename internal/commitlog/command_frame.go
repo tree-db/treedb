@@ -3745,13 +3745,19 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(
 	*rawBuf = raw
 
 	if len(raw) >= rawKVBatchCompressProbeMinBytes {
-		var probeScratch []byte
+		var (
+			probeBuf     *[]byte
+			probeScratch []byte
+		)
 		if probeCap := minlz.MaxEncodedLen(rawKVBatchCompressProbeWindowBytes); probeCap > 0 {
-			probeBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, probeCap)
-			defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, probeBuf)
+			probeBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, probeCap)
 			probeScratch = (*probeBuf)[:probeCap]
 		}
-		if probeRatio := rawKVBatchPayloadProbeRatio(probeScratch, raw); probeRatio > 0 {
+		probeRatio := rawKVBatchPayloadProbeRatio(probeScratch, raw)
+		if probeBuf != nil {
+			releaseCollectionBatchScratch(&collectionBatchCompScratchPool, probeBuf)
+		}
+		if probeRatio > 0 {
 			dec = compresspolicy.ResolveCommandWALCompression(goal, durability, total, probeRatio)
 			if dec.Mode == compresspolicy.CommandWALModeRaw {
 				return copyCollectionInsertBatchRawTo(dst, raw, total), nil

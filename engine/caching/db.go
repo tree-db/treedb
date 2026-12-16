@@ -19943,7 +19943,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	if !autoRawBypass {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, selectorPayloadBytes, selectorUnitPayloadBytes, outerLeafPayloadsOnly)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
@@ -19961,7 +19961,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			}
 			return
 		}
-		if !hadDictInput && l != nil && l.vlogCompressionSelector != nil {
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -19991,7 +19991,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput && outerLeafPayloadsOnly)
 		forceRetainedStorageFirstBlock()
 	}
 	blockMode := writeMode == vlogWriteBlock
@@ -20004,7 +20004,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20013,7 +20013,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 		blockMode = writeMode == vlogWriteBlock
 	}
@@ -20023,7 +20023,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20035,7 +20035,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptions(l *lane, dictID ui
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 			blockMode = writeMode == vlogWriteBlock
 		}
@@ -20914,7 +20914,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	if !templateOnly {
 		writeMode, blockCodec, selectorProbe = db.resolveVlogWriteMode(l, dictID, len(value), len(value), outerLeafPayload)
 	}
-	normalizeNoDictBlockCodec := func() {
+	normalizeNoDictBlockCodec := func(dictFallback bool) {
 		if writeMode != vlogWriteBlock {
 			return
 		}
@@ -20932,7 +20932,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			}
 			return
 		}
-		if !hadDictInput && l != nil && l.vlogCompressionSelector != nil {
+		if !dictFallback && l != nil && l.vlogCompressionSelector != nil {
 			return
 		}
 		compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -20961,7 +20961,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(hadDictInput && outerLeafPayload)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 {
@@ -20971,7 +20971,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}
@@ -20979,14 +20979,14 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && db.valueLogAutotuneOptions.DisableBelowValueBytes > 0 && len(value) < db.valueLogAutotuneOptions.DisableBelowValueBytes {
 		dictID = 0
 		dict = nil
 		writeMode = dictFallbackWriteMode(writeMode)
-		normalizeNoDictBlockCodec()
+		normalizeNoDictBlockCodec(true)
 		forceRetainedStorageFirstBlock()
 	}
 	if dictID != 0 && len(dict) == 0 {
@@ -20996,7 +20996,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			dictID = 0
 			dict = nil
 			writeMode = dictFallbackWriteMode(writeMode)
-			normalizeNoDictBlockCodec()
+			normalizeNoDictBlockCodec(true)
 			forceRetainedStorageFirstBlock()
 		}
 	}

@@ -206,6 +206,105 @@ func TestCompressionGoalOff_SuppressesTemplateEncodingOnNewWrites(t *testing.T) 
 	}
 }
 
+func TestVlogCompressionSelector_HoldoffExpiresAndRecoversAfter72MiB(t *testing.T) {
+	db := &DB{
+		valueLogCompressionMode: uint8(vlogCompressionAuto),
+		valueLogAutoPolicy:      uint8(vlogAutoBalanced),
+		valueLogBlockCodec:      valuelog.BlockCodecZSTD,
+		valueLogThreshold:       512,
+	}
+	s := db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotValue)
+	l := &lane{id: 0, vlogCompressionSelector: s}
+
+	const batchBytes = 64 << 10 // 64 KiB (16 x 4 KiB)
+	const unitBytes = 4 << 10
+
+	// Phase 1: write > 80 MiB (> holdBytes 64 MiB + probeBytes 8 MiB) of
+	// incompressible data so the selector enters hold, fails the 8 MiB probe
+	// (streak=3), expires hold at 72 MiB, and emits a recovery probe that
+	// cleanly re-enters hold without getting permanently stuck in Off.
+	const incompBatches = (80 << 20) / batchBytes
+	var probesDuringIncomp int
+	for i := 0; i < incompBatches; i++ {
+		mode, codec, probe := db.resolveVlogWriteMode(l, 0, batchBytes, unitBytes, false)
+		if probe {
+			probesDuringIncomp++
+		}
+		db.observeVlogWriteMode(l, mode, codec, batchBytes, unitBytes, batchBytes, probe, 20000)
+	}
+	snapAfterIncomp := s.snapshot()
+	if snapAfterIncomp.holdEnters < 2 || snapAfterIncomp.holdExits < 1 || probesDuringIncomp < 2 {
+		t.Fatalf("expected hold re-entry after 72MiB expiry probe, got probes=%d snap=%+v", probesDuringIncomp, snapAfterIncomp)
+	}
+	if !s.inIncompressibleHold() {
+		t.Fatalf("expected selector to remain in incompressible hold during sustained incompressible stream")
+	}
+
+	// Phase 2: switch workload to compressible JSON (ratio 0.15) and write up to
+	// 1 full hold window (64 MiB + 1 MiB) — recovery probe must fire and exit Off.
+	const recoveryMaxBatches = (66 << 20) / batchBytes
+	recovered := false
+	for i := 0; i < recoveryMaxBatches; i++ {
+		mode, codec, probe := db.resolveVlogWriteMode(l, 0, batchBytes, unitBytes, false)
+		stored := batchBytes
+		if mode == vlogWriteBlock {
+			stored = batchBytes / 6 // ~0.16 ratio
+		}
+		db.observeVlogWriteMode(l, mode, codec, batchBytes, unitBytes, stored, probe, 15000)
+		if mode == vlogWriteBlock && !probe {
+			recovered = true
+			break
+		}
+	}
+	if !recovered {
+		t.Fatalf("expected selector to recover from incompressible holdoff after workload became compressible; snap=%+v", s.snapshot())
+	}
+	if s.inIncompressibleHold() {
+		t.Fatalf("expected hold cleared after compressible recovery")
+	}
+}
+
+func TestResolveVlogWriteMode_LargePayloadFastPathHonorsDurabilityNoFsyncMinLZWinner(t *testing.T) {
+	db := &DB{
+		disableJournal:          true, // DurabilityNoFsync
+		valueLogCompressionGoal: compresspolicy.GoalBalanced,
+		valueLogCompressionMode: uint8(vlogCompressionAuto),
+		valueLogAutoPolicy:      uint8(vlogAutoBalanced),
+		valueLogBlockCodec:      valuelog.BlockCodecZSTD,
+		valueLogThreshold:       512,
+	}
+	s := db.newValueLogCompressionSelectorForTier(compresspolicy.TierGen0HotValue)
+	s.dwellBytes = 0
+	s.exploreBytes = 8 << 20
+	s.exploreRemaining = 8 << 20
+	l := &lane{id: 0, vlogCompressionSelector: s}
+
+	// Seed >=4 samples each for MinLZ and ZSTD where ZSTD has a tighter ratio
+	// (0.29 vs 0.35 = 17.1% extra savings, so ratio-only lane history picks ZSTD)
+	// at much lower throughput (0.20 GB/s vs 1.00 GB/s), which fails the
+	// DurabilityNoFsync throughput gate so MinLZ wins Pareto selection.
+	for i := 0; i < 6; i++ {
+		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecMinLZ, 4096, 4096, 1434, false, 4096) // ~1.00 GB/s, 0.35
+		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecZSTD, 4096, 4096, 1188, false, 20480) // ~0.20 GB/s, 0.29
+	}
+	if obsCodec, hasObs := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, db.valueLogBlockCodec, vlogAutoBalanced); !hasObs || obsCodec != valuelog.BlockCodecZSTD {
+		t.Fatalf("expected ratio-only lane history to prefer ZSTD for regression setup, got (%v, %t)", obsCodec, hasObs)
+	}
+	// Let selector settle on its durability-aware Pareto winner.
+	s.mu.Lock()
+	s.currentCandidate = s.preferredCandidate(false)
+	s.mu.Unlock()
+	if s.currentCandidate != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("expected DurabilityNoFsync Pareto winner to be MinLZ, got %v", s.currentCandidate)
+	}
+
+	// Steady-state >=2 KiB fast path MUST preserve MinLZ and NOT override with ZSTD.
+	mode, codec, probe := db.resolveVlogWriteMode(l, 0, 4096, 4096, false)
+	if probe || mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("steady-state >=2KiB fast path = (mode=%v codec=%v probe=%t), want (block, MinLZ, false)", mode, codec, probe)
+	}
+}
+
 func BenchmarkGen0AutoSelector_IncompressibleSplitMix64_4KiB(b *testing.B) {
 	const batchN = 16
 	payloads := make([][]byte, batchN)

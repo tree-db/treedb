@@ -211,6 +211,16 @@ func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
 	}
 }
 
+func (cache *textV2SearchBlockCache) putNormBlockMinSummary(blockStart uint64, summary textV2NormBlockMinSummary) {
+	if cache.normBlockMins == nil {
+		cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
+	}
+	if _, exists := cache.normBlockMins[blockStart]; !exists && cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
+		evictTextV2SmallestBlockKey(cache.normBlockMins)
+	}
+	cache.normBlockMins[blockStart] = summary
+}
+
 func evictTextV2SmallestBlockKey[V any](m map[uint64]V) {
 	var oldest uint64
 	hasOldest := false
@@ -3578,10 +3588,7 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 				// may still reference a corrupt/missing norm entry that the exact scorer
 				// must fail closed on.
 				if fullBlock {
-					if cache.normBlockMins == nil {
-						cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
-					}
-					cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false}
+					cache.putNormBlockMinSummary(blockStart, textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false})
 				}
 				return hasLive, false, nil
 			}
@@ -3608,24 +3615,12 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 		}
 		if expectedOrdinal <= overlapLast {
 			if fullBlock {
-				if cache.normBlockMins == nil {
-					cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
-				}
-				if cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
-					evictTextV2SmallestBlockKey(cache.normBlockMins)
-				}
-				cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false}
+				cache.putNormBlockMinSummary(blockStart, textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false})
 			}
 			return hasLive, false, nil
 		}
 		if fullBlock {
-			if cache.normBlockMins == nil {
-				cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
-			}
-			if cache.maxBlocks > 0 && len(cache.normBlockMins) >= cache.maxBlocks {
-				evictTextV2SmallestBlockKey(cache.normBlockMins)
-			}
-			cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: true, mins: blockMins}
+			cache.putNormBlockMinSummary(blockStart, textV2NormBlockMinSummary{hasLive: blockHasLive, complete: true, mins: blockMins})
 		}
 		if blockStart > math.MaxUint64-uint64(textV2DefaultNormBlockSize) {
 			break

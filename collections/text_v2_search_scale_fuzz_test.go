@@ -300,6 +300,15 @@ func TestNativeTextSearch_MultiTermCOWAdmissionBounded(t *testing.T) {
 	if admitted < wantTwoCohorts {
 		t.Fatalf("admitTopCandidateID admitted=%d want>=%d (2*TopK cohorts)", admitted, wantTwoCohorts)
 	}
+
+	// Verify normBlockMins cache strictly honors maxBlocks=4 across sparse/incomplete insertions.
+	cache := textV2SearchBlockCache{maxBlocks: 4}
+	for i := uint64(0); i < 10; i++ {
+		cache.putNormBlockMinSummary(i*uint64(textV2DefaultNormBlockSize)+1, textV2NormBlockMinSummary{hasLive: true, complete: i%2 == 0})
+	}
+	if len(cache.normBlockMins) != 4 {
+		t.Fatalf("normBlockMins len=%d want 4", len(cache.normBlockMins))
+	}
 }
 
 func FuzzTextV2BlockMaxMatchesExactOracle(f *testing.F) {

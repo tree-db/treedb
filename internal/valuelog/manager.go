@@ -24,6 +24,7 @@ import (
 	"treedb.dev/internal/limits"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/stableio"
 	templ "treedb.dev/internal/template"
 )
 
@@ -51,6 +52,7 @@ type File struct {
 	ID                 uint32
 	Path               string
 	File               *os.File
+	sharedFile         *stableio.SharedReadFile
 	remote             *remoteSegmentSource
 	manager            *Manager
 	RefCount           atomic.Int64
@@ -124,8 +126,8 @@ type File struct {
 	terminalParent              *os.File
 	constructionParents         [2]*os.File
 	constructionParentAttempted [2]bool
-	constructionParentErrors    [2]error
 	terminalParentAttempted     bool
+	constructionParentErrors    [2]error
 	terminalParentErr           error
 	producerMetadata            *retainedalloc.Owner
 	producerCharge              uint64
@@ -979,7 +981,9 @@ func (f *File) Close() error {
 	f.deadMappingsCount.Store(uint64(kept))
 	f.deadMappedBytes.Store(remaining)
 	f.remapMu.Unlock()
-	if f.File != nil {
+	if f.sharedFile != nil {
+		err = errors.Join(err, f.sharedFile.Release())
+	} else if f.File != nil {
 		err = errors.Join(err, f.File.Close())
 	}
 	if f.remote != nil && f.remote.closer != nil {
@@ -1933,6 +1937,7 @@ type Manager struct {
 	groupedFramePeersMu              sync.RWMutex
 	groupedFramePeers                []*Manager
 	groupedFrameBudgetOwner          *Manager
+	readHandles                      *sharedReadFilePool
 	currentWritableMmap              atomic.Bool
 	currentWritableLeafReserveBytes  atomic.Int64
 	currentWritableValueReserveBytes atomic.Int64
@@ -2111,6 +2116,7 @@ func newManagerWithStableResourcePinRegistry(dir string, registry *rootpublicati
 		groupedFrameCacheEntries:    defaultGroupedFrameCacheEntries,
 		groupedFrameCacheMaxRaw:     defaultGroupedFrameCacheMaxRawBytes,
 		groupedFrameCacheMaxBytes:   defaultGroupedFrameCacheMaxBytes,
+		readHandles:                 newSharedReadFilePool(),
 		stableResourcePins:          registry,
 		recoveredStableDeleteDirs:   make(map[string]bool),
 		stableDeleteRecoveryEnabled: recoverStableDeletes,
@@ -3172,6 +3178,20 @@ func (m *Manager) finishRegisterSegmentLocked(id uint32, f *File, metadata *reta
 			// The original handle has now closed successfully. No live file or
 			// read authority was acquired, just as when unlink precedes open.
 			return nil
+		}
+		return err
+	}
+	if err := m.attachSharedReadFileLocked(f); err != nil {
+		unobsErr := m.unobserveStableFileLocked(f)
+		closeErr := f.Close()
+		if closeErr == nil && unobsErr == nil {
+			f.producerDetached.Store(true)
+			f.refundProducerMetadata()
+		}
+		if closeErr != nil || unobsErr != nil {
+			f.terminalAttempted, f.terminalErr = true, errors.Join(err, unobsErr, closeErr)
+			m.retainOriginalFileFailureLocked(f)
+			return m.closeErr
 		}
 		return err
 	}

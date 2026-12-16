@@ -14557,7 +14557,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			return nil, fcErr
 		}
 	}
-	reader, err := valuelog.NewManagerWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
+	reader, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
 	if err != nil {
 		return nil, err
 	}
@@ -14567,8 +14567,16 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			_ = reader.Close()
 		}
 	}()
+	if sharer, ok := backend.(interface {
+		ShareValueLogReadHandles(*valuelog.Manager)
+	}); ok {
+		sharer.ShareValueLogReadHandles(reader)
+	}
 	if frameCipher != nil {
 		reader.SetCipher(frameCipher)
+	}
+	if err := reader.Refresh(); err != nil {
+		return nil, err
 	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
 		return nil, err

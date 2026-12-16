@@ -317,7 +317,9 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if opts.CompressionGoal != CompressionGoalAuto {
 		effectiveGoal = opts.CompressionGoal
 	}
-	if opts.TypedColumnCompression == "" {
+	if opts.CompressionGoal == CompressionGoalOff {
+		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionNone
+	} else if opts.TypedColumnCompression == "" {
 		if opts.AutoCodecProfile != "" {
 			if state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
 				state.cfg.CompressionPolicy == TypedColumnTieredAutoCodec ||

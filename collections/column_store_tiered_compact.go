@@ -1925,9 +1925,10 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	var wantAutoProfile string
 	wantAutoAllowZSTD := true
 	wantSectionNone := false
-	isAutoTarget := targetCodec == TypedColumnCompressionAuto
+	effectiveGoalOff := state.cfg.CompressionGoal == CompressionGoalOff
+	isAutoTarget := !effectiveGoalOff && targetCodec == TypedColumnCompressionAuto
 	checkCodec := false
-	if (isAutoTarget || state.cfg.CompressionGoal == CompressionGoalOff || (targetCodec != "" && targetCodec != state.cfg.TypedColumnCompression)) && columnStoreHasTypedColumnPartOwners(state.cfg) {
+	if targetCodec != "" && (isAutoTarget || effectiveGoalOff || targetCodec != state.cfg.TypedColumnCompression) && columnStoreHasTypedColumnPartOwners(state.cfg) {
 		validCodec := targetCodec == TypedColumnCompressionZSTD || isAutoTarget
 		if !validCodec {
 			if _, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {

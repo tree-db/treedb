@@ -818,3 +818,169 @@ func TestColumnStoreConcreteMinLZWithNoneSectionCompressionIdempotent(t *testing
 		})
 	}
 }
+
+func TestColumnStoreEffectiveGoalOffReconvergesAndHandlesAutoOverride(t *testing.T) {
+	ctx := context.Background()
+
+	inspectAllSections := func(t *testing.T, col *Collection) []typedcolumn.ColumnPartImageSection {
+		t.Helper()
+		state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+		if err != nil {
+			t.Fatalf("loadColumnStoreCompactionState: %v", err)
+		}
+		defer closeState()
+		readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(
+			col.db.ColumnAssetRootDir(),
+			state.cfg.AssetManager.Namespace,
+			ColumnAssetReadIntegrityVerify,
+		)
+		if err != nil {
+			t.Fatalf("newColumnPhysicalAssetReadCache: %v", err)
+		}
+		defer func() { _ = readCache.close() }()
+		var sections []typedcolumn.ColumnPartImageSection
+		for _, rec := range state.records {
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil || part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart || part.AssetRef.PartID != typedColumnPartAssetPartID {
+				continue
+			}
+			img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+			if err != nil {
+				t.Fatalf("readTypedColumnPartImageManifest: %v", err)
+			}
+			sections = append(sections, img.Sections...)
+		}
+		return sections
+	}
+
+	t.Run("inherited_goal_off_reconverges_from_compressed_part", func(t *testing.T) {
+		for _, globalSort := range []bool{false, true} {
+			name := "window_merge"
+			if globalSort {
+				name = "global_sort_merge"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				d, mgr := ac2OpenDB(t, dir, true)
+				defer func() {
+					_ = mgr.Close()
+					_ = d.Close()
+				}()
+
+				cfg := ac2TieredAutoCodecConfig(TypedColumnCompressionPolicyDefault, "")
+				cfg.CompressionGoal = CompressionGoalOff
+				col := ac2CreateCollection(t, mgr, "cg_inherited_off_"+name, cfg)
+
+				ids, docs, _ := ac2MakeMixedDocs(0, 1024, 7105)
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				// Temporarily compact with Balanced to produce a compressed single part.
+				stComp, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts: true,
+					GlobalSortMerge:      globalSort,
+					TargetMergedPartRows: 8192,
+					CompressionGoal:      CompressionGoalBalanced,
+				})
+				if err != nil {
+					t.Fatalf("ColumnStoreCompact(Balanced): %v", err)
+				}
+				if !stComp.Compacted {
+					t.Fatal("expected Balanced compaction to compress part")
+				}
+
+				// Default compaction (opts.CompressionGoal == CompressionGoalAuto) must
+				// honor inherited state.cfg.CompressionGoal == CompressionGoalOff and
+				// recompress back to CompressionNone across all sections.
+				stBack, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts: true,
+					GlobalSortMerge:      globalSort,
+					TargetMergedPartRows: 8192,
+				})
+				if err != nil {
+					t.Fatalf("ColumnStoreCompact(default inherited GoalOff): %v", err)
+				}
+				if !stBack.Compacted {
+					t.Fatal("expected default compaction to reconverge compressed part back to inherited GoalOff")
+				}
+				for _, sec := range inspectAllSections(t, col) {
+					if sec.Compression != typedcolumn.CompressionNone {
+						t.Fatalf("section %s/%s compression=%s want none after inherited GoalOff reconvergence", sec.Kind, sec.Column, sec.Compression)
+					}
+				}
+
+				// Second default compaction must be an idempotent no-op.
+				stIdem, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts: true,
+					GlobalSortMerge:      globalSort,
+					TargetMergedPartRows: 8192,
+				})
+				if err != nil {
+					t.Fatalf("second ColumnStoreCompact(default inherited GoalOff): %v", err)
+				}
+				if stIdem.Compacted {
+					t.Fatal("expected second inherited GoalOff compaction to be a no-op")
+				}
+			})
+		}
+	})
+
+	t.Run("goal_off_with_explicit_auto_column_override_converges_cleanly", func(t *testing.T) {
+		for _, globalSort := range []bool{false, true} {
+			name := "window_merge"
+			if globalSort {
+				name = "global_sort_merge"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				d, mgr := ac2OpenDB(t, dir, true)
+				defer func() {
+					_ = mgr.Close()
+					_ = d.Close()
+				}()
+
+				cfg := ac2TieredAutoCodecConfig(TypedColumnTieredAutoCodec, "")
+				col := ac2CreateCollection(t, mgr, "cg_off_plus_auto_"+name, cfg)
+
+				ids, docs, _ := ac2MakeMixedDocs(0, 1024, 8105)
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				st1, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts:   true,
+					GlobalSortMerge:        globalSort,
+					TargetMergedPartRows:   8192,
+					CompressionGoal:        CompressionGoalOff,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+				})
+				if err != nil {
+					t.Fatalf("first ColumnStoreCompact(GoalOff+Auto): %v", err)
+				}
+				if !st1.Compacted {
+					t.Fatal("expected first GoalOff+Auto compaction to rewrite to CompressionNone")
+				}
+				for _, sec := range inspectAllSections(t, col) {
+					if sec.Compression != typedcolumn.CompressionNone {
+						t.Fatalf("section %s/%s compression=%s want none", sec.Kind, sec.Column, sec.Compression)
+					}
+				}
+
+				st2, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts:   true,
+					GlobalSortMerge:        globalSort,
+					TargetMergedPartRows:   8192,
+					CompressionGoal:        CompressionGoalOff,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
+				})
+				if err != nil {
+					t.Fatalf("second ColumnStoreCompact(GoalOff+Auto): %v", err)
+				}
+				if st2.Compacted {
+					t.Fatal("expected second GoalOff+Auto compaction to be a no-op (no infinite loop)")
+				}
+			})
+		}
+	})
+}

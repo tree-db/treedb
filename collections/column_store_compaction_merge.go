@@ -180,9 +180,11 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 }
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
-	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
-	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || opts.CompressionGoal == CompressionGoalOff
+	effectiveGoalOff := opts.CompressionGoal == CompressionGoalOff ||
+		(opts.CompressionGoal == CompressionGoalAuto && opts.AutoCodecProfile == "" && state.cfg.CompressionGoal == CompressionGoalOff)
+	isAutoTarget := !effectiveGoalOff && (opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
+		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto))
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || effectiveGoalOff
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}

@@ -6056,9 +6056,11 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if len(gens) == 0 || totalRows == 0 {
 		return stats, true, nil
 	}
-	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
-		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto)
-	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || opts.CompressionGoal == CompressionGoalOff
+	effectiveGoalOff := opts.CompressionGoal == CompressionGoalOff ||
+		(opts.CompressionGoal == CompressionGoalAuto && opts.AutoCodecProfile == "" && state.cfg.CompressionGoal == CompressionGoalOff)
+	isAutoTarget := !effectiveGoalOff && (opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto ||
+		(opts.TypedColumnCompression == "" && (opts.AutoCodecProfile != "" || opts.CompressionGoal != CompressionGoalAuto) && state.cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto))
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget || effectiveGoalOff
 	if len(gens) == 1 && forceRecompress {
 		prepCfg := state.cfg.copy()
 		allowCompactionZSTD := applyCompactionCompressionOverridesWithGoal(&prepCfg, opts.TypedColumnCompression, opts.AutoCodecProfile, opts.CompressionGoal)

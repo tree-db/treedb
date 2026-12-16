@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -296,5 +297,57 @@ func TestFlushVlogRequests_HotBlockCodecMinLZ_DictFallbackAndRetainedJSON(t *tes
 					gotMinLZ, gotZSTD, info.Size())
 			}
 		})
+	}
+}
+
+func TestReadLatencyGoal_BoundsFrameGroupingKAndRawLimit(t *testing.T) {
+	valLane := &lane{id: 0}
+	// Seed a very compressible lane ratio (0.10) so uncapped ChooseBlockGroupK
+	// would otherwise group up to MaxFrameK (255) for 256 x 256B records.
+	minlzIdx := vlogBlockCodecIndex(valuelog.BlockCodecMinLZ)
+	valLane.vlogBlockRatioSamples[minlzIdx].Store(4)
+	valLane.vlogBlockRatioBits[minlzIdx].Store(math.Float64bits(0.10))
+
+	autoDB := &DB{
+		valueLogCompressionGoal:  compresspolicy.GoalAuto,
+		valueLogCompressionMode:  uint8(vlogCompressionBlock),
+		valueLogBlockCodec:       valuelog.BlockCodecMinLZ,
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockTargetBytes: 256 << 10,
+	}
+	autoK := autoDB.chooseValueLogBlockWriteK(valLane, 256, 256*256, valuelog.BlockCodecMinLZ)
+	if autoK <= 8 {
+		t.Fatalf("GoalAuto expected large grouped K (>8) for compressible batch, got %d", autoK)
+	}
+	if got := autoDB.valueLogBlockRawLimit(valLane, vlogWriteBlock, valuelog.BlockCodecMinLZ, true); got != 0 {
+		t.Fatalf("GoalAuto retained raw limit=%d want 0 (unchanged)", got)
+	}
+
+	readLatDB := &DB{
+		valueLogCompressionGoal:    compresspolicy.GoalReadLatency,
+		valueLogCompressionMode:    uint8(vlogCompressionBlock),
+		valueLogBlockCodec:         valuelog.BlockCodecMinLZ,
+		valueLogAutoPolicy:         uint8(vlogAutoBalanced),
+		valueLogBlockTargetBytes:   256 << 10,
+		indexOuterLeavesInValueLog: true,
+	}
+	readLatDB.leafLog = lane{id: leafLogLaneID}
+
+	gotK := readLatDB.chooseValueLogBlockWriteK(valLane, 256, 256*256, valuelog.BlockCodecMinLZ)
+	if gotK < 1 || gotK > 8 {
+		t.Fatalf("GoalReadLatency chooseValueLogBlockWriteK=%d, want 1..8", gotK)
+	}
+	gotRetainedK := readLatDB.chooseRetainedStorageFirstValueLogBlockWriteK(valLane, 256, 256*256, valuelog.BlockCodecMinLZ)
+	if gotRetainedK < 1 || gotRetainedK > 8 {
+		t.Fatalf("GoalReadLatency chooseRetainedStorageFirstValueLogBlockWriteK=%d, want 1..8", gotRetainedK)
+	}
+	if got := readLatDB.valueLogBlockRawLimit(valLane, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got <= 0 || got > 32<<10 {
+		t.Fatalf("GoalReadLatency value raw limit=%d, want (0, 32KiB]", got)
+	}
+	if got := readLatDB.valueLogBlockRawLimit(valLane, vlogWriteBlock, valuelog.BlockCodecMinLZ, true); got <= 0 || got > 32<<10 {
+		t.Fatalf("GoalReadLatency retained raw limit=%d, want (0, 32KiB]", got)
+	}
+	if got := readLatDB.valueLogBlockRawLimit(&readLatDB.leafLog, vlogWriteBlock, valuelog.BlockCodecMinLZ, false); got <= 0 || got > 32<<10 {
+		t.Fatalf("GoalReadLatency leaf raw limit=%d, want (0, 32KiB]", got)
 	}
 }

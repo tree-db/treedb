@@ -1407,13 +1407,7 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 		opts.PublicBatchWriteSyncPhaseStats = enabled
 	}
 
-	if val, ok := envString(envCompressionGoal); ok {
-		if goal, parsed := compresspolicy.ParseGoal(val); parsed {
-			opts.ValueLog.CompressionGoal = CompressionGoal(goal)
-		} else {
-			log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
-		}
-	}
+	applyEnvCompressionGoalOverride(opts)
 	if val, ok := envString(envVlogCompression); ok {
 		switch strings.ToLower(val) {
 		case "auto":
@@ -1582,6 +1576,19 @@ func compressPolicyDurabilityFromOptions(durability DurabilityMode) compresspoli
 // Gen 0 hot writes and Gen >= 1 rewrite/pack targets. CompressionGoalAuto (0)
 // is a no-op to preserve full backward compatibility with explicit low-level
 // options and profile presets.
+func applyEnvCompressionGoalOverride(opts *Options) {
+	if opts == nil {
+		return
+	}
+	if val, ok := envString(envCompressionGoal); ok {
+		if goal, parsed := compresspolicy.ParseGoal(val); parsed {
+			opts.ValueLog.CompressionGoal = CompressionGoal(goal)
+		} else {
+			log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
+		}
+	}
+}
+
 func applyCompressionGoalOptions(opts *Options) error {
 	if opts == nil {
 		return nil

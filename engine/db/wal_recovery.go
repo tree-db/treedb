@@ -1170,6 +1170,8 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer.blockCompression = replayDec.Enabled
 	writer.blockCodec = db.valueLogRewriteBlockCodec()
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierGen1WarmRewrite)
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(replayDec.ZSTDLevel)
 	return &replayInlineAppender{
 		db:      db,
 		writer:  writer,

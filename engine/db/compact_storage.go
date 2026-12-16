@@ -3272,6 +3272,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
 	compactDec := compresspolicy.Resolve(db.compressPolicyIntent(compresspolicy.TierColdCompact), compresspolicy.StreamObservation{})
+	compactZSTDLevel := zstdEncoderLevelFromPolicy(compactDec.ZSTDLevel)
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
 		w.cipher = db.frameCipher
@@ -3280,6 +3281,12 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		w.blockCompression = compactDec.Enabled
 		w.blockCodec = db.valueLogBlockCodecForTier(compresspolicy.TierColdCompact)
 		w.leafBlockCodec = db.leafPageBlockCodecForTier(compresspolicy.TierColdCompact)
+		w.blockZSTDLevel = compactZSTDLevel
+		w.leafBlockZSTDLevel = compactZSTDLevel
+		if db.valueLogCompressionGoal == CompressionGoalReadLatency {
+			w.blockBatchMaxKLimit = compactDec.MaxFrameK
+			w.blockBatchMaxRawCap = compactDec.TargetFrameBytes
+		}
 		return w
 	}
 	var (
@@ -3288,7 +3295,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		leafDictBytes       []byte
 		leafDictUseRawPages bool
 	)
-	if compactDec.Enabled {
+	if allowRewriteDictForGoal(db.valueLogCompressionGoal, db.valueLogCompression, compactDec) {
 		var (
 			bootstrapWriter *rewriteWriter
 			bootstrapLog    LeafPageLog

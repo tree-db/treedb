@@ -7,8 +7,37 @@ import (
 	"strings"
 	"testing"
 
+	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/valuelog"
 )
+
+func listValueVlogFileIDs(t *testing.T, dir string) []uint32 {
+	t.Helper()
+	vlogDir := filepath.Join(dir, "maindb", "value_vlog")
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			vlogDir = filepath.Join(dir, "value_vlog")
+			entries, err = os.ReadDir(vlogDir)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+			}
+		} else {
+			t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+		}
+	}
+	var ids []uint32
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		if id, ok := ParseValueLogSegmentFileID(entry.Name()); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 func scanLeafVlogCodecs(t *testing.T, dir string) valueVlogCodecSummary {
 	t.Helper()
@@ -255,9 +284,13 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 	})
 
 	t.Run("open_backend_honors_compression_goal", func(t *testing.T) {
+		t.Setenv("TREEDB_COMPRESSION_GOAL", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")
+
 		dir := t.TempDir()
-		// Initialize a store with ZSTD format.json first.
+		// Initialize a store with ZSTD value_vlog records and persisted format.json.
 		initOpts := OptionsFor(ProfileCommandWALDurable, dir)
+		initOpts.ValueLog.PointerThreshold = 64
 		initOpts.BackgroundCheckpointInterval = -1
 		initOpts.BackgroundCheckpointIdleDuration = -1
 		initOpts.BackgroundStorageCompactionInterval = -1
@@ -265,6 +298,7 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open(init): %v", err)
 		}
+		writeCompressibleTieredKeys(t, initDB, 0, 256)
 		if err := initDB.Checkpoint(); err != nil {
 			_ = initDB.Close()
 			t.Fatalf("Checkpoint(init): %v", err)
@@ -272,19 +306,94 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err := initDB.Close(); err != nil {
 			t.Fatalf("Close(init): %v", err)
 		}
+		before := scanValueVlogCodecs(t, dir)
+		if before.zstdFiles == 0 {
+			t.Fatalf("before OpenBackend rewrite: expected ZSTD value_vlog files, got %+v", before)
+		}
 
 		// Reopen backend with explicit CompressionGoalReadLatency: must override
-		// persisted format.json ZSTD and plan MinLZ (not ZSTD).
+		// persisted format.json ZSTD and rewrite all segments to MinLZ.
 		backendOpts := OptionsFor(ProfileCommandWALDurable, dir)
 		backendOpts.ValueLog.CompressionGoal = CompressionGoalReadLatency
 		be, closeFn, err := OpenBackend(backendOpts)
 		if err != nil {
 			t.Fatalf("OpenBackend(read_latency): %v", err)
 		}
+		srcIDs := listValueVlogFileIDs(t, dir)
+		if len(srcIDs) == 0 {
+			_ = closeFn()
+			t.Fatalf("expected non-empty value_vlog FileIDs before OpenBackend rewrite")
+		}
+		if _, err := be.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+			SourceFileIDs:        srcIDs,
+			RotateActiveSegments: true,
+		}); err != nil {
+			_ = closeFn()
+			t.Fatalf("ValueLogRewriteOnline(read_latency): %v", err)
+		}
+		// Advance past the prior durable meta slot so the pre-rewrite root no
+		// longer pins the old ZSTD source segments during ValueLogGC.
+		if err := be.ApplySystemOps([]treedbdb.SystemKVOp{
+			{Key: []byte("sys/test/open-backend-gc-slot-advance"), Value: []byte("1")},
+		}, true); err != nil {
+			_ = closeFn()
+			t.Fatalf("ApplySystemOps(read_latency): %v", err)
+		}
+		if _, err := be.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
+			ObservedSourceFileIDs:            srcIDs,
+			ObservedSourceAssumeUnreferenced: true,
+			ObservedSourceReclaimActive:      true,
+		}); err != nil {
+			_ = closeFn()
+			t.Fatalf("ValueLogGC(read_latency): %v", err)
+		}
 		if err := closeFn(); err != nil {
 			t.Fatalf("closeFn(read_latency): %v", err)
 		}
-		_ = be
+		after := scanValueVlogCodecs(t, dir)
+		if after.minlzFiles == 0 || after.zstdFiles != 0 {
+			t.Fatalf("after OpenBackend(read_latency) rewrite+gc: expected MinLZ-only value_vlog, got %+v", after)
+		}
+
+		// Reopen via OpenBackend with TREEDB_COMPRESSION_GOAL=storage_dense env override:
+		// must override persisted format.json and rewrite back to ZSTD.
+		t.Setenv("TREEDB_COMPRESSION_GOAL", "storage_dense")
+		envOpts := OptionsFor(ProfileCommandWALDurable, dir)
+		envBe, closeEnvFn, err := OpenBackend(envOpts)
+		if err != nil {
+			t.Fatalf("OpenBackend(env storage_dense): %v", err)
+		}
+		srcIDsAfter := listValueVlogFileIDs(t, dir)
+		if _, err := envBe.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+			SourceFileIDs:        srcIDsAfter,
+			RotateActiveSegments: true,
+		}); err != nil {
+			_ = closeEnvFn()
+			t.Fatalf("ValueLogRewriteOnline(env storage_dense): %v", err)
+		}
+		if err := envBe.ApplySystemOps([]treedbdb.SystemKVOp{
+			{Key: []byte("sys/test/open-backend-gc-slot-advance"), Value: []byte("2")},
+		}, true); err != nil {
+			_ = closeEnvFn()
+			t.Fatalf("ApplySystemOps(env storage_dense): %v", err)
+		}
+		if _, err := envBe.ValueLogGC(context.Background(), treedbdb.ValueLogGCOptions{
+			ObservedSourceFileIDs:            srcIDsAfter,
+			ObservedSourceAssumeUnreferenced: true,
+			ObservedSourceReclaimActive:      true,
+		}); err != nil {
+			_ = closeEnvFn()
+			t.Fatalf("ValueLogGC(env storage_dense): %v", err)
+		}
+		if err := closeEnvFn(); err != nil {
+			t.Fatalf("closeEnvFn(storage_dense): %v", err)
+		}
+		afterEnv := scanValueVlogCodecs(t, dir)
+		if afterEnv.zstdFiles == 0 || afterEnv.minlzFiles != 0 {
+			t.Fatalf("after OpenBackend(env storage_dense) rewrite+gc: expected ZSTD-only value_vlog, got %+v", afterEnv)
+		}
+		t.Setenv("TREEDB_COMPRESSION_GOAL", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")
 
 		// Invalid goal must also be rejected by OpenBackend.
 		badOpts := OptionsFor(ProfileCommandWALDurable, dir)
@@ -292,6 +401,89 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if _, closeBad, err := OpenBackend(badOpts); err == nil {
 			_ = closeBad()
 			t.Fatalf("expected OpenBackend to reject invalid CompressionGoal(99)")
+		}
+	})
+
+	t.Run("read_latency_and_off_suppress_leaf_dict_publication", func(t *testing.T) {
+		t.Setenv("TREEDB_COMPRESSION_GOAL", "")
+		_ = os.Unsetenv("TREEDB_COMPRESSION_GOAL")
+
+		// CompressionGoalReadLatency + CompactStorageFull must NOT publish an
+		// outer_leaf dictionary and must keep leaf_vlog free of ZSTD frames.
+		readLatDir := t.TempDir()
+		readLatOpts := OptionsForSemantic(ProfileCommandWALDurable, readLatDir)
+		readLatOpts.ValueLog.CompressionGoal = CompressionGoalReadLatency
+		readLatOpts.ValueLog.PointerThreshold = 64
+		readLatOpts.BackgroundCheckpointInterval = -1
+		readLatOpts.BackgroundCheckpointIdleDuration = -1
+		readLatOpts.BackgroundStorageCompactionInterval = -1
+		readLatDB, err := Open(readLatOpts)
+		if err != nil {
+			t.Fatalf("Open(read_latency): %v", err)
+		}
+		writeCompressibleTieredKeys(t, readLatDB, 0, 512)
+		if err := readLatDB.Checkpoint(); err != nil {
+			_ = readLatDB.Close()
+			t.Fatalf("Checkpoint(read_latency): %v", err)
+		}
+		if _, err := readLatDB.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+			_ = readLatDB.Close()
+			t.Fatalf("CompactStorageFull(read_latency): %v", err)
+		}
+		leafDictID, err := dictdb.New(readLatDB.backend).GetCurrentForClass(context.Background(), "outer_leaf")
+		if err != nil {
+			_ = readLatDB.Close()
+			t.Fatalf("GetCurrentForClass(outer_leaf): %v", err)
+		}
+		if leafDictID != 0 {
+			_ = readLatDB.Close()
+			t.Fatalf("CompressionGoalReadLatency CompactStorageFull published outer_leaf dictID=%d, want 0", leafDictID)
+		}
+		leafSummary := scanLeafVlogCodecs(t, readLatDir)
+		if leafSummary.zstdFiles != 0 {
+			_ = readLatDB.Close()
+			t.Fatalf("CompressionGoalReadLatency leaf_vlog expected 0 ZSTD files after CompactStorageFull, got %+v", leafSummary)
+		}
+		verifyCompressibleTieredKeys(t, readLatDB, 0, 512)
+		if err := readLatDB.Close(); err != nil {
+			t.Fatalf("Close(read_latency): %v", err)
+		}
+
+		// CompressionGoalOff + ValueLogRewriteOnline must NOT train/publish a leaf dict.
+		offDir := t.TempDir()
+		offOpts := OptionsFor(ProfileCommandWALDurable, offDir)
+		offOpts.ValueLog.CompressionGoal = CompressionGoalOff
+		offOpts.ValueLog.PointerThreshold = 64
+		offOpts.BackgroundCheckpointInterval = -1
+		offOpts.BackgroundCheckpointIdleDuration = -1
+		offOpts.BackgroundStorageCompactionInterval = -1
+		offDB, err := Open(offOpts)
+		if err != nil {
+			t.Fatalf("Open(off): %v", err)
+		}
+		writeCompressibleTieredKeys(t, offDB, 0, 512)
+		if err := offDB.Checkpoint(); err != nil {
+			_ = offDB.Close()
+			t.Fatalf("Checkpoint(off): %v", err)
+		}
+		if _, err := offDB.backend.ValueLogRewriteOnline(context.Background(), treedbdb.ValueLogRewriteOnlineOptions{
+			MinSegmentAge:  -1,
+			MaxSourceBytes: 1 << 30,
+		}); err != nil {
+			_ = offDB.Close()
+			t.Fatalf("ValueLogRewriteOnline(off): %v", err)
+		}
+		offLeafDictID, err := dictdb.New(offDB.backend).GetCurrentForClass(context.Background(), "outer_leaf")
+		if err != nil {
+			_ = offDB.Close()
+			t.Fatalf("GetCurrentForClass(off outer_leaf): %v", err)
+		}
+		if offLeafDictID != 0 {
+			_ = offDB.Close()
+			t.Fatalf("CompressionGoalOff ValueLogRewriteOnline published outer_leaf dictID=%d, want 0", offLeafDictID)
+		}
+		if err := offDB.Close(); err != nil {
+			t.Fatalf("Close(off): %v", err)
 		}
 	})
 }

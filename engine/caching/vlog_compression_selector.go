@@ -2347,11 +2347,34 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 	return db.clampLiveLeafLogFrameK(l, k)
 }
 
+func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFrameK int) {
+	if db == nil || db.valueLogCompressionGoal != compresspolicy.GoalReadLatency {
+		return 0, 0
+	}
+	tier := compresspolicy.TierGen0HotValue
+	if db.isLeafLogAppendLane(l) {
+		tier = compresspolicy.TierGen0HotLeaf
+	}
+	dec := compresspolicy.Resolve(db.compressPolicyIntent(tier, db.valueLogBlockCodec), compresspolicy.StreamObservation{})
+	if !dec.Enabled {
+		return 0, 0
+	}
+	return dec.TargetFrameBytes, dec.MaxFrameK
+}
+
 // Ordinary balanced compressed ingestion (both block and auto modes) bounds
 // cold point-read decode work to 32 KiB raw frames. Retained/template streams,
 // leaf pages, and size/throughput policies keep their uncapped storage policies.
+// CompressionGoalReadLatency explicitly bounds raw frame size across all lanes
+// (including retained streams) to cap point-read decode latency.
 func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
-	if db == nil || writeMode != vlogWriteBlock || retained || db.valueLogTemplateEnabled ||
+	if db == nil || writeMode != vlogWriteBlock {
+		return 0
+	}
+	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
+		return targetBytes
+	}
+	if retained || db.valueLogTemplateEnabled ||
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoBalanced || db.isLeafLogAppendLane(l) {
 		return 0
 	}
@@ -2390,6 +2413,7 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		}
 		return 1
 	}
+	goalTargetBytes, goalMaxK := db.compressionGoalFrameLimits(l)
 	compressionMode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if compressionMode == vlogCompressionDict &&
 		db.vlogSelectorEnabled(compressionMode) &&
@@ -2400,6 +2424,9 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		k := records
 		if k > valuelog.MaxFrameK {
 			k = valuelog.MaxFrameK
+		}
+		if goalMaxK > 0 && k > goalMaxK {
+			k = goalMaxK
 		}
 		k = db.clampLiveLeafLogFrameK(l, k)
 		recordLaneVlogBlockK(l, codec, k)
@@ -2455,12 +2482,18 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			targetCompressedBytes = largePayloadTargetBytes
 		}
 	}
+	if goalTargetBytes > 0 && (targetCompressedBytes <= 0 || targetCompressedBytes > goalTargetBytes) {
+		targetCompressedBytes = goalTargetBytes
+	}
 	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
 	if k < 1 {
 		k = 1
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if goalMaxK > 0 && k > goalMaxK {
+		k = goalMaxK
 	}
 	k = db.clampLiveLeafLogFrameK(l, k)
 	if db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false) == 0 {
@@ -2478,9 +2511,13 @@ func (db *DB) chooseRetainedStorageFirstValueLogBlockWriteK(l *lane, records, ra
 	if ratio <= 0 || ratioSamples == 0 || ratio >= 0.98 {
 		ratio = forcePointerBlockBootstrapRatio
 	}
+	goalTargetBytes, goalMaxK := db.compressionGoalFrameLimits(l)
 	targetCompressedBytes := db.valueLogBlockTargetBytes
 	if targetCompressedBytes < storageFirstRetainedValueLogBlockTargetCompressedBytes {
 		targetCompressedBytes = storageFirstRetainedValueLogBlockTargetCompressedBytes
+	}
+	if goalTargetBytes > 0 && targetCompressedBytes > goalTargetBytes {
+		targetCompressedBytes = goalTargetBytes
 	}
 	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
 	if k < 1 {
@@ -2488,6 +2525,9 @@ func (db *DB) chooseRetainedStorageFirstValueLogBlockWriteK(l *lane, records, ra
 	}
 	if k > valuelog.MaxFrameK {
 		k = valuelog.MaxFrameK
+	}
+	if goalMaxK > 0 && k > goalMaxK {
+		k = goalMaxK
 	}
 	k = db.clampLiveLeafLogFrameK(l, k)
 	recordLaneVlogBlockK(l, codec, k)

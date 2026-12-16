@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"treedb.dev/engine/db"
-	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/dictdb"
 )
 
@@ -71,11 +70,7 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 			cfg.ApplyToOptions(&opts)
 		}
 	}
-	if val, ok := envString(envCompressionGoal); ok {
-		if goal, parsed := compresspolicy.ParseGoal(val); parsed {
-			opts.ValueLog.CompressionGoal = CompressionGoal(goal)
-		}
-	}
+	applyEnvCompressionGoalOverride(&opts)
 	if err := applyCompressionGoalOptions(&opts); err != nil {
 		return nil, nil, err
 	}

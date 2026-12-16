@@ -463,7 +463,7 @@ func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {
 	targetBytes, maxK := frameGeometry(GoalAuto, intent.Tier, intent.Access)
 	dec := Decision{
 		Enabled:          true,
-		ZSTDLevel:        defaultZSTDLevelForTier(intent.Tier, GoalAuto),
+		ZSTDLevel:        ZSTDLevelFastest,
 		TargetFrameBytes: targetBytes,
 		MaxFrameK:        maxK,
 		ZSTDMinExtraSave: legacyZSTDMinExtraSave(autoPolicy),

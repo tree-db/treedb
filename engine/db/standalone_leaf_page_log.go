@@ -5,6 +5,7 @@ import (
 
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -93,16 +94,16 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 	leafDec := compresspolicy.Resolve(leafIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = leafDec.Enabled
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecForTier(
-		compresspolicy.TierGen0HotLeaf,
-		opts.CompressionGoal,
-		DurabilityWALOffRelaxed,
-		compression,
-		opts.AutoPolicy,
-		opts.BlockCodec,
-		true,
-		opts.AllowOuterLeafZSTD,
-		false,
-	)
+	if leafDec.Enabled && leafDec.Codec != valuelog.BlockCodecNone {
+		writer.leafBlockCodec = leafDec.Codec
+	} else {
+		writer.leafBlockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
+	}
+	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
+	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(leafDec.ZSTDLevel)
+	if opts.CompressionGoal == CompressionGoalReadLatency {
+		writer.blockBatchMaxKLimit = leafDec.MaxFrameK
+		writer.blockBatchMaxRawCap = leafDec.TargetFrameBytes
+	}
 	return writer, nil
 }

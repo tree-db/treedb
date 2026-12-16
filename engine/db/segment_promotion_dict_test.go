@@ -849,3 +849,290 @@ func TestSegmentProbe_OfflineRewriteMixedSegmentDoesNotLeakCodecState(t *testing
 		}
 	})
 }
+
+func TestSegmentProbe_ZeroSampleCachePreservesProbedFalse(t *testing.T) {
+	dir := t.TempDir()
+	ring := newTestEncryptionKeyRing(t, 1, 0x59)
+	fc, err := crypto.NewFrameCipher(ring)
+	if err != nil {
+		t.Fatalf("NewFrameCipher: %v", err)
+	}
+	d, err := Open(Options{
+		Dir:               dir,
+		Durability:        DurabilityWALOffRelaxed,
+		EncryptionKeyRing: ring,
+		ValueLog: ValueLogOptions{
+			CompressionGoal:  CompressionGoalStorageDense,
+			PointerThreshold: 64,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Write a sealed segment containing ONLY encrypted MinLZ frames (so
+	// ProbeSegmentForPromotionContext completes with SampledFrames == 0).
+	segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetCipher(fc)
+	w.SetBlockCompression(valuelog.BlockCodecMinLZ, true)
+	w.SetEncodeSampleStride(0)
+	encRecs := make([]valuelog.Record, 4)
+	for i := range encRecs {
+		encRecs[i] = valuelog.Record{RID: uint64(i + 1), Value: makeVariedJSONPayload(i, 4096)}
+	}
+	ptrs, err := w.AppendFrame(0, nil, encRecs)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	b := d.NewBatch()
+	pb := b.(interface {
+		SetPointer(key []byte, ptr page.ValuePtr) error
+	})
+	for i, ptr := range ptrs {
+		if err := pb.SetPointer([]byte(fmt.Sprintf("enc-zero-sample-%04d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	defer d.valueLogManager.Release(set)
+	vf := set.Files[fileID]
+	if vf == nil {
+		t.Fatalf("missing valuelog.File for fileID=%d", fileID)
+	}
+
+	intent := d.compressPolicyIntent(compresspolicy.TierColdCompact)
+	dec1, probed1, err := evaluateValueLogFilePromotion(context.Background(), vf, intent)
+	if err != nil {
+		t.Fatalf("cold evaluateValueLogFilePromotion: %v", err)
+	}
+	if probed1 || dec1.SkipReason != compresspolicy.PromotionSkipNoSamples {
+		t.Fatalf("cold evaluateValueLogFilePromotion = (%+v, probed=%v), want (SkipNoSamples, probed=false)", dec1, probed1)
+	}
+	cacheKey := compresspolicy.PromotionCacheKey(intent)
+	if cached, ok := vf.CachedSealedPromotion(cacheKey); !ok || cached != valuelog.SealedPromotionNoSamples {
+		t.Fatalf("expected SealedPromotionNoSamples cached, got (%v, ok=%v)", cached, ok)
+	}
+
+	// Second (warm-cache) evaluation must match cold evaluation identically.
+	dec2, probed2, err := evaluateValueLogFilePromotion(context.Background(), vf, intent)
+	if err != nil {
+		t.Fatalf("warm evaluateValueLogFilePromotion: %v", err)
+	}
+	if probed2 || dec2.SkipReason != compresspolicy.PromotionSkipNoSamples {
+		t.Fatalf("warm evaluateValueLogFilePromotion = (%+v, probed=%v), want (SkipNoSamples, probed=false)", dec2, probed2)
+	}
+
+	// frameViolatesTargetPolicy under enforceTargetCodec=true must NOT silently
+	// bypass MinLZ->ZSTD enforcement on warm cache hits.
+	rw := newRewriteWriter(t.TempDir(), 0, 1, 1<<20)
+	it := &rewriteIterator{
+		vlogs:              set,
+		writer:             rw,
+		enforceTargetCodec: true,
+		intent:             intent,
+		baseDecision:       compresspolicy.Resolve(intent, compresspolicy.StreamObservation{}),
+		baseBlockCodec:     valuelog.BlockCodecZSTD,
+	}
+	minlzHeader := valuelog.FrameHeader{
+		Flags:    valuelog.FrameFlagCompressed,
+		K:        4,
+		Reserved: byte(valuelog.BlockCodecMinLZ),
+	}
+	if !it.frameViolatesTargetPolicy(fileID, minlzHeader, []uint32{0, 1024, 2048, 3072, 4096}) {
+		t.Fatalf("expected warm-cached zero-sample file to preserve probed=false and enforce target ZSTD policy")
+	}
+
+	// ValueLogRewritePlan must not inflate CodecUpgradeSkippedPareto on warm cache hits.
+	plan1, err := d.ValueLogRewritePlan(context.Background(), ValueLogRewriteOnlineOptions{CodecUpgradeToZSTD: true})
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(1): %v", err)
+	}
+	plan2, err := d.ValueLogRewritePlan(context.Background(), ValueLogRewriteOnlineOptions{CodecUpgradeToZSTD: true})
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(2): %v", err)
+	}
+	if plan1.CodecUpgradeSkippedPareto != 0 || plan2.CodecUpgradeSkippedPareto != 0 {
+		t.Fatalf("expected 0 CodecUpgradeSkippedPareto for zero-sample segment on cold+warm plans, got plan1=%d plan2=%d",
+			plan1.CodecUpgradeSkippedPareto, plan2.CodecUpgradeSkippedPareto)
+	}
+}
+
+func TestSegmentProbe_LeafGenerationPackHeterogeneousSourcesPerFileVerdict(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			CompressionGoal:  CompressionGoalBalanced,
+			PointerThreshold: 512,
+			Generational: ValueLogGenerationalOptions{
+				Policy: ValueLogGenerationHotWarmCold,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.setLeafBlockCompression(true)
+	leafLog.leafBlockCodec = valuelog.BlockCodecMinLZ
+	d.SetLeafPageLog(leafLog)
+	defer func() {
+		_ = leafLog.Close()
+		_ = d.Close()
+	}()
+
+	expected := make(map[string][]byte)
+	writeBatch := func(prefix string, count int, valFn func(int) []byte) {
+		b := d.NewBatch()
+		for i := 0; i < count; i++ {
+			k := fmt.Sprintf("%s-%05d", prefix, i)
+			v := valFn(i)
+			expected[k] = v
+			if err := b.Set([]byte(k), v); err != nil {
+				_ = b.Close()
+				t.Fatalf("Set(%s): %v", k, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			t.Fatalf("WriteSync(%s): %v", prefix, err)
+		}
+		_ = b.Close()
+	}
+
+	// Generation 1: structured varied JSON inline in outer leaf pages (ZSTD@Better beats MinLZ > 15%).
+	writeBatch("a-comp", 1000, func(i int) []byte {
+		return makeVariedJSONPayload(i, 240)
+	})
+	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID1 := page.ValueLogSegmentID(fileID1)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+
+	// Generation 2: incompressible random values inline in outer leaf pages.
+	rng := rand.New(rand.NewSource(8181))
+	writeBatch("m-incomp", 600, func(i int) []byte {
+		v := make([]byte, 320)
+		_, _ = rng.Read(v)
+		return v
+	})
+	_, fileID2 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID2 := page.ValueLogSegmentID(fileID2)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+
+	// Generation 3 (writable tail) so Generations 1 and 2 are both sealed.
+	writeBatch("z-tail", 128, func(i int) []byte {
+		return makeVariedJSONPayload(5000+i, 240)
+	})
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	manifest := loadLeafGenerationManifestOrFatal(t, dir)
+	gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+	gen2 := findLeafGenerationByFileID(t, manifest, rawFileID2)
+
+	// Verify the two sealed generations have distinct promotion verdicts under TierColdCompact.
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	coldIntent := d.compressPolicyIntent(compresspolicy.TierColdCompact)
+	dec1, probed1, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen1.FileIDs, coldIntent)
+	if err != nil {
+		d.valueLogManager.Release(set)
+		t.Fatalf("evaluateLeafGenerationPromotion(gen1): %v", err)
+	}
+	dec2, probed2, err := d.evaluateLeafGenerationPromotion(context.Background(), set, gen2.FileIDs, coldIntent)
+	d.valueLogManager.Release(set)
+	if err != nil {
+		t.Fatalf("evaluateLeafGenerationPromotion(gen2): %v", err)
+	}
+	if !probed1 || dec1.Action != compresspolicy.PromotionUpgrade {
+		t.Fatalf("expected gen1 (compressible JSON) to warrant PromotionUpgrade, got (%+v, probed=%v)", dec1, probed1)
+	}
+	if !probed2 || (dec2.Action != compresspolicy.PromotionEmitRaw && dec2.Action != compresspolicy.PromotionKeepMinLZ) {
+		t.Fatalf("expected gen2 (incompressible random) to resolve to EmitRaw or KeepMinLZ, got (%+v, probed=%v)", dec2, probed2)
+	}
+
+	// Pack BOTH heterogeneous generations together in a single LeafGenerationPack call.
+	packStats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs:   []uint64{gen1.GenerationID, gen2.GenerationID},
+		Force:           true,
+		Sync:            true,
+		LeafFrameK:      8,
+		compressionTier: compresspolicy.TierColdCompact,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if len(packStats.CreatedFileIDs) == 0 || packStats.LeafPagesCopied == 0 {
+		t.Fatalf("expected packed output files and copied pages, got %+v", packStats)
+	}
+
+	// Scan newly created leaf_vlog file(s): must contain BOTH ZSTD frames (from
+	// gen1) AND frames honoring gen2's own verdict (raw or MinLZ).
+	var minlzFramesTotal, zstdFramesTotal, rawFramesTotal int
+	for _, rawID := range packStats.CreatedFileIDs {
+		path := leafGenerationFallbackPath(dir, rawID)
+		if path == "" {
+			t.Fatalf("empty fallback path for packed rawID=%d", rawID)
+		}
+		totalFrames, _, minlzFrames, zstdFrames, _, compressedFrames := scanSegmentFrameStats(t, path)
+		minlzFramesTotal += minlzFrames
+		zstdFramesTotal += zstdFrames
+		if totalFrames > compressedFrames {
+			rawFramesTotal += totalFrames - compressedFrames
+		}
+	}
+	if zstdFramesTotal == 0 {
+		t.Fatalf("expected compressible leaf generation to upgrade to ZSTD frames during heterogeneous pack, got zstd=0")
+	}
+	if dec2.Action == compresspolicy.PromotionEmitRaw && rawFramesTotal == 0 {
+		t.Fatalf("expected incompressible leaf generation (EmitRaw) to emit uncompressed raw frames during heterogeneous pack, got raw=0 minlz=%d zstd=%d",
+			minlzFramesTotal, zstdFramesTotal)
+	}
+	if dec2.Action == compresspolicy.PromotionKeepMinLZ && minlzFramesTotal == 0 {
+		t.Fatalf("expected Pareto MinLZ leaf generation (KeepMinLZ) to stay MinLZ during heterogeneous pack, got minlz=0 raw=%d zstd=%d",
+			rawFramesTotal, zstdFramesTotal)
+	}
+
+	for k, want := range expected {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch after heterogeneous leaf pack", k)
+		}
+	}
+}

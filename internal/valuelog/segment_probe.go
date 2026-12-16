@@ -21,7 +21,90 @@ const (
 	maxPromotionProbeFrameRawBytes  int64 = 4 << 20
 	probeRegroupTargetRawBytes            = 128 << 10
 	probeHeaderCtxCheckInterval           = 64
+	probeScanBufBytes               int64 = 256 << 10
 )
+
+// probeReadAtWindow coalesces sequential/nearby ReadAt calls into a bounded
+// read-ahead buffer (mirroring ReaderAtHasAnyBlockCodecFramesContext) so local
+// *os.File scans avoid per-frame ReadAt syscalls on many-small-frame segments.
+type probeReadAtWindow struct {
+	r     io.ReaderAt
+	size  int64
+	buf   []byte
+	start int64
+	end   int64
+}
+
+func newProbeReadAtWindow(r io.ReaderAt, size int64, maxBuf int64) probeReadAtWindow {
+	if maxBuf <= 0 {
+		maxBuf = probeScanBufBytes
+	}
+	bufSize := size
+	if bufSize > maxBuf {
+		bufSize = maxBuf
+	}
+	minPrefix := int64(HeaderSize + FrameHeaderSize)
+	if bufSize < minPrefix {
+		bufSize = minPrefix
+	}
+	return probeReadAtWindow{
+		r:    r,
+		size: size,
+		buf:  make([]byte, int(bufSize)),
+	}
+}
+
+// readSlice returns a slice of length need starting at off from the coalesced
+// read-ahead window (or dst when need > len(w.buf)). If skipAhead is true (e.g.
+// consecutive records are >= maxBuf apart), it fetches only need bytes so it
+// does not read payload bytes that will immediately be skipped.
+func (w *probeReadAtWindow) readSlice(off int64, need int, skipAhead bool, dst []byte) ([]byte, []byte, error) {
+	if need <= 0 {
+		return nil, dst, nil
+	}
+	if off < 0 || off > w.size {
+		return nil, dst, io.EOF
+	}
+	if off >= w.start && off+int64(need) <= w.end {
+		rel := int(off - w.start)
+		return w.buf[rel : rel+need], dst, nil
+	}
+	if need > len(w.buf) {
+		if cap(dst) < need {
+			dst = make([]byte, need)
+		} else {
+			dst = dst[:need]
+		}
+		n, err := w.r.ReadAt(dst, off)
+		if n < need {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, dst, err
+		}
+		return dst, dst, nil
+	}
+	want := int64(len(w.buf))
+	if skipAhead && int64(need) < want {
+		want = int64(need)
+	}
+	if rem := w.size - off; rem < want {
+		want = rem
+	}
+	if want < int64(need) {
+		return nil, dst, io.ErrUnexpectedEOF
+	}
+	n, err := w.r.ReadAt(w.buf[:want], off)
+	if n < need {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, dst, err
+	}
+	w.start = off
+	w.end = off + int64(n)
+	return w.buf[:need], dst, nil
+}
 
 // SegmentProbeResult reports bounded empirical compression measurements for a
 // value-log segment. Callers translate this result into
@@ -79,42 +162,39 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 	tailRingIdx := 0
 	tailFilled := false
 
+	const headerAndFrameSize = HeaderSize + FrameHeaderSize
+	win := newProbeReadAtWindow(r, size, probeScanBufBytes)
 	var (
-		recordHeader [HeaderSize]byte
-		frameHeader  [FrameHeaderSize]byte
-		off          int64
-		totalSeen    int
-		headersRead  int
+		off         int64
+		totalSeen   int
+		headersRead int
+		prevSpan    int64
 	)
 	midStartOff := size / 2
 
-	for size-off >= int64(HeaderSize+FrameHeaderSize) {
+	for size-off >= int64(headerAndFrameSize) {
 		if ctx != nil && headersRead%probeHeaderCtxCheckInterval == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, dictSkipped, false, err
 			}
 		}
 		headersRead++
-		if _, err := r.ReadAt(recordHeader[:], off); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		hdr, _, readErr := win.readSlice(off, headerAndFrameSize, prevSpan >= probeScanBufBytes, nil)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				break
 			}
-			return nil, dictSkipped, false, err
+			return nil, dictSkipped, false, readErr
 		}
-		if recordHeader[4] != Version {
+		if hdr[4] != Version {
 			break
 		}
-		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
+		bodyLen := int64(binary.LittleEndian.Uint32(hdr[16:20]))
 		if bodyLen < 0 || bodyLen > size-off-int64(HeaderSize) {
 			break
 		}
-		if recordHeader[5]&recordFlagGrouped != 0 && bodyLen >= int64(FrameHeaderSize) && bodyLen <= maxPromotionProbeFrameBodyBytes {
-			if _, err := r.ReadAt(frameHeader[:], off+int64(HeaderSize)); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					break
-				}
-				return nil, dictSkipped, false, err
-			}
+		if hdr[5]&recordFlagGrouped != 0 && bodyLen >= int64(FrameHeaderSize) && bodyLen <= maxPromotionProbeFrameBodyBytes {
+			frameHeader := hdr[HeaderSize:]
 			if frameHeader[0] == FrameVersion && frameHeader[2] > 0 {
 				flags := frameHeader[1]
 				dictID := binary.LittleEndian.Uint64(frameHeader[4:12])
@@ -143,7 +223,8 @@ func collectProbeFrameLocationsContext(ctx context.Context, r io.ReaderAt, size 
 				}
 			}
 		}
-		off += int64(HeaderSize) + bodyLen
+		prevSpan = int64(HeaderSize) + bodyLen
+		off += prevSpan
 	}
 
 	if totalSeen <= maxFrames {
@@ -340,6 +421,7 @@ func ProbeSegmentForPromotionContext(
 		regionFrames   [3]int
 	)
 
+	bodyWin := newProbeReadAtWindow(r, size, probeScanBufBytes)
 	for _, loc := range locs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -377,19 +459,17 @@ func ProbeSegmentForPromotionContext(
 		if prevEndOff >= 0 && loc.off != prevEndOff {
 			flushGroup()
 		}
-		if cap(bodyBuf) < int(loc.bodyLen) {
-			bodyBuf = make([]byte, int(loc.bodyLen))
-		} else {
-			bodyBuf = bodyBuf[:int(loc.bodyLen)]
-		}
-		if _, err := r.ReadAt(bodyBuf, loc.off+int64(HeaderSize)); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		var bodySlice []byte
+		var readErr error
+		bodySlice, bodyBuf, readErr = bodyWin.readSlice(loc.off+int64(HeaderSize), int(loc.bodyLen), false, bodyBuf)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				break
 			}
-			return res, err
+			return res, readErr
 		}
 		prevEndOff = loc.off + int64(HeaderSize) + loc.bodyLen
-		fh, _, offsets, payload, err := DecodeFrame(bodyBuf)
+		fh, _, offsets, payload, err := DecodeFrame(bodySlice)
 		if err != nil || fh.K == 0 || fh.DictID != 0 || fh.Flags&FrameFlagEncrypted != 0 || len(offsets) != int(fh.K)+1 {
 			continue
 		}
@@ -498,6 +578,7 @@ func SampleSegmentPayloadsContext(ctx context.Context, r io.ReaderAt, size int64
 		bodyBuf       []byte
 		decodeScratch []byte
 	)
+	bodyWin := newProbeReadAtWindow(r, size, probeScanBufBytes)
 	for _, loc := range locs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -507,18 +588,16 @@ func SampleSegmentPayloadsContext(ctx context.Context, r io.ReaderAt, size int64
 		if len(samples) >= maxSamples || (len(samples) > 0 && totalRaw >= maxRawBytes) {
 			break
 		}
-		if cap(bodyBuf) < int(loc.bodyLen) {
-			bodyBuf = make([]byte, int(loc.bodyLen))
-		} else {
-			bodyBuf = bodyBuf[:int(loc.bodyLen)]
-		}
-		if _, err := r.ReadAt(bodyBuf, loc.off+int64(HeaderSize)); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		var bodySlice []byte
+		var readErr error
+		bodySlice, bodyBuf, readErr = bodyWin.readSlice(loc.off+int64(HeaderSize), int(loc.bodyLen), false, bodyBuf)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 				break
 			}
-			return nil, err
+			return nil, readErr
 		}
-		fh, _, offsets, payload, err := DecodeFrame(bodyBuf)
+		fh, _, offsets, payload, err := DecodeFrame(bodySlice)
 		if err != nil || fh.K == 0 || fh.DictID != 0 || fh.Flags&FrameFlagEncrypted != 0 || len(offsets) != int(fh.K)+1 {
 			continue
 		}

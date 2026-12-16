@@ -223,6 +223,10 @@ const (
 	SealedPromotionKeepCurrent
 	SealedPromotionKeepMinLZ
 	SealedPromotionEmitRaw
+	// SealedPromotionNoSamples caches a complete scan that found zero probeable
+	// plain block frames (e.g. encrypted-only or >4 MiB-only segments) so
+	// repeated plans skip disk re-scans while preserving probed=false.
+	SealedPromotionNoSamples
 )
 
 const (
@@ -378,7 +382,7 @@ func (f *File) CachedSealedPromotion(policyKey uint16) (verdict SealedPromotionV
 		return SealedPromotionUnknown, false
 	}
 	v := SealedPromotionVerdict(packed & sealedPromotionVerdictMask)
-	if v == SealedPromotionUnknown || v > SealedPromotionEmitRaw {
+	if v == SealedPromotionUnknown || v > SealedPromotionNoSamples {
 		return SealedPromotionUnknown, false
 	}
 	return v, true
@@ -398,7 +402,7 @@ func (f *File) SetCachedSealedPromotion(policyKey uint16, verdict SealedPromotio
 // the segment is still sealed at the exact epoch captured before probing began,
 // preventing stale verdicts across promote/demote transitions.
 func (f *File) SetCachedSealedPromotionIfEpoch(epoch uint32, policyKey uint16, verdict SealedPromotionVerdict) bool {
-	if f == nil || verdict == SealedPromotionUnknown || verdict > SealedPromotionEmitRaw || f.currentWritable.Load() {
+	if f == nil || verdict == SealedPromotionUnknown || verdict > SealedPromotionNoSamples || f.currentWritable.Load() {
 		return false
 	}
 	if (f.sealedCodecFlags.Load() >> sealedCodecEpochShift) != epoch {

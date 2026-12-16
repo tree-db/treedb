@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
@@ -329,4 +331,85 @@ func TestProbeSegmentForPromotion_HeadBudgetDoesNotStarveMidAndTail(t *testing.T
 			t.Fatalf("expected compressible mid/tail to lower ratio below 0.85, got cand=%d raw=%d", res.CandidateStoredBytes, res.RawBytes)
 		}
 	})
+}
+
+type countingReaderAt struct {
+	r     io.ReaderAt
+	calls atomic.Int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls.Add(1)
+	return c.r.ReadAt(p, off)
+}
+
+func TestProbeSegmentForPromotion_BufferedCoalescedReads(t *testing.T) {
+	const numFrames = 160
+	frames := make([][][]byte, numFrames)
+	for i := 0; i < numFrames; i++ {
+		var b bytes.Buffer
+		b.Grow(2048)
+		for j := 0; b.Len() < 2048; j++ {
+			fmt.Fprintf(&b, `{"frame":%d,"seq":%d,"region":"us-east-%d","payload":"coalesced_buffered_probe_scan_test"}`+"\n",
+				i, j, (i+j)%5)
+		}
+		frames[i] = [][]byte{b.Bytes()[:2048]}
+	}
+	seg := writeMultiFrameTestSegment(t, BlockCodecMinLZ, 0, true, frames)
+
+	cr := &countingReaderAt{r: bytes.NewReader(seg)}
+	res, err := ProbeSegmentForPromotionContext(
+		context.Background(),
+		cr,
+		int64(len(seg)),
+		BlockCodecZSTD,
+		zstd.SpeedDefault,
+		DefaultPromotionProbeMaxFrames,
+		DefaultPromotionProbeMaxRawBytes,
+	)
+	if err != nil {
+		t.Fatalf("ProbeSegmentForPromotionContext: %v", err)
+	}
+	if !res.Complete || res.SampledFrames == 0 {
+		t.Fatalf("expected complete non-empty probe, got %+v", res)
+	}
+	probeCalls := cr.calls.Load()
+	// Unbuffered scanning would perform >= 2*numFrames (320+) ReadAt calls.
+	if probeCalls > 16 {
+		t.Fatalf("expected coalesced buffered reads (<=16 ReadAt calls for %d frames, seg=%dB), got %d calls",
+			numFrames, len(seg), probeCalls)
+	}
+
+	crHoldout := &countingReaderAt{r: bytes.NewReader(seg)}
+	samples, err := SampleSegmentPayloadsContext(
+		context.Background(),
+		crHoldout,
+		int64(len(seg)),
+		24,
+		DefaultPromotionProbeMaxRawBytes,
+	)
+	if err != nil {
+		t.Fatalf("SampleSegmentPayloadsContext: %v", err)
+	}
+	if len(samples) == 0 {
+		t.Fatalf("expected non-empty holdout samples")
+	}
+	holdoutCalls := crHoldout.calls.Load()
+	if holdoutCalls > 16 {
+		t.Fatalf("expected coalesced buffered holdout reads (<=16 ReadAt calls for %d frames), got %d calls",
+			numFrames, holdoutCalls)
+	}
+
+	// Verify SealedPromotionNoSamples caches, loads, and invalidates across epochs.
+	f := &File{}
+	if !f.SetCachedSealedPromotion(0x123, SealedPromotionNoSamples) {
+		t.Fatalf("expected SetCachedSealedPromotion(SealedPromotionNoSamples) to succeed")
+	}
+	if got, ok := f.CachedSealedPromotion(0x123); !ok || got != SealedPromotionNoSamples {
+		t.Fatalf("CachedSealedPromotion = (%v, %v), want (%v, true)", got, ok, SealedPromotionNoSamples)
+	}
+	f.bumpSealedCodecEpoch()
+	if got, ok := f.CachedSealedPromotion(0x123); ok || got != SealedPromotionUnknown {
+		t.Fatalf("expected epoch bump to invalidate SealedPromotionNoSamples, got (%v, %v)", got, ok)
+	}
 }

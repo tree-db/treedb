@@ -716,6 +716,68 @@ func valuelogReaderAtHasFastBlockCodecFramesContext(ctx context.Context, r io.Re
 	return valuelog.ReaderAtHasAnyBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ)
 }
 
+func (db *DB) evaluateLeafGenerationPromotionPerFile(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (map[uint32]compresspolicy.PromotionDecision, compresspolicy.PromotionDecision, bool, error) {
+	if len(fileIDs) == 0 {
+		return nil, compresspolicy.PromotionDecision{}, false, nil
+	}
+	perFile := make(map[uint32]compresspolicy.PromotionDecision, len(fileIDs))
+	decisions := make([]compresspolicy.PromotionDecision, 0, len(fileIDs))
+	for _, rawFileID := range fileIDs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, compresspolicy.PromotionDecision{}, false, err
+			}
+		}
+		if rawFileID == 0 {
+			continue
+		}
+		valueFileID := page.ValueLogFileID(rawFileID)
+		if set != nil {
+			if f := set.Files[valueFileID]; f != nil && f.File != nil && !f.IsRemote() {
+				dec, probed, err := evaluateValueLogFilePromotion(ctx, f, intent)
+				if err != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, compresspolicy.PromotionDecision{}, false, ctx.Err()
+					}
+					continue
+				}
+				if probed {
+					perFile[valueFileID] = dec
+					decisions = append(decisions, dec)
+				}
+				continue
+			}
+		}
+		path := leafGenerationFallbackPath(db.dir, rawFileID)
+		if path == "" {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		var (
+			dec     compresspolicy.PromotionDecision
+			probed  bool
+			scanErr error
+		)
+		if statErr == nil {
+			dec, probed, _, scanErr = evaluateReaderAtPromotion(ctx, f, info.Size(), intent)
+		}
+		_ = f.Close()
+		if scanErr != nil && ctx != nil && ctx.Err() != nil {
+			return nil, compresspolicy.PromotionDecision{}, false, ctx.Err()
+		}
+		if probed {
+			perFile[valueFileID] = dec
+			decisions = append(decisions, dec)
+		}
+	}
+	agg, ok := aggregatePromotionDecisions(decisions, intent)
+	return perFile, agg, ok, nil
+}
+
 func (db *DB) evaluateLeafGenerationPromotion(ctx context.Context, set *valuelog.Set, fileIDs []uint32, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
 	if len(fileIDs) == 0 {
 		return compresspolicy.PromotionDecision{}, false, nil

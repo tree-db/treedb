@@ -241,7 +241,70 @@ type leafRefRewriteCtx struct {
 	sourceGenerationByFile      map[uint32]uint64
 	sourceLiveMovedByGeneration map[uint64]leafGenerationLiveTotals
 
+	sourceLeafProfileByFile map[uint32]leafPackEncodingProfile
+	defaultLeafProfile      leafPackEncodingProfile
+
 	readRefreshRetried bool
+}
+
+type leafPackFrameRange struct {
+	start   int
+	end     int
+	profile leafPackEncodingProfile
+}
+
+func (c *leafRefRewriteCtx) hasPerSourceLeafProfiles() bool {
+	return c != nil && len(c.sourceLeafProfileByFile) > 0
+}
+
+func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingProfile {
+	if c == nil {
+		return leafPackEncodingProfile{}
+	}
+	if prof, ok := c.sourceLeafProfileByFile[fileID]; ok {
+		return prof
+	}
+	return c.defaultLeafProfile
+}
+
+func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k int) []leafPackFrameRange {
+	if len(ptrs) == 0 {
+		return nil
+	}
+	if k <= 0 {
+		k = 1
+	}
+	if !c.hasPerSourceLeafProfiles() {
+		numFrames := (len(ptrs) + k - 1) / k
+		ranges := make([]leafPackFrameRange, 0, numFrames)
+		for start := 0; start < len(ptrs); start += k {
+			end := start + k
+			if end > len(ptrs) {
+				end = len(ptrs)
+			}
+			ranges = append(ranges, leafPackFrameRange{
+				start:   start,
+				end:     end,
+				profile: c.defaultLeafProfile,
+			})
+		}
+		return ranges
+	}
+	ranges := make([]leafPackFrameRange, 0, (len(ptrs)+k-1)/k+len(c.sourceLeafProfileByFile))
+	for start := 0; start < len(ptrs); {
+		prof := c.leafProfileForFile(ptrs[start].FileID)
+		end := start + 1
+		for end < len(ptrs) && end-start < k && c.leafProfileForFile(ptrs[end].FileID) == prof {
+			end++
+		}
+		ranges = append(ranges, leafPackFrameRange{
+			start:   start,
+			end:     end,
+			profile: prof,
+		})
+		start = end
+	}
+	return ranges
 }
 
 type leafRefRewritePageAppender struct {
@@ -292,6 +355,8 @@ type leafRefRewriteRunStats struct {
 	publishedState                         *DBState
 	protectedRootsOverlapSourceMaintenance bool
 	sourceLiveMovedByGeneration            map[uint64]leafGenerationLiveTotals
+	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
+	defaultLeafProfile                     leafPackEncodingProfile
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -744,7 +809,15 @@ func (c *leafRefRewriteCtx) rewriteLeafRef(ptr page.LeafLogPtr) (page.ChildRef, 
 	if err != nil {
 		return page.ChildRef{}, false, err
 	}
-	leafLogPtr, err := c.appendLeafPage(leafPage)
+	var leafLogPtr page.LeafLogPtr
+	if c.hasPerSourceLeafProfiles() {
+		prof := c.leafProfileForFile(ptr.FileID)
+		c.writer.setRuntimeLeafEncodingProfile(prof)
+		leafLogPtr, err = c.appendLeafPageWithDictControl(leafPage, !prof.allowDict)
+		c.writer.setRuntimeLeafEncodingProfile(c.defaultLeafProfile)
+	} else {
+		leafLogPtr, err = c.appendLeafPage(leafPage)
+	}
 	if err != nil {
 		return page.ChildRef{}, false, err
 	}
@@ -933,7 +1006,8 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 	if c.writer != nil {
 		rawCap = c.writer.blockBatchMaxRawCap
 	}
-	numFrames := (len(ptrs) + k - 1) / k
+	frameRanges := c.buildLeafPackFrameRanges(ptrs, k)
+	numFrames := len(frameRanges)
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 16 {
 		workers = 16
@@ -956,7 +1030,8 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 		return err
 	}
 	useCompact := c.writer.leafPagesUseCompactPayload()
-	baseUseDict := c.writer.blockCompression && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+	hasPerSource := c.hasPerSourceLeafProfiles()
+	baseUseDict := c.writer.effectiveLeafBlockCompression() && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
 	leafDictID := c.writer.leafDictID
 	leafDict := c.writer.leafDict
 	preparers := c.ensureLeafFramePreparers(workers)
@@ -989,16 +1064,18 @@ func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k in
 				if workCtx.Err() != nil {
 					return
 				}
-				pStart := fi * k
-				pEnd := pStart + k
-				if pEnd > len(ptrs) {
-					pEnd = len(ptrs)
-				}
+				frRange := frameRanges[fi]
+				pStart := frRange.start
+				pEnd := frRange.end
 				frameLen := pEnd - pStart
 				compactArena = compactArena[:0]
 				dictID := uint64(0)
 				var dict []byte
 				useDict := baseUseDict
+				if hasPerSource {
+					applyLeafEncodingProfileToPreparer(fp, frRange.profile)
+					useDict = frRange.profile.allowDict && frRange.profile.blockCompression && leafDictID != 0 && len(leafDict) > 0
+				}
 				if useDict {
 					dictID = leafDictID
 					dict = leafDict
@@ -1222,7 +1299,8 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 	if c.writer != nil {
 		rawCap = c.writer.blockBatchMaxRawCap
 	}
-	numFrames := (len(ptrs) + k - 1) / k
+	frameRanges := c.buildLeafPackFrameRanges(ptrs, k)
+	numFrames := len(frameRanges)
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 8 {
 		workers = 8
@@ -1265,7 +1343,8 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 			return nil, err
 		}
 		useCompact := c.writer.leafPagesUseCompactPayload()
-		baseUseDict := c.writer.blockCompression && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+		hasPerSource := c.hasPerSourceLeafProfiles()
+		baseUseDict := c.writer.effectiveLeafBlockCompression() && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
 		leafDictID := c.writer.leafDictID
 		leafDict := c.writer.leafDict
 		preparers := c.ensureLeafFramePreparers(workers)
@@ -1296,16 +1375,18 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 					pageArena = make([]byte, k*page.PageSize)
 				}
 				for fi := fromFrame; fi < toFrame; fi++ {
-					pStart := fi * k
-					pEnd := pStart + k
-					if pEnd > len(ptrs) {
-						pEnd = len(ptrs)
-					}
+					frRange := frameRanges[fi]
+					pStart := frRange.start
+					pEnd := frRange.end
 					frameLen := pEnd - pStart
 					compactArena = compactArena[:0]
 					dictID := uint64(0)
 					var dict []byte
 					useDict := baseUseDict
+					if hasPerSource {
+						applyLeafEncodingProfileToPreparer(fp, frRange.profile)
+						useDict = frRange.profile.allowDict && frRange.profile.blockCompression && leafDictID != 0 && len(leafDict) > 0
+					}
 					if useDict {
 						dictID = leafDictID
 						dict = leafDict
@@ -1432,25 +1513,30 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 		return nil, err
 	}
 	out := make([]page.ChildRef, len(ptrs))
-	for start := 0; start < len(ptrs); {
-		end := start + k
-		if end > len(ptrs) {
-			end = len(ptrs)
+	hasPerSource := c.hasPerSourceLeafProfiles()
+	if hasPerSource {
+		defer c.writer.setRuntimeLeafEncodingProfile(c.defaultLeafProfile)
+	}
+	for _, frRange := range frameRanges {
+		var newPtrs []page.LeafLogPtr
+		if hasPerSource {
+			c.writer.setRuntimeLeafEncodingProfile(frRange.profile)
+			newPtrs, err = c.appendLeafPagesWithDictControl(allPages[frRange.start:frRange.end], !frRange.profile.allowDict)
+		} else {
+			newPtrs, err = c.appendLeafPages(allPages[frRange.start:frRange.end])
 		}
-		newPtrs, err := c.appendLeafPages(allPages[start:end])
 		if err != nil {
 			return nil, err
 		}
 		for i, newPtr := range newPtrs {
 			ref := page.LeafLogChildRef(newPtr)
-			oldPtr := ptrs[start+i]
+			oldPtr := ptrs[frRange.start+i]
 			if err := c.noteSourceLeafMoved(oldPtr); err != nil {
 				return nil, err
 			}
 			c.storeLeafPtrRemap(oldPtr, ref)
-			out[start+i] = ref
+			out[frRange.start+i] = ref
 		}
-		start = end
 	}
 	return out, nil
 }
@@ -2492,6 +2578,10 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		useSubtreeStatsPrune: len(sourceGenerationIDs) > 0,
 		maxCopiedBytes:       maxCopiedBytes,
 		leafFrameK:           leafFrameK,
+	}
+	if runStats != nil && len(runStats.sourceLeafProfileByFile) > 0 {
+		leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
+		leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
 	}
 	if runStats != nil && runStats.trackSourceLiveMoved {
 		leafCtx.sourceScan = &leafGenerationScanContext{

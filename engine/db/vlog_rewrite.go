@@ -756,6 +756,13 @@ func promotionDecisionFromSealedVerdict(verdict valuelog.SealedPromotionVerdict,
 			TargetCodec:     targetCodec,
 			TargetZSTDLevel: targetLevel,
 		}
+	case valuelog.SealedPromotionNoSamples:
+		return compresspolicy.PromotionDecision{
+			Action:          compresspolicy.PromotionKeepCurrent,
+			SkipReason:      compresspolicy.PromotionSkipNoSamples,
+			TargetCodec:     targetCodec,
+			TargetZSTDLevel: targetLevel,
+		}
 	default:
 		return compresspolicy.PromotionDecision{
 			Action:          compresspolicy.PromotionKeepCurrent,
@@ -836,7 +843,7 @@ func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent
 	}
 	cacheKey := compresspolicy.PromotionCacheKey(intent)
 	if verdict, known := f.CachedSealedPromotion(cacheKey); known {
-		return promotionDecisionFromSealedVerdict(verdict, intent), true, nil
+		return promotionDecisionFromSealedVerdict(verdict, intent), verdict != valuelog.SealedPromotionNoSamples, nil
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -864,10 +871,11 @@ func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent
 				f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, v)
 			}
 		} else {
-			// Cache KeepCurrent for complete scans with zero probeable block
-			// frames (e.g. encrypted-only or >4 MiB frames) so repeated plans
-			// do not repeatedly re-scan disk.
-			f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionKeepCurrent)
+			// Cache SealedPromotionNoSamples for complete scans with zero
+			// probeable plain block frames (e.g. encrypted-only or >4 MiB-only
+			// segments) so repeated plans avoid disk re-scans while preserving
+			// probed=false on cache hits.
+			f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionNoSamples)
 		}
 	}
 	return decision, probed, nil
@@ -6838,6 +6846,37 @@ func (w *rewriteWriter) setRuntimeBlockCodec(codec valuelog.BlockCodec, enabled 
 		w.w.SetBlockZSTDLevel(zstdLevel)
 	}
 	return nil
+}
+
+func (w *rewriteWriter) setRuntimeLeafEncodingProfile(prof leafPackEncodingProfile) {
+	if w == nil {
+		return
+	}
+	zstdLevel := zstdEncoderLevelFromPolicy(prof.zstdLevel)
+	if w.leafBlockCodec == prof.codec &&
+		w.leafBlockCompressionSet &&
+		w.leafBlockCompression == prof.blockCompression &&
+		w.leafBlockZSTDLevel == zstdLevel {
+		return
+	}
+	w.leafBlockCodec = prof.codec
+	w.setLeafBlockCompression(prof.blockCompression)
+	w.leafBlockZSTDLevel = zstdLevel
+	if w.leafW != nil {
+		w.leafW.SetBlockCompression(prof.codec, prof.blockCompression)
+		w.leafW.SetBlockZSTDLevel(zstdLevel)
+		w.leafW.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(zstdLevel), true)
+	}
+}
+
+func applyLeafEncodingProfileToPreparer(fp *valuelog.FramePreparer, prof leafPackEncodingProfile) {
+	if fp == nil {
+		return
+	}
+	zstdLevel := zstdEncoderLevelFromPolicy(prof.zstdLevel)
+	fp.SetBlockCompression(prof.codec, prof.blockCompression)
+	fp.SetBlockZSTDLevel(zstdLevel)
+	fp.SetDictFrameEncoderOptions(rewriteLeafDictEncoderLevelForZSTD(zstdLevel), true)
 }
 
 func (w *rewriteWriter) SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin float64) {

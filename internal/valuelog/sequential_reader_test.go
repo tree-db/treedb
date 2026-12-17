@@ -2,7 +2,10 @@ package valuelog
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -32,6 +35,8 @@ func TestSequentialReader_ParityAndZeroGroupedFrameCachePopulation(t *testing.T)
 	rid := uint64(1)
 
 	// 1. Grouped compressed frames (block-compressed, 4 records per frame, 5 frames = 20 records)
+	w.SetBlockCompression(BlockCodecSnappy, true)
+	var compressedPtrs []page.ValuePtr
 	for frame := 0; frame < 5; frame++ {
 		batch := make([]Record, 4)
 		for i := range batch {
@@ -45,10 +50,31 @@ func TestSequentialReader_ParityAndZeroGroupedFrameCachePopulation(t *testing.T)
 		}
 		for i, p := range ptrs {
 			recs = append(recs, rec{ptr: p, want: batch[i].Value})
+			if i == 0 {
+				compressedPtrs = append(compressedPtrs, p)
+			}
 		}
 	}
 
-	// 2. Singleton records
+	// 2. Grouped uncompressed frames (4 records per frame, 2 frames = 8 records)
+	w.SetBlockCompression(BlockCodecSnappy, false)
+	for frame := 0; frame < 2; frame++ {
+		batch := make([]Record, 4)
+		for i := range batch {
+			payload := []byte(fmt.Sprintf("raw-frame-%02d-rec-%02d-%s", frame, i, bytes.Repeat([]byte("uncompressed "), 16)))
+			batch[i] = Record{RID: rid, Value: payload}
+			rid++
+		}
+		ptrs, err := w.AppendFrame(0, nil, batch)
+		if err != nil {
+			t.Fatalf("AppendFrame(uncompressed %d): %v", frame, err)
+		}
+		for i, p := range ptrs {
+			recs = append(recs, rec{ptr: p, want: batch[i].Value})
+		}
+	}
+
+	// 3. Singleton records
 	for i := 0; i < 4; i++ {
 		payload := []byte(fmt.Sprintf("singleton-%02d-%s", i, bytes.Repeat([]byte("solo "), 20)))
 		ptr, err := w.Append(0, nil, rid, payload)
@@ -64,6 +90,18 @@ func TestSequentialReader_ParityAndZeroGroupedFrameCachePopulation(t *testing.T)
 	}
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close writer: %v", err)
+	}
+
+	// Verify the compressed batches actually selected on-disk frame encoding.
+	rawFile, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for i, p := range compressedPtrs {
+		frameStart := int(p.Offset-valueLogRecordCRCPrefixBytes) + HeaderSize
+		if frameStart+FrameHeaderSize > len(rawFile) || rawFile[frameStart+1]&frameFlagEncoded == 0 {
+			t.Fatalf("compressed batch[%d] was not block-encoded on disk (flags=0x%x)", i, rawFile[frameStart+1])
+		}
 	}
 
 	mgr, err := NewManager(dir)
@@ -125,5 +163,63 @@ func TestSequentialReader_ParityAndZeroGroupedFrameCachePopulation(t *testing.T)
 	sr.Close()
 	if sr.frameBuf != nil || sr.rawScratch != nil || sr.hasFrame {
 		t.Fatalf("Close did not release SequentialReader buffers")
+	}
+}
+
+func TestSequentialReader_CorruptMmapLengthHintReturnsErrCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-l0-000001.log")
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetBlockCompression(BlockCodecSnappy, true)
+	batch := []Record{
+		{RID: 1, Value: bytes.Repeat([]byte("corrupt-hint-test "), 32)},
+		{RID: 2, Value: bytes.Repeat([]byte("second-record "), 32)},
+	}
+	ptrs, err := w.AppendFrame(0, nil, batch)
+	if err != nil {
+		t.Fatalf("AppendFrame: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Corrupt the on-disk record header's valueLen to extend far past the
+	// file/mmap boundary while leaving ptr's valid shorter length hint intact.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	start := int(ptrs[0].Offset - valueLogRecordCRCPrefixBytes)
+	binary.LittleEndian.PutUint32(raw[start+16:start+20], 1<<28)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	set := mgr.CurrentSet()
+	defer mgr.Release(set)
+
+	sr := set.NewSequentialReader()
+	defer sr.Close()
+
+	_, err = sr.ReadAppend(ptrs[0], nil)
+	if !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("expected ErrCorrupt/ErrRecordTooLarge for corrupt header length, got %v", err)
 	}
 }

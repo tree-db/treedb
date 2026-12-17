@@ -189,12 +189,19 @@ func (r *SequentialReader) readRecordViaMmap(f *File, ptr page.ValuePtr, start i
 		return nil, nil, false, nil
 	}
 	header = data[start : start+HeaderSize]
+	if header[4] != Version {
+		return nil, nil, false, ErrCorrupt
+	}
 	valueLen := binary.LittleEndian.Uint32(header[16:20])
 	if recordSizeExceedsMax(valueLen) {
 		return nil, nil, false, ErrRecordTooLarge
 	}
+	expectedLen := uint32(headerWithoutCRC) + valueLen
+	if !page.ValuePtrRecordLengthHintMatches(ptr, expectedLen) {
+		return nil, nil, false, ErrCorrupt
+	}
 	end := start + HeaderSize + int64(valueLen)
-	if !fullRangeReadable {
+	if !fullRangeReadable || end > int64(len(data)) {
 		if refreshed, readable := f.ensureMmapRangeReadable(data, start, end); readable {
 			data = refreshed
 			header = data[start : start+HeaderSize]

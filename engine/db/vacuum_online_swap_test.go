@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -928,5 +929,77 @@ func TestVacuumIndexOnline_StampsPendingLeafGenerationSegments(t *testing.T) {
 	db.leafGenerationPendingMu.Unlock()
 	if pending {
 		t.Fatalf("raw file %d still pending after vacuum publish", rawFileID2)
+	}
+}
+
+func TestVacuumIndexOnline_ConcurrentWritesDuringPostSwapLeafPendingNoRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	db, leafLog := openLeafGenerationGCTestDB(t)
+	writeLeafGenerationKeys(t, db, "vacuum-race-seed", 64, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for iter := 0; iter < 5; iter++ {
+		stopWriters := make(chan struct{})
+		writerErrCh := make(chan error, 1)
+		var writerWG sync.WaitGroup
+		var startWritersOnce sync.Once
+		startWriters := func() {
+			writerWG.Add(1)
+			go func() {
+				defer writerWG.Done()
+				val := bytes.Repeat([]byte("w"), 64)
+				for i := 0; ; i++ {
+					select {
+					case <-stopWriters:
+						return
+					default:
+					}
+					b := db.NewBatch()
+					key := []byte(fmt.Sprintf("vacuum-race-concurrent/%06d", i%32))
+					if err := b.Set(key, val); err != nil {
+						_ = b.Close()
+						select {
+						case writerErrCh <- err:
+						default:
+						}
+						return
+					}
+					if err := b.Write(); err != nil {
+						_ = b.Close()
+						select {
+						case writerErrCh <- err:
+						default:
+						}
+						return
+					}
+					_ = b.Close()
+				}
+			}()
+		}
+
+		// Start concurrent commits right after unlockCutover(true) so they overlap
+		// vacuumIndexOnlineRebuildV1's post-swap noteLeafGenerationPendingFileIDs.
+		db.vacuumAfterSwapPublishHook = func(VacuumOnlineStats) {
+			startWritersOnce.Do(startWriters)
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		err := db.VacuumIndexOnline(ctx)
+		close(stopWriters)
+		writerWG.Wait()
+		if err != nil {
+			t.Fatalf("vacuum iter %d: %v", iter, err)
+		}
+		select {
+		case werr := <-writerErrCh:
+			t.Fatalf("concurrent writer iter %d error: %v", iter, werr)
+		default:
+		}
 	}
 }

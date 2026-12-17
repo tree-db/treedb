@@ -657,6 +657,17 @@ func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedB
 	}
 }
 
+func (s *vacuumSharedCollectionRoots) lookupDAGDest(sourcePager *pager.Pager, sourcePageID uint64) (uint64, bool) {
+	if s == nil || sourcePager == nil || sourcePageID == 0 || primaryarena.IsPage(sourcePageID) {
+		return 0, false
+	}
+	key := vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourcePageID}
+	if n := s.dagBySource[key]; n != nil && n.refCount > 0 {
+		return n.destPageID, true
+	}
+	return 0, false
+}
+
 func (s *vacuumSharedCollectionRoots) lookupDest(sourcePager *pager.Pager, sourcePageID uint64) (uint64, bool) {
 	if s == nil || sourcePager == nil || sourcePageID == 0 || primaryarena.IsPage(sourcePageID) {
 		return 0, false
@@ -910,7 +921,13 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 		case page.ChildRefPage:
 			subPages, childHasLeafRef, _, subErr := c.cloneSubtreeSplit(childRef.Page)
 			if subErr != nil {
-				return nil, false, node.BuilderOptions{}, errors.Join(subErr, rollback())
+				if rollbackErr := rollback(); rollbackErr != nil {
+					if errors.Is(subErr, errVacuumSubtreeNotAllLeafRefs) {
+						return nil, false, node.BuilderOptions{}, rollbackErr
+					}
+					return nil, false, node.BuilderOptions{}, errors.Join(subErr, rollbackErr)
+				}
+				return nil, false, node.BuilderOptions{}, subErr
 			}
 			if childHasLeafRef {
 				hasLeafRef = true
@@ -928,7 +945,10 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 		}
 	}
 	if !hasLeafRef {
-		return nil, false, node.BuilderOptions{}, errors.Join(errVacuumSubtreeNotAllLeafRefs, rollback())
+		if rollbackErr := rollback(); rollbackErr != nil {
+			return nil, false, node.BuilderOptions{}, rollbackErr
+		}
+		return nil, false, node.BuilderOptions{}, errVacuumSubtreeNotAllLeafRefs
 	}
 
 	if c.visitSourcePage != nil {

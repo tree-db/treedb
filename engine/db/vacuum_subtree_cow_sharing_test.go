@@ -898,4 +898,46 @@ func TestVacuumCountPagerTreePagesBoundedWithSharedMixedTreeFallback(t *testing.
 	if _, err := shared.releaseDest(destSubtree); err != nil {
 		t.Fatalf("releaseDest: %v", err)
 	}
+
+	// Regression: a non-DAG whole-root entry in bySource must NOT be discounted
+	// as a recursive descendant of a different root.
+	nonDAGDest, _, _, usedShared, err := shared.acquire(srcPager, pagerLeafID, opts, func(a vacuumCollectionAllocator) (uint64, error) {
+		return a.Alloc(pagerLeafID)
+	})
+	if err != nil || !usedShared || nonDAGDest == 0 {
+		t.Fatalf("acquire non-DAG pagerLeafID: dest=%d usedShared=%v err=%v", nonDAGDest, usedShared, err)
+	}
+	gotWithNonDAG, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(srcPager, mixedRootID, 10, shared, retained)
+	if err != nil || exceeded || gotWithNonDAG != 4 {
+		t.Fatalf("mixed root with cached non-DAG child: pages=%d exceeded=%v err=%v want 4", gotWithNonDAG, exceeded, err)
+	}
+	if _, err := shared.releaseDest(nonDAGDest); err != nil {
+		t.Fatalf("releaseDest nonDAGDest: %v", err)
+	}
+
+	// Regression: if rollback Free() fails when acquireSubtree rejects a mixed
+	// tree, the rollback error must be propagated instead of swallowed.
+	errInjectedFree := errors.New("injected free failure")
+	failFreeAlloc := &failingFreeVacuumCollectionAlloc{
+		base:    alloc,
+		freeErr: errInjectedFree,
+	}
+	failShared := newVacuumSharedCollectionRoots(failFreeAlloc, nil, opts)
+	_, _, _, err = failShared.acquireSubtree(srcPager, mixedRootID, dstPager, opts, nil)
+	if !errors.Is(err, errInjectedFree) {
+		t.Fatalf("acquireSubtree mixed root with failing Free: err=%v want %v", err, errInjectedFree)
+	}
+}
+
+type failingFreeVacuumCollectionAlloc struct {
+	base    vacuumCollectionAllocator
+	freeErr error
+}
+
+func (a *failingFreeVacuumCollectionAlloc) Alloc(hint uint64) (uint64, error) {
+	return a.base.Alloc(hint)
+}
+
+func (a *failingFreeVacuumCollectionAlloc) Free(_ uint64) error {
+	return a.freeErr
 }

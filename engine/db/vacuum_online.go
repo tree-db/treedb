@@ -3041,7 +3041,7 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 			return nil
 		}
 		if sharedCollections != nil {
-			if destID, ok := sharedCollections.lookupDest(p, id); ok {
+			if destID, ok := sharedCollections.lookupDAGDest(p, id); ok {
 				if hitNonLeafRef {
 					// A mixed tree containing pager leaves or primary directories
 					// cannot reuse cached DAG subtrees; fall back to full-tree count.

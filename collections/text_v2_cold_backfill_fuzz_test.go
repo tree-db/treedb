@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -472,6 +474,41 @@ func TestTextV2ColdBackfill_MultiRunTinyBudgetExactParity(t *testing.T) {
 	}
 }
 
+func TestTextV2ColdBackfill_OversizedDocDoesNotFragmentSubsequentRuns(t *testing.T) {
+	const budgetBytes = 32 << 10 // 32 KiB
+	w := newTextV2PostingWindow(2, budgetBytes)
+	var runs []*textV2PostingRunSegment
+	freqs := []uint32{1, 1}
+
+	// Single high-cardinality doc grows hash table well past budgetBytes.
+	for i := 0; i < 4000; i++ {
+		w.addPosting([]byte(fmt.Sprintf("bigterm-%05d", i)), 1, freqs)
+	}
+	if !w.shouldFlush() {
+		t.Fatalf("expected oversized doc to trigger flush")
+	}
+	runs = append(runs, w.sealRun())
+	if len(w.table) != 0 || w.approxBytes != 0 {
+		t.Fatalf("expected oversized table released on reset, got len(table)=%d approxBytes=%d", len(w.table), w.approxBytes)
+	}
+
+	// 50 subsequent small docs must coalesce into a handful of runs, not 50 separate runs.
+	for doc := uint64(2); doc <= 51; doc++ {
+		w.addPosting([]byte("common"), doc, freqs)
+		w.addPosting([]byte(fmt.Sprintf("small-%d", doc%5)), doc, freqs)
+		if w.shouldFlush() {
+			runs = append(runs, w.sealRun())
+		}
+	}
+	if seg := w.sealRun(); seg != nil {
+		runs = append(runs, seg)
+	}
+	// Run 0 is the oversized doc; all 50 small docs fit comfortably in 1 additional run.
+	if len(runs) > 3 {
+		t.Fatalf("expected <= 3 total runs after oversized doc + 50 small docs, got %d", len(runs))
+	}
+}
+
 func FuzzTextV2IncrementalBackfillParity(f *testing.F) {
 	f.Add(uint64(1), uint8(24), true, false)
 	f.Add(uint64(42), uint8(40), true, true)
@@ -509,11 +546,98 @@ func FuzzTextV2IncrementalBackfillParity(f *testing.F) {
 			StoreOffsets:    storePositions && storeOffsets,
 		}
 		meta := &CollectionMeta{Name: "fuzz_col"}
+
+		// 1. Multi-run budget independence: K >> 1 (1 KiB) vs K = 1 (64 MiB) bit-for-bit across all 7 roots.
 		wantDump, wantStats := runColdBackfillWithBudgetAndDumpRoots(t, meta, ids, docs, def, 64<<20)
 		gotDump, gotStats := runColdBackfillWithBudgetAndDumpRoots(t, meta, ids, docs, def, 1024)
 		assertColdBackfillDumpsEqual(t, "fuzz", wantDump, gotDump)
 		if gotStats != wantStats {
 			t.Fatalf("fuzz stats mismatch:\n got=%+v\nwant=%+v", gotStats, wantStats)
+		}
+
+		// 2. Independent incremental-indexing reference: create index BEFORE InsertBatch
+		// (exercising analyzeTextIndexDocument + incremental write path) vs cold backfill CreateTextIndex.
+		openPair := func(withIndexUpfront bool) *Collection {
+			dir := t.TempDir()
+			opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+			if err != nil {
+				t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+			}
+			t.Cleanup(func() { _ = closeBackend() })
+			mgr := NewCollectionManager(backend)
+			t.Cleanup(func() { _ = mgr.Close() })
+			m := &CollectionMeta{Name: "parity"}
+			if withIndexUpfront {
+				m.TextIndexes = []TextIndexDefinition{def}
+			}
+			if _, err := mgr.CreateCollection(m); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("parity")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			if !withIndexUpfront {
+				if _, _, err := col.CreateTextIndex(def); err != nil {
+					t.Fatalf("CreateTextIndex: %v", err)
+				}
+			}
+			return col
+		}
+		incCol := openPair(true)
+		coldCol := openPair(false)
+
+		incStorage, err := incCol.TextIndexStorageStats(def.Name)
+		if err != nil {
+			t.Fatalf("inc TextIndexStorageStats: %v", err)
+		}
+		coldStorage, err := coldCol.TextIndexStorageStats(def.Name)
+		if err != nil {
+			t.Fatalf("cold TextIndexStorageStats: %v", err)
+		}
+		if incStorage.V2LiveDocuments != coldStorage.V2LiveDocuments ||
+			incStorage.V2TermStats != coldStorage.V2TermStats ||
+			incStorage.V2PositionEntries != coldStorage.V2PositionEntries {
+			t.Fatalf("storage stats mismatch vs incremental: cold=%+v inc=%+v", coldStorage, incStorage)
+		}
+
+		queries := []TextSearchOptions{
+			{IndexName: def.Name, Query: "alpha engine", Operator: TextSearchOperatorOR, TopK: docCount},
+			{IndexName: def.Name, Query: "alpha beta", Operator: TextSearchOperatorAND, TopK: docCount},
+			{IndexName: def.Name, Query: strings.Repeat("p", 256), Operator: TextSearchOperatorOR, TopK: docCount},
+		}
+		if storePositions {
+			queries = append(queries, TextSearchOptions{IndexName: def.Name, Phrase: &TextSearchPhraseQuery{Query: "alpha beta"}, TopK: docCount})
+		}
+		for qi, q := range queries {
+			incResp, err := incCol.SearchTextContext(context.Background(), q)
+			if err != nil {
+				t.Fatalf("inc search[%d]: %v", qi, err)
+			}
+			coldResp, err := coldCol.SearchTextContext(context.Background(), q)
+			if err != nil {
+				t.Fatalf("cold search[%d]: %v", qi, err)
+			}
+			if len(coldResp.Results) != len(incResp.Results) {
+				t.Fatalf("search[%d] len got=%d want=%d", qi, len(coldResp.Results), len(incResp.Results))
+			}
+			for i := range coldResp.Results {
+				if !bytes.Equal(coldResp.Results[i].DocumentID, incResp.Results[i].DocumentID) {
+					t.Fatalf("search[%d][%d] docID got=%s want=%s", qi, i, coldResp.Results[i].DocumentID, incResp.Results[i].DocumentID)
+				}
+				if math.Abs(coldResp.Results[i].Score-incResp.Results[i].Score) > 1e-12 {
+					t.Fatalf("search[%d][%d] score got=%.15f want=%.15f", qi, i, coldResp.Results[i].Score, incResp.Results[i].Score)
+				}
+				if !reflect.DeepEqual(coldResp.Results[i].TextMatches, incResp.Results[i].TextMatches) {
+					t.Fatalf("search[%d][%d] TextMatches got=%+v want=%+v", qi, i, coldResp.Results[i].TextMatches, incResp.Results[i].TextMatches)
+				}
+			}
 		}
 	})
 }

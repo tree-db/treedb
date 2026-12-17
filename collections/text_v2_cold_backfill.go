@@ -170,6 +170,18 @@ func (w *textV2PostingWindow) reset() {
 	w.nodes = w.nodes[:0]
 	w.freqArena = w.freqArena[:0]
 	w.sortOrder = w.sortOrder[:0]
+	// Release an oversized hash table (e.g., grown by a single high-cardinality
+	// document) so its retained capacity cannot exhaust the next window's budget
+	// and force every subsequent small document into its own run.
+	maxRetainedTableBytes := w.budgetBytes / 4
+	if maxRetainedTableBytes < 4096 {
+		maxRetainedTableBytes = 4096
+	}
+	if len(w.table)*4 > maxRetainedTableBytes {
+		w.table = nil
+		w.approxBytes = 0
+		return
+	}
 	for i := range w.table {
 		w.table[i] = -1
 	}

@@ -758,9 +758,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		processRange := func(r chunkRange) workerResult {
 			var wr workerResult
 			var win valuelog.ReadAheadWindow
+			var seqReader *valuelog.SequentialReader
 			var scratch []byte
 			if runValueLog {
 				scratch = make([]byte, 0, page.PageSize)
+				if set, ok := snap.reader.vlogs.(*valuelog.Set); ok && set != nil {
+					seqReader = set.NewSequentialReader()
+					defer seqReader.Close()
+				}
 			}
 			var (
 				missItems       []pendingOuterLeaf
@@ -964,10 +969,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						return wr
 					}
 					if !ok {
-						data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(first.ptr, scratch[:0], &win)
-						if err != nil {
-							wr.err = err
-							return wr
+						if seqReader != nil {
+							data, err = seqReader.ReadAppend(first.ptr.ValuePtr(), scratch[:0])
+							if err != nil {
+								wr.err = err
+								return wr
+							}
+							scratch = data[:0]
+							state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+						} else {
+							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(first.ptr, scratch[:0], &win)
+							if err != nil {
+								wr.err = err
+								return wr
+							}
 						}
 					}
 					scanErr := scanLeafBytes(first, data, state, lease)
@@ -1010,7 +1025,21 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					missVPtrs = append(missVPtrs, item.ptr.ValuePtr())
 				}
 
-				if len(missItems) == 1 {
+				if len(missItems) > 0 && seqReader != nil {
+					seqState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
+					for _, item := range missItems {
+						data, err := seqReader.ReadAppend(item.ptr.ValuePtr(), scratch[:0])
+						if err != nil {
+							wr.err = err
+							return wr
+						}
+						scratch = data[:0]
+						if scanErr := scanLeafBytes(item, data, seqState, nil); scanErr != nil {
+							wr.err = scanErr
+							return wr
+						}
+					}
+				} else if len(missItems) == 1 {
 					item := missItems[0]
 					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr, scratch[:0], &win)
 					if err != nil {

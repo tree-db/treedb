@@ -13,6 +13,7 @@ import (
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // Request-local output of the existing index-family owner; not a new publisher.
@@ -200,12 +201,18 @@ func (p *nativePendingTextBackfill) materializeOnce(
 	if err != nil {
 		return nil, err
 	}
-	readLeaf := makeNativeColdLeafReader(basis)
+	readLeaf, closeLeafReader := makeNativeColdLeafReader(basis)
+	defer closeLeafReader()
 	if normalizedDocumentFormat(plannerOpts.documentFormat) == DocumentFormatTemplateV1 {
 		if tmplDomain, ok := c.domains.Get("templates"); ok && tmplDomain != nil {
 			tmplRead, err := newNativeDomainRead(tmplDomain, basis)
 			if err != nil {
 				return nil, err
+			}
+			var tmplSeq *valuelog.SequentialReader
+			if st := basis.State(); st != nil && st.ValueLogSet != nil {
+				tmplSeq = st.ValueLogSet.NewSequentialReader()
+				defer tmplSeq.Close()
 			}
 			var tmplScratch nativeDomainReadScratch
 			plannerOpts.templateResolver = &nativeTemplateResolver{
@@ -214,7 +221,7 @@ func (p *nativePendingTextBackfill) materializeOnce(
 					if err != nil {
 						return nil, err
 					}
-					return resolveNativeColdEntryValue(basis, entry, nil)
+					return resolveNativeColdEntryValue(basis, tmplSeq, entry, nil)
 				},
 				admit: func(uint64) error { return nil },
 			}
@@ -262,8 +269,11 @@ func (p *nativePendingTextBackfill) materializeOnce(
 	return roots, nil
 }
 
-func resolveNativeColdEntryValue(basis *backenddb.Snapshot, entry node.LeafEntry, dst []byte) ([]byte, error) {
+func resolveNativeColdEntryValue(basis *backenddb.Snapshot, seq *valuelog.SequentialReader, entry node.LeafEntry, dst []byte) ([]byte, error) {
 	if entry.Flags&node.FlagPointer != 0 {
+		if seq != nil {
+			return seq.ReadAppend(entry.ValuePtr, dst[:0])
+		}
 		state := basis.State()
 		if state == nil || state.ValueLogSet == nil {
 			return nil, backenddb.ErrClosed
@@ -273,14 +283,27 @@ func resolveNativeColdEntryValue(basis *backenddb.Snapshot, entry node.LeafEntry
 	return append(dst[:0], entry.Value...), nil
 }
 
-func makeNativeColdLeafReader(basis *backenddb.Snapshot) func(page.LeafLogPtr, []byte) ([]byte, error) {
-	return func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+func makeNativeColdLeafReader(basis *backenddb.Snapshot) (func(page.LeafLogPtr, []byte) ([]byte, error), func()) {
+	var leafSeq *valuelog.SequentialReader
+	if st := basis.State(); st != nil && st.ValueLogSet != nil {
+		leafSeq = st.ValueLogSet.NewSequentialReader()
+	}
+	readFn := func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+		if leafSeq != nil {
+			return leafSeq.ReadAppend(ptr.ValuePtr(), dst[:0])
+		}
 		state := basis.State()
 		if state == nil || state.ValueLogSet == nil {
 			return nil, backenddb.ErrClosed
 		}
 		return state.ValueLogSet.ReadAppend(ptr.ValuePtr(), dst[:0])
 	}
+	closeFn := func() {
+		if leafSeq != nil {
+			leafSeq.Close()
+		}
+	}
+	return readFn, closeFn
 }
 
 // nativeDomainColdIterator streams live entries in strictly ascending key order
@@ -288,6 +311,7 @@ func makeNativeColdLeafReader(basis *backenddb.Snapshot) func(page.LeafLogPtr, [
 // without COW admission overhead during PrepareBuild.
 type nativeDomainColdIterator struct {
 	basis    *backenddb.Snapshot
+	valSeq   *valuelog.SequentialReader
 	readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
 	cursor   nativeDomainCursor
 	scratch  nativeDomainReadScratch
@@ -299,6 +323,9 @@ type nativeDomainColdIterator struct {
 
 func newNativeDomainColdIterator(read nativeDomainRead, basis *backenddb.Snapshot, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)) *nativeDomainColdIterator {
 	it := &nativeDomainColdIterator{basis: basis, readLeaf: readLeaf}
+	if st := basis.State(); st != nil && st.ValueLogSet != nil {
+		it.valSeq = st.ValueLogSet.NewSequentialReader()
+	}
 	it.cursor.read = read
 	it.advance(nil, false)
 	return it
@@ -325,7 +352,7 @@ func (it *nativeDomainColdIterator) advance(start []byte, forward bool) {
 			forward = true
 			continue
 		}
-		val, err := resolveNativeColdEntryValue(it.basis, entry, it.valBuf)
+		val, err := resolveNativeColdEntryValue(it.basis, it.valSeq, entry, it.valBuf)
 		if err != nil {
 			it.err = err
 			return
@@ -353,6 +380,10 @@ func (it *nativeDomainColdIterator) Error() error                { return it.err
 func (it *nativeDomainColdIterator) Domain() ([]byte, []byte)    { return nil, nil }
 func (it *nativeDomainColdIterator) Close() error {
 	it.valid = false
+	if it.valSeq != nil {
+		it.valSeq.Close()
+		it.valSeq = nil
+	}
 	it.cursor.close()
 	return nil
 }

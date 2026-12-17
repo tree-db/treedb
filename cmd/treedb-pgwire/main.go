@@ -17,7 +17,10 @@ import (
 	"treedb.dev/protocol/pgwire"
 )
 
-const defaultPGWireMaxWALBytes int64 = 128 << 20
+const (
+	defaultPGWireMaxWALBytes    int64  = 128 << 20
+	defaultPGWireMaxCOWGenBytes uint64 = 128 << 20
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -45,6 +48,7 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
 	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
+	maxCOWGenBytes := fs.Uint64("max-cow-gen-bytes", defaultPGWireMaxCOWGenBytes, "per-generation uncompressed COW memtable byte limit in bytes; 0 uses standalone default (512 MiB)")
 	benchTuning := fs.Bool("bench-tuning", false, "apply postgres_fdw REPORT.md storage tuning (PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard)")
 
 	if err := fs.Parse(args); err != nil {
@@ -56,6 +60,14 @@ func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 		return pgwireCLIOptions{}, err
 	}
 	opts.MaxWALBytes = *maxWALBytes
+	if *maxCOWGenBytes > 0 {
+		opts.COWMemtableLimits.MaxGenerationBytes = *maxCOWGenBytes
+	} else {
+		opts.COWMemtableLimits.MaxGenerationBytes = treedb.StandaloneCOWMemtableLimits().MaxGenerationBytes
+	}
+	if err := opts.COWMemtableLimits.Validate(); err != nil {
+		return pgwireCLIOptions{}, fmt.Errorf("invalid -max-cow-gen-bytes: %w", err)
+	}
 	docFormat, err := parseFormat(*format)
 	if err != nil {
 		return pgwireCLIOptions{}, err
@@ -145,7 +157,9 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 		return treedb.Options{}, err
 	}
 	opts := treedb.OptionsForSemantic(profile, dir)
-	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	limits := treedb.StandaloneCOWMemtableLimits()
+	limits.MaxGenerationBytes = defaultPGWireMaxCOWGenBytes
+	opts.COWMemtableLimits = limits
 	opts.MaxWALBytes = defaultPGWireMaxWALBytes
 	opts.FreshSystemPagerLeaves = profile != treedb.ProfileCommandWALDurable
 	opts.FreshRelaxedStandaloneWALStream = profile == treedb.ProfileCommandWALRelaxed
@@ -154,7 +168,6 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 		opts.ValueLog.Compression = treedb.ValueLogCompressionOff
 		opts.ValueLog.CompressionGoal = treedb.CompressionGoalOff
 		opts.MemtableMode = "cow_btree"
-		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
 		opts.IndexOuterLeavesInValueLog = false
 		opts.LeafPageReadCacheEntries = -1
 		opts.MemtableShards = 1

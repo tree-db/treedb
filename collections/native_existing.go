@@ -904,18 +904,39 @@ func (c *Collection) nativeGetManyViewCapture(
 }
 
 func (c *Collection) openNativeReadView() (*CollectionReadView, error) {
+	return c.openNativeReadViewContext(context.Background())
+}
+
+func (c *Collection) openNativeReadViewContext(ctx context.Context) (*CollectionReadView, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
-	read, err := c.nativeJSON.Capture(c.name)
-	if err != nil {
-		return nil, err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	lease, err := read.capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
-	if err != nil {
-		return nil, errors.Join(err, read.Close())
+	for {
+		read, err := c.nativeJSON.Capture(c.name)
+		if err != nil {
+			return nil, err
+		}
+		if read.collection != nil && read.collection.pendingTextBackfill != nil {
+			pending := read.collection.pendingTextBackfill
+			if closeErr := read.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			select {
+			case <-pending.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		lease, err := read.capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+		if err != nil {
+			return nil, errors.Join(err, read.Close())
+		}
+		return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
 	}
-	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
 }
 
 func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSemanticCapture) (*CollectionReadView, error) {

@@ -638,6 +638,148 @@ func runNativeWikipediaQualification(b *testing.B, docCount int) {
 	}
 }
 
+// TestNativeCreateTextIndex_RolloverFenceAndReadViewBarrier verifies that:
+//  1. When pre-DDL primary rows remain unflushed and Exact Seal triggers
+//     prepareNativeEngineRollover, the collection-level pendingTextBackfill
+//     fence is preserved on the rollover successor until PrepareHandoff.
+//  2. Concurrent OpenCollectionReadView + SearchTextAtReadView callers are
+//     fenced before pinning a snapshot containing unmaterialized text domains.
+func TestNativeCreateTextIndex_RolloverFenceAndReadViewBarrier(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rollover_fence"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rollover_fence")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Keep 200 primary documents unflushed in COW so Exact Seal MUST rotate
+	// the collection via prepareNativeEngineRollover before materialization.
+	const numDocs = 200
+	ids := make([][]byte, numDocs)
+	docs := make([][]byte, numDocs)
+	bodyPad := strings.Repeat("alpha beta gamma delta ", 64)
+	for i := 0; i < numDocs; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"title":"rollover %d","body":"%s"}`, i, bodyPad))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	def := TextIndexDefinition{
+		Name:           "fts",
+		Version:        TextIndexVersionV2,
+		Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+		Analyzer:       TextAnalyzerSimple,
+		StorePositions: true,
+	}
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+
+	// Reader 1: tight SearchText loop during rollover + materialization.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			resp, err := col.SearchText(TextSearchOptions{
+				IndexName:  "fts",
+				Query:      "alpha",
+				TopK:       5,
+				ResultMode: TextSearchResultModeScoreOnly,
+			})
+			if err != nil {
+				if strings.Contains(err.Error(), "not found") {
+					continue
+				}
+				errCh <- fmt.Errorf("SearchText during rollover: %w", err)
+				return
+			}
+			if len(resp.Results) != 5 {
+				errCh <- fmt.Errorf("SearchText got %d results, want 5", len(resp.Results))
+				return
+			}
+		}
+	}()
+
+	// Reader 2: tight OpenCollectionReadView + SearchTextAtReadView loop.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			view, err := col.OpenCollectionReadView()
+			if err != nil {
+				errCh <- fmt.Errorf("OpenCollectionReadView: %w", err)
+				return
+			}
+			resp, err := col.searchTextAtReadView(TextSearchOptions{
+				IndexName:  "fts",
+				Query:      "alpha",
+				TopK:       5,
+				ResultMode: TextSearchResultModeScoreOnly,
+			}, 0, view)
+			closeErr := view.Close()
+			if closeErr != nil {
+				errCh <- fmt.Errorf("view.Close: %w", closeErr)
+				return
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), "not found") {
+					continue
+				}
+				errCh <- fmt.Errorf("searchTextAtReadView during rollover: %w", err)
+				return
+			}
+			if len(resp.Results) != 5 {
+				errCh <- fmt.Errorf("SearchTextAtReadView got %d results, want 5", len(resp.Results))
+				return
+			}
+		}
+	}()
+
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
 func currentProcessRSSBytes() uint64 {
 	raw, err := os.ReadFile("/proc/self/status")
 	if err != nil {

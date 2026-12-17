@@ -1377,3 +1377,93 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 		t.Fatalf("expected repeated execution stale audits to preserve last_err, got empty")
 	}
 }
+
+type testBgBudgetYieldErr struct{}
+
+func (testBgBudgetYieldErr) Error() string                       { return "test budget yield" }
+func (testBgBudgetYieldErr) StorageMaintenanceBudgetYield() bool { return true }
+
+func TestBgStorageMaintain_PartialBudgetYieldPreservesNoProgressStreakAcrossRotations(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var pass atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("multi-col-timeout", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{StructuralDebt: true}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			// Simulate 2 collections that both time out: odd passes yield on
+			// collection 1, even passes complete the unsuccessful rotation.
+			if pass.Add(1)%2 == 1 {
+				return false, testBgBudgetYieldErr{}
+			}
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Rotation 1, collection 1: partial yield must not trigger backoff.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 1 pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 0 {
+		t.Fatalf("rotation 1 pass 1 no_progress_streak=%d want 0", got)
+	}
+	if got := w.backoffUntilUnix.Load(); got != 0 {
+		t.Fatalf("rotation 1 pass 1 backoff_until_unix=%d want 0", got)
+	}
+
+	// Rotation 1, collection 2: completes unsuccessful rotation -> streak=1.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 1 pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("rotation 1 pass 2 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("rotation 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Advance past first backoff. Rotation 2, collection 1: partial yield must
+	// preserve streak=1 instead of resetting it to 0.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 2 pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("rotation 2 pass 1 must preserve no_progress_streak=1 across partial yield, got %d", got)
+	}
+
+	// Rotation 2, collection 2: completes second unsuccessful rotation ->
+	// streak grows to 2 and backoff doubles.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 2 pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("rotation 2 pass 2 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth across consecutive unsuccessful rotations: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+}

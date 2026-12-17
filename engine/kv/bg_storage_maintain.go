@@ -1070,7 +1070,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			hookPlan.ReclaimableBytes <= 0 &&
 			(afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq) &&
 			!db.backend.HasDirtyStorageMaintenanceCoordinatorHooks()
-		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || hookBudgetYielded || overlayClearedConcurrently
+		collectionYieldedOnly := assessment.collectionActionable && !hookDidWork && !overlayClearedConcurrently && hookBudgetYielded
+		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || overlayClearedConcurrently
 		coreMadeProgress := true
 		if assessment.coreActionable {
 			if !coreRan {
@@ -1185,6 +1186,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			w.backoffUntil = time.Time{}
 			w.noProgressStreakAtomic.Store(0)
 			w.backoffUntilUnix.Store(0)
+		} else if collectionYieldedOnly && coreMadeProgress {
+			// A partial GC rotation yielded on pass budget without deleting any
+			// segments yet: keep backoff accounting neutral (neither reset an
+			// existing streak nor increment backoff) until the rotation either
+			// makes real progress or completes unsuccessfully.
+			w.lastWriteKickFgBytes = afterFgBytes
 		} else {
 			w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 		}

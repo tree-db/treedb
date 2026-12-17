@@ -2525,7 +2525,7 @@ func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testin
 	}
 
 	unlock := col.lockMutation()
-	deleted, attempted, budgetHit, continueRotation, err := mgr.autoMaintainColumnAssetGCPassDetailed(
+	deleted, attempted, budgetHit, continueRotation, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		time.Now(),

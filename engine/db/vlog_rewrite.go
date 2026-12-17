@@ -1920,8 +1920,16 @@ func (db *DB) isLeafLogValueFile(id uint32, f *valuelog.File) bool {
 			return false
 		}
 	}
-	if db == nil || (db.leafPageLog == nil && db.leafGenerationManifest == nil && !db.indexOuterLeavesInValueLog) {
+	if db == nil {
 		return false
+	}
+	if db.leafPageLog == nil && !db.indexOuterLeavesInValueLog {
+		db.mu.RLock()
+		hasManifest := db.leafGenerationManifest != nil
+		db.mu.RUnlock()
+		if !hasManifest {
+			return false
+		}
 	}
 	return db.isLeafLogValueFileID(id)
 }

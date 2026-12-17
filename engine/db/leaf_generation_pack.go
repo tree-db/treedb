@@ -932,7 +932,9 @@ func (db *DB) resolveLeafGenerationPackSourceFileIDs(generationIDs []uint64) ([]
 		return nil, 0, nil
 	}
 	db.writeMu.RLock()
+	db.mu.RLock()
 	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
 	db.writeMu.RUnlock()
 	if manifest == nil {
 		return nil, 0, fmt.Errorf("leaf generation pack: manifest unavailable")
@@ -1075,7 +1077,7 @@ func (db *DB) persistLeafGenerationRecordLengthIndexes(rawFileIDs []uint32) {
 }
 
 func (db *DB) noteCreatedLeafGenerationFileIDs(commitSeq uint64, fileIDs []uint32) error {
-	if db == nil || db.leafGenerationManifest == nil || commitSeq == 0 || len(fileIDs) == 0 {
+	if db == nil || commitSeq == 0 || len(fileIDs) == 0 {
 		return nil
 	}
 	db.mu.RLock()

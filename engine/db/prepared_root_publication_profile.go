@@ -124,12 +124,14 @@ func (db *DB) PreparedRootPublicationBaseProfile() PreparedRootPublicationBasePr
 		profile.RegisteredValueLogFiles = uint64(db.valueLogManager.RegisteredFileCountNoRefresh())
 		profile.ValueLogRead = db.valueLogManager.PreparedReadProfile()
 	}
+	db.mu.RLock()
 	if manifest := db.leafGenerationManifest; manifest != nil {
 		profile.LeafGenerations = uint64(len(manifest.Generations))
 		for i := range manifest.Generations {
 			profile.LeafGenerationFileIDs = preparedProfileAdd(profile.LeafGenerationFileIDs, uint64(len(manifest.Generations[i].FileIDs)))
 		}
 	}
+	db.mu.RUnlock()
 	db.leafGenerationPendingMu.Lock()
 	profile.PendingLeafFileIDs = uint64(len(db.leafGenerationPendingFileIDs))
 	db.leafGenerationPendingMu.Unlock()

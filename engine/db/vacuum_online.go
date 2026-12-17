@@ -1612,6 +1612,30 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				finalOps = nil
 				finalRanges = nil
 
+				if successor.state.SystemRootPageID != 0 {
+					if remainingFencedPages == 0 {
+						runStats.ConcurrentMutationAborts++
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(ErrVacuumConcurrentMutation, successorCloseErr)
+					}
+					sysPages, exceeded, countErr := vacuumCountPagerTreePagesBounded(successor.idx.pager, successor.state.SystemRootPageID, remainingFencedPages)
+					if countErr != nil {
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(countErr, successorCloseErr)
+					}
+					if exceeded {
+						runStats.ConcurrentMutationAborts++
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(ErrVacuumConcurrentMutation, successorCloseErr)
+					}
+					remainingFencedPages -= sysPages
+				}
 				dirtyPages, exceeded, countErr := vacuumEstimateFencedDirtyCollectionPages(ctx, basis, successor, remainingFencedPages)
 				if countErr != nil {
 					successorCloseErr := successor.Close()
@@ -1650,27 +1674,6 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 					unlockCutover(false)
 					cleanupNewPager()
 					return err
-				}
-				if basis.token.systemRootPageID != 0 {
-					if remainingFencedPages == 0 {
-						runStats.ConcurrentMutationAborts++
-						unlockCutover(false)
-						cleanupNewPager()
-						return ErrVacuumConcurrentMutation
-					}
-					sysPages, exceeded, countErr := vacuumCountPagerTreePagesBounded(basis.snapshot.idx.pager, basis.token.systemRootPageID, remainingFencedPages)
-					if countErr != nil {
-						unlockCutover(false)
-						cleanupNewPager()
-						return countErr
-					}
-					if exceeded {
-						runStats.ConcurrentMutationAborts++
-						unlockCutover(false)
-						cleanupNewPager()
-						return ErrVacuumConcurrentMutation
-					}
-					remainingFencedPages -= sysPages
 				}
 				newSysRoot, systemPages, err = buildPreparedSystemRoot()
 				if err != nil {
@@ -2868,6 +2871,7 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 		return 0, false, err
 	}
 	seen := make(map[uint64]struct{}, len(entries))
+	reusedDest := make(map[uint64]struct{}, len(entries))
 	var total uint64
 	for _, entry := range entries {
 		for _, sourceRootID := range entry.sourceRootIDs {
@@ -2875,7 +2879,8 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 				continue
 			}
 			if old != nil && old.sourceToDest != nil {
-				if _, reused := old.sourceToDest[sourceRootID]; reused {
+				if destRootID, reused := old.sourceToDest[sourceRootID]; reused {
+					reusedDest[destRootID] = struct{}{}
 					continue
 				}
 			}
@@ -2899,6 +2904,18 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 			total += n
 		}
 	}
+	if old != nil && len(old.destPages) > 0 {
+		for destRootID, pages := range old.destPages {
+			if _, stillUsed := reusedDest[destRootID]; stillUsed {
+				continue
+			}
+			retired := uint64(len(pages))
+			if retired > limit-total {
+				return total, true, nil
+			}
+			total += retired
+		}
+	}
 	return total, false, nil
 }
 
@@ -2916,11 +2933,26 @@ func vacuumCountPagerTreePagesBounded(p *pager.Pager, rootID, limit uint64) (uin
 	if rootID == 0 {
 		return 0, false, errors.New("vacuum: missing root id")
 	}
-	seen := newFragmentationPageSet(p.PageCount())
+	var addSeen func(uint64) bool
+	if limit > 0 {
+		// Use a sparse visited set for bounded counts so checking many small
+		// roots does not allocate a pager-sized bitmap per root under writeMu.
+		sparseSeen := make(map[uint64]struct{})
+		addSeen = func(id uint64) bool {
+			if _, ok := sparseSeen[id]; ok {
+				return false
+			}
+			sparseSeen[id] = struct{}{}
+			return true
+		}
+	} else {
+		denseSeen := newFragmentationPageSet(p.PageCount())
+		addSeen = denseSeen.add
+	}
 	var count uint64
 	var walk func(uint64) error
 	walk = func(id uint64) error {
-		if !seen.add(id) {
+		if !addSeen(id) {
 			return nil
 		}
 		count++

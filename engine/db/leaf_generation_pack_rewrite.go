@@ -1789,6 +1789,8 @@ func buildSplitInternalPages(
 	return out, nil
 }
 
+var errSplitInternalRootNonConverging = errors.New("internal rewrite: split root failed to converge")
+
 // wrapSplitInternalRoot reduces multiple split root pages into a single root page
 // by building parent internal levels until only one page remains.
 func wrapSplitInternalRoot(
@@ -1806,11 +1808,14 @@ func wrapSplitInternalRoot(
 		levelEntries := make([]internalRewriteEntry, len(current))
 		copy(levelEntries, current)
 		levelEntries[0].key = nil
-		var err error
-		current, err = buildSplitInternalPages(levelEntries, opts, allocHint, allocPage, writePage, 0, nil)
+		next, err := buildSplitInternalPages(levelEntries, opts, allocHint, allocPage, writePage, 0, nil)
 		if err != nil {
 			return 0, err
 		}
+		if len(next) >= len(current) {
+			return 0, errSplitInternalRootNonConverging
+		}
+		current = next
 	}
 	return current[0].ref.Page, nil
 }

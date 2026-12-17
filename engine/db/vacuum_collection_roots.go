@@ -858,6 +858,18 @@ func (s *vacuumSharedCollectionRoots) acquireSubtree(
 		return nil
 	}
 	newRoot, wrapErr := wrapSplitInternalRoot(pages, rootOpts, sourceRootID, allocPage, writePage)
+	if wrapErr != nil && (errors.Is(wrapErr, errSplitInternalRootNonConverging) || errors.Is(wrapErr, node.ErrNodeFull)) && (rootOpts.InternalPrefixCompression || rootOpts.InternalBaseDelta) {
+		if freeErr := s.freePages(allocIDs); freeErr != nil {
+			var childIDs []uint64
+			for _, p := range pages {
+				childIDs = append(childIDs, p.ref.Page)
+			}
+			return 0, 0, true, errors.Join(wrapErr, freeErr, s.releaseRoots(childIDs))
+		}
+		allocIDs = nil
+		written = nil
+		newRoot, wrapErr = wrapSplitInternalRoot(pages, node.BuilderOptions{}, sourceRootID, allocPage, writePage)
+	}
 	if wrapErr != nil {
 		var childIDs []uint64
 		for _, p := range pages {

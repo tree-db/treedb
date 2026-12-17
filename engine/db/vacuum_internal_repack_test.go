@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -784,5 +785,129 @@ func TestVacuumIndexOnlineUpgradeNoPageSavingsPreservesCOWSharing(t *testing.T) 
 	if stats.OlderRootRebuiltPages*2 >= beforeStats.totalPages {
 		t.Fatalf("expected O(1) dagBySource sharing on zero-savings upgrade: olderRebuilt=%d vs beforePages=%d",
 			stats.OlderRootRebuiltPages, beforeStats.totalPages)
+	}
+}
+
+type cappedTestVacuumAlloc struct {
+	base  vacuumCollectionAllocator
+	cap   int
+	alloc int
+}
+
+func (a *cappedTestVacuumAlloc) Alloc(hint uint64) (uint64, error) {
+	if a.alloc >= a.cap {
+		return 0, fmt.Errorf("cappedTestVacuumAlloc exceeded cap=%d", a.cap)
+	}
+	a.alloc++
+	return a.base.Alloc(hint)
+}
+
+func (a *cappedTestVacuumAlloc) Free(id uint64) error {
+	return a.base.Free(id)
+}
+
+func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
+	// Build a valid legacy uncompressed 2-leaf tree (height-2 root with empty
+	// separator + 4056-byte separator pointing to two 1-entry height-1 pages).
+	// Under prefix-only compression (without compact child refs), the 4056-byte
+	// separator fits alone on a page but cannot share a parent with the empty
+	// first separator, which would loop infinitely without convergence fallback.
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	hugeSep := bytes.Repeat([]byte("k"), 4056)
+
+	child1, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf1, err := srcPager.GetForWrite(child1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := node.NewBuilder(buf1, page.PageTypeInternal)
+	b1.SetPageID(child1)
+	if err := b1.AddInternalChildRef(nil, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})); err != nil {
+		t.Fatalf("add child1: %v", err)
+	}
+	b1.Finish()
+
+	child2, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf2, err := srcPager.GetForWrite(child2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := node.NewBuilder(buf2, page.PageTypeInternal)
+	b2.SetPageID(child2)
+	if err := b2.AddInternalChildRef(hugeSep, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192})); err != nil {
+		t.Fatalf("add child2 (len=%d): %v", len(hugeSep), err)
+	}
+	b2.Finish()
+
+	rootID, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := srcPager.GetForWrite(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := node.NewBuilder(buf, page.PageTypeInternal)
+	b.SetPageID(rootID)
+	if err := b.AddInternalChildRef(nil, page.PageChildRef(child1)); err != nil {
+		t.Fatalf("add root entry 0: %v", err)
+	}
+	if err := b.AddInternalChildRef(hugeSep, page.PageChildRef(child2)); err != nil {
+		t.Fatalf("add root entry 1 (len=%d): %v", len(hugeSep), err)
+	}
+	b.Finish()
+
+	// 1) Test acquireSubtree with prefix-only upgrade under a capped allocator.
+	dst1, err := pager.Open(filepath.Join(t.TempDir(), "dst1.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst1.Close() }()
+	if _, err := dst1.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	capped1 := &cappedTestVacuumAlloc{base: newTrackingVacuumCollectionAlloc(dst1), cap: 20}
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  false,
+	}
+	shared := newVacuumSharedCollectionRoots(capped1, nil, buildOpts)
+	destRoot1, _, handled, err := shared.acquireSubtree(srcPager, rootID, dst1, buildOpts, nil)
+	if err != nil || !handled || destRoot1 == 0 {
+		t.Fatalf("acquireSubtree oversized separator: dest=%d handled=%v allocs=%d err=%v", destRoot1, handled, capped1.alloc, err)
+	}
+	if _, err := shared.releaseDest(destRoot1); err != nil {
+		t.Fatalf("releaseDest: %v", err)
+	}
+
+	// 2) Test streaming vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver
+	// under a capped allocator with prefix-only upgrade.
+	dst2, err := pager.Open(filepath.Join(t.TempDir(), "dst2.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst2.Close() }()
+	if _, err := dst2.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	capped2 := &cappedTestVacuumAlloc{base: newTrackingVacuumCollectionAlloc(dst2), cap: 20}
+	destRoot2, err := vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(
+		srcPager, rootID, dst2, capped2, false, true, false, nil,
+	)
+	if err != nil || destRoot2 == 0 {
+		t.Fatalf("streaming rebuild oversized separator: dest=%d allocs=%d err=%v", destRoot2, capped2.alloc, err)
 	}
 }

@@ -3164,8 +3164,9 @@ type vacuumLeafChild struct {
 }
 
 type vacuumInternalTreeLevelBuilder struct {
-	builder  *node.Builder
-	startKey []byte
+	builder      *node.Builder
+	startKey     []byte
+	firstChildID uint64
 }
 
 type vacuumInternalTreeBuilder struct {
@@ -3245,16 +3246,32 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 	// whether startKey has already been captured.
 	if parent.builder.Count() == 0 {
 		parent.startKey = append([]byte(nil), key...)
+		parent.firstChildID = childID
 	}
 	err := parent.builder.AddInternalChild(key, childID)
 	if err == node.ErrNodeFull {
-		if parent.builder.Count() > 0 {
+		if parent.builder.Count() == 1 && b.internalPrefixCompression {
+			// A singleton parent cannot converge by flushing; rebuild this parent
+			// page uncompressed so the first two children fit together.
+			pid := parent.builder.PageID()
+			parent.builder.ReleaseScratch()
+			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			fb.SetPageID(pid)
+			parent.builder = fb
+			if err = parent.builder.AddInternalChild(parent.startKey, parent.firstChildID); err != nil {
+				return err
+			}
+			err = parent.builder.AddInternalChild(key, childID)
+			return err
+		}
+		if parent.builder.Count() > 1 {
 			if err := b.flush(lvl + 1); err != nil {
 				return err
 			}
 			parent = b.levels[lvl+1]
 			if parent.builder.Count() == 0 {
 				parent.startKey = append([]byte(nil), key...)
+				parent.firstChildID = childID
 			}
 			err = parent.builder.AddInternalChild(key, childID)
 		}

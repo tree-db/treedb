@@ -113,6 +113,71 @@ func TestVacuumIndexOnlineConvergesUnderDeterministicCutoverChurn(t *testing.T) 
 	verifyVacuumSnapshotCollectionVersion(t, reopened, 0, version)
 }
 
+func TestVacuumIndexOnlineFencedFinalCutoverAbortsWhenDirtyRootExceedsPageBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	dir := t.TempDir()
+	opts := vacuumSnapshotTestOptions(dir)
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Publish a multi-page collection root (256 inline entries > 2 pager pages).
+	rootID, err := publishVacuumSnapshotCollectionVersion(db, 0, 0, 256)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("publish initial collection: %v", err)
+	}
+
+	var hookErr error
+	var version int
+	// Tiny fenced page budget so a large changed root with zero user-tree tail
+	// mutations aborts instead of stalling foreground writers under writeMu.
+	db.vacuumFencedCutoverMaxPagesOverride = 2
+	db.vacuumBeforeCutoverHook = func(_ int) {
+		if hookErr != nil {
+			return
+		}
+		version++
+		rootID, hookErr = publishVacuumSnapshotCollectionVersion(db, rootID, version, 0)
+	}
+
+	stats, err := db.VacuumIndexOnlineWithStats(context.Background())
+	if !errors.Is(err, ErrVacuumConcurrentMutation) {
+		_ = db.Close()
+		t.Fatalf("VacuumIndexOnlineWithStats err=%v want %v", err, ErrVacuumConcurrentMutation)
+	}
+	if hookErr != nil {
+		_ = db.Close()
+		t.Fatalf("cutover mutation: %v", hookErr)
+	}
+	if stats.DeferredCutovers != vacuumCutoverMaxDefers {
+		_ = db.Close()
+		t.Fatalf("deferred cutovers=%d want %d", stats.DeferredCutovers, vacuumCutoverMaxDefers)
+	}
+	if stats.ConcurrentMutationAborts != 1 {
+		_ = db.Close()
+		t.Fatalf("concurrent mutation aborts=%d want 1", stats.ConcurrentMutationAborts)
+	}
+	for _, name := range []string{indexNewFileName, indexReadyFileName} {
+		if _, statErr := os.Stat(filepath.Join(dir, name)); !errors.Is(statErr, os.ErrNotExist) {
+			_ = db.Close()
+			t.Fatalf("artifact %s remains after budget abort: %v", name, statErr)
+		}
+	}
+	verifyVacuumSnapshotCollectionVersion(t, db, 0, version)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	verifyVacuumSnapshotCollectionVersion(t, reopened, 0, version)
+}
+
 func TestVacuumIndexOnlineConvergesAndShrinksUnderSteadyCollectionWrites(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")

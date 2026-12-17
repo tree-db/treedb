@@ -42,13 +42,14 @@ type legacyOnlineVacuumCapabilityV1 interface {
 var testHookVacuumAfterBaseSnapshot func()
 
 const (
-	vacuumDeltaBatchSize     = 4096
-	vacuumCatchupPassesMax   = 3
-	vacuumCatchupKeyTarget   = 4096
-	vacuumCutoverMaxKeys     = 8192
-	vacuumCutoverMaxDefers   = 3
-	vacuumInlineThresholdMax = int(^uint(0) >> 1)
-	vacuumMaxGrowthFactor    = 8
+	vacuumDeltaBatchSize        = 4096
+	vacuumCatchupPassesMax      = 3
+	vacuumCatchupKeyTarget      = 4096
+	vacuumCutoverMaxKeys        = 8192
+	vacuumCutoverMaxDefers      = 3
+	vacuumFencedCutoverMaxPages = 65536
+	vacuumInlineThresholdMax    = int(^uint(0) >> 1)
+	vacuumMaxGrowthFactor       = 8
 )
 
 type vacuumCollectionClonePhase uint8
@@ -545,13 +546,12 @@ func drainVacuumPublicationOutsideWriteMu(ctx context.Context, coordinator *root
 		return nil
 	}
 	stats := coordinator.Stats()
-	if stats.PendingCommits == 0 && stats.DurableCommitSeq >= stats.VisibleCommitSeq {
-		return coordinator.Drain(ctx)
-	}
-	if stats.VisibleCommitSeq > 0 {
-		return coordinator.WaitThrough(ctx, stats.VisibleCommitSeq)
-	}
-	return coordinator.Drain(ctx)
+	// Always use WaitThrough(ctx, stats.VisibleCommitSeq) — even when
+	// PendingCommits == 0 — so a commit enqueued between Stats() and the wait
+	// call cannot turn this into an unbounded Drain(PendingCommits == 0).
+	// WaitThrough checks terminal errors and returns immediately when the
+	// sampled frontier is already durable.
+	return coordinator.WaitThrough(ctx, stats.VisibleCommitSeq)
 }
 
 func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context, lockMaintenance bool, force bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
@@ -1451,9 +1451,15 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				// already shrunk the dirty collection/user delta. Keep writeMu
 				// held (with the recorder stopped) so no new foreground writes
 				// can land while we drain any in-flight durable publication,
-				// recapture the settled recoverable root set, reclone only the
-				// dirty collection delta, rebuild the system root, and proceed
-				// straight to cutover.
+				// recapture the settled recoverable root set, verify the
+				// remaining reconstruction fits within the fenced page budget,
+				// reclone only the dirty collection delta, rebuild the system
+				// root, and proceed straight to cutover.
+				fencedPageBudget := uint64(vacuumFencedCutoverMaxPages)
+				if db.vacuumFencedCutoverMaxPagesOverride > 0 {
+					fencedPageBudget = db.vacuumFencedCutoverMaxPagesOverride
+				}
+				remainingFencedPages := fencedPageBudget
 				fencedFinalCutoverAttempted = true
 				runStats.FencedFinalCutovers++
 				successor := db.AcquireSnapshot()
@@ -1550,6 +1556,25 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						olderReplacementSharedPending = true
 						olderReplacementSource = olderRecord
 					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
+						olderReadRoot := olderRecord.UserRootPageID
+						if recoverableRoots.durable.primaryReadRoots[olderSlot] != 0 {
+							olderReadRoot = recoverableRoots.durable.primaryReadRoots[olderSlot]
+						}
+						olderPages, exceeded, countErr := vacuumEstimateFencedRootPages(ctx, successor.idx.pager, &successor.reader, olderReadRoot, olderRecord.SystemRootPageID, remainingFencedPages)
+						if countErr != nil {
+							successorCloseErr := successor.Close()
+							unlockCutover(false)
+							cleanupNewPager()
+							return errors.Join(countErr, successorCloseErr)
+						}
+						if exceeded {
+							runStats.ConcurrentMutationAborts++
+							successorCloseErr := successor.Close()
+							unlockCutover(false)
+							cleanupNewPager()
+							return errors.Join(ErrVacuumConcurrentMutation, successorCloseErr)
+						}
+						remainingFencedPages -= olderPages
 						rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
 						if rebuildErr != nil {
 							successorCloseErr := successor.Close()
@@ -1586,6 +1611,22 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				}
 				finalOps = nil
 				finalRanges = nil
+
+				dirtyPages, exceeded, countErr := vacuumEstimateFencedDirtyCollectionPages(ctx, basis, successor, remainingFencedPages)
+				if countErr != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(countErr, successorCloseErr)
+				}
+				if exceeded {
+					runStats.ConcurrentMutationAborts++
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(ErrVacuumConcurrentMutation, successorCloseErr)
+				}
+				remainingFencedPages -= dirtyPages
 
 				recloneStarted := time.Now()
 				nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
@@ -2739,12 +2780,111 @@ type vacuumCloneCtx struct {
 	splitRemap map[uint64][]internalRewriteEntry
 }
 
-func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
+func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, userRootID, systemRootID, limit uint64) (uint64, bool, error) {
 	if p == nil {
-		return 0, errors.New("vacuum: missing pager")
+		return 0, false, errors.New("vacuum: missing pager")
+	}
+	var total uint64
+	chargeRoot := func(rootID uint64) (bool, error) {
+		if rootID == 0 || primaryarena.IsPage(rootID) {
+			return false, nil
+		}
+		if total >= limit {
+			return true, nil
+		}
+		n, exceeded, err := vacuumCountPagerTreePagesBounded(p, rootID, limit-total)
+		if err != nil {
+			return false, err
+		}
+		if exceeded {
+			return true, nil
+		}
+		total += n
+		return false, nil
+	}
+	if exceeded, err := chargeRoot(userRootID); err != nil || exceeded {
+		return total, exceeded, err
+	}
+	if exceeded, err := chargeRoot(systemRootID); err != nil || exceeded {
+		return total, exceeded, err
+	}
+	if systemRootID != 0 {
+		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, reader, systemRootID)
+		if err != nil {
+			return 0, false, err
+		}
+		seen := make(map[uint64]struct{}, len(entries))
+		for _, entry := range entries {
+			for _, rootID := range entry.sourceRootIDs {
+				if rootID == 0 {
+					continue
+				}
+				if _, ok := seen[rootID]; ok {
+					continue
+				}
+				seen[rootID] = struct{}{}
+				if exceeded, err := chargeRoot(rootID); err != nil || exceeded {
+					return total, exceeded, err
+				}
+			}
+		}
+	}
+	return total, false, nil
+}
+
+func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collectionBasis, snap *Snapshot, limit uint64) (uint64, bool, error) {
+	if snap == nil || snap.idx == nil || snap.idx.pager == nil {
+		return 0, false, errors.New("vacuum: missing collection snapshot")
+	}
+	entries, err := vacuumCollectCollectionEntries(ctx, snap)
+	if err != nil {
+		return 0, false, err
+	}
+	seen := make(map[uint64]struct{}, len(entries))
+	var total uint64
+	for _, entry := range entries {
+		for _, sourceRootID := range entry.sourceRootIDs {
+			if sourceRootID == 0 || primaryarena.IsPage(sourceRootID) {
+				continue
+			}
+			if old != nil && old.sourceToDest != nil {
+				if _, reused := old.sourceToDest[sourceRootID]; reused {
+					continue
+				}
+			}
+			if _, ok := seen[sourceRootID]; ok {
+				continue
+			}
+			seen[sourceRootID] = struct{}{}
+			if total >= limit {
+				return total, true, nil
+			}
+			n, exceeded, err := vacuumCountPagerTreePagesBounded(snap.idx.pager, sourceRootID, limit-total)
+			if err != nil {
+				return 0, false, err
+			}
+			if exceeded {
+				return total, true, nil
+			}
+			total += n
+		}
+	}
+	return total, false, nil
+}
+
+func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
+	count, _, err := vacuumCountPagerTreePagesBounded(p, rootID, 0)
+	return count, err
+}
+
+var errVacuumPageCountBudgetExceeded = errors.New("vacuum: page count budget exceeded")
+
+func vacuumCountPagerTreePagesBounded(p *pager.Pager, rootID, limit uint64) (uint64, bool, error) {
+	if p == nil {
+		return 0, false, errors.New("vacuum: missing pager")
 	}
 	if rootID == 0 {
-		return 0, errors.New("vacuum: missing root id")
+		return 0, false, errors.New("vacuum: missing root id")
 	}
 	seen := newFragmentationPageSet(p.PageCount())
 	var count uint64
@@ -2754,6 +2894,9 @@ func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
 			return nil
 		}
 		count++
+		if limit > 0 && count > limit {
+			return errVacuumPageCountBudgetExceeded
+		}
 		data, err := p.Get(id)
 		if err != nil {
 			return err
@@ -2821,9 +2964,12 @@ func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
 		}
 	}
 	if err := walk(rootID); err != nil {
-		return 0, err
+		if errors.Is(err, errVacuumPageCountBudgetExceeded) {
+			return count, true, nil
+		}
+		return 0, false, err
 	}
-	return count, nil
+	return count, false, nil
 }
 
 type vacuumLeafChild struct {

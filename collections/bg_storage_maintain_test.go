@@ -2539,7 +2539,7 @@ func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testin
 		t.Fatalf("mgr.OpenCollection(%s): %v", col.Name(), err)
 	}
 	unlock := mgrCol.lockMutation()
-	deleted, _, attempted, budgetHit, continueRotation, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
+	deleted, attempted, budgetHit, continueRotation, _, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		time.Now(),
@@ -2722,36 +2722,42 @@ func TestBgStorageMaintain_MixedRewriteRespectsDeadlineWhileMutationLockHeld(t *
 		t.Fatalf("Checkpoint: %v", err)
 	}
 
-	metas, err := mgr.ListCollections()
-	if err != nil {
-		t.Fatalf("ListCollections: %v", err)
-	}
-
 	mgrCol, err := mgr.OpenCollection(col.Name())
 	if err != nil {
 		t.Fatalf("mgr.OpenCollection(%s): %v", col.Name(), err)
 	}
 	unlock := mgrCol.lockMutation()
-	start := time.Now()
-	deleted, rewritten, attempted, budgetHit, _, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
-		ctx,
-		metas,
-		time.Now(),
-		defaultAutoMaintainColumnAssetGCPassBudget,
-		80*time.Millisecond,
-		true,
-	)
-	elapsed := time.Since(start)
-	unlock.Unlock()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
 
-	if err != nil {
-		t.Fatalf("expected local collection deadline timeout on mixed rewrite while mutation lock held to yield without error, got %v", err)
+	rwCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, rwErr := mgrCol.columnAssetRewriteWithOptions(rwCtx, columnAssetRewriteOptions{
+			evacuateUnknownSegments: true,
+		})
+		done <- rwErr
+	}()
+
+	var rwErr error
+	select {
+	case rwErr = <-done:
+	case <-time.After(2 * time.Second):
+		releaseLock()
+		<-done
+		t.Fatal("columnAssetRewriteWithOptions ignored ctx deadline while mutation lock was held")
 	}
-	if deleted != 0 || rewritten != 0 || attempted != 1 || !budgetHit {
-		t.Fatalf("expected budgetHit=true after 1 blocked rewrite attempt, got deleted=%d rewritten=%d attempted=%d budgetHit=%v",
-			deleted, rewritten, attempted, budgetHit)
+	elapsed := time.Since(start)
+	releaseLock()
+
+	if !errors.Is(rwErr, context.DeadlineExceeded) {
+		t.Fatalf("expected columnAssetRewriteWithOptions to return context.DeadlineExceeded while mutation lock held, got %v", rwErr)
 	}
 	if elapsed > 2*time.Second {
-		t.Fatalf("expected mutation-lock-blocked mixed rewrite to respect 80ms per-collection deadline, took %v", elapsed)
+		t.Fatalf("expected mutation-lock-blocked mixed rewrite to respect 80ms ctx deadline, took %v", elapsed)
 	}
 }

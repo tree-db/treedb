@@ -1060,7 +1060,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	} else if override > 0 {
 		gcPassBudget = time.Duration(override)
 	}
-	gcDeleted, gcRewritten, _, _, gcYieldContinue, fallbackCol, gcErr := m.autoMaintainColumnAssetGCPassDetailed(
+	gcDeleted, _, _, gcYieldContinue, fallbackCol, rewriteCols, gcErr := m.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		gcPassStart,
@@ -1068,7 +1068,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		defaultAutoMaintainColumnAssetGCMaxDuration,
 		rootpublication.StableRelativeNamespaceSupported(),
 	)
-	if gcDeleted > 0 || gcRewritten > 0 {
+	if gcDeleted > 0 {
 		didWork = true
 	}
 	if gcErr != nil && !isBenignCollectionAutoMaintainError(gcErr) {
@@ -1098,6 +1098,31 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
 				return didWork, retryErr
 			}
+		}
+	}
+	// Run standalone mixed/unknown-segment rewrites discovered during the
+	// budgeted dry-run scan under the outer maintenance ctx (not the 15s
+	// per-collection GC deadline) after whole-segment GC so rewrites neither
+	// abandon repeated partial copies nor abort between publication and
+	// admitted vector-serving restoration.
+	for _, rwCol := range rewriteCols {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return didWork, err
+			}
+		}
+		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false)
+		if tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0 {
+			didWork = true
+			m.autoMaintainColumnAssetGCNoProgress.Store(0)
+			if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+				if cpErr := m.db.Checkpoint(); cpErr != nil {
+					return didWork, cpErr
+				}
+			}
+		}
+		if rwErr != nil && !isBenignCollectionAutoMaintainError(rwErr) {
+			return didWork, rwErr
 		}
 	}
 	if !didWork && gcYieldContinue {
@@ -1731,7 +1756,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 	singleCollectionMaxDuration time.Duration,
 	deleteSupported bool,
 ) (deletedSegments int, attempted int, budgetHit bool, err error) {
-	deletedSegments, _, attempted, budgetHit, _, _, err = m.autoMaintainColumnAssetGCPassDetailed(
+	deletedSegments, attempted, budgetHit, _, _, _, err = m.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		passStart,
@@ -1749,13 +1774,13 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 	passBudget time.Duration,
 	singleCollectionMaxDuration time.Duration,
 	deleteSupported bool,
-) (deletedSegments int, rewrittenSegments int, attempted int, budgetHit bool, continueRotation bool, fallbackCol *Collection, err error) {
+) (deletedSegments int, attempted int, budgetHit bool, continueRotation bool, fallbackCol *Collection, rewriteCols []*Collection, err error) {
 	if m == nil || m.isClosing() || m.db == nil || len(metas) == 0 || !deleteSupported {
-		return 0, 0, 0, false, false, nil, nil
+		return 0, 0, false, false, nil, nil, nil
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, 0, false, false, nil, err
+			return 0, 0, false, false, nil, nil, err
 		}
 	}
 	candidates := make([]CollectionMeta, 0, len(metas))
@@ -1766,32 +1791,32 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 		}
 	}
 	if len(candidates) == 0 {
-		return 0, 0, 0, false, false, nil, nil
+		return 0, 0, false, false, nil, nil, nil
 	}
 	// Rotate starting position across passes using autoMaintainColumnAssetGCCursor
 	// so a repeatedly busy or budget-exhausted collection (including slow dry-run
 	// scans over clean collections) cannot starve other collections.
 	start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(candidates)))
 	scanned := 0
-	finishBudgetYield := func() (int, int, int, bool, bool, *Collection, error) {
-		if deletedSegments > 0 || rewrittenSegments > 0 {
+	finishBudgetYield := func() (int, int, bool, bool, *Collection, []*Collection, error) {
+		if deletedSegments > 0 {
 			m.autoMaintainColumnAssetGCNoProgress.Store(0)
-			return deletedSegments, rewrittenSegments, attempted, true, false, fallbackCol, nil
+			return deletedSegments, attempted, true, false, fallbackCol, rewriteCols, nil
 		}
 		if scanned <= 0 {
-			return 0, 0, attempted, true, false, fallbackCol, nil
+			return 0, attempted, true, false, fallbackCol, rewriteCols, nil
 		}
 		noProgress := m.autoMaintainColumnAssetGCNoProgress.Add(uint64(scanned))
 		if noProgress < uint64(len(candidates)) {
 			// Unvisited candidates remain in this rotation; signal the outer
 			// worker to continue rotating without applying no-progress backoff.
-			return 0, 0, attempted, true, true, fallbackCol, nil
+			return 0, attempted, true, true, fallbackCol, rewriteCols, nil
 		}
 		// A complete rotation across all candidates made zero reclamation
 		// progress (e.g., repeated single-collection timeouts); reset the
 		// rotation counter and let the outer worker apply normal backoff.
 		m.autoMaintainColumnAssetGCNoProgress.Store(0)
-		return 0, 0, attempted, true, false, fallbackCol, nil
+		return 0, attempted, true, false, fallbackCol, rewriteCols, nil
 	}
 	for offset := 0; offset < len(candidates); offset++ {
 		if scanned > 0 && passBudget > 0 && time.Since(passStart) >= passBudget {
@@ -1799,7 +1824,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, err
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, err
 			}
 		}
 		idx := (start + offset) % len(candidates)
@@ -1807,15 +1832,15 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 		col, openErr := m.OpenCollection(meta.Name)
 		if openErr != nil {
 			if isClosedOnlyCollectionAutoMaintainError(openErr) {
-				return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 			}
 			if isBenignCollectionAutoMaintainError(openErr) {
 				if m.isClosing() {
-					return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 				}
 				continue
 			}
-			return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, openErr
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, openErr
 		}
 		if col == nil {
 			continue
@@ -1823,11 +1848,11 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 		scanned++
 		m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
 		// Share a single per-collection deadline across both the read-only
-		// dry-run check and any destructive reclamation so total wall-clock
-		// time per collection stays bounded by singleCollectionMaxDuration.
+		// dry-run check and whole-segment destructive reclamation so total
+		// wall-clock time per collection stays bounded by singleCollectionMaxDuration.
 		colCtx, colCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
 		// Cheap read-only dry-run gate: avoids acquiring destructive GC write
-		// locks or storage barriers when there are 0 reclaimable or mixed segments.
+		// locks or storage barriers when there are 0 reclaimable segments.
 		gcDry, dryErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{DryRun: true})
 		if dryErr != nil {
 			if colCancel != nil {
@@ -1837,53 +1862,31 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 				return finishBudgetYield()
 			}
 			if isClosedOnlyCollectionAutoMaintainError(dryErr) {
-				return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 			}
 			if isBenignCollectionAutoMaintainError(dryErr) {
 				if m.isClosing() {
-					return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 				}
 				continue
 			}
-			return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, dryErr
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, dryErr
 		}
-		needsMixedRewrite := (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) ||
-			(col.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0)
-		if gcDry.SegmentsEligible <= 0 && !needsMixedRewrite {
+		if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) ||
+			(col.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0) {
+			// Record standalone mixed/unknown-segment rewrite eligibility so
+			// the outer maintenance pass executes it after whole-segment GC
+			// under the outer context (never aborted mid-copy or mid-serving
+			// restoration by a local 15s GC deadline).
+			rewriteCols = append(rewriteCols, col)
+		}
+		if gcDry.SegmentsEligible <= 0 {
 			if colCancel != nil {
 				colCancel()
 			}
 			continue
 		}
 		attempted++
-		if needsMixedRewrite {
-			tsStats, rwErr := col.compactTypedStorageWithOptions(colCtx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false)
-			if colCancel != nil {
-				colCancel()
-			}
-			if tsStats.RewriteSegmentsRewritten > 0 {
-				rewrittenSegments += tsStats.RewriteSegmentsRewritten
-			}
-			if tsStats.GCSegmentsDeleted > 0 {
-				deletedSegments += tsStats.GCSegmentsDeleted
-			}
-			if rwErr != nil {
-				if isLocalDeadlineOnlyError(ctx, rwErr) {
-					return finishBudgetYield()
-				}
-				if isClosedOnlyCollectionAutoMaintainError(rwErr) {
-					return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
-				}
-				if isBenignCollectionAutoMaintainError(rwErr) {
-					if m.isClosing() {
-						return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
-					}
-					continue
-				}
-				return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, rwErr
-			}
-			continue
-		}
 		gcStats, gcErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{
 			MaxStalePlanRetries: 2,
 		})
@@ -1907,19 +1910,19 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 				return finishBudgetYield()
 			}
 			if isClosedOnlyCollectionAutoMaintainError(gcErr) {
-				return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 			}
 			if isBenignCollectionAutoMaintainError(gcErr) {
 				if m.isClosing() {
-					return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 				}
 				continue
 			}
-			return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, gcErr
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, gcErr
 		}
 	}
 	m.autoMaintainColumnAssetGCNoProgress.Store(0)
-	return deletedSegments, rewrittenSegments, attempted, false, false, fallbackCol, nil
+	return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 }
 
 func isLocalDeadlineOnlyError(parentCtx context.Context, err error) bool {

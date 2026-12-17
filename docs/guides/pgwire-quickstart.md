@@ -40,6 +40,7 @@ passed) to `stdout` and shuts down cleanly on `SIGINT` or `SIGTERM`.
 | `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column` (requires `-durability durable` or `command-wal-durable`), `hybrid`, or `vector` |
 | `-max-frame-bytes` | `67108864` (64 MiB) | Maximum incoming PG wire frame length guard |
 | `-max-wal-bytes` | `134217728` (128 MiB) | Background checkpoint WAL size trigger in bytes for WAL-backed profiles (`durable`, `relaxed`) to bound steady-state ingest RSS; `0` uses the engine default (`2 GiB`), `<0` disables the size trigger, and it is a no-op under `fast` (`no-wal-fast`) |
+| `-max-cow-gen-bytes` | `134217728` (128 MiB) | Per-generation uncompressed COW memtable byte limit in bytes (triggers async generation rollover/drain even when compressed WAL bytes stay below `-max-wal-bytes`); `0` restores the `512 MiB` standalone default |
 
 > **Upgrading pre-alpha data directories:** Databases created with older `treedb-pgwire` `-durability durable` / `relaxed` flags lack a persisted `durability_profile` in `format.json` and will fail to open with migration guidance. Export data and rebuild into a fresh `-dir` when upgrading.
 

@@ -940,3 +940,49 @@ func TestPGWireMaxWALBytesFlagAndDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestPGWireMaxCOWGenBytesFlagAndDefault(t *testing.T) {
+	standaloneGen := treedb.StandaloneCOWMemtableLimits().MaxGenerationBytes
+	for _, mode := range []string{"durable", "relaxed", "fast"} {
+		for _, bench := range []bool{false, true} {
+			opts, err := durabilityOptions(mode, t.TempDir(), bench)
+			if err != nil {
+				t.Fatalf("durabilityOptions(%s, bench=%v): %v", mode, bench, err)
+			}
+			if opts.COWMemtableLimits.MaxGenerationBytes != defaultPGWireMaxCOWGenBytes {
+				t.Fatalf("durabilityOptions(%s, bench=%v).MaxGenerationBytes=%d want %d",
+					mode, bench, opts.COWMemtableLimits.MaxGenerationBytes, defaultPGWireMaxCOWGenBytes)
+			}
+		}
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		want    uint64
+		wantErr bool
+	}{
+		{name: "default_128MiB", args: []string{"-dir", t.TempDir()}, want: 128 << 20},
+		{name: "custom_64MiB", args: []string{"-dir", t.TempDir(), "-max-cow-gen-bytes", "67108864"}, want: 64 << 20},
+		{name: "standalone_default_zero", args: []string{"-dir", t.TempDir(), "-max-cow-gen-bytes", "0"}, want: standaloneGen},
+		{name: "fast_passthrough", args: []string{"-dir", t.TempDir(), "-durability", "fast", "-max-cow-gen-bytes", "134217728"}, want: 128 << 20},
+		{name: "invalid_exceeds_max_total", args: []string{"-dir", t.TempDir(), "-max-cow-gen-bytes", "1099511627776"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parsePGWireArgs(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for args=%v, got nil", tc.args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(%v): %v", tc.args, err)
+			}
+			if cfg.storeOpts.COWMemtableLimits.MaxGenerationBytes != tc.want {
+				t.Fatalf("MaxGenerationBytes=%d want %d", cfg.storeOpts.COWMemtableLimits.MaxGenerationBytes, tc.want)
+			}
+		})
+	}
+}

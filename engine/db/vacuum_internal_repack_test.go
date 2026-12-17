@@ -965,3 +965,99 @@ func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
 		t.Fatalf("bNonEmpty.finish with nonempty 2245B first separator: root=%d err=%v", root4, err)
 	}
 }
+
+func TestVacuumIndexOnlineModerateSavingsUpgradePreservesTwoSlotSharing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+
+	dir := t.TempDir()
+	const totalEntries = 7500
+	descKey := []byte(vacuumCollectionRootDescriptorPrefix + "moderate_upgrade")
+
+	// 29-byte common prefix + high-entropy suffix yields modest (~15-20%)
+	// prefix-compression savings per tree. Across two diverged durable slots,
+	// coalescing must be rejected so source-keyed dagBySource sharing keeps
+	// OlderRootRebuiltPages small and avoids inflating ReplacementPagerPages.
+	makeModKey := func(i int) []byte {
+		h := uint64(i)*0x9e3779b97f4a7c15 ^ uint64(i>>3)*0xbf58476d1ce4e5b9
+		h2 := h*0x94d049bb133111eb ^ (h >> 31)
+		return []byte(fmt.Sprintf("service/prod/span/v1/trace-id-%016x-%016x-%016x-%016x", h, h2, h^h2, uint64(i)))
+	}
+
+	d, leafLog := openOuterLeafInternalRepackTestDB(t, dir, false, false)
+	mt, err := memtable.NewWithCapacityMode(4<<20, memtable.ModeBTree)
+	if err != nil {
+		t.Fatalf("memtable.NewWithCapacityMode: %v", err)
+	}
+	for i := 0; i < totalEntries; i++ {
+		mt.Set(makeModKey(i), makeInternalRepackVal(i, 0))
+	}
+	mt.Freeze()
+
+	_, roots, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		Iter:          mt.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("initial publish: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint initial: %v", err)
+	}
+
+	mtDelta, err := memtable.NewWithCapacityMode(4<<10, memtable.ModeBTree)
+	if err != nil {
+		t.Fatalf("memtable delta: %v", err)
+	}
+	mtDelta.Set(makeModKey(7), makeInternalRepackVal(7, 1))
+	mtDelta.Freeze()
+	_, roots, err = d.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]OrderedRootDeltaPublishInput{{
+		BaseRoot:      roots[0],
+		Iter:          mtDelta.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("delta publish: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint delta: %v", err)
+	}
+	beforeStats := inspectInternalTreeEncodingStats(t, d.idx.Load().pager, roots[0])
+	if beforeStats.totalPages < 20 || beforeStats.prefixPages != 0 {
+		t.Fatalf("expected >=20 legacy uncompressed internal pages, got %+v", beforeStats)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close legacy DB: %v", err)
+	}
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+
+	// Reopen with prefix compression only (modest per-tree savings) and verify
+	// two-slot sharing is preserved instead of duplicating the run.
+	d, leafLog = openOuterLeafInternalRepackTestDB(t, dir, true, false)
+	defer func() {
+		_ = d.Close()
+		_ = leafLog.Close()
+	}()
+	stats, err := d.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	t.Logf("moderate upgrade two-slot stats: before=%d olderRebuilt=%d replacement=%d",
+		beforeStats.totalPages, stats.OlderRootRebuiltPages, stats.ReplacementPagerPages)
+
+	if stats.OlderRootRebuiltPages*2 >= beforeStats.totalPages {
+		t.Fatalf("expected OlderRootRebuiltPages (%d) << beforePages (%d) via two-slot dagBySource sharing",
+			stats.OlderRootRebuiltPages, beforeStats.totalPages)
+	}
+	if stats.ReplacementPagerPages >= beforeStats.totalPages*2 {
+		t.Fatalf("expected ReplacementPagerPages (%d) < 2x beforePages (%d) without duplicate coalesced runs",
+			stats.ReplacementPagerPages, beforeStats.totalPages)
+	}
+}

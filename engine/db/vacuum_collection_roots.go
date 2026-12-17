@@ -1033,6 +1033,14 @@ func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate)
 		return nil
 	}
 
+	// Accept coalescing only when the packed output is small enough that even
+	// duplicating the run across two diverged durable slots (2*len(out)) cannot
+	// exceed sharing the source run across those slots (len(run)+1).
+	maxAcceptedPages := (len(run) + 1) / 2
+	if maxAcceptedPages >= len(run) {
+		maxAcceptedPages = len(run) - 1
+	}
+
 	if err := startPage(run[0].pageID); err != nil {
 		return cleanup(err)
 	}
@@ -1064,9 +1072,10 @@ func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate)
 				if err := finishPage(); err != nil {
 					return cleanup(err)
 				}
-				if len(out) >= len(run) {
-					// Repacking this run cannot save any pages; fall back to
-					// source-keyed cloning to preserve O(1) dagBySource sharing.
+				if len(out) >= maxAcceptedPages {
+					// Repacking this run cannot save enough pages to offset
+					// losing source-keyed sharing across two durable slots;
+					// fall back to dagBySource cloning.
 					return reject()
 				}
 				if err := startPage(cand.pageID); err != nil {
@@ -1087,9 +1096,9 @@ func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate)
 		}
 	}
 	if b.Count() > 0 {
-		if len(out)+1 >= len(run) {
-			// Final page would bring output count >= input run count: no page
-			// savings, so preserve source-keyed dagBySource sharing instead.
+		if len(out)+1 > maxAcceptedPages {
+			// Final page would exceed the two-slot break-even budget: preserve
+			// source-keyed dagBySource sharing instead.
 			return reject()
 		}
 		if err := finishPage(); err != nil {

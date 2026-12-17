@@ -1917,7 +1917,12 @@ func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerati
 		return false, err
 	}
 	db.demoteSealedLeafLogCurrentWritable(detachSet, stillCurrent)
-	return true, nil
+	for rawID := range detachSet {
+		if _, active := stillCurrent[rawID]; !active {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (db *DB) settleCompactStorageGC(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, compactLeafLog *rewriteWriter, ignoredLeafPackRawFileIDs map[uint32]struct{}, leafPackPassesRemaining *int, auditSession *compactStorageAuditSession, leafPackPlanState *compactStorageLeafPackPlanState) error {

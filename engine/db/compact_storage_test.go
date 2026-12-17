@@ -3144,11 +3144,8 @@ func TestCompactStorageLeafPackMultiPassReusesLiveScan(t *testing.T) {
 	if got := compactStorageRanLeafPackCount(stats.LeafGenerationPacks); got < 2 {
 		t.Fatalf("ran leaf-pack passes=%d want at least 2, packs=%+v", got, stats.LeafGenerationPacks)
 	}
-	if scansAfterFirst == 0 || scansAfterSecond == 0 {
-		t.Fatalf("missing pack scan observations: after_first=%d after_second=%d", scansAfterFirst, scansAfterSecond)
-	}
-	if got, want := scansAfterSecond, scansAfterFirst; got != want {
-		t.Fatalf("second unchanged pack scan count=%d want unchanged from first=%d", got, want)
+	if scansAfterFirst != 0 || scansAfterSecond != 0 {
+		t.Fatalf("expected initial audit to seed leaf-pack carry and reuse across passes: after_first=%d after_second=%d", scansAfterFirst, scansAfterSecond)
 	}
 }
 
@@ -3208,8 +3205,8 @@ func TestCompactStorageLeafPackMultiPassRescansAfterForegroundCommit(t *testing.
 	if got := compactStorageRanLeafPackCount(stats.LeafGenerationPacks); got < 2 {
 		t.Fatalf("ran leaf-pack passes=%d want at least 2, packs=%+v", got, stats.LeafGenerationPacks)
 	}
-	if scansAfterFirst == 0 || scansAfterSecond == 0 {
-		t.Fatalf("missing pack scan observations: after_first=%d after_second=%d", scansAfterFirst, scansAfterSecond)
+	if scansAfterFirst != 0 {
+		t.Fatalf("expected initial audit to seed leaf-pack carry for pass 1: after_first=%d", scansAfterFirst)
 	}
 	if got, want := scansAfterSecond, scansAfterFirst+1; got != want {
 		t.Fatalf("second dirty pack scan count=%d want one more than first=%d", got, scansAfterFirst)

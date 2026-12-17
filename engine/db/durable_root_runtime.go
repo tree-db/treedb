@@ -748,7 +748,7 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 	} else {
 		return nil, err
 	}
-	roots, _, err := maintenanceReachabilityRoots(context.Background(), snapshot, nil, nil, false, false)
+	roots, _, _, err := maintenanceReachabilityRoots(context.Background(), snapshot, nil, nil, false, false)
 	if err != nil {
 		return nil, err
 	}

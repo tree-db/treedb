@@ -219,10 +219,21 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	if db.cached != nil && len(stats.ValueLogRewrite.SourceFileIDsUnreferenced) > 0 {
 		reclaimStats, err := db.cached.ReclaimObservedValueLogSources(ctx, stats.ValueLogRewrite.SourceFileIDsUnreferenced)
 		if err != nil {
-			return out, err
+			if treedbdb.IsCompactStorageOnlyStaleRootError(err) {
+				stats.Phases = append(stats.Phases, treedbdb.CompactStoragePhaseStats{
+					Name:       "reclaim-observed-value-log-sources",
+					Status:     CompactStoragePhaseStatusDeferred,
+					Reason:     err.Error(),
+					Skipped:    true,
+					SkipReason: err.Error(),
+				})
+			} else {
+				return CompactStorageStats(stats), err
+			}
+		} else {
+			stats.ValueLogRewrite.SourceSegmentsReclaimed += reclaimStats.ObservedSourceSegmentsDeleted
+			stats.ValueLogRewrite.SourceBytesReclaimed += reclaimStats.ObservedSourceBytesDeleted
 		}
-		stats.ValueLogRewrite.SourceSegmentsReclaimed += reclaimStats.ObservedSourceSegmentsDeleted
-		stats.ValueLogRewrite.SourceBytesReclaimed += reclaimStats.ObservedSourceBytesDeleted
 	}
 	success = true
 	db.bgVac.deferredVectorBuildDebt.Store(false)

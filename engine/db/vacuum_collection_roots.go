@@ -15,6 +15,7 @@ import (
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/tree"
 )
 
@@ -478,6 +479,16 @@ func reconcileCollectionBasisEntries(old *collectionBasis, successorEntries []co
 				continue
 			}
 			destRootID, ok := next.sourceToDest[sourceRootID]
+			if !ok && sameSourceGeneration && old != nil {
+				if reusedDest, reused := old.sourceToDest[sourceRootID]; reused && reusedDest != 0 {
+					destRootID = reusedDest
+					ok = true
+					next.sourceToDest[sourceRootID] = destRootID
+					if pages, hasPages := old.destPages[destRootID]; hasPages {
+						next.destPages[destRootID] = pages
+					}
+				}
+			}
 			if !ok {
 				if clone == nil {
 					return nil, 0, errors.Join(errors.New("vacuum: missing collection root cloner"), cleanupNewDestinations())
@@ -585,22 +596,210 @@ func (basis *collectionBasis) replacements() ([]vacuumCollectionRootReplacement,
 	return replacements, nil
 }
 
+type vacuumSharedCollectionRootKey struct {
+	sourcePager  *pager.Pager
+	sourceRootID uint64
+}
+
+type vacuumSharedCollectionRootEntry struct {
+	key        vacuumSharedCollectionRootKey
+	destRootID uint64
+	pages      []uint64
+	refCount   int
+}
+
+// vacuumSharedCollectionRoots deduplicates cloned collection root subtrees in
+// newPager across the current collectionBasis, olderReplacement, deferred
+// cutovers, and primary proof roots within a single VacuumIndexOnline run.
+//
+// Each entry is keyed by immutable (sourcePager, sourceRootID) for non-primary
+// roots (!primaryarena.IsPage(sourceRootID)). Its destination pages are
+// allocated directly from baseAlloc (never through a caller's per-root
+// recordingAllocator) and are freed back to baseAlloc (or deferred via
+// sharedBase.release when primary rebuild is active) only when refCount drops
+// to zero.
+type vacuumSharedCollectionRoots struct {
+	baseAlloc  vacuumCollectionAllocator
+	sharedBase *vacuumSharedBase
+	buildOpts  bulk.BuildOptions
+	bySource   map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
+	byDest     map[uint64]*vacuumSharedCollectionRootEntry
+}
+
+func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedBase *vacuumSharedBase, buildOpts bulk.BuildOptions) *vacuumSharedCollectionRoots {
+	if baseAlloc == nil {
+		return nil
+	}
+	return &vacuumSharedCollectionRoots{
+		baseAlloc:  baseAlloc,
+		sharedBase: sharedBase,
+		buildOpts:  buildOpts,
+		bySource:   make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
+		byDest:     make(map[uint64]*vacuumSharedCollectionRootEntry),
+	}
+}
+
+func (s *vacuumSharedCollectionRoots) has(sourcePager *pager.Pager, sourceRootID uint64) bool {
+	if s == nil || sourcePager == nil || sourceRootID == 0 || primaryarena.IsPage(sourceRootID) {
+		return false
+	}
+	entry := s.bySource[vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourceRootID}]
+	return entry != nil && entry.refCount > 0
+}
+
+func (s *vacuumSharedCollectionRoots) containsDest(destRootID uint64) bool {
+	if s == nil || destRootID == 0 {
+		return false
+	}
+	entry := s.byDest[destRootID]
+	return entry != nil && entry.refCount > 0
+}
+
+func (s *vacuumSharedCollectionRoots) refCount(destRootID uint64) int {
+	if s == nil || destRootID == 0 {
+		return 0
+	}
+	entry := s.byDest[destRootID]
+	if entry == nil {
+		return 0
+	}
+	return entry.refCount
+}
+
+func (s *vacuumSharedCollectionRoots) acquire(
+	sourcePager *pager.Pager,
+	sourceRootID uint64,
+	buildOpts bulk.BuildOptions,
+	cloneFn func(alloc vacuumCollectionAllocator) (uint64, error),
+) (destRootID uint64, pages []uint64, newlyAllocated uint64, shared bool, err error) {
+	if s == nil || sourcePager == nil || sourceRootID == 0 || primaryarena.IsPage(sourceRootID) || buildOpts != s.buildOpts {
+		return 0, nil, 0, false, nil
+	}
+	key := vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourceRootID}
+	if entry, ok := s.bySource[key]; ok && entry != nil && entry.refCount > 0 {
+		entry.refCount++
+		return entry.destRootID, entry.pages, 0, true, nil
+	}
+	recordingAlloc := newVacuumRecordingAllocator(s.baseAlloc)
+	destID, cloneErr := cloneFn(recordingAlloc)
+	if cloneErr != nil {
+		return 0, nil, 0, true, errors.Join(cloneErr, s.freePages(recordingAlloc.pages))
+	}
+	if destID == 0 {
+		return 0, nil, 0, true, errors.Join(fmt.Errorf("vacuum: clone of collection root %d returned zero", sourceRootID), s.freePages(recordingAlloc.pages))
+	}
+	ownedPages := append([]uint64(nil), recordingAlloc.pages...)
+	entry := &vacuumSharedCollectionRootEntry{
+		key:        key,
+		destRootID: destID,
+		pages:      ownedPages,
+		refCount:   1,
+	}
+	s.bySource[key] = entry
+	s.byDest[destID] = entry
+	return destID, ownedPages, uint64(len(ownedPages)), true, nil
+}
+
+func (s *vacuumSharedCollectionRoots) releaseDest(destRootID uint64) (bool, error) {
+	if s == nil || destRootID == 0 {
+		return false, nil
+	}
+	entry, ok := s.byDest[destRootID]
+	if !ok || entry == nil {
+		return false, nil
+	}
+	if entry.refCount <= 0 {
+		return true, fmt.Errorf("vacuum: double-release of shared collection root %d", destRootID)
+	}
+	entry.refCount--
+	if entry.refCount > 0 {
+		return true, nil
+	}
+	delete(s.byDest, destRootID)
+	delete(s.bySource, entry.key)
+	return true, s.freePages(entry.pages)
+}
+
+func (s *vacuumSharedCollectionRoots) releaseRoots(destRootIDs []uint64) error {
+	if s == nil || len(destRootIDs) == 0 {
+		return nil
+	}
+	var errs []error
+	for _, id := range destRootIDs {
+		if _, err := s.releaseDest(id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// exclusivePages returns destination pages belonging to destRootIDs whose
+// refCount is 1 (owned exclusively by the caller, such as olderReplacement at
+// final cutover).
+func (s *vacuumSharedCollectionRoots) exclusivePages(destRootIDs []uint64) []uint64 {
+	if s == nil || len(destRootIDs) == 0 {
+		return nil
+	}
+	var out []uint64
+	for _, id := range destRootIDs {
+		entry := s.byDest[id]
+		if entry != nil && entry.refCount == 1 {
+			out = append(out, entry.pages...)
+		}
+	}
+	return out
+}
+
+func (s *vacuumSharedCollectionRoots) freePages(pages []uint64) error {
+	if len(pages) == 0 {
+		return nil
+	}
+	if s.sharedBase != nil {
+		return s.sharedBase.release(s.baseAlloc, pages)
+	}
+	if freer, ok := s.baseAlloc.(vacuumRetiredPageFreer); ok {
+		return freeVacuumRetired(freer, pages)
+	}
+	var errs []error
+	for _, pageID := range pages {
+		if pageID == 0 {
+			continue
+		}
+		if err := s.baseAlloc.Free(pageID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func vacuumBuildCollectionBasis(ctx context.Context, old *collectionBasis, snap *Snapshot, token collectionToken, alloc vacuumCollectionAllocator, newPager *pager.Pager, visitSourcePage func(uint64)) (*collectionBasis, int, error) {
 	return vacuumBuildCollectionBasisWithOptions(ctx, old, snap, token, alloc, newPager, bulk.BuildOptions{}, visitSourcePage)
 }
 
 func vacuumBuildCollectionBasisWithOptions(ctx context.Context, old *collectionBasis, snap *Snapshot, token collectionToken, alloc vacuumCollectionAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions, visitSourcePage func(uint64)) (*collectionBasis, int, error) {
+	basis, dirty, _, err := vacuumBuildCollectionBasisWithShared(ctx, old, snap, token, alloc, newPager, buildOpts, visitSourcePage, nil)
+	return basis, dirty, err
+}
+
+func vacuumBuildCollectionBasisWithShared(ctx context.Context, old *collectionBasis, snap *Snapshot, token collectionToken, alloc vacuumCollectionAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions, visitSourcePage func(uint64), shared *vacuumSharedCollectionRoots) (*collectionBasis, int, uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if snap == nil || alloc == nil || newPager == nil {
-		return nil, 0, errors.New("vacuum: missing collection basis input")
+		return nil, 0, 0, errors.New("vacuum: missing collection basis input")
 	}
 	entries, err := vacuumCollectCollectionEntries(ctx, snap)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	reclaim := func(_ uint64, pages []uint64) error {
+	var newlyAllocatedPages uint64
+	reclaim := func(destRootID uint64, pages []uint64) error {
+		if shared != nil && destRootID != 0 {
+			handled, err := shared.releaseDest(destRootID)
+			if handled {
+				return err
+			}
+		}
 		var errs []error
 		for _, pageID := range pages {
 			if pageID == 0 {
@@ -616,19 +815,32 @@ func vacuumBuildCollectionBasisWithOptions(ctx context.Context, old *collectionB
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
+		if shared != nil && !primaryarena.IsPage(sourceRootID) {
+			destRootID, pages, newlyAlloc, usedShared, err := shared.acquire(snap.idx.pager, sourceRootID, buildOpts, func(a vacuumCollectionAllocator) (uint64, error) {
+				return vacuumCopyCollectionRootWithOptionsAndObserver(snap.idx.pager, sourceRootID, a, newPager, buildOpts, visitSourcePage)
+			})
+			if err != nil {
+				return 0, nil, err
+			}
+			if usedShared {
+				newlyAllocatedPages += newlyAlloc
+				return destRootID, pages, nil
+			}
+		}
 		recordingAlloc := newVacuumRecordingAllocator(alloc)
 		destRootID, err := vacuumCopyCollectionRootWithOptionsAndObserver(snap.idx.pager, sourceRootID, recordingAlloc, newPager, buildOpts, visitSourcePage)
 		if err != nil {
 			return 0, nil, errors.Join(err, reclaim(0, recordingAlloc.pages))
 		}
+		newlyAllocatedPages += uint64(len(recordingAlloc.pages))
 		return destRootID, recordingAlloc.pages, nil
 	}
 	next, dirty, err := reconcileCollectionBasisEntries(old, entries, token, clone, reclaim)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	next.snapshot = snap
-	return next, dirty, nil
+	return next, dirty, newlyAllocatedPages, nil
 }
 
 func decodeCollectionRootDescriptorRootIDs(key, val []byte, allowList bool) ([]uint64, error) {

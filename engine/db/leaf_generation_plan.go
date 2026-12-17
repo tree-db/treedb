@@ -35,6 +35,7 @@ const (
 	leafGenerationPlanSkipFreshGeneration    = "fresh_generation"
 	leafGenerationPlanSkipNoDeadBytes        = "no_dead_bytes"
 	leafGenerationPlanSkipRemoteImmutable    = "remote_immutable"
+	leafGenerationPlanSkipActiveWriter       = "active_writer"
 
 	leafGenerationGroupedFrameScanCacheEntries = 2048
 )
@@ -405,6 +406,11 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 	plan.CurrentCommitSeq = state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
 
+	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	if err != nil {
+		return LeafGenerationPlan{}, err
+	}
+
 	set := state.ValueLogSet
 	plan.Generations = make([]LeafGenerationPlanGeneration, 0, len(manifest.Generations))
 	plan.Candidates = make([]LeafGenerationPlanGeneration, 0, len(manifest.Generations))
@@ -442,6 +448,10 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 			entry.SkipReason = leafGenerationPlanSkipRemoteImmutable
 			plan.RemoteImmutableSkippedGenerations++
 			plan.RemoteImmutableSkippedBytes += entry.BytesTotal
+		} else if gen.State != leafGenerationStateWritable && leafGenerationRecordIntersectsFileIDSet(gen, currentLeafLogRawFileIDs) {
+			entry.WholeGenerationGCEligible = false
+			entry.Eligible = false
+			entry.SkipReason = leafGenerationPlanSkipActiveWriter
 		} else {
 			entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
 			entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
@@ -495,7 +505,7 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 		probeIdxs := make([]int, 0, len(plan.Generations))
 		for i := range plan.Generations {
 			g := &plan.Generations[i]
-			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 || g.WholeGenerationGCEligible || g.SkipReason == leafGenerationPlanSkipRemoteImmutable {
+			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 || g.WholeGenerationGCEligible || g.SkipReason == leafGenerationPlanSkipRemoteImmutable || g.SkipReason == leafGenerationPlanSkipActiveWriter {
 				continue
 			}
 			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {

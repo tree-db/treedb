@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
@@ -514,7 +515,6 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	}
 	// Optimistic root publishers also replace the manifest under db.mu.
 	db.mu.RLock()
-	defer db.mu.RUnlock()
 	// These are the decision builder's unconditional retention cases. They
 	// cannot retire or normalize any segment, regardless of root reachability
 	// or pins. Inspect the reconciled manifest under the same writer exclusion;
@@ -533,7 +533,15 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 		case gen.State == leafGenerationStateSealed && leafGenerationRecordIntersectsFileIDSet(gen, currentFileIDs):
 			stats.GenerationsLive++
 		default:
+			db.mu.RUnlock()
 			return LeafGenerationGCStats{}, true, nil
+		}
+	}
+	manifestClone := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	if !dryRun {
+		if err := db.sweepOrphanedLeafGenerationRecordLengthIndexes(manifestClone, currentFileIDs); err != nil {
+			return stats, false, err
 		}
 	}
 	// The caller still runs immutable manifest revision GC with its own fresh
@@ -676,8 +684,14 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 			// Set release to trigger zombie deletion, so attempt the unpinned
 			// removal directly. Snapshot- or identity-pinned files remain marked
 			// zombie and are retried by the manager when their final pin releases.
-			if _, err := db.valueLogManager.RemoveSegmentIfUnpinned(fileID); err != nil && !errors.Is(err, valuelog.ErrFileNotFound) {
+			removed, err := db.valueLogManager.RemoveSegmentIfUnpinned(fileID)
+			if err != nil && !errors.Is(err, valuelog.ErrFileNotFound) {
 				return outcome, err
+			}
+			if removed {
+				if err := db.removeLeafGenerationRecordLengthIndexBestEffort(page.ValueLogSegmentID(fileID), filePaths); err != nil {
+					return outcome, err
+				}
 			}
 		}
 		db.evictLeafPageReadCacheFileIDs(decision.zombieFileIDs)
@@ -703,6 +717,21 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		if err := db.valueLogManager.RemoveUnpinnedZombies(); err != nil {
 			return outcome, err
 		}
+		for fileID := range decision.zombieFileIDs {
+			rawFileID := page.ValueLogSegmentID(fileID)
+			path := filePaths[rawFileID]
+			if path == "" {
+				path = leafGenerationFallbackPath(db.dir, rawFileID)
+			}
+			if path == "" {
+				continue
+			}
+			if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
+				if err := db.removeLeafGenerationRecordLengthIndexBestEffort(rawFileID, filePaths); err != nil {
+					return outcome, err
+				}
+			}
+		}
 	}
 
 	prePrune := manifest.clone()
@@ -711,6 +740,9 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		return outcome, fmt.Errorf("leaf generation gc: prune deleted generation records: %w", err)
 	}
 	outcome.hasUnprunedDeleted = manifestHasDeletedLeafGenerationRecord(manifest)
+	if err := db.sweepOrphanedLeafGenerationRecordLengthIndexes(manifest, currentLeafLogRawFileIDs); err != nil {
+		return outcome, err
+	}
 	if !pruned {
 		return outcome, nil
 	}
@@ -1249,6 +1281,105 @@ func (db *DB) removeLeafGenerationRecordLengthIndexes(fileIDs []uint32) error {
 		db.leafGenerationRecordLengthMu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+func (db *DB) removeLeafGenerationRecordLengthIndexBestEffort(rawFileID uint32, filePaths map[uint32]string) error {
+	if db == nil || rawFileID == 0 {
+		return nil
+	}
+	var sidecarPath string
+	if path := filePaths[rawFileID]; path != "" {
+		sidecarPath = path + leafGenerationRecordLengthIndexSuffix
+	} else {
+		sidecarPath = leafGenerationRecordLengthIndexPath(db.dir, rawFileID)
+	}
+	if sidecarPath == "" {
+		return nil
+	}
+	if err := removePersistentFileBestEffort(filepath.Dir(sidecarPath), sidecarPath, durabilitycut.ResourceAuxiliary); err != nil {
+		return err
+	}
+	db.leafGenerationRecordLengthMu.Lock()
+	delete(db.leafGenerationRecordLengthByFile, rawFileID)
+	db.leafGenerationRecordLengthMu.Unlock()
+	return nil
+}
+
+func (db *DB) sweepOrphanedLeafGenerationRecordLengthIndexes(manifest *leafGenerationManifest, currentLeafLogRawFileIDs map[uint32]struct{}) error {
+	if db == nil || db.readOnly || db.dir == "" {
+		return nil
+	}
+	leafDir := LeafLogDirPath(db.dir)
+	entries, err := os.ReadDir(leafDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return nil
+	}
+	existingLogs := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".log") {
+			existingLogs[name] = struct{}{}
+		}
+	}
+	var manifestFileIDs map[uint32]struct{}
+	if manifest != nil {
+		manifestFileIDs = make(map[uint32]struct{}, len(manifest.Generations))
+		for _, gen := range manifest.Generations {
+			for _, fid := range gen.FileIDs {
+				if fid != 0 {
+					manifestFileIDs[fid] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, leafGenerationRecordLengthIndexSuffix) {
+			continue
+		}
+		logName := strings.TrimSuffix(name, leafGenerationRecordLengthIndexSuffix)
+		lane, seq, ok := parseLeafGenerationBootstrapFileName(logName)
+		if !ok {
+			continue
+		}
+		if _, exists := existingLogs[logName]; exists {
+			continue
+		}
+		rawFileID, err := valuelog.EncodeSegmentID(lane, seq)
+		if err != nil || rawFileID == 0 {
+			continue
+		}
+		if _, inManifest := manifestFileIDs[rawFileID]; inManifest {
+			continue
+		}
+		if _, isCurrent := currentLeafLogRawFileIDs[rawFileID]; isCurrent {
+			continue
+		}
+		if db.valueLogManager != nil && db.valueLogManager.HasRemoteSegment(page.ValueLogFileID(rawFileID)) {
+			continue
+		}
+		logPath := filepath.Join(leafDir, logName)
+		if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+			continue
+		}
+		sidecarPath := filepath.Join(leafDir, name)
+		if err := removePersistentFileBestEffort(leafDir, sidecarPath, durabilitycut.ResourceAuxiliary); err != nil {
+			return err
+		}
+		db.leafGenerationRecordLengthMu.Lock()
+		delete(db.leafGenerationRecordLengthByFile, rawFileID)
+		db.leafGenerationRecordLengthMu.Unlock()
+	}
+	return nil
 }
 
 func leafGenerationFilesMissing(fileIDs []uint32, filePaths map[uint32]string) bool {

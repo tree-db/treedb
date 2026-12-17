@@ -550,6 +550,12 @@ func TestMaintenanceBudget_ReachabilityScanHeapAndCacheCapped(t *testing.T) {
 			directRes.outerLeafRecords, directRes.valuePointerRecords,
 			memoRes.outerLeafRecords, memoRes.valuePointerRecords)
 	}
+	if d.valueLogManager != nil {
+		gfcStats := d.valueLogManager.GroupedFrameCacheDetailedStats()
+		if gfcStats.Stores != 0 || gfcStats.Entries != 0 || gfcStats.RetainedBytes != 0 {
+			t.Fatalf("maintenanceReachabilityScan must not populate groupedFrameCache: %+v", gfcStats)
+		}
+	}
 	if directRes.valueLogRefCounts[vlogFileID] != memoRes.valueLogRefCounts[vlogFileID] {
 		t.Fatalf("valueLogRefCounts mismatch: direct=%d memo=%d",
 			directRes.valueLogRefCounts[vlogFileID], memoRes.valueLogRefCounts[vlogFileID])

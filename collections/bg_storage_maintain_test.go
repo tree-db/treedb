@@ -2531,7 +2531,7 @@ func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testin
 	}
 
 	unlock := col.lockMutation()
-	deleted, attempted, budgetHit, continueRotation, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
+	deleted, _, attempted, budgetHit, continueRotation, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		time.Now(),
@@ -2637,5 +2637,58 @@ func TestBgStorageMaintain_CoordinatorAdvancesFallbackUnderExhaustedBudget(t *te
 	}
 	if afterDry.SegmentsEligible != 0 {
 		t.Fatalf("expected 0 remaining reclaimable segments on aa_fallback, got %d", afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_CoordinatorPreservesStandaloneMixedSegmentRewrite(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	ctx := context.Background()
+	backend := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = backend.Close() }()
+
+	col := openColumnStoreCollectionM10B(t, backend)
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	// Append an unreferenced record to the active live .tca segment so the
+	// collection has rewrite-eligible segment debt with 0 part-compaction debt
+	// and 0 whole-segment GC candidates.
+	writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	beforePlan, err := col.planTypedStorageCompaction(ctx)
+	if err != nil {
+		t.Fatalf("planTypedStorageCompaction before: %v", err)
+	}
+	if beforePlan.PartCompactionNeeded || beforePlan.RemainingGCSegments != 0 || beforePlan.RemainingRewriteSegments == 0 {
+		t.Fatalf("expected standalone rewrite-only debt (no part compaction, no whole-segment GC), got %+v", beforePlan)
+	}
+
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !acted {
+		t.Fatal("expected coordinator hook to rewrite and reclaim standalone mixed/unknown segment debt")
+	}
+
+	afterPlan, err := col.planTypedStorageCompaction(ctx)
+	if err != nil {
+		t.Fatalf("planTypedStorageCompaction after: %v", err)
+	}
+	if afterPlan.RemainingRewriteSegments != 0 || afterPlan.RemainingGCSegments != 0 {
+		t.Fatalf("expected 0 remaining rewrite/GC debt after coordinator pass, got %+v", afterPlan)
+	}
+	got, err := col.Get([]byte("e1"))
+	if err != nil || len(got) == 0 {
+		t.Fatalf("Get surviving doc after standalone mixed rewrite: len=%d err=%v", len(got), err)
 	}
 }

@@ -910,6 +910,33 @@ func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
 	if err != nil || destRoot2 == 0 {
 		t.Fatalf("streaming rebuild oversized separator: dest=%d allocs=%d err=%v", destRoot2, capped2.alloc, err)
 	}
+	stats2 := inspectInternalTreeEncodingStats(t, dst2, destRoot2)
+	if stats2.prefixPages == 0 {
+		t.Fatalf("expected at least one prefix-compressed descendant in mixed-encoding tree, got %+v", stats2)
+	}
+
+	// 2b) Rebuilding the mixed-encoding oversized-separator tree (uncompressed
+	// root above compressed descendants) with compression disabled must preserve
+	// compressed descendants (no downgrade).
+	dst2b, err := pager.Open(filepath.Join(t.TempDir(), "dst2b.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst2b.Close() }()
+	if _, err := dst2b.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	capped2b := &cappedTestVacuumAlloc{base: newTrackingVacuumCollectionAlloc(dst2b), cap: 20}
+	destRoot2b, err := vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(
+		dst2, destRoot2, dst2b, capped2b, false, false, false, nil,
+	)
+	if err != nil || destRoot2b == 0 {
+		t.Fatalf("mixed-encoding no-downgrade rebuild: dest=%d allocs=%d err=%v", destRoot2b, capped2b.alloc, err)
+	}
+	stats2b := inspectInternalTreeEncodingStats(t, dst2b, destRoot2b)
+	if stats2b.prefixPages < stats2.prefixPages {
+		t.Fatalf("expected mixed-encoding rebuild with compression disabled to preserve compressed descendants: before=%+v after=%+v", stats2, stats2b)
+	}
 
 	// 3) Verify streaming rebuild allows flushing a non-leftmost singleton parent
 	// when two consecutive large separators (e.g. 3000B + 3000B) cannot fit on

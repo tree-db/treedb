@@ -3432,16 +3432,44 @@ func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager,
 	}
 	prefixComp := internalPrefixCompression
 	compactCR := internalCompactChildRefs
-	if rootData, rerr := src.Get(rootID); rerr == nil {
-		rn := node.NewNode(rootData)
-		if rn.Type() == page.PageTypeInternal {
+	if !(prefixComp && compactCR) {
+		var detectFlags func(uint64)
+		detectFlags = func(id uint64) {
+			if prefixComp && compactCR {
+				return
+			}
+			data, rerr := src.Get(id)
+			if rerr != nil {
+				return
+			}
+			rn := node.NewNode(data)
+			if rn.Type() != page.PageTypeInternal {
+				return
+			}
 			if rn.InternalPrefixCompressedEnabled() {
 				prefixComp = true
 			}
 			if rn.InternalCompactChildRefsEnabled() {
 				compactCR = true
 			}
+			if prefixComp && compactCR {
+				return
+			}
+			cnt := rn.Count()
+			for i := uint16(0); i < cnt; i++ {
+				_, childRef, cerr := rn.GetInternalEntryRefView(i)
+				if cerr != nil {
+					return
+				}
+				if childRef.Kind == page.ChildRefPage {
+					detectFlags(childRef.Page)
+					if prefixComp && compactCR {
+						return
+					}
+				}
+			}
 		}
+		detectFlags(rootID)
 	}
 	compactCR = compactCR && prefixComp
 	effectiveBaseDelta := internalBaseDelta && !prefixComp

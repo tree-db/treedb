@@ -38,17 +38,21 @@ func TestTextV2SearchDocMapPoolAliasSafetyAcrossEvictions(t *testing.T) {
 	}
 
 	// 1,280 docs = 10 docmap blocks (128 docs/block), exceeding maxBlocks=4.
-	// Place the lexicographically smallest ID in block 1 so later block
-	// evictions/recycles would overwrite it if minDocumentIDInRange aliased
-	// block.idArena.
+	// Make block 1's encoded record strictly LARGER than subsequent blocks so
+	// that when block 1 is evicted and recycled, blocks 2..10 fit inside block
+	// 1's recycled idArena without reallocating and overwrite its bytes in place.
 	const numDocs = 1280
+	smallestID := "0000-smallest-doc-id-" + strings.Repeat("a", 64)
 	ids := make([][]byte, numDocs)
 	docs := make([][]byte, numDocs)
 	for i := 0; i < numDocs; i++ {
-		if i == 0 {
-			ids[i] = []byte("0000-smallest-doc-id")
-		} else {
-			ids[i] = []byte(fmt.Sprintf("zzzz-doc-%06d-padding-to-overwrite-arena", i))
+		switch {
+		case i == 0:
+			ids[i] = []byte(smallestID)
+		case i < 128:
+			ids[i] = []byte(fmt.Sprintf("zzzz-b1-%06d-%s", i, strings.Repeat("b", 64)))
+		default:
+			ids[i] = []byte(fmt.Sprintf("zzzz-doc-%06d", i))
 		}
 		docs[i] = []byte(fmt.Sprintf(`{"body":"alpha term%03d"}`, i%50))
 	}
@@ -92,8 +96,8 @@ func TestTextV2SearchDocMapPoolAliasSafetyAcrossEvictions(t *testing.T) {
 	if !hasLive || !complete {
 		t.Fatalf("minDocumentIDInRange hasLive=%v complete=%v want true,true", hasLive, complete)
 	}
-	if string(minID) != "0000-smallest-doc-id" {
-		t.Fatalf("minDocumentIDInRange=%q want %q (possible idArena aliasing corruption)", string(minID), "0000-smallest-doc-id")
+	if string(minID) != smallestID {
+		t.Fatalf("minDocumentIDInRange=%q want %q (possible idArena aliasing corruption)", string(minID), smallestID)
 	}
 
 	allow := &textV2SearchOrdinalAllowSet{
@@ -112,8 +116,8 @@ func TestTextV2SearchDocMapPoolAliasSafetyAcrossEvictions(t *testing.T) {
 	if !hasLive || !complete {
 		t.Fatalf("minDocumentIDInAllowedRange hasLive=%v complete=%v want true,true", hasLive, complete)
 	}
-	if string(minIdent.inverse) != "0000-smallest-doc-id" {
-		t.Fatalf("minDocumentIDInAllowedRange=%q want %q", string(minIdent.inverse), "0000-smallest-doc-id")
+	if string(minIdent.inverse) != smallestID {
+		t.Fatalf("minDocumentIDInAllowedRange=%q want %q", string(minIdent.inverse), smallestID)
 	}
 
 	// Verify end-to-end SearchText returns top-10 with intact DocumentIDs.

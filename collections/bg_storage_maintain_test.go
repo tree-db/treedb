@@ -1780,3 +1780,81 @@ func TestBgStorageMaintain_ColumnAssetGCCleanScansRespectPassBudgetAndRotateCurs
 		t.Fatalf("expected cursor to advance to 2 after second clean scan, got %d", cursor2)
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorRoutesStandaloneGCThroughBudgetedPass(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	colA := createBgMaintainColumnAssetCollection(t, mgr, "coord_a")
+	colB := createBgMaintainColumnAssetCollection(t, mgr, "coord_b")
+	seedReclaimableColumnAssetSegments(t, colA)
+	seedReclaimableColumnAssetSegments(t, colB)
+
+	// Force an exhausted ColumnAssetGC pass budget on the real coordinator hook
+	// path so compactTypedStorage must NOT reclaim both collections eagerly.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	acted1, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks pass 1: %v", err)
+	}
+	if !acted1 {
+		t.Fatal("expected coordinator pass 1 to reclaim 1 collection and report acted=true")
+	}
+	dryA1, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colA dry-run after coordinator pass 1: %v", err)
+	}
+	dryB1, err := colB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colB dry-run after coordinator pass 1: %v", err)
+	}
+	if (dryA1.SegmentsEligible == 0) == (dryB1.SegmentsEligible == 0) {
+		t.Fatalf("expected coordinator pass 1 to reclaim exactly one GC-only collection under exhausted budget: colA=%d colB=%d",
+			dryA1.SegmentsEligible, dryB1.SegmentsEligible)
+	}
+
+	acted2, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks pass 2: %v", err)
+	}
+	if !acted2 {
+		t.Fatal("expected coordinator pass 2 to reclaim remaining collection and report acted=true")
+	}
+	dryA2, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colA dry-run after coordinator pass 2: %v", err)
+	}
+	dryB2, err := colB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colB dry-run after coordinator pass 2: %v", err)
+	}
+	if dryA2.SegmentsEligible != 0 || dryB2.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 remaining reclaimable segments after coordinator pass 2: colA=%d colB=%d",
+			dryA2.SegmentsEligible, dryB2.SegmentsEligible)
+	}
+
+	acted3, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks pass 3: %v", err)
+	}
+	if acted3 {
+		t.Fatal("expected settled coordinator pass 3 to report acted=false")
+	}
+}

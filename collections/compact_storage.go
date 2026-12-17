@@ -506,6 +506,10 @@ func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts Co
 }
 
 func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
+	return c.compactTypedStorageWithOptions(ctx, opts, false)
+}
+
+func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts CompactStorageOptions, skipStandaloneGC bool) (TypedStorageCompactionStats, error) {
 	if err := c.flushBufferedWrites(); err != nil {
 		return TypedStorageCompactionStats{}, err
 	}
@@ -681,7 +685,7 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		}
 	}
 
-	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.SegmentsEligible > 0 || gcDry.Plan.Segments.Unknown > 0
+	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.Plan.Segments.Unknown > 0 || (!skipStandaloneGC && gcDry.SegmentsEligible > 0)
 	if needsGC && (rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive) {
 		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			return stats, err
@@ -949,7 +953,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		rootResults = append(rootResults, rootResult)
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 			typedErrBenign := false
-			tsStats, err := collection.compactTypedStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault})
+			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true)
 			tsMutated := tsStats.PartsCompacted ||
 				tsStats.VectorIndexesRebuilt > 0 ||
 				tsStats.RewriteSegmentsRewritten > 0 ||
@@ -1008,11 +1012,22 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			return false, err
 		}
 	}
+	gcPassBudget := defaultAutoMaintainColumnAssetGCPassBudget
+	gcPassStart := time.Now()
+	if override := m.testAutoMaintainColumnAssetGCPassBudget.Load(); override < 0 {
+		// Negative test override simulates an already-exhausted pass budget so
+		// coordinator-path tests deterministically verify 1-collection-per-pass
+		// budgeting and cursor rotation.
+		gcPassStart = gcPassStart.Add(-time.Second)
+		gcPassBudget = time.Nanosecond
+	} else if override > 0 {
+		gcPassBudget = time.Duration(override)
+	}
 	gcDeleted, _, _, gcErr := m.autoMaintainColumnAssetGCPass(
 		ctx,
 		metas,
-		time.Now(),
-		defaultAutoMaintainColumnAssetGCPassBudget,
+		gcPassStart,
+		gcPassBudget,
 		defaultAutoMaintainColumnAssetGCMaxDuration,
 	)
 	if gcDeleted > 0 {
@@ -1686,14 +1701,17 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		}
 		scanned++
 		m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
+		// Share a single per-collection deadline across both the read-only
+		// dry-run check and any destructive reclamation so total wall-clock
+		// time per collection stays bounded by singleCollectionMaxDuration.
+		colCtx, colCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
 		// Cheap read-only dry-run gate: avoids acquiring destructive GC write
 		// locks or storage barriers when there are 0 reclaimable segments.
-		dryCtx, dryCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
-		gcDry, dryErr := col.ColumnAssetGC(dryCtx, ColumnAssetGCOptions{DryRun: true})
-		if dryCancel != nil {
-			dryCancel()
-		}
+		gcDry, dryErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{DryRun: true})
 		if dryErr != nil {
+			if colCancel != nil {
+				colCancel()
+			}
 			if errors.Is(dryErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
 				return deletedSegments, attempted, true, nil
 			}
@@ -1706,15 +1724,17 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 			return deletedSegments, attempted, false, dryErr
 		}
 		if gcDry.SegmentsEligible <= 0 {
+			if colCancel != nil {
+				colCancel()
+			}
 			continue
 		}
 		attempted++
-		gcCtx, gcCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
-		gcStats, gcErr := col.ColumnAssetGC(gcCtx, ColumnAssetGCOptions{
+		gcStats, gcErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{
 			MaxStalePlanRetries: 2,
 		})
-		if gcCancel != nil {
-			gcCancel()
+		if colCancel != nil {
+			colCancel()
 		}
 		if gcStats.SegmentsDeleted > 0 {
 			deletedSegments += gcStats.SegmentsDeleted

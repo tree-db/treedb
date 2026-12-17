@@ -547,7 +547,7 @@ type coldDocWorker struct {
 	posFields   []textV2PositionFieldValue
 	posSlice    []uint32
 	offSlice    []textTokenOffset
-	posOrder    []int32
+	posSort     []coldPosSortKey
 
 	// Active document sink state.
 	activeFieldIdx int
@@ -913,26 +913,73 @@ func (w *coldDocWorker) analyzeDoc(raw coldRawDoc, dst *coldAnalyzedDoc) error {
 	return w.encodeDocPositions(dst)
 }
 
+type coldPosSortKey struct {
+	prefix  uint64 // big-endian first 8 bytes of term (zero-padded)
+	termLen uint32
+	termIdx int32
+}
+
+func packColdPosTermPrefix(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b[:8])
+	}
+	var p uint64
+	for i := 0; i < len(b); i++ {
+		p |= uint64(b[i]) << (56 - 8*i)
+	}
+	return p
+}
+
+func sortColdPosKeys(keys []coldPosSortKey, terms []coldAnalyzedDocTerm, arena []byte) {
+	slices.SortFunc(keys, func(a, b coldPosSortKey) int {
+		la, lb := a.termLen, b.termLen
+		if la < 128 && lb < 128 {
+			if la != lb {
+				if la < lb {
+					return -1
+				}
+				return 1
+			}
+			if a.prefix != b.prefix {
+				if a.prefix < b.prefix {
+					return -1
+				}
+				return 1
+			}
+			if la <= 8 {
+				return 0
+			}
+			ta, tb := terms[a.termIdx], terms[b.termIdx]
+			return bytes.Compare(arena[ta.termOff+8:ta.termOff+la], arena[tb.termOff+8:tb.termOff+lb])
+		}
+		ta, tb := terms[a.termIdx], terms[b.termIdx]
+		sa := unsafe.String(unsafe.SliceData(arena[ta.termOff:ta.termOff+la]), la)
+		sb := unsafe.String(unsafe.SliceData(arena[tb.termOff:tb.termOff+lb]), lb)
+		return compareEncodedTextString(sa, sb)
+	})
+}
+
 func (w *coldDocWorker) encodeDocPositions(dst *coldAnalyzedDoc) error {
 	if !w.def.StorePositions || len(dst.terms) == 0 {
 		return nil
 	}
-	if cap(w.posOrder) < len(dst.terms) {
-		w.posOrder = make([]int32, len(dst.terms))
+	if cap(w.posSort) < len(dst.terms) {
+		w.posSort = make([]coldPosSortKey, len(dst.terms))
 	} else {
-		w.posOrder = w.posOrder[:len(dst.terms)]
+		w.posSort = w.posSort[:len(dst.terms)]
 	}
-	for i := range dst.terms {
-		w.posOrder[i] = int32(i)
+	arena := dst.termArena
+	for i, t := range dst.terms {
+		w.posSort[i] = coldPosSortKey{
+			prefix:  packColdPosTermPrefix(arena[t.termOff : t.termOff+t.termLen]),
+			termLen: t.termLen,
+			termIdx: int32(i),
+		}
 	}
-	slices.SortFunc(w.posOrder, func(a, b int32) int {
-		ta, tb := dst.terms[a], dst.terms[b]
-		sa := unsafe.String(unsafe.SliceData(dst.termArena[ta.termOff:ta.termOff+ta.termLen]), ta.termLen)
-		sb := unsafe.String(unsafe.SliceData(dst.termArena[tb.termOff:tb.termOff+tb.termLen]), tb.termLen)
-		return compareEncodedTextString(sa, sb)
-	})
+	sortColdPosKeys(w.posSort, dst.terms, arena)
 
-	for _, termIdx := range w.posOrder {
+	for _, sk := range w.posSort {
+		termIdx := sk.termIdx
 		t := dst.terms[termIdx]
 		termStr := unsafe.String(unsafe.SliceData(dst.termArena[t.termOff:t.termOff+t.termLen]), t.termLen)
 		w.posFields = w.posFields[:0]

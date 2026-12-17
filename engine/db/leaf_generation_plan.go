@@ -348,6 +348,11 @@ func (db *DB) LeafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	}
 	manifest := db.leafGenerationManifest.clone()
 	db.mu.RUnlock()
+	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	if err != nil {
+		db.writeMu.RUnlock()
+		return plan, err
+	}
 	snap := db.AcquireSnapshot()
 	db.writeMu.RUnlock()
 	if snap == nil {
@@ -375,7 +380,7 @@ func (db *DB) LeafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	if err != nil {
 		return plan, err
 	}
-	plan, err = db.leafGenerationPlanFromLiveStats(ctx, opts, snap.state, manifest, liveScan)
+	plan, err = db.leafGenerationPlanFromLiveStatsWithActiveFiles(ctx, opts, snap.state, manifest, liveScan, currentLeafLogRawFileIDs)
 	if err != nil {
 		return LeafGenerationPlan{}, err
 	}
@@ -398,6 +403,19 @@ func leafGenerationPlanStateKey(state *DBState, opts LeafGenerationPlanOptions) 
 }
 
 func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGenerationPlanOptions, state *DBState, manifest *leafGenerationManifest, liveScan leafGenerationLiveScanStats) (LeafGenerationPlan, error) {
+	if db == nil {
+		return LeafGenerationPlan{}, fmt.Errorf("missing db")
+	}
+	db.writeMu.RLock()
+	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	db.writeMu.RUnlock()
+	if err != nil {
+		return LeafGenerationPlan{}, err
+	}
+	return db.leafGenerationPlanFromLiveStatsWithActiveFiles(ctx, opts, state, manifest, liveScan, currentLeafLogRawFileIDs)
+}
+
+func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context, opts LeafGenerationPlanOptions, state *DBState, manifest *leafGenerationManifest, liveScan leafGenerationLiveScanStats, currentLeafLogRawFileIDs map[uint32]struct{}) (LeafGenerationPlan, error) {
 	var plan LeafGenerationPlan
 	if state == nil || manifest == nil {
 		plan.Admission = leafGenerationPlanAdmissionNoCandidates
@@ -405,11 +423,6 @@ func (db *DB) leafGenerationPlanFromLiveStats(ctx context.Context, opts LeafGene
 	}
 	plan.CurrentCommitSeq = state.CommitSeq
 	plan.CurrentGenerationID = manifest.CurrentGenerationID
-
-	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
-	if err != nil {
-		return LeafGenerationPlan{}, err
-	}
 
 	set := state.ValueLogSet
 	plan.Generations = make([]LeafGenerationPlanGeneration, 0, len(manifest.Generations))

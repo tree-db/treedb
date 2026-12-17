@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,4 +338,52 @@ func TestLeafGenerationGC_RemovesCompanionAndOrphanedLenidxSidecars(t *testing.T
 	if _, err := os.Stat(lenidx2); err != nil {
 		t.Fatalf("live gen2 .lenidx %s was removed by fast-path GC: %v", lenidx2, err)
 	}
+}
+
+func TestLeafGenerationPlan_ConcurrentSetLeafPageLogRace(t *testing.T) {
+	db, leafLog := openLeafGenerationGCTestDB(t)
+
+	writeLeafGenerationKeys(t, db, "race", 512, 'a')
+	path1, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, db, "race", 0, 256, 'b')
+
+	wrappedLog := &multiLaneActiveWriterTestLog{
+		LeafPageLog: leafLog,
+		extra: []LeafPageLogSegment{
+			{Path: path1, FileID: fileID1},
+		},
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				db.SetLeafPageLog(wrappedLog)
+			} else {
+				db.SetLeafPageLog(leafLog)
+			}
+		}
+	}()
+
+	for i := 0; i < 64; i++ {
+		if _, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{}); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("LeafGenerationPlan iter %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	db.SetLeafPageLog(leafLog)
 }

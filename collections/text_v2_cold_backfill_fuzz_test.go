@@ -18,6 +18,7 @@ import (
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 )
 
 func TestCompareEncodedTextString_MatchesAppendTextString(t *testing.T) {
@@ -258,20 +259,9 @@ func runColdBackfillWithBudgetAndDumpRoots(
 	}
 	system := batch.New(nil, int(^uint(0)>>1))
 	defer func() { _ = system.Close() }()
-	for sysIter.Valid() {
-		if sysIter.IsDeleted() {
-			if err := system.Delete(sysIter.UnsafeKey()); err != nil {
-				t.Fatalf("system.Delete: %v", err)
-			}
-		} else {
-			if err := system.Set(sysIter.UnsafeKey(), sysIter.UnsafeValue()); err != nil {
-				t.Fatalf("system.Set: %v", err)
-			}
-		}
-		sysIter.Next()
-	}
-	if err := sysIter.Error(); err != nil {
-		t.Fatalf("sysIter.Error: %v", err)
+	if err := drainSystemIteratorToBatch(sysIter, system); err != nil {
+		_ = sysIter.Close()
+		t.Fatalf("drainSystemIteratorToBatch: %v", err)
 	}
 	_ = sysIter.Close()
 	if err := group.BuildNativeSystemDelta(system); err != nil {
@@ -506,6 +496,112 @@ func TestTextV2ColdBackfill_OversizedDocDoesNotFragmentSubsequentRuns(t *testing
 	// Run 0 is the oversized doc; all 50 small docs fit comfortably in 1 additional run.
 	if len(runs) > 3 {
 		t.Fatalf("expected <= 3 total runs after oversized doc + 50 small docs, got %d", len(runs))
+	}
+}
+
+func TestCreateTextIndex_PreservesPointerBackedSystemEntries(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.ValueLog.PointerThreshold = 1
+	backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	t.Cleanup(func() { _ = closeBackend() })
+	mgr := NewCollectionManager(backend)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "articles"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("articles")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-1"), []byte(`{"title":"hello","body":"world"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Write a pointer-backed entry into the system root (simulating dictdb / templatedb).
+	sysKey := []byte("dict/test/pointer-entry")
+	sysVal := bytes.Repeat([]byte("pointer-backed-system-payload-"), 16)
+	group, err := backend.BeginRootPublicationBuildGroup()
+	if err != nil {
+		t.Fatalf("BeginRootPublicationBuildGroup: %v", err)
+	}
+	ptrs, err := group.AppendNativeValueLogValues([][]byte{sysVal})
+	if err != nil {
+		_ = group.Close()
+		t.Fatalf("AppendNativeValueLogValues: %v", err)
+	}
+	sysDelta := batch.New(nil, 1)
+	if err := sysDelta.SetPointer(sysKey, ptrs[0]); err != nil {
+		_ = sysDelta.Close()
+		_ = group.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := group.BuildNativeSystemDelta(sysDelta); err != nil {
+		_ = sysDelta.Close()
+		_ = group.Close()
+		t.Fatalf("BuildNativeSystemDelta: %v", err)
+	}
+	_ = sysDelta.Close()
+	phys := backend.NewPhysicalBatch().(*backenddb.Batch)
+	if err := phys.SetRootPublicationBuildGroup(group, true); err != nil {
+		_ = phys.Close()
+		_ = group.Close()
+		t.Fatalf("SetRootPublicationBuildGroup: %v", err)
+	}
+	if err := phys.Write(); err != nil {
+		_ = phys.Close()
+		_ = group.Close()
+		t.Fatalf("phys.Write: %v", err)
+	}
+	_ = phys.Close()
+	if err := group.Close(); err != nil {
+		t.Fatalf("group.Close: %v", err)
+	}
+
+	// Now create a text index and verify the pointer-backed system entry is preserved intact.
+	def := TextIndexDefinition{
+		Name:           "fts",
+		Version:        TextIndexVersionV2,
+		Fields:         []TextIndexField{{Field: "title", Weight: 2}, {Field: "body", Weight: 1}},
+		Analyzer:       TextAnalyzerSimple,
+		StorePositions: true,
+	}
+	if _, _, err := col.CreateTextIndex(def); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	postSnap := backend.AcquireSnapshot()
+	if postSnap == nil {
+		t.Fatalf("AcquireSnapshot nil")
+	}
+	defer func() { _ = postSnap.Close() }()
+	gotVal, ok, err := getSystemValue(postSnap, string(sysKey))
+	if err != nil || !ok {
+		t.Fatalf("getSystemValue after CreateTextIndex: ok=%v err=%v", ok, err)
+	}
+	if !bytes.Equal(gotVal, sysVal) {
+		t.Fatalf("pointer-backed system entry value mismatch after CreateTextIndex: got len=%d want len=%d", len(gotVal), len(sysVal))
+	}
+	sysCheckIt, err := postSnap.IteratorAtRoot(snapshotSystemRoot(postSnap), sysKey, nil)
+	if err != nil {
+		t.Fatalf("IteratorAtRoot: %v", err)
+	}
+	defer func() { _ = sysCheckIt.Close() }()
+	if !sysCheckIt.Valid() || !bytes.Equal(sysCheckIt.UnsafeKey(), sysKey) {
+		t.Fatalf("missing system key %q in system root iterator", sysKey)
+	}
+	_, gotPtr, gotFlags := sysCheckIt.UnsafeEntry()
+	if gotFlags&node.FlagPointer == 0 {
+		t.Fatalf("pointer-backed system entry lost FlagPointer after CreateTextIndex (flags=0x%x)", gotFlags)
+	}
+	if gotPtr != ptrs[0] {
+		t.Fatalf("pointer-backed system entry ValuePtr mismatch: got=%+v want=%+v", gotPtr, ptrs[0])
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 )
 
 // CreateTextIndex adds a collection-native text index and backfills persistent
@@ -167,21 +168,7 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 	}
 	system := batch.New(nil, int(^uint(0)>>1))
 	defer func() { _ = system.Close() }()
-	for sysIter.Valid() {
-		if sysIter.IsDeleted() {
-			if err := system.Delete(sysIter.UnsafeKey()); err != nil {
-				_ = sysIter.Close()
-				return nil, emptyStats, err
-			}
-		} else {
-			if err := system.Set(sysIter.UnsafeKey(), sysIter.UnsafeValue()); err != nil {
-				_ = sysIter.Close()
-				return nil, emptyStats, err
-			}
-		}
-		sysIter.Next()
-	}
-	sysErr := sysIter.Error()
+	sysErr := drainSystemIteratorToBatch(sysIter, system)
 	if closeErr := sysIter.Close(); sysErr == nil && closeErr != nil {
 		sysErr = closeErr
 	}
@@ -266,6 +253,28 @@ func (c *Collection) dropTextIndexWithRetry(name string, run func(string) (*Coll
 		waitBeforeCollectionMutationRetry(attempt)
 	}
 	return nil, collectionMutationRetryExhausted(lastErr)
+}
+
+func drainSystemIteratorToBatch(sysIter iterator.UnsafeIterator, dst *batch.Batch) error {
+	for sysIter.Valid() {
+		key := sysIter.UnsafeKey()
+		val, ptr, flags := sysIter.UnsafeEntry()
+		if flags&node.FlagTombstone != 0 || sysIter.IsDeleted() {
+			if err := dst.Delete(key); err != nil {
+				return err
+			}
+		} else if flags&node.FlagPointer != 0 {
+			if err := dst.SetPointer(key, ptr); err != nil {
+				return err
+			}
+		} else {
+			if err := dst.Set(key, val); err != nil {
+				return err
+			}
+		}
+		sysIter.Next()
+	}
+	return sysIter.Error()
 }
 
 func isRetriableTextIndexMutationError(err error) bool {

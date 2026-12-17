@@ -1060,4 +1060,10 @@ func TestVacuumIndexOnlineModerateSavingsUpgradePreservesTwoSlotSharing(t *testi
 		t.Fatalf("expected ReplacementPagerPages (%d) < 2x beforePages (%d) without duplicate coalesced runs",
 			stats.ReplacementPagerPages, beforeStats.totalPages)
 	}
+	// Verify zero speculative pager allocations were retained on rejected runs
+	// (replacement pager PageCount must stay tightly bounded near 1x tree + metadata).
+	if gotPageCount := d.idx.Load().pager.PageCount(); gotPageCount >= beforeStats.totalPages*2 {
+		t.Fatalf("expected replacement pager PageCount (%d) < 2x beforePages (%d) with zero speculative allocations",
+			gotPageCount, beforeStats.totalPages)
+	}
 }

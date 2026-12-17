@@ -981,58 +981,6 @@ func vacuumHeight1CandidatesOrdered(prev vacuumHeight1Candidate, prevIsFirstInRu
 
 func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate) ([]internalRewriteEntry, bool, error) {
 	opts := run[0].wantOpts
-	var (
-		allocIDs []uint64
-		out      []internalRewriteEntry
-		curID    uint64
-		curBuf   []byte
-		b        *node.Builder
-		firstK   []byte
-	)
-	cleanup := func(err error) ([]internalRewriteEntry, bool, error) {
-		if b != nil {
-			b.ReleaseScratch()
-			b = nil
-		}
-		return nil, false, errors.Join(err, c.shared.freePages(allocIDs))
-	}
-	reject := func() ([]internalRewriteEntry, bool, error) {
-		if b != nil {
-			b.ReleaseScratch()
-			b = nil
-		}
-		return nil, false, c.shared.freePages(allocIDs)
-	}
-	startPage := func(hint uint64) error {
-		pid, err := c.shared.baseAlloc.Alloc(hint)
-		if err != nil {
-			return err
-		}
-		allocIDs = append(allocIDs, pid)
-		curID = pid
-		curBuf = make([]byte, page.PageSize)
-		b = node.NewBuilderWithOptions(curBuf, page.PageTypeInternal, opts)
-		b.SetPageID(curID)
-		firstK = nil
-		return nil
-	}
-	finishPage := func() error {
-		b.FinishNoNode()
-		b = nil
-		if err := c.newPager.Write(curID, curBuf); err != nil {
-			return err
-		}
-		entryKey := firstK
-		if len(out) == 0 {
-			entryKey = run[0].parentKey
-		}
-		out = append(out, internalRewriteEntry{
-			key: entryKey,
-			ref: page.PageChildRef(curID),
-		})
-		return nil
-	}
-
 	// Accept coalescing only when the packed output is small enough that even
 	// duplicating the run across two diverged durable slots (2*len(out)) cannot
 	// exceed sharing the source run across those slots (len(run)+1).
@@ -1041,24 +989,65 @@ func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate)
 		maxAcceptedPages = len(run) - 1
 	}
 
-	if err := startPage(run[0].pageID); err != nil {
-		return cleanup(err)
+	type packedHeight1Page struct {
+		hint   uint64
+		buf    []byte
+		firstK []byte
 	}
+	var (
+		packed []packedHeight1Page
+		curBuf []byte
+		curHnt uint64
+		b      *node.Builder
+		firstK []byte
+	)
+	releaseBuilder := func() {
+		if b != nil {
+			b.ReleaseScratch()
+			b = nil
+		}
+	}
+	startPage := func(hint uint64) {
+		curBuf = make([]byte, page.PageSize)
+		curHnt = hint
+		b = node.NewBuilderWithOptions(curBuf, page.PageTypeInternal, opts)
+		firstK = nil
+	}
+	finishPage := func() {
+		b.FinishNoNode()
+		b = nil
+		entryKey := firstK
+		if len(packed) == 0 {
+			entryKey = run[0].parentKey
+		}
+		packed = append(packed, packedHeight1Page{
+			hint:   curHnt,
+			buf:    curBuf,
+			firstK: entryKey,
+		})
+	}
+
+	// Pack in memory first without touching baseAlloc or newPager so rejected
+	// runs allocate zero speculative pager pages and never inflate high-water
+	// marks when sharedBase defers reclamation.
+	startPage(run[0].pageID)
 	for idx, cand := range run {
 		cnt := cand.node.Count()
 		for j := uint16(0); j < cnt; j++ {
 			keyView, childRef, err := cand.node.GetInternalEntryRefView(j)
 			if err != nil {
-				return cleanup(err)
+				releaseBuilder()
+				return nil, false, err
 			}
 			if childRef.Kind != page.ChildRefLeafLog {
-				return cleanup(fmt.Errorf("vacuum: unexpected child ref kind %d in height-1 page %d", childRef.Kind, cand.pageID))
+				releaseBuilder()
+				return nil, false, fmt.Errorf("vacuum: unexpected child ref kind %d in height-1 page %d", childRef.Kind, cand.pageID)
 			}
 			entryKey := keyView
 			if idx > 0 && j == 0 {
 				entryKey = cand.parentKey
 			}
-			if b.Count() == 0 && len(out) > 0 {
+			if b.Count() == 0 && len(packed) > 0 {
 				firstK = append([]byte(nil), entryKey...)
 			}
 			err = b.AddInternalChildRef(entryKey, childRef)
@@ -1067,46 +1056,63 @@ func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate)
 					// Entry does not fit an empty target-encoded page; fall back
 					// to per-page source-keyed cloning (which can preserve legacy
 					// encoding if needed).
-					return reject()
+					releaseBuilder()
+					return nil, false, nil
 				}
-				if err := finishPage(); err != nil {
-					return cleanup(err)
-				}
-				if len(out) >= maxAcceptedPages {
+				finishPage()
+				if len(packed) >= maxAcceptedPages {
 					// Repacking this run cannot save enough pages to offset
 					// losing source-keyed sharing across two durable slots;
-					// fall back to dagBySource cloning.
-					return reject()
+					// fall back to dagBySource cloning with zero allocations.
+					return nil, false, nil
 				}
-				if err := startPage(cand.pageID); err != nil {
-					return cleanup(err)
-				}
+				startPage(cand.pageID)
 				firstK = append([]byte(nil), entryKey...)
 				if err := b.AddInternalChildRef(entryKey, childRef); err != nil {
+					releaseBuilder()
 					if errors.Is(err, node.ErrNodeFull) {
-						return reject()
+						return nil, false, nil
 					}
-					return cleanup(err)
+					return nil, false, err
 				}
 				continue
 			}
 			if err != nil {
-				return cleanup(err)
+				releaseBuilder()
+				return nil, false, err
 			}
 		}
 	}
 	if b.Count() > 0 {
-		if len(out)+1 > maxAcceptedPages {
-			// Final page would exceed the two-slot break-even budget: preserve
-			// source-keyed dagBySource sharing instead.
-			return reject()
+		if len(packed)+1 > maxAcceptedPages {
+			releaseBuilder()
+			return nil, false, nil
 		}
-		if err := finishPage(); err != nil {
-			return cleanup(err)
+		finishPage()
+	} else {
+		releaseBuilder()
+	}
+
+	// Run met the savings threshold: allocate destination page IDs, stamp page
+	// headers + checksums, and write to newPager.
+	allocIDs := make([]uint64, 0, len(packed))
+	out := make([]internalRewriteEntry, 0, len(packed))
+	for _, pp := range packed {
+		pid, err := c.shared.baseAlloc.Alloc(pp.hint)
+		if err != nil {
+			return nil, false, errors.Join(err, c.shared.freePages(allocIDs))
 		}
-	} else if b != nil {
-		b.ReleaseScratch()
-		b = nil
+		allocIDs = append(allocIDs, pid)
+		pn := node.NewNode(pp.buf)
+		pn.SetPageID(pid)
+		pn.UpdateChecksum()
+		if err := c.newPager.Write(pid, pp.buf); err != nil {
+			return nil, false, errors.Join(err, c.shared.freePages(allocIDs))
+		}
+		out = append(out, internalRewriteEntry{
+			key: pp.firstK,
+			ref: page.PageChildRef(pid),
+		})
 	}
 
 	if c.visitSourcePage != nil {

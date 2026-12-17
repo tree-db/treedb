@@ -218,6 +218,8 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	fenceActive = false
 	if db.cached != nil && len(stats.ValueLogRewrite.SourceFileIDsUnreferenced) > 0 {
 		reclaimStats, err := db.cached.ReclaimObservedValueLogSources(ctx, stats.ValueLogRewrite.SourceFileIDsUnreferenced)
+		stats.ValueLogRewrite.SourceSegmentsReclaimed += reclaimStats.ObservedSourceSegmentsDeleted
+		stats.ValueLogRewrite.SourceBytesReclaimed += reclaimStats.ObservedSourceBytesDeleted
 		if err != nil {
 			if treedbdb.IsCompactStorageOnlyStaleRootError(err) {
 				stats.Phases = append(stats.Phases, treedbdb.CompactStoragePhaseStats{
@@ -230,9 +232,6 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 			} else {
 				return CompactStorageStats(stats), err
 			}
-		} else {
-			stats.ValueLogRewrite.SourceSegmentsReclaimed += reclaimStats.ObservedSourceSegmentsDeleted
-			stats.ValueLogRewrite.SourceBytesReclaimed += reclaimStats.ObservedSourceBytesDeleted
 		}
 	}
 	success = true

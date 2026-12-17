@@ -258,6 +258,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		(opts.ExplicitRootIDs != nil && len(roots) > 1)
 	streamDirectWithShared := opts.ExplicitRootIDs == nil &&
 		!opts.ProjectProtectedValueLog &&
+		!collectLeafTotals &&
 		(!collectValueLog || baseRootCount <= 2)
 	directValueLogProjection := valueLogRootCount == 1 ||
 		(!sharedSubtrees && valueLogRootCount > 0) ||
@@ -300,16 +301,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && leafCacheEffective && !verifyAlways
 	// Stream outer leaves in bounded parallel sorted batches whenever we are not
 	// relying on per-page subtree caching and do not need multi-root memoized
-	// value-log projection. When distinct extra protected roots exist without
-	// ProjectProtectedValueLog:
-	// - !collectValueLog (e.g. LeafGenerationPlan) can always streamDirect with
-	//   visitedPages skipping shared internal subtrees.
+	// value-log or per-root leaf-total projection. When distinct extra protected
+	// roots exist without ProjectProtectedValueLog and without collectLeafTotals:
+	// - !collectValueLog (e.g. LeafGenerationGC leafFileIDs) can always
+	//   streamDirect with visitedPages skipping shared internal subtrees.
 	// - collectValueLog with only primary user/system roots (baseRootCount <= 2)
 	//   can also streamDirect with visitedPages because primary roots are disjoint
 	//   and extra protected roots do not project value-log pointers.
-	// - collectValueLog with collection descriptor roots (baseRootCount > 2) and
-	//   distinct extra protected roots keeps memoized projection so shared
-	//   descriptor subtrees preserve exact per-root ref-count multiplicity.
+	// - collectLeafTotals or collectValueLog with collection descriptor roots
+	//   (baseRootCount > 2) keeps memoized projection so shared subtrees preserve
+	//   exact per-root leaf totals and ref-count multiplicity.
 	streamDirect := !leafCacheOnly &&
 		!(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) &&
 		(!collectValueLog || directValueLogProjection) &&

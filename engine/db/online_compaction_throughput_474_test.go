@@ -179,7 +179,7 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 		t.Fatalf("expected distinct oldRootID (%d) != current RootPageID (%d)", oldRootID, snap.state.RootPageID)
 	}
 
-	collectors := maintenanceReachabilityLeafGenerationTotals |
+	collectors := maintenanceReachabilityLeafFileIDs |
 		maintenanceReachabilityValueLogRefCounts |
 		maintenanceReachabilityValueLogLiveBytes
 
@@ -191,9 +191,10 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 		t.Fatalf("base scan: %v", err)
 	}
 
-	// Distinct extra protected root without ProjectProtectedValueLog must still
-	// activate streamDirect, skip shared internal pages via visitedPages, and
-	// preserve exact current-root value-log ref counts / live bytes.
+	// Distinct extra protected root without ProjectProtectedValueLog and without
+	// per-root LeafGenerationTotals must activate streamDirect, skip shared
+	// internal pages via visitedPages, preserve exact current-root value-log
+	// counts/live bytes, and union all reachable leaf file IDs.
 	protRes, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 		Collectors:               collectors,
 		ProtectedRootIDs:         []uint64{oldRootID},
@@ -205,7 +206,7 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 	}
 
 	if protRes.rootUsesAllOuterLeafRefs == nil {
-		t.Fatalf("expected streamDirect to activate for distinct protected root when !ProjectProtectedValueLog")
+		t.Fatalf("expected streamDirect to activate for distinct protected root when !ProjectProtectedValueLog && !collectLeafTotals")
 	}
 	if _, ok := protRes.rootUsesAllOuterLeafRefs[oldRootID]; ok {
 		t.Fatalf("did not expect extra protected root %d in rootUsesAllOuterLeafRefs", oldRootID)
@@ -225,8 +226,27 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 	if !reflect.DeepEqual(protRes.valueLogReferencedSegmentsByRoot, baseRes.valueLogReferencedSegmentsByRoot) {
 		t.Fatalf("valueLogReferencedSegmentsByRoot mismatch: got=%+v want=%+v", protRes.valueLogReferencedSegmentsByRoot, baseRes.valueLogReferencedSegmentsByRoot)
 	}
-	if len(protRes.leafGenerationLive.Generations) < len(baseRes.leafGenerationLive.Generations) {
-		t.Fatalf("expected protected root leaf generations >= base: prot=%+v base=%+v", protRes.leafGenerationLive.Generations, baseRes.leafGenerationLive.Generations)
+	if len(protRes.leafFileIDs) < len(baseRes.leafFileIDs) {
+		t.Fatalf("expected protected root leafFileIDs >= base: prot=%+v base=%+v", protRes.leafFileIDs, baseRes.leafFileIDs)
+	}
+
+	// When collecting LeafGenerationTotals across distinct protected roots,
+	// retain memoized per-root subtree totals so generation accounting stays
+	// consistent with the memoized scanner.
+	leafTotalsRes, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:         []uint64{oldRootID},
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("distinct-protected leaf totals scan: %v", err)
+	}
+	if leafTotalsRes.rootUsesAllOuterLeafRefs != nil {
+		t.Fatalf("expected memoized scanner when collecting LeafGenerationTotals across distinct protected roots")
+	}
+	if leafTotalsRes.counters.MemoHits == 0 {
+		t.Fatalf("expected memo hits on shared internal pages for distinct protected root leaf totals")
 	}
 }
 

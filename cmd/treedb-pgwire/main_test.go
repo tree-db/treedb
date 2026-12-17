@@ -905,3 +905,38 @@ func BenchmarkPGWireDurabilityProfiles(b *testing.B) {
 		})
 	}
 }
+
+func TestPGWireMaxWALBytesFlagAndDefault(t *testing.T) {
+	for _, mode := range []string{"durable", "relaxed", "fast"} {
+		opts, err := durabilityOptions(mode, t.TempDir(), false)
+		if err != nil {
+			t.Fatalf("durabilityOptions(%s): %v", mode, err)
+		}
+		if opts.MaxWALBytes != defaultPGWireMaxWALBytes {
+			t.Fatalf("durabilityOptions(%s).MaxWALBytes=%d want %d", mode, opts.MaxWALBytes, defaultPGWireMaxWALBytes)
+		}
+	}
+
+	cases := []struct {
+		name string
+		args []string
+		want int64
+	}{
+		{name: "default_128MiB", args: []string{"-dir", t.TempDir()}, want: 128 << 20},
+		{name: "custom_64MiB", args: []string{"-dir", t.TempDir(), "-max-wal-bytes", "67108864"}, want: 64 << 20},
+		{name: "engine_default_zero", args: []string{"-dir", t.TempDir(), "-max-wal-bytes", "0"}, want: 0},
+		{name: "disabled_negative", args: []string{"-dir", t.TempDir(), "-max-wal-bytes", "-1"}, want: -1},
+		{name: "fast_passthrough", args: []string{"-dir", t.TempDir(), "-durability", "fast", "-max-wal-bytes", "33554432"}, want: 32 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parsePGWireArgs(tc.args)
+			if err != nil {
+				t.Fatalf("parsePGWireArgs(%v): %v", tc.args, err)
+			}
+			if cfg.storeOpts.MaxWALBytes != tc.want {
+				t.Fatalf("MaxWALBytes=%d want %d", cfg.storeOpts.MaxWALBytes, tc.want)
+			}
+		})
+	}
+}

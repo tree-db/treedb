@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -921,5 +922,47 @@ func BenchmarkCreateTextIndex_10kDocs300MB(b *testing.B) {
 
 		_ = mgr.Close()
 		_ = closeBackend()
+	}
+}
+
+func TestColdPosSortKeysMatchesCompareEncodedTextString(t *testing.T) {
+	rawTerms := []string{
+		"a", "b", "aa", "ab", "ba",
+		"1234567", "12345678", "12345679",
+		"samepref_alpha", "samepref_beta", "samepref_alpha2", "samepref_0",
+		"w0", "w1", "w10", "w99", "w100", "w99999",
+		strings.Repeat("x", 127),
+		strings.Repeat("x", 128),
+		strings.Repeat("x", 129),
+		strings.Repeat("x", 255),
+		strings.Repeat("x", 256), // uvarint(256)=[0x80,0x02] sorts before uvarint(129)=[0x81,0x01]
+		strings.Repeat("y", 128),
+		strings.Repeat("z", 300),
+	}
+
+	var arena []byte
+	terms := make([]coldAnalyzedDocTerm, len(rawTerms))
+	keys := make([]coldPosSortKey, len(rawTerms))
+	for i, s := range rawTerms {
+		off := uint32(len(arena))
+		arena = append(arena, s...)
+		terms[i] = coldAnalyzedDocTerm{termOff: off, termLen: uint32(len(s))}
+		keys[i] = coldPosSortKey{
+			prefix:  packColdPosTermPrefix(arena[off : off+uint32(len(s))]),
+			termLen: uint32(len(s)),
+			termIdx: int32(i),
+		}
+	}
+
+	sortColdPosKeys(keys, terms, arena)
+
+	expected := append([]string(nil), rawTerms...)
+	slices.SortFunc(expected, compareEncodedTextString)
+
+	for i, k := range keys {
+		got := rawTerms[k.termIdx]
+		if got != expected[i] {
+			t.Fatalf("mismatch at index %d: got len=%d %q, want len=%d %q", i, len(got), got, len(expected[i]), expected[i])
+		}
 	}
 }

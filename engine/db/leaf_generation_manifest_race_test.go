@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,14 +69,16 @@ func TestLeafGenerationPackResolveSourceFileIDsConcurrentActivationRace(t *testi
 	errCh := make(chan error, 8)
 	var wg sync.WaitGroup
 
-	// Writer continuously triggers rootPublicationVisibleInstallV1.activate()
-	// with leaf-segment rotations that install new db.leafGenerationManifest
-	// snapshots under db.mu.Lock() without holding db.writeMu.Lock().
+	// Writer runs a fixed bounded workload that triggers
+	// rootPublicationVisibleInstallV1.activate() with leaf-segment rotations,
+	// installing new db.leafGenerationManifest snapshots under db.mu.Lock()
+	// without holding db.writeMu.Lock().
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer stop.Store(true)
 		val := bytes.Repeat([]byte("m"), 256)
-		for i := 0; !stop.Load() && i < 64; i++ {
+		for i := 0; i < 32; i++ {
 			b := d.NewBatch()
 			for j := 0; j < 16; j++ {
 				key := fmt.Sprintf("manifest-race-write/%04d/%02d", i, j)
@@ -97,13 +100,12 @@ func TestLeafGenerationPackResolveSourceFileIDsConcurrentActivationRace(t *testi
 		}
 	}()
 
-	// Reader concurrently invokes resolveLeafGenerationPackSourceFileIDs while
-	// root activations swap db.leafGenerationManifest under db.mu.Lock().
+	// Reader concurrently invokes resolveLeafGenerationPackSourceFileIDs until
+	// the writer completes its bounded workload (and at least 64 iterations).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer stop.Store(true)
-		for i := 0; i < 200; i++ {
+		for i := 0; !stop.Load() || i < 64; i++ {
 			fileIDs, matched, err := d.resolveLeafGenerationPackSourceFileIDs([]uint64{sealedGenID})
 			if err != nil {
 				errCh <- fmt.Errorf("resolveLeafGenerationPackSourceFileIDs iter %d: %w", i, err)
@@ -112,6 +114,9 @@ func TestLeafGenerationPackResolveSourceFileIDsConcurrentActivationRace(t *testi
 			if matched != 1 || len(fileIDs) == 0 {
 				errCh <- fmt.Errorf("iter %d: got matched=%d fileIDs=%v, want matched=1 non-empty", i, matched, fileIDs)
 				return
+			}
+			if i%8 == 7 {
+				runtime.Gosched()
 			}
 		}
 	}()

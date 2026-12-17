@@ -1296,30 +1296,48 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 			return nil, false, node.BuilderOptions{}, errors.Join(err, rollback())
 		}
 		buf := make([]byte, page.PageSize)
-		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
-		b.SetPageID(newID)
-		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
-			return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
-		} else if ok {
-			b.SetInternalFenceBounds(low, high)
+		low, high, hasFenceBounds, fenceErr := n.InternalFenceBounds()
+		if fenceErr != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(fenceErr, c.shared.freePages([]uint64{newID}), rollback())
 		}
-		overflowed := false
-		for _, e := range entries {
-			if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
-				if errors.Is(err, node.ErrNodeFull) {
-					overflowed = true
-					reusableID = newID
-					reusableBuf = buf
-					break
+		trySinglePage := func(opts node.BuilderOptions) (fit bool, err error) {
+			clear(buf)
+			b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+			b.SetPageID(newID)
+			if hasFenceBounds {
+				b.SetInternalFenceBounds(low, high)
+			}
+			for _, e := range entries {
+				if addErr := b.AddInternalChildRef(e.key, e.ref); addErr != nil {
+					b.ReleaseScratch()
+					if errors.Is(addErr, node.ErrNodeFull) {
+						return false, nil
+					}
+					return false, addErr
 				}
-				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
+			}
+			out := b.Finish()
+			if writeErr := c.newPager.Write(newID, out.Data()); writeErr != nil {
+				return false, writeErr
+			}
+			return true, nil
+		}
+		singleOpts := builderOpts
+		fit, singleErr := trySinglePage(singleOpts)
+		if singleErr != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(singleErr, c.shared.freePages([]uint64{newID}), rollback())
+		}
+		if !fit && builderOpts != srcOpts {
+			// Upgraded encoding overflowed a node that previously fit in a
+			// single page; preserve source encoding so 1-to-1 dagBySource
+			// subtree sharing is not lost to an unnecessary split.
+			singleOpts = srcOpts
+			fit, singleErr = trySinglePage(singleOpts)
+			if singleErr != nil {
+				return nil, false, node.BuilderOptions{}, errors.Join(singleErr, c.shared.freePages([]uint64{newID}), rollback())
 			}
 		}
-		if !overflowed {
-			out := b.Finish()
-			if err := c.newPager.Write(newID, out.Data()); err != nil {
-				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
-			}
+		if fit {
 			dagNode := &vacuumSharedPageNode{
 				sourceKey:    key,
 				hasSourceKey: true,
@@ -1330,8 +1348,10 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 			c.shared.dagByDest[newID] = dagNode
 			c.shared.dagBySource[key] = dagNode
 			c.newlyAllocated++
-			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, true, builderOpts, nil
+			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, true, singleOpts, nil
 		}
+		reusableID = newID
+		reusableBuf = buf
 	}
 
 	var splitAllocIDs []uint64

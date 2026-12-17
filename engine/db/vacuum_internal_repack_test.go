@@ -1067,3 +1067,119 @@ func TestVacuumIndexOnlineModerateSavingsUpgradePreservesTwoSlotSharing(t *testi
 			gotPageCount, beforeStats.totalPages)
 	}
 }
+
+func TestVacuumAcquireSubtreeUpgradeOverflowPreservesLegacySinglePageSharing(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build 5 fully packed legacy uncompressed height-1 pages with incompressible
+	// keys (each page packed tightly enough that prefix-only compression with its
+	// 32B headroom + footer would overflow into 2 pages).
+	buildPackedHeight1 := func(bucket int, salt uint64) (uint64, []byte) {
+		pid, err := srcPager.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := srcPager.GetForWrite(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := node.NewBuilder(buf, page.PageTypeInternal)
+		b.SetPageID(pid)
+		var firstKey []byte
+		for j := 0; j < 200; j++ {
+			h := (uint64(bucket)*1000+uint64(j)+salt)*0x9e3779b97f4a7c15 ^ uint64(j)*0xbf58476d1ce4e5b9
+			k := []byte(fmt.Sprintf("%02d-%04d-%016x-%016x-%016x-%016x-%016x",
+				bucket, j, h, h^0xdeadbeef, h*3, h*7, h*13))
+			ref := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(bucket*1000+j+1) * 4096})
+			if err := b.AddInternalChildRef(k, ref); err != nil {
+				break
+			}
+			if firstKey == nil {
+				firstKey = append([]byte(nil), k...)
+			}
+		}
+		b.Finish()
+		return pid, firstKey
+	}
+
+	c0, k0 := buildPackedHeight1(0, 0)
+	c1, k1 := buildPackedHeight1(1, 0)
+	c2, k2 := buildPackedHeight1(2, 0)
+	c3a, k3a := buildPackedHeight1(3, 0)
+	c3b, k3b := buildPackedHeight1(3, 1000)
+
+	buildParent := func(children []uint64, keys [][]byte) uint64 {
+		pid, err := srcPager.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := srcPager.GetForWrite(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := node.NewBuilder(buf, page.PageTypeInternal)
+		b.SetPageID(pid)
+		for i, ch := range children {
+			k := keys[i]
+			if i == 0 {
+				k = nil
+			}
+			if err := b.AddInternalChildRef(k, page.PageChildRef(ch)); err != nil {
+				t.Fatalf("add parent child %d: %v", i, err)
+			}
+		}
+		b.Finish()
+		return pid
+	}
+
+	rootA := buildParent([]uint64{c0, c1, c2, c3a}, [][]byte{k0, k1, k2, k3a})
+	rootB := buildParent([]uint64{c0, c1, c2, c3b}, [][]byte{k0, k1, k2, k3b})
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	opts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  false,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, opts)
+
+	destA, newlyA, handledA, err := shared.acquireSubtree(srcPager, rootA, dstPager, opts, nil)
+	if err != nil || !handledA || destA == 0 {
+		t.Fatalf("acquireSubtree rootA: dest=%d newly=%d handled=%v err=%v", destA, newlyA, handledA, err)
+	}
+	if newlyA != 5 {
+		t.Fatalf("rootA newlyAllocated=%d want 5 (1 root + 4 single-page children without overflow splits)", newlyA)
+	}
+
+	destB, newlyB, handledB, err := shared.acquireSubtree(srcPager, rootB, dstPager, opts, nil)
+	if err != nil || !handledB || destB == 0 {
+		t.Fatalf("acquireSubtree rootB: dest=%d newly=%d handled=%v err=%v", destB, newlyB, handledB, err)
+	}
+	if newlyB != 2 {
+		t.Fatalf("rootB newlyAllocated=%d want 2 (1 root + 1 diverged child, reusing 3 shared children via dagBySource)", newlyB)
+	}
+
+	if _, err := shared.releaseDest(destA); err != nil {
+		t.Fatalf("releaseDest(destA): %v", err)
+	}
+	if _, err := shared.releaseDest(destB); err != nil {
+		t.Fatalf("releaseDest(destB): %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}

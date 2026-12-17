@@ -90,7 +90,11 @@ func VectorPartitionNamespacePersistenceSupportedForTestingV1() bool {
 }
 
 func (c *Collection) withVectorPartitionStorageMutationV1(operation string, fn func() error) error {
-	return WithVectorPartitionStorageBarrierV1(c.db.Dir(), func() error {
+	return c.withVectorPartitionStorageMutationWithContextV1(context.Background(), operation, fn)
+}
+
+func (c *Collection) withVectorPartitionStorageMutationWithContextV1(ctx context.Context, operation string, fn func() error) error {
+	return WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), func() error {
 		vectorPartitionBarrierBeforeMutationHookForTest.RLock()
 		hook := vectorPartitionBarrierBeforeMutationHookForTest.fn
 		vectorPartitionBarrierBeforeMutationHookForTest.RUnlock()

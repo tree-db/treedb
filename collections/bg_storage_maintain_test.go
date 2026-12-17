@@ -1858,3 +1858,150 @@ func TestBgStorageMaintain_CoordinatorRoutesStandaloneGCThroughBudgetedPass(t *t
 		t.Fatal("expected settled coordinator pass 3 to report acted=false")
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorAdvancesFallbackForStandaloneGC(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_fallback")
+	for batchIdx := 0; batchIdx < 3; batchIdx++ {
+		ids := make([][]byte, 8)
+		docs := make([][]byte, 8)
+		for i := range ids {
+			idx := batchIdx*8 + i
+			ids[i] = []byte(fmt.Sprintf("col_fallback-doc-%03d", idx))
+			raw, err := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(idx + 1),
+				"body": fmt.Sprintf("payload-%03d", idx),
+			})
+			if err != nil {
+				t.Fatalf("marshal doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", batchIdx, err)
+		}
+	}
+	if _, err := col.DeleteBatch([][]byte{[]byte("col_fallback-doc-000")}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+	})
+	if err != nil || !mergeStats.Compacted {
+		t.Fatalf("ColumnStoreCompact: stats=%+v err=%v", mergeStats, err)
+	}
+	// Intentionally do NOT call AdvanceColumnAssetDurableFallback here so the
+	// superseded segment remains pinned only by the previous durable root.
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !acted {
+		t.Fatal("expected coordinator hook to advance fallback and reclaim superseded segments")
+	}
+
+	afterDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run after coordinator: %v", err)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 remaining reclaimable segments after coordinator fallback advance+GC, got %d", afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCRespectsDeadlineWhileBarrierHeld(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_barrier")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	barrierEntered := make(chan struct{})
+	releaseBarrier := make(chan struct{})
+	barrierDone := make(chan error, 1)
+	go func() {
+		barrierDone <- WithVectorPartitionStorageBarrierV1(backend.Dir(), func() error {
+			close(barrierEntered)
+			<-releaseBarrier
+			return nil
+		})
+	}()
+	<-barrierEntered
+
+	start := time.Now()
+	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		80*time.Millisecond,
+	)
+	elapsed := time.Since(start)
+
+	close(releaseBarrier)
+	if bErr := <-barrierDone; bErr != nil {
+		t.Fatalf("WithVectorPartitionStorageBarrierV1: %v", bErr)
+	}
+
+	if err != nil {
+		t.Fatalf("expected local collection deadline timeout to yield without error, got %v", err)
+	}
+	if deleted != 0 || attempted != 1 || !budgetHit {
+		t.Fatalf("expected budgetHit=true after 1 blocked attempt, got deleted=%d attempted=%d budgetHit=%v",
+			deleted, attempted, budgetHit)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected blocked GC to respect 80ms per-collection deadline, took %v", elapsed)
+	}
+	afterDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run after blocked pass: %v", err)
+	}
+	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
+		t.Fatalf("expected reclaimable segments unchanged while barrier held: before=%d after=%d",
+			seeded.SegmentsEligible, afterDry.SegmentsEligible)
+	}
+}

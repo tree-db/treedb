@@ -1733,11 +1733,28 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		gcStats, gcErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{
 			MaxStalePlanRetries: 2,
 		})
-		if colCancel != nil {
-			colCancel()
-		}
 		if gcStats.SegmentsDeleted > 0 {
 			deletedSegments += gcStats.SegmentsDeleted
+		}
+		if gcErr == nil && gcStats.SegmentsDeleted < gcStats.SegmentsEligible &&
+			!col.columnAssetReachabilityOlderSnapshotPinned(gcStats.Plan.PlanCommitSeq) {
+			// Eligible segments retained only by the previous durable fallback
+			// root need one lightweight fallback advance before ColumnAssetGC
+			// can physically unlink them.
+			if advErr := col.AdvanceColumnAssetDurableFallback(colCtx); advErr != nil {
+				gcErr = advErr
+			} else {
+				retryStats, retryErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{
+					MaxStalePlanRetries: 2,
+				})
+				if retryStats.SegmentsDeleted > 0 {
+					deletedSegments += retryStats.SegmentsDeleted
+				}
+				gcErr = retryErr
+			}
+		}
+		if colCancel != nil {
+			colCancel()
 		}
 		if gcErr != nil {
 			if errors.Is(gcErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {

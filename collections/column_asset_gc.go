@@ -350,7 +350,7 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		var passStats ColumnAssetGCStats
 		var passMeta columnAssetGCPassMeta
 		var mutationErr error
-		mutationErr = c.withVectorPartitionStorageMutationV1("column_asset_gc", func() error {
+		mutationErr = c.withVectorPartitionStorageMutationWithContextV1(ctx, "column_asset_gc", func() error {
 			passStats, passMeta, mutationErr = c.columnAssetGCWithMeta(ctx, passOpts)
 			return mutationErr
 		})

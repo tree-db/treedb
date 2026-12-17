@@ -1573,6 +1573,20 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						olderReplacementSharedPending = true
 						olderReplacementSource = olderRecord
 					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
+						// Release any superseded olderReplacement before estimating
+						// or rebuilding so unpinned source pages from a released
+						// recoverableRoots capture can never match recycled page IDs
+						// in the new olderRecord. Shared roots still referenced by
+						// basis remain live and snapshot-pinned by basis.snapshot.
+						if olderReplacement != nil {
+							if err := releaseOlderReplacement(olderReplacement); err != nil {
+								successorCloseErr := successor.Close()
+								unlockCutover(false)
+								cleanupNewPager()
+								return errors.Join(err, successorCloseErr)
+							}
+							olderReplacement = nil
+						}
 						olderReadRoot := olderRecord.UserRootPageID
 						if recoverableRoots.durable.primaryReadRoots[olderSlot] != 0 {
 							olderReadRoot = recoverableRoots.durable.primaryReadRoots[olderSlot]
@@ -1598,15 +1612,6 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 							unlockCutover(false)
 							cleanupNewPager()
 							return errors.Join(rebuildErr, successorCloseErr)
-						}
-						if olderReplacement != nil {
-							if err := releaseOlderReplacement(olderReplacement); err != nil {
-								rebuiltCleanupErr := releaseOlderReplacement(rebuilt)
-								successorCloseErr := successor.Close()
-								unlockCutover(false)
-								cleanupNewPager()
-								return errors.Join(err, rebuiltCleanupErr, successorCloseErr)
-							}
 						}
 						olderReplacement = rebuilt
 						olderReplacementSharedPending = false
@@ -1788,6 +1793,21 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						olderReplacementSharedPending = true
 						olderReplacementSource = olderRecord
 					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
+						// Release any superseded olderReplacement before rebuilding
+						// so unpinned source pages from the prior recoverableRoots
+						// capture cannot collide with recycled source page IDs.
+						// Shared roots still referenced by basis remain live and
+						// snapshot-pinned by basis.snapshot; if buildOlderReplacement
+						// returns ErrRecoverableRootSetStale, olderReplacement stays
+						// nil and missingOlderReplacement forces a fresh recapture.
+						if olderReplacement != nil {
+							if err := releaseOlderReplacement(olderReplacement); err != nil {
+								successorCloseErr := successor.Close()
+								cleanupNewPager()
+								return errors.Join(err, successorCloseErr)
+							}
+							olderReplacement = nil
+						}
 						rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
 						if rebuildErr != nil {
 							if !errors.Is(rebuildErr, ErrRecoverableRootSetStale) {
@@ -1796,14 +1816,6 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 								return errors.Join(rebuildErr, successorCloseErr)
 							}
 						} else {
-							if olderReplacement != nil {
-								if err := releaseOlderReplacement(olderReplacement); err != nil {
-									rebuiltCleanupErr := releaseOlderReplacement(rebuilt)
-									successorCloseErr := successor.Close()
-									cleanupNewPager()
-									return errors.Join(err, rebuiltCleanupErr, successorCloseErr)
-								}
-							}
 							olderReplacement = rebuilt
 							olderReplacementSharedPending = false
 							olderReplacementSource = olderRecord

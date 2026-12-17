@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1852,6 +1853,7 @@ func TestBgStorageMaintain_CoordinatorRoutesStandaloneGCThroughBudgetedPass(t *t
 			dryA2.SegmentsEligible, dryB2.SegmentsEligible)
 	}
 
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(0)
 	acted3, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
 	if err != nil {
 		t.Fatalf("RunStorageMaintenanceCoordinatorHooks pass 3: %v", err)
@@ -2261,5 +2263,180 @@ func TestBgStorageMaintain_ColumnAssetGCPropagatesSyncErrorDuringConcurrentClose
 	)
 	if !errors.Is(err, injectedSyncErr) {
 		t.Fatalf("expected dir sync failure to propagate even when manager starts closing, got err=%v", err)
+	}
+}
+
+func TestBgStorageMaintain_AutonomousWorkerRotatesPastCleanCollectionsWithoutBackoff(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Seed two clean collections preceding one collection with reclaimable
+	// column_assets segments while autonomous maintenance is disabled.
+	seedOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(seedOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(seed): %v", err)
+	}
+	seedMgr := NewCollectionManager(seedBackend)
+	for _, name := range []string{"aa_clean_1", "ab_clean_2"} {
+		c := createBgMaintainColumnAssetCollection(t, seedMgr, name)
+		raw, err := json.Marshal(map[string]any{
+			"emb":  makeDeterministicUnitVec16(1),
+			"body": "clean",
+		})
+		if err != nil {
+			_ = seedMgr.Close()
+			_ = seedCleanup()
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if _, err := c.Insert([]byte(name+"-doc-001"), raw); err != nil {
+			_ = seedMgr.Close()
+			_ = seedCleanup()
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+	dirtySeed := createBgMaintainColumnAssetCollection(t, seedMgr, "zz_dirty")
+	seedReclaimableColumnAssetSegments(t, dirtySeed)
+	if err := seedMgr.Close(); err != nil {
+		_ = seedCleanup()
+		t.Fatalf("seedMgr.Close: %v", err)
+	}
+	if err := seedCleanup(); err != nil {
+		t.Fatalf("seedCleanup: %v", err)
+	}
+
+	// Reopen with autonomous background maintenance enabled and an exhausted
+	// per-pass GC budget so ticks 1 and 2 yield after scanning aa_clean_1 and
+	// ab_clean_2 without deleting anything, then tick 3 reclaims zz_dirty.
+	bgOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(bgOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(bg): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	dirtyCol, err := mgr.OpenCollection("zz_dirty")
+	if err != nil {
+		t.Fatalf("OpenCollection(zz_dirty): %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterDry ColumnAssetGCStats
+	for time.Now().Before(deadline) {
+		afterDry, err = dirtyCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
+		}
+		if afterDry.SegmentsEligible == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected autonomous worker to rotate past clean collections and reclaim zz_dirty without entering backoff; remaining=%d stats=%v",
+			afterDry.SegmentsEligible, backend.Stats())
+	}
+	st := backend.Stats()
+	if got := bgStorageStatUint64(t, st, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
+		t.Fatalf("expected no_progress_streak=0 across budget yields, got %d", got)
+	}
+	if got := bgStorageStatUint64(t, st, "treedb.bg_storage_compact.backoff_until_unix"); got != 0 {
+		t.Fatalf("expected backoff_until_unix=0 across budget yields, got %d", got)
+	}
+}
+
+func TestBgStorageMaintain_AutonomousWorkerPreservesJoinedStalePlanAndSyncError(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+
+	seedOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(seedOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(seed): %v", err)
+	}
+	seedMgr := NewCollectionManager(seedBackend)
+	seedCol := createBgMaintainColumnAssetCollection(t, seedMgr, "col_worker_syncerr")
+	seeded := seedReclaimableColumnAssetSegments(t, seedCol)
+	if seeded.SegmentsEligible < 2 {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("expected >= 2 reclaimable segments, got %d", seeded.SegmentsEligible)
+	}
+	if err := seedMgr.Close(); err != nil {
+		_ = seedCleanup()
+		t.Fatalf("seedMgr.Close: %v", err)
+	}
+	if err := seedCleanup(); err != nil {
+		t.Fatalf("seedCleanup: %v", err)
+	}
+
+	injectedSyncErr := errors.New("injected autonomous worker dir sync failure")
+	var unlinks atomic.Int32
+	var backendRef atomic.Pointer[backenddb.DB]
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && unlinks.Add(1) == 1 {
+			if b := backendRef.Load(); b != nil {
+				if setErr := b.Set([]byte("bg-worker-stale-trigger"), []byte("1")); setErr != nil {
+					t.Errorf("backend.Set trigger: %v", setErr)
+				} else if cpErr := b.Checkpoint(); cpErr != nil {
+					t.Errorf("backend.Checkpoint trigger: %v", cpErr)
+				}
+			}
+		}
+		return removeErr
+	}, func(string) error {
+		return injectedSyncErr
+	})
+	defer restoreHooks()
+
+	bgOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(bgOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(bg): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	backendRef.Store(backend)
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	var lastErr string
+	for time.Now().Before(deadline) {
+		st := backend.Stats()
+		lastErr = st["treedb.bg_storage_compact.last_err"]
+		if strings.Contains(lastErr, injectedSyncErr.Error()) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(lastErr, injectedSyncErr.Error()) {
+		t.Fatalf("expected autonomous worker to preserve joined sync error in last_err, got %q (stats=%v)", lastErr, backend.Stats())
 	}
 }

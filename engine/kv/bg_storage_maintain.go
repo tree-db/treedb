@@ -14,6 +14,7 @@ import (
 
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 const (
@@ -947,11 +948,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	defer w.inMaintenance.Store(false)
 
 	var (
-		hookDidWork bool
-		coreDidWork bool
-		coreRan     bool
-		coreOpts    CompactStorageOptions
-		coreStats   CompactStorageStats
+		hookDidWork       bool
+		hookBudgetYielded bool
+		coreDidWork       bool
+		coreRan           bool
+		coreOpts          CompactStorageOptions
+		coreStats         CompactStorageStats
 	)
 
 	if assessment.collectionActionable {
@@ -961,23 +963,28 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			return db.backend.RunStorageMaintenanceCoordinatorHooks(hookCtx)
 		}()
 		if err != nil {
-			w.runs.Add(1)
-			w.lastRunUnix.Store(now.Unix())
-			if autonomous {
-				afterFgBytes := w.foregroundWriteBytes.Load()
-				w.stateMu.Lock()
-				w.backlogDeferCount = 0
-				w.backlogDeferSince = time.Time{}
-				w.clearBacklogRetryLocked()
-				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
-				w.stateMu.Unlock()
+			if isStorageMaintenanceBudgetYieldError(err) {
+				hookBudgetYielded = true
+				err = nil
+			} else {
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+				if autonomous {
+					afterFgBytes := w.foregroundWriteBytes.Load()
+					w.stateMu.Lock()
+					w.backlogDeferCount = 0
+					w.backlogDeferSince = time.Time{}
+					w.clearBacklogRetryLocked()
+					w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+					w.stateMu.Unlock()
+				}
+				if isBenignBackgroundStorageCompactionError(err) {
+					w.lastErr.Store("")
+					return false, nil
+				}
+				w.lastErr.Store(err.Error())
+				return false, err
 			}
-			if isBenignBackgroundStorageCompactionError(err) {
-				w.lastErr.Store("")
-				return false, nil
-			}
-			w.lastErr.Store(err.Error())
-			return false, err
 		}
 	}
 
@@ -1063,7 +1070,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			hookPlan.ReclaimableBytes <= 0 &&
 			(afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq) &&
 			!db.backend.HasDirtyStorageMaintenanceCoordinatorHooks()
-		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || overlayClearedConcurrently
+		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || hookBudgetYielded || overlayClearedConcurrently
 		coreMadeProgress := true
 		if assessment.coreActionable {
 			if !coreRan {
@@ -1544,9 +1551,46 @@ func (db *DB) RunBackgroundStorageCompactionOnce(ctx context.Context) (bool, err
 	return db.bgStorageMaintain.runOnce(ctx, db)
 }
 
+func isStorageMaintenanceBudgetYieldError(err error) bool {
+	var y interface{ StorageMaintenanceBudgetYield() bool }
+	return errors.As(err, &y) && y.StorageMaintenanceBudgetYield()
+}
+
 func isTransientStaleStorageCompactionError(err error) bool {
 	if err == nil {
 		return false
+	}
+	hasStale := errors.Is(err, ErrCompactStorageAuditStale) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
+	if !hasStale {
+		return false
+	}
+	return isTransientStaleStorageCompactionErrorWithContext(err, true)
+}
+
+func isTransientStaleStorageCompactionErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isTransientStaleStorageCompactionErrorWithContext(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
 	}
 	return errors.Is(err, ErrCompactStorageAuditStale) ||
 		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
@@ -1556,10 +1600,39 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 	if err == nil {
 		return true
 	}
+	hasStale := errors.Is(err, ErrCompactStorageAuditStale) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
+	return isBenignBackgroundStorageCompactionErrorWithContext(err, hasStale)
+}
+
+func isBenignBackgroundStorageCompactionErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBenignBackgroundStorageCompactionErrorWithContext(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
+	}
 	if !backgroundIndexVacuumShouldReport(err) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, treedbdb.ErrNativeSemanticUnsupported) ||
-		isTransientStaleStorageCompactionError(err) {
+		isTransientStaleStorageCompactionErrorWithContext(err, allowInvalidCandidate) {
 		return true
 	}
 	return strings.Contains(err.Error(), "requires two recoverable durable slots")

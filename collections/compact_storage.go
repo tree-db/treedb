@@ -1035,7 +1035,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	} else if override > 0 {
 		gcPassBudget = time.Duration(override)
 	}
-	gcDeleted, _, _, gcErr := m.autoMaintainColumnAssetGCPass(
+	gcDeleted, _, gcBudgetHit, gcErr := m.autoMaintainColumnAssetGCPass(
 		ctx,
 		metas,
 		gcPassStart,
@@ -1048,8 +1048,23 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	if gcErr != nil && !isBenignCollectionAutoMaintainError(gcErr) {
 		return didWork, gcErr
 	}
+	if !didWork && gcBudgetHit {
+		return false, errStorageMaintenanceBudgetYield
+	}
 	return didWork, nil
 }
+
+type storageMaintenanceBudgetYieldError struct{}
+
+func (storageMaintenanceBudgetYieldError) Error() string {
+	return "collections: storage maintenance pass budget exhausted"
+}
+
+func (storageMaintenanceBudgetYieldError) StorageMaintenanceBudgetYield() bool {
+	return true
+}
+
+var errStorageMaintenanceBudgetYield error = storageMaintenanceBudgetYieldError{}
 
 func hasActionableCollectionMaintenanceDebt(plan CompactStorageStats) bool {
 	for _, ts := range plan.TypedStorage {

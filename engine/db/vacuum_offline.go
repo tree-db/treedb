@@ -271,7 +271,16 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 				return err
 			}
 			if allLeafRefs {
-				userRoot, err = vacuumBuildInternalTreeFromLeafRefs(d.Pager(), state.RootPageID, newPager, alloc, effectiveInternalBaseDelta)
+				userRoot, err = vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(
+					d.Pager(),
+					state.RootPageID,
+					newPager,
+					alloc,
+					effectiveInternalBaseDelta,
+					buildOpts.InternalPrefixCompression,
+					buildOpts.InternalCompactChildRefs,
+					nil,
+				)
 			} else {
 				userRoot, err = vacuumClonePagerTreeWithLeafRefs(d.Pager(), state.RootPageID, alloc, newPager, effectiveInternalBaseDelta)
 			}

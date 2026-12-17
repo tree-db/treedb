@@ -858,6 +858,18 @@ func (s *vacuumSharedCollectionRoots) acquireSubtree(
 		return nil
 	}
 	newRoot, wrapErr := wrapSplitInternalRoot(pages, rootOpts, sourceRootID, allocPage, writePage)
+	if wrapErr != nil && (errors.Is(wrapErr, errSplitInternalRootNonConverging) || errors.Is(wrapErr, node.ErrNodeFull)) && (rootOpts.InternalPrefixCompression || rootOpts.InternalBaseDelta) {
+		if freeErr := s.freePages(allocIDs); freeErr != nil {
+			var childIDs []uint64
+			for _, p := range pages {
+				childIDs = append(childIDs, p.ref.Page)
+			}
+			return 0, 0, true, errors.Join(wrapErr, freeErr, s.releaseRoots(childIDs))
+		}
+		allocIDs = nil
+		written = nil
+		newRoot, wrapErr = wrapSplitInternalRoot(pages, node.BuilderOptions{}, sourceRootID, allocPage, writePage)
+	}
 	if wrapErr != nil {
 		var childIDs []uint64
 		for _, p := range pages {
@@ -874,6 +886,249 @@ func (s *vacuumSharedCollectionRoots) acquireSubtree(
 	}
 	c.newlyAllocated += uint64(len(written))
 	return newRoot, c.newlyAllocated, true, nil
+}
+
+const (
+	vacuumHeight1CoalesceFillNumerator   = 3
+	vacuumHeight1CoalesceFillDenominator = 5 // 60% of page.PageSize
+)
+
+func vacuumTargetInternalBuilderOptions(n *node.Node, buildOpts bulk.BuildOptions) node.BuilderOptions {
+	wantPrefix := n.InternalPrefixCompressedEnabled() || buildOpts.InternalPrefixCompression
+	wantCompact := (n.InternalCompactChildRefsEnabled() || buildOpts.InternalCompactChildRefs) && wantPrefix
+	return node.BuilderOptions{
+		InternalBaseDelta:         n.InternalBaseDeltaEnabled() && !wantPrefix,
+		InternalPrefixCompression: wantPrefix,
+		InternalCompactChildRefs:  wantCompact,
+	}
+}
+
+type vacuumHeight1Candidate struct {
+	parentKey []byte
+	pageID    uint64
+	node      *node.Node
+	wantOpts  node.BuilderOptions
+	upgrading bool
+	sparse    bool
+}
+
+func (c *vacuumSubtreeCloneCtx) inspectHeight1CoalesceCandidate(childID uint64, parentKey []byte) (vacuumHeight1Candidate, bool, error) {
+	childKey := vacuumSharedCollectionRootKey{sourcePager: c.sourcePager, sourceRootID: childID}
+	if existing := c.shared.dagBySource[childKey]; existing != nil && existing.refCount > 0 {
+		return vacuumHeight1Candidate{}, false, nil
+	}
+	if _, active := c.inProgress[childID]; active {
+		return vacuumHeight1Candidate{}, false, nil
+	}
+	data, err := c.sourcePager.Get(childID)
+	if err != nil {
+		return vacuumHeight1Candidate{}, false, err
+	}
+	cn := node.NewNode(data)
+	if cn.Type() != page.PageTypeInternal || cn.Count() == 0 || !cn.InternalLeafLogRefsEnabled() {
+		return vacuumHeight1Candidate{}, false, nil
+	}
+	wantOpts := vacuumTargetInternalBuilderOptions(cn, c.shared.buildOpts)
+	upgrading := wantOpts.InternalPrefixCompression != cn.InternalPrefixCompressedEnabled() ||
+		wantOpts.InternalCompactChildRefs != cn.InternalCompactChildRefsEnabled()
+	freeSpace := cn.FreeSpace()
+	if freeSpace < 0 {
+		freeSpace = 0
+	}
+	usedBytes := page.PageSize - freeSpace
+	sparse := usedBytes*vacuumHeight1CoalesceFillDenominator < page.PageSize*vacuumHeight1CoalesceFillNumerator
+	if !sparse && !upgrading {
+		return vacuumHeight1Candidate{}, false, nil
+	}
+	return vacuumHeight1Candidate{
+		parentKey: parentKey,
+		pageID:    childID,
+		node:      cn,
+		wantOpts:  wantOpts,
+		upgrading: upgrading,
+		sparse:    sparse,
+	}, true, nil
+}
+
+func vacuumHeight1CandidatesOrdered(prev vacuumHeight1Candidate, prevIsFirstInRun bool, next vacuumHeight1Candidate) (bool, error) {
+	if prev.node == nil || next.node == nil || prev.node.Count() == 0 || next.node.Count() == 0 {
+		return false, nil
+	}
+	var prevLastKey []byte
+	if !prevIsFirstInRun && prev.node.Count() == 1 {
+		prevLastKey = prev.parentKey
+	} else {
+		var err error
+		prevLastKey, _, err = prev.node.GetInternalEntryRefView(prev.node.Count() - 1)
+		if err != nil {
+			return false, err
+		}
+	}
+	if bytes.Compare(prevLastKey, next.parentKey) >= 0 {
+		return false, nil
+	}
+	if next.node.Count() > 1 {
+		nextSecondKey, _, err := next.node.GetInternalEntryRefView(1)
+		if err != nil {
+			return false, err
+		}
+		if bytes.Compare(next.parentKey, nextSecondKey) >= 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *vacuumSubtreeCloneCtx) coalesceHeight1Run(run []vacuumHeight1Candidate) ([]internalRewriteEntry, bool, error) {
+	opts := run[0].wantOpts
+	// Accept coalescing only when the packed output is small enough that even
+	// duplicating the run across two diverged durable slots (2*len(out)) cannot
+	// exceed sharing the source run across those slots (len(run)+1).
+	maxAcceptedPages := (len(run) + 1) / 2
+	if maxAcceptedPages >= len(run) {
+		maxAcceptedPages = len(run) - 1
+	}
+
+	type packedHeight1Page struct {
+		hint   uint64
+		buf    []byte
+		firstK []byte
+	}
+	var (
+		packed []packedHeight1Page
+		curBuf []byte
+		curHnt uint64
+		b      *node.Builder
+		firstK []byte
+	)
+	releaseBuilder := func() {
+		if b != nil {
+			b.ReleaseScratch()
+			b = nil
+		}
+	}
+	startPage := func(hint uint64) {
+		curBuf = make([]byte, page.PageSize)
+		curHnt = hint
+		b = node.NewBuilderWithOptions(curBuf, page.PageTypeInternal, opts)
+		firstK = nil
+	}
+	finishPage := func() {
+		b.FinishNoNode()
+		b = nil
+		entryKey := firstK
+		if len(packed) == 0 {
+			entryKey = run[0].parentKey
+		}
+		packed = append(packed, packedHeight1Page{
+			hint:   curHnt,
+			buf:    curBuf,
+			firstK: entryKey,
+		})
+	}
+
+	// Pack in memory first without touching baseAlloc or newPager so rejected
+	// runs allocate zero speculative pager pages and never inflate high-water
+	// marks when sharedBase defers reclamation.
+	startPage(run[0].pageID)
+	for idx, cand := range run {
+		cnt := cand.node.Count()
+		for j := uint16(0); j < cnt; j++ {
+			keyView, childRef, err := cand.node.GetInternalEntryRefView(j)
+			if err != nil {
+				releaseBuilder()
+				return nil, false, err
+			}
+			if childRef.Kind != page.ChildRefLeafLog {
+				releaseBuilder()
+				return nil, false, fmt.Errorf("vacuum: unexpected child ref kind %d in height-1 page %d", childRef.Kind, cand.pageID)
+			}
+			entryKey := keyView
+			if idx > 0 && j == 0 {
+				entryKey = cand.parentKey
+			}
+			if b.Count() == 0 && len(packed) > 0 {
+				firstK = append([]byte(nil), entryKey...)
+			}
+			err = b.AddInternalChildRef(entryKey, childRef)
+			if errors.Is(err, node.ErrNodeFull) {
+				if b.Count() == 0 {
+					// Entry does not fit an empty target-encoded page; fall back
+					// to per-page source-keyed cloning (which can preserve legacy
+					// encoding if needed).
+					releaseBuilder()
+					return nil, false, nil
+				}
+				finishPage()
+				if len(packed) >= maxAcceptedPages {
+					// Repacking this run cannot save enough pages to offset
+					// losing source-keyed sharing across two durable slots;
+					// fall back to dagBySource cloning with zero allocations.
+					return nil, false, nil
+				}
+				startPage(cand.pageID)
+				firstK = append([]byte(nil), entryKey...)
+				if err := b.AddInternalChildRef(entryKey, childRef); err != nil {
+					releaseBuilder()
+					if errors.Is(err, node.ErrNodeFull) {
+						return nil, false, nil
+					}
+					return nil, false, err
+				}
+				continue
+			}
+			if err != nil {
+				releaseBuilder()
+				return nil, false, err
+			}
+		}
+	}
+	if b.Count() > 0 {
+		if len(packed)+1 > maxAcceptedPages {
+			releaseBuilder()
+			return nil, false, nil
+		}
+		finishPage()
+	} else {
+		releaseBuilder()
+	}
+
+	// Run met the savings threshold: allocate destination page IDs, stamp page
+	// headers + checksums, and write to newPager.
+	allocIDs := make([]uint64, 0, len(packed))
+	out := make([]internalRewriteEntry, 0, len(packed))
+	for _, pp := range packed {
+		pid, err := c.shared.baseAlloc.Alloc(pp.hint)
+		if err != nil {
+			return nil, false, errors.Join(err, c.shared.freePages(allocIDs))
+		}
+		allocIDs = append(allocIDs, pid)
+		pn := node.NewNode(pp.buf)
+		pn.SetPageID(pid)
+		pn.UpdateChecksum()
+		if err := c.newPager.Write(pid, pp.buf); err != nil {
+			return nil, false, errors.Join(err, c.shared.freePages(allocIDs))
+		}
+		out = append(out, internalRewriteEntry{
+			key: pp.firstK,
+			ref: page.PageChildRef(pid),
+		})
+	}
+
+	if c.visitSourcePage != nil {
+		for _, cand := range run {
+			c.visitSourcePage(cand.pageID)
+		}
+	}
+	for _, e := range out {
+		c.shared.dagByDest[e.ref.Page] = &vacuumSharedPageNode{
+			destPageID: e.ref.Page,
+			children:   nil,
+			refCount:   1,
+		}
+	}
+	c.newlyAllocated += uint64(len(out))
+	return out, true, nil
 }
 
 func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewriteEntry, bool, node.BuilderOptions, error) {
@@ -908,6 +1163,55 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 	rollback := func() error {
 		return c.shared.releaseRoots(acquiredChildren)
 	}
+	var pendingRun []vacuumHeight1Candidate
+	flushPendingRun := func() error {
+		if len(pendingRun) == 0 {
+			return nil
+		}
+		run := pendingRun
+		pendingRun = nil
+		if len(run) >= 2 {
+			packedPages, accepted, err := c.coalesceHeight1Run(run)
+			if err != nil {
+				return err
+			}
+			if accepted {
+				hasLeafRef = true
+				for _, pp := range packedPages {
+					entries = append(entries, pp)
+					acquiredChildren = append(acquiredChildren, pp.ref.Page)
+				}
+				return nil
+			}
+		}
+		for _, cand := range run {
+			subPages, childHasLeafRef, _, subErr := c.cloneSubtreeSplit(cand.pageID)
+			if subErr != nil {
+				return subErr
+			}
+			if childHasLeafRef {
+				hasLeafRef = true
+			}
+			for j, sp := range subPages {
+				entryKey := cand.parentKey
+				if j > 0 {
+					entryKey = sp.key
+				}
+				entries = append(entries, internalRewriteEntry{key: entryKey, ref: sp.ref})
+				acquiredChildren = append(acquiredChildren, sp.ref.Page)
+			}
+		}
+		return nil
+	}
+	handleSubErr := func(subErr error) error {
+		if rollbackErr := rollback(); rollbackErr != nil {
+			if errors.Is(subErr, errVacuumSubtreeNotAllLeafRefs) {
+				return rollbackErr
+			}
+			return errors.Join(subErr, rollbackErr)
+		}
+		return subErr
+	}
 	for i := uint16(0); i < count; i++ {
 		keyView, childRef, err := n.GetInternalEntryRefView(i)
 		if err != nil {
@@ -919,15 +1223,35 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 			hasLeafRef = true
 			entries = append(entries, internalRewriteEntry{key: keyCopy, ref: childRef})
 		case page.ChildRefPage:
+			cand, eligible, candErr := c.inspectHeight1CoalesceCandidate(childRef.Page, keyCopy)
+			if candErr != nil {
+				return nil, false, node.BuilderOptions{}, errors.Join(candErr, rollback())
+			}
+			if eligible {
+				if len(pendingRun) > 0 {
+					canJoin := cand.wantOpts == pendingRun[0].wantOpts
+					if canJoin {
+						var orderErr error
+						canJoin, orderErr = vacuumHeight1CandidatesOrdered(pendingRun[len(pendingRun)-1], len(pendingRun) == 1, cand)
+						if orderErr != nil {
+							return nil, false, node.BuilderOptions{}, errors.Join(orderErr, rollback())
+						}
+					}
+					if !canJoin {
+						if subErr := flushPendingRun(); subErr != nil {
+							return nil, false, node.BuilderOptions{}, handleSubErr(subErr)
+						}
+					}
+				}
+				pendingRun = append(pendingRun, cand)
+				continue
+			}
+			if subErr := flushPendingRun(); subErr != nil {
+				return nil, false, node.BuilderOptions{}, handleSubErr(subErr)
+			}
 			subPages, childHasLeafRef, _, subErr := c.cloneSubtreeSplit(childRef.Page)
 			if subErr != nil {
-				if rollbackErr := rollback(); rollbackErr != nil {
-					if errors.Is(subErr, errVacuumSubtreeNotAllLeafRefs) {
-						return nil, false, node.BuilderOptions{}, rollbackErr
-					}
-					return nil, false, node.BuilderOptions{}, errors.Join(subErr, rollbackErr)
-				}
-				return nil, false, node.BuilderOptions{}, subErr
+				return nil, false, node.BuilderOptions{}, handleSubErr(subErr)
 			}
 			if childHasLeafRef {
 				hasLeafRef = true
@@ -944,6 +1268,9 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 			return nil, false, node.BuilderOptions{}, errors.Join(fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, oldID), rollback())
 		}
 	}
+	if subErr := flushPendingRun(); subErr != nil {
+		return nil, false, node.BuilderOptions{}, handleSubErr(subErr)
+	}
 	if !hasLeafRef {
 		if rollbackErr := rollback(); rollbackErr != nil {
 			return nil, false, node.BuilderOptions{}, rollbackErr
@@ -955,43 +1282,62 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 		c.visitSourcePage(oldID)
 	}
 
-	builderOpts := node.BuilderOptions{
+	srcOpts := node.BuilderOptions{
 		InternalBaseDelta:         n.InternalBaseDeltaEnabled() && !n.InternalPrefixCompressedEnabled(),
 		InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
 		InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
 	}
+	builderOpts := vacuumTargetInternalBuilderOptions(n, c.shared.buildOpts)
 	var reusableID uint64
 	var reusableBuf []byte
-	if len(entries) == int(count) {
+	if len(entries) <= int(count) {
 		newID, err := c.shared.baseAlloc.Alloc(oldID)
 		if err != nil {
 			return nil, false, node.BuilderOptions{}, errors.Join(err, rollback())
 		}
 		buf := make([]byte, page.PageSize)
-		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
-		b.SetPageID(newID)
-		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
-			return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
-		} else if ok {
-			b.SetInternalFenceBounds(low, high)
+		low, high, hasFenceBounds, fenceErr := n.InternalFenceBounds()
+		if fenceErr != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(fenceErr, c.shared.freePages([]uint64{newID}), rollback())
 		}
-		overflowed := false
-		for _, e := range entries {
-			if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
-				if errors.Is(err, node.ErrNodeFull) {
-					overflowed = true
-					reusableID = newID
-					reusableBuf = buf
-					break
+		trySinglePage := func(opts node.BuilderOptions) (fit bool, err error) {
+			clear(buf)
+			b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+			b.SetPageID(newID)
+			if hasFenceBounds {
+				b.SetInternalFenceBounds(low, high)
+			}
+			for _, e := range entries {
+				if addErr := b.AddInternalChildRef(e.key, e.ref); addErr != nil {
+					b.ReleaseScratch()
+					if errors.Is(addErr, node.ErrNodeFull) {
+						return false, nil
+					}
+					return false, addErr
 				}
-				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
+			}
+			out := b.Finish()
+			if writeErr := c.newPager.Write(newID, out.Data()); writeErr != nil {
+				return false, writeErr
+			}
+			return true, nil
+		}
+		singleOpts := builderOpts
+		fit, singleErr := trySinglePage(singleOpts)
+		if singleErr != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(singleErr, c.shared.freePages([]uint64{newID}), rollback())
+		}
+		if !fit && builderOpts != srcOpts {
+			// Upgraded encoding overflowed a node that previously fit in a
+			// single page; preserve source encoding so 1-to-1 dagBySource
+			// subtree sharing is not lost to an unnecessary split.
+			singleOpts = srcOpts
+			fit, singleErr = trySinglePage(singleOpts)
+			if singleErr != nil {
+				return nil, false, node.BuilderOptions{}, errors.Join(singleErr, c.shared.freePages([]uint64{newID}), rollback())
 			}
 		}
-		if !overflowed {
-			out := b.Finish()
-			if err := c.newPager.Write(newID, out.Data()); err != nil {
-				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
-			}
+		if fit {
 			dagNode := &vacuumSharedPageNode{
 				sourceKey:    key,
 				hasSourceKey: true,
@@ -1002,8 +1348,10 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 			c.shared.dagByDest[newID] = dagNode
 			c.shared.dagBySource[key] = dagNode
 			c.newlyAllocated++
-			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, true, builderOpts, nil
+			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, true, singleOpts, nil
 		}
+		reusableID = newID
+		reusableBuf = buf
 	}
 
 	var splitAllocIDs []uint64
@@ -1031,6 +1379,17 @@ func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewri
 		return nil
 	}
 	outPages, err := buildSplitInternalPages(entries, builderOpts, oldID, allocPage, writePage, reusableID, reusableBuf)
+	if err != nil && errors.Is(err, node.ErrNodeFull) && builderOpts != srcOpts {
+		// An oversized legacy separator cannot fit an empty upgraded page;
+		// preserve the readable legacy encoding for this node so vacuum succeeds.
+		if freeErr := c.shared.freePages(splitAllocIDs); freeErr != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(err, freeErr, rollback())
+		}
+		splitAllocIDs = nil
+		written = nil
+		builderOpts = srcOpts
+		outPages, err = buildSplitInternalPages(entries, builderOpts, oldID, allocPage, writePage, 0, nil)
+	}
 	if err != nil {
 		return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages(splitAllocIDs), rollback())
 	}
@@ -1612,7 +1971,16 @@ func vacuumCopyCollectionRootWithOptionsAndObserver(oldPager *pager.Pager, rootI
 	case vacuumCollectionRootAllLeafRefs:
 		// vacuumInspectCollectionRootWithObserver already invoked visitSourcePage
 		// once per source page; pass nil here to avoid double observer calls.
-		return vacuumBuildInternalTreeFromLeafRefsWithObserver(oldPager, rootID, newPager, alloc, false, nil)
+		return vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(
+			oldPager,
+			rootID,
+			newPager,
+			alloc,
+			false,
+			buildOpts.InternalPrefixCompression,
+			buildOpts.InternalCompactChildRefs,
+			nil,
+		)
 	case vacuumCollectionRootPurePager:
 		opts := buildOpts
 		opts.LeafPageLog = nil

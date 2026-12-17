@@ -449,6 +449,7 @@ type CollectionManager struct {
 	storageMaintainUnregister               func()
 	autoMaintainTextCursor                  atomic.Uint64
 	autoMaintainColumnAssetGCCursor         atomic.Uint64
+	autoMaintainColumnAssetGCNoProgress     atomic.Uint64
 	testAutoMaintainColumnAssetGCPassBudget atomic.Int64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool

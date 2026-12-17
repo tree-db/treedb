@@ -2440,3 +2440,108 @@ func TestBgStorageMaintain_AutonomousWorkerPreservesJoinedStalePlanAndSyncError(
 		t.Fatalf("expected autonomous worker to preserve joined sync error in last_err, got %q (stats=%v)", lastErr, backend.Stats())
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorBudgetYieldRunsSubsequentHooks(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	// Seed 2 clean collections so the CollectionManager hook yields on budget
+	// after scanning the first collection (continueRotation=true).
+	for _, name := range []string{"hook_clean_a", "hook_clean_b"} {
+		col := createBgMaintainColumnAssetCollection(t, mgr, name)
+		raw, err := json.Marshal(map[string]any{
+			"emb":  makeDeterministicUnitVec16(1),
+			"body": "clean",
+		})
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if _, err := col.Insert([]byte(name+"-doc-001"), raw); err != nil {
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	var secondHookRan atomic.Bool
+	unreg := backend.RegisterStorageMaintenanceCoordinatorHook("second-hook", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			secondHookRan.Store(true)
+			return true, nil
+		},
+	})
+	defer unreg()
+
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("expected second hook work to succeed despite first hook budget yield, got err=%v", err)
+	}
+	if !secondHookRan.Load() || !acted {
+		t.Fatalf("expected subsequent coordinator hook to run after budget yield: secondHookRan=%v acted=%v", secondHookRan.Load(), acted)
+	}
+}
+
+func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_single_timeout")
+	seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	unlock := col.lockMutation()
+	deleted, attempted, budgetHit, continueRotation, err := mgr.autoMaintainColumnAssetGCPassDetailed(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		60*time.Millisecond,
+		true,
+	)
+	unlock.Unlock()
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if deleted != 0 || attempted != 1 || !budgetHit {
+		t.Fatalf("expected 1 blocked attempt with budgetHit=true, got deleted=%d attempted=%d budgetHit=%v", deleted, attempted, budgetHit)
+	}
+	if continueRotation {
+		t.Fatal("expected continueRotation=false after full unsuccessful rotation over 1 candidate so outer worker applies normal backoff")
+	}
+}

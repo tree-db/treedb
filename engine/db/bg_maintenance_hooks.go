@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 )
@@ -268,6 +269,7 @@ func (db *DB) RunStorageMaintenanceCoordinatorHooks(ctx context.Context) (bool, 
 	db.storageMaintenanceHooksMu.Unlock()
 
 	anyWork := false
+	var budgetYieldErr error
 	for _, h := range hooks {
 		if h.hook.RunCollectionMaintenance == nil {
 			continue
@@ -283,10 +285,24 @@ func (db *DB) RunStorageMaintenanceCoordinatorHooks(ctx context.Context) (bool, 
 			anyWork = true
 		}
 		if err != nil {
+			if isStorageMaintenanceBudgetYieldError(err) {
+				if budgetYieldErr == nil {
+					budgetYieldErr = err
+				}
+				continue
+			}
 			return anyWork, err
 		}
 	}
+	if !anyWork && budgetYieldErr != nil {
+		return false, budgetYieldErr
+	}
 	return anyWork, nil
+}
+
+func isStorageMaintenanceBudgetYieldError(err error) bool {
+	var y interface{ StorageMaintenanceBudgetYield() bool }
+	return errors.As(err, &y) && y.StorageMaintenanceBudgetYield()
 }
 
 // RegisterStorageMaintenanceHook registers a higher-layer debt-gated storage

@@ -1035,12 +1035,13 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	} else if override > 0 {
 		gcPassBudget = time.Duration(override)
 	}
-	gcDeleted, _, gcBudgetHit, gcErr := m.autoMaintainColumnAssetGCPass(
+	gcDeleted, _, _, gcYieldContinue, gcErr := m.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
 		gcPassStart,
 		gcPassBudget,
 		defaultAutoMaintainColumnAssetGCMaxDuration,
+		rootpublication.StableRelativeNamespaceSupported(),
 	)
 	if gcDeleted > 0 {
 		didWork = true
@@ -1048,7 +1049,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	if gcErr != nil && !isBenignCollectionAutoMaintainError(gcErr) {
 		return didWork, gcErr
 	}
-	if !didWork && gcBudgetHit {
+	if !didWork && gcYieldContinue {
 		return false, errStorageMaintenanceBudgetYield
 	}
 	return didWork, nil
@@ -1679,12 +1680,31 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 	singleCollectionMaxDuration time.Duration,
 	deleteSupported bool,
 ) (deletedSegments int, attempted int, budgetHit bool, err error) {
+	deletedSegments, attempted, budgetHit, _, err = m.autoMaintainColumnAssetGCPassDetailed(
+		ctx,
+		metas,
+		passStart,
+		passBudget,
+		singleCollectionMaxDuration,
+		deleteSupported,
+	)
+	return deletedSegments, attempted, budgetHit, err
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
+	ctx context.Context,
+	metas []CollectionMeta,
+	passStart time.Time,
+	passBudget time.Duration,
+	singleCollectionMaxDuration time.Duration,
+	deleteSupported bool,
+) (deletedSegments int, attempted int, budgetHit bool, continueRotation bool, err error) {
 	if m == nil || m.isClosing() || m.db == nil || len(metas) == 0 || !deleteSupported {
-		return 0, 0, false, nil
+		return 0, 0, false, false, nil
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, false, err
 		}
 	}
 	candidates := make([]CollectionMeta, 0, len(metas))
@@ -1695,20 +1715,40 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		}
 	}
 	if len(candidates) == 0 {
-		return 0, 0, false, nil
+		return 0, 0, false, false, nil
 	}
 	// Rotate starting position across passes using autoMaintainColumnAssetGCCursor
 	// so a repeatedly busy or budget-exhausted collection (including slow dry-run
 	// scans over clean collections) cannot starve other collections.
 	start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(candidates)))
 	scanned := 0
+	finishBudgetYield := func() (int, int, bool, bool, error) {
+		if deletedSegments > 0 {
+			m.autoMaintainColumnAssetGCNoProgress.Store(0)
+			return deletedSegments, attempted, true, false, nil
+		}
+		if scanned <= 0 {
+			return 0, attempted, true, false, nil
+		}
+		noProgress := m.autoMaintainColumnAssetGCNoProgress.Add(uint64(scanned))
+		if noProgress < uint64(len(candidates)) {
+			// Unvisited candidates remain in this rotation; signal the outer
+			// worker to continue rotating without applying no-progress backoff.
+			return 0, attempted, true, true, nil
+		}
+		// A complete rotation across all candidates made zero reclamation
+		// progress (e.g., repeated single-collection timeouts); reset the
+		// rotation counter and let the outer worker apply normal backoff.
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
+		return 0, attempted, true, false, nil
+	}
 	for offset := 0; offset < len(candidates); offset++ {
 		if scanned > 0 && passBudget > 0 && time.Since(passStart) >= passBudget {
-			return deletedSegments, attempted, true, nil
+			return finishBudgetYield()
 		}
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
-				return deletedSegments, attempted, false, err
+				return deletedSegments, attempted, false, false, err
 			}
 		}
 		idx := (start + offset) % len(candidates)
@@ -1716,15 +1756,15 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		col, openErr := m.OpenCollection(meta.Name)
 		if openErr != nil {
 			if isClosedOnlyCollectionAutoMaintainError(openErr) {
-				return deletedSegments, attempted, false, nil
+				return deletedSegments, attempted, false, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(openErr) {
 				if m.isClosing() {
-					return deletedSegments, attempted, false, nil
+					return deletedSegments, attempted, false, false, nil
 				}
 				continue
 			}
-			return deletedSegments, attempted, false, openErr
+			return deletedSegments, attempted, false, false, openErr
 		}
 		if col == nil {
 			continue
@@ -1743,18 +1783,18 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 				colCancel()
 			}
 			if isLocalDeadlineOnlyError(ctx, dryErr) {
-				return deletedSegments, attempted, true, nil
+				return finishBudgetYield()
 			}
 			if isClosedOnlyCollectionAutoMaintainError(dryErr) {
-				return deletedSegments, attempted, false, nil
+				return deletedSegments, attempted, false, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(dryErr) {
 				if m.isClosing() {
-					return deletedSegments, attempted, false, nil
+					return deletedSegments, attempted, false, false, nil
 				}
 				continue
 			}
-			return deletedSegments, attempted, false, dryErr
+			return deletedSegments, attempted, false, false, dryErr
 		}
 		if gcDry.SegmentsEligible <= 0 {
 			if colCancel != nil {
@@ -1791,21 +1831,22 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		}
 		if gcErr != nil {
 			if isLocalDeadlineOnlyError(ctx, gcErr) {
-				return deletedSegments, attempted, true, nil
+				return finishBudgetYield()
 			}
 			if isClosedOnlyCollectionAutoMaintainError(gcErr) {
-				return deletedSegments, attempted, false, nil
+				return deletedSegments, attempted, false, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(gcErr) {
 				if m.isClosing() {
-					return deletedSegments, attempted, false, nil
+					return deletedSegments, attempted, false, false, nil
 				}
 				continue
 			}
-			return deletedSegments, attempted, false, gcErr
+			return deletedSegments, attempted, false, false, gcErr
 		}
 	}
-	return deletedSegments, attempted, false, nil
+	m.autoMaintainColumnAssetGCNoProgress.Store(0)
+	return deletedSegments, attempted, false, false, nil
 }
 
 func isLocalDeadlineOnlyError(parentCtx context.Context, err error) bool {

@@ -1,31 +1,307 @@
 package main
 
 import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/protocol/pgwire"
 	tdbsql "treedb.dev/sql"
 )
 
+// minimalPGClient is a zero-dependency PGWire v3 TCP client for end-to-end
+// cmd/treedb-pgwire tests and benchmarks.
+type minimalPGClient struct {
+	conn net.Conn
+	r    *bufio.Reader
+	w    *bufio.Writer
+}
+
+func dialMinimalPG(tb testing.TB, addr string) *minimalPGClient {
+	tb.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		tb.Fatalf("dial %s: %v", addr, err)
+	}
+	c := &minimalPGClient{
+		conn: conn,
+		r:    bufio.NewReaderSize(conn, 64<<10),
+		w:    bufio.NewWriterSize(conn, 64<<10),
+	}
+	// StartupMessage v3.0
+	var payload []byte
+	payload = binary.BigEndian.AppendUint32(payload, 196608) // protocol 3.0
+	payload = append(payload, "user\x00treedb\x00database\x00treedb\x00\x00"...)
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)+4))
+	if _, err := c.w.Write(hdr[:]); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("startup write len: %v", err)
+	}
+	if _, err := c.w.Write(payload); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("startup write payload: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("startup flush: %v", err)
+	}
+	// Drain until ReadyForQuery ('Z')
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			_ = conn.Close()
+			tb.Fatalf("startup read: %v", err)
+		}
+		if msgType == 'E' {
+			_ = conn.Close()
+			tb.Fatalf("startup error: %s", parsePGError(body))
+		}
+		if msgType == 'Z' {
+			break
+		}
+	}
+	return c
+}
+
+func (c *minimalPGClient) close() {
+	if c == nil || c.conn == nil {
+		return
+	}
+	_, _ = c.w.Write([]byte{'X', 0, 0, 0, 4})
+	_ = c.w.Flush()
+	_ = c.conn.Close()
+}
+
+func (c *minimalPGClient) readMsg() (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(c.r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	msgType := hdr[0]
+	length := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+	if length < 0 {
+		return 0, nil, fmt.Errorf("invalid pgwire msg length %d", length)
+	}
+	body := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(c.r, body); err != nil {
+			return 0, nil, err
+		}
+	}
+	return msgType, body, nil
+}
+
+func parsePGError(body []byte) string {
+	var parts []string
+	for len(body) > 0 && body[0] != 0 {
+		fieldType := body[0]
+		body = body[1:]
+		nul := 0
+		for nul < len(body) && body[nul] != 0 {
+			nul++
+		}
+		val := string(body[:nul])
+		if nul < len(body) {
+			body = body[nul+1:]
+		} else {
+			body = nil
+		}
+		if fieldType == 'C' || fieldType == 'M' {
+			parts = append(parts, fmt.Sprintf("%c=%s", fieldType, val))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (c *minimalPGClient) query(sqlStr string) ([][]string, error) {
+	msgLen := uint32(4 + len(sqlStr) + 1)
+	if err := c.w.WriteByte('Q'); err != nil {
+		return nil, err
+	}
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], msgLen)
+	if _, err := c.w.Write(lenBuf[:]); err != nil {
+		return nil, err
+	}
+	if _, err := c.w.WriteString(sqlStr); err != nil {
+		return nil, err
+	}
+	if err := c.w.WriteByte(0); err != nil {
+		return nil, err
+	}
+	if err := c.w.Flush(); err != nil {
+		return nil, err
+	}
+	var rows [][]string
+	var qErr error
+	for {
+		msgType, body, err := c.readMsg()
+		if err != nil {
+			return nil, err
+		}
+		switch msgType {
+		case 'D':
+			if len(body) < 2 {
+				continue
+			}
+			nCols := int(binary.BigEndian.Uint16(body[0:2]))
+			off := 2
+			row := make([]string, nCols)
+			for i := 0; i < nCols; i++ {
+				if off+4 > len(body) {
+					break
+				}
+				colLen := int(int32(binary.BigEndian.Uint32(body[off : off+4])))
+				off += 4
+				if colLen < 0 {
+					row[i] = ""
+					continue
+				}
+				if off+colLen > len(body) {
+					break
+				}
+				row[i] = string(body[off : off+colLen])
+				off += colLen
+			}
+			rows = append(rows, row)
+		case 'E':
+			qErr = errors.New(parsePGError(body))
+		case 'Z':
+			return rows, qErr
+		}
+	}
+}
+
+func startTestPGWireServer(tb testing.TB, opts treedb.Options, defaultEngine string, docFormat collections.DocumentFormat) (string, func() error) {
+	tb.Helper()
+	mgr, owner, err := openPGWireStore(opts)
+	if err != nil {
+		tb.Fatalf("openPGWireStore: %v", err)
+	}
+	srv := pgwire.New(mgr, pgwire.Config{
+		DefaultEngine: defaultEngine,
+		DefaultFormat: docFormat,
+	})
+	ln, err := srv.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = closePGWireStack(srv, mgr, owner)
+		tb.Fatalf("srv.Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ln)
+	}()
+	var once sync.Once
+	var closeErr error
+	stop := func() error {
+		once.Do(func() {
+			srvErr := srv.Close()
+			serveErr := <-done
+			if errors.Is(serveErr, net.ErrClosed) {
+				serveErr = nil
+			}
+			closeErr = errors.Join(serveErr, srvErr, closePGWireStack(nil, mgr, owner))
+		})
+		return closeErr
+	}
+	tb.Cleanup(func() {
+		if err := stop(); err != nil {
+			tb.Errorf("server shutdown error: %v", err)
+		}
+	})
+	return ln.Addr().String(), stop
+}
+
+func copyDirTreeForCrashTest(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode())
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = in.Close() }()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		t.Fatalf("copyDirTreeForCrashTest(%s -> %s): %v", src, dst, err)
+	}
+}
+
 func TestDurabilityOptionsAndColumnEngineValidation(t *testing.T) {
+	t.Setenv("TREEDB_LEAF_PAGE_CACHE_ENTRIES", "")
 	dir := t.TempDir()
 
-	cwOpts, err := durabilityOptions("command-wal-durable", dir, false)
-	if err != nil {
-		t.Fatalf("durabilityOptions(command-wal-durable): %v", err)
-	}
-	if !cwOpts.CommandWAL || cwOpts.Durability != treedb.DurabilityDurable {
-		t.Fatalf("expected CommandWAL=true and DurabilityDurable, got CommandWAL=%v Durability=%v", cwOpts.CommandWAL, cwOpts.Durability)
-	}
-	if err := validateEngineDurability("column", cwOpts); err != nil {
-		t.Fatalf("expected column engine valid with command-wal-durable: %v", err)
-	}
-
-	for _, mode := range []string{"durable", "relaxed", "fast"} {
+	// Both durable and command-wal-durable (and underscore alias) resolve to ProfileCommandWALDurable
+	// and accept column engine.
+	for _, mode := range []string{"durable", "command-wal-durable", "command_wal_durable", " DURABLE "} {
 		opts, err := durabilityOptions(mode, dir, false)
 		if err != nil {
 			t.Fatalf("durabilityOptions(%q): %v", mode, err)
+		}
+		if !opts.CommandWAL || opts.Durability != treedb.DurabilityDurable {
+			t.Fatalf("mode %q: expected CommandWAL=true and DurabilityDurable, got CommandWAL=%v Durability=%v", mode, opts.CommandWAL, opts.Durability)
+		}
+		if opts.FreshSystemPagerLeaves {
+			t.Fatalf("mode %q: expected FreshSystemPagerLeaves=false", mode)
+		}
+		if opts.FreshRelaxedStandaloneWALStream {
+			t.Fatalf("mode %q: expected FreshRelaxedStandaloneWALStream=false", mode)
+		}
+		if opts.LeafPageReadCacheEntries != 65536 {
+			t.Fatalf("mode %q: expected OptionsForSemantic LeafPageReadCacheEntries=65536, got %d", mode, opts.LeafPageReadCacheEntries)
+		}
+		if err := validateEngineDurability("column", opts); err != nil {
+			t.Fatalf("mode %q: expected column engine valid: %v", mode, err)
+		}
+	}
+
+	// Relaxed and fast modes reject column engine, accept row and document.
+	for _, mode := range []string{"relaxed", "command-wal-relaxed", "command_wal_relaxed", "fast", "no-wal-fast", "no_wal_fast"} {
+		opts, err := durabilityOptions(mode, dir, false)
+		if err != nil {
+			t.Fatalf("durabilityOptions(%q): %v", mode, err)
+		}
+		if !opts.FreshSystemPagerLeaves {
+			t.Fatalf("mode %q: expected FreshSystemPagerLeaves=true", mode)
+		}
+		wantRelaxedStream := strings.Contains(strings.ToLower(mode), "relaxed")
+		if opts.FreshRelaxedStandaloneWALStream != wantRelaxedStream {
+			t.Fatalf("mode %q: FreshRelaxedStandaloneWALStream=%v want %v", mode, opts.FreshRelaxedStandaloneWALStream, wantRelaxedStream)
 		}
 		if err := validateEngineDurability("column", opts); err == nil {
 			t.Fatalf("expected column engine rejected with -durability %s", mode)
@@ -37,6 +313,131 @@ func TestDurabilityOptionsAndColumnEngineValidation(t *testing.T) {
 			t.Fatalf("expected document engine valid with -durability %s: %v", mode, err)
 		}
 	}
+
+	// Verify -bench-tuning overrides including CompressionGoalOff.
+	tuned, err := durabilityOptions("durable", dir, true)
+	if err != nil {
+		t.Fatalf("durabilityOptions(durable, benchTuning=true): %v", err)
+	}
+	if tuned.ValueLog.PointerThreshold != 1536 {
+		t.Fatalf("benchTuning PointerThreshold=%d want 1536", tuned.ValueLog.PointerThreshold)
+	}
+	if tuned.ValueLog.Compression != treedb.ValueLogCompressionOff {
+		t.Fatalf("benchTuning Compression=%v want ValueLogCompressionOff", tuned.ValueLog.Compression)
+	}
+	if tuned.ValueLog.CompressionGoal != treedb.CompressionGoalOff {
+		t.Fatalf("benchTuning CompressionGoal=%v want CompressionGoalOff", tuned.ValueLog.CompressionGoal)
+	}
+	if tuned.LeafPageReadCacheEntries != -1 || tuned.MemtableShards != 1 || tuned.IndexOuterLeavesInValueLog {
+		t.Fatalf("benchTuning unexpected storage overrides: cache=%d shards=%d outerLeaves=%v",
+			tuned.LeafPageReadCacheEntries, tuned.MemtableShards, tuned.IndexOuterLeavesInValueLog)
+	}
+
+	// Invalid durability mode must fail closed without creating -dir on disk.
+	nonExistentDir := filepath.Join(t.TempDir(), "must-not-be-created")
+	if err := run([]string{"-dir", nonExistentDir, "-durability", "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid -durability")
+	}
+	if _, statErr := os.Stat(nonExistentDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected invalid -durability not to touch disk, statErr=%v", statErr)
+	}
+}
+
+func TestPGWireLegacyUnprofiledDirReturnsMigrationGuidance(t *testing.T) {
+	for _, mode := range []string{"durable", "relaxed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			// Create a DB then strip durability_profile from format.json to reproduce
+			// a pre-unification database created by the legacy unprofiled path.
+			legacyDB, err := treedb.Open(treedb.Options{Dir: dir, Durability: treedb.DurabilityDurable})
+			if err != nil {
+				t.Fatalf("legacy treedb.Open: %v", err)
+			}
+			if err := legacyDB.Close(); err != nil {
+				t.Fatalf("legacy Close: %v", err)
+			}
+			stripped := false
+			if err := filepath.Walk(dir, func(path string, info os.FileInfo, walkErr error) error {
+				if walkErr != nil || info.IsDir() || info.Name() != "format.json" {
+					return walkErr
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				// Remove the "durability_profile" field so format.json has no persisted durability_profile.
+				lines := strings.Split(string(raw), "\n")
+				kept := make([]string, 0, len(lines))
+				for _, line := range lines {
+					if strings.Contains(line, `"durability_profile"`) {
+						continue
+					}
+					kept = append(kept, line)
+				}
+				cleaned := strings.Join(kept, "\n")
+				cleaned = strings.ReplaceAll(cleaned, ",\n}", "\n}")
+				if err := os.WriteFile(path, []byte(cleaned), info.Mode()); err != nil {
+					return err
+				}
+				stripped = true
+				return nil
+			}); err != nil {
+				t.Fatalf("strip durability_profile: %v", err)
+			}
+			if !stripped {
+				t.Fatalf("did not find format.json under %s", dir)
+			}
+
+			opts, err := durabilityOptions(mode, dir, false)
+			if err != nil {
+				t.Fatalf("durabilityOptions: %v", err)
+			}
+			_, _, err = openPGWireStore(opts)
+			if err == nil {
+				t.Fatalf("expected migration error reopening legacy unprofiled %s dir", mode)
+			}
+			if !strings.Contains(err.Error(), "has no persisted durability_profile") || !strings.Contains(err.Error(), "fresh -dir") {
+				t.Fatalf("expected actionable migration guidance, got: %v", err)
+			}
+		})
+	}
+}
+
+type failingCloser struct {
+	err    error
+	closed bool
+}
+
+func (f *failingCloser) Close() error {
+	f.closed = true
+	return f.err
+}
+
+func TestPGWireRunPropagatesCloseErrors(t *testing.T) {
+	srvErr := errors.New("injected srv close failure")
+	mgrErr := errors.New("injected mgr close failure")
+	storeErr := errors.New("injected store close failure")
+
+	srv := &failingCloser{err: srvErr}
+	mgr := &failingCloser{err: mgrErr}
+	store := &failingCloser{err: storeErr}
+
+	got := closePGWireStack(srv, mgr, store)
+	if !srv.closed || !mgr.closed || !store.closed {
+		t.Fatalf("expected all resources closed even on earlier errors: srv=%v mgr=%v store=%v", srv.closed, mgr.closed, store.closed)
+	}
+	if !errors.Is(got, srvErr) || !errors.Is(got, mgrErr) || !errors.Is(got, storeErr) {
+		t.Fatalf("expected all close errors joined, got: %v", got)
+	}
+
+	// Verify single failing closer (store only) still propagates while srv & mgr succeed.
+	srvOK := &failingCloser{}
+	mgrOK := &failingCloser{}
+	storeFail := &failingCloser{err: storeErr}
+	got2 := closePGWireStack(srvOK, mgrOK, storeFail)
+	if !errors.Is(got2, storeErr) {
+		t.Fatalf("expected store close error propagated, got: %v", got2)
+	}
 }
 
 func TestCommandWALDurableNativeOwnerCreateIndexAndReopen(t *testing.T) {
@@ -46,16 +447,10 @@ func TestCommandWALDurableNativeOwnerCreateIndexAndReopen(t *testing.T) {
 		t.Fatalf("durabilityOptions: %v", err)
 	}
 
-	owner, err := treedb.Open(opts)
+	mgr, owner, err := openPGWireStore(opts)
 	if err != nil {
-		t.Fatalf("treedb.Open: %v", err)
+		t.Fatalf("openPGWireStore: %v", err)
 	}
-	backend, err := owner.NativeSemanticBackend()
-	if err != nil {
-		_ = owner.Close()
-		t.Fatalf("NativeSemanticBackend: %v", err)
-	}
-	mgr := collections.NewCollectionManager(backend)
 	db := tdbsql.OpenDB(mgr)
 
 	if _, err := db.Exec(`CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL) ENGINE = row`); err != nil {
@@ -73,25 +468,20 @@ func TestCommandWALDurableNativeOwnerCreateIndexAndReopen(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("db.Close: %v", err)
 	}
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("mgr.Close: %v", err)
-	}
-	if err := owner.Close(); err != nil {
-		t.Fatalf("owner.Close: %v", err)
+	if err := closePGWireStack(nil, mgr, owner); err != nil {
+		t.Fatalf("closePGWireStack: %v", err)
 	}
 
 	// Reopen and verify both index and durable UPDATE survived.
-	owner2, err := treedb.Open(opts)
+	mgr2, owner2, err := openPGWireStore(opts)
 	if err != nil {
-		t.Fatalf("reopen treedb.Open: %v", err)
+		t.Fatalf("reopen openPGWireStore: %v", err)
 	}
-	defer func() { _ = owner2.Close() }()
-	backend2, err := owner2.NativeSemanticBackend()
-	if err != nil {
-		t.Fatalf("reopen NativeSemanticBackend: %v", err)
-	}
-	mgr2 := collections.NewCollectionManager(backend2)
-	defer func() { _ = mgr2.Close() }()
+	defer func() {
+		if err := closePGWireStack(nil, mgr2, owner2); err != nil {
+			t.Errorf("reopen closePGWireStack: %v", err)
+		}
+	}()
 	db2 := tdbsql.OpenDB(mgr2)
 	defer func() { _ = db2.Close() }()
 
@@ -101,5 +491,417 @@ func TestCommandWALDurableNativeOwnerCreateIndexAndReopen(t *testing.T) {
 	}
 	if string(gotPayload) != "zzz" {
 		t.Fatalf("reopen payload=%q want zzz", string(gotPayload))
+	}
+}
+
+func TestPGWireDurabilityMatrix_LargeValuesRowTxnsAndFastDDL(t *testing.T) {
+	modes := []string{
+		"durable",
+		"command-wal-durable",
+		"relaxed",
+		"command-wal-relaxed",
+		"fast",
+		"no-wal-fast",
+	}
+	payload14K := "alpha_beacon " + strings.Repeat("a", 14*1024)
+	payload64K := "beta_beacon " + strings.Repeat("b", 64*1024)
+	payload256K := "gamma_beacon " + strings.Repeat("c", 256*1024)
+
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			engines := []string{"document", "row"}
+			for _, eng := range engines {
+				eng := eng
+				t.Run(eng, func(t *testing.T) {
+					dir := t.TempDir()
+					opts, err := durabilityOptions(mode, dir, false)
+					if err != nil {
+						t.Fatalf("durabilityOptions: %v", err)
+					}
+					addr, stop := startTestPGWireServer(t, opts, eng, collections.DocumentFormatTemplateV1)
+					cli := dialMinimalPG(t, addr)
+
+					ddl := `CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT)`
+					if eng == "column" {
+						ddl = `CREATE TABLE docs (id TEXT, body TEXT)`
+					}
+					if _, err := cli.query(ddl); err != nil {
+						cli.close()
+						t.Fatalf("CREATE TABLE (%s/%s): %v", mode, eng, err)
+					}
+					// CREATE TEXT INDEX before inserting 256 KB payload (pre-W2-B native_text_ddl
+					// backfill COW cap; incremental inserts of 14 KB / 64 KB / 256 KB test full
+					// text-v2 maintenance + MATCH across all durability modes).
+					if eng != "column" {
+						if _, err := cli.query(`CREATE TEXT INDEX docs_fts ON docs (body)`); err != nil {
+							cli.close()
+							t.Fatalf("CREATE TEXT INDEX (%s/%s): %v", mode, eng, err)
+						}
+					}
+					// Autocommit 14 KB (#430)
+					if _, err := cli.query(fmt.Sprintf(`INSERT INTO docs (id, body) VALUES ('k14', '%s')`, payload14K)); err != nil {
+						cli.close()
+						t.Fatalf("autocommit INSERT 14KB (%s/%s): %v", mode, eng, err)
+					}
+					// Explicit BEGIN..COMMIT with 64 KB + 256 KB (#433 + #430)
+					if _, err := cli.query(`BEGIN`); err != nil {
+						cli.close()
+						t.Fatalf("BEGIN: %v", err)
+					}
+					if _, err := cli.query(fmt.Sprintf(`INSERT INTO docs (id, body) VALUES ('k64', '%s')`, payload64K)); err != nil {
+						cli.close()
+						t.Fatalf("txn INSERT 64KB (%s/%s): %v", mode, eng, err)
+					}
+					if _, err := cli.query(fmt.Sprintf(`INSERT INTO docs (id, body) VALUES ('k256', '%s')`, payload256K)); err != nil {
+						cli.close()
+						t.Fatalf("txn INSERT 256KB (%s/%s): %v", mode, eng, err)
+					}
+					if _, err := cli.query(`COMMIT`); err != nil {
+						cli.close()
+						t.Fatalf("COMMIT (%s/%s): %v", mode, eng, err)
+					}
+					// Explicit BEGIN..ROLLBACK must not persist
+					if _, err := cli.query(`BEGIN`); err != nil {
+						cli.close()
+						t.Fatalf("BEGIN rollback: %v", err)
+					}
+					if _, err := cli.query(`INSERT INTO docs (id, body) VALUES ('rolled_back', 'should not exist')`); err != nil {
+						cli.close()
+						t.Fatalf("INSERT rollback: %v", err)
+					}
+					if _, err := cli.query(`ROLLBACK`); err != nil {
+						cli.close()
+						t.Fatalf("ROLLBACK: %v", err)
+					}
+
+					// MATCH (document & row engines)
+					if eng != "column" {
+						mRows, err := cli.query(`SELECT id FROM docs WHERE MATCH(body, 'beta_beacon')`)
+						if err != nil {
+							cli.close()
+							t.Fatalf("MATCH (%s/%s): %v", mode, eng, err)
+						}
+						if len(mRows) != 1 || mRows[0][0] != "k64" {
+							cli.close()
+							t.Fatalf("MATCH got=%v want [[k64]]", mRows)
+						}
+					}
+
+					// Verify point reads before restart.
+					rows, err := cli.query(`SELECT id, length(body) FROM docs ORDER BY id`)
+					if err != nil {
+						cli.close()
+						t.Fatalf("SELECT: %v", err)
+					}
+					if len(rows) != 3 {
+						cli.close()
+						t.Fatalf("expected 3 committed rows, got %d (%v)", len(rows), rows)
+					}
+					cli.close()
+
+					// Clean shutdown and reopen verification.
+					if err := stop(); err != nil {
+						t.Fatalf("clean stop (%s/%s): %v", mode, eng, err)
+					}
+					addr2, _ := startTestPGWireServer(t, opts, eng, collections.DocumentFormatTemplateV1)
+					cli2 := dialMinimalPG(t, addr2)
+					defer cli2.close()
+
+					rows2, err := cli2.query(`SELECT id, body FROM docs WHERE id = 'k256'`)
+					if err != nil {
+						t.Fatalf("reopen SELECT k256 (%s/%s): %v", mode, eng, err)
+					}
+					if len(rows2) != 1 || rows2[0][1] != payload256K {
+						t.Fatalf("reopen k256 mismatch: len=%d", len(rows2))
+					}
+					if eng != "column" {
+						mRows2, err := cli2.query(`SELECT id FROM docs WHERE MATCH(body, 'alpha_beacon')`)
+						if err != nil {
+							t.Fatalf("reopen MATCH (%s/%s): %v", mode, eng, err)
+						}
+						if len(mRows2) != 1 || mRows2[0][0] != "k14" {
+							t.Fatalf("reopen MATCH got=%v want [[k14]]", mRows2)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPGWireDurableUncheckpointedCrashReopen(t *testing.T) {
+	liveDir := t.TempDir()
+	opts, err := durabilityOptions("durable", liveDir, false)
+	if err != nil {
+		t.Fatalf("durabilityOptions: %v", err)
+	}
+	// Disable background checkpoint so the committed state sits strictly in the
+	// uncheckpointed Command WAL before we snapshot the directory.
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	addr, _ := startTestPGWireServer(t, opts, "row", collections.DocumentFormatTemplateV1)
+	cli := dialMinimalPG(t, addr)
+	defer cli.close()
+
+	payload14K := "crash_alpha " + strings.Repeat("x", 14*1024)
+	payload64K := "crash_beta " + strings.Repeat("y", 64*1024)
+
+	if _, err := cli.query(`CREATE TABLE crash_docs (id TEXT PRIMARY KEY, body TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := cli.query(`CREATE TEXT INDEX crash_fts ON crash_docs (body)`); err != nil {
+		t.Fatalf("CREATE TEXT INDEX: %v", err)
+	}
+	if _, err := cli.query(`BEGIN`); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	if _, err := cli.query(fmt.Sprintf(`INSERT INTO crash_docs (id, body) VALUES ('c14', '%s')`, payload14K)); err != nil {
+		t.Fatalf("INSERT 14KB: %v", err)
+	}
+	if _, err := cli.query(fmt.Sprintf(`INSERT INTO crash_docs (id, body) VALUES ('c64', '%s')`, payload64K)); err != nil {
+		t.Fatalf("INSERT 64KB: %v", err)
+	}
+	if _, err := cli.query(`COMMIT`); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+
+	// Snapshot the live DB directory IMMEDIATELY after TCP COMMIT ACK, BEFORE
+	// Close() or Checkpoint(), simulating abrupt SIGKILL power loss.
+	crashCopyDir := t.TempDir()
+	copyDirTreeForCrashTest(t, liveDir, crashCopyDir)
+
+	// Open a fresh server on the abrupt-crash copy and verify 100% durability.
+	crashOpts, err := durabilityOptions("durable", crashCopyDir, false)
+	if err != nil {
+		t.Fatalf("durabilityOptions(crashCopy): %v", err)
+	}
+	crashAddr, _ := startTestPGWireServer(t, crashOpts, "row", collections.DocumentFormatTemplateV1)
+	crashCli := dialMinimalPG(t, crashAddr)
+	defer crashCli.close()
+
+	rows14, err := crashCli.query(`SELECT body FROM crash_docs WHERE id = 'c14'`)
+	if err != nil || len(rows14) != 1 || rows14[0][0] != payload14K {
+		t.Fatalf("crash-reopen c14 failed: err=%v len=%d", err, len(rows14))
+	}
+	rows64, err := crashCli.query(`SELECT body FROM crash_docs WHERE id = 'c64'`)
+	if err != nil || len(rows64) != 1 || rows64[0][0] != payload64K {
+		t.Fatalf("crash-reopen c64 failed: err=%v len=%d", err, len(rows64))
+	}
+	matchRows, err := crashCli.query(`SELECT id FROM crash_docs WHERE MATCH(body, 'crash_beta')`)
+	if err != nil || len(matchRows) != 1 || matchRows[0][0] != "c64" {
+		t.Fatalf("crash-reopen MATCH failed: err=%v rows=%v", err, matchRows)
+	}
+}
+
+func isOptimisticPGConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "concurrent modification") ||
+		strings.Contains(msg, "40001") ||
+		strings.Contains(msg, "write conflict")
+}
+
+func TestPGWireConcurrentSessionStateFuzz(t *testing.T) {
+	dir := t.TempDir()
+	opts, err := durabilityOptions("durable", dir, false)
+	if err != nil {
+		t.Fatalf("durabilityOptions: %v", err)
+	}
+	addr, _ := startTestPGWireServer(t, opts, "row", collections.DocumentFormatTemplateV1)
+
+	setupCli := dialMinimalPG(t, addr)
+	if _, err := setupCli.query(`CREATE TABLE kv (id TEXT PRIMARY KEY, body TEXT)`); err != nil {
+		setupCli.close()
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := setupCli.query(`CREATE TEXT INDEX kv_fts ON kv (body)`); err != nil {
+		setupCli.close()
+		t.Fatalf("CREATE TEXT INDEX: %v", err)
+	}
+	setupCli.close()
+
+	const numClients = 4
+	const opsPerClient = 18
+	expected := make([]map[string]string, numClients)
+	errCh := make(chan error, numClients)
+	var wg sync.WaitGroup
+
+	for cid := 0; cid < numClients; cid++ {
+		expected[cid] = make(map[string]string)
+		wg.Add(1)
+		go func(clientID int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(20260450 + clientID)))
+			cli := dialMinimalPG(t, addr)
+			defer cli.close()
+
+			sizes := []int{100, 1024, 16 * 1024, 64 * 1024}
+			for op := 0; op < opsPerClient; op++ {
+				key := fmt.Sprintf("c%d_k%d", clientID, rng.Intn(6))
+				sz := sizes[rng.Intn(len(sizes))]
+				token := fmt.Sprintf("tok_c%d_%d", clientID, op)
+				val := token + " " + strings.Repeat("z", sz)
+
+				switch rng.Intn(4) {
+				case 0: // autocommit upsert
+					var qErr error
+					if _, exists := expected[clientID][key]; exists {
+						_, qErr = cli.query(fmt.Sprintf(`UPDATE kv SET body = '%s' WHERE id = '%s'`, val, key))
+					} else {
+						_, qErr = cli.query(fmt.Sprintf(`INSERT INTO kv (id, body) VALUES ('%s', '%s')`, key, val))
+					}
+					if qErr != nil {
+						if isOptimisticPGConflict(qErr) {
+							continue
+						}
+						errCh <- fmt.Errorf("client %d op %d autocommit upsert: %w", clientID, op, qErr)
+						return
+					}
+					expected[clientID][key] = val
+				case 1: // explicit txn COMMIT
+					if _, err := cli.query(`BEGIN`); err != nil {
+						errCh <- fmt.Errorf("client %d op %d BEGIN: %w", clientID, op, err)
+						return
+					}
+					var qErr error
+					if _, exists := expected[clientID][key]; exists {
+						_, qErr = cli.query(fmt.Sprintf(`UPDATE kv SET body = '%s' WHERE id = '%s'`, val, key))
+					} else {
+						_, qErr = cli.query(fmt.Sprintf(`INSERT INTO kv (id, body) VALUES ('%s', '%s')`, key, val))
+					}
+					if qErr != nil {
+						_, _ = cli.query(`ROLLBACK`)
+						if isOptimisticPGConflict(qErr) {
+							continue
+						}
+						errCh <- fmt.Errorf("client %d op %d txn upsert: %w", clientID, op, qErr)
+						return
+					}
+					if _, err := cli.query(`COMMIT`); err != nil {
+						_, _ = cli.query(`ROLLBACK`)
+						if isOptimisticPGConflict(err) {
+							continue
+						}
+						errCh <- fmt.Errorf("client %d op %d COMMIT: %w", clientID, op, err)
+						return
+					}
+					expected[clientID][key] = val
+				case 2: // explicit txn ROLLBACK
+					if _, err := cli.query(`BEGIN`); err != nil {
+						errCh <- fmt.Errorf("client %d op %d BEGIN rb: %w", clientID, op, err)
+						return
+					}
+					rbKey := fmt.Sprintf("rb_c%d_%d", clientID, op)
+					_, _ = cli.query(fmt.Sprintf(`INSERT INTO kv (id, body) VALUES ('%s', 'rolledback')`, rbKey))
+					if _, err := cli.query(`ROLLBACK`); err != nil {
+						errCh <- fmt.Errorf("client %d op %d ROLLBACK: %w", clientID, op, err)
+						return
+					}
+				case 3: // delete if present, else SELECT/MATCH
+					if _, exists := expected[clientID][key]; exists {
+						if _, err := cli.query(fmt.Sprintf(`DELETE FROM kv WHERE id = '%s'`, key)); err != nil {
+							if isOptimisticPGConflict(err) {
+								continue
+							}
+							errCh <- fmt.Errorf("client %d op %d DELETE: %w", clientID, op, err)
+							return
+						}
+						delete(expected[clientID], key)
+					} else {
+						if _, err := cli.query(`SELECT id FROM kv WHERE MATCH(body, 'tok_c0_0')`); err != nil {
+							errCh <- fmt.Errorf("client %d op %d MATCH: %w", clientID, op, err)
+							return
+						}
+					}
+				}
+			}
+		}(cid)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify final committed state matches model across all 4 clients.
+	checkCli := dialMinimalPG(t, addr)
+	defer checkCli.close()
+	rows, err := checkCli.query(`SELECT id, body FROM kv`)
+	if err != nil {
+		t.Fatalf("final SELECT: %v", err)
+	}
+	gotModel := make(map[string]string, len(rows))
+	for _, r := range rows {
+		gotModel[r[0]] = r[1]
+	}
+	wantTotal := 0
+	for cid := 0; cid < numClients; cid++ {
+		for k, wantV := range expected[cid] {
+			wantTotal++
+			gotV, ok := gotModel[k]
+			if !ok {
+				t.Fatalf("missing committed key %q", k)
+			}
+			if gotV != wantV {
+				t.Fatalf("key %q value mismatch: got len=%d want len=%d", k, len(gotV), len(wantV))
+			}
+		}
+	}
+	if len(gotModel) != wantTotal {
+		t.Fatalf("total committed rows got=%d want=%d", len(gotModel), wantTotal)
+	}
+}
+
+func BenchmarkPGWireDurabilityProfiles(b *testing.B) {
+	profiles := []struct {
+		name        string
+		mode        string
+		benchTuning bool
+	}{
+		{"durable_default", "durable", false},
+		{"durable_bench_tuning", "durable", true},
+		{"relaxed_default", "relaxed", false},
+		{"fast_default", "fast", false},
+		{"fast_bench_tuning", "fast", true},
+	}
+	payload1K := strings.Repeat("a", 1024)
+	payload16K := strings.Repeat("b", 16*1024)
+
+	for _, pf := range profiles {
+		b.Run(pf.name, func(b *testing.B) {
+			dir := b.TempDir()
+			opts, err := durabilityOptions(pf.mode, dir, pf.benchTuning)
+			if err != nil {
+				b.Fatalf("durabilityOptions: %v", err)
+			}
+			addr, _ := startTestPGWireServer(b, opts, "row", collections.DocumentFormatTemplateV1)
+			cli := dialMinimalPG(b, addr)
+			defer cli.close()
+
+			if _, err := cli.query(`CREATE TABLE bench_kv (id TEXT PRIMARY KEY, body TEXT)`); err != nil {
+				b.Fatalf("CREATE TABLE: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				payload := payload1K
+				if i%4 == 0 {
+					payload = payload16K
+				}
+				key := fmt.Sprintf("bk-%07d", i)
+				if _, err := cli.query(fmt.Sprintf(`INSERT INTO bench_kv (id, body) VALUES ('%s', '%s')`, key, payload)); err != nil {
+					b.Fatalf("INSERT: %v", err)
+				}
+				rows, err := cli.query(fmt.Sprintf(`SELECT id FROM bench_kv WHERE id = '%s'`, key))
+				if err != nil || len(rows) != 1 {
+					b.Fatalf("SELECT: err=%v len=%d", err, len(rows))
+				}
+			}
+		})
 	}
 }

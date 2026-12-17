@@ -69,6 +69,7 @@ type compactStorageAuditInput struct {
 	protectedRootIDs       []uint64
 	protectedSystemRootIDs []uint64
 	protectedBasis         compactStorageProtectedBasis
+	protectedBasisDrifted  bool
 	key                    compactStorageAuditKey
 }
 
@@ -119,6 +120,10 @@ func (db *DB) acquireCompactStorageAuditInput(opts CompactStorageOptions) (*comp
 }
 
 func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions, attempt int) (*compactStorageAuditInput, error) {
+	return db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, false)
+}
+
+func (db *DB) acquireCompactStorageAuditInputAttemptWithPolicy(opts CompactStorageOptions, attempt int, allowDriftedFallback bool) (*compactStorageAuditInput, error) {
 	if db == nil {
 		return nil, fmt.Errorf("missing db")
 	}
@@ -128,10 +133,14 @@ func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions,
 	protectedBefore := db.captureCompactStorageProtectedBasis(opts)
 	db.runCompactStorageAuditProtectedBasisHook("acquire-after-first-protected-basis", attempt)
 
+	drifted := false
 	db.writeMu.RLock()
 	if db.leafPageLogVersion != protectedBefore.leafPageLogVersion {
-		db.writeMu.RUnlock()
-		return nil, errCompactStorageAuditProtectedBasisDrift
+		if !allowDriftedFallback {
+			db.writeMu.RUnlock()
+			return nil, errCompactStorageAuditProtectedBasisDrift
+		}
+		drifted = true
 	}
 	db.mu.RLock()
 	manifest := db.leafGenerationManifest.clone()
@@ -147,8 +156,34 @@ func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions,
 	}
 	protectedAfter := db.captureCompactStorageProtectedBasis(opts)
 	if !protectedBefore.equal(protectedAfter) {
-		_ = snap.Close()
-		return nil, errCompactStorageAuditProtectedBasisDrift
+		if !allowDriftedFallback {
+			_ = snap.Close()
+			return nil, errCompactStorageAuditProtectedBasisDrift
+		}
+		drifted = true
+	}
+	protectedPaths := protectedAfter.paths
+	protectedRootIDs := protectedAfter.rootIDs
+	protectedSystemRootIDs := protectedAfter.systemRootIDs
+	if drifted {
+		mergedPaths := make([]string, 0, len(protectedBefore.paths)+len(protectedAfter.paths))
+		mergedPaths = append(mergedPaths, protectedBefore.paths...)
+		mergedPaths = append(mergedPaths, protectedAfter.paths...)
+		protectedPaths = canonicalCompactStorageProtectedPaths(mergedPaths)
+		if db.idx.Load() == snap.idx {
+			// Only retain protected roots that were present BOTH before and
+			// after AcquireSnapshot in the same index generation. A root present
+			// only in protectedAfter may reference a newly registered outer-leaf
+			// file absent from snap's leaf-generation map; a root present only
+			// in protectedBefore may have been retired before snap.
+			protectedRootIDs = intersectSortedUint64s(protectedBefore.rootIDs, protectedAfter.rootIDs)
+			protectedSystemRootIDs = intersectSortedUint64s(protectedBefore.systemRootIDs, protectedAfter.systemRootIDs)
+		} else {
+			// Avoid walking root page IDs captured from a newer index
+			// generation against snap's pinned pager.
+			protectedRootIDs = nil
+			protectedSystemRootIDs = nil
+		}
 	}
 	state := snap.state
 	incarnation, captureErr := captureValueLogRefIncarnation(snap.idx)
@@ -159,10 +194,11 @@ func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions,
 		db:                     db,
 		snap:                   snap,
 		manifest:               manifest,
-		protectedPaths:         protectedAfter.paths,
-		protectedRootIDs:       protectedAfter.rootIDs,
-		protectedSystemRootIDs: protectedAfter.systemRootIDs,
+		protectedPaths:         protectedPaths,
+		protectedRootIDs:       protectedRootIDs,
+		protectedSystemRootIDs: protectedSystemRootIDs,
 		protectedBasis:         protectedAfter,
+		protectedBasisDrifted:  drifted,
 		key: compactStorageAuditKey{
 			RefIncarnation:             incarnation,
 			CommitSeq:                  state.CommitSeq,
@@ -174,6 +210,26 @@ func (db *DB) acquireCompactStorageAuditInputAttempt(opts CompactStorageOptions,
 			ProtectedPathSetHash:       protectedAfter.pathHash,
 		},
 	}, nil
+}
+
+func intersectSortedUint64s(a, b []uint64) []uint64 {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []uint64
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	return out
 }
 
 func (db *DB) captureCompactStorageProtectedBasis(opts CompactStorageOptions) compactStorageProtectedBasis {
@@ -508,6 +564,9 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 }
 
 func (db *DB) compactStorageAuditRevalidate(in *compactStorageAuditInput, opts CompactStorageOptions, raw *compactStorageAuditRaw, attempt int) (bool, error) {
+	if in != nil && in.protectedBasisDrifted {
+		return false, nil
+	}
 	if db.compactStorageAuditBeforeRevalidate != nil {
 		db.compactStorageAuditBeforeRevalidate(attempt)
 	}
@@ -560,29 +619,31 @@ func compactStorageAuditStateMatches(state *DBState, key compactStorageAuditKey)
 }
 
 func (db *DB) compactStorageSharedAudit(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, error) {
-	return db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, false)
+	in, raw, stats, _, err := db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, false)
+	return in, raw, stats, err
 }
 
-func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession, allowStale bool) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, error) {
+func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts CompactStorageOptions, session *compactStorageAuditSession, allowStale bool) (*compactStorageAuditInput, compactStorageAuditRaw, CompactStorageAuditStats, bool, error) {
 	var aggregate CompactStorageAuditStats
 	maxAttempts := 2
 	if allowStale {
 		maxAttempts = 4
 	}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		in, err := db.acquireCompactStorageAuditInputAttempt(opts, attempt)
+		allowDriftedFallback := allowStale && attempt+1 == maxAttempts
+		in, err := db.acquireCompactStorageAuditInputAttemptWithPolicy(opts, attempt, allowDriftedFallback)
 		if err != nil {
 			if errors.Is(err, errCompactStorageAuditProtectedBasisDrift) {
 				if attempt+1 < maxAttempts {
 					aggregate.RevalidationRetries++
 					continue
 				}
-				return nil, compactStorageAuditRaw{}, aggregate, ErrCompactStorageAuditStale
+				return nil, compactStorageAuditRaw{}, aggregate, false, ErrCompactStorageAuditStale
 			}
-			return nil, compactStorageAuditRaw{}, aggregate, err
+			return nil, compactStorageAuditRaw{}, aggregate, false, err
 		}
 		var raw compactStorageAuditRaw
-		if session != nil && session.valid && session.key == in.key {
+		if !in.protectedBasisDrifted && session != nil && session.valid && session.key == in.key {
 			raw.compactStorageAuditCachedRaw = session.raw
 			aggregate.StructuralReuseHits++
 		} else {
@@ -590,7 +651,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			if err != nil {
 				raw.countRecords.close()
 				in.close()
-				return nil, compactStorageAuditRaw{}, aggregate, err
+				return nil, compactStorageAuditRaw{}, aggregate, false, err
 			}
 			addCompactStorageAuditStats(&aggregate, raw.counters)
 			aggregate.StructuralReuseMisses++
@@ -607,7 +668,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 		if err != nil {
 			raw.countRecords.close()
 			in.close()
-			return nil, compactStorageAuditRaw{}, aggregate, err
+			return nil, compactStorageAuditRaw{}, aggregate, false, err
 		}
 		if valid {
 			raw.countRecords.close()
@@ -629,7 +690,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 					db.storeCachedLeafGenerationLiveStats(cacheKey, raw.leafGenerationLive)
 				}
 			}
-			return in, raw, aggregate, nil
+			return in, raw, aggregate, true, nil
 		}
 		if allowStale {
 			// The scan already completed against a pinned MVCC snapshot (and did
@@ -637,7 +698,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			// advisory debt audits under continuous writes, return this
 			// snapshot-consistent result without retrying or caching in session.
 			raw.countRecords.close()
-			return in, raw, aggregate, nil
+			return in, raw, aggregate, false, nil
 		}
 		raw.countRecords.close()
 		in.close()
@@ -645,7 +706,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			aggregate.RevalidationRetries++
 		}
 	}
-	return nil, compactStorageAuditRaw{}, aggregate, ErrCompactStorageAuditStale
+	return nil, compactStorageAuditRaw{}, aggregate, false, ErrCompactStorageAuditStale
 }
 
 func compactStorageRatioPPMUint64(num, denom uint64) uint64 {

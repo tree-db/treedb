@@ -2470,8 +2470,8 @@ func compactStorageRememberLeafPackCreatedFileIDs(ignoredRawFileIDs map[uint32]s
 func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, fencedIDsOut *[]uint32, ignoredLeafPackRawFileIDs map[uint32]struct{}, session *compactStorageAuditSession) (CompactStorageDebt, error) {
 	var debt CompactStorageDebt
 	_ = lockMaintenance
-	allowStale := opts.AllowStaleAuditSnapshot && fencedIDsOut == nil
-	in, raw, auditStats, err := db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, allowStale)
+	allowStale := opts.AllowStaleAuditSnapshot
+	in, raw, auditStats, revalidated, err := db.compactStorageSharedAuditWithStalePolicy(ctx, opts, session, allowStale)
 	if err != nil {
 		return debt, err
 	}
@@ -2508,12 +2508,20 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	stats.ValueLogGC = valueGC
 	debt.ValueLogGCSegments = valueGC.SegmentsEligible
 	debt.ValueLogGCBytes = valueGC.BytesEligible
-	fencedValueLogIDs, fencedValueLogBytes := db.compactStorageFencedUnreferencedFromAudit(opts, set, raw.valueLogReferencedSegments, protectedPaths)
 	if fencedIDsOut != nil {
-		*fencedIDsOut = append((*fencedIDsOut)[:0], fencedValueLogIDs...)
+		if revalidated {
+			fencedValueLogIDs, fencedValueLogBytes := db.compactStorageFencedUnreferencedFromAudit(opts, set, raw.valueLogReferencedSegments, protectedPaths)
+			*fencedIDsOut = append((*fencedIDsOut)[:0], fencedValueLogIDs...)
+			debt.ValueLogGCSegments += len(fencedValueLogIDs)
+			debt.ValueLogGCBytes += fencedValueLogBytes
+		} else {
+			*fencedIDsOut = (*fencedIDsOut)[:0]
+		}
+	} else {
+		fencedValueLogIDs, fencedValueLogBytes := db.compactStorageFencedUnreferencedFromAudit(opts, set, raw.valueLogReferencedSegments, protectedPaths)
+		debt.ValueLogGCSegments += len(fencedValueLogIDs)
+		debt.ValueLogGCBytes += fencedValueLogBytes
 	}
-	debt.ValueLogGCSegments += len(fencedValueLogIDs)
-	debt.ValueLogGCBytes += fencedValueLogBytes
 
 	protectedRootIDs, protectedSystemRootIDs := in.protectedRootIDs, in.protectedSystemRootIDs
 	leafPackOpts := compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs)

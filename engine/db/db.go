@@ -358,28 +358,30 @@ type DB struct {
 	lastVacuumedRoot       atomic.Pointer[vacuumRootStamp]
 	vacuumNoopSkips        atomic.Uint64
 	// Package-private deterministic hooks for online-vacuum concurrency tests.
-	vacuumCollectionClonePageHook    func(vacuumCollectionClonePhase, uint64)
-	vacuumSystemTreePageHook         func(uint64)
-	vacuumBeforeCutoverHook          func(int)
-	vacuumAfterCutoverLockHook       func()
-	vacuumBeforeMaintenanceHook      func()
-	vacuumBeforeRecorderFenceHook    func()
-	vacuumPagerSyncHook              func(vacuumPagerSyncPhase)
-	vacuumPreflushHook               func() error
-	vacuumLateCatchupHook            func(points, ranges int)
-	vacuumReplacementRuntimeHook     func(*rootPublicationRuntimeV1) error
-	vacuumOldRootPublicationStopHook func() error
-	vacuumAfterSwapPublishHook       func(VacuumOnlineStats)
-	meta                             page.MetaPageBody
-	metaPageID                       uint64
-	durableRoot                      durableRootRuntimeV1
-	entryRevisionFloor               atomic.Uint64
-	commandJournal                   *commitlog.CommandJournal
-	commandJournalPool               *commitlog.CommandJournalPool
-	commandWALPoolBarrierMu          sync.Mutex
-	commandWALPoolBarrierLSNs        map[uint64]struct{}
-	conditionalActiveTxnCount        atomic.Int64
-	conditionalOracle                conditionalConflictOracle
+	vacuumCollectionClonePageHook       func(vacuumCollectionClonePhase, uint64)
+	vacuumSystemTreePageHook            func(uint64)
+	vacuumBeforeCutoverHook             func(int)
+	vacuumDisableFencedFinalCutover     bool
+	vacuumFencedCutoverMaxPagesOverride uint64
+	vacuumAfterCutoverLockHook          func()
+	vacuumBeforeMaintenanceHook         func()
+	vacuumBeforeRecorderFenceHook       func()
+	vacuumPagerSyncHook                 func(vacuumPagerSyncPhase)
+	vacuumPreflushHook                  func() error
+	vacuumLateCatchupHook               func(points, ranges int)
+	vacuumReplacementRuntimeHook        func(*rootPublicationRuntimeV1) error
+	vacuumOldRootPublicationStopHook    func() error
+	vacuumAfterSwapPublishHook          func(VacuumOnlineStats)
+	meta                                page.MetaPageBody
+	metaPageID                          uint64
+	durableRoot                         durableRootRuntimeV1
+	entryRevisionFloor                  atomic.Uint64
+	commandJournal                      *commitlog.CommandJournal
+	commandJournalPool                  *commitlog.CommandJournalPool
+	commandWALPoolBarrierMu             sync.Mutex
+	commandWALPoolBarrierLSNs           map[uint64]struct{}
+	conditionalActiveTxnCount           atomic.Int64
+	conditionalOracle                   conditionalConflictOracle
 
 	state atomic.Pointer[DBState]
 

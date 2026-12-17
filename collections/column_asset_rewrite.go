@@ -117,7 +117,10 @@ func (c *Collection) columnAssetRewriteWithOptions(ctx context.Context, opts col
 		if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 			return stats, err
 		}
-		unlock := c.lockMutation()
+		unlock, err := c.lockMutationWithContext(ctx)
+		if err != nil {
+			return stats, err
+		}
 		defer unlock.Unlock()
 	}
 	return c.columnAssetRewrite(ctx, opts)

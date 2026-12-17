@@ -2038,7 +2038,11 @@ func TestBgStorageMaintain_ColumnAssetGCRespectsDeadlineWhileMutationLockHeld(t 
 		t.Fatalf("ListCollections: %v", err)
 	}
 
-	unlock := col.lockMutation()
+	mgrCol, err := mgr.OpenCollection(col.Name())
+	if err != nil {
+		t.Fatalf("mgr.OpenCollection(%s): %v", col.Name(), err)
+	}
+	unlock := mgrCol.lockMutation()
 	start := time.Now()
 	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
 		ctx,
@@ -2530,7 +2534,11 @@ func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testin
 		t.Fatalf("ListCollections: %v", err)
 	}
 
-	unlock := col.lockMutation()
+	mgrCol, err := mgr.OpenCollection(col.Name())
+	if err != nil {
+		t.Fatalf("mgr.OpenCollection(%s): %v", col.Name(), err)
+	}
+	unlock := mgrCol.lockMutation()
 	deleted, _, attempted, budgetHit, continueRotation, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
@@ -2690,5 +2698,60 @@ func TestBgStorageMaintain_CoordinatorPreservesStandaloneMixedSegmentRewrite(t *
 	got, err := col.Get([]byte("e1"))
 	if err != nil || len(got) == 0 {
 		t.Fatalf("Get surviving doc after standalone mixed rewrite: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestBgStorageMaintain_MixedRewriteRespectsDeadlineWhileMutationLockHeld(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	ctx := context.Background()
+	backend := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = backend.Close() }()
+
+	col := openColumnStoreCollectionM10B(t, backend)
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	mgrCol, err := mgr.OpenCollection(col.Name())
+	if err != nil {
+		t.Fatalf("mgr.OpenCollection(%s): %v", col.Name(), err)
+	}
+	unlock := mgrCol.lockMutation()
+	start := time.Now()
+	deleted, rewritten, attempted, budgetHit, _, _, err := mgr.autoMaintainColumnAssetGCPassDetailed(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		80*time.Millisecond,
+		true,
+	)
+	elapsed := time.Since(start)
+	unlock.Unlock()
+
+	if err != nil {
+		t.Fatalf("expected local collection deadline timeout on mixed rewrite while mutation lock held to yield without error, got %v", err)
+	}
+	if deleted != 0 || rewritten != 0 || attempted != 1 || !budgetHit {
+		t.Fatalf("expected budgetHit=true after 1 blocked rewrite attempt, got deleted=%d rewritten=%d attempted=%d budgetHit=%v",
+			deleted, rewritten, attempted, budgetHit)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected mutation-lock-blocked mixed rewrite to respect 80ms per-collection deadline, took %v", elapsed)
 	}
 }

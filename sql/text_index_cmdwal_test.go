@@ -33,6 +33,15 @@ func copyDirTreeForSQLCrashTest(t *testing.T, src, dst string) {
 		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
+		// Preserve physical inode identity for immutable value-log/leaf-log
+		// segments recorded in durable dependency manifests (e.g. after
+		// Exact-Seal CREATE TEXT INDEX).
+		if strings.HasPrefix(rel, "leaf_vlog"+string(filepath.Separator)) ||
+			strings.HasPrefix(rel, "value_vlog"+string(filepath.Separator)) {
+			if err := os.Link(path, target); err == nil {
+				return nil
+			}
+		}
 		in, err := os.Open(path)
 		if err != nil {
 			return err

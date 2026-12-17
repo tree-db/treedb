@@ -244,21 +244,6 @@ type textBackfillStatsAccumulator struct {
 	Fields map[string]*textStatsFieldValue
 }
 
-func buildCreateTextIndexBackfillPlan(
-	snap *backenddb.Snapshot,
-	catalog *collectionCatalog,
-	def TextIndexDefinition,
-	opts collectionOptions,
-) (*createTextIndexBackfillPlan, error) {
-	if snap == nil {
-		return nil, backenddb.ErrClosed
-	}
-	if catalog == nil {
-		return nil, errCollectionNotFound
-	}
-	return buildCreateTextV2IndexBackfillPlan(snap, catalog, def, opts)
-}
-
 func buildCreateTextV2IndexBackfillPlan(
 	snap *backenddb.Snapshot,
 	catalog *collectionCatalog,

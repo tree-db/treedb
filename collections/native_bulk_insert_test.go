@@ -711,6 +711,13 @@ func copyDirTreeForCrashTest(t *testing.T, src, dst string) {
 		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
+		// Preserve (dev, ino) physical identity for append-only leaf_vlog/value_vlog
+		// segments recorded in durable dependency manifests (e.g. after Exact Seal).
+		if strings.Contains(rel, "leaf_vlog") || strings.Contains(rel, "value_vlog") {
+			if err := os.Link(path, target); err == nil {
+				return nil
+			}
+		}
 		in, err := os.Open(path)
 		if err != nil {
 			return err

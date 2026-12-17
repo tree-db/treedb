@@ -134,6 +134,7 @@ func prepareNativeEngineRollover(base *nativeEngineVersion) (*nativeEngineVersio
 		if err != nil {
 			return false
 		}
+		successor.pendingTextBackfill = c.pendingTextBackfill
 		p.schema, p.domains, p.pendingDomains = nil, nil, nil
 		p.ownedCollections = append(p.ownedCollections, successor)
 		if err = p.names.Set(c.schema.meta.Name, successor); err != nil {

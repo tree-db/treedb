@@ -438,7 +438,7 @@ func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*Collec
 			policy = pol
 		}
 	}
-	view, err := c.openCollectionReadViewUnchecked()
+	view, err := c.openCollectionReadViewUncheckedContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -455,8 +455,12 @@ func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*Collec
 }
 
 func (c *Collection) openCollectionReadViewUnchecked() (*CollectionReadView, error) {
+	return c.openCollectionReadViewUncheckedContext(context.Background())
+}
+
+func (c *Collection) openCollectionReadViewUncheckedContext(ctx context.Context) (*CollectionReadView, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.openNativeReadView()
+		return c.openNativeReadViewContext(ctx)
 	}
 	if c == nil {
 		return nil, errCollectionNil

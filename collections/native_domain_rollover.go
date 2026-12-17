@@ -19,6 +19,7 @@ func prepareNativeDomainRollover(base *nativeDomainState, admit cowbtree.OwnedMa
 	}
 	domain.catalogRoot = base.catalogRoot
 	domain.sourceGeneration = base.sourceGeneration
+	domain.pendingTextBackfill = base.pendingTextBackfill
 	base.typed.retain()
 	domain.typed = base.typed
 	// This preborn descriptor owns every partial edge before the next fallible

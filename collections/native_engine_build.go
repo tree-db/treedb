@@ -42,8 +42,16 @@ func (a *nativeBuildAllocation) AdmitNativeBytes(n uint64) (*memtable.COWExterna
 // This construction helper is not the complete NativeSemanticState build: the
 // original system-catalog and durable-resource closure must join the same group
 // before any caller may activate the higher-level interface.
+type nativePendingTextBuildWork struct {
+	collection uint64
+	c          *nativeCollectionState
+	pending    *nativePendingTextBackfill
+}
+
 type nativeEngineBuild struct {
 	typed                []nativeTypedBuildWork
+	pendingTextBuilds    []nativePendingTextBuildWork
+	basis                *backenddb.Snapshot // borrowed only for synchronous materializeDomains
 	typedResources       *rootpublication.StableResourceSetBuilder
 	typedClosure         *rootpublication.StableResourceSet
 	typedRequirements    rootpublication.StableLogicalObligationRequirements
@@ -336,10 +344,28 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			if boundary == nil && d.captured != nil {
 				boundary = d.captured.source.root
 			}
+			isPendingText := d.pendingTextBackfill != nil
+			if isPendingText {
+				boundary = nil
+				seen := false
+				for _, existing := range b.pendingTextBuilds {
+					if existing.pending == d.pendingTextBackfill {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					b.pendingTextBuilds = append(b.pendingTextBuilds, nativePendingTextBuildWork{
+						collection: id,
+						c:          c,
+						pending:    d.pendingTextBackfill,
+					})
+				}
+			}
 			b.built = append(b.built, nativeBuiltDomain{
 				collection: id, interpretation: d.interpretation, name: d.name,
 				oldBaseRoot: d.baseRoot, oldCatalogRoot: d.catalogRoot, root: d.baseRoot, boundary: boundary, typedBoundary: d.typed,
-				empty: boundary == nil, physicalOnly: id == target && nativeTypedPhysicalDomain(name),
+				empty: isPendingText || boundary == nil, physicalOnly: isPendingText || (id == target && nativeTypedPhysicalDomain(name)),
 				rootKey: systemCollectionRootPrefix + c.schema.meta.Name + "/" + name,
 			})
 			if index, ok := strings.CutPrefix(name, "vector-index/"); ok {
@@ -358,6 +384,7 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		return b.failure == nil
 	})
 	if b.failure == nil {
+		b.basis = basis
 		err = b.prepareTypedForCompaction(captured, typedCollections, basis, capture, group, operation)
 		if err != nil {
 			return b, err
@@ -418,6 +445,8 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 				input.work.input = nativeTypedMaterializeInput{}
 			}
 		}
+		b.pendingTextBuilds = nil
+		b.basis = nil
 	}()
 	if len(b.domains) != 0 {
 		if _, ok := group.(nativeSystemRootBuilder); !ok {
@@ -433,6 +462,9 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 	}
 	eligible := make([]int, 0, len(b.domains))
 	for i := range b.domains {
+		if b.domains[i].source.pendingTextBackfill != nil {
+			continue
+		}
 		if b.hasTypedCollection(b.built[i].collection) && nativeTypedPhysicalDomain(b.built[i].name) {
 			continue
 		}
@@ -526,6 +558,32 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 			b.workerDeltasCharge = 0
 		}
 	}
+	if len(b.pendingTextBuilds) != 0 {
+		physical, ok := group.(*backenddb.RootPublicationBuildGroup)
+		if !ok {
+			b.failure = fmt.Errorf("native materialize pending text group capability: %w", backenddb.ErrNativeSemanticUnsupported)
+			return b.failure
+		}
+		for _, ptw := range b.pendingTextBuilds {
+			roots, err := ptw.pending.materializeOnce(physical, b.basis, ptw.c)
+			if err != nil {
+				b.failure = fmt.Errorf("native materialize pending text index %q: %w", ptw.pending.indexName, err)
+				return b.failure
+			}
+			for i := range b.domains {
+				if b.domains[i].source.pendingTextBackfill != ptw.pending {
+					continue
+				}
+				rootID, ok := roots[b.built[i].name]
+				if !ok || rootID == 0 {
+					b.failure = fmt.Errorf("native materialize pending text domain %q missing root: %w", b.built[i].name, backenddb.ErrNativeSemanticUnsupported)
+					return b.failure
+				}
+				b.built[i].root = rootID
+				binary.BigEndian.PutUint64(b.built[i].rootValue[:], rootID)
+			}
+		}
+	}
 	if len(b.typed) != 0 {
 		physical, ok := group.(*backenddb.RootPublicationBuildGroup)
 		if !ok {
@@ -540,6 +598,32 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 	if err := b.materializeRootDescriptors(group); err != nil {
 		b.failure = fmt.Errorf("native materialize root descriptors: %w", err)
 		return b.failure
+	}
+	if len(b.pendingTextBuilds) != 0 {
+		physical, ok := group.(*backenddb.RootPublicationBuildGroup)
+		if !ok {
+			b.failure = fmt.Errorf("native materialize pending text group capability: %w", backenddb.ErrNativeSemanticUnsupported)
+			return b.failure
+		}
+		for _, ptw := range b.pendingTextBuilds {
+			roots, err := ptw.pending.materializeOnce(physical, b.basis, ptw.c)
+			if err != nil {
+				b.failure = fmt.Errorf("native materialize pending text index %q: %w", ptw.pending.indexName, err)
+				return b.failure
+			}
+			for i := range b.domains {
+				if b.domains[i].source.pendingTextBackfill != ptw.pending {
+					continue
+				}
+				rootID, ok := roots[b.built[i].name]
+				if !ok || rootID == 0 {
+					b.failure = fmt.Errorf("native materialize pending text domain %q missing root: %w", b.built[i].name, backenddb.ErrNativeSemanticUnsupported)
+					return b.failure
+				}
+				b.built[i].root = rootID
+				binary.BigEndian.PutUint64(b.built[i].rootValue[:], rootID)
+			}
+		}
 	}
 	if len(b.typed) != 0 {
 		// All synchronous materialization, codec Close, resource validation and

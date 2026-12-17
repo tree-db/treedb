@@ -27,6 +27,7 @@ type nativeIndexMutation struct {
 	meta                        CollectionMeta
 	domains                     []nativeJSONDomainChange
 	catalog                     []memtable.COWMutation
+	pendingText                 *nativePendingTextBackfill
 	custody                     *nativeMutationCustody
 	admit                       func(uint64) error
 }
@@ -78,7 +79,7 @@ func (p *nativeIndexMutation) PrepareNativePublication(latest backenddb.NativeSe
 			copy(p.catalog[i].Value, counter[:])
 		}
 	}
-	next, err := prepareNativeIndexMutation(base, old, meta, p.domains, p.catalog, p.interpretation)
+	next, err := prepareNativeIndexMutation(base, old, meta, p.domains, p.catalog, p.interpretation, p.pendingText)
 	if err == nil {
 		c, _ := next.collections.Get(p.incarnation)
 		(nativeCollectionLifetime{}).Retain(c)
@@ -156,7 +157,7 @@ func nativeIndexRemovedDomain(name string, after []IndexDefinition) bool {
 // Preserve the latest primary/templates and their original physical resources.
 // Creation replaces schema-derived domains from the complete opening cut. Pure
 // removal retains unchanged roots, source boundaries and interpretations.
-func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollectionState, meta CollectionMeta, changes []nativeJSONDomainChange, effects []memtable.COWMutation, interpretation uint64) (next *nativeEngineVersion, resultErr error) {
+func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollectionState, meta CollectionMeta, changes []nativeJSONDomainChange, effects []memtable.COWMutation, interpretation uint64, pendingText *nativePendingTextBackfill) (next *nativeEngineVersion, resultErr error) {
 	scratch, err := newNativeEnginePreparation(base, 1, len(changes), base.allocator)
 	if err != nil {
 		return nil, err
@@ -202,7 +203,26 @@ func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollection
 		if !nativeIndexDomain(change.name) && !strings.HasPrefix(change.name, "vector-index/") && !nativeTextDomainDeclared(meta, change.name) {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
-		domain, e := prepareNativeDomainUpdate(nil, change.name, 0, interpretation, change.policy, change.entries, base.allocator)
+		isPendingTextDomain := false
+		if pendingText != nil {
+			if idxName, v2, ok := nativeTextDomain(change.name); ok && v2 && idxName == pendingText.indexName {
+				isPendingTextDomain = true
+			}
+		}
+		var (
+			domain *nativeDomainState
+			e      error
+		)
+		if isPendingTextDomain {
+			// Leave domain.pending == nil so PrepareHandoff removes the domain
+			// from c.pending cleanly after Exact Seal cold-root materialization.
+			domain, e = newNativeDomainState(change.name, 0, interpretation, change.policy, nil, admit)
+			if domain != nil {
+				domain.pendingTextBackfill = pendingText
+			}
+		} else {
+			domain, e = prepareNativeDomainUpdate(nil, change.name, 0, interpretation, change.policy, change.entries, base.allocator)
+		}
 		if domain != nil {
 			p.ownedDomains = append(p.ownedDomains, domain)
 		}
@@ -224,6 +244,11 @@ func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollection
 	collection, err := newNativeCollectionState(old.incarnation, old.documentGeneration, p.schema, p.domains, p.pendingDomains, admit)
 	if err != nil {
 		return nil, err
+	}
+	if pendingText != nil {
+		collection.pendingTextBackfill = pendingText
+	} else {
+		collection.pendingTextBackfill = old.pendingTextBackfill
 	}
 	p.schema, p.domains, p.pendingDomains = nil, nil, nil
 	p.ownedCollections = append(p.ownedCollections, collection)
@@ -506,12 +531,17 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			domains = append(domains, nativeJSONDomainChange{name: "vector-index/" + normalizedVector.Name})
 		}
 
+		var pendingText *nativePendingTextBackfill
+		var pendingSealErr error
 		if text != nil && text.create != nil {
 			def, _ := findTextIndex(meta.TextIndexes, text.create.Name)
-			domains, text.stats, err = nativeTextBackfill(read, meta, def, admit)
+			domains, pendingText, err = prepareNativeTextPendingBackfill(meta, def, admit)
 			if err != nil {
 				return nil, err
 			}
+			defer func() {
+				pendingText.signalDone(pendingSealErr)
+			}()
 		}
 
 		before, err := encodeNormalizedCollectionMeta(read.meta)
@@ -543,19 +573,40 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		if err != nil {
 			return nil, err
 		}
-		logical = &nativeIndexMutation{name: name, incarnation: read.collection.incarnation, interpretation: read.capture.LogicalSequence() + 1, bootstrap: base, before: read.meta, meta: meta, domains: domains, catalog: catalog, custody: custody, admit: admit}
+		logical = &nativeIndexMutation{name: name, incarnation: read.collection.incarnation, interpretation: read.capture.LogicalSequence() + 1, bootstrap: base, before: read.meta, meta: meta, domains: domains, catalog: catalog, pendingText: pendingText, custody: custody, admit: admit}
 		changed := []txnhistory.Effect{{Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace}, Kind: txnhistory.PointEffect, Key: []byte(name)}}
-		dependencies := []txnhistory.Dependency{changed[0], {Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: read.collection.incarnation, Domain: 1, Interpretation: 1}, Kind: txnhistory.RangeEffect}}
+		var dependencies []txnhistory.Dependency
+		if pendingText != nil {
+			// Omit CollectionNamespace Domain:1 RangeEffect so concurrent DML
+			// before P triggers Reprepare.PrepareNativePublication instead of aborting.
+			dependencies = []txnhistory.Dependency{changed[0]}
+		} else {
+			dependencies = []txnhistory.Dependency{changed[0], {Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: read.collection.incarnation, Domain: 1, Interpretation: 1}, Kind: txnhistory.RangeEffect}}
+		}
 		publication := &backenddb.NativePreparedPublication{Basis: read.capture.State(), StartSequence: read.capture.LogicalSequence(), Reprepare: logical, Custody: custody, Effects: changed, Dependencies: dependencies}
 		intent, err := m.db.NewTrustedCommandWALIntent(commitlog.CommandKindCatalogIndexMutation, commitlog.CommandScopeCatalog, commitlog.PayloadFormatCatalogIndexMutationV1, payload)
 		if err != nil {
 			return nil, errors.Join(err, cancelPrivateNativePublication(publication))
 		}
-		result, err := m.db.WriteNativePublication(publication, intent, false)
-		if result.LogicalInstalled {
+		syncSeal := false
+		if pendingText != nil {
+			if intent != nil {
+				if err = intent.PrepareSealedReceiptWithAdmission(base.allocator); err != nil {
+					return nil, errors.Join(err, cancelPrivateNativePublication(publication))
+				}
+				defer intent.ReleaseNativeSealedReceipt()
+			} else {
+				syncSeal = true
+			}
+		}
+		result, err := m.db.WriteNativePublication(publication, intent, syncSeal)
+		pendingSealErr = err
+		if err == nil && pendingText != nil && text != nil {
+			text.stats = pendingText.getStats()
 		}
 		if err != nil && (result.Assigned || result.LogicalInstalled) {
 			err = commitAmbiguousError("native index DDL completion", err)
+			pendingSealErr = err
 		}
 		if !result.Consumed {
 			err = errors.Join(err, cancelPrivateNativePublication(publication))

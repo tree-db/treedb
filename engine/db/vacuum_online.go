@@ -3167,6 +3167,7 @@ type vacuumInternalTreeLevelBuilder struct {
 	builder      *node.Builder
 	startKey     []byte
 	firstChildID uint64
+	flushedCount int
 }
 
 type vacuumInternalTreeBuilder struct {
@@ -3251,8 +3252,8 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 	err := parent.builder.AddInternalChild(key, childID)
 	if err == node.ErrNodeFull {
 		if parent.builder.Count() == 1 && b.internalPrefixCompression {
-			// A singleton parent cannot converge by flushing; rebuild this parent
-			// page uncompressed so the first two children fit together.
+			// Try rebuilding this singleton parent uncompressed so a pair like
+			// ("", 4056B) fits together and converges without extra levels.
 			pid := parent.builder.PageID()
 			parent.builder.ReleaseScratch()
 			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
@@ -3262,9 +3263,16 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 				return err
 			}
 			err = parent.builder.AddInternalChild(key, childID)
-			return err
+			if err == nil {
+				return nil
+			}
 		}
-		if parent.builder.Count() > 1 {
+		if err == node.ErrNodeFull && parent.builder.Count() > 0 {
+			if parent.builder.Count() == 1 && parent.flushedCount == 0 && len(parent.startKey) == 0 {
+				// Even uncompressed cannot combine ("", key); flushing would
+				// repeat the same pair at lvl+2 without converging.
+				return err
+			}
 			if err := b.flush(lvl + 1); err != nil {
 				return err
 			}
@@ -3312,6 +3320,8 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 	}
 	lb.builder = nb
 	lb.startKey = nil
+	lb.firstChildID = 0
+	lb.flushedCount++
 	return nil
 }
 

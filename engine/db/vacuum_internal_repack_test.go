@@ -910,4 +910,31 @@ func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
 	if err != nil || destRoot2 == 0 {
 		t.Fatalf("streaming rebuild oversized separator: dest=%d allocs=%d err=%v", destRoot2, capped2.alloc, err)
 	}
+
+	// 3) Verify streaming rebuild allows flushing a non-leftmost singleton parent
+	// when two consecutive large separators (e.g. 3000B + 3000B) cannot fit on
+	// the same page even uncompressed.
+	dst3, err := pager.Open(filepath.Join(t.TempDir(), "dst3.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst3.Close() }()
+	if _, err := dst3.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	bStream, err := newVacuumInternalTreeBuilderWithOptions(dst3, &cappedTestVacuumAlloc{base: newTrackingVacuumCollectionAlloc(dst3), cap: 30}, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sepA := append([]byte("a"), bytes.Repeat([]byte("1"), 2999)...)
+	sepB := append([]byte("b"), bytes.Repeat([]byte("2"), 2999)...)
+	sepC := append([]byte("c"), bytes.Repeat([]byte("3"), 2999)...)
+	for i, k := range [][]byte{nil, sepA, sepB, sepC} {
+		if err := bStream.append(k, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096})); err != nil {
+			t.Fatalf("bStream.append(%d): %v", i, err)
+		}
+	}
+	if root3, err := bStream.finish(); err != nil || root3 == 0 {
+		t.Fatalf("bStream.finish with consecutive 3000B separators: root=%d err=%v", root3, err)
+	}
 }

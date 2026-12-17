@@ -837,73 +837,108 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		plan.HasPendingOverlays = true
 		plan.StructuralDebt = true
 	}
+	columnMetas := make([]CollectionMeta, 0, len(metas))
 	for _, meta := range metas {
-		if err := ctx.Err(); err != nil {
-			return plan, err
+		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			columnMetas = append(columnMetas, meta)
 		}
-		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-			continue
-		}
-		collection, err := m.OpenCollection(meta.Name)
-		if err != nil {
-			if isClosedOnlyCollectionAutoMaintainError(err) {
-				return plan, nil
-			}
-			if isBenignCollectionAutoMaintainError(err) {
-				if m.isClosing() {
-					return plan, nil
-				}
-				continue
-			}
-			return plan, err
-		}
-		tsStats, err := collection.planTypedStorageCompaction(ctx)
-		if err != nil {
-			if isClosedOnlyCollectionAutoMaintainError(err) {
-				return plan, nil
-			}
-			if isBenignCollectionAutoMaintainError(err) {
-				if m.isClosing() {
-					return plan, nil
-				}
-				continue
-			}
-			return plan, err
-		}
-		if tsStats.Enabled {
-			if tsStats.RemainingPartCompactionDebt ||
-				(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
-				plan.StructuralDebt = true
-			}
-			if tsStats.HasHiddenPinnedDebt {
+	}
+	if len(columnMetas) > 0 {
+		planStart, planBudget := m.autoMaintainColumnAssetGCBudget()
+		start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(columnMetas)))
+		scanned := 0
+		lastScannedIdx := -1
+		for offset := 0; offset < len(columnMetas); offset++ {
+			if scanned > 0 && planBudget > 0 && time.Since(planStart) >= planBudget {
+				// Prevent bgStorageMaintainWorker from arming its clean latch
+				// until the full column-store rotation finishes; if nothing
+				// actionable was found in the scanned slice, advance the cursor
+				// so the next tick continues at the next unvisited collection.
 				plan.HasHiddenPinnedDebt = true
+				if !plan.StructuralDebt && plan.ReclaimableBytes == 0 && lastScannedIdx >= 0 {
+					m.autoMaintainColumnAssetGCCursor.Store(uint64(lastScannedIdx + 1))
+				}
+				break
 			}
-			if tsStats.RemainingRewriteBytes > 0 {
-				plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+			if err := ctx.Err(); err != nil {
+				return plan, err
 			}
-			if tsStats.RemainingGCBytes > 0 {
-				plan.ReclaimableBytes += tsStats.RemainingGCBytes
-			}
-			if tsStats.ColumnAssetsTotalBytes > 0 {
-				plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
-			}
-		}
-		if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
-			dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
-			if vecErr != nil {
-				if isBenignCollectionAutoMaintainError(vecErr) {
+			idx := (start + offset) % len(columnMetas)
+			meta := columnMetas[idx]
+			collection, err := m.OpenCollection(meta.Name)
+			if err != nil {
+				if isClosedOnlyCollectionAutoMaintainError(err) {
+					return plan, nil
+				}
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return plan, nil
+					}
 					continue
 				}
-				return plan, vecErr
+				return plan, err
 			}
-			if len(dueVecs) > 0 {
-				plan.StructuralDebt = true
+			scanned++
+			lastScannedIdx = idx
+			colCtx, colCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+			tsStats, err := collection.planTypedStorageCompaction(colCtx)
+			if colCancel != nil {
+				colCancel()
 			}
-			if hasInFlightVec {
-				// Prevent bgStorageMaintainWorker from arming its clean latch
-				// while an async online vector compaction is still in flight
-				// so a failed rebuild is retried on the next tick.
-				plan.HasHiddenPinnedDebt = true
+			if err != nil {
+				if isLocalDeadlineOnlyError(ctx, err) {
+					plan.HasHiddenPinnedDebt = true
+					if !plan.StructuralDebt && plan.ReclaimableBytes == 0 {
+						m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
+					}
+					break
+				}
+				if isClosedOnlyCollectionAutoMaintainError(err) {
+					return plan, nil
+				}
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return plan, nil
+					}
+					continue
+				}
+				return plan, err
+			}
+			if tsStats.Enabled {
+				if tsStats.RemainingPartCompactionDebt ||
+					(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
+					plan.StructuralDebt = true
+				}
+				if tsStats.HasHiddenPinnedDebt {
+					plan.HasHiddenPinnedDebt = true
+				}
+				if tsStats.RemainingRewriteBytes > 0 {
+					plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+				}
+				if tsStats.RemainingGCBytes > 0 {
+					plan.ReclaimableBytes += tsStats.RemainingGCBytes
+				}
+				if tsStats.ColumnAssetsTotalBytes > 0 {
+					plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
+				}
+			}
+			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
+				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
+				if vecErr != nil {
+					if isBenignCollectionAutoMaintainError(vecErr) {
+						continue
+					}
+					return plan, vecErr
+				}
+				if len(dueVecs) > 0 {
+					plan.StructuralDebt = true
+				}
+				if hasInFlightVec {
+					// Prevent bgStorageMaintainWorker from arming its clean latch
+					// while an async online vector compaction is still in flight
+					// so a failed rebuild is retried on the next tick.
+					plan.HasHiddenPinnedDebt = true
+				}
 			}
 		}
 	}
@@ -1049,17 +1084,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			return false, err
 		}
 	}
-	gcPassBudget := defaultAutoMaintainColumnAssetGCPassBudget
-	gcPassStart := time.Now()
-	if override := m.testAutoMaintainColumnAssetGCPassBudget.Load(); override < 0 {
-		// Negative test override simulates an already-exhausted pass budget so
-		// coordinator-path tests deterministically verify 1-collection-per-pass
-		// budgeting and cursor rotation.
-		gcPassStart = gcPassStart.Add(-time.Second)
-		gcPassBudget = time.Nanosecond
-	} else if override > 0 {
-		gcPassBudget = time.Duration(override)
-	}
+	gcPassStart, gcPassBudget := m.autoMaintainColumnAssetGCBudget()
 	gcDeleted, _, _, gcYieldContinue, fallbackCol, rewriteCols, gcErr := m.autoMaintainColumnAssetGCPassDetailed(
 		ctx,
 		metas,
@@ -1711,6 +1736,23 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 	}
 	return didWork, nil
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCBudget() (time.Time, time.Duration) {
+	passBudget := defaultAutoMaintainColumnAssetGCPassBudget
+	passStart := time.Now()
+	if m != nil {
+		if override := m.testAutoMaintainColumnAssetGCPassBudget.Load(); override < 0 {
+			// Negative test override simulates an already-exhausted pass budget so
+			// coordinator-path tests deterministically verify 1-collection-per-pass
+			// budgeting and cursor rotation.
+			passStart = passStart.Add(-time.Second)
+			passBudget = time.Nanosecond
+		} else if override > 0 {
+			passBudget = time.Duration(override)
+		}
+	}
+	return passStart, passBudget
 }
 
 func autoMaintainBoundedSubContext(parent context.Context, maxDuration time.Duration) (context.Context, context.CancelFunc) {

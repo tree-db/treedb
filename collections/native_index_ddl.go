@@ -532,13 +532,16 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		}
 
 		var pendingText *nativePendingTextBackfill
+		var pendingSealErr error
 		if text != nil && text.create != nil {
 			def, _ := findTextIndex(meta.TextIndexes, text.create.Name)
 			domains, pendingText, err = prepareNativeTextPendingBackfill(meta, def, admit)
 			if err != nil {
 				return nil, err
 			}
-			defer pendingText.signalDone()
+			defer func() {
+				pendingText.signalDone(pendingSealErr)
+			}()
 		}
 
 		before, err := encodeNormalizedCollectionMeta(read.meta)
@@ -597,11 +600,13 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			}
 		}
 		result, err := m.db.WriteNativePublication(publication, intent, syncSeal)
+		pendingSealErr = err
 		if err == nil && pendingText != nil && text != nil {
 			text.stats = pendingText.getStats()
 		}
 		if err != nil && (result.Assigned || result.LogicalInstalled) {
 			err = commitAmbiguousError("native index DDL completion", err)
+			pendingSealErr = err
 		}
 		if !result.Consumed {
 			err = errors.Join(err, cancelPrivateNativePublication(publication))

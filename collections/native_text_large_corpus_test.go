@@ -20,7 +20,6 @@ import (
 
 func TestNativeCreateTextIndex_ExceedsCOWCapWithoutOOM(t *testing.T) {
 	tmpSpy := t.TempDir()
-	t.Setenv("TMPDIR", tmpSpy)
 
 	profiles := []struct {
 		name    string
@@ -123,6 +122,16 @@ func TestNativeCreateTextIndex_ExceedsCOWCapWithoutOOM(t *testing.T) {
 				Analyzer:       TextAnalyzerSimple,
 				StorePositions: true,
 			}
+			// Point TMPDIR at a read-only directory during CreateTextIndex so any
+			// temporary spill-file creation fails immediately even if deleted
+			// before CreateTextIndex returns.
+			roTmp := t.TempDir()
+			if err := os.Chmod(roTmp, 0o555); err != nil {
+				t.Fatalf("Chmod(roTmp, 0555): %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(roTmp, 0o755) })
+			t.Setenv("TMPDIR", roTmp)
+
 			_, stats, err := col.CreateTextIndex(def)
 			if err != nil {
 				t.Fatalf("CreateTextIndex(%s) under 32 MiB COW cap: %v", pf.name, err)
@@ -421,6 +430,15 @@ func TestNativeCreateTextIndex_CrashCutAndConcurrentDMLFuzz(t *testing.T) {
 					if err != nil || len(resp.Results) != 1 || string(resp.Results[0].DocumentID) != "post-1" {
 						t.Fatalf("crash reopen SearchText(postcrash): err=%v results=%v", err, resp.Results)
 					}
+					seedResp, err := crashCol.SearchTextContext(context.Background(), TextSearchOptions{
+						IndexName: "fts",
+						Query:     "alpha",
+						Operator:  TextSearchOperatorOR,
+						TopK:      100,
+					})
+					if err != nil || len(seedResp.Results) != len(seedIDs) {
+						t.Fatalf("crash reopen SearchText(alpha): err=%v count=%d want=%d", err, len(seedResp.Results), len(seedIDs))
+					}
 				}
 			})
 		}
@@ -666,9 +684,16 @@ func TestNativeCreateTextIndex_RolloverFenceAndReadViewBarrier(t *testing.T) {
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rollover_fence"}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rollover_sibling"}); err != nil {
+		t.Fatalf("CreateCollection sibling: %v", err)
+	}
 	col, err := mgr.OpenCollection("rollover_fence")
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
+	}
+	sibling, err := mgr.OpenCollection("rollover_sibling")
+	if err != nil {
+		t.Fatalf("OpenCollection sibling: %v", err)
 	}
 
 	// Keep 200 primary documents unflushed in COW so Exact Seal MUST rotate
@@ -693,89 +718,127 @@ func TestNativeCreateTextIndex_RolloverFenceAndReadViewBarrier(t *testing.T) {
 		StorePositions: true,
 	}
 
-	stop := make(chan struct{})
-	errCh := make(chan error, 8)
-	var wg sync.WaitGroup
-
-	// Reader 1: tight SearchText loop during rollover + materialization.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			resp, err := col.SearchText(TextSearchOptions{
-				IndexName:  "fts",
-				Query:      "alpha",
-				TopK:       5,
-				ResultMode: TextSearchResultModeScoreOnly,
-			})
-			if err != nil {
-				if strings.Contains(err.Error(), "not found") {
-					continue
-				}
-				errCh <- fmt.Errorf("SearchText during rollover: %w", err)
-				return
-			}
-			if len(resp.Results) != 5 {
-				errCh <- fmt.Errorf("SearchText got %d results, want 5", len(resp.Results))
-				return
-			}
+	// Deterministically hold PrepareBuild after rollover and before handoff so
+	// both foreground SearchText and OpenCollectionReadView are proven to hit
+	// the collection-level pendingTextBackfill fence (and sibling DML is proven
+	// not to block).
+	buildEntered := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	var enterOnce sync.Once
+	hook := func() {
+		enterOnce.Do(func() { close(buildEntered) })
+		<-releaseBuild
+	}
+	testHookBeforeNativePendingTextBuild.Store(&hook)
+	t.Cleanup(func() {
+		testHookBeforeNativePendingTextBuild.Store(nil)
+		select {
+		case <-releaseBuild:
+		default:
+			close(releaseBuild)
 		}
+	})
+
+	ddlErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := col.CreateTextIndex(def)
+		ddlErrCh <- err
 	}()
 
-	// Reader 2: tight OpenCollectionReadView + SearchTextAtReadView loop.
-	wg.Add(1)
+	// Wait until Exact Seal has installed logical DDL, rotated the collection
+	// via prepareNativeEngineRollover, and entered PrepareBuild.
+	<-buildEntered
+
+	// Sibling collection writes must complete unblocked while build is held.
+	if _, err := sibling.Insert([]byte("sib-during-build"), []byte(`{"title":"sibling","body":"unblocked"}`)); err != nil {
+		t.Fatalf("sibling Insert while build held: %v", err)
+	}
+
+	searchDone := make(chan error, 1)
 	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			view, err := col.OpenCollectionReadView()
-			if err != nil {
-				errCh <- fmt.Errorf("OpenCollectionReadView: %w", err)
-				return
-			}
-			resp, err := col.searchTextAtReadView(TextSearchOptions{
-				IndexName:  "fts",
-				Query:      "alpha",
-				TopK:       5,
-				ResultMode: TextSearchResultModeScoreOnly,
-			}, 0, view)
-			closeErr := view.Close()
-			if closeErr != nil {
-				errCh <- fmt.Errorf("view.Close: %w", closeErr)
-				return
-			}
-			if err != nil {
-				if strings.Contains(err.Error(), "not found") {
-					continue
-				}
-				errCh <- fmt.Errorf("searchTextAtReadView during rollover: %w", err)
-				return
-			}
-			if len(resp.Results) != 5 {
-				errCh <- fmt.Errorf("SearchTextAtReadView got %d results, want 5", len(resp.Results))
-				return
-			}
+		resp, err := col.SearchText(TextSearchOptions{
+			IndexName:  "fts",
+			Query:      "alpha",
+			TopK:       5,
+			ResultMode: TextSearchResultModeScoreOnly,
+		})
+		if err != nil {
+			searchDone <- fmt.Errorf("SearchText during rollover: %w", err)
+			return
 		}
+		if len(resp.Results) != 5 {
+			searchDone <- fmt.Errorf("SearchText got %d results, want 5", len(resp.Results))
+			return
+		}
+		searchDone <- nil
 	}()
 
-	if _, _, err := col.CreateTextIndex(def); err != nil {
-		close(stop)
-		wg.Wait()
+	viewDone := make(chan error, 1)
+	go func() {
+		view, err := col.OpenCollectionReadView()
+		if err != nil {
+			viewDone <- fmt.Errorf("OpenCollectionReadView: %w", err)
+			return
+		}
+		resp, err := col.searchTextAtReadView(TextSearchOptions{
+			IndexName:  "fts",
+			Query:      "alpha",
+			TopK:       5,
+			ResultMode: TextSearchResultModeScoreOnly,
+		}, 0, view)
+		closeErr := view.Close()
+		if closeErr != nil {
+			viewDone <- fmt.Errorf("view.Close: %w", closeErr)
+			return
+		}
+		if err != nil {
+			viewDone <- fmt.Errorf("searchTextAtReadView during rollover: %w", err)
+			return
+		}
+		if len(resp.Results) != 5 {
+			viewDone <- fmt.Errorf("searchTextAtReadView got %d results, want 5", len(resp.Results))
+			return
+		}
+		viewDone <- nil
+	}()
+
+	statusDone := make(chan error, 1)
+	go func() {
+		st, err := col.TextIndexStatus("fts")
+		if err != nil {
+			statusDone <- fmt.Errorf("TextIndexStatus during rollover: %w", err)
+			return
+		}
+		if !st.Ready || st.LiveDocuments != numDocs {
+			statusDone <- fmt.Errorf("TextIndexStatus=%+v want Ready=true LiveDocuments=%d", st, numDocs)
+			return
+		}
+		statusDone <- nil
+	}()
+
+	// Confirm none of the fenced readers complete prematurely while PrepareBuild is held.
+	select {
+	case err := <-searchDone:
+		t.Fatalf("SearchText completed before build released: err=%v", err)
+	case err := <-viewDone:
+		t.Fatalf("OpenCollectionReadView+SearchTextAtReadView completed before build released: err=%v", err)
+	case err := <-statusDone:
+		t.Fatalf("TextIndexStatus completed before build released: err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Release PrepareBuild and verify DDL + all 3 fenced readers succeed.
+	close(releaseBuild)
+	if err := <-ddlErrCh; err != nil {
 		t.Fatalf("CreateTextIndex: %v", err)
 	}
-	close(stop)
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
+	if err := <-searchDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-viewDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-statusDone; err != nil {
 		t.Fatal(err)
 	}
 }

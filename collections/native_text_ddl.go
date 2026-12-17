@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
@@ -37,15 +38,49 @@ type nativePendingTextBackfill struct {
 	stats    TextIndexBackfillStats
 	roots    map[string]uint64 // relative domain name -> physical rootID
 	buildErr error
+	sealErr  error
 }
 
-func (p *nativePendingTextBackfill) signalDone() {
+var testHookBeforeNativePendingTextBuild atomic.Pointer[func()]
+
+func (p *nativePendingTextBackfill) signalDone(err error) {
 	if p == nil {
 		return
 	}
 	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.sealErr = err
+		p.mu.Unlock()
 		close(p.done)
 	})
+}
+
+func (p *nativePendingTextBackfill) completionErr() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sealErr != nil {
+		return p.sealErr
+	}
+	return p.buildErr
+}
+
+func (p *nativePendingTextBackfill) wait(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if ctx == nil {
+		<-p.done
+		return p.completionErr()
+	}
+	select {
+	case <-p.done:
+		return p.completionErr()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *nativePendingTextBackfill) getStats() TextIndexBackfillStats {
@@ -61,7 +96,7 @@ func (p *nativePendingTextBackfill) getStats() TextIndexBackfillStats {
 // prepared-writer paths (which may hold caller-owned bulk/preimage locks) so
 // they can unwind all locks and COW leases before waiting on <-done and retrying.
 type errNativePendingTextBackfill struct {
-	done <-chan struct{}
+	pending *nativePendingTextBackfill
 }
 
 func (e errNativePendingTextBackfill) Error() string {
@@ -156,6 +191,9 @@ func (p *nativePendingTextBackfill) materializeOnce(
 
 	if group == nil || basis == nil || c == nil || c.schema == nil || c.schema.meta == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if hookPtr := testHookBeforeNativePendingTextBuild.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)()
 	}
 	meta := *c.schema.meta
 	plannerOpts, err := collectionPlannerOptions(meta)
@@ -333,18 +371,8 @@ func waitForPendingTextBackfillIfNeeded(ctx context.Context, read *NativeJSONRea
 	if indexName != "" && pending.indexName != indexName {
 		return false, nil
 	}
-	done := pending.done
 	if closeErr := read.Close(); closeErr != nil {
 		return true, closeErr
 	}
-	if ctx == nil {
-		<-done
-		return true, nil
-	}
-	select {
-	case <-done:
-		return true, nil
-	case <-ctx.Done():
-		return true, ctx.Err()
-	}
+	return true, pending.wait(ctx)
 }

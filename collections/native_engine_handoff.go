@@ -135,6 +135,7 @@ func prepareNativeEngineHandoffWithCatalog(latest *nativeEngineVersion, built []
 			return next, err
 		}
 		pendingCount := c.pending.Len()
+		materializedPendingText := false
 		for i := start; i < end; i++ {
 			result := &built[i]
 			current, ok := c.domains.Get(result.name)
@@ -144,6 +145,9 @@ func prepareNativeEngineHandoffWithCatalog(latest *nativeEngineVersion, built []
 			if current.interpretation != result.interpretation &&
 				(current.interpretation < result.interpretation || current.baseRoot != 0 || current.catalogRoot != result.oldCatalogRoot) {
 				continue // a removed/recreated declaration is not this captured lineage
+			}
+			if idxName, v2, ok := nativeTextDomain(result.name); ok && v2 && c.pendingTextBackfill != nil && idxName == c.pendingTextBackfill.indexName {
+				materializedPendingText = true
 			}
 			domain, scratch, e := prepareNativeDomainHandoff(current, result, admit)
 			if domain != nil {
@@ -224,17 +228,8 @@ func prepareNativeEngineHandoffWithCatalog(latest *nativeEngineVersion, built []
 		if e != nil {
 			return next, e
 		}
-		if c.pendingTextBackfill != nil {
-			materializedPendingText := false
-			for j := start; j < end; j++ {
-				if idxName, v2, ok := nativeTextDomain(built[j].name); ok && v2 && idxName == c.pendingTextBackfill.indexName {
-					materializedPendingText = true
-					break
-				}
-			}
-			if !materializedPendingText {
-				successor.pendingTextBackfill = c.pendingTextBackfill
-			}
+		if c.pendingTextBackfill != nil && !materializedPendingText {
+			successor.pendingTextBackfill = c.pendingTextBackfill
 		}
 		p.schema, p.domains, p.pendingDomains = nil, nil, nil
 		p.ownedCollections = append(p.ownedCollections, successor)

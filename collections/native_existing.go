@@ -924,10 +924,8 @@ func (c *Collection) openNativeReadViewContext(ctx context.Context) (*Collection
 			if closeErr := read.Close(); closeErr != nil {
 				return nil, closeErr
 			}
-			select {
-			case <-pending.done:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if err := pending.wait(ctx); err != nil {
+				return nil, err
 			}
 			continue
 		}

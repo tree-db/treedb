@@ -1039,9 +1039,9 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		return nil, nil
 	}
 	if read.collection.pendingTextBackfill != nil {
-		done := read.collection.pendingTextBackfill.done
+		pending := read.collection.pendingTextBackfill
 		_ = read.Close()
-		return nil, errNativePendingTextBackfill{done: done}
+		return nil, errNativePendingTextBackfill{pending: pending}
 	}
 	schema := read.collection.schema
 	meta := *schema.meta
@@ -2616,7 +2616,9 @@ func (m *NativeJSONManager) insertBulkBatch(name string, ids, documents [][]byte
 		retry, capacityRetry, err := m.insertBulkBatchOnce(coord, name, ids, documents, allowBulkPreimage)
 		var waitErr errNativePendingTextBackfill
 		if errors.As(err, &waitErr) {
-			<-waitErr.done
+			if waitFail := waitErr.pending.wait(nil); waitFail != nil {
+				return waitFail
+			}
 			continue
 		}
 		if capacityRetry && !capacityRetried {

@@ -130,7 +130,9 @@ func (m *NativeJSONManager) begin(name string, additional []string, prepared, po
 		if err != nil {
 			var waitErr errNativePendingTextBackfill
 			if !prepared && errors.As(err, &waitErr) {
-				<-waitErr.done
+				if waitFail := waitErr.pending.wait(nil); waitFail != nil {
+					return nil, waitFail
+				}
 				continue
 			}
 			return nil, err
@@ -240,7 +242,7 @@ func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared
 			return nil, tree.ErrKeyNotFound
 		}
 		if c.pendingTextBackfill != nil {
-			return nil, errNativePendingTextBackfill{done: c.pendingTextBackfill.done}
+			return nil, errNativePendingTextBackfill{pending: c.pendingTextBackfill}
 		}
 		if err = nativeTypedProfilePtr(m.db, c.schema.meta); err != nil {
 			return nil, err

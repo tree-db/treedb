@@ -62,7 +62,9 @@ func (m *NativeJSONManager) insertPreparedTrusted(name string, expectedIncarnati
 		tx, err := m.beginPreparedPooled(name)
 		var waitErr errNativePendingTextBackfill
 		if errors.As(err, &waitErr) {
-			<-waitErr.done
+			if waitFail := waitErr.pending.wait(nil); waitFail != nil {
+				return false, false, waitFail
+			}
 			continue
 		}
 		return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, trustedBSON)

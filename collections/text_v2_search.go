@@ -152,24 +152,28 @@ type textV2NormBlockMinSummary struct {
 }
 
 type textV2SearchBlockCache struct {
-	normBlocks     map[uint64]textV2SearchNormBlock
-	normBlockMins  map[uint64]textV2NormBlockMinSummary
-	normBlockPool  []textV2SearchNormBlock
-	normRawScratch []byte
-	normReaderInit bool
-	normReader     *backenddb.SnapshotRootReader
-	docMapBlocks   map[uint64]textV2SearchDocMapBlock
+	normBlocks       map[uint64]textV2SearchNormBlock
+	normBlockMins    map[uint64]textV2NormBlockMinSummary
+	normBlockPool    []textV2SearchNormBlock
+	normRawScratch   []byte
+	normReaderInit   bool
+	normReader       *backenddb.SnapshotRootReader
+	docMapBlocks     map[uint64]textV2SearchDocMapBlock
+	docMapBlockPool  []textV2SearchDocMapBlock
+	docMapRawScratch []byte
 	// Immutable for this query. Nil/all retain complete blocks, including
 	// historical entries; strict filters retain only their selected ordinals.
 	allowed *textV2SearchOrdinalAllowSet
 	// Optional hard cap on retained sidecar blocks per map during monotonic
 	// streaming scans (0 = unbounded).
-	maxBlocks       int
-	disableNormPool bool
+	maxBlocks int
 }
 
 func (cache *textV2SearchBlockCache) recycleNormBlock(block textV2SearchNormBlock) {
-	if cache == nil || cache.disableNormPool || len(cache.normBlockPool) >= 4 {
+	if cache == nil || len(cache.normBlockPool) >= 4 {
+		return
+	}
+	if cache.maxBlocks > 0 && len(cache.normBlocks)+len(cache.normBlockPool) >= cache.maxBlocks {
 		return
 	}
 	if cap(block.Entries) == 0 && cap(block.FieldLengths) == 0 {
@@ -187,6 +191,31 @@ func (cache *textV2SearchBlockCache) borrowNormBlock() textV2SearchNormBlock {
 	n := len(cache.normBlockPool) - 1
 	b := cache.normBlockPool[n]
 	cache.normBlockPool = cache.normBlockPool[:n]
+	return b
+}
+
+func (cache *textV2SearchBlockCache) recycleDocMapBlock(block textV2SearchDocMapBlock) {
+	if cache == nil || len(cache.docMapBlockPool) >= 4 {
+		return
+	}
+	if cache.maxBlocks > 0 && len(cache.docMapBlocks)+len(cache.docMapBlockPool) >= cache.maxBlocks {
+		return
+	}
+	if cap(block.Entries) == 0 && cap(block.idArena) == 0 {
+		return
+	}
+	block.Entries = block.Entries[:0]
+	block.idArena = block.idArena[:0]
+	cache.docMapBlockPool = append(cache.docMapBlockPool, block)
+}
+
+func (cache *textV2SearchBlockCache) borrowDocMapBlock() textV2SearchDocMapBlock {
+	if cache == nil || len(cache.docMapBlockPool) == 0 {
+		return textV2SearchDocMapBlock{}
+	}
+	n := len(cache.docMapBlockPool) - 1
+	b := cache.docMapBlockPool[n]
+	cache.docMapBlockPool = cache.docMapBlockPool[:n]
 	return b
 }
 
@@ -208,6 +237,7 @@ func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
 	for blockStart, block := range cache.docMapBlocks {
 		if block.BlockSize > 0 && blockStart <= math.MaxUint64-uint64(block.BlockSize) && blockStart+uint64(block.BlockSize) <= ordinal {
 			delete(cache.docMapBlocks, blockStart)
+			cache.recycleDocMapBlock(block)
 		}
 	}
 }
@@ -257,6 +287,7 @@ type textV2SearchDocMapBlock struct {
 	BlockStart uint64
 	BlockSize  uint32
 	Entries    []textV2SearchDocMapEntry
+	idArena    []byte
 }
 
 type textV2SearchDocMapEntry struct {
@@ -3395,6 +3426,10 @@ func decodeTextV2SearchDocMapBlock(raw []byte) (textV2SearchDocMapBlock, error) 
 }
 
 func decodeTextV2SearchDocMapBlockSelected(raw []byte, allowed *textV2SearchOrdinalAllowSet) (textV2SearchDocMapBlock, error) {
+	return decodeTextV2SearchDocMapBlockSelectedInto(textV2SearchDocMapBlock{}, raw, allowed)
+}
+
+func decodeTextV2SearchDocMapBlockSelectedInto(reuse textV2SearchDocMapBlock, raw []byte, allowed *textV2SearchOrdinalAllowSet) (textV2SearchDocMapBlock, error) {
 	cur, err := textV2ValueCursor(raw, textV2DocMapValueVersion, "docmap block")
 	if err != nil {
 		return textV2SearchDocMapBlock{}, err
@@ -3422,7 +3457,15 @@ func decodeTextV2SearchDocMapBlockSelected(raw []byte, allowed *textV2SearchOrdi
 		return textV2SearchDocMapBlock{}, errMalformedTextStorage("text-v2 docmap block too large")
 	}
 	selection, retained := newTextV2SearchBlockSelection(allowed, blockStart, blockSize, entryCount)
-	block := textV2SearchDocMapBlock{BlockStart: blockStart, BlockSize: blockSize, Entries: make([]textV2SearchDocMapEntry, 0, retained)}
+	entries := reuse.Entries[:0]
+	if cap(entries) < retained {
+		entries = make([]textV2SearchDocMapEntry, 0, retained)
+	}
+	idArena := reuse.idArena[:0]
+	if retained > 0 && cap(idArena) < len(raw) {
+		idArena = make([]byte, 0, len(raw))
+	}
+	block := textV2SearchDocMapBlock{BlockStart: blockStart, BlockSize: blockSize, Entries: entries, idArena: idArena}
 	var prev uint64
 	for i := uint64(0); i < entryCount; i++ {
 		ordinal, err := cur.readUvarint()
@@ -3449,7 +3492,10 @@ func decodeTextV2SearchDocMapBlockSelected(raw []byte, allowed *textV2SearchOrdi
 			return textV2SearchDocMapBlock{}, errMalformedTextStorage("text-v2 docmap entry[%d] missing document id", i)
 		}
 		if selection.keep(ordinal) {
-			block.Entries = append(block.Entries, textV2SearchDocMapEntry{Ordinal: ordinal, Generation: generation, Flags: flags, DocumentID: documentID})
+			idStart := len(block.idArena)
+			block.idArena = append(block.idArena, documentID...)
+			ownedID := block.idArena[idStart:len(block.idArena):len(block.idArena)]
+			block.Entries = append(block.Entries, textV2SearchDocMapEntry{Ordinal: ordinal, Generation: generation, Flags: flags, DocumentID: ownedID})
 		}
 		prev = ordinal
 	}
@@ -3478,9 +3524,6 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	if ok {
 		return block, true, nil
 	}
-	if catalog != nil && catalog.nativeText != nil {
-		cache.disableNormPool = true
-	}
 	// Evict before decoding on cache miss so at most maxBlocks (4) live blocks
 	// ever coexist (maxBlocks-1 cached + 1 in-flight decode).
 	if cache.maxBlocks > 0 && len(cache.normBlocks) >= cache.maxBlocks {
@@ -3506,16 +3549,19 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	if catalog != nil && catalog.nativeText != nil {
 		var found bool
 		var err error
-		decoded, found, err = catalog.nativeText.normBlockSelected(ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
+		reuse := cache.borrowNormBlock()
+		decoded, found, err = catalog.nativeText.normBlockSelectedInto(reuse, ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
 		// A codec error follows a successful lookup; lookup/admission errors
 		// precede this counter, exactly as on the owned fetch path.
 		if stats != nil && (err == nil || found) {
 			stats.TextNormLookups++
 		}
 		if err != nil {
+			cache.recycleNormBlock(reuse)
 			return textV2SearchNormBlock{}, false, err
 		}
 		if !found {
+			cache.recycleNormBlock(reuse)
 			return textV2SearchNormBlock{}, false, nil
 		}
 	} else {
@@ -3562,6 +3608,7 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		}
 	}
 	if decoded.BlockStart != blockStart || decoded.BlockSize != textV2DefaultNormBlockSize || decoded.FieldCount != uint32(len(ctx.fieldNames)) {
+		cache.recycleNormBlock(decoded)
 		return textV2SearchNormBlock{}, false, errMalformedTextStorage("text-v2 norm block key/value mismatch")
 	}
 	// The decoder still validates the complete consumed record. Validate every
@@ -3805,20 +3852,56 @@ func (cache *textV2SearchBlockCache) docMapBlockAtOptional(snap *backenddb.Snaps
 	// Evict before decoding on cache miss so at most maxBlocks (4) live docmap
 	// blocks ever coexist.
 	if cache.maxBlocks > 0 && len(cache.docMapBlocks) >= cache.maxBlocks {
-		evictTextV2SmallestBlockKey(cache.docMapBlocks)
+		var oldest uint64
+		hasOldest := false
+		for k := range cache.docMapBlocks {
+			if !hasOldest || k < oldest {
+				oldest = k
+				hasOldest = true
+			}
+		}
+		if hasOldest {
+			evicted := cache.docMapBlocks[oldest]
+			delete(cache.docMapBlocks, oldest)
+			cache.recycleDocMapBlock(evicted)
+		}
 	}
-	raw, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, ctx.docMapRootName, encodeTextV2BlockKey(blockStart), nil)
-	if err != nil {
-		return textV2SearchDocMapBlock{}, false, err
-	}
-	if !found {
-		return textV2SearchDocMapBlock{}, false, nil
-	}
-	decoded, err := decodeTextV2SearchDocMapBlockSelected(raw, cache.allowed)
-	if err != nil {
-		return textV2SearchDocMapBlock{}, false, err
+	var blockKeyBuf [10]byte
+	blockKeyBuf[0] = textV2KeyVersion
+	blockKeyBuf[1] = textV2KeyKindBlock
+	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
+	var decoded textV2SearchDocMapBlock
+	if catalog != nil && catalog.nativeText != nil {
+		var found bool
+		var err error
+		reuse := cache.borrowDocMapBlock()
+		decoded, found, err = catalog.nativeText.docMapBlockSelectedInto(reuse, ctx.docMapRootName, blockKeyBuf[:], cache.allowed)
+		if err != nil {
+			cache.recycleDocMapBlock(reuse)
+			return textV2SearchDocMapBlock{}, false, err
+		}
+		if !found {
+			cache.recycleDocMapBlock(reuse)
+			return textV2SearchDocMapBlock{}, false, nil
+		}
+	} else {
+		raw, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, ctx.docMapRootName, blockKeyBuf[:], cache.docMapRawScratch[:0])
+		cache.docMapRawScratch = raw
+		if err != nil {
+			return textV2SearchDocMapBlock{}, false, err
+		}
+		if !found {
+			return textV2SearchDocMapBlock{}, false, nil
+		}
+		reuse := cache.borrowDocMapBlock()
+		decoded, err = decodeTextV2SearchDocMapBlockSelectedInto(reuse, raw, cache.allowed)
+		if err != nil {
+			cache.recycleDocMapBlock(reuse)
+			return textV2SearchDocMapBlock{}, false, err
+		}
 	}
 	if decoded.BlockStart != blockStart || decoded.BlockSize != textV2DefaultDocMapBlockSize {
+		cache.recycleDocMapBlock(decoded)
 		return textV2SearchDocMapBlock{}, false, errMalformedTextStorage("text-v2 docmap block key/value mismatch")
 	}
 	cache.docMapBlocks[blockStart] = decoded
@@ -3863,6 +3946,7 @@ func (cache *textV2SearchBlockCache) minDocumentIDInRange(snap *backenddb.Snapsh
 	if blockStart == 0 {
 		return nil, false, false, errMalformedTextStorage("text-v2 invalid docmap range start %d", first)
 	}
+	var minIDBuf []byte
 	for blockStart <= last {
 		block, found, err := cache.docMapBlockAtOptional(snap, catalog, ctx, blockStart)
 		if err != nil {
@@ -3891,7 +3975,8 @@ func (cache *textV2SearchBlockCache) minDocumentIDInRange(snap *backenddb.Snapsh
 				return nil, false, false, errMalformedTextStorage("text-v2 docmap entry outside status snapshot")
 			}
 			if !entry.tombstoned() && (minID == nil || bytes.Compare(entry.DocumentID, minID) < 0) {
-				minID = entry.DocumentID
+				minIDBuf = append(minIDBuf[:0], entry.DocumentID...)
+				minID = minIDBuf
 			}
 			expectedOrdinal++
 			idx++
@@ -3925,6 +4010,7 @@ func (cache *textV2SearchBlockCache) minDocumentIDInAllowedRange(snap *backenddb
 	if !ok {
 		return minimum, false, true, nil
 	}
+	var minIDBuf []byte
 	for _, ordinal := range allowSet.sorted[start:end] {
 		identity, found, err := cache.identityEntry(snap, catalog, ctx, ordinal)
 		if err != nil {
@@ -3937,6 +4023,10 @@ func (cache *textV2SearchBlockCache) minDocumentIDInAllowedRange(snap *backenddb
 			continue
 		}
 		if !hasLive || identity.compare(minimum) < 0 {
+			if identity.known == "" && len(identity.inverse) > 0 {
+				minIDBuf = append(minIDBuf[:0], identity.inverse...)
+				identity.inverse = minIDBuf
+			}
 			minimum = identity
 		}
 		hasLive = true

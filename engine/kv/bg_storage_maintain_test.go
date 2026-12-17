@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -1465,5 +1466,59 @@ func TestBgStorageMaintain_PartialBudgetYieldPreservesNoProgressStreakAcrossRota
 	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
 	if secondBackoff <= firstBackoff {
 		t.Fatalf("expected exponential backoff growth across consecutive unsuccessful rotations: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+}
+
+func TestBgStorageMaintain_JoinedBudgetYieldAndPersistenceErrorIsPreserved(t *testing.T) {
+	persistErr := errors.New("injected joined persistence failure")
+	joined := errors.Join(testBgBudgetYieldErr{}, persistErr)
+	if isStorageMaintenanceBudgetYieldError(joined) {
+		t.Fatal("expected joined budget yield + persistence error not to be classified as pure budget yield")
+	}
+	if !isStorageMaintenanceBudgetYieldError(errors.Join(testBgBudgetYieldErr{}, testBgBudgetYieldErr{})) {
+		t.Fatal("expected joined pure budget yields to remain classified as budget yield")
+	}
+
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	unreg1 := db.backend.RegisterStorageMaintenanceCoordinatorHook("joined-yield-err", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{StructuralDebt: true}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return false, joined
+		},
+	})
+	defer unreg1()
+
+	// Even if a second hook would do work, the coordinator must stop and
+	// preserve the joined persistence error rather than treating it as a yield.
+	unreg2 := db.backend.RegisterStorageMaintenanceCoordinatorHook("later-hook", treedbdb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return true, nil
+		},
+	})
+	defer unreg2()
+
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	_, runErr := w.runOnceMode(context.Background(), db, true)
+	if !errors.Is(runErr, persistErr) {
+		t.Fatalf("expected runOnceMode to propagate joined persistence error, got %v", runErr)
 	}
 }

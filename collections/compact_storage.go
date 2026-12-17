@@ -1051,28 +1051,28 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	}
 	// If eligible segments were retained only by the previous durable fallback
 	// root, advance the DB-global durable fallback once outside the per-collection
-	// deadline loop and run one bounded retry pass to reclaim them.
+	// deadline loop and directly retry the recorded fallback-blocked collection
+	// under a bounded deadline without perturbing the round-robin cursor.
 	if fallbackCol != nil && (ctx == nil || ctx.Err() == nil) {
 		if advErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx); advErr != nil {
 			if !isBenignCollectionAutoMaintainError(advErr) {
 				return didWork, advErr
 			}
 		} else {
-			retryDeleted, _, _, retryYieldContinue, _, retryErr := m.autoMaintainColumnAssetGCPassDetailed(
-				ctx,
-				metas,
-				gcPassStart,
-				gcPassBudget,
-				defaultAutoMaintainColumnAssetGCMaxDuration,
-				rootpublication.StableRelativeNamespaceSupported(),
-			)
-			if retryDeleted > 0 {
-				didWork = true
+			retryCtx, retryCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+			retryStats, retryErr := fallbackCol.ColumnAssetGC(retryCtx, ColumnAssetGCOptions{
+				MaxStalePlanRetries: 2,
+			})
+			if retryCancel != nil {
+				retryCancel()
 			}
-			if retryErr != nil && !isBenignCollectionAutoMaintainError(retryErr) {
+			if retryStats.SegmentsDeleted > 0 {
+				didWork = true
+				m.autoMaintainColumnAssetGCNoProgress.Store(0)
+			}
+			if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
 				return didWork, retryErr
 			}
-			gcYieldContinue = retryYieldContinue
 		}
 	}
 	if !didWork && gcYieldContinue {

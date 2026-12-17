@@ -2545,3 +2545,91 @@ func TestBgStorageMaintain_SingleCollectionTimeoutDoesNotBypassBackoff(t *testin
 		t.Fatal("expected continueRotation=false after full unsuccessful rotation over 1 candidate so outer worker applies normal backoff")
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorAdvancesFallbackUnderExhaustedBudget(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	// Collection 1 has fallback-pinned superseded segments (no manual fallback advance).
+	colFB := createBgMaintainColumnAssetCollection(t, mgr, "aa_fallback")
+	for batchIdx := 0; batchIdx < 3; batchIdx++ {
+		ids := make([][]byte, 8)
+		docs := make([][]byte, 8)
+		for i := range ids {
+			idx := batchIdx*8 + i
+			ids[i] = []byte(fmt.Sprintf("aa_fallback-doc-%03d", idx))
+			raw, err := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(idx + 1),
+				"body": fmt.Sprintf("payload-%03d", idx),
+			})
+			if err != nil {
+				t.Fatalf("marshal doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		if _, err := colFB.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", batchIdx, err)
+		}
+	}
+	if _, err := colFB.DeleteBatch([][]byte{[]byte("aa_fallback-doc-000")}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	mergeStats, err := colFB.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+	})
+	if err != nil || !mergeStats.Compacted {
+		t.Fatalf("ColumnStoreCompact: stats=%+v err=%v", mergeStats, err)
+	}
+
+	// Collection 2 is clean.
+	colClean := createBgMaintainColumnAssetCollection(t, mgr, "zz_clean")
+	cleanRaw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "clean",
+	})
+	if err != nil {
+		t.Fatalf("marshal clean doc: %v", err)
+	}
+	if _, err := colClean.Insert([]byte("zz_clean-doc-001"), cleanRaw); err != nil {
+		t.Fatalf("Insert clean: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Simulate an exhausted pass budget: pass 1 visits aa_fallback, advances
+	// the DB-global durable fallback, and directly retries aa_fallback so it
+	// reclaims immediately (acted=true) instead of scanning zz_clean and
+	// falling into no-progress backoff.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !acted {
+		t.Fatal("expected coordinator to advance fallback and reclaim aa_fallback even under exhausted pass budget")
+	}
+	afterDry, err := colFB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run after coordinator: %v", err)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 remaining reclaimable segments on aa_fallback, got %d", afterDry.SegmentsEligible)
+	}
+}

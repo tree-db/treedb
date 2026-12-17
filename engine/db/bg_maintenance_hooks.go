@@ -301,8 +301,33 @@ func (db *DB) RunStorageMaintenanceCoordinatorHooks(ctx context.Context) (bool, 
 }
 
 func isStorageMaintenanceBudgetYieldError(err error) bool {
-	var y interface{ StorageMaintenanceBudgetYield() bool }
-	return errors.As(err, &y) && y.StorageMaintenanceBudgetYield()
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isStorageMaintenanceBudgetYieldError(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if y, ok := err.(interface{ StorageMaintenanceBudgetYield() bool }); ok && y.StorageMaintenanceBudgetYield() {
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isStorageMaintenanceBudgetYieldError(wrapped)
+	}
+	return false
 }
 
 // RegisterStorageMaintenanceHook registers a higher-layer debt-gated storage

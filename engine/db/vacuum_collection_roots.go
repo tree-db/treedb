@@ -608,22 +608,38 @@ type vacuumSharedCollectionRootEntry struct {
 	refCount   int
 }
 
+type vacuumSharedPageNode struct {
+	sourceKey    vacuumSharedCollectionRootKey
+	hasSourceKey bool
+	destPageID   uint64
+	children     []uint64
+	refCount     int
+}
+
+var errVacuumSubtreeNotAllLeafRefs = errors.New("vacuum: subtree is not all-leafref internal pages")
+
 // vacuumSharedCollectionRoots deduplicates cloned collection root subtrees in
 // newPager across the current collectionBasis, olderReplacement, deferred
 // cutovers, and primary proof roots within a single VacuumIndexOnline run.
 //
-// Each entry is keyed by immutable (sourcePager, sourceRootID) for non-primary
-// roots (!primaryarena.IsPage(sourceRootID)). Its destination pages are
-// allocated directly from baseAlloc (never through a caller's per-root
-// recordingAllocator) and are freed back to baseAlloc (or deferred via
-// sharedBase.release when primary rebuild is active) only when refCount drops
-// to zero.
+// For non-DAG roots (such as pure-pager bulk-repacked roots), entries are keyed
+// at the root level in bySource/byDest. For outer-leaf-log (all-leafref)
+// internal-page trees, individual internal pages are shared in a refcounted
+// DAG (dagBySource/dagByDest) keyed by immutable (sourcePager, sourcePageID):
+// every parent node holds 1 ref on each child destPageID, and every live root
+// (collectionBasis or olderReplacement) holds 1 ref on its root destPageID.
+// Destination pages are allocated directly from baseAlloc (never through a
+// caller's per-root recordingAllocator) and are freed back to baseAlloc (or
+// deferred via sharedBase.release when primary rebuild is active) only when
+// refCount drops to zero.
 type vacuumSharedCollectionRoots struct {
-	baseAlloc  vacuumCollectionAllocator
-	sharedBase *vacuumSharedBase
-	buildOpts  bulk.BuildOptions
-	bySource   map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
-	byDest     map[uint64]*vacuumSharedCollectionRootEntry
+	baseAlloc   vacuumCollectionAllocator
+	sharedBase  *vacuumSharedBase
+	buildOpts   bulk.BuildOptions
+	bySource    map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
+	byDest      map[uint64]*vacuumSharedCollectionRootEntry
+	dagBySource map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode
+	dagByDest   map[uint64]*vacuumSharedPageNode
 }
 
 func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedBase *vacuumSharedBase, buildOpts bulk.BuildOptions) *vacuumSharedCollectionRoots {
@@ -631,39 +647,67 @@ func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedB
 		return nil
 	}
 	return &vacuumSharedCollectionRoots{
-		baseAlloc:  baseAlloc,
-		sharedBase: sharedBase,
-		buildOpts:  buildOpts,
-		bySource:   make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
-		byDest:     make(map[uint64]*vacuumSharedCollectionRootEntry),
+		baseAlloc:   baseAlloc,
+		sharedBase:  sharedBase,
+		buildOpts:   buildOpts,
+		bySource:    make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
+		byDest:      make(map[uint64]*vacuumSharedCollectionRootEntry),
+		dagBySource: make(map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode),
+		dagByDest:   make(map[uint64]*vacuumSharedPageNode),
 	}
 }
 
-func (s *vacuumSharedCollectionRoots) has(sourcePager *pager.Pager, sourceRootID uint64) bool {
-	if s == nil || sourcePager == nil || sourceRootID == 0 || primaryarena.IsPage(sourceRootID) {
-		return false
+func (s *vacuumSharedCollectionRoots) lookupDest(sourcePager *pager.Pager, sourcePageID uint64) (uint64, bool) {
+	if s == nil || sourcePager == nil || sourcePageID == 0 || primaryarena.IsPage(sourcePageID) {
+		return 0, false
 	}
-	entry := s.bySource[vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourceRootID}]
-	return entry != nil && entry.refCount > 0
+	key := vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourcePageID}
+	if entry := s.bySource[key]; entry != nil && entry.refCount > 0 {
+		return entry.destRootID, true
+	}
+	if n := s.dagBySource[key]; n != nil && n.refCount > 0 {
+		return n.destPageID, true
+	}
+	return 0, false
+}
+
+func (s *vacuumSharedCollectionRoots) has(sourcePager *pager.Pager, sourceRootID uint64) bool {
+	_, ok := s.lookupDest(sourcePager, sourceRootID)
+	return ok
 }
 
 func (s *vacuumSharedCollectionRoots) containsDest(destRootID uint64) bool {
 	if s == nil || destRootID == 0 {
 		return false
 	}
-	entry := s.byDest[destRootID]
-	return entry != nil && entry.refCount > 0
+	if entry := s.byDest[destRootID]; entry != nil && entry.refCount > 0 {
+		return true
+	}
+	if n := s.dagByDest[destRootID]; n != nil && n.refCount > 0 {
+		return true
+	}
+	return false
+}
+
+func (s *vacuumSharedCollectionRoots) isDAGDest(destPageID uint64) bool {
+	if s == nil || destPageID == 0 {
+		return false
+	}
+	n := s.dagByDest[destPageID]
+	return n != nil && n.refCount > 0
 }
 
 func (s *vacuumSharedCollectionRoots) refCount(destRootID uint64) int {
 	if s == nil || destRootID == 0 {
 		return 0
 	}
-	entry := s.byDest[destRootID]
-	if entry == nil {
-		return 0
+	if entry := s.byDest[destRootID]; entry != nil {
+		return entry.refCount
 	}
-	return entry.refCount
+	if n := s.dagByDest[destRootID]; n != nil {
+		return n.refCount
+	}
+	return 0
 }
 
 func (s *vacuumSharedCollectionRoots) acquire(
@@ -700,24 +744,349 @@ func (s *vacuumSharedCollectionRoots) acquire(
 	return destID, ownedPages, uint64(len(ownedPages)), true, nil
 }
 
+type vacuumSubtreeCloneCtx struct {
+	shared          *vacuumSharedCollectionRoots
+	sourcePager     *pager.Pager
+	newPager        *pager.Pager
+	visitSourcePage func(uint64)
+	inProgress      map[uint64]struct{}
+	newlyAllocated  uint64
+}
+
+type vacuumWrittenInternalPage struct {
+	pid      uint64
+	children []uint64
+}
+
+func extractInternalChildPageIDs(pageData []byte) ([]uint64, error) {
+	n := node.NewNodeView(pageData)
+	count := n.Count()
+	var children []uint64
+	for i := uint16(0); i < count; i++ {
+		_, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return nil, err
+		}
+		if childRef.Kind == page.ChildRefPage {
+			children = append(children, childRef.Page)
+		}
+	}
+	return children, nil
+}
+
+// acquireSubtree clones an all-leafref (IndexOuterLeavesInValueLog) internal
+// B+Tree into newPager while reusing any unchanged internal subtrees already
+// present in s.dagBySource for the same sourcePager. If sourceRootID is not an
+// all-leafref internal tree (for example, a pure-pager or mixed tree), it rolls
+// back any temporary allocations and returns handled=false, err=nil so the
+// caller can fall back cleanly.
+func (s *vacuumSharedCollectionRoots) acquireSubtree(
+	sourcePager *pager.Pager,
+	sourceRootID uint64,
+	newPager *pager.Pager,
+	buildOpts bulk.BuildOptions,
+	visitSourcePage func(uint64),
+) (destRootID uint64, newlyAllocated uint64, handled bool, err error) {
+	if s == nil || sourcePager == nil || newPager == nil || sourceRootID == 0 || primaryarena.IsPage(sourceRootID) || buildOpts != s.buildOpts {
+		return 0, 0, false, nil
+	}
+	key := vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourceRootID}
+	if existing := s.dagBySource[key]; existing != nil && existing.refCount > 0 {
+		existing.refCount++
+		return existing.destPageID, 0, true, nil
+	}
+	if entry := s.bySource[key]; entry != nil && entry.refCount > 0 {
+		// Already cached as a non-DAG root (e.g. pure-pager bulk repack).
+		return 0, 0, false, nil
+	}
+
+	c := &vacuumSubtreeCloneCtx{
+		shared:          s,
+		sourcePager:     sourcePager,
+		newPager:        newPager,
+		visitSourcePage: visitSourcePage,
+		inProgress:      make(map[uint64]struct{}, 8),
+	}
+	pages, hasLeafRef, rootOpts, cloneErr := c.cloneSubtreeSplit(sourceRootID)
+	if cloneErr != nil {
+		if errors.Is(cloneErr, errVacuumSubtreeNotAllLeafRefs) {
+			return 0, 0, false, nil
+		}
+		return 0, 0, true, cloneErr
+	}
+	if !hasLeafRef || len(pages) == 0 {
+		var ids []uint64
+		for _, p := range pages {
+			ids = append(ids, p.ref.Page)
+		}
+		return 0, 0, false, s.releaseRoots(ids)
+	}
+	if len(pages) == 1 {
+		return pages[0].ref.Page, c.newlyAllocated, true, nil
+	}
+
+	var allocIDs []uint64
+	var written []vacuumWrittenInternalPage
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := s.baseAlloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		allocIDs = append(allocIDs, pid)
+		return pid, make([]byte, page.PageSize), nil
+	}
+	writePage := func(pid uint64, data []byte) error {
+		children, err := extractInternalChildPageIDs(data)
+		if err != nil {
+			return err
+		}
+		if err := newPager.Write(pid, data); err != nil {
+			return err
+		}
+		written = append(written, vacuumWrittenInternalPage{pid: pid, children: children})
+		return nil
+	}
+	newRoot, wrapErr := wrapSplitInternalRoot(pages, rootOpts, sourceRootID, allocPage, writePage)
+	if wrapErr != nil {
+		var childIDs []uint64
+		for _, p := range pages {
+			childIDs = append(childIDs, p.ref.Page)
+		}
+		return 0, 0, true, errors.Join(wrapErr, s.freePages(allocIDs), s.releaseRoots(childIDs))
+	}
+	for _, wp := range written {
+		s.dagByDest[wp.pid] = &vacuumSharedPageNode{
+			destPageID: wp.pid,
+			children:   wp.children,
+			refCount:   1,
+		}
+	}
+	c.newlyAllocated += uint64(len(written))
+	return newRoot, c.newlyAllocated, true, nil
+}
+
+func (c *vacuumSubtreeCloneCtx) cloneSubtreeSplit(oldID uint64) ([]internalRewriteEntry, bool, node.BuilderOptions, error) {
+	key := vacuumSharedCollectionRootKey{sourcePager: c.sourcePager, sourceRootID: oldID}
+	if existing := c.shared.dagBySource[key]; existing != nil && existing.refCount > 0 {
+		existing.refCount++
+		return []internalRewriteEntry{{ref: page.PageChildRef(existing.destPageID)}}, true, node.BuilderOptions{}, nil
+	}
+	if _, active := c.inProgress[oldID]; active {
+		return nil, false, node.BuilderOptions{}, fmt.Errorf("vacuum: cycle detected at page %d", oldID)
+	}
+	c.inProgress[oldID] = struct{}{}
+	defer delete(c.inProgress, oldID)
+
+	data, err := c.sourcePager.Get(oldID)
+	if err != nil {
+		return nil, false, node.BuilderOptions{}, err
+	}
+	n := node.NewNode(data)
+	switch n.Type() {
+	case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
+		return nil, false, node.BuilderOptions{}, errVacuumSubtreeNotAllLeafRefs
+	case page.PageTypeInternal:
+	default:
+		return nil, false, node.BuilderOptions{}, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), oldID)
+	}
+
+	count := n.Count()
+	entries := make([]internalRewriteEntry, 0, int(count))
+	var acquiredChildren []uint64
+	hasLeafRef := false
+	rollback := func() error {
+		return c.shared.releaseRoots(acquiredChildren)
+	}
+	for i := uint16(0); i < count; i++ {
+		keyView, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(err, rollback())
+		}
+		keyCopy := append([]byte(nil), keyView...)
+		switch childRef.Kind {
+		case page.ChildRefLeafLog:
+			hasLeafRef = true
+			entries = append(entries, internalRewriteEntry{key: keyCopy, ref: childRef})
+		case page.ChildRefPage:
+			subPages, childHasLeafRef, _, subErr := c.cloneSubtreeSplit(childRef.Page)
+			if subErr != nil {
+				return nil, false, node.BuilderOptions{}, errors.Join(subErr, rollback())
+			}
+			if childHasLeafRef {
+				hasLeafRef = true
+			}
+			for j, sp := range subPages {
+				entryKey := keyCopy
+				if j > 0 {
+					entryKey = sp.key
+				}
+				entries = append(entries, internalRewriteEntry{key: entryKey, ref: sp.ref})
+				acquiredChildren = append(acquiredChildren, sp.ref.Page)
+			}
+		default:
+			return nil, false, node.BuilderOptions{}, errors.Join(fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, oldID), rollback())
+		}
+	}
+	if !hasLeafRef {
+		return nil, false, node.BuilderOptions{}, errors.Join(errVacuumSubtreeNotAllLeafRefs, rollback())
+	}
+
+	if c.visitSourcePage != nil {
+		c.visitSourcePage(oldID)
+	}
+
+	builderOpts := node.BuilderOptions{
+		InternalBaseDelta:         n.InternalBaseDeltaEnabled() && !n.InternalPrefixCompressedEnabled(),
+		InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+		InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
+	}
+	var reusableID uint64
+	var reusableBuf []byte
+	if len(entries) == int(count) {
+		newID, err := c.shared.baseAlloc.Alloc(oldID)
+		if err != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(err, rollback())
+		}
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
+		b.SetPageID(newID)
+		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+			return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
+		} else if ok {
+			b.SetInternalFenceBounds(low, high)
+		}
+		overflowed := false
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
+				if errors.Is(err, node.ErrNodeFull) {
+					overflowed = true
+					reusableID = newID
+					reusableBuf = buf
+					break
+				}
+				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
+			}
+		}
+		if !overflowed {
+			out := b.Finish()
+			if err := c.newPager.Write(newID, out.Data()); err != nil {
+				return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages([]uint64{newID}), rollback())
+			}
+			dagNode := &vacuumSharedPageNode{
+				sourceKey:    key,
+				hasSourceKey: true,
+				destPageID:   newID,
+				children:     acquiredChildren,
+				refCount:     1,
+			}
+			c.shared.dagByDest[newID] = dagNode
+			c.shared.dagBySource[key] = dagNode
+			c.newlyAllocated++
+			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, true, builderOpts, nil
+		}
+	}
+
+	var splitAllocIDs []uint64
+	if reusableID != 0 {
+		splitAllocIDs = append(splitAllocIDs, reusableID)
+	}
+	var written []vacuumWrittenInternalPage
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := c.shared.baseAlloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		splitAllocIDs = append(splitAllocIDs, pid)
+		return pid, make([]byte, page.PageSize), nil
+	}
+	writePage := func(pid uint64, pageData []byte) error {
+		children, err := extractInternalChildPageIDs(pageData)
+		if err != nil {
+			return err
+		}
+		if err := c.newPager.Write(pid, pageData); err != nil {
+			return err
+		}
+		written = append(written, vacuumWrittenInternalPage{pid: pid, children: children})
+		return nil
+	}
+	outPages, err := buildSplitInternalPages(entries, builderOpts, oldID, allocPage, writePage, reusableID, reusableBuf)
+	if err != nil {
+		return nil, false, node.BuilderOptions{}, errors.Join(err, c.shared.freePages(splitAllocIDs), rollback())
+	}
+	for _, wp := range written {
+		dagNode := &vacuumSharedPageNode{
+			destPageID: wp.pid,
+			children:   wp.children,
+			refCount:   1,
+		}
+		if len(outPages) == 1 && wp.pid == outPages[0].ref.Page {
+			dagNode.sourceKey = key
+			dagNode.hasSourceKey = true
+			c.shared.dagBySource[key] = dagNode
+		}
+		c.shared.dagByDest[wp.pid] = dagNode
+	}
+	c.newlyAllocated += uint64(len(written))
+	return outPages, true, builderOpts, nil
+}
+
+func (s *vacuumSharedCollectionRoots) releaseDAGDest(destPageID uint64) (bool, error) {
+	if s == nil || destPageID == 0 {
+		return false, nil
+	}
+	rootNode, ok := s.dagByDest[destPageID]
+	if !ok || rootNode == nil {
+		return false, nil
+	}
+	if rootNode.refCount <= 0 {
+		return true, fmt.Errorf("vacuum: double-release of shared collection page %d", destPageID)
+	}
+	var toFree []uint64
+	stack := []*vacuumSharedPageNode{rootNode}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n.refCount <= 0 {
+			return true, fmt.Errorf("vacuum: double-release of shared collection page %d", n.destPageID)
+		}
+		n.refCount--
+		if n.refCount > 0 {
+			continue
+		}
+		delete(s.dagByDest, n.destPageID)
+		if n.hasSourceKey {
+			if cur := s.dagBySource[n.sourceKey]; cur == n {
+				delete(s.dagBySource, n.sourceKey)
+			}
+		}
+		toFree = append(toFree, n.destPageID)
+		for _, childID := range n.children {
+			if child := s.dagByDest[childID]; child != nil {
+				stack = append(stack, child)
+			}
+		}
+	}
+	return true, s.freePages(toFree)
+}
+
 func (s *vacuumSharedCollectionRoots) releaseDest(destRootID uint64) (bool, error) {
 	if s == nil || destRootID == 0 {
 		return false, nil
 	}
-	entry, ok := s.byDest[destRootID]
-	if !ok || entry == nil {
-		return false, nil
+	if entry, ok := s.byDest[destRootID]; ok && entry != nil {
+		if entry.refCount <= 0 {
+			return true, fmt.Errorf("vacuum: double-release of shared collection root %d", destRootID)
+		}
+		entry.refCount--
+		if entry.refCount > 0 {
+			return true, nil
+		}
+		delete(s.byDest, destRootID)
+		delete(s.bySource, entry.key)
+		return true, s.freePages(entry.pages)
 	}
-	if entry.refCount <= 0 {
-		return true, fmt.Errorf("vacuum: double-release of shared collection root %d", destRootID)
-	}
-	entry.refCount--
-	if entry.refCount > 0 {
-		return true, nil
-	}
-	delete(s.byDest, destRootID)
-	delete(s.bySource, entry.key)
-	return true, s.freePages(entry.pages)
+	return s.releaseDAGDest(destRootID)
 }
 
 func (s *vacuumSharedCollectionRoots) releaseRoots(destRootIDs []uint64) error {
@@ -733,18 +1102,92 @@ func (s *vacuumSharedCollectionRoots) releaseRoots(destRootIDs []uint64) error {
 	return errors.Join(errs...)
 }
 
+// countRetiredDAGPagesBounded counts destination pages reachable from a
+// DAG-managed destRootID that would be freed (refCount 1 -> 0) when destRootID
+// is released, stopping early at any node already pinned by another holder
+// (refCount > 1), any node retained by the successor (present in retained), or
+// when count exceeds maxPages.
+func (s *vacuumSharedCollectionRoots) countRetiredDAGPagesBounded(destRootID uint64, retained map[uint64]struct{}, maxPages uint64) (uint64, bool) {
+	if s == nil || destRootID == 0 {
+		return 0, false
+	}
+	rootNode := s.dagByDest[destRootID]
+	if rootNode == nil || rootNode.refCount > 1 {
+		return 0, false
+	}
+	if _, ok := retained[destRootID]; ok {
+		return 0, false
+	}
+	var count uint64
+	seen := make(map[uint64]struct{})
+	stack := []*vacuumSharedPageNode{rootNode}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n == nil || n.refCount > 1 {
+			continue
+		}
+		if _, ok := retained[n.destPageID]; ok {
+			continue
+		}
+		if _, dup := seen[n.destPageID]; dup {
+			continue
+		}
+		seen[n.destPageID] = struct{}{}
+		count++
+		if count > maxPages {
+			return count, true
+		}
+		for _, childID := range n.children {
+			if child := s.dagByDest[childID]; child != nil {
+				stack = append(stack, child)
+			}
+		}
+	}
+	return count, false
+}
+
 // exclusivePages returns destination pages belonging to destRootIDs whose
 // refCount is 1 (owned exclusively by the caller, such as olderReplacement at
-// final cutover).
+// final cutover). For DAG-managed roots, traversal stops at any shared node
+// (refCount > 1), running in O(diff_pages) time.
 func (s *vacuumSharedCollectionRoots) exclusivePages(destRootIDs []uint64) []uint64 {
 	if s == nil || len(destRootIDs) == 0 {
 		return nil
 	}
 	var out []uint64
+	var seenDAG map[uint64]struct{}
 	for _, id := range destRootIDs {
-		entry := s.byDest[id]
-		if entry != nil && entry.refCount == 1 {
-			out = append(out, entry.pages...)
+		if entry := s.byDest[id]; entry != nil {
+			if entry.refCount == 1 {
+				out = append(out, entry.pages...)
+			}
+			continue
+		}
+		rootNode := s.dagByDest[id]
+		if rootNode == nil || rootNode.refCount != 1 {
+			continue
+		}
+		if seenDAG == nil {
+			seenDAG = make(map[uint64]struct{})
+		}
+		stack := []*vacuumSharedPageNode{rootNode}
+		for len(stack) > 0 {
+			n := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if n == nil || n.refCount != 1 {
+				continue
+			}
+			if _, dup := seenDAG[n.destPageID]; dup {
+				continue
+			}
+			seenDAG[n.destPageID] = struct{}{}
+			out = append(out, n.destPageID)
+			for _, childID := range n.children {
+				if child := s.dagByDest[childID]; child != nil {
+					stack = append(stack, child)
+				}
+			}
 		}
 	}
 	return out
@@ -816,6 +1259,14 @@ func vacuumBuildCollectionBasisWithShared(ctx context.Context, old *collectionBa
 			return 0, nil, err
 		}
 		if shared != nil && !primaryarena.IsPage(sourceRootID) {
+			destRootID, newlyAlloc, usedSubtree, err := shared.acquireSubtree(snap.idx.pager, sourceRootID, newPager, buildOpts, visitSourcePage)
+			if err != nil {
+				return 0, nil, err
+			}
+			if usedSubtree {
+				newlyAllocatedPages += newlyAlloc
+				return destRootID, nil, nil
+			}
 			destRootID, pages, newlyAlloc, usedShared, err := shared.acquire(snap.idx.pager, sourceRootID, buildOpts, func(a vacuumCollectionAllocator) (uint64, error) {
 				return vacuumCopyCollectionRootWithOptionsAndObserver(snap.idx.pager, sourceRootID, a, newPager, buildOpts, visitSourcePage)
 			})

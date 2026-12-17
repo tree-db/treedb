@@ -125,6 +125,21 @@ func (m *NativeJSONManager) beginPreparedPooled(name string) (*NativeJSONTxn, er
 }
 
 func (m *NativeJSONManager) begin(name string, additional []string, prepared, pooled bool) (result *NativeJSONTxn, resultErr error) {
+	for {
+		tx, err := m.beginOnce(name, additional, prepared, pooled)
+		if err != nil {
+			var waitErr errNativePendingTextBackfill
+			if !prepared && errors.As(err, &waitErr) {
+				<-waitErr.done
+				continue
+			}
+			return nil, err
+		}
+		return tx, nil
+	}
+}
+
+func (m *NativeJSONManager) beginOnce(name string, additional []string, prepared, pooled bool) (result *NativeJSONTxn, resultErr error) {
 	if len(additional) >= commitlog.MaxCompositeMutationMembersV1 {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -223,6 +238,9 @@ func (m *NativeJSONManager) begin(name string, additional []string, prepared, po
 		c, ok := base.names.Get(nameKey)
 		if !ok {
 			return nil, tree.ErrKeyNotFound
+		}
+		if c.pendingTextBackfill != nil {
+			return nil, errNativePendingTextBackfill{done: c.pendingTextBackfill.done}
 		}
 		if err = nativeTypedProfilePtr(m.db, c.schema.meta); err != nil {
 			return nil, err

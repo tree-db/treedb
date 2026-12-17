@@ -1038,6 +1038,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		_ = read.Close()
 		return nil, nil
 	}
+	if read.collection.pendingTextBackfill != nil {
+		done := read.collection.pendingTextBackfill.done
+		_ = read.Close()
+		return nil, errNativePendingTextBackfill{done: done}
+	}
 	schema := read.collection.schema
 	meta := *schema.meta
 	incarnation := read.collection.incarnation
@@ -2609,6 +2614,11 @@ func (m *NativeJSONManager) insertBulkBatch(name string, ids, documents [][]byte
 	allowBulkPreimage := true
 	for attempt := 0; ; {
 		retry, capacityRetry, err := m.insertBulkBatchOnce(coord, name, ids, documents, allowBulkPreimage)
+		var waitErr errNativePendingTextBackfill
+		if errors.As(err, &waitErr) {
+			<-waitErr.done
+			continue
+		}
 		if capacityRetry && !capacityRetried {
 			if reliefErr := m.db.PrepareNativeProducer(); reliefErr != nil {
 				return errors.Join(err, reliefErr)
@@ -2638,6 +2648,10 @@ func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinat
 		var preErr error
 		pre, preErr = prepareNativeBulkInsertPreimage(m, name, ids, documents, false, false)
 		if preErr != nil {
+			var waitErr errNativePendingTextBackfill
+			if errors.As(preErr, &waitErr) {
+				return false, false, preErr
+			}
 			preErr = mutationNotAcceptedError(preErr)
 			return false, isRetryableBulkCapacityRefusal(preErr, nil), preErr
 		}

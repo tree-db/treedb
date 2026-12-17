@@ -58,8 +58,15 @@ func (m *NativeJSONManager) insertPrepared(name string, ids, documents [][]byte,
 }
 
 func (m *NativeJSONManager) insertPreparedTrusted(name string, expectedIncarnation uint64, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (bool, bool, error) {
-	tx, err := m.beginPreparedPooled(name)
-	return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	for {
+		tx, err := m.beginPreparedPooled(name)
+		var waitErr errNativePendingTextBackfill
+		if errors.As(err, &waitErr) {
+			<-waitErr.done
+			continue
+		}
+		return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	}
 }
 
 func finishNativeJSONInsert(tx *NativeJSONTxn, err error, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal) (recordStats, retry bool, resultErr error) {

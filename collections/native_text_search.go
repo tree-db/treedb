@@ -67,10 +67,20 @@ func (c *Collection) searchNativeTextAtCatalogContext(ctx context.Context, opts 
 		}()
 	}
 	if read == nil {
-		var err error
-		read, err = c.nativeJSON.Capture(c.name)
-		if err != nil {
-			return response, err
+		for {
+			var err error
+			read, err = c.nativeJSON.Capture(c.name)
+			if err != nil {
+				return response, err
+			}
+			waited, waitErr := waitForPendingTextBackfillIfNeeded(ctx, read, opts.IndexName)
+			if waitErr != nil {
+				return response, waitErr
+			}
+			if waited {
+				continue
+			}
+			break
 		}
 		defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
 	}
@@ -146,9 +156,21 @@ func (c *Collection) nativeTextStorageStatsContext(ctx context.Context, indexNam
 			return stats, err
 		}
 	}
-	read, err := c.nativeJSON.Capture(c.name)
-	if err != nil {
-		return stats, err
+	var read *NativeJSONRead
+	for {
+		var err error
+		read, err = c.nativeJSON.Capture(c.name)
+		if err != nil {
+			return stats, err
+		}
+		waited, waitErr := waitForPendingTextBackfillIfNeeded(ctx, read, indexName)
+		if waitErr != nil {
+			return stats, waitErr
+		}
+		if waited {
+			continue
+		}
+		break
 	}
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
 	def, ok := findTextIndex(read.meta.TextIndexes, indexName)
@@ -182,9 +204,21 @@ func (c *Collection) nativeTextIndexStatus(indexName string) (status TextIndexSt
 	if err := ValidateIndexName(indexName); err != nil {
 		return TextIndexStatus{}, err
 	}
-	read, err := c.nativeJSON.Capture(c.name)
-	if err != nil {
-		return TextIndexStatus{}, err
+	var read *NativeJSONRead
+	for {
+		var err error
+		read, err = c.nativeJSON.Capture(c.name)
+		if err != nil {
+			return TextIndexStatus{}, err
+		}
+		waited, waitErr := waitForPendingTextBackfillIfNeeded(context.Background(), read, indexName)
+		if waitErr != nil {
+			return TextIndexStatus{}, waitErr
+		}
+		if waited {
+			continue
+		}
+		break
 	}
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
 	def, ok := findTextIndex(read.meta.TextIndexes, indexName)

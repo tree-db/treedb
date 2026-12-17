@@ -2,14 +2,15 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"reflect"
-	"strings"
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -72,78 +73,87 @@ func decodeNativeIndexMutation(payload []byte) (commitlog.CatalogIndexMutationPa
 	return p, before, after, nil
 }
 
-func replayBuildTextIndexDomains(
+func replayBuildTextIndexDomainsInGroup(
+	db *backenddb.DB,
+	group *backenddb.RootPublicationBuildGroup,
+	system *batch.Batch,
 	snapshot *backenddb.Snapshot,
 	token backenddb.StateToken,
 	after CollectionMeta,
 	addedTextDefs []TextIndexDefinition,
-	noAdmission func(uint64) error,
-) ([]nativeJSONDomainChange, error) {
+) error {
 	if len(addedTextDefs) == 0 {
-		return nil, nil
+		return nil
 	}
 	primaryName := collectionPrimaryRootName(after.Name)
 	if _, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootOverlayKey(primaryName))); err == nil {
-		return nil, backenddb.ErrNativeSemanticUnsupported
+		return backenddb.ErrNativeSemanticUnsupported
 	} else if !errors.Is(err, tree.ErrKeyNotFound) {
-		return nil, err
+		return err
 	}
 	primaryRoot := uint64(0)
 	if encoded, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootKey(primaryName))); err == nil {
 		primaryRoot, err = decodeRootID(encoded)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	} else if !errors.Is(err, tree.ErrKeyNotFound) {
-		return nil, err
+		return err
 	}
-	roots := map[string]uint64{primaryName: primaryRoot}
 	opts, err := collectionPlannerOptions(after)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if normalizedDocumentFormat(after.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 		templateName := collectionTemplateRootName(after.Name)
 		if _, err = snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootOverlayKey(templateName))); err == nil {
-			return nil, backenddb.ErrNativeSemanticUnsupported
+			return backenddb.ErrNativeSemanticUnsupported
 		} else if !errors.Is(err, tree.ErrKeyNotFound) {
-			return nil, err
+			return err
 		}
 		templateRoot := uint64(0)
 		if encoded, err := snapshot.GetAtRoot(token.SystemRootPageID, []byte(systemCollectionRootKey(templateName))); err == nil {
 			templateRoot, err = decodeRootID(encoded)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		} else if !errors.Is(err, tree.ErrKeyNotFound) {
-			return nil, err
+			return err
 		}
-		roots[templateName] = templateRoot
 		opts.templateResolver = &templateV1SnapshotResolver{snap: snapshot, rootID: templateRoot}
 	}
-	catalog := newCollectionCatalog(after, roots)
-	var out []nativeJSONDomainChange
 	for _, def := range addedTextDefs {
-		part, err := func() ([]nativeJSONDomainChange, error) {
-			plan, err := buildCreateTextIndexBackfillPlan(snapshot, catalog, def, opts)
+		var primaryIter iterator.UnsafeIterator
+		if primaryRoot != 0 {
+			primaryIter, err = snapshot.IteratorAtRoot(primaryRoot, nil, nil)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			defer resetCollectionTables(plan.tables)
-			return nativeTextTables(plan.rootNames, plan.policies, plan.tables, noAdmission)
-		}()
-		if err != nil {
-			return nil, err
 		}
-		for i := range part {
-			if len(part[i].entries) == 0 {
-				continue
+		res, buildErr := buildTextV2PhysicalRootsInGroup(context.Background(), group, textV2ColdBackfillInput{
+			PrimaryIter:          primaryIter,
+			Meta:                 after,
+			Def:                  def,
+			PlannerOpts:          opts,
+			CheckInlineThreshold: db.HasValueLogAppender(),
+		})
+		if primaryIter != nil {
+			if closeErr := primaryIter.Close(); buildErr == nil && closeErr != nil {
+				buildErr = closeErr
 			}
-			part[i].name = strings.TrimPrefix(part[i].name, after.Name+"/")
-			out = append(out, part[i])
+		}
+		if buildErr != nil {
+			return buildErr
+		}
+		for i, fullRoot := range res.RootNames {
+			var value [8]byte
+			binary.BigEndian.PutUint64(value[:], res.RootIDs[i])
+			if err := system.Set([]byte(systemCollectionRootKey(fullRoot)), value[:]); err != nil {
+				return err
+			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // Startup rebuilds index domains from the exact preceding physical cut and
@@ -295,13 +305,6 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 			addedTextDefs = append(addedTextDefs, def)
 		}
 	}
-	if len(addedTextDefs) > 0 {
-		textDomains, err := replayBuildTextIndexDomains(snapshot, token, after, addedTextDefs, noAdmission)
-		if err != nil {
-			return err
-		}
-		domains = append(domains, textDomains...)
-	}
 	effects, err := nativeIndexCatalogEffects(before, after, metadata, p.Incarnation, counter, noAdmission)
 	if err != nil {
 		return err
@@ -372,21 +375,9 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 			}
 		}
 	}
-	for _, def := range addedTextDefs {
-		for _, fullRoot := range collectionTextRootNamesForDefinition(after.Name, def) {
-			rel := strings.TrimPrefix(fullRoot, after.Name+"/")
-			found := false
-			for _, d := range domains {
-				if d.name == rel {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if err = system.Set([]byte(systemCollectionRootKey(fullRoot)), make([]byte, 8)); err != nil {
-					return err
-				}
-			}
+	if len(addedTextDefs) > 0 {
+		if err = replayBuildTextIndexDomainsInGroup(db, group, system, snapshot, token, after, addedTextDefs); err != nil {
+			return err
 		}
 	}
 	if err = group.BuildNativeSystemDelta(system); err != nil {

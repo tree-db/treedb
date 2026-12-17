@@ -162,7 +162,7 @@ func prepareNativeEngineHandoffWithCatalog(latest *nativeEngineVersion, built []
 				return next, err
 			}
 			_, wasPending := p.pendingDomainBuilder.Get(result.name)
-			if domain.pending != nil || domain.captured != nil {
+			if domain.pending != nil || domain.captured != nil || domain.pendingTextBackfill != nil {
 				err = p.pendingDomainBuilder.Set(result.name, domain)
 				if !wasPending {
 					pendingCount++
@@ -223,6 +223,18 @@ func prepareNativeEngineHandoffWithCatalog(latest *nativeEngineVersion, built []
 		successor, e := newNativeCollectionState(id, c.documentGeneration, p.schema, p.domains, p.pendingDomains, admit)
 		if e != nil {
 			return next, e
+		}
+		if c.pendingTextBackfill != nil {
+			materializedPendingText := false
+			for j := start; j < end; j++ {
+				if idxName, v2, ok := nativeTextDomain(built[j].name); ok && v2 && idxName == c.pendingTextBackfill.indexName {
+					materializedPendingText = true
+					break
+				}
+			}
+			if !materializedPendingText {
+				successor.pendingTextBackfill = c.pendingTextBackfill
+			}
 		}
 		p.schema, p.domains, p.pendingDomains = nil, nil, nil
 		p.ownedCollections = append(p.ownedCollections, successor)

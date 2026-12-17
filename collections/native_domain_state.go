@@ -29,8 +29,9 @@ type nativeDomainState struct {
 	storagePolicy    backenddb.OrderedRootStoragePolicy
 	pending          *memtable.COWRoot
 	typed            *nativeTypedDelta
-	captured         *nativePendingSources
-	privateSource    *nativePendingSource // partial rollover edge; never published
+	captured            *nativePendingSources
+	pendingTextBackfill *nativePendingTextBackfill // transient in-memory CREATE TEXT INDEX coordinator; never persisted
+	privateSource       *nativePendingSource       // partial rollover edge; never published
 	refund           *cowbtree.OwnedMapRefund
 	finished         bool
 }

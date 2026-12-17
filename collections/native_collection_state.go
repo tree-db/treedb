@@ -31,6 +31,7 @@ type nativeCollectionState struct {
 	schema              *nativeSchemaState
 	domains             *cowbtree.OwnedMap[string, *nativeDomainState]
 	pending             *cowbtree.OwnedMap[string, *nativeDomainState]
+	pendingTextBackfill *nativePendingTextBackfill // transient in-memory CREATE TEXT INDEX coordinator; never persisted
 	refund              *cowbtree.OwnedMapRefund
 	attempted           bool
 	err                 error

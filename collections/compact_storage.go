@@ -1821,6 +1821,23 @@ func isBenignCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBenignCollectionAutoMaintainError(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
 	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) ||
 		errors.Is(err, ErrColumnAssetGCPlanStale) ||
 		errors.Is(err, ErrConcurrentMutation) ||

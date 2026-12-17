@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2137,5 +2138,64 @@ func TestBgStorageMaintain_ColumnAssetGCPropagatesJoinedPersistenceErrorOnDeadli
 	}
 	if budgetHit {
 		t.Fatalf("expected budgetHit=false when persistence error is joined with deadline, got err=%v", err)
+	}
+}
+
+func TestBgStorageMaintain_CoordinatorPreservesJoinedStalePlanAndSyncError(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	injectedSyncErr := errors.New("injected stale-plan dir sync failure")
+	if isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, injectedSyncErr)) {
+		t.Fatal("expected mixed stale-plan + sync error not to be classified as benign")
+	}
+	if !isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, ErrConcurrentMutation)) {
+		t.Fatal("expected joined all-benign errors to remain benign")
+	}
+
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_stalesync")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+	if seeded.SegmentsEligible < 2 {
+		t.Fatalf("expected at least 2 reclaimable segments, got %d", seeded.SegmentsEligible)
+	}
+
+	var unlinks atomic.Int32
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && unlinks.Add(1) == 1 {
+			// Advance the backend root after the first unlink so the next
+			// segment verification fails with ErrColumnAssetGCPlanStale,
+			// joining it with the injected directory sync failure.
+			if setErr := backend.Set([]byte("bg-gc-stale-trigger"), []byte("1")); setErr != nil {
+				t.Errorf("backend.Set trigger: %v", setErr)
+			} else if cpErr := backend.Checkpoint(); cpErr != nil {
+				t.Errorf("backend.Checkpoint trigger: %v", cpErr)
+			}
+		}
+		return removeErr
+	}, func(string) error {
+		return injectedSyncErr
+	})
+	defer restoreHooks()
+
+	_, err = backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if !errors.Is(err, ErrColumnAssetGCPlanStale) || !errors.Is(err, injectedSyncErr) {
+		t.Fatalf("expected coordinator hook to propagate joined ErrColumnAssetGCPlanStale + injectedSyncErr, got err=%v", err)
 	}
 }

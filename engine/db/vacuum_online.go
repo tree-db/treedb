@@ -942,10 +942,27 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 	if replacementGen.primary != nil {
 		sharedBase = &vacuumSharedBase{zipper: newZ, pager: newPager}
 	}
+	sharedCollections := newVacuumSharedCollectionRoots(newAlloc, sharedBase, db.vacuumCollectionBuildOptions())
+	if sharedBase != nil {
+		sharedBase.collections = sharedCollections
+	}
 	var systemLeavesAppended bool
 	var olderReplacement *rebuiltDurableRootV1
 	var olderReplacementSource rootpublication.DurableRootRecordV1
 	var olderReplacementSharedPending bool
+	var needInitialOlderReplacement bool
+	releaseOlderReplacement := func(old *rebuiltDurableRootV1) error {
+		if old == nil {
+			return nil
+		}
+		err := sharedCollections.releaseRoots(old.sharedCollectionRoots)
+		old.sharedCollectionRoots = nil
+		err = errors.Join(err, sharedBase.release(newAlloc, old.pages))
+		old.pages = nil
+		err = errors.Join(err, db.releaseCapturedRootResources(old.resources))
+		old.resources = nil
+		return err
+	}
 	buildOlderReplacement := func(olderRecord rootpublication.DurableRootRecordV1) (*rebuiltDurableRootV1, error) {
 		olderSlot := recoverableRoots.durable.slot ^ 1
 		olderReadRoot := olderRecord.UserRootPageID
@@ -959,7 +976,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		}
 		recordingAlloc := newVacuumRecordingAllocator(newAlloc)
 		rebuildStarted := time.Now()
-		rebuilt, resourceWork, rebuildErr := db.rebuildRecoverableRootWithPublicationLockV1(ctx, recoverableRoots, olderRoot, newPager, recordingAlloc, false, sharedBase)
+		rebuilt, resourceWork, rebuildErr := db.rebuildRecoverableRootWithSharedV1(ctx, recoverableRoots, olderRoot, newPager, recordingAlloc, false, sharedBase, sharedCollections)
 		systemLeavesAppended = systemLeavesAppended || resourceWork.SystemLeavesAppended
 		runStats.OlderRootRebuildDuration += time.Since(rebuildStarted)
 		runStats.OlderRootRebuilds++
@@ -978,7 +995,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		}
 		runStats.OlderRootReusedNonValueLogDescriptors += resourceWork.ReusedNonValueLogDescriptors
 		runStats.OlderRootUniqueExternalSegments += resourceWork.UniqueScannedExternalSegments
-		runStats.OlderRootRebuiltPages += uint64(len(recordingAlloc.pages))
+		runStats.OlderRootRebuiltPages += uint64(len(recordingAlloc.pages)) + resourceWork.SharedCollectionNewlyAllocatedPages
 		rebuilt.meta.LastCommitHeight = olderRecord.LastCommitHeight
 		rebuilt.pages = append([]uint64(nil), recordingAlloc.pages...)
 		return &rebuilt, nil
@@ -993,17 +1010,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		canShareOlder := replacementGen.primary == nil &&
 			recoverableRoots.durable.primaryReadRoots[olderSlot] == 0 &&
 			vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
+		olderReplacementSource = olderRecord
 		if canShareOlder {
 			olderReplacementSharedPending = true
-			olderReplacementSource = olderRecord
 		} else {
-			rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
-			if rebuildErr != nil {
-				cleanupNewPager()
-				return rebuildErr
-			}
-			olderReplacement = rebuilt
-			olderReplacementSource = olderRecord
+			needInitialOlderReplacement = true
 		}
 	}
 	defer func() {
@@ -1154,13 +1165,24 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		cleanupNewPager()
 		return err
 	}
-	builtBasis, _, err := vacuumBuildCollectionBasisWithOptions(ctx, nil, baseSnap, baseToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionClonePreclone))
+	builtBasis, _, _, err := vacuumBuildCollectionBasisWithShared(ctx, nil, baseSnap, baseToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionClonePreclone), sharedCollections)
 	if err != nil {
 		cleanupNewPager()
 		return err
 	}
 	basis = builtBasis
 	runStats.CollectionBasisDuration += time.Since(basisStarted)
+	if needInitialOlderReplacement {
+		rebuilt, rebuildErr := buildOlderReplacement(olderReplacementSource)
+		if rebuildErr != nil {
+			if !errors.Is(rebuildErr, ErrRecoverableRootSetStale) {
+				cleanupNewPager()
+				return rebuildErr
+			}
+		} else {
+			olderReplacement = rebuilt
+		}
+	}
 	if err := checkGrowth(); err != nil {
 		cleanupNewPager()
 		return err
@@ -1435,7 +1457,8 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			(userDeltaApplied || tailMutations > 0 || basis.snapshot == nil ||
 				!vacuumOlderRecordMatchesVisible(olderReplacementSource, basis.snapshot.state) ||
 				!vacuumOlderRecordMatchesVisible(olderReplacementSource, db.state.Load()))
-		needsDeferredCutover := coherentDirty || epochDirty || capabilityDirty || olderSharedInvalid || tailMutations > vacuumCutoverMaxKeys
+		missingOlderReplacement := recoverableRoots != nil && olderReplacement == nil && !olderReplacementSharedPending
+		needsDeferredCutover := coherentDirty || epochDirty || capabilityDirty || olderSharedInvalid || missingOlderReplacement || tailMutations > vacuumCutoverMaxKeys
 		if needsDeferredCutover {
 			if defers >= vacuumCutoverMaxDefers {
 				canFencedFinalCutover := !fencedFinalCutoverAttempted &&
@@ -1539,17 +1562,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
 					if canShareOlder {
 						if olderReplacement != nil {
-							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+							if err := releaseOlderReplacement(olderReplacement); err != nil {
 								successorCloseErr := successor.Close()
 								unlockCutover(false)
 								cleanupNewPager()
 								return errors.Join(err, successorCloseErr)
-							}
-							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-								successorCloseErr := successor.Close()
-								unlockCutover(false)
-								cleanupNewPager()
-								return errors.Join(cleanupErr, successorCloseErr)
 							}
 							olderReplacement = nil
 						}
@@ -1560,7 +1577,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						if recoverableRoots.durable.primaryReadRoots[olderSlot] != 0 {
 							olderReadRoot = recoverableRoots.durable.primaryReadRoots[olderSlot]
 						}
-						olderPages, exceeded, countErr := vacuumEstimateFencedRootPages(ctx, successor.idx.pager, &successor.reader, olderReadRoot, olderRecord.SystemRootPageID, remainingFencedPages)
+						olderPages, exceeded, countErr := vacuumEstimateFencedRootPages(ctx, successor.idx.pager, &successor.reader, olderReadRoot, olderRecord.SystemRootPageID, remainingFencedPages, sharedCollections)
 						if countErr != nil {
 							successorCloseErr := successor.Close()
 							unlockCutover(false)
@@ -1583,19 +1600,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 							return errors.Join(rebuildErr, successorCloseErr)
 						}
 						if olderReplacement != nil {
-							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
-								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+							if err := releaseOlderReplacement(olderReplacement); err != nil {
+								rebuiltCleanupErr := releaseOlderReplacement(rebuilt)
 								successorCloseErr := successor.Close()
 								unlockCutover(false)
 								cleanupNewPager()
-								return errors.Join(err, resourceCloseErr, successorCloseErr)
-							}
-							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
-								successorCloseErr := successor.Close()
-								unlockCutover(false)
-								cleanupNewPager()
-								return errors.Join(cleanupErr, resourceCloseErr, successorCloseErr)
+								return errors.Join(err, rebuiltCleanupErr, successorCloseErr)
 							}
 						}
 						olderReplacement = rebuilt
@@ -1636,7 +1646,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 					}
 					remainingFencedPages -= sysPages
 				}
-				dirtyPages, exceeded, countErr := vacuumEstimateFencedDirtyCollectionPages(ctx, basis, successor, remainingFencedPages)
+				dirtyPages, exceeded, countErr := vacuumEstimateFencedDirtyCollectionPages(ctx, basis, successor, remainingFencedPages, sharedCollections)
 				if countErr != nil {
 					successorCloseErr := successor.Close()
 					unlockCutover(false)
@@ -1653,7 +1663,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				remainingFencedPages -= dirtyPages
 
 				recloneStarted := time.Now()
-				nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
+				nextBasis, dirtyDescriptors, _, err := vacuumBuildCollectionBasisWithShared(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone), sharedCollections)
 				if err != nil {
 					successorCloseErr := successor.Close()
 					unlockCutover(false)
@@ -1768,14 +1778,10 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 						vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
 					if canShareOlder {
 						if olderReplacement != nil {
-							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+							if err := releaseOlderReplacement(olderReplacement); err != nil {
 								successorCloseErr := successor.Close()
 								cleanupNewPager()
 								return errors.Join(err, successorCloseErr)
-							}
-							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-								cleanupNewPager()
-								return errors.Join(cleanupErr, successor.Close())
 							}
 							olderReplacement = nil
 						}
@@ -1784,26 +1790,24 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
 						rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
 						if rebuildErr != nil {
-							successorCloseErr := successor.Close()
-							cleanupNewPager()
-							return errors.Join(rebuildErr, successorCloseErr)
-						}
-						if olderReplacement != nil {
-							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
-								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+							if !errors.Is(rebuildErr, ErrRecoverableRootSetStale) {
 								successorCloseErr := successor.Close()
 								cleanupNewPager()
-								return errors.Join(err, resourceCloseErr, successorCloseErr)
+								return errors.Join(rebuildErr, successorCloseErr)
 							}
-							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
-								cleanupNewPager()
-								return errors.Join(cleanupErr, resourceCloseErr, successor.Close())
+						} else {
+							if olderReplacement != nil {
+								if err := releaseOlderReplacement(olderReplacement); err != nil {
+									rebuiltCleanupErr := releaseOlderReplacement(rebuilt)
+									successorCloseErr := successor.Close()
+									cleanupNewPager()
+									return errors.Join(err, rebuiltCleanupErr, successorCloseErr)
+								}
 							}
+							olderReplacement = rebuilt
+							olderReplacementSharedPending = false
+							olderReplacementSource = olderRecord
 						}
-						olderReplacement = rebuilt
-						olderReplacementSharedPending = false
-						olderReplacementSource = olderRecord
 					}
 				}
 
@@ -1813,7 +1817,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 					return errors.Join(err, successorCloseErr)
 				}
 				recloneStarted := time.Now()
-				nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
+				nextBasis, dirtyDescriptors, _, err := vacuumBuildCollectionBasisWithShared(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone), sharedCollections)
 				if err != nil {
 					successorCloseErr := successor.Close()
 					cleanupNewPager()
@@ -2057,6 +2061,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				}
 				olderCopy := *olderReplacement
 				olderCopy.storeID = db.storeID
+				if exclusive := sharedCollections.exclusivePages(olderReplacement.sharedCollectionRoots); len(exclusive) > 0 {
+					pages := make([]uint64, 0, len(olderCopy.pages)+len(exclusive))
+					pages = append(pages, olderCopy.pages...)
+					pages = append(pages, exclusive...)
+					olderCopy.pages = pages
+				}
 				finalSyncErr = writeRebuiltDurableRootsV1WithFreeAndReader(db.dir, newPath, newPager, reader, []rebuiltDurableRootV1{
 					olderCopy,
 					{meta: nextMeta, resources: durableResources, storeID: db.storeID},
@@ -2442,16 +2452,17 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 }
 
 type rebuiltRecoverableRootWorkV1 struct {
-	SystemLeavesAppended          bool
-	CaptureDuration               time.Duration
-	Descriptors                   uint64
-	Bytes                         uint64
-	ExactCandidateScans           uint64
-	Projections                   uint64
-	ProjectionFallbacks           uint64
-	ProjectionFallbackReason      string
-	ReusedNonValueLogDescriptors  uint64
-	UniqueScannedExternalSegments uint64
+	SystemLeavesAppended                bool
+	CaptureDuration                     time.Duration
+	Descriptors                         uint64
+	Bytes                               uint64
+	ExactCandidateScans                 uint64
+	Projections                         uint64
+	ProjectionFallbacks                 uint64
+	ProjectionFallbackReason            string
+	ReusedNonValueLogDescriptors        uint64
+	UniqueScannedExternalSegments       uint64
+	SharedCollectionNewlyAllocatedPages uint64
 }
 
 func (db *DB) rebuildRecoverableRootV1(ctx context.Context, roots *RecoverableRootSet, root RecoverableRoot, newPager *pager.Pager, alloc vacuumCollectionAllocator) (rebuiltDurableRootV1, rebuiltRecoverableRootWorkV1, error) {
@@ -2459,6 +2470,14 @@ func (db *DB) rebuildRecoverableRootV1(ctx context.Context, roots *RecoverableRo
 }
 
 func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, roots *RecoverableRootSet, root RecoverableRoot, newPager *pager.Pager, alloc vacuumCollectionAllocator, durablePublishLockHeld bool, sharedBases ...*vacuumSharedBase) (rebuilt rebuiltDurableRootV1, work rebuiltRecoverableRootWorkV1, err error) {
+	var sharedBase *vacuumSharedBase
+	if len(sharedBases) != 0 {
+		sharedBase = sharedBases[0]
+	}
+	return db.rebuildRecoverableRootWithSharedV1(ctx, roots, root, newPager, alloc, durablePublishLockHeld, sharedBase, sharedBase.collectionRoots())
+}
+
+func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *RecoverableRootSet, root RecoverableRoot, newPager *pager.Pager, alloc vacuumCollectionAllocator, durablePublishLockHeld bool, sharedBase *vacuumSharedBase, sharedCollections *vacuumSharedCollectionRoots) (rebuilt rebuiltDurableRootV1, work rebuiltRecoverableRootWorkV1, err error) {
 	if roots == nil || newPager == nil || alloc == nil {
 		return rebuiltDurableRootV1{}, work, errors.New("vacuum: missing recoverable-root rebuild input")
 	}
@@ -2475,6 +2494,14 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 		}
 		return rebuiltDurableRootV1{}, work, errors.Join(ErrRecoverableRootSetStale, closeErr)
 	}
+	var pinnedCollectionRoots []uint64
+	defer func() {
+		if err != nil && sharedCollections != nil && len(pinnedCollectionRoots) > 0 {
+			err = errors.Join(err, sharedCollections.releaseRoots(pinnedCollectionRoots))
+			pinnedCollectionRoots = nil
+			rebuilt.sharedCollectionRoots = nil
+		}
+	}()
 	defer func() {
 		if closeErr := snapshot.Close(); closeErr != nil {
 			resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
@@ -2488,10 +2515,6 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 		userRoot uint64
 	)
 	userLeavesAppended := false
-	var sharedBase *vacuumSharedBase
-	if len(sharedBases) != 0 {
-		sharedBase = sharedBases[0]
-	}
 	var sharedHandled bool
 	userRoot, sharedHandled, userLeavesAppended, err = sharedBase.build(db, snapshot, root.UserRootPageID, alloc)
 	if err != nil {
@@ -2541,9 +2564,19 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 	if err != nil {
 		return rebuiltDurableRootV1{}, work, err
 	}
-	basis, _, err := vacuumBuildCollectionBasisWithOptions(ctx, nil, snapshot, token, alloc, newPager, db.vacuumCollectionBuildOptions(), nil)
+	basis, _, sharedNewlyAllocated, err := vacuumBuildCollectionBasisWithShared(ctx, nil, snapshot, token, alloc, newPager, db.vacuumCollectionBuildOptions(), nil, sharedCollections)
 	if err != nil {
 		return rebuiltDurableRootV1{}, work, err
+	}
+	work.SharedCollectionNewlyAllocatedPages = sharedNewlyAllocated
+	if sharedCollections != nil && basis != nil && len(basis.destRefCount) > 0 {
+		pinnedCollectionRoots = make([]uint64, 0, len(basis.destRefCount))
+		for destRootID := range basis.destRefCount {
+			if sharedCollections.containsDest(destRootID) {
+				pinnedCollectionRoots = append(pinnedCollectionRoots, destRootID)
+			}
+		}
+		sort.Slice(pinnedCollectionRoots, func(i, j int) bool { return pinnedCollectionRoots[i] < pinnedCollectionRoots[j] })
 	}
 	replacements, err := basis.replacements()
 	if err != nil {
@@ -2604,7 +2637,7 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 	}
 	work.ReusedNonValueLogDescriptors = resourceWork.ReusedNonValueLogDescriptors
 	work.UniqueScannedExternalSegments = resourceWork.UniqueScannedExternalSegments
-	return rebuiltDurableRootV1{meta: meta, resources: resources}, work, nil
+	return rebuiltDurableRootV1{meta: meta, resources: resources, sharedCollectionRoots: pinnedCollectionRoots}, work, nil
 }
 
 func vacuumOlderRecordMatchesStateToken(older rootpublication.DurableRootRecordV1, visible StateToken) bool {
@@ -2804,7 +2837,7 @@ type vacuumCloneCtx struct {
 	splitRemap map[uint64][]internalRewriteEntry
 }
 
-func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, userRootID, systemRootID, limit uint64) (uint64, bool, error) {
+func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, userRootID, systemRootID, limit uint64, sharedCollections *vacuumSharedCollectionRoots) (uint64, bool, error) {
 	if p == nil {
 		return 0, false, errors.New("vacuum: missing pager")
 	}
@@ -2853,6 +2886,9 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 					continue
 				}
 				seen[rootID] = struct{}{}
+				if sharedCollections != nil && sharedCollections.has(p, rootID) {
+					continue
+				}
 				if exceeded, err := chargeRoot(rootID); err != nil || exceeded {
 					return total, exceeded, err
 				}
@@ -2862,7 +2898,7 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 	return total, false, nil
 }
 
-func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collectionBasis, snap *Snapshot, limit uint64) (uint64, bool, error) {
+func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collectionBasis, snap *Snapshot, limit uint64, sharedCollections *vacuumSharedCollectionRoots) (uint64, bool, error) {
 	if snap == nil || snap.idx == nil || snap.idx.pager == nil {
 		return 0, false, errors.New("vacuum: missing collection snapshot")
 	}
@@ -2887,6 +2923,9 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 			if primaryarena.IsPage(sourceRootID) {
 				return total, true, nil
 			}
+			if sharedCollections != nil && sharedCollections.has(snap.idx.pager, sourceRootID) {
+				continue
+			}
 			if _, ok := seen[sourceRootID]; ok {
 				continue
 			}
@@ -2907,6 +2946,9 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 	if old != nil && len(old.destPages) > 0 {
 		for destRootID, pages := range old.destPages {
 			if _, stillUsed := reusedDest[destRootID]; stillUsed {
+				continue
+			}
+			if sharedCollections != nil && sharedCollections.refCount(destRootID) > 1 {
 				continue
 			}
 			retired := uint64(len(pages))

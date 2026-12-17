@@ -3080,10 +3080,11 @@ func writeRebuiltDurableRootV1WithFreeAndStoreID(dir, indexPath string, p *pager
 }
 
 type rebuiltDurableRootV1 struct {
-	meta      page.MetaPageBody
-	resources *rootpublication.StableResourceSet
-	pages     []uint64
-	storeID   uint64
+	meta                  page.MetaPageBody
+	resources             *rootpublication.StableResourceSet
+	pages                 []uint64
+	sharedCollectionRoots []uint64
+	storeID               uint64
 }
 
 func writeRebuiltDurableRootsV1(dir, indexPath string, p *pager.Pager, roots []rebuiltDurableRootV1) error {

@@ -6,9 +6,9 @@ import (
 	"sort"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/zipper"
@@ -21,12 +21,21 @@ import (
 // The fixed cache covers the four required records. Additional distinct bases
 // use the existing full rebuild, without changing their lifetime requirements.
 type vacuumSharedBase struct {
-	zipper  *zipper.Zipper
-	pager   *pager.Pager
-	bases   [4]vacuumBaseImage
-	count   int
-	retired map[uint64]struct{}
+	zipper      *zipper.Zipper
+	pager       *pager.Pager
+	bases       [4]vacuumBaseImage
+	count       int
+	retired     map[uint64]struct{}
+	collections *vacuumSharedCollectionRoots
 }
+
+func (s *vacuumSharedBase) collectionRoots() *vacuumSharedCollectionRoots {
+	if s == nil {
+		return nil
+	}
+	return s.collections
+}
+
 type vacuumBaseImage struct {
 	source   *indexGen
 	operand  node.PrimaryOperand

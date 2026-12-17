@@ -1712,7 +1712,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 			if colCancel != nil {
 				colCancel()
 			}
-			if errors.Is(dryErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
+			if isLocalDeadlineOnlyError(ctx, dryErr) {
 				return deletedSegments, attempted, true, nil
 			}
 			if m.isClosing() || isClosedCollectionAutoMaintainError(dryErr) {
@@ -1757,7 +1757,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 			colCancel()
 		}
 		if gcErr != nil {
-			if errors.Is(gcErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
+			if isLocalDeadlineOnlyError(ctx, gcErr) {
 				return deletedSegments, attempted, true, nil
 			}
 			if m.isClosing() || isClosedCollectionAutoMaintainError(gcErr) {
@@ -1770,6 +1770,38 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		}
 	}
 	return deletedSegments, attempted, false, nil
+}
+
+func isLocalDeadlineOnlyError(parentCtx context.Context, err error) bool {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
+		return false
+	}
+	return isPureContextDeadlineExceeded(err)
+}
+
+func isPureContextDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.DeadlineExceeded {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureContextDeadlineExceeded(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureContextDeadlineExceeded(wrapped)
+	}
+	return false
 }
 
 func isClosedCollectionAutoMaintainError(err error) bool {

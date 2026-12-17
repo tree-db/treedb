@@ -101,7 +101,10 @@ func (c *Collection) withVectorPartitionStorageMutationWithContextV1(ctx context
 		if hook != nil {
 			hook(operation)
 		}
-		unlock := c.lockMutation()
+		unlock, err := c.lockMutationWithContext(ctx)
+		if err != nil {
+			return err
+		}
 		defer unlock.Unlock()
 		return fn()
 	})

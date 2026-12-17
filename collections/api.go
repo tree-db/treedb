@@ -4157,6 +4157,41 @@ func (c *Collection) lockMutation() collectionMutationUnlock {
 	return lockCollectionDomainMutation(c.writeDomain)
 }
 
+func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMutationUnlock, error) {
+	if c == nil || c.writeDomain == nil {
+		return collectionMutationUnlock{}, nil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return lockCollectionDomainMutation(c.writeDomain), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return collectionMutationUnlock{}, err
+	}
+	if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+		return unlock, nil
+	}
+	delay := time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return collectionMutationUnlock{}, ctx.Err()
+		case <-timer.C:
+			if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+				return unlock, nil
+			}
+			if delay < 10*time.Millisecond {
+				delay *= 2
+				if delay > 10*time.Millisecond {
+					delay = 10 * time.Millisecond
+				}
+			}
+			timer.Reset(delay)
+		}
+	}
+}
+
 func (c *Collection) tryLockMutation() (collectionMutationUnlock, bool) {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}, false

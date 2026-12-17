@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -2003,5 +2004,138 @@ func TestBgStorageMaintain_ColumnAssetGCRespectsDeadlineWhileBarrierHeld(t *test
 	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
 		t.Fatalf("expected reclaimable segments unchanged while barrier held: before=%d after=%d",
 			seeded.SegmentsEligible, afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCRespectsDeadlineWhileMutationLockHeld(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_mutlock")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	unlock := col.lockMutation()
+	start := time.Now()
+	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		80*time.Millisecond,
+	)
+	elapsed := time.Since(start)
+	unlock.Unlock()
+
+	if err != nil {
+		t.Fatalf("expected local collection deadline timeout while mutation lock held to yield without error, got %v", err)
+	}
+	if deleted != 0 || attempted != 1 || !budgetHit {
+		t.Fatalf("expected budgetHit=true after 1 mutation-lock-blocked attempt, got deleted=%d attempted=%d budgetHit=%v",
+			deleted, attempted, budgetHit)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected mutation-lock-blocked GC to respect 80ms per-collection deadline, took %v", elapsed)
+	}
+	afterDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run after mutation-lock-blocked pass: %v", err)
+	}
+	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
+		t.Fatalf("expected reclaimable segments unchanged while mutation lock held: before=%d after=%d",
+			seeded.SegmentsEligible, afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCPropagatesJoinedPersistenceErrorOnDeadline(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_joinerr")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+	if seeded.SegmentsEligible < 2 {
+		t.Fatalf("expected at least 2 reclaimable segments for multi-segment deadline test, got %d", seeded.SegmentsEligible)
+	}
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	sentinelSyncErr := errors.New("injected column_assets dir sync failure")
+	var unlinkCalls atomic.Int32
+	const colTimeout = 60 * time.Millisecond
+
+	columnAssetGCTestHookMu.Lock()
+	prevBeforeUnlink := columnAssetStableDeleteBeforeUnlink
+	prevSyncDir := syncColumnAssetGCDeletedSegmentsDir
+	columnAssetStableDeleteBeforeUnlink = func() {
+		if unlinkCalls.Add(1) == 1 {
+			// Let the first segment unlink complete, then expire the local
+			// per-collection deadline before the second segment check so
+			// ColumnAssetGC enters finishWithStatus(context.DeadlineExceeded).
+			time.Sleep(colTimeout + 30*time.Millisecond)
+		}
+	}
+	syncColumnAssetGCDeletedSegmentsDir = func(string) error {
+		return sentinelSyncErr
+	}
+	columnAssetGCTestHookMu.Unlock()
+	defer func() {
+		columnAssetGCTestHookMu.Lock()
+		columnAssetStableDeleteBeforeUnlink = prevBeforeUnlink
+		syncColumnAssetGCDeletedSegmentsDir = prevSyncDir
+		columnAssetGCTestHookMu.Unlock()
+	}()
+
+	_, _, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		colTimeout,
+	)
+	if !errors.Is(err, sentinelSyncErr) {
+		t.Fatalf("expected joined persistence error %q to be preserved (not swallowed as budget yield), got err=%v budgetHit=%v",
+			sentinelSyncErr, err, budgetHit)
+	}
+	if budgetHit {
+		t.Fatalf("expected budgetHit=false when persistence error is joined with deadline, got err=%v", err)
 	}
 }

@@ -35,9 +35,9 @@ passed) to `stdout` and shuts down cleanly on `SIGINT` or `SIGTERM`.
 | `-dir` | `./treedb-pgwire-data` | TreeDB data directory |
 | `-network` | `tcp` | Listen network: `tcp` or `unix` |
 | `-addr` | `127.0.0.1:5432` | Listen address (`host:port` for `tcp`, socket path for `unix`) |
-| `-durability` | `durable` | Durability profile: `durable` (synchronous fsync-on-commit without Command WAL, supporting row/document tables and `CREATE INDEX`/`DROP INDEX`), `command-wal-durable` (`ProfileCommandWALDurable`, required for `column` engine tables), `relaxed` (`DurabilityWALOnRelaxed`), or `fast` (benchmark-only `ProfileNoWALFast` / compatibility alias `ProfileFast`) |
+| `-durability` | `durable` | Durability profile (all backed by `OptionsForSemantic` + `NativeSemanticBackend`): `durable` / `command-wal-durable` (`ProfileCommandWALDurable`, group-committed fsync-on-commit Command WAL supporting all engines including `column` and `CREATE TEXT INDEX`), `relaxed` / `command-wal-relaxed` (`ProfileCommandWALRelaxed`, buffered crash-consistent Command WAL), or `fast` / `no-wal-fast` (`ProfileNoWALFast`, WAL-off maximum throughput) |
 | `-format` | `template-v1` | Default document format for auto-created document tables: `template-v1`, `json`, or `bson` |
-| `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column` (requires `-durability command-wal-durable`), `hybrid`, or `vector` |
+| `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column` (requires `-durability durable` or `command-wal-durable`), `hybrid`, or `vector` |
 | `-max-frame-bytes` | `67108864` (64 MiB) | Maximum incoming PG wire frame length guard |
 
 ## Connecting with `psql`
@@ -111,21 +111,39 @@ import (
 )
 
 func main() {
-	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, "/tmp/treedb-pgwire")
-	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	opts := treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, "/tmp/treedb-pgwire")
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	db, err := treedb.Open(opts)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer cleanup()
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("close db: %v", err)
+		}
+	}()
+
+	backend, err := db.NativeSemanticBackend()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	mgr := collections.NewCollectionManager(backend)
-	defer mgr.Close()
+	defer func() {
+		if err := mgr.Close(); err != nil {
+			log.Printf("close manager: %v", err)
+		}
+	}()
 
 	srv := pgwire.New(mgr, pgwire.Config{
 		DefaultEngine: "row",
 		DefaultFormat: collections.DocumentFormatTemplateV1,
 	})
-	defer srv.Close()
+	defer func() {
+		if err := srv.Close(); err != nil {
+			log.Printf("close server: %v", err)
+		}
+	}()
 
 	if err := srv.ListenAndServe("tcp", "127.0.0.1:5432"); err != nil {
 		log.Fatal(err)

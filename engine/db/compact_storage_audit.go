@@ -170,7 +170,15 @@ func (db *DB) acquireCompactStorageAuditInputAttemptWithPolicy(opts CompactStora
 		mergedPaths = append(mergedPaths, protectedBefore.paths...)
 		mergedPaths = append(mergedPaths, protectedAfter.paths...)
 		protectedPaths = canonicalCompactStorageProtectedPaths(mergedPaths)
-		if db.idx.Load() != snap.idx {
+		if db.idx.Load() == snap.idx {
+			// Only retain protected roots that were present BOTH before and
+			// after AcquireSnapshot in the same index generation. A root present
+			// only in protectedAfter may reference a newly registered outer-leaf
+			// file absent from snap's leaf-generation map; a root present only
+			// in protectedBefore may have been retired before snap.
+			protectedRootIDs = intersectSortedUint64s(protectedBefore.rootIDs, protectedAfter.rootIDs)
+			protectedSystemRootIDs = intersectSortedUint64s(protectedBefore.systemRootIDs, protectedAfter.systemRootIDs)
+		} else {
 			// Avoid walking root page IDs captured from a newer index
 			// generation against snap's pinned pager.
 			protectedRootIDs = nil
@@ -202,6 +210,26 @@ func (db *DB) acquireCompactStorageAuditInputAttemptWithPolicy(opts CompactStora
 			ProtectedPathSetHash:       protectedAfter.pathHash,
 		},
 	}, nil
+}
+
+func intersectSortedUint64s(a, b []uint64) []uint64 {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []uint64
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	return out
 }
 
 func (db *DB) captureCompactStorageProtectedBasis(opts CompactStorageOptions) compactStorageProtectedBasis {

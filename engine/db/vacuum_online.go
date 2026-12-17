@@ -1651,6 +1651,27 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 					cleanupNewPager()
 					return err
 				}
+				if basis.token.systemRootPageID != 0 {
+					if remainingFencedPages == 0 {
+						runStats.ConcurrentMutationAborts++
+						unlockCutover(false)
+						cleanupNewPager()
+						return ErrVacuumConcurrentMutation
+					}
+					sysPages, exceeded, countErr := vacuumCountPagerTreePagesBounded(basis.snapshot.idx.pager, basis.token.systemRootPageID, remainingFencedPages)
+					if countErr != nil {
+						unlockCutover(false)
+						cleanupNewPager()
+						return countErr
+					}
+					if exceeded {
+						runStats.ConcurrentMutationAborts++
+						unlockCutover(false)
+						cleanupNewPager()
+						return ErrVacuumConcurrentMutation
+					}
+					remainingFencedPages -= sysPages
+				}
 				newSysRoot, systemPages, err = buildPreparedSystemRoot()
 				if err != nil {
 					unlockCutover(false)
@@ -2786,8 +2807,14 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 	}
 	var total uint64
 	chargeRoot := func(rootID uint64) (bool, error) {
-		if rootID == 0 || primaryarena.IsPage(rootID) {
+		if rootID == 0 {
 			return false, nil
+		}
+		if primaryarena.IsPage(rootID) {
+			// Primary-arena roots can trigger bulk reconstruction whose work is
+			// not bounded by pager page counts; fail closed so the fenced path
+			// never stalls foreground writers on an unbounded primary rebuild.
+			return true, nil
 		}
 		if total >= limit {
 			return true, nil
@@ -2844,13 +2871,16 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 	var total uint64
 	for _, entry := range entries {
 		for _, sourceRootID := range entry.sourceRootIDs {
-			if sourceRootID == 0 || primaryarena.IsPage(sourceRootID) {
+			if sourceRootID == 0 {
 				continue
 			}
 			if old != nil && old.sourceToDest != nil {
 				if _, reused := old.sourceToDest[sourceRootID]; reused {
 					continue
 				}
+			}
+			if primaryarena.IsPage(sourceRootID) {
+				return total, true, nil
 			}
 			if _, ok := seen[sourceRootID]; ok {
 				continue

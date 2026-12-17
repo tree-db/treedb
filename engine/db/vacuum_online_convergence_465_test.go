@@ -533,3 +533,66 @@ func TestCompactStorageAllowStaleConcurrentLeafPageLogDriftNoStaleError(t *testi
 	default:
 	}
 }
+
+func TestCompactStorageAuditAllowStaleDriftExcludesNewRootAfterSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+
+	baseLog := &registeredLeafPageLog{db: db, dir: dir}
+	if err := baseLog.ensureWriter(); err != nil {
+		t.Fatalf("ensure leaf writer: %v", err)
+	}
+	provider := &versionedRegisteredLeafPageLog{
+		registeredLeafPageLog: baseLog,
+		version:               1,
+	}
+	db.SetLeafPageLog(provider)
+	defer closeVacuumTestLeafPageLog(t, db, baseLog)
+
+	if err := db.Set([]byte("seed/a"), []byte("val-a")); err != nil {
+		t.Fatalf("Set seed: %v", err)
+	}
+	initialRoot := db.State().RootPageID
+	provider.mu.Lock()
+	provider.rootIDs = []uint64{initialRoot}
+	provider.mu.Unlock()
+
+	// On every acquire-after-state hook, advance the provider to a brand new
+	// root ID that did not exist in protectedBefore (simulating a concurrent
+	// writer publishing a new root and leaf file after AcquireSnapshot).
+	var nextSyntheticRoot uint64 = 1 << 40
+	db.compactStorageAuditProtectedBasisHook = func(stage string, _ int) {
+		if stage == "acquire-after-state" {
+			provider.mu.Lock()
+			nextSyntheticRoot++
+			provider.rootIDs = []uint64{initialRoot, nextSyntheticRoot}
+			provider.version++
+			provider.mu.Unlock()
+		}
+	}
+	defer func() { db.compactStorageAuditProtectedBasisHook = nil }()
+
+	// If the drifted fallback attempted to walk nextSyntheticRoot (which is not
+	// in protectedBefore), maintenanceReachabilityScan would fail with a hard
+	// pager out-of-bounds error. Intersecting protectedBefore & protectedAfter
+	// excludes nextSyntheticRoot while keeping initialRoot, so the allow-stale
+	// audit succeeds cleanly.
+	plan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:                    CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowStaleAuditSnapshot CompactStoragePlan failed: %v", err)
+	}
+	if len(plan.Before) == 0 {
+		t.Fatalf("expected non-empty plan usage: %+v", plan)
+	}
+}

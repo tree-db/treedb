@@ -451,11 +451,19 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	db.durablePublishMu.Lock()
 	defer db.durablePublishMu.Unlock()
 
-	if db.closing.Load() || db.leafGenerationManifest == nil || db.valueLogManager == nil {
+	if db.closing.Load() {
 		return stats, false, nil
 	}
-	if err := limits.admitManifest(db.leafGenerationManifest); err != nil {
-		return stats, false, err
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest
+	vlm := db.valueLogManager
+	manifestErr := limits.admitManifest(manifest)
+	db.mu.RUnlock()
+	if manifest == nil || vlm == nil {
+		return stats, false, nil
+	}
+	if manifestErr != nil {
+		return stats, false, manifestErr
 	}
 	commitSeq := uint64(1)
 	if state, ok := db.StateToken(); ok && state.CommitSeq != 0 {

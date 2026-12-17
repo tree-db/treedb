@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"strings"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 const (
@@ -1430,7 +1430,13 @@ func (db *DB) reconcileLeafGenerationManifestWithDirInPlace(commitSeq uint64) (b
 
 // The caller holds writeMu and durablePublishMu through the operational update.
 func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bool, error) {
-	if db == nil || db.readOnly || db.leafGenerationManifest == nil {
+	if db == nil || db.readOnly {
+		return false, nil
+	}
+	db.mu.RLock()
+	baseManifest := db.leafGenerationManifest
+	db.mu.RUnlock()
+	if baseManifest == nil {
 		return false, nil
 	}
 	leafDir := LeafLogDirPath(db.dir)
@@ -1445,7 +1451,7 @@ func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bo
 		return false, err
 	}
 	files = filterUnpublishedLeafGenerationBootstrapFiles(appendRemoteLeafGenerationBootstrapFiles(files, db.valueLogManager), db.valueLogManager)
-	reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(db.leafGenerationManifest, files, commitSeq)
+	reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(baseManifest, files, commitSeq)
 	if err != nil || !changed {
 		return false, err
 	}

@@ -88,18 +88,19 @@ type RetainedValueLogLiveIDScanStats struct {
 	NestedValuePointers int64
 }
 
-func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64, projectValueLog, projectProtectedValueLog bool) ([]maintenanceRoot, int, error) {
+func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64, projectValueLog, projectProtectedValueLog bool) ([]maintenanceRoot, int, int, error) {
 	roots, err := maintenanceRootsForSnapshotWithContext(ctx, snap)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	roots = dedupeMaintenanceRootsByRootID(roots)
+	baseRootCount := len(roots)
 	valueLogRootCount := 0
 	if projectValueLog {
-		valueLogRootCount = len(roots)
+		valueLogRootCount = baseRootCount
 	}
 	if len(protectedRootIDs) == 0 && len(protectedSystemRootIDs) == 0 {
-		return roots, valueLogRootCount, nil
+		return roots, valueLogRootCount, baseRootCount, nil
 	}
 	seen := make(map[uint64]struct{}, len(roots)+len(protectedRootIDs)+len(protectedSystemRootIDs))
 	for _, root := range roots {
@@ -119,9 +120,12 @@ func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protected
 		addProtected(maintenanceRoot{kind: maintenanceRootUser, rootID: rootID})
 	}
 	for _, systemRootID := range protectedSystemRootIDs {
+		if systemRootID == 0 || systemRootID == snap.state.SystemRootPageID {
+			continue
+		}
 		protected, err := collectMaintenanceRootsForSystemRootWithContext(ctx, snap.idx.pager, &snap.reader, systemRootID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		for _, root := range protected {
 			addProtected(root)
@@ -132,9 +136,9 @@ func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protected
 		// projection must include them just like the snapshot's current roots.
 		// Returning the pre-protection count would walk these roots only for leaf
 		// generations and silently omit their ValuePtr references.
-		return roots, len(roots), nil
+		return roots, len(roots), baseRootCount, nil
 	}
-	return roots, valueLogRootCount, nil
+	return roots, valueLogRootCount, baseRootCount, nil
 }
 
 func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, opts maintenanceReachabilityScanOptions) (result maintenanceReachabilityResult, scanErr error) {
@@ -221,6 +225,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	var roots []maintenanceRoot
 	valueLogRootCount := 0
+	baseRootCount := 0
 	if opts.ExplicitRootIDs != nil {
 		seen := make(map[uint64]struct{}, len(opts.ExplicitRootIDs))
 		for _, rootID := range opts.ExplicitRootIDs {
@@ -233,12 +238,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			seen[rootID] = struct{}{}
 			roots = append(roots, maintenanceRoot{kind: maintenanceRootUser, rootID: rootID})
 		}
+		baseRootCount = len(roots)
 		if collectValueLog {
 			valueLogRootCount = len(roots)
 		}
 	} else {
 		var err error
-		roots, valueLogRootCount, err = maintenanceReachabilityRoots(
+		roots, valueLogRootCount, baseRootCount, err = maintenanceReachabilityRoots(
 			ctx, snap, opts.ProtectedRootIDs, opts.ProtectedSystemRootIDs,
 			collectValueLog, opts.ProjectProtectedValueLog,
 		)
@@ -247,10 +253,16 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	result.counters.RootSets = uint64(len(roots))
-	sharedSubtrees := len(opts.ProtectedRootIDs) > 0 ||
-		len(opts.ProtectedSystemRootIDs) > 0 ||
+	hasExtraProtectedRoots := opts.ExplicitRootIDs == nil && len(roots) > baseRootCount
+	sharedSubtrees := hasExtraProtectedRoots ||
 		(opts.ExplicitRootIDs != nil && len(roots) > 1)
-	directValueLogProjection := valueLogRootCount == 1 || (!sharedSubtrees && valueLogRootCount > 0)
+	streamDirectWithShared := opts.ExplicitRootIDs == nil &&
+		!opts.ProjectProtectedValueLog &&
+		!collectLeafTotals &&
+		(!collectValueLog || baseRootCount <= 2)
+	directValueLogProjection := valueLogRootCount == 1 ||
+		(!sharedSubtrees && valueLogRootCount > 0) ||
+		(streamDirectWithShared && valueLogRootCount > 0)
 
 	type valueLogSegmentTally struct {
 		references uint64
@@ -287,12 +299,28 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	// parallel sorted-batch streamDirect scanner.
 	leafCacheEffective := !opts.DisableLeafSubtreeCache && snap.idx.pager.PageCount() <= leafSubtreeCachePagerLimit()
 	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && leafCacheEffective && !verifyAlways
-	// When no protected/explicit roots share subtrees and we are not relying on
-	// per-page subtree caching, stream outer leaves in bounded sorted batches
-	// without retaining O(internal_pages) memo/leafTotals maps.
-	streamDirect := !sharedSubtrees && !leafCacheOnly && !(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) && (!collectValueLog || directValueLogProjection)
+	// Stream outer leaves in bounded parallel sorted batches whenever we are not
+	// relying on per-page subtree caching and do not need multi-root memoized
+	// value-log or per-root leaf-total projection. When distinct extra protected
+	// roots exist without ProjectProtectedValueLog and without collectLeafTotals:
+	// - !collectValueLog (e.g. LeafGenerationGC leafFileIDs) can always
+	//   streamDirect with visitedPages skipping shared internal subtrees.
+	// - collectValueLog with only primary user/system roots (baseRootCount <= 2)
+	//   can also streamDirect with visitedPages because primary roots are disjoint
+	//   and extra protected roots do not project value-log pointers.
+	// - collectLeafTotals or collectValueLog with collection descriptor roots
+	//   (baseRootCount > 2) keeps memoized projection so shared subtrees preserve
+	//   exact per-root leaf totals and ref-count multiplicity.
+	streamDirect := !leafCacheOnly &&
+		!(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) &&
+		(!collectValueLog || directValueLogProjection) &&
+		(!sharedSubtrees || streamDirectWithShared)
+	var visitedPages map[uint64]struct{}
 	if streamDirect {
-		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, len(roots))
+		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, baseRootCount)
+		if sharedSubtrees {
+			visitedPages = make(map[uint64]struct{}, 64)
+		}
 	}
 	var activeRootHasLeafRef bool
 	var activeRootHasNonLeafRef bool
@@ -461,6 +489,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
+		if visitedPages != nil {
+			if _, seen := visitedPages[pageID]; seen {
+				result.counters.MemoHits++
+				return nil, nil
+			}
+			visitedPages[pageID] = struct{}{}
+		}
 		if !streamDirect {
 			if useMemo {
 				if entry, ok := memo[pageID]; ok {
@@ -1292,7 +1327,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if valueLogProjection {
 			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
 		}
-		if streamDirect {
+		if streamDirect && (!sharedSubtrees || i < baseRootCount) {
 			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
 	}

@@ -1238,7 +1238,15 @@ func (db *DB) compactStorageLeafGenerationPlanFromAudit(ctx context.Context, opt
 		plan.Admission = leafGenerationPlanAdmissionNoCandidates
 		return plan, nil
 	}
-	return db.leafGenerationPlanFromLiveStats(ctx, opts, in.snap.state, in.manifest, liveScan)
+	plan, err := db.leafGenerationPlanFromLiveStats(ctx, opts, in.snap.state, in.manifest, liveScan)
+	if err != nil {
+		return LeafGenerationPlan{}, err
+	}
+	if key, ok := leafGenerationPlanStateKey(in.snap.state, opts); ok {
+		plan.stateKey = key
+		plan.liveStats = cloneLeafGenerationLiveScanStats(liveScan)
+	}
+	return plan, nil
 }
 
 func (db *DB) compactStorageLeafGenerationGCFromAudit(ctx context.Context, in *compactStorageAuditInput, liveScan leafGenerationLiveScanStats) (LeafGenerationGCStats, error) {

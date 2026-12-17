@@ -11,6 +11,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestCollectionManagerAutoRegistersStorageMaintenanceHook(t *testing.T) {
@@ -1387,6 +1388,9 @@ func seedReclaimableColumnAssetSegments(t *testing.T, col *Collection) ColumnAss
 }
 
 func TestBgStorageMaintain_AutoReclaimsColumnAssetSegmentsAndLatchesClean(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
 	dir := t.TempDir()
 	ctx := context.Background()
 
@@ -1488,6 +1492,9 @@ func TestBgStorageMaintain_AutoReclaimsColumnAssetSegmentsAndLatchesClean(t *tes
 }
 
 func TestBgStorageMaintain_ColumnAssetGCCursorRotationAndBudgetBounding(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
 	dir := t.TempDir()
 	ctx := context.Background()
 	opts := treedb.Options{
@@ -1588,6 +1595,9 @@ func TestBgStorageMaintain_ColumnAssetGCCursorRotationAndBudgetBounding(t *testi
 }
 
 func TestBgStorageMaintain_ColumnAssetGCRespectsContextCancellation(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
 	dir := t.TempDir()
 	opts := treedb.Options{
 		Dir:                                 dir,
@@ -1634,5 +1644,139 @@ func TestBgStorageMaintain_ColumnAssetGCRespectsContextCancellation(t *testing.T
 	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
 		t.Fatalf("expected reclaimable segments unchanged after canceled pass: before=%d after=%d",
 			seeded.SegmentsEligible, afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCUnsupportedPlatformIsNoop(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_unsupported")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPassWithSupport(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("expected nil error on unsupported platform, got %v", err)
+	}
+	if deleted != 0 || attempted != 0 || budgetHit {
+		t.Fatalf("expected zero-work no-op on unsupported platform, got deleted=%d attempted=%d budgetHit=%v",
+			deleted, attempted, budgetHit)
+	}
+	afterDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run after unsupported pass: %v", err)
+	}
+	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
+		t.Fatalf("expected reclaimable segments unchanged on unsupported platform: before=%d after=%d",
+			seeded.SegmentsEligible, afterDry.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCCleanScansRespectPassBudgetAndRotateCursor(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	createBgMaintainColumnAssetCollection(t, mgr, "clean_empty")
+	for _, name := range []string{"clean_a", "clean_b", "clean_c"} {
+		col := createBgMaintainColumnAssetCollection(t, mgr, name)
+		raw, err := json.Marshal(map[string]any{
+			"emb":  makeDeterministicUnitVec16(1),
+			"body": "clean-payload",
+		})
+		if err != nil {
+			t.Fatalf("marshal %s doc: %v", name, err)
+		}
+		if _, err := col.Insert([]byte(name+"-doc-001"), raw); err != nil {
+			t.Fatalf("Insert(%s): %v", name, err)
+		}
+	}
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	// Pass 1: With an already-exhausted pass budget, dry-run scanning of clean
+	// collections must yield after the first scan and advance the cursor so
+	// subsequent passes rotate across collections instead of rescanning from 0.
+	deleted1, attempted1, budgetHit1, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now().Add(-time.Second),
+		time.Nanosecond,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass clean pass 1: %v", err)
+	}
+	if deleted1 != 0 || attempted1 != 0 || !budgetHit1 {
+		t.Fatalf("expected budgetHit=true after 1 clean scan: deleted=%d attempted=%d budgetHit=%v",
+			deleted1, attempted1, budgetHit1)
+	}
+	cursor1 := mgr.autoMaintainColumnAssetGCCursor.Load()
+	if cursor1 != 1 {
+		t.Fatalf("expected cursor to advance to 1 after first clean scan, got %d", cursor1)
+	}
+
+	// Pass 2: Cursor rotates to index 1, yields after scanning index 1, and
+	// advances cursor to 2.
+	deleted2, attempted2, budgetHit2, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now().Add(-time.Second),
+		time.Nanosecond,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass clean pass 2: %v", err)
+	}
+	if deleted2 != 0 || attempted2 != 0 || !budgetHit2 {
+		t.Fatalf("expected budgetHit=true after rotated clean scan: deleted=%d attempted=%d budgetHit=%v",
+			deleted2, attempted2, budgetHit2)
+	}
+	cursor2 := mgr.autoMaintainColumnAssetGCCursor.Load()
+	if cursor2 != 2 {
+		t.Fatalf("expected cursor to advance to 2 after second clean scan, got %d", cursor2)
 	}
 }

@@ -836,7 +836,8 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			return plan, err
 		}
 		if tsStats.Enabled {
-			if tsStats.RemainingPartCompactionDebt || tsStats.RemainingGCSegments > 0 {
+			if tsStats.RemainingPartCompactionDebt ||
+				(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
 				plan.StructuralDebt = true
 			}
 			if tsStats.HasHiddenPinnedDebt {
@@ -1618,7 +1619,25 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 	passBudget time.Duration,
 	singleCollectionMaxDuration time.Duration,
 ) (deletedSegments int, attempted int, budgetHit bool, err error) {
-	if m == nil || m.isClosing() || m.db == nil || len(metas) == 0 {
+	return m.autoMaintainColumnAssetGCPassWithSupport(
+		ctx,
+		metas,
+		passStart,
+		passBudget,
+		singleCollectionMaxDuration,
+		rootpublication.StableRelativeNamespaceSupported(),
+	)
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
+	ctx context.Context,
+	metas []CollectionMeta,
+	passStart time.Time,
+	passBudget time.Duration,
+	singleCollectionMaxDuration time.Duration,
+	deleteSupported bool,
+) (deletedSegments int, attempted int, budgetHit bool, err error) {
+	if m == nil || m.isClosing() || m.db == nil || len(metas) == 0 || !deleteSupported {
 		return 0, 0, false, nil
 	}
 	if ctx != nil {
@@ -1628,7 +1647,8 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 	}
 	candidates := make([]CollectionMeta, 0, len(metas))
 	for _, meta := range metas {
-		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		cfg := meta.Options.ColumnStore
+		if cfg != nil && cfg.Enabled && cfg.ActiveManifest != nil && cfg.RecoveryAuthoritativeManifest != nil && cfg.AssetManager != nil {
 			candidates = append(candidates, meta)
 		}
 	}
@@ -1636,11 +1656,12 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 		return 0, 0, false, nil
 	}
 	// Rotate starting position across passes using autoMaintainColumnAssetGCCursor
-	// so a repeatedly busy or budget-exhausted collection cannot starve other
-	// collections with reclaimable column_assets segments.
+	// so a repeatedly busy or budget-exhausted collection (including slow dry-run
+	// scans over clean collections) cannot starve other collections.
 	start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(candidates)))
+	scanned := 0
 	for offset := 0; offset < len(candidates); offset++ {
-		if attempted > 0 && passBudget > 0 && time.Since(passStart) >= passBudget {
+		if scanned > 0 && passBudget > 0 && time.Since(passStart) >= passBudget {
 			return deletedSegments, attempted, true, nil
 		}
 		if ctx != nil {
@@ -1663,6 +1684,8 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 		if col == nil {
 			continue
 		}
+		scanned++
+		m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
 		// Cheap read-only dry-run gate: avoids acquiring destructive GC write
 		// locks or storage barriers when there are 0 reclaimable segments.
 		dryCtx, dryCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
@@ -1672,7 +1695,6 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 		}
 		if dryErr != nil {
 			if errors.Is(dryErr, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
-				m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
 				return deletedSegments, attempted, true, nil
 			}
 			if m.isClosing() || isClosedCollectionAutoMaintainError(dryErr) {
@@ -1687,7 +1709,6 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPass(
 			continue
 		}
 		attempted++
-		m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
 		gcCtx, gcCancel := autoMaintainBoundedSubContext(ctx, singleCollectionMaxDuration)
 		gcStats, gcErr := col.ColumnAssetGC(gcCtx, ColumnAssetGCOptions{
 			MaxStalePlanRetries: 2,

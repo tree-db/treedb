@@ -542,7 +542,14 @@ func TestVacuumIndexOnlineCoalescesSparseHeight1InternalNodesAndPreservesCOWShar
 	verifyInternalRepackCollection(t, p2, d.valueLogManager, activeRoot2, expected)
 	verifyInternalRepackCollection(t, p2, d.valueLogManager, olderRoot2, prevExpected)
 
-	// Verify 0 leaked pages after superseding slot^1 and closing.
+	// Publish a small post-vacuum mutation and checkpoint so the older durable
+	// slot from the second vacuum is actually superseded and reclaimed before
+	// checking for unaccounted/leaked pages.
+	oldFallbackSeq := sel2.SlotRecords[sel2.Slot^1].CommitSeq
+	mutVersion++
+	postKey := survivingKeys[len(survivingKeys)-1]
+	expected[postKey] = mutVersion
+	_ = applyOneHotMutation(activeRoot2, postKey, mutVersion)
 	if err := d.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
@@ -550,6 +557,12 @@ func TestVacuumIndexOnlineCoalescesSparseHeight1InternalNodesAndPreservesCOWShar
 	sel3, err := selectDurableRootV1(p2, p2.PageCount(), nil, dependencyDirectoryStructureValidatorV2(p2))
 	if err != nil {
 		t.Fatalf("selectDurableRootV1 before leak check: %v", err)
+	}
+	for slot := 0; slot < 2; slot++ {
+		if sel3.SlotRecords[slot].CommitSeq == oldFallbackSeq {
+			t.Fatalf("expected old fallback commitSeq=%d to be superseded after post-vacuum Checkpoint, slots=[%d, %d]",
+				oldFallbackSeq, sel3.SlotRecords[0].CommitSeq, sel3.SlotRecords[1].CommitSeq)
+		}
 	}
 	var liveCollectionRoots []uint64
 	for slot := 0; slot < 2; slot++ {
@@ -654,5 +667,122 @@ func TestVacuumBuildInternalTreeFromLeafRefsUpgradesEncodingAndNeverDowngrades(t
 	noDownStats := inspectInternalTreeEncodingStats(t, noDownPager, noDownRoot)
 	if noDownStats.uncompressedPgs != 0 || noDownStats.prefixPages != noDownStats.totalPages || noDownStats.compactCRPages != noDownStats.totalPages {
 		t.Fatalf("expected already-compressed tree NOT to downgrade, got %+v", noDownStats)
+	}
+}
+
+func TestVacuumIndexOnlineUpgradeNoPageSavingsPreservesCOWSharing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+
+	dir := t.TempDir()
+	const totalEntries = 20000
+	descKey := []byte(vacuumCollectionRootDescriptorPrefix + "incompressible_upgrade")
+
+	// Use high-entropy keys without shared prefixes so upgrading to prefix
+	// compression does not shrink dense height-1 pages; coalescing must reject
+	// zero-savings runs and preserve source-keyed dagBySource sharing under a
+	// tight fenced cutover budget on the very first upgrade vacuum.
+	makeIncompKey := func(i int) []byte {
+		h := uint64(i)*0x9e3779b97f4a7c15 ^ uint64(i>>3)*0xbf58476d1ce4e5b9
+		h2 := h*0x94d049bb133111eb ^ (h >> 31)
+		return []byte(fmt.Sprintf("%016x-%016x-%016x-%016x-%016x-%016x", h, h2, h^h2, h+uint64(i), h2^0xdeadbeefcafebabe, uint64(i)))
+	}
+
+	d, leafLog := openOuterLeafInternalRepackTestDB(t, dir, false, false)
+	mt, err := memtable.NewWithCapacityMode(8<<20, memtable.ModeBTree)
+	if err != nil {
+		t.Fatalf("memtable.NewWithCapacityMode: %v", err)
+	}
+	for i := 0; i < totalEntries; i++ {
+		mt.Set(makeIncompKey(i), makeInternalRepackVal(i, 0))
+	}
+	mt.Freeze()
+
+	_, roots, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		Iter:          mt.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("initial publish: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint initial: %v", err)
+	}
+
+	applyDelta := func(dbInst *DB, curRoot uint64, idx, ver int) uint64 {
+		mtD, err := memtable.NewWithCapacityMode(4<<10, memtable.ModeBTree)
+		if err != nil {
+			t.Fatalf("memtable delta: %v", err)
+		}
+		mtD.Set(makeIncompKey(idx), makeInternalRepackVal(idx, ver))
+		mtD.Freeze()
+		_, nextRoots, err := dbInst.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]OrderedRootDeltaPublishInput{{
+			BaseRoot:      curRoot,
+			Iter:          mtD.NewIterator(nil, nil),
+			StoragePolicy: OrderedRootStorageValueLogLeaves,
+		}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+		})
+		if err != nil {
+			t.Fatalf("delta publish: %v", err)
+		}
+		return nextRoots[0]
+	}
+
+	curRoot := applyDelta(d, roots[0], 1, 1)
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint delta: %v", err)
+	}
+	beforeStats := inspectInternalTreeEncodingStats(t, d.idx.Load().pager, curRoot)
+	if beforeStats.totalPages < 40 || beforeStats.prefixPages != 0 {
+		t.Fatalf("expected >=40 legacy uncompressed internal pages, got %+v", beforeStats)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close legacy DB: %v", err)
+	}
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+
+	// Reopen with InternalPrefixCompression enabled (without compact child refs
+	// so high-entropy keys genuinely yield zero page-count savings) and run a
+	// first-pass upgrade vacuum with hot mutations on every cutover under a
+	// tight fenced cutover budget (< totalPages / 2).
+	d, leafLog = openOuterLeafInternalRepackTestDB(t, dir, true, false)
+	defer func() {
+		_ = d.Close()
+		_ = leafLog.Close()
+	}()
+	curRoot = readCollectionRootIDFromSystemRoot(t, d.idx.Load().pager, d.valueLogManager, d.state.Load().SystemRootPageID, descKey)
+	d.vacuumFencedCutoverMaxPagesOverride = beforeStats.totalPages / 2
+	defer func() { d.vacuumFencedCutoverMaxPagesOverride = 0 }()
+
+	ver := 1
+	d.vacuumBeforeCutoverHook = func(_ int) {
+		ver++
+		curRoot = applyDelta(d, curRoot, ver*97%totalEntries, ver)
+	}
+	defer func() { d.vacuumBeforeCutoverHook = nil }()
+
+	stats, err := d.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("first-pass upgrade VacuumIndexOnlineWithStats with incompressible keys + hot mutations: %v", err)
+	}
+	t.Logf("incompressible upgrade COW stats: before=%d fenced=%d deferred=%d aborts=%d olderRebuilt=%d replacement=%d",
+		beforeStats.totalPages, stats.FencedFinalCutovers, stats.DeferredCutovers, stats.ConcurrentMutationAborts,
+		stats.OlderRootRebuiltPages, stats.ReplacementPagerPages)
+
+	if stats.FencedFinalCutovers == 0 {
+		t.Fatalf("expected FencedFinalCutovers >= 1, got 0 (stats=%+v)", stats)
+	}
+	if stats.ConcurrentMutationAborts != 0 {
+		t.Fatalf("expected ConcurrentMutationAborts == 0, got %d", stats.ConcurrentMutationAborts)
+	}
+	if stats.OlderRootRebuiltPages*2 >= beforeStats.totalPages {
+		t.Fatalf("expected O(1) dagBySource sharing on zero-savings upgrade: olderRebuilt=%d vs beforePages=%d",
+			stats.OlderRootRebuiltPages, beforeStats.totalPages)
 	}
 }

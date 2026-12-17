@@ -3248,14 +3248,24 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 	}
 	err := parent.builder.AddInternalChild(key, childID)
 	if err == node.ErrNodeFull {
-		if err := b.flush(lvl + 1); err != nil {
-			return err
+		if parent.builder.Count() > 0 {
+			if err := b.flush(lvl + 1); err != nil {
+				return err
+			}
+			parent = b.levels[lvl+1]
+			if parent.builder.Count() == 0 {
+				parent.startKey = append([]byte(nil), key...)
+			}
+			err = parent.builder.AddInternalChild(key, childID)
 		}
-		parent = b.levels[lvl+1]
-		if parent.builder.Count() == 0 {
-			parent.startKey = append([]byte(nil), key...)
+		if err == node.ErrNodeFull && parent.builder.Count() == 0 && b.internalPrefixCompression {
+			pid := parent.builder.PageID()
+			parent.builder.ReleaseScratch()
+			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			fb.SetPageID(pid)
+			parent.builder = fb
+			err = parent.builder.AddInternalChild(key, childID)
 		}
-		err = parent.builder.AddInternalChild(key, childID)
 	}
 	return err
 }
@@ -3295,14 +3305,24 @@ func (b *vacuumInternalTreeBuilder) append(key []byte, childRef page.ChildRef) e
 	}
 	err := lb.builder.AddInternalChildRef(key, childRef)
 	if err == node.ErrNodeFull {
-		if err := b.flush(0); err != nil {
-			return err
+		if lb.builder.Count() > 0 {
+			if err := b.flush(0); err != nil {
+				return err
+			}
+			lb = b.levels[0]
+			if lb.builder.Count() == 0 {
+				lb.startKey = append([]byte(nil), key...)
+			}
+			err = lb.builder.AddInternalChildRef(key, childRef)
 		}
-		lb = b.levels[0]
-		if lb.builder.Count() == 0 {
-			lb.startKey = append([]byte(nil), key...)
+		if err == node.ErrNodeFull && lb.builder.Count() == 0 && b.internalPrefixCompression {
+			pid := lb.builder.PageID()
+			lb.builder.ReleaseScratch()
+			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
+			fb.SetPageID(pid)
+			lb.builder = fb
+			err = lb.builder.AddInternalChildRef(key, childRef)
 		}
-		err = lb.builder.AddInternalChildRef(key, childRef)
 	}
 	if err != nil {
 		return err

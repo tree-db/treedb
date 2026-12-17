@@ -2119,7 +2119,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		}
 		if db.leafPageLog != nil {
 			db.commitMu.Lock()
-			currentCommitSeq := db.meta.CommitSeq
+			var currentCommitSeq uint64
+			if state := db.state.Load(); state != nil {
+				currentCommitSeq = state.CommitSeq
+			} else if publishedNewState != nil {
+				currentCommitSeq = publishedNewState.CommitSeq
+			}
 			err := db.noteLeafGenerationPendingFileIDs(0, currentCommitSeq)
 			db.commitMu.Unlock()
 			if err != nil {

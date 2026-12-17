@@ -937,4 +937,31 @@ func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
 	if root3, err := bStream.finish(); err != nil || root3 == 0 {
 		t.Fatalf("bStream.finish with consecutive 3000B separators: root=%d err=%v", root3, err)
 	}
+
+	// 4) Verify streaming rebuild converges when the first leaf separator is
+	// nonempty (2245B + 1800B sharing a 200B prefix + unrelated 2000B key).
+	dst4, err := pager.Open(filepath.Join(t.TempDir(), "dst4.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst4.Close() }()
+	if _, err := dst4.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	bNonEmpty, err := newVacuumInternalTreeBuilderWithOptions(dst4, &cappedTestVacuumAlloc{base: newTrackingVacuumCollectionAlloc(dst4), cap: 20}, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPfx := bytes.Repeat([]byte("p"), 200)
+	k1 := append(append([]byte(nil), sharedPfx...), bytes.Repeat([]byte("a"), 2045)...)
+	k2 := append(append([]byte(nil), sharedPfx...), bytes.Repeat([]byte("b"), 1600)...)
+	k3 := append([]byte("z"), bytes.Repeat([]byte("c"), 1999)...)
+	for i, k := range [][]byte{k1, k2, k3} {
+		if err := bNonEmpty.append(k, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096})); err != nil {
+			t.Fatalf("bNonEmpty.append(%d): %v", i, err)
+		}
+	}
+	if root4, err := bNonEmpty.finish(); err != nil || root4 == 0 {
+		t.Fatalf("bNonEmpty.finish with nonempty 2245B first separator: root=%d err=%v", root4, err)
+	}
 }

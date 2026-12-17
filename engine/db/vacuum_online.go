@@ -3243,6 +3243,13 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 		return err
 	}
 	parent := b.levels[lvl+1]
+	// The leftmost entry of any parent level never needs a non-empty lower-bound
+	// separator (SearchInternal routes keys < entry[1].key to entry[0]).
+	// Normalizing it to empty prevents large leftmost separators from blocking
+	// parent-level convergence.
+	if parent.flushedCount == 0 && parent.builder.Count() == 0 {
+		key = []byte{}
+	}
 	// An empty first separator clones to nil, so node occupancy determines
 	// whether startKey has already been captured.
 	if parent.builder.Count() == 0 {

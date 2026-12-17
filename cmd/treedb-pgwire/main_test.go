@@ -263,6 +263,7 @@ func copyDirTreeForCrashTest(t *testing.T, src, dst string) {
 }
 
 func TestDurabilityOptionsAndColumnEngineValidation(t *testing.T) {
+	t.Setenv("TREEDB_LEAF_PAGE_CACHE_ENTRIES", "")
 	dir := t.TempDir()
 
 	// Both durable and command-wal-durable (and underscore alias) resolve to ProfileCommandWALDurable

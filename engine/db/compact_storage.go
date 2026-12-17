@@ -1206,7 +1206,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}); err != nil {
 			return stats, err
 		}
-		if opts.Mode != CompactStorageQuick && compactLeafLog == nil && db.leafPageLog != nil {
+		if opts.Mode != CompactStorageQuick && compactLeafLog == nil {
 			if _, err := db.detachCompactStorageSealedLeafWriters(); err != nil {
 				return stats, err
 			}

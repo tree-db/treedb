@@ -412,6 +412,11 @@ func countUnaccountedIndexPagesWithExtraRootsForTest(t *testing.T, indexPath str
 	if totalPages < highWater {
 		highWater = totalPages
 	}
+	for id := range reachable {
+		if id >= 2 && id < highWater && gen.Allocatable(id) {
+			t.Fatalf("freelist corruption: reachable page %d is marked allocatable", id)
+		}
+	}
 	var leaked uint64
 	for id := uint64(2); id < highWater; id++ {
 		if _, ok := reachable[id]; ok {
@@ -561,9 +566,48 @@ func TestVacuumSharedCollectionRootsDAGRefcountStress(t *testing.T) {
 	if err != nil || exceeded || diffCount == 0 || diffCount >= newly0/2 {
 		t.Fatalf("bounded diff count for gen2: count=%d exceeded=%v err=%v (newly0=%d)", diffCount, exceeded, err, newly0)
 	}
-	retired1, exceeded := shared.countRetiredDAGPagesBounded(dest1, retained, newly0/2)
+	retired1, exceeded := shared.countRetiredDAGPagesBounded([]uint64{dest1}, retained, newly0/2)
 	if exceeded || retired1 >= newly0/2 {
 		t.Fatalf("countRetiredDAGPagesBounded(dest1): retired=%d exceeded=%v (newly0=%d)", retired1, exceeded, newly0)
+	}
+
+	// Regression check: two older-only roots sharing descendants (refCount == 2
+	// internally, 0 outside the retired set) must be captured by both
+	// exclusivePages and countRetiredDAGPagesBounded!
+	{
+		// Acquire gen 2 as the "current basis", keeping dest0 and dest1 as two
+		// distinct older-only roots. Any page present in BOTH dest0 and dest1
+		// (e.g., an internal node along gen 1's path that gen 2 later mutated)
+		// or simply passing [dest0, dest1] when neither is retained must capture
+		// 100% of pages reachable exclusively from {dest0, dest1}.
+		dest2, _, ok, err := shared.acquireSubtree(srcPager, sourceRoots[2], dstPager, opts, nil)
+		if err != nil || !ok || dest2 == 0 {
+			t.Fatalf("acquireSubtree gen2 for multi-root check: dest=%d ok=%v err=%v", dest2, ok, err)
+		}
+		exclPair := shared.exclusivePages([]uint64{dest0, dest1})
+		exclSet := make(map[uint64]struct{}, len(exclPair))
+		for _, id := range exclPair {
+			exclSet[id] = struct{}{}
+		}
+		retiredPair, exceededPair := shared.countRetiredDAGPagesBounded([]uint64{dest0, dest1}, nil, uint64(alloc.allocCount))
+		if exceededPair || retiredPair != uint64(len(exclSet)) {
+			t.Fatalf("multi-root retired=%d (exceeded=%v) != exclusivePages len=%d", retiredPair, exceededPair, len(exclSet))
+		}
+		// Release dest2 so the sliding loop below starts cleanly from dest0/dest1.
+		if _, err := shared.releaseDest(dest2); err != nil {
+			t.Fatalf("releaseDest dest2: %v", err)
+		}
+		// Now dest0 and dest1 are the ONLY two roots in the DAG: every single
+		// live page in alloc.live must be reported as exclusive to {dest0, dest1}
+		// even though all unchanged internal nodes have refCount == 2!
+		allExcl := shared.exclusivePages([]uint64{dest0, dest1})
+		if len(allExcl) != len(alloc.live) {
+			t.Fatalf("exclusivePages([dest0, dest1])=%d want %d (all live pages including refCount==2 shared descendants)", len(allExcl), len(alloc.live))
+		}
+		allRetired, exceededAll := shared.countRetiredDAGPagesBounded([]uint64{dest0, dest1}, nil, uint64(len(alloc.live)))
+		if exceededAll || allRetired != uint64(len(alloc.live)) {
+			t.Fatalf("countRetiredDAGPagesBounded([dest0, dest1])=%d (exceeded=%v) want %d", allRetired, exceededAll, len(alloc.live))
+		}
 	}
 
 	// Simulate sliding basis + olderReplacement across gens 2..gens-1.
@@ -629,6 +673,8 @@ func TestVacuumIndexOnlineSubtreeCOWSharingConcurrentWritesRace(t *testing.T) {
 	var mu sync.Mutex
 	expectedVersions := make(map[int]int)
 	var writeErr atomic.Value
+	var inVacuum atomic.Bool
+	var overlappingWrites atomic.Int64
 	errGenSwapped := errors.New("writer saw vacuum index generation swap")
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -691,13 +737,19 @@ func TestVacuumIndexOnlineSubtreeCOWSharingConcurrentWritesRace(t *testing.T) {
 			mu.Lock()
 			expectedVersions[idx] = v
 			mu.Unlock()
-			time.Sleep(2 * time.Millisecond)
+			if inVacuum.Load() {
+				overlappingWrites.Add(1)
+			}
+			time.Sleep(1 * time.Millisecond)
 		}
 	}()
 
 	completed := 0
 	for attempts := 0; attempts < 12 && completed < 3; attempts++ {
-		if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		inVacuum.Store(true)
+		err := d.VacuumIndexOnline(context.Background())
+		inVacuum.Store(false)
+		if err != nil {
 			if errors.Is(err, ErrRecoverableRootSetStale) || errors.Is(err, ErrVacuumConcurrentMutation) {
 				continue
 			}
@@ -711,6 +763,9 @@ func TestVacuumIndexOnlineSubtreeCOWSharingConcurrentWritesRace(t *testing.T) {
 	wg.Wait()
 	if completed < 3 {
 		t.Fatalf("expected 3 completed VacuumIndexOnline cycles under concurrent writes, got %d", completed)
+	}
+	if overlappingWrites.Load() == 0 {
+		t.Fatalf("expected at least one concurrent write overlapping VacuumIndexOnline, got 0")
 	}
 	if errVal := writeErr.Load(); errVal != nil {
 		t.Fatalf("concurrent writer failed: %v", errVal.(error))
@@ -727,4 +782,120 @@ func TestVacuumIndexOnlineSubtreeCOWSharingConcurrentWritesRace(t *testing.T) {
 	sysRoot := d.state.Load().SystemRootPageID
 	finalHot := readCollectionRootIDFromSystemRoot(t, p, d.valueLogManager, sysRoot, hotDescKey)
 	verifySubtreeHotCollection(t, p, d.valueLogManager, finalHot, hotEntries, finalExpected)
+}
+
+func TestVacuumCountPagerTreePagesBoundedWithSharedMixedTreeFallback(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatalf("srcPager.Alloc meta: %v", err)
+	}
+
+	// Build a 2-page all-leafref subtree (cachedSubtreeRoot -> leafRefChild).
+	leafRefChildID, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := srcPager.GetForWrite(leafRefChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := node.NewBuilder(buf, page.PageTypeInternal)
+	b.SetPageID(leafRefChildID)
+	if err := b.AddInternalChildRef([]byte("a"), page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})); err != nil {
+		t.Fatal(err)
+	}
+	b.Finish()
+
+	cachedSubtreeRootID, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err = srcPager.GetForWrite(cachedSubtreeRootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = node.NewBuilder(buf, page.PageTypeInternal)
+	b.SetPageID(cachedSubtreeRootID)
+	if err := b.AddInternalChildRef([]byte("a"), page.PageChildRef(leafRefChildID)); err != nil {
+		t.Fatal(err)
+	}
+	b.Finish()
+
+	// Build a pager-backed leaf branch.
+	pagerLeafID, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err = srcPager.GetForWrite(pagerLeafID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb := node.NewBuilder(buf, page.PageTypeLeaf)
+	lb.SetPageID(pagerLeafID)
+	if err := lb.AddLeafEntry([]byte("z"), []byte("val"), node.FlagInline, page.ValuePtr{}); err != nil {
+		t.Fatal(err)
+	}
+	lb.Finish()
+
+	// Mixed root combining the cached all-leafref subtree + pager leaf (4 pages total).
+	mixedRootID, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err = srcPager.GetForWrite(mixedRootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb := node.NewBuilder(buf, page.PageTypeInternal)
+	mb.SetPageID(mixedRootID)
+	if err := mb.AddInternalChildRef([]byte("a"), page.PageChildRef(cachedSubtreeRootID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mb.AddInternalChildRef([]byte("z"), page.PageChildRef(pagerLeafID)); err != nil {
+		t.Fatal(err)
+	}
+	mb.Finish()
+
+	// Pre-populate shared DAG with cachedSubtreeRootID.
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	opts := bulk.BuildOptions{}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, opts)
+	destSubtree, newly, handled, err := shared.acquireSubtree(srcPager, cachedSubtreeRootID, dstPager, opts, nil)
+	if err != nil || !handled || newly != 2 || destSubtree == 0 {
+		t.Fatalf("acquireSubtree cachedSubtreeRootID: dest=%d newly=%d handled=%v err=%v", destSubtree, newly, handled, err)
+	}
+
+	// Estimating the mixed root must NOT discount the 2-page cached subtree and
+	// must NOT populate retainedDests.
+	retained := make(map[uint64]struct{})
+	gotPages, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(srcPager, mixedRootID, 10, shared, retained)
+	if err != nil || exceeded {
+		t.Fatalf("mixed root count: pages=%d exceeded=%v err=%v", gotPages, exceeded, err)
+	}
+	if gotPages != 4 {
+		t.Fatalf("mixed root count=%d want 4 (full tree without cached subtree discount)", gotPages)
+	}
+	if len(retained) != 0 {
+		t.Fatalf("mixed root populated retainedDests=%v want empty", retained)
+	}
+	// Tight budget of 3 must fail closed (exceeded=true).
+	_, exceeded, err = vacuumCountPagerTreePagesBoundedWithShared(srcPager, mixedRootID, 3, shared, retained)
+	if err != nil || !exceeded {
+		t.Fatalf("mixed root tight budget(3): exceeded=%v err=%v want exceeded=true", exceeded, err)
+	}
+	if _, err := shared.releaseDest(destSubtree); err != nil {
+		t.Fatalf("releaseDest: %v", err)
+	}
 }

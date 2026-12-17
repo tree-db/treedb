@@ -2965,16 +2965,13 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 		}
 	}
 	if old != nil && len(old.destPages) > 0 {
+		var retiredDAGRoots []uint64
 		for destRootID, pages := range old.destPages {
 			if _, stillUsed := reusedDest[destRootID]; stillUsed {
 				continue
 			}
 			if sharedCollections != nil && sharedCollections.isDAGDest(destRootID) {
-				retired, exceeded := sharedCollections.countRetiredDAGPagesBounded(destRootID, retainedDAGDests, limit-total)
-				if exceeded {
-					return total, true, nil
-				}
-				total += retired
+				retiredDAGRoots = append(retiredDAGRoots, destRootID)
 				continue
 			}
 			if sharedCollections != nil && sharedCollections.refCount(destRootID) > 1 {
@@ -2982,6 +2979,13 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 			}
 			retired := uint64(len(pages))
 			if retired > limit-total {
+				return total, true, nil
+			}
+			total += retired
+		}
+		if len(retiredDAGRoots) > 0 {
+			retired, exceeded := sharedCollections.countRetiredDAGPagesBounded(retiredDAGRoots, retainedDAGDests, limit-total)
+			if exceeded {
 				return total, true, nil
 			}
 			total += retired
@@ -2995,7 +2999,10 @@ func vacuumCountPagerTreePages(p *pager.Pager, rootID uint64) (uint64, error) {
 	return count, err
 }
 
-var errVacuumPageCountBudgetExceeded = errors.New("vacuum: page count budget exceeded")
+var (
+	errVacuumPageCountBudgetExceeded = errors.New("vacuum: page count budget exceeded")
+	errVacuumMixedTreeFallback       = errors.New("vacuum: mixed tree requires full-tree count")
+)
 
 func vacuumCountPagerTreePagesBounded(p *pager.Pager, rootID, limit uint64) (uint64, bool, error) {
 	return vacuumCountPagerTreePagesBoundedWithShared(p, rootID, limit, nil, nil)
@@ -3025,6 +3032,9 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 		addSeen = denseSeen.add
 	}
 	var count uint64
+	var localRetained []uint64
+	skippedCached := false
+	hitNonLeafRef := false
 	var walk func(uint64) error
 	walk = func(id uint64) error {
 		if !addSeen(id) {
@@ -3032,8 +3042,14 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 		}
 		if sharedCollections != nil {
 			if destID, ok := sharedCollections.lookupDest(p, id); ok {
+				if hitNonLeafRef {
+					// A mixed tree containing pager leaves or primary directories
+					// cannot reuse cached DAG subtrees; fall back to full-tree count.
+					return errVacuumMixedTreeFallback
+				}
+				skippedCached = true
 				if retainedDests != nil {
-					retainedDests[destID] = struct{}{}
+					localRetained = append(localRetained, destID)
 				}
 				return nil
 			}
@@ -3049,6 +3065,10 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 		n := node.NewNode(data)
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
+			if sharedCollections != nil && skippedCached {
+				return errVacuumMixedTreeFallback
+			}
+			hitNonLeafRef = true
 			directory, err := node.DecodePrimaryDirectory(data)
 			if err != nil {
 				return err
@@ -3085,6 +3105,10 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 			}
 			return nil
 		case page.PageTypeLeaf:
+			if sharedCollections != nil && skippedCached {
+				return errVacuumMixedTreeFallback
+			}
+			hitNonLeafRef = true
 			return nil
 		case page.PageTypeInternal:
 			for i := uint16(0); i < n.Count(); i++ {
@@ -3109,10 +3133,18 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 		}
 	}
 	if err := walk(rootID); err != nil {
+		if errors.Is(err, errVacuumMixedTreeFallback) {
+			return vacuumCountPagerTreePagesBoundedWithShared(p, rootID, limit, nil, nil)
+		}
 		if errors.Is(err, errVacuumPageCountBudgetExceeded) {
 			return count, true, nil
 		}
 		return 0, false, err
+	}
+	if retainedDests != nil && !hitNonLeafRef {
+		for _, destID := range localRetained {
+			retainedDests[destID] = struct{}{}
+		}
 	}
 	return count, false, nil
 }

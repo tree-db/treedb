@@ -1102,38 +1102,45 @@ func (s *vacuumSharedCollectionRoots) releaseRoots(destRootIDs []uint64) error {
 	return errors.Join(errs...)
 }
 
-// countRetiredDAGPagesBounded counts destination pages reachable from a
-// DAG-managed destRootID that would be freed (refCount 1 -> 0) when destRootID
-// is released, stopping early at any node already pinned by another holder
-// (refCount > 1), any node retained by the successor (present in retained), or
+// countRetiredDAGPagesBounded counts destination pages reachable from the
+// retiring DAG-managed destRootIDs that would be freed (remaining refCount -> 0)
+// when all roots in destRootIDs are released together, stopping early at any
+// node retained by the successor (present in retained), any node whose remaining
+// refCount stays > 0 (still pinned by another holder outside destRootIDs), or
 // when count exceeds maxPages.
-func (s *vacuumSharedCollectionRoots) countRetiredDAGPagesBounded(destRootID uint64, retained map[uint64]struct{}, maxPages uint64) (uint64, bool) {
-	if s == nil || destRootID == 0 {
+func (s *vacuumSharedCollectionRoots) countRetiredDAGPagesBounded(destRootIDs []uint64, retained map[uint64]struct{}, maxPages uint64) (uint64, bool) {
+	if s == nil || len(destRootIDs) == 0 {
 		return 0, false
 	}
-	rootNode := s.dagByDest[destRootID]
-	if rootNode == nil || rootNode.refCount > 1 {
+	var stack []*vacuumSharedPageNode
+	for _, id := range destRootIDs {
+		if n := s.dagByDest[id]; n != nil && n.refCount > 0 {
+			stack = append(stack, n)
+		}
+	}
+	if len(stack) == 0 {
 		return 0, false
 	}
-	if _, ok := retained[destRootID]; ok {
-		return 0, false
-	}
+	rem := make(map[uint64]int, len(stack))
 	var count uint64
-	seen := make(map[uint64]struct{})
-	stack := []*vacuumSharedPageNode{rootNode}
 	for len(stack) > 0 {
 		n := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if n == nil || n.refCount > 1 {
+		if n == nil {
 			continue
 		}
 		if _, ok := retained[n.destPageID]; ok {
 			continue
 		}
-		if _, dup := seen[n.destPageID]; dup {
+		r, seen := rem[n.destPageID]
+		if !seen {
+			r = n.refCount
+		}
+		r--
+		rem[n.destPageID] = r
+		if r > 0 {
 			continue
 		}
-		seen[n.destPageID] = struct{}{}
 		count++
 		if count > maxPages {
 			return count, true
@@ -1147,46 +1154,63 @@ func (s *vacuumSharedCollectionRoots) countRetiredDAGPagesBounded(destRootID uin
 	return count, false
 }
 
-// exclusivePages returns destination pages belonging to destRootIDs whose
-// refCount is 1 (owned exclusively by the caller, such as olderReplacement at
-// final cutover). For DAG-managed roots, traversal stops at any shared node
-// (refCount > 1), running in O(diff_pages) time.
+// exclusivePages returns destination pages owned exclusively by the complete
+// set of destRootIDs (such as olderReplacement at final cutover). For
+// DAG-managed roots, it simulates releasing all roots in destRootIDs together
+// using temporary refcounts and collects every node whose remaining refCount
+// reaches 0 — accurately capturing shared descendants owned exclusively by
+// multiple roots in destRootIDs while stopping at any node still pinned by a
+// holder outside destRootIDs.
 func (s *vacuumSharedCollectionRoots) exclusivePages(destRootIDs []uint64) []uint64 {
 	if s == nil || len(destRootIDs) == 0 {
 		return nil
 	}
 	var out []uint64
-	var seenDAG map[uint64]struct{}
+	var stack []*vacuumSharedPageNode
+	var nonDAGRem map[uint64]int
 	for _, id := range destRootIDs {
 		if entry := s.byDest[id]; entry != nil {
-			if entry.refCount == 1 {
+			if nonDAGRem == nil {
+				nonDAGRem = make(map[uint64]int)
+			}
+			r, seen := nonDAGRem[id]
+			if !seen {
+				r = entry.refCount
+			}
+			r--
+			nonDAGRem[id] = r
+			if r == 0 {
 				out = append(out, entry.pages...)
 			}
 			continue
 		}
-		rootNode := s.dagByDest[id]
-		if rootNode == nil || rootNode.refCount != 1 {
+		if rootNode := s.dagByDest[id]; rootNode != nil && rootNode.refCount > 0 {
+			stack = append(stack, rootNode)
+		}
+	}
+	if len(stack) == 0 {
+		return out
+	}
+	rem := make(map[uint64]int, len(stack))
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n == nil {
 			continue
 		}
-		if seenDAG == nil {
-			seenDAG = make(map[uint64]struct{})
+		r, seen := rem[n.destPageID]
+		if !seen {
+			r = n.refCount
 		}
-		stack := []*vacuumSharedPageNode{rootNode}
-		for len(stack) > 0 {
-			n := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if n == nil || n.refCount != 1 {
-				continue
-			}
-			if _, dup := seenDAG[n.destPageID]; dup {
-				continue
-			}
-			seenDAG[n.destPageID] = struct{}{}
-			out = append(out, n.destPageID)
-			for _, childID := range n.children {
-				if child := s.dagByDest[childID]; child != nil {
-					stack = append(stack, child)
-				}
+		r--
+		rem[n.destPageID] = r
+		if r > 0 {
+			continue
+		}
+		out = append(out, n.destPageID)
+		for _, childID := range n.children {
+			if child := s.dagByDest[childID]; child != nil {
+				stack = append(stack, child)
 			}
 		}
 	}

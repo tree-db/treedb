@@ -40,6 +40,8 @@ passed) to `stdout` and shuts down cleanly on `SIGINT` or `SIGTERM`.
 | `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column` (requires `-durability durable` or `command-wal-durable`), `hybrid`, or `vector` |
 | `-max-frame-bytes` | `67108864` (64 MiB) | Maximum incoming PG wire frame length guard |
 
+> **Upgrading pre-alpha data directories:** Databases created with older `treedb-pgwire` `-durability durable` / `relaxed` flags lack a persisted `durability_profile` in `format.json` and will fail to open with migration guidance. Export data and rebuild into a fresh `-dir` when upgrading.
+
 ## Connecting with `psql`
 
 ```sh

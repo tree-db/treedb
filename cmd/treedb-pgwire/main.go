@@ -136,6 +136,9 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 func openPGWireStore(opts treedb.Options) (*collections.CollectionManager, *treedb.DB, error) {
 	owner, err := treedb.Open(opts)
 	if err != nil {
+		if strings.Contains(err.Error(), "has no persisted durability_profile") {
+			return nil, nil, fmt.Errorf("open treedb native owner: %w (pre-alpha data directory created before durability-profile unification; export existing data and rebuild into a fresh -dir — see docs/guides/pgwire-quickstart.md)", err)
+		}
 		return nil, nil, fmt.Errorf("open treedb native owner: %w", err)
 	}
 	backend, err := owner.NativeSemanticBackend()

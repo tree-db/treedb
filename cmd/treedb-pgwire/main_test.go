@@ -342,6 +342,66 @@ func TestDurabilityOptionsAndColumnEngineValidation(t *testing.T) {
 	}
 }
 
+func TestPGWireLegacyUnprofiledDirReturnsMigrationGuidance(t *testing.T) {
+	for _, mode := range []string{"durable", "relaxed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			// Create a DB then strip durability_profile from format.json to reproduce
+			// a pre-unification database created by the legacy unprofiled path.
+			legacyDB, err := treedb.Open(treedb.Options{Dir: dir, Durability: treedb.DurabilityDurable})
+			if err != nil {
+				t.Fatalf("legacy treedb.Open: %v", err)
+			}
+			if err := legacyDB.Close(); err != nil {
+				t.Fatalf("legacy Close: %v", err)
+			}
+			stripped := false
+			if err := filepath.Walk(dir, func(path string, info os.FileInfo, walkErr error) error {
+				if walkErr != nil || info.IsDir() || info.Name() != "format.json" {
+					return walkErr
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				// Remove the "durability_profile" field so format.json has no persisted durability_profile.
+				lines := strings.Split(string(raw), "\n")
+				kept := make([]string, 0, len(lines))
+				for _, line := range lines {
+					if strings.Contains(line, `"durability_profile"`) {
+						continue
+					}
+					kept = append(kept, line)
+				}
+				cleaned := strings.Join(kept, "\n")
+				cleaned = strings.ReplaceAll(cleaned, ",\n}", "\n}")
+				if err := os.WriteFile(path, []byte(cleaned), info.Mode()); err != nil {
+					return err
+				}
+				stripped = true
+				return nil
+			}); err != nil {
+				t.Fatalf("strip durability_profile: %v", err)
+			}
+			if !stripped {
+				t.Fatalf("did not find format.json under %s", dir)
+			}
+
+			opts, err := durabilityOptions(mode, dir, false)
+			if err != nil {
+				t.Fatalf("durabilityOptions: %v", err)
+			}
+			_, _, err = openPGWireStore(opts)
+			if err == nil {
+				t.Fatalf("expected migration error reopening legacy unprofiled %s dir", mode)
+			}
+			if !strings.Contains(err.Error(), "has no persisted durability_profile") || !strings.Contains(err.Error(), "fresh -dir") {
+				t.Fatalf("expected actionable migration guidance, got: %v", err)
+			}
+		})
+	}
+}
+
 type failingCloser struct {
 	err    error
 	closed bool

@@ -747,6 +747,9 @@ func TestVacuumIndexOnlineCollectionChurnExhaustsRetriesBeforeRename(t *testing.
 
 	var hookErr error
 	var version int
+	// This test exercises the non-fenced retry-exhaustion abort and artifact
+	// cleanup contract when every cutover attempt observes concurrent churn.
+	db.vacuumDisableFencedFinalCutover = true
 	db.vacuumBeforeCutoverHook = func(_ int) {
 		if hookErr != nil {
 			return

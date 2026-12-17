@@ -1336,6 +1336,7 @@ func bgIndexVacuumStatsInto(out map[string]string, w *bgIndexVacuumWorker, phase
 	out["treedb.bg_vacuum.last_online.user_tail_point_mutations"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.UserTailPointMutations)
 	out["treedb.bg_vacuum.last_online.user_tail_range_mutations"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.UserTailRangeMutations)
 	out["treedb.bg_vacuum.last_online.deferred_cutovers"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.DeferredCutovers)
+	out["treedb.bg_vacuum.last_online.fenced_final_cutovers"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.FencedFinalCutovers)
 	out["treedb.bg_vacuum.last_online.concurrent_mutation_aborts"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.ConcurrentMutationAborts)
 	out["treedb.bg_vacuum.last_online.exact_candidate_scan"] = fmt.Sprintf("%t", stats.LastOnlineVacuum.ExactCandidateScan)
 	out["treedb.bg_vacuum.last_online.reused_non_value_log_descriptors"] = fmt.Sprintf("%d", stats.LastOnlineVacuum.ReusedNonValueLogDescriptors)

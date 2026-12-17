@@ -361,6 +361,7 @@ type DB struct {
 	vacuumCollectionClonePageHook    func(vacuumCollectionClonePhase, uint64)
 	vacuumSystemTreePageHook         func(uint64)
 	vacuumBeforeCutoverHook          func(int)
+	vacuumDisableFencedFinalCutover  bool
 	vacuumAfterCutoverLockHook       func()
 	vacuumBeforeMaintenanceHook      func()
 	vacuumBeforeRecorderFenceHook    func()

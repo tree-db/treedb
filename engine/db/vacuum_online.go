@@ -91,6 +91,7 @@ type VacuumOnlineStats struct {
 	UserTailPointMutations                  uint64
 	UserTailRangeMutations                  uint64
 	DeferredCutovers                        uint64
+	FencedFinalCutovers                     uint64
 	ConcurrentMutationAborts                uint64
 	RecoverableSetCaptureDuration           time.Duration
 	RecoverableSetCaptureAttempts           uint64
@@ -536,6 +537,23 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHook(ctx context.Context, lockMai
 	return db.vacuumIndexOnlineProductionV1WithHookAndForce(ctx, lockMaintenance, false, afterMaintenanceLock, result)
 }
 
+// drainVacuumPublicationOutsideWriteMu flushes publication debt up to the
+// coordinator's currently visible frontier without blocking indefinitely on
+// newly arriving commits from steady foreground writers.
+func drainVacuumPublicationOutsideWriteMu(ctx context.Context, coordinator *rootpublication.Coordinator) error {
+	if coordinator == nil {
+		return nil
+	}
+	stats := coordinator.Stats()
+	if stats.PendingCommits == 0 && stats.DurableCommitSeq >= stats.VisibleCommitSeq {
+		return coordinator.Drain(ctx)
+	}
+	if stats.VisibleCommitSeq > 0 {
+		return coordinator.WaitThrough(ctx, stats.VisibleCommitSeq)
+	}
+	return coordinator.Drain(ctx)
+}
+
 func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context, lockMaintenance bool, force bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -572,7 +590,7 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 	if lockMaintenance {
 		db.vacuumOnlinePhase.Store("publication-drain")
 		if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
-			if err := publication.coordinator.Drain(ctx); err != nil {
+			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
 				return publicRootPublicationErrorV1(err)
 			}
 		}
@@ -1210,25 +1228,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		return checkGrowth()
 	}
 
-	// Prepare the system tree outside cutover, then stop recording, validate its
-	// pinned basis, apply only a bounded user tail, and perform the existing
-	// durability/swap/publication sequence.
-	defers := 0
-	for {
-		if err := ctx.Err(); err != nil {
-			cleanupNewPager()
-			return err
-		}
-		// Prepare against the pinned catalog before closing writer admission.
-		// The existing cutover token/capability checks below decide whether this
-		// exact private tree can be installed; stale pages are reclaimed before
-		// the existing bounded recapture/reclone path.
+	buildPreparedSystemRoot := func() (uint64, *vacuumRecordingAllocator, error) {
 		collectionRootReplacements, err := basis.replacements()
 		if err != nil {
-			cleanupNewPager()
-			return err
+			return 0, nil, err
 		}
-
 		systemPages := newVacuumRecordingAllocator(systemAlloc)
 		var newSysRoot uint64
 		var systemLeafAppended bool
@@ -1248,18 +1252,37 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}, collectionRootReplacements)
 		}
 		if err != nil {
-			cleanupNewPager()
-			return err
+			return 0, nil, err
 		}
 		// Newly appended system leaves are outside the source resource closure.
 		rebuiltExternalClosureChanged = rebuiltExternalClosureChanged || systemLeafAppended
 		systemLeavesAppended = systemLeavesAppended || systemLeafAppended
 		if err := systemAlloc.ReleaseUnused(); err != nil {
-			cleanupNewPager()
-			return err
+			return 0, nil, err
 		}
 		runStats.SystemTreeDuration += time.Since(systemTreeStarted)
 		if err := checkGrowth(); err != nil {
+			return 0, nil, err
+		}
+		return newSysRoot, systemPages, nil
+	}
+
+	// Prepare the system tree outside cutover, then stop recording, validate its
+	// pinned basis, apply only a bounded user tail, and perform the existing
+	// durability/swap/publication sequence.
+	defers := 0
+	fencedFinalCutoverAttempted := false
+	for {
+		if err := ctx.Err(); err != nil {
+			cleanupNewPager()
+			return err
+		}
+		// Prepare against the pinned catalog before closing writer admission.
+		// The existing cutover token/capability checks below decide whether this
+		// exact private tree can be installed; stale pages are reclaimed before
+		// the existing bounded recapture/reclone path.
+		newSysRoot, systemPages, err := buildPreparedSystemRoot()
+		if err != nil {
 			cleanupNewPager()
 			return err
 		}
@@ -1311,12 +1334,14 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			return lateErr
 		}
 		// Publication debt must be durable before its coordinator can be retired.
-		// Drain outside writeMu so stable I/O is not charged to the writer pause;
-		// the capability check below forces a recapture when the drain advances a
-		// durable slot, and catches any writer that races between drain and cutover.
+		// Flush the current visible frontier outside writeMu so stable I/O is
+		// not charged to the writer pause and steady foreground writers cannot
+		// livelock an unbounded Drain(PendingCommits == 0); the capability check
+		// below forces a recapture when the frontier advances, and the fenced
+		// final catch-up drains completely under writeMu.
 		publication := db.rootPublication
 		if publication != nil && publication.coordinator != nil {
-			if err := publication.coordinator.Drain(ctx); err != nil {
+			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
 				cleanupNewPager()
 				return publicRootPublicationErrorV1(err)
 			}
@@ -1413,136 +1438,337 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		needsDeferredCutover := coherentDirty || epochDirty || capabilityDirty || olderSharedInvalid || tailMutations > vacuumCutoverMaxKeys
 		if needsDeferredCutover {
 			if defers >= vacuumCutoverMaxDefers {
-				runStats.ConcurrentMutationAborts++
-				unlockCutover(false)
-				cleanupNewPager()
-				return ErrVacuumConcurrentMutation
-			}
-			successor := db.AcquireSnapshot()
-			if successor == nil {
-				unlockCutover(false)
-				cleanupNewPager()
+				canFencedFinalCutover := !fencedFinalCutoverAttempted &&
+					!db.vacuumDisableFencedFinalCutover &&
+					tailMutations <= vacuumCutoverMaxKeys
+				if !canFencedFinalCutover {
+					runStats.ConcurrentMutationAborts++
+					unlockCutover(false)
+					cleanupNewPager()
+					return ErrVacuumConcurrentMutation
+				}
+				// Bounded fenced final catch-up: unlocked deferred passes have
+				// already shrunk the dirty collection/user delta. Keep writeMu
+				// held (with the recorder stopped) so no new foreground writes
+				// can land while we drain any in-flight durable publication,
+				// recapture the settled recoverable root set, reclone only the
+				// dirty collection delta, rebuild the system root, and proceed
+				// straight to cutover.
+				fencedFinalCutoverAttempted = true
+				runStats.FencedFinalCutovers++
+				successor := db.AcquireSnapshot()
+				if successor == nil {
+					unlockCutover(false)
+					cleanupNewPager()
+					if db.closing.Load() {
+						return ErrClosed
+					}
+					return errors.New("vacuum: missing successor snapshot")
+				}
+				successorToken, tokenErr := db.collectionTokenForSnapshot(successor)
+				if tokenErr != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(tokenErr, successorCloseErr)
+				}
+				// Release durablePublishMu only so in-flight root-publication
+				// coordinator work can commit into db.durableRoot while writeMu
+				// blocks all new foreground writers.
+				durablePublishLocked = false
+				db.durablePublishMu.Unlock()
+
+				if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
+					if err := publication.coordinator.Drain(ctx); err != nil {
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(publicRootPublicationErrorV1(err), successorCloseErr)
+					}
+				} else if recoverableRoots != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(ErrRecoveryRequired, successorCloseErr)
+				}
+				if err := freeVacuumRetired(newAlloc, systemPages.pages); err != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(err, successorCloseErr)
+				}
+				if recoverableRoots != nil {
+					if cleanupErr := recoverableRoots.ReleaseWithError(); cleanupErr != nil {
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(cleanupErr, successorCloseErr)
+					}
+					captureStarted := time.Now()
+					recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+					runStats.RecoverableSetCaptureDuration += time.Since(captureStarted)
+					runStats.RecoverableSetCaptureAttempts++
+					runStats.RecoverableSetRecaptureAttempts++
+					if err != nil {
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(err, successorCloseErr)
+					}
+					runStats.RecoverableSetCaptures++
+					runStats.RecoverableSetRecaptures++
+					runStats.RecoverableRoots = uint64(len(recoverableRoots.Roots()))
+					olderSlot := recoverableRoots.durable.slot ^ 1
+					olderRecord := recoverableRoots.durable.slotRecord[olderSlot]
+					if olderRecord.CommitSeq == 0 {
+						successorCloseErr := successor.Close()
+						unlockCutover(false)
+						cleanupNewPager()
+						return errors.Join(errors.New("vacuum: recaptured replacement requires two recoverable durable slots"), successorCloseErr)
+					}
+					canShareOlder := replacementGen.primary == nil &&
+						recoverableRoots.durable.primaryReadRoots[olderSlot] == 0 &&
+						!userDeltaApplied && len(finalOps) == 0 && len(finalRanges) == 0 &&
+						vacuumOlderRecordMatchesVisible(olderRecord, successor.state) &&
+						vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
+					if canShareOlder {
+						if olderReplacement != nil {
+							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+								successorCloseErr := successor.Close()
+								unlockCutover(false)
+								cleanupNewPager()
+								return errors.Join(err, successorCloseErr)
+							}
+							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
+								successorCloseErr := successor.Close()
+								unlockCutover(false)
+								cleanupNewPager()
+								return errors.Join(cleanupErr, successorCloseErr)
+							}
+							olderReplacement = nil
+						}
+						olderReplacementSharedPending = true
+						olderReplacementSource = olderRecord
+					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
+						rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
+						if rebuildErr != nil {
+							successorCloseErr := successor.Close()
+							unlockCutover(false)
+							cleanupNewPager()
+							return errors.Join(rebuildErr, successorCloseErr)
+						}
+						if olderReplacement != nil {
+							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+								successorCloseErr := successor.Close()
+								unlockCutover(false)
+								cleanupNewPager()
+								return errors.Join(err, resourceCloseErr, successorCloseErr)
+							}
+							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
+								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+								successorCloseErr := successor.Close()
+								unlockCutover(false)
+								cleanupNewPager()
+								return errors.Join(cleanupErr, resourceCloseErr, successorCloseErr)
+							}
+						}
+						olderReplacement = rebuilt
+						olderReplacementSharedPending = false
+						olderReplacementSource = olderRecord
+					}
+				}
+				if err := applyTail(finalOps, finalRanges); err != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(err, successorCloseErr)
+				}
+				finalOps = nil
+				finalRanges = nil
+
+				recloneStarted := time.Now()
+				nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
+				if err != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(err, successorCloseErr)
+				}
+				runStats.CollectionBasisDuration += time.Since(recloneStarted)
+				runStats.DirtyDescriptors += uint64(dirtyDescriptors)
+				oldSnapshot := basis.snapshot
+				basis.snapshot = nil
+				basis = nextBasis
+				if err := oldSnapshot.Close(); err != nil {
+					unlockCutover(false)
+					cleanupNewPager()
+					return err
+				}
+				if err := checkGrowth(); err != nil {
+					unlockCutover(false)
+					cleanupNewPager()
+					return err
+				}
+				newSysRoot, systemPages, err = buildPreparedSystemRoot()
+				if err != nil {
+					unlockCutover(false)
+					cleanupNewPager()
+					return err
+				}
+
+				db.durablePublishMu.Lock()
+				durablePublishLocked = true
 				if db.closing.Load() {
+					unlockCutover(false)
+					cleanupNewPager()
 					return ErrClosed
 				}
-				return errors.New("vacuum: missing successor snapshot")
-			}
-			successorToken, tokenErr := db.collectionTokenForSnapshot(successor)
-			if tokenErr != nil {
-				successorCloseErr := successor.Close()
-				unlockCutover(false)
-				cleanupNewPager()
-				return errors.Join(tokenErr, successorCloseErr)
-			}
-			db.vacuum.Start()
-			unlockCutover(false)
-			// No live root refers to this unaccepted system tree. Recordings cover
-			// both the original reservation and fallback allocator spills; do not
-			// reset the reservation or free any collection/user-tree pages here.
-			if err := freeVacuumRetired(newAlloc, systemPages.pages); err != nil {
-				successorCloseErr := successor.Close()
-				cleanupNewPager()
-				return errors.Join(err, successorCloseErr)
-			}
-			defers++
-			runStats.DeferredCutovers++
-			if recoverableRoots != nil {
-				if cleanupErr := recoverableRoots.ReleaseWithError(); cleanupErr != nil {
+				currentToken, err = db.currentCollectionTokenLocked()
+				if err != nil {
+					unlockCutover(false)
 					cleanupNewPager()
-					return errors.Join(cleanupErr, successor.Close())
+					return err
 				}
-				captureStarted := time.Now()
-				recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
-				runStats.RecoverableSetCaptureDuration += time.Since(captureStarted)
-				runStats.RecoverableSetCaptureAttempts++
-				runStats.RecoverableSetRecaptureAttempts++
+				stillDirty := currentToken.indexGenerationID != basis.token.indexGenerationID ||
+					currentToken.systemRootPageID != basis.token.systemRootPageID ||
+					currentToken.publishEpoch != basis.token.publishEpoch
+				if !stillDirty && recoverableRoots != nil {
+					stillDirty = errors.Is(recoverableRoots.revalidateWithDurablePublishLockHeld(), ErrRecoverableRootSetStale)
+				}
+				if stillDirty {
+					runStats.ConcurrentMutationAborts++
+					unlockCutover(false)
+					cleanupNewPager()
+					return ErrVacuumConcurrentMutation
+				}
+			} else {
+				successor := db.AcquireSnapshot()
+				if successor == nil {
+					unlockCutover(false)
+					cleanupNewPager()
+					if db.closing.Load() {
+						return ErrClosed
+					}
+					return errors.New("vacuum: missing successor snapshot")
+				}
+				successorToken, tokenErr := db.collectionTokenForSnapshot(successor)
+				if tokenErr != nil {
+					successorCloseErr := successor.Close()
+					unlockCutover(false)
+					cleanupNewPager()
+					return errors.Join(tokenErr, successorCloseErr)
+				}
+				db.vacuum.Start()
+				unlockCutover(false)
+				// No live root refers to this unaccepted system tree. Recordings cover
+				// both the original reservation and fallback allocator spills; do not
+				// reset the reservation or free any collection/user-tree pages here.
+				if err := freeVacuumRetired(newAlloc, systemPages.pages); err != nil {
+					successorCloseErr := successor.Close()
+					cleanupNewPager()
+					return errors.Join(err, successorCloseErr)
+				}
+				defers++
+				runStats.DeferredCutovers++
+				if recoverableRoots != nil {
+					if cleanupErr := recoverableRoots.ReleaseWithError(); cleanupErr != nil {
+						cleanupNewPager()
+						return errors.Join(cleanupErr, successor.Close())
+					}
+					captureStarted := time.Now()
+					recoverableRoots, err = db.captureRecoverableRootSetWithMaintenanceLockHeld(ctx)
+					runStats.RecoverableSetCaptureDuration += time.Since(captureStarted)
+					runStats.RecoverableSetCaptureAttempts++
+					runStats.RecoverableSetRecaptureAttempts++
+					if err != nil {
+						successorCloseErr := successor.Close()
+						cleanupNewPager()
+						return errors.Join(err, successorCloseErr)
+					}
+					runStats.RecoverableSetCaptures++
+					runStats.RecoverableSetRecaptures++
+					runStats.RecoverableRoots = uint64(len(recoverableRoots.Roots()))
+					olderSlot := recoverableRoots.durable.slot ^ 1
+					olderRecord := recoverableRoots.durable.slotRecord[olderSlot]
+					if olderRecord.CommitSeq == 0 {
+						successorCloseErr := successor.Close()
+						cleanupNewPager()
+						return errors.Join(errors.New("vacuum: recaptured replacement requires two recoverable durable slots"), successorCloseErr)
+					}
+					canShareOlder := replacementGen.primary == nil &&
+						recoverableRoots.durable.primaryReadRoots[olderSlot] == 0 &&
+						!userDeltaApplied && len(finalOps) == 0 && len(finalRanges) == 0 &&
+						vacuumOlderRecordMatchesVisible(olderRecord, successor.state) &&
+						vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
+					if canShareOlder {
+						if olderReplacement != nil {
+							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+								successorCloseErr := successor.Close()
+								cleanupNewPager()
+								return errors.Join(err, successorCloseErr)
+							}
+							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
+								cleanupNewPager()
+								return errors.Join(cleanupErr, successor.Close())
+							}
+							olderReplacement = nil
+						}
+						olderReplacementSharedPending = true
+						olderReplacementSource = olderRecord
+					} else if olderReplacement == nil || olderRecord != olderReplacementSource {
+						rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
+						if rebuildErr != nil {
+							successorCloseErr := successor.Close()
+							cleanupNewPager()
+							return errors.Join(rebuildErr, successorCloseErr)
+						}
+						if olderReplacement != nil {
+							if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
+								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+								successorCloseErr := successor.Close()
+								cleanupNewPager()
+								return errors.Join(err, resourceCloseErr, successorCloseErr)
+							}
+							if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
+								resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
+								cleanupNewPager()
+								return errors.Join(cleanupErr, resourceCloseErr, successor.Close())
+							}
+						}
+						olderReplacement = rebuilt
+						olderReplacementSharedPending = false
+						olderReplacementSource = olderRecord
+					}
+				}
+
+				if err := applyTail(finalOps, finalRanges); err != nil {
+					successorCloseErr := successor.Close()
+					cleanupNewPager()
+					return errors.Join(err, successorCloseErr)
+				}
+				recloneStarted := time.Now()
+				nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
 				if err != nil {
 					successorCloseErr := successor.Close()
 					cleanupNewPager()
 					return errors.Join(err, successorCloseErr)
 				}
-				runStats.RecoverableSetCaptures++
-				runStats.RecoverableSetRecaptures++
-				runStats.RecoverableRoots = uint64(len(recoverableRoots.Roots()))
-				olderSlot := recoverableRoots.durable.slot ^ 1
-				olderRecord := recoverableRoots.durable.slotRecord[olderSlot]
-				if olderRecord.CommitSeq == 0 {
-					successorCloseErr := successor.Close()
+				runStats.CollectionBasisDuration += time.Since(recloneStarted)
+				runStats.DirtyDescriptors += uint64(dirtyDescriptors)
+				oldSnapshot := basis.snapshot
+				basis.snapshot = nil
+				basis = nextBasis
+				if err := oldSnapshot.Close(); err != nil {
 					cleanupNewPager()
-					return errors.Join(errors.New("vacuum: recaptured replacement requires two recoverable durable slots"), successorCloseErr)
+					return err
 				}
-				canShareOlder := replacementGen.primary == nil &&
-					recoverableRoots.durable.primaryReadRoots[olderSlot] == 0 &&
-					!userDeltaApplied && len(finalOps) == 0 && len(finalRanges) == 0 &&
-					vacuumOlderRecordMatchesVisible(olderRecord, successor.state) &&
-					vacuumOlderRecordMatchesStateToken(olderRecord, recoverableRoots.visible)
-				if canShareOlder {
-					if olderReplacement != nil {
-						if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
-							successorCloseErr := successor.Close()
-							cleanupNewPager()
-							return errors.Join(err, successorCloseErr)
-						}
-						if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-							cleanupNewPager()
-							return errors.Join(cleanupErr, successor.Close())
-						}
-						olderReplacement = nil
-					}
-					olderReplacementSharedPending = true
-					olderReplacementSource = olderRecord
-				} else if olderReplacement == nil || olderRecord != olderReplacementSource {
-					rebuilt, rebuildErr := buildOlderReplacement(olderRecord)
-					if rebuildErr != nil {
-						successorCloseErr := successor.Close()
-						cleanupNewPager()
-						return errors.Join(rebuildErr, successorCloseErr)
-					}
-					if olderReplacement != nil {
-						if err := sharedBase.release(newAlloc, olderReplacement.pages); err != nil {
-							resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
-							successorCloseErr := successor.Close()
-							cleanupNewPager()
-							return errors.Join(err, resourceCloseErr, successorCloseErr)
-						}
-						if cleanupErr := db.releaseCapturedRootResources(olderReplacement.resources); cleanupErr != nil {
-							resourceCloseErr := db.releaseCapturedRootResources(rebuilt.resources)
-							cleanupNewPager()
-							return errors.Join(cleanupErr, resourceCloseErr, successor.Close())
-						}
-					}
-					olderReplacement = rebuilt
-					olderReplacementSharedPending = false
-					olderReplacementSource = olderRecord
+				if err := checkGrowth(); err != nil {
+					cleanupNewPager()
+					return err
 				}
+				continue
 			}
-
-			if err := applyTail(finalOps, finalRanges); err != nil {
-				successorCloseErr := successor.Close()
-				cleanupNewPager()
-				return errors.Join(err, successorCloseErr)
-			}
-			recloneStarted := time.Now()
-			nextBasis, dirtyDescriptors, err := vacuumBuildCollectionBasisWithOptions(ctx, basis, successor, successorToken, newAlloc, newPager, db.vacuumCollectionBuildOptions(), collectionVisit(vacuumCollectionCloneReclone))
-			if err != nil {
-				successorCloseErr := successor.Close()
-				cleanupNewPager()
-				return errors.Join(err, successorCloseErr)
-			}
-			runStats.CollectionBasisDuration += time.Since(recloneStarted)
-			runStats.DirtyDescriptors += uint64(dirtyDescriptors)
-			oldSnapshot := basis.snapshot
-			basis.snapshot = nil
-			basis = nextBasis
-			if err := oldSnapshot.Close(); err != nil {
-				cleanupNewPager()
-				return err
-			}
-			if err := checkGrowth(); err != nil {
-				cleanupNewPager()
-				return err
-			}
-			continue
 		}
 
 		if err := applyTail(finalOps, finalRanges); err != nil {

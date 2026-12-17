@@ -1600,6 +1600,16 @@ func isTransientStaleStorageCompactionError(err error) bool {
 	return isTransientStaleStorageCompactionErrorWithContext(err, true)
 }
 
+func containsJoinedError(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 func isTransientStaleStorageCompactionErrorWithContext(err error, allowInvalidCandidate bool) bool {
 	if err == nil {
 		return false
@@ -1620,6 +1630,9 @@ func isTransientStaleStorageCompactionErrorWithContext(err error, allowInvalidCa
 			}
 		}
 		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isTransientStaleStorageCompactionErrorWithContext(wrapped, allowInvalidCandidate)
 	}
 	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
 		return true
@@ -1657,6 +1670,9 @@ func isBenignBackgroundStorageCompactionErrorWithContext(err error, allowInvalid
 			}
 		}
 		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBenignBackgroundStorageCompactionErrorWithContext(wrapped, allowInvalidCandidate)
 	}
 	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
 		return true

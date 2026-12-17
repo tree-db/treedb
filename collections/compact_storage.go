@@ -517,15 +517,28 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 	if err != nil || !summary.enabled {
 		return TypedStorageCompactionStats{Enabled: summary.enabled}, err
 	}
-	before, err := c.planTypedStorageCompaction(ctx)
-	if err != nil {
-		return before, err
+	var stats TypedStorageCompactionStats
+	if skipStandaloneGC {
+		stats = TypedStorageCompactionStats{
+			Enabled:                     true,
+			MutationPartsBefore:         summary.mutationParts,
+			LivePartsBefore:             summary.liveParts,
+			PartCompactionNeeded:        summary.partCompactionNeeded,
+			MutationPartsAfter:          summary.mutationParts,
+			LivePartsAfter:              summary.liveParts,
+			RemainingPartCompactionDebt: summary.partCompactionNeeded,
+		}
+	} else {
+		before, err := c.planTypedStorageCompaction(ctx)
+		if err != nil {
+			return before, err
+		}
+		stats = before
 	}
 	if !summary.hasActiveManifest {
-		return before, nil
+		return stats, nil
 	}
 
-	stats := before
 	stats.RemainingPartCompactionDebt = false
 	stats.RemainingRewriteSegments = 0
 	stats.RemainingRewriteBytes = 0
@@ -548,6 +561,14 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 		}
 		stats.PartsCompacted = compactStats.Compacted
 		allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
+	}
+
+	// When called from autonomous background maintenance (skipStandaloneGC=true)
+	// with no part compaction and no stale empty captured base, avoid running
+	// unbudgeted GC dry-run scans here; standalone GC discovery is routed
+	// exclusively through the budgeted, cursor-rotated autoMaintainColumnAssetGCPass.
+	if skipStandaloneGC && !stats.PartsCompacted && !summary.staleEmptyCapturedBase {
+		return stats, nil
 	}
 
 	// Release stale prepared search handles so superseded graph mmaps cannot
@@ -720,6 +741,10 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 			stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
 			stats.GCBytesDeleted = gcStats.BytesDeleted
 		}
+	}
+
+	if skipStandaloneGC {
+		return stats, nil
 	}
 
 	after, err := c.planTypedStorageCompaction(ctx)
@@ -1931,6 +1956,16 @@ func isBenignCollectionAutoMaintainError(err error) bool {
 	return isBenignCollectionAutoMaintainErrorWithContext(err, hasStaleRoot)
 }
 
+func containsJoinedError(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 func isBenignCollectionAutoMaintainErrorWithContext(err error, allowInvalidCandidate bool) bool {
 	if err == nil {
 		return false
@@ -1951,6 +1986,9 @@ func isBenignCollectionAutoMaintainErrorWithContext(err error, allowInvalidCandi
 			}
 		}
 		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBenignCollectionAutoMaintainErrorWithContext(wrapped, allowInvalidCandidate)
 	}
 	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
 		return true

@@ -1478,6 +1478,13 @@ func TestBgStorageMaintain_JoinedBudgetYieldAndPersistenceErrorIsPreserved(t *te
 	if !isStorageMaintenanceBudgetYieldError(errors.Join(testBgBudgetYieldErr{}, testBgBudgetYieldErr{})) {
 		t.Fatal("expected joined pure budget yields to remain classified as budget yield")
 	}
+	wrappedJoinedStale := fmt.Errorf("maintenance: %w", errors.Join(treedbdb.ErrRecoverableRootSetStale, persistErr))
+	if isBenignBackgroundStorageCompactionError(wrappedJoinedStale) {
+		t.Fatal("expected wrapped joined stale + persistence error not to be classified as benign")
+	}
+	if isTransientStaleStorageCompactionError(wrappedJoinedStale) {
+		t.Fatal("expected wrapped joined stale + persistence error not to be classified as transient stale")
+	}
 
 	dir := t.TempDir()
 	db, err := Open(Options{

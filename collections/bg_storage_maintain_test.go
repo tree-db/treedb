@@ -2151,8 +2151,14 @@ func TestBgStorageMaintain_CoordinatorPreservesJoinedStalePlanAndSyncError(t *te
 	if isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, injectedSyncErr)) {
 		t.Fatal("expected mixed stale-plan + sync error not to be classified as benign")
 	}
+	if isBenignCollectionAutoMaintainError(fmt.Errorf("maintenance: %w", errors.Join(ErrColumnAssetGCPlanStale, injectedSyncErr))) {
+		t.Fatal("expected wrapped mixed stale-plan + sync error not to be classified as benign")
+	}
 	if isBenignCollectionAutoMaintainError(errors.Join(backenddb.ErrClosed, injectedSyncErr)) {
 		t.Fatal("expected mixed closed + sync error not to be classified as benign")
+	}
+	if isBenignCollectionAutoMaintainError(fmt.Errorf("maintenance: %w", errors.Join(backenddb.ErrClosed, injectedSyncErr))) {
+		t.Fatal("expected wrapped mixed closed + sync error not to be classified as benign")
 	}
 	if isClosedOnlyCollectionAutoMaintainError(errors.Join(backenddb.ErrClosed, injectedSyncErr)) {
 		t.Fatal("expected mixed closed + sync error not to be classified as closed-only")

@@ -17,6 +17,8 @@ import (
 	"treedb.dev/protocol/pgwire"
 )
 
+const defaultPGWireMaxWALBytes int64 = 128 << 20
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "treedb-pgwire: %v\n", err)
@@ -24,7 +26,16 @@ func main() {
 	}
 }
 
-func run(args []string) (retErr error) {
+type pgwireCLIOptions struct {
+	network       string
+	addr          string
+	storeOpts     treedb.Options
+	docFormat     collections.DocumentFormat
+	defaultEngine string
+	maxFrameBytes int
+}
+
+func parsePGWireArgs(args []string) (pgwireCLIOptions, error) {
 	fs := flag.NewFlagSet("treedb-pgwire", flag.ContinueOnError)
 	dir := fs.String("dir", "./treedb-pgwire-data", "TreeDB data directory")
 	network := fs.String("network", "tcp", "listen network: tcp or unix")
@@ -33,43 +44,60 @@ func run(args []string) (retErr error) {
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
+	maxWALBytes := fs.Int64("max-wal-bytes", defaultPGWireMaxWALBytes, "background checkpoint WAL size trigger in bytes for WAL-backed profiles (durable/relaxed); 0 uses engine default (2 GiB), <0 disables size trigger; no-op under fast")
 	benchTuning := fs.Bool("bench-tuning", false, "apply postgres_fdw REPORT.md storage tuning (PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard)")
 
 	if err := fs.Parse(args); err != nil {
-		return err
+		return pgwireCLIOptions{}, err
 	}
 
 	opts, err := durabilityOptions(*durability, *dir, *benchTuning)
 	if err != nil {
-		return err
+		return pgwireCLIOptions{}, err
 	}
+	opts.MaxWALBytes = *maxWALBytes
 	docFormat, err := parseFormat(*format)
 	if err != nil {
-		return err
+		return pgwireCLIOptions{}, err
 	}
 	eng, err := parseDefaultEngine(*defaultEngine)
 	if err != nil {
-		return err
+		return pgwireCLIOptions{}, err
 	}
 	if err := validateEngineDurability(eng, opts); err != nil {
+		return pgwireCLIOptions{}, err
+	}
+	return pgwireCLIOptions{
+		network:       *network,
+		addr:          *addr,
+		storeOpts:     opts,
+		docFormat:     docFormat,
+		defaultEngine: eng,
+		maxFrameBytes: *maxFrameBytes,
+	}, nil
+}
+
+func run(args []string) (retErr error) {
+	cfg, err := parsePGWireArgs(args)
+	if err != nil {
 		return err
 	}
 
-	mgr, owner, err := openPGWireStore(opts)
+	mgr, owner, err := openPGWireStore(cfg.storeOpts)
 	if err != nil {
 		return err
 	}
 
 	srv := pgwire.New(mgr, pgwire.Config{
-		DefaultEngine: eng,
-		DefaultFormat: docFormat,
-		MaxFrameBytes: *maxFrameBytes,
+		DefaultEngine: cfg.defaultEngine,
+		DefaultFormat: cfg.docFormat,
+		MaxFrameBytes: cfg.maxFrameBytes,
 	})
 
-	ln, err := srv.Listen(*network, *addr)
+	ln, err := srv.Listen(cfg.network, cfg.addr)
 	if err != nil {
 		return errors.Join(
-			fmt.Errorf("listen %s %s: %w", *network, *addr, err),
+			fmt.Errorf("listen %s %s: %w", cfg.network, cfg.addr, err),
 			closePGWireStack(srv, mgr, owner),
 		)
 	}
@@ -118,6 +146,7 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 	}
 	opts := treedb.OptionsForSemantic(profile, dir)
 	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.MaxWALBytes = defaultPGWireMaxWALBytes
 	opts.FreshSystemPagerLeaves = profile != treedb.ProfileCommandWALDurable
 	opts.FreshRelaxedStandaloneWALStream = profile == treedb.ProfileCommandWALRelaxed
 	if benchTuning {

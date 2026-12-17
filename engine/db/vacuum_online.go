@@ -3259,20 +3259,25 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 	err := parent.builder.AddInternalChild(key, childID)
 	if err == node.ErrNodeFull {
 		if parent.builder.Count() == 1 && b.internalPrefixCompression {
-			// Try rebuilding this singleton parent uncompressed so a pair like
-			// ("", 4056B) fits together and converges without extra levels.
-			pid := parent.builder.PageID()
-			parent.builder.ReleaseScratch()
+			// Try building an uncompressed candidate separately so a pair like
+			// ("", 4056B) fits together and converges; only replace the
+			// compressed singleton if both entries actually fit.
 			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			fb.SetPageID(pid)
-			parent.builder = fb
-			if err = parent.builder.AddInternalChild(parent.startKey, parent.firstChildID); err != nil {
-				return err
+			fb.SetPageID(parent.builder.PageID())
+			if fbErr := fb.AddInternalChild(parent.startKey, parent.firstChildID); fbErr == nil {
+				if fbErr = fb.AddInternalChild(key, childID); fbErr == nil {
+					parent.builder.ReleaseScratch()
+					parent.builder = fb
+					return nil
+				} else if !errors.Is(fbErr, node.ErrNodeFull) {
+					fb.ReleaseScratch()
+					return fbErr
+				}
+			} else if !errors.Is(fbErr, node.ErrNodeFull) {
+				fb.ReleaseScratch()
+				return fbErr
 			}
-			err = parent.builder.AddInternalChild(key, childID)
-			if err == nil {
-				return nil
-			}
+			fb.ReleaseScratch()
 		}
 		if err == node.ErrNodeFull && parent.builder.Count() > 0 {
 			if parent.builder.Count() == 1 && parent.flushedCount == 0 && len(parent.startKey) == 0 {

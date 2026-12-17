@@ -963,6 +963,8 @@ func TestVacuumOversizedSeparatorUpgradeConverges(t *testing.T) {
 	}
 	if root3, err := bStream.finish(); err != nil || root3 == 0 {
 		t.Fatalf("bStream.finish with consecutive 3000B separators: root=%d err=%v", root3, err)
+	} else if stats3 := inspectInternalTreeEncodingStats(t, dst3, root3); stats3.uncompressedPgs != 0 {
+		t.Fatalf("expected compressed singleton parents preserved when uncompressed fallback also overflows, got %+v", stats3)
 	}
 
 	// 4) Verify streaming rebuild converges when the first leaf separator is

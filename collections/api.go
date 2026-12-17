@@ -4067,6 +4067,7 @@ func flushCollectionWriteDomainAsync(db *backenddb.DB, domain *collectionWriteDo
 		return nil
 	}
 	collection := collectionForWriteDomainPublication(db, domain)
+	manifestProgressRetries := 0
 	for {
 		if !db.CommandWALEnabled() && domain.indexedSyncDrainPending() {
 			domain.mu.Lock()
@@ -4084,8 +4085,13 @@ func flushCollectionWriteDomainAsync(db *backenddb.DB, domain *collectionWriteDo
 			if errors.Is(err, errIndexedFlushRelinquished) {
 				return nil
 			}
+			if isBufferedColumnManifestRootMismatch(err) && manifestProgressRetries < maxCollectionMutationRetries {
+				manifestProgressRetries++
+				continue
+			}
 			return err
 		}
+		manifestProgressRetries = 0
 		domain.mu.RLock()
 		more := len(domain.indexedFlushUnits) > 0
 		domain.mu.RUnlock()
@@ -6451,7 +6457,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
 		return nil, err
 	}
-	if !sameCollectionMeta(catalog.meta, domain.meta) {
+	if !sameCollectionMetaIgnoringColumnManifestProgress(catalog.meta, domain.meta) {
 		return nil, concurrentSchemaModificationError("buffered_domain_revalidate", domain.meta, catalog.meta)
 	}
 
@@ -7068,7 +7074,7 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		if err != nil {
 			return 0, err
 		}
-		if !sameCollectionMeta(currentCatalog.meta, catalog.meta) {
+		if !sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, catalog.meta) {
 			return 0, concurrentSchemaModificationError("buffered_insert_plan_revalidate", catalog.meta, currentCatalog.meta)
 		}
 		if err := forEachPendingIndexedRootBaseIDLocked(domain, func(rootName string, baseRoot uint64) error {
@@ -11156,8 +11162,20 @@ func (c *Collection) prepareIndexedAsyncPublishLocked(domain *collectionWriteDom
 		err = errCollectionNotFound
 		return nil, err
 	}
+	manifestProgressed := false
 	if !sameCollectionMeta(pinnedCatalog.meta, meta) {
-		err = concurrentSchemaModificationError("buffered_async_flush_pin", meta, pinnedCatalog.meta)
+		if !sameCollectionMetaIgnoringColumnManifestProgress(pinnedCatalog.meta, meta) {
+			err = concurrentSchemaModificationError("buffered_async_flush_pin", meta, pinnedCatalog.meta)
+			return nil, err
+		}
+		manifestProgressed = true
+		catalog = pinnedCatalog
+		meta = pinnedCatalog.meta
+		work.meta = meta
+	}
+	if domain.catalog != nil && pinnedCatalog.pager != domain.catalog.pager {
+		err = errBufferedRootBaseMismatch(meta.Name, collectionPrimaryRootName(meta.Name))
+		domain.indexedFlushRootBaseMismatches.Add(1)
 		return nil, err
 	}
 	work.catalog = pinnedCatalog
@@ -11174,6 +11192,15 @@ func (c *Collection) prepareIndexedAsyncPublishLocked(domain *collectionWriteDom
 			domain.indexedFlushRootBaseMismatches.Add(1)
 		}
 		return nil, err
+	}
+	if manifestProgressed {
+		c.setMeta(meta)
+		domain.meta = meta
+		domain.catalog = pinnedCatalog
+		domain.baseCommitSeq = snapshotCommitSeq(pin)
+		domain.baseSystemRoot = snapshotSystemRoot(pin)
+		domain.publishCatalogCacheLocked()
+		c.rememberCatalogAtSystemRoot(domain.baseSystemRoot, pinnedCatalog)
 	}
 
 	rotateIndexedMutableToFlushUnitForAsyncLocked(domain)
@@ -11407,6 +11434,7 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 			materializeElapsed := overlayMaterializeElapsed + collectionObservedElapsedSince(materializeStart)
 			return c.completePreparedIndexedFlush(work, 0, nil, err, materializeElapsed, materializeElapsed, 0)
 		}
+		defer cleanupDeltas()
 		work.rootDeltaStats = collectionRootDeltaPlanStatsFromOrdered(work.meta.Name, work.rootNames, ordered)
 		materializeElapsed := overlayMaterializeElapsed + collectionObservedElapsedSince(materializeStart)
 		// Vector admission precedes the final raw lease; a foreground
@@ -11417,10 +11445,12 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 		work.nativeVectorPublication, err = c.captureBufferedVectorPublicationLocked(c.writeDomain, &work.flushUnit)
 		c.writeDomain.mu.Unlock()
 		if err != nil {
+			cleanupDeltas()
 			return c.completePreparedIndexedFlush(work, 0, nil, err, materializeElapsed, materializeElapsed, 0)
 		}
 		lease, leaseErr := c.tryLockPreparedIndexedCommandWALPublish(work)
 		if leaseErr != nil {
+			cleanupDeltas()
 			return c.completePreparedIndexedFlush(work, 0, nil, leaseErr, materializeElapsed, materializeElapsed, 0)
 		}
 		if lease != nil {
@@ -11465,6 +11495,7 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 		materializeElapsed := overlayMaterializeElapsed + collectionObservedElapsedSince(materializeStart)
 		return c.completePreparedIndexedFlush(work, 0, nil, err, materializeElapsed, materializeElapsed, 0)
 	}
+	defer cleanupDeltas()
 	work.rootDeltaStats = collectionRootDeltaPlanStatsFromOrdered(work.meta.Name, work.rootNames, ordered)
 	materializeElapsed := overlayMaterializeElapsed + collectionObservedElapsedSince(materializeStart)
 	// Vector admission precedes the final raw lease; a foreground
@@ -11475,10 +11506,12 @@ func (c *Collection) publishPreparedIndexedFlush(work *indexedFlushPublishWork) 
 	work.nativeVectorPublication, err = c.captureBufferedVectorPublicationLocked(c.writeDomain, &work.flushUnit)
 	c.writeDomain.mu.Unlock()
 	if err != nil {
+		cleanupDeltas()
 		return c.completePreparedIndexedFlush(work, 0, nil, err, materializeElapsed, materializeElapsed, 0)
 	}
 	lease, leaseErr := c.tryLockPreparedIndexedCommandWALPublish(work)
 	if leaseErr != nil {
+		cleanupDeltas()
 		return c.completePreparedIndexedFlush(work, 0, nil, leaseErr, materializeElapsed, materializeElapsed, 0)
 	}
 	if lease != nil {
@@ -11586,9 +11619,10 @@ func buildBufferedRootDeltaBatchPublishInputsFromSpecs(specs []bufferedRootDelta
 				ordered[idx].Delta = nil
 			}
 		}
-		for _, it := range iterators {
+		for idx, it := range iterators {
 			if it != nil {
 				_ = it.Close()
+				iterators[idx] = nil
 			}
 		}
 	}
@@ -12162,7 +12196,7 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 		if err == nil {
 			return nil
 		}
-		if !isBufferedRootBaseMismatch(err) {
+		if !isBufferedRootBaseMismatch(err) && !isBufferedColumnManifestRootMismatch(err) {
 			return err
 		}
 		// Retry physical revalidation first in case a certified physical rewrite
@@ -12224,7 +12258,7 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 	if err := rejectCatalogRootOverlaysForIndexedBufferWrite(catalog); err != nil {
 		return false, nil, err
 	}
-	if !sameCollectionMeta(catalog.meta, domain.meta) {
+	if !sameCollectionMetaIgnoringColumnManifestProgress(catalog.meta, domain.meta) {
 		return false, nil, concurrentSchemaModificationError("buffered_sync_flush_rebase", domain.meta, catalog.meta)
 	}
 	if columnStoreWriteEnabled(catalog.meta) {
@@ -12406,8 +12440,17 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	if pinnedCatalog == nil {
 		return errCollectionNotFound
 	}
+	manifestProgressed := false
 	if !sameCollectionMeta(pinnedCatalog.meta, meta) {
-		return concurrentSchemaModificationError("buffered_sync_flush_pin", meta, pinnedCatalog.meta)
+		if !sameCollectionMetaIgnoringColumnManifestProgress(pinnedCatalog.meta, meta) {
+			return concurrentSchemaModificationError("buffered_sync_flush_pin", meta, pinnedCatalog.meta)
+		}
+		manifestProgressed = true
+		catalog = pinnedCatalog
+		meta = pinnedCatalog.meta
+	}
+	if domain.catalog != nil && pinnedCatalog.pager != domain.catalog.pager {
+		return errBufferedRootBaseMismatch(meta.Name, collectionPrimaryRootName(meta.Name))
 	}
 	if err := forEachPendingIndexedRootBaseIDLocked(domain, func(rootName string, baseRoot uint64) error {
 		if got := pinnedCatalog.rootID(rootName); got != baseRoot {
@@ -12416,6 +12459,15 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 		return nil
 	}); err != nil {
 		return err
+	}
+	if manifestProgressed {
+		c.setMeta(meta)
+		domain.meta = meta
+		domain.catalog = pinnedCatalog
+		domain.baseCommitSeq = snapshotCommitSeq(pin)
+		domain.baseSystemRoot = snapshotSystemRoot(pin)
+		domain.publishCatalogCacheLocked()
+		c.rememberCatalogAtSystemRoot(domain.baseSystemRoot, pinnedCatalog)
 	}
 
 	rotateIndexedMutableToFlushUnitLocked(domain)
@@ -12428,6 +12480,14 @@ func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *c
 	}
 	if len(materializedPrimaryRuns) > 0 {
 		defer resetCollectionTables(materializedPrimaryRuns)
+	}
+	if len(meta.TextIndexes) > 0 {
+		// appendBufferedTextIndexFlushDeltas mutates flushUnit maps and its defer
+		// resets the transient text tables on return; isolate from domain.indexedFlushUnits[0]
+		// so a retried sync flush never sees freed/pooled text memtables.
+		flushUnit.rootRuns = cloneTableRunMap(flushUnit.rootRuns)
+		flushUnit.rootPolicies = cloneRootPolicyMap(flushUnit.rootPolicies)
+		flushUnit.rootBaseIDs = cloneUint64Map(flushUnit.rootBaseIDs)
 	}
 	cleanupTextRuns, err := c.appendBufferedTextIndexFlushDeltas(pin, pinnedCatalog, meta, &flushUnit)
 	if err != nil {
@@ -12696,6 +12756,9 @@ func (c *Collection) bufferedIndexedRootPublishPreflight(expectedPager *pager.Pa
 			return errCollectionNotFound
 		}
 		if !sameCollectionMeta(catalog.meta, meta) {
+			if sameCollectionMetaIgnoringColumnManifestProgress(catalog.meta, meta) {
+				return errBufferedRootBaseMismatch(meta.Name, collectionColumnManifestRootName(meta.Name))
+			}
 			return concurrentSchemaModificationError("buffered_publish_preflight", meta, catalog.meta)
 		}
 		for _, rootName := range rootNames {
@@ -20395,6 +20458,15 @@ func isBufferedRootBaseMismatch(err error) bool {
 	return errors.As(err, &rootErr)
 }
 
+func isBufferedColumnManifestRootMismatch(err error) bool {
+	var rootErr concurrentRootModificationError
+	if !errors.As(err, &rootErr) {
+		return false
+	}
+	return rootErr.rootName == collectionColumnManifestRootName(rootErr.collectionName) ||
+		rootErr.rootName == collectionColumnRowLocatorRootName(rootErr.collectionName)
+}
+
 func (c *Collection) updateDocumentOnce(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	return c.updateDocumentOnceApply(documentID, update, bsonSetUpdate{}, false, admissions...)
 }
@@ -26276,6 +26348,15 @@ func (c *Collection) validateRootDescriptorSystemDeltaForMeta(meta CollectionMet
 			return errCollectionNotFound
 		}
 		if !sameCollectionMeta(catalog.meta, meta) {
+			if sameCollectionMetaIgnoringColumnManifestProgress(catalog.meta, meta) {
+				for _, rootName := range rootNames {
+					want := baseRootIDs[rootName]
+					if got := catalog.rootID(rootName); got != want {
+						return errConcurrentRootModification(meta.Name, rootName)
+					}
+				}
+				return errConcurrentRootModification(meta.Name, collectionColumnManifestRootName(meta.Name))
+			}
 			return concurrentSchemaModificationError("root_descriptor_system_delta", meta, catalog.meta)
 		}
 		for _, rootName := range rootNames {

@@ -1206,6 +1206,11 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}); err != nil {
 			return stats, err
 		}
+		if opts.Mode != CompactStorageQuick && compactLeafLog == nil {
+			if _, err := db.detachCompactStorageSealedLeafWriters(); err != nil {
+				return stats, err
+			}
+		}
 	}
 
 	if err := db.runCompactStorageReclamationPhase(ctx, &stats, "leaf-generation-gc", func() error {
@@ -1805,11 +1810,11 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 	if err != nil {
 		return false, err
 	}
-	if !changed {
-		return false, nil
-	}
-
+	detachedAny := false
 	if compactLeafLog != nil {
+		if !changed {
+			return false, nil
+		}
 		if _, currentFileID, ok := compactLeafLog.CurrentValueLogSegment(); ok {
 			if currentRawFileID, ok := rawLeafGenerationFileID(currentFileID); ok {
 				for _, sealedRawFileID := range rawFileIDs {
@@ -1829,23 +1834,19 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 				}
 			}
 		}
-	} else if db.leafPageLog != nil && len(rawFileIDs) > 0 {
-		sealedSet := make(map[uint32]struct{}, len(rawFileIDs))
-		for _, rawID := range rawFileIDs {
-			if rawID != 0 {
-				sealedSet[rawID] = struct{}{}
-			}
+	} else if db.leafPageLog != nil {
+		// Detach not only the newly-sealed current generation, but also any
+		// multi-lane writer lanes still parked on already-sealed/retiring
+		// generations so CompactStorage's subsequent LeafGenerationPlan does
+		// not skip them as active writers.
+		detached, err := db.detachCompactStorageSealedLeafWritersLocked(nextManifest)
+		if err != nil {
+			return false, err
 		}
-		if len(sealedSet) > 0 {
-			if err := detachSealedLeafPageLogSegments(db.leafPageLog, sealedSet); err != nil {
-				return false, err
-			}
-			stillCurrent, err := db.currentLeafPageLogRawFileIDSet()
-			if err != nil {
-				return false, err
-			}
-			db.demoteSealedLeafLogCurrentWritable(sealedSet, stillCurrent)
-		}
+		detachedAny = detached
+	}
+	if !changed {
+		return detachedAny, nil
 	}
 
 	if err := db.replaceLeafGenerationManifest(nextManifest); err != nil {
@@ -1859,6 +1860,69 @@ func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWri
 		return false, err
 	}
 	return true, nil
+}
+
+func (db *DB) detachCompactStorageSealedLeafWriters() (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	db.durablePublishMu.Lock()
+	defer db.durablePublishMu.Unlock()
+	if db.leafPageLog == nil {
+		return false, nil
+	}
+	db.mu.RLock()
+	manifest := db.leafGenerationManifest.clone()
+	db.mu.RUnlock()
+	return db.detachCompactStorageSealedLeafWritersLocked(manifest)
+}
+
+func (db *DB) detachCompactStorageSealedLeafWritersLocked(manifest *leafGenerationManifest) (bool, error) {
+	if db == nil || db.leafPageLog == nil || manifest == nil {
+		return false, nil
+	}
+	detachSet := make(map[uint32]struct{})
+	for _, gen := range manifest.Generations {
+		if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
+			continue
+		}
+		for _, rawID := range gen.FileIDs {
+			if rawID != 0 {
+				detachSet[rawID] = struct{}{}
+			}
+		}
+	}
+	if len(detachSet) == 0 {
+		return false, nil
+	}
+	beforeCurrent, err := db.currentLeafPageLogRawFileIDSet()
+	if err != nil {
+		return false, err
+	}
+	for rawID := range detachSet {
+		if _, active := beforeCurrent[rawID]; !active {
+			delete(detachSet, rawID)
+		}
+	}
+	if len(detachSet) == 0 {
+		return false, nil
+	}
+	if err := detachSealedLeafPageLogSegments(db.leafPageLog, detachSet); err != nil {
+		return false, err
+	}
+	stillCurrent, err := db.currentLeafPageLogRawFileIDSet()
+	if err != nil {
+		return false, err
+	}
+	db.demoteSealedLeafLogCurrentWritable(detachSet, stillCurrent)
+	for rawID := range detachSet {
+		if _, active := stillCurrent[rawID]; !active {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (db *DB) settleCompactStorageGC(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, compactLeafLog *rewriteWriter, ignoredLeafPackRawFileIDs map[uint32]struct{}, leafPackPassesRemaining *int, auditSession *compactStorageAuditSession, leafPackPlanState *compactStorageLeafPackPlanState) error {

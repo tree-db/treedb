@@ -1103,7 +1103,16 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				return err
 			}
 		} else {
-			newRoot, err = vacuumBuildInternalTreeFromLeafRefs(basePager, baseState.RootPageID, newPager, newAlloc, effectiveInternalBaseDelta)
+			newRoot, err = vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(
+				basePager,
+				baseState.RootPageID,
+				newPager,
+				newAlloc,
+				effectiveInternalBaseDelta,
+				db.indexInternalPrefixCompression,
+				db.indexInternalCompactChildRefs,
+				nil,
+			)
 			if err != nil {
 				cleanupNewPager()
 				return err
@@ -3355,22 +3364,34 @@ func vacuumBuildInternalTreeFromLeafRefs(src *pager.Pager, rootID uint64, dst *p
 func vacuumBuildInternalTreeFromLeafRefsWithObserver(src *pager.Pager, rootID uint64, dst *pager.Pager, alloc interface {
 	Alloc(hint uint64) (uint64, error)
 }, internalBaseDelta bool, visitSourcePage func(uint64)) (uint64, error) {
+	return vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src, rootID, dst, alloc, internalBaseDelta, false, false, visitSourcePage)
+}
+
+func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager, rootID uint64, dst *pager.Pager, alloc interface {
+	Alloc(hint uint64) (uint64, error)
+}, internalBaseDelta, internalPrefixCompression, internalCompactChildRefs bool, visitSourcePage func(uint64)) (uint64, error) {
 	if src == nil {
 		return 0, errors.New("vacuum: missing pager")
 	}
 	if rootID == 0 {
 		return 0, errors.New("vacuum: missing root id")
 	}
-	prefixComp := false
-	compactCR := false
+	prefixComp := internalPrefixCompression
+	compactCR := internalCompactChildRefs
 	if rootData, rerr := src.Get(rootID); rerr == nil {
 		rn := node.NewNode(rootData)
-		if rn.Type() == page.PageTypeInternal && rn.InternalPrefixCompressedEnabled() {
-			prefixComp = true
-			compactCR = rn.InternalCompactChildRefsEnabled()
+		if rn.Type() == page.PageTypeInternal {
+			if rn.InternalPrefixCompressedEnabled() {
+				prefixComp = true
+			}
+			if rn.InternalCompactChildRefsEnabled() {
+				compactCR = true
+			}
 		}
 	}
-	builder, err := newVacuumInternalTreeBuilderWithOptions(dst, alloc, internalBaseDelta, prefixComp, compactCR)
+	compactCR = compactCR && prefixComp
+	effectiveBaseDelta := internalBaseDelta && !prefixComp
+	builder, err := newVacuumInternalTreeBuilderWithOptions(dst, alloc, effectiveBaseDelta, prefixComp, compactCR)
 	if err != nil {
 		return 0, err
 	}

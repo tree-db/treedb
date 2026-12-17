@@ -683,13 +683,23 @@ func TestBgStorageMaintain_DeltaGatedVectorIndexAutoRefresh(t *testing.T) {
 		t.Fatalf("expected autonomous bgStorageMaintainWorker to refresh stale vector index; before=%+v after=%+v bg_stats=%v", builtStatus, refreshed, backend.Stats())
 	}
 
-	// Verify settled clean state and zero backoff after vector refresh.
-	planAfter, err := backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
-	if err != nil {
-		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks after vector refresh: %v", err)
-	}
-	if planAfter.StructuralDebt {
-		t.Fatalf("expected refreshed vector index to report StructuralDebt=false, got %+v", planAfter)
+	// Verify settled clean state (including automatic reclamation of the
+	// superseded vector-index column_assets segment) and zero backoff after
+	// vector refresh.
+	planDeadline := time.Now().Add(5 * time.Second)
+	var planAfter backenddb.CollectionMaintenancePlan
+	for {
+		planAfter, err = backend.PlanStorageMaintenanceCoordinatorHooks(context.Background())
+		if err != nil {
+			t.Fatalf("PlanStorageMaintenanceCoordinatorHooks after vector refresh: %v", err)
+		}
+		if !planAfter.StructuralDebt {
+			break
+		}
+		if time.Now().After(planDeadline) {
+			t.Fatalf("expected refreshed vector index to settle to StructuralDebt=false, got %+v", planAfter)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	time.Sleep(100 * time.Millisecond)
 	stAfter := backend.Stats()
@@ -1291,5 +1301,338 @@ func TestBgStorageMaintain_MultiVectorOnlineAutoCompactPreservesSiblingRefresh(t
 	}
 	if !okB || afterB.BaseManifestGeneration <= beforeB.BaseGraphGeneration || afterB.RowCount != 24 {
 		t.Fatalf("expected graph_b online auto-compaction to complete despite graph_a sibling invalidation: beforeGen=%d after=%+v", beforeB.BaseGraphGeneration, afterB)
+	}
+}
+
+func createBgMaintainColumnAssetCollection(t *testing.T, mgr *CollectionManager, name string) *Collection {
+	t.Helper()
+	meta := &CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "emb",
+						Path:       "emb",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", name, err)
+	}
+	return col
+}
+
+func seedReclaimableColumnAssetSegments(t *testing.T, col *Collection) ColumnAssetGCStats {
+	t.Helper()
+	ctx := context.Background()
+	for batchIdx := 0; batchIdx < 3; batchIdx++ {
+		ids := make([][]byte, 8)
+		docs := make([][]byte, 8)
+		for i := range ids {
+			idx := batchIdx*8 + i
+			ids[i] = []byte(fmt.Sprintf("%s-doc-%03d", col.Name(), idx))
+			raw, err := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(idx + 1),
+				"body": fmt.Sprintf("payload-%03d", idx),
+			})
+			if err != nil {
+				t.Fatalf("marshal doc %d: %v", idx, err)
+			}
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%s, %d): %v", col.Name(), batchIdx, err)
+		}
+	}
+	if _, err := col.DeleteBatch([][]byte{
+		[]byte(fmt.Sprintf("%s-doc-000", col.Name())),
+		[]byte(fmt.Sprintf("%s-doc-001", col.Name())),
+	}); err != nil {
+		t.Fatalf("DeleteBatch(%s): %v", col.Name(), err)
+	}
+	mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(%s): %v", col.Name(), err)
+	}
+	if !mergeStats.Compacted {
+		t.Fatalf("expected ColumnStoreCompact(%s) to compact parts, got %+v", col.Name(), mergeStats)
+	}
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback(%s): %v", col.Name(), err)
+	}
+	gcDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run(%s): %v", col.Name(), err)
+	}
+	if gcDry.SegmentsEligible <= 0 {
+		t.Fatalf("expected %s to have reclaimable column_assets segments after compaction+fallback, got %+v", col.Name(), gcDry)
+	}
+	return gcDry
+}
+
+func TestBgStorageMaintain_AutoReclaimsColumnAssetSegmentsAndLatchesClean(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Phase 1: Seed superseded, reclaimable column_assets segments with
+	// background storage maintenance disabled so we deterministically verify
+	// SegmentsEligible > 0 before the autonomous worker starts.
+	seedOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(seedOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(seed): %v", err)
+	}
+	seedMgr := NewCollectionManager(seedBackend)
+	seedCol := createBgMaintainColumnAssetCollection(t, seedMgr, "col_assets")
+	seededDry := seedReclaimableColumnAssetSegments(t, seedCol)
+	if err := seedMgr.Close(); err != nil {
+		_ = seedCleanup()
+		t.Fatalf("seedMgr.Close: %v", err)
+	}
+	if err := seedCleanup(); err != nil {
+		t.Fatalf("seedCleanup: %v", err)
+	}
+
+	// Phase 2: Reopen with autonomous background storage maintenance enabled
+	// and verify superseded column_assets segments are reclaimed automatically
+	// without callers ever invoking ColumnAssetGC manually.
+	bgOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(bgOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(bg): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col, err := mgr.OpenCollection("col_assets")
+	if err != nil {
+		t.Fatalf("OpenCollection(col_assets): %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterDry ColumnAssetGCStats
+	for time.Now().Before(deadline) {
+		afterDry, err = col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
+		}
+		if afterDry.SegmentsEligible == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected autonomous bg maintenance to reclaim %d column_assets segment(s); remaining=%d stats=%v",
+			seededDry.SegmentsEligible, afterDry.SegmentsEligible, backend.Stats())
+	}
+
+	// Verify surviving documents remain intact after automatic reclamation.
+	got, err := col.Get([]byte("col_assets-doc-005"))
+	if err != nil || len(got) == 0 {
+		t.Fatalf("Get surviving doc after auto ColumnAssetGC: len=%d err=%v", len(got), err)
+	}
+
+	// Phase 3: Debt-gated no-op and clean latch once 0 segments are reclaimable.
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass clean: %v", err)
+	}
+	if deleted != 0 || attempted != 0 || budgetHit {
+		t.Fatalf("expected debt-gated no-op when 0 reclaimable segments, got deleted=%d attempted=%d budgetHit=%v", deleted, attempted, budgetHit)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	settledStats := backend.Stats()
+	if got := bgStorageStatUint64(t, settledStats, "treedb.bg_storage_compact.no_progress_streak"); got != 0 {
+		t.Fatalf("expected no_progress_streak=0 after column_assets reclamation, got %d (stats=%v)", got, settledStats)
+	}
+	if got := bgStorageStatUint64(t, settledStats, "treedb.bg_storage_compact.backoff_until_unix"); got != 0 {
+		t.Fatalf("expected backoff_until_unix=0 after column_assets reclamation, got %d (stats=%v)", got, settledStats)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCCursorRotationAndBudgetBounding(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	colA := createBgMaintainColumnAssetCollection(t, mgr, "col_a")
+	colB := createBgMaintainColumnAssetCollection(t, mgr, "col_b")
+	seedReclaimableColumnAssetSegments(t, colA)
+	seedReclaimableColumnAssetSegments(t, colB)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	// Pass 1: Exhausted pass budget allows 1 eligible collection per pass and
+	// rotates the cursor past it so the second collection is processed next.
+	deleted1, attempted1, budgetHit1, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now().Add(-time.Second),
+		time.Nanosecond,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass pass 1: %v", err)
+	}
+	if deleted1 <= 0 || attempted1 != 1 || !budgetHit1 {
+		t.Fatalf("expected pass 1 to reclaim 1 collection and yield on budget: deleted=%d attempted=%d budgetHit=%v",
+			deleted1, attempted1, budgetHit1)
+	}
+	dryA1, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colA dry-run after pass 1: %v", err)
+	}
+	dryB1, err := colB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colB dry-run after pass 1: %v", err)
+	}
+	if (dryA1.SegmentsEligible == 0) == (dryB1.SegmentsEligible == 0) {
+		t.Fatalf("expected exactly one collection reclaimed after pass 1: colA=%d colB=%d",
+			dryA1.SegmentsEligible, dryB1.SegmentsEligible)
+	}
+
+	// Pass 2: Cursor rotated to the remaining collection; reclaims it cleanly.
+	deleted2, attempted2, budgetHit2, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass pass 2: %v", err)
+	}
+	if deleted2 <= 0 || attempted2 != 1 || budgetHit2 {
+		t.Fatalf("expected pass 2 to reclaim remaining collection without hitting budget: deleted=%d attempted=%d budgetHit=%v",
+			deleted2, attempted2, budgetHit2)
+	}
+	dryA2, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colA dry-run after pass 2: %v", err)
+	}
+	dryB2, err := colB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("colB dry-run after pass 2: %v", err)
+	}
+	if dryA2.SegmentsEligible != 0 || dryB2.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 remaining reclaimable segments after pass 2: colA=%d colB=%d",
+			dryA2.SegmentsEligible, dryB2.SegmentsEligible)
+	}
+
+	// Pass 3: Debt-gated no-op when both collections have 0 reclaimable segments.
+	deleted3, attempted3, budgetHit3, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass pass 3: %v", err)
+	}
+	if deleted3 != 0 || attempted3 != 0 || budgetHit3 {
+		t.Fatalf("expected pass 3 no-op: deleted=%d attempted=%d budgetHit=%v", deleted3, attempted3, budgetHit3)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCRespectsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_cancel")
+	seeded := seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPass(
+		cancelCtx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got err=%v", err)
+	}
+	if deleted != 0 || attempted != 0 || budgetHit {
+		t.Fatalf("expected zero work on canceled context, got deleted=%d attempted=%d budgetHit=%v", deleted, attempted, budgetHit)
+	}
+	afterDry, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run after canceled pass: %v", err)
+	}
+	if afterDry.SegmentsEligible != seeded.SegmentsEligible {
+		t.Fatalf("expected reclaimable segments unchanged after canceled pass: before=%d after=%d",
+			seeded.SegmentsEligible, afterDry.SegmentsEligible)
 	}
 }

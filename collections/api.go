@@ -448,6 +448,7 @@ type CollectionManager struct {
 	closeUnregister                         func()
 	storageMaintainUnregister               func()
 	autoMaintainTextCursor                  atomic.Uint64
+	autoMaintainColumnAssetGCCursor         atomic.Uint64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool
 	vectorIndexConstructionDecisionObserver atomic.Bool

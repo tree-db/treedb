@@ -1872,17 +1872,18 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 			}
 			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, dryErr
 		}
-		if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) ||
-			(col.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0) {
-			// Record standalone mixed/unknown-segment rewrite eligibility so
-			// the outer maintenance pass executes it after whole-segment GC
-			// under the outer context (never aborted mid-copy or mid-serving
-			// restoration by a local 15s GC deadline).
-			rewriteCols = append(rewriteCols, col)
-		}
+		needsMixedRewrite := (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) ||
+			(col.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0)
 		if gcDry.SegmentsEligible <= 0 {
 			if colCancel != nil {
 				colCancel()
+			}
+			if needsMixedRewrite {
+				// Record standalone mixed/unknown-segment rewrite eligibility so
+				// the outer maintenance pass executes it after whole-segment GC
+				// under the outer context (never aborted mid-copy or mid-serving
+				// restoration by a local 15s GC deadline).
+				rewriteCols = append(rewriteCols, col)
 			}
 			continue
 		}
@@ -1919,6 +1920,9 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 				continue
 			}
 			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, gcErr
+		}
+		if needsMixedRewrite {
+			rewriteCols = append(rewriteCols, col)
 		}
 	}
 	m.autoMaintainColumnAssetGCNoProgress.Store(0)

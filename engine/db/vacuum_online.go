@@ -3457,7 +3457,7 @@ func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager,
 			if rn.InternalCompactChildRefsEnabled() {
 				compactCR = true
 			}
-			if prefixComp && compactCR {
+			if (prefixComp && compactCR) || rn.InternalLeafLogRefsEnabled() {
 				return
 			}
 			cnt := rn.Count()

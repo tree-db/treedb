@@ -179,13 +179,31 @@ func (n *nativeTextCatalog) withRecord(root string, key []byte, consume func([]b
 	return true, consume(value)
 }
 
-// normBlockSelected is the only synchronous borrowed-record consumer. The
-// maintained decoder validates the complete record and retains only its own
-// descriptor/field arrays, including when selection excludes every entry.
+// normBlockSelected is a convenience wrapper around normBlockSelectedInto.
 func (n *nativeTextCatalog) normBlockSelected(root string, key []byte, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchNormBlock, found bool, err error) {
+	return n.normBlockSelectedInto(textV2SearchNormBlock{}, root, key, allowed)
+}
+
+// normBlockSelectedInto decodes a norm block from the synchronous borrowed
+// record directly into reuse. The maintained decoder validates the complete
+// record and retains only its own descriptor/field arrays, including when
+// selection excludes every entry.
+func (n *nativeTextCatalog) normBlockSelectedInto(reuse textV2SearchNormBlock, root string, key []byte, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchNormBlock, found bool, err error) {
 	found, err = n.withRecord(root, key, func(raw []byte) error {
 		var decodeErr error
-		decoded, decodeErr = decodeTextV2SearchNormBlockSelected(raw, allowed)
+		decoded, decodeErr = decodeTextV2SearchNormBlockSelectedInto(reuse, raw, allowed)
+		return decodeErr
+	})
+	return decoded, found, err
+}
+
+// docMapBlockSelectedInto decodes a docmap block from the synchronous borrowed
+// record directly into reuse (copying retained DocumentIDs into reuse.idArena
+// so no raw record slice escapes).
+func (n *nativeTextCatalog) docMapBlockSelectedInto(reuse textV2SearchDocMapBlock, root string, key []byte, allowed *textV2SearchOrdinalAllowSet) (decoded textV2SearchDocMapBlock, found bool, err error) {
+	found, err = n.withRecord(root, key, func(raw []byte) error {
+		var decodeErr error
+		decoded, decodeErr = decodeTextV2SearchDocMapBlockSelectedInto(reuse, raw, allowed)
 		return decodeErr
 	})
 	return decoded, found, err

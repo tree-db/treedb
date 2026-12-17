@@ -821,20 +821,26 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		}
 		collection, err := m.OpenCollection(meta.Name)
 		if err != nil {
-			if m.isClosing() || isClosedCollectionAutoMaintainError(err) {
+			if isClosedOnlyCollectionAutoMaintainError(err) {
 				return plan, nil
 			}
 			if isBenignCollectionAutoMaintainError(err) {
+				if m.isClosing() {
+					return plan, nil
+				}
 				continue
 			}
 			return plan, err
 		}
 		tsStats, err := collection.planTypedStorageCompaction(ctx)
 		if err != nil {
-			if m.isClosing() || isClosedCollectionAutoMaintainError(err) {
+			if isClosedOnlyCollectionAutoMaintainError(err) {
 				return plan, nil
 			}
 			if isBenignCollectionAutoMaintainError(err) {
+				if m.isClosing() {
+					return plan, nil
+				}
 				continue
 			}
 			return plan, err
@@ -929,20 +935,26 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		}
 		collection, err := m.OpenCollection(meta.Name)
 		if err != nil {
-			if m.isClosing() || isClosedCollectionAutoMaintainError(err) {
+			if isClosedOnlyCollectionAutoMaintainError(err) {
 				return didWork, nil
 			}
 			if isBenignCollectionAutoMaintainError(err) {
+				if m.isClosing() {
+					return didWork, nil
+				}
 				continue
 			}
 			return didWork, err
 		}
 		rootResult, err := collection.compactRootOverlays(ctx)
 		if err != nil {
-			if m.isClosing() || isClosedCollectionAutoMaintainError(err) {
+			if isClosedOnlyCollectionAutoMaintainError(err) {
 				return didWork, nil
 			}
 			if isBenignCollectionAutoMaintainError(err) {
+				if m.isClosing() {
+					return didWork, nil
+				}
 				continue
 			}
 			return didWork, err
@@ -1688,10 +1700,13 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 		meta := candidates[idx]
 		col, openErr := m.OpenCollection(meta.Name)
 		if openErr != nil {
-			if m.isClosing() || isClosedCollectionAutoMaintainError(openErr) {
+			if isClosedOnlyCollectionAutoMaintainError(openErr) {
 				return deletedSegments, attempted, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(openErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, nil
+				}
 				continue
 			}
 			return deletedSegments, attempted, false, openErr
@@ -1715,10 +1730,13 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 			if isLocalDeadlineOnlyError(ctx, dryErr) {
 				return deletedSegments, attempted, true, nil
 			}
-			if m.isClosing() || isClosedCollectionAutoMaintainError(dryErr) {
+			if isClosedOnlyCollectionAutoMaintainError(dryErr) {
 				return deletedSegments, attempted, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(dryErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, nil
+				}
 				continue
 			}
 			return deletedSegments, attempted, false, dryErr
@@ -1760,10 +1778,13 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
 			if isLocalDeadlineOnlyError(ctx, gcErr) {
 				return deletedSegments, attempted, true, nil
 			}
-			if m.isClosing() || isClosedCollectionAutoMaintainError(gcErr) {
+			if isClosedOnlyCollectionAutoMaintainError(gcErr) {
 				return deletedSegments, attempted, false, nil
 			}
 			if isBenignCollectionAutoMaintainError(gcErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, nil
+				}
 				continue
 			}
 			return deletedSegments, attempted, false, gcErr
@@ -1804,6 +1825,16 @@ func isPureContextDeadlineExceeded(err error) bool {
 	return false
 }
 
+func isClosedOnlyCollectionAutoMaintainError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !isBenignCollectionAutoMaintainError(err) {
+		return false
+	}
+	return isClosedCollectionAutoMaintainError(err)
+}
+
 func isClosedCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
@@ -1821,6 +1852,15 @@ func isBenignCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
 	}
+	hasStaleRoot := errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale)
+	return isBenignCollectionAutoMaintainErrorWithContext(err, hasStaleRoot)
+}
+
+func isBenignCollectionAutoMaintainErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		errs := multi.Unwrap()
 		if len(errs) == 0 {
@@ -1832,11 +1872,14 @@ func isBenignCollectionAutoMaintainError(err error) bool {
 				continue
 			}
 			hasNonNil = true
-			if !isBenignCollectionAutoMaintainError(sub) {
+			if !isBenignCollectionAutoMaintainErrorWithContext(sub, allowInvalidCandidate) {
 				return false
 			}
 		}
 		return hasNonNil
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
 	}
 	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) ||
 		errors.Is(err, ErrColumnAssetGCPlanStale) ||

@@ -2149,8 +2149,23 @@ func TestBgStorageMaintain_CoordinatorPreservesJoinedStalePlanAndSyncError(t *te
 	if isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, injectedSyncErr)) {
 		t.Fatal("expected mixed stale-plan + sync error not to be classified as benign")
 	}
+	if isBenignCollectionAutoMaintainError(errors.Join(backenddb.ErrClosed, injectedSyncErr)) {
+		t.Fatal("expected mixed closed + sync error not to be classified as benign")
+	}
+	if isClosedOnlyCollectionAutoMaintainError(errors.Join(backenddb.ErrClosed, injectedSyncErr)) {
+		t.Fatal("expected mixed closed + sync error not to be classified as closed-only")
+	}
 	if !isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, ErrConcurrentMutation)) {
 		t.Fatal("expected joined all-benign errors to remain benign")
+	}
+	if !isBenignCollectionAutoMaintainError(errors.Join(backenddb.ErrRecoverableRootSetStale, rootpublication.ErrInvalidCandidate)) {
+		t.Fatal("expected recoverable-root stale + ErrInvalidCandidate epoch race to remain benign")
+	}
+	if !isBenignCollectionAutoMaintainError(errors.Join(ErrColumnAssetGCPlanStale, backenddb.ErrRecoverableRootSetStale, rootpublication.ErrInvalidCandidate)) {
+		t.Fatal("expected GC stale + recoverable-root stale + ErrInvalidCandidate epoch race to remain benign")
+	}
+	if isBenignCollectionAutoMaintainError(rootpublication.ErrInvalidCandidate) {
+		t.Fatal("expected standalone ErrInvalidCandidate without stale-root sentinel not to be benign")
 	}
 
 	dir := t.TempDir()
@@ -2197,5 +2212,54 @@ func TestBgStorageMaintain_CoordinatorPreservesJoinedStalePlanAndSyncError(t *te
 	_, err = backend.RunStorageMaintenanceCoordinatorHooks(ctx)
 	if !errors.Is(err, ErrColumnAssetGCPlanStale) || !errors.Is(err, injectedSyncErr) {
 		t.Fatalf("expected coordinator hook to propagate joined ErrColumnAssetGCPlanStale + injectedSyncErr, got err=%v", err)
+	}
+}
+
+func TestBgStorageMaintain_ColumnAssetGCPropagatesSyncErrorDuringConcurrentClose(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "col_closesync")
+	seedReclaimableColumnAssetSegments(t, col)
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	injectedSyncErr := errors.New("injected dir sync failure during concurrent close")
+	restoreHooks := setColumnAssetGCTestHooks(nil, func(string) error {
+		// Simulate manager shutdown starting concurrently while destructive GC
+		// is finishing directory synchronization after unlinking a segment.
+		mgr.closing.Store(true)
+		return injectedSyncErr
+	})
+	defer restoreHooks()
+
+	_, _, _, err = mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if !errors.Is(err, injectedSyncErr) {
+		t.Fatalf("expected dir sync failure to propagate even when manager starts closing, got err=%v", err)
 	}
 }

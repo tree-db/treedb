@@ -503,9 +503,28 @@ func reconcileCollectionBasisEntries(old *collectionBasis, successorEntries []co
 					return nil, 0, errors.Join(fmt.Errorf("vacuum: clone of collection root %d returned zero", sourceRootID), cleanupNewDestinations())
 				}
 				next.sourceToDest[sourceRootID] = destRootID
-				// clone transfers ownership of its page list to this basis.
-				next.destPages[destRootID] = pages
-				newDestinations[destRootID] = struct{}{}
+				alreadyOwned := next.destRefCount[destRootID] > 0 || (old != nil && old.destRefCount[destRootID] > 0)
+				if alreadyOwned {
+					// Distinct source roots can resolve to the same destination
+					// page (for example when coalescing collapses identical
+					// child runs under two roots to the same cached dest).
+					// A basis owns at most one reference per unique destRootID,
+					// so release the redundant acquisition immediately.
+					if reclaim != nil {
+						if relErr := reclaim(destRootID, pages); relErr != nil {
+							return nil, 0, errors.Join(relErr, cleanupNewDestinations())
+						}
+					}
+					if _, hasPages := next.destPages[destRootID]; !hasPages && old != nil {
+						if oldPages, okOld := old.destPages[destRootID]; okOld {
+							next.destPages[destRootID] = oldPages
+						}
+					}
+				} else {
+					// clone transfers ownership of its page list to this basis.
+					next.destPages[destRootID] = pages
+					newDestinations[destRootID] = struct{}{}
+				}
 			}
 			entry.clonedRootIDs[rootIndex] = destRootID
 			next.destRefCount[destRootID]++

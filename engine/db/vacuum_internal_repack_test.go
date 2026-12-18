@@ -1922,3 +1922,161 @@ func TestVacuumAcquireSubtreeCoalescedRunsSharingAndHeightGe2Collapse(t *testing
 		t.Fatalf("allocator mismatch after re-acquire release: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
 	}
 }
+
+func TestVacuumReconcileCollectionBasisDistinctRootsCollapseToSameDest(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	// Build two distinct source roots (root1 and root2) that point to the exact
+	// same 2 sparse height-1 children so coalescing collapses both roots to the
+	// same cached destination page.
+	allocSrc := func() uint64 {
+		pid, allocErr := srcPager.Alloc(1)
+		if allocErr != nil {
+			t.Fatal(allocErr)
+		}
+		return pid
+	}
+	leaves := make([]internalRewriteEntry, 4)
+	for i := range leaves {
+		leaves[i] = internalRewriteEntry{
+			key: makeInternalRepackKey(i),
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 5, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	h1A := allocSrc()
+	bufA, err := srcPager.GetForWrite(h1A)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bA := node.NewBuilderWithOptions(bufA, page.PageTypeInternal, opts)
+	bA.SetPageID(h1A)
+	if err := bA.AddInternalChildRef(nil, leaves[0].ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := bA.AddInternalChildRef(leaves[1].key, leaves[1].ref); err != nil {
+		t.Fatal(err)
+	}
+	bA.Finish()
+
+	h1B := allocSrc()
+	bufB, err := srcPager.GetForWrite(h1B)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB := node.NewBuilderWithOptions(bufB, page.PageTypeInternal, opts)
+	bB.SetPageID(h1B)
+	if err := bB.AddInternalChildRef(nil, leaves[2].ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := bB.AddInternalChildRef(leaves[3].key, leaves[3].ref); err != nil {
+		t.Fatal(err)
+	}
+	bB.Finish()
+
+	makeRoot := func() uint64 {
+		rid := allocSrc()
+		buf, err := srcPager.GetForWrite(rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(rid)
+		if err := b.AddInternalChildRef(nil, page.PageChildRef(h1A)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.AddInternalChildRef(leaves[2].key, page.PageChildRef(h1B)); err != nil {
+			t.Fatal(err)
+		}
+		b.Finish()
+		return rid
+	}
+	root1 := makeRoot()
+	root2 := makeRoot()
+	if root1 == root2 {
+		t.Fatalf("expected distinct source root IDs")
+	}
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	clone := func(sourceRootID uint64) (uint64, []uint64, error) {
+		destID, _, handled, err := shared.acquireSubtree(srcPager, sourceRootID, dstPager, buildOpts, nil)
+		if err != nil || !handled {
+			return 0, nil, fmt.Errorf("acquireSubtree(%d): handled=%v err=%v", sourceRootID, handled, err)
+		}
+		return destID, nil, nil
+	}
+	reclaim := func(destRootID uint64, _ []uint64) error {
+		_, err := shared.releaseDest(destRootID)
+		return err
+	}
+
+	// Step 1: Both distinct source roots appear in the same initial basis.
+	tok1 := collectionToken{indexGenerationID: 1, commitSeq: 1}
+	entries1 := []collectionEntry{
+		{key: []byte(vacuumCollectionRootDescriptorPrefix + "a"), sourceRootIDs: []uint64{root1}},
+		{key: []byte(vacuumCollectionRootDescriptorPrefix + "b"), sourceRootIDs: []uint64{root2}},
+	}
+	basis1, _, err := reconcileCollectionBasisEntries(nil, entries1, tok1, clone, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile basis1: %v", err)
+	}
+	dest1 := basis1.sourceToDest[root1]
+	dest2 := basis1.sourceToDest[root2]
+	if dest1 == 0 || dest1 != dest2 {
+		t.Fatalf("expected distinct roots (%d, %d) to collapse to same dest, got dest1=%d dest2=%d", root1, root2, dest1, dest2)
+	}
+	if gotRef := shared.refCount(dest1); gotRef != 1 {
+		t.Fatalf("expected basis1 to hold exactly 1 DAG ref on collapsed dest %d, got %d", dest1, gotRef)
+	}
+
+	// Step 2: Reconcile to a new basis where root1 is dropped and a third
+	// distinct root (root3) with the same children is added while dest1 is
+	// already owned by basis1.
+	root3 := makeRoot()
+	tok2 := collectionToken{indexGenerationID: 1, commitSeq: 2}
+	entries2 := []collectionEntry{
+		{key: []byte(vacuumCollectionRootDescriptorPrefix + "c"), sourceRootIDs: []uint64{root3}},
+	}
+	basis2, _, err := reconcileCollectionBasisEntries(basis1, entries2, tok2, clone, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile basis2: %v", err)
+	}
+	if basis2.sourceToDest[root3] != dest1 {
+		t.Fatalf("expected root3 to collapse to dest %d, got %d", dest1, basis2.sourceToDest[root3])
+	}
+	if gotRef := shared.refCount(dest1); gotRef != 1 {
+		t.Fatalf("expected basis2 to hold exactly 1 DAG ref on dest %d across transition, got %d", dest1, gotRef)
+	}
+
+	// Step 3: Retire all roots from the basis and verify zero leaked pages.
+	tok3 := collectionToken{indexGenerationID: 1, commitSeq: 3}
+	if _, _, err := reconcileCollectionBasisEntries(basis2, nil, tok3, clone, reclaim); err != nil {
+		t.Fatalf("reconcile empty basis3: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch after basis retirement: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}

@@ -720,6 +720,7 @@ type vacuumSharedCollectionRoots struct {
 	bySource        map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
 	byDest          map[uint64]*vacuumSharedCollectionRootEntry
 	dagBySource     map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode
+	olderBySource   map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode
 	dagByDest       map[uint64]*vacuumSharedPageNode
 	coalescedRuns   map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry
 	streamedAnchors map[vacuumStreamedCollectionKey]*vacuumStreamedCollectionAnchor
@@ -736,6 +737,7 @@ func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedB
 		bySource:        make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
 		byDest:          make(map[uint64]*vacuumSharedCollectionRootEntry),
 		dagBySource:     make(map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode),
+		olderBySource:   make(map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode),
 		dagByDest:       make(map[uint64]*vacuumSharedPageNode),
 		coalescedRuns:   make(map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry),
 		streamedAnchors: make(map[vacuumStreamedCollectionKey]*vacuumStreamedCollectionAnchor),
@@ -750,6 +752,9 @@ func (s *vacuumSharedCollectionRoots) lookupDAGDest(sourcePager *pager.Pager, so
 	if n := s.dagBySource[key]; n != nil && n.refCount > 0 {
 		return n.destPageID, true
 	}
+	if n := s.olderBySource[key]; n != nil && n.refCount > 0 && s.dagByDest[n.destPageID] == n {
+		return n.destPageID, true
+	}
 	return 0, false
 }
 
@@ -762,6 +767,9 @@ func (s *vacuumSharedCollectionRoots) lookupDest(sourcePager *pager.Pager, sourc
 		return entry.destRootID, true
 	}
 	if n := s.dagBySource[key]; n != nil && n.refCount > 0 {
+		return n.destPageID, true
+	}
+	if n := s.olderBySource[key]; n != nil && n.refCount > 0 && s.dagByDest[n.destPageID] == n {
 		return n.destPageID, true
 	}
 	return 0, false

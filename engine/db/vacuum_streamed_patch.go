@@ -13,6 +13,15 @@ import (
 	"treedb.dev/internal/primaryarena"
 )
 
+// clearOlderSourceMappings invalidates all source-root reuse mappings owned by
+// the superseded olderReplacement before its roots and snapshot pins are released.
+func (s *vacuumSharedCollectionRoots) clearOlderSourceMappings() {
+	if s == nil || len(s.olderBySource) == 0 {
+		return
+	}
+	clear(s.olderBySource)
+}
+
 func (s *vacuumSharedCollectionRoots) liveStreamedAnchor(sourcePager *pager.Pager, colKey vacuumStreamedCollectionKey) *vacuumStreamedCollectionAnchor {
 	if s == nil || sourcePager == nil || len(s.streamedAnchors) == 0 {
 		return nil
@@ -154,7 +163,9 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 	if anchor.sourceRootID == sourceRootID {
 		return 0, 0, anchor.destRootID, true, nil
 	}
-	maxDiffPages, maxDeltaOps := s.streamedPatchBudgets(anchor)
+	normalDiffBudget, maxDeltaOps := s.streamedPatchBudgets(anchor)
+	maxDiffPages := normalDiffBudget
+	cappedByLimit := false
 	if limit > 0 {
 		capPages := limit * 4
 		if capPages < 16 {
@@ -162,19 +173,37 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 		}
 		if maxDiffPages > capPages {
 			maxDiffPages = capPages
+			cappedByLimit = true
 		}
 	}
 	ops, diffPagesA, diffPagesB, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, nil)
 	if diffErr != nil {
 		if errors.Is(diffErr, errVacuumDiffBudgetExceeded) {
-			// Treat diff-budget exhaustion as exceeding the fenced budget so
-			// callers fail closed instead of falling back to counting only the
-			// (possibly tiny) successor tree while acquireStreamedOrPatch would
-			// later retry the full anchor-derived diff under writeMu.
-			if limit > 0 {
+			if limit == 0 {
+				return 0, 0, 0, false, nil
+			}
+			// If we hit the limit-scaled cap before exhausting the normal patch
+			// budget, fail closed because acquireStreamedOrPatch would retry up
+			// to normalDiffBudget under writeMu.
+			if cappedByLimit {
 				return limit + 1, 0, anchor.destRootID, true, nil
 			}
-			return 0, 0, 0, false, nil
+			// Normal patch budget exhausted: acquireStreamedOrPatch will also
+			// hit the same budget and fall back to a full streamed rebuild.
+			// Charge both the attempted diff and a bounded full-tree count,
+			// leaving anchorDestID=0 so retirement of the old anchor is counted.
+			attemptedDiff := diffPagesA + diffPagesB
+			if attemptedDiff >= limit {
+				return limit + 1, 0, 0, true, nil
+			}
+			fullPages, exceeded, countErr := vacuumCountPagerTreePagesBounded(sourcePager, sourceRootID, limit-attemptedDiff)
+			if countErr != nil {
+				return 0, 0, 0, false, countErr
+			}
+			if exceeded {
+				return limit + 1, 0, 0, true, nil
+			}
+			return attemptedDiff + fullPages, 0, 0, true, nil
 		}
 		if errors.Is(diffErr, errVacuumSubtreeNotAllLeafRefs) {
 			return 0, 0, 0, false, nil
@@ -238,6 +267,30 @@ func (s *vacuumSharedCollectionRoots) acquireStreamedOrPatch(
 		existing.refCount++
 		return existing.destPageID, 0, true, nil
 	}
+	if existing := s.olderBySource[key]; existing != nil && existing.refCount > 0 && s.dagByDest[existing.destPageID] == existing {
+		existing.refCount++
+		if updateAnchor {
+			if !existing.hasSourceKey {
+				existing.sourceKey = key
+				existing.hasSourceKey = true
+				s.dagBySource[key] = existing
+			}
+			if anchor := s.liveStreamedAnchor(sourcePager, colKey); anchor != nil {
+				s.streamedAnchors[colKey] = &vacuumStreamedCollectionAnchor{
+					sourcePager:      sourcePager,
+					sourceRootID:     sourceRootID,
+					destRootID:       existing.destPageID,
+					destNode:         existing,
+					destPager:        newPager,
+					baseDelta:        anchor.baseDelta,
+					prefixComp:       anchor.prefixComp,
+					compactChildRefs: anchor.compactChildRefs,
+					destPageCount:    anchor.destPageCount,
+				}
+			}
+		}
+		return existing.destPageID, 0, true, nil
+	}
 	if entry := s.bySource[key]; entry != nil && entry.refCount > 0 {
 		return 0, 0, false, nil
 	}
@@ -294,6 +347,8 @@ func (s *vacuumSharedCollectionRoots) acquireStreamedOrPatch(
 						compactChildRefs: anchor.compactChildRefs,
 						destPageCount:    anchor.destPageCount + newlyAlloc,
 					}
+				} else if rootNode != nil {
+					s.olderBySource[key] = rootNode
 				}
 				return patchedRootID, newlyAlloc, true, nil
 			}
@@ -424,6 +479,8 @@ func (s *vacuumSharedCollectionRoots) streamRebuildOuterLeafRoot(
 			compactChildRefs: outCompactCR,
 			destPageCount:    uint64(len(written)),
 		}
+	} else if rootNode != nil {
+		s.olderBySource[key] = rootNode
 	}
 	return destRootID, uint64(len(written)), true, nil
 }

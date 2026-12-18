@@ -955,6 +955,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		if old == nil {
 			return nil
 		}
+		sharedCollections.clearOlderSourceMappings()
 		err := sharedCollections.releaseRoots(old.sharedCollectionRoots)
 		old.sharedCollectionRoots = nil
 		err = errors.Join(err, sharedBase.release(newAlloc, old.pages))

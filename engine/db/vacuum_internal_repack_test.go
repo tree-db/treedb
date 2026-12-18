@@ -3212,6 +3212,217 @@ func TestVacuumStreamedEstimateAccountsForShrinkingWideSeparatorAnchor(t *testin
 	}
 }
 
+func TestVacuumFencedEstimateDiffBudgetExhaustionFailsClosed(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	allocSrc := func() uint64 {
+		pid, allocErr := srcPager.Alloc(1)
+		if allocErr != nil {
+			t.Fatal(allocErr)
+		}
+		return pid
+	}
+
+	// Build a large anchor tree (>100 pages) so shrinking to a 1-page older root
+	// exhausts the estimator's limit-scaled diff cap (limit=10 -> cap=40).
+	const numLeaves = 1200
+	leaves := make([]internalRewriteEntry, numLeaves)
+	for i := range leaves {
+		leaves[i] = internalRewriteEntry{
+			key: makeInternalRepackKey(i),
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	rootLarge, _ := buildSparseHeight3Tree(t, srcPager, allocSrc, leaves, 10, 10, opts)
+
+	rootTiny := allocSrc()
+	bufT, err := srcPager.GetForWrite(rootTiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bT := node.NewBuilderWithOptions(bufT, page.PageTypeInternal, opts)
+	bT.SetPageID(rootTiny)
+	if err := bT.AddInternalChildRef(nil, leaves[0].ref); err != nil {
+		t.Fatal(err)
+	}
+	bT.Finish()
+
+	descKey := vacuumCollectionRootDescriptorPrefix + "exhaust_diff_cap"
+	mtSys := mustFrozenRawMemtable(t, descKey, encodeCollectionRootDescriptorRootID(rootTiny))
+	sysRoot, err := bulk.BuildWithOptions(mtSys.NewIterator(nil, nil), &pagerAllocator{p: srcPager}, srcPager, bulk.BuildOptions{})
+	if err != nil {
+		t.Fatalf("build sysRoot: %v", err)
+	}
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: descKey,
+		rootIndex:     0,
+	}
+	destLarge, _, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, rootLarge, dstPager, buildOpts, nil, true)
+	if err != nil || !handled {
+		t.Fatalf("acquire rootLarge: handled=%v err=%v", handled, err)
+	}
+
+	// Estimator diff cap (40 pages) is exhausted before finishing diff(rootLarge, rootTiny).
+	// Must fail closed (exceeded=true), NOT fall back to counting 1-page rootTiny.
+	_, exceeded, err := vacuumEstimateFencedRootPages(context.Background(), srcPager, nil, 0, sysRoot, 10, shared)
+	if err != nil {
+		t.Fatalf("vacuumEstimateFencedRootPages: %v", err)
+	}
+	if !exceeded {
+		t.Fatalf("expected diff-budget exhaustion to fail closed (exceeded=true) for limit=10")
+	}
+
+	if _, err := shared.releaseDest(destLarge); err != nil {
+		t.Fatalf("release destLarge: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+func TestVacuumStreamedSecondAliasedDescriptorDivergesWithCOWSharing(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	allocSrc := func() uint64 {
+		pid, allocErr := srcPager.Alloc(1)
+		if allocErr != nil {
+			t.Fatal(allocErr)
+		}
+		return pid
+	}
+
+	const numLeaves = 1500
+	leaves := make([]internalRewriteEntry, numLeaves)
+	for i := range leaves {
+		leaves[i] = internalRewriteEntry{
+			key: makeInternalRepackKey(i),
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	rootA, h2PagesA := buildSparseHeight3Tree(t, srcPager, allocSrc, leaves, 10, 10, opts)
+
+	// Build rootB diverging from rootA by only 1 leaf in h2PagesA[0].
+	leavesB0 := append([]internalRewriteEntry(nil), leaves[:100]...)
+	leavesB0[0].ref = page.LeafLogChildRef(page.LeafLogPtr{FileID: 7, Offset: 8192})
+	_, h2B0 := buildSparseHeight3Tree(t, srcPager, allocSrc, leavesB0, 10, 10, opts)
+	h2PagesB := append([]internalRewriteEntry(nil), h2PagesA...)
+	h2PagesB[0] = h2B0[0]
+	rootB, err := wrapSplitInternalRoot(h2PagesB, opts, 0, func(_ uint64) (uint64, []byte, error) {
+		pid := allocSrc()
+		buf, werr := srcPager.GetForWrite(pid)
+		return pid, buf, werr
+	}, nil)
+	if err != nil {
+		t.Fatalf("wrapSplitInternalRoot rootB: %v", err)
+	}
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	cloneWithKey := func(descriptorKey []byte, rootIndex int, sourceRootID uint64) (uint64, []uint64, error) {
+		colKey := vacuumStreamedCollectionKey{
+			sourcePager:   srcPager,
+			descriptorKey: string(descriptorKey),
+			rootIndex:     rootIndex,
+		}
+		destID, _, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, sourceRootID, dstPager, buildOpts, nil, true)
+		if err != nil || !handled {
+			return 0, nil, fmt.Errorf("acquireStreamedOrPatch(%d): handled=%v err=%v", sourceRootID, handled, err)
+		}
+		return destID, nil, nil
+	}
+	reclaim := func(destRootID uint64, _ []uint64) error {
+		_, err := shared.releaseDest(destRootID)
+		return err
+	}
+
+	keyX := []byte(vacuumCollectionRootDescriptorPrefix + "alias_x")
+	keyY := []byte(vacuumCollectionRootDescriptorPrefix + "alias_y")
+	b1, _, err := reconcileCollectionBasisEntriesWithKey(nil, []collectionEntry{
+		{key: keyX, sourceRootIDs: []uint64{rootA}},
+		{key: keyY, sourceRootIDs: []uint64{rootA}},
+	}, collectionToken{indexGenerationID: 1, commitSeq: 1}, cloneWithKey, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile b1: %v", err)
+	}
+	shared.syncBasisStreamedAnchors(srcPager, b1)
+
+	// Second alias Y must now have a live streamed anchor, so estimating and
+	// acquiring rootB (1-leaf divergence inside h2PagesA[0]) is O(delta)
+	// (~27 pages vs 166-page full tree), not a full rebuild.
+	colKeyY := vacuumStreamedCollectionKey{sourcePager: srcPager, descriptorKey: string(keyY), rootIndex: 0}
+	estNew, _, _, canPatch, err := shared.estimateStreamedPatchCost(srcPager, colKeyY, rootB, 40)
+	if err != nil || !canPatch || estNew > 40 {
+		t.Fatalf("expected second alias Y to have O(delta) patch estimate <= 40, got canPatch=%v estNew=%d err=%v", canPatch, estNew, err)
+	}
+	destB, newlyB, handledB, err := shared.acquireStreamedOrPatch(srcPager, colKeyY, rootB, dstPager, buildOpts, nil, false)
+	if err != nil || !handledB || destB == 0 {
+		t.Fatalf("acquire rootB for second alias Y: dest=%d newly=%d handled=%v err=%v", destB, newlyB, handledB, err)
+	}
+	if newlyB > 6 {
+		t.Fatalf("expected O(delta) COW patch allocations <= 6 for second alias Y, got %d", newlyB)
+	}
+
+	if _, err := shared.releaseDest(destB); err != nil {
+		t.Fatalf("release destB: %v", err)
+	}
+	if _, _, err := reconcileCollectionBasisEntriesWithKey(b1, nil, collectionToken{indexGenerationID: 1, commitSeq: 2}, cloneWithKey, reclaim); err != nil {
+		t.Fatalf("retire b1: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
 func TestVacuumStreamedRebuildWideSeparatorsLinearPagesAndBoundedHeight(t *testing.T) {
 	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
 	if err != nil {

@@ -45,6 +45,55 @@ func (s *vacuumSharedCollectionRoots) streamedPatchBudgets(anchor *vacuumStreame
 	return maxDiffPages, maxDeltaOps
 }
 
+// syncBasisStreamedAnchors ensures every (descriptorKey, rootIndex) in next
+// backed by a live streamed destination (including aliased descriptors
+// deduplicated by reconcileCollectionBasisEntriesWithKey) has a live streamed
+// anchor on sourcePager.
+func (s *vacuumSharedCollectionRoots) syncBasisStreamedAnchors(sourcePager *pager.Pager, next *collectionBasis) {
+	if s == nil || sourcePager == nil || next == nil || len(s.streamedAnchors) == 0 {
+		return
+	}
+	byDest := make(map[uint64]*vacuumStreamedCollectionAnchor, len(s.streamedAnchors))
+	for _, a := range s.streamedAnchors {
+		if a == nil || a.sourcePager != sourcePager || a.destNode == nil || a.destNode.refCount <= 0 || s.dagByDest[a.destRootID] != a.destNode {
+			continue
+		}
+		if _, exists := byDest[a.destRootID]; !exists {
+			byDest[a.destRootID] = a
+		}
+	}
+	if len(byDest) == 0 {
+		return
+	}
+	for _, entry := range next.entries {
+		descKey := string(entry.key)
+		for rootIndex, sourceRootID := range entry.sourceRootIDs {
+			if sourceRootID == 0 || rootIndex >= len(entry.clonedRootIDs) {
+				continue
+			}
+			destRootID := entry.clonedRootIDs[rootIndex]
+			if destRootID == 0 {
+				continue
+			}
+			colKey := vacuumStreamedCollectionKey{
+				sourcePager:   sourcePager,
+				descriptorKey: descKey,
+				rootIndex:     rootIndex,
+			}
+			if s.liveStreamedAnchor(sourcePager, colKey) != nil {
+				continue
+			}
+			tpl := byDest[destRootID]
+			if tpl == nil {
+				continue
+			}
+			copied := *tpl
+			copied.sourceRootID = sourceRootID
+			s.streamedAnchors[colKey] = &copied
+		}
+	}
+}
+
 // pruneUnprotectedBasisMappings removes any dagBySource and streamedAnchors
 // entries whose source root IDs belonged to old (on old.snapshot's pager) and
 // are no longer protected by next. This must run before old.snapshot is closed
@@ -117,7 +166,17 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 	}
 	ops, diffPagesA, diffPagesB, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, nil)
 	if diffErr != nil {
-		if errors.Is(diffErr, errVacuumDiffBudgetExceeded) || errors.Is(diffErr, errVacuumSubtreeNotAllLeafRefs) {
+		if errors.Is(diffErr, errVacuumDiffBudgetExceeded) {
+			// Treat diff-budget exhaustion as exceeding the fenced budget so
+			// callers fail closed instead of falling back to counting only the
+			// (possibly tiny) successor tree while acquireStreamedOrPatch would
+			// later retry the full anchor-derived diff under writeMu.
+			if limit > 0 {
+				return limit + 1, 0, anchor.destRootID, true, nil
+			}
+			return 0, 0, 0, false, nil
+		}
+		if errors.Is(diffErr, errVacuumSubtreeNotAllLeafRefs) {
 			return 0, 0, 0, false, nil
 		}
 		return 0, 0, 0, false, diffErr

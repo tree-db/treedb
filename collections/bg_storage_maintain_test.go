@@ -2884,23 +2884,25 @@ func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t 
 	// Simulate 1-collection-per-pass planning budget across 3 clean collections.
 	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
 
-	// Pass 1 & Pass 2: partial clean rotation keeps HasHiddenPinnedDebt=true.
+	// Pass 1 & Pass 2: partial clean rotation keeps HasHiddenPinnedDebt=true
+	// and IncompleteScan=true.
 	for pass := 1; pass <= 2; pass++ {
 		p, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
 		if err != nil {
 			t.Fatalf("plan pass %d: %v", pass, err)
 		}
-		if !p.HasHiddenPinnedDebt {
-			t.Fatalf("expected partial clean planning pass %d to report HasHiddenPinnedDebt=true, got %+v", pass, p)
+		if !p.HasHiddenPinnedDebt || !p.IncompleteScan {
+			t.Fatalf("expected partial clean planning pass %d to report HasHiddenPinnedDebt=true and IncompleteScan=true, got %+v", pass, p)
 		}
 	}
-	// Pass 3: completes clean rotation at the same CommitSeq -> HasHiddenPinnedDebt=false.
+	// Pass 3: completes clean rotation at the same CommitSeq ->
+	// HasHiddenPinnedDebt=false and IncompleteScan=false.
 	p3, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
 	if err != nil {
 		t.Fatalf("plan pass 3: %v", err)
 	}
-	if p3.HasHiddenPinnedDebt || p3.StructuralDebt || p3.ReclaimableBytes != 0 {
-		t.Fatalf("expected completed clean planning rotation to clear HasHiddenPinnedDebt for clean latch, got %+v", p3)
+	if p3.HasHiddenPinnedDebt || p3.IncompleteScan || p3.StructuralDebt || p3.ReclaimableBytes != 0 {
+		t.Fatalf("expected completed clean planning rotation to clear HasHiddenPinnedDebt and IncompleteScan for clean latch, got %+v", p3)
 	}
 
 	// Verify per-collection adaptive timeout scaling doubles on consecutive

@@ -35,6 +35,7 @@ type CollectionMaintenancePlan struct {
 	HasPendingOverlays     bool
 	StructuralDebt         bool
 	HasHiddenPinnedDebt    bool
+	IncompleteScan         bool
 	ReclaimableBytes       int64
 	ColumnAssetsTotalBytes int64
 }
@@ -236,6 +237,9 @@ func (db *DB) PlanStorageMaintenanceCoordinatorHooks(ctx context.Context) (Colle
 		}
 		if plan.HasHiddenPinnedDebt {
 			total.HasHiddenPinnedDebt = true
+		}
+		if plan.IncompleteScan {
+			total.IncompleteScan = true
 		}
 		if plan.ReclaimableBytes > 0 {
 			total.ReclaimableBytes = saturatingAddInt64(total.ReclaimableBytes, plan.ReclaimableBytes)

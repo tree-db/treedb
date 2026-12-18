@@ -943,8 +943,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		}
 		if planTimedOut || plan.StructuralDebt {
 			m.resetAutoMaintainPlanCleanCoverage()
-			if planBudgetExhausted {
+			if planTimedOut || planBudgetExhausted {
 				plan.HasHiddenPinnedDebt = true
+				plan.IncompleteScan = true
 			}
 		} else if planBudgetExhausted {
 			// Accumulate per-collection byte/pinned debt across budgeted passes
@@ -953,6 +954,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			aggReclaimable, aggTotal, aggPinned, complete := m.recordAutoMaintainPlanRotation(beforeSeq, scannedEntries, len(columnMetas))
 			plan.ReclaimableBytes = aggReclaimable
 			plan.ColumnAssetsTotalBytes = aggTotal
+			if !complete {
+				plan.IncompleteScan = true
+			}
 			if aggPinned || !complete {
 				plan.HasHiddenPinnedDebt = true
 			}

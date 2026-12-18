@@ -880,7 +880,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	if autonomous {
 		if assessment.band == bgStorageBandConverged {
-			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt
+			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan
 			w.stateMu.Lock()
 			w.hasCleanLatch = canLatch
 			if canLatch {
@@ -892,10 +892,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			w.backlogDeferCount = 0
 			w.backlogDeferSince = time.Time{}
 			w.clearBacklogRetryLocked()
-			w.noProgressStreak = 0
-			w.backoffUntil = time.Time{}
-			w.noProgressStreakAtomic.Store(0)
-			w.backoffUntilUnix.Store(0)
+			if !hookPlan.IncompleteScan {
+				w.noProgressStreak = 0
+				w.backoffUntil = time.Time{}
+				w.noProgressStreakAtomic.Store(0)
+				w.backoffUntilUnix.Store(0)
+			}
 			w.stateMu.Unlock()
 
 			w.runs.Add(1)
@@ -1459,7 +1461,7 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 	reclaimable := saturatingAddInt64(coreReclaimable, hookReclaimable)
 
 	bloatRatio := 1.0
-	if totalBytes > 0 && reclaimable > 0 {
+	if !hookPlan.IncompleteScan && totalBytes > 0 && reclaimable > 0 {
 		denom := totalBytes - reclaimable
 		if denom < 1 {
 			denom = 1
@@ -1485,12 +1487,12 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 
 	band := bgStorageBandConverged
 	switch {
-	case bloatRatio >= defaultBgCompactBand2Ratio ||
+	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand2Ratio) ||
 		reclaimable >= defaultBgCompactBand2MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
 		indexVacuumActionable:
 		band = bgStorageBandBloated
-	case (bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
+	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		reclaimable >= defaultBgCompactBand1MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||

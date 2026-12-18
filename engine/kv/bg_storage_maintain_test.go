@@ -1529,3 +1529,175 @@ func TestBgStorageMaintain_JoinedBudgetYieldAndPersistenceErrorIsPreserved(t *te
 		t.Fatalf("expected runOnceMode to propagate joined persistence error, got %v", runErr)
 	}
 }
+
+func TestBgStorageMaintain_IncompleteScanDefersRatioScheduling(t *testing.T) {
+	corePlan := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 4 << 20},
+		},
+	}
+
+	// Complete scan: 20 MiB column assets + 4 MiB core = 24 MiB total, 8 MiB
+	// reclaimable -> bloatRatio = 24/16 = 1.5 -> Band 2.
+	complete := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         false,
+	})
+	if complete.band != bgStorageBandBloated {
+		t.Fatalf("expected complete scan with 1.5 bloat ratio to trigger Band 2, got band=%d ratio=%.3f", complete.band, complete.bloatRatio)
+	}
+
+	// Incomplete scan with the same partial totals: bloat ratio must be deferred
+	// because unscanned clean collections can dilute the database-wide ratio,
+	// and 8 MiB is below the 16 MiB Band 1 absolute byte threshold.
+	incomplete := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if incomplete.band != bgStorageBandConverged || incomplete.bloatRatio != 1.0 {
+		t.Fatalf("expected incomplete scan to defer ratio-based scheduling (band=0 ratio=1.0), got band=%d ratio=%.3f", incomplete.band, incomplete.bloatRatio)
+	}
+
+	// Incomplete scan still honors confirmed structural debt.
+	structural := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		StructuralDebt:         true,
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if structural.band != bgStorageBandModerate {
+		t.Fatalf("expected incomplete scan with StructuralDebt=true to trigger Band 1, got band=%d", structural.band)
+	}
+
+	// Incomplete scan still honors Band 1 and Band 2 absolute byte thresholds.
+	absBand1 := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       defaultBgCompactBand1MinBytes,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if absBand1.band != bgStorageBandModerate {
+		t.Fatalf("expected incomplete scan reaching Band 1 absolute bytes to trigger Band 1, got band=%d", absBand1.band)
+	}
+	absBand2 := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       defaultBgCompactBand2MinBytes,
+		ColumnAssetsTotalBytes: defaultBgCompactBand2MinBytes,
+		IncompleteScan:         true,
+	})
+	if absBand2.band != bgStorageBandBloated {
+		t.Fatalf("expected incomplete scan reaching Band 2 absolute bytes to trigger Band 2, got band=%d", absBand2.band)
+	}
+}
+
+func TestBgStorageMaintain_IncompletePlanRotationPreservesNoProgressBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Simulate 2 collections planned 1-per-tick:
+	// - pass 1: blocked GC collection (StructuralDebt=true, IncompleteScan=true) -> no progress
+	// - pass 2: clean sibling (IncompleteScan=true, HasHiddenPinnedDebt=true) -> must preserve streak=1
+	// - pass 3: blocked GC collection again -> streak grows to 2, backoff doubles
+	// - pass 4: complete clean rotation (IncompleteScan=false) -> resets streak=0 and latches clean
+	var planStep atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("incomplete-plan-backoff", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			switch planStep.Add(1) {
+			case 1, 3:
+				return treedbdb.CollectionMaintenancePlan{
+					StructuralDebt:      true,
+					HasHiddenPinnedDebt: true,
+					IncompleteScan:      true,
+				}, nil
+			case 2:
+				return treedbdb.CollectionMaintenancePlan{
+					HasHiddenPinnedDebt: true,
+					IncompleteScan:      true,
+				}, nil
+			default:
+				return treedbdb.CollectionMaintenancePlan{}, nil
+			}
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Pass 1: blocked GC -> streak=1, backoff armed.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("pass 1 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("pass 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Pass 2 (after first backoff): incomplete clean sibling scan must NOT reset
+	// noProgressStreak or arm the clean latch.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("pass 2 incomplete clean plan must preserve no_progress_streak=1, got %d", got)
+	}
+	w.stateMu.Lock()
+	latchedAfterPartial := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if latchedAfterPartial {
+		t.Fatal("pass 2 incomplete clean plan must not arm hasCleanLatch")
+	}
+
+	// Pass 3: blocked GC again -> streak grows to 2 and backoff doubles.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("pass 3 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth across incomplete clean ticks: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+
+	// Pass 4 (after second backoff): complete clean rotation clears streak and
+	// arms hasCleanLatch.
+	now = now.Add(secondBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 0 {
+		t.Fatalf("pass 4 complete clean rotation must reset no_progress_streak=0, got %d", got)
+	}
+	if got := w.backoffUntilUnix.Load(); got != 0 {
+		t.Fatalf("pass 4 complete clean rotation must clear backoff_until_unix=0, got %d", got)
+	}
+	w.stateMu.Lock()
+	latchedAfterComplete := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latchedAfterComplete {
+		t.Fatal("pass 4 complete clean rotation must arm hasCleanLatch")
+	}
+}

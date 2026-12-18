@@ -3852,3 +3852,201 @@ func TestBgStorageMaintain_PostCompactionRewriteLockTimeoutPreservesVectorServin
 		t.Fatalf("expected vector index serving restored after post-compaction rewrite lock timeout, got %+v", statusAfter)
 	}
 }
+
+func TestBgStorageMaintain_LinearTicksWithOneCollectionBudgetAndLastDirtyCollection(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	// Create 5 column-store collections: c0..c3 clean, only c4 (last) dirty.
+	const numCols = 5
+	var dirtyCol *Collection
+	for i := 0; i < numCols; i++ {
+		name := fmt.Sprintf("lin_col_%02d", i)
+		col := createBgMaintainColumnAssetCollection(t, mgr, name)
+		if i < numCols-1 {
+			raw, err := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(i + 1),
+				"body": fmt.Sprintf("clean-%d", i),
+			})
+			if err != nil {
+				t.Fatalf("marshal %s: %v", name, err)
+			}
+			if _, err := col.Insert([]byte(name+"-doc-1"), raw); err != nil {
+				t.Fatalf("Insert %s: %v", name, err)
+			}
+		} else {
+			seedReclaimableColumnAssetSegments(t, col)
+			dirtyCol = col
+		}
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Enforce a 1-collection-per-pass budget on both planning and GC execution.
+	// Without carrying the discovered dirty collection hint into execution,
+	// reclaiming c4 would take O(N^2) = 25 ticks instead of O(N) = 5 ticks.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	reclaimedTick := 0
+	for tick := 1; tick <= numCols; tick++ {
+		plan, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+		if err != nil {
+			t.Fatalf("tick %d PlanStorageMaintenanceCoordinatorHooks: %v", tick, err)
+		}
+		if plan.StructuralDebt {
+			if _, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx); err != nil {
+				t.Fatalf("tick %d RunStorageMaintenanceCoordinatorHooks: %v", tick, err)
+			}
+		}
+		dry, err := dirtyCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("tick %d ColumnAssetGC dry-run: %v", tick, err)
+		}
+		if dry.SegmentsEligible == 0 {
+			reclaimedTick = tick
+			break
+		}
+	}
+	if reclaimedTick == 0 || reclaimedTick > numCols {
+		t.Fatalf("expected dirty last collection to be reclaimed within %d linear ticks (not O(N^2)), reclaimedTick=%d", numCols, reclaimedTick)
+	}
+}
+
+func TestBgStorageMaintain_MultiCollectionContendedRewritesRespectPassBudget(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	// 4 standalone rewrite-eligible collections with 120ms lock timeout and
+	// 100ms pass budget: unbounded stacking would take >= 480ms, while
+	// budget-bounded rewrites stop after 1 contended collection (~120ms) and
+	// defer the remaining candidates to the next rotation starting at m1.
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(120 * time.Millisecond))
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(int64(100 * time.Millisecond))
+
+	cols := make([]*Collection, 4)
+	for i := range cols {
+		name := fmt.Sprintf("rw_multi_%02d", i)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: name,
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:         true,
+					RetainedPayload: ColumnRetainedPayloadNonColumn,
+					Columns: []ColumnStoreColumn{
+						{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+						{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection(%s): %v", name, err)
+		}
+		if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+			t.Fatalf("Insert(%s): %v", name, err)
+		}
+		writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+		cols[i] = col
+	}
+
+	var laterHookCalls atomic.Int32
+	unregLater := backend.RegisterStorageMaintenanceCoordinatorHook("later-after-multi-rewrite", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			laterHookCalls.Add(1)
+			return true, nil
+		},
+	})
+	defer unregLater()
+
+	// Hold mutation locks on all 4 collections.
+	unlocks := make([]func(), len(cols))
+	for i, col := range cols {
+		u := col.lockMutation()
+		var once sync.Once
+		unlocks[i] = func() { once.Do(u.Unlock) }
+	}
+	releaseAll := func() {
+		for _, fn := range unlocks {
+			fn()
+		}
+	}
+	defer releaseAll()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseAll()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Pass 1: all 4 are locked -> must bound to ~120ms (not 4 * 120ms = 480ms)
+	// and still run the subsequent coordinator hook.
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("pass 1 RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 380*time.Millisecond {
+		t.Fatalf("expected multi-collection contended rewrites to stop on pass budget (<380ms), elapsed=%v", elapsed)
+	}
+	if !acted || laterHookCalls.Load() != 1 {
+		t.Fatalf("expected subsequent coordinator hook to execute on pass 1: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
+	}
+
+	// Release only cols[1] while cols[0] stays locked: because pass 1 deferred
+	// cols[1] via the GC hint, pass 2 must start at cols[1] and rewrite it
+	// without being starved behind locked cols[0].
+	unlocks[1]()
+	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
+		t.Fatalf("pass 2 RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	dry1, err := cols[1].ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("cols[1] dry-run after pass 2: %v", err)
+	}
+	if dry1.Plan.Segments.Mixed != 0 || dry1.Plan.Segments.Unknown != 0 {
+		t.Fatalf("expected deferred cols[1] to be rewritten on pass 2 while cols[0] stays locked, got %+v", dry1.Plan.Segments)
+	}
+}

@@ -929,6 +929,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 					// deadline expired; do not repeat an unbounded manifest scan
 					// after the collection deadline has already elapsed.
 					applyTypedStoragePlanStats(&plan, tsStats)
+					if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 {
+						m.setAutoMaintainColumnAssetGCHint(meta.Name)
+					}
 					planTimedOut = true
 					plan.HasHiddenPinnedDebt = true
 					break
@@ -945,6 +948,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				return plan, err
 			}
 			entry := applyTypedStoragePlanStats(&plan, tsStats)
+			if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 || entry.reclaimableBytes > 0 {
+				m.setAutoMaintainColumnAssetGCHint(meta.Name)
+			}
 			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
 				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(colCtx)
 				if vecErr != nil {
@@ -1203,15 +1209,25 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	// per-collection GC deadline) after whole-segment GC so rewrites neither
 	// abandon repeated partial copies nor abort between publication and
 	// admitted vector-serving restoration. Mutation-lock acquisition itself is
-	// bounded separately so a contended collection defers to a later rotation
-	// instead of stalling unrelated rewrites, hooks, or core maintenance.
+	// bounded separately, and the remaining pass budget is checked before
+	// starting additional rewrites so multiple contended collections cannot
+	// stack unbounded lock waits before subsequent hooks or core maintenance.
 	rewriteLockTimeout := m.autoMaintainRewriteLockTimeout()
+	rewriteStarted := 0
 	for _, rwCol := range rewriteCols {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return didWork, err
 			}
 		}
+		if rewriteStarted > 0 && gcPassBudget > 0 && time.Since(gcPassStart) >= gcPassBudget {
+			m.setAutoMaintainColumnAssetGCHint(rwCol.Name())
+			if !didWork && m.autoMaintainColumnAssetGCNoProgress.Add(1) < uint64(len(rewriteCols)) {
+				gcYieldContinue = true
+			}
+			break
+		}
+		rewriteStarted++
 		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false, rewriteLockTimeout)
 		if tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0 {
 			didWork = true
@@ -2007,6 +2023,24 @@ func (m *CollectionManager) recordAutoMaintainPlanRotation(
 	return aggReclaimable, aggTotal, aggPinned, len(m.autoMaintainPlanRotationEntries) >= totalCols
 }
 
+func (m *CollectionManager) setAutoMaintainColumnAssetGCHint(name string) {
+	if m == nil || name == "" {
+		return
+	}
+	n := name
+	m.autoMaintainColumnAssetGCHint.Store(&n)
+}
+
+func (m *CollectionManager) takeAutoMaintainColumnAssetGCHint() string {
+	if m == nil {
+		return ""
+	}
+	if p := m.autoMaintainColumnAssetGCHint.Swap(nil); p != nil {
+		return *p
+	}
+	return ""
+}
+
 func (m *CollectionManager) autoMaintainRewriteLockTimeout() time.Duration {
 	if m != nil {
 		if v := m.testAutoMaintainRewriteLockTimeout.Load(); v > 0 {
@@ -2117,6 +2151,14 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 	// so a repeatedly busy or budget-exhausted collection (including slow dry-run
 	// scans over clean collections) cannot starve other collections.
 	start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(candidates)))
+	if hintName := m.takeAutoMaintainColumnAssetGCHint(); hintName != "" {
+		for i, cand := range candidates {
+			if cand.Name == hintName {
+				start = i
+				break
+			}
+		}
+	}
 	scanned := 0
 	finishBudgetYield := func() (int, int, bool, bool, *Collection, []*Collection, error) {
 		if deletedSegments > 0 {

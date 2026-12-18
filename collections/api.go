@@ -451,6 +451,7 @@ type CollectionManager struct {
 	autoMaintainColumnAssetPlanCursor       atomic.Uint64
 	autoMaintainColumnAssetGCCursor         atomic.Uint64
 	autoMaintainColumnAssetGCNoProgress     atomic.Uint64
+	autoMaintainColumnAssetGCHint           atomic.Pointer[string]
 	autoMaintainTimeoutMu                   sync.Mutex
 	autoMaintainPlanTimeoutStrikes          map[string]uint32
 	autoMaintainGCTimeoutStrikes            map[string]uint32

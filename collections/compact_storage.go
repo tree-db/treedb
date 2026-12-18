@@ -961,6 +961,13 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		}
 		if planTimedOut || plan.StructuralDebt || plan.ReclaimableBytes > 0 || plan.HasHiddenPinnedDebt {
 			m.resetAutoMaintainPlanCleanCoverage()
+			if planBudgetExhausted {
+				// Partial planning pass stopped before visiting all collections
+				// (e.g., after seeing subthreshold rewrite bytes); prevent the
+				// outer worker from arming a clean latch until remaining
+				// collections are scanned.
+				plan.HasHiddenPinnedDebt = true
+			}
 		} else if planBudgetExhausted {
 			// Track distinct clean collections scanned across budgeted ticks at
 			// one stable CommitSeq and collection count; once every distinct

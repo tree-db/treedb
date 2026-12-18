@@ -2961,3 +2961,104 @@ func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t 
 		t.Fatal("expected 3/3 distinct collections at stable CommitSeq to complete clean rotation")
 	}
 }
+
+func TestBgStorageMaintain_SubthresholdRewriteBeforeGCDebtDoesNotLatchClean(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	seedOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(seedOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(seed): %v", err)
+	}
+	seedMgr := NewCollectionManager(seedBackend)
+
+	// Collection 0 ("aa_events"): tiny subthreshold mixed/unknown rewrite debt.
+	if _, err := seedMgr.CreateCollection(&CollectionMeta{
+		Name: "aa_events",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("CreateCollection(aa_events): %v", err)
+	}
+	mixedCol, err := seedMgr.OpenCollection("aa_events")
+	if err != nil {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("OpenCollection(aa_events): %v", err)
+	}
+	if _, err := mixedCol.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("Insert mixed: %v", err)
+	}
+	writeColumnAssetReachabilityCandidateM15A(t, seedBackend, mixedCol, 3, 99)
+
+	// Collection 1 ("zz_gc"): whole-segment GC debt.
+	gcSeed := createBgMaintainColumnAssetCollection(t, seedMgr, "zz_gc")
+	seedReclaimableColumnAssetSegments(t, gcSeed)
+	if err := seedMgr.Close(); err != nil {
+		_ = seedCleanup()
+		t.Fatalf("seedMgr.Close: %v", err)
+	}
+	if err := seedCleanup(); err != nil {
+		t.Fatalf("seedCleanup: %v", err)
+	}
+
+	bgOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(bgOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(bg): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	// Force 1-collection-per-pass planning/GC budget so pass 1 sees only
+	// "events" (tiny subthreshold rewrite bytes) and must NOT latch clean.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	gcCol, err := mgr.OpenCollection("zz_gc")
+	if err != nil {
+		t.Fatalf("OpenCollection(zz_gc): %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterDry ColumnAssetGCStats
+	for time.Now().Before(deadline) {
+		afterDry, err = gcCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
+		}
+		if afterDry.SegmentsEligible == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected autonomous worker not to latch clean after subthreshold rewrite collection and to reclaim zz_gc; remaining=%d stats=%v",
+			afterDry.SegmentsEligible, backend.Stats())
+	}
+}

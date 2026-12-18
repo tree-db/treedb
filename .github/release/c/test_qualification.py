@@ -58,6 +58,15 @@ class EventGateTests(unittest.TestCase):
         result = assess(events("pkg", ("pass", "TestReal"), ("fail", None)), ["pkg"], [])
         self.assertIn("pkg: fail", result["errors"])
 
+    def test_build_failure_identifies_dependency(self):
+        build = [
+            {"Action": "build-output", "ImportPath": "dep", "Output": "dep.go:1: build error\n"},
+            {"Action": "build-fail", "ImportPath": "dep"},
+        ]
+        package = events("pkg", ("fail", None))
+        stream = io.StringIO("".join(json.dumps(event) + "\n" for event in build) + package.getvalue())
+        self.assertEqual(assess(stream, ["pkg"], [])["errors"], ["dep: build failed", "pkg: fail"])
+
     def test_shard_partition_is_disjoint_and_complete(self):
         packages = ["treedb.dev", "treedb.dev/collections", "treedb.dev/sql", "treedb.dev/engine/db",
                     "treedb.dev/internal/storagefuzz", "treedb.dev/readonly", "treedb.dev/engine/kv"]

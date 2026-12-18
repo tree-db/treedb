@@ -98,12 +98,15 @@ def assess(stream, packages, required):
     errors = []
     expected = set(packages)
     unexpected = set()
+    build_failures = set()
     for line in stream:
         event = json.loads(line)
-        package = event.get("Package")
-        if package is None:  # Go build events contain ImportPath instead.
-            continue
         action = event["Action"]
+        if action == "build-fail":
+            build_failures.add(event["ImportPath"])
+        package = event.get("Package")
+        if package is None:  # The raw JSONL also retains Go build output.
+            continue
         if package not in expected:
             unexpected.add(package)
             continue
@@ -125,6 +128,7 @@ def assess(stream, packages, required):
             if action == "fail":
                 errors.append(f"{package}/{name}: fail")
 
+    errors.extend(f"{path}: build failed" for path in sorted(build_failures))
     errors.extend(f"unexpected package: {package}" for package in sorted(unexpected))
     for package in packages:
         status = terminals.get(package, "missing package result")

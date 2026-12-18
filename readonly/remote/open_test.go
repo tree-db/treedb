@@ -74,6 +74,9 @@ func TestExportOpen(t *testing.T) {
 		}
 		func() {
 			defer h.Close()
+			if h.MetadataCached != (round == 1) || h.MetadataBytes <= 0 {
+				t.Fatal("incorrect metadata status")
+			}
 			a, err := local.Iterator(nil, nil)
 			if err != nil {
 				t.Fatal(err)

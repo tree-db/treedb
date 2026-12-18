@@ -8,10 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/tree-db/compress/zstd"
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/tree-db/compress/zstd"
 )
 
 // Unpack extracts regular files and directories under a caller-owned fresh root.
@@ -44,6 +45,7 @@ func Unpack(ctx context.Context, data []byte, dir string, legacy bool, limit int
 	}
 	return nil
 }
+
 func extract(ctx context.Context, input io.Reader, dstDir string, limit int64, validate func(string) (string, error)) error {
 	tr := tar.NewReader(input)
 	var totalUnpacked int64

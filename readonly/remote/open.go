@@ -35,13 +35,17 @@ type Options struct {
 type Handle struct {
 	DB         *readonly.DB
 	SnapshotID string
-	dir        string
-	manifest   Manifest
-	disk       *remotereader.DiskRangeBlockCache
-	ram        *remotereader.RAMCache
-	readers    []*remotereader.Reader
-	once       sync.Once
-	err        error
+	// MetadataCached reports whether Open reused the verified compressed archive.
+	MetadataCached bool
+	// MetadataBytes is the compressed size of that archive.
+	MetadataBytes int64
+	dir           string
+	manifest      Manifest
+	disk          *remotereader.DiskRangeBlockCache
+	ram           *remotereader.RAMCache
+	readers       []*remotereader.Reader
+	once          sync.Once
+	err           error
 }
 
 // Stats measures segment reads, excluding manifest and metadata.
@@ -207,7 +211,7 @@ func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) 
 	if err != nil {
 		return nil, err
 	}
-	h := &Handle{SnapshotID: m.SnapshotID, dir: dir, manifest: m, disk: disk}
+	h := &Handle{SnapshotID: m.SnapshotID, MetadataCached: hit, MetadataBytes: meta.Bytes, dir: dir, manifest: m, disk: disk}
 	success := false
 	defer func() {
 		if !success {

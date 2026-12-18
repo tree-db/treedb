@@ -8,6 +8,8 @@ class Consumer(unittest.TestCase):
         check_records(EXPECTED)
         for data in [
             EXPECTED[:-1],
+            [("YQ==", {"n": True}), EXPECTED[1]],
+            [("YQ==", {"n": 1.0}), EXPECTED[1]],
             EXPECTED + EXPECTED,
             [*EXPECTED[:-1], ("Yg==", {"n": 3})],
         ]:

@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def check_records(records):
-    if sorted(records, key=lambda item: item[0]) != EXPECTED:
+    ordered = sorted(records, key=lambda item: item[0])
+    if json.dumps(ordered, sort_keys=True, allow_nan=False) != json.dumps(EXPECTED, sort_keys=True):
         raise ValueError(f"unexpected documents: {records}")
 
 

@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"github.com/tree-db/compress/zstd"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 )
 
 func expectLeafGenerationValue(t *testing.T, db *DB, key []byte, fill byte) {
@@ -1687,5 +1687,85 @@ func TestSelectLeafGenerationPackCandidates_BoundedMixedConsolidation(t *testing
 	}
 	if len(selStrict.GenerationIDs) != 1 || selStrict.GenerationIDs[0] != 1 {
 		t.Fatalf("selected %v, want [1]", selStrict.GenerationIDs)
+	}
+}
+
+func TestSelectLeafGenerationPackCandidates_StandaloneConsolidationNotStarvedByTinyDeadBytes(t *testing.T) {
+	// Case 1: One large generation with tiny dead bytes (<10% reclaim/copy, fails
+	// threshold) alongside 5 sub-1 MiB consolidation candidates must NOT starve
+	// standalone consolidation of the 5 tiny generations.
+	cands := []LeafGenerationPlanGeneration{
+		{
+			GenerationID: 1,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   64 << 20,
+			BytesLive:    (64 << 20) - 4096,
+			BytesDead:    4096,
+			BytesToCopy:  (64 << 20) - 4096,
+			LivePages:    16384,
+			Eligible:     true,
+		},
+	}
+	ids := []uint64{1}
+	for i := 0; i < 5; i++ {
+		id := uint64(i + 2)
+		ids = append(ids, id)
+		cands = append(cands, LeafGenerationPlanGeneration{
+			GenerationID:          id,
+			State:                 leafGenerationStateSealed,
+			BytesTotal:            64 << 10,
+			BytesLive:             64 << 10,
+			BytesDead:             0,
+			BytesToCopy:           64 << 10,
+			LivePages:             16,
+			Eligible:              true,
+			ConsolidationEligible: true,
+		})
+	}
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		Generations:             cands,
+		Candidates:              cands,
+		CandidateGenerationIDs:  ids,
+		CandidateBytesDead:      4096,
+		ExpectedReclaimBytes:    4096,
+		ConsolidationCandidates: 5,
+	}
+
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinReclaimPerByteCopiedPPM: leafGenerationPackDefaultMinReclaimPerByteCopiedPPM,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(threshold-rejected dead + 5 consolidation): %v", err)
+	}
+	if len(sel.GenerationIDs) != 5 {
+		t.Fatalf("selected %d generations (%v), want 5 consolidation generations [2 3 4 5 6]", len(sel.GenerationIDs), sel.GenerationIDs)
+	}
+	for _, id := range sel.GenerationIDs {
+		if id == 1 {
+			t.Fatalf("unexpectedly selected threshold-rejected 64 MiB gen 1: %v", sel.GenerationIDs)
+		}
+	}
+
+	// Case 2: One dead-byte generation that passes threshold + 5 consolidation
+	// candidates must include all 5 consolidation candidates instead of truncating
+	// when the aggregate reclaim/copy ratio drops below threshold.
+	cands[0].BytesTotal = 100 << 10
+	cands[0].BytesLive = 80 << 10
+	cands[0].BytesDead = 20 << 10
+	cands[0].BytesToCopy = 80 << 10
+	plan.CandidateBytesDead = 20 << 10
+	plan.ExpectedReclaimBytes = 20 << 10
+
+	sel2, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MinReclaimPerByteCopiedPPM: leafGenerationPackDefaultMinReclaimPerByteCopiedPPM,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(passing dead + 5 consolidation): %v", err)
+	}
+	if len(sel2.GenerationIDs) != 6 {
+		t.Fatalf("selected %d generations (%v), want all 6 generations", len(sel2.GenerationIDs), sel2.GenerationIDs)
 	}
 }

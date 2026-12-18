@@ -81,10 +81,102 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 		}
 		return sel, nil
 	}
+	var (
+		sel LeafGenerationPackSelection
+		err error
+	)
 	if opts.MaxGenerations <= 0 {
-		return selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+		sel, err = selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+	} else {
+		sel, err = selectLeafGenerationPackCandidatesBounded(ctx, plan, opts)
 	}
-	return selectLeafGenerationPackCandidatesBounded(ctx, plan, opts)
+	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates >= compactStorageFullConsolidateSmallGenStandaloneCount {
+		if err != nil {
+			if errors.Is(err, errLeafGenerationPackSelectionThreshold) {
+				return selectLeafGenerationPackStandaloneConsolidation(ctx, plan, opts)
+			}
+			return LeafGenerationPackSelection{}, err
+		}
+		return appendStandaloneConsolidationCandidates(sel, plan, opts), nil
+	}
+	return sel, err
+}
+
+func leafGenerationIsConsolidationCandidate(gen LeafGenerationPlanGeneration, hasExplicitFlag bool) bool {
+	if hasExplicitFlag {
+		return gen.ConsolidationEligible
+	}
+	return gen.BytesDead == 0 && !gen.CodecUpgradeEligible
+}
+
+func planHasExplicitConsolidationFlag(plan LeafGenerationPlan) bool {
+	for _, gen := range plan.Candidates {
+		if gen.ConsolidationEligible {
+			return true
+		}
+	}
+	return false
+}
+
+func selectLeafGenerationPackStandaloneConsolidation(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+	hasExplicit := planHasExplicitConsolidationFlag(plan)
+	var out LeafGenerationPackSelection
+	for _, gen := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
+		if !leafGenerationIsConsolidationCandidate(gen, hasExplicit) {
+			continue
+		}
+		if opts.MaxGenerations > 0 && len(out.GenerationIDs) >= opts.MaxGenerations {
+			break
+		}
+		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
+			continue
+		}
+		appendLeafGenerationPackSelection(&out, gen)
+	}
+	if len(out.GenerationIDs) < 2 {
+		return LeafGenerationPackSelection{}, leafGenerationPackSelectionThresholdErr{
+			err: fmt.Errorf("leaf generation pack selection: standalone consolidation requires at least 2 generations within limits"),
+		}
+	}
+	out.ExpectedReclaimBytes = out.BytesDead
+	out.ExpectedReclaimRatioPPM = ratioPPM(out.BytesDead, out.BytesTotal)
+	out.ExpectedReclaimPerByteCopiedPPM = ratioPPM(out.BytesDead, out.BytesToCopy)
+	return out, nil
+}
+
+func appendStandaloneConsolidationCandidates(sel LeafGenerationPackSelection, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) LeafGenerationPackSelection {
+	hasExplicit := planHasExplicitConsolidationFlag(plan)
+	chosen := make(map[uint64]struct{}, len(sel.GenerationIDs))
+	for _, id := range sel.GenerationIDs {
+		chosen[id] = struct{}{}
+	}
+	added := false
+	for _, gen := range plan.Candidates {
+		if !leafGenerationIsConsolidationCandidate(gen, hasExplicit) {
+			continue
+		}
+		if _, ok := chosen[gen.GenerationID]; ok {
+			continue
+		}
+		if opts.MaxGenerations > 0 && len(sel.GenerationIDs) >= opts.MaxGenerations {
+			break
+		}
+		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && sel.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
+			continue
+		}
+		appendLeafGenerationPackSelection(&sel, gen)
+		chosen[gen.GenerationID] = struct{}{}
+		added = true
+	}
+	if added {
+		sel.ExpectedReclaimBytes = sel.BytesDead
+		sel.ExpectedReclaimRatioPPM = ratioPPM(sel.BytesDead, sel.BytesTotal)
+		sel.ExpectedReclaimPerByteCopiedPPM = ratioPPM(sel.BytesDead, sel.BytesToCopy)
+	}
+	return sel
 }
 
 func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {

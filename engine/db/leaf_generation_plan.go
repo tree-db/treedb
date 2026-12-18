@@ -94,6 +94,7 @@ type LeafGenerationPlanGeneration struct {
 	LiveRatioPPM              int
 	WholeGenerationGCEligible bool
 	Eligible                  bool
+	ConsolidationEligible     bool
 	CodecUpgradeEligible      bool
 	SkipReason                string
 }
@@ -506,6 +507,7 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		if shouldConsolidate {
 			for _, idx := range smallIdxs {
 				plan.Generations[idx].Eligible = true
+				plan.Generations[idx].ConsolidationEligible = true
 				plan.Generations[idx].SkipReason = ""
 				plan.Candidates = append(plan.Candidates, plan.Generations[idx])
 			}

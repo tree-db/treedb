@@ -4139,6 +4139,232 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	verifyKey("9_tail-00000042", 0x77, 42)
 }
 
+func TestCompactStorageFullConsolidatesSub1MiBZeroDeadSealedLeafGenerationsAndNoChurnBelowThreshold(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: true,
+			PointerThreshold:   512,
+		},
+	}
+	db, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 32<<10)
+	leafLogClosed := false
+	defer func() {
+		if !leafLogClosed {
+			_ = leafLog.Close()
+		}
+	}()
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.blockCompression = true
+	leafLog.blockCodec = valuelog.BlockCodecZSTD
+	leafLog.leafBlockCodec = valuelog.BlockCodecZSTD
+	db.SetLeafPageLog(leafLog)
+
+	expected := make(map[string][]byte)
+	writeSortedBatch := func(prefix string, count int, seed uint64) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := 0; i < count; i++ {
+			k := fmt.Sprintf("%s-%08d", prefix, i)
+			val := make([]byte, 200)
+			x := seed ^ uint64(i)*0xbf58476d1ce4e5b9
+			for off := 0; off < 128; off += 8 {
+				x ^= x << 13
+				x ^= x >> 7
+				x ^= x << 17
+				val[off] = byte(x)
+				val[off+1] = byte(x >> 8)
+				val[off+2] = byte(x >> 16)
+				val[off+3] = byte(x >> 24)
+				val[off+4] = byte(x >> 32)
+				val[off+5] = byte(x >> 40)
+				val[off+6] = byte(x >> 48)
+				val[off+7] = byte(x >> 56)
+			}
+			for off := 128; off < len(val); off++ {
+				val[off] = byte(seed)
+			}
+			val[0] = byte(seed)
+			val[1] = byte(i >> 8)
+			val[2] = byte(i)
+			expected[k] = val
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+
+	// Phase 1: Create 2 sealed + 1 writable sub-1 MiB zero-dead-byte generations
+	// (3 sealed total even after CompactStorageFull seals the writable tail).
+	// Standalone consolidation requires >= 4 small sealed generations, so <=3 must not churn.
+	writeSortedBatch("0_small", 1200, 0x11)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+
+	planBelow, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full, <=3 gens): %v", err)
+	}
+	sealedSub1MiBBelow := 0
+	for _, g := range planBelow.LeafGenerationPlan.Generations {
+		if g.State == leafGenerationStateSealed && g.BytesLive > 0 {
+			if g.BytesTotal <= 0 || g.BytesTotal >= 1<<20 {
+				t.Fatalf("expected sub-1 MiB sealed generation in phase 1, got id=%d total=%d", g.GenerationID, g.BytesTotal)
+			}
+			if g.BytesDead == 0 {
+				sealedSub1MiBBelow++
+			}
+		}
+	}
+	if sealedSub1MiBBelow < 2 || sealedSub1MiBBelow > 3 {
+		t.Fatalf("expected 2..3 sub-1 MiB zero-dead sealed generations in phase 1, got %d (generations=%+v)",
+			sealedSub1MiBBelow, planBelow.LeafGenerationPlan.Generations)
+	}
+	if planBelow.LeafGenerationPlan.ConsolidationCandidates != 0 || planBelow.RemainingDebt.LeafPackGenerations != 0 {
+		t.Fatalf("<=3 tiny sealed generations must not churn: consolidation=%d debt=%+v",
+			planBelow.LeafGenerationPlan.ConsolidationCandidates, planBelow.RemainingDebt)
+	}
+	noChurnStats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:          CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full, <=3 gens): %v", err)
+	}
+	for _, pack := range noChurnStats.LeafGenerationPacks {
+		if pack.Ran {
+			t.Fatalf("expected no leaf-pack churn for <=3 tiny sealed generations, got %+v", pack)
+		}
+	}
+
+	// Phase 2: Write a larger sorted batch so we accumulate >= 6 sub-1 MiB
+	// zero-dead-byte sealed generations.
+	writeSortedBatch("1_more", 4500, 0x22)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+
+	// Quick mode must NOT select 0-dead-byte sub-1 MiB generations.
+	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageQuick,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Quick): %v", err)
+	}
+	for _, g := range quickPlan.LeafGenerationPlan.Candidates {
+		if g.BytesDead == 0 {
+			t.Fatalf("CompactStorageQuick unexpectedly selected 0-dead-byte generation %d (total=%d)", g.GenerationID, g.BytesTotal)
+		}
+	}
+
+	// Full mode MUST select all >= 4 sub-1 MiB zero-dead-byte sealed generations.
+	fullPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full, >=6 gens): %v", err)
+	}
+	sub1MiBSealed := 0
+	sub1MiBSelected := 0
+	for _, g := range fullPlan.LeafGenerationPlan.Generations {
+		if g.State == leafGenerationStateSealed && g.BytesLive > 0 && g.BytesDead == 0 && g.BytesTotal > 0 && g.BytesTotal < 1<<20 {
+			sub1MiBSealed++
+			if g.Eligible && g.ConsolidationEligible {
+				sub1MiBSelected++
+			}
+		}
+	}
+	if sub1MiBSealed < 6 {
+		t.Fatalf("expected >= 6 sub-1 MiB zero-dead sealed generations, got %d (generations=%+v)",
+			sub1MiBSealed, fullPlan.LeafGenerationPlan.Generations)
+	}
+	if sub1MiBSelected != sub1MiBSealed {
+		t.Fatalf("CompactStoragePlan(Full) selected %d/%d sub-1 MiB zero-dead sealed generations (generations=%+v)",
+			sub1MiBSelected, sub1MiBSealed, fullPlan.LeafGenerationPlan.Generations)
+	}
+	if fullPlan.RemainingDebt.LeafPackGenerations < 6 {
+		t.Fatalf("expected RemainingDebt.LeafPackGenerations >= 6, got %+v", fullPlan.RemainingDebt)
+	}
+
+	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:          CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full, >=6 gens): %v", err)
+	}
+	if len(stats.LeafGenerationPacks) == 0 || !stats.LeafGenerationPacks[0].Ran {
+		t.Fatalf("expected CompactStorageFull to consolidate sub-1 MiB generations, got %+v", stats.LeafGenerationPacks)
+	}
+
+	afterPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full after): %v", err)
+	}
+	liveAfter := 0
+	for _, g := range afterPlan.LeafGenerationPlan.Generations {
+		if g.BytesLive > 0 {
+			liveAfter++
+		}
+	}
+	if liveAfter != 1 {
+		t.Fatalf("expected consolidated live generation count=1, got %d (generations=%+v)",
+			liveAfter, afterPlan.LeafGenerationPlan.Generations)
+	}
+	if afterPlan.RemainingDebt.LeafPackGenerations != 0 || afterPlan.LeafGenerationPlan.ConsolidationCandidates != 0 {
+		t.Fatalf("expected zero post-consolidation debt, got debt=%+v consolidation=%d",
+			afterPlan.RemainingDebt, afterPlan.LeafGenerationPlan.ConsolidationCandidates)
+	}
+
+	_ = leafLog.Close()
+	leafLogClosed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	dbClosed = true
+
+	reopened, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for k, want := range expected {
+		got, err := reopened.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reopened Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
+	}
+}
+
 func TestCompactStorageQuick_DoesNotSealOrForceLZ4ToZSTD(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online leaf-generation pack promotion unsupported on windows")

@@ -1,7 +1,11 @@
 package kv
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,6 +82,37 @@ func TestAssessBgStorageDebt_ActionableLeafGenerationCountBands(t *testing.T) {
 	if codecOnly.band != bgStorageBandConverged || codecOnly.actionableLeafGens != 0 {
 		t.Fatalf("pure codec-upgrade candidates: got band=%d gens=%d, want band=%d gens=0",
 			codecOnly.band, codecOnly.actionableLeafGens, bgStorageBandConverged)
+	}
+
+	// Small sealed consolidation candidates that ALSO qualify for codec upgrade
+	// must NOT be masked as pure codec-upgrade debt; they still trigger count bands.
+	consolAndCodec := make([]treedbdb.LeafGenerationPlanGeneration, 14)
+	for i := range consolAndCodec {
+		consolAndCodec[i] = treedbdb.LeafGenerationPlanGeneration{
+			GenerationID:          uint64(i + 1),
+			BytesTotal:            64 << 10,
+			BytesLive:             64 << 10,
+			BytesDead:             0,
+			Eligible:              true,
+			ConsolidationEligible: true,
+			CodecUpgradeEligible:  true,
+		}
+	}
+	consolAssessment := assessBgStorageDebt(CompactStorageStats{
+		Before: baseUsage,
+		LeafGenerationPlan: treedbdb.LeafGenerationPlan{
+			Candidates:              consolAndCodec,
+			ConsolidationCandidates: len(consolAndCodec),
+			CodecUpgradeCandidates:  len(consolAndCodec),
+		},
+		RemainingDebt: CompactStorageDebt{
+			LeafPackGenerations: len(consolAndCodec),
+			LeafPackBytes:       0,
+		},
+	}, treedbdb.CollectionMaintenancePlan{})
+	if consolAssessment.band != bgStorageBandModerate || consolAssessment.actionableLeafGens != len(consolAndCodec) {
+		t.Fatalf("consolidation+codec candidates: got band=%d gens=%d, want band=%d gens=%d",
+			consolAssessment.band, consolAssessment.actionableLeafGens, bgStorageBandModerate, len(consolAndCodec))
 	}
 }
 
@@ -245,5 +280,137 @@ func TestBgStorageMaintain_CountOnlyLiveLeafGenerationsUsesFullModeAndBacksOffOn
 	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
 		t.Fatalf("pass 2: zero-reduction 0-dead-byte leaf-gen pass must arm backoff: streak=%d until=%d",
 			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
+func TestBgStorageMaintain_Sub1MiBZeroDeadLeafGenerationsConvergeToNoOp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online leaf-generation pack promotion unsupported on windows")
+	}
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+
+	dir := t.TempDir()
+	opts := OptionsForSemantic(ProfileCommandWALDurable, dir)
+	opts.FlushThreshold = 256 << 10
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = time.Hour
+	opts.DisableBackgroundPrune = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.ValueLog.Generational.LeafSegmentTargetBytes = 16 << 10
+
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
+
+	// Write one sorted batch followed by one Checkpoint so every rolled 16 KiB
+	// sealed leaf_vlog generation is strictly 100%-live (0 dead bytes) and
+	// sub-1 MiB, accumulating >= defaultBgCompactBand1LeafGenCount (12) gens.
+	const numKeys = 10000
+	expected := make(map[string][]byte, numKeys)
+	b := db.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		k := fmt.Sprintf("bg-sub1m-%06d", i)
+		v := make([]byte, 200)
+		copy(v[:120], bytes.Repeat([]byte(`{"kind":"trace","scope":"sub1m"}`), 4))
+		binary.BigEndian.PutUint32(v[120:124], uint32(i))
+		for j := 124; j < len(v); j++ {
+			v[j] = byte((i*17 + j*31) ^ (i >> 2))
+		}
+		expected[k] = v
+		if err := b.Set([]byte(k), v); err != nil {
+			_ = b.Close()
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		_ = b.Close()
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	ctx := context.Background()
+	beforePlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageDefault})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(before): %v", err)
+	}
+	sub1MiBSealedBefore := 0
+	for _, g := range beforePlan.LeafGenerationPlan.Generations {
+		if g.State == "sealed" && g.BytesLive > 0 && g.BytesDead == 0 && g.BytesTotal > 0 && g.BytesTotal < 1<<20 && g.ConsolidationEligible {
+			sub1MiBSealedBefore++
+		}
+	}
+	if sub1MiBSealedBefore < defaultBgCompactBand1LeafGenCount {
+		t.Fatalf("expected >= %d sub-1 MiB zero-dead sealed consolidation generations before maintenance, got %d (plan=%+v)",
+			defaultBgCompactBand1LeafGenCount, sub1MiBSealedBefore, beforePlan.LeafGenerationPlan.Generations)
+	}
+
+	// Pass 1 (autonomous): must trigger Full consolidation and make progress without backoff.
+	didWork, err := db.bgStorageMaintain.runOnceMode(ctx, db, true)
+	if err != nil || !didWork {
+		t.Fatalf("autonomous pass 1: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if db.bgStorageMaintain.noProgressStreakAtomic.Load() != 0 || db.bgStorageMaintain.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("autonomous pass 1 unexpectedly armed backoff: streak=%d until=%d",
+			db.bgStorageMaintain.noProgressStreakAtomic.Load(), db.bgStorageMaintain.backoffUntilUnix.Load())
+	}
+
+	// Pass 2 (autonomous): must converge cleanly to a no-op Band 0 steady state.
+	didWork2, err := db.bgStorageMaintain.runOnceMode(ctx, db, true)
+	if err != nil {
+		t.Fatalf("autonomous pass 2: err=%v", err)
+	}
+	if didWork2 {
+		t.Fatalf("autonomous pass 2: expected converged no-op, got didWork=true (band=%d)",
+			db.bgStorageMaintain.lastBand.Load())
+	}
+	if gotBand := bgStorageBand(db.bgStorageMaintain.lastBand.Load()); gotBand != bgStorageBandConverged {
+		t.Fatalf("autonomous pass 2: got band=%d, want %d (converged)", gotBand, bgStorageBandConverged)
+	}
+
+	afterPlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageDefault})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(after): %v", err)
+	}
+	sealedAfter := 0
+	for _, g := range afterPlan.LeafGenerationPlan.Generations {
+		if g.State == "sealed" && g.BytesLive > 0 {
+			sealedAfter++
+		}
+	}
+	if sealedAfter > 3 {
+		t.Fatalf("expected <= 3 live sealed generations after autonomous consolidation, got %d (generations=%+v)",
+			sealedAfter, afterPlan.LeafGenerationPlan.Generations)
+	}
+	if afterPlan.RemainingDebt.LeafPackGenerations != 0 {
+		t.Fatalf("expected RemainingDebt.LeafPackGenerations=0 after convergence, got %+v", afterPlan.RemainingDebt)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	dbClosed = true
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for k, want := range expected {
+		got, err := reopened.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reopened Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
 	}
 }

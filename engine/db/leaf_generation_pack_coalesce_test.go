@@ -8,6 +8,9 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -521,4 +524,232 @@ func TestOuterLeafCoalesce_EmptyLeavesDroppedSafely(t *testing.T) {
 		t.Fatalf("expected 50 remaining keys, got %d", count)
 	}
 	_ = filepath.Join(dir, indexFileName)
+}
+
+func TestOuterLeafCoalesce_BoundedStreamHeap(t *testing.T) {
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	numKeys := 30_000
+	if raw := os.Getenv("TREEDB_502_KEYS"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			numKeys = parsed
+		}
+	}
+	const batchSize = 2_000
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		LeafPageReadCacheEntries:       -1,
+		Durability:                     DurabilityWALOffRelaxed,
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+
+	rng := rand.New(rand.NewSource(20260502))
+	valBuf := make([]byte, 450)
+	for i := range valBuf {
+		valBuf[i] = byte('a' + (i % 26))
+	}
+	keys := make([][]byte, 0, numKeys)
+	for off := 0; off < numKeys; off += batchSize {
+		end := off + batchSize
+		if end > numKeys {
+			end = numKeys
+		}
+		b := db.NewBatch()
+		for i := off; i < end; i++ {
+			k := makeUUIDKey("traces/span/", rng)
+			keys = append(keys, k)
+			binary.LittleEndian.PutUint64(valBuf[0:8], uint64(i))
+			if err := b.Set(k, valBuf); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = b.Close()
+	}
+	// Delete 1/3 of keys so we have a mix of sparse (coalesced) and dense (passthrough) leaves.
+	for off := 0; off < numKeys; off += batchSize {
+		end := off + batchSize
+		if end > numKeys {
+			end = numKeys
+		}
+		b := db.NewBatch()
+		for i := off; i < end; i += 3 {
+			if err := b.Delete(keys[i]); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write delete: %v", err)
+		}
+		_ = b.Close()
+	}
+	keys = nil
+
+	if err := leafLog.Sync(); err != nil {
+		t.Fatalf("leafLog.Sync: %v", err)
+	}
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+	db.SetLeafPageLog(nil)
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	preCensus := collectOuterLeafTreeCensus(t, db)
+	runtime.GC()
+	var beforeMS runtime.MemStats
+	runtime.ReadMemStats(&beforeMS)
+
+	var (
+		peakHeapAlloc atomic.Uint64
+		peakHeapInuse atomic.Uint64
+		stopSample    atomic.Bool
+	)
+	peakHeapAlloc.Store(beforeMS.HeapAlloc)
+	peakHeapInuse.Store(beforeMS.HeapInuse)
+	doneSample := make(chan struct{})
+	go func() {
+		defer close(doneSample)
+		var ms runtime.MemStats
+		for !stopSample.Load() {
+			runtime.ReadMemStats(&ms)
+			for {
+				cur := peakHeapAlloc.Load()
+				if ms.HeapAlloc <= cur || peakHeapAlloc.CompareAndSwap(cur, ms.HeapAlloc) {
+					break
+				}
+			}
+			for {
+				cur := peakHeapInuse.Load()
+				if ms.HeapInuse <= cur || peakHeapInuse.CompareAndSwap(cur, ms.HeapInuse) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	start := time.Now()
+	_, err = db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageExhaustive,
+	})
+	dur := time.Since(start)
+	stopSample.Store(true)
+	<-doneSample
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+
+	var afterMS runtime.MemStats
+	runtime.ReadMemStats(&afterMS)
+	postCensus := collectOuterLeafTreeCensus(t, db)
+
+	peakAllocDelta := int64(peakHeapAlloc.Load()) - int64(beforeMS.HeapAlloc)
+	peakInuseDelta := int64(peakHeapInuse.Load()) - int64(beforeMS.HeapInuse)
+	totalAllocDelta := afterMS.TotalAlloc - beforeMS.TotalAlloc
+	t.Logf("keys=%d pre_leaves=%d (H1=%d fill=%.1f%%) -> post_leaves=%d (H1=%d fill=%.1f%%) dur=%v peakHeapAllocDelta=%.2fMiB peakHeapInuseDelta=%.2fMiB totalAlloc=%.2fMiB",
+		numKeys,
+		preCensus.outerLeaves, preCensus.height1Pages, preCensus.avgLeafFillPct,
+		postCensus.outerLeaves, postCensus.height1Pages, postCensus.avgLeafFillPct,
+		dur.Round(time.Millisecond),
+		float64(peakAllocDelta)/(1024*1024),
+		float64(peakInuseDelta)/(1024*1024),
+		float64(totalAllocDelta)/(1024*1024),
+	)
+}
+
+func TestLeafGenerationPackPointers_PerFileMaxAndInvalidPreserved(t *testing.T) {
+	ctx := &leafRefRewriteCtx{}
+	// Record many pointers across 2 files; only max frontier per file should be kept.
+	for i := uint64(0); i < 1000; i++ {
+		ctx.recordEmittedLeafPtr(page.LeafLogPtr{FileID: 7, Offset: i * 128, RecordLengthHint: 128})
+		ctx.recordEmittedLeafPtr(page.LeafLogPtr{FileID: 9, Offset: i * 256, RecordLengthHint: 256})
+	}
+	// Also record a pointer in leafPtrMap with a higher frontier for file 7 and a new file 11.
+	ctx.storeLeafPtrRemap(
+		page.LeafLogPtr{FileID: 1, Offset: 0, RecordLengthHint: 64},
+		page.LeafLogChildRef(page.LeafLogPtr{FileID: 7, Offset: 999999, RecordLengthHint: 512}),
+	)
+	ctx.storeLeafPtrRemap(
+		page.LeafLogPtr{FileID: 1, Offset: 64, RecordLengthHint: 64},
+		page.LeafLogChildRef(page.LeafLogPtr{FileID: 11, Offset: 4096, RecordLengthHint: 1024}),
+	)
+	ptrs := leafGenerationPackPointers(ctx)
+	if len(ptrs) != 3 {
+		t.Fatalf("expected 3 per-file frontier pointers, got %d: %+v", len(ptrs), ptrs)
+	}
+	byFile := make(map[uint32]page.LeafLogPtr, len(ptrs))
+	for _, p := range ptrs {
+		byFile[page.ValueLogFileID(p.FileID)] = p
+	}
+	if got := byFile[page.ValueLogFileID(7)]; got.Offset != 999999 || got.RecordLength() != 512 {
+		t.Fatalf("file 7 max frontier mismatch: got=%+v", got)
+	}
+	if got := byFile[page.ValueLogFileID(9)]; got.Offset != 999*256 || got.RecordLength() != 256 {
+		t.Fatalf("file 9 max frontier mismatch: got=%+v", got)
+	}
+	if got := byFile[page.ValueLogFileID(11)]; got.Offset != 4096 || got.RecordLength() != 1024 {
+		t.Fatalf("file 11 max frontier mismatch: got=%+v", got)
+	}
+
+	// Invalid pointers (zero file, zero len, offset+len overflow) must be preserved for capture validation.
+	ctx.recordEmittedLeafPtr(page.LeafLogPtr{FileID: 0, Offset: 16, RecordLengthHint: 64})
+	ctx.recordEmittedLeafPtr(page.LeafLogPtr{FileID: 7, Offset: 16, RecordLengthHint: 0})
+	ctx.recordEmittedLeafPtr(page.LeafLogPtr{FileID: 7, Offset: ^uint64(0) - 10, RecordLengthHint: 64})
+	ptrs = leafGenerationPackPointers(ctx)
+	if len(ptrs) != 6 {
+		t.Fatalf("expected 3 valid + 3 invalid pointers, got %d", len(ptrs))
+	}
+}
+
+func TestMarkSourceLeafMoved_CompactBitmaskAndOverflow(t *testing.T) {
+	ctx := &leafRefRewriteCtx{}
+	// Grouped frame (SubIndex 0..63) at same (FileID, Offset).
+	for sub := uint16(0); sub < 64; sub++ {
+		ptr := page.LeafLogPtr{FileID: 3, Offset: 4096, RecordLengthHint: 1024, SubIndex: sub}
+		if !ctx.markSourceLeafMoved(ptr) {
+			t.Fatalf("first mark for sub=%d returned false", sub)
+		}
+		if ctx.markSourceLeafMoved(ptr) {
+			t.Fatalf("duplicate mark for sub=%d returned true", sub)
+		}
+	}
+	if got := len(ctx.movedSourceByFile[3]); got != 1 {
+		t.Fatalf("expected 1 offset entry for 64 sub-indices, got %d", got)
+	}
+	// Overflow paths: SubIndex >= 64 and Offset > MaxUint32.
+	pSub64 := page.LeafLogPtr{FileID: 3, Offset: 4096, RecordLengthHint: 1024, SubIndex: 64}
+	pBigOff := page.LeafLogPtr{FileID: 3, Offset: uint64(^uint32(0)) + 16, RecordLengthHint: 1024, SubIndex: 0}
+	if !ctx.markSourceLeafMoved(pSub64) || ctx.markSourceLeafMoved(pSub64) {
+		t.Fatalf("unexpected dedup result for SubIndex=64")
+	}
+	if !ctx.markSourceLeafMoved(pBigOff) || ctx.markSourceLeafMoved(pBigOff) {
+		t.Fatalf("unexpected dedup result for Offset > MaxUint32")
+	}
+	if got := len(ctx.movedSourceOverflow); got != 2 {
+		t.Fatalf("expected 2 overflow entries, got %d", got)
+	}
 }

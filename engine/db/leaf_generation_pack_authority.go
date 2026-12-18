@@ -409,32 +409,51 @@ func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSe
 }
 
 func leafGenerationPackPointers(ctx *leafRefRewriteCtx) []page.LeafLogPtr {
-	if ctx == nil || (len(ctx.leafPtrMap) == 0 && len(ctx.emittedLeafPtrs) == 0) {
+	if ctx == nil || (len(ctx.leafPtrMap) == 0 && len(ctx.emittedMaxPtrByFile) == 0 && len(ctx.emittedInvalidPtrs) == 0) {
 		return nil
 	}
-	out := make([]page.LeafLogPtr, 0, len(ctx.leafPtrMap)+len(ctx.emittedLeafPtrs))
-	if len(ctx.emittedLeafPtrs) > 0 {
-		out = append(out, ctx.emittedLeafPtrs...)
-		if len(ctx.leafPtrMap) == 0 {
-			return out
+	var (
+		maxByFile map[uint32]page.LeafLogPtr
+		invalid   []page.LeafLogPtr
+	)
+	if len(ctx.emittedMaxPtrByFile) > 0 {
+		maxByFile = make(map[uint32]page.LeafLogPtr, len(ctx.emittedMaxPtrByFile))
+		for fileID, ptr := range ctx.emittedMaxPtrByFile {
+			maxByFile[fileID] = ptr
 		}
-		seen := make(map[page.LeafLogPtr]struct{}, len(ctx.emittedLeafPtrs))
-		for _, ptr := range ctx.emittedLeafPtrs {
-			seen[ptr] = struct{}{}
-		}
-		for _, ref := range ctx.leafPtrMap {
-			if ref.IsLeafLog() {
-				if _, ok := seen[ref.Log]; !ok {
-					out = append(out, ref.Log)
-				}
-			}
-		}
-		return out
+	}
+	if len(ctx.emittedInvalidPtrs) > 0 {
+		invalid = append(invalid, ctx.emittedInvalidPtrs...)
 	}
 	for _, ref := range ctx.leafPtrMap {
-		if ref.IsLeafLog() {
-			out = append(out, ref.Log)
+		if !ref.IsLeafLog() {
+			continue
 		}
+		ptr := ref.Log
+		if ptr.FileID == 0 || ptr.RecordLength() == 0 {
+			invalid = append(invalid, ptr)
+			continue
+		}
+		length := uint64(ptr.RecordLength())
+		if ptr.Offset > ^uint64(0)-length {
+			invalid = append(invalid, ptr)
+			continue
+		}
+		fileID := page.ValueLogFileID(ptr.FileID)
+		if maxByFile == nil {
+			maxByFile = make(map[uint32]page.LeafLogPtr, 4)
+		}
+		if cur, ok := maxByFile[fileID]; ok {
+			if cur.Offset+uint64(cur.RecordLength()) >= ptr.Offset+length {
+				continue
+			}
+		}
+		maxByFile[fileID] = ptr
+	}
+	out := make([]page.LeafLogPtr, 0, len(maxByFile)+len(invalid))
+	out = append(out, invalid...)
+	for _, ptr := range maxByFile {
+		out = append(out, ptr)
 	}
 	return out
 }

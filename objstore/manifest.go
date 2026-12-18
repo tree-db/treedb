@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/snapshotmeta"
 )
 
 const (
@@ -1526,57 +1526,7 @@ func writeValidityMarker(dir string, marker localValidityMarker) error {
 }
 
 func unpackMetaTarZst(metaArchive []byte, dstDir string) error {
-	zr, err := zstd.NewReader(bytes.NewReader(metaArchive))
-	if err != nil {
-		return fmt.Errorf("objstore: open zstd metadata archive: %w", err)
-	}
-	defer zr.Close()
-
-	tr := tar.NewReader(zr)
-	var totalUnpacked int64
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("objstore: read metadata tar: %w", err)
-		}
-		cleanRel, err := validateSafeRelPath(hdr.Name)
-		if err != nil {
-			return fmt.Errorf("objstore: unsafe archive member %q: %w", hdr.Name, err)
-		}
-		target := filepath.Join(dstDir, filepath.FromSlash(cleanRel))
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			if hdr.Size < 0 || totalUnpacked+hdr.Size > defaultMaxUnpackedMetaBytes {
-				return fmt.Errorf("objstore: archive member %q exceeds unpack limit", cleanRel)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				return err
-			}
-			n, copyErr := io.Copy(f, io.LimitReader(tr, hdr.Size+1))
-			closeErr := f.Close()
-			if copyErr != nil || closeErr != nil {
-				return fmt.Errorf("objstore: extract %q: %w", cleanRel, errors.Join(copyErr, closeErr))
-			}
-			if n != hdr.Size {
-				return fmt.Errorf("objstore: extracted size mismatch for %q: got %d want %d", cleanRel, n, hdr.Size)
-			}
-			totalUnpacked += n
-		default:
-			return fmt.Errorf("objstore: unsupported archive member type %d for %q", hdr.Typeflag, cleanRel)
-		}
-	}
-	return nil
+	return snapshotmeta.Unpack(context.Background(), metaArchive, dstDir, false, defaultMaxUnpackedMetaBytes, validateSafeRelPath)
 }
 
 type preparedRemoteOpen struct {

@@ -815,17 +815,9 @@ func (r *Reader) fetchBlockChunk(ctx context.Context, startBlock, endBlock int64
 	var needOrigin []int
 	for i := range owned {
 		ob := owned[i]
-		if r.diskCache != nil {
-			if blk, ok := r.diskCache.Get(ob.key); ok {
-				if int64(len(blk)) == r.expectedBlockLen(ob.idx) {
-					r.diskHits.Add(1)
-					if r.ramCache != nil {
-						r.ramCache.Put(ob.key, blk)
-					}
-					finishOwned(i, blk, nil)
-					continue
-				}
-			}
+		if blk := r.loadDiskBlock(ob.key); blk != nil {
+			finishOwned(i, blk, nil)
+			continue
 		}
 		needOrigin = append(needOrigin, i)
 	}
@@ -955,21 +947,26 @@ func (r *Reader) loadBlockMiss(blockIdx int64, key BlockKey) ([]byte, error) {
 		}
 	}
 
-	// Check persistent CRC32C disk cache before hitting the network.
-	if r.diskCache != nil {
-		if blk, ok := r.diskCache.Get(key); ok {
-			wantLen := r.expectedBlockLen(blockIdx)
-			if int64(len(blk)) == wantLen {
-				r.diskHits.Add(1)
-				if r.ramCache != nil {
-					r.ramCache.Put(key, blk)
-				}
-				return blk, nil
-			}
-		}
+	if blk := r.loadDiskBlock(key); blk != nil {
+		return blk, nil
 	}
 
 	return r.fetchDemandBlocks(blockIdx)
+}
+
+func (r *Reader) loadDiskBlock(key BlockKey) []byte {
+	if r.diskCache == nil {
+		return nil
+	}
+	blk, ok := r.diskCache.Get(key)
+	if !ok || int64(len(blk)) != r.expectedBlockLen(key.BlockIdx) {
+		return nil
+	}
+	r.diskHits.Add(1)
+	if r.ramCache != nil {
+		r.ramCache.Put(key, blk)
+	}
+	return blk
 }
 
 func (r *Reader) expectedBlockLen(blockIdx int64) int64 {
@@ -984,32 +981,47 @@ func (r *Reader) expectedBlockLen(blockIdx int64) int64 {
 	return rem
 }
 
-// fetchDemandBlocks extends the requested block's reservation over adjacent
-// misses. An existing reservation ends the run, so different leaders never
-// fetch the same block. The caller owns the first block's reservation.
+// reserveReadAhead claims a contiguous run of adjacent misses. A cached or
+// already reserved block ends the run. Publish disk hits before starting
+// the origin read so their waiters can finish independently.
+func (r *Reader) reserveReadAhead(firstBlock, lastBlock int64) []*inflightBlock {
+	var readAhead []*inflightBlock
+	r.sfMu.Lock()
+	for idx := firstBlock; idx <= lastBlock; idx++ {
+		key := r.blockKey(idx)
+		if r.inflight[key] != nil {
+			break
+		}
+		if r.ramCache != nil {
+			if _, ok := r.ramCache.Get(key); ok {
+				break
+			}
+		}
+		call := &inflightBlock{done: make(chan struct{})}
+		r.inflight[key] = call
+		if r.diskCache != nil {
+			r.sfMu.Unlock()
+			if blk := r.loadDiskBlock(key); blk != nil {
+				r.finishBlock(key, call, blk, nil)
+				return readAhead
+			}
+			r.sfMu.Lock()
+		}
+		readAhead = append(readAhead, call)
+	}
+	r.sfMu.Unlock()
+	return readAhead
+}
+
+// fetchDemandBlocks extends the first block's reservation, which the caller
+// already owns, before issuing the contiguous origin read.
 func (r *Reader) fetchDemandBlocks(blockIdx int64) ([]byte, error) {
 	lastBlock := (r.size - 1) / r.blockSize
 	maxEnd := blockIdx + min(int64(r.prefetchBlocks), lastBlock-blockIdx)
 	var readAhead []*inflightBlock
 	if maxEnd > blockIdx {
-		r.sfMu.Lock()
-		for idx := blockIdx + 1; idx <= maxEnd; idx++ {
-			key := r.blockKey(idx)
-			if r.inflight[key] != nil {
-				break
-			}
-			if r.ramCache != nil {
-				if _, ok := r.ramCache.Get(key); ok {
-					break
-				}
-			}
-			call := &inflightBlock{done: make(chan struct{})}
-			r.inflight[key] = call
-			readAhead = append(readAhead, call)
-		}
-		r.sfMu.Unlock()
+		readAhead = r.reserveReadAhead(blockIdx+1, maxEnd)
 	}
-
 	startOff := blockIdx * r.blockSize
 	endBlock := blockIdx + int64(len(readAhead))
 	endOff := endBlock*r.blockSize + r.expectedBlockLen(endBlock)

@@ -145,12 +145,13 @@ accepted reads before the opener releases its source. Cache and source
 lifetimes remain with the opener.
 
 Cached reads share overlapping block misses within a reader, including
-read-ahead blocks. A cancelled waiter can exit while the owner finishes its
-fetch. The reservation lock covers only in-flight state and RAM lookups. The
-RAM LRU serializes cache bookkeeping, and the object-storage adapter serializes
-ETag checks briefly. These locks are released before origin reads and disk
-cache operations. Uncached reads and batches of small arbitrary ranges still
-use direct origin reads to avoid block amplification.
+read-ahead blocks. A verified disk hit ends a read-ahead run and wakes its
+waiters before the origin read. A cancelled waiter can exit while the owner
+finishes its fetch. The reservation lock covers only in-flight state and RAM
+lookups. The RAM LRU serializes cache bookkeeping, and the object-storage
+adapter serializes ETag checks briefly. These locks are released before origin
+reads and disk cache operations. Uncached reads and batches of small arbitrary
+ranges still use direct origin reads to avoid block amplification.
 
 ## 6. Write Path Modes
 

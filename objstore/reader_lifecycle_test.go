@@ -16,6 +16,7 @@ import (
 type gatedRangeBackend struct {
 	objstore.Backend
 	payload []byte
+	err     error
 	started chan struct{}
 	release chan struct{}
 	calls   atomic.Int64
@@ -26,6 +27,9 @@ func (b *gatedRangeBackend) GetRange(_ context.Context, _ string, offset, length
 		close(b.started)
 	}
 	<-b.release
+	if b.err != nil {
+		return nil, b.err
+	}
 	return b.payload[offset : offset+length], nil
 }
 
@@ -210,5 +214,56 @@ func TestCachedRangeReaderAt_DiskHitDoesNotFetchReadAhead(t *testing.T) {
 	}
 	if got := rd.Stats(); got.DiskHits != 1 || got.RangeCalls != 0 {
 		t.Fatalf("expected a disk hit without origin read-ahead, got %+v", got)
+	}
+}
+
+func TestCachedRangeReaderAt_ReadAheadPreservesDiskHitDuringOriginFailure(t *testing.T) {
+	const blockSize = 4096
+	payload := append(bytes.Repeat([]byte{11}, blockSize), bytes.Repeat([]byte{13}, blockSize)...)
+	sha := testSHA256(payload)
+	disk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := objstore.BlockKey{SegmentSHA256: sha, BlockSize: blockSize, BlockIdx: 1}
+	if err := disk.Put(key, payload[blockSize:]); err != nil {
+		t.Fatal(err)
+	}
+	originErr := errors.New("origin unavailable")
+	backend := &gatedRangeBackend{err: originErr, started: make(chan struct{}), release: make(chan struct{})}
+	rd, err := objstore.NewCachedRangeReaderAt(backend, "segment", sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: blockSize, DiskCache: disk, PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	unblock := sync.OnceFunc(func() { close(backend.release) })
+	defer unblock()
+
+	originRead, diskRead := make(chan error, 1), make(chan error, 1)
+	go func() {
+		var dst [32]byte
+		_, err := rd.ReadAt(dst[:], 0)
+		originRead <- err
+	}()
+	waitReaderEvent(t, backend.started)
+	go func() {
+		var dst [32]byte
+		n, err := rd.ReadAt(dst[:], blockSize)
+		if err == nil && (n != len(dst) || !bytes.Equal(dst[:], payload[blockSize:blockSize+len(dst)])) {
+			err = errors.New("incorrect disk block")
+		}
+		diskRead <- err
+	}()
+	if err := awaitReaderError(t, diskRead); err != nil {
+		t.Fatal(err)
+	}
+	unblock()
+	if err := awaitReaderError(t, originRead); !errors.Is(err, originErr) {
+		t.Fatalf("origin read error = %v, want %v", err, originErr)
+	}
+	if got := rd.Stats(); got.DiskHits == 0 || got.RangeCalls != 1 || got.OriginBytesRead != 0 {
+		t.Fatalf("expected a disk hit and one failed origin call, got %+v", got)
 	}
 }

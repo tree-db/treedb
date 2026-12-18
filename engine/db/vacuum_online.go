@@ -3120,13 +3120,82 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 			hitNonLeafRef = true
 			return nil
 		case page.PageTypeInternal:
+			checkCoalesced := sharedCollections != nil && len(sharedCollections.coalescedRuns) > 0
+			var pendingRun []vacuumCoalesceCandidate
+			flushPending := func() error {
+				if len(pendingRun) == 0 {
+					return nil
+				}
+				run := pendingRun
+				pendingRun = nil
+				if len(run) >= 2 {
+					if destIDs, ok := sharedCollections.peekCoalescedRunDestIDs(p, run); ok {
+						if hitNonLeafRef {
+							return errVacuumMixedTreeFallback
+						}
+						skippedCached = true
+						if retainedDests != nil {
+							localRetained = append(localRetained, destIDs...)
+						}
+						return nil
+					}
+				}
+				for _, cand := range run {
+					if err := walk(cand.pageID); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			for i := uint16(0); i < n.Count(); i++ {
-				_, childRef, err := n.GetInternalEntryRefView(i)
+				keyView, childRef, err := n.GetInternalEntryRefView(i)
 				if err != nil {
 					return err
 				}
 				switch childRef.Kind {
 				case page.ChildRefPage:
+					if checkCoalesced {
+						keyCopy := append([]byte(nil), keyView...)
+						cand, eligible, candErr := sharedCollections.inspectCoalesceCandidateForEstimate(p, childRef.Page, keyCopy)
+						if candErr != nil {
+							return candErr
+						}
+						if eligible {
+							if len(pendingRun) > 0 {
+								canJoin := cand.wantOpts == pendingRun[0].wantOpts && cand.leafLogRefs == pendingRun[0].leafLogRefs
+								if canJoin {
+									for _, prev := range pendingRun {
+										if prev.pageID == cand.pageID {
+											canJoin = false
+											break
+										}
+									}
+								}
+								if canJoin {
+									var orderErr error
+									canJoin, orderErr = vacuumCoalesceCandidatesOrdered(pendingRun[len(pendingRun)-1], len(pendingRun) == 1, cand)
+									if orderErr != nil {
+										return orderErr
+									}
+								}
+								if !canJoin {
+									if err := flushPending(); err != nil {
+										return err
+									}
+								}
+							}
+							pendingRun = append(pendingRun, cand)
+							if vacuumCoalesceShouldCutRun(len(pendingRun), cand.pageID, cand.leafLogRefs) {
+								if err := flushPending(); err != nil {
+									return err
+								}
+							}
+							continue
+						}
+						if err := flushPending(); err != nil {
+							return err
+						}
+					}
 					if err := walk(childRef.Page); err != nil {
 						return err
 					}
@@ -3135,6 +3204,9 @@ func vacuumCountPagerTreePagesBoundedWithShared(p *pager.Pager, rootID, limit ui
 				default:
 					return fmt.Errorf("vacuum: unexpected child ref kind %d at page %d", childRef.Kind, id)
 				}
+			}
+			if err := flushPending(); err != nil {
+				return err
 			}
 			return nil
 		default:

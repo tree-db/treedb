@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,22 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 	// rather than silently packing their segments into the metadata archive.
 	if _, err := os.Stat(filepath.Join(src, "maindb", "index.db")); err == nil || !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("static export requires a standalone index directory")
+	}
+	// StageSnapshot omits special files. Never publish an incomplete tree
+	// when the local reader could follow a link the archive walk would skip.
+	if err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return fmt.Errorf("static export requires regular files: %s", p)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	db, err := readonly.Open(readonly.Options{Dir: src})
 	if err != nil {

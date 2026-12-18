@@ -77,3 +77,28 @@ func TestStaticGenerations(t *testing.T) {
 		t.Fatal("generation mismatch")
 	}
 }
+
+func TestStaticRejectsSymlinks(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileNoWALFast, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(src, "index.db")
+	target := filepath.Join(t.TempDir(), "index.db")
+	if err := os.Rename(idx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, idx); err != nil {
+		t.Skip(err)
+	}
+	if _, err := objstore.ExportStatic(context.Background(), src, dst); err == nil {
+		t.Fatal("published symlinked index")
+	}
+	if _, err := os.Stat(filepath.Join(dst, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatal("pointer touched", err)
+	}
+}

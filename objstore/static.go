@@ -42,18 +42,21 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 	}
 	// StageSnapshot omits special files. Never publish an incomplete tree
 	// when the local reader could follow a link the archive walk would skip.
-	if err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !d.IsDir() && !d.Type().IsRegular() {
-			return fmt.Errorf("static export requires regular files: %s", p)
-		}
-		return nil
-	}); err != nil {
+	checkTree := func(root string) error {
+		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !d.IsDir() && !d.Type().IsRegular() {
+				return fmt.Errorf("static export requires regular files: %s", p)
+			}
+			return nil
+		})
+	}
+	if err := checkTree(src); err != nil {
 		return nil, err
 	}
 	db, err := readonly.Open(readonly.Options{Dir: src})
@@ -65,18 +68,39 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dst, 0755); err != nil {
-		return nil, err
+	// Resolve the existing ancestor without creating anything in the source.
+	ancestor := dst
+	for {
+		_, err := os.Lstat(ancestor)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(ancestor) == ancestor {
+			return nil, err
+		}
+		ancestor = filepath.Dir(ancestor)
 	}
-	dst, err = filepath.EvalSymlinks(dst)
+	resolved, err := filepath.EvalSymlinks(ancestor)
 	if err != nil {
 		return nil, err
 	}
+	suffix, err := filepath.Rel(ancestor, dst)
+	if err != nil {
+		return nil, err
+	}
+	dst = filepath.Join(resolved, suffix)
 	for _, pair := range [][2]string{{src, dst}, {dst, src}} {
 		rel, err := filepath.Rel(pair[0], pair[1])
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, errors.New("static export requires disjoint directories")
 		}
+	}
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		return nil, err
+	}
+	// An existing objects/ or snapshots/ symlink could redirect backend writes.
+	if err := checkTree(dst); err != nil {
+		return nil, err
 	}
 	fs, err := NewFSBackend(dst)
 	if err != nil {

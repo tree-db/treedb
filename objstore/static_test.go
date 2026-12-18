@@ -33,6 +33,17 @@ func TestStaticGenerations(t *testing.T) {
 	if _, err := objstore.ExportStatic(ctx, src, filepath.Join(src, "site")); err == nil {
 		t.Fatal("nested export")
 	}
+	if _, err := os.Stat(filepath.Join(src, "site")); !os.IsNotExist(err) {
+		t.Fatal("created rejected output", err)
+	}
+	for _, name := range []string{"objects", "snapshots", "manifest.json"} {
+		target := t.TempDir()
+		if err := os.Symlink(src, filepath.Join(target, name)); err == nil {
+			if _, err := objstore.ExportStatic(ctx, src, target); err == nil {
+				t.Fatal("accepted destination link", name)
+			}
+		}
+	}
 	a, err := objstore.ExportStatic(ctx, src, dst)
 	if err != nil {
 		t.Fatal(err)

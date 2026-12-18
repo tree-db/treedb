@@ -459,6 +459,7 @@ type CollectionManager struct {
 	autoMaintainPlanCleanColCount           int
 	autoMaintainPlanRotationEntries         map[string]autoMaintainPlanCollectionEntry
 	testAutoMaintainColumnAssetGCPassBudget atomic.Int64
+	testAutoMaintainRewriteLockTimeout      atomic.Int64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool
 	vectorIndexConstructionDecisionObserver atomic.Bool

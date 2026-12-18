@@ -3441,3 +3441,112 @@ func TestBgStorageMaintain_CoordinatorSchemaLockDoesNotStallUnrelatedGCOrIgnoreC
 		t.Fatalf("expected zz_gc_after_schema to have 0 remaining eligible segments, got %d", afterDry.SegmentsEligible)
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorDefersBlockedMixedRewriteToLaterHook(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "aa_mixed_locked",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	mixedCol, err := mgr.OpenCollection("aa_mixed_locked")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := mixedCol.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	writeColumnAssetReachabilityCandidateM15A(t, backend, mixedCol, 3, 99)
+
+	// Confirm the collection is indeed standalone mixed-segment rewrite-eligible.
+	dryBefore, err := mixedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run before: %v", err)
+	}
+	if dryBefore.Plan.Segments.Mixed == 0 && dryBefore.Plan.Segments.Unknown == 0 {
+		t.Fatalf("expected mixed or unknown rewrite-eligible segment before coordinator run, got %+v", dryBefore.Plan.Segments)
+	}
+
+	var laterHookCalls atomic.Int32
+	unregLater := backend.RegisterStorageMaintenanceCoordinatorHook("later-after-blocked-rewrite", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			laterHookCalls.Add(1)
+			return true, nil
+		},
+	})
+	defer unregLater()
+
+	// Hold aa_mixed_locked's mutation lock and run the real coordinator with a
+	// background context (no outer deadline, matching the autonomous worker).
+	unlock := mixedCol.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks with blocked mixed rewrite: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled on contended mixed-segment rewrite: elapsed=%v", elapsed)
+	}
+	if !acted || laterHookCalls.Load() != 1 {
+		t.Fatalf("expected coordinator to defer blocked rewrite and run subsequent hook: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
+	}
+
+	// Release the mutation lock and confirm the next coordinator pass rewrites
+	// the mixed segment cleanly.
+	releaseLock()
+	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after lock release: %v", err)
+	}
+	dryAfter, err := mixedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run after: %v", err)
+	}
+	if dryAfter.Plan.Segments.Mixed != 0 || dryAfter.Plan.Segments.Unknown != 0 {
+		t.Fatalf("expected mixed/unknown segment to be rewritten after mutation lock released, remaining mixed=%d unknown=%d", dryAfter.Plan.Segments.Mixed, dryAfter.Plan.Segments.Unknown)
+	}
+}

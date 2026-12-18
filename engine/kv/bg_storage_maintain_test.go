@@ -1829,3 +1829,98 @@ func TestBgStorageMaintain_PersistentPlanTimeoutBackoffAndRatioOnlyCoreDebt(t *t
 		t.Fatalf("expected compactCore to service ratio-only core debt despite persistent planning timeout: acted=%v calls=%d", acted, coreCompactCalls.Load())
 	}
 }
+
+func TestBgStorageMaintain_CommitChurnIncompleteRotationDoesNotStarveRatioCoreDebt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Simulate budget-exhausted planning under steady commit churn: CommitSeq
+	// advances between ticks so IncompleteScan stays true with PlanTimedOut=false
+	// and partial subthreshold collection bytes (8 MiB < 16 MiB).
+	var hookRunCalls atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("churn-incomplete-plan", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				ReclaimableBytes:       8 << 20,
+				ColumnAssetsTotalBytes: 20 << 20,
+				HasHiddenPinnedDebt:    true,
+				IncompleteScan:         true,
+				PlanTimedOut:           false,
+			}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			hookRunCalls.Add(1)
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	coreRatioOnly := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 12 << 20},
+		},
+		RemainingDebt: CompactStorageDebt{
+			ValueLogRewriteSegments: 1,
+			ValueLogRewriteBytes:    4 << 20, // 12/(12-4) = 1.50 >= Band2Ratio, below 16 MiB Band1MinBytes
+		},
+	}
+
+	var coreDebtActive atomic.Bool
+	coreDebtActive.Store(true)
+	var coreCompactCalls atomic.Int32
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		if coreDebtActive.Load() {
+			return coreRatioOnly, nil
+		}
+		return CompactStorageStats{}, nil
+	}
+	w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		coreCompactCalls.Add(1)
+		coreDebtActive.Store(false)
+		return CompactStorageStats{
+			ValueLogRewrite: ValueLogRewriteStats{
+				RecordsCopied: 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Advance CommitSeq before the autonomous tick to mirror commit churn.
+	if err := db.Set([]byte("churn-key-1"), []byte("val-1")); err != nil {
+		t.Fatalf("Set churn-key-1: %v", err)
+	}
+	acted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("runOnceMode with commit churn and ratio-only core debt: %v", err)
+	}
+	if !acted || coreCompactCalls.Load() != 1 {
+		t.Fatalf("expected compactCore to run for ratio-only core debt despite budget-limited IncompleteScan: acted=%v coreCalls=%d", acted, coreCompactCalls.Load())
+	}
+	if hookRunCalls.Load() != 0 {
+		t.Fatalf("expected subthreshold partial collection bytes under IncompleteScan not to launch collection rewrites, got hookRunCalls=%d", hookRunCalls.Load())
+	}
+
+	// Subsequent churn tick with no core debt remains converged (no false
+	// collection rewrite from 8 MiB / 20 MiB partial ratio).
+	if err := db.Set([]byte("churn-key-2"), []byte("val-2")); err != nil {
+		t.Fatalf("Set churn-key-2: %v", err)
+	}
+	acted2, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("second runOnceMode: %v", err)
+	}
+	if acted2 || hookRunCalls.Load() != 0 {
+		t.Fatalf("expected partial collection ratio to remain deferred after core debt cleared: acted=%v hookRunCalls=%d", acted2, hookRunCalls.Load())
+	}
+}

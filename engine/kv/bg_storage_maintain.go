@@ -1476,12 +1476,13 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		}
 		bloatRatio = float64(totalBytes) / float64(denom)
 	}
-	// When a collection planning scan timed out, defer collection-layer ratio
-	// triggers (whose totals are incomplete) but still evaluate core-only ratio
-	// debt so persistently slow collection scans cannot starve independently
-	// actionable core storage maintenance.
+	// When collection planning is incomplete (due to pass budget exhaustion
+	// under commit churn or a per-collection timeout), defer collection-layer
+	// ratio triggers (whose totals are incomplete) but still evaluate core-only
+	// ratio debt so incomplete collection rotations can never starve
+	// independently actionable core storage maintenance.
 	coreOnlyRatio := 1.0
-	if hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreBytes > 0 && coreReclaimable > 0 {
+	if hookPlan.IncompleteScan && coreBytes > 0 && coreReclaimable > 0 {
 		denom := coreBytes - coreReclaimable
 		if denom < 1 {
 			denom = 1
@@ -1504,18 +1505,20 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 			corePlan.RemainingDebt.LeafGCGenerations > 0 ||
 			corePlan.RemainingDebt.LeafGCBytes > 0)
 
-	collectionActionable := hookPlan.HasPendingOverlays || hookPlan.StructuralDebt || hookReclaimable > 0
+	collectionActionable := hookPlan.HasPendingOverlays || hookPlan.StructuralDebt ||
+		(!hookPlan.IncompleteScan && hookReclaimable > 0) ||
+		(hookPlan.IncompleteScan && hookReclaimable >= defaultBgCompactBand1MinBytes)
 
 	band := bgStorageBandConverged
 	switch {
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand2Ratio) ||
-		(hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreOnlyRatio >= defaultBgCompactBand2Ratio) ||
+		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand2Ratio) ||
 		reclaimable >= defaultBgCompactBand2MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
 		indexVacuumActionable:
 		band = bgStorageBandBloated
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
-		(hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreOnlyRatio >= defaultBgCompactBand1Ratio && coreReclaimable >= defaultBgCompactBand1RatioMinBytes) ||
+		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand1Ratio && coreReclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		reclaimable >= defaultBgCompactBand1MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||

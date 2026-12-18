@@ -510,10 +510,10 @@ func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts Co
 }
 
 func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
-	return c.compactTypedStorageWithOptions(ctx, opts, false)
+	return c.compactTypedStorageWithOptions(ctx, opts, false, 0)
 }
 
-func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts CompactStorageOptions, skipStandaloneGC bool) (TypedStorageCompactionStats, error) {
+func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts CompactStorageOptions, skipStandaloneGC bool, rewriteLockTimeout time.Duration) (TypedStorageCompactionStats, error) {
 	if err := c.flushBufferedWrites(); err != nil {
 		return TypedStorageCompactionStats{}, err
 	}
@@ -616,6 +616,7 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 					CandidateRefs: allSuperseded,
 				},
 				evacuateUnknownSegments: allowEvacuateUnknown,
+				mutationLockTimeout:     rewriteLockTimeout,
 			})
 			if err != nil {
 				return stats, err
@@ -1059,7 +1060,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		}
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 			typedErrBenign := false
-			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true)
+			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
 			tsMutated := tsStats.PartsCompacted ||
 				tsStats.VectorIndexesRebuilt > 0 ||
 				tsStats.RewriteSegmentsRewritten > 0 ||
@@ -1163,14 +1164,17 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	// budgeted dry-run scan under the outer maintenance ctx (not the 15s
 	// per-collection GC deadline) after whole-segment GC so rewrites neither
 	// abandon repeated partial copies nor abort between publication and
-	// admitted vector-serving restoration.
+	// admitted vector-serving restoration. Mutation-lock acquisition itself is
+	// bounded separately so a contended collection defers to a later rotation
+	// instead of stalling unrelated rewrites, hooks, or core maintenance.
+	rewriteLockTimeout := m.autoMaintainRewriteLockTimeout()
 	for _, rwCol := range rewriteCols {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return didWork, err
 			}
 		}
-		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false)
+		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false, rewriteLockTimeout)
 		if tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0 {
 			didWork = true
 			m.autoMaintainColumnAssetGCNoProgress.Store(0)
@@ -1180,8 +1184,13 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				}
 			}
 		}
-		if rwErr != nil && !isBenignCollectionAutoMaintainError(rwErr) {
-			return didWork, rwErr
+		if rwErr != nil {
+			if isLocalDeadlineOnlyError(ctx, rwErr) {
+				continue
+			}
+			if !isBenignCollectionAutoMaintainError(rwErr) {
+				return didWork, rwErr
+			}
 		}
 	}
 	if !didWork && gcYieldContinue {
@@ -1948,6 +1957,15 @@ func (m *CollectionManager) recordAutoMaintainPlanRotation(
 		}
 	}
 	return aggReclaimable, aggTotal, aggPinned, len(m.autoMaintainPlanRotationEntries) >= totalCols
+}
+
+func (m *CollectionManager) autoMaintainRewriteLockTimeout() time.Duration {
+	if m != nil {
+		if v := m.testAutoMaintainRewriteLockTimeout.Load(); v > 0 {
+			return time.Duration(v)
+		}
+	}
+	return defaultAutoMaintainColumnAssetGCMaxDuration
 }
 
 func (m *CollectionManager) autoMaintainColumnAssetGCBudget() (time.Time, time.Duration) {

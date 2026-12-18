@@ -38,6 +38,7 @@ type Handle struct {
 	dir        string
 	manifest   Manifest
 	disk       *remotereader.DiskRangeBlockCache
+	ram        *remotereader.RAMCache
 	readers    []*remotereader.Reader
 	once       sync.Once
 	err        error
@@ -218,6 +219,7 @@ func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) 
 	}
 	opts := readonly.Options{Dir: dir, VerifyChecksums: true}
 	ram := remotereader.NewRAMCache(o.RAMBytes)
+	h.ram = ram
 	for _, s := range m.Segments {
 		r := o.segment(readCtx, s, m.BlockSize, ram, disk)
 		h.readers = append(h.readers, r)

@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestMongoTier2Expr_TypeModAllElemMatch(t *testing.T) {

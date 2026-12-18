@@ -196,16 +196,16 @@ func TestW13ColumnarLateTopNAndDictStringTopKParity(t *testing.T) {
 				{Field: "seq", Desc: desc},
 			},
 			PostProject: w13Proj("tie_key", "seq", "url", "payload"),
-			Offset:     3,
-			Limit:      15,
+			Offset:      3,
+			Limit:       15,
 		})
 	}
 
 	// 2. Unfiltered late-materialized Top-N ordered by int64 DESC (exercises directBoundRejectsRow in general loop).
 	assertParity("LateTopN_Int64_Unfiltered", QueryPlan{
-		OrderBy:    []OrderBySpec{{Field: "seq", Desc: true}},
+		OrderBy:     []OrderBySpec{{Field: "seq", Desc: true}},
 		PostProject: w13Proj("seq", "url", "payload"),
-		Limit:      20,
+		Limit:       20,
 	})
 
 	// 3. Complex infallible filter (OR) + late-materialized Top-N ordered by int64 DESC
@@ -215,9 +215,9 @@ func TestW13ColumnarLateTopNAndDictStringTopKParity(t *testing.T) {
 			Eq(Field("region"), Lit(Int64Value(1))),
 			Eq(Field("region"), Lit(Int64Value(3))),
 		),
-		OrderBy:    []OrderBySpec{{Field: "seq", Desc: true}},
+		OrderBy:     []OrderBySpec{{Field: "seq", Desc: true}},
 		PostProject: w13Proj("seq", "region", "payload"),
-		Limit:      12,
+		Limit:       12,
 	})
 
 	// 4. Filtered late-materialized Top-N ordered by dict string (DESC & ASC) with payload late materialization.
@@ -229,8 +229,8 @@ func TestW13ColumnarLateTopNAndDictStringTopKParity(t *testing.T) {
 				{Field: "seq", Desc: desc},
 			},
 			PostProject: w13Proj("event_time", "seq", "payload"),
-			Offset:     2,
-			Limit:      12,
+			Offset:      2,
+			Limit:       12,
 		})
 	}
 
@@ -238,18 +238,18 @@ func TestW13ColumnarLateTopNAndDictStringTopKParity(t *testing.T) {
 	for _, desc := range []bool{true, false} {
 		for _, nullsLast := range []bool{false, true} {
 			assertParity(fmt.Sprintf("DictStringTopK_opt_time_desc=%v_nullsLast=%v", desc, nullsLast), QueryPlan{
-				OrderBy:    []OrderBySpec{{Field: "opt_time", Desc: desc, NullsLast: nullsLast}},
+				OrderBy:     []OrderBySpec{{Field: "opt_time", Desc: desc, NullsLast: nullsLast}},
 				PostProject: w13Proj("opt_time"),
-				Offset:     5,
-				Limit:      25,
+				Offset:      5,
+				Limit:       25,
 			})
 		}
 		assertParity(fmt.Sprintf("DictStringTopK_url_like_desc=%v", desc), QueryPlan{
-			Filter:     Like(Field("url"), "%google%"),
-			OrderBy:    []OrderBySpec{{Field: "url", Desc: desc}},
+			Filter:      Like(Field("url"), "%google%"),
+			OrderBy:     []OrderBySpec{{Field: "url", Desc: desc}},
 			PostProject: w13Proj("url"),
-			Offset:     2,
-			Limit:      15,
+			Offset:      2,
+			Limit:       15,
 		})
 	}
 }
@@ -458,35 +458,35 @@ func BenchmarkW13ColumnarLateTopNAndDictTopK(b *testing.B) {
 					Neq(Field("region"), Lit(Int64Value(999))),
 					Like(Field("url"), "%google%"),
 				),
-				OrderBy:    []OrderBySpec{{Field: "seq", Desc: true}},
+				OrderBy:     []OrderBySpec{{Field: "seq", Desc: true}},
 				PostProject: w13Proj("seq", "url", "payload"),
-				Limit:      10,
+				Limit:       10,
 			},
 		},
 		{
 			name: "LateTopN_Unfiltered_Int64_DESC_Limit10",
 			plan: QueryPlan{
-				OrderBy:    []OrderBySpec{{Field: "seq", Desc: true}},
+				OrderBy:     []OrderBySpec{{Field: "seq", Desc: true}},
 				PostProject: w13Proj("seq", "url", "payload"),
-				Limit:      10,
+				Limit:       10,
 			},
 		},
 		{
 			name: "LateTopN_Filtered_DictStr_DESC_Limit10",
 			plan: QueryPlan{
-				Filter:     Like(Field("url"), "%google%"),
-				OrderBy:    []OrderBySpec{{Field: "event_time", Desc: true}},
+				Filter:      Like(Field("url"), "%google%"),
+				OrderBy:     []OrderBySpec{{Field: "event_time", Desc: true}},
 				PostProject: w13Proj("event_time", "url", "payload"),
-				Limit:      10,
+				Limit:       10,
 			},
 		},
 		{
 			name: "DictStringTopK_Filtered_DESC_Limit10",
 			plan: QueryPlan{
-				Filter:     Like(Field("url"), "%google%"),
-				OrderBy:    []OrderBySpec{{Field: "url", Desc: true}},
+				Filter:      Like(Field("url"), "%google%"),
+				OrderBy:     []OrderBySpec{{Field: "url", Desc: true}},
 				PostProject: w13Proj("url"),
-				Limit:      10,
+				Limit:       10,
 			},
 		},
 	}

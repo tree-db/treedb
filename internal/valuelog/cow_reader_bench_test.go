@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // Include the real record read, revalidation, CRC and bounded decode. Setup and

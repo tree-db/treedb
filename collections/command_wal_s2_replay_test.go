@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCollectionCommandWALS2BatchReplayDurableAndRelaxed(t *testing.T) {

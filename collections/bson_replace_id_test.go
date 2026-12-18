@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionReplaceBSONRejectsIDMutationBeforeRootWork(t *testing.T) {

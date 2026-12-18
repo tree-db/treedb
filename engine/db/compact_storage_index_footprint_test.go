@@ -10,14 +10,14 @@ import (
 	"runtime"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )
 

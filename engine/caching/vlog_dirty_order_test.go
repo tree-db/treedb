@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 type vlogDirtyOrderWriter struct {

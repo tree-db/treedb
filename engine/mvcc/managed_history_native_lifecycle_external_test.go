@@ -10,8 +10,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/mvcc"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 )
 

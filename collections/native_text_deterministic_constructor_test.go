@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"reflect"
 
-	treedb "treedb.dev"
-	"treedb.dev/internal/memtable"
 	"strings"
 	"testing"
+	treedb "treedb.dev"
+	"treedb.dev/internal/memtable"
 )
 
 // Representation-only exception: semantic controls, not a probabilistic Swiss RED.

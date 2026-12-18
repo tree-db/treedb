@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestStandaloneStableLeafRewriteIgnoresTemplateMagicInRawPage(t *testing.T) {

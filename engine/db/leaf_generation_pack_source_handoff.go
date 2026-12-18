@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // Called only after selection, source resolution and target preflight. The

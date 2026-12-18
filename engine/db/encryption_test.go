@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func newTestEncryptionKeyRing(t *testing.T, keyID uint32, fill byte) *crypto.StaticKeyRing {

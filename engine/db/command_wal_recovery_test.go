@@ -15,12 +15,12 @@ import (
 	"time"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commandwalbarrier"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 var testRegisteredReplayHandlerKind atomic.Uint32

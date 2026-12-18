@@ -18,9 +18,9 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/internal/documentserviceowner"
 	"treedb.dev/protocol/documentservice"
 	"treedb.dev/protocol/nativewire"
-	"treedb.dev/internal/documentserviceowner"
 )
 
 func TestDocumentServiceCommandProcess(t *testing.T) {

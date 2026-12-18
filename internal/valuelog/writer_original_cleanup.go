@@ -2,8 +2,8 @@ package valuelog
 
 import (
 	"errors"
-	"treedb.dev/internal/rootpublication"
 	"os"
+	"treedb.dev/internal/rootpublication"
 )
 
 // The bounded original predecessor is part of the admitted Writer. A refused

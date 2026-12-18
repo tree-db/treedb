@@ -6,15 +6,15 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/tree"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 )
 
 func TestPrimaryJointVacuumV6SuccessfulReplacement(t *testing.T) {

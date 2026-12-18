@@ -7,13 +7,13 @@ import (
 	"sync"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

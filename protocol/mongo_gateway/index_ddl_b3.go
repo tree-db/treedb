@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"strings"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const treeDBIndexTypeText = "text"

@@ -9,10 +9,10 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	publiciterator "treedb.dev/engine/iterator"
 )
 
 type cowTxnRange struct{ start, end []byte }

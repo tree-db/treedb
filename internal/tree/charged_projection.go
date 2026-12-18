@@ -7,13 +7,13 @@ import (
 	"sync"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // ProjectionFrameReader is an actual phased read on the SAME captured backend.

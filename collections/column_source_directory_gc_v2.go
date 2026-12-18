@@ -7,8 +7,8 @@ import (
 	"errors"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/vectorpartition"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/vectorpartition"
 )
 
 // GC is an explicit V2 consumer. Ordinary legacy scans/builds still refuse this

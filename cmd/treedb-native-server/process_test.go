@@ -18,10 +18,10 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
-	"treedb.dev/protocol/nativewire"
 	"treedb.dev/internal/documentserviceowner"
 	"treedb.dev/internal/ycsbevidence"
+	"treedb.dev/protocol/documentservice"
+	"treedb.dev/protocol/nativewire"
 )
 
 func TestNativeServerCommandProcess(t *testing.T) {

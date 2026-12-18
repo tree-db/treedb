@@ -2,8 +2,8 @@ package node
 
 import (
 	"bytes"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
 )
 
 func TestPrimaryDirectoryReplacementAdmitsActualOperands(t *testing.T) {

@@ -3,12 +3,12 @@ package db
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/commandwalbarrier"
-	"treedb.dev/internal/durabilitycut"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"treedb.dev/internal/commandwalbarrier"
+	"treedb.dev/internal/durabilitycut"
 )
 
 // The still-pending Drain must permit ordinary progress; once its failure is

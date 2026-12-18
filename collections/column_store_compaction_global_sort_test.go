@@ -1543,4 +1543,3 @@ func TestResolveGlobalSortMergeBucketWorkersForWideSchema(t *testing.T) {
 		t.Fatalf("hugeTarget=%d want 2GiB cap", hugeTarget)
 	}
 }
-

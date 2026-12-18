@@ -13,10 +13,10 @@ import (
 	"testing"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func nativeTextPublicMeta(versions ...TextIndexVersion) *CollectionMeta {

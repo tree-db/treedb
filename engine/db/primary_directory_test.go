@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func primaryDBDirectory(t *testing.T, db *DB) node.PrimaryDirectoryView {

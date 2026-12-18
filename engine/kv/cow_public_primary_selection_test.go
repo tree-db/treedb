@@ -10,11 +10,11 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func publicPhysicalBasis(t *testing.T, snapshot Snapshot) backenddb.StateToken {

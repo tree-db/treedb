@@ -12,8 +12,8 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/tree"
 )
 

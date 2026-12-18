@@ -9,9 +9,9 @@ import (
 	"io"
 	"time"
 
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/internal/strictjson"
+	"treedb.dev/protocol/documentservice"
 )
 
 type typedMetadataUpdateCarrier struct {

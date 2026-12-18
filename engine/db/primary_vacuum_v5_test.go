@@ -9,12 +9,12 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 	"treedb.dev/internal/zipper"
 )

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func TestServerDiagnosticsConcurrentAtomicsAndSnapshotParity(t *testing.T) {

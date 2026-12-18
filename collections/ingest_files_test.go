@@ -1106,12 +1106,12 @@ func TestIngestFiles_SingleFileParallelLineChunkedParity(t *testing.T) {
 	}
 
 	type testCase struct {
-		name      string
-		path      string
-		cmdWAL    bool
-		omitPK    bool
-		opts      IngestFilesOptions
-		scanCols  []string
+		name     string
+		path     string
+		cmdWAL   bool
+		omitPK   bool
+		opts     IngestFilesOptions
+		scanCols []string
 	}
 	cases := []testCase{
 		{

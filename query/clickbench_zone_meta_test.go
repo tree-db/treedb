@@ -3,9 +3,9 @@ package query_test
 import (
 	"context"
 	"fmt"
-	treedb "treedb.dev"
 	"reflect"
 	"testing"
+	treedb "treedb.dev"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"

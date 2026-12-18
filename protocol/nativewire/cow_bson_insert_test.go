@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type cowBSONFixture struct {

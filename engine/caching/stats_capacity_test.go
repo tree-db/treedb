@@ -2,8 +2,8 @@ package caching
 
 import (
 	"fmt"
-	backenddb "treedb.dev/engine/db"
 	"testing"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Embedding the native backend must not bypass an overridden Stats method.

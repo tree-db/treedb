@@ -6,9 +6,9 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // findNativeCompoundIndexRange borrows ONE captured schema/domain/snapshot.

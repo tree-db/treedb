@@ -9,9 +9,9 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

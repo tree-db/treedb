@@ -2,9 +2,9 @@ package primaryarena
 
 import (
 	"crypto/sha256"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
 	"treedb.dev/internal/iterator"

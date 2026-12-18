@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/atomicfile"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 )
 

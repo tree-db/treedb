@@ -2,10 +2,10 @@ package caching
 
 import (
 	"errors"
+	"testing"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
-	"testing"
 )
 
 func TestCOWBasisCompletionWaitsForActualOriginalIterator(t *testing.T) {

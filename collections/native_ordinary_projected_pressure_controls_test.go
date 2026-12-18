@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {

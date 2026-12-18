@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestBatchReset_DoesNotCorruptPriorBorrowedWrites(t *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestConditionalTxnRejectsExistingReadOverwrite(t *testing.T) {

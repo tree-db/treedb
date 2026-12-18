@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 type leafGenerationMetrics struct {

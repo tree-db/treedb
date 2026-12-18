@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func mustMarshalUpdateDoc(t testing.TB, doc any) wire.Document {

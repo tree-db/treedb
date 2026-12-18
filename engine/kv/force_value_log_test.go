@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestForceValueLogPointers_UsesPointersForSmallValues(t *testing.T) {

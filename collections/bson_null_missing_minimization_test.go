@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionBSONUpdateTreatsMissingAndNullIndexValuesAsUnchanged(t *testing.T) {

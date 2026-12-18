@@ -10,9 +10,9 @@ import (
 	"runtime"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // The oracle is the writer's actual file size before/after an append, rather

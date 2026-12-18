@@ -7,12 +7,12 @@ import (
 	"strings"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Domain numbers are derived only from the captured schema, exactly like the

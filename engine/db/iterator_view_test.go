@@ -7,8 +7,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func sameBacking(a, b []byte) bool {

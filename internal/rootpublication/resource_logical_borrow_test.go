@@ -3,15 +3,15 @@ package rootpublication
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
 	"time"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestOwnedBorrowedDirectoryCanonicalRecordsAndRefusal(t *testing.T) {

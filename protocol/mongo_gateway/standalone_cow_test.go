@@ -15,13 +15,13 @@ import (
 	"strconv"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Exercise the ordinary constructor and Collection facade, including auth raw

@@ -2,11 +2,11 @@ package commitlog
 
 import (
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Fixed container proofs must not disappear when production selects a stream

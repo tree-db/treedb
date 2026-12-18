@@ -11,15 +11,15 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 type partialStableLeafProvider struct {

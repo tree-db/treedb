@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionUpdateBatchDirectBufferedBSONSkipsUnchangedSecondaryRoots(t *testing.T) {

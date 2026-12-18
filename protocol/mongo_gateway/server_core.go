@@ -17,11 +17,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/internal/valuelog"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	treenativewire "treedb.dev/protocol/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (

@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestBTreeGetEntry_PointersAndTombstones(t *testing.T) {

@@ -15,8 +15,8 @@ import (
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 func nativeInsertEffectsTestBuildPlan(collectionName string, numDocs, numSecondary int, includeTemplate, includeIndexState bool) (*directBufferedInsertPlan, CollectionMeta) {

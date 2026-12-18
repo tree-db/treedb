@@ -2,10 +2,10 @@ package db
 
 import (
 	"bytes"
+	"testing"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"testing"
 )
 
 func TestPrimarySharedTransactionV6ReusesExactDataCertificate(t *testing.T) {

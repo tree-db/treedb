@@ -4,17 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/primaryarena"
 )
 
 // This isolates the original physical constructor Finish/recovery terminal

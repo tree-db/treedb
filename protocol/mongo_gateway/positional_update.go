@@ -7,11 +7,11 @@ import (
 	"math"
 	"strings"
 
-	"treedb.dev/collections"
-	"treedb.dev/protocol/mongo_gateway/wire"
-	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/collections"
+	"treedb.dev/internal/tree"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 type positionalKind uint8

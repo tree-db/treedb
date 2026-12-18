@@ -12,10 +12,10 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestCachingLeafPageLogStableBatchPinsExactRawSegment(t *testing.T) {

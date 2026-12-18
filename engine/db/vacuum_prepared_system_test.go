@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/bulk"
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/bulk"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )

@@ -11,9 +11,9 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/limits"
-	"treedb.dev/engine/page"
 )
 
 const (

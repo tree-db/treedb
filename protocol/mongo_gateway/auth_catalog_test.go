@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/protocol/mongo_gateway/wire"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"golang.org/x/crypto/pbkdf2"
+	treedb "treedb.dev"
+	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 type failingAuthCatalogPointerBatch struct {

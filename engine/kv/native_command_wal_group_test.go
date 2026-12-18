@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/durabilitycut"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"treedb.dev/internal/durabilitycut"
 
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/collections"
 )
 
 func TestNativeCommandWALGroupIndependentBSONUpdates(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
+	"github.com/tree-db/minlz"
 )
 
 func TestMinLZCompressionEnumStability(t *testing.T) {

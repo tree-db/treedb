@@ -10,9 +10,9 @@ import (
 	"math"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/typedcolumn"
 )
 
 const VectorSourcePopulationEncodingV1 = "id-le32-fp32-le-v1"

@@ -3,8 +3,8 @@ package memtable
 import (
 	"math"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // cowLogicalDelta belongs only to a private preparation. Each physical

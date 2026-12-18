@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"strings"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func validateReturningItems(items []SelectItem) error {

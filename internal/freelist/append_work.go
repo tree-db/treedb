@@ -2,9 +2,9 @@ package freelist
 
 import (
 	"errors"
+	"math"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/pager"
-	"math"
 	"unsafe"
 )
 

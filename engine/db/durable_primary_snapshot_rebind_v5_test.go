@@ -3,12 +3,12 @@ package db
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/primaryarena"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestPrimarySnapshotRebindBothFilesDependenciesAndOlderSlot(t *testing.T) {

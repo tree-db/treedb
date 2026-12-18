@@ -17,9 +17,9 @@ import (
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/typedcolumn"
 )
 
 // The recipe owns an original immutable catalog reference, not rows or an

@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"path/filepath"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	templ "treedb.dev/internal/template"
+	"treedb.dev/internal/valuelog"
 )
 
 type rewriteStableOuterLeafCapture struct {

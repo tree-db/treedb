@@ -5,10 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/engine/batch"
 	"math/rand"
 	"slices"
 	"testing"
+	"treedb.dev/engine/batch"
 	"unsafe"
 )
 

@@ -2,10 +2,10 @@ package pager
 
 import (
 	"errors"
+	"sync"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
-	"sync"
 	"unsafe"
 )
 

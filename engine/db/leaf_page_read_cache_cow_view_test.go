@@ -7,9 +7,9 @@ import (
 	"sync"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestLeafPageReadCacheVerifiedCOWViewSafetyAndConcurrency(t *testing.T) {

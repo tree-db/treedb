@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/engine/page"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"treedb.dev/engine/page"
 
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/primaryarena"

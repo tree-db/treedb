@@ -8,10 +8,10 @@ import (
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

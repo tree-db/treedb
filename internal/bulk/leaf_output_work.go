@@ -2,12 +2,12 @@ package bulk
 
 import (
 	"errors"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

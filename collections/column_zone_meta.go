@@ -1070,20 +1070,20 @@ func matchWildcardRunes(s, p []rune) bool {
 }
 
 const (
-	columnMetaDictDenseMagic              uint32 = 0x54434944 // "DICT", little-endian
-	columnMetaDictDenseVersion            uint16 = 1
-	columnMetaDictIndexedVersion          uint16 = 2
-	columnMetaDictIndexedFlagDense        uint16 = 1 << 0
-	columnMetaDictIndexedFlagFrontCoded      uint16 = 1 << 1
-	columnMetaDictFrontCodedHeaderBytes             = 8
-	columnMetaDictMaxFrontCodedExpansion            = 8
-	columnMetaDictIndexedMinEntryBytes              = 36
-	columnMetaMaxDictSectionRawBytes          = 256 << 20
-	columnMetaMaxDictStringBytes              = 1 << 20
-	columnMetaDictStreamBufBytes              = 64 << 10
-	columnMetaDictScratchMaxKeepBytes         = 16 << 20
-	columnMetaStringCacheMaxEntries           = 4096
-	columnMetaStringCacheMaxValBytes          = 4096
+	columnMetaDictDenseMagic             uint32 = 0x54434944 // "DICT", little-endian
+	columnMetaDictDenseVersion           uint16 = 1
+	columnMetaDictIndexedVersion         uint16 = 2
+	columnMetaDictIndexedFlagDense       uint16 = 1 << 0
+	columnMetaDictIndexedFlagFrontCoded  uint16 = 1 << 1
+	columnMetaDictFrontCodedHeaderBytes         = 8
+	columnMetaDictMaxFrontCodedExpansion        = 8
+	columnMetaDictIndexedMinEntryBytes          = 36
+	columnMetaMaxDictSectionRawBytes            = 256 << 20
+	columnMetaMaxDictStringBytes                = 1 << 20
+	columnMetaDictStreamBufBytes                = 64 << 10
+	columnMetaDictScratchMaxKeepBytes           = 16 << 20
+	columnMetaStringCacheMaxEntries             = 4096
+	columnMetaStringCacheMaxValBytes            = 4096
 )
 
 func columnMetaFrontCodedExpandedBound(rawLen, maxBytes uint64) uint64 {

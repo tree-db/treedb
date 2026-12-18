@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	treedb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 type valueLogReadBarrierTrackingTreeDB struct {

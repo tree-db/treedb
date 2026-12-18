@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/workstats"
 )
 
 func TestNativeBSONRootCoveredPublication(t *testing.T) {

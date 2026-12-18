@@ -5,15 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
-	"treedb.dev/internal/tree"
 	"os"
 	"strconv"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/tree"
 )
 
 func TestIndexVacuumTriggerReportContextCanceledBeforeProbe(t *testing.T) {

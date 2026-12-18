@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func cowNativeLeafFastPathFixture(t testing.TB, compressed bool) (*DB, *backenddb.DB, *NativeSemanticCapture, page.LeafLogPtr) {

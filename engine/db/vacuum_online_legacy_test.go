@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/tree"
 )
 

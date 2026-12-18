@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/pager"
 )
 
 // The existing generation is born before Pager/Manager creation. Its original

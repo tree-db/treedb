@@ -13,13 +13,13 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	"github.com/tidwall/gjson"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/workstats"
-	"github.com/tidwall/gjson"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type prepRowInsertMode uint8

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/lockfile"
 	"golang.org/x/sys/windows"
+	"treedb.dev/internal/lockfile"
 )
 
 func TestOversizedWALCrashCopySkipsHeldWindowsOwnerLock(t *testing.T) {

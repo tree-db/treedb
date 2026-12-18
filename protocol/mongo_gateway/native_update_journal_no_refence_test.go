@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
 
 // The real default update coalescer batches two strict fixed-durable members

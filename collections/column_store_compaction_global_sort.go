@@ -832,24 +832,24 @@ func (d *compactStringDictArena) reset(dropLarge bool) {
 // dictionary-coded strings), eliminating per-row DeclaredValue / []string GC
 // overhead and minimizing memory bandwidth during sort-merge.
 type compactBucketColumn struct {
-	spec     ColumnStoreColumn
-	flags    []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
-	flagsBuf []uint8 // reusable backing buffer for flags across bucket resets
-	i64      []int64
-	i32      []int32
-	i16      []int16
-	i8       []int8
-	u64      []uint64
-	u32      []uint32
-	u16      []uint16
-	u8       []uint8
-	f64      []float64
-	f32      []float32
-	bools    []bool
+	spec      ColumnStoreColumn
+	flags     []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
+	flagsBuf  []uint8 // reusable backing buffer for flags across bucket resets
+	i64       []int64
+	i32       []int32
+	i16       []int16
+	i8        []int8
+	u64       []uint64
+	u32       []uint32
+	u16       []uint16
+	u8        []uint8
+	f64       []float64
+	f32       []float32
+	bools     []bool
 	strDict   compactStringDictArena
 	dictDirty bool // true if a rolled-back row may have left unreferenced codes in strDict
 	codes     []uint32
-	fallback []columnDeclaredValue
+	fallback  []columnDeclaredValue
 }
 
 func (col *compactBucketColumn) fixedRowBytes() int64 {

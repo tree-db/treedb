@@ -1,12 +1,12 @@
 package collections
 
 import (
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/valuelog"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/valuelog"
 )
 
 type bufferedConflictEvent struct {

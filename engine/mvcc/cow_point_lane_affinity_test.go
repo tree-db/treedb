@@ -6,8 +6,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // Exercise the public relaxed profile: its outer-leaf setting flushes pointer

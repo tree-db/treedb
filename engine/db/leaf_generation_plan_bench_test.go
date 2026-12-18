@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func benchmarkLeafGenerationPlanFixtureDir(b *testing.B, envName string) string {

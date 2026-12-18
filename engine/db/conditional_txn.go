@@ -6,10 +6,10 @@ import (
 	"unsafe"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/txnhistory"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 const (

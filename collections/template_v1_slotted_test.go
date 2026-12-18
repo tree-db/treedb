@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestTemplateV1ArbitraryUTF8KeysAndDotRoundTrip(t *testing.T) {

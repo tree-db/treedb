@@ -5,8 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/tree"
 )
 

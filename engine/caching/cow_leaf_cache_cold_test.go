@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // This public-path regression uses only APIs/counters present before allocating

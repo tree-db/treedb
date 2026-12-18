@@ -13,9 +13,9 @@ import (
 	"time"
 
 	tree "treedb.dev"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
 )
 
 // Backend-root writes, unlike cached Set calls, each advance the actual visible

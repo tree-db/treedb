@@ -5,10 +5,10 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // A record's two owning edges remain borrowed across recursive child decoding.

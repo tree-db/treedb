@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
-	"treedb.dev/internal/durabilitycut"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/internal/durabilitycut"
 )
 
 // Use the same three-row official-driver shape as the fixed durable coalescer

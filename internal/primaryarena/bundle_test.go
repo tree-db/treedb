@@ -1,9 +1,9 @@
 package primaryarena
 
 import (
-	"treedb.dev/internal/iterator"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/iterator"
 )
 
 func testBundle(t *testing.T, a *Arena) PublicationBundle {

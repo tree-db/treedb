@@ -71,7 +71,6 @@ type indexVacuumM4PersistentFile struct {
 	Digest [32]byte
 }
 
-
 func TestIndexVacuumM4CompactStoragePersistentLogVerdictsFollowReopen(t *testing.T) {
 	cell := indexVacuumM4CellArtifact{Verdicts: make(map[string]bool)}
 	indexVacuumM4SetCompactStoragePersistentLogVerdicts(&cell, false)

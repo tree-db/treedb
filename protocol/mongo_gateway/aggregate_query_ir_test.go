@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func startOfficialDriverServerWithOptions(t *testing.T, opts collections.CollectionOptions) (*Server, *mongo.Client, func()) {

@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestGetVersionedPreservesBatchEntryRevision(t *testing.T) {

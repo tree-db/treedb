@@ -12,11 +12,11 @@ import (
 	"sort"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/workstats"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // The ordinary public constructor must activate BSON on the same native owner.

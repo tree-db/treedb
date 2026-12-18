@@ -18,9 +18,9 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/collections/vectorpartition"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/collections/vectorpartition"
 )
 
 const maxServiceScanDocuments = int(^uint(0) >> 1)

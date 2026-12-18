@@ -3,17 +3,17 @@ package rootpublication
 import (
 	"crypto/sha256"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/primaryarena"
 )
 
 func metadataClaim(t *testing.T, a *primaryarena.Arena, class primaryarena.Class) primaryarena.Ref {

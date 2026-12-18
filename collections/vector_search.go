@@ -11,12 +11,12 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/vectorops"
-	"treedb.dev/internal/workstats"
-	"treedb.dev/internal/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/tree"
+	"treedb.dev/internal/vectorops"
+	"treedb.dev/internal/workstats"
 )
 
 // VectorMetric selects the exact distance function used by collection vector

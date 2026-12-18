@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commandwalbarrier"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/powerlossoracle"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const noWALCheckpointTestTimeout = 30 * time.Second

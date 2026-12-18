@@ -3,8 +3,8 @@
 package valuelog
 
 import (
-	"treedb.dev/internal/rootpublication"
 	"os"
+	"treedb.dev/internal/rootpublication"
 )
 
 func retirementRenameChild(*os.File, string, *os.File, string) error {

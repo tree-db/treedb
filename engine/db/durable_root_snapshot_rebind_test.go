@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestRebindDurableRootSnapshotV1PreservesBothSlotsAndExactTargetIdentity(t *testing.T) {

@@ -9,12 +9,12 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/txnhistory"
 )
 
 // nativeIndexMutation is synchronous logical work belonging to the opening

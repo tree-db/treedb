@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"treedb.dev/protocol/documentservice"
-	iwire "treedb.dev/internal/nativewire"
 	"os"
 	"strings"
 	"testing"
 	"time"
+	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestTypedUpsertGoldenBoundsAndOwnership(t *testing.T) {

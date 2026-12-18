@@ -5,11 +5,11 @@ import (
 	"net"
 	"testing"
 
-	"treedb.dev/collections"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"treedb.dev/collections"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func TestDropAndDropDatabaseCommands(t *testing.T) {

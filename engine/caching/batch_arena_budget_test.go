@@ -8,8 +8,8 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 )
 
 var batchArenaPoolTestMu sync.Mutex

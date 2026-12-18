@@ -11,11 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 )
 
 func TestOfflineVacuumOriginalSourceCloseRefusalRetainsLock(t *testing.T) {

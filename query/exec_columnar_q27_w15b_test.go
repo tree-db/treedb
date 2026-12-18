@@ -446,10 +446,10 @@ func TestW15B_FusedDictNeq_UnitParity(t *testing.T) {
 			Columns: []collections.ProjectedColumnSlice{
 				{Name: "CounterID", Kind: collections.ProjectedColumnInt64, Int64s: []int64{10, 10, 10, 20, 20, 20}},
 				{
-					Name:         "URL",
-					Kind:         collections.ProjectedColumnString,
-					DictBytes:    [][]byte{[]byte("a"), []byte("hello"), []byte("привет")},
-					DictCodes:    []int64{0, 1, 2, 1, 2, 0},
+					Name:          "URL",
+					Kind:          collections.ProjectedColumnString,
+					DictBytes:     [][]byte{[]byte("a"), []byte("hello"), []byte("привет")},
+					DictCodes:     []int64{0, 1, 2, 1, 2, 0},
 					DictValidUTF8: true,
 				},
 				{
@@ -865,7 +865,7 @@ func BenchmarkW15B_Q27_FusedDictNeq(b *testing.B) {
 			if emptyPresent && r%1000 == 0 {
 				codes[r] = 0 // 0.1% empty URLs -> 99.9% selectivity
 			} else {
-				c := int64((r*2654435761)&(dictLen-1))
+				c := int64((r * 2654435761) & (dictLen - 1))
 				if emptyPresent && c == 0 {
 					c = 1
 				}

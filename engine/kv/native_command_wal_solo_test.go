@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestNativeCommandWALSoloDurableUsesCapturedSync(t *testing.T) {

@@ -5,9 +5,9 @@ import (
 	"strconv"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func BenchmarkCollectionUpdate_CallbackVsUpdateBatchJSON_NoIndex_Size1(b *testing.B) {

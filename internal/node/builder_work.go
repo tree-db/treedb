@@ -2,8 +2,8 @@ package node
 
 import (
 	"errors"
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 // ErrBuilderWorkFormat refuses formats whose finish scratch does not yet have

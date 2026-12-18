@@ -8,8 +8,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/compress/s2"
+	"github.com/tree-db/compress/zstd"
 	iwire "treedb.dev/internal/nativewire"
 )
 

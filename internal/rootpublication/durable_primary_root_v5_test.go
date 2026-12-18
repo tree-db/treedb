@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/primaryarena"
 )
 
 func primaryRootTestLeaf(id uint64, key, value string, revision page.EntryRevision) []byte {

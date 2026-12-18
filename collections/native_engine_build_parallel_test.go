@@ -12,12 +12,12 @@ import (
 	"testing"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/memtable"
 )
 
 func TestNativeEngineBuildParallelMaterializeDomainsColdAndWarmReopen7054(t *testing.T) {

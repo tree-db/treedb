@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 func buildSpecPrepUpdateMultiFieldCommand(tb testing.TB, collName string, id int64, round int64) wire.Document {

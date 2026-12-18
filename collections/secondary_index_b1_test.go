@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func b1MarshalDoc(t *testing.T, format DocumentFormat, fields map[string]any) []byte {

@@ -4,8 +4,8 @@ import (
 	"testing"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestCOWPrivateInlinePointPublicationRejectsMismatchedEntry(t *testing.T) {

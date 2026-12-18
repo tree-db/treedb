@@ -1,9 +1,9 @@
 package valuelog
 
 import (
+	"testing"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
-	"testing"
 )
 
 type containingUnlockBudget struct {

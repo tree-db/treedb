@@ -7,13 +7,13 @@ import (
 	"runtime"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Observe synchronous calls without replacing the physical builder/appender.

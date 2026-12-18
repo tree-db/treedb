@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/merging"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/merging"
 )
 
 func TestPrefixScanIterator_EquivalenceAndDoubleClose(t *testing.T) {

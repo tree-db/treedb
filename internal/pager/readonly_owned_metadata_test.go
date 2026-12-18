@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestReadOnlyOwnedMetadataAdmissionAndLifetime(t *testing.T) {

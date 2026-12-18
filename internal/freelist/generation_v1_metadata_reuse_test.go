@@ -3,11 +3,11 @@ package freelist
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/pager"
 	"math"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/pager"
 )
 
 func TestMetadataEmissionPreservesSharedDirtyBranches4627(t *testing.T) {

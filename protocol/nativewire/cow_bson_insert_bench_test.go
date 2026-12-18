@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // BenchmarkCOWNativewireBSONInsert measures successful serial, batch-size-one

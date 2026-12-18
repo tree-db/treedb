@@ -1,8 +1,8 @@
 package db
 
 import (
-	batchpkg "treedb.dev/engine/batch"
 	"testing"
+	batchpkg "treedb.dev/engine/batch"
 )
 
 func TestCapturedDurableMutationWaitsForPhysicalPrefixAndRelaxedTailPromotion(t *testing.T) {

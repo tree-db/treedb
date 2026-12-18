@@ -6,11 +6,11 @@ import (
 	"fmt"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/leafrefscan"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const leafRefCancellationCheckInterval = 256 // power of two: checked via bitmask in shouldCheckLeafRefCancellation

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestDetachSealedLeafPageLogSegments_PrunesCreatedDemotesReaderAndLazyReopens(t *testing.T) {

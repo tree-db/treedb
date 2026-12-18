@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func compactStorageUsageBytes(usages []CompactStorageUsage, name string) int64 {

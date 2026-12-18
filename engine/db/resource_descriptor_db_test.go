@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/rootpublication"
 	"testing"
+	"treedb.dev/internal/rootpublication"
 )
 
 func mustStableResourceDescriptors(t testing.TB, resources *rootpublication.StableResourceSet) []rootpublication.StableResourceDescriptor {

@@ -8,8 +8,8 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // The wrapper preserves the real capture's physical capabilities and blocks

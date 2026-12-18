@@ -3,9 +3,9 @@ package kv
 import (
 	"context"
 	"errors"
-	backenddb "treedb.dev/engine/db"
 	"runtime"
 	"testing"
+	backenddb "treedb.dev/engine/db"
 )
 
 // Retained public views must not consume the maintenance constructor's progress

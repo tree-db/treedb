@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"treedb.dev/internal/adaptive"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
 )
 
 type outputLimitTestAllocator struct{ calls int }

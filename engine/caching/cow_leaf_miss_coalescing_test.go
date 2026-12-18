@@ -17,9 +17,9 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // Reopen a real dictionary producer: no decoded cache page, verification credit,

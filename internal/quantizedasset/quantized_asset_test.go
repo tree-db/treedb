@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/engine/page"
 )
 
 var (

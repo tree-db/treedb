@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 )
 
 func openLateMatCollection(t testing.TB, format DocumentFormat, native bool, indexes []IndexDefinition) (*Collection, func() error) {

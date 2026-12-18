@@ -4,16 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"sort"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/primaryarena"
 )
 
 // SetPrimaryDirectory enables independently complete directory output for new

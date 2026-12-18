@@ -3,11 +3,11 @@ package kv
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/durabilitycut"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func TestPublicCommandWALMemoryMediumSelectionAndSyncFailure(t *testing.T) {

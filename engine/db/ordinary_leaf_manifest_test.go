@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 func TestOrdinaryLeafManifestReachabilityAndOwnership(t *testing.T) {

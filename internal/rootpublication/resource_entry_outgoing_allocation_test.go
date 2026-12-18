@@ -1,9 +1,9 @@
 package rootpublication
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"sync/atomic"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

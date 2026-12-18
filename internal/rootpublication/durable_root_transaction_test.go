@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 type durableRootTransactionFixture struct {

@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/engine/page"
 )
 
 func TestColumnVectorGraphRowRefStatePublishesReopenAndSources1993(t *testing.T) {

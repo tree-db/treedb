@@ -9,11 +9,11 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type insertBatchFastRequest struct {

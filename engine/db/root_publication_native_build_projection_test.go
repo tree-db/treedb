@@ -10,8 +10,8 @@ import (
 
 	"treedb.dev/engine/batch"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func openNativeBuildProjectionTestDB(t *testing.T, dir string) (*DB, *registeredLeafPageLog) {

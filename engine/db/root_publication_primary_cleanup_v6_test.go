@@ -2,16 +2,16 @@ package db
 
 import (
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/primaryarena"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Observe the SAME original producer, then consume its real root edge. This

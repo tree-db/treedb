@@ -9,10 +9,10 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func cowLeafCacheFixture(t *testing.T, entries int, compressed bool) (*DB, *backenddb.DB, []byte) {

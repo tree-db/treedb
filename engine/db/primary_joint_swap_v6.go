@@ -12,12 +12,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/lockfile"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 const primaryNewFileName = primaryIndexFileName + ".new"

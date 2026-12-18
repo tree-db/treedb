@@ -12,13 +12,13 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	publiciterator "treedb.dev/engine/iterator"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/merging"
 	"treedb.dev/internal/mvcckey"
-	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
 )

@@ -8,9 +8,9 @@ import (
 	"math/bits"
 	"testing"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 )
 
 func TestAllowsCompactLeafPayload_RequiresLeafVLogNamespace(t *testing.T) {

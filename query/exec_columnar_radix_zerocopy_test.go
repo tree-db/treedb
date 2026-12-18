@@ -363,16 +363,16 @@ func TestRadixPartTable_PreSizeFromRowCountAndTotalBytes(t *testing.T) {
 	// Build a packed chunk for Int64Int64String + COUNT(*) with 2,500 unique
 	// keys and 64-byte strings (total string payload = 160,000 bytes).
 	plan := &radixGroupByPlan{
-		shape:            radixShapeInt64Int64String,
-		numIntKeys:       2,
-		hasStrKey:        true,
-		countStarOnly:    true,
-		packHashMask:     true,
-		keyOffset:        8,
-		fixedBytes:       28,
-		preAggFixedBytes: 36,
+		shape:               radixShapeInt64Int64String,
+		numIntKeys:          2,
+		hasStrKey:           true,
+		countStarOnly:       true,
+		packHashMask:        true,
+		keyOffset:           8,
+		fixedBytes:          28,
+		preAggFixedBytes:    36,
 		supportsLocalPreAgg: true,
-		preAggBit:        8,
+		preAggBit:           8,
 	}
 
 	const numRows = 2500

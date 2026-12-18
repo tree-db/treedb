@@ -15,10 +15,10 @@ import (
 	"testing/synctest"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // These tests materialize only modeled stable bytes/names. Unlike the separate

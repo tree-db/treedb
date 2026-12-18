@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/tree"
 	"io"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/tree"
 )
 
 // The ordinary route keeps the unchanged default outer-leaf profile. Pointer

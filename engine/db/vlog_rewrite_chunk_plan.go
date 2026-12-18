@@ -8,11 +8,11 @@ import (
 	"sort"
 	"time"
 
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const defaultValueLogRewriteChunkBytes = 16 << 20

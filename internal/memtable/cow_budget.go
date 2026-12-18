@@ -3,10 +3,10 @@ package memtable
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"math"
 	"sync"
 	"sync/atomic"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

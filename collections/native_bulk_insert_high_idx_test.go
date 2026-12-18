@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 )
 
 func buildHighIdxDefinitions(numIndexes int, includeUnique bool) []IndexDefinition {

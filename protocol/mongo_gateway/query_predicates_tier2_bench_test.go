@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func BenchmarkMongoGatewayTier2Predicates(b *testing.B) {

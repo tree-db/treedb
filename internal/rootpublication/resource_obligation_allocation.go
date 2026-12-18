@@ -2,10 +2,10 @@ package rootpublication
 
 import (
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"iter"
 	"slices"
 	"strings"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

@@ -13,11 +13,11 @@ import (
 	"slices"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestOrdinaryLeafPublicationAfterUnreachableGenerationGC(t *testing.T) {

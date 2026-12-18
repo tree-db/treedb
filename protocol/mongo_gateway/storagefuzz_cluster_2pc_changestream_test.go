@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
 	treenativewire "treedb.dev/protocol/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (

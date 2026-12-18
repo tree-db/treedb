@@ -2,10 +2,10 @@ package rootpublication
 
 import (
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"reflect"
 	"strings"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // A duplicated handle retains the same immutable diagnostic provenance. Once

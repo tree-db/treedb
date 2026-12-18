@@ -9,8 +9,8 @@ import (
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func backendRoleOptions(t *testing.T, profile treedb.Profile) treedb.Options {

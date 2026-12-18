@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestAppendOnlyDirectWriterArena_RetainsAcrossRotateCheckpointAndReuse(t *testing.T) {

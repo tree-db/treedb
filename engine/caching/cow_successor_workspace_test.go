@@ -9,10 +9,10 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCOWSuccessorBasisWorkspaceDoesNotWaitForSharedBlockDecoder(t *testing.T) {

@@ -6305,13 +6305,13 @@ type globalStrDistinctPartTracker struct {
 	hotHits      int
 	skipHot      bool
 	gen          uint64
-	partID      uint64
-	partIdx     int
-	dictLen     int
-	dictRefDone bool
-	hasDictRef  bool
-	dictRefID   uint32
-	dictOffPtr  *uint32
+	partID       uint64
+	partIdx      int
+	dictLen      int
+	dictRefDone  bool
+	hasDictRef   bool
+	dictRefID    uint32
+	dictOffPtr   *uint32
 }
 
 // tryExecColumnarGlobalStringCountDistinct executes unfiltered or fast-filtered
@@ -6418,12 +6418,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		workerNewCodes      = make([][]uint32, workers)
 		workerNewCodesMem   = make([]int64, workers)
 		workerPartTrack     = make([]globalStrDistinctPartTracker, workers)
-		workerRegSnap         = make([]globalStrDictRefView, workers)
-		workerSelRows         = make([][]int, workers)
-		workerLutScratch      = make([][]uint8, workers)
-		workerParts           = make([]*globalStrDistinctWorkerParts, workers)
-		workerCompSets        = make([]*globalStrDistinctPhase2Set, workers)
-		workerRefCompSets     = make([]*globalStrDictRefSet, workers)
+		workerRegSnap       = make([]globalStrDictRefView, workers)
+		workerSelRows       = make([][]int, workers)
+		workerLutScratch    = make([][]uint8, workers)
+		workerParts         = make([]*globalStrDistinctWorkerParts, workers)
+		workerCompSets      = make([]*globalStrDistinctPhase2Set, workers)
+		workerRefCompSets   = make([]*globalStrDictRefSet, workers)
 	)
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {

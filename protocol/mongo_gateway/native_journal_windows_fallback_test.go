@@ -6,9 +6,9 @@ import (
 	"context"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Windows does not use fixed preallocated command WAL segments, so the shared

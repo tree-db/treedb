@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/engine/page"
 )
 
 // Hold only the first actual file fence. Cleanup always releases and joins it,

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestSQLDocumentEngineDeclaredColumnsPositionalInsertAlterAndReopen(t *testing.T) {

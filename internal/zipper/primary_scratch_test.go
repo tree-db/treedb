@@ -4,9 +4,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/primaryarena"
-	"treedb.dev/engine/page"
 )
 
 func TestPrimaryScratchRefusalAndExactAliasRefund(t *testing.T) {

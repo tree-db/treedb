@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func newTier2ScanBenchServer(tb testing.TB, totalDocs int, createAgeIndex bool) *Server {

@@ -6,8 +6,8 @@ import (
 	"fmt"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 // validateCOWCanonicalEntries runs inside the backend's borrowed pre-frame

@@ -4,11 +4,11 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestPrimaryNamespaceFailedCloseKeepsExactRegistryCustody(t *testing.T) {

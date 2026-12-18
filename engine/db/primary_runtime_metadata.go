@@ -2,12 +2,12 @@ package db
 
 import (
 	"errors"
+	"math"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"math"
 	"unsafe"
 )
 

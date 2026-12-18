@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"treedb.dev/internal/crc"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/internal/crc"
 )
 
 const (

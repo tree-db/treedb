@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestStandaloneServerOfficialGoDriverBSONSetBinaryUpsert(t *testing.T) {

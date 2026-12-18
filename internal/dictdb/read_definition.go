@@ -9,12 +9,12 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 var ErrReadDefinitionCapacity = errors.New("dictdb: bounded read definition capacity exhausted")

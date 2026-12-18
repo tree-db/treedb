@@ -8,11 +8,11 @@ import (
 	"sync"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Isolate the buffered conflict boundary from the combiner's later successful

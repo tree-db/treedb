@@ -3,9 +3,9 @@ package db
 import (
 	"bytes"
 	"fmt"
+	"testing"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/primaryarena"
-	"testing"
 )
 
 func TestPrimaryPromotionSharesImmutableLogicalRootV6(t *testing.T) {

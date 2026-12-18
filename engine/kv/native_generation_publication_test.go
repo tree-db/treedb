@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Reach the real generation watermark with acknowledged BSON commands, then

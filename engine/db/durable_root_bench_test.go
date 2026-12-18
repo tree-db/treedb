@@ -7,9 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/valuelog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,11 +15,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/valuelog"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // BenchmarkSelectDurableRootV1 is the committed matched recovery fixture for

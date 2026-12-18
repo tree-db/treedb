@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestSpanNativeApplySingleLeafParity(t *testing.T) {

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func encodeBenchWireDoc(b *testing.B, format collections.DocumentFormat, jsonText string) []byte {

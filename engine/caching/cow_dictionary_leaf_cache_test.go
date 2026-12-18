@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // This whole file uses APIs present on 6792, including the real trained leaf

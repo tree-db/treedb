@@ -8,8 +8,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/engine/batch"
 	"treedb.dev/collections"
+	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"

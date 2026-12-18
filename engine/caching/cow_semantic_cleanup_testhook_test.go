@@ -2,8 +2,8 @@ package caching
 
 import (
 	"errors"
-	backenddb "treedb.dev/engine/db"
 	"testing"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCOWSemanticCleanupForTestJoinGuards(t *testing.T) {

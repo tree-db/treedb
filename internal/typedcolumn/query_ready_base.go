@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"treedb.dev/internal/crc"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/internal/crc"
 )
 
 // Query-ready base generation images are rebuildable, non-authoritative

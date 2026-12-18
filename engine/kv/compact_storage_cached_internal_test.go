@@ -14,9 +14,9 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestCompactStorageCachedAdvancesWritersPastBackendSegments(t *testing.T) {

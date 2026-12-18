@@ -1,11 +1,11 @@
 package db
 
 import (
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // OwnedPointerProjectionIterator borrows this reader's exact tree and snapshot.

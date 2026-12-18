@@ -21,8 +21,8 @@ var publicationGuardCustodyCertificates = map[string]string{
 	"errors.joinError": "49915178189d923b36d5d74dbcd3c6122074c406a25e114f5db931c413dca2ab",
 	"fmt.wrapError":    "007335e22e8290a1a5ba1a46cdd63424ec5cfe897b6e225fd5f50b2bcdaefd7f",
 	"fmt.wrapErrors":   "a93ac802b168486e18a7bb3c9bdc93cdc604e99d80e8770dedde943cb4cb3500",
-	publicationGuardPackagePath + ".OpenRecoveryCleanupError":                        "7f34330258a024d2a559bbe938bdbf8346caaaeb00574a0a5bf6294ac0b976af",
-	publicationGuardPackagePath + ".originalDBCleanupFailure":                        "c2fb6aefceedff85b8eac1d03145413db836c3c725bd5ce886b1628248b65831",
+	publicationGuardPackagePath + ".OpenRecoveryCleanupError":    "7f34330258a024d2a559bbe938bdbf8346caaaeb00574a0a5bf6294ac0b976af",
+	publicationGuardPackagePath + ".originalDBCleanupFailure":    "c2fb6aefceedff85b8eac1d03145413db836c3c725bd5ce886b1628248b65831",
 	"treedb.dev/internal/rootpublication.originalReleaseFailure": "364f083acf6aaa3d2b037a77fa9eaf3957e7bfaee08c20ea65e5d0db25e367de",
 	"treedb.dev/internal/pager.ReadOnlyCleanupError":             "be117303546762ceee68e4a48b91c3262e6f41fa769ec966fdda57f5ba6bc1ff",
 	"treedb.dev/internal/valuelog.ManagerCleanupFailure":         "2807c91bb7219cca9792f05d7d0b7db814e86e54fd9a5908a5b8d9fbb8cd3b92",
@@ -43,15 +43,15 @@ var publicationGuardCustodyAuxiliaryFunctions = map[string]string{
 // error links, or the already bound mutex/error-header capability. These bodies
 // also undergo normal callback analysis. Writes preserve original custody.
 var publicationGuardCustodyOpaqueFields = map[string][]string{
-	publicationGuardPackagePath + ".OpenRecoveryCleanupError":                        {"proof", "generation"},
-	publicationGuardPackagePath + ".originalDBCleanupFailure":                        {"payload"},
+	publicationGuardPackagePath + ".OpenRecoveryCleanupError":    {"proof", "generation"},
+	publicationGuardPackagePath + ".originalDBCleanupFailure":    {"payload"},
 	"treedb.dev/internal/rootpublication.originalReleaseFailure": {"original"},
-	"treedb.dev/internal/pager.ReadOnlyCleanupError":                      {"pager"},
+	"treedb.dev/internal/pager.ReadOnlyCleanupError":             {"pager"},
 	"treedb.dev/internal/valuelog.ManagerCleanupFailure":         {"manager"},
 	"treedb.dev/internal/valuelog.FileCleanupFailure":            {"file"},
 }
 var publicationGuardCustodyReadObservers = map[string]string{
-	publicationGuardPackagePath + ".recoveryCleanupOwnsLockV6":                                                "dadf806e18009e52f07c55c3a9d9845503e5e8d051545d99215e20fc64ba0426",
+	publicationGuardPackagePath + ".recoveryCleanupOwnsLockV6":                            "dadf806e18009e52f07c55c3a9d9845503e5e8d051545d99215e20fc64ba0426",
 	"treedb.dev/internal/valuelog.(*ManagerCleanupFailure).OriginalCleanupPriorAvailable": "6ecaad691e41edd27f7d10de41f4853b6677accd0c9c8e9fd506f689286c506d",
 	"treedb.dev/internal/valuelog.(*ManagerCleanupFailure).OriginalCleanupPriorBinding":   "17bab6fb55bfa9d9c359e84e609ead6070e562d43d372a91aca4014486afe013",
 	"treedb.dev/internal/valuelog.(*ManagerCleanupFailure).TryLinkPriorCleanupError":      "ed2bba824e08fbdae65959bfa42c5978743c191307223ca46890fc6c4b3dbbfc",

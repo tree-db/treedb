@@ -2,11 +2,11 @@ package valuelog
 
 import (
 	"fmt"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestRetirementParentPoolV6ActualCollisionExactUnlinkAndBorrower(t *testing.T) {

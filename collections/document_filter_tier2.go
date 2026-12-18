@@ -14,8 +14,8 @@ import (
 	"sync"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/internal/jsonsimd"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/internal/jsonsimd"
 )
 
 const (

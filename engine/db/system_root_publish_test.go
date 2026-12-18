@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func mustFrozenSystemMemtable(tb testing.TB, kvs ...string) memtable.Table {

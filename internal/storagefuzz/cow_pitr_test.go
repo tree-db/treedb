@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	treedb "treedb.dev"
 	"treedb.dev/engine/caching"
 	treedbdb "treedb.dev/engine/db"
@@ -26,7 +27,6 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagefuzz"
-	"go.uber.org/goleak"
 )
 
 type cowPressureConfig struct {

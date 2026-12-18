@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"sort"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // NoRecoverableMetaError retains one stable rejection reason for each physical

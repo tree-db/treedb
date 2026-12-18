@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sync"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 type GetFunc func(pageID uint64) ([]byte, error)

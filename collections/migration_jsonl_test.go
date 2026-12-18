@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openMigrationTestDBAt(t *testing.T, dir string) *backenddb.DB {

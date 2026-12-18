@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"math"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // NoteLeafLogDirSyncPending records that a new leaf_vlog segment file was

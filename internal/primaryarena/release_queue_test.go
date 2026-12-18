@@ -1,9 +1,9 @@
 package primaryarena
 
 import (
-	"treedb.dev/internal/iterator"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/iterator"
 )
 
 func TestPrimaryArenaOwnedReleaseQueueCannotReceiveOrdinaryAssistance(t *testing.T) {

@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func TestColumnVectorIndexStateManifestRecordRoundTrip1986(t *testing.T) {

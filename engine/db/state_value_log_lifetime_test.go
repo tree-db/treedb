@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // Keep an older outer scan alive, then select a different exact current Set.

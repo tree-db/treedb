@@ -3,8 +3,8 @@ package merging
 import (
 	"bytes"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 // SingleSourceMerger filters one original source without heap arbitration.

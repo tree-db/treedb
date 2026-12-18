@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"treedb.dev/internal/rootpublication"
 	"golang.org/x/sys/windows"
+	"treedb.dev/internal/rootpublication"
 )
 
 // The native layouts and ordinary rename fallback mirror Go's

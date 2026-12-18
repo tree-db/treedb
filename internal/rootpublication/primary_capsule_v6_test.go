@@ -2,11 +2,11 @@ package rootpublication
 
 import (
 	"crypto/sha256"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/primaryarena"
 )
 
 func capsuleFixtureV6(t *testing.T, seq uint64) (DurablePrimaryRootRecordV5, []byte) {

@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCOWOrderedIteratorReusesVerifiedLeafCache(t *testing.T) {

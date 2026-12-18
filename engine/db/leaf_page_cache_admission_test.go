@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestSnapshotAdmitVerifiedCachedLeafPageColdOwnership(t *testing.T) {

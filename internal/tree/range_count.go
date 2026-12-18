@@ -5,8 +5,8 @@ import (
 	"errors"
 	"sync"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // ErrRangeCountScanLimitExceeded is returned by CountRange and

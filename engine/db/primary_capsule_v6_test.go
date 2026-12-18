@@ -5,15 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/tree"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 )
 
 func TestPrimaryCapsuleOrdinaryAuthorityAndExactFallbackV6(t *testing.T) {

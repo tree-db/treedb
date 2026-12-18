@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 )
 

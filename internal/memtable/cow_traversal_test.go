@@ -3,14 +3,14 @@ package memtable
 import (
 	"errors"
 	"fmt"
-	btree "treedb.dev/internal/cowbtree"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"treedb.dev/engine/page"
+	btree "treedb.dev/internal/cowbtree"
+	"treedb.dev/internal/node"
 )
 
 func traversalRequest(t *testing.T, c *COWTraversal, op COWTraversalOperation, key string) (COWRecord, bool) {

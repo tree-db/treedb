@@ -475,7 +475,6 @@ func TestScalarU8CalibrationJSONMetadataRoundTrip2842(t *testing.T) {
 	}
 }
 
-
 func TestSearchVectorIndexQuantizedOnlyAndRerankSupported1926(t *testing.T) {
 	rows := []columnGraphRebuildInputRowV2A{
 		{id: "doc-a", vector: []float32{1, 0, 0}},

@@ -1,13 +1,13 @@
 package rootpublication
 
 import (
+	"os"
+	"path/filepath"
+	"testing"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
-	"os"
-	"path/filepath"
-	"testing"
 )
 
 type containingUnlockBudget struct {

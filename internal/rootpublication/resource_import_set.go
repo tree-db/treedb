@@ -3,10 +3,10 @@ package rootpublication
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"math"
 	"slices"
 	"strings"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/workstats"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Exercise the registered startup replay executor with a real persisted schema

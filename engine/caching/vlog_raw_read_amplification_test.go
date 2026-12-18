@@ -8,8 +8,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // Exercise the two production raw planners, rather than only their K chooser.

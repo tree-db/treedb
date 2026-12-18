@@ -1,8 +1,8 @@
 package zipper
 
 import (
-	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
 )
 
 // unchangedPrimaryBaseEvidence is produced only by a successful sealed PRIMARY

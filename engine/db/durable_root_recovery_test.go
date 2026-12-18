@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestOpenDurableRootRecoveryDoesNotScanUnrelatedValueLogSegments(t *testing.T) {

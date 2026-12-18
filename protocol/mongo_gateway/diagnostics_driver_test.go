@@ -5,11 +5,11 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 // This uses the same RunCommand BSON envelopes issued by Compass' server-status

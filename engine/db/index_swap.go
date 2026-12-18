@@ -2,10 +2,10 @@ package db
 
 import (
 	"fmt"
-	"treedb.dev/internal/stableio"
 	"os"
 	"path/filepath"
 	"runtime"
+	"treedb.dev/internal/stableio"
 
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"

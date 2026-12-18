@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openUpdateManyIndexedTestServer(tb testing.TB, standaloneCOW bool, profile treedb.Profile) *Server {

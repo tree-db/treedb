@@ -19,8 +19,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	mongogateway "treedb.dev/protocol/mongo_gateway"
 	"treedb.dev/internal/ycsbevidence"
+	mongogateway "treedb.dev/protocol/mongo_gateway"
 )
 
 const defaultDataDir = "/tmp/treedb-mongo-gateway"

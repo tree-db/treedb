@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 )
 
 func TestNativeBSONSetCoalescerConcurrencyDuplicateKeysErrorIsolationAndReopen(t *testing.T) {

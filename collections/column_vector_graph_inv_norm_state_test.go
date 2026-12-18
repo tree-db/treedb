@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/engine/page"
 )
 
 func TestColumnGraphRebuildPublishesInvNormState1992(t *testing.T) {

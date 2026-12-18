@@ -4,8 +4,8 @@ import (
 	"sort"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestCollectionUpdateBatchBSONDoubleSameEffectiveSkipsSecondaryRoot(t *testing.T) {

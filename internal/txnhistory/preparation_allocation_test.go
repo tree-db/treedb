@@ -2,8 +2,8 @@ package txnhistory
 
 import (
 	"bytes"
-	"treedb.dev/engine/batch"
 	"testing"
+	"treedb.dev/engine/batch"
 )
 
 func TestPreparationAllocationSizesMatchCanonicalArenaPolicy(t *testing.T) {

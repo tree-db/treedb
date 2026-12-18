@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/commitlog"
 	"strings"
 	"testing"
+	"treedb.dev/internal/commitlog"
 )
 
 func prepareOriginManifestForTestV1() VectorPartitionManifestV1 {

@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (

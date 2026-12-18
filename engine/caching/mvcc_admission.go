@@ -1,8 +1,8 @@
 package caching
 
 import (
-	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/mvccadmission"
 )
 
 type mvccInputCutProvider interface {

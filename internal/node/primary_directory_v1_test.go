@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
 )
 
 func primaryTestOperand(id uint64, key, value []byte, revision page.EntryRevision, tombstone bool) (PrimaryOperand, []byte) {

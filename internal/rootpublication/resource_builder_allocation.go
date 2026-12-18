@@ -1,8 +1,8 @@
 package rootpublication
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"strings"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

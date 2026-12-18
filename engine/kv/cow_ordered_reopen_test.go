@@ -11,13 +11,13 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	"treedb.dev/engine/mvcc"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/mvcckey"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
-	"treedb.dev/engine/mvcc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func cowOrderedDurabilityOptions(profile treedb.Profile, dir string) treedb.Options {

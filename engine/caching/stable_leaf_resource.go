@@ -3,13 +3,13 @@ package caching
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"path/filepath"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type stableValueWriter interface {

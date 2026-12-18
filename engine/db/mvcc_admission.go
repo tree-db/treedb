@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/mvccadmission"
 )
 
 // NewMVCCAdmission binds one individual Store to this exact DB incarnation.

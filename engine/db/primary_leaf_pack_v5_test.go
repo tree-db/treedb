@@ -3,9 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/primaryarena"
 )
 
 func TestPrimaryLeafPackRetainsComponentsSnapshotAndReopens(t *testing.T) {

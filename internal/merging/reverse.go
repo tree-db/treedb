@@ -5,8 +5,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 var (

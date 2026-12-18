@@ -20,12 +20,12 @@ import (
 
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/storagefuzz"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type truncCodecSpec struct {

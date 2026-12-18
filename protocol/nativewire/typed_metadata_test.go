@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 const typedMetadataUpdateGolden = `{"expected_generation":7,"ids":["a","missing"],"index":"docs","set":{"meta.acl":"new","meta.rank":2},"unset":["meta.old"]}`

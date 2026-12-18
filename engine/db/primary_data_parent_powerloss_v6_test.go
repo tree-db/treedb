@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
-	"treedb.dev/engine/page"
 )
 
 // Legal selective writeback before the capsule fence may expose either parent

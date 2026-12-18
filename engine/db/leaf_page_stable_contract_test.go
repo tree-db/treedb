@@ -6,8 +6,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 type stableContractTestLeafLog struct {

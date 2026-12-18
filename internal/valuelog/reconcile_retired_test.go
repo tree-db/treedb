@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestManagerReconcileRetiredSegments(t *testing.T) {

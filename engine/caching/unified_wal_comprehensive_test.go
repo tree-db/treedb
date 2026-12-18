@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // TestUnifiedWAL_ValueLogFlow verifies that large values land in the value log

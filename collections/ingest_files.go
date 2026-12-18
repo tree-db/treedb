@@ -77,7 +77,7 @@ var (
 // Workers only call blocking acquire when holding 0 unflushed bytes (flushing
 // early if tryAcquire fails on a non-empty batch), guaranteeing deadlock freedom.
 type ingestByteBudget struct {
-	mu    sync.Mutex
+	mu        sync.Mutex
 	cond      *sync.Cond
 	limit     int64
 	used      int64
@@ -1531,28 +1531,28 @@ type ingestWorkerState struct {
 	rowsSkipped            *atomic.Int64
 
 	// Accumulated batch across file boundaries.
-	ids                  [][]byte
-	docs                 [][]byte
-	rows                 [][]RowValue
-	rowDirectEnc         rowSchemaDirectEncoder
-	rowDirectBytes       int64
-	batchBytes           int64
-	batchTrustedJSON     bool
-	batchHasDeclared     bool
-	batchAllDeclared      bool
-	batchOmittedDocs      bool
-	batchUseCompactBucket bool
-	batchDeclaredSchema   uint64
-	batchDeclaredCfg      ColumnStoreConfig
-	batchDeclaredRows     []columnDeclaredRow
-	batchDeclaredSlabs    [][]columnDeclaredValue
-	batchDeclaredSlabCur  []columnDeclaredValue
-	batchDeclaredSlabOff  int
+	ids                      [][]byte
+	docs                     [][]byte
+	rows                     [][]RowValue
+	rowDirectEnc             rowSchemaDirectEncoder
+	rowDirectBytes           int64
+	batchBytes               int64
+	batchTrustedJSON         bool
+	batchHasDeclared         bool
+	batchAllDeclared         bool
+	batchOmittedDocs         bool
+	batchUseCompactBucket    bool
+	batchDeclaredSchema      uint64
+	batchDeclaredCfg         ColumnStoreConfig
+	batchDeclaredRows        []columnDeclaredRow
+	batchDeclaredSlabs       [][]columnDeclaredValue
+	batchDeclaredSlabCur     []columnDeclaredValue
+	batchDeclaredSlabOff     int
 	batchCompactBucket       *compactSortBucket
 	batchCompactBucketSchema uint64
 	batchCompactPresorted    bool
-	compactBatchScratch   compactBucketBatchScratch
-	declaredInterner      *columnDeclaredStringInterner
+	compactBatchScratch      compactBucketBatchScratch
+	declaredInterner         *columnDeclaredStringInterner
 
 	// Contiguous per-batch arenas & reusable line-parsing scratch.
 	idArena        []byte

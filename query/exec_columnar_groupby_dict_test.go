@@ -3,10 +3,10 @@ package query
 import (
 	"context"
 	"fmt"
-	treedb "treedb.dev"
 	"math"
 	"math/big"
 	"testing"
+	treedb "treedb.dev"
 
 	"treedb.dev/collections"
 )

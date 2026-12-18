@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 
-	"treedb.dev/internal/leafrefscan"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // The first exact raw census covers only the ordinary DATA user-tree role.

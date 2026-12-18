@@ -2,13 +2,13 @@ package db
 
 import (
 	"errors"
+	"slices"
+	"sync"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"slices"
-	"sync"
 	"unsafe"
 )
 

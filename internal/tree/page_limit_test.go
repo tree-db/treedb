@@ -1,11 +1,11 @@
 package tree
 
 import (
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 )
 
 func TestTreePageLimitResetClearsSelectedExtent(t *testing.T) {

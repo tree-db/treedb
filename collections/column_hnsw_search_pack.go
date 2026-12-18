@@ -11,8 +11,8 @@ import (
 	"math"
 	"slices"
 
-	"treedb.dev/internal/crc"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
 )
 
 // hnsw_search_pack_v1 is the durable, vector-index-owned serving artifact for

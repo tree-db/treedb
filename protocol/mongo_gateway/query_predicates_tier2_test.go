@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func TestTier2RegexPrefixExtractionAndCache(t *testing.T) {

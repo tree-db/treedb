@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 // This is borrowed evidence on an already completed durable descriptor, not a

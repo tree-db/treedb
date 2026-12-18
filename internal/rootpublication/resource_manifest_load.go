@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/retainedalloc"
 	"math"
 	"slices"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

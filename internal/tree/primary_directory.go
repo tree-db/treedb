@@ -1,8 +1,8 @@
 package tree
 
 import (
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // selectPrimaryOperand interprets the complete top-level operand. It never

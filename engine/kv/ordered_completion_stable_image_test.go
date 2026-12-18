@@ -16,10 +16,10 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/engine/mvcc"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
-	"treedb.dev/engine/mvcc"
 )
 
 // Run the potentially deadlocking old-head reproduction in a bounded child.

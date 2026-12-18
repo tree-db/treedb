@@ -3,12 +3,12 @@ package primaryarena
 import (
 	"crypto/sha256"
 	"fmt"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 )
 
 func testClaim(t *testing.T, a *Arena, class Class) Ref {

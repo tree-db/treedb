@@ -3,8 +3,8 @@ package mongogateway
 import (
 	"testing"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 var benchmarkMongoMutationDocumentSink wire.Document

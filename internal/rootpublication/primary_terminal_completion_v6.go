@@ -1,8 +1,8 @@
 package rootpublication
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // This fixed node is born/admitted with the original constructor. It holds

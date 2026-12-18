@@ -1,10 +1,10 @@
 package db
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"testing"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 
 	"treedb.dev/internal/rootpublication"
 )

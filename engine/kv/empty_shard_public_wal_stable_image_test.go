@@ -13,9 +13,9 @@ import (
 	"github.com/cespare/xxhash/v2"
 	treedb "treedb.dev"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
-	"treedb.dev/internal/node"
 )
 
 // This exercises the real public external-command-WAL owner with the non-COW

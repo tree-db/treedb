@@ -9,11 +9,11 @@ import (
 )
 
 const (
-	groupTableInitialCap           = 64
-	groupTableDefaultPreSizeCap    = 256
-	groupTableLoadNum              = 7
-	groupTableLoadDen              = 10
-	maxPooledArenaGroupTableBytes  = 8 << 20
+	groupTableInitialCap          = 64
+	groupTableDefaultPreSizeCap   = 256
+	groupTableLoadNum             = 7
+	groupTableLoadDen             = 10
+	maxPooledArenaGroupTableBytes = 8 << 20
 )
 
 type arenaGroupTableBufs struct {

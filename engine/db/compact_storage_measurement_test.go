@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func TestCompactStorageM0FixtureCatalogHasStableRequiredFields(t *testing.T) {
@@ -340,8 +340,6 @@ func TestCompactStorageM0RestoreWithCleanupRunsExactlyOnce(t *testing.T) {
 	restore := installCompactStorageM0Recorder(newCompactStorageM0StableRecorder(nil), nil)
 	restore()
 }
-
-
 
 func TestWaitForCompactStorageM0ForegroundAttemptPrioritizesObservedBoundary(t *testing.T) {
 	attempted := make(chan struct{})

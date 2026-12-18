@@ -7,9 +7,9 @@ import (
 	"sort"
 	"unsafe"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/tree"
 )
 

@@ -10,11 +10,11 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/commitlog"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestVacuumIndexOffline_PreservesDataAndShrinksFile(t *testing.T) {

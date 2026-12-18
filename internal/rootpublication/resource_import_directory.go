@@ -2,9 +2,9 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"slices"
 	"strings"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

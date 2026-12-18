@@ -10,13 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 )
 

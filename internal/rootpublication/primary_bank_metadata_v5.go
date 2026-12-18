@@ -6,9 +6,9 @@ import (
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/primaryarena"
 )
 
 // PrimaryBankMetadataEdgesV5 is the actual format decoder used for publication

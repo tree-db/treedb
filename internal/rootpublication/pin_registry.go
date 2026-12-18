@@ -3,10 +3,10 @@ package rootpublication
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"strings"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

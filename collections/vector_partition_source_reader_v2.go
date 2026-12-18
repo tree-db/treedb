@@ -10,9 +10,9 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/sourcepartition"
 	"treedb.dev/internal/vectorpartition"
-	"treedb.dev/internal/node"
 )
 
 // VectorPartitionSourceReaderV2 pins immutable source records in an existing

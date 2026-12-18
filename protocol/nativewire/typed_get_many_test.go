@@ -10,8 +10,8 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 func typedGetManyFixture(t testing.TB) (*Server, []iwire.Section) {

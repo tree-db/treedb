@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/commandwalapply"
-	"treedb.dev/internal/commitlog"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commandwalapply"
+	"treedb.dev/internal/commitlog"
 )
 
 // This is local WAL replay evidence only. The real-peer test owns actual FSM

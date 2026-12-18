@@ -9,12 +9,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	treenativewire "treedb.dev/protocol/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type bareClusterSubmitterOnly struct{}

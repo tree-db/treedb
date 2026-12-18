@@ -15,10 +15,10 @@ import (
 
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 func mainIndexPath(rootDir string) string {

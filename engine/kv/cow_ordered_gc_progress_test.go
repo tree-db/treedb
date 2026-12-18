@@ -11,11 +11,11 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/mvcckey"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/mvcc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/mvcckey"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // Exercise physical retirement, not merely reads surviving a no-op GC. The old

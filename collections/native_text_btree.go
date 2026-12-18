@@ -4,9 +4,9 @@ import (
 	"sync"
 	"unsafe"
 
-	"treedb.dev/internal/memtable"
-	"treedb.dev/engine/page"
 	"github.com/tidwall/btree"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 )
 
 // Layout mirrors are guarded against the actual dependency in the focused

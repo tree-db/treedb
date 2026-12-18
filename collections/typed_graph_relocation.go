@@ -4,8 +4,8 @@ import (
 	"maps"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Relocation joins existing admission only at the committed index cutover. Busy

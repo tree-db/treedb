@@ -3,12 +3,12 @@ package mvcc_test
 import (
 	"bytes"
 	"fmt"
-	treedb "treedb.dev"
-	"treedb.dev/internal/mvcckey"
-	mvcc "treedb.dev/engine/mvcc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"testing"
+	treedb "treedb.dev"
+	mvcc "treedb.dev/engine/mvcc"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/mvcckey"
+	"treedb.dev/internal/node"
 )
 
 // Inspect only the pager of this already captured snapshot. External leaf refs

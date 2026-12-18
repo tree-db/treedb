@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"sort"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // compoundIndexPlan is the bounded, standalone-only bridge from Mongo's

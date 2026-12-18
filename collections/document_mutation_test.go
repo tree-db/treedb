@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	treedb "treedb.dev"
+	backenddb "treedb.dev/engine/db"
 )
 
 func openTestCollectionManagerForTier1(t testing.TB, native bool) (*CollectionManager, func()) {

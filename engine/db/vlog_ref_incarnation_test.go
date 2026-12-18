@@ -4,14 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"treedb.dev/internal/crc"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	"maps"
 	"os"
 	"sync"
 	"testing"
 	"time"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
+	"treedb.dev/internal/rootpublication"
 )
 
 // A same-sequence cache from a different real physical index pair must miss.

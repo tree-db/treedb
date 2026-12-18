@@ -10,10 +10,10 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 const maintenanceTestCollectionRootKey = "collections/root/users/primary"

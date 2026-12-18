@@ -3,9 +3,9 @@ package node
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func TestLeafBuilderWorkSharesEncoderAndRefusesBeforeEffects(t *testing.T) {

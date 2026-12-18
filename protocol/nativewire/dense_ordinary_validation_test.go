@@ -5,8 +5,8 @@ import (
 	"net"
 	"testing"
 
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestDenseVectorSearchOrdinaryClientValidation(t *testing.T) {

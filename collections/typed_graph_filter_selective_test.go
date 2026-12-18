@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/workstats"
 )
 
 func TestTypedGraphPreparedFilterSelectiveAND(t *testing.T) {

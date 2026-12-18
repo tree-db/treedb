@@ -1,8 +1,8 @@
 package kv
 
 import (
-	"treedb.dev/collections"
 	"testing"
+	"treedb.dev/collections"
 )
 
 func TestNativeExistingCollectionCatalogIdentity(t *testing.T) {

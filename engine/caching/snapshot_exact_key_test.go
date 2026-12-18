@@ -9,11 +9,11 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/merging"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/engine/page"
 )
 
 func TestSnapshotExactVersionSourcesFallbackAndPrecedence(t *testing.T) {

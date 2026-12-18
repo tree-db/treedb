@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/internal/mvcckey"
 	mvcc "treedb.dev/engine/mvcc"
+	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
 )
 

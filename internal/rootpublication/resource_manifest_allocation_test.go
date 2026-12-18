@@ -3,9 +3,9 @@ package rootpublication
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"sync"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestOwnedManifestKeepsEncodedMetadataAfterEntryRelease(t *testing.T) {

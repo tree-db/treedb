@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openUpdateCoalescerBenchServer(tb testing.TB, dir string, profile treedb.Profile, docCount int) (*StandaloneServer, string) {

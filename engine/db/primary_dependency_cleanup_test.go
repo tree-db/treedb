@@ -3,10 +3,10 @@ package db
 import (
 	"errors"
 
+	"testing"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"testing"
 	"unsafe"
 )
 

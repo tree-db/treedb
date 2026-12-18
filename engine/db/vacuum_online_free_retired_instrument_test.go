@@ -8,8 +8,8 @@ import (
 	"slices"
 	"testing"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/pager"
 )
 

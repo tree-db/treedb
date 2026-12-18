@@ -12,8 +12,8 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/mvcckey"
 	"treedb.dev/engine/mvcc"
+	"treedb.dev/internal/mvcckey"
 )
 
 // TestPublicHistoryVacuumAndSubsequentFlush keeps the failed durable mixed

@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"treedb.dev/internal/durabilitycut"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/durabilitycut"
 )
 
 // Exercise the same final-row unique rejection with and without an external

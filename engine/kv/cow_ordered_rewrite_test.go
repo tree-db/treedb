@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/mvcc"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Equivalent physical maintenance may replace current pointers, but a held

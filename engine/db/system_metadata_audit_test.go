@@ -11,9 +11,9 @@ import (
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
+	templ "treedb.dev/internal/template"
 	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/valuelog"
-	templ "treedb.dev/internal/template"
 )
 
 func buildTestZstdDict(t *testing.T, seed string, id uint32) []byte {

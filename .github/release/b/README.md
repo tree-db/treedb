@@ -15,7 +15,7 @@ coverage job also checks the nested generator module separately, pure-Go
 short tests and vet, cross builds and formatting of all tracked Go files.
 A formatting difference blocks qualification. Fix it on a reviewed branch.
 
-Use `gh run download RUN -n part-windows-0` for example to inspect a shard's
+Use `gh run download RUN -n part-1-windows-0` on attempt 1 to inspect a shard's
 combined Go output and JSON summary. Failed shards retain logs even when
 there is no successful summary. After 14 days rerun to collect diagnostics.
 Run `python3 -m unittest discover -s .github/release/b` from the repository

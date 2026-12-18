@@ -42,7 +42,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: part-${{ matrix.platform }}-${{ matrix.shard }}
+          name: part-${{ github.run_attempt }}-${{ matrix.platform }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/parts/
           if-no-files-found: error
           retention-days: 14
@@ -73,7 +73,7 @@ jobs:
       - run: python -m unittest discover -s .github/release/b
       - uses: actions/download-artifact@v4
         with:
-          pattern: part-${{ matrix.platform }}-*
+          pattern: part-${{ github.run_attempt }}-${{ matrix.platform }}-*
           merge-multiple: true
           path: ${{ runner.temp }}/parts
       - run: python .github/release/b/sweep.py ${{ matrix.platform }}
@@ -90,5 +90,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: full-sweep-${{ matrix.platform }}
+          overwrite: true
           path: out/
           if-no-files-found: error

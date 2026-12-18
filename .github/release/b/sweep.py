@@ -20,10 +20,16 @@ def split(names, count):
     return [names[i::count] for i in range(count)]
 
 
+def identity():
+    return [os.getenv(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA")]
+
+
 def validate(names, parts, platform):
     counts = {}
     passed = set()
     for planned, report in zip(split(names, len(parts)), parts, strict=True):
+        if report.get("identity") != identity():
+            raise ValueError("stale shard")
         if set(planned) != set(report["packages"]):
             raise ValueError("shard assignment mismatch")
         if any(type(n) is not int or n < 0 for n in report["packages"].values()):
@@ -89,7 +95,7 @@ def observe(names, output):
             raise ValueError("failed or missing package results")
     output.write_text(
         json.dumps(
-            {"packages": counts, "passed": sorted(passed), "skipped": sorted(skipped)}
+            {"identity": identity(), "packages": counts, "passed": sorted(passed), "skipped": sorted(skipped)}
         )
     )
 

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sweep import ROLLUPS, observe, split, validate
+from sweep import ROLLUPS, identity, observe, split, validate
 
 
 class Sweep(unittest.TestCase):
@@ -15,6 +15,7 @@ class Sweep(unittest.TestCase):
         ]
         self.parts = [
             {
+                "identity": identity(),
                 "packages": {p: 2 for p in part},
                 "passed": list(ROLLUPS) if self.names[-1] in part else [],
             }
@@ -74,3 +75,8 @@ class Sweep(unittest.TestCase):
             self.assertFalse(out.exists())
             self.assertEqual(out.with_suffix(".log").read_text(),
                              "file.go:3: undefined [build failed]")
+
+    def test_stale_attempt(self):
+        self.parts[0]["identity"] = ["replay", "0", "other"]
+        with self.assertRaisesRegex(ValueError, "stale shard"):
+            validate(self.names, self.parts, "linux")

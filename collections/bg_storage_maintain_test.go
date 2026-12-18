@@ -4050,3 +4050,170 @@ func TestBgStorageMaintain_MultiCollectionContendedRewritesRespectPassBudget(t *
 		t.Fatalf("expected deferred cols[1] to be rewritten on pass 2 while cols[0] stays locked, got %+v", dry1.Plan.Segments)
 	}
 }
+
+func TestBgStorageMaintain_PlanHintsDoNotStarveDirtyCollectionWhenLastLocked(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	colA := createBgMaintainColumnAssetCollection(t, mgr, "aa_dirty")
+	colB := createBgMaintainColumnAssetCollection(t, mgr, "zz_locked_dirty")
+	seedReclaimableColumnAssetSegments(t, colA)
+	seedReclaimableColumnAssetSegments(t, colB)
+
+	// Start the execution cursor on zz_locked_dirty (index 1) and hold its
+	// mutation lock so every attempt on zz_locked_dirty hits its local
+	// per-collection deadline while full planning runs before each tick.
+	mgr.autoMaintainColumnAssetGCCursor.Store(1)
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(int64(150 * time.Millisecond))
+
+	unlockB := colB.lockMutation()
+	var unlockOnce sync.Once
+	releaseB := func() { unlockOnce.Do(unlockB.Unlock) }
+	defer releaseB()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseB()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Simulate consecutive autonomous plan+execute cycles: planning must NOT
+	// overwrite the GC hint with zz_locked_dirty and starve aa_dirty.
+	reclaimedA := false
+	for pass := 1; pass <= 3; pass++ {
+		plan, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+		if err != nil {
+			t.Fatalf("pass %d PlanStorageMaintenanceCoordinatorHooks: %v", pass, err)
+		}
+		if !plan.StructuralDebt {
+			t.Fatalf("pass %d expected StructuralDebt=true while dirty collections remain, got %+v", pass, plan)
+		}
+		_, runErr := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+		if runErr != nil && !errors.Is(runErr, errStorageMaintenanceBudgetYield) {
+			t.Fatalf("pass %d RunStorageMaintenanceCoordinatorHooks: %v", pass, runErr)
+		}
+		dryA, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("pass %d colA dry-run: %v", pass, err)
+		}
+		if dryA.SegmentsEligible == 0 {
+			reclaimedA = true
+			break
+		}
+	}
+	if !reclaimedA {
+		t.Fatal("expected aa_dirty to be reclaimed across repeated plan+execute passes while zz_locked_dirty remains locked")
+	}
+}
+
+func TestBgStorageMaintain_FullyContendedDeferredRewritesConvergeToBackoff(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(80 * time.Millisecond))
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(int64(60 * time.Millisecond))
+
+	cols := make([]*Collection, 2)
+	for i := range cols {
+		name := fmt.Sprintf("rw_bk_%02d", i)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: name,
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:         true,
+					RetainedPayload: ColumnRetainedPayloadNonColumn,
+					Columns: []ColumnStoreColumn{
+						{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+						{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection(%s): %v", name, err)
+		}
+		if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+			t.Fatalf("Insert(%s): %v", name, err)
+		}
+		writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+		cols[i] = col
+	}
+
+	unlocks := make([]func(), len(cols))
+	for i, col := range cols {
+		u := col.lockMutation()
+		var once sync.Once
+		unlocks[i] = func() { once.Do(u.Unlock) }
+	}
+	releaseAll := func() {
+		for _, fn := range unlocks {
+			fn()
+		}
+	}
+	defer releaseAll()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseAll()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Pass 1 (1 of 2 contended rewrites): yields on pass budget so pass 2 can
+	// attempt the second rewrite collection without premature backoff.
+	acted1, err1 := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if acted1 || !errors.Is(err1, errStorageMaintenanceBudgetYield) {
+		t.Fatalf("pass 1 expected (false, errStorageMaintenanceBudgetYield), got (%v, %v)", acted1, err1)
+	}
+
+	// Pass 2 (2 of 2 contended rewrites): completes the full unsuccessful
+	// rotation and returns (false, nil) so the autonomous worker engages backoff
+	// instead of looping indefinitely on budget yields.
+	acted2, err2 := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if acted2 || err2 != nil {
+		t.Fatalf("pass 2 expected (false, nil) to engage worker backoff after full contended rotation, got (%v, %v)", acted2, err2)
+	}
+}

@@ -930,7 +930,7 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 					// after the collection deadline has already elapsed.
 					applyTypedStoragePlanStats(&plan, tsStats)
 					if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 {
-						m.setAutoMaintainColumnAssetGCHint(meta.Name)
+						m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
 					}
 					planTimedOut = true
 					plan.HasHiddenPinnedDebt = true
@@ -949,7 +949,7 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			}
 			entry := applyTypedStoragePlanStats(&plan, tsStats)
 			if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 || entry.reclaimableBytes > 0 {
-				m.setAutoMaintainColumnAssetGCHint(meta.Name)
+				m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
 			}
 			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
 				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(colCtx)
@@ -1169,7 +1169,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		metas,
 		gcPassStart,
 		gcPassBudget,
-		defaultAutoMaintainColumnAssetGCMaxDuration,
+		m.autoMaintainRewriteLockTimeout(),
 		rootpublication.StableRelativeNamespaceSupported(),
 	)
 	if gcDeleted > 0 {
@@ -1214,6 +1214,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	// stack unbounded lock waits before subsequent hooks or core maintenance.
 	rewriteLockTimeout := m.autoMaintainRewriteLockTimeout()
 	rewriteStarted := 0
+	rewriteBudgetExhausted := false
 	for _, rwCol := range rewriteCols {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -1221,9 +1222,14 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 		}
 		if rewriteStarted > 0 && gcPassBudget > 0 && time.Since(gcPassStart) >= gcPassBudget {
+			rewriteBudgetExhausted = true
 			m.setAutoMaintainColumnAssetGCHint(rwCol.Name())
-			if !didWork && m.autoMaintainColumnAssetGCNoProgress.Add(1) < uint64(len(rewriteCols)) {
-				gcYieldContinue = true
+			if !didWork {
+				if m.autoMaintainColumnAssetGCNoProgress.Add(1) < uint64(len(rewriteCols)) {
+					gcYieldContinue = true
+				} else {
+					m.autoMaintainColumnAssetGCNoProgress.Store(0)
+				}
 			}
 			break
 		}
@@ -1246,6 +1252,9 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				return didWork, rwErr
 			}
 		}
+	}
+	if len(rewriteCols) > 0 && !rewriteBudgetExhausted {
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
 	}
 	if !didWork && gcYieldContinue {
 		return false, errStorageMaintenanceBudgetYield
@@ -2031,6 +2040,14 @@ func (m *CollectionManager) setAutoMaintainColumnAssetGCHint(name string) {
 	m.autoMaintainColumnAssetGCHint.Store(&n)
 }
 
+func (m *CollectionManager) setAutoMaintainColumnAssetGCHintIfIdle(name string) {
+	if m == nil || name == "" || m.autoMaintainColumnAssetGCNoProgress.Load() > 0 {
+		return
+	}
+	n := name
+	m.autoMaintainColumnAssetGCHint.CompareAndSwap(nil, &n)
+}
+
 func (m *CollectionManager) takeAutoMaintainColumnAssetGCHint() string {
 	if m == nil {
 		return ""
@@ -2294,7 +2311,9 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 			rewriteCols = append(rewriteCols, col)
 		}
 	}
-	m.autoMaintainColumnAssetGCNoProgress.Store(0)
+	if len(rewriteCols) == 0 || deletedSegments > 0 {
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
+	}
 	return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
 }
 

@@ -290,6 +290,12 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 				records := make([]valuelog.Record, k)
 				var compactArena []byte
 				for fi := fromFrame; fi < toFrame; fi++ {
+					if c.ctx != nil {
+						if err := c.ctx.Err(); err != nil {
+							frames[fi].err = err
+							return
+						}
+					}
 					frRange := frameRanges[fi]
 					pStart := frRange.start
 					pEnd := frRange.end
@@ -369,6 +375,11 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 			}(wi, fStart, fEnd)
 		}
 		wg.Wait()
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		for fi := range frames {
 			if frames[fi].err != nil {
 				return nil, frames[fi].err
@@ -376,6 +387,11 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 		}
 		out := make([]page.ChildRef, len(emits))
 		writeSub := func(body []byte, start, count int) error {
+			if c.ctx != nil {
+				if err := c.ctx.Err(); err != nil {
+					return err
+				}
+			}
 			newPtrs, err := c.writer.appendEncodedLeafFrame(body, count)
 			if err != nil {
 				return err
@@ -424,6 +440,11 @@ func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) 
 	out := make([]page.ChildRef, len(emits))
 	pagesBuf := make([][]byte, 0, k)
 	for _, frRange := range frameRanges {
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		pagesBuf = pagesBuf[:0]
 		for i := frRange.start; i < frRange.end; i++ {
 			pagesBuf = append(pagesBuf, emits[i].rawPage)

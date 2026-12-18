@@ -60,8 +60,12 @@ return iter.Error()
 refresh leaves the current generation available. Concurrent requests can
 share a refresh, and each caller's context controls how long it waits.
 `Close` stops pending staging and waits for accepted reads and pins to drain.
+The session mutex covers generation selection, pins, and refresh state.
+Callbacks, HTTP requests, cache operations, and handle close run after it
+is released.
 
 `Stats` and `Prefetch` act on the active generation. `Clear` evicts its RAM
-entries, matching persistent blocks, and metadata archive. Other snapshots
-can share identical persistent entries, and live operations can refill
-evicted entries.
+entries, matching persistent blocks, and metadata archive. Persistent blocks
+are shared by content hash and alignment, and metadata archives are shared
+by content hash. Clearing an entry can cause a snapshot with the same
+identity to fetch it again. Live operations can also refill evicted entries.

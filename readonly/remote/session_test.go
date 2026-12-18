@@ -46,6 +46,10 @@ func sessionExport(t testing.TB, root string, value byte) *objstore.SnapshotMani
 			t.Fatal(err)
 		}
 	}
+	if err := db.SetSync([]byte{3}, []byte{value}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -69,11 +73,21 @@ func newSessionFixture(t testing.TB, gateB func(context.Context)) *sessionFixtur
 		t.Fatal(err)
 	}
 	b := sessionExport(t, root, 'B')
+	if a.MetaSHA256 == b.MetaSHA256 {
+		t.Fatal("fixture metadata must differ by generation")
+	}
 	manifestB, err := os.ReadFile(manifestPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := &sessionFixture{a: a, b: b}
+	stalePaths := make(map[string]bool)
+	for _, seg := range exclusiveSessionSegments(a, b) {
+		stalePaths["/"+seg.ObjectKey] = true
+	}
+	if len(stalePaths) == 0 {
+		t.Fatal("fixture A has no unique objects to make stale")
+	}
 	files := http.FileServer(http.Dir(root))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/"+objstore.DefaultManifestFileName {
@@ -96,13 +110,9 @@ func newSessionFixture(t testing.TB, gateB func(context.Context)) *sessionFixtur
 		}
 		if r.Header.Get("Range") != "" {
 			f.rangeCalls.Add(1)
-			if f.staleA.Load() {
-				for _, seg := range a.RemoteSegments {
-					if r.URL.Path == "/"+seg.ObjectKey {
-						w.WriteHeader(http.StatusPreconditionFailed)
-						return
-					}
-				}
+			if f.staleA.Load() && stalePaths[r.URL.Path] {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
 			}
 		}
 		files.ServeHTTP(w, r)
@@ -110,6 +120,20 @@ func newSessionFixture(t testing.TB, gateB func(context.Context)) *sessionFixtur
 	t.Cleanup(server.Close)
 	f.options = remote.Options{ManifestURL: server.URL + "/" + objstore.DefaultManifestFileName, CacheDir: t.TempDir()}
 	return f
+}
+
+func exclusiveSessionSegments(a, b *objstore.SnapshotManifest) []objstore.RemoteObjectRef {
+	other := make(map[string]bool, len(b.RemoteSegments))
+	for _, seg := range b.RemoteSegments {
+		other[seg.SHA256] = true
+	}
+	var unique []objstore.RemoteObjectRef
+	for _, seg := range a.RemoteSegments {
+		if !other[seg.SHA256] {
+			unique = append(unique, seg)
+		}
+	}
+	return unique
 }
 
 func sessionValue(db *readonly.DB, key, want byte) error {
@@ -186,6 +210,9 @@ func TestSessionPinsEntireReadAndIteratorAcrossRefresh(t *testing.T) {
 	}
 	if err := session.Read(ctx, func(db *readonly.DB) error { return sessionValue(db, 1, 'B') }); err != nil {
 		t.Fatal(err)
+	}
+	if err := sessionValue(pin.DB, 2, 'A'); err != nil {
+		t.Fatalf("refresh closed the original pin: %v", err)
 	}
 	if pin.SnapshotID != f.a.SnapshotID || !it.Valid() || !bytes.Equal(it.Value(), bytes.Repeat([]byte{'A', 1}, 2048)) {
 		t.Fatalf("iterator lost its original generation: %v", it.Error())
@@ -456,7 +483,7 @@ func TestSessionStaleReplayDoesNotPublishPartialGeneration(t *testing.T) {
 	}
 }
 
-func inventoryCount(t *testing.T, h *remote.Handle) int {
+func inventoryCount(t *testing.T, h *remote.Handle, paths map[string]bool) int {
 	t.Helper()
 	rows, err := h.CacheInventory()
 	if err != nil {
@@ -464,7 +491,9 @@ func inventoryCount(t *testing.T, h *remote.Handle) int {
 	}
 	n := 0
 	for _, row := range rows {
-		n += len(row.Cached)
+		if paths == nil || paths[row.Path] {
+			n += len(row.Cached)
+		}
 	}
 	return n
 }
@@ -487,7 +516,7 @@ func TestSessionClearScopesRAMDiskAndMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := inventoryCount(t, a.Handle)
+	before := inventoryCount(t, a.Handle, nil)
 	if before == 0 {
 		t.Fatal("prefetch did not populate persistent blocks")
 	}
@@ -504,25 +533,29 @@ func TestSessionClearScopesRAMDiskAndMetadata(t *testing.T) {
 	if err := sessionValue(b.DB, 1, 'B'); err != nil {
 		t.Fatal(err)
 	}
-	keep := inventoryCount(t, b)
+	bOnly := make(map[string]bool)
+	for _, seg := range exclusiveSessionSegments(f.b, f.a) {
+		bOnly[seg.Path] = true
+	}
+	keep := inventoryCount(t, b, bOnly)
 	if keep == 0 {
-		t.Fatal("B has no persistent blocks")
+		t.Fatal("B has no distinct persistent blocks")
 	}
 
 	if err := a.Handle.EvictOldest(0.5); err != nil {
 		t.Fatal(err)
 	}
-	if got := inventoryCount(t, a.Handle); got != before/2 {
+	if got := inventoryCount(t, a.Handle, nil); got != before/2 {
 		t.Fatalf("retained A blocks after oldest-half eviction = %d, want %d", got, before/2)
 	}
 	if err := session.Clear(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := inventoryCount(t, a.Handle); got != 0 {
+	if got := inventoryCount(t, a.Handle, nil); got != 0 {
 		t.Fatalf("retained A blocks after clear = %d", got)
 	}
-	if got := inventoryCount(t, b); got != keep {
-		t.Fatalf("clear changed B inventory from %d to %d", keep, got)
+	if got := inventoryCount(t, b, bOnly); got != keep {
+		t.Fatalf("clear changed B-exclusive inventory from %d to %d", keep, got)
 	}
 	for _, m := range []*objstore.SnapshotManifest{f.a, f.b} {
 		_, err := os.Stat(filepath.Join(f.options.CacheDir, "meta-"+m.MetaSHA256))
@@ -536,5 +569,13 @@ func TestSessionClearScopesRAMDiskAndMetadata(t *testing.T) {
 	}
 	if f.rangeCalls.Load() == requests {
 		t.Fatal("A read after clear was served from a cleared cache")
+	}
+	reopened, err := remote.Open(ctx, f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := sessionValue(reopened.DB, 1, 'B'); err != nil {
+		t.Fatal(err)
 	}
 }

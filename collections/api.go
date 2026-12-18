@@ -457,7 +457,7 @@ type CollectionManager struct {
 	autoMaintainPlanCleanMu                 sync.Mutex
 	autoMaintainPlanCleanCommitSeq          uint64
 	autoMaintainPlanCleanColCount           int
-	autoMaintainPlanCleanNames              map[string]struct{}
+	autoMaintainPlanRotationEntries         map[string]autoMaintainPlanCollectionEntry
 	testAutoMaintainColumnAssetGCPassBudget atomic.Int64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool

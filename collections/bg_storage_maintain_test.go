@@ -2942,23 +2942,48 @@ func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t 
 	if got := mgr.autoMaintainCollectionTimeout(false, "idle_a", defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
 		t.Fatalf("reset timeout=%v want 15s", got)
 	}
-	// Verify clean coverage rejects stale CommitSeq and requires distinct names.
+	// Verify rotation accounting rejects stale CommitSeq, requires distinct
+	// collections, and aggregates per-collection reclaimable bytes across ticks.
 	seq := mgr.currentAutoMaintainCommitSeq()
-	if mgr.recordAutoMaintainPlanCleanCoverage(seq-1, []string{"idle_a", "idle_b", "idle_c"}, 3) {
-		t.Fatal("expected clean coverage to reject pass whose CommitSeq advanced mid-scan")
+	if _, _, _, complete := mgr.recordAutoMaintainPlanRotation(seq-1, map[string]autoMaintainPlanCollectionEntry{
+		"idle_a": {}, "idle_b": {}, "idle_c": {},
+	}, 3); complete {
+		t.Fatal("expected rotation accounting to reject pass whose CommitSeq advanced mid-scan")
 	}
 	mgr.resetAutoMaintainPlanCleanCoverage()
-	if mgr.recordAutoMaintainPlanCleanCoverage(seq, []string{"idle_a"}, 3) {
-		t.Fatal("expected 1/3 distinct collections not to complete clean rotation")
+	if aggRecl, _, _, complete := mgr.recordAutoMaintainPlanRotation(seq, map[string]autoMaintainPlanCollectionEntry{
+		"idle_a": {reclaimableBytes: 10 << 20, totalBytes: 200 << 20},
+	}, 3); complete || aggRecl != 10<<20 {
+		t.Fatalf("expected 1/3 incomplete with 10 MiB, got complete=%v aggRecl=%d", complete, aggRecl)
 	}
-	if mgr.recordAutoMaintainPlanCleanCoverage(seq, []string{"idle_a"}, 3) {
-		t.Fatal("expected duplicate idle_a scan not to advance distinct clean coverage")
+	if aggRecl, _, _, complete := mgr.recordAutoMaintainPlanRotation(seq, map[string]autoMaintainPlanCollectionEntry{
+		"idle_a": {reclaimableBytes: 10 << 20, totalBytes: 200 << 20},
+	}, 3); complete || aggRecl != 10<<20 {
+		t.Fatalf("expected duplicate idle_a scan not to double-count or complete, got complete=%v aggRecl=%d", complete, aggRecl)
 	}
-	if mgr.recordAutoMaintainPlanCleanCoverage(seq, []string{"idle_c"}, 3) {
-		t.Fatal("expected 2/3 distinct collections not to complete clean rotation")
+	if aggRecl, _, _, complete := mgr.recordAutoMaintainPlanRotation(seq, map[string]autoMaintainPlanCollectionEntry{
+		"idle_c": {reclaimableBytes: 10 << 20, totalBytes: 200 << 20},
+	}, 3); complete || aggRecl != 20<<20 {
+		t.Fatalf("expected 2/3 incomplete with aggregate 20 MiB, got complete=%v aggRecl=%d", complete, aggRecl)
 	}
-	if !mgr.recordAutoMaintainPlanCleanCoverage(seq, []string{"idle_b"}, 3) {
-		t.Fatal("expected 3/3 distinct collections at stable CommitSeq to complete clean rotation")
+	if aggRecl, _, _, complete := mgr.recordAutoMaintainPlanRotation(seq, map[string]autoMaintainPlanCollectionEntry{
+		"idle_b": {},
+	}, 3); !complete || aggRecl != 20<<20 {
+		t.Fatalf("expected 3/3 complete with aggregate 20 MiB, got complete=%v aggRecl=%d", complete, aggRecl)
+	}
+	// Verify applyTypedStoragePlanStats preserves confirmed whole-segment GC debt
+	// even if rewrite planning subsequently times out.
+	var partialPlan backenddb.CollectionMaintenancePlan
+	applyTypedStoragePlanStats(&partialPlan, TypedStorageCompactionStats{
+		Enabled:             true,
+		RemainingGCSegments: 2,
+		RemainingGCBytes:    4096,
+	})
+	if rootpublication.StableRelativeNamespaceSupported() && !partialPlan.StructuralDebt {
+		t.Fatalf("expected partial GC stats to mark StructuralDebt=true, got %+v", partialPlan)
+	}
+	if partialPlan.ReclaimableBytes != 4096 {
+		t.Fatalf("expected partial GC bytes=4096, got %+v", partialPlan)
 	}
 }
 

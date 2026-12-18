@@ -851,11 +851,11 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		planStart, planBudget := m.autoMaintainColumnAssetGCBudget()
 		beforeSeq := m.currentAutoMaintainCommitSeq()
 		start := int(m.autoMaintainColumnAssetPlanCursor.Load() % uint64(len(columnMetas)))
-		var scannedNames []string
+		scannedEntries := make(map[string]autoMaintainPlanCollectionEntry, len(columnMetas))
 		planBudgetExhausted := false
 		planTimedOut := false
 		for offset := 0; offset < len(columnMetas); offset++ {
-			if len(scannedNames) > 0 && planBudget > 0 && time.Since(planStart) >= planBudget {
+			if len(scannedEntries) > 0 && planBudget > 0 && time.Since(planStart) >= planBudget {
 				planBudgetExhausted = true
 				break
 			}
@@ -893,12 +893,10 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				m.resetAutoMaintainPlanCleanCoverage()
 				if isLocalDeadlineOnlyError(ctx, err) {
 					m.recordAutoMaintainCollectionTimeout(true, meta.Name)
-					// Preserve part-compaction debt already established before
-					// the timed-out GC reachability scan, and still evaluate
-					// O(1) vector-index maintenance policy under outer ctx.
-					if tsStats.Enabled && tsStats.RemainingPartCompactionDebt {
-						plan.StructuralDebt = true
-					}
+					// Preserve any part-compaction and confirmed whole-segment
+					// GC debt already populated in tsStats before the local
+					// deadline expired, plus O(1) vector-index maintenance debt.
+					applyTypedStoragePlanStats(&plan, tsStats)
 					if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
 						if dueVecs, _, _, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx); vecErr == nil && len(dueVecs) > 0 {
 							plan.StructuralDebt = true
@@ -920,25 +918,7 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				return plan, err
 			}
 			m.resetAutoMaintainCollectionTimeout(true, meta.Name)
-			scannedNames = append(scannedNames, meta.Name)
-			if tsStats.Enabled {
-				if tsStats.RemainingPartCompactionDebt ||
-					(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
-					plan.StructuralDebt = true
-				}
-				if tsStats.HasHiddenPinnedDebt {
-					plan.HasHiddenPinnedDebt = true
-				}
-				if tsStats.RemainingRewriteBytes > 0 {
-					plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
-				}
-				if tsStats.RemainingGCBytes > 0 {
-					plan.ReclaimableBytes += tsStats.RemainingGCBytes
-				}
-				if tsStats.ColumnAssetsTotalBytes > 0 {
-					plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
-				}
-			}
+			entry := applyTypedStoragePlanStats(&plan, tsStats)
 			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
 				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
 				if vecErr != nil {
@@ -956,24 +936,24 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 					// while an async online vector compaction is still in flight
 					// so a failed rebuild is retried on the next tick.
 					plan.HasHiddenPinnedDebt = true
+					entry.hasPinnedDebt = true
 				}
 			}
+			scannedEntries[meta.Name] = entry
 		}
-		if planTimedOut || plan.StructuralDebt || plan.ReclaimableBytes > 0 || plan.HasHiddenPinnedDebt {
+		if planTimedOut || plan.StructuralDebt {
 			m.resetAutoMaintainPlanCleanCoverage()
 			if planBudgetExhausted {
-				// Partial planning pass stopped before visiting all collections
-				// (e.g., after seeing subthreshold rewrite bytes); prevent the
-				// outer worker from arming a clean latch until remaining
-				// collections are scanned.
 				plan.HasHiddenPinnedDebt = true
 			}
 		} else if planBudgetExhausted {
-			// Track distinct clean collections scanned across budgeted ticks at
-			// one stable CommitSeq and collection count; once every distinct
-			// column-store collection has been verified clean, allow the outer
-			// worker to arm its clean latch.
-			if !m.recordAutoMaintainPlanCleanCoverage(beforeSeq, scannedNames, len(columnMetas)) {
+			// Accumulate per-collection byte/pinned debt across budgeted passes
+			// at one stable CommitSeq so aggregate rewrite debt triggers
+			// maintenance and clean rotations converge to a clean latch.
+			aggReclaimable, aggTotal, aggPinned, complete := m.recordAutoMaintainPlanRotation(beforeSeq, scannedEntries, len(columnMetas))
+			plan.ReclaimableBytes = aggReclaimable
+			plan.ColumnAssetsTotalBytes = aggTotal
+			if aggPinned || !complete {
 				plan.HasHiddenPinnedDebt = true
 			}
 		} else {
@@ -1844,21 +1824,60 @@ func (m *CollectionManager) currentAutoMaintainCommitSeq() uint64 {
 	return 0
 }
 
+type autoMaintainPlanCollectionEntry struct {
+	reclaimableBytes int64
+	totalBytes       int64
+	hasPinnedDebt    bool
+}
+
+func applyTypedStoragePlanStats(plan *backenddb.CollectionMaintenancePlan, tsStats TypedStorageCompactionStats) autoMaintainPlanCollectionEntry {
+	var entry autoMaintainPlanCollectionEntry
+	if plan == nil || !tsStats.Enabled {
+		return entry
+	}
+	if tsStats.RemainingPartCompactionDebt ||
+		(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
+		plan.StructuralDebt = true
+	}
+	if tsStats.HasHiddenPinnedDebt {
+		plan.HasHiddenPinnedDebt = true
+		entry.hasPinnedDebt = true
+	}
+	if tsStats.RemainingRewriteBytes > 0 {
+		plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+		entry.reclaimableBytes += tsStats.RemainingRewriteBytes
+	}
+	if tsStats.RemainingGCBytes > 0 {
+		plan.ReclaimableBytes += tsStats.RemainingGCBytes
+		entry.reclaimableBytes += tsStats.RemainingGCBytes
+	}
+	if tsStats.ColumnAssetsTotalBytes > 0 {
+		plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
+		entry.totalBytes = tsStats.ColumnAssetsTotalBytes
+	}
+	return entry
+}
+
 func (m *CollectionManager) resetAutoMaintainPlanCleanCoverage() {
 	if m == nil {
 		return
 	}
 	m.autoMaintainPlanCleanMu.Lock()
-	clear(m.autoMaintainPlanCleanNames)
+	clear(m.autoMaintainPlanRotationEntries)
 	m.autoMaintainPlanCleanMu.Unlock()
 }
 
-// recordAutoMaintainPlanCleanCoverage records distinct clean collections
-// scanned during a budget-limited planning pass and reports whether every
-// column-store collection has been verified clean at one stable CommitSeq.
-func (m *CollectionManager) recordAutoMaintainPlanCleanCoverage(beforeSeq uint64, scannedNames []string, totalCols int) bool {
-	if m == nil || totalCols <= 0 || len(scannedNames) == 0 {
-		return false
+// recordAutoMaintainPlanRotation merges per-collection planning results across
+// budget-limited ticks at one stable CommitSeq, returning aggregate reclaimable
+// bytes, aggregate column-asset total bytes, whether any scanned collection had
+// pinned debt, and whether every column-store collection has been scanned.
+func (m *CollectionManager) recordAutoMaintainPlanRotation(
+	beforeSeq uint64,
+	scanned map[string]autoMaintainPlanCollectionEntry,
+	totalCols int,
+) (aggReclaimable int64, aggTotal int64, aggPinned bool, complete bool) {
+	if m == nil || totalCols <= 0 || len(scanned) == 0 {
+		return 0, 0, false, false
 	}
 	afterSeq := m.currentAutoMaintainCommitSeq()
 	m.autoMaintainPlanCleanMu.Lock()
@@ -1866,20 +1885,34 @@ func (m *CollectionManager) recordAutoMaintainPlanCleanCoverage(beforeSeq uint64
 	if afterSeq != beforeSeq {
 		m.autoMaintainPlanCleanCommitSeq = afterSeq
 		m.autoMaintainPlanCleanColCount = totalCols
-		clear(m.autoMaintainPlanCleanNames)
-		return false
+		clear(m.autoMaintainPlanRotationEntries)
+		for _, e := range scanned {
+			aggReclaimable += e.reclaimableBytes
+			aggTotal += e.totalBytes
+			if e.hasPinnedDebt {
+				aggPinned = true
+			}
+		}
+		return aggReclaimable, aggTotal, aggPinned, false
 	}
-	if m.autoMaintainPlanCleanCommitSeq != beforeSeq || m.autoMaintainPlanCleanColCount != totalCols || m.autoMaintainPlanCleanNames == nil {
+	if m.autoMaintainPlanCleanCommitSeq != beforeSeq || m.autoMaintainPlanCleanColCount != totalCols || m.autoMaintainPlanRotationEntries == nil {
 		m.autoMaintainPlanCleanCommitSeq = beforeSeq
 		m.autoMaintainPlanCleanColCount = totalCols
-		m.autoMaintainPlanCleanNames = make(map[string]struct{}, totalCols)
+		m.autoMaintainPlanRotationEntries = make(map[string]autoMaintainPlanCollectionEntry, totalCols)
 	}
-	for _, name := range scannedNames {
+	for name, e := range scanned {
 		if name != "" {
-			m.autoMaintainPlanCleanNames[name] = struct{}{}
+			m.autoMaintainPlanRotationEntries[name] = e
 		}
 	}
-	return len(m.autoMaintainPlanCleanNames) >= totalCols
+	for _, e := range m.autoMaintainPlanRotationEntries {
+		aggReclaimable += e.reclaimableBytes
+		aggTotal += e.totalBytes
+		if e.hasPinnedDebt {
+			aggPinned = true
+		}
+	}
+	return aggReclaimable, aggTotal, aggPinned, len(m.autoMaintainPlanRotationEntries) >= totalCols
 }
 
 func (m *CollectionManager) autoMaintainColumnAssetGCBudget() (time.Time, time.Duration) {

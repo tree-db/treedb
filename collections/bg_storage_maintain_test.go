@@ -2903,24 +2903,37 @@ func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t 
 		t.Fatalf("expected completed clean planning rotation to clear HasHiddenPinnedDebt for clean latch, got %+v", p3)
 	}
 
-	// Verify adaptive timeout scaling doubles on consecutive timeouts up to 2m and resets.
-	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
+	// Verify adaptive timeout scaling doubles on consecutive timeouts up to 2m,
+	// resets on success, and keeps execution strikes independent of planning.
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
 		t.Fatalf("base timeout=%v want 15s", got)
 	}
-	mgr.recordAutoMaintainColumnAssetGCTimeout()
-	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 30*time.Second {
+	recordAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes)
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 30*time.Second {
 		t.Fatalf("strike 1 timeout=%v want 30s", got)
 	}
-	mgr.recordAutoMaintainColumnAssetGCTimeout()
-	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 60*time.Second {
+	// A successful planning pass must NOT clear destructive GC timeout strikes.
+	if _, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx); err != nil {
+		t.Fatalf("plan after GC timeout strike: %v", err)
+	}
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 30*time.Second {
+		t.Fatalf("expected planning pass to preserve GC timeout strike (30s), got %v", got)
+	}
+	recordAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes)
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 60*time.Second {
 		t.Fatalf("strike 2 timeout=%v want 60s", got)
 	}
-	mgr.recordAutoMaintainColumnAssetGCTimeout()
-	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 2*time.Minute {
+	recordAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes)
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 2*time.Minute {
 		t.Fatalf("strike 3 timeout=%v want 2m", got)
 	}
-	mgr.resetAutoMaintainColumnAssetGCTimeout()
-	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
+	resetAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes)
+	if got := scaleAutoMaintainColumnAssetTimeout(&mgr.autoMaintainColumnAssetGCTimeoutStrikes, defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
 		t.Fatalf("reset timeout=%v want 15s", got)
+	}
+	// Verify clean coverage discards a pass if CommitSeq advanced mid-scan.
+	staleBeforeSeq := mgr.currentAutoMaintainCommitSeq() - 1
+	if mgr.recordAutoMaintainPlanCleanCoverage(staleBeforeSeq, 3, 3) {
+		t.Fatal("expected clean coverage to reject pass whose CommitSeq advanced mid-scan")
 	}
 }

@@ -1253,7 +1253,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 		}
 	}
-	if len(rewriteCols) > 0 && !rewriteBudgetExhausted {
+	if len(rewriteCols) > 0 && !rewriteBudgetExhausted && !gcYieldContinue {
 		m.autoMaintainColumnAssetGCNoProgress.Store(0)
 	}
 	if !didWork && gcYieldContinue {

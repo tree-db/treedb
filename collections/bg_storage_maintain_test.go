@@ -4217,3 +4217,97 @@ func TestBgStorageMaintain_FullyContendedDeferredRewritesConvergeToBackoff(t *te
 		t.Fatalf("pass 2 expected (false, nil) to engage worker backoff after full contended rotation, got (%v, %v)", acted2, err2)
 	}
 }
+
+func TestBgStorageMaintain_PartialScanContendedRewritesConvergeToBackoff(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	// Force a 1-collection-per-pass GC scan budget so each scan yields after
+	// discovering 1 mixed/unknown collection, and bound rewrite lock waits.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(80 * time.Millisecond))
+
+	cols := make([]*Collection, 2)
+	for i := range cols {
+		name := fmt.Sprintf("rw_partial_bk_%02d", i)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: name,
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:         true,
+					RetainedPayload: ColumnRetainedPayloadNonColumn,
+					Columns: []ColumnStoreColumn{
+						{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+						{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection(%s): %v", name, err)
+		}
+		if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+			t.Fatalf("Insert(%s): %v", name, err)
+		}
+		writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+		cols[i] = col
+	}
+
+	unlocks := make([]func(), len(cols))
+	for i, col := range cols {
+		u := col.lockMutation()
+		var once sync.Once
+		unlocks[i] = func() { once.Do(u.Unlock) }
+	}
+	releaseAll := func() {
+		for _, fn := range unlocks {
+			fn()
+		}
+	}
+	defer releaseAll()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseAll()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Pass 1 (1 of 2 under 1-collection scan budget): scan yields after
+	// discovering cols[0], cols[0]'s rewrite times out -> preserves noProgress=1
+	// and returns errStorageMaintenanceBudgetYield.
+	acted1, err1 := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if acted1 || !errors.Is(err1, errStorageMaintenanceBudgetYield) {
+		t.Fatalf("pass 1 expected (false, errStorageMaintenanceBudgetYield), got (%v, %v)", acted1, err1)
+	}
+
+	// Pass 2 (2 of 2 under 1-collection scan budget): scan discovers cols[1],
+	// completes the 2-collection unsuccessful rotation, and returns (false, nil)
+	// so the worker engages normal backoff.
+	acted2, err2 := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if acted2 || err2 != nil {
+		t.Fatalf("pass 2 expected (false, nil) for normal backoff after full partial-scan contended rotation, got (%v, %v)", acted2, err2)
+	}
+}

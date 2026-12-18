@@ -19,5 +19,5 @@ Use `gh run download RUN -n part-windows-0` for example to inspect a shard's
 combined Go output and JSON summary. Failed shards retain logs even when
 there is no successful summary. After 14 days rerun to collect diagnostics.
 Run `python3 -m unittest discover -s .github/release/b` from the repository
-root. On a dedicated runner use `python3 .github/release/b/sweep.py linux --shard 0`
+root. On a dedicated runner set `RUNNER_TEMP` to a fresh directory outside the repository, then use `python3 .github/release/b/sweep.py linux --shard 0`
 to exercise one partition. Use a fresh checkout and Python 3.11 or newer.

@@ -66,7 +66,7 @@ def observe(names, output):
         for line in proc.stdout:
             event = json.loads(line)
             pkg, test, action = event.get("Package"), event.get("Test"), event["Action"]
-            if action == "output":
+            if action in ("output", "build-output"):
                 log.write(event["Output"].encode())
             if action == "fail":
                 failed = True
@@ -144,11 +144,13 @@ def main():
     parser.add_argument("--shard", type=int, choices=range(SHARDS))
     args = parser.parse_args()
     names = inventory()
+    parts_dir = Path(os.environ["RUNNER_TEMP"]) / "parts"
     if args.shard is not None:
-        observe(split(names, SHARDS)[args.shard], Path(f"part-{args.shard}.json"))
+        parts_dir.mkdir(exist_ok=True)
+        observe(split(names, SHARDS)[args.shard], parts_dir / f"part-{args.shard}.json")
         return
     parts = [
-        json.loads(Path(f"parts/part-{i}.json").read_bytes()) for i in range(SHARDS)
+        json.loads((parts_dir / f"part-{i}.json").read_bytes()) for i in range(SHARDS)
     ]
     counts = validate(names, parts, args.platform)
     tests = {"native-suite": "pass"}

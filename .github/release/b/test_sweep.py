@@ -1,6 +1,9 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from sweep import ROLLUPS, split, validate
+from sweep import ROLLUPS, observe, split, validate
 
 
 class Sweep(unittest.TestCase):
@@ -54,3 +57,20 @@ class Sweep(unittest.TestCase):
         self.parts[1]["packages"][self.names[1]] = -1
         with self.assertRaises(ValueError):
             validate(self.names, self.parts, "linux")
+
+    @patch("sweep.subprocess.Popen")
+    def test_compiler_output(self, popen):
+        proc = popen.return_value.__enter__.return_value
+        proc.stdout = [
+            b'{"Action":"build-output","Output":"file.go:3: undefined"}',
+            b'{"Action":"output","Output":" [build failed]"}',
+            b'{"Action":"fail","Package":"treedb.dev"}',
+        ]
+        proc.wait.return_value = 1
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "part-0.json"
+            with self.assertRaises(ValueError):
+                observe(["treedb.dev"], out)
+            self.assertFalse(out.exists())
+            self.assertEqual(out.with_suffix(".log").read_text(),
+                             "file.go:3: undefined [build failed]")

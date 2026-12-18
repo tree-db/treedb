@@ -217,19 +217,20 @@ type leafRefRewriteCtx struct {
 	sourceGenerationIDs  map[uint64]struct{}
 	useSubtreeStatsPrune bool
 
-	leafPtrMap         map[page.LeafLogPtr]page.ChildRef
-	emittedLeafPtrs    []page.LeafLogPtr
-	movedSourcePtrs    map[page.LeafLogPtr]struct{}
-	prepackedHeight1   map[uint64]*prepackedHeight1Node
-	leafMap            map[uint64]uint64 // legacy inline cache kept until the typed rewrite code is fully simplified.
-	leafRemapInline    [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
-	leafRemapInlineLen int
+	leafPtrMap          map[page.LeafLogPtr]page.ChildRef
+	emittedMaxPtrByFile map[uint32]page.LeafLogPtr
+	emittedInvalidPtrs  []page.LeafLogPtr
+	movedSourceByFile   map[uint32]map[uint32]uint64 // fileID -> offset (<= MaxUint32) -> bitmask of SubIndex (0..63)
+	movedSourceOverflow map[page.LeafLogPtr]struct{} // fallback for Offset > MaxUint32 or SubIndex >= 64
+	leafMap             map[uint64]uint64            // legacy inline cache kept until the typed rewrite code is fully simplified.
+	leafRemapInline     [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
+	leafRemapInlineLen  int
 
 	coalescedSourceLeaves int
 	coalescedOutputLeaves int
 
 	internalMap            map[uint64]uint64 // old internal page id -> new page id
-	internalSplitRemap     map[uint64][]internalRewriteEntry
+	internalSplitRemap     map[uint64]internalSplitRewriteResult
 	internalRemapInline    [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
 	internalRemapInlineLen int
 
@@ -1660,17 +1661,67 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 	return out, nil
 }
 
+func (c *leafRefRewriteCtx) recordEmittedLeafPtr(ptr page.LeafLogPtr) {
+	if c == nil {
+		return
+	}
+	if ptr.FileID == 0 || ptr.RecordLength() == 0 {
+		c.emittedInvalidPtrs = append(c.emittedInvalidPtrs, ptr)
+		return
+	}
+	length := uint64(ptr.RecordLength())
+	if ptr.Offset > ^uint64(0)-length {
+		c.emittedInvalidPtrs = append(c.emittedInvalidPtrs, ptr)
+		return
+	}
+	fileID := page.ValueLogFileID(ptr.FileID)
+	if c.emittedMaxPtrByFile == nil {
+		c.emittedMaxPtrByFile = make(map[uint32]page.LeafLogPtr, 4)
+	}
+	if cur, ok := c.emittedMaxPtrByFile[fileID]; ok {
+		if cur.Offset+uint64(cur.RecordLength()) >= ptr.Offset+length {
+			return
+		}
+	}
+	c.emittedMaxPtrByFile[fileID] = ptr
+}
+
+func (c *leafRefRewriteCtx) markSourceLeafMoved(ptr page.LeafLogPtr) bool {
+	if ptr.Offset <= uint64(^uint32(0)) && ptr.SubIndex < 64 {
+		if c.movedSourceByFile == nil {
+			c.movedSourceByFile = make(map[uint32]map[uint32]uint64, 4)
+		}
+		byOffset := c.movedSourceByFile[ptr.FileID]
+		if byOffset == nil {
+			byOffset = make(map[uint32]uint64, leafRefRewriteMapInitCap)
+			c.movedSourceByFile[ptr.FileID] = byOffset
+		}
+		off := uint32(ptr.Offset)
+		bit := uint64(1) << ptr.SubIndex
+		mask := byOffset[off]
+		if mask&bit != 0 {
+			return false
+		}
+		byOffset[off] = mask | bit
+		return true
+	}
+	if c.movedSourceOverflow == nil {
+		c.movedSourceOverflow = make(map[page.LeafLogPtr]struct{})
+	}
+	if _, seen := c.movedSourceOverflow[ptr]; seen {
+		return false
+	}
+	c.movedSourceOverflow[ptr] = struct{}{}
+	return true
+}
+
 func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 	if c == nil || c.db == nil || c.sourceScan == nil || c.sourceScan.snap == nil || c.sourceScan.snap.state == nil {
 		return nil
 	}
-	if c.movedSourcePtrs == nil {
-		c.movedSourcePtrs = make(map[page.LeafLogPtr]struct{}, leafRefRewriteMapInitCap)
-	}
-	if _, seen := c.movedSourcePtrs[ptr]; seen {
+	if !c.markSourceLeafMoved(ptr) {
 		return nil
 	}
-	c.movedSourcePtrs[ptr] = struct{}{}
 	generationID := c.sourceGenerationByFile[ptr.FileID]
 	if generationID == 0 {
 		return nil
@@ -1711,6 +1762,11 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 type internalRewriteEntry struct {
 	key []byte
 	ref page.ChildRef
+}
+
+type internalSplitRewriteResult struct {
+	pages []internalRewriteEntry
+	opts  node.BuilderOptions
 }
 
 // buildSplitInternalPages packs entries into one or more internal pages using opts.
@@ -1880,8 +1936,8 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 	}
 
 	if c.internalSplitRemap != nil {
-		if splitPages, ok := c.internalSplitRemap[id]; ok {
-			return splitPages, node.BuilderOptions{}, true, nil
+		if split, ok := c.internalSplitRemap[id]; ok {
+			return split.pages, split.opts, true, nil
 		}
 	}
 	if mapped, ok := c.lookupInternalRemap(id); ok {
@@ -2180,9 +2236,9 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			c.storeInternalRemap(id, outPages[0].ref.Page)
 		} else {
 			if c.internalSplitRemap == nil {
-				c.internalSplitRemap = make(map[uint64][]internalRewriteEntry)
+				c.internalSplitRemap = make(map[uint64]internalSplitRewriteResult)
 			}
-			c.internalSplitRemap[id] = outPages
+			c.internalSplitRemap[id] = internalSplitRewriteResult{pages: outPages, opts: builderOpts}
 		}
 		return outPages, builderOpts, true, nil
 

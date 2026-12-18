@@ -17,11 +17,11 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type leafGenerationPackAuthoritySegment struct {
@@ -409,10 +409,28 @@ func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSe
 }
 
 func leafGenerationPackPointers(ctx *leafRefRewriteCtx) []page.LeafLogPtr {
-	if ctx == nil || len(ctx.leafPtrMap) == 0 {
+	if ctx == nil || (len(ctx.leafPtrMap) == 0 && len(ctx.emittedLeafPtrs) == 0) {
 		return nil
 	}
-	out := make([]page.LeafLogPtr, 0, len(ctx.leafPtrMap))
+	out := make([]page.LeafLogPtr, 0, len(ctx.leafPtrMap)+len(ctx.emittedLeafPtrs))
+	if len(ctx.emittedLeafPtrs) > 0 {
+		out = append(out, ctx.emittedLeafPtrs...)
+		if len(ctx.leafPtrMap) == 0 {
+			return out
+		}
+		seen := make(map[page.LeafLogPtr]struct{}, len(ctx.emittedLeafPtrs))
+		for _, ptr := range ctx.emittedLeafPtrs {
+			seen[ptr] = struct{}{}
+		}
+		for _, ref := range ctx.leafPtrMap {
+			if ref.IsLeafLog() {
+				if _, ok := seen[ref.Log]; !ok {
+					out = append(out, ref.Log)
+				}
+			}
+		}
+		return out
+	}
 	for _, ref := range ctx.leafPtrMap {
 		if ref.IsLeafLog() {
 			out = append(out, ref.Log)

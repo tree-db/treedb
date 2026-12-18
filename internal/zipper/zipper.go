@@ -2870,6 +2870,8 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 	}
 	oldIdx := uint16(0)
 	oldCount := oldNode.Count()
+	cut := 0
+	clean := len(ranges) == 0
 	opIdx := 0
 	if oldNode.LeafEntryRevisionsEnabled() {
 		z.enableLeafBuilderEntryRevisions(builder, ops)
@@ -3124,6 +3126,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			} else if cmp > 0 {
 				useBatch = true
 			} else {
+				clean = false
 				// Equal: Update (Batch wins). The old entry is being overwritten
 				// or deleted; if it was a pointer, track it as dead bytes.
 				recordRemovedEntry(oldFlags, oldPtr)
@@ -3195,8 +3198,28 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		}
 
 		// Insert into target builder
-		err := target.TryAddLeafEntryWithRevisionReserve(key, val, flags, valPtr, revision, z.leafReserveBytes)
+		var err error
+		if cut > 0 && target == builder && int(target.Count()) == cut {
+			err = node.ErrNodeFull
+		} else {
+			err = target.TryAddLeafEntryWithRevisionReserve(key, val, flags, valPtr, revision, z.leafReserveBytes)
+		}
 		if err == node.ErrNodeFull {
+			// Retry only a side-effect-free interior insert prefix before the
+			// first persist, balancing the split around half a page instead of
+			// greedy overflow splitting that leaves sparse right siblings.
+			if clean && target == builder && cut == 0 && oldCount >= 4 && len(ops) > 0 && len(ops) <= 8 && !balancedInteriorSplitDisabled.Load() {
+				revs := builder.LeafEntryRevisionsEnabled()
+				if n := z.interiorCut(node.NewNode(oldNode.Data()), ops, revs); n > 0 {
+					id := builder.PageID()
+					builder.ResetWithOptions(builder.Data(), page.PageTypeLeaf, z.leafBuilderOptionsWithEntryRevisions(ops, revs))
+					builder.SetPageID(id)
+					cut = n
+					oldIdx, opIdx = 0, 0
+					oldLoaded, hasPrevLeafKey = false, false
+					continue
+				}
+			}
 			// SPLIT!
 			allocHint := uint64(0)
 			if !z.outerLeavesInValueLog {
@@ -5064,4 +5087,73 @@ func (z *Zipper) createNewSplitInternal(currentTarget, rootBuilder *node.Builder
 	recordZipperInternalChildRef(metrics, val)
 
 	return sb, nil
+}
+
+var balancedInteriorSplitDisabled atomic.Bool
+
+// SetBalancedInteriorSplitDisabledForTest toggles the restricted balanced
+// interior leaf split policy for A/B benchmarks and regression tests.
+func SetBalancedInteriorSplitDisabledForTest(disabled bool) func() {
+	prev := balancedInteriorSplitDisabled.Swap(disabled)
+	return func() {
+		balancedInteriorSplitDisabled.Store(prev)
+	}
+}
+
+// interiorCut accepts only pure interior insert batches (1..8 OpPut entries
+// strictly below the existing leaf maximum, with no overwrites, deletes, or
+// tombstones). It simulates a two-page balanced split on one disposable stack
+// page without pager allocation or side effects, returning the left-page entry
+// count cut or 0 to fall back to greedy overflow splitting.
+func (z *Zipper) interiorCut(old *node.Node, ops []batch.Entry, revs bool) int {
+	for _, op := range ops {
+		if op.Type != batch.OpPut {
+			return 0
+		}
+	}
+	if pos, found, e := old.SearchLeaf(ops[len(ops)-1].Key); e != nil || found || pos == old.Count() {
+		return 0
+	}
+	var data [page.PageSize]byte
+	b := z.newPooledLeafBuilderWithEntryRevisions(data[:], ops, revs)
+	defer releasePooledLeafBuilder(b)
+	cut, j := 0, 0
+	for i := uint16(0); i < old.Count(); i++ {
+		k, v, p, f, r, e := old.GetLeafEntryViewWithRevision(i)
+		if e != nil || f&node.FlagTombstone != 0 {
+			return 0
+		}
+		for j < len(ops) && bytes.Compare(ops[j].Key, k) <= 0 {
+			op := ops[j]
+			if bytes.Equal(op.Key, k) {
+				return 0
+			}
+			flag := byte(node.FlagInline)
+			if op.IsPtr {
+				flag = node.FlagPointer
+			}
+			if b.TryAddLeafEntryWithRevisionReserve(op.Key, op.Value, flag, op.ValuePtr, op.Revision, z.leafReserveBytes) != nil {
+				return 0
+			}
+			j++
+			if cut == 0 && b.FreeSpace() <= page.PageSize/2 {
+				cut = int(b.Count())
+				b.ResetWithOptions(data[:], page.PageTypeLeaf, z.leafBuilderOptionsWithEntryRevisions(ops[j:], revs))
+			}
+		}
+		if f&node.FlagPointer != 0 {
+			v = nil
+		}
+		if b.TryAddLeafEntryWithRevisionReserve(k, v, f, p, r, z.leafReserveBytes) != nil {
+			return 0
+		}
+		if cut == 0 && b.FreeSpace() <= page.PageSize/2 {
+			cut = int(b.Count())
+			b.ResetWithOptions(data[:], page.PageTypeLeaf, z.leafBuilderOptionsWithEntryRevisions(ops[j:], revs))
+		}
+	}
+	if j != len(ops) || cut == 0 || b.FreeSpace() > page.PageSize*3/4 {
+		return 0
+	}
+	return cut
 }

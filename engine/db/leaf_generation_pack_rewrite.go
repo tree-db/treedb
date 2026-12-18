@@ -218,9 +218,15 @@ type leafRefRewriteCtx struct {
 	useSubtreeStatsPrune bool
 
 	leafPtrMap         map[page.LeafLogPtr]page.ChildRef
+	emittedLeafPtrs    []page.LeafLogPtr
+	movedSourcePtrs    map[page.LeafLogPtr]struct{}
+	prepackedHeight1   map[uint64]*prepackedHeight1Node
 	leafMap            map[uint64]uint64 // legacy inline cache kept until the typed rewrite code is fully simplified.
 	leafRemapInline    [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
 	leafRemapInlineLen int
+
+	coalescedSourceLeaves int
+	coalescedOutputLeaves int
 
 	internalMap            map[uint64]uint64 // old internal page id -> new page id
 	internalSplitRemap     map[uint64][]internalRewriteEntry
@@ -1658,6 +1664,13 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 	if c == nil || c.db == nil || c.sourceScan == nil || c.sourceScan.snap == nil || c.sourceScan.snap.state == nil {
 		return nil
 	}
+	if c.movedSourcePtrs == nil {
+		c.movedSourcePtrs = make(map[page.LeafLogPtr]struct{}, leafRefRewriteMapInitCap)
+	}
+	if _, seen := c.movedSourcePtrs[ptr]; seen {
+		return nil
+	}
+	c.movedSourcePtrs[ptr] = struct{}{}
 	generationID := c.sourceGenerationByFile[ptr.FileID]
 	if generationID == 0 {
 		return nil
@@ -1956,6 +1969,15 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 		count := n.Count()
 		if count == 0 {
 			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
+		}
+		if !leafGenerationPackCoalesceDisabled.Load() {
+			outPages, outOpts, outChanged, handled, err := c.rewriteHeight1InternalCoalescing(&n, id)
+			if err != nil {
+				return nil, node.BuilderOptions{}, false, err
+			}
+			if handled {
+				return outPages, outOpts, outChanged, nil
+			}
 		}
 		var childRefs []page.ChildRef
 		var childRefsInline [leafRefRewriteInlineChildCap]page.ChildRef
@@ -2751,7 +2773,23 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	if err != nil {
 		return 0, 0, fmt.Errorf("vlog-rewrite: collect collection root descriptors: %w", err)
 	}
-	if runtime.GOMAXPROCS(0) > 1 &&
+	if !leafGenerationPackCoalesceDisabled.Load() &&
+		leafCtx.writer != nil &&
+		leafCtx.ridAlloc != nil &&
+		leafCtx.writer.leafDir != "" &&
+		leafCtx.maxCopiedBytes == 0 &&
+		(leafCtx.writer.templateStore == nil || leafCtx.writer.templateMode == template.TemplateOff) &&
+		leafFrameK <= rewriteLeafLogBatchMaxK {
+		rootIDs := make([]uint64, 0, len(descriptors)+1)
+		for _, descriptor := range descriptors {
+			rootIDs = append(rootIDs, descriptor.rootID)
+		}
+		rootIDs = append(rootIDs, rootID)
+		if err := leafCtx.prepackCoalesceRootsStream(rootIDs); err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: prepack coalesce leaf refs: %w", err)
+		}
+	} else if leafGenerationPackCoalesceDisabled.Load() &&
+		runtime.GOMAXPROCS(0) > 1 &&
 		leafCtx.leafToer != nil &&
 		leafCtx.writer != nil &&
 		leafCtx.ridAlloc != nil &&

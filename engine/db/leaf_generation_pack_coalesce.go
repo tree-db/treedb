@@ -1,0 +1,1036 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
+)
+
+// leafGenerationPackCoalesceDisabled allows A/B benchmarks and regression tests
+// to compare stock 1-to-1 leaf-generation packing against sparse outer-leaf
+// coalescing.
+var leafGenerationPackCoalesceDisabled atomic.Bool
+
+// SetLeafGenerationPackCoalesceDisabledForTest toggles sparse outer-leaf
+// coalescing during LeafGenerationPack for A/B benchmarks and tests.
+func SetLeafGenerationPackCoalesceDisabledForTest(disabled bool) func() {
+	prev := leafGenerationPackCoalesceDisabled.Swap(disabled)
+	return func() {
+		leafGenerationPackCoalesceDisabled.Store(prev)
+	}
+}
+
+const (
+	// outerLeafCoalesceSparseFreeSpaceThreshold marks outer leaves strictly
+	// below ~66.7% full (more than 1/3 free) as sparse candidates for coalescing,
+	// so runs of 50-65%-full leaves (e.g. after 04A balanced splits + pruning)
+	// pack into ~90-95%-full leaves while already-dense >=67% leaves pass
+	// through with zero decode/re-encode overhead.
+	outerLeafCoalesceSparseFreeSpaceThreshold = page.PageSize / 3
+	// outerLeafCoalesceMergeSlackBytes is the safety margin when checking if
+	// a sparse leaf and an adjacent >=67%-full leaf can fit into a single page.
+	outerLeafCoalesceMergeSlackBytes = 256
+)
+
+type coalescedLeafEmit struct {
+	sepKey      []byte
+	rawPage     []byte
+	profile     leafPackEncodingProfile
+	passthrough bool
+	oldPtr      page.LeafLogPtr
+	targetNode  *prepackedHeight1Node
+	targetSlot  int
+}
+
+type prepackedHeight1Node struct {
+	entries []internalRewriteEntry
+	changed bool
+}
+
+func leafPageUsedBytes(freeSpace int) int {
+	used := page.PageSize - freeSpace
+	if used < 0 {
+		return 0
+	}
+	return used
+}
+
+// packSparseLeafGroup packs all entries from rawPages (in strictly ascending
+// key order) into dense 4 KiB leaf pages using reserveBytes=0. It returns the
+// packed 4 KiB page buffers and per-page separator keys (index 0 is nil so the
+// caller supplies the group's original left separator).
+func (c *leafRefRewriteCtx) packSparseLeafGroup(rawPages [][]byte) ([][]byte, [][]byte, error) {
+	if len(rawPages) == 0 {
+		return nil, nil, nil
+	}
+	entryRevisions := false
+	for _, raw := range rawPages {
+		if len(raw) != page.PageSize {
+			return nil, nil, fmt.Errorf("leaf coalesce: invalid leaf page size %d", len(raw))
+		}
+		src := node.NewNodeView(raw)
+		if src.Type() != page.PageTypeLeaf {
+			return nil, nil, fmt.Errorf("leaf coalesce: unexpected page type %d", src.Type())
+		}
+		if src.LeafEntryRevisionsEnabled() {
+			entryRevisions = true
+		}
+	}
+
+	opts := node.BuilderOptions{
+		LeafPrefixCompression: c.db != nil && c.db.leafPrefixCompression,
+		LeafColumnar:          c.db != nil && c.db.indexColumnarLeaves,
+		PackedValuePtr:        c.db != nil && c.db.indexPackedValuePtr,
+		EntryRevisions:        entryRevisions,
+	}
+	useShortestSep := c.db != nil && c.db.indexShortestSeparators
+
+	var (
+		outPages    [][]byte
+		outSeps     [][]byte
+		curBuf      []byte
+		curBuilder  *node.Builder
+		prevLastKey []byte
+	)
+
+	startPage := func(sep []byte) {
+		curBuf = make([]byte, page.PageSize)
+		curBuilder = node.NewBuilderWithOptions(curBuf, page.PageTypeLeaf, opts)
+		curBuilder.SetPageID(0)
+		outSeps = append(outSeps, sep)
+	}
+	finishPage := func() {
+		if curBuilder == nil || curBuilder.Count() == 0 {
+			return
+		}
+		curBuilder.FinishNoNode()
+		outPages = append(outPages, curBuf)
+		curBuilder = nil
+		curBuf = nil
+	}
+
+	for _, raw := range rawPages {
+		src := node.NewNodeView(raw)
+		nEntries := src.Count()
+		for ei := uint16(0); ei < nEntries; ei++ {
+			k, v, ptr, flags, rev, err := src.GetLeafEntryViewWithRevision(ei)
+			if err != nil {
+				return nil, nil, err
+			}
+			if flags&node.FlagPointer != 0 {
+				v = nil
+			}
+			if curBuilder == nil {
+				startPage(nil)
+			}
+			err = curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0)
+			if errors.Is(err, node.ErrNodeFull) {
+				if curBuilder.Count() == 0 {
+					return nil, nil, fmt.Errorf("leaf coalesce: single entry exceeds empty leaf page (key_len=%d val_len=%d flags=%d)", len(k), len(v), flags)
+				}
+				finishPage()
+				var sep []byte
+				if useShortestSep && len(prevLastKey) > 0 && bytes.Compare(prevLastKey, k) < 0 {
+					sep = node.ShortestSeparator(prevLastKey, k)
+				} else {
+					sep = append([]byte(nil), k...)
+				}
+				startPage(sep)
+				if err := curBuilder.TryAddLeafEntryWithRevisionReserve(k, v, flags, ptr, rev, 0); err != nil {
+					return nil, nil, fmt.Errorf("leaf coalesce: retry add on fresh leaf failed: %w", err)
+				}
+			} else if err != nil {
+				return nil, nil, err
+			}
+			prevLastKey = append(prevLastKey[:0], k...)
+		}
+	}
+	finishPage()
+	if len(outPages) == 0 {
+		outSeps = nil
+	}
+	return outPages, outSeps, nil
+}
+
+// buildEmptyCoalescedLeafPage builds a valid empty checksummed 4 KiB leaf page.
+func (c *leafRefRewriteCtx) buildEmptyCoalescedLeafPage() []byte {
+	opts := node.BuilderOptions{
+		LeafPrefixCompression: c.db != nil && c.db.leafPrefixCompression,
+		LeafColumnar:          c.db != nil && c.db.indexColumnarLeaves,
+		PackedValuePtr:        c.db != nil && c.db.indexPackedValuePtr,
+	}
+	buf := make([]byte, page.PageSize)
+	b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, opts)
+	b.SetPageID(0)
+	b.FinishNoNode()
+	return buf
+}
+
+// effectiveLeafFrameK returns the clamped frame grouping factor k for c.
+func (c *leafRefRewriteCtx) effectiveLeafFrameK() int {
+	k := c.leafFrameK
+	if k <= 0 {
+		k = 1
+	}
+	if k > valuelog.MaxFrameK {
+		k = valuelog.MaxFrameK
+	}
+	if c.writer != nil && c.writer.blockBatchMaxKLimit > 0 && k > c.writer.blockBatchMaxKLimit {
+		k = c.writer.blockBatchMaxKLimit
+	}
+	return k
+}
+
+// buildEmitFrameRanges groups emits into full k-page frames, splitting only
+// when per-source leaf encoding profiles differ.
+func (c *leafRefRewriteCtx) buildEmitFrameRanges(emits []coalescedLeafEmit, k int) []leafPackFrameRange {
+	if len(emits) == 0 {
+		return nil
+	}
+	hasPerSource := c.hasPerSourceLeafProfiles()
+	ranges := make([]leafPackFrameRange, 0, (len(emits)+k-1)/k)
+	for start := 0; start < len(emits); {
+		end := start + k
+		if end > len(emits) {
+			end = len(emits)
+		}
+		prof := c.defaultLeafProfile
+		if hasPerSource {
+			prof = emits[start].profile
+			for i := start + 1; i < end; i++ {
+				if emits[i].profile != prof {
+					end = i
+					break
+				}
+			}
+		}
+		ranges = append(ranges, leafPackFrameRange{
+			start:   start,
+			end:     end,
+			profile: prof,
+		})
+		start = end
+	}
+	return ranges
+}
+
+// appendCoalescedLeafEmits writes emitted leaf pages to leaf_vlog in full
+// k-page frames using parallel frame preparation when beneficial, and records
+// all emitted LeafLogPtrs on c.
+func (c *leafRefRewriteCtx) appendCoalescedLeafEmits(emits []coalescedLeafEmit) ([]page.ChildRef, error) {
+	if len(emits) == 0 {
+		return nil, nil
+	}
+	k := c.effectiveLeafFrameK()
+	frameRanges := c.buildEmitFrameRanges(emits, k)
+	numFrames := len(frameRanges)
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers > numFrames {
+		workers = numFrames
+	}
+	rawCap := 0
+	if c.writer != nil {
+		rawCap = c.writer.blockBatchMaxRawCap
+	}
+	canParallel := workers > 1 &&
+		c.writer != nil &&
+		c.ridAlloc != nil &&
+		c.writer.leafDir != "" &&
+		k <= rewriteLeafLogBatchMaxK &&
+		(c.maxCopiedBytes == 0 || c.copiedBytes+int64(len(emits)*page.PageSize) <= c.maxCopiedBytes)
+
+	if canParallel {
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		startRID, err := c.ridAlloc.Reserve(len(emits))
+		if err != nil {
+			return nil, err
+		}
+		useCompact := c.writer.leafPagesUseCompactPayload()
+		hasPerSource := c.hasPerSourceLeafProfiles()
+		baseUseDict := c.writer.effectiveLeafBlockCompression() && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+		leafDictID := c.writer.leafDictID
+		leafDict := c.writer.leafDict
+		preparers := c.ensureLeafFramePreparers(workers)
+
+		type encodedFrame struct {
+			body      []byte
+			start     int
+			count     int
+			subFrames []prepackEncodedLeafSubFrame
+			err       error
+		}
+		frames := make([]encodedFrame, numFrames)
+		var wg sync.WaitGroup
+		for wi := 0; wi < workers; wi++ {
+			fStart := numFrames * wi / workers
+			fEnd := numFrames * (wi + 1) / workers
+			if fStart >= fEnd {
+				continue
+			}
+			wg.Add(1)
+			go func(workerIdx, fromFrame, toFrame int) {
+				defer wg.Done()
+				fp := preparers[workerIdx]
+				records := make([]valuelog.Record, k)
+				var compactArena []byte
+				for fi := fromFrame; fi < toFrame; fi++ {
+					if c.ctx != nil {
+						if err := c.ctx.Err(); err != nil {
+							frames[fi].err = err
+							return
+						}
+					}
+					frRange := frameRanges[fi]
+					pStart := frRange.start
+					pEnd := frRange.end
+					frameLen := pEnd - pStart
+					compactArena = compactArena[:0]
+					dictID := uint64(0)
+					var dict []byte
+					useDict := baseUseDict
+					if hasPerSource {
+						applyLeafEncodingProfileToPreparer(fp, frRange.profile)
+						useDict = frRange.profile.allowDict && frRange.profile.blockCompression && leafDictID != 0 && len(leafDict) > 0
+					}
+					if useDict {
+						dictID = leafDictID
+						dict = leafDict
+					}
+					var prepErr error
+					for j := 0; j < frameLen; j++ {
+						encodedLeafPage := emits[pStart+j].rawPage
+						if len(encodedLeafPage) != page.PageSize {
+							prepErr = fmt.Errorf("vlog-rewrite: leaf page %d has invalid size: got=%dB want=%dB", pStart+j, len(encodedLeafPage), page.PageSize)
+							break
+						}
+						if useCompact {
+							compactArena, encodedLeafPage, _, prepErr = valuelog.MaybeAppendCompactLeafLogPayloadTo(compactArena, encodedLeafPage)
+							if prepErr != nil {
+								break
+							}
+						}
+						if useDict && !rewriteAllowDictForSmallPayload(encodedLeafPage) {
+							useDict = false
+							dictID = 0
+							dict = nil
+						}
+						records[j] = valuelog.Record{
+							RID:   startRID + uint64(pStart+j),
+							Value: encodedLeafPage,
+						}
+					}
+					if prepErr != nil {
+						frames[fi].err = prepErr
+						return
+					}
+					if rawCap > 0 && frameLen > 1 {
+						firstEnd, _ := nextLeafSubBatchEnd(records[:frameLen], 0, k, rawCap)
+						if firstEnd < frameLen {
+							var subFrames []prepackEncodedLeafSubFrame
+							for subStart := 0; subStart < frameLen; {
+								subEnd, _ := nextLeafSubBatchEnd(records[:frameLen], subStart, k, rawCap)
+								body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[subStart:subEnd])
+								if encErr != nil {
+									frames[fi].err = encErr
+									return
+								}
+								subFrames = append(subFrames, prepackEncodedLeafSubFrame{
+									body:  body,
+									start: pStart + subStart,
+									count: subEnd - subStart,
+								})
+								subStart = subEnd
+							}
+							frames[fi] = encodedFrame{subFrames: subFrames}
+							continue
+						}
+					}
+					body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[:frameLen])
+					if encErr != nil {
+						frames[fi].err = encErr
+						return
+					}
+					frames[fi] = encodedFrame{
+						body:  body,
+						start: pStart,
+						count: frameLen,
+					}
+				}
+			}(wi, fStart, fEnd)
+		}
+		wg.Wait()
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		for fi := range frames {
+			if frames[fi].err != nil {
+				return nil, frames[fi].err
+			}
+		}
+		out := make([]page.ChildRef, len(emits))
+		writeSub := func(body []byte, start, count int) error {
+			if c.ctx != nil {
+				if err := c.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			newPtrs, err := c.writer.appendEncodedLeafFrame(body, count)
+			if err != nil {
+				return err
+			}
+			c.copied += count
+			c.copiedBytes += int64(count * page.PageSize)
+			c.leafFrames++
+			if count > c.maxLeafFrameK {
+				c.maxLeafFrameK = count
+			}
+			for i, newPtr := range newPtrs {
+				ref := page.LeafLogChildRef(newPtr)
+				emit := emits[start+i]
+				out[start+i] = ref
+				c.emittedLeafPtrs = append(c.emittedLeafPtrs, newPtr)
+				if emit.passthrough {
+					if err := c.noteSourceLeafMoved(emit.oldPtr); err != nil {
+						return err
+					}
+					c.storeLeafPtrRemap(emit.oldPtr, ref)
+				}
+			}
+			return nil
+		}
+		for fi := range frames {
+			fr := &frames[fi]
+			if len(fr.subFrames) > 0 {
+				for _, sub := range fr.subFrames {
+					if err := writeSub(sub.body, sub.start, sub.count); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			if err := writeSub(fr.body, fr.start, fr.count); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+
+	hasPerSource := c.hasPerSourceLeafProfiles()
+	if hasPerSource {
+		defer c.writer.setRuntimeLeafEncodingProfile(c.defaultLeafProfile)
+	}
+	out := make([]page.ChildRef, len(emits))
+	pagesBuf := make([][]byte, 0, k)
+	for _, frRange := range frameRanges {
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		pagesBuf = pagesBuf[:0]
+		for i := frRange.start; i < frRange.end; i++ {
+			pagesBuf = append(pagesBuf, emits[i].rawPage)
+		}
+		var (
+			newPtrs []page.LeafLogPtr
+			err     error
+		)
+		if hasPerSource {
+			c.writer.setRuntimeLeafEncodingProfile(frRange.profile)
+			newPtrs, err = c.appendLeafPagesWithDictControl(pagesBuf, !frRange.profile.allowDict)
+		} else {
+			newPtrs, err = c.appendLeafPages(pagesBuf)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for i, newPtr := range newPtrs {
+			ref := page.LeafLogChildRef(newPtr)
+			emit := emits[frRange.start+i]
+			out[frRange.start+i] = ref
+			c.emittedLeafPtrs = append(c.emittedLeafPtrs, newPtr)
+			if emit.passthrough {
+				if err := c.noteSourceLeafMoved(emit.oldPtr); err != nil {
+					return nil, err
+				}
+				c.storeLeafPtrRemap(emit.oldPtr, ref)
+			}
+		}
+	}
+	return out, nil
+}
+
+// planHeight1InternalCoalescing inspects a height-1 internal node n, coalesces
+// any contiguous sparse outer-leaf runs (<67% full) into dense 4 KiB pages,
+// and appends all emitted leaf pages to pendingEmits (binding each emit to its
+// output slot on the returned prepackedHeight1Node).
+func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRecursiveChildren bool, pendingEmits *[]coalescedLeafEmit) (*prepackedHeight1Node, bool, error) {
+	count := n.Count()
+	if count == 0 {
+		return nil, false, nil
+	}
+	hasLeafLog := false
+	for i := uint16(0); i < count; i++ {
+		_, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return nil, false, err
+		}
+		if childRef.Kind == page.ChildRefLeafLog {
+			hasLeafLog = true
+			break
+		}
+	}
+	if !hasLeafLog {
+		return nil, false, nil
+	}
+
+	origEntries := make([]internalRewriteEntry, int(count))
+	for i := uint16(0); i < count; i++ {
+		keyView, childRef, err := n.GetInternalEntryRefView(i)
+		if err != nil {
+			return nil, true, err
+		}
+		origEntries[int(i)] = internalRewriteEntry{
+			key: append([]byte(nil), keyView...),
+			ref: childRef,
+		}
+	}
+
+	h1 := &prepackedHeight1Node{
+		entries: make([]internalRewriteEntry, 0, int(count)),
+	}
+	var (
+		carryLeftSep   bool
+		carriedLeftSep []byte
+	)
+	appendOutEntry := func(entry internalRewriteEntry) int {
+		if carryLeftSep {
+			entry.key = carriedLeftSep
+			carryLeftSep = false
+			carriedLeftSep = nil
+		}
+		idx := len(h1.entries)
+		h1.entries = append(h1.entries, entry)
+		return idx
+	}
+	budgetExhausted := func() bool {
+		return c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0
+	}
+
+	for i := 0; i < len(origEntries); {
+		ent := origEntries[i]
+		if ent.ref.Kind != page.ChildRefLeafLog {
+			if !allowRecursiveChildren {
+				appendOutEntry(ent)
+				i++
+				continue
+			}
+			subPages, _, childChanged, err := c.rewriteNodeSplit(ent.ref.Page)
+			if err != nil {
+				return nil, true, err
+			}
+			if childChanged {
+				h1.changed = true
+				for j, sp := range subPages {
+					k := ent.key
+					if j > 0 {
+						k = sp.key
+					}
+					appendOutEntry(internalRewriteEntry{key: k, ref: sp.ref})
+				}
+			} else {
+				appendOutEntry(ent)
+			}
+			i++
+			continue
+		}
+
+		if mapped, ok := c.lookupLeafPtrRemap(ent.ref.Log); ok {
+			h1.changed = true
+			appendOutEntry(internalRewriteEntry{key: ent.key, ref: mapped})
+			i++
+			continue
+		}
+
+		shouldRewrite, err := c.shouldRewriteLeafRef(ent.ref.Log)
+		if err != nil {
+			return nil, true, err
+		}
+		if !shouldRewrite || budgetExhausted() {
+			appendOutEntry(ent)
+			i++
+			continue
+		}
+
+		runStart := i
+		runEnd := i + 1
+		for runEnd < len(origEntries) {
+			nextRef := origEntries[runEnd].ref
+			if nextRef.Kind != page.ChildRefLeafLog {
+				break
+			}
+			if _, ok := c.lookupLeafPtrRemap(nextRef.Log); ok {
+				break
+			}
+			ok, err := c.shouldRewriteLeafRef(nextRef.Log)
+			if err != nil {
+				return nil, true, err
+			}
+			if !ok {
+				break
+			}
+			runEnd++
+		}
+
+		runLen := runEnd - runStart
+		runPtrs := make([]page.LeafLogPtr, runLen)
+		for j := 0; j < runLen; j++ {
+			runPtrs[j] = origEntries[runStart+j].ref.Log
+		}
+		rawPages, err := c.readLeafPagesBatch(runPtrs)
+		if err != nil {
+			return nil, true, err
+		}
+		runPages := make([][]byte, runLen)
+		freeSpaces := make([]int, runLen)
+		entryCounts := make([]uint16, runLen)
+		sparse := make([]bool, runLen)
+		for j := 0; j < runLen; j++ {
+			buf := make([]byte, len(rawPages[j]))
+			copy(buf, rawPages[j])
+			runPages[j] = buf
+			leafNode := node.NewNodeView(buf)
+			if leafNode.Type() != page.PageTypeLeaf {
+				return nil, true, fmt.Errorf("leaf coalesce: unexpected leaf page type %d", leafNode.Type())
+			}
+			freeSpaces[j] = leafNode.FreeSpace()
+			entryCounts[j] = leafNode.Count()
+			sparse[j] = freeSpaces[j] > outerLeafCoalesceSparseFreeSpaceThreshold
+		}
+
+		canPairMerge := func(a, b int) bool {
+			if sparse[a] && sparse[b] {
+				return true
+			}
+			if sparse[a] || sparse[b] {
+				return leafPageUsedBytes(freeSpaces[a])+leafPageUsedBytes(freeSpaces[b]) <= page.PageSize-outerLeafCoalesceMergeSlackBytes
+			}
+			return false
+		}
+
+		runHasNonEmptyAfter := func(afterIdx int) bool {
+			for m := afterIdx + 1; m < runLen; m++ {
+				if entryCounts[m] > 0 {
+					return true
+				}
+			}
+			return false
+		}
+
+		h1.changed = true
+		for j := 0; j < runLen; {
+			if j+1 < runLen && canPairMerge(j, j+1) {
+				gEnd := j + 2
+				for gEnd < runLen && (sparse[gEnd] || canPairMerge(gEnd-1, gEnd)) {
+					gEnd++
+				}
+				packedPages, packedSeps, err := c.packSparseLeafGroup(runPages[j:gEnd])
+				if err != nil {
+					return nil, true, err
+				}
+				canDropEmptyGroup := c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(gEnd-1)
+				if len(packedPages) == 0 && !canDropEmptyGroup {
+					// Preserve at least one emitted leaf page in leaf_vlog so
+					// packed promotion authority always has >=1 created segment
+					// and pointer when rewriting roots.
+					packedPages = [][]byte{c.buildEmptyCoalescedLeafPage()}
+					packedSeps = [][]byte{nil}
+				}
+				if len(packedPages) < gEnd-j {
+					prof := c.defaultLeafProfile
+					if c.hasPerSourceLeafProfiles() {
+						var counts [8]leafProfileCount
+						cSlice := counts[:0]
+						for g := j; g < gEnd; g++ {
+							cSlice = addLeafProfileCount(cSlice, c.leafProfileForFile(runPtrs[g].ValueLogFileID()), 1)
+						}
+						prof = selectMajorityLeafProfile(cSlice, c.defaultLeafProfile)
+					}
+					for g := j; g < gEnd; g++ {
+						if err := c.noteSourceLeafMoved(runPtrs[g]); err != nil {
+							return nil, true, err
+						}
+					}
+					c.coalescedSourceLeaves += gEnd - j
+					c.coalescedOutputLeaves += len(packedPages)
+					if len(packedPages) == 0 {
+						if len(h1.entries) == 0 && !carryLeftSep {
+							carryLeftSep = true
+							carriedLeftSep = origEntries[runStart+j].key
+						}
+					} else {
+						for r := range packedPages {
+							sep := packedSeps[r]
+							if r == 0 {
+								sep = origEntries[runStart+j].key
+							}
+							idx := appendOutEntry(internalRewriteEntry{key: sep})
+							*pendingEmits = append(*pendingEmits, coalescedLeafEmit{
+								sepKey:     sep,
+								rawPage:    packedPages[r],
+								profile:    prof,
+								targetNode: h1,
+								targetSlot: idx,
+							})
+						}
+					}
+					j = gEnd
+					continue
+				}
+				for g := j; g < gEnd; g++ {
+					prof := c.leafProfileForFile(runPtrs[g].ValueLogFileID())
+					idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+g].key})
+					*pendingEmits = append(*pendingEmits, coalescedLeafEmit{
+						sepKey:      origEntries[runStart+g].key,
+						rawPage:     runPages[g],
+						profile:     prof,
+						passthrough: true,
+						oldPtr:      runPtrs[g],
+						targetNode:  h1,
+						targetSlot:  idx,
+					})
+				}
+				j = gEnd
+				continue
+			}
+
+			if entryCounts[j] == 0 &&
+				(len(h1.entries) > 0 || j+1 < runLen || runEnd < len(origEntries)) &&
+				(c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(j)) {
+				if err := c.noteSourceLeafMoved(runPtrs[j]); err != nil {
+					return nil, true, err
+				}
+				c.coalescedSourceLeaves++
+				if len(h1.entries) == 0 && !carryLeftSep {
+					carryLeftSep = true
+					carriedLeftSep = origEntries[runStart+j].key
+				}
+				j++
+				continue
+			}
+
+			prof := c.leafProfileForFile(runPtrs[j].ValueLogFileID())
+			idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+j].key})
+			*pendingEmits = append(*pendingEmits, coalescedLeafEmit{
+				sepKey:      origEntries[runStart+j].key,
+				rawPage:     runPages[j],
+				profile:     prof,
+				passthrough: true,
+				oldPtr:      runPtrs[j],
+				targetNode:  h1,
+				targetSlot:  idx,
+			})
+			j++
+		}
+		i = runEnd
+	}
+
+	if h1.changed && len(h1.entries) == 0 {
+		sep := origEntries[0].key
+		if carryLeftSep {
+			sep = carriedLeftSep
+		}
+		idx := appendOutEntry(internalRewriteEntry{key: sep})
+		*pendingEmits = append(*pendingEmits, coalescedLeafEmit{
+			sepKey:     sep,
+			rawPage:    c.buildEmptyCoalescedLeafPage(),
+			profile:    c.defaultLeafProfile,
+			targetNode: h1,
+			targetSlot: idx,
+		})
+	}
+	return h1, true, nil
+}
+
+// prepackCoalesceRootsStream walks roots in deterministic tree order, coalesces
+// sparse outer leaves per height-1 internal node, and streams emitted leaf pages
+// across internal-node boundaries in bounded full-k parallel chunks so memory
+// stays O(1) while preserving cross-internal-page frame batching.
+func (c *leafRefRewriteCtx) prepackCoalesceRootsStream(rootIDs []uint64) error {
+	if c == nil || len(rootIDs) == 0 {
+		return nil
+	}
+	k := c.effectiveLeafFrameK()
+	// Flush in exact multiples of k up to 32*k pages (~4 MiB at k=32) so peak
+	// buffered page memory is strictly bounded while eliminating partial frames
+	// between height-1 internal nodes.
+	flushThreshold := k * 32
+	if flushThreshold < 64 {
+		flushThreshold = 64
+	}
+	if flushThreshold%k != 0 {
+		flushThreshold = ((flushThreshold / k) + 1) * k
+	}
+
+	pending := make([]coalescedLeafEmit, 0, flushThreshold+k)
+	flush := func(all bool) error {
+		n := len(pending)
+		if !all {
+			n = (n / k) * k
+		}
+		if n == 0 {
+			return nil
+		}
+		refs, err := c.appendCoalescedLeafEmits(pending[:n])
+		if err != nil {
+			return err
+		}
+		for i := 0; i < n; i++ {
+			em := &pending[i]
+			em.targetNode.entries[em.targetSlot].ref = refs[i]
+			em.rawPage = nil
+		}
+		rem := len(pending) - n
+		if rem > 0 {
+			copy(pending[:rem], pending[n:])
+		}
+		clear(pending[rem:])
+		pending = pending[:rem]
+		return nil
+	}
+
+	visitedInternal := make(map[uint64]struct{})
+	if c.prepackedHeight1 == nil {
+		c.prepackedHeight1 = make(map[uint64]*prepackedHeight1Node)
+	}
+
+	var walk func(id uint64) error
+	walk = func(id uint64) error {
+		if id == 0 {
+			return nil
+		}
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if _, ok := visitedInternal[id]; ok {
+			return nil
+		}
+		if !c.subtreeMayContainRewriteSource(id) {
+			return nil
+		}
+		visitedInternal[id] = struct{}{}
+		data, err := c.pager.Get(id)
+		if err != nil {
+			return err
+		}
+		n := node.NewNodeView(data)
+		if c.pager.VerifyOnRead() || !c.pager.IsVerified(id) {
+			if !n.VerifyChecksum() {
+				return fmt.Errorf("checksum mismatch on page %d", id)
+			}
+			if !c.pager.VerifyOnRead() {
+				c.pager.MarkVerified(id)
+			}
+		}
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			directory, err := node.DecodePrimaryDirectory(data)
+			if err != nil {
+				return err
+			}
+			base, _ := directory.Base()
+			return walk(base.Ref.Page)
+		case page.PageTypeInternal:
+			// Check if this is a height-1 internal node (has LeafLog children)
+			// or a higher internal node.
+			count := n.Count()
+			hasLeafLog := false
+			hasPageChild := false
+			for i := uint16(0); i < count; i++ {
+				_, childRef, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					return err
+				}
+				if childRef.Kind == page.ChildRefLeafLog {
+					hasLeafLog = true
+				} else {
+					hasPageChild = true
+				}
+			}
+			if hasLeafLog && !hasPageChild {
+				h1, handled, err := c.planHeight1InternalCoalescing(&n, false, &pending)
+				if err != nil {
+					return err
+				}
+				if handled {
+					c.prepackedHeight1[id] = h1
+					if len(pending) >= flushThreshold {
+						if err := flush(false); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}
+			for i := uint16(0); i < count; i++ {
+				_, childRef, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					return err
+				}
+				if childRef.Kind != page.ChildRefLeafLog {
+					if err := walk(childRef.Page); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+
+	baseCtx := c.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return err
+	}
+	for _, rootID := range rootIDs {
+		if err := walk(rootID); err != nil {
+			return err
+		}
+	}
+	return flush(true)
+}
+
+// buildRewrittenHeight1Node persists a height-1 internal node from precomputed
+// entries, preserving fence bounds and falling back to buildSplitInternalPages
+// on overflow.
+func (c *leafRefRewriteCtx) buildRewrittenHeight1Node(n *node.Node, id uint64, outEntries []internalRewriteEntry) ([]internalRewriteEntry, node.BuilderOptions, bool, error) {
+	if c.alloc == nil {
+		return nil, node.BuilderOptions{}, false, errors.New("vlog-rewrite: missing allocator")
+	}
+	builderOpts := node.BuilderOptions{
+		InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+		InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
+	}
+
+	newID, err := c.alloc.Alloc(id)
+	if err != nil {
+		return nil, node.BuilderOptions{}, false, err
+	}
+	buf, err := c.pager.GetForWrite(newID)
+	if err != nil {
+		return nil, node.BuilderOptions{}, false, err
+	}
+	b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
+	b.SetPageID(newID)
+	if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+		return nil, node.BuilderOptions{}, false, err
+	} else if ok {
+		b.SetInternalFenceBounds(low, high)
+	}
+	overflowed := false
+	for _, ent := range outEntries {
+		if err := b.AddInternalChildRef(ent.key, ent.ref); err != nil {
+			if errors.Is(err, node.ErrNodeFull) {
+				overflowed = true
+				break
+			}
+			return nil, node.BuilderOptions{}, false, err
+		}
+	}
+	if !overflowed {
+		b.FinishNoNode()
+		if id != 0 {
+			c.retired = append(c.retired, id)
+		}
+		c.storeInternalRemap(id, newID)
+		return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, builderOpts, true, nil
+	}
+
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := c.alloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		pbuf, err := c.pager.GetForWrite(pid)
+		if err != nil {
+			return 0, nil, err
+		}
+		return pid, pbuf, nil
+	}
+	outPages, err := buildSplitInternalPages(outEntries, builderOpts, id, allocPage, nil, newID, buf)
+	if err != nil {
+		return nil, node.BuilderOptions{}, false, err
+	}
+	if id != 0 {
+		c.retired = append(c.retired, id)
+	}
+	if len(outPages) == 1 {
+		c.storeInternalRemap(id, outPages[0].ref.Page)
+	} else {
+		if c.internalSplitRemap == nil {
+			c.internalSplitRemap = make(map[uint64][]internalRewriteEntry)
+		}
+		c.internalSplitRemap[id] = outPages
+	}
+	return outPages, builderOpts, true, nil
+}
+
+// rewriteHeight1InternalCoalescing rewrites a height-1 internal node inline
+// (used when prepackCoalesceRootsStream was not run, e.g. for SystemRootPageID
+// or budget-capped rewrites).
+func (c *leafRefRewriteCtx) rewriteHeight1InternalCoalescing(n *node.Node, id uint64) (pages []internalRewriteEntry, opts node.BuilderOptions, changed bool, handled bool, err error) {
+	if c.prepackedHeight1 != nil {
+		if h1, ok := c.prepackedHeight1[id]; ok {
+			delete(c.prepackedHeight1, id)
+			if !h1.changed {
+				return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, true, nil
+			}
+			outPages, outOpts, outChanged, err := c.buildRewrittenHeight1Node(n, id, h1.entries)
+			return outPages, outOpts, outChanged, true, err
+		}
+	}
+
+	var pending []coalescedLeafEmit
+	h1, handled, err := c.planHeight1InternalCoalescing(n, true, &pending)
+	if err != nil || !handled {
+		return nil, node.BuilderOptions{}, false, handled, err
+	}
+	if !h1.changed {
+		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, true, nil
+	}
+	if len(pending) > 0 {
+		newRefs, err := c.appendCoalescedLeafEmits(pending)
+		if err != nil {
+			return nil, node.BuilderOptions{}, false, true, err
+		}
+		for i, ref := range newRefs {
+			pending[i].targetNode.entries[pending[i].targetSlot].ref = ref
+		}
+	}
+	outPages, outOpts, outChanged, err := c.buildRewrittenHeight1Node(n, id, h1.entries)
+	return outPages, outOpts, outChanged, true, err
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/compresspolicy"
@@ -177,6 +178,10 @@ type columnStoreCompactionState struct {
 // rows. It rewrites only column assets/manifest metadata; primary document and
 // index roots are unchanged.
 func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
+	return c.columnStoreCompactWithLockTimeout(ctx, opts, 0)
+}
+
+func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts ColumnStoreCompactOptions, mutationLockTimeout time.Duration) (ColumnStoreCompactStats, error) {
 	var stats ColumnStoreCompactStats
 	if c == nil {
 		return stats, errCollectionNil
@@ -200,11 +205,31 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if err := c.waitBackgroundStorageMaintenanceIdle(ctx); err != nil {
 		return stats, err
 	}
-	if _, err := c.FlushColumnarBuffer(); err != nil {
+	if mutationLockTimeout > 0 {
+		flushCtx, flushCancel := autoMaintainBoundedSubContext(ctx, mutationLockTimeout)
+		_, err := c.flushColumnarBufferWithContext(flushCtx)
+		if flushCancel != nil {
+			flushCancel()
+		}
+		if err != nil {
+			return stats, err
+		}
+	} else if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}
-	unlock := c.lockMutation()
-	stats, err := c.columnStoreCompact(ctx, opts)
+	lockCtx := ctx
+	var lockCancel context.CancelFunc
+	if mutationLockTimeout > 0 {
+		lockCtx, lockCancel = autoMaintainBoundedSubContext(ctx, mutationLockTimeout)
+	}
+	unlock, err := c.lockMutationWithContext(lockCtx)
+	if lockCancel != nil {
+		lockCancel()
+	}
+	if err != nil {
+		return stats, err
+	}
+	stats, err = c.columnStoreCompact(ctx, opts)
 	unlock.Unlock()
 	if stats.Compacted {
 		c.invalidateTypedGraphPublication()

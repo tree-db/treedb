@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -26,6 +27,17 @@ type collectionCommandWALAdmission struct {
 // to retain a custom reacquire function.
 func (c *Collection) lockCollectionCommandWALAdmission() collectionCommandWALAdmission {
 	return collectionCommandWALAdmission{collection: c, release: c.lockVectorIndexCoverageMutation()}
+}
+
+func (c *Collection) lockCollectionCommandWALAdmissionWithContext(ctx context.Context) (collectionCommandWALAdmission, error) {
+	if ctx == nil || ctx.Done() == nil {
+		return c.lockCollectionCommandWALAdmission(), nil
+	}
+	release, err := c.lockVectorIndexCoverageMutationWithContext(ctx)
+	if err != nil {
+		return collectionCommandWALAdmission{}, err
+	}
+	return collectionCommandWALAdmission{collection: c, release: release}, nil
 }
 
 // Only combiner workers call this after consuming successfully enqueued work.

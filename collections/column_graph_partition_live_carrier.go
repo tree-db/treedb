@@ -676,17 +676,79 @@ func (c *Collection) lockVectorIndexCoverageMutation() func() {
 	return c.lockVectorIndexCoverageMutationWithColdCarrier(false)
 }
 
+func (c *Collection) lockVectorIndexCoverageMutationWithContext(ctx context.Context) (func(), error) {
+	return c.lockVectorIndexCoverageMutationWithColdCarrierAndContext(ctx, false)
+}
+
 func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrier(forceColdCarrier bool) func() {
+	release, _ := c.lockVectorIndexCoverageMutationWithColdCarrierAndContext(nil, forceColdCarrier)
+	return release
+}
+
+func tryRWMutexRLockWithContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil || ctx.Done() == nil {
+		mu.RLock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mu.TryRLock() {
+		return nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if mu.TryRLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func tryRWMutexLockWithContext(ctx context.Context, mu *sync.RWMutex) error {
+	if ctx == nil || ctx.Done() == nil {
+		mu.Lock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mu.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if mu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrierAndContext(ctx context.Context, forceColdCarrier bool) (func(), error) {
 	if c == nil || c.writeDomain == nil {
-		return func() {}
+		return func() {}, nil
 	}
 	domain := c.writeDomain
 	admissionMu := c.nativeVectorAdmissionMutex()
 	coord := domain.schemaCoordinator
 	var hasMaintainedVectorIndexes bool
 	var exclusiveAdmission bool
+	hasCtx := ctx != nil && ctx.Done() != nil
 	for {
-		admissionMu.RLock()
+		if err := tryRWMutexRLockWithContext(ctx, admissionMu); err != nil {
+			return nil, err
+		}
 		hasMaintainedVectorIndexes = coord != nil && (coord.hasNativeVectorIndexes.Load() || coord.hasPartitionLiveCarrier())
 		domain.mu.RLock()
 		if forceColdCarrier {
@@ -707,8 +769,20 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrier(forceColdCar
 			break
 		}
 		admissionMu.RUnlock()
-		domain.waitIndexedAsyncFlush()
-		admissionMu.Lock()
+		if hasCtx {
+			for domain.indexedAsyncFlushRunning() {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(time.Millisecond):
+				}
+			}
+		} else {
+			domain.waitIndexedAsyncFlush()
+		}
+		if err := tryRWMutexLockWithContext(ctx, admissionMu); err != nil {
+			return nil, err
+		}
 		if !domain.indexedAsyncFlushRunning() {
 			exclusiveAdmission = true
 			break
@@ -776,7 +850,7 @@ func (c *Collection) lockVectorIndexCoverageMutationWithColdCarrier(forceColdCar
 		} else {
 			admissionMu.RUnlock()
 		}
-	}
+	}, nil
 }
 
 func (c *Collection) lockVectorIndexPublicationAdmission() func() {

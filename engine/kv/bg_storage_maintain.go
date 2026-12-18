@@ -14,6 +14,7 @@ import (
 
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 const (
@@ -879,7 +880,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	if autonomous {
 		if assessment.band == bgStorageBandConverged {
-			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt
+			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut
+			afterFgBytes := w.foregroundWriteBytes.Load()
 			w.stateMu.Lock()
 			w.hasCleanLatch = canLatch
 			if canLatch {
@@ -887,14 +889,23 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.lastCleanWriteBytes = beforeWriteBytes
 				w.lastCleanCoordEpoch = beforeCoordEpoch
 			}
-			w.lastWriteKickFgBytes = beforeFgBytes
 			w.backlogDeferCount = 0
 			w.backlogDeferSince = time.Time{}
 			w.clearBacklogRetryLocked()
-			w.noProgressStreak = 0
-			w.backoffUntil = time.Time{}
-			w.noProgressStreakAtomic.Store(0)
-			w.backoffUntilUnix.Store(0)
+			if hookPlan.PlanTimedOut {
+				// Apply bounded exponential backoff when collection planning
+				// timed out with no actionable debt so persistently slow scans
+				// do not spin the worker every tick.
+				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+			} else if !hookPlan.IncompleteScan {
+				w.lastWriteKickFgBytes = beforeFgBytes
+				w.noProgressStreak = 0
+				w.backoffUntil = time.Time{}
+				w.noProgressStreakAtomic.Store(0)
+				w.backoffUntilUnix.Store(0)
+			} else {
+				w.lastWriteKickFgBytes = beforeFgBytes
+			}
 			w.stateMu.Unlock()
 
 			w.runs.Add(1)
@@ -947,11 +958,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	defer w.inMaintenance.Store(false)
 
 	var (
-		hookDidWork bool
-		coreDidWork bool
-		coreRan     bool
-		coreOpts    CompactStorageOptions
-		coreStats   CompactStorageStats
+		hookDidWork       bool
+		hookBudgetYielded bool
+		coreDidWork       bool
+		coreRan           bool
+		coreOpts          CompactStorageOptions
+		coreStats         CompactStorageStats
 	)
 
 	if assessment.collectionActionable {
@@ -961,23 +973,28 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			return db.backend.RunStorageMaintenanceCoordinatorHooks(hookCtx)
 		}()
 		if err != nil {
-			w.runs.Add(1)
-			w.lastRunUnix.Store(now.Unix())
-			if autonomous {
-				afterFgBytes := w.foregroundWriteBytes.Load()
-				w.stateMu.Lock()
-				w.backlogDeferCount = 0
-				w.backlogDeferSince = time.Time{}
-				w.clearBacklogRetryLocked()
-				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
-				w.stateMu.Unlock()
+			if isStorageMaintenanceBudgetYieldError(err) {
+				hookBudgetYielded = true
+				err = nil
+			} else {
+				w.runs.Add(1)
+				w.lastRunUnix.Store(now.Unix())
+				if autonomous {
+					afterFgBytes := w.foregroundWriteBytes.Load()
+					w.stateMu.Lock()
+					w.backlogDeferCount = 0
+					w.backlogDeferSince = time.Time{}
+					w.clearBacklogRetryLocked()
+					w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+					w.stateMu.Unlock()
+				}
+				if isBenignBackgroundStorageCompactionError(err) {
+					w.lastErr.Store("")
+					return false, nil
+				}
+				w.lastErr.Store(err.Error())
+				return false, err
 			}
-			if isBenignBackgroundStorageCompactionError(err) {
-				w.lastErr.Store("")
-				return false, nil
-			}
-			w.lastErr.Store(err.Error())
-			return false, err
 		}
 	}
 
@@ -1063,6 +1080,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			hookPlan.ReclaimableBytes <= 0 &&
 			(afterFgBytes > beforeFgBytes || w.readCommitSeq(db) != beforeCommitSeq) &&
 			!db.backend.HasDirtyStorageMaintenanceCoordinatorHooks()
+		collectionYieldedOnly := assessment.collectionActionable && !hookDidWork && !overlayClearedConcurrently && hookBudgetYielded
 		collectionMadeProgress := !assessment.collectionActionable || hookDidWork || overlayClearedConcurrently
 		coreMadeProgress := true
 		if assessment.coreActionable {
@@ -1178,6 +1196,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			w.backoffUntil = time.Time{}
 			w.noProgressStreakAtomic.Store(0)
 			w.backoffUntilUnix.Store(0)
+		} else if collectionYieldedOnly && coreMadeProgress {
+			// A partial GC rotation yielded on pass budget without deleting any
+			// segments yet: keep backoff accounting neutral (neither reset an
+			// existing streak nor increment backoff) until the rotation either
+			// makes real progress or completes unsuccessfully.
+			w.lastWriteKickFgBytes = afterFgBytes
 		} else {
 			w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 		}
@@ -1445,12 +1469,26 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 	reclaimable := saturatingAddInt64(coreReclaimable, hookReclaimable)
 
 	bloatRatio := 1.0
-	if totalBytes > 0 && reclaimable > 0 {
+	if !hookPlan.IncompleteScan && totalBytes > 0 && reclaimable > 0 {
 		denom := totalBytes - reclaimable
 		if denom < 1 {
 			denom = 1
 		}
 		bloatRatio = float64(totalBytes) / float64(denom)
+	}
+	// When collection planning is incomplete (due to pass budget exhaustion
+	// under commit churn or a per-collection timeout), defer collection-layer
+	// ratio triggers (whose totals are incomplete) but still evaluate core-only
+	// ratio debt so incomplete collection rotations can never starve
+	// independently actionable core storage maintenance.
+	coreOnlyRatio := 1.0
+	if hookPlan.IncompleteScan && coreBytes > 0 && coreReclaimable > 0 {
+		denom := coreBytes - coreReclaimable
+		if denom < 1 {
+			denom = 1
+		}
+		coreOnlyRatio = float64(coreBytes) / float64(denom)
+		bloatRatio = coreOnlyRatio
 	}
 
 	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
@@ -1467,16 +1505,20 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 			corePlan.RemainingDebt.LeafGCGenerations > 0 ||
 			corePlan.RemainingDebt.LeafGCBytes > 0)
 
-	collectionActionable := hookPlan.HasPendingOverlays || hookPlan.StructuralDebt || hookReclaimable > 0
+	collectionActionable := hookPlan.HasPendingOverlays || hookPlan.StructuralDebt ||
+		(!hookPlan.IncompleteScan && hookReclaimable > 0) ||
+		(hookPlan.IncompleteScan && hookReclaimable >= defaultBgCompactBand1MinBytes)
 
 	band := bgStorageBandConverged
 	switch {
-	case bloatRatio >= defaultBgCompactBand2Ratio ||
+	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand2Ratio) ||
+		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand2Ratio) ||
 		reclaimable >= defaultBgCompactBand2MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
 		indexVacuumActionable:
 		band = bgStorageBandBloated
-	case (bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
+	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
+		(hookPlan.IncompleteScan && coreOnlyRatio >= defaultBgCompactBand1Ratio && coreReclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		reclaimable >= defaultBgCompactBand1MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||
@@ -1544,9 +1586,84 @@ func (db *DB) RunBackgroundStorageCompactionOnce(ctx context.Context) (bool, err
 	return db.bgStorageMaintain.runOnce(ctx, db)
 }
 
+func isStorageMaintenanceBudgetYieldError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isStorageMaintenanceBudgetYieldError(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if y, ok := err.(interface{ StorageMaintenanceBudgetYield() bool }); ok && y.StorageMaintenanceBudgetYield() {
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isStorageMaintenanceBudgetYieldError(wrapped)
+	}
+	return false
+}
+
 func isTransientStaleStorageCompactionError(err error) bool {
 	if err == nil {
 		return false
+	}
+	hasStale := errors.Is(err, ErrCompactStorageAuditStale) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
+	if !hasStale {
+		return false
+	}
+	return isTransientStaleStorageCompactionErrorWithContext(err, true)
+}
+
+func containsJoinedError(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+func isTransientStaleStorageCompactionErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isTransientStaleStorageCompactionErrorWithContext(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isTransientStaleStorageCompactionErrorWithContext(wrapped, allowInvalidCandidate)
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
 	}
 	return errors.Is(err, ErrCompactStorageAuditStale) ||
 		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
@@ -1556,10 +1673,42 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 	if err == nil {
 		return true
 	}
+	hasStale := errors.Is(err, ErrCompactStorageAuditStale) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale)
+	return isBenignBackgroundStorageCompactionErrorWithContext(err, hasStale)
+}
+
+func isBenignBackgroundStorageCompactionErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBenignBackgroundStorageCompactionErrorWithContext(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBenignBackgroundStorageCompactionErrorWithContext(wrapped, allowInvalidCandidate)
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
+	}
 	if !backgroundIndexVacuumShouldReport(err) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, treedbdb.ErrNativeSemanticUnsupported) ||
-		isTransientStaleStorageCompactionError(err) {
+		isTransientStaleStorageCompactionErrorWithContext(err, allowInvalidCandidate) {
 		return true
 	}
 	return strings.Contains(err.Error(), "requires two recoverable durable slots")

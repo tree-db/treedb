@@ -439,33 +439,48 @@ func persistIndexStateForDocumentFormat(format DocumentFormat) bool {
 }
 
 type CollectionManager struct {
-	nativeJSON                              *NativeJSONManager
-	initializationError                     error
-	legacyProducerRelease                   func()
-	managerCloseOnce                        sync.Once
-	managerCloseError                       error
-	db                                      *backenddb.DB
-	closeUnregister                         func()
-	storageMaintainUnregister               func()
-	autoMaintainTextCursor                  atomic.Uint64
-	closing                                 atomic.Bool
-	updateBatchDetailedStats                atomic.Bool
-	vectorIndexConstructionDecisionObserver atomic.Bool
-	commandWALCoordinator                   *collectionCommandWALCoordinator
-	commandWALRawUnregister                 func()
-	backendHooksRegistered                  bool
-	bgCompactionMu                          sync.RWMutex
-	bgCompactionClosed                      atomic.Bool
-	testCommandWALRawDomainDrainHook        atomic.Pointer[func(*collectionWriteDomain)]
-	testCommandWALInsertStageMutationHook   atomic.Pointer[func(*collectionWriteDomain, bool)]
-	domainMu                                sync.RWMutex
-	domains                                 map[string]*collectionWriteDomain
-	collectionsMu                           sync.RWMutex
-	collections                             map[*Collection]struct{}
-	ttlMu                                   sync.Mutex
-	ttlStop                                 chan struct{}
-	ttlDone                                 chan struct{}
-	ttlRunning                              bool
+	nativeJSON                               *NativeJSONManager
+	initializationError                      error
+	legacyProducerRelease                    func()
+	managerCloseOnce                         sync.Once
+	managerCloseError                        error
+	db                                       *backenddb.DB
+	closeUnregister                          func()
+	storageMaintainUnregister                func()
+	autoMaintainTextCursor                   atomic.Uint64
+	autoMaintainColumnAssetPlanCursor        atomic.Uint64
+	autoMaintainColumnAssetGCCursor          atomic.Uint64
+	autoMaintainColumnAssetGCNoProgress      atomic.Uint64
+	autoMaintainColumnAssetGCRotationPending atomic.Bool
+	autoMaintainColumnAssetGCHint            atomic.Pointer[string]
+	autoMaintainTimeoutMu                    sync.Mutex
+	autoMaintainPlanTimeoutStrikes           map[string]uint32
+	autoMaintainGCTimeoutStrikes             map[string]uint32
+	autoMaintainPlanCleanMu                  sync.Mutex
+	autoMaintainPlanCleanCommitSeq           uint64
+	autoMaintainPlanCleanColCount            int
+	autoMaintainPlanRotationEntries          map[string]autoMaintainPlanCollectionEntry
+	testAutoMaintainColumnAssetGCPassBudget  atomic.Int64
+	testAutoMaintainRewriteLockTimeout       atomic.Int64
+	testDisableExactColumnAssetDeletion      atomic.Bool
+	closing                                  atomic.Bool
+	updateBatchDetailedStats                 atomic.Bool
+	vectorIndexConstructionDecisionObserver  atomic.Bool
+	commandWALCoordinator                    *collectionCommandWALCoordinator
+	commandWALRawUnregister                  func()
+	backendHooksRegistered                   bool
+	bgCompactionMu                           sync.RWMutex
+	bgCompactionClosed                       atomic.Bool
+	testCommandWALRawDomainDrainHook         atomic.Pointer[func(*collectionWriteDomain)]
+	testCommandWALInsertStageMutationHook    atomic.Pointer[func(*collectionWriteDomain, bool)]
+	domainMu                                 sync.RWMutex
+	domains                                  map[string]*collectionWriteDomain
+	collectionsMu                            sync.RWMutex
+	collections                              map[*Collection]struct{}
+	ttlMu                                    sync.Mutex
+	ttlStop                                  chan struct{}
+	ttlDone                                  chan struct{}
+	ttlRunning                               bool
 
 	txnCommitMu      sync.Mutex
 	txnSeq           atomic.Uint64
@@ -4155,6 +4170,41 @@ func (c *Collection) lockMutation() collectionMutationUnlock {
 	return lockCollectionDomainMutation(c.writeDomain)
 }
 
+func (c *Collection) lockMutationWithContext(ctx context.Context) (collectionMutationUnlock, error) {
+	if c == nil || c.writeDomain == nil {
+		return collectionMutationUnlock{}, nil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return lockCollectionDomainMutation(c.writeDomain), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return collectionMutationUnlock{}, err
+	}
+	if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+		return unlock, nil
+	}
+	delay := time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return collectionMutationUnlock{}, ctx.Err()
+		case <-timer.C:
+			if unlock, ok := tryLockCollectionDomainMutation(c.writeDomain); ok {
+				return unlock, nil
+			}
+			if delay < 10*time.Millisecond {
+				delay *= 2
+				if delay > 10*time.Millisecond {
+					delay = 10 * time.Millisecond
+				}
+			}
+			timer.Reset(delay)
+		}
+	}
+}
+
 func (c *Collection) tryLockMutation() (collectionMutationUnlock, bool) {
 	if c == nil || c.writeDomain == nil {
 		return collectionMutationUnlock{}, false
@@ -5799,9 +5849,18 @@ func (c *Collection) compactRootOverlays(ctx context.Context) (collectionRootOve
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	unlockSchema := c.lockCollectionSchemaWrite()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	unlockSchema, err := c.lockCollectionSchemaWriteWithContext(ctx)
+	if err != nil {
+		return result, err
+	}
 	defer unlockSchema()
-	unlockMutation := c.lockMutation()
+	unlockMutation, err := c.lockMutationWithContext(ctx)
+	if err != nil {
+		return result, err
+	}
 	defer unlockMutation.Unlock()
 	if c.writeDomain != nil {
 		c.writeDomain.waitIndexedAsyncFlush()
@@ -13362,17 +13421,41 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 }
 
 func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
+	return c.insertBatchUncheckedWithLockContext(nil, ids, documents)
+}
+
+func (c *Collection) insertBatchWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertBatchUncheckedWithLockContext(ctx, ids, documents)
+}
+
+func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
-	unlockSchema := c.lockCollectionSchemaRead()
+	var unlockSchema func()
+	if ctx != nil && ctx.Done() != nil {
+		var err error
+		unlockSchema, err = c.lockCollectionSchemaReadWithContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		unlockSchema = c.lockCollectionSchemaRead()
+	}
 	defer unlockSchema()
-	admissionState := c.lockCollectionCommandWALAdmission()
+	admissionState, err := c.lockCollectionCommandWALAdmissionWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
 		admission:       admission,
 		returnResultIDs: true,
+		lockCtx:         ctx,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -13867,6 +13950,7 @@ type insertBatchExecutionOptions struct {
 	learnedTemplates         []templateV1LearnedTemplate
 	templateRecords          []templateV1Record
 	prepareDocumentsElapsed  time.Duration
+	lockCtx                  context.Context
 }
 
 func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpts insertBatchExecutionOptions) {
@@ -14055,6 +14139,14 @@ func isRetriableCollectionCatalogReadEOF(err error) bool {
 func (c *Collection) insertBatchOnce(ids, documents [][]byte, trustedValidBSON bool, templateEncoder *TemplateV1Encoder, commandWALIntent *backenddb.CommandWALIntent, execOpts insertBatchExecutionOptions) ([][]byte, error) {
 	if execOpts.borrowMutation {
 		return c.insertBatchOnceWithLockState(ids, documents, trustedValidBSON, templateEncoder, commandWALIntent, execOpts, execOpts.admission.mutation, execOpts.admission.mutationLocked)
+	}
+	if execOpts.lockCtx != nil && execOpts.lockCtx.Done() != nil {
+		unlockMutation, err := c.lockMutationWithContext(execOpts.lockCtx)
+		if err != nil {
+			return nil, err
+		}
+		mutationLocked := true
+		return c.insertBatchOnceWithLockState(ids, documents, trustedValidBSON, templateEncoder, commandWALIntent, execOpts, &unlockMutation, &mutationLocked)
 	}
 	if shouldAttemptOptimisticInsertBatchPlanning(documents, templateEncoder, commandWALIntent, c.commandWALActive(commandWALIntent)) {
 		if unlockMutation, locked := c.tryLockMutation(); locked {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 )
@@ -34,6 +35,8 @@ type CollectionMaintenancePlan struct {
 	HasPendingOverlays     bool
 	StructuralDebt         bool
 	HasHiddenPinnedDebt    bool
+	IncompleteScan         bool
+	PlanTimedOut           bool
 	ReclaimableBytes       int64
 	ColumnAssetsTotalBytes int64
 }
@@ -236,6 +239,12 @@ func (db *DB) PlanStorageMaintenanceCoordinatorHooks(ctx context.Context) (Colle
 		if plan.HasHiddenPinnedDebt {
 			total.HasHiddenPinnedDebt = true
 		}
+		if plan.IncompleteScan {
+			total.IncompleteScan = true
+		}
+		if plan.PlanTimedOut {
+			total.PlanTimedOut = true
+		}
 		if plan.ReclaimableBytes > 0 {
 			total.ReclaimableBytes = saturatingAddInt64(total.ReclaimableBytes, plan.ReclaimableBytes)
 		}
@@ -268,6 +277,7 @@ func (db *DB) RunStorageMaintenanceCoordinatorHooks(ctx context.Context) (bool, 
 	db.storageMaintenanceHooksMu.Unlock()
 
 	anyWork := false
+	var budgetYieldErr error
 	for _, h := range hooks {
 		if h.hook.RunCollectionMaintenance == nil {
 			continue
@@ -283,10 +293,49 @@ func (db *DB) RunStorageMaintenanceCoordinatorHooks(ctx context.Context) (bool, 
 			anyWork = true
 		}
 		if err != nil {
+			if isStorageMaintenanceBudgetYieldError(err) {
+				if budgetYieldErr == nil {
+					budgetYieldErr = err
+				}
+				continue
+			}
 			return anyWork, err
 		}
 	}
+	if !anyWork && budgetYieldErr != nil {
+		return false, budgetYieldErr
+	}
 	return anyWork, nil
+}
+
+func isStorageMaintenanceBudgetYieldError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isStorageMaintenanceBudgetYieldError(sub) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if y, ok := err.(interface{ StorageMaintenanceBudgetYield() bool }); ok && y.StorageMaintenanceBudgetYield() {
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isStorageMaintenanceBudgetYieldError(wrapped)
+	}
+	return false
 }
 
 // RegisterStorageMaintenanceHook registers a higher-layer debt-gated storage

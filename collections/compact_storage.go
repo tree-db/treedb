@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -23,6 +24,17 @@ const (
 	// defaultAutoMaintainTextIndexMaxDuration caps wall-clock rewrite time for
 	// any single text_v2 index inside an autonomous background maintenance pass.
 	defaultAutoMaintainTextIndexMaxDuration = 30 * time.Second
+	// defaultAutoMaintainColumnAssetGCPassBudget caps how long a single
+	// background storage maintenance pass continues running debt-gated
+	// ColumnAssetGC across additional collections before yielding.
+	defaultAutoMaintainColumnAssetGCPassBudget = 5 * time.Second
+	// defaultAutoMaintainColumnAssetGCMaxDuration caps wall-clock GC time for
+	// any single collection inside an autonomous background maintenance pass.
+	defaultAutoMaintainColumnAssetGCMaxDuration = 15 * time.Second
+	// defaultAutoMaintainColumnAssetGCMaxAdaptiveDuration caps the adaptive
+	// per-collection deadline after consecutive local timeouts on large
+	// collections so reachability discovery and reclamation still converge.
+	defaultAutoMaintainColumnAssetGCMaxAdaptiveDuration = 2 * time.Minute
 )
 
 // CompactStorageOptions controls collection-aware storage compaction.
@@ -498,7 +510,15 @@ func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts Co
 	return lastStats, lastErr
 }
 
+// testBeforeCompactTypedStorageRewriteHook is an optional test-only hook invoked
+// right before destructive rewrite inside compactTypedStorageWithOptions.
+var testBeforeCompactTypedStorageRewriteHook atomic.Pointer[func(*Collection)]
+
 func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
+	return c.compactTypedStorageWithOptions(ctx, opts, false, 0)
+}
+
+func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts CompactStorageOptions, skipStandaloneGC bool, rewriteLockTimeout time.Duration) (TypedStorageCompactionStats, error) {
 	if err := c.flushBufferedWrites(); err != nil {
 		return TypedStorageCompactionStats{}, err
 	}
@@ -506,15 +526,28 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 	if err != nil || !summary.enabled {
 		return TypedStorageCompactionStats{Enabled: summary.enabled}, err
 	}
-	before, err := c.planTypedStorageCompaction(ctx)
-	if err != nil {
-		return before, err
+	var stats TypedStorageCompactionStats
+	if skipStandaloneGC {
+		stats = TypedStorageCompactionStats{
+			Enabled:                     true,
+			MutationPartsBefore:         summary.mutationParts,
+			LivePartsBefore:             summary.liveParts,
+			PartCompactionNeeded:        summary.partCompactionNeeded,
+			MutationPartsAfter:          summary.mutationParts,
+			LivePartsAfter:              summary.liveParts,
+			RemainingPartCompactionDebt: summary.partCompactionNeeded,
+		}
+	} else {
+		before, err := c.planTypedStorageCompaction(ctx)
+		if err != nil {
+			return before, err
+		}
+		stats = before
 	}
 	if !summary.hasActiveManifest {
-		return before, nil
+		return stats, nil
 	}
 
-	stats := before
 	stats.RemainingPartCompactionDebt = false
 	stats.RemainingRewriteSegments = 0
 	stats.RemainingRewriteBytes = 0
@@ -529,9 +562,9 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		if err != nil {
 			return stats, err
 		}
-		compactStats, err := c.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		compactStats, err := c.columnStoreCompactWithLockTimeout(ctx, ColumnStoreCompactOptions{
 			MergeInsertOnlyParts: true,
-		})
+		}, rewriteLockTimeout)
 		if err != nil {
 			return stats, err
 		}
@@ -539,9 +572,20 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
 	}
 
+	// When called from autonomous background maintenance (skipStandaloneGC=true)
+	// with no part compaction and no stale empty captured base, avoid running
+	// unbudgeted GC dry-run scans here; standalone GC discovery is routed
+	// exclusively through the budgeted, cursor-rotated autoMaintainColumnAssetGCPass.
+	if skipStandaloneGC && !stats.PartsCompacted && !summary.staleEmptyCapturedBase {
+		return stats, nil
+	}
+
 	// Release stale prepared search handles so superseded graph mmaps cannot
 	// pin old segments during mixed-segment rewrite or GC.
 	c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+	if hookPtr := testBeforeCompactTypedStorageRewriteHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(c)
+	}
 
 	// Evacuate live refs out of mixed or unknown-prefix segments before
 	// rebuilding vector indexes so BaseManifestChecksum and base-part
@@ -580,15 +624,24 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 					CandidateRefs: allSuperseded,
 				},
 				evacuateUnknownSegments: allowEvacuateUnknown,
+				mutationLockTimeout:     rewriteLockTimeout,
 			})
 			if err != nil {
-				return stats, err
+				if rewriteLockTimeout > 0 && isLocalDeadlineOnlyError(ctx, err) && stats.PartsCompacted {
+					// Part compaction already published new parts and invalidated
+					// serving; defer the contended mixed-segment rewrite and
+					// continue rebuilding vector indexes + checkpointing so
+					// serving is never left offline.
+				} else {
+					return stats, err
+				}
+			} else {
+				stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
+				stats.RewriteBytesCopied = rwStats.BytesCopied
+				allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
+				c.invalidateTypedGraphPublication()
+				c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 			}
-			stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
-			stats.RewriteBytesCopied = rwStats.BytesCopied
-			allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
-			c.invalidateTypedGraphPublication()
-			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 		}
 	}
 
@@ -674,7 +727,7 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		}
 	}
 
-	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.SegmentsEligible > 0 || gcDry.Plan.Segments.Unknown > 0
+	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.Plan.Segments.Unknown > 0 || (!skipStandaloneGC && gcDry.SegmentsEligible > 0)
 	if needsGC && (rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive) {
 		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			return stats, err
@@ -702,13 +755,31 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 			}
 		}
 		if gcDry.SegmentsEligible > 0 {
-			gcStats, err := c.runColumnAssetGCWithStaleRetry(ctx, gcOpts)
-			if err != nil {
-				return stats, err
+			gcCtx := ctx
+			var gcCancel context.CancelFunc
+			if rewriteLockTimeout > 0 {
+				gcCtx, gcCancel = autoMaintainBoundedSubContext(ctx, rewriteLockTimeout)
 			}
-			stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
-			stats.GCBytesDeleted = gcStats.BytesDeleted
+			gcStats, err := c.runColumnAssetGCWithStaleRetry(gcCtx, gcOpts)
+			if gcCancel != nil {
+				gcCancel()
+			}
+			if err != nil {
+				if rewriteLockTimeout > 0 && isLocalDeadlineOnlyError(ctx, err) {
+					// Preserve completed compaction/rewrite progress and defer
+					// contended post-rewrite GC to the cursor-rotated GC pass.
+				} else {
+					return stats, err
+				}
+			} else {
+				stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
+				stats.GCBytesDeleted = gcStats.BytesDeleted
+			}
 		}
+	}
+
+	if skipStandaloneGC {
+		return stats, nil
 	}
 
 	after, err := c.planTypedStorageCompaction(ctx)
@@ -801,61 +872,146 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		plan.HasPendingOverlays = true
 		plan.StructuralDebt = true
 	}
+	columnMetas := make([]CollectionMeta, 0, len(metas))
 	for _, meta := range metas {
-		if err := ctx.Err(); err != nil {
-			return plan, err
+		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			columnMetas = append(columnMetas, meta)
 		}
-		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-			continue
-		}
-		collection, err := m.OpenCollection(meta.Name)
-		if err != nil {
-			if isBenignCollectionAutoMaintainError(err) {
-				return plan, nil
+	}
+	if len(columnMetas) > 0 {
+		planStart, planBudget := m.autoMaintainColumnAssetGCBudget()
+		beforeSeq := m.currentAutoMaintainCommitSeq()
+		start := int(m.autoMaintainColumnAssetPlanCursor.Load() % uint64(len(columnMetas)))
+		scannedEntries := make(map[string]autoMaintainPlanCollectionEntry, len(columnMetas))
+		planBudgetExhausted := false
+		planTimedOut := false
+		for offset := 0; offset < len(columnMetas); offset++ {
+			if len(scannedEntries) > 0 && planBudget > 0 && time.Since(planStart) >= planBudget {
+				planBudgetExhausted = true
+				break
 			}
-			return plan, err
-		}
-		tsStats, err := collection.planTypedStorageCompaction(ctx)
-		if err != nil {
-			if isBenignCollectionAutoMaintainError(err) {
-				return plan, nil
+			if err := ctx.Err(); err != nil {
+				m.resetAutoMaintainPlanCleanCoverage()
+				return plan, err
 			}
-			return plan, err
-		}
-		if tsStats.Enabled {
-			if tsStats.RemainingPartCompactionDebt {
-				plan.StructuralDebt = true
-			}
-			if tsStats.HasHiddenPinnedDebt {
-				plan.HasHiddenPinnedDebt = true
-			}
-			if tsStats.RemainingRewriteBytes > 0 {
-				plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
-			}
-			if tsStats.RemainingGCBytes > 0 {
-				plan.ReclaimableBytes += tsStats.RemainingGCBytes
-			}
-			if tsStats.ColumnAssetsTotalBytes > 0 {
-				plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
-			}
-		}
-		if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
-			dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
-			if vecErr != nil {
-				if isBenignCollectionAutoMaintainError(vecErr) {
+			idx := (start + offset) % len(columnMetas)
+			meta := columnMetas[idx]
+			collection, err := m.OpenCollection(meta.Name)
+			if err != nil {
+				m.resetAutoMaintainPlanCleanCoverage()
+				if isClosedOnlyCollectionAutoMaintainError(err) {
+					return plan, nil
+				}
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return plan, nil
+					}
 					continue
 				}
-				return plan, vecErr
+				return plan, err
 			}
-			if len(dueVecs) > 0 {
-				plan.StructuralDebt = true
+			// Always advance the independent planning cursor past each scanned
+			// collection so subthreshold byte debt or empty collections cannot
+			// stall planning discovery on subsequent collections.
+			m.autoMaintainColumnAssetPlanCursor.Store(uint64(idx + 1))
+			colTimeout := m.autoMaintainCollectionTimeout(true, meta.Name, defaultAutoMaintainColumnAssetGCMaxDuration)
+			colCtx, colCancel := autoMaintainBoundedSubContext(ctx, colTimeout)
+			tsStats, err := collection.planTypedStorageCompaction(colCtx)
+			if err != nil {
+				if colCancel != nil {
+					colCancel()
+				}
+				m.resetAutoMaintainPlanCleanCoverage()
+				if isLocalDeadlineOnlyError(ctx, err) {
+					m.recordAutoMaintainCollectionTimeout(true, meta.Name)
+					// Preserve any part-compaction and confirmed whole-segment
+					// GC debt already populated in tsStats before the local
+					// deadline expired; do not repeat an unbounded manifest scan
+					// after the collection deadline has already elapsed.
+					applyTypedStoragePlanStatsWithSupport(&plan, tsStats, m.autoMaintainExactColumnAssetDeletionSupported())
+					if m.autoMaintainExactColumnAssetDeletionSupported() &&
+						(tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0) {
+						m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
+					}
+					planTimedOut = true
+					plan.HasHiddenPinnedDebt = true
+					break
+				}
+				if isClosedOnlyCollectionAutoMaintainError(err) {
+					return plan, nil
+				}
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return plan, nil
+					}
+					continue
+				}
+				return plan, err
 			}
-			if hasInFlightVec {
-				// Prevent bgStorageMaintainWorker from arming its clean latch
-				// while an async online vector compaction is still in flight
-				// so a failed rebuild is retried on the next tick.
+			entry := applyTypedStoragePlanStatsWithSupport(&plan, tsStats, m.autoMaintainExactColumnAssetDeletionSupported())
+			if m.autoMaintainExactColumnAssetDeletionSupported() &&
+				(tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 || entry.reclaimableBytes > 0) {
+				m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
+			}
+			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
+				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(colCtx)
+				if vecErr != nil {
+					if colCancel != nil {
+						colCancel()
+					}
+					m.resetAutoMaintainPlanCleanCoverage()
+					if isLocalDeadlineOnlyError(ctx, vecErr) {
+						m.recordAutoMaintainCollectionTimeout(true, meta.Name)
+						planTimedOut = true
+						plan.HasHiddenPinnedDebt = true
+						break
+					}
+					if isBenignCollectionAutoMaintainError(vecErr) {
+						continue
+					}
+					return plan, vecErr
+				}
+				if len(dueVecs) > 0 {
+					plan.StructuralDebt = true
+				}
+				if hasInFlightVec {
+					// Prevent bgStorageMaintainWorker from arming its clean latch
+					// while an async online vector compaction is still in flight
+					// so a failed rebuild is retried on the next tick.
+					plan.HasHiddenPinnedDebt = true
+					entry.hasPinnedDebt = true
+				}
+			}
+			if colCancel != nil {
+				colCancel()
+			}
+			m.resetAutoMaintainCollectionTimeout(true, meta.Name)
+			scannedEntries[meta.Name] = entry
+		}
+		if planTimedOut || plan.StructuralDebt {
+			m.resetAutoMaintainPlanCleanCoverage()
+			if planTimedOut || planBudgetExhausted {
+				plan.HasHiddenPinnedDebt = true
+				plan.IncompleteScan = true
+			}
+			if planTimedOut {
+				plan.PlanTimedOut = true
+			}
+		} else if planBudgetExhausted {
+			// Accumulate per-collection byte/pinned debt across budgeted passes
+			// at one stable CommitSeq so aggregate rewrite debt triggers
+			// maintenance and clean rotations converge to a clean latch.
+			aggReclaimable, aggTotal, aggPinned, complete := m.recordAutoMaintainPlanRotation(beforeSeq, scannedEntries, len(columnMetas))
+			plan.ReclaimableBytes = aggReclaimable
+			plan.ColumnAssetsTotalBytes = aggTotal
+			if !complete {
+				plan.IncompleteScan = true
+			}
+			if aggPinned || !complete {
 				plan.HasHiddenPinnedDebt = true
 			}
+		} else {
+			m.resetAutoMaintainPlanCleanCoverage()
 		}
 	}
 	if !plan.StructuralDebt {
@@ -905,37 +1061,93 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	didWork := false
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
 	typedStorageMutatedWithoutCheckpoint := false
+	l0BufferDrainChecked := false
+	l0BufferDrainDeferred := false
+	ensureL0BuffersDrained := func() (bool, error) {
+		if l0BufferDrainChecked {
+			return l0BufferDrainDeferred, nil
+		}
+		l0BufferDrainChecked = true
+		deferred, err := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+		if err != nil {
+			l0BufferDrainChecked = false
+			return false, err
+		}
+		l0BufferDrainDeferred = deferred
+		return deferred, nil
+	}
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		collection, err := m.OpenCollection(meta.Name)
 		if err != nil {
-			if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint {
-				return false, nil
+			if isClosedOnlyCollectionAutoMaintainError(err) {
+				return didWork, nil
 			}
-			return false, err
-		}
-		rootResult, err := collection.compactRootOverlays(ctx)
-		if err != nil {
-			if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint {
-				return false, nil
+			if isBenignCollectionAutoMaintainError(err) {
+				if m.isClosing() {
+					return didWork, nil
+				}
+				continue
 			}
-			return false, err
+			return didWork, err
 		}
-		if rootResult.systemRootID != 0 || rootResult.stats.OverlayRoots > 0 {
-			didWork = true
+		hasOverlays, overlayCheckErr := collection.hasPendingRootOverlays(ctx)
+		if overlayCheckErr != nil {
+			if isClosedOnlyCollectionAutoMaintainError(overlayCheckErr) {
+				return didWork, nil
+			}
+			if isBenignCollectionAutoMaintainError(overlayCheckErr) {
+				if m.isClosing() {
+					return didWork, nil
+				}
+				continue
+			}
+			return didWork, overlayCheckErr
 		}
-		rootResults = append(rootResults, rootResult)
+		if hasOverlays {
+			overlayCtx, overlayCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+			rootResult, err := collection.compactRootOverlays(overlayCtx)
+			if overlayCancel != nil {
+				overlayCancel()
+			}
+			if err != nil {
+				if isLocalDeadlineOnlyError(ctx, err) {
+					continue
+				}
+				if isClosedOnlyCollectionAutoMaintainError(err) {
+					return didWork, nil
+				}
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return didWork, nil
+					}
+					continue
+				}
+				return didWork, err
+			}
+			if rootResult.systemRootID != 0 || rootResult.stats.OverlayRoots > 0 {
+				didWork = true
+			}
+			rootResults = append(rootResults, rootResult)
+		}
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			deferredDrain, drainErr := ensureL0BuffersDrained()
+			if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+				return didWork, drainErr
+			}
+			if deferredDrain {
+				continue
+			}
 			typedErrBenign := false
-			tsStats, err := collection.compactTypedStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault})
+			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
 			tsMutated := tsStats.PartsCompacted ||
 				tsStats.VectorIndexesRebuilt > 0 ||
 				tsStats.RewriteSegmentsRewritten > 0 ||
 				tsStats.GCSegmentsDeleted > 0
 			if err != nil {
-				if isBenignCollectionAutoMaintainError(err) {
+				if isLocalDeadlineOnlyError(ctx, err) || isBenignCollectionAutoMaintainError(err) {
 					typedErrBenign = true
 					if tsStats.Enabled && tsMutated {
 						didWork = true
@@ -988,8 +1200,136 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			return false, err
 		}
 	}
+	gcPassStart, gcPassBudget := m.autoMaintainColumnAssetGCBudget()
+	gcDeleted, _, _, gcYieldContinue, fallbackCol, rewriteCols, gcErr := m.autoMaintainColumnAssetGCPassDetailed(
+		ctx,
+		metas,
+		gcPassStart,
+		gcPassBudget,
+		m.autoMaintainRewriteLockTimeout(),
+		m.autoMaintainExactColumnAssetDeletionSupported(),
+	)
+	if gcDeleted > 0 {
+		didWork = true
+	}
+	if gcErr != nil && !isBenignCollectionAutoMaintainError(gcErr) {
+		return didWork, gcErr
+	}
+	// If eligible segments were retained only by the previous durable fallback
+	// root, drain any pending L0 columnar buffers under a bounded lock timeout
+	// before advancing the DB-global durable fallback (whose Checkpoint invokes
+	// blocking L0 publish barriers). If any buffer drain is contended, defer
+	// fallback advancement instead of stalling the coordinator.
+	if fallbackCol != nil && (ctx == nil || ctx.Err() == nil) {
+		deferredDrain, drainErr := ensureL0BuffersDrained()
+		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+			return didWork, drainErr
+		}
+		if !deferredDrain && drainErr == nil {
+			if advErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx); advErr != nil {
+				if !isBenignCollectionAutoMaintainError(advErr) {
+					return didWork, advErr
+				}
+			} else {
+				retryCtx, retryCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+				retryStats, retryErr := fallbackCol.ColumnAssetGC(retryCtx, ColumnAssetGCOptions{
+					MaxStalePlanRetries: 2,
+				})
+				if retryCancel != nil {
+					retryCancel()
+				}
+				if retryStats.SegmentsDeleted > 0 {
+					didWork = true
+					m.autoMaintainColumnAssetGCNoProgress.Store(0)
+				}
+				if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
+					return didWork, retryErr
+				}
+			}
+		}
+	}
+	// Run standalone mixed/unknown-segment rewrites discovered during the
+	// budgeted dry-run scan under the outer maintenance ctx (not the 15s
+	// per-collection GC deadline) after whole-segment GC so rewrites neither
+	// abandon repeated partial copies nor abort between publication and
+	// admitted vector-serving restoration. Drain any pending L0 columnar
+	// buffers under a bounded lock timeout first so post-rewrite
+	// AdvanceColumnAssetDurableFallback -> DB.Checkpoint cannot block on a
+	// contended sibling L0 barrier. Mutation-lock acquisition itself is
+	// bounded separately, and the remaining pass budget is checked before
+	// starting additional rewrites so multiple contended collections cannot
+	// stack unbounded lock waits before subsequent hooks or core maintenance.
+	rewriteLockTimeout := m.autoMaintainRewriteLockTimeout()
+	rewriteStarted := 0
+	rewriteBudgetExhausted := false
+	if len(rewriteCols) > 0 {
+		deferredDrain, drainErr := ensureL0BuffersDrained()
+		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+			return didWork, drainErr
+		}
+		if deferredDrain {
+			m.setAutoMaintainColumnAssetGCHint(rewriteCols[0].Name())
+			rewriteCols = nil
+		}
+	}
+	for _, rwCol := range rewriteCols {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return didWork, err
+			}
+		}
+		if rewriteStarted > 0 && gcPassBudget > 0 && time.Since(gcPassStart) >= gcPassBudget {
+			rewriteBudgetExhausted = true
+			m.setAutoMaintainColumnAssetGCHint(rwCol.Name())
+			if !didWork {
+				if m.autoMaintainColumnAssetGCNoProgress.Add(1) < uint64(len(rewriteCols)) {
+					gcYieldContinue = true
+				} else {
+					m.autoMaintainColumnAssetGCNoProgress.Store(0)
+				}
+			}
+			break
+		}
+		rewriteStarted++
+		tsStats, rwErr := rwCol.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, false, rewriteLockTimeout)
+		if tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0 || tsStats.GCSegmentsDeleted > 0 {
+			didWork = true
+			m.autoMaintainColumnAssetGCNoProgress.Store(0)
+			if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+				if cpErr := m.db.Checkpoint(); cpErr != nil {
+					return didWork, cpErr
+				}
+			}
+		}
+		if rwErr != nil {
+			if isLocalDeadlineOnlyError(ctx, rwErr) {
+				continue
+			}
+			if !isBenignCollectionAutoMaintainError(rwErr) {
+				return didWork, rwErr
+			}
+		}
+	}
+	if len(rewriteCols) > 0 && !rewriteBudgetExhausted && !gcYieldContinue {
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
+	}
+	if !didWork && gcYieldContinue {
+		return false, errStorageMaintenanceBudgetYield
+	}
 	return didWork, nil
 }
+
+type storageMaintenanceBudgetYieldError struct{}
+
+func (storageMaintenanceBudgetYieldError) Error() string {
+	return "collections: storage maintenance pass budget exhausted"
+}
+
+func (storageMaintenanceBudgetYieldError) StorageMaintenanceBudgetYield() bool {
+	return true
+}
+
+var errStorageMaintenanceBudgetYield error = storageMaintenanceBudgetYieldError{}
 
 func hasActionableCollectionMaintenanceDebt(plan CompactStorageStats) bool {
 	for _, ts := range plan.TypedStorage {
@@ -1025,6 +1365,30 @@ func compactStoragePhaseUnsupported(phases []backenddb.CompactStoragePhaseStats,
 		}
 	}
 	return false
+}
+
+func (c *Collection) hasPendingRootOverlays(ctx context.Context) (bool, error) {
+	if c == nil || c.db == nil {
+		return false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil {
+		return false, err
+	}
+	if catalog == nil {
+		return false, errCollectionNotFound
+	}
+	return len(catalog.overlayRootNames()) > 0, nil
 }
 
 func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
@@ -1409,6 +1773,11 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	if err != nil {
 		return nil, false, false, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
+	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
 		return nil, false, false, nil
@@ -1419,7 +1788,12 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	}
 	var partsByGen map[uint64]partGenRows
 	totalAddedRows := uint64(0)
-	for _, rec := range records {
+	for i, rec := range records {
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, false, err
+			}
+		}
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
 			continue
 		}
@@ -1561,9 +1935,615 @@ func (c *Collection) autoMaintainVectorIndexes(ctx context.Context) (bool, error
 	return didWork, nil
 }
 
+func (m *CollectionManager) autoMaintainCollectionTimeout(isPlan bool, colName string, base time.Duration) time.Duration {
+	if m == nil || base <= 0 || base < time.Second {
+		return base
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	var strikes uint32
+	if isPlan {
+		strikes = m.autoMaintainPlanTimeoutStrikes[colName]
+	} else {
+		strikes = m.autoMaintainGCTimeoutStrikes[colName]
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+	if strikes > 3 {
+		strikes = 3
+	}
+	scaled := base << strikes
+	if scaled > defaultAutoMaintainColumnAssetGCMaxAdaptiveDuration {
+		return defaultAutoMaintainColumnAssetGCMaxAdaptiveDuration
+	}
+	return scaled
+}
+
+func (m *CollectionManager) recordAutoMaintainCollectionTimeout(isPlan bool, colName string) {
+	if m == nil || colName == "" {
+		return
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	if isPlan {
+		if m.autoMaintainPlanTimeoutStrikes == nil {
+			m.autoMaintainPlanTimeoutStrikes = make(map[string]uint32)
+		}
+		if m.autoMaintainPlanTimeoutStrikes[colName] < 3 {
+			m.autoMaintainPlanTimeoutStrikes[colName]++
+		}
+	} else {
+		if m.autoMaintainGCTimeoutStrikes == nil {
+			m.autoMaintainGCTimeoutStrikes = make(map[string]uint32)
+		}
+		if m.autoMaintainGCTimeoutStrikes[colName] < 3 {
+			m.autoMaintainGCTimeoutStrikes[colName]++
+		}
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+}
+
+func (m *CollectionManager) resetAutoMaintainCollectionTimeout(isPlan bool, colName string) {
+	if m == nil || colName == "" {
+		return
+	}
+	m.autoMaintainTimeoutMu.Lock()
+	if isPlan {
+		delete(m.autoMaintainPlanTimeoutStrikes, colName)
+	} else {
+		delete(m.autoMaintainGCTimeoutStrikes, colName)
+	}
+	m.autoMaintainTimeoutMu.Unlock()
+}
+
+func (m *CollectionManager) currentAutoMaintainCommitSeq() uint64 {
+	if m == nil || m.db == nil {
+		return 0
+	}
+	if st := m.db.State(); st != nil {
+		return st.CommitSeq
+	}
+	return 0
+}
+
+type autoMaintainPlanCollectionEntry struct {
+	reclaimableBytes int64
+	totalBytes       int64
+	hasPinnedDebt    bool
+}
+
+func (m *CollectionManager) autoMaintainExactColumnAssetDeletionSupported() bool {
+	if m != nil && m.testDisableExactColumnAssetDeletion.Load() {
+		return false
+	}
+	return rootpublication.StableRelativeNamespaceSupported()
+}
+
+func applyTypedStoragePlanStats(plan *backenddb.CollectionMaintenancePlan, tsStats TypedStorageCompactionStats) autoMaintainPlanCollectionEntry {
+	return applyTypedStoragePlanStatsWithSupport(plan, tsStats, rootpublication.StableRelativeNamespaceSupported())
+}
+
+func applyTypedStoragePlanStatsWithSupport(plan *backenddb.CollectionMaintenancePlan, tsStats TypedStorageCompactionStats, exactDeletionSupported bool) autoMaintainPlanCollectionEntry {
+	var entry autoMaintainPlanCollectionEntry
+	if plan == nil || !tsStats.Enabled {
+		return entry
+	}
+	if tsStats.RemainingPartCompactionDebt ||
+		(tsStats.RemainingGCSegments > 0 && exactDeletionSupported) {
+		plan.StructuralDebt = true
+	}
+	if tsStats.HasHiddenPinnedDebt {
+		plan.HasHiddenPinnedDebt = true
+		entry.hasPinnedDebt = true
+	}
+	if exactDeletionSupported {
+		if tsStats.RemainingRewriteBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+			entry.reclaimableBytes += tsStats.RemainingRewriteBytes
+		}
+		if tsStats.RemainingGCBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingGCBytes
+			entry.reclaimableBytes += tsStats.RemainingGCBytes
+		}
+	}
+	if tsStats.ColumnAssetsTotalBytes > 0 {
+		plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
+		entry.totalBytes = tsStats.ColumnAssetsTotalBytes
+	}
+	return entry
+}
+
+func (m *CollectionManager) resetAutoMaintainPlanCleanCoverage() {
+	if m == nil {
+		return
+	}
+	m.autoMaintainPlanCleanMu.Lock()
+	clear(m.autoMaintainPlanRotationEntries)
+	m.autoMaintainPlanCleanMu.Unlock()
+}
+
+// recordAutoMaintainPlanRotation merges per-collection planning results across
+// budget-limited ticks at one stable CommitSeq, returning aggregate reclaimable
+// bytes, aggregate column-asset total bytes, whether any scanned collection had
+// pinned debt, and whether every column-store collection has been scanned.
+func (m *CollectionManager) recordAutoMaintainPlanRotation(
+	beforeSeq uint64,
+	scanned map[string]autoMaintainPlanCollectionEntry,
+	totalCols int,
+) (aggReclaimable int64, aggTotal int64, aggPinned bool, complete bool) {
+	if m == nil || totalCols <= 0 || len(scanned) == 0 {
+		return 0, 0, false, false
+	}
+	afterSeq := m.currentAutoMaintainCommitSeq()
+	m.autoMaintainPlanCleanMu.Lock()
+	defer m.autoMaintainPlanCleanMu.Unlock()
+	if afterSeq != beforeSeq {
+		m.autoMaintainPlanCleanCommitSeq = afterSeq
+		m.autoMaintainPlanCleanColCount = totalCols
+		clear(m.autoMaintainPlanRotationEntries)
+		for _, e := range scanned {
+			aggReclaimable += e.reclaimableBytes
+			aggTotal += e.totalBytes
+			if e.hasPinnedDebt {
+				aggPinned = true
+			}
+		}
+		return aggReclaimable, aggTotal, aggPinned, false
+	}
+	if m.autoMaintainPlanCleanCommitSeq != beforeSeq || m.autoMaintainPlanCleanColCount != totalCols || m.autoMaintainPlanRotationEntries == nil {
+		m.autoMaintainPlanCleanCommitSeq = beforeSeq
+		m.autoMaintainPlanCleanColCount = totalCols
+		m.autoMaintainPlanRotationEntries = make(map[string]autoMaintainPlanCollectionEntry, totalCols)
+	}
+	for name, e := range scanned {
+		if name != "" {
+			m.autoMaintainPlanRotationEntries[name] = e
+		}
+	}
+	for _, e := range m.autoMaintainPlanRotationEntries {
+		aggReclaimable += e.reclaimableBytes
+		aggTotal += e.totalBytes
+		if e.hasPinnedDebt {
+			aggPinned = true
+		}
+	}
+	return aggReclaimable, aggTotal, aggPinned, len(m.autoMaintainPlanRotationEntries) >= totalCols
+}
+
+func (m *CollectionManager) setAutoMaintainColumnAssetGCHint(name string) {
+	if m == nil || name == "" {
+		return
+	}
+	n := name
+	m.autoMaintainColumnAssetGCHint.Store(&n)
+}
+
+func (m *CollectionManager) setAutoMaintainColumnAssetGCHintIfIdle(name string) {
+	if m == nil || name == "" ||
+		m.autoMaintainColumnAssetGCNoProgress.Load() > 0 ||
+		m.autoMaintainColumnAssetGCRotationPending.Load() {
+		return
+	}
+	n := name
+	m.autoMaintainColumnAssetGCHint.CompareAndSwap(nil, &n)
+}
+
+func (m *CollectionManager) takeAutoMaintainColumnAssetGCHint() string {
+	if m == nil {
+		return ""
+	}
+	if p := m.autoMaintainColumnAssetGCHint.Swap(nil); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (m *CollectionManager) drainPendingColumnarBuffersWithContext(ctx context.Context, metas []CollectionMeta, lockTimeout time.Duration) (deferred bool, err error) {
+	if m == nil || m.db == nil || len(metas) == 0 {
+		return false, nil
+	}
+	for _, meta := range metas {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+			continue
+		}
+		col, openErr := m.OpenCollection(meta.Name)
+		if openErr != nil {
+			if isClosedOnlyCollectionAutoMaintainError(openErr) {
+				return false, nil
+			}
+			if isBenignCollectionAutoMaintainError(openErr) {
+				continue
+			}
+			return false, openErr
+		}
+		state := getTypedColumnL0BufferState(col, false)
+		if state == nil || (state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0) {
+			continue
+		}
+		drainCtx, drainCancel := autoMaintainBoundedSubContext(ctx, lockTimeout)
+		_, flushErr := col.flushColumnarBufferWithContext(drainCtx)
+		if drainCancel != nil {
+			drainCancel()
+		}
+		if flushErr != nil {
+			if isLocalDeadlineOnlyError(ctx, flushErr) {
+				return true, nil
+			}
+			if isClosedOnlyCollectionAutoMaintainError(flushErr) {
+				return false, nil
+			}
+			if isBenignCollectionAutoMaintainError(flushErr) {
+				continue
+			}
+			return false, flushErr
+		}
+	}
+	return false, nil
+}
+
+func (m *CollectionManager) autoMaintainRewriteLockTimeout() time.Duration {
+	if m != nil {
+		if v := m.testAutoMaintainRewriteLockTimeout.Load(); v > 0 {
+			return time.Duration(v)
+		}
+	}
+	return defaultAutoMaintainColumnAssetGCMaxDuration
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCBudget() (time.Time, time.Duration) {
+	passBudget := defaultAutoMaintainColumnAssetGCPassBudget
+	passStart := time.Now()
+	if m != nil {
+		if override := m.testAutoMaintainColumnAssetGCPassBudget.Load(); override < 0 {
+			// Negative test override simulates an already-exhausted pass budget so
+			// coordinator-path tests deterministically verify 1-collection-per-pass
+			// budgeting and cursor rotation.
+			passStart = passStart.Add(-time.Second)
+			passBudget = time.Nanosecond
+		} else if override > 0 {
+			passBudget = time.Duration(override)
+		}
+	}
+	return passStart, passBudget
+}
+
+func autoMaintainBoundedSubContext(parent context.Context, maxDuration time.Duration) (context.Context, context.CancelFunc) {
+	if maxDuration <= 0 {
+		if parent == nil {
+			return context.Background(), nil
+		}
+		return parent, nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if deadline, ok := parent.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 && rem < maxDuration {
+			maxDuration = rem
+		}
+	}
+	return context.WithTimeout(parent, maxDuration)
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCPass(
+	ctx context.Context,
+	metas []CollectionMeta,
+	passStart time.Time,
+	passBudget time.Duration,
+	singleCollectionMaxDuration time.Duration,
+) (deletedSegments int, attempted int, budgetHit bool, err error) {
+	return m.autoMaintainColumnAssetGCPassWithSupport(
+		ctx,
+		metas,
+		passStart,
+		passBudget,
+		singleCollectionMaxDuration,
+		rootpublication.StableRelativeNamespaceSupported(),
+	)
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCPassWithSupport(
+	ctx context.Context,
+	metas []CollectionMeta,
+	passStart time.Time,
+	passBudget time.Duration,
+	singleCollectionMaxDuration time.Duration,
+	deleteSupported bool,
+) (deletedSegments int, attempted int, budgetHit bool, err error) {
+	deletedSegments, attempted, budgetHit, _, _, _, err = m.autoMaintainColumnAssetGCPassDetailed(
+		ctx,
+		metas,
+		passStart,
+		passBudget,
+		singleCollectionMaxDuration,
+		deleteSupported,
+	)
+	return deletedSegments, attempted, budgetHit, err
+}
+
+func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
+	ctx context.Context,
+	metas []CollectionMeta,
+	passStart time.Time,
+	passBudget time.Duration,
+	singleCollectionMaxDuration time.Duration,
+	deleteSupported bool,
+) (deletedSegments int, attempted int, budgetHit bool, continueRotation bool, fallbackCol *Collection, rewriteCols []*Collection, err error) {
+	if m == nil || m.isClosing() || m.db == nil || len(metas) == 0 || !deleteSupported {
+		return 0, 0, false, false, nil, nil, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, false, false, nil, nil, err
+		}
+	}
+	candidates := make([]CollectionMeta, 0, len(metas))
+	for _, meta := range metas {
+		cfg := meta.Options.ColumnStore
+		if cfg != nil && cfg.Enabled && cfg.ActiveManifest != nil && cfg.RecoveryAuthoritativeManifest != nil && cfg.AssetManager != nil {
+			candidates = append(candidates, meta)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, 0, false, false, nil, nil, nil
+	}
+	// Rotate starting position across passes using autoMaintainColumnAssetGCCursor
+	// so a repeatedly busy or budget-exhausted collection (including slow dry-run
+	// scans over clean collections) cannot starve other collections.
+	start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(candidates)))
+	if hintName := m.takeAutoMaintainColumnAssetGCHint(); hintName != "" {
+		for i, cand := range candidates {
+			if cand.Name == hintName {
+				start = i
+				break
+			}
+		}
+	}
+	scanned := 0
+	finishBudgetYield := func() (int, int, bool, bool, *Collection, []*Collection, error) {
+		m.autoMaintainColumnAssetGCRotationPending.Store(true)
+		if deletedSegments > 0 {
+			m.autoMaintainColumnAssetGCNoProgress.Store(0)
+			return deletedSegments, attempted, true, false, fallbackCol, rewriteCols, nil
+		}
+		if scanned <= 0 {
+			return 0, attempted, true, false, fallbackCol, rewriteCols, nil
+		}
+		noProgress := m.autoMaintainColumnAssetGCNoProgress.Add(uint64(scanned))
+		if noProgress < uint64(len(candidates)) {
+			// Unvisited candidates remain in this rotation; signal the outer
+			// worker to continue rotating without applying no-progress backoff.
+			return 0, attempted, true, true, fallbackCol, rewriteCols, nil
+		}
+		// A complete rotation across all candidates made zero reclamation
+		// progress (e.g., repeated single-collection timeouts); reset the
+		// rotation counter and let the outer worker apply normal backoff.
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
+		return 0, attempted, true, false, fallbackCol, rewriteCols, nil
+	}
+	for offset := 0; offset < len(candidates); offset++ {
+		if scanned > 0 && passBudget > 0 && time.Since(passStart) >= passBudget {
+			return finishBudgetYield()
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, err
+			}
+		}
+		idx := (start + offset) % len(candidates)
+		meta := candidates[idx]
+		col, openErr := m.OpenCollection(meta.Name)
+		if openErr != nil {
+			if isClosedOnlyCollectionAutoMaintainError(openErr) {
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+			}
+			if isBenignCollectionAutoMaintainError(openErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+				}
+				continue
+			}
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, openErr
+		}
+		if col == nil {
+			continue
+		}
+		scanned++
+		m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
+		// Share a single per-collection deadline across both the read-only
+		// dry-run check and whole-segment destructive reclamation so total
+		// wall-clock time per collection stays bounded by singleCollectionMaxDuration.
+		colTimeout := m.autoMaintainCollectionTimeout(false, meta.Name, singleCollectionMaxDuration)
+		colCtx, colCancel := autoMaintainBoundedSubContext(ctx, colTimeout)
+		// Cheap read-only dry-run gate: avoids acquiring destructive GC write
+		// locks or storage barriers when there are 0 reclaimable segments.
+		gcDry, dryErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{DryRun: true})
+		if dryErr != nil {
+			if colCancel != nil {
+				colCancel()
+			}
+			if isLocalDeadlineOnlyError(ctx, dryErr) {
+				m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+				return finishBudgetYield()
+			}
+			if isClosedOnlyCollectionAutoMaintainError(dryErr) {
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+			}
+			if isBenignCollectionAutoMaintainError(dryErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+				}
+				continue
+			}
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, dryErr
+		}
+		needsMixedRewrite := (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) ||
+			(col.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0)
+		if gcDry.SegmentsEligible <= 0 {
+			if colCancel != nil {
+				colCancel()
+			}
+			m.resetAutoMaintainCollectionTimeout(false, meta.Name)
+			if needsMixedRewrite {
+				// Record standalone mixed/unknown-segment rewrite eligibility so
+				// the outer maintenance pass executes it after whole-segment GC
+				// under the outer context (never aborted mid-copy or mid-serving
+				// restoration by a local 15s GC deadline).
+				rewriteCols = append(rewriteCols, col)
+			}
+			continue
+		}
+		attempted++
+		gcStats, gcErr := col.ColumnAssetGC(colCtx, ColumnAssetGCOptions{
+			MaxStalePlanRetries: 2,
+		})
+		if colCancel != nil {
+			colCancel()
+		}
+		if gcStats.SegmentsDeleted > 0 {
+			deletedSegments += gcStats.SegmentsDeleted
+		}
+		if gcErr == nil && gcStats.SegmentsRetainedByRecoverableRoots > 0 &&
+			!col.columnAssetReachabilityOlderSnapshotPinned(gcStats.Plan.PlanCommitSeq) &&
+			fallbackCol == nil {
+			// Record that at least one collection has eligible segments pinned
+			// by a recoverable root (e.g. previous durable fallback root) so
+			// the caller can advance the DB-global fallback once outside this
+			// per-collection deadline loop. Segments retained only by
+			// independent resource pins do not trigger unnecessary fallback
+			// checkpoints.
+			fallbackCol = col
+		}
+		if gcErr != nil {
+			if isLocalDeadlineOnlyError(ctx, gcErr) {
+				m.recordAutoMaintainCollectionTimeout(false, meta.Name)
+				return finishBudgetYield()
+			}
+			if isClosedOnlyCollectionAutoMaintainError(gcErr) {
+				return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+			}
+			if isBenignCollectionAutoMaintainError(gcErr) {
+				if m.isClosing() {
+					return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+				}
+				continue
+			}
+			return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, gcErr
+		}
+		m.resetAutoMaintainCollectionTimeout(false, meta.Name)
+		if needsMixedRewrite {
+			rewriteCols = append(rewriteCols, col)
+		}
+	}
+	m.autoMaintainColumnAssetGCRotationPending.Store(false)
+	if len(rewriteCols) == 0 || deletedSegments > 0 {
+		m.autoMaintainColumnAssetGCNoProgress.Store(0)
+	}
+	return deletedSegments, attempted, false, false, fallbackCol, rewriteCols, nil
+}
+
+func isLocalDeadlineOnlyError(parentCtx context.Context, err error) bool {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
+		return false
+	}
+	return isPureContextDeadlineExceeded(err)
+}
+
+func isPureContextDeadlineExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.DeadlineExceeded {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, sub := range errs {
+			if !isPureContextDeadlineExceeded(sub) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureContextDeadlineExceeded(wrapped)
+	}
+	return false
+}
+
+func isClosedOnlyCollectionAutoMaintainError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if !isBenignCollectionAutoMaintainError(err) {
+		return false
+	}
+	return isClosedCollectionAutoMaintainError(err)
+}
+
+func isClosedCollectionAutoMaintainError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, backenddb.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "db closed") ||
+		strings.Contains(msg, "database is closed") ||
+		strings.Contains(msg, "collection manager is closed")
+}
+
 func isBenignCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
+	}
+	hasStaleRoot := errors.Is(err, backenddb.ErrRecoverableRootSetStale) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale)
+	return isBenignCollectionAutoMaintainErrorWithContext(err, hasStaleRoot)
+}
+
+func containsJoinedError(err error) bool {
+	for err != nil {
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+func isBenignCollectionAutoMaintainErrorWithContext(err error, allowInvalidCandidate bool) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		hasNonNil := false
+		for _, sub := range errs {
+			if sub == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isBenignCollectionAutoMaintainErrorWithContext(sub, allowInvalidCandidate) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil && containsJoinedError(wrapped) {
+		return isBenignCollectionAutoMaintainErrorWithContext(wrapped, allowInvalidCandidate)
+	}
+	if allowInvalidCandidate && errors.Is(err, rootpublication.ErrInvalidCandidate) {
+		return true
 	}
 	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) ||
 		errors.Is(err, ErrColumnAssetGCPlanStale) ||

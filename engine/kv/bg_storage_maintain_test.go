@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -1375,5 +1376,551 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 	}
 	if stats["treedb.bg_storage_compact.last_err"] == "" {
 		t.Fatalf("expected repeated execution stale audits to preserve last_err, got empty")
+	}
+}
+
+type testBgBudgetYieldErr struct{}
+
+func (testBgBudgetYieldErr) Error() string                       { return "test budget yield" }
+func (testBgBudgetYieldErr) StorageMaintenanceBudgetYield() bool { return true }
+
+func TestBgStorageMaintain_PartialBudgetYieldPreservesNoProgressStreakAcrossRotations(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var pass atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("multi-col-timeout", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{StructuralDebt: true}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			// Simulate 2 collections that both time out: odd passes yield on
+			// collection 1, even passes complete the unsuccessful rotation.
+			if pass.Add(1)%2 == 1 {
+				return false, testBgBudgetYieldErr{}
+			}
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Rotation 1, collection 1: partial yield must not trigger backoff.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 1 pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 0 {
+		t.Fatalf("rotation 1 pass 1 no_progress_streak=%d want 0", got)
+	}
+	if got := w.backoffUntilUnix.Load(); got != 0 {
+		t.Fatalf("rotation 1 pass 1 backoff_until_unix=%d want 0", got)
+	}
+
+	// Rotation 1, collection 2: completes unsuccessful rotation -> streak=1.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 1 pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("rotation 1 pass 2 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("rotation 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Advance past first backoff. Rotation 2, collection 1: partial yield must
+	// preserve streak=1 instead of resetting it to 0.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 2 pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("rotation 2 pass 1 must preserve no_progress_streak=1 across partial yield, got %d", got)
+	}
+
+	// Rotation 2, collection 2: completes second unsuccessful rotation ->
+	// streak grows to 2 and backoff doubles.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("rotation 2 pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("rotation 2 pass 2 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth across consecutive unsuccessful rotations: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+}
+
+func TestBgStorageMaintain_JoinedBudgetYieldAndPersistenceErrorIsPreserved(t *testing.T) {
+	persistErr := errors.New("injected joined persistence failure")
+	joined := errors.Join(testBgBudgetYieldErr{}, persistErr)
+	if isStorageMaintenanceBudgetYieldError(joined) {
+		t.Fatal("expected joined budget yield + persistence error not to be classified as pure budget yield")
+	}
+	if !isStorageMaintenanceBudgetYieldError(errors.Join(testBgBudgetYieldErr{}, testBgBudgetYieldErr{})) {
+		t.Fatal("expected joined pure budget yields to remain classified as budget yield")
+	}
+	wrappedJoinedStale := fmt.Errorf("maintenance: %w", errors.Join(treedbdb.ErrRecoverableRootSetStale, persistErr))
+	if isBenignBackgroundStorageCompactionError(wrappedJoinedStale) {
+		t.Fatal("expected wrapped joined stale + persistence error not to be classified as benign")
+	}
+	if isTransientStaleStorageCompactionError(wrappedJoinedStale) {
+		t.Fatal("expected wrapped joined stale + persistence error not to be classified as transient stale")
+	}
+
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	unreg1 := db.backend.RegisterStorageMaintenanceCoordinatorHook("joined-yield-err", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{StructuralDebt: true}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return false, joined
+		},
+	})
+	defer unreg1()
+
+	// Even if a second hook would do work, the coordinator must stop and
+	// preserve the joined persistence error rather than treating it as a yield.
+	unreg2 := db.backend.RegisterStorageMaintenanceCoordinatorHook("later-hook", treedbdb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return true, nil
+		},
+	})
+	defer unreg2()
+
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	_, runErr := w.runOnceMode(context.Background(), db, true)
+	if !errors.Is(runErr, persistErr) {
+		t.Fatalf("expected runOnceMode to propagate joined persistence error, got %v", runErr)
+	}
+}
+
+func TestBgStorageMaintain_IncompleteScanDefersRatioScheduling(t *testing.T) {
+	corePlan := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 4 << 20},
+		},
+	}
+
+	// Complete scan: 20 MiB column assets + 4 MiB core = 24 MiB total, 8 MiB
+	// reclaimable -> bloatRatio = 24/16 = 1.5 -> Band 2.
+	complete := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         false,
+	})
+	if complete.band != bgStorageBandBloated {
+		t.Fatalf("expected complete scan with 1.5 bloat ratio to trigger Band 2, got band=%d ratio=%.3f", complete.band, complete.bloatRatio)
+	}
+
+	// Incomplete scan with the same partial totals: bloat ratio must be deferred
+	// because unscanned clean collections can dilute the database-wide ratio,
+	// and 8 MiB is below the 16 MiB Band 1 absolute byte threshold.
+	incomplete := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if incomplete.band != bgStorageBandConverged || incomplete.bloatRatio != 1.0 {
+		t.Fatalf("expected incomplete scan to defer ratio-based scheduling (band=0 ratio=1.0), got band=%d ratio=%.3f", incomplete.band, incomplete.bloatRatio)
+	}
+
+	// Incomplete scan still honors confirmed structural debt.
+	structural := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		StructuralDebt:         true,
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if structural.band != bgStorageBandModerate {
+		t.Fatalf("expected incomplete scan with StructuralDebt=true to trigger Band 1, got band=%d", structural.band)
+	}
+
+	// Incomplete scan still honors Band 1 and Band 2 absolute byte thresholds.
+	absBand1 := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       defaultBgCompactBand1MinBytes,
+		ColumnAssetsTotalBytes: 20 << 20,
+		IncompleteScan:         true,
+	})
+	if absBand1.band != bgStorageBandModerate {
+		t.Fatalf("expected incomplete scan reaching Band 1 absolute bytes to trigger Band 1, got band=%d", absBand1.band)
+	}
+	absBand2 := assessBgStorageDebt(corePlan, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       defaultBgCompactBand2MinBytes,
+		ColumnAssetsTotalBytes: defaultBgCompactBand2MinBytes,
+		IncompleteScan:         true,
+	})
+	if absBand2.band != bgStorageBandBloated {
+		t.Fatalf("expected incomplete scan reaching Band 2 absolute bytes to trigger Band 2, got band=%d", absBand2.band)
+	}
+}
+
+func TestBgStorageMaintain_IncompletePlanRotationPreservesNoProgressBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Simulate 2 collections planned 1-per-tick:
+	// - pass 1: blocked GC collection (StructuralDebt=true, IncompleteScan=true) -> no progress
+	// - pass 2: clean sibling (IncompleteScan=true, HasHiddenPinnedDebt=true) -> must preserve streak=1
+	// - pass 3: blocked GC collection again -> streak grows to 2, backoff doubles
+	// - pass 4: complete clean rotation (IncompleteScan=false) -> resets streak=0 and latches clean
+	var planStep atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("incomplete-plan-backoff", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			switch planStep.Add(1) {
+			case 1, 3:
+				return treedbdb.CollectionMaintenancePlan{
+					StructuralDebt:      true,
+					HasHiddenPinnedDebt: true,
+					IncompleteScan:      true,
+				}, nil
+			case 2:
+				return treedbdb.CollectionMaintenancePlan{
+					HasHiddenPinnedDebt: true,
+					IncompleteScan:      true,
+				}, nil
+			default:
+				return treedbdb.CollectionMaintenancePlan{}, nil
+			}
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		return CompactStorageStats{}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Pass 1: blocked GC -> streak=1, backoff armed.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("pass 1 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("pass 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Pass 2 (after first backoff): incomplete clean sibling scan must NOT reset
+	// noProgressStreak or arm the clean latch.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("pass 2 incomplete clean plan must preserve no_progress_streak=1, got %d", got)
+	}
+	w.stateMu.Lock()
+	latchedAfterPartial := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if latchedAfterPartial {
+		t.Fatal("pass 2 incomplete clean plan must not arm hasCleanLatch")
+	}
+
+	// Pass 3: blocked GC again -> streak grows to 2 and backoff doubles.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 3: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("pass 3 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth across incomplete clean ticks: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+
+	// Pass 4 (after second backoff): complete clean rotation clears streak and
+	// arms hasCleanLatch.
+	now = now.Add(secondBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 0 {
+		t.Fatalf("pass 4 complete clean rotation must reset no_progress_streak=0, got %d", got)
+	}
+	if got := w.backoffUntilUnix.Load(); got != 0 {
+		t.Fatalf("pass 4 complete clean rotation must clear backoff_until_unix=0, got %d", got)
+	}
+	w.stateMu.Lock()
+	latchedAfterComplete := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latchedAfterComplete {
+		t.Fatal("pass 4 complete clean rotation must arm hasCleanLatch")
+	}
+}
+
+func TestBgStorageMaintain_PersistentPlanTimeoutBackoffAndRatioOnlyCoreDebt(t *testing.T) {
+	// Part 1: Persistent planning timeout with ratio-only core debt (below 16 MiB
+	// Band 1 absolute threshold) must still schedule core maintenance while
+	// continuing to defer partial collection-only ratio triggers.
+	coreRatioOnly := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 12 << 20},
+		},
+		RemainingDebt: CompactStorageDebt{
+			ValueLogRewriteSegments: 1,
+			ValueLogRewriteBytes:    4 << 20, // 12/(12-4) = 1.50 >= Band2Ratio, below 16 MiB Band1MinBytes
+		},
+	}
+	withTimeoutCoreDebt := assessBgStorageDebt(coreRatioOnly, treedbdb.CollectionMaintenancePlan{
+		HasHiddenPinnedDebt: true,
+		IncompleteScan:      true,
+		PlanTimedOut:        true,
+	})
+	if withTimeoutCoreDebt.band != bgStorageBandBloated || !withTimeoutCoreDebt.coreActionable {
+		t.Fatalf("expected persistent plan timeout not to starve ratio-only core debt, got band=%d coreActionable=%v ratio=%.3f",
+			withTimeoutCoreDebt.band, withTimeoutCoreDebt.coreActionable, withTimeoutCoreDebt.bloatRatio)
+	}
+
+	// Collection-only partial bytes under PlanTimedOut must still defer ratio
+	// triggers so incomplete collection totals do not launch false Band 2 rewrites.
+	colOnlyTimedOut := assessBgStorageDebt(CompactStorageStats{
+		Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 4 << 20}},
+	}, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		HasHiddenPinnedDebt:    true,
+		IncompleteScan:         true,
+		PlanTimedOut:           true,
+	})
+	if colOnlyTimedOut.band != bgStorageBandConverged {
+		t.Fatalf("expected partial collection bytes under PlanTimedOut to defer ratio scheduling, got band=%d ratio=%.3f",
+			colOnlyTimedOut.band, colOnlyTimedOut.bloatRatio)
+	}
+
+	// Part 2: Worker-level verification:
+	// - Repeated planning timeouts with no actionable debt apply exponential
+	//   backoff instead of spinning.
+	// - When ratio-only core debt arrives alongside a persistent planning
+	//   timeout, the worker executes compactCore and services core debt.
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("slow-plan-timeout", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				HasHiddenPinnedDebt: true,
+				IncompleteScan:      true,
+				PlanTimedOut:        true,
+			}, nil
+		},
+	})
+	defer unreg()
+
+	var coreDebtActive atomic.Bool
+	var coreCompactCalls atomic.Int32
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		if coreDebtActive.Load() {
+			return coreRatioOnly, nil
+		}
+		return CompactStorageStats{}, nil
+	}
+	w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		coreCompactCalls.Add(1)
+		coreDebtActive.Store(false)
+		return CompactStorageStats{
+			ValueLogRewrite: ValueLogRewriteStats{
+				RecordsCopied: 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Timeout 1 (no core debt) -> streak=1, backoff armed, clean latch NOT armed.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("timeout pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("timeout pass 1 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("timeout pass 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Timeout 2 (after first backoff, still no core debt) -> streak=2, backoff doubles.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("timeout pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("timeout pass 2 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth on repeated planning timeouts: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+
+	// Pass 3 (after second backoff, ratio-only core debt present despite
+	// persistent planning timeout) -> compactCore MUST run and reclaim it!
+	now = now.Add(secondBackoff + time.Second)
+	coreDebtActive.Store(true)
+	acted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("timeout pass 3 with ratio-only core debt: %v", err)
+	}
+	if !acted || coreCompactCalls.Load() != 1 {
+		t.Fatalf("expected compactCore to service ratio-only core debt despite persistent planning timeout: acted=%v calls=%d", acted, coreCompactCalls.Load())
+	}
+}
+
+func TestBgStorageMaintain_CommitChurnIncompleteRotationDoesNotStarveRatioCoreDebt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Simulate budget-exhausted planning under steady commit churn: CommitSeq
+	// advances between ticks so IncompleteScan stays true with PlanTimedOut=false
+	// and partial subthreshold collection bytes (8 MiB < 16 MiB).
+	var hookRunCalls atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("churn-incomplete-plan", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				ReclaimableBytes:       8 << 20,
+				ColumnAssetsTotalBytes: 20 << 20,
+				HasHiddenPinnedDebt:    true,
+				IncompleteScan:         true,
+				PlanTimedOut:           false,
+			}, nil
+		},
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			hookRunCalls.Add(1)
+			return false, nil
+		},
+	})
+	defer unreg()
+
+	coreRatioOnly := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 12 << 20},
+		},
+		RemainingDebt: CompactStorageDebt{
+			ValueLogRewriteSegments: 1,
+			ValueLogRewriteBytes:    4 << 20, // 12/(12-4) = 1.50 >= Band2Ratio, below 16 MiB Band1MinBytes
+		},
+	}
+
+	var coreDebtActive atomic.Bool
+	coreDebtActive.Store(true)
+	var coreCompactCalls atomic.Int32
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		if coreDebtActive.Load() {
+			return coreRatioOnly, nil
+		}
+		return CompactStorageStats{}, nil
+	}
+	w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		coreCompactCalls.Add(1)
+		coreDebtActive.Store(false)
+		return CompactStorageStats{
+			ValueLogRewrite: ValueLogRewriteStats{
+				RecordsCopied: 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Advance CommitSeq before the autonomous tick to mirror commit churn.
+	if err := db.Set([]byte("churn-key-1"), []byte("val-1")); err != nil {
+		t.Fatalf("Set churn-key-1: %v", err)
+	}
+	acted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("runOnceMode with commit churn and ratio-only core debt: %v", err)
+	}
+	if !acted || coreCompactCalls.Load() != 1 {
+		t.Fatalf("expected compactCore to run for ratio-only core debt despite budget-limited IncompleteScan: acted=%v coreCalls=%d", acted, coreCompactCalls.Load())
+	}
+	if hookRunCalls.Load() != 0 {
+		t.Fatalf("expected subthreshold partial collection bytes under IncompleteScan not to launch collection rewrites, got hookRunCalls=%d", hookRunCalls.Load())
+	}
+
+	// Subsequent churn tick with no core debt remains converged (no false
+	// collection rewrite from 8 MiB / 20 MiB partial ratio).
+	if err := db.Set([]byte("churn-key-2"), []byte("val-2")); err != nil {
+		t.Fatalf("Set churn-key-2: %v", err)
+	}
+	acted2, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("second runOnceMode: %v", err)
+	}
+	if acted2 || hookRunCalls.Load() != 0 {
+		t.Fatalf("expected partial collection ratio to remain deferred after core debt cleared: acted=%v hookRunCalls=%d", acted2, hookRunCalls.Load())
 	}
 }

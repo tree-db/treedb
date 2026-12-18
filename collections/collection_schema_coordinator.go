@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 )
@@ -818,6 +819,34 @@ func (c *Collection) lockCollectionSchemaRead() func() {
 	return coord.schemaMu.RUnlock
 }
 
+func (c *Collection) lockCollectionSchemaReadWithContext(ctx context.Context) (func(), error) {
+	if ctx == nil || ctx.Done() == nil {
+		return c.lockCollectionSchemaRead(), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return func() {}, nil
+	}
+	if coord.schemaMu.TryRLock() {
+		return coord.schemaMu.RUnlock, nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if coord.schemaMu.TryRLock() {
+				return coord.schemaMu.RUnlock, nil
+			}
+		}
+	}
+}
+
 func (c *Collection) lockCollectionSchemaWrite() func() {
 	coord := c.collectionSchemaCoordinator()
 	if coord == nil {
@@ -825,6 +854,34 @@ func (c *Collection) lockCollectionSchemaWrite() func() {
 	}
 	coord.schemaMu.Lock()
 	return coord.schemaMu.Unlock
+}
+
+func (c *Collection) lockCollectionSchemaWriteWithContext(ctx context.Context) (func(), error) {
+	if ctx == nil || ctx.Done() == nil {
+		return c.lockCollectionSchemaWrite(), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return func() {}, nil
+	}
+	if coord.schemaMu.TryLock() {
+		return coord.schemaMu.Unlock, nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			if coord.schemaMu.TryLock() {
+				return coord.schemaMu.Unlock, nil
+			}
+		}
+	}
 }
 
 func (c *Collection) lockNativeVectorAdmissionWrite() func() {

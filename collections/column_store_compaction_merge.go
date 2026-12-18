@@ -3792,6 +3792,11 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 	if err := c.db.Checkpoint(); err != nil {
 		return err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	payload, err := commitlog.EncodeRawKVBatchPayload(nil)
 	if err != nil {
 		return err
@@ -3809,6 +3814,11 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 		return emptySystemDelta.NewIterator(nil, nil), nil
 	}); err != nil {
 		return err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return c.db.Checkpoint()
 }

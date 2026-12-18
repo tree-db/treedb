@@ -56,14 +56,16 @@ type ColumnAssetGCStats struct {
 
 	Plan ColumnAssetReachabilityPlan
 
-	SegmentsEligible               int
-	SegmentsDeleted                int
-	SegmentsRetained               int
-	BytesEligible                  int64
-	BytesDeleted                   int64
-	BytesRetained                  int64
-	RemoteImmutableSkippedSegments int
-	RemoteImmutableSkippedBytes    int64
+	SegmentsEligible                   int
+	SegmentsDeleted                    int
+	SegmentsRetained                   int
+	SegmentsRetainedByRecoverableRoots int
+	SegmentsRetainedByExternalPins     int
+	BytesEligible                      int64
+	BytesDeleted                       int64
+	BytesRetained                      int64
+	RemoteImmutableSkippedSegments     int
+	RemoteImmutableSkippedBytes        int64
 }
 
 // ErrColumnAssetGCPlanStale reports that a parent directory, candidate file,
@@ -350,7 +352,7 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		var passStats ColumnAssetGCStats
 		var passMeta columnAssetGCPassMeta
 		var mutationErr error
-		mutationErr = c.withVectorPartitionStorageMutationV1("column_asset_gc", func() error {
+		mutationErr = c.withVectorPartitionStorageMutationWithContextV1(ctx, "column_asset_gc", func() error {
 			passStats, passMeta, mutationErr = c.columnAssetGCWithMeta(ctx, passOpts)
 			return mutationErr
 		})
@@ -634,7 +636,8 @@ func (c *Collection) columnAssetGCWithMeta(ctx context.Context, opts ColumnAsset
 		return stats, meta, err
 	}
 	defer recoverableRoots.Release()
-	if err := c.pinRecoverableColumnAssetSegments(ctx, recoverableRoots, planOpts.CandidateRefs, opts); err != nil {
+	recoverablePinnedMaxEnds, err := c.pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx, recoverableRoots, planOpts.CandidateRefs, opts, plan.Namespace)
+	if err != nil {
 		return stats, meta, err
 	}
 	if hook := columnAssetStableDeleteAfterPlanHook(); hook != nil {
@@ -678,6 +681,11 @@ func (c *Collection) columnAssetGCWithMeta(ctx context.Context, opts ColumnAsset
 			// A publication owner can pin an otherwise unreachable segment
 			// between planning and deletion. Retain it for a later GC pass.
 			if errors.Is(err, rootpublication.ErrResourcePinned) {
+				if _, pinnedByRecoverable := recoverablePinnedMaxEnds[entry.FileID]; pinnedByRecoverable {
+					stats.SegmentsRetainedByRecoverableRoots++
+				} else {
+					stats.SegmentsRetainedByExternalPins++
+				}
 				continue
 			}
 			finishErr, persistenceFailed := deleter.finishWithStatus(err)
@@ -974,7 +982,7 @@ func (c *Collection) pinRecoverableColumnAssetSegmentsWithMaxEnds(ctx context.Co
 				if ref.Offset < 0 || ref.Length < 0 || ref.Offset > (1<<63-1)-ref.Length {
 					return fmt.Errorf("collections: invalid recoverable column asset range ref=%+v", ref)
 				}
-				if end := ref.Offset + ref.Length; end > maxEndByFile[ref.FileID] {
+				if end := ref.Offset + ref.Length; end >= maxEndByFile[ref.FileID] {
 					maxEndByFile[ref.FileID] = end
 				}
 			}

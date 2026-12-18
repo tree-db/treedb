@@ -718,7 +718,54 @@ func (c *Collection) FlushColumnarBuffer() (TypedColumnL0BufferFlushStats, error
 	return res, err
 }
 
+// flushColumnarBufferWithContext drains pending L0 columnar batches while
+// bounding flushMu, schema-read, and mutation-lock waits to ctx so background
+// maintenance defers contended collections instead of stalling indefinitely.
+func (c *Collection) flushColumnarBufferWithContext(ctx context.Context) (TypedColumnL0BufferFlushStats, error) {
+	if c == nil {
+		return TypedColumnL0BufferFlushStats{}, errCollectionNil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return c.FlushColumnarBuffer()
+	}
+	if err := ctx.Err(); err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
+	}
+	state := getTypedColumnL0BufferState(c, false)
+	if state == nil {
+		return TypedColumnL0BufferFlushStats{}, nil
+	}
+	if state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0 {
+		return TypedColumnL0BufferFlushStats{}, nil
+	}
+	if !state.flushMu.TryLock() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return TypedColumnL0BufferFlushStats{}, ctx.Err()
+			case <-ticker.C:
+				if state.flushMu.TryLock() {
+					goto acquiredFlushMu
+				}
+			}
+		}
+	}
+acquiredFlushMu:
+	res, cleanup, err := c.flushColumnarBufferLockedWithContext(ctx, state)
+	state.flushMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
+	return res, err
+}
+
 func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
+	return c.flushColumnarBufferLockedWithContext(nil, state)
+}
+
+func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
 	state.mu.Lock()
 	if len(state.batches) == 0 {
 		state.mu.Unlock()
@@ -780,7 +827,11 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 	var insertedIDs [][]byte
 	err := runTypedColumnL0BufferBeforeFlushHook()
 	if err == nil {
-		insertedIDs, err = flusher.InsertBatch(allIDs, allDocs)
+		if ctx != nil && ctx.Done() != nil {
+			insertedIDs, err = flusher.insertBatchWithLockContext(ctx, allIDs, allDocs)
+		} else {
+			insertedIDs, err = flusher.InsertBatch(allIDs, allDocs)
+		}
 	}
 	if err == nil {
 		state.totalFlushes.Add(1)
@@ -811,15 +862,45 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		}
 		return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
 	}
+	if ctx != nil && ctx.Err() != nil {
+		// Individual batch outcomes are unknown because the combined flush
+		// failed and ctx expired before per-batch isolation could run; requeue
+		// all batches so valid rows are never discarded by a sibling batch's
+		// permanent error. Preserve any independent storage/I/O error alongside
+		// ctx.Err() so callers never misclassify it as a pure local deadline.
+		requeueColumnarBatches(state, batches)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
+		}
+		return TypedColumnL0BufferFlushStats{}, closeTempMgr, errors.Join(err, ctx.Err())
+	}
 
 	var committedIDs [][]byte
 	var committedRows int
 	var committedBytes int64
 	var retryBatches []bufferedColumnarBatch
 	var batchErrs []error
-	for _, b := range batches {
-		idsOut, bErr := flusher.InsertBatch(b.ids, b.docs)
+	for i, b := range batches {
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				retryBatches = append(retryBatches, batches[i:]...)
+				batchErrs = append(batchErrs, ctxErr)
+				break
+			}
+		}
+		var idsOut [][]byte
+		var bErr error
+		if ctx != nil && ctx.Done() != nil {
+			idsOut, bErr = flusher.insertBatchWithLockContext(ctx, b.ids, b.docs)
+		} else {
+			idsOut, bErr = flusher.InsertBatch(b.ids, b.docs)
+		}
 		if bErr != nil {
+			if ctx != nil && ctx.Err() != nil && (errors.Is(bErr, context.DeadlineExceeded) || errors.Is(bErr, context.Canceled)) {
+				retryBatches = append(retryBatches, batches[i:]...)
+				batchErrs = append(batchErrs, bErr)
+				break
+			}
 			if !isPermanentColumnarBatchError(bErr) {
 				retryBatches = append(retryBatches, b)
 			}

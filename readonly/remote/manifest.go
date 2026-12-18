@@ -23,7 +23,7 @@ type Object struct {
 // are deliberately not round-tripped through this representation.
 type Manifest struct {
 	SnapshotID string
-	BlockSize  int64
+	BlockSize  int64 // Effective recommendation, capped at 64 MiB for lightweight readers.
 	Metadata   Object
 	Segments   []Object
 }
@@ -64,7 +64,7 @@ func safe(s string) bool {
 	return s != "." && fs.ValidPath(s) && !strings.ContainsAny(s, "\\%?#:\x00")
 }
 
-func resolve(root *url.URL, ref, digest string, size int64, legacy bool) (Object, error) {
+func resolve(root *url.URL, ref, digest string, size int64, legacy, segment bool) (Object, error) {
 	if len(digest) != 64 || size < 0 {
 		return Object{}, fmt.Errorf("invalid digest or size for %q", ref)
 	}
@@ -94,7 +94,7 @@ func resolve(root *url.URL, ref, digest string, size int64, legacy bool) (Object
 		if u.Host != "" || u.Scheme != "" || !safe(rel) {
 			return Object{}, fmt.Errorf("invalid object path %q", ref)
 		}
-		if strings.HasSuffix(root.Path, "/release/") {
+		if segment && strings.HasSuffix(root.Path, "/release/") {
 			rel = strings.TrimPrefix(rel, "release/")
 		}
 		u.Path = rel
@@ -122,7 +122,7 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 	if err := json.Unmarshal(data, &w); err != nil {
 		return Manifest{}, err
 	}
-	if w.Version != 1 || w.Length <= 0 || w.Block < 0 || w.Block > 64<<20 || len(w.Assets) > 0 {
+	if w.Version != 1 || w.Length <= 0 || w.Block < 0 || len(w.Assets) > 0 {
 		return Manifest{}, fmt.Errorf("unsupported snapshot schema, size or column assets")
 	}
 	base, err := url.Parse(location)
@@ -140,11 +140,11 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 			return Manifest{}, fmt.Errorf("invalid publication directory")
 		}
 	}
-	meta, err := resolve(root, w.Meta, w.Digest, w.Length, legacy)
+	meta, err := resolve(root, w.Meta, w.Digest, w.Length, legacy, false)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("metadata: %w", err)
 	}
-	out := Manifest{SnapshotID: w.ID, BlockSize: w.Block, Metadata: meta}
+	out := Manifest{SnapshotID: w.ID, BlockSize: min(w.Block, 64<<20), Metadata: meta}
 	if out.BlockSize == 0 {
 		out.BlockSize = 128 << 10
 	}
@@ -162,7 +162,7 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 		if key == nil || n == nil || otherKey != nil || otherN != nil {
 			return Manifest{}, fmt.Errorf("missing or ambiguous fields for %q", s.Path)
 		}
-		obj, err := resolve(root, *key, s.SHA256, *n, legacy)
+		obj, err := resolve(root, *key, s.SHA256, *n, legacy, true)
 		if err != nil {
 			return Manifest{}, fmt.Errorf("segment %q: %w", s.Path, err)
 		}

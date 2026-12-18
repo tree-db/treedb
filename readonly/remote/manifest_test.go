@@ -41,7 +41,7 @@ func TestInvalid(t *testing.T) {
 		strings.Replace(fixture, `"size":`, `"bytes":2,"size":`, 1),
 		strings.Replace(fixture, "21775909", "-1", 1),
 		strings.Replace(fixture, "c398", "z398", 1),
-		strings.Replace(fixture, "131072", "99999999999", 1),
+		strings.Replace(fixture, "131072", "-1", 1),
 		strings.TrimSuffix(fixture, "]}") + "," + fixture[strings.Index(fixture, "[{")+1:],
 	} {
 		if _, err := ParseManifest(base+"manifest.json", []byte(s)); err == nil {
@@ -98,6 +98,19 @@ func TestPublicationOrigin(t *testing.T) {
 		_, err := ParseManifest(base+"manifest.json", []byte(strings.Replace(fixture, "./release", "https://EXAMPLE.org:"+port+"/release", 1)))
 		if (err == nil) != (port == "443") {
 			t.Fatal(port, err)
+		}
+	}
+}
+
+func TestLegacyMetadataRelativeToManifest(t *testing.T) {
+	for _, prefix := range []string{"release/", "./release/", "./"} {
+		data := strings.Replace(fixture, "formal-papers-meta.tar.gz", prefix+"meta.tar.gz?x=1", 1)
+		m, err := ParseManifest(base+"manifest.json", []byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := m.Metadata.URL; got != base+strings.TrimPrefix(prefix, "./")+"meta.tar.gz?v=d15f20ea7e9e&x=1" {
+			t.Fatal(got)
 		}
 	}
 }

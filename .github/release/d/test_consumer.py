@@ -1,6 +1,6 @@
 import unittest
 
-from consumer import EXPECTED, check_module, check_records
+from consumer import EXPECTED, check_module, check_origin, check_records
 
 
 class Consumer(unittest.TestCase):
@@ -20,3 +20,10 @@ class Consumer(unittest.TestCase):
         for field in ({"Replace": {}}, {"Version": "v0.1.22"}, {"Sum": ""}):
             with self.assertRaises(ValueError):
                 check_module(m | field, "v0.1.23")
+
+    def test_missing_or_moved_origin(self):
+        sha = "a" * 40
+        check_origin({"Origin": {"Hash": sha}}, sha)
+        for module in ({}, {"Origin": {"Hash": "b" * 40}}):
+            with self.assertRaises(ValueError):
+                check_origin(module, sha)

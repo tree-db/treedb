@@ -109,6 +109,11 @@ def local(tmp, previous, target):
     return ["module-hygiene", "external-build", "cli-reopen", "logical-migration"]
 
 
+def check_origin(module, sha):
+    if module.get("Origin", {}).get("Hash") != sha:
+        raise ValueError("missing or mismatched module source commit")
+
+
 def cold(tmp, version, sha):
     stable(version)
     env = dict(
@@ -121,6 +126,7 @@ def cold(tmp, version, sha):
         run("go", "mod", "download", "-json", "treedb.dev@" + version, cwd=tmp, env=env)
     )
     check_module(module, version)
+    check_origin(module, sha)
     refs = run(
         "git",
         "ls-remote",
@@ -130,10 +136,7 @@ def cold(tmp, version, sha):
     )
     tags = {ref: oid for oid, ref in (row.split() for row in refs.splitlines())}
     tag = "refs/tags/" + version
-    if (
-        tags.get(tag + "^{}", tags.get(tag)) != sha
-        or module.get("Origin", {}).get("Hash", sha) != sha
-    ):
+    if tags.get(tag + "^{}", tags.get(tag)) != sha:
         raise ValueError("published tag or module changed")
     run(
         "go",

@@ -1037,6 +1037,9 @@ func (c *leafRefRewriteCtx) rewriteHeight1InternalCoalescing(n *node.Node, id ui
 		return nil, node.BuilderOptions{}, false, handled, err
 	}
 	if !h1.changed {
+		if c.maxCopiedBytes == 0 && id != 0 && id < leafGenerationPackPrivatePageIDBase {
+			c.storeInternalRemap(id, id)
+		}
 		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, true, nil
 	}
 	if len(pending) > 0 {

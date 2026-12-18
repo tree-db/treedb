@@ -282,6 +282,7 @@ func TestLeafGenerationPackDirectDestination_PublishAndRollback(t *testing.T) {
 	})
 
 	t.Run("conflict_retry_cleans_first_attempt_and_publishes", func(t *testing.T) {
+		disableLeafGenerationPackRebaseForTest(t)
 		d, leafLog, dir, packGenID, expected := setupDirectDestPackTestDB(t)
 		var firstAttemptFiles []uint32
 		conflictInjected := false

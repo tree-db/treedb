@@ -125,8 +125,8 @@ func TestLeafGenerationPack_CopyAllowsConcurrentSetAndSetSync(t *testing.T) {
 		if result.err != nil {
 			t.Fatalf("LeafGenerationPack: %v", result.err)
 		}
-		if result.stats.CopyAttempts < 2 || result.stats.CopyAborts != 1 {
-			t.Fatalf("copy attempts/aborts=%d/%d want at least 2/1", result.stats.CopyAttempts, result.stats.CopyAborts)
+		if result.stats.CopyAttempts != 1 || result.stats.CopyAborts != 0 {
+			t.Fatalf("copy attempts/aborts=%d/%d want 1/0 (rebased without aborting)", result.stats.CopyAttempts, result.stats.CopyAborts)
 		}
 		if result.stats.CopyTimeNanos <= 0 || result.stats.PublishHoldNanos <= 0 {
 			t.Fatalf("missing phase timing stats: %+v", result.stats)
@@ -150,6 +150,7 @@ func TestLeafGenerationPack_CopyAllowsConcurrentSetAndSetSync(t *testing.T) {
 }
 
 func TestLeafGenerationPack_ChangedOverlappingRootDiscardsCopyAndRetries(t *testing.T) {
+	disableLeafGenerationPackRebaseForTest(t)
 	db, leafLog, _ := openLeafGenerationPackTestDB(t)
 	candidate := prepareLeafGenerationPackTestCandidate(t, db, leafLog, 1024)
 

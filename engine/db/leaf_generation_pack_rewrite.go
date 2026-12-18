@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"treedb.dev/engine/batch"
@@ -229,10 +230,16 @@ type leafRefRewriteCtx struct {
 	coalescedSourceLeaves int
 	coalescedOutputLeaves int
 
-	internalMap            map[uint64]uint64 // old internal page id -> new page id
-	internalSplitRemap     map[uint64]internalSplitRewriteResult
-	internalRemapInline    [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
-	internalRemapInlineLen int
+	internalMap                map[uint64]uint64 // old internal page id -> new page id
+	internalSplitRemap         map[uint64]internalSplitRewriteResult
+	internalRemapInline        [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
+	internalRemapInlineLen     int
+	rewrittenCommittedChildren map[uint64][]uint64 // committed oldID -> immediate committed child oldIDs rewritten
+
+	fencedRebase                bool
+	fencedLeafAppender          LeafPageLog
+	fencedRebaseLeavesRemaining int
+	fencedLeafAppended          bool
 
 	retired         []uint64
 	copied          int
@@ -568,6 +575,13 @@ func runLeafGenerationPackPublishHook(event leafGenerationPackPublishEvent) erro
 }
 
 var errLeafGenerationPackPublishConflict = errors.New("leaf generation pack: copy basis changed before publish")
+
+const (
+	leafGenerationPackMaxUnfencedCatchupPasses = 4
+	leafGenerationPackMaxFencedRebaseLeaves    = 2048
+)
+
+var leafGenerationPackDisableRebaseForTest atomic.Bool
 
 type leafGenerationPackSourceGeneration struct {
 	state   string
@@ -1405,6 +1419,40 @@ func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.
 	if len(ptrs) == 0 {
 		return nil, nil
 	}
+	if c.fencedRebase {
+		if c.fencedLeafAppender == nil {
+			return nil, errLeafGenerationPackPublishConflict
+		}
+		if c.fencedRebaseLeavesRemaining < len(ptrs) {
+			return nil, errLeafGenerationPackPublishConflict
+		}
+		pages, err := c.readLeafPagesBatch(ptrs)
+		if err != nil {
+			return nil, err
+		}
+		refs := make([]page.ChildRef, len(ptrs))
+		for i, ptr := range ptrs {
+			newPtr, err := c.fencedLeafAppender.AppendLeafPage(pages[i])
+			if err != nil {
+				return nil, err
+			}
+			// Guard against an unrotated leaf page log appending back into one
+			// of the packed source generations.
+			if shouldRewrite, checkErr := c.shouldRewriteLeafRef(newPtr); checkErr != nil {
+				return nil, checkErr
+			} else if shouldRewrite {
+				return nil, errLeafGenerationPackPublishConflict
+			}
+			newRef := page.LeafLogChildRef(newPtr)
+			c.storeLeafPtrRemap(ptr, newRef)
+			refs[i] = newRef
+			c.copied++
+			c.copiedBytes += int64(len(pages[i]))
+			c.fencedRebaseLeavesRemaining--
+			c.fencedLeafAppended = true
+		}
+		return refs, nil
+	}
 	k := c.leafFrameK
 	if k <= 0 {
 		k = 1
@@ -2018,6 +2066,7 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 		if !primaryarena.IsPage(id) {
 			c.retired = append(c.retired, id)
 		}
+		c.recordRewrittenCommittedChildren(id, []uint64{base.Ref.Page})
 		c.storeInternalRemap(id, newID)
 		return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, node.BuilderOptions{}, true, nil
 	case page.PageTypeInternal:
@@ -2026,7 +2075,7 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 		if count == 0 {
 			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 		}
-		if !leafGenerationPackCoalesceDisabled.Load() {
+		if !c.fencedRebase && !leafGenerationPackCoalesceDisabled.Load() {
 			outPages, outOpts, outChanged, handled, err := c.rewriteHeight1InternalCoalescing(&n, id)
 			if err != nil {
 				return nil, node.BuilderOptions{}, false, err
@@ -2043,6 +2092,7 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			childRefs = make([]page.ChildRef, int(count))
 		}
 		var expandedChildren map[int][]internalRewriteEntry
+		var rewrittenChildIDs []uint64
 		changed := false
 		type pendingLeafRewrite struct {
 			index int
@@ -2121,6 +2171,9 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 					return nil, node.BuilderOptions{}, false, err
 				}
 				if childChanged {
+					if childRef.Page != 0 && childRef.Page < leafGenerationPackPrivatePageIDBase {
+						rewrittenChildIDs = append(rewrittenChildIDs, childRef.Page)
+					}
 					if len(subPages) == 1 {
 						childRefs[int(i)] = subPages[0].ref
 					} else {
@@ -2137,6 +2190,9 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 			return nil, node.BuilderOptions{}, false, err
 		}
 		if !changed {
+			if c.maxCopiedBytes == 0 && id != 0 && id < leafGenerationPackPrivatePageIDBase {
+				c.storeInternalRemap(id, id)
+			}
 			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 		}
 		if c.alloc == nil {
@@ -2187,6 +2243,7 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 				if id != 0 {
 					c.retired = append(c.retired, id)
 				}
+				c.recordRewrittenCommittedChildren(id, rewrittenChildIDs)
 				c.storeInternalRemap(id, newID)
 				return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, builderOpts, true, nil
 			}
@@ -2232,6 +2289,7 @@ func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry,
 		if id != 0 {
 			c.retired = append(c.retired, id)
 		}
+		c.recordRewrittenCommittedChildren(id, rewrittenChildIDs)
 		if len(outPages) == 1 {
 			c.storeInternalRemap(id, outPages[0].ref.Page)
 		} else {
@@ -2381,16 +2439,64 @@ func equalLeafGenerationPackFileIDs(left, right []uint32) bool {
 	return true
 }
 
-func (db *DB) leafGenerationPackCopyBasisMatches(basis leafGenerationPackCopyBasis) bool {
-	if db == nil || db.idx.Load() != basis.idx {
+func (c *leafRefRewriteCtx) recordRewrittenCommittedChildren(id uint64, children []uint64) {
+	if c == nil || id == 0 || id >= leafGenerationPackPrivatePageIDBase || len(children) == 0 {
+		return
+	}
+	if c.rewrittenCommittedChildren == nil {
+		c.rewrittenCommittedChildren = make(map[uint64][]uint64)
+	}
+	c.rewrittenCommittedChildren[id] = append([]uint64(nil), children...)
+}
+
+func (c *leafRefRewriteCtx) hasInternalRewrite(id uint64) bool {
+	if c == nil || id == 0 {
 		return false
 	}
-	state := db.State()
-	if state == nil ||
-		state.CommitSeq != basis.commitSeq ||
-		state.RootPageID != basis.rootPageID ||
-		state.SystemRootPageID != basis.systemRootPageID ||
-		state.LeafGenerationStateVersion != basis.leafGenerationStateVersion {
+	if c.internalSplitRemap != nil {
+		if _, ok := c.internalSplitRemap[id]; ok {
+			return true
+		}
+	}
+	if mapped, ok := c.lookupInternalRemap(id); ok && mapped != id {
+		return true
+	}
+	return false
+}
+
+func (c *leafRefRewriteCtx) collectRewrittenCommittedRetired(rootIDs []uint64) []uint64 {
+	if c == nil || len(rootIDs) == 0 {
+		return nil
+	}
+	visited := make(map[uint64]struct{})
+	var retired []uint64
+	var walk func(id uint64)
+	walk = func(id uint64) {
+		if id == 0 || id >= leafGenerationPackPrivatePageIDBase {
+			return
+		}
+		if _, seen := visited[id]; seen {
+			return
+		}
+		if !c.hasInternalRewrite(id) {
+			return
+		}
+		visited[id] = struct{}{}
+		if !primaryarena.IsPage(id) {
+			retired = append(retired, id)
+		}
+		for _, childID := range c.rewrittenCommittedChildren[id] {
+			walk(childID)
+		}
+	}
+	for _, rootID := range rootIDs {
+		walk(rootID)
+	}
+	return retired
+}
+
+func leafGenerationPackSourceGenerationsMatch(state *DBState, basis leafGenerationPackCopyBasis) bool {
+	if state == nil {
 		return false
 	}
 	if len(basis.sourceGenerations) == 0 {
@@ -2411,6 +2517,35 @@ func (db *DB) leafGenerationPackCopyBasisMatches(basis leafGenerationPackCopyBas
 		}
 	}
 	return true
+}
+
+func (db *DB) leafGenerationPackCopyBasisMatches(basis leafGenerationPackCopyBasis) bool {
+	if db == nil || db.idx.Load() != basis.idx {
+		return false
+	}
+	state := db.State()
+	if state == nil ||
+		state.CommitSeq != basis.commitSeq ||
+		state.RootPageID != basis.rootPageID ||
+		state.SystemRootPageID != basis.systemRootPageID ||
+		state.LeafGenerationStateVersion != basis.leafGenerationStateVersion {
+		return false
+	}
+	return leafGenerationPackSourceGenerationsMatch(state, basis)
+}
+
+func (db *DB) leafGenerationPackCanRebase(basis leafGenerationPackCopyBasis) bool {
+	if db == nil || db.idx.Load() != basis.idx {
+		return false
+	}
+	state := db.State()
+	if state == nil || state.CommitSeq < basis.commitSeq {
+		return false
+	}
+	if state.LeafGenerations == nil || state.LeafGenerations.sourceManifest == nil {
+		return false
+	}
+	return leafGenerationPackSourceGenerationsMatch(state, basis)
 }
 
 func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *leafGenerationPackPublishAllocator, remap map[uint64]uint64) (uint64, error) {
@@ -2690,6 +2825,13 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		return 0, 0, fmt.Errorf("missing snapshot state")
 	}
 	defer closeRewriteSnapshot(&err, snap)
+	curSnap := snap
+	var catchupSnaps []*Snapshot
+	defer func() {
+		for i := len(catchupSnaps) - 1; i >= 0; i-- {
+			closeRewriteSnapshot(&err, catchupSnaps[i])
+		}
+	}()
 	if runStats != nil {
 		if err := runStats.maintenanceLimits.admitSnapshot(ctx, snap); err != nil {
 			return 0, 0, err
@@ -2877,23 +3019,6 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			}
 		}
 	}
-	collectionRootReplacements, err := vacuumRewriteCollectionRootDescriptors(descriptors, func(descriptor vacuumCollectionRootDescriptor) (uint64, error) {
-		newRoot, _, err := leafCtx.rewriteNode(descriptor.rootID)
-		return newRoot, err
-	}, "vlog-rewrite: rewrite collection leaf root")
-	if err != nil {
-		return 0, 0, err
-	}
-
-	newRoot, userChanged, err := leafCtx.rewriteNode(rootID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("vlog-rewrite: rewrite user leaf root: %w", err)
-	}
-
-	var (
-		newSysRoot uint64
-		sysChanged bool
-	)
 	// When writer.leafDictID lives inside this DB's own SystemRootPageID (the
 	// standard in-maindb dict layout), keep SystemRootPageID outer leaves
 	// non-dictionary-encoded (dictID=0) so reading dict/bytes/<leafDictID> from
@@ -2905,6 +3030,118 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			disableSystemLeafDict = true
 		}
 	}
+	rewriteRootsForSnapshot := func(targetSnap *Snapshot, targetDescriptors []vacuumCollectionRootDescriptor) (
+		replacements []vacuumCollectionRootReplacement,
+		stagedColRoots map[uint64]uint64,
+		outUserRoot uint64,
+		outUserChanged bool,
+		outPreColSysRoot uint64,
+		outSysChanged bool,
+		rewriteErr error,
+	) {
+		leafCtx.leafReader = &targetSnap.reader
+		if toer, ok := leafCtx.leafReader.(unsafeToReader); ok {
+			leafCtx.leafToer = toer
+			if leafCtx.leafScratch == nil {
+				leafCtx.leafScratch = make([]byte, 0, page.PageSize)
+			}
+		} else {
+			leafCtx.leafToer = nil
+		}
+		if len(targetDescriptors) > 0 {
+			stagedColRoots = make(map[uint64]uint64, len(targetDescriptors))
+		}
+		replacements, rewriteErr = vacuumRewriteCollectionRootDescriptors(targetDescriptors, func(descriptor vacuumCollectionRootDescriptor) (uint64, error) {
+			rewrittenRoot, _, rErr := leafCtx.rewriteNode(descriptor.rootID)
+			if rErr != nil {
+				return 0, rErr
+			}
+			stagedColRoots[descriptor.rootID] = rewrittenRoot
+			return rewrittenRoot, nil
+		}, "vlog-rewrite: rewrite collection leaf root")
+		if rewriteErr != nil {
+			return nil, nil, 0, false, 0, false, rewriteErr
+		}
+		outUserRoot, outUserChanged, rewriteErr = leafCtx.rewriteNode(targetSnap.state.RootPageID)
+		if rewriteErr != nil {
+			return nil, nil, 0, false, 0, false, fmt.Errorf("vlog-rewrite: rewrite user leaf root: %w", rewriteErr)
+		}
+		savedLeafDictID, savedLeafDict := writer.leafDictID, writer.leafDict
+		if disableSystemLeafDict && !leafCtx.fencedRebase {
+			writer.leafDictID, writer.leafDict = 0, nil
+		}
+		outPreColSysRoot, outSysChanged, rewriteErr = leafCtx.rewriteNode(targetSnap.state.SystemRootPageID)
+		if disableSystemLeafDict && !leafCtx.fencedRebase {
+			writer.leafDictID, writer.leafDict = savedLeafDictID, savedLeafDict
+		}
+		if rewriteErr != nil {
+			return nil, nil, 0, false, 0, false, fmt.Errorf("vlog-rewrite: rewrite system leaf root: %w", rewriteErr)
+		}
+		return replacements, stagedColRoots, outUserRoot, outUserChanged, outPreColSysRoot, outSysChanged, nil
+	}
+
+	collectionRootReplacements, stagedCollectionRoots, newRoot, userChanged, preCollectionSysRoot, sysChanged, err := rewriteRootsForSnapshot(snap, descriptors)
+	if err != nil {
+		return 0, 0, err
+	}
+	curBasis := basis
+	rebaseAllowed := (runStats == nil || runStats.privateCOWOwner == nil) && !leafGenerationPackDisableRebaseForTest.Load()
+	rebased := false
+	if rebaseAllowed && (sysChanged || userChanged || len(collectionRootReplacements) > 0) {
+		for pass := 0; pass < leafGenerationPackMaxUnfencedCatchupPasses; pass++ {
+			if db.leafGenerationPackCopyBasisMatches(curBasis) {
+				break
+			}
+			if !db.leafGenerationPackCanRebase(curBasis) {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			nextSnap := db.AcquireSnapshot()
+			if nextSnap == nil || nextSnap.idx == nil || nextSnap.state == nil {
+				closeRewriteSnapshot(&err, nextSnap)
+				break
+			}
+			catchupSnaps = append(catchupSnaps, nextSnap)
+			if runStats != nil {
+				if err := runStats.maintenanceLimits.admitSnapshot(ctx, nextSnap); err != nil {
+					return 0, 0, err
+				}
+			}
+			if nextSnap.idx != idx || !leafGenerationPackSourceGenerationsMatch(nextSnap.state, basis) {
+				break
+			}
+			nextBasis := captureLeafGenerationPackCopyBasis(nextSnap, sourceIDs, singleSourceID, hasSingleSourceID)
+			if nextSnap.state.RootPageID == curSnap.state.RootPageID &&
+				nextSnap.state.SystemRootPageID == curSnap.state.SystemRootPageID {
+				curSnap = nextSnap
+				curBasis = nextBasis
+				rebased = true
+				continue
+			}
+			nextDescriptors, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, idx.pager, &nextSnap.reader, nextSnap.state.SystemRootPageID)
+			if err != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: collect catchup collection root descriptors: %w", err)
+			}
+			nextReplacements, nextStagedColRoots, nextUserRoot, nextUserChanged, nextPreColSysRoot, nextSysChanged, err := rewriteRootsForSnapshot(nextSnap, nextDescriptors)
+			if err != nil {
+				return 0, 0, err
+			}
+			curSnap = nextSnap
+			curBasis = nextBasis
+			descriptors = nextDescriptors
+			collectionRootReplacements = nextReplacements
+			stagedCollectionRoots = nextStagedColRoots
+			newRoot = nextUserRoot
+			userChanged = nextUserChanged
+			preCollectionSysRoot = nextPreColSysRoot
+			sysChanged = nextSysChanged
+			rebased = true
+		}
+	}
+
+	newSysRoot := preCollectionSysRoot
 	savedLeafDictID, savedLeafDict := writer.leafDictID, writer.leafDict
 	if disableSystemLeafDict {
 		writer.leafDictID, writer.leafDict = 0, nil
@@ -2914,12 +3151,6 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			writer.leafDictID, writer.leafDict = savedLeafDictID, savedLeafDict
 		}
 	}
-	newSysRoot, sysChanged, err = leafCtx.rewriteNode(sysRoot)
-	if err != nil {
-		restoreSystemLeafDict()
-		return 0, 0, fmt.Errorf("vlog-rewrite: rewrite system leaf root: %w", err)
-	}
-	preCollectionSysRoot := newSysRoot
 	if len(collectionRootReplacements) > 0 {
 		if sysChanged {
 			if err := writer.Flush(); err != nil {
@@ -2945,6 +3176,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		sysChanged = sysChanged || replacementChanged
 	}
 	restoreSystemLeafDict()
+	_ = newSysRoot
 	if !sysChanged && !userChanged {
 		if runStats != nil {
 			runStats.ApplyStages.TreeRewriteTimeNanos += time.Since(copyStarted).Nanoseconds()
@@ -3158,14 +3390,85 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	// Refresh can publish a new state without writeMu. Revalidate only after the
 	// visibility gate is held so every basis field stays stable through promote
-	// and publication.
-	if !db.leafGenerationPackCopyBasisMatches(basis) {
-		if runStats != nil {
-			runStats.PublishConflict = true
-			runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+	// and publication. If concurrent normal writes advanced the basis while
+	// preserving the packed source generations and index generation, rebase only
+	// the dirty COW paths onto the live snapshot under the publish fence.
+	if !db.leafGenerationPackCopyBasisMatches(curBasis) {
+		if !rebaseAllowed || !db.leafGenerationPackCanRebase(curBasis) {
+			if runStats != nil {
+				runStats.PublishConflict = true
+				runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+			}
+			return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
 		}
-		return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
+		finalSnap := db.acquireSnapshotWithValueLogPublicationLockHeld()
+		if finalSnap == nil || finalSnap.idx != idx || finalSnap.state == nil ||
+			finalSnap.state.LeafGenerations == nil || finalSnap.state.LeafGenerations.sourceManifest == nil ||
+			!leafGenerationPackSourceGenerationsMatch(finalSnap.state, basis) {
+			if finalSnap != nil {
+				catchupSnaps = append(catchupSnaps, finalSnap)
+			}
+			if runStats != nil {
+				runStats.PublishConflict = true
+				runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+			}
+			return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
+		}
+		catchupSnaps = append(catchupSnaps, finalSnap)
+		for _, rawID := range leafManifestRawFileIDs {
+			if finalSnap.state.LeafGenerations.FileToGeneration[rawID] != 0 {
+				if runStats != nil {
+					runStats.PublishConflict = true
+					runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+				}
+				return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
+			}
+		}
+		finalBasis := captureLeafGenerationPackCopyBasis(finalSnap, sourceIDs, singleSourceID, hasSingleSourceID)
+		if finalSnap.state.RootPageID != curSnap.state.RootPageID ||
+			finalSnap.state.SystemRootPageID != curSnap.state.SystemRootPageID {
+			finalDescriptors, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, idx.pager, &finalSnap.reader, finalSnap.state.SystemRootPageID)
+			if err != nil {
+				return unlockAndCleanupBeforeVisibility(fmt.Errorf("vlog-rewrite: collect fenced collection root descriptors: %w", err))
+			}
+			leafCtx.fencedRebase = true
+			leafCtx.fencedLeafAppender = db.leafPageLog
+			leafCtx.fencedRebaseLeavesRemaining = leafGenerationPackMaxFencedRebaseLeaves
+			nextReplacements, nextStagedColRoots, nextUserRoot, nextUserChanged, nextPreColSysRoot, nextSysChanged, err := rewriteRootsForSnapshot(finalSnap, finalDescriptors)
+			leafCtx.fencedRebase = false
+			leafCtx.fencedLeafAppender = nil
+			if err != nil {
+				if errors.Is(err, errLeafGenerationPackPublishConflict) {
+					if runStats != nil {
+						runStats.PublishConflict = true
+						runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+					}
+					return unlockAndCleanupBeforeVisibility(errLeafGenerationPackPublishConflict)
+				}
+				return unlockAndCleanupBeforeVisibility(err)
+			}
+			descriptors = finalDescriptors
+			collectionRootReplacements = nextReplacements
+			stagedCollectionRoots = nextStagedColRoots
+			newRoot = nextUserRoot
+			userChanged = nextUserChanged
+			preCollectionSysRoot = nextPreColSysRoot
+			sysChanged = nextSysChanged
+		}
+		curSnap = finalSnap
+		curBasis = finalBasis
+		rebased = true
+		if !userChanged && !sysChanged && len(collectionRootReplacements) == 0 {
+			if runStats != nil {
+				runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
+			}
+			return unlockAndCleanupBeforeVisibility(nil)
+		}
 	}
+	if curSnap.state.LeafGenerations == nil || curSnap.state.LeafGenerations.sourceManifest == nil {
+		return unlockAndCleanupBeforeVisibility(fmt.Errorf("%w: packed publication has no source leaf-generation manifest", rootpublication.ErrUnresolvedResource))
+	}
+	leafManifest = curSnap.state.LeafGenerations.sourceManifest
 	if runStats != nil {
 		runStats.ApplyStages.RevalidateTimeNanos += time.Since(publishStarted).Nanoseconds()
 	}
@@ -3210,7 +3513,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// Allocate committed IDs only after exact revalidation. The allocator owns
 	// this append range through publication or retirement on refusal.
 	relocateStarted := time.Now()
-	publishAlloc = newLeafGenerationPackPublishAllocator(idx, basis.commitSeq)
+	publishAlloc = newLeafGenerationPackPublishAllocator(idx, curBasis.commitSeq)
 	remap := make(map[uint64]uint64, len(privatePages))
 	publishCollectionReplacements, err := rebaseLeafGenerationPackCollectionReplacements(stagingPager, collectionRootReplacements, publishAlloc, remap)
 	if err != nil {
@@ -3228,7 +3531,12 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	if runStats != nil {
 		runStats.ApplyStages.RelocationTimeNanos += relocateDuration.Nanoseconds()
 	}
-	publishRetired := leafGenerationPackCommittedRetired(leafCtx.retired)
+	finalRootIDs := make([]uint64, 0, len(descriptors)+2)
+	finalRootIDs = append(finalRootIDs, curSnap.state.RootPageID, curSnap.state.SystemRootPageID)
+	for _, descriptor := range descriptors {
+		finalRootIDs = append(finalRootIDs, descriptor.rootID)
+	}
+	publishRetired := leafCtx.collectRewrittenCommittedRetired(finalRootIDs)
 	// The durable-root candidate synchronizes its exact index identity only
 	// after root serialization is released. Syncing these pages here would put
 	// index I/O back under write/root-build locks.
@@ -3290,6 +3598,13 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		if err := db.leafPageLog.Flush(); err != nil {
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: flush published collection descriptors: %w", err))
 		}
+	} else if leafCtx.fencedLeafAppended {
+		if db.leafPageLog == nil {
+			return cleanupAndUnlock(errors.New("vlog-rewrite: fenced leaf rebase requires leaf page log"))
+		}
+		if err := db.leafPageLog.Flush(); err != nil {
+			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: flush fenced rebased leaf pages: %w", err))
+		}
 	}
 	if runStats != nil {
 		runStats.ApplyStages.CollectionPublishTimeNanos += time.Since(collectionPublishStarted).Nanoseconds()
@@ -3300,7 +3615,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		rootRelocations = make(map[uint64]uint64, len(descriptors))
 		for _, descriptor := range descriptors {
 			next := descriptor.rootID
-			if staged, ok := leafCtx.lookupInternalRemap(next); ok {
+			if staged, ok := stagedCollectionRoots[next]; ok {
+				next = staged
+			} else if staged, ok := leafCtx.lookupInternalRemap(next); ok {
 				next = staged
 			}
 			if next >= leafGenerationPackPrivatePageIDBase {
@@ -3312,7 +3629,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			}
 			rootRelocations[descriptor.rootID] = next
 		}
-		relocationFinish, err = db.prepareCollectionRelocation(snap, idx.pager, rootRelocations)
+		relocationFinish, err = db.prepareCollectionRelocation(curSnap, idx.pager, rootRelocations)
 		if err != nil {
 			return cleanupAndUnlock(err)
 		}
@@ -3338,14 +3655,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		afterManifestPreparation: afterManifestPreparation,
 	}
 	finalizeStarted := time.Now()
-	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0, nil, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
+	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0 || leafCtx.fencedLeafAppended, nil, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
 		maintenanceCommit:         true,
 		privateCOWRewrite:         newPrivateCOWRewriteFinalization(equivalentOwner, &acceptedStateToken),
 		physicalRootRewrites:      rootRelocations,
 		skipPrePublishFlush:       true,
 		syncMetaPageOnly:          true,
 		durableIndex:              idx,
-		expectedBaseCommitSeq:     basis.commitSeq,
+		expectedBaseCommitSeq:     curBasis.commitSeq,
 		hasExpectedBaseCommitSeq:  true,
 		durablePublishLocked:      true,
 		durablePublishRelease:     unlockDurable,
@@ -3428,7 +3745,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		return 0, 0, errors.Join(fmt.Errorf("vlog-rewrite: release packed promotion authority: %w", err), ErrRecoveryRequired)
 	}
 	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
-	if runStats != nil && runStats.trackCarry {
+	if runStats != nil && runStats.trackCarry && !rebased {
 		runStats.publishedState = db.state.Load()
 		if runStats.trackSourceLiveMoved {
 			runStats.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(leafCtx.sourceLiveMovedByGeneration)

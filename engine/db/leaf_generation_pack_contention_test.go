@@ -90,6 +90,7 @@ func leafPackContentionSetupMultiGenDB(t *testing.T) (*DB, *rewriteWriter, strin
 }
 
 func TestLeafGenerationPackContention_CompactStorageDefersConflictAndRunsGC(t *testing.T) {
+	disableLeafGenerationPackRebaseForTest(t)
 	db, leafLog, dir, expected := leafPackContentionSetupMultiGenDB(t)
 
 	// Force every leaf-generation-pack copy attempt to lose the basis race by
@@ -171,6 +172,7 @@ func TestLeafGenerationPackContention_CompactStorageDefersConflictAndRunsGC(t *t
 }
 
 func TestLeafGenerationPackContention_ShrinksBatchAndPublishesUnderContinuousWrites(t *testing.T) {
+	disableLeafGenerationPackRebaseForTest(t)
 	db, leafLog, dir, expected := leafPackContentionSetupMultiGenDB(t)
 
 	// Deterministically force publish conflicts on the initial 2 multi-generation
@@ -249,6 +251,7 @@ func TestLeafGenerationPackContention_ShrinksBatchAndPublishesUnderContinuousWri
 }
 
 func TestLeafGenerationPackContention_CompactStorageDoesNotDeferJoinedCleanupFailure(t *testing.T) {
+	disableLeafGenerationPackRebaseForTest(t)
 	db, leafLog, _, _ := leafPackContentionSetupMultiGenDB(t)
 
 	// Force a publish conflict on attempt 1 AND inject an unlink cleanup failure

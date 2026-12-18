@@ -657,8 +657,15 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 	// Register them in the same ordered batch as the pending descriptor leaves.
 	// Applying a higher pack sequence first would suppress an earlier, still
 	// writable raw segment after a refused descriptor publication.
-	for _, rawFileID := range promotedPackFileIDs {
-		pending = append(pending, leafGenerationPendingFile{rawFileID: rawFileID, commitSeq: commitSeq})
+	var promotedPackSet map[uint32]struct{}
+	if len(promotedPackFileIDs) > 0 {
+		promotedPackSet = make(map[uint32]struct{}, len(promotedPackFileIDs))
+		for _, rawFileID := range promotedPackFileIDs {
+			if rawFileID != 0 {
+				promotedPackSet[rawFileID] = struct{}{}
+			}
+			pending = append(pending, leafGenerationPendingFile{rawFileID: rawFileID, commitSeq: commitSeq})
+		}
 	}
 	if len(pending) == 0 {
 		return result, nil
@@ -683,7 +690,7 @@ func (db *DB) stagedLeafGenerationManifestWithPendingResultAndLimit(base *leafGe
 			return nil
 		}
 		result.pendingFileIDs = append(result.pendingFileIDs, batch...)
-		registrable, err := db.filterLeafGenerationRegistrableRawFileIDs(working, batch)
+		registrable, err := db.filterLeafGenerationRegistrableRawFileIDsWithPromoted(working, batch, promotedPackSet)
 		if err != nil {
 			return err
 		}
@@ -1144,6 +1151,10 @@ func leafGenerationRawFileExists(rootDir string, rawFileID uint32) (bool, error)
 }
 
 func (db *DB) filterLeafGenerationRegistrableRawFileIDs(manifest *leafGenerationManifest, fileIDs []uint32) ([]uint32, error) {
+	return db.filterLeafGenerationRegistrableRawFileIDsWithPromoted(manifest, fileIDs, nil)
+}
+
+func (db *DB) filterLeafGenerationRegistrableRawFileIDsWithPromoted(manifest *leafGenerationManifest, fileIDs []uint32, promotedPackSet map[uint32]struct{}) ([]uint32, error) {
 	if db == nil || manifest == nil || len(fileIDs) == 0 {
 		return nil, nil
 	}
@@ -1168,8 +1179,13 @@ func (db *DB) filterLeafGenerationRegistrableRawFileIDs(manifest *leafGeneration
 		if !exists {
 			continue
 		}
-		_, seq := valuelog.DecodeSegmentID(rawFileID)
-		if maxSeq != 0 && seq <= maxSeq {
+		_, isPromotedPack := promotedPackSet[rawFileID]
+		if !isPromotedPack {
+			_, seq := valuelog.DecodeSegmentID(rawFileID)
+			if maxSeq != 0 && seq <= maxSeq {
+				continue
+			}
+		} else if manifest.hasDeletedFileID(rawFileID) {
 			continue
 		}
 		out = append(out, rawFileID)
@@ -1183,6 +1199,23 @@ func (db *DB) filterLeafGenerationRegistrableRawFileIDs(manifest *leafGeneration
 		return out[i] < out[j]
 	})
 	return out, nil
+}
+
+func (m *leafGenerationManifest) hasDeletedFileID(fileID uint32) bool {
+	if m == nil || fileID == 0 {
+		return false
+	}
+	for _, gen := range m.Generations {
+		if gen.State != leafGenerationStateDeleted {
+			continue
+		}
+		for _, id := range gen.FileIDs {
+			if id == fileID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func reconcileLeafGenerationManifestWithDir(leafDir string, manifest *leafGenerationManifest, commitSeq uint64) (*leafGenerationManifest, bool, error) {

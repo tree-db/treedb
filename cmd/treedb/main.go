@@ -29,6 +29,7 @@ const usageText = `Usage:
   treedb <command> <db-dir> [command options]
 
 Commands:
+  snapshot-export  Publish a closed standalone KV directory (-output DIR)
   info            Print stats and fragmentation report
   stats           Print stats
   backend-stats   Print backend stats without cache-layer side effects
@@ -82,6 +83,8 @@ func main() {
 	args := os.Args[3:]
 
 	switch cmd {
+	case "snapshot-export":
+		runStaticExport(dir, args)
 	case "info":
 		runInfo(dir, args)
 	case "stats":

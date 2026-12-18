@@ -433,7 +433,7 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, etag, err := writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
@@ -507,7 +507,7 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, etag, err := writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}

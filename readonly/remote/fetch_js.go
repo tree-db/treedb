@@ -138,3 +138,6 @@ func (b *fetchBody) Close() error {
 	}
 	return nil
 }
+
+// Keep the native socket and TLS transport out of worker binaries.
+func defaultTransport() http.RoundTripper { return FetchTransport{} }

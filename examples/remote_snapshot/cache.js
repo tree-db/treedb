@@ -2,8 +2,9 @@
 // use installOPFS directly and never switch persistence silently.
 "use strict";
 globalThis.installRemoteCache = async function (storeName, fallbackBytes) {
+  let mount;
   try {
-    return await installOPFS(storeName);
+    mount = await installOPFS(storeName);
   } catch (error) {
     if (
       !["ENOSYS", "ENOSPC", "EACCES"].includes(error.code) ||
@@ -11,6 +12,17 @@ globalThis.installRemoteCache = async function (storeName, fallbackBytes) {
       fallbackBytes <= 0
     )
       throw error;
+  }
+  if (mount) {
+    // A terminated worker cannot close its handles. We hold the exclusive
+    // store lock and no handle in this worker has opened /cache yet.
+    try {
+      await discardStaging();
+      return mount;
+    } catch (error) {
+      await mount.release();
+      throw error;
+    }
   }
   // Reuse the OPFS namespace implementation, substituting only file bytes.
   const files = new Map();
@@ -68,3 +80,31 @@ globalThis.installRemoteCache = async function (storeName, fallbackBytes) {
     },
   });
 };
+
+// /cache is private to remote.Open. Keep verified archives and blocks.
+async function discardStaging() {
+  const call = (method, path) =>
+    new Promise((resolve, reject) =>
+      globalThis.fs[method](path, (error, value) =>
+        error ? reject(error) : resolve(value),
+      ),
+    );
+  async function remove(path) {
+    const info = await call("lstat", path);
+    if (!info.isDirectory()) return call("unlink", path);
+    for (const child of await call("readdir", path))
+      await remove(path + "/" + child);
+    await call("rmdir", path);
+  }
+  let names;
+  try {
+    names = await call("readdir", "/cache");
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
+  }
+  for (const name of names) {
+    if (/^(snapshot-|\.archive-)\d+$/.test(name))
+      await remove("/cache/" + name);
+  }
+}

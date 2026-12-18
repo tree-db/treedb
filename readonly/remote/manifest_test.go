@@ -69,3 +69,19 @@ func TestReleaseRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalLiteralKeys(t *testing.T) {
+	data := strings.NewReplacer(`"schema_version"`, `"snapshot_id":"A","schema_version"`, `"url":"./release/segments/`, `"object_key":"objects/?#%/`, `"size"`, `"bytes"`, "formal-papers-meta.tar.gz", "snapshots/12:30:00/meta.tar.zst", `"path":"leaf_vlog/`, `"path":"leaf_vlog/archive/`).Replace(fixture)
+	m, err := ParseManifest(base+"manifest.json", []byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Metadata.URL != base+"snapshots/12:30:00/meta.tar.zst" || !strings.HasPrefix(m.Segments[0].URL, base+"objects/%3F%23%25/") {
+		t.Fatal(m)
+	}
+	for _, name := range []string{"invalid.log", "value-l0-000000.log", "value-l256-000001.log"} {
+		if _, err := ParseManifest(base+"manifest.json", []byte(strings.Replace(data, "value-l255-000004.log", name, 1))); err == nil {
+			t.Fatal(name)
+		}
+	}
+}

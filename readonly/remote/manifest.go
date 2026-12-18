@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
-	"path"
 	"strings"
+
+	"treedb.dev/readonly"
 )
 
 // Object identifies bytes within one snapshot. Path is the logical DB path.
@@ -57,34 +58,42 @@ func resolve(root *url.URL, ref, digest string, size int64, legacy bool) (Object
 	if _, err := hex.DecodeString(digest); err != nil {
 		return Object{}, err
 	}
+	if !legacy {
+		// Canonical keys are literal storage paths, never URL syntax.
+		if ref == "." || !fs.ValidPath(ref) || strings.ContainsAny(ref, "\\\x00") {
+			return Object{}, fmt.Errorf("invalid object key %q", ref)
+		}
+		u := *root
+		u.RawPath = ""
+		u.Path += ref
+		return Object{URL: u.String(), SHA256: strings.ToLower(digest), Bytes: size}, nil
+	}
 	u, err := url.Parse(ref)
 	if err != nil || u.User != nil || u.Fragment != "" || u.RawPath != "" || u.Opaque != "" {
 		return Object{}, fmt.Errorf("invalid reference %q", ref)
 	}
-	if legacy && u.IsAbs() && u.Scheme == root.Scheme && u.Host == root.Host {
+	if u.IsAbs() && u.Scheme == root.Scheme && u.Host == root.Host {
 		if !safe(strings.TrimPrefix(u.Path, "/")) {
 			return Object{}, fmt.Errorf("invalid absolute path %q", ref)
 		}
 	} else {
 		rel := strings.TrimPrefix(u.Path, "./")
-		if u.Host != "" || u.Scheme != "" || !safe(rel) || (!legacy && u.RawQuery != "") {
+		if u.Host != "" || u.Scheme != "" || !safe(rel) {
 			return Object{}, fmt.Errorf("invalid object path %q", ref)
 		}
-		if legacy && strings.HasSuffix(root.Path, "/release/") {
+		if strings.HasSuffix(root.Path, "/release/") {
 			rel = strings.TrimPrefix(rel, "release/")
 		}
 		u.Path = rel
 		u = root.ResolveReference(u)
 	}
 	digest = strings.ToLower(digest)
-	if legacy {
-		q, err := url.ParseQuery(u.RawQuery)
-		if err != nil {
-			return Object{}, err
-		}
-		q.Set("v", digest[:12])
-		u.RawQuery = q.Encode()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Object{}, err
 	}
+	q.Set("v", digest[:12])
+	u.RawQuery = q.Encode()
 	return Object{URL: u.String(), SHA256: digest, Bytes: size}, nil
 }
 
@@ -109,6 +118,9 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 	}
 	root := base.ResolveReference(&url.URL{Path: "."})
 	legacy := w.ID == ""
+	if !legacy && (w.ID == "." || !fs.ValidPath(w.ID) || strings.ContainsAny(w.ID, "/\\\x00") || strings.TrimSpace(w.ID) != w.ID) {
+		return Manifest{}, fmt.Errorf("invalid snapshot id")
+	}
 	if !legacy && publishRoot != "" {
 		root, err = url.Parse(publishRoot)
 		if err != nil || root.User != nil || root.Scheme != base.Scheme || root.Host != base.Host || !strings.HasSuffix(root.Path, "/") || root.RawQuery != "" || root.Fragment != "" {
@@ -123,13 +135,13 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 	if out.BlockSize == 0 {
 		out.BlockSize = 128 << 10
 	}
-	seen := make(map[string]bool)
+	seen := make(map[uint32]bool)
 	for _, s := range w.Segments {
-		dir := path.Dir(s.Path)
-		if !safe(s.Path) || seen[s.Path] || (dir != "leaf_vlog" && dir != "value_vlog") || !strings.HasSuffix(s.Path, ".log") {
+		id, ok := readonly.ParseSegmentFileID(s.Path)
+		if !ok || !fs.ValidPath(s.Path) || strings.ContainsAny(s.Path, "\\\x00") || seen[id] || (!strings.HasPrefix(s.Path, "leaf_vlog/") && !strings.HasPrefix(s.Path, "value_vlog/")) {
 			return Manifest{}, fmt.Errorf("invalid or duplicate segment %q", s.Path)
 		}
-		seen[s.Path] = true
+		seen[id] = true
 		key, n, otherKey, otherN := s.ObjectKey, s.Bytes, s.URL, s.Size
 		if legacy {
 			key, n, otherKey, otherN = otherKey, otherN, key, n

@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/freelist"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 )
 
 func leafGenerationPackPublicationTestOptions(dir string) Options {
@@ -133,6 +133,7 @@ func closePoisonedLeafGenerationPackPublicationTestDB(t *testing.T, db *DB, leaf
 }
 
 func TestLeafGenerationPack_RetryExhaustionDoesNotLeakCommittedPages(t *testing.T) {
+	disableLeafGenerationPackRebaseForTest(t)
 	dir := t.TempDir()
 	db, leafLog := openLeafGenerationPackPublicationTestDB(t, dir)
 	candidate := prepareLeafGenerationPackTestCandidate(t, db, leafLog, 768)

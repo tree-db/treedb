@@ -731,11 +731,13 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		stats.SubtreesPruned = rewriteStats.SubtreesPruned
 		stats.LeafFramesWritten = rewriteStats.LeafFramesWritten
 		stats.MaxLeafFrameK = rewriteStats.MaxLeafFrameK
-		createdIDs, err := writer.createdFileIDs()
-		if err != nil {
-			return stats, err
+		if copied > 0 {
+			createdIDs, err := writer.createdFileIDs()
+			if err != nil {
+				return stats, err
+			}
+			stats.CreatedFileIDs = filterLeafGenerationRawFileIDs(createdIDs)
 		}
-		stats.CreatedFileIDs = filterLeafGenerationRawFileIDs(createdIDs)
 		if opts.privateCOWOwner == nil && !opts.skipLeafPageLogAdvance {
 			if err := db.advanceLeafPageLogPastPackedSources(rawSourceIDs, stats.CreatedFileIDs); err != nil {
 				return stats, fmt.Errorf("leaf generation pack: advance leaf page log past packed sources: %w", err)

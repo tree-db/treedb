@@ -2846,3 +2846,81 @@ func TestBgStorageMaintain_EmptyCollectionPrecedingDirtyCollectionRotatesCleanly
 			afterDry.SegmentsEligible, backend.Stats())
 	}
 }
+
+func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	for _, name := range []string{"idle_a", "idle_b", "idle_c"} {
+		col := createBgMaintainColumnAssetCollection(t, mgr, name)
+		raw, err := json.Marshal(map[string]any{
+			"emb":  makeDeterministicUnitVec16(1),
+			"body": "idle",
+		})
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if _, err := col.Insert([]byte(name+"-doc-001"), raw); err != nil {
+			t.Fatalf("Insert %s: %v", name, err)
+		}
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Simulate 1-collection-per-pass planning budget across 3 clean collections.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	// Pass 1 & Pass 2: partial clean rotation keeps HasHiddenPinnedDebt=true.
+	for pass := 1; pass <= 2; pass++ {
+		p, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+		if err != nil {
+			t.Fatalf("plan pass %d: %v", pass, err)
+		}
+		if !p.HasHiddenPinnedDebt {
+			t.Fatalf("expected partial clean planning pass %d to report HasHiddenPinnedDebt=true, got %+v", pass, p)
+		}
+	}
+	// Pass 3: completes clean rotation at the same CommitSeq -> HasHiddenPinnedDebt=false.
+	p3, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("plan pass 3: %v", err)
+	}
+	if p3.HasHiddenPinnedDebt || p3.StructuralDebt || p3.ReclaimableBytes != 0 {
+		t.Fatalf("expected completed clean planning rotation to clear HasHiddenPinnedDebt for clean latch, got %+v", p3)
+	}
+
+	// Verify adaptive timeout scaling doubles on consecutive timeouts up to 2m and resets.
+	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
+		t.Fatalf("base timeout=%v want 15s", got)
+	}
+	mgr.recordAutoMaintainColumnAssetGCTimeout()
+	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 30*time.Second {
+		t.Fatalf("strike 1 timeout=%v want 30s", got)
+	}
+	mgr.recordAutoMaintainColumnAssetGCTimeout()
+	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 60*time.Second {
+		t.Fatalf("strike 2 timeout=%v want 60s", got)
+	}
+	mgr.recordAutoMaintainColumnAssetGCTimeout()
+	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 2*time.Minute {
+		t.Fatalf("strike 3 timeout=%v want 2m", got)
+	}
+	mgr.resetAutoMaintainColumnAssetGCTimeout()
+	if got := mgr.autoMaintainColumnAssetGCCollectionTimeout(defaultAutoMaintainColumnAssetGCMaxDuration); got != 15*time.Second {
+		t.Fatalf("reset timeout=%v want 15s", got)
+	}
+}

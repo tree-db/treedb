@@ -451,6 +451,11 @@ type CollectionManager struct {
 	autoMaintainColumnAssetPlanCursor       atomic.Uint64
 	autoMaintainColumnAssetGCCursor         atomic.Uint64
 	autoMaintainColumnAssetGCNoProgress     atomic.Uint64
+	autoMaintainColumnAssetGCTimeoutStrikes atomic.Uint32
+	autoMaintainPlanCleanMu                 sync.Mutex
+	autoMaintainPlanCleanCommitSeq          uint64
+	autoMaintainPlanCleanColCount           int
+	autoMaintainPlanCleanScanned            int
 	testAutoMaintainColumnAssetGCPassBudget atomic.Int64
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool

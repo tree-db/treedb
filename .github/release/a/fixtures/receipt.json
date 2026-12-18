@@ -1,0 +1,40 @@
+{
+  "artifacts": {
+    "evidence.json": "a57036ba5e4d369ff6c0383284cbed6fe365ff918733b3926f5dd5c31223f9d5"
+  },
+  "job": "consumer-cold",
+  "request": {
+    "cluster_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "consumer_shas": {
+      "bench": "cccccccccccccccccccccccccccccccccccccccc",
+      "cluster": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mcp": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    "engine_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "module_versions": {
+      "bench": "v0.1.24",
+      "cluster": "v0.1.0",
+      "engine": "v0.1.24",
+      "mcp": "v0.5.1"
+    },
+    "policy_sha256": "0cb13e9990c46ce7990a39b62731ffcca929089bd6985692109155888b5ea406",
+    "release_id": "fixture-v0.1.24",
+    "schema_version": 1
+  },
+  "schema_version": 1,
+  "slot": "consumer-cold",
+  "tests": {
+    "cold-cli-install": "pass",
+    "cold-module-download": "pass",
+    "resolved-tag": "pass"
+  },
+  "workflow": {
+    "event": "workflow_dispatch",
+    "ref": "tree-db/treedb/.github/workflows/release-consumer.yml@refs/heads/main",
+    "repository": "tree-db/treedb",
+    "run_attempt": 1,
+    "run_id": 1,
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tree_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  }
+}

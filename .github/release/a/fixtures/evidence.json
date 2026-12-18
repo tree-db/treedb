@@ -1,0 +1,8 @@
+{
+  "mode": "released",
+  "tests": {
+    "cold-cli-install": "pass",
+    "cold-module-download": "pass",
+    "resolved-tag": "pass"
+  }
+}

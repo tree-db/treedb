@@ -1,0 +1,631 @@
+{
+  "schema_version": 1,
+  "phases": {
+    "pre-tag": [
+      "vet-guards-and-wasm",
+      "pure-go-core",
+      "race-smoke",
+      "lean-proofs",
+      "storage-maintenance-and-budgets",
+      "formal-and-durability",
+      "compaction-liveness-and-soak",
+      "full-sweep-linux",
+      "full-sweep-macos",
+      "full-sweep-windows",
+      "release-race",
+      "release-storage-stress",
+      "release-mvcc",
+      "consumer-local",
+      "cluster-engine",
+      "bench-engine",
+      "bench-guardrails",
+      "mcp-engine"
+    ],
+    "post-tag": [
+      "consumer-cold"
+    ],
+    "publish-cluster": [
+      "consumer-cold",
+      "cluster-engine",
+      "cluster-release"
+    ],
+    "publish-bench": [
+      "consumer-cold",
+      "bench-engine",
+      "bench-guardrails",
+      "bench-release"
+    ],
+    "publish-mcp": [
+      "consumer-cold",
+      "mcp-engine",
+      "mcp-ui",
+      "mcp-packaging",
+      "mcp-release"
+    ]
+  },
+  "slots": {
+    "vet-guards-and-wasm": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Vet, Guards & Wasm",
+        "Continuous Power-Loss Smoke & Zero-Lean Golden Verification"
+      ]
+    },
+    "pure-go-core": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Test Core, CLI, Query, SQL, Objstore & PGWire"
+      ]
+    },
+    "race-smoke": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Race Detector Smoke"
+      ]
+    },
+    "lean-proofs": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify Lean 4 Proofs",
+        "Verify Live Lean Differential Suites, Contracts & 14-Mutant Gate (-race)"
+      ]
+    },
+    "storage-maintenance-and-budgets": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Storage Maintenance & Resource Budgets (-race)"
+      ]
+    },
+    "formal-and-durability": {
+      "repository": "engine",
+      "workflow": "formal-and-durability-nightly.yml",
+      "branch": "main",
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "formal-and-durability-nightly",
+      "steps": [
+        "Build & Audit Pinned Lean 4 Proofs",
+        "Deep Lean-vs-Go Differential Suites & Proof Contracts",
+        "14-Mutant Adversarial Gate & Meta-Controls (-race)",
+        "Continuous Modeled Power-Loss Witnesses & Live Lean CrashProtocol Cross-Check",
+        "StorageFuzz & Bounded Native Fuzzing"
+      ]
+    },
+    "compaction-liveness-and-soak": {
+      "repository": "engine",
+      "workflow": "formal-and-durability-nightly.yml",
+      "branch": "main",
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "formal-and-durability-nightly",
+      "steps": [
+        "Build compaction_certify Binary",
+        "Run Compaction Certification & Aged-DB Soak (-subset all + -subset soak, <= 8m budget)"
+      ]
+    },
+    "full-sweep-linux": {
+      "repository": "engine",
+      "workflow": "full-sweep.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "package_inventory": true,
+      "run_group": "full-sweep",
+      "shard_jobs": [
+        "native-linux-0",
+        "native-linux-1",
+        "native-linux-2",
+        "native-linux-3"
+      ],
+      "mode": "candidate",
+      "tests": [
+        "native-suite",
+        "pure-go-short",
+        "vet",
+        "format",
+        "cross-darwin-arm64",
+        "cross-windows-amd64",
+        "nested-generators"
+      ]
+    },
+    "full-sweep-macos": {
+      "repository": "engine",
+      "workflow": "full-sweep.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "package_inventory": true,
+      "run_group": "full-sweep",
+      "shard_jobs": [
+        "native-macos-0",
+        "native-macos-1",
+        "native-macos-2",
+        "native-macos-3"
+      ],
+      "mode": "candidate",
+      "tests": [
+        "native-suite"
+      ]
+    },
+    "full-sweep-windows": {
+      "repository": "engine",
+      "workflow": "full-sweep.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "package_inventory": true,
+      "run_group": "full-sweep",
+      "shard_jobs": [
+        "native-windows-0",
+        "native-windows-1",
+        "native-windows-2",
+        "native-windows-3"
+      ],
+      "mode": "candidate",
+      "tests": [
+        "native-suite",
+        "treedb.dev/collections/TestColumnAggregateRollupAutoConsolidateOnQueryReady",
+        "treedb.dev/collections/TestColumnAggregateRollupSingleReadConsolidation"
+      ]
+    },
+    "release-race": {
+      "repository": "engine",
+      "workflow": "release-stress.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "candidate",
+      "package_inventory": true,
+      "run_group": "release-stress",
+      "shard_jobs": [
+        "race-0",
+        "race-1",
+        "race-2",
+        "race-3"
+      ],
+      "tests": [
+        "race-suite"
+      ]
+    },
+    "release-storage-stress": {
+      "repository": "engine",
+      "workflow": "release-stress.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "candidate",
+      "run_group": "release-stress",
+      "tests": [
+        "storage-stress",
+        "storage-stress-race"
+      ]
+    },
+    "release-mvcc": {
+      "repository": "engine",
+      "workflow": "release-stress.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "candidate",
+      "run_group": "release-stress",
+      "tests": [
+        "primary-lifecycle",
+        "primary-process-kill",
+        "primary-recovery",
+        "primary-concurrent-stress"
+      ]
+    },
+    "consumer-local": {
+      "repository": "engine",
+      "workflow": "release-consumer.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "candidate",
+      "tests": [
+        "module-hygiene",
+        "external-build",
+        "cli-reopen",
+        "logical-migration"
+      ]
+    },
+    "consumer-cold": {
+      "repository": "engine",
+      "workflow": "release-consumer.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "tests": [
+        "cold-module-download",
+        "cold-cli-install",
+        "resolved-tag"
+      ]
+    },
+    "cluster-engine": {
+      "repository": "cluster",
+      "workflow": "qualify-engine.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "tests": [
+        "vet",
+        "race",
+        "pure-go-build",
+        "cluster-recovery"
+      ]
+    },
+    "bench-engine": {
+      "repository": "bench",
+      "workflow": "qualify-engine.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "tests": [
+        "module-pins",
+        "vet",
+        "race",
+        "comparator-build",
+        "bounded-smoke"
+      ]
+    },
+    "bench-guardrails": {
+      "repository": "bench",
+      "workflow": "release-guardrails.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "tests": [
+        "pg17-regress",
+        "snapshot",
+        "value-log"
+      ]
+    },
+    "mcp-engine": {
+      "repository": "mcp",
+      "workflow": "qualify-engine.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success",
+        "failure"
+      ],
+      "tests": [
+        "race",
+        "index-reopen",
+        "json-policy",
+        "server-json"
+      ]
+    },
+    "mcp-ui": {
+      "repository": "mcp",
+      "workflow": "qualify-engine.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "tests": [
+        "pi-typecheck",
+        "pi-tests",
+        "dashboard"
+      ]
+    },
+    "mcp-packaging": {
+      "repository": "mcp",
+      "workflow": "qualify-engine.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "outputs": [
+        "SHA256SUMS"
+      ],
+      "tests": [
+        "linux-amd64",
+        "linux-arm64",
+        "darwin-amd64",
+        "darwin-arm64",
+        "embedded-module",
+        "archive-checksums"
+      ],
+      "minimum_checksummed_assets": 4
+    },
+    "cluster-release": {
+      "repository": "cluster",
+      "workflow": "sync-treedb.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch",
+        "repository_dispatch",
+        "schedule"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "outputs": [
+        "release-manifest.json"
+      ],
+      "tests": [
+        "release-outputs"
+      ]
+    },
+    "bench-release": {
+      "repository": "bench",
+      "workflow": "sync-treedb.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch",
+        "repository_dispatch",
+        "schedule"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "outputs": [
+        "release-manifest.json",
+        "SHA256SUMS"
+      ],
+      "tests": [
+        "release-outputs"
+      ],
+      "minimum_checksummed_assets": 1
+    },
+    "mcp-release": {
+      "repository": "mcp",
+      "workflow": "release.yml",
+      "branch": "main",
+      "events": [
+        "workflow_dispatch",
+        "repository_dispatch",
+        "schedule"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "mode": "released",
+      "outputs": [
+        "release-manifest.json",
+        "SHA256SUMS"
+      ],
+      "tests": [
+        "release-outputs"
+      ],
+      "minimum_checksummed_assets": 4
+    }
+  },
+  "package_exclusions": {
+    "examples/treedb_wasi": "wasip1/wasm reactor covered by vet-guards-and-wasm",
+    "internal/browserfs": "js/wasm-only package",
+    "internal/typedcolumn/simdgen": "nested avx2 code-generator module covered by nested-generators",
+    "internal/wasiport": "wasip1/wasm-only package"
+  },
+  "native_packages": {
+    "treedb.dev": 1,
+    "treedb.dev/cmd/treedb": 1,
+    "treedb.dev/cmd/treedb-document-service": 1,
+    "treedb.dev/cmd/treedb-native-server": 1,
+    "treedb.dev/cmd/treedb-pgwire": 1,
+    "treedb.dev/cmd/treedb-schema-advisor": 1,
+    "treedb.dev/collections": 1,
+    "treedb.dev/collections/chunking": 1,
+    "treedb.dev/collections/embedding": 1,
+    "treedb.dev/collections/vectorpartition": 1,
+    "treedb.dev/engine/batch": 1,
+    "treedb.dev/engine/caching": 1,
+    "treedb.dev/engine/db": 1,
+    "treedb.dev/engine/iterator": 0,
+    "treedb.dev/engine/kv": 1,
+    "treedb.dev/engine/mvcc": 1,
+    "treedb.dev/engine/mvcc/mvcctest": 1,
+    "treedb.dev/engine/page": 1,
+    "treedb.dev/examples/streaming_lakehouse": 1,
+    "treedb.dev/examples/treedb_browser": 0,
+    "treedb.dev/examples/treedb_wasi/native": 0,
+    "treedb.dev/examples/typed_rows": 0,
+    "treedb.dev/internal/adaptive": 0,
+    "treedb.dev/internal/atomicfile": 1,
+    "treedb.dev/internal/authorityinventory": 1,
+    "treedb.dev/internal/brq": 1,
+    "treedb.dev/internal/bulk": 1,
+    "treedb.dev/internal/cmd/authority_inventory": 0,
+    "treedb.dev/internal/cmd/compaction_certify": 1,
+    "treedb.dev/internal/cmd/power_loss_certify": 0,
+    "treedb.dev/internal/collectionwal": 1,
+    "treedb.dev/internal/colsimd": 1,
+    "treedb.dev/internal/columnlayout": 1,
+    "treedb.dev/internal/columnsemantics": 1,
+    "treedb.dev/internal/commandwalapply": 1,
+    "treedb.dev/internal/commandwalbarrier": 0,
+    "treedb.dev/internal/commitlog": 1,
+    "treedb.dev/internal/compactioncert": 1,
+    "treedb.dev/internal/compression": 1,
+    "treedb.dev/internal/compresspolicy": 1,
+    "treedb.dev/internal/cowbtree": 1,
+    "treedb.dev/internal/crc": 1,
+    "treedb.dev/internal/crypto": 1,
+    "treedb.dev/internal/dictdb": 1,
+    "treedb.dev/internal/documentserviceowner": 1,
+    "treedb.dev/internal/durabilitycut": 0,
+    "treedb.dev/internal/freelist": 1,
+    "treedb.dev/internal/hotpathstats": 0,
+    "treedb.dev/internal/iterator": 0,
+    "treedb.dev/internal/jsonsimd": 1,
+    "treedb.dev/internal/keyupdate": 1,
+    "treedb.dev/internal/leafrefscan": 1,
+    "treedb.dev/internal/lifecycle": 1,
+    "treedb.dev/internal/limits": 0,
+    "treedb.dev/internal/lockfile": 1,
+    "treedb.dev/internal/mappedresource": 1,
+    "treedb.dev/internal/memtable": 1,
+    "treedb.dev/internal/merging": 1,
+    "treedb.dev/internal/mvccadmission": 1,
+    "treedb.dev/internal/mvcckey": 1,
+    "treedb.dev/internal/nativewire": 1,
+    "treedb.dev/internal/node": 1,
+    "treedb.dev/internal/outerleaf": 1,
+    "treedb.dev/internal/pager": 1,
+    "treedb.dev/internal/powerlosscert": 1,
+    "treedb.dev/internal/powerlossoracle": 1,
+    "treedb.dev/internal/powerlossreopen": 1,
+    "treedb.dev/internal/prefetch": 1,
+    "treedb.dev/internal/primaryarena": 1,
+    "treedb.dev/internal/proofs": 1,
+    "treedb.dev/internal/quantizedasset": 1,
+    "treedb.dev/internal/rabitq": 1,
+    "treedb.dev/internal/remotecolumn": 1,
+    "treedb.dev/internal/repoguards": 1,
+    "treedb.dev/internal/retainedalloc": 1,
+    "treedb.dev/internal/rootpublication": 1,
+    "treedb.dev/internal/schemaadvisor": 1,
+    "treedb.dev/internal/skiplist": 1,
+    "treedb.dev/internal/sourcepartition": 1,
+    "treedb.dev/internal/stableio": 1,
+    "treedb.dev/internal/storagefuzz": 1,
+    "treedb.dev/internal/storagemaintenance": 0,
+    "treedb.dev/internal/strictjson": 1,
+    "treedb.dev/internal/template": 1,
+    "treedb.dev/internal/templatedb": 1,
+    "treedb.dev/internal/transactionowner": 0,
+    "treedb.dev/internal/tree": 1,
+    "treedb.dev/internal/txnhistory": 1,
+    "treedb.dev/internal/typedcolumn": 1,
+    "treedb.dev/internal/typedcolumn/pco": 1,
+    "treedb.dev/internal/typeddecode": 1,
+    "treedb.dev/internal/typedkernel": 1,
+    "treedb.dev/internal/valuelog": 1,
+    "treedb.dev/internal/vectorops": 1,
+    "treedb.dev/internal/vectorpartition": 1,
+    "treedb.dev/internal/workstats": 1,
+    "treedb.dev/internal/ycsbevidence": 1,
+    "treedb.dev/internal/zipper": 1,
+    "treedb.dev/objstore": 1,
+    "treedb.dev/protocol/documentservice": 1,
+    "treedb.dev/protocol/mongo_gateway": 1,
+    "treedb.dev/protocol/mongo_gateway/wire": 1,
+    "treedb.dev/protocol/nativewire": 1,
+    "treedb.dev/protocol/pgwire": 1,
+    "treedb.dev/query": 1,
+    "treedb.dev/readonly": 1,
+    "treedb.dev/readonly/remote": 1,
+    "treedb.dev/replication": 1,
+    "treedb.dev/sql": 1
+  }
+}

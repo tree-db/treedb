@@ -1028,23 +1028,32 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 			return didWork, err
 		}
-		rootResult, err := collection.compactRootOverlays(ctx)
-		if err != nil {
-			if isClosedOnlyCollectionAutoMaintainError(err) {
-				return didWork, nil
+		if collection.hasPendingRootOverlays(ctx) {
+			overlayCtx, overlayCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+			rootResult, err := collection.compactRootOverlays(overlayCtx)
+			if overlayCancel != nil {
+				overlayCancel()
 			}
-			if isBenignCollectionAutoMaintainError(err) {
-				if m.isClosing() {
+			if err != nil {
+				if isLocalDeadlineOnlyError(ctx, err) {
+					continue
+				}
+				if isClosedOnlyCollectionAutoMaintainError(err) {
 					return didWork, nil
 				}
-				continue
+				if isBenignCollectionAutoMaintainError(err) {
+					if m.isClosing() {
+						return didWork, nil
+					}
+					continue
+				}
+				return didWork, err
 			}
-			return didWork, err
+			if rootResult.systemRootID != 0 || rootResult.stats.OverlayRoots > 0 {
+				didWork = true
+			}
+			rootResults = append(rootResults, rootResult)
 		}
-		if rootResult.systemRootID != 0 || rootResult.stats.OverlayRoots > 0 {
-			didWork = true
-		}
-		rootResults = append(rootResults, rootResult)
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 			typedErrBenign := false
 			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true)
@@ -1224,6 +1233,25 @@ func compactStoragePhaseUnsupported(phases []backenddb.CompactStoragePhaseStats,
 		}
 	}
 	return false
+}
+
+func (c *Collection) hasPendingRootOverlays(ctx context.Context) bool {
+	if c == nil || c.db == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil || catalog == nil {
+		return false
+	}
+	return len(catalog.overlayRootNames()) > 0
 }
 
 func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
@@ -2103,6 +2131,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 			if colCancel != nil {
 				colCancel()
 			}
+			m.resetAutoMaintainCollectionTimeout(false, meta.Name)
 			if needsMixedRewrite {
 				// Record standalone mixed/unknown-segment rewrite eligibility so
 				// the outer maintenance pass executes it after whole-segment GC

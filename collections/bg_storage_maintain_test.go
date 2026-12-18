@@ -3210,3 +3210,151 @@ func TestBgStorageMaintain_ExternalIdentityPinDoesNotAdvanceFallbackCommitSeq(t 
 		t.Fatalf("expected 0 eligible segments after unpin and GC, got %d", afterDry.SegmentsEligible)
 	}
 }
+
+func TestBgStorageMaintain_CleanGCPassResetsTimeoutStrikes(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "clean_strikes")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "clean-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-1"), raw); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Simulate 3 consecutive GC scan timeouts pushing the collection deadline
+	// to the 2m ceiling.
+	for i := 0; i < 3; i++ {
+		mgr.recordAutoMaintainCollectionTimeout(false, "clean_strikes")
+	}
+	if got := mgr.autoMaintainCollectionTimeout(false, "clean_strikes", defaultAutoMaintainColumnAssetGCMaxDuration); got != 2*time.Minute {
+		t.Fatalf("expected 2m ceiling after 3 GC timeout strikes, got %v", got)
+	}
+
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	deleted, attempted, _, err := mgr.autoMaintainColumnAssetGCPass(
+		ctx,
+		metas,
+		time.Now(),
+		defaultAutoMaintainColumnAssetGCPassBudget,
+		defaultAutoMaintainColumnAssetGCMaxDuration,
+	)
+	if err != nil {
+		t.Fatalf("autoMaintainColumnAssetGCPass: %v", err)
+	}
+	if deleted != 0 || attempted != 0 {
+		t.Fatalf("expected clean pass (deleted=0 attempted=0), got deleted=%d attempted=%d", deleted, attempted)
+	}
+	if got := mgr.autoMaintainCollectionTimeout(false, "clean_strikes", defaultAutoMaintainColumnAssetGCMaxDuration); got != defaultAutoMaintainColumnAssetGCMaxDuration {
+		t.Fatalf("expected clean GC dry-run pass to reset timeout strikes to base %v, got %v", defaultAutoMaintainColumnAssetGCMaxDuration, got)
+	}
+}
+
+func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnoreCancel(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	// "aa_locked" sorts before "zz_gc" so the coordinator visits it first.
+	colLocked := createBgMaintainColumnAssetCollection(t, mgr, "aa_locked")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "locked-col",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := colLocked.Insert([]byte("locked-1"), raw); err != nil {
+		t.Fatalf("Insert locked: %v", err)
+	}
+	colGC := createBgMaintainColumnAssetCollection(t, mgr, "zz_gc")
+	seedReclaimableColumnAssetSegments(t, colGC)
+
+	unlock := colLocked.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	// Watchdog so a regression cannot hang the test runner.
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Part 1: compactRootOverlays respects context deadline when mutation lock
+	// is held instead of blocking indefinitely.
+	cancelCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, overlayErr := colLocked.compactRootOverlays(cancelCtx)
+	if !errors.Is(overlayErr, context.DeadlineExceeded) {
+		t.Fatalf("expected compactRootOverlays under held mutation lock to return context.DeadlineExceeded, got %v", overlayErr)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("compactRootOverlays blocked past context deadline: elapsed=%v", elapsed)
+	}
+
+	// Part 2: Coordinator maintenance skips overlay lock on aa_locked (no
+	// pending overlays) and reclaims zz_gc promptly while aa_locked's mutation
+	// lock is still held.
+	coordCtx, coordCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer coordCancel()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(coordCtx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks under sibling mutation lock: %v", err)
+	}
+	if !acted {
+		t.Fatal("expected coordinator to reclaim zz_gc while aa_locked mutation lock is held")
+	}
+	afterDry, err := colGC.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run on zz_gc: %v", err)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected zz_gc to have 0 remaining eligible segments, got %d", afterDry.SegmentsEligible)
+	}
+}

@@ -43,3 +43,14 @@ class Sweep(unittest.TestCase):
             part["packages"] = dict.fromkeys(part["packages"], 0)
         with self.assertRaises(ValueError):
             validate(self.names, self.parts, "linux")
+
+    def test_wrong_shard(self):
+        self.parts[1]["passed"] = self.parts[0]["passed"]
+        self.parts[0]["passed"] = []
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts, "windows")
+
+    def test_no_negative_counts(self):
+        self.parts[1]["packages"][self.names[1]] = -1
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts, "linux")

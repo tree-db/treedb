@@ -26,6 +26,12 @@ def validate(names, parts, platform):
     for planned, report in zip(split(names, len(parts)), parts, strict=True):
         if set(planned) != set(report["packages"]):
             raise ValueError("shard assignment mismatch")
+        if any(type(n) is not int or n < 0 for n in report["packages"].values()):
+            raise ValueError("invalid test count")
+        for name in report["passed"]:
+            pkg = name.rsplit("/", 1)[0]
+            if name not in ROLLUPS or not report["packages"].get(pkg):
+                raise ValueError("rollup is outside its shard")
         counts.update(report["packages"])
         passed.update(report["passed"])
     if not sum(counts.values()):
@@ -49,6 +55,7 @@ def inventory():
 def observe(names, output):
     counts = dict.fromkeys(names, 0)
     passed, skipped, finished = set(), set(), set()
+    failed = False
     with (
         subprocess.Popen(
             ["go", "test", "-trimpath", "-json", "-count=1", "-timeout=45m", *names],
@@ -62,11 +69,14 @@ def observe(names, output):
             if action == "output":
                 log.write(event["Output"].encode())
             if action == "fail":
+                failed = True
                 print("FAIL", pkg, test, file=sys.stderr)
             if action not in ("pass", "skip"):
                 continue
+            if pkg not in counts or pkg in finished:
+                raise ValueError(f"unexpected result for {pkg}")
             if not test:
-                if pkg in finished or (action == "skip" and counts[pkg]):
+                if action == "skip" and counts[pkg]:
                     raise ValueError(f"unexpected package result {pkg}")
                 finished.add(pkg)
             elif action == "pass":
@@ -75,7 +85,7 @@ def observe(names, output):
                     passed.add(pkg + "/" + test)
             else:
                 skipped.add(pkg + "/" + test)
-        if proc.wait() or finished != set(names):
+        if proc.wait() or failed or finished != set(names):
             raise ValueError("failed or missing package results")
     output.write_text(
         json.dumps(
@@ -128,6 +138,7 @@ def linux_checks():
 
 
 def main():
+    os.umask(0o022)
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=["linux", "macos", "windows"])
     parser.add_argument("--shard", type=int, choices=range(SHARDS))

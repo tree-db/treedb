@@ -2761,3 +2761,88 @@ func TestBgStorageMaintain_MixedRewriteRespectsDeadlineWhileMutationLockHeld(t *
 		t.Fatalf("expected mutation-lock-blocked mixed rewrite to respect 80ms ctx deadline, took %v", elapsed)
 	}
 }
+
+func TestBgStorageMaintain_EmptyCollectionPrecedingDirtyCollectionRotatesCleanly(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	seedOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	seedBackend, seedCleanup, err := treedb.OpenBackendWithCachedLeafLog(seedOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(seed): %v", err)
+	}
+	seedMgr := NewCollectionManager(seedBackend)
+	// Collection 0: empty (no active manifest).
+	createBgMaintainColumnAssetCollection(t, seedMgr, "aa_empty")
+	// Collection 1: dirty (reclaimable whole segments).
+	dirtySeed := createBgMaintainColumnAssetCollection(t, seedMgr, "bb_dirty")
+	seedReclaimableColumnAssetSegments(t, dirtySeed)
+	// Collection 2: clean (active manifest, 0 reclaimable segments).
+	cleanSeed := createBgMaintainColumnAssetCollection(t, seedMgr, "cc_clean")
+	cleanRaw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "clean",
+	})
+	if err != nil {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("marshal clean doc: %v", err)
+	}
+	if _, err := cleanSeed.Insert([]byte("cc_clean-doc-001"), cleanRaw); err != nil {
+		_ = seedMgr.Close()
+		_ = seedCleanup()
+		t.Fatalf("Insert clean: %v", err)
+	}
+	if err := seedMgr.Close(); err != nil {
+		_ = seedCleanup()
+		t.Fatalf("seedMgr.Close: %v", err)
+	}
+	if err := seedCleanup(); err != nil {
+		t.Fatalf("seedCleanup: %v", err)
+	}
+
+	bgOpts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: 25 * time.Millisecond,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(bgOpts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog(bg): %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	// Force 1-collection-per-pass budget on both planning and execution.
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+
+	dirtyCol, err := mgr.OpenCollection("bb_dirty")
+	if err != nil {
+		t.Fatalf("OpenCollection(bb_dirty): %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var afterDry ColumnAssetGCStats
+	for time.Now().Before(deadline) {
+		afterDry, err = dirtyCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
+		}
+		if afterDry.SegmentsEligible == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected autonomous worker to reclaim bb_dirty despite preceding empty collection under 1-collection budget; remaining=%d stats=%v",
+			afterDry.SegmentsEligible, backend.Stats())
+	}
+}

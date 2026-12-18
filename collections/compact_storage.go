@@ -845,19 +845,13 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 	}
 	if len(columnMetas) > 0 {
 		planStart, planBudget := m.autoMaintainColumnAssetGCBudget()
-		start := int(m.autoMaintainColumnAssetGCCursor.Load() % uint64(len(columnMetas)))
+		start := int(m.autoMaintainColumnAssetPlanCursor.Load() % uint64(len(columnMetas)))
 		scanned := 0
-		lastScannedIdx := -1
 		for offset := 0; offset < len(columnMetas); offset++ {
 			if scanned > 0 && planBudget > 0 && time.Since(planStart) >= planBudget {
 				// Prevent bgStorageMaintainWorker from arming its clean latch
-				// until the full column-store rotation finishes; if nothing
-				// actionable was found in the scanned slice, advance the cursor
-				// so the next tick continues at the next unvisited collection.
+				// until the full column-store planning rotation finishes.
 				plan.HasHiddenPinnedDebt = true
-				if !plan.StructuralDebt && plan.ReclaimableBytes == 0 && lastScannedIdx >= 0 {
-					m.autoMaintainColumnAssetGCCursor.Store(uint64(lastScannedIdx + 1))
-				}
 				break
 			}
 			if err := ctx.Err(); err != nil {
@@ -879,7 +873,10 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				return plan, err
 			}
 			scanned++
-			lastScannedIdx = idx
+			// Always advance the independent planning cursor past each scanned
+			// collection so subthreshold byte debt or empty collections cannot
+			// stall planning discovery on subsequent collections.
+			m.autoMaintainColumnAssetPlanCursor.Store(uint64(idx + 1))
 			colCtx, colCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
 			tsStats, err := collection.planTypedStorageCompaction(colCtx)
 			if colCancel != nil {
@@ -888,9 +885,6 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			if err != nil {
 				if isLocalDeadlineOnlyError(ctx, err) {
 					plan.HasHiddenPinnedDebt = true
-					if !plan.StructuralDebt && plan.ReclaimableBytes == 0 {
-						m.autoMaintainColumnAssetGCCursor.Store(uint64(idx + 1))
-					}
 					break
 				}
 				if isClosedOnlyCollectionAutoMaintainError(err) {

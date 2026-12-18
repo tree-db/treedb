@@ -45,6 +45,50 @@ func (s *vacuumSharedCollectionRoots) streamedPatchBudgets(anchor *vacuumStreame
 	return maxDiffPages, maxDeltaOps
 }
 
+// pruneUnprotectedBasisMappings removes any dagBySource and streamedAnchors
+// entries whose source root IDs belonged to old (on old.snapshot's pager) and
+// are no longer protected by next. This must run before old.snapshot is closed
+// so a later recycled source page ID can never hit a destination node that
+// remains alive via another descriptor or alias.
+func (s *vacuumSharedCollectionRoots) pruneUnprotectedBasisMappings(oldPager *pager.Pager, old, next *collectionBasis) {
+	if s == nil || old == nil || oldPager == nil {
+		return
+	}
+	for sourceRootID := range old.sourceToDest {
+		if next != nil && next.sourceToDest != nil {
+			if _, stillProtected := next.sourceToDest[sourceRootID]; stillProtected {
+				continue
+			}
+		}
+		key := vacuumSharedCollectionRootKey{sourcePager: oldPager, sourceRootID: sourceRootID}
+		if n := s.dagBySource[key]; n != nil {
+			delete(s.dagBySource, key)
+			if n.hasSourceKey && n.sourceKey == key {
+				n.hasSourceKey = false
+			}
+		}
+	}
+	for colKey, anchor := range s.streamedAnchors {
+		if anchor == nil || anchor.sourcePager != oldPager {
+			continue
+		}
+		stillProtected := false
+		if next != nil && next.sourceToDest != nil {
+			if _, ok := next.sourceToDest[anchor.sourceRootID]; ok {
+				if idx, hasKey := next.byKey[colKey.descriptorKey]; hasKey && idx >= 0 && idx < len(next.entries) {
+					entry := next.entries[idx]
+					if colKey.rootIndex >= 0 && colKey.rootIndex < len(entry.sourceRootIDs) && entry.sourceRootIDs[colKey.rootIndex] == anchor.sourceRootID {
+						stillProtected = true
+					}
+				}
+			}
+		}
+		if !stillProtected {
+			delete(s.streamedAnchors, colKey)
+		}
+	}
+}
+
 func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 	sourcePager *pager.Pager,
 	colKey vacuumStreamedCollectionKey,
@@ -71,7 +115,7 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 			maxDiffPages = capPages
 		}
 	}
-	ops, diffPagesB, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, nil)
+	ops, diffPagesA, diffPagesB, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, nil)
 	if diffErr != nil {
 		if errors.Is(diffErr, errVacuumDiffBudgetExceeded) || errors.Is(diffErr, errVacuumSubtreeNotAllLeafRefs) {
 			return 0, 0, 0, false, nil
@@ -81,12 +125,23 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 	if len(ops) == 0 {
 		return 0, 0, anchor.destRootID, true, nil
 	}
+	var putOps uint64
+	for _, op := range ops {
+		if !op.delete {
+			putOps++
+		}
+	}
 	// Do not clamp estNewPages to anchor.destPageCount: a small anchor can grow
-	// into a much larger tree within the diff budget. Bound newly allocated
-	// pages conservatively by differing source-B pages plus split headroom, and
-	// bound retired anchor pages by anchor.destPageCount.
-	estNewPages = diffPagesB + uint64(len(ops))/8 + 2
-	estRetiredPages = estNewPages
+	// into a much larger tree within the diff budget. For retirement, bound by
+	// both differing anchor pages and deleted/modified leaf-ref paths (clamped
+	// to anchor.destPageCount) so shrinking wide-separator anchors cannot
+	// underestimate retired DAG pages.
+	estNewPages = diffPagesB + putOps + 2
+	estRetiredPages = diffPagesA
+	if opBound := uint64(len(ops)) * 2; opBound > estRetiredPages {
+		estRetiredPages = opBound
+	}
+	estRetiredPages += 2
 	if anchor.destPageCount > 0 && estRetiredPages > anchor.destPageCount {
 		estRetiredPages = anchor.destPageCount
 	}
@@ -126,7 +181,7 @@ func (s *vacuumSharedCollectionRoots) acquireStreamedOrPatch(
 			return anchor.destRootID, 0, true, nil
 		}
 		maxDiffPages, maxDeltaOps := s.streamedPatchBudgets(anchor)
-		ops, _, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, visitSourcePage)
+		ops, _, _, diffErr := diffOuterLeafTreesBounded(sourcePager, anchor.sourceRootID, sourceRootID, maxDiffPages, maxDeltaOps, visitSourcePage)
 		if diffErr == nil {
 			if len(ops) == 0 {
 				anchor.destNode.refCount++
@@ -324,18 +379,19 @@ func diffOuterLeafTreesBounded(
 	maxDiffPages uint64,
 	maxDeltaOps int,
 	visitB func(uint64),
-) ([]vacuumLeafRefDeltaOp, uint64, error) {
+) ([]vacuumLeafRefDeltaOp, uint64, uint64, error) {
 	if p == nil || rootA == 0 || rootB == 0 {
-		return nil, 0, errors.New("vacuum: invalid diff inputs")
+		return nil, 0, 0, errors.New("vacuum: invalid diff inputs")
 	}
 	if rootA == rootB {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 
 	stackA := []vacuumDiffStackItem{{ref: page.PageChildRef(rootA)}}
 	stackB := []vacuumDiffStackItem{{ref: page.PageChildRef(rootB)}}
 	var ops []vacuumLeafRefDeltaOp
 	var visitedPages uint64
+	var visitedPagesA uint64
 	var visitedPagesB uint64
 
 	expand := func(stack *[]vacuumDiffStackItem, isB bool) error {
@@ -353,6 +409,8 @@ func diffOuterLeafTreesBounded(
 			if visitB != nil {
 				visitB(item.ref.Page)
 			}
+		} else {
+			visitedPagesA++
 		}
 		data, err := p.Get(item.ref.Page)
 		if err != nil {
@@ -402,13 +460,13 @@ func diffOuterLeafTreesBounded(
 			topB := stackB[len(stackB)-1]
 			if topB.ref.Kind == page.ChildRefPage {
 				if err := expand(&stackB, true); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 				continue
 			}
 			stackB = stackB[:len(stackB)-1]
 			if err := emitOp(vacuumLeafRefDeltaOp{key: topB.key, childRef: topB.ref}); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 			continue
 		}
@@ -416,13 +474,13 @@ func diffOuterLeafTreesBounded(
 			topA := stackA[len(stackA)-1]
 			if topA.ref.Kind == page.ChildRefPage {
 				if err := expand(&stackA, false); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 				continue
 			}
 			stackA = stackA[:len(stackA)-1]
 			if err := emitOp(vacuumLeafRefDeltaOp{key: topA.key, delete: true}); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 			continue
 		}
@@ -439,18 +497,18 @@ func diffOuterLeafTreesBounded(
 			cmp := bytes.Compare(topA.key, topB.key)
 			if cmp < 0 {
 				if err := expand(&stackA, false); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 			} else if cmp > 0 {
 				if err := expand(&stackB, true); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 			} else {
 				if err := expand(&stackA, false); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 				if err := expand(&stackB, true); err != nil {
-					return nil, visitedPages, err
+					return nil, visitedPagesA, visitedPagesB, err
 				}
 			}
 			continue
@@ -458,13 +516,13 @@ func diffOuterLeafTreesBounded(
 
 		if topA.ref.Kind == page.ChildRefPage {
 			if err := expand(&stackA, false); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 			continue
 		}
 		if topB.ref.Kind == page.ChildRefPage {
 			if err := expand(&stackB, true); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 			continue
 		}
@@ -474,23 +532,23 @@ func diffOuterLeafTreesBounded(
 		if cmp < 0 {
 			stackA = stackA[:len(stackA)-1]
 			if err := emitOp(vacuumLeafRefDeltaOp{key: topA.key, delete: true}); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 		} else if cmp > 0 {
 			stackB = stackB[:len(stackB)-1]
 			if err := emitOp(vacuumLeafRefDeltaOp{key: topB.key, childRef: topB.ref}); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 		} else {
 			stackA = stackA[:len(stackA)-1]
 			stackB = stackB[:len(stackB)-1]
 			if err := emitOp(vacuumLeafRefDeltaOp{key: topB.key, childRef: topB.ref}); err != nil {
-				return nil, visitedPages, err
+				return nil, visitedPagesA, visitedPagesB, err
 			}
 		}
 	}
 
-	return ops, visitedPagesB, nil
+	return ops, visitedPagesA, visitedPagesB, nil
 }
 
 func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(

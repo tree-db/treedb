@@ -2266,6 +2266,9 @@ func vacuumBuildCollectionBasisWithSharedAndAnchor(ctx context.Context, old *col
 		return nil, 0, 0, err
 	}
 	next.snapshot = snap
+	if updateAnchor && shared != nil && old != nil && old.snapshot != nil && old.snapshot.idx != nil {
+		shared.pruneUnprotectedBasisMappings(old.snapshot.idx.pager, old, next)
+	}
 	return next, dirty, newlyAllocatedPages, nil
 }
 

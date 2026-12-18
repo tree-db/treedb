@@ -2967,3 +2967,247 @@ func TestVacuumStreamedRebuildDetectsNonLeftmostCycle(t *testing.T) {
 		})
 	}
 }
+
+func TestVacuumStreamedAliasedDescriptorsPruneRecycledSourceMapping(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	writeSingleH1 := func(pid uint64, fileID uint32) {
+		buf, err := srcPager.GetForWrite(pid)
+		if err != nil {
+			t.Fatalf("GetForWrite(%d): %v", pid, err)
+		}
+		clear(buf)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(pid)
+		for i := 0; i < 4; i++ {
+			k := makeInternalRepackKey(i)
+			if i == 0 {
+				k = nil
+			}
+			if err := b.AddInternalChildRef(k, page.LeafLogChildRef(page.LeafLogPtr{FileID: fileID, Offset: uint64(i+1) * 4096})); err != nil {
+				t.Fatalf("add entry %d: %v", i, err)
+			}
+		}
+		b.Finish()
+	}
+
+	rootA, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSingleH1(rootA, 1)
+	writeSingleH1(rootB, 1)
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	cloneWithKey := func(descriptorKey []byte, rootIndex int, sourceRootID uint64) (uint64, []uint64, error) {
+		colKey := vacuumStreamedCollectionKey{
+			sourcePager:   srcPager,
+			descriptorKey: string(descriptorKey),
+			rootIndex:     rootIndex,
+		}
+		destID, _, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, sourceRootID, dstPager, buildOpts, nil, true)
+		if err != nil || !handled {
+			return 0, nil, fmt.Errorf("acquireStreamedOrPatch(%d): handled=%v err=%v", sourceRootID, handled, err)
+		}
+		return destID, nil, nil
+	}
+	reclaim := func(destRootID uint64, _ []uint64) error {
+		_, err := shared.releaseDest(destRootID)
+		return err
+	}
+
+	keyX := []byte(vacuumCollectionRootDescriptorPrefix + "x")
+	keyY := []byte(vacuumCollectionRootDescriptorPrefix + "y")
+
+	// Step 1: Descriptors X and Y both reference rootA.
+	b1, _, err := reconcileCollectionBasisEntriesWithKey(nil, []collectionEntry{
+		{key: keyX, sourceRootIDs: []uint64{rootA}},
+		{key: keyY, sourceRootIDs: []uint64{rootA}},
+	}, collectionToken{indexGenerationID: 1, commitSeq: 1}, cloneWithKey, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile b1: %v", err)
+	}
+	dest1 := b1.sourceToDest[rootA]
+
+	// Step 2: X advances to equivalent rootB while Y retains rootA.
+	b2, _, err := reconcileCollectionBasisEntriesWithKey(b1, []collectionEntry{
+		{key: keyX, sourceRootIDs: []uint64{rootB}},
+		{key: keyY, sourceRootIDs: []uint64{rootA}},
+	}, collectionToken{indexGenerationID: 1, commitSeq: 2}, cloneWithKey, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile b2: %v", err)
+	}
+	shared.pruneUnprotectedBasisMappings(srcPager, b1, b2)
+	if b2.sourceToDest[rootB] != dest1 {
+		t.Fatalf("expected equivalent rootB to reuse dest1=%d, got %d", dest1, b2.sourceToDest[rootB])
+	}
+
+	// Step 3: X disappears while Y still retains rootA (keeping dest1 alive!).
+	// Pruning unprotected mappings must remove rootB from dagBySource and
+	// remove X's anchor before b2's snapshot closes.
+	b3, _, err := reconcileCollectionBasisEntriesWithKey(b2, []collectionEntry{
+		{key: keyY, sourceRootIDs: []uint64{rootA}},
+	}, collectionToken{indexGenerationID: 1, commitSeq: 3}, cloneWithKey, reclaim)
+	if err != nil {
+		t.Fatalf("reconcile b3: %v", err)
+	}
+	shared.pruneUnprotectedBasisMappings(srcPager, b2, b3)
+
+	if _, staleHit := shared.lookupDest(srcPager, rootB); staleHit {
+		t.Fatalf("stale dagBySource mapping survived for unprotected rootB=%d", rootB)
+	}
+
+	// Overwrite rootB with different contents (FileID=11) to simulate page-ID reuse.
+	writeSingleH1(rootB, 11)
+	colKeyX := vacuumStreamedCollectionKey{sourcePager: srcPager, descriptorKey: string(keyX), rootIndex: 0}
+	destRecycled, _, handledRec, err := shared.acquireStreamedOrPatch(srcPager, colKeyX, rootB, dstPager, buildOpts, nil, false)
+	if err != nil || !handledRec || destRecycled == 0 {
+		t.Fatalf("acquire recycled rootB: dest=%d handled=%v err=%v", destRecycled, handledRec, err)
+	}
+	if destRecycled == dest1 {
+		t.Fatalf("recycled rootB erroneously returned stale dest1=%d", dest1)
+	}
+	gotRecycled := collectLeafRefsFromInternalRoot(t, dstPager, destRecycled)
+	wantRecycled0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 11, Offset: 4096})
+	if len(gotRecycled) != 4 || gotRecycled[0].ref != wantRecycled0 {
+		t.Fatalf("expected recycled rootB contents FileID=11, got %+v", gotRecycled)
+	}
+
+	if _, err := shared.releaseDest(destRecycled); err != nil {
+		t.Fatalf("release destRecycled: %v", err)
+	}
+	if _, _, err := reconcileCollectionBasisEntriesWithKey(b3, nil, collectionToken{indexGenerationID: 1, commitSeq: 4}, cloneWithKey, reclaim); err != nil {
+		t.Fatalf("retire b3: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+func TestVacuumStreamedEstimateAccountsForShrinkingWideSeparatorAnchor(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	allocSrc := func() uint64 {
+		pid, allocErr := srcPager.Alloc(1)
+		if allocErr != nil {
+			t.Fatal(allocErr)
+		}
+		return pid
+	}
+
+	// Build a 24-leaf tree with wide (~1800B) high-entropy separators so even
+	// packed uncompressed pages hold only ~2 entries per page (>15 pages total).
+	const numLeaves = 24
+	leaves := make([]internalRewriteEntry, numLeaves)
+	for i := 0; i < numLeaves; i++ {
+		prefix := fmt.Sprintf("%04d-", i)
+		k := append([]byte(prefix), bytes.Repeat([]byte{byte('a' + (i % 26))}, 1800)...)
+		leaves[i] = internalRewriteEntry{
+			key: k,
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	bWide, err := newVacuumInternalTreeBuilderWithOptions(srcPager, &pagerAllocator{p: srcPager}, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lf := range leaves {
+		if err := bWide.append(lf.key, lf.ref); err != nil {
+			t.Fatalf("bWide.append: %v", err)
+		}
+	}
+	rootWide, err := bWide.finish()
+	if err != nil {
+		t.Fatalf("bWide.finish: %v", err)
+	}
+
+	// Shrink successor to only the first leaf reference (1 page, 23 deletes).
+	rootShrunk := allocSrc()
+	bufS, err := srcPager.GetForWrite(rootShrunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bS := node.NewBuilder(bufS, page.PageTypeInternal)
+	bS.SetPageID(rootShrunk)
+	if err := bS.AddInternalChildRef(leaves[0].key, leaves[0].ref); err != nil {
+		t.Fatal(err)
+	}
+	bS.Finish()
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: vacuumCollectionRootDescriptorPrefix + "shrinking_wide",
+		rootIndex:     0,
+	}
+
+	destWide, newlyWide, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, rootWide, dstPager, buildOpts, nil, true)
+	if err != nil || !handled || newlyWide < 12 {
+		t.Fatalf("acquire rootWide: dest=%d newly=%d handled=%v err=%v", destWide, newlyWide, handled, err)
+	}
+
+	const tightLimit = uint64(10)
+	estNew, estRetired, _, canPatch, err := shared.estimateStreamedPatchCost(srcPager, colKey, rootShrunk, tightLimit)
+	if err != nil {
+		t.Fatalf("estimateStreamedPatchCost: %v", err)
+	}
+	if canPatch && estNew+estRetired <= tightLimit {
+		t.Fatalf("expected shrinking wide-separator anchor estimate (%d new + %d retired) to exceed tightLimit=%d (anchorPages=%d)",
+			estNew, estRetired, tightLimit, newlyWide)
+	}
+	if canPatch && estRetired < newlyWide {
+		t.Fatalf("expected estRetired (%d) >= anchorPages (%d) when shrinking to 1 leaf", estRetired, newlyWide)
+	}
+
+	if _, err := shared.releaseDest(destWide); err != nil {
+		t.Fatalf("release destWide: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}

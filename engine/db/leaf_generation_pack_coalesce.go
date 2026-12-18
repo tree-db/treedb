@@ -636,6 +636,15 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			return false
 		}
 
+		runHasNonEmptyAfter := func(afterIdx int) bool {
+			for m := afterIdx + 1; m < runLen; m++ {
+				if entryCounts[m] > 0 {
+					return true
+				}
+			}
+			return false
+		}
+
 		h1.changed = true
 		for j := 0; j < runLen; {
 			if j+1 < runLen && canPairMerge(j, j+1) {
@@ -646,6 +655,14 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				packedPages, packedSeps, err := c.packSparseLeafGroup(runPages[j:gEnd])
 				if err != nil {
 					return nil, true, err
+				}
+				canDropEmptyGroup := c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(gEnd-1)
+				if len(packedPages) == 0 && !canDropEmptyGroup {
+					// Preserve at least one emitted leaf page in leaf_vlog so
+					// packed promotion authority always has >=1 created segment
+					// and pointer when rewriting roots.
+					packedPages = [][]byte{c.buildEmptyCoalescedLeafPage()}
+					packedSeps = [][]byte{nil}
 				}
 				if len(packedPages) < gEnd-j {
 					prof := c.defaultLeafProfile
@@ -705,7 +722,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				continue
 			}
 
-			if entryCounts[j] == 0 && (len(h1.entries) > 0 || j+1 < runLen || runEnd < len(origEntries)) {
+			if entryCounts[j] == 0 &&
+				(len(h1.entries) > 0 || j+1 < runLen || runEnd < len(origEntries)) &&
+				(c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(j)) {
 				if err := c.noteSourceLeafMoved(runPtrs[j]); err != nil {
 					return nil, true, err
 				}

@@ -884,6 +884,17 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			}
 			if err != nil {
 				if isLocalDeadlineOnlyError(ctx, err) {
+					// Preserve part-compaction debt already established before
+					// the timed-out GC reachability scan, and still evaluate
+					// O(1) vector-index maintenance policy under outer ctx.
+					if tsStats.Enabled && tsStats.RemainingPartCompactionDebt {
+						plan.StructuralDebt = true
+					}
+					if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
+						if dueVecs, _, _, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx); vecErr == nil && len(dueVecs) > 0 {
+							plan.StructuralDebt = true
+						}
+					}
 					plan.HasHiddenPinnedDebt = true
 					break
 				}

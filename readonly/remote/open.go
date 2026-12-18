@@ -36,6 +36,8 @@ type Handle struct {
 	DB         *readonly.DB
 	SnapshotID string
 	dir        string
+	manifest   Manifest
+	disk       *remotereader.DiskRangeBlockCache
 	readers    []*remotereader.Reader
 	once       sync.Once
 	err        error
@@ -122,11 +124,48 @@ func (o Options) segment(ctx context.Context, s Object, size int64, ram *remoter
 		}})
 }
 
+func verified(data []byte, meta Object) bool {
+	return int64(len(data)) == meta.Bytes && fmt.Sprintf("%x", sha256.Sum256(data)) == meta.SHA256
+}
+
+// Keep immutable compressed metadata only. Every open verifies the archive
+// and extracts a private tree so handles never share mutable pager state.
+func (o Options) metadata(ctx context.Context, meta Object) ([]byte, bool, error) {
+	if o.CacheDir != "" {
+		f, err := os.Open(filepath.Join(o.CacheDir, "meta-"+meta.SHA256))
+		if err == nil {
+			data, err := io.ReadAll(io.LimitReader(f, meta.Bytes+1))
+			_ = f.Close()
+			if err == nil && verified(data, meta) {
+				return data, true, nil
+			}
+		}
+	}
+	data, err := o.download(ctx, meta.URL, meta.Bytes)
+	return data, false, err
+}
+
+func cacheArchive(dir string, meta Object, data []byte) {
+	f, err := os.CreateTemp(dir, ".archive-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if f.Close() == nil && err == nil {
+		_ = os.Rename(f.Name(), filepath.Join(dir, "meta-"+meta.SHA256))
+	}
+}
+
 // Open fetches and verifies metadata and binds lazy, checksum-checked segment
 // readers. ctx governs the lifetime of network reads, including after Open.
 // The origin must serve immutable segment URLs. Ranges cannot authenticate a
 // whole-object SHA-256, which serves as the persistent cache identity.
 func Open(ctx context.Context, o Options) (*Handle, error) {
+	return openWithContexts(ctx, ctx, o)
+}
+
+func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -149,14 +188,14 @@ func Open(ctx context.Context, o Options) (*Handle, error) {
 	if meta.Bytes > 64<<20 {
 		return nil, errors.New("compressed metadata exceeds 64 MiB")
 	}
-	data, err := o.download(ctx, meta.URL, meta.Bytes)
+	data, hit, err := o.metadata(ctx, meta)
 	if err != nil {
 		return nil, fmt.Errorf("metadata: %w", err)
 	}
-	if int64(len(data)) != meta.Bytes || fmt.Sprintf("%x", sha256.Sum256(data)) != meta.SHA256 {
+	if !hit && !verified(data, meta) {
 		return nil, errors.New("metadata size or digest mismatch")
 	}
-	var disk remotereader.DiskCache
+	var disk *remotereader.DiskRangeBlockCache
 	if o.CacheDir != "" {
 		disk, err = remotereader.NewDiskRangeBlockCache(filepath.Join(o.CacheDir, "blocks"))
 		if err != nil {
@@ -167,7 +206,7 @@ func Open(ctx context.Context, o Options) (*Handle, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Handle{SnapshotID: m.SnapshotID, dir: dir}
+	h := &Handle{SnapshotID: m.SnapshotID, dir: dir, manifest: m, disk: disk}
 	success := false
 	defer func() {
 		if !success {
@@ -180,7 +219,7 @@ func Open(ctx context.Context, o Options) (*Handle, error) {
 	opts := readonly.Options{Dir: dir, VerifyChecksums: true}
 	ram := remotereader.NewRAMCache(o.RAMBytes)
 	for _, s := range m.Segments {
-		r := o.segment(ctx, s, m.BlockSize, ram, disk)
+		r := o.segment(readCtx, s, m.BlockSize, ram, disk)
 		h.readers = append(h.readers, r)
 		opts.RemoteSegments = append(opts.RemoteSegments, readonly.RemoteSegment{Path: s.Path, Size: s.Bytes, Reader: r, Closer: r})
 	}
@@ -190,6 +229,10 @@ func Open(ctx context.Context, o Options) (*Handle, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Only a successfully opened snapshot may seed the metadata cache.
+	if !hit && o.CacheDir != "" {
+		cacheArchive(o.CacheDir, meta, data)
 	}
 	success = true
 	return h, nil

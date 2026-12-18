@@ -5,6 +5,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,9 +43,12 @@ func TestExportOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Close()
-	var calls atomic.Int64
+	var calls, archives atomic.Int64
 	files := http.FileServer(http.Dir(dst))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".zst") {
+			archives.Add(1)
+		}
 		if r.Header.Get("Range") != "" {
 			calls.Add(1)
 		}
@@ -50,7 +56,16 @@ func TestExportOpen(t *testing.T) {
 	}))
 	defer server.Close()
 	opts := remote.Options{ManifestURL: server.URL + "/manifest.json", CacheDir: t.TempDir()}
-	for round := range 2 {
+	for round := range 3 {
+		if round == 2 {
+			files, err := filepath.Glob(filepath.Join(opts.CacheDir, "meta-*"))
+			if err != nil || len(files) != 1 {
+				t.Fatal(files, err)
+			}
+			if err := os.WriteFile(files[0], []byte("bad"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		calls.Store(0)
 		start := time.Now()
 		h, err := remote.Open(ctx, opts)
@@ -82,6 +97,9 @@ func TestExportOpen(t *testing.T) {
 				t.Fatal(count, a.Error(), b.Error())
 			}
 			t.Logf("round %d elapsed %v requests %d stats %+v", round, time.Since(start), calls.Load(), h.Stats())
+			if archives.Load() != []int64{1, 1, 2}[round] {
+				t.Fatal("metadata requests", archives.Load())
+			}
 			if (round == 0) != (calls.Load() > 0) {
 				t.Fatal("unexpected network traffic", calls.Load())
 			}

@@ -85,3 +85,19 @@ func TestCanonicalLiteralKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicationOrigin(t *testing.T) {
+	data := strings.NewReplacer(`"schema_version"`, `"snapshot_id":"A","schema_version"`, `"url":"./release/segments/`, `"object_key":"objects/`, `"size"`, `"bytes"`).Replace(fixture)
+	for _, root := range []string{"", "https://EXAMPLE.org:443/db%2Fprod/"} {
+		m, err := ParseManifestAt("https://example.org/db%2Fprod/manifest.json", root, []byte(data))
+		if err != nil || !strings.Contains(m.Metadata.URL, "/db%2Fprod/") || !strings.Contains(m.Segments[0].URL, "/db%2Fprod/") {
+			t.Fatalf("%v %v", m, err)
+		}
+	}
+	for _, port := range []string{"443", "444"} {
+		_, err := ParseManifest(base+"manifest.json", []byte(strings.Replace(fixture, "./release", "https://EXAMPLE.org:"+port+"/release", 1)))
+		if (err == nil) != (port == "443") {
+			t.Fatal(port, err)
+		}
+	}
+}

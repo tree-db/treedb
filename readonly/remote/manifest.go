@@ -47,6 +47,19 @@ type wire struct {
 	Assets   []json.RawMessage `json:"remote_column_assets"`
 }
 
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+}
+
 func safe(s string) bool {
 	return s != "." && fs.ValidPath(s) && !strings.ContainsAny(s, "\\%?#:\x00")
 }
@@ -64,7 +77,7 @@ func resolve(root *url.URL, ref, digest string, size int64, legacy bool) (Object
 			return Object{}, fmt.Errorf("invalid object key %q", ref)
 		}
 		u := *root
-		u.RawPath = ""
+		u.RawPath = root.EscapedPath() + (&url.URL{Path: ref}).EscapedPath()
 		u.Path += ref
 		return Object{URL: u.String(), SHA256: strings.ToLower(digest), Bytes: size}, nil
 	}
@@ -72,7 +85,7 @@ func resolve(root *url.URL, ref, digest string, size int64, legacy bool) (Object
 	if err != nil || u.User != nil || u.Fragment != "" || u.RawPath != "" || u.Opaque != "" {
 		return Object{}, fmt.Errorf("invalid reference %q", ref)
 	}
-	if u.IsAbs() && u.Scheme == root.Scheme && u.Host == root.Host {
+	if u.IsAbs() && sameOrigin(u, root) {
 		if !safe(strings.TrimPrefix(u.Path, "/")) {
 			return Object{}, fmt.Errorf("invalid absolute path %q", ref)
 		}
@@ -123,7 +136,7 @@ func ParseManifestAt(location, publishRoot string, data []byte) (Manifest, error
 	}
 	if !legacy && publishRoot != "" {
 		root, err = url.Parse(publishRoot)
-		if err != nil || root.User != nil || root.Scheme != base.Scheme || root.Host != base.Host || !strings.HasSuffix(root.Path, "/") || root.RawQuery != "" || root.Fragment != "" {
+		if err != nil || root.User != nil || !sameOrigin(root, base) || !strings.HasSuffix(root.EscapedPath(), "/") || root.RawQuery != "" || root.Fragment != "" {
 			return Manifest{}, fmt.Errorf("invalid publication directory")
 		}
 	}

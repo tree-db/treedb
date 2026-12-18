@@ -4772,3 +4772,70 @@ func TestBgStorageMaintain_ContendedL0BufferDefersFallbackAdvancementWithoutStal
 		t.Fatalf("expected zz_fallback segments reclaimed after lock release, remaining=%d", dryAfter.SegmentsEligible)
 	}
 }
+
+func TestBgStorageMaintain_L0BufferMultiBatchDeadlinePreservesValidBatch(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainBufferedColumnAssetCollection(t, mgr, "buf_multibatch_deadline")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(9),
+		"body": "multibatch-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// Pre-insert "dup-id" so a buffered batch containing "dup-id" triggers a
+	// permanent ErrDocumentExists error on the combined flush.
+	if _, err := col.Insert([]byte("dup-id"), raw); err != nil {
+		t.Fatalf("Insert dup-id: %v", err)
+	}
+
+	// Buffer batch 1 (conflicting duplicate) and batch 2 (valid new row).
+	if res, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("dup-id")}, [][]byte{raw}); err != nil || res.Flushed {
+		t.Fatalf("buffer dup batch: res=%+v err=%v", res, err)
+	}
+	if res, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("valid-id")}, [][]byte{raw}); err != nil || res.Flushed {
+		t.Fatalf("buffer valid batch: res=%+v err=%v", res, err)
+	}
+
+	// Expire the flush context inside the before-flush hook so the combined
+	// insert fails with ErrDocumentExists while ctx is expired: the valid batch
+	// MUST be requeued (never discarded).
+	flushCtx, cancel := context.WithCancel(ctx)
+	restoreHook := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		cancel()
+		return nil
+	})
+	defer restoreHook()
+
+	_, flushErr := col.flushColumnarBufferWithContext(flushCtx)
+	if !errors.Is(flushErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from expired multi-batch flush, got %v", flushErr)
+	}
+	restoreHook()
+
+	// Subsequent ordinary flush must isolate the duplicate batch and commit
+	// "valid-id" cleanly.
+	res, retryErr := col.FlushColumnarBuffer()
+	if !res.Flushed || res.FlushedRows != 1 {
+		t.Fatalf("expected requeued valid batch to flush 1 row (dup rejected), got res=%+v err=%v", res, retryErr)
+	}
+	doc, err := col.Get([]byte("valid-id"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("expected valid-id to be readable after requeue and flush, doc=%q err=%v", string(doc), err)
+	}
+}

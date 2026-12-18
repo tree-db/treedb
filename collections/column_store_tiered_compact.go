@@ -856,11 +856,19 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	// storage/I/O/asset-preparation errors. Permanently rejected batches are
 	// dropped so they never poison future Flush/Checkpoint/Close calls, whereas
 	// transiently failed batches are retained in the buffer for retry.
-	if len(batches) == 1 || (ctx != nil && ctx.Err() != nil) {
+	if len(batches) == 1 {
 		if !isPermanentColumnarBatchError(err) {
 			requeueColumnarBatches(state, batches)
 		}
 		return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		// Individual batch outcomes are unknown because the combined flush
+		// failed and ctx expired before per-batch isolation could run; requeue
+		// all batches so valid rows are never discarded by a sibling batch's
+		// permanent error.
+		requeueColumnarBatches(state, batches)
+		return TypedColumnL0BufferFlushStats{}, closeTempMgr, ctx.Err()
 	}
 
 	var committedIDs [][]byte
@@ -868,9 +876,27 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 	var committedBytes int64
 	var retryBatches []bufferedColumnarBatch
 	var batchErrs []error
-	for _, b := range batches {
-		idsOut, bErr := flusher.InsertBatch(b.ids, b.docs)
+	for i, b := range batches {
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				retryBatches = append(retryBatches, batches[i:]...)
+				batchErrs = append(batchErrs, ctxErr)
+				break
+			}
+		}
+		var idsOut [][]byte
+		var bErr error
+		if ctx != nil && ctx.Done() != nil {
+			idsOut, bErr = flusher.insertBatchWithLockContext(ctx, b.ids, b.docs)
+		} else {
+			idsOut, bErr = flusher.InsertBatch(b.ids, b.docs)
+		}
 		if bErr != nil {
+			if ctx != nil && ctx.Err() != nil && (errors.Is(bErr, context.DeadlineExceeded) || errors.Is(bErr, context.Canceled)) {
+				retryBatches = append(retryBatches, batches[i:]...)
+				batchErrs = append(batchErrs, bErr)
+				break
+			}
 			if !isPermanentColumnarBatchError(bErr) {
 				retryBatches = append(retryBatches, b)
 			}

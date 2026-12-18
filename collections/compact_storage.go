@@ -562,9 +562,9 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 		if err != nil {
 			return stats, err
 		}
-		compactStats, err := c.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		compactStats, err := c.columnStoreCompactWithLockTimeout(ctx, ColumnStoreCompactOptions{
 			MergeInsertOnlyParts: true,
-		})
+		}, rewriteLockTimeout)
 		if err != nil {
 			return stats, err
 		}
@@ -917,22 +917,18 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 			colTimeout := m.autoMaintainCollectionTimeout(true, meta.Name, defaultAutoMaintainColumnAssetGCMaxDuration)
 			colCtx, colCancel := autoMaintainBoundedSubContext(ctx, colTimeout)
 			tsStats, err := collection.planTypedStorageCompaction(colCtx)
-			if colCancel != nil {
-				colCancel()
-			}
 			if err != nil {
+				if colCancel != nil {
+					colCancel()
+				}
 				m.resetAutoMaintainPlanCleanCoverage()
 				if isLocalDeadlineOnlyError(ctx, err) {
 					m.recordAutoMaintainCollectionTimeout(true, meta.Name)
 					// Preserve any part-compaction and confirmed whole-segment
 					// GC debt already populated in tsStats before the local
-					// deadline expired, plus O(1) vector-index maintenance debt.
+					// deadline expired; do not repeat an unbounded manifest scan
+					// after the collection deadline has already elapsed.
 					applyTypedStoragePlanStats(&plan, tsStats)
-					if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
-						if dueVecs, _, _, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx); vecErr == nil && len(dueVecs) > 0 {
-							plan.StructuralDebt = true
-						}
-					}
 					planTimedOut = true
 					plan.HasHiddenPinnedDebt = true
 					break
@@ -948,12 +944,20 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				}
 				return plan, err
 			}
-			m.resetAutoMaintainCollectionTimeout(true, meta.Name)
 			entry := applyTypedStoragePlanStats(&plan, tsStats)
 			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
-				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(ctx)
+				dueVecs, _, hasInFlightVec, vecErr := collection.vectorIndexesMeetingMaintenancePolicy(colCtx)
 				if vecErr != nil {
+					if colCancel != nil {
+						colCancel()
+					}
 					m.resetAutoMaintainPlanCleanCoverage()
+					if isLocalDeadlineOnlyError(ctx, vecErr) {
+						m.recordAutoMaintainCollectionTimeout(true, meta.Name)
+						planTimedOut = true
+						plan.HasHiddenPinnedDebt = true
+						break
+					}
 					if isBenignCollectionAutoMaintainError(vecErr) {
 						continue
 					}
@@ -970,6 +974,10 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 					entry.hasPinnedDebt = true
 				}
 			}
+			if colCancel != nil {
+				colCancel()
+			}
+			m.resetAutoMaintainCollectionTimeout(true, meta.Name)
 			scannedEntries[meta.Name] = entry
 		}
 		if planTimedOut || plan.StructuralDebt {
@@ -1678,6 +1686,11 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	if err != nil {
 		return nil, false, false, err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
+	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
 		return nil, false, false, nil
@@ -1688,7 +1701,12 @@ func (c *Collection) vectorIndexesMeetingMaintenancePolicy(ctx context.Context) 
 	}
 	var partsByGen map[uint64]partGenRows
 	totalAddedRows := uint64(0)
-	for _, rec := range records {
+	for i, rec := range records {
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, false, err
+			}
+		}
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
 			continue
 		}

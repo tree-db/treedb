@@ -3293,8 +3293,10 @@ func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnor
 
 	mgr := NewCollectionManager(backend)
 	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
 
 	// "aa_locked" sorts before "zz_gc" so the coordinator visits it first.
+	// Seed a mutation part (delete) on aa_locked so PartCompactionNeeded=true.
 	colLocked := createBgMaintainColumnAssetCollection(t, mgr, "aa_locked")
 	raw, err := json.Marshal(map[string]any{
 		"emb":  makeDeterministicUnitVec16(1),
@@ -3304,7 +3306,13 @@ func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnor
 		t.Fatalf("marshal: %v", err)
 	}
 	if _, err := colLocked.Insert([]byte("locked-1"), raw); err != nil {
-		t.Fatalf("Insert locked: %v", err)
+		t.Fatalf("Insert locked-1: %v", err)
+	}
+	if _, err := colLocked.Insert([]byte("locked-2"), raw); err != nil {
+		t.Fatalf("Insert locked-2: %v", err)
+	}
+	if err := colLocked.Delete([]byte("locked-1")); err != nil {
+		t.Fatalf("Delete locked-1: %v", err)
 	}
 	colGC := createBgMaintainColumnAssetCollection(t, mgr, "zz_gc")
 	seedReclaimableColumnAssetSegments(t, colGC)
@@ -3338,14 +3346,17 @@ func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnor
 		t.Fatalf("compactRootOverlays blocked past context deadline: elapsed=%v", elapsed)
 	}
 
-	// Part 2: Coordinator maintenance skips overlay lock on aa_locked (no
-	// pending overlays) and reclaims zz_gc promptly while aa_locked's mutation
+	// Part 2: Coordinator maintenance (with unbounded outer context) skips
+	// overlay lock on aa_locked, bounds and defers aa_locked's contended
+	// part compaction, and reclaims zz_gc promptly while aa_locked's mutation
 	// lock is still held.
-	coordCtx, coordCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer coordCancel()
-	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(coordCtx)
+	coordStart := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
 	if err != nil {
 		t.Fatalf("RunStorageMaintenanceCoordinatorHooks under sibling mutation lock: %v", err)
+	}
+	if elapsed := time.Since(coordStart); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled on contended part compaction: elapsed=%v", elapsed)
 	}
 	if !acted {
 		t.Fatal("expected coordinator to reclaim zz_gc while aa_locked mutation lock is held")

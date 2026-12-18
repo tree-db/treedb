@@ -2500,8 +2500,8 @@ func TestVacuumIndexOnlineStreamedRebuildCOWDeltaSharingAndFencedCutover(t *test
 	if vacStats.ConcurrentMutationAborts != 0 {
 		t.Fatalf("expected ConcurrentMutationAborts == 0, got %d", vacStats.ConcurrentMutationAborts)
 	}
-	if sharePct < 90.0 {
-		t.Fatalf("expected >= 90%% page sharing between active and older roots via COW patching, got %.1f%% (%d/%d)",
+	if sharePct < 95.0 {
+		t.Fatalf("expected >= 95%% page sharing between active and older roots via COW patching, got %.1f%% (%d/%d)",
 			sharePct, sharedCount, len(activePages))
 	}
 	verifyInternalRepackCollection(t, newPager, d.valueLogManager, activeRoot, expected)

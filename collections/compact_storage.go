@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -509,6 +510,10 @@ func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts Co
 	return lastStats, lastErr
 }
 
+// testBeforeCompactTypedStorageRewriteHook is an optional test-only hook invoked
+// right before destructive rewrite inside compactTypedStorageWithOptions.
+var testBeforeCompactTypedStorageRewriteHook atomic.Pointer[func(*Collection)]
+
 func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
 	return c.compactTypedStorageWithOptions(ctx, opts, false, 0)
 }
@@ -578,6 +583,9 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 	// Release stale prepared search handles so superseded graph mmaps cannot
 	// pin old segments during mixed-segment rewrite or GC.
 	c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+	if hookPtr := testBeforeCompactTypedStorageRewriteHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)(c)
+	}
 
 	// Evacuate live refs out of mixed or unknown-prefix segments before
 	// rebuilding vector indexes so BaseManifestChecksum and base-part
@@ -619,13 +627,21 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 				mutationLockTimeout:     rewriteLockTimeout,
 			})
 			if err != nil {
-				return stats, err
+				if rewriteLockTimeout > 0 && isLocalDeadlineOnlyError(ctx, err) && stats.PartsCompacted {
+					// Part compaction already published new parts and invalidated
+					// serving; defer the contended mixed-segment rewrite and
+					// continue rebuilding vector indexes + checkpointing so
+					// serving is never left offline.
+				} else {
+					return stats, err
+				}
+			} else {
+				stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
+				stats.RewriteBytesCopied = rwStats.BytesCopied
+				allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
+				c.invalidateTypedGraphPublication()
+				c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 			}
-			stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
-			stats.RewriteBytesCopied = rwStats.BytesCopied
-			allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
-			c.invalidateTypedGraphPublication()
-			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 		}
 	}
 
@@ -739,12 +755,26 @@ func (c *Collection) compactTypedStorageWithOptions(ctx context.Context, opts Co
 			}
 		}
 		if gcDry.SegmentsEligible > 0 {
-			gcStats, err := c.runColumnAssetGCWithStaleRetry(ctx, gcOpts)
-			if err != nil {
-				return stats, err
+			gcCtx := ctx
+			var gcCancel context.CancelFunc
+			if rewriteLockTimeout > 0 {
+				gcCtx, gcCancel = autoMaintainBoundedSubContext(ctx, rewriteLockTimeout)
 			}
-			stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
-			stats.GCBytesDeleted = gcStats.BytesDeleted
+			gcStats, err := c.runColumnAssetGCWithStaleRetry(gcCtx, gcOpts)
+			if gcCancel != nil {
+				gcCancel()
+			}
+			if err != nil {
+				if rewriteLockTimeout > 0 && isLocalDeadlineOnlyError(ctx, err) {
+					// Preserve completed compaction/rewrite progress and defer
+					// contended post-rewrite GC to the cursor-rotated GC pass.
+				} else {
+					return stats, err
+				}
+			} else {
+				stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
+				stats.GCBytesDeleted = gcStats.BytesDeleted
+			}
 		}
 	}
 
@@ -1066,7 +1096,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				tsStats.RewriteSegmentsRewritten > 0 ||
 				tsStats.GCSegmentsDeleted > 0
 			if err != nil {
-				if isBenignCollectionAutoMaintainError(err) {
+				if isLocalDeadlineOnlyError(ctx, err) || isBenignCollectionAutoMaintainError(err) {
 					typedErrBenign = true
 					if tsStats.Enabled && tsMutated {
 						didWork = true

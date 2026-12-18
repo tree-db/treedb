@@ -3550,3 +3550,294 @@ func TestBgStorageMaintain_CoordinatorDefersBlockedMixedRewriteToLaterHook(t *te
 		t.Fatalf("expected mixed/unknown segment to be rewritten after mutation lock released, remaining mixed=%d unknown=%d", dryAfter.Plan.Segments.Mixed, dryAfter.Plan.Segments.Unknown)
 	}
 }
+
+func TestBgStorageMaintain_PostRewriteBlockedGCDoesNotStallCoordinator(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "aa_rewrite_barrier",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("aa_rewrite_barrier")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	writeColumnAssetReachabilityCandidateM15A(t, backend, col, 3, 99)
+
+	var laterHookCalls atomic.Int32
+	unregLater := backend.RegisterStorageMaintenanceCoordinatorHook("later-after-post-rewrite-gc", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			laterHookCalls.Add(1)
+			return true, nil
+		},
+	})
+	defer unregLater()
+
+	// Hold the vector-partition storage barrier so the rewrite itself succeeds
+	// while post-rewrite ColumnAssetGC blocks on the barrier and hits its local
+	// deadline.
+	barrierAcquired := make(chan struct{})
+	releaseBarrier := make(chan struct{})
+	barrierDone := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseBarrier) }) }
+	defer func() {
+		release()
+		<-barrierDone
+	}()
+	go func() {
+		defer close(barrierDone)
+		_ = WithVectorPartitionStorageBarrierV1(backend.Dir(), func() error {
+			close(barrierAcquired)
+			select {
+			case <-releaseBarrier:
+			case <-time.After(5 * time.Second):
+			}
+			return nil
+		})
+	}()
+	<-barrierAcquired
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks under post-rewrite GC barrier: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled on post-rewrite GC barrier: elapsed=%v", elapsed)
+	}
+	if !acted || laterHookCalls.Load() != 1 {
+		t.Fatalf("expected rewrite progress preserved and later hook executed: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
+	}
+
+	// Rewrite succeeded (mixed/unknown cleared) while old segment awaits GC.
+	dryMid, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run mid: %v", err)
+	}
+	if dryMid.Plan.Segments.Mixed != 0 || dryMid.Plan.Segments.Unknown != 0 {
+		t.Fatalf("expected rewrite to succeed before blocked post-rewrite GC, got %+v", dryMid.Plan.Segments)
+	}
+	if dryMid.SegmentsEligible == 0 {
+		t.Fatalf("expected deferred old segment to remain eligible for GC, got %+v", dryMid)
+	}
+
+	// Release barrier and confirm the next coordinator pass reclaims the segment.
+	release()
+	<-barrierDone
+	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after barrier release: %v", err)
+	}
+	dryAfter, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run after: %v", err)
+	}
+	if dryAfter.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 eligible segments after barrier release and GC, got %d", dryAfter.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_PostCompactionRewriteLockTimeoutPreservesVectorServing(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "vec_post_compact_timeout",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "emb", Path: "emb", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 16, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "emb_graph",
+				Field:          "emb",
+				Metric:         VectorMetricCosine,
+				Dimensions:     16,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       32,
+				Strategy:       VectorIndexStrategyColumnGraph,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("vec_post_compact_timeout")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert initial batch and build the column_graph vector index.
+	initIDs := make([][]byte, 12)
+	initDocs := make([][]byte, 12)
+	for i := range initIDs {
+		initIDs[i] = []byte(fmt.Sprintf("doc-%03d", i))
+		raw, err := json.Marshal(map[string]any{
+			"time_us": i + 1,
+			"kind":    "like",
+			"did":     fmt.Sprintf("d%d", i),
+			"emb":     makeDeterministicUnitVec16(i + 1),
+		})
+		if err != nil {
+			t.Fatalf("marshal %d: %v", i, err)
+		}
+		initDocs[i] = raw
+	}
+	if _, err := col.InsertBatch(initIDs, initDocs); err != nil {
+		t.Fatalf("InsertBatch init: %v", err)
+	}
+	builtBefore, err := col.RebuildVectorIndex("emb_graph")
+	if err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	if !builtBefore.Loaded {
+		t.Fatalf("expected built vector index to be loaded, got %+v", builtBefore)
+	}
+
+	// Create mutation-part debt so PartCompactionNeeded=true.
+	for i := 0; i < 4; i++ {
+		if err := col.Delete([]byte(fmt.Sprintf("doc-%03d", i))); err != nil {
+			t.Fatalf("Delete %d: %v", i, err)
+		}
+	}
+
+	// Hook fires AFTER ColumnStoreCompact has published compacted parts and
+	// right BEFORE post-compaction rewrite discovery:
+	// 1) append an unreferenced candidate asset to the newly compacted segment
+	//    so post-compaction unknown-segment rewrite is eligible, and
+	// 2) hold the mutation lock for 250ms (> 100ms rewriteLockTimeout) so the
+	//    rewrite times out on the lock and is deferred, then release it so
+	//    vector index rebuild + serving restoration can complete.
+	var hookFired atomic.Int32
+	var hookErr atomic.Value
+	var hookWG sync.WaitGroup
+	hookFn := func(target *Collection) {
+		if target.Name() != col.Name() || hookFired.Add(1) != 1 {
+			return
+		}
+		colCfg := target.Meta().Options.ColumnStore
+		encodedCand, _, encErr := encodeColumnPhysicalAsset(columnPhysicalAssetEncodeInput{
+			Collection:        target.Name(),
+			Namespace:         colCfg.AssetManager.Namespace,
+			Generation:        99,
+			PartID:            99,
+			AppliedCommandLSN: backend.State().AppliedCommandLSN + 1,
+			Operation:         ColumnPublishOperationInsert,
+			SchemaHash:        colCfg.SchemaHash,
+			Columns:           colCfg.Columns,
+			Rows: []columnDeclaredRow{{
+				ID: []byte("unreferenced-candidate"),
+				Values: []columnDeclaredValue{
+					{Type: ColumnStoreValueInt64, Present: true, Int64: 99},
+					{Type: ColumnStoreValueString, Present: true, String: "cand"},
+					{Type: ColumnStoreValueString, Present: true, String: "did_cand"},
+					{Type: ColumnStoreValueFloat32Vector, Present: true, Float32Vector: makeDeterministicUnitVec16(99)},
+				},
+			}},
+		})
+		if encErr != nil {
+			hookErr.Store(encErr)
+			return
+		}
+		if _, wErr := writeColumnPhysicalAssetToManager(backend.ColumnAssetRootDir(), *colCfg, encodedCand, 99, 99); wErr != nil {
+			hookErr.Store(wErr)
+			return
+		}
+		unlock := target.lockMutation()
+		hookWG.Add(1)
+		go func() {
+			defer hookWG.Done()
+			time.Sleep(250 * time.Millisecond)
+			unlock.Unlock()
+		}()
+	}
+	testBeforeCompactTypedStorageRewriteHook.Store(&hookFn)
+	defer func() {
+		testBeforeCompactTypedStorageRewriteHook.Store(nil)
+		hookWG.Wait()
+	}()
+
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after post-compaction rewrite lock timeout: %v", err)
+	}
+	if v := hookErr.Load(); v != nil {
+		t.Fatalf("post-compaction hook error: %v", v)
+	}
+	if !acted {
+		t.Fatal("expected coordinator to report acted=true after part compaction and vector serving restoration")
+	}
+	if hookFired.Load() != 1 {
+		t.Fatalf("expected post-compaction rewrite contention hook to fire once, got %d", hookFired.Load())
+	}
+
+	// Vector index MUST be rebuilt and loaded (serving preserved despite
+	// post-compaction rewrite timing out on mutation lock!).
+	statusAfter, err := col.VectorIndexStatus("emb_graph")
+	if err != nil {
+		t.Fatalf("VectorIndexStatus after: %v", err)
+	}
+	if !statusAfter.Loaded || statusAfter.RebuildNeeded || statusAfter.Stats.Nodes != 8 {
+		t.Fatalf("expected vector index serving restored after post-compaction rewrite lock timeout, got %+v", statusAfter)
+	}
+}

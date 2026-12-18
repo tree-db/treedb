@@ -70,6 +70,7 @@ type collectionBasis struct {
 }
 
 type collectionRootCloneFunc func(sourceRootID uint64) (destRootID uint64, allocatedPages []uint64, err error)
+type collectionRootCloneWithKeyFunc func(descriptorKey []byte, rootIndex int, sourceRootID uint64) (destRootID uint64, allocatedPages []uint64, err error)
 type collectionRootReclaimFunc func(destRootID uint64, allocatedPages []uint64) error
 
 type vacuumCollectionRootRewriteFunc func(vacuumCollectionRootDescriptor) (uint64, error)
@@ -375,6 +376,16 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 }
 
 func reconcileCollectionBasisEntries(old *collectionBasis, successorEntries []collectionEntry, token collectionToken, clone collectionRootCloneFunc, reclaim collectionRootReclaimFunc) (*collectionBasis, int, error) {
+	var cloneWithKey collectionRootCloneWithKeyFunc
+	if clone != nil {
+		cloneWithKey = func(_ []byte, _ int, sourceRootID uint64) (uint64, []uint64, error) {
+			return clone(sourceRootID)
+		}
+	}
+	return reconcileCollectionBasisEntriesWithKey(old, successorEntries, token, cloneWithKey, reclaim)
+}
+
+func reconcileCollectionBasisEntriesWithKey(old *collectionBasis, successorEntries []collectionEntry, token collectionToken, clone collectionRootCloneWithKeyFunc, reclaim collectionRootReclaimFunc) (*collectionBasis, int, error) {
 	// The caller transfers ownership of the collected catalog. Keep the exact
 	// key and root-vector buffers pinned in the basis instead of copying the
 	// complete catalog a second time.
@@ -495,7 +506,7 @@ func reconcileCollectionBasisEntries(old *collectionBasis, successorEntries []co
 				}
 				var pages []uint64
 				var err error
-				destRootID, pages, err = clone(sourceRootID)
+				destRootID, pages, err = clone(entry.key, rootIndex, sourceRootID)
 				if err != nil {
 					return nil, 0, errors.Join(err, cleanupNewDestinations())
 				}
@@ -635,7 +646,41 @@ type vacuumSharedPageNode struct {
 	refCount     int
 }
 
-var errVacuumSubtreeNotAllLeafRefs = errors.New("vacuum: subtree is not all-leafref internal pages")
+var (
+	errVacuumSubtreeNotAllLeafRefs = errors.New("vacuum: subtree is not all-leafref internal pages")
+	errVacuumDiffBudgetExceeded    = errors.New("vacuum: outer-leaf diff budget exceeded")
+)
+
+const (
+	vacuumStreamedPatchMaxDiffPages = 16384
+	vacuumStreamedPatchMinDiffPages = 64
+	vacuumStreamedPatchMaxDeltaOps  = 16384
+	vacuumStreamedPatchMaxStack     = 65536
+)
+
+type vacuumStreamedCollectionKey struct {
+	sourcePager   *pager.Pager
+	descriptorKey string
+	rootIndex     int
+}
+
+type vacuumStreamedCollectionAnchor struct {
+	sourcePager      *pager.Pager
+	sourceRootID     uint64
+	destRootID       uint64
+	destNode         *vacuumSharedPageNode
+	destPager        *pager.Pager
+	baseDelta        bool
+	prefixComp       bool
+	compactChildRefs bool
+	destPageCount    uint64
+}
+
+type vacuumLeafRefDeltaOp struct {
+	key      []byte
+	childRef page.ChildRef
+	delete   bool
+}
 
 type vacuumCoalescedRunKey struct {
 	sourcePager *pager.Pager
@@ -669,14 +714,15 @@ type vacuumCoalescedRunEntry struct {
 // baseAlloc (or deferred via sharedBase.release when primary rebuild is active)
 // only when refCount drops to zero.
 type vacuumSharedCollectionRoots struct {
-	baseAlloc     vacuumCollectionAllocator
-	sharedBase    *vacuumSharedBase
-	buildOpts     bulk.BuildOptions
-	bySource      map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
-	byDest        map[uint64]*vacuumSharedCollectionRootEntry
-	dagBySource   map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode
-	dagByDest     map[uint64]*vacuumSharedPageNode
-	coalescedRuns map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry
+	baseAlloc       vacuumCollectionAllocator
+	sharedBase      *vacuumSharedBase
+	buildOpts       bulk.BuildOptions
+	bySource        map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry
+	byDest          map[uint64]*vacuumSharedCollectionRootEntry
+	dagBySource     map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode
+	dagByDest       map[uint64]*vacuumSharedPageNode
+	coalescedRuns   map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry
+	streamedAnchors map[vacuumStreamedCollectionKey]*vacuumStreamedCollectionAnchor
 }
 
 func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedBase *vacuumSharedBase, buildOpts bulk.BuildOptions) *vacuumSharedCollectionRoots {
@@ -684,14 +730,15 @@ func newVacuumSharedCollectionRoots(baseAlloc vacuumCollectionAllocator, sharedB
 		return nil
 	}
 	return &vacuumSharedCollectionRoots{
-		baseAlloc:     baseAlloc,
-		sharedBase:    sharedBase,
-		buildOpts:     buildOpts,
-		bySource:      make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
-		byDest:        make(map[uint64]*vacuumSharedCollectionRootEntry),
-		dagBySource:   make(map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode),
-		dagByDest:     make(map[uint64]*vacuumSharedPageNode),
-		coalescedRuns: make(map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry),
+		baseAlloc:       baseAlloc,
+		sharedBase:      sharedBase,
+		buildOpts:       buildOpts,
+		bySource:        make(map[vacuumSharedCollectionRootKey]*vacuumSharedCollectionRootEntry),
+		byDest:          make(map[uint64]*vacuumSharedCollectionRootEntry),
+		dagBySource:     make(map[vacuumSharedCollectionRootKey]*vacuumSharedPageNode),
+		dagByDest:       make(map[uint64]*vacuumSharedPageNode),
+		coalescedRuns:   make(map[vacuumCoalescedRunKey][]*vacuumCoalescedRunEntry),
+		streamedAnchors: make(map[vacuumStreamedCollectionKey]*vacuumStreamedCollectionAnchor),
 	}
 }
 
@@ -2144,6 +2191,10 @@ func vacuumBuildCollectionBasisWithOptions(ctx context.Context, old *collectionB
 }
 
 func vacuumBuildCollectionBasisWithShared(ctx context.Context, old *collectionBasis, snap *Snapshot, token collectionToken, alloc vacuumCollectionAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions, visitSourcePage func(uint64), shared *vacuumSharedCollectionRoots) (*collectionBasis, int, uint64, error) {
+	return vacuumBuildCollectionBasisWithSharedAndAnchor(ctx, old, snap, token, alloc, newPager, buildOpts, visitSourcePage, shared, true)
+}
+
+func vacuumBuildCollectionBasisWithSharedAndAnchor(ctx context.Context, old *collectionBasis, snap *Snapshot, token collectionToken, alloc vacuumCollectionAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions, visitSourcePage func(uint64), shared *vacuumSharedCollectionRoots, updateAnchor bool) (*collectionBasis, int, uint64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2173,16 +2224,21 @@ func vacuumBuildCollectionBasisWithShared(ctx context.Context, old *collectionBa
 		}
 		return errors.Join(errs...)
 	}
-	clone := func(sourceRootID uint64) (uint64, []uint64, error) {
+	clone := func(descriptorKey []byte, rootIndex int, sourceRootID uint64) (uint64, []uint64, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
 		if shared != nil && !primaryarena.IsPage(sourceRootID) {
-			destRootID, newlyAlloc, usedSubtree, err := shared.acquireSubtree(snap.idx.pager, sourceRootID, newPager, buildOpts, visitSourcePage)
+			colKey := vacuumStreamedCollectionKey{
+				sourcePager:   snap.idx.pager,
+				descriptorKey: string(descriptorKey),
+				rootIndex:     rootIndex,
+			}
+			destRootID, newlyAlloc, usedStreamed, err := shared.acquireStreamedOrPatch(snap.idx.pager, colKey, sourceRootID, newPager, buildOpts, visitSourcePage, updateAnchor)
 			if err != nil {
 				return 0, nil, err
 			}
-			if usedSubtree {
+			if usedStreamed {
 				newlyAllocatedPages += newlyAlloc
 				return destRootID, nil, nil
 			}
@@ -2205,7 +2261,7 @@ func vacuumBuildCollectionBasisWithShared(ctx context.Context, old *collectionBa
 		newlyAllocatedPages += uint64(len(recordingAlloc.pages))
 		return destRootID, recordingAlloc.pages, nil
 	}
-	next, dirty, err := reconcileCollectionBasisEntries(old, entries, token, clone, reclaim)
+	next, dirty, err := reconcileCollectionBasisEntriesWithKey(old, entries, token, clone, reclaim)
 	if err != nil {
 		return nil, 0, 0, err
 	}

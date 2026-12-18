@@ -2585,7 +2585,7 @@ func (db *DB) rebuildRecoverableRootWithSharedV1(ctx context.Context, roots *Rec
 	if err != nil {
 		return rebuiltDurableRootV1{}, work, err
 	}
-	basis, _, sharedNewlyAllocated, err := vacuumBuildCollectionBasisWithShared(ctx, nil, snapshot, token, alloc, newPager, db.vacuumCollectionBuildOptions(), nil, sharedCollections)
+	basis, _, sharedNewlyAllocated, err := vacuumBuildCollectionBasisWithSharedAndAnchor(ctx, nil, snapshot, token, alloc, newPager, db.vacuumCollectionBuildOptions(), nil, sharedCollections, false)
 	if err != nil {
 		return rebuiltDurableRootV1{}, work, err
 	}
@@ -2863,7 +2863,7 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 		return 0, false, errors.New("vacuum: missing pager")
 	}
 	var total uint64
-	chargeRoot := func(rootID uint64, shared *vacuumSharedCollectionRoots) (bool, error) {
+	chargeRoot := func(rootID uint64, colKey *vacuumStreamedCollectionKey, shared *vacuumSharedCollectionRoots) (bool, error) {
 		if rootID == 0 {
 			return false, nil
 		}
@@ -2879,6 +2879,19 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 		if total >= limit {
 			return true, nil
 		}
+		if shared != nil && colKey != nil {
+			estNew, _, canPatch, patchErr := shared.estimateStreamedPatchCost(p, *colKey, rootID, limit-total)
+			if patchErr != nil {
+				return false, patchErr
+			}
+			if canPatch {
+				if estNew > limit-total {
+					return true, nil
+				}
+				total += estNew
+				return false, nil
+			}
+		}
 		n, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(p, rootID, limit-total, shared, nil)
 		if err != nil {
 			return false, err
@@ -2889,10 +2902,10 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 		total += n
 		return false, nil
 	}
-	if exceeded, err := chargeRoot(userRootID, nil); err != nil || exceeded {
+	if exceeded, err := chargeRoot(userRootID, nil, nil); err != nil || exceeded {
 		return total, exceeded, err
 	}
-	if exceeded, err := chargeRoot(systemRootID, nil); err != nil || exceeded {
+	if exceeded, err := chargeRoot(systemRootID, nil, nil); err != nil || exceeded {
 		return total, exceeded, err
 	}
 	if systemRootID != 0 {
@@ -2902,7 +2915,8 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 		}
 		seen := make(map[uint64]struct{}, len(entries))
 		for _, entry := range entries {
-			for _, rootID := range entry.sourceRootIDs {
+			descKey := string(entry.key)
+			for rootIndex, rootID := range entry.sourceRootIDs {
 				if rootID == 0 {
 					continue
 				}
@@ -2910,7 +2924,12 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 					continue
 				}
 				seen[rootID] = struct{}{}
-				if exceeded, err := chargeRoot(rootID, sharedCollections); err != nil || exceeded {
+				colKey := vacuumStreamedCollectionKey{
+					sourcePager:   p,
+					descriptorKey: descKey,
+					rootIndex:     rootIndex,
+				}
+				if exceeded, err := chargeRoot(rootID, &colKey, sharedCollections); err != nil || exceeded {
 					return total, exceeded, err
 				}
 			}
@@ -2935,7 +2954,8 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 	}
 	var total uint64
 	for _, entry := range entries {
-		for _, sourceRootID := range entry.sourceRootIDs {
+		descKey := string(entry.key)
+		for rootIndex, sourceRootID := range entry.sourceRootIDs {
 			if sourceRootID == 0 {
 				continue
 			}
@@ -2962,6 +2982,32 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 			seen[sourceRootID] = struct{}{}
 			if total >= limit {
 				return total, true, nil
+			}
+			if sharedCollections != nil {
+				colKey := vacuumStreamedCollectionKey{
+					sourcePager:   snap.idx.pager,
+					descriptorKey: descKey,
+					rootIndex:     rootIndex,
+				}
+				estNew, anchorDestID, canPatch, patchErr := sharedCollections.estimateStreamedPatchCost(snap.idx.pager, colKey, sourceRootID, limit-total)
+				if patchErr != nil {
+					return 0, false, patchErr
+				}
+				if canPatch {
+					// Account for both newly COW-allocated pages and the bounded
+					// set of COW-replaced pages retired from anchorDestID; mark
+					// anchorDestID retained so countRetiredDAGPagesBounded does
+					// not walk the entire shared anchor tree.
+					estTotal := estNew * 2
+					if estTotal > limit-total {
+						return total, true, nil
+					}
+					total += estTotal
+					if retainedDAGDests != nil && anchorDestID != 0 {
+						retainedDAGDests[anchorDestID] = struct{}{}
+					}
+					continue
+				}
 			}
 			n, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(snap.idx.pager, sourceRootID, limit-total, sharedCollections, retainedDAGDests)
 			if err != nil {
@@ -3239,6 +3285,7 @@ type vacuumInternalTreeLevelBuilder struct {
 	builder      *node.Builder
 	startKey     []byte
 	firstChildID uint64
+	children     []uint64
 	flushedCount int
 }
 
@@ -3250,6 +3297,7 @@ type vacuumInternalTreeBuilder struct {
 	internalBaseDelta         bool
 	internalPrefixCompression bool
 	internalCompactChildRefs  bool
+	onWrite                   func(pid uint64, children []uint64)
 	levels                    []*vacuumInternalTreeLevelBuilder
 	children                  int
 }
@@ -3279,33 +3327,30 @@ func newVacuumInternalTreeBuilderWithOptions(p *pager.Pager, alloc interface {
 	return b, nil
 }
 
-func (b *vacuumInternalTreeBuilder) newNodeBuilder() (*node.Builder, error) {
+func (b *vacuumInternalTreeBuilder) releaseScratch() {
+	for _, lb := range b.levels {
+		if lb != nil && lb.builder != nil {
+			lb.builder.ReleaseScratch()
+			lb.builder = nil
+		}
+	}
+}
+
+func (b *vacuumInternalTreeBuilder) newNodeBuilder() *node.Builder {
 	buf := make([]byte, page.PageSize)
-	var nb *node.Builder
 	if b.internalPrefixCompression || b.internalBaseDelta {
-		nb = node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+		return node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
 			InternalBaseDelta:         b.internalBaseDelta && !b.internalPrefixCompression,
 			InternalPrefixCompression: b.internalPrefixCompression,
 			InternalCompactChildRefs:  b.internalCompactChildRefs,
 		})
-	} else {
-		nb = node.NewBuilder(buf, page.PageTypeInternal)
 	}
-	pid, err := b.alloc.Alloc(0)
-	if err != nil {
-		return nil, err
-	}
-	nb.SetPageID(pid)
-	return nb, nil
+	return node.NewBuilder(buf, page.PageTypeInternal)
 }
 
 func (b *vacuumInternalTreeBuilder) ensureLevel(lvl int) error {
 	for len(b.levels) <= lvl {
-		nb, err := b.newNodeBuilder()
-		if err != nil {
-			return err
-		}
-		b.levels = append(b.levels, &vacuumInternalTreeLevelBuilder{builder: nb})
+		b.levels = append(b.levels, &vacuumInternalTreeLevelBuilder{builder: b.newNodeBuilder()})
 	}
 	return nil
 }
@@ -3335,11 +3380,11 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 			// ("", 4056B) fits together and converges; only replace the
 			// compressed singleton if both entries actually fit.
 			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			fb.SetPageID(parent.builder.PageID())
 			if fbErr := fb.AddInternalChild(parent.startKey, parent.firstChildID); fbErr == nil {
 				if fbErr = fb.AddInternalChild(key, childID); fbErr == nil {
 					parent.builder.ReleaseScratch()
 					parent.builder = fb
+					parent.children = append(parent.children, childID)
 					return nil
 				} else if !errors.Is(fbErr, node.ErrNodeFull) {
 					fb.ReleaseScratch()
@@ -3368,13 +3413,13 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 			err = parent.builder.AddInternalChild(key, childID)
 		}
 		if err == node.ErrNodeFull && parent.builder.Count() == 0 && b.internalPrefixCompression {
-			pid := parent.builder.PageID()
 			parent.builder.ReleaseScratch()
-			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			fb.SetPageID(pid)
-			parent.builder = fb
+			parent.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
 			err = parent.builder.AddInternalChild(key, childID)
 		}
+	}
+	if err == nil {
+		parent.children = append(parent.children, childID)
 	}
 	return err
 }
@@ -3384,10 +3429,17 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 	if lb.builder.Count() == 0 {
 		return nil
 	}
+	childID, err := b.alloc.Alloc(0)
+	if err != nil {
+		return err
+	}
+	lb.builder.SetPageID(childID)
 	n := lb.builder.Finish()
-	childID := lb.builder.PageID()
 	if err := b.p.Write(childID, n.Data()); err != nil {
 		return err
+	}
+	if b.onWrite != nil {
+		b.onWrite(childID, lb.children)
 	}
 
 	key := lb.startKey
@@ -3398,13 +3450,10 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 		return err
 	}
 
-	nb, err := b.newNodeBuilder()
-	if err != nil {
-		return err
-	}
-	lb.builder = nb
+	lb.builder = b.newNodeBuilder()
 	lb.startKey = nil
 	lb.firstChildID = 0
+	lb.children = nil
 	lb.flushedCount++
 	return nil
 }
@@ -3427,11 +3476,8 @@ func (b *vacuumInternalTreeBuilder) append(key []byte, childRef page.ChildRef) e
 			err = lb.builder.AddInternalChildRef(key, childRef)
 		}
 		if err == node.ErrNodeFull && lb.builder.Count() == 0 && b.internalPrefixCompression {
-			pid := lb.builder.PageID()
 			lb.builder.ReleaseScratch()
-			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			fb.SetPageID(pid)
-			lb.builder = fb
+			lb.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
 			err = lb.builder.AddInternalChildRef(key, childRef)
 		}
 	}
@@ -3443,24 +3489,40 @@ func (b *vacuumInternalTreeBuilder) append(key []byte, childRef page.ChildRef) e
 }
 
 func (b *vacuumInternalTreeBuilder) finish() (uint64, error) {
+	defer b.releaseScratch()
 	if b.children == 0 {
 		return 0, errors.New("vacuum: missing children")
 	}
 
 	currID := uint64(0)
-	var root *node.Node
 	for i := 0; i < len(b.levels); i++ {
 		lb := b.levels[i]
-		if lb.builder.Count() == 0 {
+		if lb.builder == nil || lb.builder.Count() == 0 {
+			if lb.builder != nil {
+				lb.builder.ReleaseScratch()
+				lb.builder = nil
+			}
 			continue
 		}
+		if i == len(b.levels)-1 && len(b.levels) > 1 && lb.builder.Count() == 1 && lb.firstChildID != 0 {
+			lb.builder.ReleaseScratch()
+			lb.builder = nil
+			return lb.firstChildID, nil
+		}
+		childID, err := b.alloc.Alloc(0)
+		if err != nil {
+			return 0, err
+		}
+		lb.builder.SetPageID(childID)
 		n := lb.builder.Finish()
-		childID := lb.builder.PageID()
+		lb.builder = nil
 		if err := b.p.Write(childID, n.Data()); err != nil {
 			return 0, err
 		}
+		if b.onWrite != nil {
+			b.onWrite(childID, lb.children)
+		}
 		currID = childID
-		root = n
 
 		if i < len(b.levels)-1 {
 			key := lb.startKey
@@ -3474,13 +3536,6 @@ func (b *vacuumInternalTreeBuilder) finish() (uint64, error) {
 	}
 	if currID == 0 {
 		return 0, errors.New("vacuum: missing children")
-	}
-
-	if len(b.levels) > 1 && root != nil && root.Count() == 1 {
-		childRef, err := root.GetInternalChildRef(0)
-		if err == nil && childRef.Kind == page.ChildRefPage {
-			return childRef.Page, nil
-		}
 	}
 
 	return currID, nil
@@ -3498,14 +3553,22 @@ func vacuumBuildInternalTreeFromLeafRefsWithObserver(src *pager.Pager, rootID ui
 	return vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src, rootID, dst, alloc, internalBaseDelta, false, false, visitSourcePage)
 }
 
-func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager, rootID uint64, dst *pager.Pager, alloc interface {
-	Alloc(hint uint64) (uint64, error)
-}, internalBaseDelta, internalPrefixCompression, internalCompactChildRefs bool, visitSourcePage func(uint64)) (uint64, error) {
+func vacuumBuildInternalTreeFromLeafRefsCore(
+	src *pager.Pager,
+	rootID uint64,
+	dst *pager.Pager,
+	alloc interface {
+		Alloc(hint uint64) (uint64, error)
+	},
+	internalBaseDelta, internalPrefixCompression, internalCompactChildRefs bool,
+	visitSourcePage func(uint64),
+	onWrite func(pid uint64, children []uint64),
+) (destRootID uint64, outBaseDelta, outPrefixComp, outCompactCR bool, err error) {
 	if src == nil {
-		return 0, errors.New("vacuum: missing pager")
+		return 0, false, false, false, errors.New("vacuum: missing pager")
 	}
 	if rootID == 0 {
-		return 0, errors.New("vacuum: missing root id")
+		return 0, false, false, false, errors.New("vacuum: missing root id")
 	}
 	prefixComp := internalPrefixCompression
 	compactCR := internalCompactChildRefs
@@ -3552,10 +3615,11 @@ func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager,
 	effectiveBaseDelta := internalBaseDelta && !prefixComp
 	builder, err := newVacuumInternalTreeBuilderWithOptions(dst, alloc, effectiveBaseDelta, prefixComp, compactCR)
 	if err != nil {
-		return 0, err
+		return 0, false, false, false, err
 	}
-	var walk func(uint64) error
-	walk = func(id uint64) error {
+	builder.onWrite = onWrite
+	var walk func(uint64, []byte) error
+	walk = func(id uint64, inheritedKey []byte) error {
 		if visitSourcePage != nil {
 			visitSourcePage(id)
 		}
@@ -3572,13 +3636,21 @@ func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager,
 				if err != nil {
 					return err
 				}
+				entryKey := keyView
+				if i == 0 && len(inheritedKey) > 0 {
+					entryKey = inheritedKey
+				}
 				switch childRef.Kind {
 				case page.ChildRefLeafLog:
-					if err := builder.append(keyView, childRef); err != nil {
+					if err := builder.append(entryKey, childRef); err != nil {
 						return err
 					}
 				case page.ChildRefPage:
-					if err := walk(childRef.Page); err != nil {
+					var childInherited []byte
+					if len(entryKey) > 0 {
+						childInherited = append([]byte(nil), entryKey...)
+					}
+					if err := walk(childRef.Page, childInherited); err != nil {
 						return err
 					}
 				default:
@@ -3586,16 +3658,41 @@ func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager,
 				}
 			}
 			return nil
-		case page.PageTypeLeaf:
-			return fmt.Errorf("vacuum: unexpected pager-backed leaf page %d while collecting leafrefs", id)
+		case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
+			return errVacuumSubtreeNotAllLeafRefs
 		default:
 			return fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
 		}
 	}
-	if err := walk(rootID); err != nil {
-		return 0, err
+	if err := walk(rootID, nil); err != nil {
+		builder.releaseScratch()
+		return 0, false, false, false, err
 	}
-	return builder.finish()
+	destRootID, err = builder.finish()
+	if err != nil {
+		return 0, false, false, false, err
+	}
+	return destRootID, effectiveBaseDelta, prefixComp, compactCR, nil
+}
+
+func vacuumBuildInternalTreeFromLeafRefsWithOptionsAndObserver(src *pager.Pager, rootID uint64, dst *pager.Pager, alloc interface {
+	Alloc(hint uint64) (uint64, error)
+}, internalBaseDelta, internalPrefixCompression, internalCompactChildRefs bool, visitSourcePage func(uint64)) (uint64, error) {
+	destRootID, _, _, _, err := vacuumBuildInternalTreeFromLeafRefsCore(
+		src,
+		rootID,
+		dst,
+		alloc,
+		internalBaseDelta,
+		internalPrefixCompression,
+		internalCompactChildRefs,
+		visitSourcePage,
+		nil,
+	)
+	if errors.Is(err, errVacuumSubtreeNotAllLeafRefs) {
+		return 0, fmt.Errorf("vacuum: unexpected non-internal page while collecting leafrefs from root %d", rootID)
+	}
+	return destRootID, err
 }
 
 func vacuumTreeAllLeafRefsIfComplete(p *pager.Pager, rootID uint64) (bool, error) {

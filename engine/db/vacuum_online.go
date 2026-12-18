@@ -2880,7 +2880,7 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 			return true, nil
 		}
 		if shared != nil && colKey != nil {
-			estNew, _, canPatch, patchErr := shared.estimateStreamedPatchCost(p, *colKey, rootID, limit-total)
+			estNew, _, _, canPatch, patchErr := shared.estimateStreamedPatchCost(p, *colKey, rootID, limit-total)
 			if patchErr != nil {
 				return false, patchErr
 			}
@@ -2989,7 +2989,7 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 					descriptorKey: descKey,
 					rootIndex:     rootIndex,
 				}
-				estNew, anchorDestID, canPatch, patchErr := sharedCollections.estimateStreamedPatchCost(snap.idx.pager, colKey, sourceRootID, limit-total)
+				estNew, estRetired, anchorDestID, canPatch, patchErr := sharedCollections.estimateStreamedPatchCost(snap.idx.pager, colKey, sourceRootID, limit-total)
 				if patchErr != nil {
 					return 0, false, patchErr
 				}
@@ -2998,11 +2998,10 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 					// set of COW-replaced pages retired from anchorDestID; mark
 					// anchorDestID retained so countRetiredDAGPagesBounded does
 					// not walk the entire shared anchor tree.
-					estTotal := estNew * 2
-					if estTotal > limit-total {
+					if estNew > limit-total || estRetired > limit-total-estNew {
 						return total, true, nil
 					}
-					total += estTotal
+					total += estNew + estRetired
 					if retainedDAGDests != nil && anchorDestID != 0 {
 						retainedDAGDests[anchorDestID] = struct{}{}
 					}
@@ -3573,18 +3572,25 @@ func vacuumBuildInternalTreeFromLeafRefsCore(
 	prefixComp := internalPrefixCompression
 	compactCR := internalCompactChildRefs
 	if !(prefixComp && compactCR) {
-		var detectFlags func(uint64)
-		detectFlags = func(id uint64) {
+		detectInProgress := make(map[uint64]struct{}, 8)
+		var detectFlags func(uint64) error
+		detectFlags = func(id uint64) error {
 			if prefixComp && compactCR {
-				return
+				return nil
 			}
+			if _, active := detectInProgress[id]; active {
+				return fmt.Errorf("vacuum: cycle detected at page %d", id)
+			}
+			detectInProgress[id] = struct{}{}
+			defer delete(detectInProgress, id)
+
 			data, rerr := src.Get(id)
 			if rerr != nil {
-				return
+				return nil
 			}
 			rn := node.NewNode(data)
 			if rn.Type() != page.PageTypeInternal {
-				return
+				return nil
 			}
 			if rn.InternalPrefixCompressedEnabled() {
 				prefixComp = true
@@ -3593,23 +3599,28 @@ func vacuumBuildInternalTreeFromLeafRefsCore(
 				compactCR = true
 			}
 			if (prefixComp && compactCR) || rn.InternalLeafLogRefsEnabled() {
-				return
+				return nil
 			}
 			cnt := rn.Count()
 			for i := uint16(0); i < cnt; i++ {
 				_, childRef, cerr := rn.GetInternalEntryRefView(i)
 				if cerr != nil {
-					return
+					return nil
 				}
 				if childRef.Kind == page.ChildRefPage {
-					detectFlags(childRef.Page)
+					if err := detectFlags(childRef.Page); err != nil {
+						return err
+					}
 					if prefixComp && compactCR {
-						return
+						return nil
 					}
 				}
 			}
+			return nil
 		}
-		detectFlags(rootID)
+		if err := detectFlags(rootID); err != nil {
+			return 0, false, false, false, err
+		}
 	}
 	compactCR = compactCR && prefixComp
 	effectiveBaseDelta := internalBaseDelta && !prefixComp
@@ -3618,8 +3629,15 @@ func vacuumBuildInternalTreeFromLeafRefsCore(
 		return 0, false, false, false, err
 	}
 	builder.onWrite = onWrite
+	walkInProgress := make(map[uint64]struct{}, 8)
 	var walk func(uint64, []byte) error
 	walk = func(id uint64, inheritedKey []byte) error {
+		if _, active := walkInProgress[id]; active {
+			return fmt.Errorf("vacuum: cycle detected at page %d", id)
+		}
+		walkInProgress[id] = struct{}{}
+		defer delete(walkInProgress, id)
+
 		if visitSourcePage != nil {
 			visitSourcePage(id)
 		}

@@ -2689,3 +2689,281 @@ func TestVacuumIndexOnlineStreamedRebuildLargeDiffFallbackZeroLeaks(t *testing.T
 		t.Fatalf("allocator mismatch after large-diff fallback release: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
 	}
 }
+
+func TestVacuumStreamedAnchorAdvanceInvalidatesOldSourceMapping(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	writeSingleH1 := func(pid uint64, fileID uint32) {
+		buf, err := srcPager.GetForWrite(pid)
+		if err != nil {
+			t.Fatalf("GetForWrite(%d): %v", pid, err)
+		}
+		clear(buf)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(pid)
+		for i := 0; i < 4; i++ {
+			k := makeInternalRepackKey(i)
+			if i == 0 {
+				k = nil
+			}
+			if err := b.AddInternalChildRef(k, page.LeafLogChildRef(page.LeafLogPtr{FileID: fileID, Offset: uint64(i+1) * 4096})); err != nil {
+				t.Fatalf("add entry %d: %v", i, err)
+			}
+		}
+		b.Finish()
+	}
+
+	root1, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root2, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSingleH1(root1, 1)
+	writeSingleH1(root2, 1)
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: vacuumCollectionRootDescriptorPrefix + "equiv_rekey",
+		rootIndex:     0,
+	}
+
+	dest1, _, handled1, err := shared.acquireStreamedOrPatch(srcPager, colKey, root1, dstPager, buildOpts, nil, true)
+	if err != nil || !handled1 || dest1 == 0 {
+		t.Fatalf("acquire root1: dest=%d handled=%v err=%v", dest1, handled1, err)
+	}
+	// Advance anchor to equivalent root2 (same leaf-refs, different page ID).
+	dest2, newly2, handled2, err := shared.acquireStreamedOrPatch(srcPager, colKey, root2, dstPager, buildOpts, nil, true)
+	if err != nil || !handled2 || dest2 != dest1 || newly2 != 0 {
+		t.Fatalf("acquire equivalent root2: dest=%d want %d newly=%d handled=%v err=%v", dest2, dest1, newly2, handled2, err)
+	}
+	// Release redundant basis ref (simulating reconcileCollectionBasisEntries).
+	if _, err := shared.releaseDest(dest2); err != nil {
+		t.Fatalf("release redundant ref: %v", err)
+	}
+	// Old source root1 must no longer be cached in dagBySource.
+	if _, staleHit := shared.lookupDest(srcPager, root1); staleHit {
+		t.Fatalf("stale dagBySource mapping survived anchor advance for root1=%d", root1)
+	}
+
+	// Simulate page-ID reuse of root1 with completely different contents (FileID=9).
+	writeSingleH1(root1, 9)
+	destRecycled, _, handledRec, err := shared.acquireStreamedOrPatch(srcPager, colKey, root1, dstPager, buildOpts, nil, false)
+	if err != nil || !handledRec || destRecycled == 0 {
+		t.Fatalf("acquire recycled root1: dest=%d handled=%v err=%v", destRecycled, handledRec, err)
+	}
+	if destRecycled == dest1 {
+		t.Fatalf("recycled root1 erroneously returned stale dest1=%d", dest1)
+	}
+	gotRecycled := collectLeafRefsFromInternalRoot(t, dstPager, destRecycled)
+	wantRecycled0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 9, Offset: 4096})
+	if len(gotRecycled) != 4 || gotRecycled[0].ref != wantRecycled0 {
+		t.Fatalf("expected recycled root1 contents FileID=9, got %+v", gotRecycled)
+	}
+
+	if _, err := shared.releaseDest(dest1); err != nil {
+		t.Fatalf("release dest1: %v", err)
+	}
+	if _, err := shared.releaseDest(destRecycled); err != nil {
+		t.Fatalf("release destRecycled: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+func TestVacuumStreamedEstimateDoesNotUnderestimateGrowingSmallAnchor(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	allocSrc := func() uint64 {
+		pid, allocErr := srcPager.Alloc(1)
+		if allocErr != nil {
+			t.Fatal(allocErr)
+		}
+		return pid
+	}
+
+	// 1-page anchor with 2 leaves.
+	rootSmall := allocSrc()
+	buf, err := srcPager.GetForWrite(rootSmall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+	b.SetPageID(rootSmall)
+	if err := b.AddInternalChildRef(nil, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddInternalChildRef(makeInternalRepackKey(1), page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192})); err != nil {
+		t.Fatal(err)
+	}
+	b.Finish()
+
+	// Grown successor with 300 leaves across 30+ source pages.
+	grownLeaves := make([]internalRewriteEntry, 300)
+	for i := range grownLeaves {
+		grownLeaves[i] = internalRewriteEntry{
+			key: makeInternalRepackKey(i),
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 2, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	rootGrown, _ := buildSparseHeight3Tree(t, srcPager, allocSrc, grownLeaves, 10, 10, opts)
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: vacuumCollectionRootDescriptorPrefix + "growing_small",
+		rootIndex:     0,
+	}
+
+	destSmall, newlySmall, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, rootSmall, dstPager, buildOpts, nil, true)
+	if err != nil || !handled || newlySmall != 1 {
+		t.Fatalf("acquire rootSmall: dest=%d newly=%d handled=%v err=%v", destSmall, newlySmall, handled, err)
+	}
+
+	const tightLimit = uint64(10)
+	estNew, estRetired, _, canPatch, err := shared.estimateStreamedPatchCost(srcPager, colKey, rootGrown, tightLimit)
+	if err != nil {
+		t.Fatalf("estimateStreamedPatchCost: %v", err)
+	}
+	if canPatch && estNew <= tightLimit {
+		t.Fatalf("expected growing small anchor estimate to exceed tightLimit=%d (or reject patch), got estNew=%d estRetired=%d",
+			tightLimit, estNew, estRetired)
+	}
+	if _, err := shared.releaseDest(destSmall); err != nil {
+		t.Fatalf("release destSmall: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+func TestVacuumStreamedRebuildDetectsNonLeftmostCycle(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a malformed tree: valid leftmost leaf-log child (so
+	// leftmostLeafIsLeafLog passes) and a second child pointing back to root.
+	validLeafH1, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufLeaf, err := srcPager.GetForWrite(validLeafH1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bLeaf := node.NewBuilder(bufLeaf, page.PageTypeInternal)
+	bLeaf.SetPageID(validLeafH1)
+	if err := bLeaf.AddInternalChildRef(nil, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})); err != nil {
+		t.Fatal(err)
+	}
+	bLeaf.Finish()
+
+	cyclicRoot, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufRoot, err := srcPager.GetForWrite(cyclicRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRoot := node.NewBuilder(bufRoot, page.PageTypeInternal)
+	bRoot.SetPageID(cyclicRoot)
+	if err := bRoot.AddInternalChildRef(nil, page.PageChildRef(validLeafH1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bRoot.AddInternalChildRef(makeInternalRepackKey(10), page.PageChildRef(cyclicRoot)); err != nil {
+		t.Fatal(err)
+	}
+	bRoot.Finish()
+
+	for _, tc := range []struct {
+		name      string
+		buildOpts bulk.BuildOptions
+	}{
+		{name: "detectFlags_cycle", buildOpts: bulk.BuildOptions{InternalPrefixCompression: false, InternalCompactChildRefs: false}},
+		{name: "walk_cycle", buildOpts: bulk.BuildOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dstPager.Close() }()
+			if _, err := dstPager.Alloc(2); err != nil {
+				t.Fatal(err)
+			}
+			alloc := newTrackingVacuumCollectionAlloc(dstPager)
+			shared := newVacuumSharedCollectionRoots(alloc, nil, tc.buildOpts)
+			colKey := vacuumStreamedCollectionKey{
+				sourcePager:   srcPager,
+				descriptorKey: vacuumCollectionRootDescriptorPrefix + tc.name,
+				rootIndex:     0,
+			}
+			_, _, _, err = shared.acquireStreamedOrPatch(srcPager, colKey, cyclicRoot, dstPager, tc.buildOpts, nil, true)
+			if err == nil {
+				t.Fatalf("expected cycle detection error, got nil")
+			}
+			if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+				t.Fatalf("allocator mismatch after cycle error: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+			}
+		})
+	}
+}

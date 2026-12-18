@@ -1076,7 +1076,20 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			}
 			return didWork, err
 		}
-		if collection.hasPendingRootOverlays(ctx) {
+		hasOverlays, overlayCheckErr := collection.hasPendingRootOverlays(ctx)
+		if overlayCheckErr != nil {
+			if isClosedOnlyCollectionAutoMaintainError(overlayCheckErr) {
+				return didWork, nil
+			}
+			if isBenignCollectionAutoMaintainError(overlayCheckErr) {
+				if m.isClosing() {
+					return didWork, nil
+				}
+				continue
+			}
+			return didWork, overlayCheckErr
+		}
+		if hasOverlays {
 			overlayCtx, overlayCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
 			rootResult, err := collection.compactRootOverlays(overlayCtx)
 			if overlayCancel != nil {
@@ -1310,23 +1323,28 @@ func compactStoragePhaseUnsupported(phases []backenddb.CompactStoragePhaseStats,
 	return false
 }
 
-func (c *Collection) hasPendingRootOverlays(ctx context.Context) bool {
+func (c *Collection) hasPendingRootOverlays(ctx context.Context) (bool, error) {
 	if c == nil || c.db == nil {
-		return false
+		return false, nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
-		return false
+		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
 	catalog, err := c.catalogForSnapshot(snap)
-	if err != nil || catalog == nil {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return len(catalog.overlayRootNames()) > 0
+	if catalog == nil {
+		return false, errCollectionNotFound
+	}
+	return len(catalog.overlayRootNames()) > 0, nil
 }
 
 func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
@@ -2041,7 +2059,9 @@ func (m *CollectionManager) setAutoMaintainColumnAssetGCHint(name string) {
 }
 
 func (m *CollectionManager) setAutoMaintainColumnAssetGCHintIfIdle(name string) {
-	if m == nil || name == "" || m.autoMaintainColumnAssetGCNoProgress.Load() > 0 {
+	if m == nil || name == "" ||
+		m.autoMaintainColumnAssetGCNoProgress.Load() > 0 ||
+		m.autoMaintainColumnAssetGCRotationPending.Load() {
 		return
 	}
 	n := name
@@ -2178,6 +2198,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 	}
 	scanned := 0
 	finishBudgetYield := func() (int, int, bool, bool, *Collection, []*Collection, error) {
+		m.autoMaintainColumnAssetGCRotationPending.Store(true)
 		if deletedSegments > 0 {
 			m.autoMaintainColumnAssetGCNoProgress.Store(0)
 			return deletedSegments, attempted, true, false, fallbackCol, rewriteCols, nil
@@ -2311,6 +2332,7 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 			rewriteCols = append(rewriteCols, col)
 		}
 	}
+	m.autoMaintainColumnAssetGCRotationPending.Store(false)
 	if len(rewriteCols) == 0 || deletedSegments > 0 {
 		m.autoMaintainColumnAssetGCNoProgress.Store(0)
 	}

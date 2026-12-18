@@ -439,46 +439,47 @@ func persistIndexStateForDocumentFormat(format DocumentFormat) bool {
 }
 
 type CollectionManager struct {
-	nativeJSON                              *NativeJSONManager
-	initializationError                     error
-	legacyProducerRelease                   func()
-	managerCloseOnce                        sync.Once
-	managerCloseError                       error
-	db                                      *backenddb.DB
-	closeUnregister                         func()
-	storageMaintainUnregister               func()
-	autoMaintainTextCursor                  atomic.Uint64
-	autoMaintainColumnAssetPlanCursor       atomic.Uint64
-	autoMaintainColumnAssetGCCursor         atomic.Uint64
-	autoMaintainColumnAssetGCNoProgress     atomic.Uint64
-	autoMaintainColumnAssetGCHint           atomic.Pointer[string]
-	autoMaintainTimeoutMu                   sync.Mutex
-	autoMaintainPlanTimeoutStrikes          map[string]uint32
-	autoMaintainGCTimeoutStrikes            map[string]uint32
-	autoMaintainPlanCleanMu                 sync.Mutex
-	autoMaintainPlanCleanCommitSeq          uint64
-	autoMaintainPlanCleanColCount           int
-	autoMaintainPlanRotationEntries         map[string]autoMaintainPlanCollectionEntry
-	testAutoMaintainColumnAssetGCPassBudget atomic.Int64
-	testAutoMaintainRewriteLockTimeout      atomic.Int64
-	closing                                 atomic.Bool
-	updateBatchDetailedStats                atomic.Bool
-	vectorIndexConstructionDecisionObserver atomic.Bool
-	commandWALCoordinator                   *collectionCommandWALCoordinator
-	commandWALRawUnregister                 func()
-	backendHooksRegistered                  bool
-	bgCompactionMu                          sync.RWMutex
-	bgCompactionClosed                      atomic.Bool
-	testCommandWALRawDomainDrainHook        atomic.Pointer[func(*collectionWriteDomain)]
-	testCommandWALInsertStageMutationHook   atomic.Pointer[func(*collectionWriteDomain, bool)]
-	domainMu                                sync.RWMutex
-	domains                                 map[string]*collectionWriteDomain
-	collectionsMu                           sync.RWMutex
-	collections                             map[*Collection]struct{}
-	ttlMu                                   sync.Mutex
-	ttlStop                                 chan struct{}
-	ttlDone                                 chan struct{}
-	ttlRunning                              bool
+	nativeJSON                               *NativeJSONManager
+	initializationError                      error
+	legacyProducerRelease                    func()
+	managerCloseOnce                         sync.Once
+	managerCloseError                        error
+	db                                       *backenddb.DB
+	closeUnregister                          func()
+	storageMaintainUnregister                func()
+	autoMaintainTextCursor                   atomic.Uint64
+	autoMaintainColumnAssetPlanCursor        atomic.Uint64
+	autoMaintainColumnAssetGCCursor          atomic.Uint64
+	autoMaintainColumnAssetGCNoProgress      atomic.Uint64
+	autoMaintainColumnAssetGCRotationPending atomic.Bool
+	autoMaintainColumnAssetGCHint            atomic.Pointer[string]
+	autoMaintainTimeoutMu                    sync.Mutex
+	autoMaintainPlanTimeoutStrikes           map[string]uint32
+	autoMaintainGCTimeoutStrikes             map[string]uint32
+	autoMaintainPlanCleanMu                  sync.Mutex
+	autoMaintainPlanCleanCommitSeq           uint64
+	autoMaintainPlanCleanColCount            int
+	autoMaintainPlanRotationEntries          map[string]autoMaintainPlanCollectionEntry
+	testAutoMaintainColumnAssetGCPassBudget  atomic.Int64
+	testAutoMaintainRewriteLockTimeout       atomic.Int64
+	closing                                  atomic.Bool
+	updateBatchDetailedStats                 atomic.Bool
+	vectorIndexConstructionDecisionObserver  atomic.Bool
+	commandWALCoordinator                    *collectionCommandWALCoordinator
+	commandWALRawUnregister                  func()
+	backendHooksRegistered                   bool
+	bgCompactionMu                           sync.RWMutex
+	bgCompactionClosed                       atomic.Bool
+	testCommandWALRawDomainDrainHook         atomic.Pointer[func(*collectionWriteDomain)]
+	testCommandWALInsertStageMutationHook    atomic.Pointer[func(*collectionWriteDomain, bool)]
+	domainMu                                 sync.RWMutex
+	domains                                  map[string]*collectionWriteDomain
+	collectionsMu                            sync.RWMutex
+	collections                              map[*Collection]struct{}
+	ttlMu                                    sync.Mutex
+	ttlStop                                  chan struct{}
+	ttlDone                                  chan struct{}
+	ttlRunning                               bool
 
 	txnCommitMu      sync.Mutex
 	txnSeq           atomic.Uint64

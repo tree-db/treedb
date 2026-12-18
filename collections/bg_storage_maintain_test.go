@@ -4311,3 +4311,109 @@ func TestBgStorageMaintain_PartialScanContendedRewritesConvergeToBackoff(t *test
 		t.Fatalf("pass 2 expected (false, nil) for normal backoff after full partial-scan contended rotation, got (%v, %v)", acted2, err2)
 	}
 }
+
+func TestBgStorageMaintain_RecurringFirstCollectionDebtDoesNotStarveLaterCollection(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	colA := createBgMaintainColumnAssetCollection(t, mgr, "aa_recurring")
+	colB := createBgMaintainColumnAssetCollection(t, mgr, "zz_persistent")
+	seedReclaimableColumnAssetSegments(t, colA)
+	seedReclaimableColumnAssetSegments(t, colB)
+
+	// Force 1-collection-per-pass GC budget. Pass 1 plans and reclaims colA
+	// (yielding on pass budget with rotationPending=true and cursor advanced
+	// to colB).
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1)
+	plan1, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("pass 1 plan: %v", err)
+	}
+	if !plan1.StructuralDebt {
+		t.Fatalf("pass 1 expected StructuralDebt=true, got %+v", plan1)
+	}
+	acted1, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("pass 1 run: %v", err)
+	}
+	if !acted1 {
+		t.Fatal("pass 1 expected acted=true reclaiming aa_recurring")
+	}
+	dryA1, err := colA.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("pass 1 colA dry-run: %v", err)
+	}
+	if dryA1.SegmentsEligible != 0 {
+		t.Fatalf("pass 1 expected aa_recurring reclaimed, remaining=%d", dryA1.SegmentsEligible)
+	}
+
+	// Re-seed fresh reclaimable debt on aa_recurring before Pass 2 using fresh
+	// doc IDs. Even when a full planning pass runs before execution, it must
+	// NOT override the pending GC rotation cursor back to aa_recurring and
+	// starve zz_persistent.
+	for batchIdx := 0; batchIdx < 3; batchIdx++ {
+		ids := make([][]byte, 8)
+		docs := make([][]byte, 8)
+		for i := range ids {
+			idx := batchIdx*8 + i
+			ids[i] = []byte(fmt.Sprintf("reseed-%03d", idx))
+			raw, mErr := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(idx + 101),
+				"body": fmt.Sprintf("reseed-%03d", idx),
+			})
+			if mErr != nil {
+				t.Fatalf("marshal reseed %d: %v", idx, mErr)
+			}
+			docs[i] = raw
+		}
+		if _, err := colA.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch reseed %d: %v", batchIdx, err)
+		}
+	}
+	if _, err := colA.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{MergeInsertOnlyParts: true}); err != nil {
+		t.Fatalf("ColumnStoreCompact reseed: %v", err)
+	}
+	if err := colA.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback reseed: %v", err)
+	}
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(0) // allow full planning pass
+	plan2, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("pass 2 plan: %v", err)
+	}
+	if !plan2.StructuralDebt {
+		t.Fatalf("pass 2 expected StructuralDebt=true, got %+v", plan2)
+	}
+
+	mgr.testAutoMaintainColumnAssetGCPassBudget.Store(-1) // 1-collection GC execution budget
+	acted2, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("pass 2 run: %v", err)
+	}
+	if !acted2 {
+		t.Fatal("pass 2 expected acted=true reclaiming zz_persistent")
+	}
+	dryB2, err := colB.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("pass 2 colB dry-run: %v", err)
+	}
+	if dryB2.SegmentsEligible != 0 {
+		t.Fatalf("expected zz_persistent to be reclaimed on pass 2 instead of starved by recurring aa_recurring debt; remaining=%d", dryB2.SegmentsEligible)
+	}
+}

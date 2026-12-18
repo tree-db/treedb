@@ -14,6 +14,35 @@ permissions:
   contents: read
 
 jobs:
+  remote-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify native and Chromium remote reads on the same export
+        run: |
+          umask 0022
+          npm install --prefix examples/remote_snapshot --no-save --no-package-lock --ignore-scripts playwright@1.66.1
+          examples/remote_snapshot/node_modules/.bin/playwright install --with-deps chromium
+          export SNAPSHOT_DIST="$RUNNER_TEMP/remote-snapshot"
+          sh examples/remote_snapshot/build.sh "$SNAPSHOT_DIST"
+          SNAPSHOT_FIXTURE="$SNAPSHOT_DIST/db" go test -v -count=1 ./readonly/remote ./internal/rangehttp ./internal/remotereader
+          node examples/remote_snapshot/test.mjs --browser chromium --fixture two-block --faults
+          for target in linux/amd64 js/wasm; do
+            GOOS=${target%/*} GOARCH=${target#*/} go list -deps ./readonly/remote > "$RUNNER_TEMP/deps"
+            if grep -E '^(treedb\.dev(/engine/(db|kv)|/objstore)?$|go\.mongodb\.org/)' "$RUNNER_TEMP/deps"; then
+              exit 1
+            fi
+          done
+
   vet-guards-and-wasm:
     runs-on: ubuntu-latest
     timeout-minutes: 20

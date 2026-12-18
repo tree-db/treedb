@@ -402,7 +402,8 @@ func parseContentRange(header string) (start, end, total int64, err error) {
 // multi-client NFS or network mounts where kernel locks are local to a single
 // host.
 type FSBackend struct {
-	Root string
+	publicFiles bool // Only for explicitly public static exports.
+	Root        string
 
 	mu        sync.Mutex
 	etagCache map[string]fsETagCacheEntry
@@ -611,7 +612,7 @@ func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.File
 	return etag, nil
 }
 
-func writeTempFileBytes(dir string, data []byte) (string, string, error) {
+func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
@@ -629,6 +630,12 @@ func writeTempFileBytes(dir string, data []byte) (string, string, error) {
 	sum := sha256.Sum256(data)
 	if len(data) > 0 {
 		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			return "", "", err
+		}
+	}
+	if b.publicFiles {
+		if err := tmp.Chmod(0644); err != nil {
 			_ = tmp.Close()
 			return "", "", err
 		}
@@ -655,7 +662,7 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 	if err != nil {
 		return err
 	}
-	tmpPath, etag, err := writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return err
 	}

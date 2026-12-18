@@ -18,6 +18,18 @@ import (
 // external mutations in the destination throughout the export. Older versions
 // are retained. Serve manifest.json with revalidation and never cache errors.
 func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest, error) {
+	return ExportStaticWithOptions(ctx, source, output, StaticOptions{})
+}
+
+// StaticOptions controls deployment of exported files.
+type StaticOptions struct {
+	// PublicFiles opts into mode 0644 on newly published files. The caller
+	// manages directory traversal and permissions on any preexisting files.
+	PublicFiles bool
+}
+
+// ExportStaticWithOptions is ExportStatic with explicit serving permissions.
+func ExportStaticWithOptions(ctx context.Context, source, output string, opts StaticOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -106,6 +118,7 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 	if err != nil {
 		return nil, err
 	}
+	fs.publicFiles = opts.PublicFiles
 	_, etag, err := fs.GetWithETag(ctx, DefaultManifestFileName)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
@@ -123,6 +136,15 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 		return nil, err
 	}
 	verify := func(key, digest string, n int64) error {
+		if opts.PublicFiles {
+			info, err := os.Stat(filepath.Join(dst, filepath.FromSlash(key)))
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm()&0044 != 0044 {
+				return fmt.Errorf("existing object %q is private, use a fresh public directory", key)
+			}
+		}
 		meta, err := verifier.Stat(ctx, key)
 		if err != nil {
 			return err

@@ -44,7 +44,10 @@ func TestStaticGenerations(t *testing.T) {
 			}
 		}
 	}
-	a, err := objstore.ExportStatic(ctx, src, dst)
+	publish := func() (*objstore.SnapshotManifest, error) {
+		return objstore.ExportStaticWithOptions(ctx, src, dst, objstore.StaticOptions{PublicFiles: true})
+	}
+	a, err := publish()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +69,7 @@ func TestStaticGenerations(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dst, segment), bad, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := objstore.ExportStatic(ctx, src, dst); err == nil {
+	if _, err := publish(); err == nil {
 		t.Fatal("accepted corrupt reuse")
 	}
 	if !bytes.Equal(pointer, read("manifest.json")) {
@@ -76,9 +79,15 @@ func TestStaticGenerations(t *testing.T) {
 		t.Fatal(err)
 	}
 	write('b')
-	b, err := objstore.ExportStatic(ctx, src, dst)
+	b, err := publish()
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, key := range []string{"manifest.json", "snapshots/" + b.SnapshotID + "/manifest.json", b.MetaFile, segment} {
+		info, err := os.Stat(filepath.Join(dst, key))
+		if err != nil || info.Mode().Perm()&0044 != 0044 {
+			t.Fatalf("private %q: %v %v", key, info, err)
+		}
 	}
 	var current objstore.SnapshotManifest
 	if err := json.Unmarshal(read("manifest.json"), &current); err != nil {

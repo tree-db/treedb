@@ -15,7 +15,7 @@ test("a versioned missing segment is never cached", async (t) => {
 
 const sha = "ab".repeat(32);
 const object = "/objects/ab/" + sha + "/1.log";
-const mutable = "public, max-age=0, must-revalidate";
+const mutable = "public, max-age=0, must-revalidate, no-transform";
 const immutable = "public, max-age=31536000, immutable, no-transform";
 
 test("only successful canonical objects under the configured mount are immutable", async (t) => {
@@ -100,7 +100,7 @@ test("forwards exact closed, open-ended and suffix ranges with identity encoding
   }));
   const matrix = [
     [object, "bytes=2-3", "bytes 2-3/4", immutable],
-    ["/release/segments/1.log?v=2", "bytes=2-", "bytes 2-3/4", mutable + ", no-transform"],
+    ["/release/segments/1.log?v=2", "bytes=2-", "bytes 2-3/4", mutable],
     [object, "bytes=-2", "bytes 2-3/4", immutable],
     [object, "bytes=2-99", "bytes 2-3/4", immutable],
   ];

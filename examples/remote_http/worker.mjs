@@ -4,7 +4,7 @@ const representationHeaders = [
   "Accept-Ranges", "Content-Encoding", "Content-Length", "Content-Range",
   "Content-Type", "ETag", "Last-Modified", "Vary",
 ];
-const mutable = "public, max-age=0, must-revalidate";
+const mutable = "public, max-age=0, must-revalidate, no-transform";
 const immutable = "public, max-age=31536000, immutable, no-transform";
 
 function localResponse(message, status, headers) {
@@ -105,7 +105,7 @@ export default {
       if (name !== "Range" && request.headers.has(name)) headers.set(name, request.headers.get(name));
     }
     if (range) headers.set("Range", requestedRange);
-    if (range || addressed) headers.set("Accept-Encoding", "identity");
+    headers.set("Accept-Encoding", "identity");
 
     let upstream;
     try {
@@ -129,7 +129,8 @@ export default {
       return rejectUpstream(upstream, "Invalid origin Content-Range");
     }
     if (status === 200 && range) return rejectUpstream(upstream, "Origin ignored the byte range");
-    if ([200, 206].includes(status) && (range || addressed) && encoding && encoding.toLowerCase() !== "identity") {
+    const sendsRepresentation = status === 200 || status === 206;
+    if (sendsRepresentation && encoding && encoding.toLowerCase() !== "identity") {
       return rejectUpstream(upstream, "Origin supplied a non-identity encoding");
     }
 
@@ -141,10 +142,8 @@ export default {
     out.set("Access-Control-Allow-Origin", "*");
     out.set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, ETag");
     let policy = "no-store";
-    if (status === 200 || status === 206 || status === 304) {
-      const success = status !== 304;
-      policy = success && addressed && !incoming.search ? immutable : mutable;
-      if (status === 206 && policy === mutable) policy += ", no-transform";
+    if (sendsRepresentation || status === 304) {
+      policy = sendsRepresentation && addressed && !incoming.search ? immutable : mutable;
     }
     out.set("Cache-Control", policy);
     return new Response(upstream.body, { status, headers: out });

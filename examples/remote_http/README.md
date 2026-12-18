@@ -39,8 +39,8 @@ credentials. Requests to a different public path return `404`.
 | Resource and response | Cache behavior |
 | --- | --- |
 | `200` or valid `206` for `objects/<sha-prefix>/<sha256>/<basename>` relative to the mount, with a matching lowercase SHA-256 prefix and an empty query | `public, max-age=31536000, immutable, no-transform` |
-| Successful manifest, archive, legacy segment, or object with a query string | `public, max-age=0, must-revalidate` |
-| `304` revalidation | `public, max-age=0, must-revalidate` |
+| Successful manifest, archive, legacy segment, or object with a query string | `public, max-age=0, must-revalidate, no-transform` |
+| `304` revalidation | `public, max-age=0, must-revalidate, no-transform` |
 | Errors, including `404`, `416`, origin failures, and rejected proxy responses | `no-store` |
 
 The publisher must preserve bytes at every content-addressed key. The Worker
@@ -52,13 +52,15 @@ origin fetch uses `cache: "no-store"` for each request it handles.
 [Cloudflare Fetch options](https://developers.cloudflare.com/workers/runtime-apis/fetch/)
 and [Cache-Control behavior](https://developers.cloudflare.com/cache/concepts/cache-control/).
 
+The Worker requests identity encoding for GET and HEAD so the object length and
+validators describe the same bytes across full and range requests. Successful
+responses carry `no-transform` to preserve that representation downstream.
+
 A GET can request a single bounded, open-ended, or suffix byte range. The
-Worker requests identity encoding, validates the returned `Content-Range` and
-any supplied `Content-Length`, and streams a valid `206` with
-`no-transform`. An encoded, malformed, or ignored range response becomes
-`502`; the Worker cancels the origin stream without reading its body. An
-upstream `416` keeps its `Content-Range`, when provided. HEAD returns
-representation headers and no response body.
+Worker validates `Content-Range` and any supplied `Content-Length` before
+streaming a `206`. An encoded success or a malformed or ignored range becomes
+`502`. The Worker cancels the origin stream without reading its body. An
+upstream `416` keeps its `Content-Range`, when provided.
 
 Cross-origin GET and HEAD requests use anonymous CORS with
 `Access-Control-Allow-Origin: *`. OPTIONS preflights allow `Range` and the

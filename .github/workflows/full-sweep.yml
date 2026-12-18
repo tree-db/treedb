@@ -1,0 +1,96 @@
+name: Native full sweep
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Optional release request JSON for this exact revision
+        type: string
+        required: false
+permissions:
+  contents: read
+env:
+  GOWORK: 'off'
+jobs:
+  native:
+    name: native-${{ matrix.platform }}-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        platform: [linux, windows, macos]
+        shard: [0, 1, 2, 3]
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: windows
+            runner: windows-latest
+          - platform: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python .github/release/b/sweep.py ${{ matrix.platform }} --shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ matrix.platform }}-${{ matrix.shard }}
+          path: |
+            part-*.json
+            part-*.log
+          if-no-files-found: error
+          retention-days: 14
+  coverage:
+    name: full-sweep-${{ matrix.platform }}
+    needs: native
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: windows
+            runner: windows-latest
+          - platform: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s .github/release/b
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-${{ matrix.platform }}-*
+          merge-multiple: true
+          path: parts
+      - run: python .github/release/b/sweep.py ${{ matrix.platform }}
+      - name: Bind release request
+        if: inputs.request != ''
+        shell: bash
+        env:
+          REQUEST: ${{ inputs.request }}
+          SLOT: full-sweep-${{ matrix.platform }}
+        run: |
+          printf '%s' "$REQUEST" > request.json
+          python .github/release/a/contract.py receipt --request request.json --slot "$SLOT" \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')" --artifact out/evidence.json --out out/receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-sweep-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error

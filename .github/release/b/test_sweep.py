@@ -1,0 +1,45 @@
+import unittest
+
+from sweep import ROLLUPS, split, validate
+
+
+class Sweep(unittest.TestCase):
+    def setUp(self):
+        self.names = [
+            "treedb.dev",
+            "treedb.dev/engine/caching",
+            "treedb.dev/collections",
+        ]
+        self.parts = [
+            {
+                "packages": {p: 2 for p in part},
+                "passed": list(ROLLUPS) if self.names[-1] in part else [],
+            }
+            for part in split(self.names, 2)
+        ]
+
+    def test_missing(self):
+        self.parts[1]["packages"].pop(self.names[1])
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts, "windows")
+
+    def test_duplicate(self):
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts + self.parts, "linux")
+
+    def test_windows(self):
+        validate(self.names, self.parts, "windows")
+        for part in self.parts:
+            part["passed"] = []
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts, "windows")
+
+    def test_no_root(self):
+        with self.assertRaises(ValueError):
+            split(self.names[1:], 2)
+
+    def test_empty(self):
+        for part in self.parts:
+            part["packages"] = dict.fromkeys(part["packages"], 0)
+        with self.assertRaises(ValueError):
+            validate(self.names, self.parts, "linux")

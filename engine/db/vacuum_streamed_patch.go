@@ -139,11 +139,12 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 		}
 	}
 	// Do not clamp estNewPages to anchor.destPageCount: a small anchor can grow
-	// into a much larger tree within the diff budget. For retirement, bound by
-	// both differing anchor pages and deleted/modified leaf-ref paths (clamped
-	// to anchor.destPageCount) so shrinking wide-separator anchors cannot
-	// underestimate retired DAG pages.
-	estNewPages = diffPagesB + putOps + 2
+	// into a much larger tree within the diff budget. Include both sides of the
+	// diff traversal (diffPagesA + diffPagesB) plus put/split work so deletion-
+	// heavy older-slot patches cannot bypass vacuumEstimateFencedRootPages. For
+	// retirement, bound by both differing anchor pages and deleted/modified
+	// leaf-ref paths (clamped to anchor.destPageCount).
+	estNewPages = diffPagesA + diffPagesB + putOps + 2
 	estRetiredPages = diffPagesA
 	if opBound := uint64(len(ops)) * 2; opBound > estRetiredPages {
 		estRetiredPages = opBound
@@ -217,12 +218,12 @@ func (s *vacuumSharedCollectionRoots) acquireStreamedOrPatch(
 			patchedRootID, newlyAlloc, patchErr := s.cowPatchInternalTree(newPager, anchor.destRootID, ops, patchOpts)
 			if patchErr == nil && patchedRootID != 0 {
 				rootNode := s.dagByDest[patchedRootID]
-				if rootNode != nil && !rootNode.hasSourceKey {
-					rootNode.sourceKey = key
-					rootNode.hasSourceKey = true
-					s.dagBySource[key] = rootNode
-				}
 				if updateAnchor && rootNode != nil {
+					if !rootNode.hasSourceKey {
+						rootNode.sourceKey = key
+						rootNode.hasSourceKey = true
+						s.dagBySource[key] = rootNode
+					}
 					s.streamedAnchors[colKey] = &vacuumStreamedCollectionAnchor{
 						sourcePager:      sourcePager,
 						sourceRootID:     sourceRootID,
@@ -349,22 +350,20 @@ func (s *vacuumSharedCollectionRoots) streamRebuildOuterLeafRoot(
 	}
 	key := vacuumSharedCollectionRootKey{sourcePager: sourcePager, sourceRootID: sourceRootID}
 	rootNode := s.dagByDest[destRootID]
-	if rootNode != nil {
+	if updateAnchor && rootNode != nil {
 		rootNode.sourceKey = key
 		rootNode.hasSourceKey = true
 		s.dagBySource[key] = rootNode
-		if updateAnchor || s.liveStreamedAnchor(sourcePager, colKey) == nil {
-			s.streamedAnchors[colKey] = &vacuumStreamedCollectionAnchor{
-				sourcePager:      sourcePager,
-				sourceRootID:     sourceRootID,
-				destRootID:       destRootID,
-				destNode:         rootNode,
-				destPager:        newPager,
-				baseDelta:        outBaseDelta,
-				prefixComp:       outPrefixComp,
-				compactChildRefs: outCompactCR,
-				destPageCount:    uint64(len(written)),
-			}
+		s.streamedAnchors[colKey] = &vacuumStreamedCollectionAnchor{
+			sourcePager:      sourcePager,
+			sourceRootID:     sourceRootID,
+			destRootID:       destRootID,
+			destNode:         rootNode,
+			destPager:        newPager,
+			baseDelta:        outBaseDelta,
+			prefixComp:       outPrefixComp,
+			compactChildRefs: outCompactCR,
+			destPageCount:    uint64(len(written)),
 		}
 	}
 	return destRootID, uint64(len(written)), true, nil

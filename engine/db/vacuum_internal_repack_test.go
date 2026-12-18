@@ -3773,3 +3773,222 @@ func TestVacuumFencedEstimateChargesEquivalentRootDiffWork(t *testing.T) {
 		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
 	}
 }
+
+func TestVacuumStreamedOlderSlotPromotedChildDoesNotLeakSourceMapping(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build 4 wide-separator leaves (~1800B) so the active tree has height 2
+	// with 2 H1 children (2 leaves each).
+	leaves := make([]internalRewriteEntry, 4)
+	for i := range leaves {
+		prefix := fmt.Sprintf("%04d-", i)
+		k := append([]byte(prefix), bytes.Repeat([]byte{byte('a' + i)}, 1800)...)
+		if i == 0 {
+			k = nil
+		}
+		leaves[i] = internalRewriteEntry{
+			key: k,
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	bAct, err := newVacuumInternalTreeBuilderWithOptions(srcPager, &pagerAllocator{p: srcPager}, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lf := range leaves {
+		if err := bAct.append(lf.key, lf.ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	activeSrcRoot, err := bAct.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Older-slot root contains only the first 2 leaves (matching the first H1
+	// child of the packed active tree), so COW patching collapses/promotes that
+	// shared child.
+	olderSrcRoot, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTwoLeafRoot := func(pid uint64, fileID uint32) {
+		buf, werr := srcPager.GetForWrite(pid)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		clear(buf)
+		b := node.NewBuilder(buf, page.PageTypeInternal)
+		b.SetPageID(pid)
+		for i := 0; i < 2; i++ {
+			if err := b.AddInternalChildRef(leaves[i].key, page.LeafLogChildRef(page.LeafLogPtr{FileID: fileID, Offset: uint64(i+1) * 4096})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.Finish()
+	}
+	writeTwoLeafRoot(olderSrcRoot, 1)
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: vacuumCollectionRootDescriptorPrefix + "older_promoted",
+		rootIndex:     0,
+	}
+
+	destActive, _, handled1, err := shared.acquireStreamedOrPatch(srcPager, colKey, activeSrcRoot, dstPager, buildOpts, nil, true)
+	if err != nil || !handled1 {
+		t.Fatalf("acquire activeSrcRoot: handled=%v err=%v", handled1, err)
+	}
+	destOlder, _, handled2, err := shared.acquireStreamedOrPatch(srcPager, colKey, olderSrcRoot, dstPager, buildOpts, nil, false)
+	if err != nil || !handled2 {
+		t.Fatalf("acquire olderSrcRoot: handled=%v err=%v", handled2, err)
+	}
+	// Release older slot while active slot still pins the promoted shared child.
+	if _, err := shared.releaseDest(destOlder); err != nil {
+		t.Fatalf("release destOlder: %v", err)
+	}
+	if _, staleHit := shared.lookupDest(srcPager, olderSrcRoot); staleHit {
+		t.Fatalf("stale dagBySource mapping survived release of olderSrcRoot=%d", olderSrcRoot)
+	}
+
+	// Recycle olderSrcRoot with different contents (FileID=99).
+	writeTwoLeafRoot(olderSrcRoot, 99)
+	destRecycled, _, handled3, err := shared.acquireStreamedOrPatch(srcPager, colKey, olderSrcRoot, dstPager, buildOpts, nil, false)
+	if err != nil || !handled3 {
+		t.Fatalf("acquire recycled olderSrcRoot: handled=%v err=%v", handled3, err)
+	}
+	got := collectLeafRefsFromInternalRoot(t, dstPager, destRecycled)
+	want0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 99, Offset: 4096})
+	if len(got) != 2 || got[0].ref != want0 {
+		t.Fatalf("expected recycled olderSrcRoot FileID=99, got %+v", got)
+	}
+
+	if _, err := shared.releaseDest(destRecycled); err != nil {
+		t.Fatalf("release destRecycled: %v", err)
+	}
+	if _, err := shared.releaseDest(destActive); err != nil {
+		t.Fatalf("release destActive: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+func TestVacuumFencedEstimateOlderSlotChargesDeletionHeavyAnchorTraversal(t *testing.T) {
+	srcPager, err := pager.Open(filepath.Join(t.TempDir(), "src.db"), 64<<10)
+	if err != nil {
+		t.Fatalf("pager.Open src: %v", err)
+	}
+	defer func() { _ = srcPager.Close() }()
+	if _, err := srcPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+
+	const numLeaves = 32
+	leaves := make([]internalRewriteEntry, numLeaves)
+	for i := 0; i < numLeaves; i++ {
+		prefix := fmt.Sprintf("%04d-", i)
+		k := append([]byte(prefix), bytes.Repeat([]byte{byte('a' + (i % 26))}, 1800)...)
+		if i == 0 {
+			k = nil
+		}
+		leaves[i] = internalRewriteEntry{
+			key: k,
+			ref: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096}),
+		}
+	}
+	bWide, err := newVacuumInternalTreeBuilderWithOptions(srcPager, &pagerAllocator{p: srcPager}, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lf := range leaves {
+		if err := bWide.append(lf.key, lf.ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootWide, err := bWide.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shrunk older-slot root with only 2 leaves (30 deletes, 1 page).
+	rootShrunk, err := srcPager.Alloc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufS, err := srcPager.GetForWrite(rootShrunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bS := node.NewBuilder(bufS, page.PageTypeInternal)
+	bS.SetPageID(rootShrunk)
+	for i := 0; i < 2; i++ {
+		if err := bS.AddInternalChildRef(leaves[i].key, leaves[i].ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bS.Finish()
+
+	descKey := vacuumCollectionRootDescriptorPrefix + "del_heavy_older"
+	mtSys := mustFrozenRawMemtable(t, descKey, encodeCollectionRootDescriptorRootID(rootShrunk))
+	sysRoot, err := bulk.BuildWithOptions(mtSys.NewIterator(nil, nil), &pagerAllocator{p: srcPager}, srcPager, bulk.BuildOptions{})
+	if err != nil {
+		t.Fatalf("build sysRoot: %v", err)
+	}
+
+	dstPager, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dstPager.Close() }()
+	if _, err := dstPager.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	alloc := newTrackingVacuumCollectionAlloc(dstPager)
+	buildOpts := bulk.BuildOptions{}
+	shared := newVacuumSharedCollectionRoots(alloc, nil, buildOpts)
+	colKey := vacuumStreamedCollectionKey{
+		sourcePager:   srcPager,
+		descriptorKey: descKey,
+		rootIndex:     0,
+	}
+	destWide, _, handled, err := shared.acquireStreamedOrPatch(srcPager, colKey, rootWide, dstPager, buildOpts, nil, true)
+	if err != nil || !handled {
+		t.Fatalf("acquire rootWide: handled=%v err=%v", handled, err)
+	}
+
+	// vacuumEstimateFencedRootPages MUST charge anchor traversal work for the
+	// deletion-heavy older-slot patch and exceed limit=12.
+	_, exceeded, err := vacuumEstimateFencedRootPages(context.Background(), srcPager, nil, 0, sysRoot, 12, shared)
+	if err != nil {
+		t.Fatalf("vacuumEstimateFencedRootPages: %v", err)
+	}
+	if !exceeded {
+		t.Fatalf("expected deletion-heavy older-slot patch estimate to exceed limit=12")
+	}
+
+	if _, err := shared.releaseDest(destWide); err != nil {
+		t.Fatalf("release destWide: %v", err)
+	}
+	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
+		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}

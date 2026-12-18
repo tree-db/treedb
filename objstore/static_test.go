@@ -1,0 +1,79 @@
+package objstore_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"treedb.dev"
+	"treedb.dev/objstore"
+)
+
+func TestStaticGenerations(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, src)
+	opts.ValueLog.PointerThreshold = 64
+	write := func(v byte) {
+		db, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetSync([]byte("k"), bytes.Repeat([]byte{v}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write('a')
+	ctx := context.Background()
+	if _, err := objstore.ExportStatic(ctx, src, filepath.Join(src, "site")); err == nil {
+		t.Fatal("nested export")
+	}
+	a, err := objstore.ExportStatic(ctx, src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.RemoteSegments) == 0 {
+		t.Fatal("missing segment")
+	}
+	read := func(key string) []byte {
+		b, err := os.ReadFile(filepath.Join(dst, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	pointer := read("manifest.json")
+	segment := a.RemoteSegments[0].ObjectKey
+	raw := read(segment)
+	bad := bytes.Clone(raw)
+	bad[0] ^= 1
+	if err := os.WriteFile(filepath.Join(dst, segment), bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objstore.ExportStatic(ctx, src, dst); err == nil {
+		t.Fatal("accepted corrupt reuse")
+	}
+	if !bytes.Equal(pointer, read("manifest.json")) {
+		t.Fatal("advanced on failure")
+	}
+	if err := os.WriteFile(filepath.Join(dst, segment), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	write('b')
+	b, err := objstore.ExportStatic(ctx, src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current objstore.SnapshotManifest
+	if err := json.Unmarshal(read("manifest.json"), &current); err != nil {
+		t.Fatal(err)
+	}
+	if a.SnapshotID == b.SnapshotID || !bytes.Equal(pointer, read("snapshots/"+a.SnapshotID+"/manifest.json")) || !bytes.Equal(raw, read(segment)) || current.SnapshotID != b.SnapshotID || current.MetaSHA256 != b.MetaSHA256 {
+		t.Fatal("generation mismatch")
+	}
+}

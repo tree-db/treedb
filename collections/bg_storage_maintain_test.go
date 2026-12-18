@@ -3358,3 +3358,86 @@ func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnor
 		t.Fatalf("expected zz_gc to have 0 remaining eligible segments, got %d", afterDry.SegmentsEligible)
 	}
 }
+
+func TestBgStorageMaintain_CoordinatorSchemaLockDoesNotStallUnrelatedGCOrIgnoreCancel(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	colLocked := createBgMaintainColumnAssetCollection(t, mgr, "aa_schema_locked")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "schema-locked-col",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := colLocked.Insert([]byte("locked-1"), raw); err != nil {
+		t.Fatalf("Insert locked: %v", err)
+	}
+	colGC := createBgMaintainColumnAssetCollection(t, mgr, "zz_gc_after_schema")
+	seedReclaimableColumnAssetSegments(t, colGC)
+
+	unlockSchema := colLocked.lockCollectionSchemaWrite()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlockSchema) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	// Part 1: compactRootOverlays respects context deadline while schema write
+	// lock is held (e.g. concurrent index build).
+	cancelCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, overlayErr := colLocked.compactRootOverlays(cancelCtx)
+	if !errors.Is(overlayErr, context.DeadlineExceeded) {
+		t.Fatalf("expected compactRootOverlays under held schema lock to return context.DeadlineExceeded, got %v", overlayErr)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("compactRootOverlays blocked past context deadline under schema lock: elapsed=%v", elapsed)
+	}
+
+	// Part 2: Coordinator maintenance proceeds past aa_schema_locked and
+	// reclaims zz_gc_after_schema while aa_schema_locked's schema write lock is
+	// still held.
+	coordCtx, coordCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer coordCancel()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(coordCtx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks under sibling schema lock: %v", err)
+	}
+	if !acted {
+		t.Fatal("expected coordinator to reclaim zz_gc_after_schema while aa_schema_locked schema lock is held")
+	}
+	afterDry, err := colGC.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run on zz_gc_after_schema: %v", err)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected zz_gc_after_schema to have 0 remaining eligible segments, got %d", afterDry.SegmentsEligible)
+	}
+}

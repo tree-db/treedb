@@ -947,6 +947,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				plan.HasHiddenPinnedDebt = true
 				plan.IncompleteScan = true
 			}
+			if planTimedOut {
+				plan.PlanTimedOut = true
+			}
 		} else if planBudgetExhausted {
 			// Accumulate per-collection byte/pinned debt across budgeted passes
 			// at one stable CommitSeq so aggregate rewrite debt triggers

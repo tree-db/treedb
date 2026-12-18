@@ -880,7 +880,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	if autonomous {
 		if assessment.band == bgStorageBandConverged {
-			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan
+			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut
+			afterFgBytes := w.foregroundWriteBytes.Load()
 			w.stateMu.Lock()
 			w.hasCleanLatch = canLatch
 			if canLatch {
@@ -888,15 +889,22 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.lastCleanWriteBytes = beforeWriteBytes
 				w.lastCleanCoordEpoch = beforeCoordEpoch
 			}
-			w.lastWriteKickFgBytes = beforeFgBytes
 			w.backlogDeferCount = 0
 			w.backlogDeferSince = time.Time{}
 			w.clearBacklogRetryLocked()
-			if !hookPlan.IncompleteScan {
+			if hookPlan.PlanTimedOut {
+				// Apply bounded exponential backoff when collection planning
+				// timed out with no actionable debt so persistently slow scans
+				// do not spin the worker every tick.
+				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+			} else if !hookPlan.IncompleteScan {
+				w.lastWriteKickFgBytes = beforeFgBytes
 				w.noProgressStreak = 0
 				w.backoffUntil = time.Time{}
 				w.noProgressStreakAtomic.Store(0)
 				w.backoffUntilUnix.Store(0)
+			} else {
+				w.lastWriteKickFgBytes = beforeFgBytes
 			}
 			w.stateMu.Unlock()
 
@@ -1468,6 +1476,19 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 		}
 		bloatRatio = float64(totalBytes) / float64(denom)
 	}
+	// When a collection planning scan timed out, defer collection-layer ratio
+	// triggers (whose totals are incomplete) but still evaluate core-only ratio
+	// debt so persistently slow collection scans cannot starve independently
+	// actionable core storage maintenance.
+	coreOnlyRatio := 1.0
+	if hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreBytes > 0 && coreReclaimable > 0 {
+		denom := coreBytes - coreReclaimable
+		if denom < 1 {
+			denom = 1
+		}
+		coreOnlyRatio = float64(coreBytes) / float64(denom)
+		bloatRatio = coreOnlyRatio
+	}
 
 	nonCodecVlogRewriteSegments, nonCodecVlogRewriteBytes := actionableCoreValueLogRewriteDebt(corePlan)
 	nonCodecLeafPackGenerations, nonCodecLeafPackBytes := actionableCoreLeafPackDebt(corePlan)
@@ -1488,11 +1509,13 @@ func assessBgStorageDebt(corePlan CompactStorageStats, hookPlan treedbdb.Collect
 	band := bgStorageBandConverged
 	switch {
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand2Ratio) ||
+		(hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreOnlyRatio >= defaultBgCompactBand2Ratio) ||
 		reclaimable >= defaultBgCompactBand2MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand2LeafGenCount ||
 		indexVacuumActionable:
 		band = bgStorageBandBloated
 	case (!hookPlan.IncompleteScan && bloatRatio >= defaultBgCompactBand1Ratio && reclaimable >= defaultBgCompactBand1RatioMinBytes) ||
+		(hookPlan.IncompleteScan && hookPlan.PlanTimedOut && coreOnlyRatio >= defaultBgCompactBand1Ratio && coreReclaimable >= defaultBgCompactBand1RatioMinBytes) ||
 		reclaimable >= defaultBgCompactBand1MinBytes ||
 		actionableLeafGens >= defaultBgCompactBand1LeafGenCount ||
 		hookPlan.StructuralDebt ||

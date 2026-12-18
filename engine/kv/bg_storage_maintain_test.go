@@ -1701,3 +1701,131 @@ func TestBgStorageMaintain_IncompletePlanRotationPreservesNoProgressBackoff(t *t
 		t.Fatal("pass 4 complete clean rotation must arm hasCleanLatch")
 	}
 }
+
+func TestBgStorageMaintain_PersistentPlanTimeoutBackoffAndRatioOnlyCoreDebt(t *testing.T) {
+	// Part 1: Persistent planning timeout with ratio-only core debt (below 16 MiB
+	// Band 1 absolute threshold) must still schedule core maintenance while
+	// continuing to defer partial collection-only ratio triggers.
+	coreRatioOnly := CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "value_vlog", Bytes: 12 << 20},
+		},
+		RemainingDebt: CompactStorageDebt{
+			ValueLogRewriteSegments: 1,
+			ValueLogRewriteBytes:    4 << 20, // 12/(12-4) = 1.50 >= Band2Ratio, below 16 MiB Band1MinBytes
+		},
+	}
+	withTimeoutCoreDebt := assessBgStorageDebt(coreRatioOnly, treedbdb.CollectionMaintenancePlan{
+		HasHiddenPinnedDebt: true,
+		IncompleteScan:      true,
+		PlanTimedOut:        true,
+	})
+	if withTimeoutCoreDebt.band != bgStorageBandBloated || !withTimeoutCoreDebt.coreActionable {
+		t.Fatalf("expected persistent plan timeout not to starve ratio-only core debt, got band=%d coreActionable=%v ratio=%.3f",
+			withTimeoutCoreDebt.band, withTimeoutCoreDebt.coreActionable, withTimeoutCoreDebt.bloatRatio)
+	}
+
+	// Collection-only partial bytes under PlanTimedOut must still defer ratio
+	// triggers so incomplete collection totals do not launch false Band 2 rewrites.
+	colOnlyTimedOut := assessBgStorageDebt(CompactStorageStats{
+		Before: []CompactStorageUsage{{Name: "value_vlog", Bytes: 4 << 20}},
+	}, treedbdb.CollectionMaintenancePlan{
+		ReclaimableBytes:       8 << 20,
+		ColumnAssetsTotalBytes: 20 << 20,
+		HasHiddenPinnedDebt:    true,
+		IncompleteScan:         true,
+		PlanTimedOut:           true,
+	})
+	if colOnlyTimedOut.band != bgStorageBandConverged {
+		t.Fatalf("expected partial collection bytes under PlanTimedOut to defer ratio scheduling, got band=%d ratio=%.3f",
+			colOnlyTimedOut.band, colOnlyTimedOut.bloatRatio)
+	}
+
+	// Part 2: Worker-level verification:
+	// - Repeated planning timeouts with no actionable debt apply exponential
+	//   backoff instead of spinning.
+	// - When ratio-only core debt arrives alongside a persistent planning
+	//   timeout, the worker executes compactCore and services core debt.
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("slow-plan-timeout", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				HasHiddenPinnedDebt: true,
+				IncompleteScan:      true,
+				PlanTimedOut:        true,
+			}, nil
+		},
+	})
+	defer unreg()
+
+	var coreDebtActive atomic.Bool
+	var coreCompactCalls atomic.Int32
+	now := time.Unix(1_700_000_000, 0)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.queueBacklogFn = func(_ *DB) int64 { return 0 }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		if coreDebtActive.Load() {
+			return coreRatioOnly, nil
+		}
+		return CompactStorageStats{}, nil
+	}
+	w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		coreCompactCalls.Add(1)
+		coreDebtActive.Store(false)
+		return CompactStorageStats{
+			ValueLogRewrite: ValueLogRewriteStats{
+				RecordsCopied: 10,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Timeout 1 (no core debt) -> streak=1, backoff armed, clean latch NOT armed.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("timeout pass 1: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 1 {
+		t.Fatalf("timeout pass 1 no_progress_streak=%d want 1", got)
+	}
+	firstBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if firstBackoff < defaultBgCompactBackoffBase {
+		t.Fatalf("timeout pass 1 backoff=%v want >= %v", firstBackoff, defaultBgCompactBackoffBase)
+	}
+
+	// Timeout 2 (after first backoff, still no core debt) -> streak=2, backoff doubles.
+	now = now.Add(firstBackoff + time.Second)
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("timeout pass 2: %v", err)
+	}
+	if got := w.noProgressStreakAtomic.Load(); got != 2 {
+		t.Fatalf("timeout pass 2 no_progress_streak=%d want 2", got)
+	}
+	secondBackoff := time.Unix(int64(w.backoffUntilUnix.Load()), 0).Sub(now)
+	if secondBackoff <= firstBackoff {
+		t.Fatalf("expected exponential backoff growth on repeated planning timeouts: first=%v second=%v", firstBackoff, secondBackoff)
+	}
+
+	// Pass 3 (after second backoff, ratio-only core debt present despite
+	// persistent planning timeout) -> compactCore MUST run and reclaim it!
+	now = now.Add(secondBackoff + time.Second)
+	coreDebtActive.Store(true)
+	acted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("timeout pass 3 with ratio-only core debt: %v", err)
+	}
+	if !acted || coreCompactCalls.Load() != 1 {
+		t.Fatalf("expected compactCore to service ratio-only core debt despite persistent planning timeout: acted=%v calls=%d", acted, coreCompactCalls.Load())
+	}
+}

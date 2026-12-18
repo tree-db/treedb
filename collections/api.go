@@ -5848,7 +5848,10 @@ func (c *Collection) compactRootOverlays(ctx context.Context) (collectionRootOve
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	unlockSchema := c.lockCollectionSchemaWrite()
+	unlockSchema, err := c.lockCollectionSchemaWriteWithContext(ctx)
+	if err != nil {
+		return result, err
+	}
 	defer unlockSchema()
 	unlockMutation, err := c.lockMutationWithContext(ctx)
 	if err != nil {

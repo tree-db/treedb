@@ -4417,3 +4417,130 @@ func TestBgStorageMaintain_RecurringFirstCollectionDebtDoesNotStarveLaterCollect
 		t.Fatalf("expected zz_persistent to be reclaimed on pass 2 instead of starved by recurring aa_recurring debt; remaining=%d", dryB2.SegmentsEligible)
 	}
 }
+
+func TestBgStorageMaintain_ContendedPendingL0BufferDefersToUnrelatedGC(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	// aa_buffered_locked has BOTH part-compaction debt (delete) AND pending
+	// buffered L0 columnar rows so ColumnStoreCompact enters the L0 buffer
+	// flush path before acquiring the compaction lock.
+	colLocked := createBgMaintainColumnAssetCollection(t, mgr, "aa_buffered_locked")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(1),
+		"body": "buffered-locked-col",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := colLocked.Insert([]byte("locked-1"), raw); err != nil {
+		t.Fatalf("Insert locked-1: %v", err)
+	}
+	if _, err := colLocked.Insert([]byte("locked-2"), raw); err != nil {
+		t.Fatalf("Insert locked-2: %v", err)
+	}
+	if err := colLocked.Delete([]byte("locked-1")); err != nil {
+		t.Fatalf("Delete locked-1: %v", err)
+	}
+	if _, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("buf-1")}, [][]byte{raw}); err != nil {
+		t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+	}
+
+	colGC := createBgMaintainColumnAssetCollection(t, mgr, "zz_gc_after_buf")
+	seedReclaimableColumnAssetSegments(t, colGC)
+
+	unlock := colLocked.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks with contended L0 buffer: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled inside FlushColumnarBuffer on contended collection: elapsed=%v", elapsed)
+	}
+	if !acted {
+		t.Fatal("expected coordinator to reclaim zz_gc_after_buf while aa_buffered_locked is locked")
+	}
+	dryGC, err := colGC.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("zz_gc_after_buf dry-run: %v", err)
+	}
+	if dryGC.SegmentsEligible != 0 {
+		t.Fatalf("expected zz_gc_after_buf to have 0 remaining eligible segments, got %d", dryGC.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_UnsupportedExactDeletionExcludesStandaloneReclaimableBytes(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "unsupported_del")
+	seedReclaimableColumnAssetSegments(t, col)
+
+	// Simulate an unsupported exact-deletion platform (e.g. Windows):
+	// planner must exclude standalone GC/rewrite reclaimable bytes and
+	// structural GC debt so the worker does not repeatedly schedule no-op
+	// passes and enter backoff.
+	mgr.testDisableExactColumnAssetDeletion.Store(true)
+	plan, err := backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if plan.StructuralDebt || plan.ReclaimableBytes != 0 {
+		t.Fatalf("expected unsupported exact deletion to report StructuralDebt=false and ReclaimableBytes=0, got %+v", plan)
+	}
+	if plan.ColumnAssetsTotalBytes <= 0 {
+		t.Fatalf("expected ColumnAssetsTotalBytes > 0 for accurate DB totals, got %+v", plan)
+	}
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if acted {
+		t.Fatal("expected unsupported exact deletion execution to be a clean no-op")
+	}
+}

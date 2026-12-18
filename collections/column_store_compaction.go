@@ -205,7 +205,16 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	if err := c.waitBackgroundStorageMaintenanceIdle(ctx); err != nil {
 		return stats, err
 	}
-	if _, err := c.FlushColumnarBuffer(); err != nil {
+	if mutationLockTimeout > 0 {
+		flushCtx, flushCancel := autoMaintainBoundedSubContext(ctx, mutationLockTimeout)
+		_, err := c.flushColumnarBufferWithContext(flushCtx)
+		if flushCancel != nil {
+			flushCancel()
+		}
+		if err != nil {
+			return stats, err
+		}
+	} else if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}
 	lockCtx := ctx

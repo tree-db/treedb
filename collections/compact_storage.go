@@ -928,8 +928,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 					// GC debt already populated in tsStats before the local
 					// deadline expired; do not repeat an unbounded manifest scan
 					// after the collection deadline has already elapsed.
-					applyTypedStoragePlanStats(&plan, tsStats)
-					if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 {
+					applyTypedStoragePlanStatsWithSupport(&plan, tsStats, m.autoMaintainExactColumnAssetDeletionSupported())
+					if m.autoMaintainExactColumnAssetDeletionSupported() &&
+						(tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0) {
 						m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
 					}
 					planTimedOut = true
@@ -947,8 +948,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 				}
 				return plan, err
 			}
-			entry := applyTypedStoragePlanStats(&plan, tsStats)
-			if tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 || entry.reclaimableBytes > 0 {
+			entry := applyTypedStoragePlanStatsWithSupport(&plan, tsStats, m.autoMaintainExactColumnAssetDeletionSupported())
+			if m.autoMaintainExactColumnAssetDeletionSupported() &&
+				(tsStats.RemainingGCSegments > 0 || tsStats.RemainingRewriteSegments > 0 || entry.reclaimableBytes > 0) {
 				m.setAutoMaintainColumnAssetGCHintIfIdle(meta.Name)
 			}
 			if (!plan.StructuralDebt || !plan.HasHiddenPinnedDebt) && len(meta.VectorIndexes) > 0 {
@@ -1183,7 +1185,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		gcPassStart,
 		gcPassBudget,
 		m.autoMaintainRewriteLockTimeout(),
-		rootpublication.StableRelativeNamespaceSupported(),
+		m.autoMaintainExactColumnAssetDeletionSupported(),
 	)
 	if gcDeleted > 0 {
 		didWork = true
@@ -1965,26 +1967,39 @@ type autoMaintainPlanCollectionEntry struct {
 	hasPinnedDebt    bool
 }
 
+func (m *CollectionManager) autoMaintainExactColumnAssetDeletionSupported() bool {
+	if m != nil && m.testDisableExactColumnAssetDeletion.Load() {
+		return false
+	}
+	return rootpublication.StableRelativeNamespaceSupported()
+}
+
 func applyTypedStoragePlanStats(plan *backenddb.CollectionMaintenancePlan, tsStats TypedStorageCompactionStats) autoMaintainPlanCollectionEntry {
+	return applyTypedStoragePlanStatsWithSupport(plan, tsStats, rootpublication.StableRelativeNamespaceSupported())
+}
+
+func applyTypedStoragePlanStatsWithSupport(plan *backenddb.CollectionMaintenancePlan, tsStats TypedStorageCompactionStats, exactDeletionSupported bool) autoMaintainPlanCollectionEntry {
 	var entry autoMaintainPlanCollectionEntry
 	if plan == nil || !tsStats.Enabled {
 		return entry
 	}
 	if tsStats.RemainingPartCompactionDebt ||
-		(tsStats.RemainingGCSegments > 0 && rootpublication.StableRelativeNamespaceSupported()) {
+		(tsStats.RemainingGCSegments > 0 && exactDeletionSupported) {
 		plan.StructuralDebt = true
 	}
 	if tsStats.HasHiddenPinnedDebt {
 		plan.HasHiddenPinnedDebt = true
 		entry.hasPinnedDebt = true
 	}
-	if tsStats.RemainingRewriteBytes > 0 {
-		plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
-		entry.reclaimableBytes += tsStats.RemainingRewriteBytes
-	}
-	if tsStats.RemainingGCBytes > 0 {
-		plan.ReclaimableBytes += tsStats.RemainingGCBytes
-		entry.reclaimableBytes += tsStats.RemainingGCBytes
+	if exactDeletionSupported {
+		if tsStats.RemainingRewriteBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+			entry.reclaimableBytes += tsStats.RemainingRewriteBytes
+		}
+		if tsStats.RemainingGCBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingGCBytes
+			entry.reclaimableBytes += tsStats.RemainingGCBytes
+		}
 	}
 	if tsStats.ColumnAssetsTotalBytes > 0 {
 		plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes

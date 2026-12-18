@@ -718,6 +718,63 @@ func (c *Collection) FlushColumnarBuffer() (TypedColumnL0BufferFlushStats, error
 	return res, err
 }
 
+// flushColumnarBufferWithContext drains pending L0 columnar batches while
+// bounding flushMu, schema-read, and mutation-lock waits to ctx so background
+// maintenance defers contended collections instead of stalling indefinitely.
+func (c *Collection) flushColumnarBufferWithContext(ctx context.Context) (TypedColumnL0BufferFlushStats, error) {
+	if c == nil {
+		return TypedColumnL0BufferFlushStats{}, errCollectionNil
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return c.FlushColumnarBuffer()
+	}
+	if err := ctx.Err(); err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
+	}
+	state := getTypedColumnL0BufferState(c, false)
+	if state == nil {
+		return TypedColumnL0BufferFlushStats{}, nil
+	}
+	if state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0 {
+		return TypedColumnL0BufferFlushStats{}, nil
+	}
+	if !state.flushMu.TryLock() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return TypedColumnL0BufferFlushStats{}, ctx.Err()
+			case <-ticker.C:
+				if state.flushMu.TryLock() {
+					goto acquiredFlushMu
+				}
+			}
+		}
+	}
+acquiredFlushMu:
+	if state.pendingRows.Load() > 0 {
+		unlockSchema, err := c.lockCollectionSchemaReadWithContext(ctx)
+		if err != nil {
+			state.flushMu.Unlock()
+			return TypedColumnL0BufferFlushStats{}, err
+		}
+		unlockSchema()
+		unlockMut, err := c.lockMutationWithContext(ctx)
+		if err != nil {
+			state.flushMu.Unlock()
+			return TypedColumnL0BufferFlushStats{}, err
+		}
+		unlockMut.Unlock()
+	}
+	res, cleanup, err := c.flushColumnarBufferLocked(state)
+	state.flushMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
+	return res, err
+}
+
 func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
 	state.mu.Lock()
 	if len(state.batches) == 0 {

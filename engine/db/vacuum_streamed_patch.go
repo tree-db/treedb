@@ -225,7 +225,7 @@ func (s *vacuumSharedCollectionRoots) acquireStreamedOrPatch(
 						baseDelta:        anchor.baseDelta,
 						prefixComp:       anchor.prefixComp,
 						compactChildRefs: anchor.compactChildRefs,
-						destPageCount:    anchor.destPageCount,
+						destPageCount:    anchor.destPageCount + newlyAlloc,
 					}
 				}
 				return patchedRootID, newlyAlloc, true, nil

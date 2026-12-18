@@ -2892,7 +2892,7 @@ func vacuumEstimateFencedRootPages(ctx context.Context, p *pager.Pager, reader t
 				return false, nil
 			}
 		}
-		n, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(p, rootID, limit-total, shared, nil)
+		n, exceeded, err := vacuumCountPagerTreePagesBounded(p, rootID, limit-total)
 		if err != nil {
 			return false, err
 		}
@@ -3008,7 +3008,7 @@ func vacuumEstimateFencedDirtyCollectionPages(ctx context.Context, old *collecti
 					continue
 				}
 			}
-			n, exceeded, err := vacuumCountPagerTreePagesBoundedWithShared(snap.idx.pager, sourceRootID, limit-total, sharedCollections, retainedDAGDests)
+			n, exceeded, err := vacuumCountPagerTreePagesBounded(snap.idx.pager, sourceRootID, limit-total)
 			if err != nil {
 				return 0, false, err
 			}
@@ -3367,20 +3367,25 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 		key = []byte{}
 	}
 	// An empty first separator clones to nil, so node occupancy determines
-	// whether startKey has already been captured.
+	// whether startKey has already been captured. Keep the full separator in
+	// parent.startKey for propagation to lvl+2, but encode an empty first key on
+	// every internal page (SearchInternal routes keys < entry[1].key to entry[0])
+	// so wide separators never force singleton pages or quadratic tree growth.
+	entryKey := key
 	if parent.builder.Count() == 0 {
 		parent.startKey = append([]byte(nil), key...)
 		parent.firstChildID = childID
+		entryKey = []byte{}
 	}
-	err := parent.builder.AddInternalChild(key, childID)
+	err := parent.builder.AddInternalChild(entryKey, childID)
 	if err == node.ErrNodeFull {
 		if parent.builder.Count() == 1 && b.internalPrefixCompression {
 			// Try building an uncompressed candidate separately so a pair like
 			// ("", 4056B) fits together and converges; only replace the
 			// compressed singleton if both entries actually fit.
 			fb := node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			if fbErr := fb.AddInternalChild(parent.startKey, parent.firstChildID); fbErr == nil {
-				if fbErr = fb.AddInternalChild(key, childID); fbErr == nil {
+			if fbErr := fb.AddInternalChild([]byte{}, parent.firstChildID); fbErr == nil {
+				if fbErr = fb.AddInternalChild(entryKey, childID); fbErr == nil {
 					parent.builder.ReleaseScratch()
 					parent.builder = fb
 					parent.children = append(parent.children, childID)
@@ -3408,13 +3413,14 @@ func (b *vacuumInternalTreeBuilder) addParentChild(lvl int, key []byte, childID 
 			if parent.builder.Count() == 0 {
 				parent.startKey = append([]byte(nil), key...)
 				parent.firstChildID = childID
+				entryKey = []byte{}
 			}
-			err = parent.builder.AddInternalChild(key, childID)
+			err = parent.builder.AddInternalChild(entryKey, childID)
 		}
 		if err == node.ErrNodeFull && parent.builder.Count() == 0 && b.internalPrefixCompression {
 			parent.builder.ReleaseScratch()
 			parent.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			err = parent.builder.AddInternalChild(key, childID)
+			err = parent.builder.AddInternalChild(entryKey, childID)
 		}
 	}
 	if err == nil {
@@ -3459,25 +3465,36 @@ func (b *vacuumInternalTreeBuilder) flush(lvl int) error {
 
 func (b *vacuumInternalTreeBuilder) append(key []byte, childRef page.ChildRef) error {
 	lb := b.levels[0]
+	entryKey := key
 	if lb.builder.Count() == 0 {
 		lb.startKey = append([]byte(nil), key...)
+		// On non-leftmost height-1 pages, the parent separator carries
+		// lb.startKey so entry 0 can be stored with an empty key, allowing
+		// wide separators (> PageSize/2) to pair 2+ children per page.
+		if lb.flushedCount > 0 {
+			entryKey = []byte{}
+		}
 	}
-	err := lb.builder.AddInternalChildRef(key, childRef)
+	err := lb.builder.AddInternalChildRef(entryKey, childRef)
 	if err == node.ErrNodeFull {
 		if lb.builder.Count() > 0 {
 			if err := b.flush(0); err != nil {
 				return err
 			}
 			lb = b.levels[0]
+			entryKey = key
 			if lb.builder.Count() == 0 {
 				lb.startKey = append([]byte(nil), key...)
+				if lb.flushedCount > 0 {
+					entryKey = []byte{}
+				}
 			}
-			err = lb.builder.AddInternalChildRef(key, childRef)
+			err = lb.builder.AddInternalChildRef(entryKey, childRef)
 		}
 		if err == node.ErrNodeFull && lb.builder.Count() == 0 && b.internalPrefixCompression {
 			lb.builder.ReleaseScratch()
 			lb.builder = node.NewBuilder(make([]byte, page.PageSize), page.PageTypeInternal)
-			err = lb.builder.AddInternalChildRef(key, childRef)
+			err = lb.builder.AddInternalChildRef(entryKey, childRef)
 		}
 	}
 	if err != nil {

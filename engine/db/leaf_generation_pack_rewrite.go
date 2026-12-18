@@ -3631,6 +3631,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		}
 		relocationFinish, err = db.prepareCollectionRelocation(curSnap, idx.pager, rootRelocations)
 		if err != nil {
+			if err == rootpublication.ErrResourcePinned {
+				err = leafGenerationPackRelocationPinnedError{err: err}
+			}
 			return cleanupAndUnlock(err)
 		}
 	}

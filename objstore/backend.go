@@ -10,15 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
+
 	"strings"
 	"sync"
+
+	"treedb.dev/internal/rangehttp"
 )
 
 var (
@@ -27,7 +29,9 @@ var (
 	// ErrRemoteSnapshotStale is returned when a remote range read observes a
 	// mutated, truncated, missing, or mismatched remote object (e.g. HTTP 404,
 	// HTTP 416, Content-Range total-size mismatch, or ETag drift).
-	ErrRemoteSnapshotStale = errors.New("objstore: remote snapshot stale")
+	ErrRemoteSnapshotStale = rangehttp.ErrStale
+	// ErrRangeUnavailable identifies repeated server failures.
+	ErrRangeUnavailable = rangehttp.ErrUnavailable
 )
 
 // ObjectMeta describes metadata returned by Backend.Stat.
@@ -286,111 +290,27 @@ func (b *HTTPBackend) GetRangeVerified(ctx context.Context, key string, offset, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if offset < 0 || length <= 0 {
-		return RangeResponse{}, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
-	}
 	u, err := b.resolveURL(key)
 	if err != nil {
 		return RangeResponse{}, err
 	}
-	if length-1 > math.MaxInt64-offset {
-		return RangeResponse{}, fmt.Errorf("objstore: range overflow offset=%d length=%d", offset, length)
-	}
-	end := offset + length - 1
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	result, err := rangehttp.Read(ctx, offset, length, expectedSize, expectedETag, func(ctx context.Context, span string, fresh bool) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		b.applyHeaders(req)
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("Range", span)
+		if fresh {
+			req.Header.Set("Cache-Control", "no-cache, no-store")
+		}
+		return b.httpClient().Do(req)
+	})
 	if err != nil {
-		return RangeResponse{}, err
+		return RangeResponse{}, fmt.Errorf("objstore: range %q: %w", key, err)
 	}
-	b.applyHeaders(req)
-	// Always force identity transfer encoding on Range GETs so compressed
-	// transport encodings cannot invalidate byte-range offsets.
-	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
-
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		return RangeResponse{}, fmt.Errorf("%w: HTTP %d for %q range %d-%d", ErrRemoteSnapshotStale, resp.StatusCode, key, offset, end)
-	}
-	if resp.StatusCode != http.StatusPartialContent {
-		return RangeResponse{}, fmt.Errorf("%w: expected HTTP 206 for %q, got %d", ErrRemoteSnapshotStale, key, resp.StatusCode)
-	}
-	if ce := strings.TrimSpace(resp.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
-		return RangeResponse{}, fmt.Errorf("%w: unexpected Content-Encoding %q for %q", ErrRemoteSnapshotStale, ce, key)
-	}
-
-	crStart, crEnd, crTotal, err := parseContentRange(resp.Header.Get("Content-Range"))
-	if err != nil {
-		return RangeResponse{}, fmt.Errorf("%w: %v", ErrRemoteSnapshotStale, err)
-	}
-	if crStart != offset || crEnd < crStart {
-		return RangeResponse{}, fmt.Errorf("%w: Content-Range %d-%d/%d does not match requested offset %d", ErrRemoteSnapshotStale, crStart, crEnd, crTotal, offset)
-	}
-	if expectedSize >= 0 && crTotal != expectedSize {
-		return RangeResponse{}, fmt.Errorf("%w: Content-Range total %d != expected %d for %q", ErrRemoteSnapshotStale, crTotal, expectedSize, key)
-	}
-
-	respETag := normalizeETag(resp.Header.Get("ETag"))
-	if expectedETag != "" && respETag != expectedETag {
-		return RangeResponse{}, fmt.Errorf("%w: ETag %q != expected %q for %q", ErrRemoteSnapshotStale, respETag, expectedETag, key)
-	}
-
-	wantLen := crEnd - crStart + 1
-	if wantLen > length {
-		return RangeResponse{}, fmt.Errorf("%w: Content-Range span %d exceeds requested length %d for %q", ErrRemoteSnapshotStale, wantLen, length, key)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, wantLen+1))
-	if err != nil {
-		return RangeResponse{}, err
-	}
-	if int64(len(data)) != wantLen {
-		return RangeResponse{}, fmt.Errorf("%w: range body length %d != Content-Range span %d for %q", ErrRemoteSnapshotStale, len(data), wantLen, key)
-	}
-	return RangeResponse{
-		Data:      data,
-		TotalSize: crTotal,
-		ETag:      respETag,
-	}, nil
-}
-
-// parseContentRange parses "bytes <start>-<end>/<total>" where total is a
-// non-negative integer.
-func parseContentRange(header string) (start, end, total int64, err error) {
-	h := strings.TrimSpace(header)
-	if !strings.HasPrefix(h, "bytes ") {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", header)
-	}
-	rest := strings.TrimSpace(strings.TrimPrefix(h, "bytes "))
-	slash := strings.IndexByte(rest, '/')
-	if slash <= 0 || slash == len(rest)-1 {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", header)
-	}
-	rangePart := rest[:slash]
-	totalPart := rest[slash+1:]
-	dash := strings.IndexByte(rangePart, '-')
-	if dash <= 0 || dash == len(rangePart)-1 {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range %q", header)
-	}
-	start, err = strconv.ParseInt(rangePart[:dash], 10, 64)
-	if err != nil || start < 0 {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range start in %q", header)
-	}
-	end, err = strconv.ParseInt(rangePart[dash+1:], 10, 64)
-	if err != nil || end < start {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range end in %q", header)
-	}
-	total, err = strconv.ParseInt(totalPart, 10, 64)
-	if err != nil || total <= 0 || end >= total {
-		return 0, 0, 0, fmt.Errorf("invalid Content-Range total in %q", header)
-	}
-	return start, end, total, nil
+	return RangeResponse{Data: result.Data, TotalSize: result.TotalSize, ETag: result.ETag}, nil
 }
 
 // FSBackend implements Backend, VerifiedRangeBackend, GetWithETagBackend,

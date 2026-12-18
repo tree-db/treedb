@@ -123,7 +123,14 @@ func (s *vacuumSharedCollectionRoots) estimateStreamedPatchCost(
 		return 0, 0, 0, false, diffErr
 	}
 	if len(ops) == 0 {
-		return 0, 0, anchor.destRootID, true, nil
+		// Charge the diff traversal work (both trees) even when the roots turn
+		// out to be logically equivalent, so catalogs with many physically
+		// rewritten equivalent roots cannot bypass the aggregate fenced budget.
+		estDiffWork := diffPagesA + diffPagesB
+		if estDiffWork == 0 {
+			estDiffWork = 1
+		}
+		return estDiffWork, 0, anchor.destRootID, true, nil
 	}
 	var putOps uint64
 	for _, op := range ops {
@@ -650,7 +657,7 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 			if len(merged) == 0 {
 				return nil, nil
 			}
-			return s.writePatchedInternalPages(newPager, merged, nil, opts, pageID, &newlyAllocated)
+			return s.writePatchedInternalPages(newPager, merged, nil, opts, pageID, len(inheritedKey) > 0, &newlyAllocated)
 		}
 
 		if firstRef.Kind != page.ChildRefPage {
@@ -714,7 +721,7 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 		if len(inheritedKey) == 0 && len(newEntries) > 1 {
 			newEntries[0].key = nil
 		}
-		return s.writePatchedInternalPages(newPager, newEntries, acquiredChildren, opts, pageID, &newlyAllocated)
+		return s.writePatchedInternalPages(newPager, newEntries, acquiredChildren, opts, pageID, true, &newlyAllocated)
 	}
 
 	rootPages, err := patchNode(rootID, nil, ops, true)
@@ -749,7 +756,7 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 		written = append(written, vacuumWrittenInternalPage{pid: pid, children: children})
 		return nil
 	}
-	newRoot, wrapErr := wrapSplitInternalRoot(rootPages, opts, rootID, allocPage, writePage)
+	newRoot, wrapErr := wrapSplitPatchedInternalRoot(rootPages, opts, rootID, allocPage, writePage)
 	if wrapErr != nil && (errors.Is(wrapErr, errSplitInternalRootNonConverging) || errors.Is(wrapErr, node.ErrNodeFull)) && (opts.InternalPrefixCompression || opts.InternalBaseDelta) {
 		if freeErr := s.freePages(allocIDs); freeErr != nil {
 			var childIDs []uint64
@@ -760,7 +767,7 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 		}
 		allocIDs = nil
 		written = nil
-		newRoot, wrapErr = wrapSplitInternalRoot(rootPages, node.BuilderOptions{}, rootID, allocPage, writePage)
+		newRoot, wrapErr = wrapSplitPatchedInternalRoot(rootPages, node.BuilderOptions{}, rootID, allocPage, writePage)
 	}
 	if wrapErr != nil {
 		var childIDs []uint64
@@ -780,12 +787,130 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 	return newRoot, newlyAllocated, nil
 }
 
+// buildSplitPatchedInternalPages splits entries across internal pages while
+// preserving each page's full lower-bound separator in the returned slice for
+// parent propagation and encoding an empty first key on every non-leftmost
+// page (and on all pages when clearFirstKeyAll is true). This keeps fanout >= 2
+// even for uncompressed separators wider than PageSize/2.
+func buildSplitPatchedInternalPages(
+	entries []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+	clearFirstKeyAll bool,
+) ([]internalRewriteEntry, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("internal rewrite: empty entries")
+	}
+	var out []internalRewriteEntry
+	var (
+		curID  uint64
+		curBuf []byte
+		b      *node.Builder
+		firstK []byte
+	)
+	startPage := func() error {
+		var err error
+		curID, curBuf, err = allocPage(allocHint)
+		if err != nil {
+			return err
+		}
+		b = node.NewBuilderWithOptions(curBuf, page.PageTypeInternal, opts)
+		b.SetPageID(curID)
+		firstK = nil
+		return nil
+	}
+	finishPage := func() error {
+		b.FinishNoNode()
+		if writePage != nil {
+			if err := writePage(curID, curBuf); err != nil {
+				return err
+			}
+		}
+		out = append(out, internalRewriteEntry{
+			key: firstK,
+			ref: page.PageChildRef(curID),
+		})
+		return nil
+	}
+
+	if err := startPage(); err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		entryKey := e.key
+		if b.Count() == 0 {
+			firstK = e.key
+			if clearFirstKeyAll || len(out) > 0 {
+				entryKey = []byte{}
+			}
+		}
+		err := b.AddInternalChildRef(entryKey, e.ref)
+		if errors.Is(err, node.ErrNodeFull) {
+			if b.Count() == 0 {
+				b.ReleaseScratch()
+				return nil, err
+			}
+			if err := finishPage(); err != nil {
+				return nil, err
+			}
+			if err := startPage(); err != nil {
+				return nil, err
+			}
+			firstK = e.key
+			entryKey = e.key
+			if clearFirstKeyAll || len(out) > 0 {
+				entryKey = []byte{}
+			}
+			if err := b.AddInternalChildRef(entryKey, e.ref); err != nil {
+				b.ReleaseScratch()
+				return nil, err
+			}
+			continue
+		}
+		if err != nil {
+			b.ReleaseScratch()
+			return nil, err
+		}
+	}
+	if err := finishPage(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func wrapSplitPatchedInternalRoot(
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) (uint64, error) {
+	if len(pages) == 0 {
+		return 0, errors.New("internal rewrite: empty split root")
+	}
+	current := pages
+	for len(current) > 1 {
+		next, err := buildSplitPatchedInternalPages(current, opts, allocHint, allocPage, writePage, true)
+		if err != nil {
+			return 0, err
+		}
+		if len(next) >= len(current) {
+			return 0, errSplitInternalRootNonConverging
+		}
+		current = next
+	}
+	return current[0].ref.Page, nil
+}
+
 func (s *vacuumSharedCollectionRoots) writePatchedInternalPages(
 	newPager *pager.Pager,
 	entries []internalRewriteEntry,
 	acquiredChildren []uint64,
 	opts node.BuilderOptions,
 	allocHint uint64,
+	clearFirstKeyAll bool,
 	newlyAllocated *uint64,
 ) ([]internalRewriteEntry, error) {
 	var allocIDs []uint64
@@ -810,14 +935,14 @@ func (s *vacuumSharedCollectionRoots) writePatchedInternalPages(
 		return nil
 	}
 
-	outPages, err := buildSplitInternalPages(entries, opts, allocHint, allocPage, writePage, 0, nil)
+	outPages, err := buildSplitPatchedInternalPages(entries, opts, allocHint, allocPage, writePage, clearFirstKeyAll)
 	if err != nil && errors.Is(err, node.ErrNodeFull) && (opts.InternalPrefixCompression || opts.InternalBaseDelta) {
 		if freeErr := s.freePages(allocIDs); freeErr != nil {
 			return nil, errors.Join(err, freeErr, s.releaseRoots(acquiredChildren))
 		}
 		allocIDs = nil
 		written = nil
-		outPages, err = buildSplitInternalPages(entries, node.BuilderOptions{}, allocHint, allocPage, writePage, 0, nil)
+		outPages, err = buildSplitPatchedInternalPages(entries, node.BuilderOptions{}, allocHint, allocPage, writePage, clearFirstKeyAll)
 	}
 	if err != nil {
 		return nil, errors.Join(err, s.freePages(allocIDs), s.releaseRoots(acquiredChildren))

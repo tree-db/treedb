@@ -5006,3 +5006,152 @@ func TestBgStorageMaintain_L0BufferMultiBatchStorageErrorCoincidingWithDeadlineP
 		t.Fatalf("expected drainPendingColumnarBuffersWithContext to propagate storage error, got %v", drainErr)
 	}
 }
+
+func TestBgStorageMaintain_ManyCollectionsContendedL0BufferBoundsTimeIndependently(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	// 8 column collections with an 80ms drain timeout: repeating the global
+	// drain per collection would take >= 640ms, while draining once per pass
+	// takes ~80ms and still proceeds to standalone GC on the last collection.
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(80 * time.Millisecond))
+
+	colLocked := createBgMaintainBufferedColumnAssetCollection(t, mgr, "col_00_locked_buf")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(3),
+		"body": "many-col-locked-buf",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if res, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("buf-0")}, [][]byte{raw}); err != nil || res.Flushed || res.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+	for i := 1; i <= 6; i++ {
+		c := createBgMaintainColumnAssetCollection(t, mgr, fmt.Sprintf("col_%02d_clean", i))
+		if _, err := c.Insert([]byte(fmt.Sprintf("doc-%d", i)), raw); err != nil {
+			t.Fatalf("Insert col %d: %v", i, err)
+		}
+	}
+	colGC := createBgMaintainColumnAssetCollection(t, mgr, "col_07_gc")
+	seedReclaimableColumnAssetSegments(t, colGC)
+
+	unlock := colLocked.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 450*time.Millisecond {
+		t.Fatalf("expected single global L0 drain independent of collection count (<450ms for 8 cols x 80ms), elapsed=%v", elapsed)
+	}
+	if !acted {
+		t.Fatal("expected standalone GC on col_07_gc to succeed after deferred L0 drain")
+	}
+	dryGC, err := colGC.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("col_07_gc dry-run: %v", err)
+	}
+	if dryGC.SegmentsEligible != 0 {
+		t.Fatalf("expected col_07_gc segments reclaimed, remaining=%d", dryGC.SegmentsEligible)
+	}
+}
+
+func TestBgStorageMaintain_L0BufferFlushRespectsDeadlineUnderExclusiveVectorAdmission(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainBufferedColumnAssetCollection(t, mgr, "buf_vec_admission")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(13),
+		"body": "vec-admission-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if res, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("adm-doc-1")}, [][]byte{raw}); err != nil || res.Flushed || res.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	// Hold exclusive native vector admission write lock (simulating a vector
+	// rebuild / admission holder) while flushColumnarBufferWithContext runs.
+	unlockAdmission := col.lockNativeVectorAdmissionWrite()
+	var unlockOnce sync.Once
+	releaseAdmission := func() { unlockOnce.Do(unlockAdmission) }
+	defer releaseAdmission()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseAdmission()
+		case <-stopWatchdog:
+		}
+	}()
+
+	flushCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, flushErr := col.flushColumnarBufferWithContext(flushCtx)
+	if !errors.Is(flushErr, context.DeadlineExceeded) {
+		t.Fatalf("expected flushColumnarBufferWithContext to return context.DeadlineExceeded under exclusive vector admission, got %v", flushErr)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("flushColumnarBufferWithContext stalled under exclusive vector admission: elapsed=%v", elapsed)
+	}
+
+	// Release admission lock and confirm buffered row remained queued and
+	// flushes cleanly.
+	releaseAdmission()
+	res, err := col.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("FlushColumnarBuffer after admission release: %v", err)
+	}
+	if !res.Flushed || res.FlushedRows != 1 {
+		t.Fatalf("expected buffered row to remain queued and flush after admission release, got %+v", res)
+	}
+}

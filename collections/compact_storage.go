@@ -1061,6 +1061,21 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	didWork := false
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
 	typedStorageMutatedWithoutCheckpoint := false
+	l0BufferDrainChecked := false
+	l0BufferDrainDeferred := false
+	ensureL0BuffersDrained := func() (bool, error) {
+		if l0BufferDrainChecked {
+			return l0BufferDrainDeferred, nil
+		}
+		l0BufferDrainChecked = true
+		deferred, err := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+		if err != nil {
+			l0BufferDrainChecked = false
+			return false, err
+		}
+		l0BufferDrainDeferred = deferred
+		return deferred, nil
+	}
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -1118,7 +1133,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			rootResults = append(rootResults, rootResult)
 		}
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
-			deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+			deferredDrain, drainErr := ensureL0BuffersDrained()
 			if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 				return didWork, drainErr
 			}
@@ -1206,7 +1221,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	// blocking L0 publish barriers). If any buffer drain is contended, defer
 	// fallback advancement instead of stalling the coordinator.
 	if fallbackCol != nil && (ctx == nil || ctx.Err() == nil) {
-		deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+		deferredDrain, drainErr := ensureL0BuffersDrained()
 		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 			return didWork, drainErr
 		}
@@ -1248,7 +1263,7 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	rewriteStarted := 0
 	rewriteBudgetExhausted := false
 	if len(rewriteCols) > 0 {
-		deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, rewriteLockTimeout)
+		deferredDrain, drainErr := ensureL0BuffersDrained()
 		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
 			return didWork, drainErr
 		}

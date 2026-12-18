@@ -13446,7 +13446,10 @@ func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, id
 		unlockSchema = c.lockCollectionSchemaRead()
 	}
 	defer unlockSchema()
-	admissionState := c.lockCollectionCommandWALAdmission()
+	admissionState, err := c.lockCollectionCommandWALAdmissionWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{

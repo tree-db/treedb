@@ -866,9 +866,13 @@ func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, s
 		// Individual batch outcomes are unknown because the combined flush
 		// failed and ctx expired before per-batch isolation could run; requeue
 		// all batches so valid rows are never discarded by a sibling batch's
-		// permanent error.
+		// permanent error. Preserve any independent storage/I/O error alongside
+		// ctx.Err() so callers never misclassify it as a pure local deadline.
 		requeueColumnarBatches(state, batches)
-		return TypedColumnL0BufferFlushStats{}, closeTempMgr, ctx.Err()
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
+		}
+		return TypedColumnL0BufferFlushStats{}, closeTempMgr, errors.Join(err, ctx.Err())
 	}
 
 	var committedIDs [][]byte

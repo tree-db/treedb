@@ -1118,6 +1118,13 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 			rootResults = append(rootResults, rootResult)
 		}
 		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+			if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+				return didWork, drainErr
+			}
+			if deferredDrain {
+				continue
+			}
 			typedErrBenign := false
 			tsStats, err := collection.compactTypedStorageWithOptions(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}, true, m.autoMaintainRewriteLockTimeout())
 			tsMutated := tsStats.PartsCompacted ||
@@ -1230,13 +1237,26 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 	// budgeted dry-run scan under the outer maintenance ctx (not the 15s
 	// per-collection GC deadline) after whole-segment GC so rewrites neither
 	// abandon repeated partial copies nor abort between publication and
-	// admitted vector-serving restoration. Mutation-lock acquisition itself is
+	// admitted vector-serving restoration. Drain any pending L0 columnar
+	// buffers under a bounded lock timeout first so post-rewrite
+	// AdvanceColumnAssetDurableFallback -> DB.Checkpoint cannot block on a
+	// contended sibling L0 barrier. Mutation-lock acquisition itself is
 	// bounded separately, and the remaining pass budget is checked before
 	// starting additional rewrites so multiple contended collections cannot
 	// stack unbounded lock waits before subsequent hooks or core maintenance.
 	rewriteLockTimeout := m.autoMaintainRewriteLockTimeout()
 	rewriteStarted := 0
 	rewriteBudgetExhausted := false
+	if len(rewriteCols) > 0 {
+		deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, rewriteLockTimeout)
+		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+			return didWork, drainErr
+		}
+		if deferredDrain {
+			m.setAutoMaintainColumnAssetGCHint(rewriteCols[0].Name())
+			rewriteCols = nil
+		}
+	}
 	for _, rwCol := range rewriteCols {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {

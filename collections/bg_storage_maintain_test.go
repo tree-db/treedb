@@ -4839,3 +4839,170 @@ func TestBgStorageMaintain_L0BufferMultiBatchDeadlinePreservesValidBatch(t *test
 		t.Fatalf("expected valid-id to be readable after requeue and flush, doc=%q err=%v", string(doc), err)
 	}
 }
+
+func TestBgStorageMaintain_ContendedL0BufferDefersMixedRewriteWithoutStall(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	// Collection 1: zz_mixed_rw has standalone unknown/mixed rewrite debt.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "zz_mixed_rw",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+					{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(zz_mixed_rw): %v", err)
+	}
+	mixedCol, err := mgr.OpenCollection("zz_mixed_rw")
+	if err != nil {
+		t.Fatalf("OpenCollection(zz_mixed_rw): %v", err)
+	}
+	if _, err := mixedCol.Insert([]byte("e1"), []byte(`{"time_us":1,"kind":"like","did":"d1"}`)); err != nil {
+		t.Fatalf("Insert(zz_mixed_rw): %v", err)
+	}
+	writeColumnAssetReachabilityCandidateM15A(t, backend, mixedCol, 3, 99)
+
+	// Collection 2: aa_buf_locked has pending buffered L0 rows and a held
+	// mutation lock.
+	colLocked := createBgMaintainBufferedColumnAssetCollection(t, mgr, "aa_buf_locked")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(5),
+		"body": "locked-buf-rw",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if res, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("buf-rw-1")}, [][]byte{raw}); err != nil || res.Flushed || res.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	var laterHookCalls atomic.Int32
+	unregLater := backend.RegisterStorageMaintenanceCoordinatorHook("later-after-deferred-rw", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			laterHookCalls.Add(1)
+			return true, nil
+		},
+	})
+	defer unregLater()
+
+	unlock := colLocked.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks with locked L0 buffer + mixed rewrite: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled on DB.Checkpoint L0 barrier during mixed rewrite: elapsed=%v", elapsed)
+	}
+	if !acted || laterHookCalls.Load() != 1 {
+		t.Fatalf("expected coordinator to defer rewrite and run subsequent hook: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
+	}
+
+	releaseLock()
+	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after unlock: %v", err)
+	}
+	dryAfter, err := mixedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("zz_mixed_rw dry-run after unlock: %v", err)
+	}
+	if dryAfter.Plan.Segments.Mixed != 0 || dryAfter.Plan.Segments.Unknown != 0 {
+		t.Fatalf("expected zz_mixed_rw rewritten after unlock, got %+v", dryAfter.Plan.Segments)
+	}
+}
+
+func TestBgStorageMaintain_L0BufferMultiBatchStorageErrorCoincidingWithDeadlinePropagates(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainBufferedColumnAssetCollection(t, mgr, "buf_storage_err_deadline")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(11),
+		"body": "storage-err-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if res, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("row-1")}, [][]byte{raw}); err != nil || res.Flushed {
+		t.Fatalf("buffer batch 1: res=%+v err=%v", res, err)
+	}
+	if res, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("row-2")}, [][]byte{raw}); err != nil || res.Flushed {
+		t.Fatalf("buffer batch 2: res=%+v err=%v", res, err)
+	}
+
+	storageErr := errors.New("injected columnar storage I/O failure")
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+
+	// Simulate an independent storage failure occurring right as the local
+	// drain deadline expires: the storage error MUST be preserved and
+	// propagated (not misclassified as a pure local deadline deferral).
+	restoreHook := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		time.Sleep(30 * time.Millisecond)
+		return storageErr
+	})
+	defer restoreHook()
+
+	deferred, drainErr := mgr.drainPendingColumnarBuffersWithContext(ctx, metas, 10*time.Millisecond)
+	if deferred {
+		t.Fatalf("expected storage failure coinciding with deadline not to be suppressed as deferral, drainErr=%v", drainErr)
+	}
+	if !errors.Is(drainErr, storageErr) {
+		t.Fatalf("expected drainPendingColumnarBuffersWithContext to propagate storage error, got %v", drainErr)
+	}
+}

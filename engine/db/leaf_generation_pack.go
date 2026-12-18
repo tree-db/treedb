@@ -623,6 +623,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		maxCopyAttempts = 2
 	}
 	directDest := leafGenerationPackUsesDirectDestination()
+	lastConflictErr := errLeafGenerationPackPublishConflict
 	for attempt := 1; attempt <= maxCopyAttempts; attempt++ {
 		stats.CopyAttempts++
 		attemptStarted := time.Now()
@@ -704,7 +705,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			carry.protectedRootsOverlapSourceMaintenance = rewriteStats.protectedRootsOverlapSourceMaintenance
 			carry.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(rewriteStats.sourceLiveMovedByGeneration)
 		}
-		if compactStorageOnlyLeafPackPublishConflict(rewriteErr) {
+		if compactStorageOnlyLeafPackPublishConflict(rewriteErr) || compactStorageOnlyLeafPackRelocationPinned(rewriteErr) {
+			lastConflictErr = rewriteErr
 			stats.CopyAborts++
 			stats.RetryCopyTimeNanos += rewriteStats.CopyTimeNanos
 			stats.PrivatePagesDiscarded += rewriteStats.PrivatePages
@@ -745,7 +747,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		}
 		return stats, nil
 	}
-	return stats, errLeafGenerationPackPublishConflict
+	return stats, lastConflictErr
 }
 
 // advanceLeafPageLogPastPackedSources rotates any active multi-lane leaf-page
@@ -1155,6 +1157,53 @@ func filterLeafGenerationRawFileIDs(fileIDs []uint32) []uint32 {
 		return out[i] < out[j]
 	})
 	return out
+}
+
+// leafGenerationPackRelocationPinnedError tags a non-blocking
+// prepareCollectionRelocation refusal (rootpublication.ErrResourcePinned) at
+// leaf-generation-pack cutover so retry and CompactStorage deferral classify
+// only cutover admission contention—never segment-deletion or cleanup pin
+// failures—as transient contention.
+type leafGenerationPackRelocationPinnedError struct {
+	err error
+}
+
+func (e leafGenerationPackRelocationPinnedError) Error() string {
+	if e.err == nil {
+		return rootpublication.ErrResourcePinned.Error()
+	}
+	return e.err.Error()
+}
+
+func (e leafGenerationPackRelocationPinnedError) Unwrap() error {
+	return e.err
+}
+
+// compactStorageOnlyLeafPackRelocationPinned reports whether err consists
+// strictly of transient leaf-generation-pack collection-relocation admission
+// refusals. Any joined cleanup, I/O, segment-pin, or recovery error causes
+// this check to return false so real failures are never masked as contention.
+func compactStorageOnlyLeafPackRelocationPinned(err error) bool {
+	if _, ok := err.(leafGenerationPackRelocationPinnedError); ok {
+		return true
+	}
+	switch cause := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := cause.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, child := range causes {
+			if !compactStorageOnlyLeafPackRelocationPinned(child) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return compactStorageOnlyLeafPackRelocationPinned(cause.Unwrap())
+	default:
+		return false
+	}
 }
 
 // compactStorageOnlyLeafPackPublishConflict reports whether err consists

@@ -1176,7 +1176,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 				leafPackPassesRemaining = 0
 				break
 			}
-			if (opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr)) || compactStorageOnlyStaleRootError(packErr) {
+			if (opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr)) || compactStorageOnlyLeafPackRelocationPinned(packErr) || compactStorageOnlyStaleRootError(packErr) {
 				if len(stats.Phases) > 0 {
 					phase := &stats.Phases[len(stats.Phases)-1]
 					phase.Status = CompactStoragePhaseStatusDeferred
@@ -2008,7 +2008,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						phase.SkipReason = packErr.Error()
 					}
 					*leafPackPassesRemaining = 0
-				} else if (opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr)) || compactStorageOnlyStaleRootError(packErr) {
+				} else if (opts.Mode != CompactStorageExhaustive && compactStorageOnlyLeafPackPublishConflict(packErr)) || compactStorageOnlyLeafPackRelocationPinned(packErr) || compactStorageOnlyStaleRootError(packErr) {
 					if len(stats.Phases) > 0 {
 						phase := &stats.Phases[len(stats.Phases)-1]
 						phase.Status = CompactStoragePhaseStatusDeferred

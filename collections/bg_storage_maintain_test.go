@@ -3089,3 +3089,124 @@ func TestBgStorageMaintain_SubthresholdRewriteBeforeGCDebtDoesNotLatchClean(t *t
 			afterDry.SegmentsEligible, backend.Stats())
 	}
 }
+
+func TestBgStorageMaintain_ExternalIdentityPinDoesNotAdvanceFallbackCommitSeq(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainColumnAssetCollection(t, mgr, "ext_pin")
+	seedReclaimableColumnAssetSegments(t, col)
+
+	// Inspect eligible segments and pin every one with an independent identity
+	// pin (unrelated to recoverable roots / durable fallback).
+	dry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true, SegmentDetails: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run: %v", err)
+	}
+	if dry.SegmentsEligible == 0 {
+		t.Fatalf("expected eligible segments before pinning, got %+v", dry)
+	}
+	registry := backend.StableResourceIdentityPinRegistry()
+	var openFiles []*os.File
+	var tokens []*rootpublication.StableResourceToken
+	defer func() {
+		for _, tok := range tokens {
+			tok.Release()
+		}
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}()
+	for _, entry := range dry.Plan.SegmentEntries {
+		if entry.Status != ColumnAssetReachabilitySegmentReclaimable {
+			continue
+		}
+		ref := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: dry.Plan.Namespace, Generation: 1, FileID: entry.FileID, Length: entry.Bytes}
+		segPath, err := columnAssetSegmentPath(backend.ColumnAssetRootDir(), ref)
+		if err != nil {
+			t.Fatalf("columnAssetSegmentPath(%d): %v", entry.FileID, err)
+		}
+		f, err := os.Open(segPath)
+		if err != nil {
+			t.Fatalf("open %s: %v", segPath, err)
+		}
+		openFiles = append(openFiles, f)
+		tok, err := stableColumnAssetResourceTokenWithRegistry(f, ref, nil, registry)
+		if err != nil {
+			t.Fatalf("pin %s: %v", segPath, err)
+		}
+		tokens = append(tokens, tok)
+	}
+	if len(tokens) == 0 {
+		t.Fatal("expected to pin at least one eligible segment")
+	}
+
+	// Verify ColumnAssetGC distinguishes external pins from recoverable-root pins.
+	gcPinned, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC while externally pinned: %v", err)
+	}
+	if gcPinned.SegmentsDeleted != 0 || gcPinned.SegmentsRetainedByExternalPins != len(tokens) || gcPinned.SegmentsRetainedByRecoverableRoots != 0 {
+		t.Fatalf("expected external-pin retention only: deleted=%d external=%d recoverable=%d wantExternal=%d",
+			gcPinned.SegmentsDeleted, gcPinned.SegmentsRetainedByExternalPins, gcPinned.SegmentsRetainedByRecoverableRoots, len(tokens))
+	}
+
+	// Repeated coordinator maintenance passes must NOT call
+	// AdvanceColumnAssetDurableFallback or advance CommitSeq when eligible
+	// segments are retained only by independent resource pins.
+	beforeSeq := mgr.currentAutoMaintainCommitSeq()
+	for pass := 1; pass <= 2; pass++ {
+		acted, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+		if err != nil {
+			t.Fatalf("RunStorageMaintenanceCoordinatorHooks pass %d: %v", pass, err)
+		}
+		if acted {
+			t.Fatalf("pass %d: expected acted=false while all eligible segments are externally pinned", pass)
+		}
+		if gotSeq := mgr.currentAutoMaintainCommitSeq(); gotSeq != beforeSeq {
+			t.Fatalf("pass %d: commit_seq advanced unnecessarily from %d to %d under external identity pin", pass, beforeSeq, gotSeq)
+		}
+	}
+
+	// Release the external pins and confirm the next coordinator pass reclaims
+	// the segments cleanly.
+	for _, tok := range tokens {
+		tok.Release()
+	}
+	tokens = nil
+	for _, f := range openFiles {
+		_ = f.Close()
+	}
+	openFiles = nil
+
+	actedAfter, err := backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after unpin: %v", err)
+	}
+	if !actedAfter {
+		t.Fatal("expected coordinator pass after releasing external pins to reclaim segments")
+	}
+	afterDry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC dry-run after unpin: %v", err)
+	}
+	if afterDry.SegmentsEligible != 0 {
+		t.Fatalf("expected 0 eligible segments after unpin and GC, got %d", afterDry.SegmentsEligible)
+	}
+}

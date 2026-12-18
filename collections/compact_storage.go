@@ -2122,13 +2122,15 @@ func (m *CollectionManager) autoMaintainColumnAssetGCPassDetailed(
 		if gcStats.SegmentsDeleted > 0 {
 			deletedSegments += gcStats.SegmentsDeleted
 		}
-		if gcErr == nil && gcStats.SegmentsDeleted < gcStats.SegmentsEligible &&
+		if gcErr == nil && gcStats.SegmentsRetainedByRecoverableRoots > 0 &&
 			!col.columnAssetReachabilityOlderSnapshotPinned(gcStats.Plan.PlanCommitSeq) &&
 			fallbackCol == nil {
 			// Record that at least one collection has eligible segments pinned
-			// only by the previous durable fallback root so the caller can
-			// advance the DB-global fallback once outside this per-collection
-			// deadline loop.
+			// by a recoverable root (e.g. previous durable fallback root) so
+			// the caller can advance the DB-global fallback once outside this
+			// per-collection deadline loop. Segments retained only by
+			// independent resource pins do not trigger unnecessary fallback
+			// checkpoints.
 			fallbackCol = col
 		}
 		if gcErr != nil {

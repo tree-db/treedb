@@ -1,0 +1,22 @@
+import unittest
+
+from consumer import EXPECTED, check_module, check_records
+
+
+class Consumer(unittest.TestCase):
+    def test_corruption(self):
+        check_records(EXPECTED)
+        for data in [
+            EXPECTED[:-1],
+            EXPECTED + EXPECTED,
+            [*EXPECTED[:-1], ("Yg==", {"n": 3})],
+        ]:
+            with self.assertRaises(ValueError):
+                check_records(data)
+
+    def test_replacement(self):
+        m = {"Path": "treedb.dev", "Version": "v0.1.23", "Sum": "h1:example"}
+        check_module(m, "v0.1.23")
+        for field in ({"Replace": {}}, {"Version": "v0.1.22"}, {"Sum": ""}):
+            with self.assertRaises(ValueError):
+                check_module(m | field, "v0.1.23")

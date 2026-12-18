@@ -1346,8 +1346,8 @@ func actionableCoreValueLogRewriteDebt(corePlan CompactStorageStats) (segments i
 // generation count and dead reclaimable bytes from corePlan. Pure 0%-dead
 // fast-codec (LZ4/MinLZ) leaf-generation codec-upgrade candidates are excluded
 // so background storage compaction does not trigger coarse Band-1/Band-2 stalls
-// during active workloads, while real dead-byte leaf bloat in stale fast-codec
-// or ZSTD generations is always preserved.
+// during active workloads, while real dead-byte leaf bloat and small-generation
+// consolidation candidates are always preserved.
 func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, bytes int64) {
 	d := corePlan.RemainingDebt
 	plan := corePlan.LeafGenerationPlan
@@ -1356,12 +1356,12 @@ func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, 
 		if realDeadBytes < 0 {
 			realDeadBytes = 0
 		}
-		if realDeadBytes == 0 && plan.CodecUpgradeCandidates > 0 && len(plan.Candidates) == plan.CodecUpgradeCandidates {
+		if realDeadBytes == 0 && plan.ConsolidationCandidates == 0 && plan.CodecUpgradeCandidates > 0 && len(plan.Candidates) == plan.CodecUpgradeCandidates {
 			return 0, 0
 		}
 		if len(plan.Candidates) > 0 {
 			for _, gen := range plan.Candidates {
-				if gen.BytesDead > 0 || !gen.CodecUpgradeEligible {
+				if gen.BytesDead > 0 || gen.ConsolidationEligible || !gen.CodecUpgradeEligible {
 					generations++
 				}
 			}
@@ -1371,7 +1371,7 @@ func actionableCoreLeafPackDebt(corePlan CompactStorageStats) (generations int, 
 			return generations, realDeadBytes
 		}
 		generations = d.LeafPackGenerations
-		if realDeadBytes == 0 && plan.CodecUpgradeCandidates > 0 {
+		if realDeadBytes == 0 && plan.ConsolidationCandidates == 0 && plan.CodecUpgradeCandidates > 0 {
 			generations -= plan.CodecUpgradeCandidates
 			if generations < 0 {
 				generations = 0

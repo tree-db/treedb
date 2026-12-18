@@ -2235,7 +2235,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 }
 
 const (
-	compactStorageFullConsolidateSmallGenMinBytes        int64 = 1 << 20
+	compactStorageFullConsolidateSmallGenMinBytes        int64 = 1
 	compactStorageFullConsolidateSmallGenMaxBytes        int64 = 12 << 20
 	compactStorageFullConsolidateSmallGenMinCount        int   = 2
 	compactStorageFullConsolidateSmallGenStandaloneCount int   = 4
@@ -2481,6 +2481,7 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 		}
 		ignoredGenerationIDs[out.Generations[i].GenerationID] = struct{}{}
 		out.Generations[i].Eligible = false
+		out.Generations[i].ConsolidationEligible = false
 		out.Generations[i].SkipReason = compactStorageLeafPackSkipRunCreated
 	}
 	out.Candidates = make([]LeafGenerationPlanGeneration, 0, len(plan.Candidates))
@@ -2503,9 +2504,7 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 		out.CandidateBytesDead += gen.BytesDead
 		out.CandidateBytesToCopy += gen.BytesToCopy
 		out.CandidateLivePages += gen.LivePages
-		if gen.BytesDead == 0 && opts.consolidateSmallGenerationMaxBytes > 0 &&
-			gen.BytesTotal >= opts.consolidateSmallGenerationMinBytes &&
-			gen.BytesTotal <= opts.consolidateSmallGenerationMaxBytes {
+		if gen.ConsolidationEligible {
 			out.ConsolidationCandidates++
 		}
 		if gen.CodecUpgradeEligible {

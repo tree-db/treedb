@@ -110,6 +110,10 @@ class FixtureGitHub:
         if rule.get("package_inventory"):
             evidence["packages"] = self.policy["native_packages"].copy()
         outputs = {name: b"verified output\n" for name in rule.get("outputs", [])}
+        if "release-manifest.json" in outputs:
+            manifest = {"schema_version": 1, "request": self.request, "repository": repo,
+                        "commit": sha, "tag": self.request["module_versions"][repo_key]}
+            outputs["release-manifest.json"] = getattr(self, "manifest", json.dumps(manifest).encode())
         if "minimum_checksummed_assets" in rule:
             checksums = []
             for number in range(rule["minimum_checksummed_assets"]):
@@ -251,6 +255,26 @@ class QualificationTest(unittest.TestCase):
         downstream["engine_sha"] = "1" * 40
         with self.assertRaisesRegex(ContractError, "pinned engine release"):
             verify(self.policy, "publish-mcp", downstream, self.github.pins, self.github, self.request)
+
+    def test_release_manifest(self):
+        for blob in (b"not JSON", b'{}', json.dumps({
+                "schema_version": 1, "request": self.request, "repository": REPOS["cluster"],
+                "commit": self.request["cluster_sha"], "tag": "v99.0.0"}).encode()):
+            self.github = FixtureGitHub(self.policy, self.request)
+            self.github.manifest = blob
+            self.add_phase("publish-cluster")
+            self.assertIn("cluster-release", self.check("publish-cluster")["errors"])
+
+    def test_versions(self):
+        for suffix in ("-01", "-rc..1", "-rc.02", "+.x", "+b.", "-."):
+            bad = copy.deepcopy(self.request)
+            bad["module_versions"]["engine"] = "v0.1.24" + suffix
+            with self.assertRaises(ContractError):
+                check_request(bad)
+        for suffix in ("-rc.0+build.01", "-0.20261216090727-45f8eb08d07d", "+incompatible"):
+            good = copy.deepcopy(self.request)
+            good["module_versions"]["engine"] = "v0.1.24" + suffix
+            check_request(good)
 
     def test_dispatch_and_receipt_fixtures(self):
         request = parse_json((FIXTURES / "request.json").read_bytes())

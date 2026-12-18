@@ -26,7 +26,10 @@ RECEIPT_FIELDS = {"schema_version", "request", "workflow", "job", "slot", "tests
 SHA = r"[a-f0-9]{40}"
 DIGEST = r"[a-f0-9]{64}"
 TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
-SEMVER = r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+PRE = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+BUILD = r"[0-9A-Za-z-]+"
+SEMVER = rf"v{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{PRE}(?:\.{PRE})*)?(?:\+{BUILD}(?:\.{BUILD})*)?"
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 MAX_JSON_BYTES = 16 * 1024 * 1024
 
@@ -247,6 +250,14 @@ def check_archive(archive, archive_digest, rule, workflow, slot, request, policy
         for name, sha256 in receipt["artifacts"].items():
             require(bundle.getinfo(name).file_size > 0 and sha256 == digest(bundle.read(name)),
                     f"artifact member size or digest mismatch: {name}")
+        if "release-manifest.json" in rule.get("outputs", []):
+            manifest = parse_json(bundle.read("release-manifest.json"))
+            repo_key = rule["repository"]
+            expected = {"schema_version": VERSION, "request": request, "repository": REPOS[repo_key],
+                        "commit": request["consumer_shas"][repo_key], "tag": request["module_versions"][repo_key]}
+            require(manifest == expected and type(manifest["schema_version"]) is int,
+                    "invalid release manifest or mismatched publication identity")
+            check_request(manifest["request"])
         if "minimum_checksummed_assets" in rule:
             check_checksums(bundle.read("SHA256SUMS"), receipt["artifacts"], rule["minimum_checksummed_assets"])
         evidence = parse_json(bundle.read("evidence.json"))

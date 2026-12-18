@@ -64,3 +64,12 @@ python3 -m unittest discover -s .github/release/a -p 'test_*.py'
 python3 -m json.tool .github/release-policy.json >/dev/null
 python3 .github/release/a/check_policy.py
 ```
+
+### Publication identity
+
+Each consumer publisher includes a flat `release-manifest.json` in its slot.
+Use exactly five keys. Set `schema_version` to integer 1, `request` to the
+complete downstream request object, `repository` to the full owner/repo,
+`commit` to that consumer's requested SHA and `tag` to its requested module
+version. Verify the actual tag and public assets separately before recording
+success. This manifest identifies what the publisher attests to.

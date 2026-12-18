@@ -753,21 +753,7 @@ func (c *Collection) flushColumnarBufferWithContext(ctx context.Context) (TypedC
 		}
 	}
 acquiredFlushMu:
-	if state.pendingRows.Load() > 0 {
-		unlockSchema, err := c.lockCollectionSchemaReadWithContext(ctx)
-		if err != nil {
-			state.flushMu.Unlock()
-			return TypedColumnL0BufferFlushStats{}, err
-		}
-		unlockSchema()
-		unlockMut, err := c.lockMutationWithContext(ctx)
-		if err != nil {
-			state.flushMu.Unlock()
-			return TypedColumnL0BufferFlushStats{}, err
-		}
-		unlockMut.Unlock()
-	}
-	res, cleanup, err := c.flushColumnarBufferLocked(state)
+	res, cleanup, err := c.flushColumnarBufferLockedWithContext(ctx, state)
 	state.flushMu.Unlock()
 	if cleanup != nil {
 		cleanup()
@@ -776,6 +762,10 @@ acquiredFlushMu:
 }
 
 func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
+	return c.flushColumnarBufferLockedWithContext(nil, state)
+}
+
+func (c *Collection) flushColumnarBufferLockedWithContext(ctx context.Context, state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
 	state.mu.Lock()
 	if len(state.batches) == 0 {
 		state.mu.Unlock()
@@ -837,7 +827,11 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 	var insertedIDs [][]byte
 	err := runTypedColumnL0BufferBeforeFlushHook()
 	if err == nil {
-		insertedIDs, err = flusher.InsertBatch(allIDs, allDocs)
+		if ctx != nil && ctx.Done() != nil {
+			insertedIDs, err = flusher.insertBatchWithLockContext(ctx, allIDs, allDocs)
+		} else {
+			insertedIDs, err = flusher.InsertBatch(allIDs, allDocs)
+		}
 	}
 	if err == nil {
 		state.totalFlushes.Add(1)
@@ -862,7 +856,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 	// storage/I/O/asset-preparation errors. Permanently rejected batches are
 	// dropped so they never poison future Flush/Checkpoint/Close calls, whereas
 	// transiently failed batches are retained in the buffer for retry.
-	if len(batches) == 1 {
+	if len(batches) == 1 || (ctx != nil && ctx.Err() != nil) {
 		if !isPermanentColumnarBatchError(err) {
 			requeueColumnarBatches(state, batches)
 		}

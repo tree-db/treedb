@@ -4418,6 +4418,37 @@ func TestBgStorageMaintain_RecurringFirstCollectionDebtDoesNotStarveLaterCollect
 	}
 }
 
+func createBgMaintainBufferedColumnAssetCollection(t *testing.T, mgr *CollectionManager, name string) *Collection {
+	t.Helper()
+	meta := &CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: ColumnRetainedPayloadNonColumn,
+				Columns: []ColumnStoreColumn{
+					{Name: "emb", Path: "emb", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 16, Owner: TypedStorageOwnerColumnPart},
+					{Name: "body", Path: "body", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+				L0Buffer: &TypedColumnL0BufferConfig{
+					Enabled:          true,
+					WriteBufferRows:  100,
+					WriteBufferBytes: 1 << 20,
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", name, err)
+	}
+	return col
+}
+
 func TestBgStorageMaintain_ContendedPendingL0BufferDefersToUnrelatedGC(t *testing.T) {
 	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("platform does not support exact column asset deletion")
@@ -4442,7 +4473,7 @@ func TestBgStorageMaintain_ContendedPendingL0BufferDefersToUnrelatedGC(t *testin
 	// aa_buffered_locked has BOTH part-compaction debt (delete) AND pending
 	// buffered L0 columnar rows so ColumnStoreCompact enters the L0 buffer
 	// flush path before acquiring the compaction lock.
-	colLocked := createBgMaintainColumnAssetCollection(t, mgr, "aa_buffered_locked")
+	colLocked := createBgMaintainBufferedColumnAssetCollection(t, mgr, "aa_buffered_locked")
 	raw, err := json.Marshal(map[string]any{
 		"emb":  makeDeterministicUnitVec16(1),
 		"body": "buffered-locked-col",
@@ -4459,8 +4490,8 @@ func TestBgStorageMaintain_ContendedPendingL0BufferDefersToUnrelatedGC(t *testin
 	if err := colLocked.Delete([]byte("locked-1")); err != nil {
 		t.Fatalf("Delete locked-1: %v", err)
 	}
-	if _, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("buf-1")}, [][]byte{raw}); err != nil {
-		t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+	if bufRes, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("buf-1")}, [][]byte{raw}); err != nil || bufRes.Flushed || bufRes.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", bufRes, err)
 	}
 
 	colGC := createBgMaintainColumnAssetCollection(t, mgr, "zz_gc_after_buf")
@@ -4542,5 +4573,202 @@ func TestBgStorageMaintain_UnsupportedExactDeletionExcludesStandaloneReclaimable
 	}
 	if acted {
 		t.Fatal("expected unsupported exact deletion execution to be a clean no-op")
+	}
+}
+
+func TestBgStorageMaintain_L0BufferBeforeFlushContentionHonorsDeadlineAndRequeues(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	col := createBgMaintainBufferedColumnAssetCollection(t, mgr, "buf_hook_contend")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(7),
+		"body": "hook-requeue-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bufRes, err := col.InsertBatchColumnarBuffered([][]byte{[]byte("buf-doc-1")}, [][]byte{raw}); err != nil || bufRes.Flushed || bufRes.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", bufRes, err)
+	}
+
+	// Introduce mutation-lock contention INSIDE the before-flush hook (after
+	// flushMu is already acquired and immediately before insertBatchWithLockContext).
+	var releaseHookLock func()
+	var releaseOnce sync.Once
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	restoreHook := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		unlock := col.lockMutation()
+		releaseHookLock = func() { releaseOnce.Do(unlock.Unlock) }
+		go func() {
+			select {
+			case <-time.After(5 * time.Second):
+				releaseHookLock()
+			case <-stopWatchdog:
+			}
+		}()
+		return nil
+	})
+	defer func() {
+		restoreHook()
+		if releaseHookLock != nil {
+			releaseHookLock()
+		}
+	}()
+
+	flushCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, flushErr := col.flushColumnarBufferWithContext(flushCtx)
+	if !errors.Is(flushErr, context.DeadlineExceeded) {
+		t.Fatalf("expected flushColumnarBufferWithContext to return context.DeadlineExceeded on mid-flush lock contention, got %v", flushErr)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("flushColumnarBufferWithContext blocked past deadline: elapsed=%v", elapsed)
+	}
+
+	// Release lock, clear hook, and verify the buffered batch was requeued and
+	// flushes cleanly on retry.
+	restoreHook()
+	if releaseHookLock != nil {
+		releaseHookLock()
+	}
+	res, err := col.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("FlushColumnarBuffer retry: %v", err)
+	}
+	if !res.Flushed || res.FlushedRows != 1 {
+		t.Fatalf("expected requeued batch to flush 1 row, got %+v", res)
+	}
+}
+
+func TestBgStorageMaintain_ContendedL0BufferDefersFallbackAdvancementWithoutStall(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("platform does not support exact column asset deletion")
+	}
+	dir := t.TempDir()
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	}
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	mgr.testAutoMaintainRewriteLockTimeout.Store(int64(100 * time.Millisecond))
+
+	// Collection 1: zz_fallback has reclaimable segments pinned ONLY by the
+	// previous durable fallback root (compacted without advancing fallback).
+	colFallback := createBgMaintainColumnAssetCollection(t, mgr, "zz_fallback")
+	for batchIdx := 0; batchIdx < 3; batchIdx++ {
+		ids := make([][]byte, 8)
+		docs := make([][]byte, 8)
+		for i := range ids {
+			idx := batchIdx*8 + i
+			ids[i] = []byte(fmt.Sprintf("fb-%03d", idx))
+			raw, mErr := json.Marshal(map[string]any{
+				"emb":  makeDeterministicUnitVec16(idx + 1),
+				"body": fmt.Sprintf("fb-body-%03d", idx),
+			})
+			if mErr != nil {
+				t.Fatalf("marshal %d: %v", idx, mErr)
+			}
+			docs[i] = raw
+		}
+		if _, err := colFallback.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch fb %d: %v", batchIdx, err)
+		}
+	}
+	if err := backend.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint before compact: %v", err)
+	}
+	if _, err := colFallback.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{MergeInsertOnlyParts: true}); err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+
+	// Collection 2: aa_buf_locked has pending buffered L0 rows and a held
+	// mutation lock. If fallback advancement calls DB.Checkpoint directly
+	// without bounded L0 drain precheck, the checkpoint's L0 barrier would
+	// block indefinitely on aa_buf_locked's mutation lock.
+	colLocked := createBgMaintainBufferedColumnAssetCollection(t, mgr, "aa_buf_locked")
+	raw, err := json.Marshal(map[string]any{
+		"emb":  makeDeterministicUnitVec16(42),
+		"body": "locked-buf-payload",
+	})
+	if err != nil {
+		t.Fatalf("marshal locked: %v", err)
+	}
+	if bufRes, err := colLocked.InsertBatchColumnarBuffered([][]byte{[]byte("locked-buf-1")}, [][]byte{raw}); err != nil || bufRes.Flushed || bufRes.BufferedRows != 1 {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", bufRes, err)
+	}
+
+	var laterHookCalls atomic.Int32
+	unregLater := backend.RegisterStorageMaintenanceCoordinatorHook("later-after-deferred-fallback", backenddb.StorageMaintenanceCoordinatorHook{
+		RunCollectionMaintenance: func(context.Context) (bool, error) {
+			laterHookCalls.Add(1)
+			return true, nil
+		},
+	})
+	defer unregLater()
+
+	unlock := colLocked.lockMutation()
+	var unlockOnce sync.Once
+	releaseLock := func() { unlockOnce.Do(unlock.Unlock) }
+	defer releaseLock()
+
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		select {
+		case <-time.After(5 * time.Second):
+			releaseLock()
+		case <-stopWatchdog:
+		}
+	}()
+
+	start := time.Now()
+	acted, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background())
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks with locked L0 buffer + fallback GC: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("coordinator stalled on DB.Checkpoint L0 barrier during fallback advancement: elapsed=%v", elapsed)
+	}
+	if !acted || laterHookCalls.Load() != 1 {
+		t.Fatalf("expected coordinator to defer fallback advancement and run subsequent hook: acted=%v laterHookCalls=%d", acted, laterHookCalls.Load())
+	}
+
+	// Release aa_buf_locked's mutation lock and confirm the next coordinator
+	// pass drains the buffer, advances durable fallback, and reclaims zz_fallback.
+	releaseLock()
+	if _, err := backend.RunStorageMaintenanceCoordinatorHooks(context.Background()); err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks after unlock: %v", err)
+	}
+	dryAfter, err := colFallback.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("zz_fallback dry-run after unlock: %v", err)
+	}
+	if dryAfter.SegmentsEligible != 0 {
+		t.Fatalf("expected zz_fallback segments reclaimed after lock release, remaining=%d", dryAfter.SegmentsEligible)
 	}
 }

@@ -1194,28 +1194,35 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 		return didWork, gcErr
 	}
 	// If eligible segments were retained only by the previous durable fallback
-	// root, advance the DB-global durable fallback once outside the per-collection
-	// deadline loop and directly retry the recorded fallback-blocked collection
-	// under a bounded deadline without perturbing the round-robin cursor.
+	// root, drain any pending L0 columnar buffers under a bounded lock timeout
+	// before advancing the DB-global durable fallback (whose Checkpoint invokes
+	// blocking L0 publish barriers). If any buffer drain is contended, defer
+	// fallback advancement instead of stalling the coordinator.
 	if fallbackCol != nil && (ctx == nil || ctx.Err() == nil) {
-		if advErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx); advErr != nil {
-			if !isBenignCollectionAutoMaintainError(advErr) {
-				return didWork, advErr
-			}
-		} else {
-			retryCtx, retryCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
-			retryStats, retryErr := fallbackCol.ColumnAssetGC(retryCtx, ColumnAssetGCOptions{
-				MaxStalePlanRetries: 2,
-			})
-			if retryCancel != nil {
-				retryCancel()
-			}
-			if retryStats.SegmentsDeleted > 0 {
-				didWork = true
-				m.autoMaintainColumnAssetGCNoProgress.Store(0)
-			}
-			if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
-				return didWork, retryErr
+		deferredDrain, drainErr := m.drainPendingColumnarBuffersWithContext(ctx, metas, m.autoMaintainRewriteLockTimeout())
+		if drainErr != nil && !isBenignCollectionAutoMaintainError(drainErr) {
+			return didWork, drainErr
+		}
+		if !deferredDrain && drainErr == nil {
+			if advErr := fallbackCol.AdvanceColumnAssetDurableFallback(ctx); advErr != nil {
+				if !isBenignCollectionAutoMaintainError(advErr) {
+					return didWork, advErr
+				}
+			} else {
+				retryCtx, retryCancel := autoMaintainBoundedSubContext(ctx, defaultAutoMaintainColumnAssetGCMaxDuration)
+				retryStats, retryErr := fallbackCol.ColumnAssetGC(retryCtx, ColumnAssetGCOptions{
+					MaxStalePlanRetries: 2,
+				})
+				if retryCancel != nil {
+					retryCancel()
+				}
+				if retryStats.SegmentsDeleted > 0 {
+					didWork = true
+					m.autoMaintainColumnAssetGCNoProgress.Store(0)
+				}
+				if retryErr != nil && !isLocalDeadlineOnlyError(ctx, retryErr) && !isBenignCollectionAutoMaintainError(retryErr) {
+					return didWork, retryErr
+				}
 			}
 		}
 	}
@@ -2091,6 +2098,54 @@ func (m *CollectionManager) takeAutoMaintainColumnAssetGCHint() string {
 		return *p
 	}
 	return ""
+}
+
+func (m *CollectionManager) drainPendingColumnarBuffersWithContext(ctx context.Context, metas []CollectionMeta, lockTimeout time.Duration) (deferred bool, err error) {
+	if m == nil || m.db == nil || len(metas) == 0 {
+		return false, nil
+	}
+	for _, meta := range metas {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+			continue
+		}
+		col, openErr := m.OpenCollection(meta.Name)
+		if openErr != nil {
+			if isClosedOnlyCollectionAutoMaintainError(openErr) {
+				return false, nil
+			}
+			if isBenignCollectionAutoMaintainError(openErr) {
+				continue
+			}
+			return false, openErr
+		}
+		state := getTypedColumnL0BufferState(col, false)
+		if state == nil || (state.pendingRows.Load() == 0 && state.inFlightFlushes.Load() == 0) {
+			continue
+		}
+		drainCtx, drainCancel := autoMaintainBoundedSubContext(ctx, lockTimeout)
+		_, flushErr := col.flushColumnarBufferWithContext(drainCtx)
+		if drainCancel != nil {
+			drainCancel()
+		}
+		if flushErr != nil {
+			if isLocalDeadlineOnlyError(ctx, flushErr) {
+				return true, nil
+			}
+			if isClosedOnlyCollectionAutoMaintainError(flushErr) {
+				return false, nil
+			}
+			if isBenignCollectionAutoMaintainError(flushErr) {
+				continue
+			}
+			return false, flushErr
+		}
+	}
+	return false, nil
 }
 
 func (m *CollectionManager) autoMaintainRewriteLockTimeout() time.Duration {

@@ -13421,10 +13421,30 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 }
 
 func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
+	return c.insertBatchUncheckedWithLockContext(nil, ids, documents)
+}
+
+func (c *Collection) insertBatchWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertBatchUncheckedWithLockContext(ctx, ids, documents)
+}
+
+func (c *Collection) insertBatchUncheckedWithLockContext(ctx context.Context, ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
-	unlockSchema := c.lockCollectionSchemaRead()
+	var unlockSchema func()
+	if ctx != nil && ctx.Done() != nil {
+		var err error
+		unlockSchema, err = c.lockCollectionSchemaReadWithContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		unlockSchema = c.lockCollectionSchemaRead()
+	}
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
@@ -13432,6 +13452,7 @@ func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, er
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
 		admission:       admission,
 		returnResultIDs: true,
+		lockCtx:         ctx,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -13926,6 +13947,7 @@ type insertBatchExecutionOptions struct {
 	learnedTemplates         []templateV1LearnedTemplate
 	templateRecords          []templateV1Record
 	prepareDocumentsElapsed  time.Duration
+	lockCtx                  context.Context
 }
 
 func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpts insertBatchExecutionOptions) {
@@ -14114,6 +14136,14 @@ func isRetriableCollectionCatalogReadEOF(err error) bool {
 func (c *Collection) insertBatchOnce(ids, documents [][]byte, trustedValidBSON bool, templateEncoder *TemplateV1Encoder, commandWALIntent *backenddb.CommandWALIntent, execOpts insertBatchExecutionOptions) ([][]byte, error) {
 	if execOpts.borrowMutation {
 		return c.insertBatchOnceWithLockState(ids, documents, trustedValidBSON, templateEncoder, commandWALIntent, execOpts, execOpts.admission.mutation, execOpts.admission.mutationLocked)
+	}
+	if execOpts.lockCtx != nil && execOpts.lockCtx.Done() != nil {
+		unlockMutation, err := c.lockMutationWithContext(execOpts.lockCtx)
+		if err != nil {
+			return nil, err
+		}
+		mutationLocked := true
+		return c.insertBatchOnceWithLockState(ids, documents, trustedValidBSON, templateEncoder, commandWALIntent, execOpts, &unlockMutation, &mutationLocked)
 	}
 	if shouldAttemptOptimisticInsertBatchPlanning(documents, templateEncoder, commandWALIntent, c.commandWALActive(commandWALIntent)) {
 		if unlockMutation, locked := c.tryLockMutation(); locked {

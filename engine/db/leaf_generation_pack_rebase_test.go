@@ -313,24 +313,11 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 							writerErr.Store(errors.New("nil snapshot in collection writer"))
 							return
 						}
-						rawDesc, getErr := tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID).Get(colDescKeys[ci])
-						_ = snap.Close()
-						if getErr != nil || len(rawDesc) != 8 {
-							writerErr.Store(fmt.Errorf("read col %d descriptor: len=%d err=%v", ci, len(rawDesc), getErr))
+						pubErr := publishLeafPackTestCollectionDelta(t, d, snap, colDescKeys[ci], mt)
+						if closeErr := snap.Close(); closeErr != nil {
+							writerErr.Store(closeErr)
 							return
 						}
-						baseRoots, decErr := decodeCollectionRootDescriptorRootIDs(colDescKeys[ci], rawDesc, false)
-						if decErr != nil {
-							writerErr.Store(decErr)
-							return
-						}
-						_, _, pubErr := d.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]OrderedRootDeltaPublishInput{{
-							BaseRoot:      baseRoots[0],
-							Iter:          mt.NewIterator(nil, nil),
-							StoragePolicy: OrderedRootStorageValueLogLeaves,
-						}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-							return mustFrozenRawMemtable(t, string(colDescKeys[ci]), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
-						})
 						if pubErr != nil {
 							if errors.Is(pubErr, ErrRootPublicationBasisMismatch) || errors.Is(pubErr, errDurableRootCandidateStale) || compactStorageOnlyStaleRootError(pubErr) {
 								// Concurrent pack relocated the collection root or advanced the durable slot; retry on next loop.
@@ -431,6 +418,86 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 			defer func() { _ = reopened.Close() }()
 			verifyLeafPackRebaseMapAndCollections(t, reopened, expectedUser, colDescKeys, expectedCols)
 		})
+	}
+}
+
+func leafPackTestCollectionRoot(snap *Snapshot, descKey []byte) (uint64, error) {
+	raw, err := snap.GetAtRoot(snap.state.SystemRootPageID, descKey)
+	if err != nil {
+		return 0, err
+	}
+	roots, err := decodeCollectionRootDescriptorRootIDs(descKey, raw, false)
+	if err != nil {
+		return 0, err
+	}
+	return roots[0], nil
+}
+
+func publishLeafPackTestCollectionDelta(t *testing.T, d *DB, basis *Snapshot, descKey []byte, delta memtable.Table) error {
+	t.Helper()
+	baseRoot, err := leafPackTestCollectionRoot(basis, descKey)
+	if err != nil {
+		return fmt.Errorf("read collection root %q: %w", descKey, err)
+	}
+	// A page ID identifies a collection root only in its own index generation.
+	// Keep basis pinned through publish and compare the descriptor while the
+	// publisher holds the write lock, as production collection writers do.
+	preflight := func() error {
+		current := d.AcquireSnapshot()
+		if current == nil {
+			return ErrClosed
+		}
+		sameIndex := current.idx == basis.idx
+		var currentRoot uint64
+		var readErr error
+		if sameIndex {
+			currentRoot, readErr = leafPackTestCollectionRoot(current, descKey)
+		}
+		if err := errors.Join(readErr, current.Close()); err != nil {
+			return err
+		}
+		if !sameIndex || currentRoot != baseRoot {
+			return ErrRootPublicationBasisMismatch
+		}
+		return nil
+	}
+	_, _, err = d.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder([]OrderedRootDeltaPublishInput{{
+		BaseRoot:      baseRoot,
+		Iter:          delta.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	return err
+}
+
+func TestLeafGenerationPackCollectionDeltaRejectsStaleDescriptor(t *testing.T) {
+	d, leafLog := openLeafPackRebaseTestDB(t, t.TempDir(), false)
+	defer closeLeafGenerationPackPublicationTestDB(t, d, leafLog)
+	descKey := []byte(vacuumCollectionRootDescriptorPrefix + "stale_delta")
+	initial := mustFrozenRawMemtable(t, "record", "initial")
+	if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		Iter:          initial.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, string(descKey), encodeCollectionRootDescriptorRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	}); err != nil {
+		t.Fatalf("seed collection root: %v", err)
+	}
+	basis := d.AcquireSnapshot()
+	if basis == nil {
+		t.Fatal("missing basis snapshot")
+	}
+	defer basis.Close()
+	if err := publishLeafPackTestCollectionDelta(t, d, basis, descKey, mustFrozenRawMemtable(t, "record", "committed")); err != nil {
+		t.Fatalf("advance collection root: %v", err)
+	}
+	stale := mustFrozenRawMemtable(t, "record", "stale")
+	if err := publishLeafPackTestCollectionDelta(t, d, basis, descKey, stale); !errors.Is(err, ErrRootPublicationBasisMismatch) {
+		t.Fatalf("publish stale collection delta: got %v, want %v", err, ErrRootPublicationBasisMismatch)
+	}
+	if got := readCollectionRootValue(t, d, string(descKey), []byte("record")); string(got) != "committed" {
+		t.Fatalf("record after rejected delta = %q, want committed", got)
 	}
 }
 

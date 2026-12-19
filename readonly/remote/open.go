@@ -197,7 +197,7 @@ func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) 
 		return nil, errors.New("invalid snapshot location or cache budget")
 	}
 	if o.Transport == nil {
-		o.Transport = http.DefaultTransport
+		o.Transport = defaultTransport()
 	}
 	raw, err := o.download(ctx, o.ManifestURL, 8<<20)
 	if err != nil {

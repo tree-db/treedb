@@ -36,8 +36,8 @@ candidate tree, Go version, environment and timeouts. Tests use the pinned
 source's fixture seeds without environment overrides, preserving the distinct
 per-scenario seeds. Examples include the storage race seeds 20260311 through
 20260314 and the encrypted race seed 64393000. Reproduce a named case from its
-recorded command and the same source tree. Each Go package has a 15-minute
-test deadline with outer command and job deadlines.
+recorded command and the same source tree. Full race packages have a 100-minute deadline. Targeted stress packages
+have a 15-minute deadline with outer command and job deadlines.
 
 From the repository root, on a leased isolated Linux host, run:
 

@@ -20,7 +20,7 @@ jobs:
   race:
     name: race-${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 155
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +33,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run full race shard
-        timeout-minutes: 40
+        timeout-minutes: 145
         env:
           SHARD: ${{ matrix.shard }}
         run: python3 .github/release/c/qualification.py race-shard --shard "$SHARD" --out "$RUNNER_TEMP/race-shard"

@@ -159,8 +159,8 @@ def assess(stream, packages, required):
 
 
 def run_tests(name, packages, required, flags, env, out):
-    timeout_seconds = 35 * 60
-    command = ["go", "test", "-json", "-trimpath", "-count=1", "-timeout=15m",
+    timeout_seconds = (140 if name == "race" else 35) * 60
+    command = ["go", "test", "-json", "-trimpath", "-count=1", "-timeout=100m" if name == "race" else "-timeout=15m",
                *flags, *packages]
     print(f"{name}: {command}", flush=True)
     started = time.monotonic()

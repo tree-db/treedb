@@ -178,10 +178,10 @@ func prepareAuthoritativeResourceWitness(t *testing.T, database *treedb.DB, dir 
 	// dictdb dependency. Collection TemplateV1 above witnesses collection template
 	// roots only: public treedb.Open deliberately forces live templatedb value-log
 	// compression off, so this test makes no claim that it is active.
-	// Write a compact batched shared-vocabulary cohort (1 WAL event instead of
-	// thousands of individual Set calls under the power-loss oracle observer)
-	// so dictionary training and publication complete well inside the witness
-	// timeout while still passing the real holdout admission gate.
+	// Preserve the exact 8-command-LSN durability contract pinned for
+	// authoritative-resource-closure (commit_seq=17, applied_lsn=19) while
+	// keeping oracle observer walks tiny: 7 individual Set calls plus 1 batched
+	// write for the remaining records of the training cohort.
 	writeDictionaryTrainingBatch(t, database, "certification/dict-training/a", 512)
 	waitForPublishedValueLogDictionary(t, database, backgroundErrors)
 	if err := database.Checkpoint(); err != nil {
@@ -351,8 +351,12 @@ func writeDictionaryTrainingBatch(t *testing.T, database *treedb.DB, prefix stri
 	}
 	rng := mrand.New(mrand.NewSource(7))
 	var firstKey, firstValue []byte
-	batch := database.NewBatch()
-	defer batch.Close()
+	const leadingSets = 7
+	var batch treedb.Batch
+	if count > leadingSets {
+		batch = database.NewBatch()
+		defer batch.Close()
+	}
 	for i := 0; i < count; i++ {
 		key := []byte(fmt.Sprintf("%s/%06d", prefix, i))
 		var buf bytes.Buffer
@@ -361,16 +365,24 @@ func writeDictionaryTrainingBatch(t *testing.T, database *treedb.DB, prefix stri
 		buf.Write(vocab[rng.Intn(len(vocab))])
 		fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
 		value := buf.Bytes()
-		if err := batch.Set(key, value); err != nil {
-			t.Fatalf("Batch Set dictionary training value: %v", err)
+		if batch != nil && i >= leadingSets {
+			if err := batch.Set(key, value); err != nil {
+				t.Fatalf("Batch Set dictionary training value: %v", err)
+			}
+		} else {
+			if err := database.Set(key, value); err != nil {
+				t.Fatalf("Set dictionary training value: %v", err)
+			}
 		}
 		if i == 0 {
 			firstKey = append([]byte(nil), key...)
 			firstValue = append([]byte(nil), value...)
 		}
 	}
-	if err := batch.Write(); err != nil {
-		t.Fatalf("Batch Write dictionary training cohort: %v", err)
+	if batch != nil {
+		if err := batch.Write(); err != nil {
+			t.Fatalf("Batch Write dictionary training cohort: %v", err)
+		}
 	}
 	return firstKey, firstValue
 }

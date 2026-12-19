@@ -436,7 +436,7 @@ type compactStorageFencedValueLogRefEvent struct {
 // database. It is safe for read-only opens.
 func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	opts.DryRun = true
-	return db.compactStorage(ctx, opts)
+	return db.compactStorageWithOwner(ctx, opts, nil, true)
 }
 
 // CompactStorage runs the recommended full storage compaction sequence:
@@ -445,7 +445,7 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 // final audit.
 func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	opts.DryRun = false
-	stats, err := db.compactStorageWithOwner(ctx, opts, nil)
+	stats, err := db.compactStorageWithOwner(ctx, opts, nil, false)
 	if err != nil {
 		return stats, err
 	}
@@ -532,7 +532,10 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 // RefreshCompactStorageReport audits the state after post-compaction cleanup.
 // Applied phase outcomes and work counters still describe the original run.
 func (db *DB) RefreshCompactStorageReport(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
-	final, err := db.CompactStoragePlan(ctx, opts)
+	// Applied reports need a full debt audit. Preserve the caller's snapshot
+	// staleness policy without opting into the metadata-only planning shortcut.
+	opts.DryRun = true
+	final, err := db.compactStorageWithOwner(ctx, opts, nil, false)
 	if err != nil {
 		return err
 	}
@@ -708,7 +711,7 @@ func (db *DB) CompactStorageForPrivateCOW(owner *transactionowner.Owner, ctx con
 	}
 	defer db.endSemanticBackendOperation(tracked)
 	opts.DryRun = false
-	return db.compactStorageWithOwner(ctx, opts, owner)
+	return db.compactStorageWithOwner(ctx, opts, owner, false)
 }
 
 // LeafGenerationSealedDebt reports the current count and best-effort byte
@@ -807,11 +810,7 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	return nil
 }
 
-func (db *DB) compactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
-	return db.compactStorageWithOwner(ctx, opts, nil)
-}
-
-func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner) (stats CompactStorageStats, err error) {
+func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {
 	if db == nil {
 		return stats, fmt.Errorf("missing db")
 	}
@@ -871,7 +870,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	stats.Before = before
 
-	if opts.DryRun {
+	if allowMetadataFastPlan {
 		if fastStats, used, err := db.tryCompactStorageMetadataFastPlan(ctx, opts, before, owner); err != nil {
 			return stats, err
 		} else if used {

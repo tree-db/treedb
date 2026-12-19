@@ -523,10 +523,15 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 
 	// CompactStorageFull seals active MinLZ lanes, upgrades to ZSTD, and reclaims the old value logs.
 	fullStats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
-		Mode: CompactStorageFull,
+		Mode:                    CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+		MetadataOnly:            true,
 	})
 	if err != nil {
 		t.Fatalf("CompactStorage(Full): %v", err)
+	}
+	if fullStats.Audit.MetadataFastPath {
+		t.Fatalf("applied compaction used a metadata-only audit: %+v", fullStats.Audit)
 	}
 	afterFull := scanValueVlogCodecs(t, dir)
 	if afterFull.minlzFiles != 0 || afterFull.zstdFiles == 0 {

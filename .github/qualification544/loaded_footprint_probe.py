@@ -157,6 +157,21 @@ replace(
 """,
 )
 
+
+# Expose only the durable slot state already copied by Stats.
+replace(
+    "engine/db/durable_root_stats.go",
+    '\tstats["treedb.durable_root.slot1.commit_seq"] = strconv.FormatUint(selected.slotCommit[1], 10)',
+    '''\tstats["treedb.durable_root.slot1.commit_seq"] = strconv.FormatUint(selected.slotCommit[1], 10)
+\tfor i, slot := range selected.slotRecord {
+\t\tprefix := "qualification.slot" + strconv.Itoa(i)
+\t\tstats[prefix+".pages"] = strconv.FormatUint(slot.TotalPages, 10)
+\t\tstats[prefix+".free"] = strconv.FormatUint(slot.FreelistFreeCount, 10)
+\t\tstats[prefix+".retired"] = strconv.FormatUint(slot.FreelistRetiredCount, 10)
+\t\tstats[prefix+".generation"] = strconv.FormatUint(slot.Freelist.GenerationID, 10)
+\t}''',
+)
+
 shutil.copyfile(
     Path(__file__).with_name("loaded_footprint_probe.go.txt"),
     "internal/compactioncert/loaded_footprint_probe.go",

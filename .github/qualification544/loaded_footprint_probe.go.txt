@@ -31,21 +31,22 @@ type footprintProbeBreakdown struct {
 }
 
 type footprintProbeSample struct {
-	Phase                               string
-	Millis                              int64
-	Rounds, LiveBytes                   int64
-	StorageBytes, WALBytes              int64
-	LeafFiles, ValueFiles               int
-	Files                               footprintProbeBreakdown
-	Visible, Durable, Slot0, Slot1      uint64
-	LogicalPages, DurablePages          uint64
-	FreePages, RetiredPages             uint64
-	AppendedPages, ReusedPages          uint64
-	GraveyardPages                      uint64
-	BGRuns, BGCompactions               uint64
-	BGReclaimableBytes, BGStaleAudits    uint64
-	BGNoProgress, BGBackoffUntil        uint64
-	BGError                             string
+	Phase                                            string
+	Millis                                           int64
+	Rounds, LiveBytes                                int64
+	StorageBytes, WALBytes                           int64
+	LeafFiles, ValueFiles                            int
+	Files                                            footprintProbeBreakdown
+	Visible, Durable, Slot0, Slot1                   uint64
+	SlotPages, SlotFree, SlotRetired, SlotGeneration [2]uint64
+	LogicalPages, DurablePages                       uint64
+	FreePages, RetiredPages                          uint64
+	AppendedPages, ReusedPages                       uint64
+	GraveyardPages                                   uint64
+	BGRuns, BGCompactions                            uint64
+	BGReclaimableBytes, BGStaleAudits                uint64
+	BGNoProgress, BGBackoffUntil                     uint64
+	BGError                                          string
 }
 
 // Capture only the normal observer's file walk and Stats result. Buffer
@@ -80,14 +81,18 @@ func (p *footprintProbe) record(phase string, disk diskMetrics, files footprintP
 		LeafFiles: disk.LeafVLogFiles, ValueFiles: disk.ValueVLogFiles, Files: files,
 		Visible: read("treedb.commit_seq"), Durable: read("treedb.durable_root.commit_seq"),
 		Slot0: read("treedb.durable_root.slot0.commit_seq"), Slot1: read("treedb.durable_root.slot1.commit_seq"),
-		LogicalPages: read("treedb.pages.total"), DurablePages: read("treedb.durable_root.total_pages"),
+		SlotPages:      [2]uint64{read("qualification.slot0.pages"), read("qualification.slot1.pages")},
+		SlotFree:       [2]uint64{read("qualification.slot0.free"), read("qualification.slot1.free")},
+		SlotRetired:    [2]uint64{read("qualification.slot0.retired"), read("qualification.slot1.retired")},
+		SlotGeneration: [2]uint64{read("qualification.slot0.generation"), read("qualification.slot1.generation")},
+		LogicalPages:   read("treedb.pages.total"), DurablePages: read("treedb.durable_root.total_pages"),
 		FreePages: read("treedb.durable_root.freelist.free_count"), RetiredPages: read("treedb.durable_root.freelist.retired_count"),
 		AppendedPages: read("treedb.freelist.append_alloc_pages_total"), ReusedPages: read("treedb.freelist.reuse_alloc_pages_total"),
 		GraveyardPages: read("treedb.graveyard.pages"),
-		BGRuns: read("treedb.bg_storage_compact.runs"), BGCompactions: read("treedb.bg_storage_compact.compactions"),
+		BGRuns:         read("treedb.bg_storage_compact.runs"), BGCompactions: read("treedb.bg_storage_compact.compactions"),
 		BGReclaimableBytes: read("treedb.bg_storage_compact.last_reclaimable_bytes"),
-		BGStaleAudits: read("treedb.bg_storage_compact.stale_audit_streak"),
-		BGNoProgress: read("treedb.bg_storage_compact.no_progress_streak"), BGBackoffUntil: read("treedb.bg_storage_compact.backoff_until_unix"),
+		BGStaleAudits:      read("treedb.bg_storage_compact.stale_audit_streak"),
+		BGNoProgress:       read("treedb.bg_storage_compact.no_progress_streak"), BGBackoffUntil: read("treedb.bg_storage_compact.backoff_until_unix"),
 		BGError: st["treedb.bg_storage_compact.last_err"],
 	}
 }

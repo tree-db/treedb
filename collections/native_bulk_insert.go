@@ -1347,6 +1347,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// data-independent COW/index preimage construction on multi-core CPUs
 		// for both durable and relaxed modes (BSON-columnar MinLZ SIMD shrinks
 		// WAL writes ~19x while encoding asynchronously in <0.6 ms/batch).
+		walDurability := compressPolicyDurabilityForMode(m.db.DurabilityMode())
 		if !payloadOverflow && n >= 256 && runtime.GOMAXPROCS(0) > 1 && (m.db.DurabilityMode() == backenddb.DurabilityDurable || m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed) {
 			payloadCharge := memtable.COWAllocationCharge(payloadSize)
 			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
@@ -1361,11 +1362,11 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 						if hook := nativeBulkAsyncWALLaunchHook; hook != nil {
 							hook()
 						}
-						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte) {
+						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte, walDurability compresspolicy.DurabilitySensitivity) {
 							defer close(asyncWALDone)
 							buf := (*bufPtr)[:0]
 							enc, counters, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-								buf, name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+								buf, name, docs, compresspolicy.GoalAuto, walDurability,
 							)
 							if encErr != nil {
 								*bufPtr = buf[:0]
@@ -1386,7 +1387,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 								asyncWALCRC = commitlog.ChecksumCommandPayload(enc)
 								asyncWALHasCRC = true
 							}
-						}(name, docs, bufPtr)
+						}(name, docs, bufPtr, walDurability)
 					}
 				}
 			}
@@ -2059,7 +2060,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			buf := (*bufPtr)[:0]
 			var counters compresspolicy.BoundedDecisionCounters
 			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
-				buf, name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+				buf, name, docs, compresspolicy.GoalAuto, compressPolicyDurabilityForMode(m.db.DurabilityMode()),
 			)
 			if err != nil {
 				*bufPtr = buf[:0]

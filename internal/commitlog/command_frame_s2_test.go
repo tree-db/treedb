@@ -590,14 +590,47 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		t.Fatalf("above-max workspace=%d want 0", got)
 	}
 	const raw = uint64(64 << 10)
-	want := raw + collectionBatchS2HeaderSize + uint64(s2.MaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
+	want := raw + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
 		t.Fatalf("eligible workspace=%d want %d", got, want)
 	}
 	const aboveMinLZ = uint64(minlz.MaxBlockSize + 1)
-	wantAbove := aboveMinLZ + collectionBatchS2HeaderSize + uint64(s2.MaxEncodedLen(int(aboveMinLZ)))
+	wantAbove := aboveMinLZ + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(aboveMinLZ)))
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, aboveMinLZ); got != wantAbove {
 		t.Fatalf("above-minlz workspace=%d want %d", got, wantAbove)
+	}
+}
+
+func TestTryEncodeCollectionInsertBatchZstdTo_IncompressibleNoBufferGrowth(t *testing.T) {
+	noise := make([]byte, 64<<10)
+	if _, err := rand.Read(noise); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	maxZstd := collectionBatchZstdMaxEncodedLen(len(noise))
+	if maxZstd <= len(noise) {
+		t.Fatalf("expected MaxEncodedSize(%d)=%d > raw length", len(noise), maxZstd)
+	}
+	wantCap := collectionBatchS2HeaderSize + maxZstd
+	dst := make([]byte, 0, wantCap)
+	beforePtr := &dst[:1][0]
+	out, compLen, ok := tryEncodeCollectionInsertBatchZstdTo(dst, noise, len(noise))
+	if ok || out != nil || compLen != 0 {
+		t.Fatalf("expected incompressible ZSTD attempt to fail savings gate, got ok=%t compLen=%d len(out)=%d", ok, compLen, len(out))
+	}
+	if cap(dst) != wantCap || &dst[:1][0] != beforePtr {
+		t.Fatalf("incompressible ZSTD attempt altered dst backing buffer: cap=%d want=%d", cap(dst), wantCap)
+	}
+	// Verify pooled scratch sizing matches the encoder bound without growth.
+	bp := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, wantCap)
+	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, bp)
+	poolCapBefore := cap(*bp)
+	poolPtrBefore := &(*bp)[:1][0]
+	encOut, _, encOK := tryEncodeCollectionInsertBatchZstdTo((*bp)[:0], noise, len(noise))
+	if encOK || encOut != nil {
+		t.Fatalf("expected pooled incompressible ZSTD attempt to fail savings gate")
+	}
+	if cap(*bp) != poolCapBefore || &(*bp)[:1][0] != poolPtrBefore {
+		t.Fatalf("pooled incompressible ZSTD scratch grew: before=%d after=%d", poolCapBefore, cap(*bp))
 	}
 }
 

@@ -3891,16 +3891,33 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 // workspace bytes (raw scratch + simultaneously retained candidate compression
 // buffers) required by EncodeCollectionInsertBatchByIDPayloadCompressed for a
 // batch of docCount documents with canonical version-1 payload size rawPayloadBytes.
+// collectionBatchZstdMaxEncodedLen returns the worst-case encoded length for
+// the configured collection batch ZSTD encoder so scratch buffers never grow
+// and reallocate on incompressible inputs.
+func collectionBatchZstdMaxEncodedLen(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder); enc != nil {
+		maxLen := enc.MaxEncodedSize(n)
+		collectionBatchZstdEncPool.Put(enc)
+		if maxLen > 0 {
+			return maxLen
+		}
+	}
+	return s2.MaxEncodedLen(n)
+}
+
 func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
 	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
 		return 0
 	}
-	maxS2 := s2.MaxEncodedLen(int(rawPayloadBytes))
-	if maxS2 <= 0 {
+	maxZstd := collectionBatchZstdMaxEncodedLen(int(rawPayloadBytes))
+	if maxZstd <= 0 {
 		return 0
 	}
-	// ZSTD/S2 output buffer is bounded by collectionBatchS2HeaderSize + s2.MaxEncodedLen.
-	ws := rawPayloadBytes + collectionBatchS2HeaderSize + uint64(maxS2)
+	// ZSTD output buffer is bounded by collectionBatchS2HeaderSize + enc.MaxEncodedSize.
+	ws := rawPayloadBytes + collectionBatchS2HeaderSize + uint64(maxZstd)
 	// When rawPayloadBytes <= minlz.MaxBlockSize, MinLZ-vs-ZSTD competition
 	// retains both candidate buffers simultaneously until the winner is copied out.
 	if rawPayloadBytes <= minlz.MaxBlockSize {
@@ -4101,7 +4118,8 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 				}
 			}
 		}
-		zstdBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+total)
+		zstdMax := collectionBatchZstdMaxEncodedLen(total)
+		zstdBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+zstdMax)
 		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, zstdBuf)
 		t0 := time.Now()
 		out, compLen, ok := tryEncodeCollectionInsertBatchZstdTo((*zstdBuf)[:0], raw, total)
@@ -4281,7 +4299,11 @@ func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byt
 	}
 	defer collectionBatchZstdEncPool.Put(enc)
 
-	if cap(dst) >= collectionBatchS2HeaderSize+total {
+	maxZstd := enc.MaxEncodedSize(total)
+	if maxZstd <= 0 {
+		return nil, 0, false
+	}
+	if cap(dst) >= collectionBatchS2HeaderSize+maxZstd {
 		out = dst[:collectionBatchS2HeaderSize]
 		out = enc.EncodeAll(raw, out)
 		if len(out) <= total-total/8 {
@@ -4292,7 +4314,7 @@ func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byt
 		return nil, 0, false
 	}
 
-	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, total)
+	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxZstd)
 	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
 	comp := enc.EncodeAll(raw, (*compBuf)[:0])
 	*compBuf = comp

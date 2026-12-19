@@ -351,3 +351,16 @@ func TestResolveCommandWALCompetition_ReplaySafeAndCounters(t *testing.T) {
 		t.Fatalf("below_min_size got=%+v err=%v", smallDec, err)
 	}
 }
+
+func TestResolveCommandWALCompression_SingleIncompressibleBatchNoHoldoff(t *testing.T) {
+	dec := ResolveCommandWALCompression(GoalAuto, DurabilityStrictFsync, 400<<10, 0.99)
+	if dec.Mode != CommandWALModeRaw {
+		t.Fatalf("expected raw mode for incompressible probe, got %+v", dec)
+	}
+	if dec.Counters.SkipReason != "incompressible" {
+		t.Fatalf("expected skip_reason=incompressible, got %+v", dec.Counters)
+	}
+	if dec.Counters.HoldoffActive {
+		t.Fatalf("single-batch incompressible bypass must not set HoldoffActive=true, got %+v", dec.Counters)
+	}
+}

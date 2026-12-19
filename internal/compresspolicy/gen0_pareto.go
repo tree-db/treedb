@@ -586,7 +586,7 @@ func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySen
 				EffectiveIntent: effIntent,
 				WinnerCodec:     "raw",
 				SkipReason:      "incompressible",
-				HoldoffActive:   true,
+				HoldoffActive:   false,
 			},
 		}
 	}

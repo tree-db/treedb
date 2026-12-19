@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1928,4 +1929,82 @@ func TestNativeTemplateBatchConversionChargeCoversNarrowAndWideSlotted(t *testin
 	if wideCharge < wideMin {
 		t.Fatalf("wideCharge=%d < wideMin=%d", wideCharge, wideMin)
 	}
+}
+
+func TestNativeBulkInsertRelaxedExcludesZSTD(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		prev := runtime.GOMAXPROCS(2)
+		defer runtime.GOMAXPROCS(prev)
+	}
+
+	makeBatch := func(prefix string, n int) ([][]byte, [][]byte) {
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		pad := strings.Repeat("compressible-relaxed-", 16)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("%s-%05d", prefix, i)
+			ids[i] = []byte(id)
+			raw, err := bson.Marshal(bson.D{
+				{Key: "_id", Value: id},
+				{Key: "age", Value: int64(20 + i%50)},
+				{Key: "email", Value: fmt.Sprintf("%s@example.test", id)},
+				{Key: "city", Value: fmt.Sprintf("city-%02d", i%16)},
+				{Key: "pad", Value: pad},
+			})
+			if err != nil {
+				t.Fatalf("bson.Marshal: %v", err)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+
+	t.Run("async", func(t *testing.T) {
+		_, backend, _, col := openNativeBulkInsertTestDB(t, treedb.DefaultCOWMemtableLimits())
+		var launches atomic.Int64
+		prevHook := nativeBulkAsyncWALLaunchHook
+		nativeBulkAsyncWALLaunchHook = func() { launches.Add(1) }
+		t.Cleanup(func() { nativeBulkAsyncWALLaunchHook = prevHook })
+
+		ids, docs := makeBatch("async", 300)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(async relaxed): %v", err)
+		}
+		if launches.Load() == 0 {
+			t.Fatal("expected async Command WAL encoder branch to launch")
+		}
+		stats := backend.CommandWALDecisionStats()
+		if stats.Total == 0 {
+			t.Fatalf("expected recorded Command WAL decision stats, got %+v", stats)
+		}
+		if stats.WinnerZSTD != 0 || stats.WinnerBSONZSTD != 0 {
+			t.Fatalf("relaxed async native bulk insert must exclude ZSTD, got %+v", stats)
+		}
+	})
+
+	t.Run("sync", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		_, backend, _, col := openNativeBulkInsertTestDB(t, treedb.DefaultCOWMemtableLimits())
+		var launches atomic.Int64
+		prevHook := nativeBulkAsyncWALLaunchHook
+		nativeBulkAsyncWALLaunchHook = func() { launches.Add(1) }
+		t.Cleanup(func() { nativeBulkAsyncWALLaunchHook = prevHook })
+
+		ids, docs := makeBatch("sync", 300)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(sync relaxed): %v", err)
+		}
+		if launches.Load() != 0 {
+			t.Fatalf("expected sync Command WAL branch under GOMAXPROCS=1, got %d async launches", launches.Load())
+		}
+		stats := backend.CommandWALDecisionStats()
+		if stats.Total == 0 {
+			t.Fatalf("expected recorded Command WAL decision stats, got %+v", stats)
+		}
+		if stats.WinnerZSTD != 0 || stats.WinnerBSONZSTD != 0 {
+			t.Fatalf("relaxed sync native bulk insert must exclude ZSTD, got %+v", stats)
+		}
+	})
 }

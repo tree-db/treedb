@@ -57,7 +57,7 @@ func (db *DB) leafGenerationPackRunOnce(ctx context.Context, opts LeafGeneration
 
 func (db *DB) leafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, owner *transactionowner.Owner) (LeafGenerationPackRunOnceStats, error) {
 	var stats LeafGenerationPackRunOnceStats
-	plan, err := db.LeafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts))
+	plan, err := db.leafGenerationPlan(ctx, leafGenerationPackFromPlanPlanOptions(opts), owner)
 	if err != nil {
 		return stats, err
 	}

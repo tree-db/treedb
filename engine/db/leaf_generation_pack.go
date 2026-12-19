@@ -885,7 +885,7 @@ func (db *DB) validateLeafGenerationPackSelection(ctx context.Context, opts Leaf
 	if len(opts.GenerationIDs) == 0 {
 		return selected, nil
 	}
-	plan, err := db.LeafGenerationPlan(ctx, leafGenerationPackPlanOptions(opts))
+	plan, err := db.leafGenerationPlan(ctx, leafGenerationPackPlanOptions(opts), opts.privateCOWOwner)
 	if err != nil {
 		return selected, err
 	}

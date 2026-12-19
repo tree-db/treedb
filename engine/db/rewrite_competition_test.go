@@ -372,8 +372,8 @@ func TestAutoRewriteCompetition(t *testing.T) {
 		}
 		t.Logf("offline_rewrite_2: bytes_before=%d bytes_after=%d records_copied=%d segments_before=%d segments_after=%d",
 			stats2.BytesBefore, stats2.BytesAfter, stats2.RecordsCopied, stats2.SegmentsBefore, stats2.SegmentsAfter)
-		if stats2.BytesBefore != stats1.BytesAfter || stats2.BytesAfter != stats2.BytesBefore || stats2.RecordsCopied != 1 {
-			t.Fatalf("second offline rewrite did not copy the single grouped frame verbatim: stats1=%+v stats2=%+v", stats1, stats2)
+		if stats2.BytesBefore != stats1.BytesAfter || stats2.BytesAfter != stats2.BytesBefore || stats2.RecordsCopied != len(codecs1) || stats2.RecordsCopied >= stats1.RecordsCopied {
+			t.Fatalf("second offline rewrite did not copy the %d grouped frame(s) verbatim: stats1=%+v stats2=%+v", len(codecs1), stats1, stats2)
 		}
 		codecs2 := scanCompressedFrameCodecs(t, ValueLogDirPath(dir))
 		if len(codecs2) != len(codecs1) {

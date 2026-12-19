@@ -40,6 +40,8 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
+func replaceFSObject(from, to string) error { return os.Rename(from, to) }
+
 // acquireFSProcessLock acquires an advisory exclusive OS kernel lock directly
 // on the canonical FSBackend root directory descriptor via flock(2). Locking
 // the root directory inode itself creates zero files inside FSBackend.Root or

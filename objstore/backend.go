@@ -532,13 +532,23 @@ func (b *FSBackend) objectETagFromFile(cleanKey string, f *os.File, info os.File
 	return etag, nil
 }
 
-func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, string, error) {
+func (b *FSBackend) cachePublishedETag(cleanKey string, info os.FileInfo, etag string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if info == nil {
+		delete(b.etagCache, cleanKey)
+		return
+	}
+	b.putCachedETagLocked(cleanKey, info, etag)
+}
+
+func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, os.FileInfo, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", "", err
+		return "", nil, "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".objstore-*.tmp")
 	if err != nil {
-		return "", "", err
+		return "", nil, "", err
 	}
 	tmpName := tmp.Name()
 	keep := false
@@ -551,24 +561,27 @@ func (b *FSBackend) writeTempFileBytes(dir string, data []byte) (string, string,
 	if len(data) > 0 {
 		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
-			return "", "", err
+			return "", nil, "", err
 		}
 	}
 	if b.publicFiles {
 		if err := tmp.Chmod(0644); err != nil {
 			_ = tmp.Close()
-			return "", "", err
+			return "", nil, "", err
 		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", "", err
+		return "", nil, "", err
 	}
+	// Save the staged file's identity with its hash. Windows path-based
+	// FileInfo can resolve identity only later, after another replacement.
+	info, _ := tmp.Stat()
 	if err := tmp.Close(); err != nil {
-		return "", "", err
+		return "", nil, "", err
 	}
 	keep = true
-	return tmpName, formatSHA256ETag(sum), nil
+	return tmpName, info, formatSHA256ETag(sum), nil
 }
 
 // Put atomically writes data to key using a temporary file and rename.
@@ -582,7 +595,7 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 	if err != nil {
 		return err
 	}
-	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return err
 	}
@@ -599,18 +612,11 @@ func (b *FSBackend) Put(ctx context.Context, key string, data []byte, _ string) 
 	}
 	defer unlock()
 
-	if err := os.Rename(tmpPath, full); err != nil {
+	if err := replaceFSObject(tmpPath, full); err != nil {
 		return err
 	}
 	cleanup = false
-	info, statErr := os.Stat(full)
-	b.mu.Lock()
-	if statErr == nil {
-		b.putCachedETagLocked(cleanKey, info, etag)
-	} else {
-		delete(b.etagCache, cleanKey)
-	}
-	b.mu.Unlock()
+	b.cachePublishedETag(cleanKey, info, etag)
 	return nil
 }
 

@@ -17,7 +17,7 @@
       "engine": "v0.1.24",
       "mcp": "v0.5.1"
     },
-    "policy_sha256": "46900afb936418267503d029bc16a725ed96adfdc5709ab417f6ec419b1e1fae",
+    "policy_sha256": "36cccad838951b08b5cf12204fc7d845c95f36f781455c412fcf2b73311773b4",
     "release_id": "fixture-v0.1.24",
     "schema_version": 1
   },
@@ -30,7 +30,7 @@
   },
   "workflow": {
     "event": "workflow_dispatch",
-    "ref": "tree-db/treedb/.github/workflows/release-consumer.yml@refs/heads/main",
+    "ref": "tree-db/treedb/.github/workflows/release-consumer.yml@refs/tags/v0.1.24",
     "repository": "tree-db/treedb",
     "run_attempt": 1,
     "run_id": 1,

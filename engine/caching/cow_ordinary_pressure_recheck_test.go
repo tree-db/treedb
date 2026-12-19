@@ -144,8 +144,12 @@ func TestOrdinaryPressureRecheckRetainsOriginalGuards(t *testing.T) {
 			if mode != "disabled-size-worker" {
 				cache.SetCommandWALCheckpointCutoverHook(func() {})
 				cache.SetCommandWALCheckpointCleanupHook(backend.CleanupCommandWALCoveredSegmentsAtCheckpoint)
-				cache.SetAutoCheckpointWALBytesHook(backend.CommandWALActiveBytes)
-				cache.StartAutoCheckpoint(0, 2<<30, 0)
+				if mode == "parked-handoff" {
+					startPausedCOWHandoffSizeWorker(t, cache, backend)
+				} else {
+					cache.SetAutoCheckpointWALBytesHook(backend.CommandWALActiveBytes)
+					cache.StartAutoCheckpoint(0, 2<<30, 0)
+				}
 				if !cache.nativePressureDrainEnabled() {
 					t.Fatal("fixture did not arm size worker")
 				}
@@ -234,6 +238,10 @@ func TestOrdinaryPressureRecheckRetainsOriginalGuards(t *testing.T) {
 				if !parked {
 					t.Fatal("fixture did not park an accepted handoff")
 				}
+				if cache.cow.refreshRequired.Load() || cache.maintenanceActive.Load() ||
+					backendPublicationReady(cache.backend) != nil || wrapper.dataAccepted.Load() != 1 {
+					t.Fatal("accepted handoff must be the only guard blocking the shortcut")
+				}
 				wrapper.refuseCapture.Store(false)
 				beforeHandoff := cache.checkpointRuns.Load()
 				ticket, err := cache.reserveCOWAcceptedOrdinaryAfterPressure(cache.cow, denied, rootpublication.ErrAcceptedCapacity)
@@ -244,6 +252,9 @@ func TestOrdinaryPressureRecheckRetainsOriginalGuards(t *testing.T) {
 				cache.flushMu.Lock()
 				stillParked := cache.cow.handoff != nil
 				cache.flushMu.Unlock()
+				if got := wrapper.dataAccepted.Load(); got != 1 {
+					t.Fatalf("parked handoff republished data: accepted=%d, want 1", got)
+				}
 				if got := cache.checkpointRuns.Load() - beforeHandoff; got != 1 || stillParked {
 					t.Fatalf("ordinary pressure bypassed parked handoff: checkpoints=%d stillParked=%t", got, stillParked)
 				}

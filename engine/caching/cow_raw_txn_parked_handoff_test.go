@@ -67,18 +67,15 @@ func TestRawTxnPressureRecheckDoesNotBypassParkedAcceptedHandoff(t *testing.T) {
 	}
 }
 
-func rawTxnPressureParkedHandoff(t *testing.T, usePressure bool) rawTxnHandoffOutcome {
+func startPausedCOWHandoffSizeWorker(t *testing.T, cache *DB, backend *backenddb.DB) {
 	t.Helper()
-	t.Setenv(envDisableVlogGenerationLoop, "1")
-	cache, backend := cowAutomaticFallbackFixture(t, "cow_btree")
-	cache.SetCommandWALCheckpointCutoverHook(func() {})
-	cache.SetCommandWALCheckpointCleanupHook(backend.CleanupCommandWALCoveredSegmentsAtCheckpoint)
 	// Keep the real size worker armed, but pause its first resample so its
 	// generation-pressure pass cannot settle the parked handoff before the
 	// foreground checkpoint or reservation retry under test gets ownership.
 	resampling := make(chan struct{})
 	releaseResample := make(chan struct{})
-	defer close(releaseResample)
+	// Release before the fixture cleanup waits for the worker to stop.
+	t.Cleanup(func() { close(releaseResample) })
 	var firstSample atomic.Bool
 	cache.SetAutoCheckpointWALBytesHook(func() int64 {
 		if firstSample.CompareAndSwap(false, true) {
@@ -97,6 +94,15 @@ func rawTxnPressureParkedHandoff(t *testing.T, usePressure bool) rawTxnHandoffOu
 	case <-time.After(5 * time.Second):
 		t.Fatal("size worker did not reach the resample gate")
 	}
+}
+
+func rawTxnPressureParkedHandoff(t *testing.T, usePressure bool) rawTxnHandoffOutcome {
+	t.Helper()
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	cache, backend := cowAutomaticFallbackFixture(t, "cow_btree")
+	cache.SetCommandWALCheckpointCutoverHook(func() {})
+	cache.SetCommandWALCheckpointCleanupHook(backend.CleanupCommandWALCoveredSegmentsAtCheckpoint)
+	startPausedCOWHandoffSizeWorker(t, cache, backend)
 	if !cache.nativePressureDrainEnabled() {
 		t.Fatal("fixture did not arm the original size-maintenance capability")
 	}

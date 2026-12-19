@@ -42,7 +42,11 @@ class Consumer(unittest.TestCase):
         trailer = encode(dict(type="trailer", documents=2, collections=1,
                               sha256=hashlib.sha256(schema + docs).hexdigest()))
         stream = header + schema + docs + trailer
-        check_stream(stream)
+        self.assertEqual(check_stream(stream), json.dumps({"name": "docs"}))
+        changed = schema.replace(b'{"name": "docs"}', b'{"name": "docs", "option": true}')
+        updated = encode(dict(type="trailer", documents=2, collections=1,
+                              sha256=hashlib.sha256(changed + docs).hexdigest()))
+        self.assertNotEqual(check_stream(stream), check_stream(header + changed + docs + updated))
         for bad in (docs + trailer, stream + docs, stream.replace(b"docs", b"other"),
                     stream.replace(b'"n": 2', b'"n":  2')):
             with self.assertRaises(ValueError):

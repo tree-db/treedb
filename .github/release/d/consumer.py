@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -31,7 +32,12 @@ def check_module(module, version):
 
 
 def run(*args, cwd=ROOT, env=None):
-    return subprocess.check_output(args, cwd=cwd, text=True, env=env, timeout=900)
+    try:
+        return subprocess.check_output(args, cwd=cwd, text=True, env=env, timeout=900)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if exc.output:
+            print(exc.output, file=sys.stderr)
+        raise
 
 
 def stable(version):
@@ -60,7 +66,7 @@ def build_external(directory, version, candidate):
 
 def export(cli, db, path):
     run(cli, "collections-export-jsonl", db, "--out", path)
-    check_stream(path.read_bytes())
+    return check_stream(path.read_bytes())
 
 
 def check_stream(data):
@@ -77,6 +83,7 @@ def check_stream(data):
             or trailer.get("sha256") != hashlib.sha256(b"".join(lines[1:-1])).hexdigest()):
         raise ValueError("wrong export counts or checksum")
     check_records([(row["id_b64"], row["doc"]) for row in (first, second)])
+    return json.dumps(schema["meta"], sort_keys=True, allow_nan=False)
 
 
 def local(tmp, previous, target):
@@ -101,7 +108,7 @@ def local(tmp, previous, target):
     build_external(old, previous, False)
     build_external(new, target, True)
     export(new / "cli", new / "db", tmp / "reopened.jsonl")
-    export(old / "cli", old / "db", tmp / "old.jsonl")
+    original = export(old / "cli", old / "db", tmp / "old.jsonl")
     run(
         new / "cli",
         "collections-import-jsonl",
@@ -110,7 +117,8 @@ def local(tmp, previous, target):
         tmp / "old.jsonl",
         "--command-wal",
     )
-    export(new / "cli", tmp / "fresh", tmp / "migrated.jsonl")
+    if export(new / "cli", tmp / "fresh", tmp / "migrated.jsonl") != original:
+        raise ValueError("migration changed collection metadata")
     for name in ("reopened", "migrated"):
         run(new / "cli", "collections-import-jsonl", tmp / ("verify-" + name),
             "--in", tmp / (name + ".jsonl"), "--command-wal")

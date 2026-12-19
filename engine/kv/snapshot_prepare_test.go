@@ -1,0 +1,133 @@
+package kv
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	backenddb "treedb.dev/engine/db"
+)
+
+func preparedFixture(t *testing.T, profile Profile, n int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			if err := os.Remove(filepath.Join(dir, "vlog_rid_watermark.json")); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+		d, err := Open(OptionsForSemantic(profile, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(d.SetSync([]byte{byte(i)}, makePlanDebtPayload(i, 0)), d.Checkpoint(), d.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestPrepareSnapshot(t *testing.T) {
+	dir := preparedFixture(t, ProfileNoWALFast, 4)
+	ctx := context.Background()
+	opts := OptionsForSemantic(ProfileNoWALFast, dir)
+	staged := false
+	result, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{Stage: func(ctx context.Context, s SnapshotPreparation) error {
+		staged = true
+		if !s.Rewritten || s.Before.ValueFiles < 4 || s.After.ValueFiles != 1 {
+			t.Fatalf("layout %+v -> %+v", s.Before, s.After)
+		}
+		if d, e := Open(opts); e == nil {
+			d.Close()
+			t.Fatal("writer admitted while staging")
+		}
+		return nil
+	}})
+	if err != nil || !staged {
+		t.Fatalf("stage=%v err=%v", staged, err)
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "value_vlog", "*.log"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("files=%v err=%v", paths, err)
+	}
+	before, err := os.Stat(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("staging failed")
+	if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{Stage: func(context.Context, SnapshotPreparation) error { return failed }}); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	again, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{})
+	if err != nil || again.Rewritten || again.SkipReason == "" || again.After != result.After {
+		t.Fatalf("retry %+v err=%v", again, err)
+	}
+	after, err := os.Stat(paths[0])
+	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("unchanged segment replaced")
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for i := 0; i < 4; i++ {
+		v, err := d.Get([]byte{byte(i)})
+		if err != nil || !bytes.Equal(v, makePlanDebtPayload(i, 0)) {
+			t.Fatalf("key %d: %v", i, err)
+		}
+	}
+	if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{}); err == nil {
+		t.Fatal("accepted open store")
+	}
+}
+
+func TestPrepareSnapshotPreflight(t *testing.T) {
+	ctx := context.Background()
+	reject := func(t *testing.T, ctx context.Context, dir string) {
+		t.Helper()
+		if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{Stage: func(context.Context, SnapshotPreparation) error { t.Fatal("staged invalid input"); return nil }}); err == nil {
+			t.Fatal("accepted invalid input")
+		}
+	}
+	reject(t, ctx, t.TempDir())
+	dir := preparedFixture(t, ProfileCommandWALDurable, 1)
+	reject(t, ctx, dir)
+	result, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{VerifyOnly: true})
+	if err != nil || result.Rewritten || result.SkipReason == "" {
+		t.Fatalf("verify-only: %+v %v", result, err)
+	}
+	for _, mode := range []string{"cancel", "swap", "wal", "corrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := preparedFixture(t, ProfileNoWALFast, 2)
+			path := filepath.Join(dir, "index.db.new")
+			switch mode {
+			case "cancel":
+				c, cancel := context.WithCancel(ctx)
+				cancel()
+				reject(t, c, dir)
+				return
+			case "wal":
+				path = filepath.Join(backenddb.WALDirPath(dir), "commit-l0-000001.log")
+			case "corrupt":
+				files, _ := filepath.Glob(filepath.Join(dir, "value_vlog", "*.log"))
+				path = files[0]
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("broken"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			reject(t, ctx, dir)
+			b, err := os.ReadFile(path)
+			if err != nil || string(b) != "broken" {
+				t.Fatal("unexpected recovery")
+			}
+		})
+	}
+}

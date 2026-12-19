@@ -1,0 +1,233 @@
+package db
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"treedb.dev/internal/collectionwal"
+	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/rootpublication"
+)
+
+// SnapshotPolicy controls preparation of a closed, private build directory.
+type SnapshotPolicy struct {
+	// VerifyOnly forbids rewriting, including on command-WAL stores.
+	VerifyOnly bool
+	// Stage may read the verified files while the exclusive lock is held.
+	// It must not reopen or modify the DB. Publish only after PrepareSnapshot succeeds.
+	Stage func(context.Context, SnapshotPreparation) error
+}
+
+// SnapshotLayout counts nonempty segment files, including system value logs.
+type SnapshotLayout struct {
+	ValueFiles, LeafFiles int
+	ValueBytes, LeafBytes int64
+}
+
+// SnapshotPreparation describes the verified local artifact.
+type SnapshotPreparation struct {
+	Before, After SnapshotLayout
+	Rewritten     bool
+	SkipReason    string
+	Rewrite       ValueLogRewriteStats
+}
+
+func snapshotLayout(dir string) (SnapshotLayout, bool, error) {
+	var result SnapshotLayout
+	segments, err := listValueLogSegments(dir)
+	if err != nil {
+		return result, false, err
+	}
+	var ordinary SnapshotLayout
+	leafDir := resolveStorageLayout(dir).leafVLogDir
+	for _, seg := range segments {
+		if seg.size == 0 {
+			continue
+		}
+		if filepath.Dir(seg.path) == leafDir {
+			result.LeafFiles++
+			result.LeafBytes += seg.size
+		} else {
+			result.ValueFiles++
+			result.ValueBytes += seg.size
+			if uint32(seg.lane) != SystemValueLogLaneID {
+				ordinary.ValueFiles++
+				ordinary.ValueBytes += seg.size
+			}
+		}
+	}
+	// Require room to eliminate at least one file per affected stream.
+	// Individually full segments are not evidence of fragmentation.
+	sparse := func(files int, size int64) bool {
+		return files > 1 && size <= int64(files-1)*defaultValueLogRewriteSegmentBytes
+	}
+	return result, sparse(ordinary.ValueFiles, ordinary.ValueBytes) || sparse(result.LeafFiles, result.LeafBytes), nil
+}
+
+// PrepareSnapshot verifies an exclusively owned, checkpointed and closed store.
+// It never runs recovery on a dirty input. On failure discard the working copy.
+func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (out SnapshotPreparation, retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	if dir == "" {
+		return out, errors.New("snapshot directory required")
+	}
+	dir = filepath.Clean(dir)
+	fi, err := os.Lstat(filepath.Join(dir, indexFileName))
+	if err != nil {
+		return out, err
+	}
+	if !fi.Mode().IsRegular() {
+		return out, errors.New("snapshot requires regular index.db")
+	}
+	lock, err := lockfile.Acquire(filepath.Join(dir, "LOCK"))
+	if err != nil {
+		return out, err
+	}
+	defer func() {
+		if !recoveryCleanupOwnsLockV6(retErr, lock) {
+			retErr = errors.Join(retErr, lock.Close())
+		}
+	}()
+	for _, name := range []string{indexNewFileName, indexBakFileName, indexReadyFileName} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return out, fmt.Errorf("%w: unfinished swap %s", ErrRecoveryRequired, name)
+		} else if !os.IsNotExist(err) {
+			return out, err
+		}
+	}
+	profile, _, err := LoadPersistedDurabilityProfile(dir)
+	if err != nil {
+		return out, err
+	}
+	opts := Options{Dir: dir, ResolvedProfile: profile, ReadOnly: true, DisableBackgroundPrune: true, ChunkSize: defaultChunkSize}
+	if err := applyFormatConfigForMaintenanceWithOptions(&opts, policy.VerifyOnly); err != nil {
+		return out, err
+	}
+	if err := collectionwal.RequireCleanForOfflineMaintenance(dir); err != nil {
+		return out, err
+	}
+	wal, err := listRecoverySegmentsWithOptions(dir, opts.CommandWAL)
+	if err != nil {
+		return out, err
+	}
+	for _, seg := range wal {
+		if !seg.valueLog && !(opts.CommandWAL && commitlog.IsCommandSegmentName(filepath.Base(seg.path))) {
+			return out, fmt.Errorf("%w: dirty log %s", ErrRecoveryRequired, filepath.Base(seg.path))
+		}
+	}
+	layout, rewrite, err := snapshotLayout(dir)
+	if err != nil {
+		return out, err
+	}
+	out.Before, out.After = layout, layout
+	before, err := inspectPreparedSnapshot(ctx, opts, lock, !policy.VerifyOnly)
+	if err != nil {
+		return out, err
+	}
+	switch {
+	case policy.VerifyOnly:
+		out.SkipReason = "verification only"
+	case !rewrite:
+		out.SkipReason = "no excess segments at the rewrite target"
+	default:
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		out.Rewrite, err = valueLogRewriteOfflineLocked(opts, lock)
+		if err != nil {
+			return out, err
+		}
+		out.Rewritten = true
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		after, err := inspectPreparedSnapshot(ctx, opts, lock, true)
+		if err != nil {
+			return out, err
+		}
+		if before != after {
+			return out, errors.New("snapshot visible data changed during rewrite")
+		}
+		out.After, _, err = snapshotLayout(dir)
+		if err != nil {
+			return out, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	if policy.Stage != nil {
+		if err := policy.Stage(ctx, out); err != nil {
+			return out, err
+		}
+	}
+	return out, ctx.Err()
+}
+
+func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.Lock, rewriteMode bool) (digest [32]byte, retErr error) {
+	d, err := openReadOnlyNoLockWithRegistryV6(opts, nil, lock)
+	if err != nil {
+		return digest, err
+	}
+	source := d.idx.Load()
+	source.retainOfflineSourceV1(d, lock)
+	defer func() {
+		metadata, charge, completionErr := source.finishOfflineSourceV1(retErr)
+		retErr = completionErr
+		if metadata != nil && charge != 0 {
+			metadata.RemovePending(charge)
+		}
+	}()
+	if rewriteMode && d.hasSystemTemplateDefs(source.pager, d.valueLogManager) {
+		return digest, fmt.Errorf("%w: template definitions require verification-only preparation", rootpublication.ErrUnresolvedResource)
+	}
+	roots, err := d.CaptureRecoverableRootSetForInspection(ctx)
+	if err != nil {
+		return digest, err
+	}
+	defer func() { retErr = errors.Join(retErr, roots.ReleaseWithError()) }()
+	visible := false
+	for _, root := range roots.Roots() {
+		snap := roots.AcquireSnapshotForRoot(root)
+		if snap == nil {
+			return digest, ErrRecoveryRequired
+		}
+		h := sha256.New()
+		var lengths [16]byte
+		err := snap.Iterate(nil, nil, func(k, v []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if root.Visible {
+				binary.LittleEndian.PutUint64(lengths[:8], uint64(len(k)))
+				binary.LittleEndian.PutUint64(lengths[8:], uint64(len(v)))
+				h.Write(lengths[:])
+				h.Write(k)
+				h.Write(v)
+			}
+			return nil
+		})
+		if err := errors.Join(err, snap.Close()); err != nil {
+			return digest, err
+		}
+		if root.Visible {
+			visible = true
+			copy(digest[:], h.Sum(nil))
+		}
+	}
+	if !visible {
+		return digest, ErrRecoveryRequired
+	}
+	return digest, roots.Revalidate()
+}

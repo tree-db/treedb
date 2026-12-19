@@ -20,7 +20,7 @@ func TestStableIdentityOverrideForTestingDoesNotFollowPathRebind(t *testing.T) {
 	sourceIdentity := nativeStableIdentityForPath(t, sourcePath)
 	materializedIdentity := nativeStableIdentityForPath(t, materializedPath)
 
-	release, err := InstallStableIdentityOverridesForTesting(map[string]StableIdentity{
+	release, err := InstallStableIdentityOverridesForTesting(filepath.Dir(materializedPath), map[string]StableIdentity{
 		materializedPath: sourceIdentity,
 	})
 	if err != nil {

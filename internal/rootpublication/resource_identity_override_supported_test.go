@@ -31,7 +31,7 @@ func TestStableIdentityOverridesForTestingAreScopedToPhysicalObjects(t *testing.
 		t.Fatal("independently materialized directories unexpectedly share a physical identity")
 	}
 
-	release, err := InstallStableIdentityOverridesForTesting(map[string]StableIdentity{
+	release, err := InstallStableIdentityOverridesForTesting(materializedDir, map[string]StableIdentity{
 		materializedDir:  sourceDirIdentity,
 		materializedPath: sourceIdentity,
 	})
@@ -39,6 +39,9 @@ func TestStableIdentityOverridesForTestingAreScopedToPhysicalObjects(t *testing.
 		t.Fatal(err)
 	}
 
+	defer release()
+	assertStableIdentityForPath(t, sourceDir, sourceDirIdentity)
+	assertStableIdentityForPath(t, sourcePath, sourceIdentity)
 	assertStableIdentityForPath(t, materializedDir, sourceDirIdentity)
 	resource, err := os.Open(materializedPath)
 	if err != nil {
@@ -65,7 +68,7 @@ func TestStableIdentityOverridesForTestingAreScopedToPhysicalObjects(t *testing.
 		t.Fatal("an unregistered object inherited an override from its parent path")
 	}
 
-	if unexpectedRelease, err := InstallStableIdentityOverridesForTesting(map[string]StableIdentity{
+	if unexpectedRelease, err := InstallStableIdentityOverridesForTesting(materializedDir, map[string]StableIdentity{
 		materializedPath: sourceIdentity,
 	}); err == nil {
 		unexpectedRelease()
@@ -77,7 +80,7 @@ func TestStableIdentityOverridesForTestingAreScopedToPhysicalObjects(t *testing.
 	assertStableIdentityForPath(t, materializedDir, materializedDirIdentity)
 	assertStableIdentityForFile(t, resource, materializedIdentity)
 
-	reinstallRelease, err := InstallStableIdentityOverridesForTesting(map[string]StableIdentity{
+	reinstallRelease, err := InstallStableIdentityOverridesForTesting(materializedDir, map[string]StableIdentity{
 		materializedPath: sourceIdentity,
 	})
 	if err != nil {
@@ -118,5 +121,56 @@ func assertStableIdentityForFile(t *testing.T, file *os.File, want StableIdentit
 	}
 	if !SamePhysicalIdentity(got, want) {
 		t.Fatalf("stable identity=%+v want physical identity=%+v", got, want)
+	}
+}
+
+// Simulate a newly allocated WAL lane reusing an inode from the captured
+// image. Using its known native ID as the last captured ID makes the
+// collision deterministic, without depending on the host inode allocator.
+func TestStableIdentityOverrideReusedCapturedID(t *testing.T) {
+	dir := t.TempDir()
+	paths := []string{"restored", "restored-next", "new-lane"}
+	var native []StableIdentity
+	for i := range paths {
+		paths[i] = filepath.Join(dir, paths[i])
+		if err := os.WriteFile(paths[i], nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		native = append(native, nativeStableIdentityForPath(t, paths[i]))
+	}
+	release, err := InstallStableIdentityOverridesForTesting(dir, map[string]StableIdentity{
+		paths[0]: native[1],
+		paths[1]: native[2],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	registry := NewIdentityPinRegistry()
+	defer registry.Close()
+	for i, path := range paths {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := StableIdentityFromFile(f)
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 && !SamePhysicalIdentity(id, native[i+1]) {
+			t.Fatalf("lost captured identity for %s", path)
+		}
+		lease, err := registry.BeginDeleteAt(id, path)
+		if err != nil {
+			t.Fatalf("lease distinct %s: %v", path, err)
+		}
+		defer lease.Abort()
+	}
+	release()
+	for i, path := range paths {
+		assertStableIdentityForPath(t, path, native[i])
 	}
 }

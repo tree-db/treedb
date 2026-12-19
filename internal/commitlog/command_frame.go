@@ -3909,15 +3909,32 @@ func collectionBatchZstdMaxEncodedLen(n int) int {
 }
 
 func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
+	return CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(docCount, rawPayloadBytes, compresspolicy.DurabilityStrictFsync)
+}
+
+// CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability returns the
+// peak transient workspace bytes required for the given durability sensitivity.
+// Relaxed and no-fsync modes exclude ZSTD scratch because they cannot enter
+// ZSTD compression or MinLZ-vs-ZSTD competition.
+func CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(docCount int, rawPayloadBytes uint64, durability compresspolicy.DurabilitySensitivity) uint64 {
 	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
 		return 0
+	}
+	ws := rawPayloadBytes
+	if durability == compresspolicy.DurabilityRelaxed || durability == compresspolicy.DurabilityNoFsync {
+		if rawPayloadBytes <= minlz.MaxBlockSize {
+			if maxMLZ := minlz.MaxEncodedLen(int(rawPayloadBytes)); maxMLZ > 0 {
+				ws += collectionBatchS2HeaderSize + uint64(maxMLZ)
+			}
+		}
+		return ws
 	}
 	maxZstd := collectionBatchZstdMaxEncodedLen(int(rawPayloadBytes))
 	if maxZstd <= 0 {
 		return 0
 	}
 	// ZSTD output buffer is bounded by collectionBatchS2HeaderSize + enc.MaxEncodedSize.
-	ws := rawPayloadBytes + collectionBatchS2HeaderSize + uint64(maxZstd)
+	ws += collectionBatchS2HeaderSize + uint64(maxZstd)
 	// When rawPayloadBytes <= minlz.MaxBlockSize, MinLZ-vs-ZSTD competition
 	// retains both candidate buffers simultaneously until the winner is copied out.
 	if rawPayloadBytes <= minlz.MaxBlockSize {

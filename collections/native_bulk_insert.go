@@ -1350,7 +1350,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		walDurability := compressPolicyDurabilityForMode(m.db.DurabilityMode())
 		if !payloadOverflow && n >= 256 && runtime.GOMAXPROCS(0) > 1 && (m.db.DurabilityMode() == backenddb.DurabilityDurable || m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed) {
 			payloadCharge := memtable.COWAllocationCharge(payloadSize)
-			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, walDurability)
 			if workspaceBytes > 0 {
 				wsCharge := memtable.COWAllocationCharge(workspaceBytes)
 				if wsCharge <= ^uint64(0)-payloadCharge {
@@ -2015,7 +2015,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// shrinks WAL bandwidth ~19x in durable mode and also avoids writing
 		// hundreds of MiB of raw relaxed WAL on large batches (>=256 docs).
 		if m.db.DurabilityMode() == backenddb.DurabilityDurable || (m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed && n >= 256) {
-			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, compressPolicyDurabilityForMode(m.db.DurabilityMode()))
 		}
 		useCompressed := false
 		admittedCharge := payloadCharge

@@ -1609,3 +1609,92 @@ func TestEncodeCollectionInsertBatchWALWithStats_RecordsDecision(t *testing.T) {
 		t.Fatalf("expected 1 winner recorded, got %+v", snap)
 	}
 }
+
+func TestPreparedInsertHybridHTAP_WALReserveSkipsWhenWorkspaceExceedsBudget(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	}
+	ConfigureRowGroupValueLog(&openOpts.ValueLog, 32<<10)
+	d, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	sidecarCfg := NewProjectedColumnSidecarConfig(
+		cols,
+		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
+		nil,
+	)
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "hybrid_ws_gate",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    sidecarCfg,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 256
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	entries := make([]noIndexBatchEntry, n)
+	pad := strings.Repeat("hybrid-wal-workspace-", 400)
+	for i := 0; i < n; i++ {
+		id := []byte(fmt.Sprintf("h-%05d", i))
+		doc := []byte(fmt.Sprintf(`{"row_id":%d,"kind":"evt_%02d","time_us":%d,"pad":"%s"}`, i, i%8, 1000+i, pad))
+		ids[i] = id
+		docs[i] = doc
+		entries[i] = noIndexBatchEntry{id: id, document: doc}
+	}
+	inputBytes := preparedInsertInputBytes(ids, docs)
+
+	payloadOnlyReserve := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, backenddb.DurabilityWALOnRelaxed)
+	durableReserve := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, backenddb.DurabilityDurable)
+	budget := durableReserve*2 - 1
+	if payloadOnlyReserve >= budget/2 {
+		t.Fatalf("expected payloadOnlyReserve(%d) < budget/2(%d)", payloadOnlyReserve, budget/2)
+	}
+	if durableReserve < budget/2 {
+		t.Fatalf("expected durableReserve(%d) >= budget/2(%d)", durableReserve, budget/2)
+	}
+
+	col.catalogMu.RLock()
+	colMeta := col.catalog.meta
+	col.catalogMu.RUnlock()
+	prep, err := col.prepHybridPrepareInsertBatchOwned(colMeta, ids, docs, budget)
+	if err == nil {
+		prep.Abandon()
+	} else if !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if snap := d.CommandWALDecisionStats(); snap.Total != 0 {
+		t.Fatalf("expected speculative WAL encoding to be skipped when durable workspace >= budget/2, got stats=%+v", snap)
+	}
+
+	// Positive control: once budget exceeds 2*durableReserve, speculative WAL launches.
+	largeBudget := durableReserve*2 + 1024
+	if prep2, err2 := col.prepHybridPrepareInsertBatchOwned(colMeta, ids, docs, largeBudget); err2 == nil {
+		prep2.Abandon()
+	} else if !errors.Is(err2, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("unexpected positive-control error: %v", err2)
+	}
+	if snap := d.CommandWALDecisionStats(); snap.Total != 1 {
+		t.Fatalf("expected speculative WAL encoding to launch when durable workspace < budget/2, got stats=%+v", snap)
+	}
+}

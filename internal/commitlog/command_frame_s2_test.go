@@ -599,6 +599,19 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, aboveMinLZ); got != wantAbove {
 		t.Fatalf("above-minlz workspace=%d want %d", got, wantAbove)
 	}
+	// Relaxed and no-fsync modes exclude ZSTD scratch both below and above minlz.MaxBlockSize.
+	wantRelaxed := raw + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
+	for _, dur := range []compresspolicy.DurabilitySensitivity{compresspolicy.DurabilityRelaxed, compresspolicy.DurabilityNoFsync} {
+		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(10, raw, dur); got != wantRelaxed {
+			t.Fatalf("dur=%s workspace=%d want %d", dur, got, wantRelaxed)
+		}
+		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(10, aboveMinLZ, dur); got != aboveMinLZ {
+			t.Fatalf("dur=%s above-minlz workspace=%d want %d", dur, got, aboveMinLZ)
+		}
+		if wantRelaxed >= want {
+			t.Fatalf("expected relaxed workspace (%d) < strict workspace (%d)", wantRelaxed, want)
+		}
+	}
 }
 
 func TestTryEncodeCollectionInsertBatchZstdTo_IncompressibleNoBufferGrowth(t *testing.T) {

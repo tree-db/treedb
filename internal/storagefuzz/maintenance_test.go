@@ -122,6 +122,12 @@ func buildMaintenanceOptions(dir string, profile treedb.Profile, codec maintenan
 		opts.ValueLog.BlockCodec = codec.blockCodec
 	}
 	opts.ValueLog.AllowOuterLeafZSTD = true
+	// Without command WAL, the ephemeral writes can fit entirely in the
+	// active value-log segment. Force ordinary rotation with a small hot target.
+	if profile == treedb.ProfileNoWALFast {
+		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationHotWarmCold
+		opts.ValueLog.Generational.HotSegmentTargetBytes = 64 << 10
+	}
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
 	opts.BackgroundIndexVacuumInterval = -1
@@ -136,6 +142,11 @@ func runMaintenanceCodecWitness(t *testing.T, profile treedb.Profile, codec main
 		goleak.IgnoreAnyFunction("treedb.dev/internal/memtable.(*HashSortedIndexer).sharedLoop"),
 	)
 
+	if profile == treedb.ProfileNoWALFast {
+		// Reserve the sealed segments for the explicit rewrite and strict GC.
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+		t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_CHECKPOINT_KICK", "1")
+	}
 	dir := t.TempDir()
 	opts := buildMaintenanceOptions(dir, profile, codec)
 	db, err := treedb.Open(opts)
@@ -300,30 +311,38 @@ func runMaintenanceCodecWitness(t *testing.T, profile treedb.Profile, codec main
 	// any earlier rewrite reclamation).
 	{
 		const gcTempKeys = 64
-		b := db.NewBatch()
-		for i := 0; i < gcTempKeys; i++ {
-			k := []byte(fmt.Sprintf("gc-ephemeral/%04d", i))
-			v := storagefuzz.ValueDesc{
-				Class:   storagefuzz.ValVLogMedium,
-				Pattern: storagefuzz.ValPatternIncompressible,
-				Seed:    uint16((int(seed) + 9001 + i) & 0xffff),
-				Length:  4096,
-			}.Materialize()
-			if err := b.Set(k, v); err != nil {
-				_ = b.Close()
-				t.Fatalf("%s: gc-ephemeral Set: %v", codec.name, err)
+		gcSeedBatchKeys := gcTempKeys
+		if profile == treedb.ProfileNoWALFast {
+			// Multiple flushes let the writer rotate between groups even
+			// when a codec can append a large batch to one segment.
+			gcSeedBatchKeys = 16
+		}
+		for first := 0; first < gcTempKeys; first += gcSeedBatchKeys {
+			b := db.NewBatch()
+			for i := first; i < first+gcSeedBatchKeys; i++ {
+				k := []byte(fmt.Sprintf("gc-ephemeral/%04d", i))
+				v := storagefuzz.ValueDesc{
+					Class:   storagefuzz.ValVLogMedium,
+					Pattern: storagefuzz.ValPatternIncompressible,
+					Seed:    uint16((int(seed) + 9001 + i) & 0xffff),
+					Length:  4096,
+				}.Materialize()
+				if err := b.Set(k, v); err != nil {
+					_ = b.Close()
+					t.Fatalf("%s: gc-ephemeral Set: %v", codec.name, err)
+				}
+				model.Set(k, v)
 			}
-			model.Set(k, v)
-		}
-		if err := b.Write(); err != nil {
-			_ = b.Close()
-			t.Fatalf("%s: gc-ephemeral Write: %v", codec.name, err)
-		}
-		if err := b.Close(); err != nil {
-			t.Fatalf("%s: gc-ephemeral Close: %v", codec.name, err)
-		}
-		if err := db.Checkpoint(); err != nil {
-			t.Fatalf("%s: gc-ephemeral Checkpoint: %v", codec.name, err)
+			if err := b.Write(); err != nil {
+				_ = b.Close()
+				t.Fatalf("%s: gc-ephemeral Write: %v", codec.name, err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("%s: gc-ephemeral Close: %v", codec.name, err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("%s: gc-ephemeral Checkpoint after key %d: %v", codec.name, first+gcSeedBatchKeys-1, err)
+			}
 		}
 
 		del := db.NewBatch()

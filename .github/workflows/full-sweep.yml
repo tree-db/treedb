@@ -1,0 +1,120 @@
+name: Native full sweep
+on:
+  pull_request:
+    paths:
+      - '**/*.go'
+      - '.github/release-policy.json'
+      - '.github/release/a/**'
+      - '.github/release/b/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/formal-and-durability-nightly.yml'
+      - '.github/workflows/full-sweep.yml'
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Optional release request JSON for this exact revision
+        type: string
+        required: false
+permissions:
+  contents: read
+env:
+  GOWORK: 'off'
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B .github/release/a/check_policy.py
+      - run: python3 -B -m unittest discover -s .github/release/a
+      - run: python3 -B -m unittest discover -s .github/release/b
+  native:
+    needs: policy
+    if: github.event_name != 'pull_request'
+    name: native-${{ matrix.platform }}-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        platform: [linux, windows, macos]
+        shard: [0, 1, 2, 3]
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: windows
+            runner: windows-latest
+          - platform: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python .github/release/b/sweep.py ${{ matrix.platform }} --shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ github.run_attempt }}-${{ matrix.platform }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/parts/
+          if-no-files-found: error
+          retention-days: 14
+  coverage:
+    name: full-sweep-${{ matrix.platform }}
+    needs: native
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+          - platform: windows
+            runner: windows-latest
+          - platform: macos
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s .github/release/b
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-${{ github.run_attempt }}-${{ matrix.platform }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/parts
+      - run: python .github/release/b/sweep.py ${{ matrix.platform }}
+      - name: Bind release request
+        if: inputs.request != ''
+        shell: bash
+        env:
+          REQUEST: ${{ inputs.request }}
+          SLOT: full-sweep-${{ matrix.platform }}
+        run: |
+          printf '%s' "$REQUEST" > request.json
+          python .github/release/a/contract.py receipt --request request.json --slot "$SLOT" \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')" --artifact out/evidence.json --out out/receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-sweep-${{ matrix.platform }}
+          overwrite: true
+          path: out/
+          if-no-files-found: error

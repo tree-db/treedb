@@ -2,7 +2,7 @@
 // The only persistent data are a journal of namespace operations and the real
 // engine's file bytes. No storage RPC, JS key/value interpreter or whole-DB dump.
 "use strict";
-globalThis.installOPFS = async function installOPFS(storeName) {
+globalThis.installOPFS = async function installOPFS(storeName, memoryStore) {
     function errno(code, message = code) {
         return Object.assign(new Error(message), {code});
     }
@@ -19,28 +19,34 @@ globalThis.installOPFS = async function installOPFS(storeName) {
     }
     if (typeof DedicatedWorkerGlobalScope === "undefined" ||
         !(globalThis instanceof DedicatedWorkerGlobalScope) ||
-        !navigator.storage?.getDirectory || !navigator.locks?.request) {
+        (!memoryStore && (!navigator.storage?.getDirectory || !navigator.locks?.request))) {
         throw errno("ENOSYS", "TreeDB OPFS requires a secure dedicated worker with OPFS and Web Locks");
     }
     if (globalThis.fs) throw errno("EBUSY", "installOPFS must precede wasm_exec.js and may run once");
-    let resolveLock, rejectLock, unlock;
-    const locked = new Promise((resolve, reject) => { resolveLock = resolve; rejectLock = reject; });
-    const hold = new Promise(resolve => { unlock = resolve; });
-    const lockTask = navigator.locks.request("gomap-treedb-opfs-v1:" + storeName, {ifAvailable: true}, lock => {
-        if (!lock) {
-            rejectLock(errno("EBUSY", "TreeDB OPFS store already has an owner"));
-            return;
-        }
-        resolveLock();
-        return hold;
-    }).catch(rejectLock);
-    await locked;
+    let unlock = () => {}, lockTask;
+    if (!memoryStore) {
+        let resolveLock, rejectLock;
+        const locked = new Promise((resolve, reject) => { resolveLock = resolve; rejectLock = reject; });
+        const hold = new Promise(resolve => { unlock = resolve; });
+        lockTask = navigator.locks.request("gomap-treedb-opfs-v1:" + storeName, {ifAvailable: true}, lock => {
+            if (!lock) {
+                rejectLock(errno("EBUSY", "TreeDB OPFS store already has an owner"));
+                return;
+            }
+            resolveLock();
+            return hold;
+        }).catch(rejectLock);
+        await locked;
+    }
 
     let journal;
     try {
-        const bucket = await navigator.storage.getDirectory();
-        const area = await bucket.getDirectoryHandle("gomap-treedb-opfs-v1", {create: true});
-        const store = await area.getDirectoryHandle(storeName, {create: true});
+        let store = memoryStore;
+        if (!store) {
+            const bucket = await navigator.storage.getDirectory();
+            const area = await bucket.getDirectoryHandle("gomap-treedb-opfs-v1", {create: true});
+            store = await area.getDirectoryHandle(storeName, {create: true});
+        }
         const journalFile = await store.getFileHandle("namespace.v1", {create: true});
         journal = await journalFile.createSyncAccessHandle();
 
@@ -561,7 +567,7 @@ globalThis.installOPFS = async function installOPFS(storeName) {
             }
             return "/" + merged.join("/");
         }};
-        return {async release() {
+        return {persistent: !memoryStore, async release() {
             if (sealed) return;
             sealed = true;
             await serial;

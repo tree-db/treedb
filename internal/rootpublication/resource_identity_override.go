@@ -5,11 +5,52 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 type stableIdentityOverride struct {
 	identity StableIdentity
 	owner    uint64
+	recycled *recycledIdentity
+}
+
+type recycledIdentity struct {
+	imageDir string
+	bound    atomic.Bool
+}
+
+// matches binds a recycled physical ID on first use inside the image. The
+// original object may still be live outside it. Retained-parent handles can
+// have synthetic diagnostic names, so verify the open object itself. Once
+// bound, the mapping follows the handle even across renames and unlinks.
+func (r *recycledIdentity) matches(file *os.File) (bool, error) {
+	if r.bound.Load() {
+		return true, nil
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	// Only a complete scan can rule out membership. Returning the native
+	// ID on an inspection error would let one handle change identities.
+	err = filepath.WalkDir(r.imageDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		candidate, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if os.SameFile(info, candidate) {
+			r.bound.Store(true)
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return r.bound.Load(), nil
 }
 
 var stableIdentityOverrides struct {
@@ -26,23 +67,31 @@ func stableIdentityFromFile(file *os.File) (StableIdentity, error) {
 	if err != nil {
 		return StableIdentity{}, err
 	}
-	if identity, ok := testingStableIdentityOverride(native); ok {
-		return identity, nil
-	}
-	return native, nil
+	return testingStableIdentityOverride(native, file)
 }
 
-func testingStableIdentityOverride(native StableIdentity) (StableIdentity, bool) {
-	native.Generation = 0
+func testingStableIdentityOverride(native StableIdentity, file *os.File) (StableIdentity, error) {
 	stableIdentityOverrides.RLock()
 	defer stableIdentityOverrides.RUnlock()
 	if len(stableIdentityOverrides.byNative) == 0 {
-		return StableIdentity{}, false
+		return native, nil
 	}
-	if entry, ok := stableIdentityOverrides.byNative[native]; ok {
-		return entry.identity, true
+	key := native
+	key.Generation = 0
+	entry, ok := stableIdentityOverrides.byNative[key]
+	if !ok {
+		return native, nil
 	}
-	return StableIdentity{}, false
+	if entry.recycled != nil {
+		match, err := entry.recycled.matches(file)
+		if err != nil {
+			return StableIdentity{}, fmt.Errorf("inspect recycled identity in test image: %w", err)
+		}
+		if !match {
+			return native, nil
+		}
+	}
+	return entry.identity, nil
 }
 
 // InstallStableIdentityOverridesForTesting installs a scoped physical-identity
@@ -54,14 +103,18 @@ func testingStableIdentityOverride(native StableIdentity) (StableIdentity, bool)
 // Production callers must never use this function. It is internal to TreeDB,
 // defaults to disabled, rejects overlapping scopes, and does not weaken the
 // normal handle-based identity checks.
-func InstallStableIdentityOverridesForTesting(overrides map[string]StableIdentity) (func(), error) {
+func InstallStableIdentityOverridesForTesting(imageDir string, overrides map[string]StableIdentity) (func(), error) {
 	if len(overrides) == 0 {
 		return func() {}, nil
 	}
-	rebased := make(map[StableIdentity]StableIdentity, len(overrides))
+	if !filepath.IsAbs(imageDir) {
+		return nil, fmt.Errorf("stable identity test image path is not absolute: %q", imageDir)
+	}
+	rebased := make(map[StableIdentity]stableIdentityOverride, len(overrides))
 	for path, identity := range overrides {
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("stable identity test override path is not absolute: %q", path)
+		rel, err := filepath.Rel(imageDir, path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("stable identity test override path outside image: %q", path)
 		}
 		identity.Generation = 0
 		if !identity.valid() {
@@ -83,10 +136,36 @@ func InstallStableIdentityOverridesForTesting(overrides map[string]StableIdentit
 		if !native.valid() {
 			return nil, fmt.Errorf("native stable identity test override for %q is invalid", path)
 		}
-		if previous, exists := rebased[native]; exists && previous != identity {
+		if previous, exists := rebased[native]; exists && previous.identity != identity {
 			return nil, fmt.Errorf("stable identity test override aliases conflicting native identity for %q", path)
 		}
-		rebased[native] = identity
+		rebased[native] = stableIdentityOverride{identity: identity}
+	}
+
+	// A fresh file in the reopened image can receive a native ID that
+	// the host has recycled since capture. Leaving that ID unchanged
+	// would alias the restored file that already claims it (e.g. two WAL
+	// lanes trying to lease the same physical identity for deletion).
+	// Close each open chain A -> B -> C with C -> A. A is displaced by
+	// the override and is not itself a captured ID. Existing cycles need
+	// no change. Walk backwards from sinks only, so even modeled aliases
+	// cannot lead the walk into a cycle.
+	predecessor := make(map[StableIdentity]StableIdentity, len(rebased))
+	for native, captured := range rebased {
+		predecessor[captured.identity] = native
+	}
+	for captured, displaced := range predecessor {
+		if _, mapped := rebased[captured]; mapped {
+			continue
+		}
+		for {
+			previous, ok := predecessor[displaced]
+			if !ok {
+				break
+			}
+			displaced = previous
+		}
+		rebased[captured] = stableIdentityOverride{identity: displaced, recycled: &recycledIdentity{imageDir: imageDir}}
 	}
 
 	stableIdentityOverrides.Lock()
@@ -101,8 +180,9 @@ func InstallStableIdentityOverridesForTesting(overrides map[string]StableIdentit
 	}
 	stableIdentityOverrides.nextOwner++
 	owner := stableIdentityOverrides.nextOwner
-	for native, identity := range rebased {
-		stableIdentityOverrides.byNative[native] = stableIdentityOverride{identity: identity, owner: owner}
+	for native, entry := range rebased {
+		entry.owner = owner
+		stableIdentityOverrides.byNative[native] = entry
 	}
 
 	var once sync.Once

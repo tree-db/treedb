@@ -1,8 +1,12 @@
 # Release TreeDB
 
-An operator selects each stable v0 engine release. Keep all four main
-branches at the requested revisions through publication and engine main
-fixed until finish succeeds. Reserve a window for the full sweep. No green
+An operator selects each stable v0 engine release. Prepare snapshots the four main
+commits. Check dispatch SHAs and restart with a fresh request if a merge
+races dispatch. Once dispatched, let main advance normally. Keep the
+original request and workflow IDs for verify, publish, resume and finish.
+All candidates must stay in main history and the engine .github tree must
+match the publisher. The read-only cold check runs on the protected release
+tag. Publisher credentials stay restricted to main. No green
 result from an earlier commit qualifies a newer one.
 
 ## Before enabling publication
@@ -124,7 +128,7 @@ Read the cold run ID from the publisher log. Inspect the release and verify
 the tag commit. For proxy lag, retry the cold check using resume after the
 proxy catches up. Resume also repairs a missing release after tag creation.
 Use only the original request and workflow map. Never move or recreate a tag.
-Stop for maintainer review on engine main drift, conflicting assets or SHA.
+Stop for maintainer review on lost ancestry or engine control drift, conflicting assets or SHA.
 
 ```sh
 gh release view "$TAG"

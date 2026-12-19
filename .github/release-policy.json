@@ -340,7 +340,7 @@
     "consumer-cold": {
       "repository": "engine",
       "workflow": "release-consumer.yml",
-      "branch": "main",
+      "tag": "engine",
       "events": [
         "workflow_dispatch"
       ],

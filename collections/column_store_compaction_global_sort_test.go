@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 )
 
 func openGlobalSortCompactTestDB(t *testing.T, dir string) *backenddb.DB {
@@ -146,6 +148,28 @@ func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows 
 	return runGlobalSortMergeCompactWithAutoCodec(ctx, col, targetRows, memBudget, false)
 }
 
+func verifyGlobalSortColumnAssetGC(t *testing.T, ctx context.Context, col *Collection) {
+	t.Helper()
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if _, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{}); err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+		return
+	}
+	root := col.db.ColumnAssetRootDir()
+	before := listColumnAssetSegmentFiles(t, root)
+	stats, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+		t.Fatalf("ColumnAssetGC error=%v; want ErrNamespacePersistenceUnsupported", err)
+	}
+	if !stats.Plan.Complete || stats.SegmentsEligible == 0 || stats.SegmentsDeleted != 0 || stats.BytesDeleted != 0 {
+		t.Fatalf("ColumnAssetGC without exact namespace authority must retain eligible segments: %+v", stats)
+	}
+	if after := listColumnAssetSegmentFiles(t, root); !maps.Equal(after, before) {
+		t.Fatalf("failed ColumnAssetGC changed segment files: before=%v after=%v", before, after)
+	}
+}
+
 func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.T) {
 	ctx := context.Background()
 	for _, omitPK := range []bool{false, true} {
@@ -256,9 +280,7 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 				t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
 			}
-			if _, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{}); err != nil {
-				t.Fatalf("ColumnAssetGC: %v", err)
-			}
+			verifyGlobalSortColumnAssetGC(t, ctx, col)
 
 			// Close & reopen to verify full crash-safe durability.
 			if err := mgr.Close(); err != nil {
@@ -738,9 +760,7 @@ func TestGlobalSortMerge_ParallelParityAndSortOrder(t *testing.T) {
 		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
 		}
-		if _, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{}); err != nil {
-			t.Fatalf("ColumnAssetGC: %v", err)
-		}
+		verifyGlobalSortColumnAssetGC(t, ctx, col)
 		if err := mgr.Close(); err != nil {
 			t.Fatalf("mgr.Close: %v", err)
 		}
@@ -1069,18 +1089,7 @@ func TestGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanup(t *testing.T) {
 				t.Fatalf("expected at least 2 bucket emits before abort, got %d", emitted.Load())
 			}
 
-			// Verify 0 leaked .tca segments on disk.
-			afterFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
-			var leaked []string
-			for path := range afterFiles {
-				if _, existed := beforeFiles[path]; !existed {
-					leaked = append(leaked, path)
-				}
-			}
-			sort.Strings(leaked)
-			if len(leaked) != 0 {
-				t.Fatalf("leaked %d unpublished .tca segment(s) after parallel abort: %v", len(leaked), leaked)
-			}
+			requireGlobalSortAbortAssetState(t, d, col, beforeFiles)
 
 			// Verify 0 leaked StableResourceSet pins or identities.
 			if got := registry.ActivePins(); got != baselinePins {

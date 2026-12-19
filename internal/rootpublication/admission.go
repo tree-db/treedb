@@ -75,14 +75,19 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 		// Keep a bounded successor batch available during I/O. The active
 		// seal already owns part of the pending growth. Hold new builders
 		// only when the uncaptured tail also exceeds its own allowance.
-		awaitGrowthSeal := false
-		if active := c.activeAttempt.candidate; active != nil &&
-			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
-			pages := c.pending[len(c.pending)-1].candidate.totalPages
-			awaitGrowthSeal = pages > active.totalPages &&
-				pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+		var awaitGrowthSeal, awaitIndexRefill bool
+		if active := c.activeAttempt.candidate; active != nil {
+			if c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
+				pages := c.pending[len(c.pending)-1].candidate.totalPages
+				awaitGrowthSeal = pages > active.totalPages &&
+					pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+			}
+			// The current seal can replenish a depleted reserve. Waiting
+			// here gives its reuse fence a chance to advance before the
+			// next builder has to allocate at the end of the file.
+			awaitIndexRefill = c.needsIndexRefillLocked()
 		}
-		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
+		if !c.preparing && !growthPreparePending && !awaitGrowthSeal && !awaitIndexRefill {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()

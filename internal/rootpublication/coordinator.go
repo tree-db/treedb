@@ -565,12 +565,16 @@ func (c *Coordinator) hardAdmissionLocked() bool {
 }
 
 func (c *Coordinator) softIndexPressureLocked() bool {
+	return c.needsIndexRefillLocked() ||
+		c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8)
+}
+
+func (c *Coordinator) needsIndexRefillLocked() bool {
 	if c.softPendingPageGrowth == 0 || len(c.pending) == 0 {
 		return false
 	}
 	refillFrom := c.pending[len(c.pending)-1].candidate.refillFrom
-	return (refillFrom != 0 && refillFrom == c.durable.commitSeq) ||
-		c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8)
+	return refillFrom != 0 && refillFrom == c.durable.commitSeq
 }
 
 func (c *Coordinator) hasPendingPageGrowthLocked(floor, scaledLimit uint64) bool {

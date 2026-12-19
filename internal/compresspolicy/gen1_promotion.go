@@ -439,6 +439,12 @@ func AdmitDictionary(intent Intent, obs DictVerificationObservation) DictAdmissi
 			Reason: "avg_record_too_large",
 		}
 	}
+	if obs.DictStorageBytes < 0 {
+		return DictAdmissionDecision{
+			Admit:  false,
+			Reason: "invalid_dict_storage_bytes",
+		}
+	}
 	netDictBytes := satAddInt64(obs.DictBytes, obs.DictStorageBytes)
 	savingsVsRaw := fractionalSavings(obs.RawBytes, netDictBytes)
 	if float64(netDictBytes) >= float64(obs.RawBytes)*adaptiveDictMaxRatio {

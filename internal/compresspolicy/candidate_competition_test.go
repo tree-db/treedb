@@ -976,4 +976,43 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			t.Fatalf("expected fallback skip_reason=no_valid_probe with 3 excluded probes, got %+v", fbRes)
 		}
 	})
+	t.Run("codex_alpha_r3_invalid_obs_cannot_poison_baseline_and_negative_dict_storage", func(t *testing.T) {
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		// 1) Malformed 1,000B ZSTD (zero stored payload) must NOT poison baselineRaw against valid 10,000B LZ4.
+		res, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 1000, HeaderBytes: 20, StoredPayloadBytes: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 1 {
+			t.Fatalf("expected malformed 1000B ZSTD ignored for baseline and 10000B LZ4 winner, got %+v", res)
+		}
+
+		// Invalid raw observation (truncated StoredPayloadBytes) with different RawBytes must NOT override valid 10,000B raw+LZ4.
+		rawPoison, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 1000, HeaderBytes: 20, StoredPayloadBytes: 100, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rawPoison.Winner.Codec != valuelog.BlockCodecLZ4 || rawPoison.ExcludedCount != 1 {
+			t.Fatalf("expected invalid 1000B raw ignored for baseline and 10000B LZ4 winner, got %+v", rawPoison)
+		}
+
+		// 2) Negative DictStorageBytes must be rejected by AdmitDictionary so it cannot make a losing dict win.
+		adm := AdmitDictionary(coldIntent, DictVerificationObservation{
+			SampleCount:      8,
+			RawBytes:         100000,
+			DictBytes:        45000,
+			DictStorageBytes: -10000,
+			BestNoDictBytes:  40000,
+		})
+		if adm.Admit || adm.Reason != "invalid_dict_storage_bytes" {
+			t.Fatalf("expected AdmitDictionary to reject negative DictStorageBytes, got %+v", adm)
+		}
+	})
 }

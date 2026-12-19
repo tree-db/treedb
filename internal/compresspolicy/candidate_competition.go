@@ -642,7 +642,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	return CandidateExcludeNone
 }
 
-func commonSampleRawBytes(cands []CandidateObservation) int64 {
+func commonSampleRawBytes(intent Intent, stream StreamClass, obj CompetitionObjective, lim CompetitionLimits, cands []CandidateObservation) int64 {
 	var (
 		hasRaw      bool
 		rawBaseline int64
@@ -653,7 +653,7 @@ func commonSampleRawBytes(cands []CandidateObservation) int64 {
 	)
 	for i := range cands {
 		obs := cands[i]
-		if obs.EncoderUnsupported || obs.ReaderUnsupported || obs.ProbeFailed || obs.SampleCount == 0 || obs.RawBytes <= 0 {
+		if validateCandidateObservationIntrinsic(intent, stream, obj, obs, lim) != CandidateExcludeNone {
 			continue
 		}
 		if obs.ID.IsRaw() {
@@ -683,11 +683,10 @@ func commonSampleRawBytes(cands []CandidateObservation) int64 {
 	return anyBaseline
 }
 
-func validateCandidateObservation(
+func validateCandidateObservationIntrinsic(
 	intent Intent,
 	stream StreamClass,
 	obj CompetitionObjective,
-	baselineRaw int64,
 	obs CandidateObservation,
 	lim CompetitionLimits,
 ) CandidateExclusionReason {
@@ -702,9 +701,6 @@ func validateCandidateObservation(
 		return CandidateExcludeIncomparable
 	}
 	if obs.FrameK < 0 || ((stream == StreamValueVLog || stream == StreamLeafVLog) && obs.FrameK > valuelog.MaxFrameK) {
-		return CandidateExcludeIncomparable
-	}
-	if baselineRaw <= 0 || obs.RawBytes != baselineRaw {
 		return CandidateExcludeIncomparable
 	}
 	if obs.ID.IsRaw() {
@@ -739,6 +735,23 @@ func validateCandidateObservation(
 				return CandidateExcludeDecodeCeiling
 			}
 		}
+	}
+	return CandidateExcludeNone
+}
+
+func validateCandidateObservation(
+	intent Intent,
+	stream StreamClass,
+	obj CompetitionObjective,
+	baselineRaw int64,
+	obs CandidateObservation,
+	lim CompetitionLimits,
+) CandidateExclusionReason {
+	if reason := validateCandidateObservationIntrinsic(intent, stream, obj, obs, lim); reason != CandidateExcludeNone {
+		return reason
+	}
+	if baselineRaw <= 0 || obs.RawBytes != baselineRaw {
+		return CandidateExcludeIncomparable
 	}
 	return CandidateExcludeNone
 }
@@ -885,7 +898,7 @@ func CompeteCandidates(
 		}, nil
 	}
 
-	baselineRaw := commonSampleRawBytes(cands)
+	baselineRaw := commonSampleRawBytes(intent, stream, effObj, effLim, cands)
 
 	// Pass 1: filter eligibility and find baseline throughput + incumbent.
 	var (

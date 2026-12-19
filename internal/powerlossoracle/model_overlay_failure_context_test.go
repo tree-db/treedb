@@ -188,3 +188,60 @@ func TestOverlayIgnoresVanishedManifestStageTempAndPreservesRenameSync(t *testin
 		t.Fatalf("staged temp path should not be stable: stable=%t err=%v", stable, err)
 	}
 }
+
+func TestRIDWatermarkRenameDuringSnapshot(t *testing.T) {
+	for _, overlay := range []bool{false, true} {
+		t.Run(map[bool]string{true: "overlay", false: "capture"}[overlay], func(t *testing.T) {
+			root := t.TempDir()
+			first := filepath.Join(root, "a-first")
+			const name = "vlog_rid_watermark.json"
+			const staging = name + ".tmp.2544781173"
+			for _, n := range []string{"a-first", name, staging} {
+				if err := os.WriteFile(filepath.Join(root, n), []byte(n), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fingerprint := m.StableFingerprint()
+			// WalkDir enumerated all three files. Publish the cache before either
+			// watermark path is opened, as atomicfile.WriteNoSync can do during close.
+			renamed := false
+			captureIdentity := m.identityFromFile
+			rename := func(f *os.File) (rootpublication.StableIdentity, error) {
+				id, err := captureIdentity(f)
+				if err == nil && !renamed && f.Name() == first {
+					err = os.Rename(filepath.Join(root, staging), filepath.Join(root, name))
+					renamed = err == nil
+				}
+				return id, err
+			}
+			if overlay {
+				m.identityFromFile = rename
+				err = m.Overlay(root)
+			} else {
+				m, err = captureWithIdentity(root, false, nil, rename)
+			}
+			if err != nil || !renamed {
+				t.Fatalf("renamed=%t error=%v", renamed, err)
+			}
+			if overlay && fingerprint != m.StableFingerprint() {
+				t.Fatal("overlay changed stable image")
+			}
+			if _, ok := m.volatile[staging]; ok {
+				t.Fatal("stale staging file retained")
+			}
+			id, ok := m.volatile[name]
+			if !ok || string(m.inodes[id].volatile) != staging {
+				t.Fatal("missing published watermark")
+			}
+		})
+	}
+	for _, name := range []string{"vlog_rid_watermark.json", "vlog_rid_watermark.json.tmp.", "vlog_rid_watermark.json.tmp.123.keep", "other.tmp.123"} {
+		if isTransientStagingFile(name) {
+			t.Fatalf("%q wrongly treated as transient", name)
+		}
+	}
+}

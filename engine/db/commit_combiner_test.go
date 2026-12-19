@@ -2,13 +2,58 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"treedb.dev/engine/batch"
 )
+
+func TestBatchCreationDuringClose(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reserve int
+	}{
+		{name: "ordinary"},
+		{name: "pooled large batch", reserve: batch.StrongLargeEntryBatchMinCap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := Open(Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			creating, resume := make(chan struct{}), make(chan struct{})
+			d.testBatchCreateHook = func() {
+				close(creating)
+				<-resume
+			}
+			created := make(chan batch.Interface, 1)
+			go func() {
+				created <- d.newBatchWithEntryReserve(tc.reserve)
+			}()
+			// Start teardown after the batch constructor enters, with no ordering
+			// between the remainder of batch creation and Close.
+			<-creating
+			close(resume)
+			closeErr := d.Close()
+			b := <-created
+			defer func() { _ = b.Close() }()
+			if closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+			if err := b.Set([]byte("key"), []byte("value")); err != nil {
+				t.Fatalf("stage value: %v", err)
+			}
+			if err := b.Write(); !errors.Is(err, ErrClosed) {
+				t.Fatalf("Write after Close: got %v, want %v", err, ErrClosed)
+			}
+		})
+	}
+}
 
 func TestCommitCombinerCloseDrainRace(t *testing.T) {
 	const rounds = 20

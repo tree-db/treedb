@@ -208,6 +208,19 @@ func TestW7CkptMultiLaneAppendDisablesNestedPrepWorkers(t *testing.T) {
 	}
 }
 
+func requireW7CkptDirectorySyncCalls(t *testing.T, got int64) {
+	t.Helper()
+	want := int64(1)
+	// The Windows value-log namespace path does not issue directory fsync.
+	// The callers must still discharge the pending work and sync segment data.
+	if runtime.GOOS == "windows" {
+		want = 0
+	}
+	if got != want {
+		t.Fatalf("directory sync callback calls=%d want %d", got, want)
+	}
+}
+
 func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 	const width = 4
 
@@ -295,9 +308,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		if err := db.checkpointFlushValueLogLanes(); err != nil {
 			t.Fatalf("checkpointFlushValueLogLanes: %v", err)
 		}
-		if got := dirSyncCalls.Load(); got != 1 {
-			t.Fatalf("coalesced dir sync calls=%d want 1", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 		for i, l := range lanes {
 			l.vlogMu.Lock()
 			stillPending := l.vlogDirSyncPending
@@ -365,9 +376,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		if err := db.checkpointFlushValueLogLanes(); err != nil {
 			t.Fatalf("initial checkpointFlushValueLogLanes: %v", err)
 		}
-		if got := dirSyncCalls.Load(); got != 1 {
-			t.Fatalf("initial coalesced dir sync calls=%d want 1", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 
 		// Subsequent RotateToWithSync on the same writer must NOT reuse a permanent
 		// no-op callback; it must durably sync the directory entry immediately.
@@ -376,9 +385,7 @@ func TestW7CkptSharedLaneInitialDirSyncDurabilityPolicy(t *testing.T) {
 		if err := db.rotateValueLogLocked(target); err != nil {
 			t.Fatalf("subsequent rotateValueLogLocked: %v", err)
 		}
-		if got := dirSyncCalls.Load(); got != 1 {
-			t.Fatalf("subsequent NoWAL rotation dir sync calls=%d want 1", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 
 		// If durabilitycut is enabled later, subsequent rotations on that same
 		// writer must also emit BeforeNewFileDirectorySync.
@@ -457,9 +464,7 @@ func TestW7CkptExternalRefSyncHandlesClosedWriterAndRotatedAuxLane(t *testing.T)
 		if err := appender.FlushValueLogExternalRefs([]uint32{oldFileID}, true); err != nil {
 			t.Fatalf("FlushValueLogExternalRefs(oldFileID, true): %v", err)
 		}
-		if got := dirSyncCalls.Load(); got < 1 {
-			t.Fatalf("dirSyncCalls=%d want >= 1 for rotated aux lane", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 		if got := rotatedSyncs.Load(); got != 1 {
 			t.Fatalf("rotatedSyncs=%d want 1", got)
 		}
@@ -503,9 +508,7 @@ func TestW7CkptExternalRefSyncHandlesClosedWriterAndRotatedAuxLane(t *testing.T)
 		if err := appender.FlushValueLogExternalRefs([]uint32{oldFileID}, true); err != nil {
 			t.Fatalf("FlushValueLogExternalRefs(unmatched, true): %v", err)
 		}
-		if got := dirSyncCalls.Load(); got < 1 {
-			t.Fatalf("dirSyncCalls=%d want >= 1 for unmatched shared hot file", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 		if got := rotatedSyncs.Load(); got != 1 {
 			t.Fatalf("rotatedSyncs=%d want 1", got)
 		}
@@ -541,9 +544,7 @@ func TestW7CkptExternalRefSyncHandlesClosedWriterAndRotatedAuxLane(t *testing.T)
 		if activeID != 0 {
 			t.Fatalf("activeID=%d want 0 for closed writer", activeID)
 		}
-		if got := dirSyncCalls.Load(); got != 1 {
-			t.Fatalf("dirSyncCalls=%d want 1 for closed writer with pending dir sync", got)
-		}
+		requireW7CkptDirectorySyncCalls(t, dirSyncCalls.Load())
 		l1.vlogMu.Lock()
 		dirPending := l1.vlogDirSyncPending
 		l1.vlogMu.Unlock()

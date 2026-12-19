@@ -1,0 +1,139 @@
+package compactioncert
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+)
+
+type footprintProbeLog struct {
+	Segments, Quarantine, Sidecars int64
+}
+
+func (d *footprintProbeLog) record(name string, size int64) {
+	switch {
+	case strings.HasSuffix(name, ".log"):
+		d.Segments += size
+	case strings.Contains(name, ".delete-"):
+		d.Quarantine += size
+	default:
+		d.Sidecars += size
+	}
+}
+
+type footprintProbeBreakdown struct {
+	Index, Column int64
+	Leaf, Value   footprintProbeLog
+}
+
+type footprintProbeSample struct {
+	Phase                               string
+	Millis                              int64
+	Rounds, LiveBytes                   int64
+	StorageBytes, WALBytes              int64
+	LeafFiles, ValueFiles               int
+	Files                               footprintProbeBreakdown
+	Visible, Durable, Slot0, Slot1      uint64
+	LogicalPages, DurablePages          uint64
+	FreePages, RetiredPages             uint64
+	AppendedPages, ReusedPages          uint64
+	GraveyardPages                      uint64
+	BGRuns, BGCompactions               uint64
+	BGReclaimableBytes, BGStaleAudits    uint64
+	BGNoProgress, BGBackoffUntil        uint64
+	BGError                             string
+}
+
+// Capture only the normal observer's file walk and Stats result. Buffer
+// samples during the workload so printing cannot pace writers or settlement.
+type footprintProbe struct {
+	start, next time.Time
+	maxIndex    int64
+	samples     [192]footprintProbeSample
+	numSamples  int
+}
+
+func (p *footprintProbe) record(phase string, disk diskMetrics, files footprintProbeBreakdown, st map[string]string, rounds, liveBytes int64, final bool) {
+	if p == nil {
+		return
+	}
+	now := time.Now()
+	if p.start.IsZero() {
+		p.start = now
+	}
+	if !final && !p.next.IsZero() && now.Before(p.next) && files.Index <= p.maxIndex {
+		return
+	}
+	p.next = now.Add(500 * time.Millisecond)
+	p.maxIndex = max(p.maxIndex, files.Index)
+	read := func(s string) uint64 { return parseStatUint64(st, s) }
+	i := min(p.numSamples, len(p.samples)-1)
+	p.numSamples = i + 1
+	p.samples[i] = footprintProbeSample{
+		Phase: phase, Millis: now.Sub(p.start).Milliseconds(),
+		Rounds: rounds, LiveBytes: liveBytes,
+		StorageBytes: disk.StorageBytes, WALBytes: disk.WALBytes,
+		LeafFiles: disk.LeafVLogFiles, ValueFiles: disk.ValueVLogFiles, Files: files,
+		Visible: read("treedb.commit_seq"), Durable: read("treedb.durable_root.commit_seq"),
+		Slot0: read("treedb.durable_root.slot0.commit_seq"), Slot1: read("treedb.durable_root.slot1.commit_seq"),
+		LogicalPages: read("treedb.pages.total"), DurablePages: read("treedb.durable_root.total_pages"),
+		FreePages: read("treedb.durable_root.freelist.free_count"), RetiredPages: read("treedb.durable_root.freelist.retired_count"),
+		AppendedPages: read("treedb.freelist.append_alloc_pages_total"), ReusedPages: read("treedb.freelist.reuse_alloc_pages_total"),
+		GraveyardPages: read("treedb.graveyard.pages"),
+		BGRuns: read("treedb.bg_storage_compact.runs"), BGCompactions: read("treedb.bg_storage_compact.compactions"),
+		BGReclaimableBytes: read("treedb.bg_storage_compact.last_reclaimable_bytes"),
+		BGStaleAudits: read("treedb.bg_storage_compact.stale_audit_streak"),
+		BGNoProgress: read("treedb.bg_storage_compact.no_progress_streak"), BGBackoffUntil: read("treedb.bg_storage_compact.backoff_until_unix"),
+		BGError: st["treedb.bg_storage_compact.last_err"],
+	}
+}
+
+func (p *footprintProbe) report(res *CaseResult) {
+	if p == nil {
+		return
+	}
+	fmt.Printf("footprint summary case=%s page_bytes=%d final_bytes=%d exact_live_bytes=%d bloat=%.4f samples=%d\n",
+		res.ID, page.PageSize, res.FinalTotalBytes, res.LiveLogicalBytes, res.FinalBloatRatio, p.numSamples)
+	for i := range p.numSamples {
+		data, err := json.Marshal(p.samples[i])
+		if err == nil {
+			fmt.Printf("footprint sample %s\n", data)
+		}
+	}
+}
+
+type footprintProbeAudit struct {
+	Debt                   treedbdb.CompactStorageDebt
+	Storage                []treedbdb.CompactStorageUsage
+	Leaf                   []treedbdb.LeafGenerationPlanGeneration
+	ValueBytes, ValueStale int64
+	ValueLive              int64
+	ValueAgeBlockedStale   int64
+	Error                  string
+}
+
+func newFootprintProbeAudit(plan treedbdb.CompactStorageStats, err error) *footprintProbeAudit {
+	result := &footprintProbeAudit{
+		Debt: plan.RemainingDebt, Storage: plan.Before, Leaf: plan.LeafGenerationPlan.Generations,
+		ValueBytes: plan.ValueLogRewritePlan.BytesTotal, ValueStale: plan.ValueLogRewritePlan.BytesStale,
+		ValueLive: plan.ValueLogRewritePlan.BytesLive, ValueAgeBlockedStale: plan.ValueLogRewritePlan.AgeBlockedBytesStale,
+	}
+	if err != nil {
+		result.Error = err.Error()
+	}
+	return result
+}
+
+func (a *footprintProbeAudit) report(caseID string) {
+	if a == nil {
+		return
+	}
+	data, err := json.Marshal(a)
+	if err == nil {
+		fmt.Printf("footprint audit case=%s %s\n", caseID, data)
+	}
+}

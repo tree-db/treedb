@@ -1103,9 +1103,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	// index-vacuum has cloned the current index. Acquire the guard after
 	// value-log-gc so it never pins unreferenced value_vlog segments during
 	// initial value-log reclamation, and keep it through vacuum so source
-	// leaf-log files remain readable.
+	// leaf-log files remain readable. Windows cannot run online vacuum, so
+	// taking this snapshot there would pin dead generations through leaf GC.
 	var indexVacuumLeafGuard *Snapshot
-	if db.indexOuterLeavesInValueLog {
+	if db.indexOuterLeavesInValueLog && runtime.GOOS != "windows" {
 		indexVacuumLeafGuard = db.AcquireSnapshot()
 		if indexVacuumLeafGuard == nil {
 			return stats, ErrClosed

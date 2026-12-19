@@ -1201,6 +1201,9 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if prePlan.RemainingDebt.RemoteImmutableSkippedSegments == 0 || prePlan.RemainingDebt.RemoteImmutableSkippedBytes == 0 {
 		t.Fatalf("expected remote immutable skipped stats, got %+v", prePlan.RemainingDebt)
 	}
+	if prePlan.RemainingDebt.LeafGCGenerations == 0 || prePlan.RemainingDebt.LeafGCBytes == 0 {
+		t.Fatalf("expected reclaimable local leaf generations, got debt=%+v", prePlan.RemainingDebt)
+	}
 	preAssess := assessBgStorageDebt(prePlan, db.CollectionMaintenancePlan{})
 	if preAssess.band != bgStorageBandBloated {
 		t.Fatalf("expected Band 2 on local hot churn, got assessment=%+v debt=%+v before=%+v", preAssess, prePlan.RemainingDebt, prePlan.Before)
@@ -1215,6 +1218,16 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if !didWork || w.compactions.Load() <= compactionsBeforeChurn {
 		t.Fatalf("expected autonomous compaction to reclaim local hot debt, didWork=%v compactions=%d->%d",
 			didWork, compactionsBeforeChurn, w.compactions.Load())
+	}
+
+	postPlan, err := rw.CompactStoragePlan(ctx, CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan after local reclaim: %v", err)
+	}
+	beforeLeafBytes := usageDomainBytes(prePlan.Before, "leaf_vlog")
+	afterLeafBytes := usageDomainBytes(postPlan.Before, "leaf_vlog")
+	if afterLeafBytes >= beforeLeafBytes {
+		t.Fatalf("expected autonomous GC to shrink local leaf_vlog: %d -> %d bytes", beforeLeafBytes, afterLeafBytes)
 	}
 
 	// Verify surviving local hot keys remain intact and remote readers were NOT closed.
@@ -1246,6 +1259,13 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if gotBand := bgStorageBand(w.lastBand.Load()); gotBand != bgStorageBandConverged {
 		t.Fatalf("expected Band 0 after reclaiming local hot churn, got band=%d ratioMilli=%d reclaimable=%d",
 			gotBand, w.lastBloatRatioMilli.Load(), w.lastReclaimableBytes.Load())
+	}
+
+	w.stateMu.Lock()
+	latched = w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latched {
+		t.Fatal("expected clean latch to re-arm after local reclamation")
 	}
 
 	if err := rw.Close(); err != nil {

@@ -42,6 +42,7 @@ type rootPublicationRuntimeV1 struct {
 	mu sync.Mutex
 
 	coordinator        *rootpublication.Coordinator
+	waitForIndexRefill bool
 	visibleResources   *rootpublication.StableResourceSet
 	visibleMembers     []*rootPublicationVisibleMemberV1
 	metadataCharge     uint64
@@ -384,6 +385,7 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 		db: db, idx: idx, lineage: rootPublicationLineageIDV1(db, idx, durable),
 		visibleResources: baseResources, metadataCharge: metadataCharge, metadata: metadata,
 		generationBorrowed: true,
+		waitForIndexRefill: softPendingPageGrowth != 0,
 	}
 	runtime.disposalFailure.payload = runtime
 	idx.retainWrapperBorrow()
@@ -838,6 +840,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	}()
 
 	var prepared *freelist.PreparedCOWCandidateV1
+	var reuseCapability freelist.ReuseCapability
 	liveGeneration := runtime.idx.allocator.COWGenerationV1()
 	if liveGeneration == nil {
 		return nil, false, errors.New("missing actual DATA generation")
@@ -855,6 +858,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		if err != nil {
 			return nil, false, err
 		}
+		reuseCapability = capability
 		if liveGeneration == nil || liveGeneration.GenerationID() == ^uint64(0) {
 			return nil, false, errors.New("missing live COW generation for visible root")
 		}
@@ -910,6 +914,18 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	}
 	if generation == nil {
 		return nil, false, errors.New("visible root COW candidate has no generation")
+	}
+	var refillFrom uint64
+	if runtime.waitForIndexRefill && !runtime.db.preferAppendAlloc && prepared != nil {
+		// Continue building during a seal when another mutation of this size
+		// can fit in the free pages and the already mapped tail. This is an
+		// observation only; allocation still uses the real reuse fences.
+		durableSequence := runtime.db.durableRoot.record.CommitSeq
+		demand := profile.AllocatedPages + uint64(prepared.Candidate().PageCount())
+		mappedTail := runtime.idx.pager.MappedTailPages(generation.HighWater())
+		if generation.CanRefillAfterRecoveryAdvance(reuseCapability, durableSequence, demand-min(demand, mappedTail)) {
+			refillFrom = durableSequence
+		}
 	}
 	if indexBytes == 0 && prepared != nil {
 		pageCount := uint64(prepared.Candidate().PageCount())
@@ -1136,13 +1152,14 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	preparedOwned = false
 	visibleResourcesOwned = false
 	candidate, err := rootpublication.NewPreparedRootCandidate(rootpublication.CandidateSpec{
-		Frontier:        rootPublicationFrontierV1(next),
-		FreelistHeadID:  0,
-		TotalPages:      generation.HighWater(),
-		DependencyBytes: dependencyBytes,
-		IndexBytes:      indexBytes,
-		ResourceSet:     resources,
-		DurableRoot:     transaction,
+		Frontier:                  rootPublicationFrontierV1(next),
+		FreelistHeadID:            0,
+		TotalPages:                generation.HighWater(),
+		DependencyBytes:           dependencyBytes,
+		IndexBytes:                indexBytes,
+		RefillFromDurableSequence: refillFrom,
+		ResourceSet:               resources,
+		DurableRoot:               transaction,
 	})
 	if err != nil {
 		if abortErr := transaction.Abort(); abortErr != nil {

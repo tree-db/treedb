@@ -924,6 +924,18 @@ func (p *Pager) PageCount() uint64 {
 	return p.numPages.Load()
 }
 
+// MappedTailPages reports the unused tail of the current mapping above
+// both the logical page count and highWater. It does not reserve any pages.
+func (p *Pager) MappedTailPages(highWater uint64) uint64 {
+	chunks := p.atomicChunks.Load()
+	if chunks == nil {
+		return 0
+	}
+	capacity := uint64(len(chunks.data)) * uint64(p.chunkSize/page.PageSize)
+	used := max(p.localPageCount(highWater), p.localPageCount(p.PageCount()))
+	return capacity - min(used, capacity)
+}
+
 // Close closes the pager and unmaps memory.
 func (p *Pager) Close() error {
 	p.ClearInternalRouteCache()

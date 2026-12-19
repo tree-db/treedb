@@ -579,7 +579,9 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			return CandidateExcludePolicyDisallows
 		}
 	case StreamColumn:
-		if id.Codec != valuelog.BlockCodecMinLZ && id.Codec != valuelog.BlockCodecZSTD && id.Codec != valuelog.BlockCodecZSTDByteSplit4 {
+		// collections/autocodec.go and internal/typedcolumn/granule.go have no
+		// ByteSplit4 wire codec tag, so only MinLZ and plain ZSTD are legal here.
+		if id.Codec != valuelog.BlockCodecMinLZ && id.Codec != valuelog.BlockCodecZSTD {
 			return CandidateExcludeStreamIllegal
 		}
 	}
@@ -640,7 +642,55 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	return CandidateExcludeNone
 }
 
-func validateCandidateObservation(intent Intent, stream StreamClass, obs CandidateObservation, lim CompetitionLimits) CandidateExclusionReason {
+func commonSampleRawBytes(cands []CandidateObservation) int64 {
+	var (
+		hasRaw      bool
+		rawBaseline int64
+		rawMismatch bool
+		hasAny      bool
+		anyBaseline int64
+		anyMismatch bool
+	)
+	for i := range cands {
+		obs := cands[i]
+		if obs.EncoderUnsupported || obs.ReaderUnsupported || obs.ProbeFailed || obs.SampleCount == 0 || obs.RawBytes <= 0 {
+			continue
+		}
+		if obs.ID.IsRaw() {
+			if !hasRaw {
+				hasRaw = true
+				rawBaseline = obs.RawBytes
+			} else if obs.RawBytes != rawBaseline {
+				rawMismatch = true
+			}
+		}
+		if !hasAny {
+			hasAny = true
+			anyBaseline = obs.RawBytes
+		} else if obs.RawBytes != anyBaseline {
+			anyMismatch = true
+		}
+	}
+	if hasRaw {
+		if rawMismatch {
+			return -1
+		}
+		return rawBaseline
+	}
+	if !hasAny || anyMismatch {
+		return -1
+	}
+	return anyBaseline
+}
+
+func validateCandidateObservation(
+	intent Intent,
+	stream StreamClass,
+	obj CompetitionObjective,
+	baselineRaw int64,
+	obs CandidateObservation,
+	lim CompetitionLimits,
+) CandidateExclusionReason {
 	if obs.EncoderUnsupported || obs.ReaderUnsupported {
 		return CandidateExcludeUnsupported
 	}
@@ -651,6 +701,12 @@ func validateCandidateObservation(intent Intent, stream StreamClass, obs Candida
 		obs.EncodeNs < 0 || obs.TrainProbeNs < 0 || obs.DecodeNs < 0 {
 		return CandidateExcludeIncomparable
 	}
+	if baselineRaw <= 0 || obs.RawBytes != baselineRaw {
+		return CandidateExcludeIncomparable
+	}
+	if !obs.ID.IsRaw() && obs.StoredPayloadBytes <= 0 {
+		return CandidateExcludeIncomparable
+	}
 	if math.IsNaN(obs.ReadAmpFactor) || math.IsInf(obs.ReadAmpFactor, 0) {
 		return CandidateExcludeIncomparable
 	}
@@ -658,6 +714,9 @@ func validateCandidateObservation(intent Intent, stream StreamClass, obs Candida
 		return reason
 	}
 	if !obs.ID.IsRaw() {
+		if (obj == ObjectiveThroughputHot || obj == ObjectiveBalanced) && obs.TotalCPUNs() <= 0 {
+			return CandidateExcludeIncomparable
+		}
 		readAmp := obs.ReadAmpFactor
 		if readAmp <= 0 {
 			readAmp = 1.0
@@ -665,7 +724,10 @@ func validateCandidateObservation(intent Intent, stream StreamClass, obs Candida
 		if readAmp > lim.MaxReadAmpFactor {
 			return CandidateExcludeReadAmpCeiling
 		}
-		if lim.MaxDecodeNsPerByte > 0 && obs.DecodeNs > 0 {
+		if lim.MaxDecodeNsPerByte > 0 {
+			if obs.DecodeNs <= 0 {
+				return CandidateExcludeIncomparable
+			}
 			if float64(obs.DecodeNs)/float64(obs.RawBytes) > lim.MaxDecodeNsPerByte {
 				return CandidateExcludeDecodeCeiling
 			}
@@ -800,6 +862,8 @@ func CompeteCandidates(
 		}, nil
 	}
 
+	baselineRaw := commonSampleRawBytes(cands)
+
 	// Pass 1: filter eligibility and find baseline throughput + incumbent.
 	var (
 		eligibleCount  int
@@ -814,7 +878,7 @@ func CompeteCandidates(
 	)
 	for i := range cands {
 		obs := cands[i]
-		reason := validateCandidateObservation(intent, stream, obs, effLim)
+		reason := validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim)
 		if reason != CandidateExcludeNone {
 			excludedCount++
 			continue
@@ -908,6 +972,8 @@ func CompeteCandidates(
 		tp := fastestTP
 		if cpu := obs.TotalCPUNs(); cpu > 0 {
 			tp = float64(obs.RawBytes) / float64(cpu)
+		} else if !obs.ID.IsRaw() {
+			tp = 0
 		}
 		relTP := tp / fastestTP
 		wT, wS := 0.65, 0.35
@@ -930,7 +996,7 @@ func CompeteCandidates(
 	)
 	for i := range cands {
 		obs := cands[i]
-		if validateCandidateObservation(intent, stream, obs, effLim) != CandidateExcludeNone {
+		if validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim) != CandidateExcludeNone {
 			continue
 		}
 		s, net, ratio := scoreOf(obs)
@@ -969,7 +1035,7 @@ func CompeteCandidates(
 	if hasBest {
 		for i := range cands {
 			obs := cands[i]
-			if validateCandidateObservation(intent, stream, obs, effLim) != CandidateExcludeNone {
+			if validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim) != CandidateExcludeNone {
 				continue
 			}
 			s, net, ratio := scoreOf(obs)

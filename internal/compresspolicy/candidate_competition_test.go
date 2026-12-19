@@ -523,7 +523,7 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 		case StreamWAL:
 			return codec == valuelog.BlockCodecMinLZ || (codec == valuelog.BlockCodecZSTD && dur == DurabilityStrictFsync)
 		case StreamColumn:
-			return codec == valuelog.BlockCodecMinLZ || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+			return codec == valuelog.BlockCodecMinLZ || codec == valuelog.BlockCodecZSTD
 		default:
 			return codec != valuelog.BlockCodecNone
 		}
@@ -833,6 +833,87 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			if Gen0CandidateAllowed(tc.intent, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTDByteSplit4}) {
 				t.Fatalf("%s: expected Gen0CandidateAllowed to reject non-dict ZSTDByteSplit4", tc.name)
 			}
+		}
+	})
+	t.Run("codex_alpha_mismatched_sample_sizes_cold", func(t *testing.T) {
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		// With raw baseline at 10,000B, LZ4 measured on only 1,000B must be excluded
+		// as incomparable so it cannot beat MinLZ measured on 10,000B.
+		res, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, HeaderBytes: 20, StoredPayloadBytes: 500, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecMinLZ || res.ExcludedCount != 1 {
+			t.Fatalf("expected MinLZ to beat excluded mismatched LZ4, got %+v", res)
+		}
+		// Without a raw baseline, mismatched sample sizes must fail closed regardless of slice order.
+		noRaw, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, HeaderBytes: 20, StoredPayloadBytes: 500, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !noRaw.Winner.IsRaw() || noRaw.SkipReason != "no_valid_probe" || noRaw.ExcludedCount != 2 {
+			t.Fatalf("expected no_valid_probe on mismatched sizes without raw baseline, got %+v", noRaw)
+		}
+	})
+	t.Run("codex_alpha_missing_stored_payload_excluded", func(t *testing.T) {
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		res, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4500, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 1 {
+			t.Fatalf("expected zero-payload ZSTD to be excluded and LZ4 to win, got %+v", res)
+		}
+	})
+	t.Run("codex_alpha_unmeasured_hot_cpu_and_decode_ceiling", func(t *testing.T) {
+		hotIntent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		// Untimed compressed candidate must NOT be awarded fastestTP under hot objective;
+		// raw baseline retains its explicit fallback when untimed.
+		res, err := CompeteCandidates(hotIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 3500, EncodeNs: 0, DecodeNs: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 1000, DecodeNs: 500, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 1 {
+			t.Fatalf("expected untimed MinLZ excluded and timed LZ4 to win, got %+v", res)
+		}
+		// Under an active decode ceiling, missing DecodeNs on a compressed candidate must exclude it.
+		ceilRes, err := CompeteCandidates(hotIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{MaxDecodeNsPerByte: 0.2}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 3500, EncodeNs: 500, DecodeNs: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 1000, DecodeNs: 1000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ceilRes.Winner.Codec != valuelog.BlockCodecLZ4 || ceilRes.ExcludedCount != 1 {
+			t.Fatalf("expected MinLZ with missing DecodeNs excluded under decode ceiling, got %+v", ceilRes)
+		}
+	})
+	t.Run("codex_alpha_column_stream_rejects_bytesplit4", func(t *testing.T) {
+		intent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		if reason := IsCandidateLegalForStream(intent, StreamColumn, CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, 1024, true); reason != CandidateExcludeStreamIllegal {
+			t.Fatalf("expected StreamColumn to reject ZSTDByteSplit4 as stream_illegal, got %s", reason)
+		}
+		if reason := IsCandidateLegalForStream(intent, StreamColumn, CandidateID{Codec: valuelog.BlockCodecZSTD}, 1024, true); reason != CandidateExcludeNone {
+			t.Fatalf("expected StreamColumn to allow ZSTD, got %s", reason)
+		}
+		if reason := IsCandidateLegalForStream(intent, StreamColumn, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 1024, true); reason != CandidateExcludeNone {
+			t.Fatalf("expected StreamColumn to allow MinLZ, got %s", reason)
 		}
 	})
 }

@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [738f1961fe59ada1d851c0295269e088f8b81768]
+        source: [272406aa9341bb18b2bda20d9719433a3800856e]
     env:
       GOWORK: 'off'
       CGO_ENABLED: '0'

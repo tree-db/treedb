@@ -1487,16 +1487,11 @@ func TestL0BufferRejectsUnsupportedDurabilityMode(t *testing.T) {
 	relaxedMgr := NewCollectionManager(relaxedDB)
 	defer func() { _ = relaxedMgr.Close() }()
 	relaxedCol, err := relaxedMgr.OpenCollection("relaxed_durability_buf_events")
-	if err != nil {
-		t.Fatalf("OpenCollection on relaxed DB: %v", err)
+	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("OpenCollection on relaxed DB err=%v, want ErrNativeSemanticUnsupported", err)
 	}
-
-	ids, docs := tieredCompactMakeBatch(10, 3)
-	if _, err := relaxedCol.InsertBatchColumnarBuffered(ids, docs); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("InsertBatchColumnarBuffered on relaxed DB err=%v want ErrCommandWALRejected", err)
-	}
-	if got := relaxedCol.ColumnarBufferStats().BufferedRows; got != 0 {
-		t.Fatalf("BufferedRows on relaxed DB=%d want 0", got)
+	if relaxedCol != nil {
+		t.Fatalf("OpenCollection on relaxed DB returned non-nil collection")
 	}
 }
 

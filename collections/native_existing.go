@@ -73,6 +73,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if err != nil {
 		return nil, err
 	}
+	if err := nativeTypedProfilePtr(m.nativeJSON.db, state.schema.meta); err != nil {
+		return nil, err
+	}
 	if domain, ok := state.domains.Get("primary"); ok {
 		if _, err = newNativeDomainRead(domain, capture.Snapshot()); err != nil {
 			return nil, err

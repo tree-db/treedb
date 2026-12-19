@@ -515,9 +515,12 @@ func TestColumnGraphRebuildPublishesEmptyNeighborUint32ListState1989(t *testing.
 }
 
 func TestColumnGraphRebuildEmptyInitialManifestWithoutCommandWALFailsClosedV2A(t *testing.T) {
+	// Use a durable backend with Command WAL disabled so CreateCollection/OpenCollection
+	// succeed under the legacy metadata/setup contract while RebuildVectorIndex
+	// exercises its missing-Command-WAL rejection path.
 	d, err := backenddb.Open(backenddb.Options{
 		Dir:                    t.TempDir(),
-		Durability:             backenddb.DurabilityWALOffRelaxed,
+		Durability:             backenddb.DurabilityDurable,
 		DisableBackgroundPrune: true,
 	})
 	if err != nil {
@@ -557,9 +560,12 @@ func TestColumnGraphRebuildEmptyInitialManifestWithoutCommandWALFailsClosedV2A(t
 }
 
 func TestColumnGraphRebuildNonEmptyWithoutManifestRootFailsClosedV2A(t *testing.T) {
+	// Use a durable backend with Command WAL disabled so CreateCollection/OpenCollection
+	// succeed under the legacy metadata/setup contract while RebuildVectorIndex
+	// exercises its missing-initial-manifest-root rejection path.
 	d, err := backenddb.Open(backenddb.Options{
 		Dir:                    t.TempDir(),
-		Durability:             backenddb.DurabilityWALOffRelaxed,
+		Durability:             backenddb.DurabilityDurable,
 		DisableBackgroundPrune: true,
 	})
 	if err != nil {

@@ -73,6 +73,38 @@ func TestFreelistGenerationV1_HorizonPreventsPrematureReuse(t *testing.T) {
 	}
 }
 
+func TestFreelistGenerationRefillRequiresAnAdvancingReuseWindow(t *testing.T) {
+	g := MustNewFreelistGenerationV1(1, 520, []uint64{3}, map[uint64]uint64{
+		5: 8, 6: 10, 7: 12, 257: 13, 260: 15, 517: 19,
+	})
+	for _, tt := range []struct {
+		name            string
+		pinned, reserve uint64
+		future, history uint64
+		want            bool
+	}{
+		{name: "enough retirements across chunks", reserve: 4, future: 15, want: true},
+		{name: "free reserve is adequate", reserve: 1, future: 15},
+		{name: "retirement at fence stays protected", reserve: 5, future: 15},
+		{name: "reader retains pages", pinned: 13, reserve: 4, future: 15},
+		{name: "history retains pages", history: 10, reserve: 2, future: 15},
+		{name: "unchanged recovery root", reserve: 2, future: 10},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			capability, err := NewReuseCapability(10, tt.pinned, tt.history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := g.CanRefillAfterRecoveryAdvance(capability, tt.future, tt.reserve); got != tt.want {
+				t.Fatalf("CanRefillAfterRecoveryAdvance = %t, want %t", got, tt.want)
+			}
+			if g.FreeCount() != 1 || g.RetiredCount() != 6 {
+				t.Fatalf("reserve observation changed generation: free=%d retired=%d", g.FreeCount(), g.RetiredCount())
+			}
+		})
+	}
+}
+
 func TestFreelistTxn_CandidateReservationsSurviveSupersedeAndFailure(t *testing.T) {
 	ledger := NewReservationLedger()
 	one, two := candidateIDFromString("one"), candidateIDFromString("two")

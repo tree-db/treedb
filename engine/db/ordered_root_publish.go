@@ -3141,14 +3141,10 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 			return 0, nil, preApplyErr(err)
 		}
 	}
-	if commandWALIntent != nil || storageMaintenance {
-		// Drain any predecessor that already released writeMu/commitMu via
-		// finalizeCommitReleasingRootSerialization while still installing
-		// visible state under durablePublishMu. Run after checkWriteAdmissionLocked
-		// so online vacuum cutover (which holds durablePublishMu across its
-		// writeMu-released final sync) cannot deadlock. Because writeMu is held
-		// exclusively, no new publisher can enter durablePublishMu until this
-		// publication finalizes.
+	if commandWALIntent != nil || storageMaintenance || preflight != nil {
+		// A predecessor can release writeMu before installing its visible roots.
+		// A caller-supplied preflight must check the installed roots, including
+		// in no-WAL mode. Write admission above first waits out vacuum cutover.
 		db.durablePublishMu.Lock()
 		db.durablePublishMu.Unlock()
 		if err = db.publicationPoisonedError(); err != nil {
@@ -4082,10 +4078,10 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 		if err = db.rejectUnloggedCommandWALRootPublish(); err != nil {
 			return 0, nil, err
 		}
-	} else {
-		// Drain any predecessor still installing visible state under
-		// durablePublishMu after releasing writeMu/commitMu. Run after
-		// checkWriteAdmissionLocked so online vacuum cutover cannot deadlock.
+	}
+	if commandWALIntent != nil || preflight != nil {
+		// Drain the preceding installation before taking the preflight basis,
+		// as in the serialized iterator route.
 		db.durablePublishMu.Lock()
 		db.durablePublishMu.Unlock()
 		if err = db.publicationPoisonedError(); err != nil {

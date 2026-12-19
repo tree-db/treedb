@@ -6146,6 +6146,101 @@ func TestCommandWALDurableOrderedRootPublishDefersLeafManifestAndLenidxSync(t *t
 	}
 }
 
+func TestOrderedRootDeltaGroupDrainsPredecessorWithoutCommandWAL(t *testing.T) {
+	type publishGroup func(OrderedRootGroupPreflight, OrderedRootGroupSystemBuilder) (uint64, []uint64, error)
+	for _, route := range []string{"iterator", "batch"} {
+		t.Run(route, func(t *testing.T) {
+			database, leafLog := openLeafPackRebaseTestDB(t, t.TempDir(), true)
+			defer closeLeafGenerationPackPublicationTestDB(t, database, leafLog)
+
+			var publish publishGroup
+			switch route {
+			case "iterator":
+				publish = func(preflight OrderedRootGroupPreflight, build OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
+					return database.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(nil, preflight, build)
+				}
+			case "batch":
+				publish = func(preflight OrderedRootGroupPreflight, build OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
+					return database.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(nil, preflight, build)
+				}
+			}
+
+			predecessorReleased := make(chan struct{})
+			resumePredecessor := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resumePredecessor) })
+			defer release()
+			database.testAfterFinalizeRootSerializationReleaseHook = sync.OnceFunc(func() {
+				close(predecessorReleased)
+				<-resumePredecessor
+			})
+			predecessorDone := make(chan struct{})
+			var predecessorErr error
+			var predecessorPostWork func()
+			go func() {
+				defer close(predecessorDone)
+				_, _, _, _, predecessorPostWork, predecessorErr = database.applySystemOpsDirectWithCommitSeqGuard(
+					[]SystemKVOp{{Key: []byte("sys/predecessor"), Value: []byte("before")}},
+					false, false, 0, 0, nil, nil, true,
+				)
+			}()
+
+			select {
+			case <-predecessorReleased:
+			case <-predecessorDone:
+				t.Fatalf("predecessor exited before releasing root serialization: %v", predecessorErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("predecessor did not release root serialization")
+			}
+
+			delta := mustFrozenSystemMemtable(t, "sys/successor", "after")
+			successorStarted := make(chan struct{})
+			preflightEntered := make(chan struct{})
+			successorErr := make(chan error, 1)
+			go func() {
+				close(successorStarted)
+				_, _, err := publish(func() error {
+					close(preflightEntered)
+					// A publisher that already sampled its build basis must
+					// see the predecessor overtake it before it builds.
+					<-predecessorDone
+					return nil
+				}, func([]uint64) (iterator.UnsafeIterator, error) {
+					return delta.NewIterator(nil, nil), nil
+				})
+				successorErr <- err
+			}()
+			<-successorStarted
+			select {
+			case <-preflightEntered:
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			<-predecessorDone
+			if predecessorPostWork != nil {
+				defer predecessorPostWork()
+			}
+			if predecessorErr != nil {
+				t.Fatalf("predecessor publish: %v", predecessorErr)
+			}
+			if err := <-successorErr; err != nil {
+				t.Fatalf("successor publish: %v", err)
+			}
+
+			snap := database.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("missing snapshot after both publishes")
+			}
+			defer snap.Close()
+			for key, want := range map[string]string{"sys/predecessor": "before", "sys/successor": "after"} {
+				got, err := snap.GetAtRoot(snap.state.SystemRootPageID, []byte(key))
+				if err != nil || string(got) != want {
+					t.Fatalf("%s = %q, %v, want %q", key, got, err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestCommandWALPublishDrainsPredecessorDurablePublishBeforeSamplingBaseSeq(t *testing.T) {
 	subtests := []struct {
 		name      string

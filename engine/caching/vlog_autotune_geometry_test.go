@@ -1,11 +1,15 @@
 package caching
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/compression"
 	"treedb.dev/internal/valuelog"
 )
@@ -58,6 +62,7 @@ func TestAutoFrameGeometryBudget_Autotune(t *testing.T) {
 
 type geometryRecordingDictStore struct {
 	dictID     uint64
+	dictBytes  []byte
 	k          int
 	putCalls   int
 	setKCalls  int
@@ -70,7 +75,7 @@ func (s *geometryRecordingDictStore) GetCurrent(_ context.Context) (uint64, erro
 }
 
 func (s *geometryRecordingDictStore) GetDictBytes(_ context.Context, _ uint64) ([]byte, error) {
-	return nil, nil
+	return s.dictBytes, nil
 }
 
 func (s *geometryRecordingDictStore) PutDictBytes(_ context.Context, _ []byte) (uint64, error) {
@@ -418,5 +423,198 @@ func TestBalancedBlockWriteK_SmallRecordPointReadCap(t *testing.T) {
 	got := db.chooseValueLogBlockWriteK(l, 128, 128*256, valuelog.BlockCodecSnappy)
 	if got < 1 || got > 16 {
 		t.Fatalf("balanced small-record K=%d exceeds 16x point-read cap", got)
+	}
+}
+
+func TestBalancedZSTDDefaultTargetAppliesPointReadCap(t *testing.T) {
+	// Default balanced ZSTD has target=16 KiB > rawLimit=8 KiB; it must still
+	// apply ChooseFrameGeometry (16x read-amp + 8 KiB decoded-byte cap).
+	db := &DB{
+		valueLogCompressionMode:  uint8(vlogCompressionBlock),
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+		valueLogBlockTargetBytes: 16 << 10,
+	}
+	l := &lane{}
+	for i := 0; i < 8; i++ {
+		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecZSTD, 256, 256, 64, false, 1000)
+	}
+	rawLimit := db.valueLogBlockRawLimit(l, vlogWriteBlock, valuelog.BlockCodecZSTD, false)
+	if rawLimit != 8<<10 {
+		t.Fatalf("balanced ZSTD rawLimit=%d want %d", rawLimit, 8<<10)
+	}
+	k := db.chooseValueLogBlockWriteK(l, 128, 128*256, valuelog.BlockCodecZSTD)
+	if k < 1 || k > 16 {
+		t.Fatalf("balanced ZSTD small-record K=%d exceeds 16x point-read cap", k)
+	}
+	recs := make([]valuelog.Record, 128)
+	for i := range recs {
+		recs[i] = valuelog.Record{RID: uint64(i + 1), Value: make([]byte, 256)}
+	}
+	for start := 0; start < len(recs); {
+		end := nextValueLogFrameEnd(recs, start, k, rawLimit)
+		if end-start > 16 {
+			t.Fatalf("balanced ZSTD emitted frame [%d,%d) with %d records (>16)", start, end, end-start)
+		}
+		frameRaw := (end - start) * 256
+		if frameRaw > rawLimit {
+			t.Fatalf("balanced ZSTD emitted frame raw=%d > %d", frameRaw, rawLimit)
+		}
+		start = end
+	}
+}
+
+func TestDefaultFrameGeometryMaxScratchBytes_RejectsOversizedGroup(t *testing.T) {
+	db := &DB{
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockCodec:       valuelog.BlockCodecZSTDByteSplit4,
+		valueLogBlockTargetBytes: 16 << 10,
+	}
+	wantBudget := defaultPointReadMaxScratchBytes
+	if got := db.defaultFrameGeometryMaxScratchBytes(); got != wantBudget {
+		t.Fatalf("defaultFrameGeometryMaxScratchBytes=%d want %d", got, wantBudget)
+	}
+	// 128 x 1 KiB under ByteSplit4 would fit a relaxed decoded cap (128 KiB),
+	// but its simultaneous scratch (~444 KiB) exceeds the 256 KiB finite budget.
+	dec := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               128,
+		RawPayloadBytes:       128 << 10,
+		TargetCompressedBytes: 16 << 10,
+		ObservedRatio:         0.20,
+		Codec:                 valuelog.BlockCodecZSTDByteSplit4,
+		PointReadTrace:        true,
+		MaxDecodedBytes:       128 << 10,
+		MaxReadAmpFactor:      128,
+		MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
+	})
+	if dec.EstimatedScratch > wantBudget || dec.K >= 128 {
+		t.Fatalf("expected finite MaxScratchBytes=%d to reject K=128, got K=%d estScratch=%d", wantBudget, dec.K, dec.EstimatedScratch)
+	}
+}
+
+func TestDictWrite_DisableJournalAndNoBlockKMetricPollution(t *testing.T) {
+	samples := make([][]byte, 32)
+	for i := range samples {
+		samples[i] = append(bytes.Repeat([]byte("dict-k1-disable-journal-payload-"), 12), []byte(fmt.Sprintf("item-%04d-val-%06d", i, i*37))...)
+	}
+	dictBytes, err := zstd.BuildDict(zstd.BuildDictOptions{
+		ID:       42,
+		Contents: samples,
+		History:  samples[0],
+		Offsets:  [3]int{1, 4, 8},
+		Level:    zstd.SpeedFastest,
+	})
+	if err != nil || len(dictBytes) == 0 {
+		t.Fatalf("BuildDict: len=%d err=%v", len(dictBytes), err)
+	}
+	const dictID = uint64(42)
+	for _, queued := range []bool{false, true} {
+		name := "direct"
+		if queued {
+			name = "queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fileID, _ := valuelog.EncodeFileID(0, 1)
+			path := valuelog.SegmentPath(dir, fileID)
+			w, err := valuelog.NewWriter(path, fileID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Close() })
+
+			store := &geometryRecordingDictStore{dictID: dictID, dictBytes: dictBytes, currentID: dictID, k: 1}
+			db := &DB{
+				dictStore:                store,
+				closeCh:                  make(chan struct{}),
+				disableJournal:           true,
+				valueLogCompressionMode:  uint8(vlogCompressionDict),
+				valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+				valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+				valueLogBlockTargetBytes: 16 << 10,
+				valueLogDictMaxK:         128,
+				valueLogThreshold:        1,
+				lanes:                    []lane{{id: 0, vlog: w}},
+			}
+			t.Cleanup(func() { close(db.closeCh); db.wg.Wait() })
+			db.dictCurrentCached.Store(dictID)
+			db.valueLogDictLastAppliedDictID.Store(dictID)
+			db.valueLogDictCurrentK.Store(1)
+			l := &db.lanes[0]
+
+			recs := make([]valuelog.Record, 32)
+			for i := range recs {
+				recs[i] = valuelog.Record{RID: uint64(i + 1), Value: bytes.Repeat([]byte("dict-k1-disable-journal-payload-"), 8)}
+			}
+			if queued {
+				reqs := make([]vlogWriteRequest, len(recs))
+				for i, rec := range recs {
+					ack := &vlogAck{}
+					ack.wg.Add(1)
+					reqs[i] = vlogWriteRequest{
+						rid:        rec.RID,
+						value:      rec.Value,
+						writeMode:  vlogWriteDict,
+						dictID:     dictID,
+						blockCodec: valuelog.BlockCodecZSTD,
+						durability: journalDurabilityNone,
+						ack:        ack,
+					}
+				}
+				db.flushVlogRequests(l, reqs)
+				for i := range reqs {
+					reqs[i].ack.wg.Wait()
+					if reqs[i].ack.err != nil {
+						t.Fatalf("queued append[%d]: %v", i, reqs[i].ack.err)
+					}
+				}
+			} else {
+				if _, err := db.appendValueLogForRecords(l, recs, journalDurabilityNone); err != nil {
+					t.Fatalf("appendValueLogForRecords: %v", err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Verify block K stats were NOT polluted by dict appends.
+			snap := snapshotLaneVlogBlockK(l)
+			for i, c := range snap.Count {
+				if c != 0 {
+					t.Fatalf("dict append polluted vlog_block.k[%d] count=%d", i, c)
+				}
+			}
+			// Verify emitted dict frames stayed at K=1 despite disableJournal=true.
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			off := 0
+			dictFrames := 0
+			for off+valuelog.HeaderSize <= len(data) {
+				valLen := int(uint32(data[off+16]) | uint32(data[off+17])<<8 | uint32(data[off+18])<<16 | uint32(data[off+19])<<24)
+				end := off + valuelog.HeaderSize + valLen
+				if valLen <= 0 || end > len(data) {
+					break
+				}
+				if data[off+5]&1 != 0 {
+					hdr, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+					if decErr != nil {
+						t.Fatalf("DecodeFrame@%d: %v", off, decErr)
+					}
+					if hdr.DictID != dictID {
+						t.Fatalf("expected dict frame with dictID=%d, got %d (K=%d)", dictID, hdr.DictID, hdr.K)
+					}
+					dictFrames++
+					if hdr.K > 1 {
+						t.Fatalf("disableJournal overwrote authoritative K=1: emitted frame K=%d", hdr.K)
+					}
+				}
+				off = end
+			}
+			if dictFrames == 0 {
+				t.Fatalf("expected at least one emitted dict frame")
+			}
+		})
 	}
 }

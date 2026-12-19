@@ -1780,6 +1780,7 @@ func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int 
 			Codec:                 db.valueLogBlockCodec,
 			PointReadTrace:        true,
 			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
 		})
 		if geom.K > 0 && geom.K < k {
 			k = geom.K

@@ -30,6 +30,20 @@ func (db *DB) valueLogAutotuneSafetyMargin() float64 {
 	}
 }
 
+const (
+	defaultPointReadMaxScratchBytes  = 256 << 10
+	defaultSequentialMaxScratchBytes = 4 << 20
+)
+
+// defaultFrameGeometryMaxScratchBytes returns a finite per-frame scratch budget
+// for production ChooseFrameGeometry calls.
+func (db *DB) defaultFrameGeometryMaxScratchBytes() int {
+	if db != nil && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+		return defaultSequentialMaxScratchBytes
+	}
+	return defaultPointReadMaxScratchBytes
+}
+
 // valueLogAutotuneCandidate builds a candidate autotune profile whose grouped
 // frame size K is bounded by valuelog.ChooseFrameGeometry (read-amplification,
 // decoded-bytes, and scratch limits). Both hot writers and cold rewriters reuse
@@ -59,6 +73,7 @@ func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k in
 			ObservedRatio:         profile.TotalRatio,
 			Codec:                 db.valueLogBlockCodec,
 			PointReadTrace:        pointRead,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
 			IncumbentK:            incumbentK,
 			LowConfidence:         lowConf,
 		})

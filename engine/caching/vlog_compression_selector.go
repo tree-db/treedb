@@ -2912,10 +2912,9 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 	balRawLimit := 0
 	if policy == vlogAutoBalanced &&
 		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
-		avgPayloadBytes < largePayloadBlockTargetMinPayloadBytes {
-		if limit := db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false); limit > 0 && targetCompressedBytes <= limit {
-			balRawLimit = limit
-		}
+		avgPayloadBytes < largePayloadBlockTargetMinPayloadBytes &&
+		db.valueLogBlockTargetBytes <= valuelog.DefaultPointReadMaxDecodedBytes {
+		balRawLimit = db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false)
 	}
 	if policy == vlogAutoThroughput || balRawLimit > 0 {
 		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
@@ -2927,6 +2926,7 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			PointReadTrace:        true,
 			MaxDecodedBytes:       balRawLimit,
 			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
 		}).K
 	} else {
 		k = valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)

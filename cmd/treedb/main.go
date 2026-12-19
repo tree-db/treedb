@@ -589,16 +589,23 @@ func runCompact(dir string, args []string) {
 	if err := cleanupBackend(); err != nil {
 		fatalf("Close DB backend: %v", err)
 	}
-	if commandWALEnabled && compactOpts.Mode == treedb.CompactStorageExhaustive {
-		mainDir := resolveMainDBDir(rootDir)
-		if _, err := treedbdb.PruneClosedEmptyCommandWALSegments(mainDir); err != nil {
-			fatalf("Prune empty command WAL segments: %v", err)
-		}
-		if err := treedbdb.RefreshCompactStorageUsage(mainDir, &stats); err != nil {
-			fatalf("Refresh compact storage usage: %v", err)
-		}
+	if err := finishCompactReport(resolveMainDBDir(rootDir), commandWALEnabled, &stats); err != nil {
+		fatalf("%v", err)
 	}
 	printCompactStorageStats(stats, *jsonOut)
+}
+
+func finishCompactReport(mainDir string, commandWALEnabled bool, stats *treedb.CompactStorageStats) error {
+	if commandWALEnabled && stats.Mode == treedb.CompactStorageExhaustive {
+		if _, err := treedbdb.PruneClosedEmptyCommandWALSegments(mainDir); err != nil {
+			return fmt.Errorf("Prune empty command WAL segments: %w", err)
+		}
+	}
+	// Closing the backend can grow the index even when no WAL is pruned.
+	if err := treedbdb.RefreshCompactStorageUsage(mainDir, stats); err != nil {
+		return fmt.Errorf("Refresh compact storage usage: %w", err)
+	}
+	return nil
 }
 
 func runCompactPlan(dir string, args []string) {

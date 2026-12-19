@@ -510,6 +510,35 @@ func truncateJSONL(t *testing.T, src, dst string) {
 	}
 }
 
+func TestFinishCompactReportUsesClosedIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       treedb.CompactStorageMode
+		commandWAL bool
+	}{
+		{"full", treedb.CompactStorageFull, true},
+		{"quick", treedb.CompactStorageQuick, true},
+		{"exhaustive_without_command_wal", treedb.CompactStorageExhaustive, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Model the open backend's report and the larger index left by close.
+			stats := treedb.CompactStorageStats{Mode: tc.mode, After: []treedb.CompactStorageUsage{{Name: "index", Bytes: 256 << 10}}}
+			if err := os.WriteFile(filepath.Join(dir, "index.db"), make([]byte, 512<<10), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := finishCompactReport(dir, tc.commandWAL, &stats); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"index", "total"} {
+				if got := compactStorageUsageBytes(stats.After, name); got != 512<<10 {
+					t.Fatalf("%s after close = %d, want %d", name, got, 512<<10)
+				}
+			}
+		})
+	}
+}
+
 func TestCompactExhaustiveShrinksSmallFastProfileIndexAndPrunesCoveredWAL(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online index vacuum unsupported on windows")

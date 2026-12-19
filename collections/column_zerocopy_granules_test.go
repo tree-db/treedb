@@ -18,6 +18,11 @@ import (
 
 func openZeroCopyTestCollection(tb testing.TB, name string, parts, rowsPerPart int, sorted bool) (*Collection, func()) {
 	tb.Helper()
+	return openZeroCopyTestCollectionWithAmountBase(tb, name, parts, rowsPerPart, sorted, 0)
+}
+
+func openZeroCopyTestCollectionWithAmountBase(tb testing.TB, name string, parts, rowsPerPart int, sorted bool, amountBase int64) (*Collection, func()) {
+	tb.Helper()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: tb.TempDir()})
 	if err != nil {
 		tb.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
@@ -71,7 +76,7 @@ func openZeroCopyTestCollection(tb testing.TB, name string, parts, rowsPerPart i
 		docs := make([][]byte, rowsPerPart)
 		for i := 0; i < rowsPerPart; i++ {
 			day := int64(p*100000 + i)
-			amount := int64((p+1)*1000 + (i%131)*7)
+			amount := amountBase + int64((p+1)*1000+(i%131)*7)
 			score := float64(p+1) + float64(i%80)*0.25
 			flag := (p+i)%2 == 0
 			url := fmt.Sprintf("https://example.org/p%02d/item-%04d?q=café-%d", p, i%256, i%17)
@@ -226,7 +231,8 @@ func collectProjectedRows(
 
 func TestScanProjectedColumnsParallel_ZeroCopyGranules_ParityAndPointerIdentity(t *testing.T) {
 	// 3 parts × 20,000 rows/part = 60,000 rows, 3 granules/part (8192 + 8192 + 3616 = 9 granules total).
-	col, cleanup := openZeroCopyTestCollection(t, "zc_parity", 3, 20000, true)
+	// Keep amount wider than the compact integer cache representations.
+	col, cleanup := openZeroCopyTestCollectionWithAmountBase(t, "zc_parity", 3, 20000, true, 1<<33)
 	defer cleanup()
 
 	cache := newColumnBlockCache(64 << 20)
@@ -279,14 +285,16 @@ func TestScanProjectedColumnsParallel_ZeroCopyGranules_ParityAndPointerIdentity(
 		int64Ptrs   map[int]*int64
 		float64Ptrs map[int]*float64
 		boolPtrs    map[int]*bool
-		codePtrs    map[int]*int64
+		codePtrs    map[int]*uint32
 		validPtrs   map[int]*bool
 		missingPtrs map[int]*bool
 	}
 	recordPass := func() map[int]*partPtrs {
 		var mu sync.Mutex
 		seen := make(map[int]*partPtrs)
-		_, err := col.ScanProjectedColumnsParallel(context.Background(), cols, zcOpts, func(workerID int, batch *ProjectedColumnBatch) error {
+		borrowOpts := zcOpts
+		borrowOpts.AcceptDictCodesU32 = true
+		_, err := col.ScanProjectedColumnsParallel(context.Background(), cols, borrowOpts, func(workerID int, batch *ProjectedColumnBatch) error {
 			if batch.Granules != 1 {
 				return fmt.Errorf("expected single-granule batch, got Granules=%d", batch.Granules)
 			}
@@ -308,7 +316,7 @@ func TestScanProjectedColumnsParallel_ZeroCopyGranules_ParityAndPointerIdentity(
 					int64Ptrs:   make(map[int]*int64),
 					float64Ptrs: make(map[int]*float64),
 					boolPtrs:    make(map[int]*bool),
-					codePtrs:    make(map[int]*int64),
+					codePtrs:    make(map[int]*uint32),
 					validPtrs:   make(map[int]*bool),
 					missingPtrs: make(map[int]*bool),
 				}
@@ -325,10 +333,13 @@ func TestScanProjectedColumnsParallel_ZeroCopyGranules_ParityAndPointerIdentity(
 				}
 			}
 			pp.granules++
-			pp.int64Ptrs[firstRow] = &batch.Columns[0].Int64s[0]
+			pp.int64Ptrs[firstRow] = &batch.Columns[1].Int64s[0]
 			pp.float64Ptrs[firstRow] = &batch.Columns[3].Float64s[0]
 			pp.boolPtrs[firstRow] = &batch.Columns[4].Bools[0]
-			pp.codePtrs[firstRow] = &batch.Columns[5].DictCodes[0]
+			if len(batch.Columns[5].DictCodesU32) != batch.Rows {
+				return fmt.Errorf("expected borrowed uint32 dictionary codes for all %d rows", batch.Rows)
+			}
+			pp.codePtrs[firstRow] = &batch.Columns[5].DictCodesU32[0]
 			if len(batch.Columns[2].Valid) > 0 {
 				pp.validPtrs[firstRow] = &batch.Columns[2].Valid[0]
 			}
@@ -361,7 +372,7 @@ func TestScanProjectedColumnsParallel_ZeroCopyGranules_ParityAndPointerIdentity(
 				t.Fatalf("part %d firstRow=%d: Bools not zero-copy borrowed from cache", partIdx, firstRow)
 			}
 			if b.codePtrs[firstRow] != a.codePtrs[firstRow] {
-				t.Fatalf("part %d firstRow=%d: DictCodes not zero-copy borrowed from cache", partIdx, firstRow)
+				t.Fatalf("part %d firstRow=%d: DictCodesU32 not zero-copy borrowed from cache", partIdx, firstRow)
 			}
 			if b.validPtrs[firstRow] != a.validPtrs[firstRow] {
 				t.Fatalf("part %d firstRow=%d: Valid not zero-copy borrowed from cache", partIdx, firstRow)

@@ -1057,7 +1057,7 @@ func evaluateReaderAtRewriteCompetition(
 			continue
 		}
 		probesRun++
-		if ep.SampledFrames > 0 && ep.CandidateStoredBytes > 0 {
+		if ep.SampledFrames > 0 && ep.RawBytes == probe.RawBytes && ep.CandidateStoredBytes > 0 {
 			addCand(extra, ep.CandidateStoredBytes, probe.CurrentCodec == extra)
 		}
 	}
@@ -1069,7 +1069,6 @@ func evaluateReaderAtRewriteCompetition(
 
 	lim := compresspolicy.CompetitionLimits{
 		MinCompressibilitySave: compresspolicy.PromotionMinCompressibilitySave,
-		MaxReadAmpFactor:       compresspolicy.DefaultMaxColdReadAmpFactor,
 	}
 	if obj == compresspolicy.ObjectiveNetBytesCold {
 		lim.HysteresisMargin = compresspolicy.DefaultColdHysteresisMargin
@@ -8821,11 +8820,11 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
-	if !it.enforceTargetCodec {
-		return false
-	}
 	if it.disableDict && hasDict {
 		return true
+	}
+	if !it.enforceTargetCodec {
+		return false
 	}
 	if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {
 		return true
@@ -8884,10 +8883,10 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
+	if it.disableDict && hasDict {
+		return true
+	}
 	if it.enforceTargetCodec {
-		if it.disableDict && hasDict {
-			return true
-		}
 		if it.writer.blockBatchMaxKLimit > 0 && int(frameHeader.K) > it.writer.blockBatchMaxKLimit {
 			return true
 		}

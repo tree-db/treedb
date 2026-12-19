@@ -358,3 +358,49 @@ func TestAutoRewriteCompetition(t *testing.T) {
 			stats2.BytesBefore, stats2.BytesAfter, stats2.RecordsCopied, stats2.SegmentsBefore, stats2.SegmentsAfter)
 	})
 }
+
+func TestRewriteIterator_DisableDictIndependentOfEnforceTargetCodec(t *testing.T) {
+	it := &rewriteIterator{
+		writer:             &rewriteWriter{blockCodec: valuelog.BlockCodecSnappy},
+		disableDict:        true,
+		enforceTargetCodec: false,
+		baseDecision: compresspolicy.Decision{
+			Enabled: true,
+			Codec:   valuelog.BlockCodecSnappy,
+		},
+		baseBlockCodec: valuelog.BlockCodecSnappy,
+		intent: compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode: true,
+				Mode:    compresspolicy.ModeBlock,
+			},
+		},
+	}
+
+	dictHdr := valuelog.FrameHeader{
+		Flags:    valuelog.FrameFlagCompressed,
+		DictID:   7,
+		Reserved: uint8(valuelog.BlockCodecZSTD),
+		K:        4,
+	}
+	blockHdr := valuelog.FrameHeader{
+		Flags:    valuelog.FrameFlagCompressed,
+		DictID:   0,
+		Reserved: uint8(valuelog.BlockCodecSnappy),
+		K:        4,
+	}
+	if !it.frameViolatesHardTargetPolicy(dictHdr, nil) {
+		t.Fatalf("frameViolatesHardTargetPolicy allowed dict frame when disableDict=true and enforceTargetCodec=false")
+	}
+	if !it.frameViolatesTargetPolicy(1, dictHdr, nil) {
+		t.Fatalf("frameViolatesTargetPolicy allowed dict frame when disableDict=true and enforceTargetCodec=false")
+	}
+	if it.frameViolatesHardTargetPolicy(blockHdr, nil) {
+		t.Fatalf("frameViolatesHardTargetPolicy unexpectedly rejected non-dict block frame")
+	}
+	if it.frameViolatesTargetPolicy(1, blockHdr, nil) {
+		t.Fatalf("frameViolatesTargetPolicy unexpectedly rejected non-dict block frame")
+	}
+}

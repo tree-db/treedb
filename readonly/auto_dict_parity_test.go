@@ -526,7 +526,14 @@ func TestAutoDictionaryReaderParity_CorruptAndTampered(t *testing.T) {
 					badHdr := db.EncodeSystemDictChunkHeader(chunkCount+1, uint32(len(f.dictBytes)), sum)
 					op = db.SystemKVOp{Key: db.SystemDictBytesKey(f.dictID), Value: badHdr}
 				}
-				if err := backend.ApplySystemOps([]db.SystemKVOp{op}, true); err != nil {
+				// Drop dict/current so ApplySystemOps simulates an unreferenced
+				// on-disk corrupt dict definition; readonly.Get resolves the dict ID
+				// directly from the frame header and must still fail closed.
+				ops := []db.SystemKVOp{
+					{Key: []byte("dict/current"), Delete: true},
+					op,
+				}
+				if err := backend.ApplySystemOps(ops, true); err != nil {
 					_ = backend.Close()
 					t.Fatalf("ApplySystemOps: %v", err)
 				}
@@ -558,7 +565,13 @@ func TestAutoDictionaryReaderParity_CorruptAndTampered(t *testing.T) {
 		if err != nil {
 			t.Fatalf("db.Open: %v", err)
 		}
-		if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: db.SystemDictChunkKey(f.dictID, 0), Delete: true}}, true); err != nil {
+		// Drop dict/current so ApplySystemOps simulates an unreferenced chunk
+		// loss; readonly.Get resolves the dict ID directly from the frame
+		// header and must still fail closed with ErrMissingDict.
+		if err := backend.ApplySystemOps([]db.SystemKVOp{
+			{Key: []byte("dict/current"), Delete: true},
+			{Key: db.SystemDictChunkKey(f.dictID, 0), Delete: true},
+		}, true); err != nil {
 			_ = backend.Close()
 			t.Fatalf("ApplySystemOps: %v", err)
 		}

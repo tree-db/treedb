@@ -1385,17 +1385,20 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	if candidate == nil {
 		return
 	}
+	selectedK := db.clampValueLogDictK(candidate.K)
 	prevHash := db.valueLogDictLastAppliedDictHashByClass[class].Load()
 	if prevHash == profile.DictHash {
 		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
-		// Dict bytes unchanged; allow updating K for the current dict.
-		if profileK <= 1 {
+		// Dict bytes unchanged; allow updating K (including downgrading to K=1)
+		// for the current dict whenever it differs from current/staged K.
+		curK := int(db.valueLogDictCurrentKByClass[class].Load())
+		if selectedK < 1 || (curK <= 1 && selectedK == 1) {
 			return
 		}
-		if curK := int(db.valueLogDictCurrentKByClass[class].Load()); curK == profileK {
+		if curK == selectedK {
 			return
 		}
-		if int(db.valueLogDictStagedKByClass[class].Load()) == profileK {
+		if int(db.valueLogDictStagedKByClass[class].Load()) == selectedK {
 			return
 		}
 		if !db.valueLogAutotuneShouldSwitch(candidate, ioNsPerStoredByte) {
@@ -1412,34 +1415,34 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 				return
 			}
 			applyKLocal := func() {
-				db.valueLogDictStagedKByClass[class].CompareAndSwap(uint32(profileK), 0)
-				db.valueLogDictCurrentKByClass[class].Store(uint32(profileK))
+				db.valueLogDictStagedKByClass[class].CompareAndSwap(uint32(selectedK), 0)
+				db.valueLogDictCurrentKByClass[class].Store(uint32(selectedK))
 				if class == vlogDictClassSingleValue {
-					db.valueLogDictCurrentK.Store(uint32(profileK))
+					db.valueLogDictCurrentK.Store(uint32(selectedK))
 				}
 				db.valueLogDictKMu.Lock()
 				if db.valueLogDictKCache == nil {
 					db.valueLogDictKCache = make(map[uint64]int)
 				}
-				db.valueLogDictKCache[dictID] = profileK
+				db.valueLogDictKCache[dictID] = selectedK
 				db.valueLogDictKMu.Unlock()
 				db.valueLogDictLastKUpdateUnixNano.Store(time.Now().UnixNano())
-				log.Printf("treedb: value-log dict updated class=%s dict_id=%d k=%d", vlogDictClassSuffix(class), dictID, profileK)
+				log.Printf("treedb: value-log dict updated class=%s dict_id=%d k=%d", vlogDictClassSuffix(class), dictID, selectedK)
 				db.valueLogAutotuneRecordSwitch(candidate)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if stager, ok := store.(dictStoreStager); ok && db.backend != nil && db.closeCh != nil {
-				db.valueLogDictStagedKByClass[class].Store(uint32(profileK))
-				if err := stager.StageSetK(ctx, dictID, profileK, applyKLocal); err != nil {
-					db.valueLogDictStagedKByClass[class].CompareAndSwap(uint32(profileK), 0)
+				db.valueLogDictStagedKByClass[class].Store(uint32(selectedK))
+				if err := stager.StageSetK(ctx, dictID, selectedK, applyKLocal); err != nil {
+					db.valueLogDictStagedKByClass[class].CompareAndSwap(uint32(selectedK), 0)
 					db.reportValueLogDictPublishError(err)
 					return
 				}
 				db.valueLogDictStagedAtUnixNano.CompareAndSwap(0, time.Now().UnixNano())
 				return
 			}
-			if err := ks.SetK(ctx, dictID, profileK); err != nil {
+			if err := ks.SetK(ctx, dictID, selectedK); err != nil {
 				db.reportValueLogDictPublishError(err)
 				return
 			}
@@ -1480,7 +1483,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	publishedViaGlobalCurrent := false
 	publishK := 0
 	if _, hasK := store.(dictStoreK); hasK {
-		publishK = profileK
+		publishK = selectedK
 	}
 	targetClass := ""
 	alsoSetGlobal := true
@@ -1519,13 +1522,19 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
 		db.valueLogDictLastRejectedDictHashByClass[class].Store(0)
 		db.valueLogDictLastAppliedDictIDByClass[class].Store(dictID)
-		db.valueLogDictCurrentKByClass[class].Store(uint32(profileK))
+		db.valueLogDictCurrentKByClass[class].Store(uint32(selectedK))
 		if class == vlogDictClassSingleValue {
 			db.valueLogDictLastAppliedDictHash.Store(profile.DictHash)
 			db.valueLogDictLastAppliedDictID.Store(dictID)
-			db.valueLogDictCurrentK.Store(uint32(profileK))
+			db.valueLogDictCurrentK.Store(uint32(selectedK))
 		}
 		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		db.valueLogDictKMu.Lock()
+		if db.valueLogDictKCache == nil {
+			db.valueLogDictKCache = make(map[uint64]int)
+		}
+		db.valueLogDictKCache[dictID] = selectedK
+		db.valueLogDictKMu.Unlock()
 		db.valueLogDictLastPublishUnixNano.Store(time.Now().UnixNano())
 
 		// Reset shared ratio tracking only when the publish updates the global current.
@@ -1536,7 +1545,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		}
 
 		log.Printf("treedb: value-log dict published class=%s dict_id=%d k=%d payload_ratio=%.3f total_ratio=%.3f",
-			vlogDictClassSuffix(class), dictID, profileK, profile.PayloadRatio, profile.TotalRatio)
+			vlogDictClassSuffix(class), dictID, selectedK, profile.PayloadRatio, profile.TotalRatio)
 		db.valueLogAutotuneRecordSwitch(candidate)
 	}
 	if stager, ok := store.(dictStoreStager); ok && db.backend != nil && db.closeCh != nil {
@@ -1548,7 +1557,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			return
 		}
 		if class == vlogDictClassSingleValue && stagedID != 0 {
-			db.storeStagedBootstrapDict(stagedID, profileK, profile.Dict)
+			db.storeStagedBootstrapDict(stagedID, selectedK, profile.Dict)
 		}
 		db.valueLogDictStagedAtUnixNano.CompareAndSwap(0, time.Now().UnixNano())
 		return
@@ -1573,7 +1582,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// current marker. A retryable metadata failure must leave the old profile
 		// current so a later publisher pass can retry the complete operation.
 		if ks, ok := store.(dictStoreK); ok {
-			if err := ks.SetK(ctx, dictID, profileK); err != nil {
+			if err := ks.SetK(ctx, dictID, selectedK); err != nil {
 				db.reportValueLogDictPublishError(err)
 				return
 			}
@@ -1901,10 +1910,30 @@ func (db *DB) clampValueLogDictK(k int) int {
 	return k
 }
 
+func (db *DB) valueLogDictPointReadCapActive() bool {
+	if db == nil || normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+		return false
+	}
+	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput ||
+		db.valueLogDictCurrentK.Load() > 0 {
+		return true
+	}
+	db.valueLogDictKMu.RLock()
+	hasCached := len(db.valueLogDictKCache) > 0
+	db.valueLogDictKMu.RUnlock()
+	return hasCached
+}
+
 func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int {
 	k := db.clampValueLogDictK(baseK)
 	if records <= 1 || rawPayloadBytes <= 0 {
 		return k
+	}
+	pointReadCap := db != nil && db.valueLogDictPointReadCapActive()
+	// Preserve an authoritative K=1 downgrade (persisted or published on this DB)
+	// so tiny-value boosts cannot raise it back to 4/32/96/128.
+	if k == 1 && pointReadCap {
+		return 1
 	}
 	avg := rawPayloadBytes / records
 	tinyTarget := 96
@@ -1922,6 +1951,24 @@ func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int 
 		k = smallTarget
 	case avg <= 256 && k < 32:
 		k = 32
+	}
+	// Enforce the point-read frame geometry cap after write-time tiny-value
+	// adjustments based on durable policy or restored/published dictionary K
+	// state (never relying solely on process-local autotune profile memory).
+	if pointReadCap {
+		geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+			Records:               records,
+			RawPayloadBytes:       rawPayloadBytes,
+			TargetCompressedBytes: db.valueLogBlockTargetBytes,
+			ObservedRatio:         0.50,
+			Codec:                 db.valueLogBlockCodec,
+			PointReadTrace:        true,
+			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
+		})
+		if geom.K > 0 && geom.K < k {
+			k = geom.K
+		}
 	}
 	return db.clampValueLogDictK(k)
 }

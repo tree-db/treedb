@@ -804,12 +804,13 @@ func (db *DB) vacuumCOWCheckpointBasis(automatic bool) error {
 	db.writeMu.Lock()
 	db.writeMu.Unlock()
 	before := db.checkpointAutoVacuumRuns.Load()
-	db.cow.refreshRequired.Store(true)
 	err := db.maybeVacuumSparseIndexOnCheckpoint(automatic)
 	if err == nil && db.checkpointAutoVacuumRuns.Load() == before {
 		db.cow.refreshRequired.Store(false)
 		return nil
 	}
+	// Keep the conservative refresh on probe errors too.
+	db.cow.refreshRequired.Store(true)
 	// An error may follow accepted maintenance. Keep old roots and pins until
 	// this explicit fenced refresh succeeds; pressure can be retried by the next
 	// checkpoint and never silently rebases an accepted command.

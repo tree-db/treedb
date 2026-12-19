@@ -340,7 +340,7 @@
     "consumer-cold": {
       "repository": "engine",
       "workflow": "release-consumer.yml",
-      "branch": "main",
+      "tag": "engine",
       "events": [
         "workflow_dispatch"
       ],
@@ -650,6 +650,7 @@
     "treedb.dev/query": 1,
     "treedb.dev/readonly": 1,
     "treedb.dev/readonly/remote": 1,
+    "treedb.dev/readonly/wasmtest": 1,
     "treedb.dev/replication": 1,
     "treedb.dev/sql": 1
   }

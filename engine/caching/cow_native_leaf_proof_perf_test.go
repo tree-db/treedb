@@ -50,7 +50,7 @@ func cowNativeLeafProofFixture(tb testing.TB, entries int, compressed bool) (*DB
 		IndexOuterLeavesInValueLog: true,
 		ValueLogPointerThreshold:   256,
 		ValueLogCompression:        uint8(compression),
-		ValueLogBlockCodec:         0, // Snappy when compressed
+		ValueLogBlockCodec:         uint8(backenddb.ValueLogBlockSnappy), // Snappy when compressed
 	})
 	if err != nil {
 		_ = backend.Close()

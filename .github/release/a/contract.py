@@ -284,7 +284,13 @@ def verify_slot(rule, pin, request, slot, github, policy):
     repo = REPOS[rule["repository"]]
     sha = request["engine_sha"] if rule["repository"] == "engine" else request["consumer_shas"][rule["repository"]]
     path = ".github/workflows/" + rule["workflow"]
-    ref = "refs/heads/" + rule["branch"]
+    if slot == "consumer-cold":
+        require(rule["tag"] == "engine", "cold evidence requires the engine tag")
+        source = request["module_versions"]["engine"]
+        ref = "refs/tags/" + source
+    else:
+        source = rule["branch"]
+        ref = "refs/heads/" + source
     base = f"/repos/{repo}/actions/runs/{run_id}"
     attempt_url = f"{base}/attempts/{attempt}"
     latest = github.json(base)
@@ -292,7 +298,7 @@ def verify_slot(rule, pin, request, slot, github, policy):
             and latest.get("status") == "completed", "GitHub run attempt was superseded or is unfinished")
     run = github.json(attempt_url)
     require(run.get("id") == run_id and run.get("run_attempt") == attempt, "stale GitHub run or attempt")
-    require(run.get("head_sha") == sha and run.get("head_branch") == rule["branch"],
+    require(run.get("head_sha") == sha and run.get("head_branch") == source,
             "GitHub run has the wrong source SHA or branch")
     require(run.get("path") in (path, f"{path}@{ref}") and run.get("event") in rule["events"],
             "GitHub run has the wrong workflow or event")

@@ -91,6 +91,9 @@ type SnapshotManifest struct {
 
 // PublishOptions configures PublishSnapshot.
 type PublishOptions struct {
+	// Inventory requires exact file membership and hashes for a closed local
+	// snapshot. This disables metadata-only reuse and checks destination bytes.
+	Inventory *SnapshotInventory
 	// SnapshotID overrides the generated snapshot identifier. When empty, a
 	// deterministic UTC timestamp + metadata-hash suffix is generated.
 	SnapshotID string
@@ -594,6 +597,23 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 	if backend == nil {
 		return nil, errors.New("objstore: backend is nil")
 	}
+	var expected inventoryCheck
+	if opts.Inventory != nil {
+		if d != nil {
+			return nil, errors.New("objstore: inventory requires a closed snapshot")
+		}
+		if err := opts.Inventory.CheckLimits(0, 0); err != nil {
+			return nil, err
+		}
+		if marker, ok := readValidityMarker(localDir); ok && marker.Hybrid {
+			return nil, errors.New("objstore: inventory requires a fully local snapshot")
+		}
+		expected = make(inventoryCheck, len(opts.Inventory.Files))
+		for _, file := range opts.Inventory.Files {
+			expected[file.Path] = file
+		}
+		prev = nil
+	}
 	authBackend, err := unwrapAuthoritativeBackend(backend)
 	if err != nil {
 		return nil, err
@@ -699,18 +719,27 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				return err
 			}
 			relSlash := filepath.ToSlash(rel)
-			base := path.Base(relSlash)
 
+			if expected != nil && skipSnapshotPath(relSlash) {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if entry.IsDir() {
 				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
+			base := path.Base(relSlash)
 			if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
 				return nil
 			}
 			if !entry.Type().IsRegular() {
+				if expected != nil {
+					return fmt.Errorf("objstore: nonregular snapshot file %q", relSlash)
+				}
 				return nil
 			}
 
@@ -751,13 +780,20 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			if err != nil {
 				_ = tw.Close()
 				_ = zw.Close()
-				if errors.Is(err, os.ErrNotExist) &&
+				if expected == nil && errors.Is(err, os.ErrNotExist) &&
 					(strings.HasPrefix(mf.relSlash, "leaf_vlog/") || strings.HasPrefix(mf.relSlash, "value_vlog/")) &&
 					attempt+1 < maxMetaCaptureAttempts {
 					retryCapture = true
 					break
 				}
 				return nil, fmt.Errorf("objstore: read metadata file %q: %w", mf.relSlash, err)
+			}
+			if expected != nil {
+				if err := expected.check(mf.relSlash, int64(len(raw)), sha256HexBytes(raw)); err != nil {
+					_ = tw.Close()
+					_ = zw.Close()
+					return nil, err
+				}
 			}
 			hdr := &tar.Header{
 				Typeflag: tar.TypeReg,
@@ -867,6 +903,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 				}
 			}
 			sha := sha256HexBytes(raw)
+			if err := expected.check(wf.relSlash, int64(len(raw)), sha); err != nil {
+				return nil, err
+			}
 			base := path.Base(wf.relSlash)
 			objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
 			fullKey := joinPrefixKey(prefix, objRelKey)
@@ -874,7 +913,16 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			// Content-addressed + size deduplication: skip upload when already present.
 			var etag string
 			meta, statErr := authBackend.Stat(ctx, fullKey)
-			if statErr == nil && meta.Size == int64(len(raw)) {
+			if statErr == nil && expected != nil {
+				existing, getErr := authBackend.Get(ctx, fullKey)
+				if getErr != nil {
+					return nil, getErr
+				}
+				if !bytes.Equal(existing, raw) {
+					return nil, fmt.Errorf("objstore: existing snapshot object %q differs: %w", fullKey, ErrPreconditionFailed)
+				}
+				etag = meta.ETag
+			} else if statErr == nil && meta.Size == int64(len(raw)) {
 				etag = meta.ETag
 			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
 				return nil, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
@@ -930,6 +978,9 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		return nil, err
 	}
 
+	for rel := range expected {
+		return nil, fmt.Errorf("objstore: missing snapshot file %q", rel)
+	}
 	// If localDir was hydrated via OpenHybridSnapshot, carry forward its mounted
 	// immutable remote segments and column assets from the proven prev manifest
 	// (they do not exist as local files on disk in localDir). Every carried
@@ -1037,6 +1088,11 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 		ConsensusIndex:     opts.ConsensusIndex,
 	}
 
+	if opts.Inventory != nil {
+		if err := validateManifest(manifest); err != nil {
+			return nil, err
+		}
+	}
 	return manifest, nil
 }
 

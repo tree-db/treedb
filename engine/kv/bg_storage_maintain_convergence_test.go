@@ -243,6 +243,82 @@ func TestAssessBgStorageDebt_MetadataFastPlanAccountsIndexVacuumReclaimableBytes
 	}
 }
 
+func TestBgStorageMaintain_VacuumCreditsRetiringSmallLeafDebt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online index vacuum unsupported on windows")
+	}
+	for _, tc := range []struct {
+		name    string
+		retired bool
+	}{
+		{name: "leaf_debt_retired", retired: true},
+		{name: "leaf_debt_remains"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Open(Options{
+				Dir:                                 t.TempDir(),
+				BackgroundIndexVacuumInterval:       -1,
+				BackgroundStorageCompactionInterval: -1,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			var plans int
+			unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("vacuum-rotation", treedbdb.StorageMaintenanceCoordinatorHook{
+				PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+					plans++
+					return treedbdb.CollectionMaintenancePlan{IncompleteScan: true}, nil
+				},
+			})
+			defer unreg()
+
+			before := CompactStorageDebt{LeafPackGenerations: 2, LeafPackBytes: 2000, IndexVacuumRequired: true}
+			after := before
+			if tc.retired {
+				after.LeafPackGenerations = 0
+				after.LeafPackBytes = 0
+			}
+			usage := []CompactStorageUsage{{Name: "index", Bytes: 4 << 20}}
+			w := &db.bgStorageMaintain
+			w.stateMu.Lock()
+			w.nowFn = func() time.Time { return time.Unix(1_700_000_000, 0) }
+			w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+				return CompactStorageStats{Before: usage, RemainingDebt: before}, nil
+			}
+			w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+				return CompactStorageStats{
+					Before: usage,
+					After:  usage,
+					Phases: []treedbdb.CompactStoragePhaseStats{
+						{Name: "index-vacuum", Status: CompactStoragePhaseStatusSucceeded},
+					},
+					RemainingDebt: after,
+				}, nil
+			}
+			w.stateMu.Unlock()
+
+			if didWork, err := w.runOnceMode(context.Background(), db, true); !didWork || err != nil {
+				t.Fatalf("vacuum pass: didWork=%v, err=%v", didWork, err)
+			}
+			if got := w.backoffUntilUnix.Load(); (got == 0) != tc.retired {
+				t.Fatalf("backoff=%d after vacuum with retired leaf debt=%v", got, tc.retired)
+			}
+			if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+				t.Fatalf("next pass: %v", err)
+			}
+			wantPlans := 1
+			if tc.retired {
+				wantPlans = 2
+			}
+			if plans != wantPlans {
+				t.Fatalf("collection plans=%d want %d", plans, wantPlans)
+			}
+		})
+	}
+}
+
 func TestBgStorageMaintain_UnsupportedIndexVacuumDoesNotCountPlannedFreelistAsReclaimed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online index vacuum unsupported on windows")

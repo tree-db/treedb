@@ -145,6 +145,14 @@ export default {
     const path = incoming.pathname.slice(mount.length) || "/";
     if (/%(?:2f|5c|00)/i.test(path)) return localResponse("Invalid release path", 400);
 
+    let key;
+    if (!target) {
+      try {
+        key = decodeURIComponent(path.slice(1));
+      } catch {
+        return localResponse("Invalid release key encoding", 400);
+      }
+    }
     const addressed = isContentAddressed(path);
     const requestedRange = request.method === "GET" ? request.headers.get("Range") : null;
     const range = requestedRange === null ? null : parseRange(requestedRange);
@@ -170,7 +178,7 @@ export default {
           signal: request.signal,
         });
       } else {
-        upstream = await fromBucket(env.SNAPSHOTS, path.slice(1), request.method, headers, range);
+        upstream = await fromBucket(env.SNAPSHOTS, key, request.method, headers, range);
       }
     } catch {
       return localResponse("Release origin fetch failed", 502);

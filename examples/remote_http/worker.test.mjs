@@ -271,3 +271,16 @@ test("private R2 streams through the same cache and range checks", async () => {
   const conflict = await worker.fetch(new Request(publicRoot + object), { ...env, SNAPSHOTS: bucket });
   assert.equal(conflict.status, 500);
 });
+
+test("R2 decodes literal key bytes once after validating path separators", async () => {
+  const keys = [];
+  const bucket = { async get(key) { keys.push(key); return null; } };
+  for (const [suffix, status] of [["%3F%23%25", 404], ["%252F", 404], ["%2F", 400],
+    ["%5c", 400], ["%00", 400], ["%ff", 400], ["%", 400]]) {
+    const response = await worker.fetch(new Request(publicRoot + "/objects/" + suffix + "/file"),
+      { SNAPSHOTS: bucket });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+  }
+  assert.deepEqual(keys, ["objects/?#%/file", "objects/%2F/file"]);
+});

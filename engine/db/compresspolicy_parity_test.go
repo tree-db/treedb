@@ -817,11 +817,16 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 
 		manifest := loadLeafGenerationManifestOrFatal(t, dir)
 		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		verify := packRefusalWitness(t, d)
 		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
 			GenerationIDs: []uint64{gen1.GenerationID},
 			Force:         true,
 			Sync:          true,
 		})
+		if verify != nil {
+			verifyDirectPackRefusal(t, d, verify, stats, err)
+			return
+		}
 		if err != nil {
 			t.Fatalf("LeafGenerationPack: %v", err)
 		}
@@ -893,11 +898,16 @@ func TestLeafBatchRawCap_EnforcedOnDirectAndParallelLeafPack(t *testing.T) {
 
 		manifest := loadLeafGenerationManifestOrFatal(t, dir)
 		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		verify := packRefusalWitness(t, d)
 		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
 			GenerationIDs: []uint64{gen1.GenerationID},
 			Force:         true,
 			Sync:          true,
 		})
+		if verify != nil {
+			verifyDirectPackRefusal(t, d, verify, stats, err)
+			return
+		}
 		if err != nil {
 			t.Fatalf("LeafGenerationPack: %v", err)
 		}

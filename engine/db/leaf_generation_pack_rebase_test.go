@@ -134,6 +134,10 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			d, leafLog := openLeafPackRebaseTestDB(t, dir, encrypted)
+			if noPackPromotion() {
+				verifyRebaseRefusal(t, d, leafLog, encrypted, 2400)
+				return
+			}
 			expectedUser := make(map[string][]byte)
 			colDescKeys := [][]byte{
 				[]byte(vacuumCollectionRootDescriptorPrefix + "spans_primary"),
@@ -433,6 +437,10 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 func TestLeafGenerationPack_RebasesOverLeafGenerationSealAndActiveWrites(t *testing.T) {
 	dir := t.TempDir()
 	d, leafLog := openLeafPackRebaseTestDB(t, dir, false)
+	if noPackPromotion() {
+		verifyRebaseRefusal(t, d, leafLog, false, 768)
+		return
+	}
 	candidate := prepareLeafGenerationPackTestCandidate(t, d, leafLog, 768)
 
 	var injected atomic.Bool
@@ -535,6 +543,7 @@ func TestLeafGenerationPack_RebaseAllSourceKeysOverwrittenNoOp(t *testing.T) {
 	}
 	targetGen := plan.CandidateGenerationIDs[0]
 
+	verify := packRefusalWitness(t, d)
 	var overwritten atomic.Bool
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
 		if event.Phase != leafGenerationPackCopyComplete || !overwritten.CompareAndSwap(false, true) {
@@ -559,6 +568,22 @@ func TestLeafGenerationPack_RebaseAllSourceKeysOverwrittenNoOp(t *testing.T) {
 		Sync:          true,
 	})
 	unregister()
+	if verify != nil {
+		func() {
+			defer closeLeafGenerationPackPublicationTestDB(t, d, leafLog)
+			verifyDirectPackRefusal(t, d, verify, stats, err)
+			if overwritten.Load() {
+				t.Fatal("overwrite hook ran after refusal")
+			}
+		}()
+		reopened, openErr := Open(leafGenerationPackPublicationTestOptions(dir))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer closeNoErr(t, reopened)
+		verify(reopened)
+		return
+	}
 	if err != nil {
 		closeLeafGenerationPackPublicationTestDB(t, d, leafLog)
 		t.Fatalf("LeafGenerationPack all-overwritten rebase: %v", err)

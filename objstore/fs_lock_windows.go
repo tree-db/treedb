@@ -30,10 +30,30 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, info, errFSNonRegular
 	}
-	f, err := os.Open(full)
-	if err != nil {
-		return nil, nil, err
+	path := full
+	if len(path) >= 248 && !strings.HasPrefix(path, `\\?\`) && !strings.HasPrefix(path, `\\.\`) {
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if strings.HasPrefix(path, `\\`) {
+			path = `\\?\UNC\` + path[2:]
+		} else {
+			path = `\\?\` + path
+		}
 	}
+	pathp, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: full, Err: err}
+	}
+	// Existing readers retain their version when a writer replaces the name.
+	handle, err := windows.CreateFile(pathp, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: full, Err: err}
+	}
+	f := os.NewFile(uintptr(handle), full)
 	finfo, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -44,6 +64,17 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 		return nil, finfo, errFSNonRegular
 	}
 	return f, finfo, nil
+}
+
+func replaceFSObject(from, to string) error {
+	// Temporary files are created beside their destination. Go's rooted
+	// rename requests POSIX replacement semantics on Windows.
+	dir, err := os.OpenRoot(filepath.Dir(to))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Rename(filepath.Base(from), filepath.Base(to))
 }
 
 func sanitizeLockBaseName(base string) string {

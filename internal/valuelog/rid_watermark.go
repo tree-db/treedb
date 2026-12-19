@@ -64,6 +64,7 @@ func ridWatermarkEntriesEqual(a, b map[uint32]RIDWatermarkEntry) bool {
 // RIDWatermarkEntry fingerprints one non-system value-log or leaf-log segment
 // in vlog_rid_watermark.json.
 type RIDWatermarkEntry struct {
+	WriterToken     string `json:"writer_token,omitempty"`
 	RelPath         string `json:"rel_path"`
 	Size            int64  `json:"size"`
 	ModTimeUnixNano int64  `json:"mtime_ns"`
@@ -81,6 +82,7 @@ type RIDWatermarkFile struct {
 // RIDWatermarkSegment describes one value-log or leaf-log segment for watermark
 // lookup, scanning, or persistence.
 type RIDWatermarkSegment struct {
+	WriterToken     string
 	Path            string
 	FileID          uint32
 	Lane            uint32
@@ -166,6 +168,7 @@ func SaveRIDWatermark(dir string, maxRID uint64, segments []RIDWatermarkSegment)
 				continue
 			}
 			entries[seg.FileID] = RIDWatermarkEntry{
+				WriterToken:     seg.WriterToken,
 				RelPath:         RIDWatermarkSegmentRelPath(seg.Path),
 				Size:            seg.Size,
 				ModTimeUnixNano: seg.ModTimeUnixNano,

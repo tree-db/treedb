@@ -41,7 +41,13 @@ TreeDB's value log is the only value storage path for values.
 
 ### 2.2 Value Log
 
-- Append-only segment files.
+- Append-only segment files. On Linux and macOS, a clean local cached
+  no-WAL close can leave a writer hint in the advisory RID watermark. The
+  next exclusive open may append to the same ordinary lane below its size
+  limit after checking file identity, change time, length, link count and
+  protected byte frontiers. Existing root prefixes remain unchanged.
+  A missing or stale hint falls back to lazy creation. Leaf, shared native,
+  encrypted, template, remote and command-WAL writers do not resume this way.
 - Stores large values and grouped frames.
 - Is persistent storage, not a transient write-ahead buffer.
 

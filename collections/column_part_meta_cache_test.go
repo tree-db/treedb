@@ -489,32 +489,51 @@ func TestScanProjectedColumnsParallel_PreFilterContiguousCompactionAndGranuleZer
 		t.Fatalf("expected 1 lazy payload dict decode (only part 2), got %d", got)
 	}
 
-	// Verify pointer identity across two consecutive warm PreFilterGranule runs (zero memmove!).
-	var ptr1, ptr2 uintptr
-	runWarmPtrCheck := func(dstPtr *uintptr) {
-		_, err := col.ScanProjectedColumnsParallel(context.Background(), cols, ColumnarBatchScanOptions{
-			Workers:                       1,
-			SkipStringDictMaterialization: true,
-			SkipDictBytesMaterialization:  true,
-			PreFilterColumns:              []string{"day"},
+	// Compact amounts in the original fixture are widened into worker scratch.
+	// Verify borrowing with values the cache must retain as int64s.
+	const wideAmountBase = int64(1 << 33)
+	const granuleRows = 8192
+	wideCol, cleanupWide := openZeroCopyTestCollectionWithAmountBase(t, "prewhere_zc_wide", 1, 2*granuleRows, false, wideAmountBase)
+	defer cleanupWide()
+
+	runWideScan := func() uintptr {
+		t.Helper()
+		var ptr uintptr
+		stats, err := wideCol.ScanProjectedColumnsParallel(context.Background(), []string{"day", "amount"}, ColumnarBatchScanOptions{
+			Workers:          1,
+			PreFilterColumns: []string{"day"},
 			PreFilterGranule: func(_ int, pre *ProjectedColumnBatch) (bool, error) {
 				days := pre.Columns[0].Int64s
-				return len(days) > 0 && days[0] >= loDay && days[0] < hiDay, nil
+				return len(days) > 0 && days[0] == granuleRows, nil
 			},
 		}, func(_ int, batch *ProjectedColumnBatch) error {
-			if len(batch.Columns[1].Int64s) > 0 {
-				*dstPtr = uintptr(unsafe.Pointer(unsafe.SliceData(batch.Columns[1].Int64s)))
+			amounts := batch.Columns[1].Int64s
+			if ptr != 0 || len(amounts) != granuleRows {
+				return fmt.Errorf("expected one wide payload granule of %d amounts, got %d", granuleRows, len(amounts))
 			}
+			for row, got := range amounts {
+				want := wideAmountBase + 1000 + int64((granuleRows+row)%131)*7
+				if got != want {
+					return fmt.Errorf("wide amount[%d]=%d want %d", row, got, want)
+				}
+			}
+			ptr = uintptr(unsafe.Pointer(unsafe.SliceData(amounts)))
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("warm ptr check: %v", err)
+		if err != nil || ptr == 0 || stats.GranulesScanned != 1 || stats.PreFilterGranulesPruned != 1 {
+			t.Fatalf("wide PreFilterGranule scan: stats=%+v ptr=%#x err=%v", stats, ptr, err)
 		}
+		return ptr
 	}
-	runWarmPtrCheck(&ptr1)
-	runWarmPtrCheck(&ptr2)
-	if ptr1 == 0 || ptr1 != ptr2 {
-		t.Fatalf("expected identical cached backing pointer across warm PreFilterGranule runs: ptr1=%#x ptr2=%#x", ptr1, ptr2)
+	runWideScan()
+	beforeWarm := cache.Stats()
+	ptr1, ptr2 := runWideScan(), runWideScan()
+	afterWarm := cache.Stats()
+	if ptr1 != ptr2 {
+		t.Fatalf("expected identical cached int64 backing pointer across warm PreFilterGranule runs: ptr1=%#x ptr2=%#x", ptr1, ptr2)
+	}
+	if afterWarm.GranuleHits <= beforeWarm.GranuleHits || afterWarm.GranuleMisses != beforeWarm.GranuleMisses {
+		t.Fatalf("expected warm PreFilterGranule scans to hit the cache: before=%+v after=%+v", beforeWarm, afterWarm)
 	}
 
 	// Parity against standard PreFilter + disabled block cache fallback + IncludeDocIDs fallback.
@@ -613,10 +632,12 @@ func TestScanProjectedColumnsParallel_PreFilterContiguousCompactionAndGranuleZer
 	}
 
 	// Mutated collection parity (delete half of surviving granule).
-	for i := 8192; i < 12288; i++ {
-		if _, err := col.DeleteDocument([]byte(fmt.Sprintf("p02-r%06d", i))); err != nil {
-			t.Fatalf("DeleteDocument: %v", err)
-		}
+	deleteIDs := make([][]byte, 0, granuleRows/2)
+	for i := granuleRows; i < granuleRows+granuleRows/2; i++ {
+		deleteIDs = append(deleteIDs, []byte(fmt.Sprintf("p02-r%06d", i)))
+	}
+	if deleted, err := col.DeleteBatch(deleteIDs); err != nil || deleted != len(deleteIDs) {
+		t.Fatalf("DeleteBatch deleted %d IDs, want %d: %v", deleted, len(deleteIDs), err)
 	}
 	var mutZCRows, mutRefRows []int64
 	var mu sync.Mutex
@@ -672,8 +693,9 @@ func TestScanProjectedColumnsParallel_PreFilterContiguousCompactionAndGranuleZer
 		t.Fatalf("mutated parity len mismatch: zc=%d ref=%d want 4096", len(mutZCRows), len(mutRefRows))
 	}
 	for i := range mutRefRows {
-		if mutZCRows[i] != mutRefRows[i] {
-			t.Fatalf("mutated parity mismatch at %d: zc=%d ref=%d", i, mutZCRows[i], mutRefRows[i])
+		want := loDay + granuleRows/2 + int64(i)
+		if mutZCRows[i] != want || mutRefRows[i] != want {
+			t.Fatalf("mutated parity mismatch at %d: zc=%d ref=%d want=%d", i, mutZCRows[i], mutRefRows[i], want)
 		}
 	}
 }

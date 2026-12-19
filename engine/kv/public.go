@@ -927,10 +927,9 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		opts.ValueLog.Compression = db.ValueLogCompressionAuto
 	}
 
-	applyEnvMaintenanceOverrides(&opts)
-	if err := applyCompressionGoalOptions(&opts); err != nil {
-		return nil, err
-	}
+	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	preEnvOpts := opts
+	envMode, envCodec, envPolicy, envGoal := applyEnvMaintenanceOverridesReturningFlags(&opts)
 
 	dir, err := resolveOpenDir(opts.Dir)
 	if err != nil {
@@ -939,12 +938,31 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	rootDir := dir
 	maindbDir := dir
 
+	explicitMode := envMode || callerMode
+	explicitCodec := envCodec || callerCodec
+	explicitPolicy := envPolicy || callerPolicy
+	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	if envMode || envCodec || envPolicy || envGoal {
+		// Keep environment overrides transient on fresh DB creation: record
+		// pre-env values for format.json while letting explicit* govern runtime.
+		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+	}
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+		opts.ValueLogIntent.PreservePersisted = true
+	}
+
 	// Apply persisted index encoding knobs so tools and apps can open existing
 	// dirs without needing to re-specify format-affecting flags.
 	//
-	// This is intentionally limited to index encoding flags; runtime policies
-	// (like value-log compression) remain controlled by opts/env unless the
-	// caller opts out via IgnoreFormatConfig.
+	// ApplyIndexFormatToOptions remains strictly index-only; persisted value-log
+	// compression pins are merged separately via ApplyCompressionFormatToOptions
+	// using the accepted #652 precedence:
+	//   (1) structural safety, (2) explicit env, (3) explicit caller pins,
+	//   (4) persisted explicit pins in format.json, (5) Auto.
 	var persistedFormat *db.FormatConfig
 	if opts.IgnoreFormatConfig {
 		requiresCommandWAL, err := db.CommandWALRequiredFeatureEnabled(maindbDir)
@@ -958,8 +976,12 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
+			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
 			persistedFormat = &cfg
 		}
+	}
+	if err := applyCompressionGoalOptionsRespectingEnv(&opts, envMode, envCodec, envPolicy, envGoal); err != nil {
+		return nil, err
 	}
 	// Apply runtime-only index/cache overrides after loading persisted format.json
 	// so downstream apps can toggle safe behavior without plumbing new CLI flags.
@@ -1144,6 +1166,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogAutoPolicy:                         uint8(opts.ValueLog.AutoPolicy),
 		ValueLogGenerationPolicy:                   uint8(opts.ValueLog.Generational.Policy),
 		ValueLogGenerationHotBlockCodecMinLZ:       opts.ValueLog.Generational.HotBlockCodecMinLZ,
+		ValueLogGenerationHotLeafBlockCodecMinLZ:   opts.ValueLog.Generational.HotLeafBlockCodecMinLZ,
 		ValueLogGenerationLeafSegmentTargetBytes:   opts.ValueLog.Generational.LeafSegmentTargetBytes,
 		ValueLogGenerationHotSegmentTargetBytes:    opts.ValueLog.Generational.HotSegmentTargetBytes,
 		ValueLogGenerationWarmSegmentTargetBytes:   opts.ValueLog.Generational.WarmSegmentTargetBytes,
@@ -1343,6 +1366,7 @@ const (
 	envVlogBlockCodec       = "TREEDB_VLOG_BLOCK_CODEC"        // snappy|lz4|zstd|minlz
 	envVlogBlockTargetBytes = "TREEDB_VLOG_BLOCK_TARGET_BYTES" // int (compressed target bytes)
 	envVlogHotMinLZ         = "TREEDB_VLOG_HOT_MINLZ"          // bool
+	envLeafVlogHotMinLZ     = "TREEDB_LEAF_VLOG_HOT_MINLZ"     // bool
 
 	// Value-log dictionary compression knobs (cached mode).
 	//
@@ -1390,9 +1414,70 @@ const (
 	envIndexAdaptiveLeafEncoding  = "TREEDB_INDEX_ADAPTIVE_LEAF_ENCODING"    // bool
 )
 
-func applyEnvMaintenanceOverrides(opts *Options) {
+// applyEnvValueLogCompressionOverrides parses and applies valid compression
+// env overrides in one step, returning true for each field only when a valid
+// value was actually applied. Invalid/unrecognized values leave both opts and
+// their corresponding applied flags unchanged so persisted pins are preserved.
+func applyEnvValueLogCompressionOverrides(opts *Options) (appliedMode, appliedCodec, appliedPolicy, appliedGoal bool) {
 	if opts == nil {
-		return
+		return false, false, false, false
+	}
+	appliedGoal = applyEnvCompressionGoalOverride(opts)
+	if val, ok := envString(envVlogCompression); ok {
+		switch strings.ToLower(val) {
+		case "auto":
+			opts.ValueLog.Compression = ValueLogCompressionAuto
+			appliedMode = true
+		case "dict":
+			opts.ValueLog.Compression = ValueLogCompressionDict
+			appliedMode = true
+		case "block":
+			opts.ValueLog.Compression = ValueLogCompressionBlock
+			appliedMode = true
+		case "off", "none", "0":
+			opts.ValueLog.Compression = ValueLogCompressionOff
+			appliedMode = true
+		}
+	}
+	if val, ok := envString(envVlogAutoPolicy); ok {
+		switch strings.ToLower(val) {
+		case "balanced":
+			opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
+			appliedPolicy = true
+		case "throughput":
+			opts.ValueLog.AutoPolicy = ValueLogAutoThroughput
+			appliedPolicy = true
+		case "size":
+			opts.ValueLog.AutoPolicy = ValueLogAutoSize
+			appliedPolicy = true
+		}
+	}
+	if val, ok := envString(envVlogBlockCodec); ok {
+		switch strings.ToLower(val) {
+		case "snappy":
+			opts.ValueLog.BlockCodec = ValueLogBlockSnappy
+			appliedCodec = true
+		case "lz4":
+			opts.ValueLog.BlockCodec = ValueLogBlockLZ4
+			appliedCodec = true
+		case "zstd":
+			opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+			appliedCodec = true
+		case "minlz":
+			opts.ValueLog.BlockCodec = ValueLogBlockMinLZ
+			appliedCodec = true
+		}
+	}
+	return appliedMode, appliedCodec, appliedPolicy, appliedGoal
+}
+
+func applyEnvMaintenanceOverrides(opts *Options) {
+	_, _, _, _ = applyEnvMaintenanceOverridesReturningFlags(opts)
+}
+
+func applyEnvMaintenanceOverridesReturningFlags(opts *Options) (appliedMode, appliedCodec, appliedPolicy, appliedGoal bool) {
+	if opts == nil {
+		return false, false, false, false
 	}
 	if envBool(envDisableBackgroundPrune) {
 		opts.DisableBackgroundPrune = true
@@ -1407,46 +1492,15 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 		opts.PublicBatchWriteSyncPhaseStats = enabled
 	}
 
-	applyEnvCompressionGoalOverride(opts)
-	if val, ok := envString(envVlogCompression); ok {
-		switch strings.ToLower(val) {
-		case "auto":
-			opts.ValueLog.Compression = ValueLogCompressionAuto
-		case "dict":
-			opts.ValueLog.Compression = ValueLogCompressionDict
-		case "block":
-			opts.ValueLog.Compression = ValueLogCompressionBlock
-		case "off", "none", "0":
-			opts.ValueLog.Compression = ValueLogCompressionOff
-		}
-	}
-	if val, ok := envString(envVlogAutoPolicy); ok {
-		switch strings.ToLower(val) {
-		case "balanced":
-			opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
-		case "throughput":
-			opts.ValueLog.AutoPolicy = ValueLogAutoThroughput
-		case "size":
-			opts.ValueLog.AutoPolicy = ValueLogAutoSize
-		}
-	}
-	if val, ok := envString(envVlogBlockCodec); ok {
-		switch strings.ToLower(val) {
-		case "snappy":
-			opts.ValueLog.BlockCodec = ValueLogBlockSnappy
-		case "lz4":
-			opts.ValueLog.BlockCodec = ValueLogBlockLZ4
-		case "zstd":
-			opts.ValueLog.BlockCodec = ValueLogBlockZSTD
-		case "minlz":
-			opts.ValueLog.BlockCodec = ValueLogBlockMinLZ
-		}
-	}
+	appliedMode, appliedCodec, appliedPolicy, appliedGoal = applyEnvValueLogCompressionOverrides(opts)
 	if v, ok := envInt(envVlogBlockTargetBytes); ok {
 		opts.ValueLog.BlockTargetCompressedBytes = v
 	}
 	if enabled, ok := envBoolSet(envVlogHotMinLZ); ok {
 		opts.ValueLog.Generational.HotBlockCodecMinLZ = enabled
+	}
+	if enabled, ok := envBoolOverride(envLeafVlogHotMinLZ); ok {
+		opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = enabled
 	}
 
 	if enabled, ok := envBoolSet(envVlogDictEnable); ok {
@@ -1545,6 +1599,7 @@ func applyEnvMaintenanceOverrides(opts *Options) {
 	if v, ok := envInt64(envVlogRewriteTriggerChurnPerSec); ok {
 		opts.ValueLog.Generational.RewriteTriggerChurnPerSec = v
 	}
+	return appliedMode, appliedCodec, appliedPolicy, appliedGoal
 }
 
 func valueLogBlockCodecFromPolicy(codec valuelog.BlockCodec) ValueLogBlockCodec {
@@ -1576,17 +1631,32 @@ func compressPolicyDurabilityFromOptions(durability DurabilityMode) compresspoli
 // Gen 0 hot writes and Gen >= 1 rewrite/pack targets. CompressionGoalAuto (0)
 // is a no-op to preserve full backward compatibility with explicit low-level
 // options and profile presets.
-func applyEnvCompressionGoalOverride(opts *Options) {
+func applyEnvCompressionGoalOverride(opts *Options) bool {
 	if opts == nil {
-		return
+		return false
 	}
 	if val, ok := envString(envCompressionGoal); ok {
 		if goal, parsed := compresspolicy.ParseGoal(val); parsed {
 			opts.ValueLog.CompressionGoal = CompressionGoal(goal)
-		} else {
-			log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
+			return true
 		}
+		log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
 	}
+	return false
+}
+
+func applyCompressionGoalOptionsRespectingEnv(opts *Options, envMode, envCodec, envPolicy, envGoal bool) error {
+	if opts == nil || envGoal {
+		return applyCompressionGoalOptions(opts)
+	}
+	if envMode || envCodec || envPolicy {
+		opts.ValueLog.CompressionGoal = CompressionGoalAuto
+		if envMode && opts.ValueLog.Compression == ValueLogCompressionOff {
+			opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+		}
+		return nil
+	}
+	return applyCompressionGoalOptions(opts)
 }
 
 func applyCompressionGoalOptions(opts *Options) error {
@@ -1779,6 +1849,30 @@ func envBoolSet(name string) (bool, bool) {
 		return false, false
 	}
 	return parsed, true
+}
+
+// envBoolOverride parses an explicit bool override (1/true/t/yes/y/on vs
+// 0/false/f/no/n/off or non-zero int). Unlike envBoolSet, unset or blank values
+// return (false, false) so Options remains the sole source of truth.
+func envBoolOverride(name string) (bool, bool) {
+	val, ok := os.LookupEnv(name)
+	if !ok {
+		return false, false
+	}
+	val = strings.TrimSpace(strings.ToLower(val))
+	if val == "" {
+		return false, false
+	}
+	switch val {
+	case "1", "true", "t", "yes", "y", "on":
+		return true, true
+	case "0", "false", "f", "no", "n", "off":
+		return false, true
+	}
+	if n, err := strconv.Atoi(val); err == nil {
+		return n != 0, true
+	}
+	return false, false
 }
 
 func envString(name string) (string, bool) {

@@ -73,6 +73,7 @@ class Sweep(unittest.TestCase):
             with self.assertRaises(ValueError):
                 observe(["treedb.dev"], out)
             self.assertFalse(out.exists())
+            self.assertEqual(out.with_suffix(".jsonl").read_bytes(), b"".join(proc.stdout))
             self.assertEqual(out.with_suffix(".log").read_text(),
                              "file.go:3: undefined [build failed]")
 

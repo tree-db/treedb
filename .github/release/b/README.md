@@ -16,7 +16,7 @@ short tests and vet, cross builds and formatting of all tracked Go files.
 A formatting difference blocks qualification. Fix it on a reviewed branch.
 
 Use `gh run download RUN -n part-1-windows-0` on attempt 1 to inspect a shard's
-combined Go output and JSON summary. Failed shards retain logs even when
+combined Go output and JSON summary. Failed shards retain the original JSONL events and logs even when
 there is no successful summary. After 14 days rerun to collect diagnostics.
 Run `python3 -m unittest discover -s .github/release/b` from the repository
 root. On a dedicated runner set `RUNNER_TEMP` to a fresh directory outside the repository, then use `python3 .github/release/b/sweep.py linux --shard 0`

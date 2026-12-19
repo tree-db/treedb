@@ -68,8 +68,10 @@ def observe(names, output):
             stdout=subprocess.PIPE,
         ) as proc,
         open(output.with_suffix(".log"), "wb") as log,
+        open(output.with_suffix(".jsonl"), "wb") as events,
     ):
         for line in proc.stdout:
+            events.write(line)
             event = json.loads(line)
             pkg, test, action = event.get("Package"), event.get("Test"), event["Action"]
             if action in ("output", "build-output"):

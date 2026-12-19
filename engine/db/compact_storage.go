@@ -800,14 +800,7 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	}); err != nil {
 		return err
 	}
-	final, err := db.CompactStoragePlan(ctx, opts)
-	if err != nil {
-		return err
-	}
-	addCompactStorageAuditStats(&stats.Audit, final.Audit)
-	stats.After, stats.RemainingDebt = final.After, final.RemainingDebt
-	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = final.FullyCompacted, final.PolicyFullyCompacted, final.ByteMinimized
-	return nil
+	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
 func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {

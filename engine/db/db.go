@@ -236,6 +236,7 @@ type DB struct {
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
 	valueLogGenerationPolicy       ValueLogGenerationPolicy
+	valueLogColdSegmentTarget      int64
 	allowOuterLeafZSTD             bool
 	valueLogDictLookup             valuelog.DictLookup
 	valueLogDictCurrentForClass    func(context.Context, string) (uint64, error)
@@ -1170,8 +1171,10 @@ type ValueLogGenerationConfig struct {
 	// WarmSegmentTargetBytes configures target segment size for warm generation.
 	// 0 uses implementation default.
 	WarmSegmentTargetBytes int64
-	// ColdSegmentTargetBytes configures target segment size for cold generation.
-	// 0 uses implementation default.
+	// ColdSegmentTargetBytes configures the cold generation segment target.
+	// With HotWarmCold, online cold compaction caps its default rewrite
+	// segment size at this target. A positive per-operation limit overrides
+	// the target. Zero uses the implementation default.
 	ColdSegmentTargetBytes int64
 	// RewriteBudgetBytesPerSec bounds background incremental rewrite bandwidth.
 	// 0 disables byte-budget trigger.
@@ -3445,6 +3448,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
 		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
+		valueLogColdSegmentTarget:      opts.ValueLog.Generational.ColdSegmentTargetBytes,
 		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,
 		valueLogDictLookup:             dictLookup,
 		valueLogDictCurrentForClass:    opts.ValueLog.DictCurrentForClass,

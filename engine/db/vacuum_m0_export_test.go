@@ -9,3 +9,18 @@ func SetVacuumAfterBaseSnapshotHookForTesting(hook func()) func() {
 	testHookVacuumAfterBaseSnapshot = hook
 	return func() { testHookVacuumAfterBaseSnapshot = previous }
 }
+
+// SetVacuumBeforeLateDrainForTesting follows the same serial-use contract.
+func SetVacuumBeforeLateDrainForTesting(hook func()) func() {
+	previous := testHookVacuumBeforeLateDrain
+	testHookVacuumBeforeLateDrain = hook
+	return func() { testHookVacuumBeforeLateDrain = previous }
+}
+
+// InvokeVacuumBeforeLateDrainHookForTesting drives the test barrier on
+// failure paths without needing to corrupt an actual database.
+func InvokeVacuumBeforeLateDrainHookForTesting() {
+	if testHookVacuumBeforeLateDrain != nil {
+		testHookVacuumBeforeLateDrain()
+	}
+}

@@ -1951,71 +1951,7 @@ func TestPublicCommandWALGroupCommitPointWrites4To8KiBNoBulkLeakAndZeroQueuedGra
 	})
 
 	t.Run("TenConcurrent512BPointWritesStayOnSmallWindow", func(t *testing.T) {
-		db := peerSlidingTestOpenCOWDB(t)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		group.peerDelay = 30 * time.Millisecond
-		group.peerMaxDelay = 65 * time.Millisecond
-		group.bulkPeerDelay = 300 * time.Millisecond
-		group.bulkPeerMaxDelay = 600 * time.Millisecond
-		group.mu.Unlock()
-
-		heldIntent := true
-		group.durableIntents.Add(1)
-		releaseHeld := func() {
-			if heldIntent {
-				heldIntent = false
-				group.releaseDurableIntent()
-			}
-		}
-		defer releaseHeld()
-
-		// 10 concurrent 512B (8-op) writes total 5,120B (> 4 KiB, < 64 KiB)
-		// without any bulk cohort; must stay strictly on 30ms/65ms small window.
-		const writers = 10
-		errCh := make([]chan error, writers)
-		for i := range errCh {
-			errCh[i] = make(chan error, 1)
-		}
-		go func() {
-			errCh[0] <- peerBulkTestWriteBatch(db, "pt512-0", 8, true)
-		}()
-		peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
-		waitStart := time.Now()
-
-		for i := 1; i < writers; i++ {
-			idx := i
-			go func() {
-				errCh[idx] <- peerBulkTestWriteBatch(db, fmt.Sprintf("pt512-%d", idx), 8, true)
-			}()
-		}
-		peerSlidingTestWaitPendingCount(t, group, writers, 2*time.Second)
-		peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
-		waitElapsed := time.Since(waitStart)
-
-		for i, ch := range errCh {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("writer %d failed: %v", i, err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("writer %d timed out", i)
-			}
-		}
-		releaseHeld()
-
-		if waitElapsed >= 200*time.Millisecond {
-			t.Fatalf("10 concurrent 512B writes waited %v, expected flush on 30ms/65ms small window well below 300ms bulkPeerDelay", waitElapsed)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.participants.Load(); got != writers {
-			t.Fatalf("participants=%d, want %d", got, writers)
-		}
+		synctest.Test(t, testTenConcurrentSmallPointWrites)
 	})
 
 	t.Run("MidSized8KiBQueuedBehindLeaderIncursZeroQueuedGrace", func(t *testing.T) {
@@ -2073,6 +2009,76 @@ func TestPublicCommandWALGroupCommitPointWrites4To8KiBNoBulkLeakAndZeroQueuedGra
 			t.Fatalf("triggerTimeout=%d, want 1 (expired pendingDeadline without queuedGrace)", got)
 		}
 	})
+}
+
+// Keep the 30 ms peer window independent of how long the host takes to
+// schedule all nine followers. Use the real database and group timer.
+func testTenConcurrentSmallPointWrites(t *testing.T) {
+	db := peerSlidingTestOpenCOWDB(t)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	group.peerDelay = 30 * time.Millisecond
+	group.peerMaxDelay = 65 * time.Millisecond
+	group.bulkPeerDelay = 300 * time.Millisecond
+	group.bulkPeerMaxDelay = 600 * time.Millisecond
+	group.mu.Unlock()
+
+	heldIntent := true
+	group.durableIntents.Add(1)
+	releaseHeld := func() {
+		if heldIntent {
+			heldIntent = false
+			group.releaseDurableIntent()
+		}
+	}
+	defer releaseHeld()
+
+	// 10 concurrent 512B (8-op) writes total 5,120B (> 4 KiB, < 64 KiB)
+	// without any bulk cohort; must stay strictly on 30ms/65ms small window.
+	const writers = 10
+	errCh := make([]chan error, writers)
+	for i := range errCh {
+		errCh[i] = make(chan error, 1)
+	}
+	go func() {
+		errCh[0] <- peerBulkTestWriteBatch(db, "pt512-0", 8, true)
+	}()
+	peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
+	waitStart := time.Now()
+
+	for i := 1; i < writers; i++ {
+		idx := i
+		go func() {
+			errCh[idx] <- peerBulkTestWriteBatch(db, fmt.Sprintf("pt512-%d", idx), 8, true)
+		}()
+	}
+	peerSlidingTestWaitPendingCount(t, group, writers, 2*time.Second)
+	peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
+	waitElapsed := time.Since(waitStart)
+
+	for i, ch := range errCh {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("writer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("writer %d timed out", i)
+		}
+	}
+	releaseHeld()
+
+	if waitElapsed >= 200*time.Millisecond {
+		t.Fatalf("10 concurrent 512B writes waited %v, expected flush on 30ms/65ms small window well below 300ms bulkPeerDelay", waitElapsed)
+	}
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d, want 1", got)
+	}
+	if got := group.participants.Load(); got != writers {
+		t.Fatalf("participants=%d, want %d", got, writers)
+	}
 }
 
 func TestPublicCommandWALGroupCommitCompressedBulkCohortBelow64KiBActivatesBulkAndQueuedGrace(t *testing.T) {

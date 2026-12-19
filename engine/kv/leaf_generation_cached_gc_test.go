@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -50,7 +51,14 @@ func TestOpenBackendWithCachedLeafLog_ReclaimsSealedDeadGenerationsAndHandlesCom
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			// Exercise parked worker lanes even on a single physical core.
+			// Explicit concurrency bypasses the automatic physical-core cap.
+			if prev := runtime.GOMAXPROCS(0); prev < 2 {
+				runtime.GOMAXPROCS(2)
+				t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+			}
 			opts := OptionsFor(tc.profile, dir)
+			opts.FlushApplyConcurrency = 2
 			opts.IndexOuterLeavesInValueLog = true
 			opts.KeepRecent = 1
 			opts.BackgroundCheckpointInterval = -1

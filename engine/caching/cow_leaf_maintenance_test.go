@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -112,7 +113,16 @@ func privateCOWPackFixture(t *testing.T) (*DB, *privateCOWPackHeldBackend) {
 	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
 	t.Setenv(envEnableLeafGenerationPackMaintenance, "0")
 	dir := t.TempDir()
-	native, err := backenddb.Open(backenddb.Options{Dir: filepath.Join(dir, "backend"), CommandWAL: true, Durability: backenddb.DurabilityWALOnRelaxed, DisableBackgroundPrune: true, IndexOuterLeavesInValueLog: true})
+	// Handoff and retirement require multiple real leaf writers. Auto
+	// admission otherwise caps workers at the detected physical core count.
+	if prev := runtime.GOMAXPROCS(0); prev < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	}
+	native, err := backenddb.Open(backenddb.Options{
+		Dir: filepath.Join(dir, "backend"), CommandWAL: true, Durability: backenddb.DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true, IndexOuterLeavesInValueLog: true, FlushApplyConcurrency: 2,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

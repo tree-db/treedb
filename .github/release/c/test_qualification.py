@@ -35,6 +35,19 @@ class EventGateTests(unittest.TestCase):
         stream = events(pkg, ("skip", child), ("pass", name), ("pass", None))
         self.assertIn(f"{pkg}/{child}: skip", assess(stream, [pkg], required)["errors"])
 
+    def test_all_mvcc_race_witnesses(self):
+        for name, count in (("TestStorageMVCCRaceStress", 2), ("TestStorageSQLMVCCRaceStress", 3)):
+            children = REQUIRED_CHILDREN.get(name, ())
+            self.assertEqual(len(children), count)
+            selected = [("pkg", name + "/" + child) for child in children]
+            result = assess(events("pkg", ("pass", name), ("pass", None)), ["pkg"], selected)
+            self.assertEqual(len(result["errors"]), count)
+
+    def test_descendant_skip_blocks_required_suite(self):
+        stream = events("pkg", ("skip", "Suite/new/scenario"), ("pass", "Suite"), ("pass", None))
+        result = assess(stream, ["pkg"], [("pkg", "Suite")])
+        self.assertIn("pkg/Suite/new/scenario: skip", result["errors"])
+
     def test_tag_absent_even_with_successful_package(self):
         package = "treedb.dev/engine/mvcc"
         name = "TestCommitAtPrimaryOnlyRetainsActualDataGeneration"

@@ -45,6 +45,8 @@ STORAGE_RACE = [
     ("./protocol/mongo_gateway", ("TestStorageCluster2PCChangeStreamRaceStress",)),
 ]
 REQUIRED_CHILDREN = {
+    "TestStorageMVCCRaceStress": ("cmdwal_durable_inline", "cmdwal_relaxed_pointers"),
+    "TestStorageSQLMVCCRaceStress": ("cmdwal_durable_row", "cmdwal_relaxed_row", "wal_off_relaxed_json"),
     "TestStorageMaintenanceStress": (
         "compact_index_nowal_stress", "vacuum_online_catchup_durable",
         "vacuum_online_catchup_nowal", "bg_storage_compaction_durable",
@@ -152,6 +154,10 @@ def assess(stream, packages, required):
             counts[package] += 1
         if outcome == "skip":
             skips.setdefault(package, []).append(name)
+            if (package, name) not in required and any(
+                pkg == package and name.startswith(parent + "/") for pkg, parent in required
+            ):
+                errors.append(f"{package}/{name}: skip")
     return {
         "packages": counts,
         "skips": skips,

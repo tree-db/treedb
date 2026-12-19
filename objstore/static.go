@@ -23,6 +23,8 @@ func ExportStatic(ctx context.Context, source, output string) (*SnapshotManifest
 
 // StaticOptions controls deployment of exported files.
 type StaticOptions struct {
+	// Inventory binds the export to a previously prepared local snapshot.
+	Inventory *SnapshotInventory
 	// PublicFiles opts into mode 0644 on newly published files. The caller
 	// manages directory traversal and permissions on any preexisting files.
 	PublicFiles bool
@@ -123,7 +125,7 @@ func ExportStaticWithOptions(ctx context.Context, source, output string, opts St
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	m, err := StageSnapshot(ctx, nil, src, fs, "", PublishOptions{SnapshotID: rand.Text()})
+	m, err := StageSnapshot(ctx, nil, src, fs, "", PublishOptions{SnapshotID: rand.Text(), Inventory: opts.Inventory})
 	if err != nil {
 		return nil, err
 	}

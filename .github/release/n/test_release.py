@@ -1,0 +1,129 @@
+import io
+import json
+import zipfile
+import unittest
+import release as r
+
+
+class Publication(unittest.TestCase):
+    def test_wrong_head_or_hold(self):
+        for head, enabled in (("b"*40, "true"), ("a"*40, "false"), ("a"*40, None)):
+            with self.assertRaises(ValueError):
+                r.authorize("a"*40, head, enabled)
+
+    def test_tag_conflict_and_resume(self):
+        self.assertEqual(r.route(None, "a"*40, False), "create")
+        self.assertEqual(r.route("a"*40, "a"*40, True), "resume")
+        for target, resume in ((None, True), ("b"*40, True), ("a"*40, False)):
+            with self.assertRaises(ValueError):
+                r.route(target, "a"*40, resume)
+
+    def test_direct_tag_denied(self):
+        with self.assertRaises(ValueError):
+            r.protected([], 10)
+
+    def test_missing_or_duplicate(self):
+        with self.assertRaises(ValueError):
+            r.complete({"a","b"}, {"a":1})
+        with self.assertRaises(ValueError):
+            r.complete({"a"}, {"a":1, "b":2})
+
+
+from unittest.mock import patch
+from test_contract import FixtureGitHub
+
+
+class Chain(unittest.TestCase):
+    def setUp(self):
+        self.policy, digest = r.c.read_policy(".github/release-policy.json")
+        self.request = r.c.load(".github/release/a/fixtures/request.json")
+        r.c.check_request(self.request, digest)
+        self.gh = FixtureGitHub(self.policy,self.request)
+        self.supplied = {"downstream-compatibility.yml":999}
+        self.base = {}
+        self.jobs = {}
+        for slot in self.policy["phases"]["pre-tag"]:
+            self.base[slot], self.jobs[slot] = self.gh.add(slot)
+            if slot not in r.EXTERNAL:
+                workflow = self.policy["slots"][slot]["workflow"]
+                self.supplied[workflow] = self.gh.pins[slot]["run_id"]
+
+        base = f"/repos/{r.REPO}/actions/runs/999"
+        job = dict(id=9991, name="downstream-compatibility", run_id=999, run_attempt=1,
+                   head_sha=self.request["engine_sha"], status="completed", conclusion="success")
+        self.gh.responses[base] = dict(id=999, event="workflow_dispatch", conclusion="success", run_attempt=1)
+        self.gh.responses[base+"/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[job])
+        slots = {key: {"pin": self.gh.pins[key], "state":"pass"} for key in r.EXTERNAL}
+        decision = dict(request=self.request, passed=True, slots=slots)
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("decision.json", json.dumps(decision))
+        data = stream.getvalue()
+        self.gh.downloads[f"/repos/{r.REPO}/actions/artifacts/9998/zip"] = data
+        self.artifact = dict(id=9998, name="downstream-compatibility", expired=False, workflow_run={"id":999},
+                             size_in_bytes=len(data), digest="sha256:"+r.c.digest(data))
+        self.gh.responses[base+"/artifacts?per_page=100"] = dict(total_count=1, artifacts=[self.artifact])
+
+    def test_tampered_compatibility_report(self):
+        self.artifact["digest"] = "sha256:" + "0"*64
+        with self.assertRaisesRegex(ValueError, "decision digest"):
+            self.verify()
+
+    def test_policy_drift(self):
+        with self.assertRaises(ValueError):
+            r.c.check_request(self.request, "f" * 64)
+
+    def verify(self):
+        def api(repo,path):
+            if path == "commits/main":
+                return {"sha": self.request["consumer_shas"][next(k for k,v in r.c.REPOS.items() if v == repo)]}
+            if path == "actions/runs/999":
+                return {"head_sha":self.request["engine_sha"],"head_branch":"main","id":999,"run_attempt":1,
+                        "repository":{"full_name":repo},"head_repository":{"full_name":repo},
+                        "path":".github/workflows/downstream-compatibility.yml"}
+            return self.gh.json(f"/repos/{repo}/{path}")
+        with patch.object(r,"api",side_effect=api), patch.object(r.c,"GitHub",return_value=self.gh):
+            return r.verify(self.policy,self.request,self.supplied)
+
+    def test_all_green(self):
+        self.assertEqual(self.verify(), self.gh.pins)
+
+    def test_stale_commit(self):
+        self.gh.responses[self.base["consumer-local"]]["head_sha"]="f"*40
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_failed_windows_job(self):
+        jobs = self.gh.responses[self.jobs["full-sweep-windows"]]["jobs"]
+        jobs[-1]["conclusion"] = "failure"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_missing_stress_receipt(self):
+        name = "release-storage-stress"
+        path = self.base[name]+"/artifacts?name="+name+"&per_page=100"
+        self.gh.responses[path] = {"artifacts":[],"total_count":0}
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_consumer_regression(self):
+        self.gh.responses[self.base["bench-engine"]+"/attempts/1"]["conclusion"]="failure"
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_mcp_distribution_held_with_verified_engine(self):
+        base, jobs = self.gh.add("mcp-ui",group="mcp-engine")
+        self.gh.responses[base+"/attempts/1"]["conclusion"]="failure"
+        self.gh.responses[jobs]["jobs"][-1]["conclusion"]="failure"
+        self.assertIn("mcp-engine",self.verify())
+        result = r.c.verify(self.policy,"publish-mcp",self.request,self.gh.pins,self.gh)
+        self.assertIn("mcp-engine",result["errors"])
+
+    def test_resume_never_recreates_tag(self):
+        tag = self.request["module_versions"]["engine"]
+        sha = self.request["engine_sha"]
+        release = {"tag_name":tag,"target_commitish":sha,"draft":False,"prerelease":False,"assets":[]}
+        with patch.object(r,"api",return_value=release) as api, patch.object(r,"target",return_value=sha), \
+                patch.object(r,"dispatch",return_value=12):
+            self.assertEqual(r.publish(self.request,True),12)
+        self.assertTrue(all(len(call.args)==2 for call in api.call_args_list))

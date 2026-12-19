@@ -25,7 +25,7 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 	db, err := Open(dir, backend, Options{
 		DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_btree", FlushThreshold: 1 << 30,
 		IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 256,
-		ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: 2,
+		ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockZSTD),
 	})
 	if err != nil {
 		if closeErr := backend.Close(); closeErr != nil {

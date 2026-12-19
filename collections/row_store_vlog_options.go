@@ -52,7 +52,19 @@ func compressPolicyDurabilityForMode(d backenddb.DurabilityMode) compresspolicy.
 }
 
 // ConfigureRowStoreStorageWithGoal applies a semantic CompressionGoal row-store
-// compression preset compiled via compresspolicy.ResolveRowStorePreset.
+// compression preset to opts.
+//
+// Precedence:
+//  1. Validation runs on a copy before mutating opts; any error leaves *opts
+//     completely unchanged.
+//  2. CompressionGoalAuto preserves inherited Auto intent (ValueLogCompressionAuto
+//     when unset, ValueLogBlockAuto when unset, no hidden concrete codec or
+//     dictionary-training ban) and honors any caller-specified Compression,
+//     BlockCodec, DictTrain.TrainBytes, or BlockTargetCompressedBytes.
+//  3. Explicit non-Auto goals (balanced, write_speed, read_latency,
+//     storage_dense, off) resolve via compresspolicy.ResolveRowStorePreset.
+//  4. When targetBlockBytes > 0, ValueLog.BlockTargetCompressedBytes is set to
+//     targetBlockBytes.
 func ConfigureRowStoreStorageWithGoal(opts *backenddb.Options, goal CompressionGoal, targetBlockBytes int) error {
 	if opts == nil {
 		return fmt.Errorf("collections: nil db options")
@@ -64,23 +76,50 @@ func ConfigureRowStoreStorageWithGoal(opts *backenddb.Options, goal CompressionG
 	if !g.Valid() {
 		return fmt.Errorf("collections: unsupported row-store compression goal %d", goal)
 	}
-	opts.ValueLog.ForcePointers = false
-	opts.ValueLog.PointerThreshold = 0
-	opts.ValueLog.CompressionGoal = goal
-	preset := applyRowStorePresetToValueLog(&opts.ValueLog, g, compressPolicyDurabilityForMode(opts.Durability), targetBlockBytes)
-	if preset.IndexOuterLeavesInVLog {
-		opts.IndexOuterLeavesInValueLog = true
+	next := *opts
+	next.ValueLog.CompressionGoal = goal
+	if goal == CompressionGoalAuto {
+		next.ValueLog.ForcePointers = false
+		next.ValueLog.PointerThreshold = 0
+		if next.ValueLog.Compression == 0 {
+			next.ValueLog.Compression = backenddb.ValueLogCompressionAuto
+		}
+		if targetBlockBytes > 0 {
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+		}
+		*opts = next
+		return nil
 	}
+	next.ValueLog.ForcePointers = false
+	next.ValueLog.PointerThreshold = 0
+	preset := applyRowStorePresetToValueLog(&next.ValueLog, g, compressPolicyDurabilityForMode(next.Durability), targetBlockBytes)
+	if preset.IndexOuterLeavesInVLog {
+		next.IndexOuterLeavesInValueLog = true
+	}
+	*opts = next
 	return nil
 }
 
 // ConfigureRowStoreStorage applies a curated row-store storage and compression
-// preset to opts. Passing an empty mode resolves via
-// compresspolicy.ResolveRowStorePreset using opts.ValueLog.CompressionGoal
-// (defaulting to GoalBalanced) and opts.Durability. Explicit legacy
-// RowStoreCompressionMode constants preserve their exact legacy behavior.
-// When targetBlockBytes > 0, ValueLog.BlockTargetCompressedBytes is set to
-// targetBlockBytes.
+// preset to opts.
+//
+// Precedence:
+//  1. Validation runs on a copy before mutating opts; any error leaves *opts
+//     completely unchanged.
+//  2. Empty mode ("") inherits opts.ValueLog.CompressionGoal:
+//     - If CompressionGoalAuto, preserves inherited Auto intent
+//     (ValueLogCompressionAuto / ValueLogBlockAuto) and any explicit caller
+//     Compression, BlockCodec, DictTrain.TrainBytes, or
+//     BlockTargetCompressedBytes without injecting a hidden concrete codec
+//     or dictionary-training ban.
+//     - If an explicit non-Auto goal is pre-populated, delegates to
+//     ConfigureRowStoreStorageWithGoal.
+//  3. Explicit legacy RowStoreCompressionMode constants preserve their exact
+//     behavior and compatibility aliases.
+//  4. Semantic goal strings ("auto", "balanced", "write_speed", "read_latency",
+//     "storage_dense", "off") delegate to ConfigureRowStoreStorageWithGoal.
+//  5. When targetBlockBytes > 0, ValueLog.BlockTargetCompressedBytes is set to
+//     targetBlockBytes.
 func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionMode, targetBlockBytes int) error {
 	if opts == nil {
 		return fmt.Errorf("collections: nil db options")
@@ -90,59 +129,71 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 	}
 	normalized := RowStoreCompressionMode(strings.ToLower(strings.TrimSpace(string(mode))))
 	if normalized == "" {
-		return ConfigureRowStoreStorageWithGoal(opts, opts.ValueLog.CompressionGoal, targetBlockBytes)
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+			return ConfigureRowStoreStorageWithGoal(opts, opts.ValueLog.CompressionGoal, targetBlockBytes)
+		}
+		next := *opts
+		if next.ValueLog.Compression == 0 {
+			next.ValueLog.Compression = backenddb.ValueLogCompressionAuto
+		}
+		if targetBlockBytes > 0 {
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+		}
+		*opts = next
+		return nil
 	}
 
+	next := *opts
 	switch normalized {
 	case RowStoreCompressionDefaultLZ4:
-		opts.ValueLog.CompressionGoal = CompressionGoalAuto
-		opts.ValueLog.ForcePointers = false
-		opts.ValueLog.PointerThreshold = 0
-		opts.ValueLog.AllowOuterLeafZSTD = false
-		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
-		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockLZ4
+		next.ValueLog.CompressionGoal = CompressionGoalAuto
+		next.ValueLog.ForcePointers = false
+		next.ValueLog.PointerThreshold = 0
+		next.ValueLog.AllowOuterLeafZSTD = false
+		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
+		next.ValueLog.BlockCodec = backenddb.ValueLogBlockLZ4
 		if targetBlockBytes > 0 {
-			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
 	case RowStoreCompressionOuterLeafZSTD:
-		opts.ValueLog.CompressionGoal = CompressionGoalAuto
-		opts.IndexOuterLeavesInValueLog = true
-		opts.ValueLog.ForcePointers = false
-		opts.ValueLog.PointerThreshold = 0
-		opts.ValueLog.AllowOuterLeafZSTD = true
-		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
-		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.CompressionGoal = CompressionGoalAuto
+		next.IndexOuterLeavesInValueLog = true
+		next.ValueLog.ForcePointers = false
+		next.ValueLog.PointerThreshold = 0
+		next.ValueLog.AllowOuterLeafZSTD = true
+		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
+		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
 		if targetBlockBytes > 0 {
-			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
 	case RowStoreCompressionOuterLeafDictZSTD:
-		opts.ValueLog.CompressionGoal = CompressionGoalAuto
-		opts.IndexOuterLeavesInValueLog = true
-		opts.ValueLog.ForcePointers = false
-		opts.ValueLog.PointerThreshold = 0
-		opts.ValueLog.AllowOuterLeafZSTD = true
-		opts.ValueLog.Compression = backenddb.ValueLogCompressionDict
-		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.CompressionGoal = CompressionGoalAuto
+		next.IndexOuterLeavesInValueLog = true
+		next.ValueLog.ForcePointers = false
+		next.ValueLog.PointerThreshold = 0
+		next.ValueLog.AllowOuterLeafZSTD = true
+		next.ValueLog.Compression = backenddb.ValueLogCompressionDict
+		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
 		if targetBlockBytes > 0 {
-			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
 	case RowStoreCompressionMicroblockZSTD:
-		opts.ValueLog.CompressionGoal = CompressionGoalAuto
-		opts.ValueLog.ForcePointers = true
-		opts.ValueLog.PointerThreshold = 1
-		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
-		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.CompressionGoal = CompressionGoalAuto
+		next.ValueLog.ForcePointers = true
+		next.ValueLog.PointerThreshold = 1
+		next.ValueLog.Compression = backenddb.ValueLogCompressionBlock
+		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
 		if targetBlockBytes > 0 {
-			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
 	case RowStoreCompressionMicroblockDictZSTD:
-		opts.ValueLog.CompressionGoal = CompressionGoalAuto
-		opts.ValueLog.ForcePointers = true
-		opts.ValueLog.PointerThreshold = 1
-		opts.ValueLog.Compression = backenddb.ValueLogCompressionDict
-		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		next.ValueLog.CompressionGoal = CompressionGoalAuto
+		next.ValueLog.ForcePointers = true
+		next.ValueLog.PointerThreshold = 1
+		next.ValueLog.Compression = backenddb.ValueLogCompressionDict
+		next.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
 		if targetBlockBytes > 0 {
-			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
+			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
 	default:
 		if goal, ok := compresspolicy.ParseGoal(string(normalized)); ok {
@@ -150,5 +201,6 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		}
 		return fmt.Errorf("collections: unsupported row-store compression mode %q", mode)
 	}
+	*opts = next
 	return nil
 }

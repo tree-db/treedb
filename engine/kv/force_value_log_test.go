@@ -2,8 +2,8 @@ package kv
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
+	mrand "math/rand"
 	"testing"
 	"time"
 
@@ -164,6 +164,7 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 			ForcePointers:    true,
 			PointerThreshold: 1,
 			Compression:      ValueLogCompressionDict,
+			AutoPolicy:       ValueLogAutoSize,
 			DictTrain: TrainConfig{
 				TrainBytes:     64 << 10,
 				DictBytes:      8 << 10,
@@ -197,14 +198,21 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 		}
 	})
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
+	// Use a corpus with distinct shared templates so a trained dictionary beats
+	// non-dict ZSTD by >10% (the default balanced policy's admission margin) on
+	// the disjoint holdout even after charging retained dictionary storage.
+	vocab := make([][]byte, 64)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`{"evt":"%02x_auth_token_refresh_handler","svc":"%02x_gateway_edge_proxy","ns":"%02x_prod_us_west_az","err":"none_%02x"},`,
+			i, (i*7+3)%64, (i*13+5)%64, (i*11+1)%64,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(7))
 
-	for i := 0; i < 128; i++ {
+	for i := 0; i < 4096; i++ {
 		key := []byte(fmt.Sprintf("k%06d", i))
-		val := make([]byte, valueSize)
-		copy(val, base)
-		binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
+		val := makeSharedVocabValueForDictTest(rng, vocab, i)
 		if err := db.Set(key, val); err != nil {
 			t.Fatalf("Set: %v", err)
 		}

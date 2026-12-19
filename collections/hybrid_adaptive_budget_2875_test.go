@@ -1,7 +1,10 @@
 package collections
 
 import (
+	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -195,19 +198,54 @@ func TestHybridAdaptiveCandidateBudgetTieFallbackDeterminism2875(t *testing.T) {
 }
 
 func TestHybridAdaptiveTextBudgetPreservesRequestedScanGuardrail2875(t *testing.T) {
-	fixture := openIndexInsertSearchInsertedTextV2Fixture2564(t, 20000, 16, 8)
-	defer func() { _ = fixture.db.Close() }()
+	db := openTextV2TestDB(t, t.TempDir(), false)
+	defer func() { _ = db.Close() }()
+	const indexName = "lexical"
+	manager := NewCollectionManager(db)
+	_, err := manager.CreateCollection(&CollectionMeta{
+		Name:    "docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		TextIndexes: []TextIndexDefinition{{
+			Name: indexName, Version: TextIndexVersionV2,
+			Fields: []TextIndexField{{Field: "body"}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := manager.OpenCollection("docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shorter fields score higher at the same term frequency. Give every
+	// successive posting block a better score so Block-Max cannot prune the
+	// fixture below the default candidate scan ceiling.
+	const rows = 10 * 1024
+	ids := make([][]byte, rows)
+	docs := make([][]byte, rows)
+	for i := range ids {
+		ids[i] = fmt.Appendf(nil, "doc-%05d", i)
+		body := "refund" + strings.Repeat(" x", (rows-i-1)/int(textV2PostingBlockMicroPostings))
+		docs[i] = fmt.Appendf(nil, `{"body":%q}`, body)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatal(err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	opts := HybridSearchOptions{
 		TopK:       10,
-		Text:       &HybridTextQuery{IndexName: hybridCloseoutTextIndexName2506, Query: "refund policy", CandidateLimit: 200},
+		Text:       &HybridTextQuery{IndexName: indexName, Query: "refund", CandidateLimit: 200},
 		ResultMode: HybridResultModeScoreOnly,
 	}
-	fixed, err := fixture.col.searchHybridWithCandidateBudgetPolicy(opts, hybridCandidateBudgetPolicyFixed)
+	fixed, err := col.searchHybridWithCandidateBudgetPolicy(opts, hybridCandidateBudgetPolicyFixed)
 	if err != nil {
 		t.Fatalf("fixed SearchHybrid: %v", err)
 	}
-	adaptive, err := fixture.col.SearchHybrid(opts)
+	adaptive, err := col.SearchHybrid(opts)
 	if err != nil {
 		t.Fatalf("adaptive SearchHybrid: %v", err)
 	}
@@ -221,6 +259,18 @@ func TestHybridAdaptiveTextBudgetPreservesRequestedScanGuardrail2875(t *testing.
 	}
 	if adaptive.Stats.TextCandidatesScored <= uint64(hybridTextCandidateDefaultScanCandidateLimit) {
 		t.Fatalf("adaptive stats=%+v want requested text scan guardrail to allow scoring past the default minimum", adaptive.Stats)
+	}
+
+	// With the reduced returned heap and the default scan ceiling, the text
+	// candidate source must exhaust its budget before completing this query.
+	capped := *opts.Text
+	capped.CandidateLimit = opts.TopK
+	capped.ScanCandidateLimit = hybridTextCandidateDefaultScanCandidateLimit
+	resp, err := col.SearchHybridTextCandidates(capped)
+	if !errors.Is(err, ErrTextIndexUnavailable) || resp.Stats.Truncated == 0 ||
+		resp.Stats.TextCandidatesScored != uint64(hybridTextCandidateDefaultScanCandidateLimit) {
+		t.Fatalf("explicit default scan ceiling should fail closed after scoring %d candidates, got %v with stats %+v",
+			hybridTextCandidateDefaultScanCandidateLimit, err, resp.Stats)
 	}
 }
 

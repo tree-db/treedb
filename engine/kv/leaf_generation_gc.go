@@ -35,6 +35,10 @@ type LeafGenerationGCStats struct {
 // In cached mode, this checkpoints before collecting and refreshes the cached
 // root authority after backend maintenance, including a dry run.
 func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions) (LeafGenerationGCStats, error) {
+	return db.leafGenerationGC(ctx, opts, false)
+}
+
+func (db *DB) leafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions, background bool) (LeafGenerationGCStats, error) {
 	var out LeafGenerationGCStats
 	if err := db.ensureOpen(); err != nil {
 		return out, err
@@ -42,18 +46,31 @@ func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions
 	if db.backend == nil {
 		return out, ErrClosed
 	}
-	_, finishMaintenance := db.beginFullScanMaintenance("leaf-gc")
+	waitCtx := context.Background()
+	if background {
+		waitCtx = ctx
+	}
+	_, finishMaintenance, err := db.beginFullScanMaintenanceContext(waitCtx, "leaf-gc")
+	if err != nil {
+		return out, err
+	}
 	success := false
 	defer func() { finishMaintenance(success) }()
 
 	if db.cached != nil {
-		if err := db.Checkpoint(); err != nil {
+		if background {
+			// The residual sweep must not enqueue unrelated index work.
+			err = db.checkpointContextNoAutoVacuum(ctx)
+		} else {
+			err = db.Checkpoint()
+		}
+		if err != nil {
 			return out, err
 		}
 	}
 
 	var stats treedbdb.LeafGenerationGCStats
-	err := db.runCachedBackendMaintenance(func() error {
+	err = db.runCachedBackendMaintenance(func() error {
 		if db.cached != nil {
 			protectedRootIDs, protectedSystemRootIDs := db.cached.ProtectedLeafGenerationRootIDPair()
 			opts.ProtectedRootIDs = mergeCompactStorageProtectedRootIDs(opts.ProtectedRootIDs, protectedRootIDs)

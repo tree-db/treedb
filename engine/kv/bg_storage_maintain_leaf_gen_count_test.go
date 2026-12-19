@@ -502,3 +502,136 @@ func TestBgStorageMaintain_LeafBackoffAfterNewCommitsSettle(t *testing.T) {
 		})
 	}
 }
+
+func TestBgStorageMaintain_SettleWholeLeafDebtOnce(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	opts := OptionsForEmbedded(ProfileCommandWALRelaxed, t.TempDir())
+	opts.IndexOuterLeavesInValueLog = true
+	opts.KeepRecent = 1
+	opts.WALMaxSegmentBytes = 32 << 10
+	opts.ValueLog.Generational.Policy = ValueLogGenerationHotWarmCold
+	opts.FlushApplyConcurrency = 1
+	opts.JournalLanes = 1
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.BackgroundStorageCompactionInterval = time.Hour
+	opts.DisableBackgroundPrune = true
+	opts.ValueLog.Generational.LeafSegmentTargetBytes = 32 << 10
+	db, err := openBackendWithCachedServices(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	// Rotate real leaf generations. Only the scheduling inputs are scripted.
+	// GC must prove liveness against real roots.
+	for round := 0; round < 10; round++ {
+		b := db.backend.NewBatch()
+		for i := 0; i < 800; i++ {
+			v := make([]byte, 200)
+			for j := range v {
+				v[j] = byte((i*17 + j*31 + round) ^ (i >> 2))
+			}
+			if err := b.Set([]byte(fmt.Sprintf("key-%04d", i)), v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.backend.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eligible := func() int {
+		t.Helper()
+		stats, err := db.LeafGenerationGC(ctx, LeafGenerationGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats.GenerationsEligible
+	}
+	if eligible() == 0 {
+		t.Fatal("fixture produced no eligible generations")
+	}
+	filesBefore := len(listLeafVlogSegmentInfos(t, opts.Dir))
+
+	w := &db.bgStorageMaintain
+	now := time.Unix(1_700_000_000, 0)
+	// Windows #544 had eight whole generations and one mixed generation
+	// below both the normal count and byte/ratio triggers.
+	usage := []CompactStorageUsage{
+		{Name: "index", Bytes: 1572864},
+		{Name: "value_vlog", Bytes: 1293899},
+		{Name: "leaf_vlog", Bytes: 725115},
+	}
+	residual := CompactStorageDebt{LeafGCGenerations: 8, LeafGCBytes: 674364, LeafPackGenerations: 1, LeafPackBytes: 3133}
+	plans, compacts := 0, 0
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		plans++
+		debt := residual
+		if plans == 1 {
+			debt.LeafPackGenerations = 16
+		}
+		return CompactStorageStats{Before: usage, RemainingDebt: debt}, nil
+	}
+	w.compactCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+		compacts++
+		return CompactStorageStats{
+			After: usage, RemainingDebt: residual,
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{GenerationsDeleted: 1, GenerationsRetiring: 8},
+		}, nil
+	}
+	w.stateMu.Unlock()
+	run := func(elapsed time.Duration, want bool) {
+		t.Helper()
+		now = now.Add(elapsed)
+		didWork, err := w.runOnceMode(ctx, db, true)
+		if err != nil || didWork != want || compacts != 1 {
+			t.Fatalf("plans=%d compactions=%d work=%v want %v, err=%v", plans, compacts, didWork, want, err)
+		}
+	}
+	run(0, true)
+	run(time.Second, false)
+	run(time.Second, false)
+	if plans != 2 || w.lastBand.Load() != int32(bgStorageBandConverged) {
+		t.Fatalf("expected quiet Band 0 latch, plans=%d band=%d", plans, w.lastBand.Load())
+	}
+	// A foreground write without a published commit resets the quiet period.
+	w.foregroundWriteBytes.Add(1)
+	run(defaultBgCompactWriteQuietWindow, false)
+	run(defaultBgCompactWriteQuietWindow-time.Millisecond, false)
+	run(time.Millisecond, true)
+	if n := eligible(); n != 0 {
+		t.Fatalf("still eligible after settle: %d", n)
+	}
+	if files := len(listLeafVlogSegmentInfos(t, opts.Dir)); files >= filesBefore {
+		t.Fatalf("whole leaf files did not shrink: before=%d after=%d", filesBefore, files)
+	}
+	if v, err := db.backend.Get([]byte("key-0000")); err != nil || len(v) != 200 || v[0] != 9 {
+		t.Fatalf("latest value after sweep: %x, err=%v", v, err)
+	}
+	// A stale estimate still reports residual debt. Even changing the
+	// estimate and invalidating the latch must not earn another sweep.
+	gcRuns := db.maintenance.leafGCRuns.Load()
+	run(time.Minute, false)
+	run(time.Minute, false)
+	if plans != 4 {
+		t.Fatalf("expected one fresh plan then a clean latch, plans=%d", plans)
+	}
+	residual.LeafGCGenerations--
+	if err := db.backend.Set([]byte("new"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	run(time.Minute, false)
+	run(time.Minute, false)
+	if plans != 5 || db.maintenance.leafGCRuns.Load() != gcRuns {
+		t.Fatalf("repeated sweep after a new commit: plans=%d GC runs=%d want %d", plans, db.maintenance.leafGCRuns.Load(), gcRuns)
+	}
+}

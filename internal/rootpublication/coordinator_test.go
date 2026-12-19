@@ -876,6 +876,287 @@ func TestExactHardByteBoundaryAcknowledgesWithoutWaiting(t *testing.T) {
 	}
 }
 
+func TestPendingIndexGrowthForcesGroupedPublication(t *testing.T) {
+	const base, allowance = 200, 32
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	published := make(chan *PreparedRootCandidate, 1)
+	release := make(chan struct{})
+	c, err := New(Options{
+		Clock:                    NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages: base,
+		MaxPendingPageGrowth:     allowance,
+		Publisher: PublisherFunc(func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+			published <- candidate
+			select {
+			case <-release:
+				// Sealing materialized additional index metadata.
+				return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 245}
+			case <-ctx.Done():
+				return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+	makeCandidate := func(seq, pages uint64) *PreparedRootCandidate {
+		t.Helper()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier:   NewFrontier(seq, seq, seq, seq, seq),
+			TotalPages: pages,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return candidate
+	}
+	for i, pages := range []uint64{base, base + allowance} {
+		if err := c.Enqueue(ctx, makeCandidate(uint64(i)+1, pages)); err != nil {
+			t.Fatalf("enqueue within growth allowance: %v", err)
+		}
+	}
+	if stats := c.Stats(); stats.PublishCalls != 0 || stats.PendingCommits != 2 {
+		t.Fatalf("writes within the allowance did not batch: %+v", stats)
+	}
+
+	done := make(chan error, 1)
+	crossing := makeCandidate(3, base+allowance+1)
+	go func() { done <- c.Enqueue(ctx, crossing) }()
+	call := waitForCall(t, published)
+	if call.Frontier().CommitSeq() != 3 {
+		t.Fatalf("published sequence = %d, want 3", call.Frontier().CommitSeq())
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("growth acknowledged before durable progress: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WaitThrough(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	// This write is inside the budget only if it is measured from the
+	// completed seal's high-water mark, including its extra metadata.
+	if err := c.Enqueue(ctx, makeCandidate(4, 245+allowance)); err != nil {
+		t.Fatalf("growth after the new seal: %v", err)
+	}
+	if stats := c.Stats(); stats.LastGroupSize != 3 || stats.PendingCommits != 1 || stats.AdmissionWaits != 1 {
+		t.Fatalf("durable growth admission stats: %+v", stats)
+	}
+}
+
+func TestPendingIndexGrowthAccountsForBothRecoveryRoots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c, err := New(Options{
+		Clock:                           NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages:        240,
+		InitialOldestRecoveryTotalPages: 180,
+		MaxPendingPageGrowth:            48,
+		Publisher: PublisherFunc(func(_ context.Context, candidate *PreparedRootCandidate) PublishResult {
+			if candidate.Frontier().CommitSeq() == 2 {
+				return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 255, OldestRecoveryTotalPages: 240}
+			}
+			return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: candidate.TotalPages(), OldestRecoveryTotalPages: 255}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+	enqueue := func(seq, pages uint64) {
+		t.Helper()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier: NewFrontier(seq, seq, seq, seq, seq), TotalPages: pages,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Enqueue(ctx, candidate); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	enqueue(1, 240)
+	if stats := c.Stats(); stats.PendingCommits != 1 || stats.PublishCalls != 0 {
+		t.Fatalf("existing index pages triggered growth admission: %+v", stats)
+	}
+	enqueue(2, 241)
+	if err := c.WaitThrough(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if stats := c.Stats(); stats.DurableCommitSeq != 2 || stats.AdmissionWaits != 1 {
+		t.Fatalf("append exceeded allowance across both retained roots: %+v", stats)
+	}
+
+	enqueue(3, 255)
+	enqueue(4, 288)
+	if stats := c.Stats(); stats.PendingCommits != 2 || stats.PublishCalls != 1 {
+		t.Fatalf("growth inside the advanced boundary failed to batch: %+v", stats)
+	}
+	enqueue(5, 289)
+	if err := c.WaitThrough(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if stats := c.Stats(); stats.DurableCommitSeq != 5 || stats.AdmissionWaits != 2 || stats.LastGroupSize != 3 {
+		t.Fatalf("append should force a second grouped publication: %+v", stats)
+	}
+}
+
+func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	published := make(chan *PreparedRootCandidate, 2)
+	releaseFirst := make(chan struct{})
+	c, err := New(Options{
+		Clock:                    NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages: 200,
+		SoftPendingPageGrowth:    16,
+		MaxPendingPageGrowth:     40,
+		Publisher: PublisherFunc(func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+			published <- candidate
+			if candidate.Frontier().CommitSeq() == 1 {
+				select {
+				case <-releaseFirst:
+					return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 200}
+				case <-ctx.Done():
+					return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+				}
+			}
+			return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 248}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+
+	enqueue := func(seq, pages uint64) *BuilderHandoffReceipt {
+		t.Helper()
+		builder, err := c.AcquireBuilder(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer builder.Release()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier: NewFrontier(seq, seq, seq, seq, seq), TotalPages: pages,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := c.EnqueueBuilt(candidate, builder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return receipt
+	}
+
+	enqueue(1, 228)
+	waitForCall(t, published)
+	firstSuccessor := enqueue(2, 241)
+	if _, _, hard := firstSuccessor.AdmissionSnapshot(); !hard {
+		t.Fatal("expected hard acknowledgement for the total pending growth")
+	}
+	// The captured prefix accounts for most of the growth. Let another
+	// builder start while the still-uncaptured tail is below its allowance.
+	overLimit := enqueue(3, 246)
+	if _, _, hard := overLimit.AdmissionSnapshot(); !hard {
+		t.Fatal("expected hard admission for the in-flight growth")
+	}
+
+	blocked, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	builder, err := c.AcquireBuilder(blocked)
+	if builder != nil {
+		builder.Release()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("new builder admitted before outstanding growth was sealed: %v", err)
+	}
+
+	close(releaseFirst)
+	if err := c.WaitForAdmission(ctx, overLimit); err != nil {
+		t.Fatal(err)
+	}
+	builder, err = c.AcquireBuilder(ctx)
+	if err != nil {
+		t.Fatalf("builder blocked after durable progress: %v", err)
+	}
+	builder.Release()
+}
+
+func TestSoftPendingIndexGrowthLetsWritesOverlapPublication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	published := make(chan *PreparedRootCandidate, 1)
+	release := make(chan struct{})
+	c, err := New(Options{
+		Clock:                    NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages: 300,
+		InitialDurableLivePages:  256,
+		SoftPendingPageGrowth:    16,
+		MaxPendingPageGrowth:     128,
+		Publisher: PublisherFunc(func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+			select {
+			case published <- candidate:
+			case <-ctx.Done():
+			}
+			select {
+			case <-release:
+				return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: candidate.TotalPages(), DurableLivePages: 256}
+			case <-ctx.Done():
+				return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+	enqueue := func(seq, pages uint64) {
+		t.Helper()
+		token, err := c.AcquireBuilder(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer token.Release()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier: NewFrontier(seq, seq, seq, seq, seq), TotalPages: pages,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := c.EnqueueBuilt(candidate, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WaitForAdmission(ctx, receipt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enqueue(1, 332)
+	if stats := c.Stats(); stats.WakeReason != WakeNone || stats.PublishCalls != 0 {
+		t.Fatalf("write within the scaled growth budget did not batch: %+v", stats)
+	}
+	enqueue(2, 333)
+	if call := waitForCall(t, published); call.Frontier().CommitSeq() != 2 {
+		t.Fatalf("publication captured sequence %d, want 2", call.Frontier().CommitSeq())
+	}
+	enqueue(3, 350)
+	if stats := c.Stats(); stats.AdmissionWaits != 0 || stats.SoftIndexGrowthPublishes != 1 || stats.PendingCommits != 3 {
+		t.Fatalf("new writes did not overlap the pending seal: %+v", stats)
+	}
+	close(release)
+	if err := c.WaitThrough(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExactHardCommitBoundaryAcknowledgesThenNextCommitWaits(t *testing.T) {
 	clock := NewFakeClock(time.Unix(275, 0))
 	entered := make(chan struct{}, 1)

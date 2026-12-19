@@ -471,7 +471,15 @@ type PublishResult struct {
 	Outcome                    PublishOutcome
 	DurableCommitSeq           uint64
 	OldestRecoverableCommitSeq uint64
-	Err                        error
+	// DurableTotalPages reports the sealed physical root high-water mark.
+	// If omitted, the coordinator uses the candidate high-water mark.
+	DurableTotalPages uint64
+	// DurableLivePages excludes free and retired pages from the same root.
+	DurableLivePages uint64
+	// OldestRecoveryTotalPages is the exact high-water mark of the
+	// oldest remaining recovery root when that mark is available.
+	OldestRecoveryTotalPages uint64
+	Err                      error
 }
 
 // Publisher performs synchronous stable I/O. The coordinator always invokes
@@ -499,13 +507,14 @@ func (f PublisherFunc) Publish(ctx context.Context, c *PreparedRootCandidate) Pu
 type WakeReason string
 
 const (
-	WakeNone          WakeReason = "none"
-	WakeTimer         WakeReason = "timer"
-	WakeWaiter        WakeReason = "durability_waiter"
-	WakeSoftBytes     WakeReason = "soft_bytes"
-	WakeHardAdmission WakeReason = "hard_admission"
-	WakeRetry         WakeReason = "retry"
-	WakeDrain         WakeReason = "drain"
+	WakeNone            WakeReason = "none"
+	WakeTimer           WakeReason = "timer"
+	WakeWaiter          WakeReason = "durability_waiter"
+	WakeSoftBytes       WakeReason = "soft_bytes"
+	WakeSoftIndexGrowth WakeReason = "soft_index_growth"
+	WakeHardAdmission   WakeReason = "hard_admission"
+	WakeRetry           WakeReason = "retry"
+	WakeDrain           WakeReason = "drain"
 )
 
 type Stats struct {
@@ -530,6 +539,7 @@ type Stats struct {
 	TimerPublishes             uint64
 	WaiterPublishes            uint64
 	SoftBytesPublishes         uint64
+	SoftIndexGrowthPublishes   uint64
 	HardAdmissionPublishes     uint64
 	RetryPublishes             uint64
 	DrainPublishes             uint64

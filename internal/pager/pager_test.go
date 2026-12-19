@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func TestPagerLifecycle(t *testing.T) {
@@ -421,6 +422,44 @@ func TestPagerAsyncPreGrow_DefaultChunkEnabled(t *testing.T) {
 	}
 
 	t.Fatalf("async pre-grow did not reach capacity=%d within timeout; got=%d", wantCapacity, p.currentCapacityBytes())
+}
+
+func TestPagerDisablePreGrowKeepsRequiredGrowth(t *testing.T) {
+	chunkSize := int64(256 << 10)
+	if gran := mmapOffsetGranularity(); gran > 0 && chunkSize%gran != 0 {
+		chunkSize = ((chunkSize + gran - 1) / gran) * gran
+	}
+	p, err := OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), chunkSize, OpenOptions{DisablePreGrow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.growWake != nil {
+		t.Fatal("speculative growth worker started")
+	}
+
+	pagesPerChunk := uint64(chunkSize / page.PageSize)
+	work := &iterator.OrdinalScanWork{RecordLimit: 256, ByteLimit: 1 << 20}
+	growth, ready, err := NewGrowthForPager(p, pagesPerChunk-1, work)
+	if !ready || err != nil {
+		t.Fatalf("prepare growth: ready=%t err=%v", ready, err)
+	}
+	if done, err := growth.Step(p, work); !done || err != nil {
+		t.Fatalf("install growth: done=%t err=%v", done, err)
+	}
+	if got := p.currentCapacityBytes(); got != chunkSize {
+		t.Fatalf("capacity after sliced growth = %d, want %d", got, chunkSize)
+	}
+
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.currentCapacityBytes(); got != 2*chunkSize {
+		t.Fatalf("capacity after allocating into next chunk = %d, want %d", got, 2*chunkSize)
+	}
+	if got := p.PageCount(); got != pagesPerChunk+1 {
+		t.Fatalf("logical page count = %d, want %d", got, pagesPerChunk+1)
+	}
 }
 
 func findCollidingRoutePageIDs(targetSet uint64, count int) []uint64 {

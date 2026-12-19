@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"unsafe"
@@ -340,6 +341,14 @@ func newRootPublicationRuntimeV1(db *DB, idx *indexGen, durable durableRootRunti
 	return newRootPublicationRuntimeModeV1(db, idx, durable, visible, false)
 }
 
+// durableIndexLivePagesV1 estimates the occupied footprint from the sealed
+// allocator counts, including authority metadata. Free and retired pages do
+// not increase the size allowance for a new batch.
+func durableIndexLivePagesV1(record rootpublication.DurableRootRecordV1) uint64 {
+	occupied := record.TotalPages - min(record.TotalPages, record.FreelistFreeCount)
+	return occupied - min(occupied, record.FreelistRetiredCount)
+}
+
 func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootRuntimeV1, visible page.MetaPageBody, startup bool) (*rootPublicationRuntimeV1, error) {
 	if idx != nil && idx.primary != nil && idx.primary.CapsuleFormatV6() {
 		idx.zipper.SetPrimaryConstructorV6(rootpublication.NewPrimaryConstructionTransactionV6)
@@ -361,6 +370,16 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 	if err = metadata.AddPending(metadataCharge); err != nil {
 		return nil, errors.Join(err, baseResources.ReleaseWithError())
 	}
+	// Windows retains the physical index file high-water mark. In leaf-log
+	// mode, keep index growth proportional to the retained branch pages while
+	// older roots still fence reuse. Start a grouped seal early enough to
+	// overlap future writes, with a larger limit for in-flight build-ahead.
+	var softPendingPageGrowth, maxPendingPageGrowth uint64
+	if runtime.GOOS == "windows" && idx.primary == nil && db.indexOuterLeavesInValueLog &&
+		db.commandWAL && db.durability == DurabilityWALOnRelaxed {
+		softPendingPageGrowth = 16
+		maxPendingPageGrowth = 48
+	}
 	runtime := &rootPublicationRuntimeV1{
 		db: db, idx: idx, lineage: rootPublicationLineageIDV1(db, idx, durable),
 		visibleResources: baseResources, metadataCharge: metadataCharge, metadata: metadata,
@@ -373,16 +392,21 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 		return nil, errors.Join(err, runtime.release())
 	}
 	coordinator, err := rootpublication.New(rootpublication.Options{
-		Publisher:                  runtime,
-		Clock:                      db.rootPublicationClock,
-		StartupSynchronous:         startup,
-		FixedPublishDelay:          db.rootPublicationFixedDelay,
-		InitialDurableFrontier:     rootPublicationFrontierV1(visible),
-		OldestRecoverableCommitSeq: oldest,
-		DurableRootLineage:         runtime.lineage,
-		DurableRootSequence:        durable.record.CommitSeq,
-		AcceptedPrefixOwner:        db.acceptedPrefix.Load(),
-		MetadataOwner:              metadata,
+		Publisher:                       runtime,
+		Clock:                           db.rootPublicationClock,
+		StartupSynchronous:              startup,
+		FixedPublishDelay:               db.rootPublicationFixedDelay,
+		InitialDurableFrontier:          rootPublicationFrontierV1(visible),
+		InitialDurableTotalPages:        durable.record.TotalPages,
+		InitialDurableLivePages:         durableIndexLivePagesV1(durable.record),
+		InitialOldestRecoveryTotalPages: oldestRecoveryIndexPagesV1(durable, oldest),
+		MaxPendingPageGrowth:            maxPendingPageGrowth,
+		SoftPendingPageGrowth:           softPendingPageGrowth,
+		OldestRecoverableCommitSeq:      oldest,
+		DurableRootLineage:              runtime.lineage,
+		DurableRootSequence:             durable.record.CommitSeq,
+		AcceptedPrefixOwner:             db.acceptedPrefix.Load(),
+		MetadataOwner:                   metadata,
 	})
 	if err != nil {
 		return nil, errors.Join(err, runtime.release())
@@ -2221,6 +2245,14 @@ func (runtime *rootPublicationRuntimeV1) Publish(ctx context.Context, candidate 
 		}
 		return rootpublication.PublishResult{Outcome: rootpublication.PublishRetryableFailure, Err: err}
 	}
+	sealedTotalPages := seal.record.TotalPages
+	sealedLivePages := durableIndexLivePagesV1(seal.record)
+	// An ordinary seal replaces the opposite slot. The previous selected
+	// record remains recoverable and continues to limit reuse.
+	var oldestRecoveryTotalPages uint64
+	if seal.primary == nil {
+		oldestRecoveryTotalPages = seal.base.slotRecord[1-seal.target].TotalPages
+	}
 	oldest, err := runtime.commitPublishedSeal(seal)
 	if err != nil {
 		runtime.failAmbiguousSeal(seal, err)
@@ -2230,7 +2262,22 @@ func (runtime *rootPublicationRuntimeV1) Publish(ctx context.Context, candidate 
 	return rootpublication.PublishResult{
 		Outcome: rootpublication.PublishSucceeded, DurableCommitSeq: seal.latestSequence,
 		OldestRecoverableCommitSeq: oldest,
+		DurableTotalPages:          sealedTotalPages,
+		DurableLivePages:           sealedLivePages,
+		OldestRecoveryTotalPages:   oldestRecoveryTotalPages,
 	}
+}
+
+func oldestRecoveryIndexPagesV1(durable durableRootRuntimeV1, oldest uint64) uint64 {
+	if durable.primary != nil {
+		return 0
+	}
+	for i, seq := range durable.slotCommit {
+		if seq == oldest && durable.slotRecord[i].CommitSeq == seq {
+			return durable.slotRecord[i].TotalPages
+		}
+	}
+	return 0
 }
 
 func (runtime *rootPublicationRuntimeV1) commitPublishedSeal(seal *rootPublicationSealV1) (uint64, error) {

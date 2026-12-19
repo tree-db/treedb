@@ -62,7 +62,25 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 			c.mu.Unlock()
 			return nil, err
 		}
-		if !c.preparing {
+		// At an idle builder boundary, let an early index-growth request
+		// capture its prefix before a new write extends it again. Once
+		// preparation finishes, new builders can overlap the durable I/O.
+		growthPreparePending := false
+		if c.wakeReason == WakeSoftIndexGrowth && c.activeBuilders == 0 &&
+			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 {
+			_, growthPreparePending = c.publisher.(PublisherPreparer)
+		}
+		// Keep a bounded successor batch available during I/O. The active
+		// seal already owns part of the pending growth. Hold new builders
+		// only when the uncaptured tail also exceeds its own allowance.
+		awaitGrowthSeal := false
+		if active := c.activeAttempt.candidate; active != nil &&
+			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
+			pages := c.pending[len(c.pending)-1].candidate.totalPages
+			awaitGrowthSeal = pages > active.totalPages &&
+				pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+		}
+		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()

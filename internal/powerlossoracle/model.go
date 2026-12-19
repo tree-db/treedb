@@ -1454,7 +1454,7 @@ func capturePathSnapshot(path string) (fs.FileInfo, []byte, rootpublication.Stab
 }
 
 func capturePathSnapshotWithIdentity(path string, identityFromFile func(*os.File) (rootpublication.StableIdentity, error)) (fs.FileInfo, []byte, rootpublication.StableIdentity, error) {
-	file, err := os.Open(path)
+	file, err := openSnapshotPath(path)
 	if err != nil {
 		return nil, nil, rootpublication.StableIdentity{}, err
 	}

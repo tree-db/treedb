@@ -11,6 +11,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "a"))
 import contract as c
 import controls
+import lineage
 
 SLOTS = ("cluster-engine", "bench-engine", "bench-guardrails", "mcp-engine")
 
@@ -57,11 +58,15 @@ def dispatch(repo, workflow, inputs):
     return run_id
 
 
-def freeze(request):
+def freeze(request, *, initial=True):
     api = c.GitHub()
     for key, sha in {"engine": request["engine_sha"], **request["consumer_shas"]}.items():
-        live = api.json(f"/repos/{c.REPOS[key]}/commits/main")
-        c.require(live["sha"] == sha, f"{key} main moved")
+        def read(path):
+            return api.json(f"/repos/{c.REPOS[key]}/{path}")
+        if initial and key != "engine":
+            c.require(read("commits/main")["sha"] == sha, f"{key} main moved")
+        else:
+            lineage.check(read, sha, controls=key == "engine")
 
 
 def observe(rule, request, slot, run_id):
@@ -121,7 +126,7 @@ def main():
     for slot in pending:
         report["slots"][slot]["error"] = "wait expired, resume this run ID"
     c.write(report, out / "decision.json")
-    freeze(request)
+    freeze(request, initial=False)
     if os.getenv("APPROVAL"):
         row = report["slots"]["mcp-engine"]
         c.require(row["state"] == "hold", "approval requires a verified engine and unrelated failure")

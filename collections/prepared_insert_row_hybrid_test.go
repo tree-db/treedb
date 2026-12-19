@@ -11,6 +11,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -1539,5 +1540,72 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 			}
 			verify(reopenedCol, "after_reopen")
 		})
+	}
+}
+
+func TestPreparedCollectionWALReserveIncludesCompressionWorkspace(t *testing.T) {
+	const n = 64
+	entries := make([]noIndexBatchEntry, n)
+	var inputBytes int64
+	payloadSize := uint64(10 + len("col"))
+	pad := bytes.Repeat([]byte("a"), 1024)
+	for i := range entries {
+		id := []byte(fmt.Sprintf("id-%04d", i))
+		entries[i] = noIndexBatchEntry{id: id, document: pad}
+		inputBytes += int64(len(id) + len(pad))
+		payloadSize += uint64(8 + len(id) + len(pad))
+	}
+	wantWS := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(entries), payloadSize)
+	if wantWS == 0 {
+		t.Fatal("expected non-zero compression workspace for 64 KiB batch")
+	}
+	relaxed := preparedCollectionWALReserveBytes("col", entries, inputBytes, backenddb.DurabilityWALOnRelaxed)
+	durable := preparedCollectionWALReserveBytes("col", entries, inputBytes, backenddb.DurabilityDurable)
+	if durable != relaxed+int64(wantWS) {
+		t.Fatalf("durable reserve=%d want relaxed(%d)+ws(%d)=%d", durable, relaxed, wantWS, relaxed+int64(wantWS))
+	}
+	// When maxOwnedBytes can fit relaxed payload reserve but not durable payload+workspace,
+	// speculative WAL encoding must be skipped (durable >= maxOwnedBytes/2).
+	tightBudget := relaxed*2 + int64(wantWS)
+	if relaxed >= tightBudget/2 {
+		t.Fatalf("expected relaxed(%d) < tightBudget/2(%d)", relaxed, tightBudget/2)
+	}
+	if durable < tightBudget/2 {
+		t.Fatalf("expected durable(%d) >= tightBudget/2(%d) to skip speculative WAL encoding", durable, tightBudget/2)
+	}
+}
+
+func TestEncodeCollectionInsertBatchWALWithStats_RecordsDecision(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		CommandWAL: true,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	docs := make([]commitlog.CollectionDocument, 64)
+	pad := bytes.Repeat([]byte("compressible-prepared-wal-"), 64)
+	for i := range docs {
+		docs[i] = commitlog.CollectionDocument{
+			ID:       []byte(fmt.Sprintf("p-%04d", i)),
+			Document: pad,
+		}
+	}
+	payload, err := encodeCollectionInsertBatchWALWithStats(nil, d, "prebuilt_col", docs, d.DurabilityMode())
+	if err != nil {
+		t.Fatalf("encodeCollectionInsertBatchWALWithStats: %v", err)
+	}
+	if len(payload) == 0 {
+		t.Fatal("expected non-empty encoded payload")
+	}
+	snap := d.CommandWALDecisionStats()
+	if snap.Total != 1 || snap.RequestedAuto != 1 {
+		t.Fatalf("expected 1 recorded auto decision, got %+v", snap)
+	}
+	if snap.WinnerRaw+snap.WinnerMinLZ+snap.WinnerZSTD+snap.WinnerBSONMinLZ+snap.WinnerBSONZSTD != 1 {
+		t.Fatalf("expected 1 winner recorded, got %+v", snap)
 	}
 }

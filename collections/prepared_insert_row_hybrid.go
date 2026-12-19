@@ -947,7 +947,8 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		if walReserveBytes >= maxOwnedBytes/2 {
 			return nil
 		}
-		walDurability := c.db.DurabilityMode()
+		walDB := c.db
+		walDurability := walDB.DurabilityMode()
 		walName := meta.Name
 		ch := make(chan prepHybridWALResult, 1)
 		go func() {
@@ -956,7 +957,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 			var payload []byte
 			var encodeErr error
 			if walDurability == backenddb.DurabilityDurable {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
+				payload, encodeErr = encodeCollectionInsertBatchWALWithStats(lease.buf[:0], walDB, walName, docs, walDurability)
 			} else {
 				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 			}
@@ -1205,7 +1206,8 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 		if walReserveBytes >= maxOwnedBytes/2 {
 			return nil
 		}
-		walDurability := c.db.DurabilityMode()
+		walDB := c.db
+		walDurability := walDB.DurabilityMode()
 		walName := meta.Name
 		ch := make(chan prepRowWALResult, 1)
 		go func() {
@@ -1214,7 +1216,7 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 			var payload []byte
 			var encodeErr error
 			if walDurability == backenddb.DurabilityDurable {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
+				payload, encodeErr = encodeCollectionInsertBatchWALWithStats(lease.buf[:0], walDB, walName, docs, walDurability)
 			} else {
 				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 			}

@@ -2458,8 +2458,9 @@ func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
 		defer releaseHeld()
 
 		// First writer enters peer wait; a stalled peer intent never completes.
-		// Under fast 100us EWMA, the leader caps wait at 500us (well below legacy 3.5ms).
-		began := time.Now()
+		// Measure the leader's peer wait separately from physical WAL sync
+		// and publication. The deadline below still covers the entire write.
+		before := group.peerWaitNsTotal.Load()
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- db.SetSync([]byte("ewma-cap-0"), []byte("v0"))
@@ -2472,13 +2473,10 @@ func TestPublicCommandWALGroupCommitEWMAAdaptiveWindow(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("SetSync timed out")
 		}
-		elapsed := time.Since(began)
+		elapsed := time.Duration(group.peerWaitNsTotal.Load() - before)
 		releaseHeld()
-		if elapsed > 200*time.Millisecond {
-			t.Fatalf("stalled peer wait took %v under 100us EWMA", elapsed)
-		}
-		if group.peerWaitNsTotal.Load() == 0 {
-			t.Fatalf("expected peerWaitNsTotal > 0 during announced peer wait")
+		if elapsed <= 0 || elapsed > 200*time.Millisecond {
+			t.Fatalf("stalled peer wait took %v under 100us EWMA, want (0, 200ms]", elapsed)
 		}
 	})
 

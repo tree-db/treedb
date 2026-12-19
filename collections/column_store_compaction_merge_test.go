@@ -1791,6 +1791,50 @@ func TestColumnStoreCompactInsertOnlyMerge_ParallelCancelErrorAndBudget(t *testi
 		return d, col, flattenColumnPhysicalEvents1950(batches), ids, closeFn
 	}
 
+	t.Run("WindowScratchOwnership", func(t *testing.T) {
+		_, col, _, _, closeFn := makeFixture(t)
+		defer closeFn()
+		ctx := context.Background()
+		state, closeState := loadTypedCompactionStateForTest(t, col, ctx)
+		defer closeState()
+		scan, err := col.prepareInsertOnlyMergeWaveScanContext(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gens := make([]uint64, 0, len(scan.presentGens))
+		for gen := range scan.presentGens {
+			gens = append(gens, gen)
+		}
+		if len(gens) < 2 {
+			t.Fatalf("need two windows, got %d generations", len(gens))
+		}
+		sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
+
+		// Exercise both exits after the physical read without relying on
+		// sync.Pool handing the same buffer to a particular sibling worker.
+		var ws insertOnlyMergeWindowWorkerScratch
+		for i, gen := range gens[:2] {
+			if i == 1 {
+				scan.typedRefs = nil
+				scan.typedRefsLoaded = true
+			}
+			ws.bucket = newCompactSortBucket(state.cfg.Columns, scan.genRows[gen])
+			n, err := col.materializeInsertOnlyWindowIntoCompactBucket(ctx, state, scan, []uint64{gen}, ColumnAssetReadIntegrityVerify, &ws)
+			if n == 0 {
+				t.Fatalf("window %d did not read physical bytes, err=%v", i, err)
+			}
+			if i == 0 && (err != nil || ws.bucket.rows != scan.genRows[gen]) {
+				t.Fatalf("window %d rows=%d want %d, err=%v", i, ws.bucket.rows, scan.genRows[gen], err)
+			}
+			if i == 1 && (err == nil || !strings.Contains(err.Error(), "missing typed_column_part")) {
+				t.Fatalf("expected missing typed part after physical read, got %v", err)
+			}
+			if ws.rawScratch != nil {
+				t.Errorf("window %d retained pooled physical scratch after cache close", i)
+			}
+		}
+	})
+
 	t.Run("ContextCanceledMidWave", func(t *testing.T) {
 		d, col, live, ids, closeFn := makeFixture(t)
 		defer closeFn()

@@ -3052,6 +3052,19 @@ func compactStorageUsageExcluding(dir string, excludePaths map[string]struct{}) 
 }
 
 func compactStoragePathUsage(name, path string, excludePaths map[string]struct{}) (CompactStorageUsage, error) {
+	const maxRetryDelay = 200 * time.Millisecond
+	for delay := 25 * time.Millisecond; ; delay *= 2 {
+		usage, err := compactStoragePathUsageOnce(name, path, excludePaths)
+		if err == nil || delay > maxRetryDelay || (name != "leaf_vlog" && name != "value_vlog") ||
+			!valuelog.IsStableDeleteQuarantineOpenConflict(path, err) {
+			return usage, err
+		}
+		// Start a fresh observation to count every file still on disk.
+		time.Sleep(delay)
+	}
+}
+
+func compactStoragePathUsageOnce(name, path string, excludePaths map[string]struct{}) (CompactStorageUsage, error) {
 	usage := CompactStorageUsage{Name: name, Path: path}
 	info, err := os.Stat(path)
 	if err != nil {

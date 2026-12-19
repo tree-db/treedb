@@ -932,7 +932,7 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 		t.Fatalf("col2.InsertBatch: %v", err)
 	}
 	lastWrite := ctrl.lastWriteUnixNano.Load()
-	if !ctrl.IsWriteActive(time.Unix(0, lastWrite)) {
+	if lastWrite <= 0 || !ctrl.IsWriteActive(time.Unix(0, lastWrite)) {
 		t.Fatal("expected col2.InsertBatch to mark col1's background compaction controller write-active")
 	}
 
@@ -945,6 +945,10 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 	for elapsed := time.Duration(0); elapsed < quiesce+60*time.Millisecond; elapsed += writeInterval {
 		ids, docs := tieredCompactMakeBatch(nextIdx, 2)
 		nextIdx += 2
+		// Ensure a new notification is distinguishable on coarse clocks.
+		ac3WaitUntil(t, 10*time.Second, "clock advance past the previous write", func() bool {
+			return time.Now().UnixNano() > lastWrite
+		})
 		res, err := col2.InsertBatchColumnarBuffered(ids, docs)
 		if err != nil {
 			t.Fatalf("col2.InsertBatchColumnarBuffered: %v", err)

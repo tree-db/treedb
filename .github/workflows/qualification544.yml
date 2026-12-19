@@ -1,275 +1,47 @@
-name: Windows storage certificate with cold grouping and index refill
+name: Linux short-suite comparison
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
 permissions:
   contents: read
 jobs:
-  stock-certificate:
-    runs-on: windows-latest
-    timeout-minutes: 45
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
-        arm: [surplus-refill, tail24, control]
-        include:
-          - arm: surplus-refill
-            sha: f13efbbadaef2046d55e80e017eb732897973e60
-          - arm: tail24
-            sha: be2df808f572aea8de9d9de170224c1a340c96b4
-          - arm: control
-            sha: c4507e7a8036c428022effb12c69cd564556b413
+        source: [e88b5ee189872b299ea22f8fc105374fbd8f998e]
     env:
-      EXACT_HEAD: ${{ matrix.sha }}
+      GOWORK: 'off'
       CGO_ENABLED: '0'
-      GOWORK: 'off'
-    defaults:
-      run:
-        shell: bash
+      GOMAXPROCS: '2'
+      SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.sha }}
+          repository: tree-db/treedb
+          ref: ${{ matrix.source }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.0'
           cache: false
-      - name: Verify clean engine revision
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test -z "$(git status --porcelain)"
-      - name: Verify index growth admission and compile stock certificate
-        run: |
-          set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run '^Test(BuilderWaitsForActiveSealOnlyWhenItCanRefillReserve|IndexRefillHintDoesNotRequestEarlyCapture|WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
-          go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget|OrdinaryIndexRefillPressure|OrdinaryIndexRefillReserve)$' ./engine/db
-          go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
-      - name: Check all original smoke budgets
-        working-directory: internal/compactioncert
-        timeout-minutes: 28
-        run: |
-          set -euo pipefail
-          go tool test2json -p treedb.dev/internal/compactioncert -t ../../storage-test.exe -test.v=test2json -test.count=15 -test.timeout=27m -test.run '^TestRunSmokeFullScenario$' | tee ../../storage-events.jsonl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mapped-stock-${{ matrix.arm }}-${{ matrix.shard }}
-          path: storage-events.jsonl
-          if-no-files-found: warn
-  paired-benchmark:
-    runs-on: windows-latest
-    timeout-minutes: 36
-    strategy:
-      fail-fast: false
-      matrix:
-        arm: [surplus-refill, tail24]
-        include:
-          - arm: surplus-refill
-            sha: f13efbbadaef2046d55e80e017eb732897973e60
-          - arm: tail24
-            sha: be2df808f572aea8de9d9de170224c1a340c96b4
-    env:
-      BASELINE: c4507e7a8036c428022effb12c69cd564556b413
-      SCOPED: ${{ matrix.sha }}
-      CGO_ENABLED: '0'
-      GOWORK: 'off'
-      GOMAXPROCS: '4'
-    defaults:
-      run:
+      - name: Run unfiltered issue 544 command
         shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: harness
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: c4507e7a8036c428022effb12c69cd564556b413
-          path: baseline
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-          path: scoped
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-      - name: Compile the same benchmark on each clean source tree
         run: |
           set -euo pipefail
-          for arm in baseline scoped; do
-            (
-              cd "$arm"
-              expected=${arm^^}
-              test "$(git rev-parse HEAD)" = "${!expected}"
-              test -z "$(git status --porcelain)"
-              cp ../harness/.github/qualification544/index_growth544_collection_bench_test.go internal/compactioncert/
-              cp ../harness/.github/qualification544/index_growth544_bench_test.go engine/db/
-              go test -c -trimpath -p 2 -o collection-benchmark.exe ./internal/compactioncert
-              go test -c -trimpath -p 2 -o raw-benchmark.exe ./engine/db
-            )
-          done
-      - name: Compare leaf-log collection updates and the raw in-index control
-        run: |
-          set -euo pipefail
-          for rep in $(seq 0 9); do
-            if (( rep % 2 == 0 )); then
-              order="baseline scoped"
-            else
-              order="scoped baseline"
-            fi
-            for arm in $order; do
-              printf '%s %s\n' "$rep" "$arm" | tee -a benchmark.txt
-              "$arm/collection-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedCollectionIndexGrowth$' -test.benchtime=512x -test.cpu=4 -test.timeout=2m | tee -a benchmark.txt
-              "$arm/raw-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedIndexGrowth$/^overwrite-16k$' -test.benchtime=512x -test.cpu=1,4 -test.timeout=2m | tee -a benchmark.txt
-            done
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          {
+            git rev-parse HEAD
+            go version
+            go env CGO_ENABLED GOWORK
+            echo "GOMAXPROCS=$GOMAXPROCS"
+            time go test -trimpath -count=1 -short -p 2 -timeout=25m ./...
+          } 2>&1 | tee "$RUNNER_TEMP/short.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: mapped-paired-bench-${{ matrix.arm }}
-          path: benchmark.txt
-          if-no-files-found: warn
-  concurrent-load:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
-        arm: [surplus-refill, tail24, control]
-        include:
-          - arm: surplus-refill
-            sha: f13efbbadaef2046d55e80e017eb732897973e60
-          - arm: tail24
-            sha: be2df808f572aea8de9d9de170224c1a340c96b4
-          - arm: control
-            sha: c4507e7a8036c428022effb12c69cd564556b413
-    env:
-      EXACT_HEAD: ${{ matrix.sha }}
-      GOWORK: 'off'
-    defaults:
-      run:
-        shell: bash
-        working-directory: subject
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-          path: subject
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-      - name: Verify clean engine revision
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test -z "$(git status --porcelain)"
-      - name: Build stock native certificate and concurrent workloads
-        run: |
-          set -euo pipefail
-          go env CGO_ENABLED
-          go test -trimpath -count=3 -run "^TestRelaxedLeafLogDefaultIndexChunk$" ./engine/db
-          go test -trimpath -c -o storage-test.exe ./internal/compactioncert
-          go test -trimpath -c -o collection-test.exe ./collections
-          go test -trimpath -c -o kv-test.exe ./engine/kv
-      - name: Check all original smoke budgets under concurrent native work
-        shell: bash
-        timeout-minutes: 36
-        run: |
-          set -euo pipefail
-          (cd collections && ../collection-test.exe -test.timeout=60m > ../collection-load.txt 2>&1) &
-          (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../kv-load.txt 2>&1) &
-          cd internal/compactioncert
-          go tool test2json -p treedb.dev/internal/compactioncert -t ../../storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../storage-events.jsonl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mapped-loaded-${{ matrix.arm }}-${{ matrix.shard }}
-          path: |
-            subject/storage-events.jsonl
-            subject/*-load.txt
-          if-no-files-found: error
-  concurrent-attribution:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-        arm: [surplus-refill, tail24, control]
-        include:
-          - arm: surplus-refill
-            sha: f13efbbadaef2046d55e80e017eb732897973e60
-          - arm: tail24
-            sha: be2df808f572aea8de9d9de170224c1a340c96b4
-          - arm: control
-            sha: c4507e7a8036c428022effb12c69cd564556b413
-    env:
-      EXACT_HEAD: ${{ matrix.sha }}
-      GOWORK: 'off'
-    defaults:
-      run:
-        shell: bash
-        working-directory: subject
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-          path: subject
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          path: harness
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-      - name: Verify clean engine revision
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test -z "$(git status --porcelain)"
-      - name: Build exact concurrent workloads and instrument the certificate
-        run: |
-          set -euo pipefail
-          go test -trimpath -c -o collection-test.exe ./collections
-          go test -trimpath -c -o kv-test.exe ./engine/kv
-          python ../harness/.github/qualification544/loaded_footprint_probe.py
-          python ../harness/.github/qualification544/value_occupancy_probe.py
-          python ../harness/.github/qualification544/close_stage_probe.py
-          python ../harness/.github/qualification544/close_cache_stage_probe.py
-          python ../harness/.github/qualification544/maintenance_cadence_probe.py
-          python ../harness/.github/qualification544/checkpoint_resource_probe.py
-          go test -trimpath -c -o footprint-storage-test.exe ./internal/compactioncert
-      - name: Attribute file, background maintenance and Close stages under equivalent concurrent work
-        timeout-minutes: 36
-        run: |
-          set -euo pipefail
-          (cd collections && ../collection-test.exe -test.timeout=60m > ../footprint-collection-load.txt 2>&1) &
-          (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../footprint-kv-load.txt 2>&1) &
-          pressure_script="$(cygpath -w ../harness/.github/qualification544/windows_pressure_probe.ps1)"
-          pressure_output="$(cygpath -w "$PWD/footprint-pressure.jsonl")"
-          pwsh -NoProfile -File "$pressure_script" -OutputFile "$pressure_output" > footprint-pressure-error.txt 2>&1 &
-          pressure_pid=$!
-          trap 'kill "$pressure_pid" 2>/dev/null || true' EXIT
-          cd internal/compactioncert
-          go tool test2json -p treedb.dev/internal/compactioncert -t ../../footprint-storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../footprint-storage-events.jsonl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mapped-attributed-${{ matrix.arm }}-${{ matrix.shard }}
-          path: |
-            subject/footprint-storage-events.jsonl
-            subject/footprint-*-load.txt
-            subject/footprint-pressure.jsonl
-            subject/footprint-pressure-error.txt
+          name: short-${{ matrix.source }}
+          path: ${{ runner.temp }}/short.log
           if-no-files-found: error

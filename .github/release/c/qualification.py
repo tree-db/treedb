@@ -45,6 +45,10 @@ STORAGE_RACE = [
     ("./protocol/mongo_gateway", ("TestStorageCluster2PCChangeStreamRaceStress",)),
 ]
 REQUIRED_CHILDREN = {
+    "TestStorageMaintenanceStress": (
+        "compact_index_nowal_stress", "vacuum_online_catchup_durable",
+        "vacuum_online_catchup_nowal", "bg_storage_compaction_durable",
+    ),
     "TestStorageRaceStress": (
         "stress_cmdwal_durable", "stress_cmdwal_relaxed",
         "stress_nowal_fast", "stress_semantic_cow_relaxed",

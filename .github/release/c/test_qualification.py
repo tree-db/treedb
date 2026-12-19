@@ -2,7 +2,7 @@ import io
 import json
 import unittest
 
-from qualification import assess, partition
+from qualification import REQUIRED_CHILDREN, assess, partition
 
 
 def events(package, *outcomes):
@@ -26,6 +26,14 @@ class EventGateTests(unittest.TestCase):
         result = assess(stream, [package], [(package, name)])
         self.assertIn(f"{package}/{name}: skip", result["errors"])
         self.assertEqual(result["skips"], {package: [name]})
+
+    def test_skipped_maintenance_witness(self):
+        pkg = "treedb.dev/internal/storagefuzz"
+        name = "TestStorageMaintenanceStress"
+        child = name + "/vacuum_online_catchup_nowal"
+        required = [(pkg, name + "/" + case) for case in REQUIRED_CHILDREN.get(name, ())]
+        stream = events(pkg, ("skip", child), ("pass", name), ("pass", None))
+        self.assertIn(f"{pkg}/{child}: skip", assess(stream, [pkg], required)["errors"])
 
     def test_tag_absent_even_with_successful_package(self):
         package = "treedb.dev/engine/mvcc"

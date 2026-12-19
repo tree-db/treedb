@@ -134,27 +134,65 @@ func TestPrimaryMVCCConcurrentStress(t *testing.T) {
 	}))
 	defer stop()
 
-	const rounds = 32
+	const rounds, workers = 32, 4
 	var readers sync.WaitGroup
-	for range 4 {
+	done := make(chan struct{})
+	ready := make(chan struct{}, workers)
+	intermediate := make(chan struct{}, workers)
+	for range workers {
 		readers.Go(func() {
-			for range rounds * 4 {
+			started, observed := false, false
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
 				checkVersion(t, store, "key", "historical", 1)
 				got, err := store.GetAt([]byte("key"), 2)
 				var update int
 				n, scanErr := fmt.Sscanf(string(got.Value), "current-%d", &update)
-				if err != nil || got.Timestamp != 2 || scanErr != nil || n != 1 || update < 0 || update > rounds {
+				if err != nil || got.Timestamp != 2 || scanErr != nil || n != 1 || update < 0 || update > rounds ||
+					string(got.Value) != fmt.Sprintf("current-%d", update) {
 					t.Errorf("invalid current read: %+v, %v", got, err)
 					return
+				}
+				if !started {
+					started = true
+					ready <- struct{}{}
+				}
+				if !observed && update > 0 && update < rounds {
+					observed = true
+					intermediate <- struct{}{}
 				}
 			}
 		})
 	}
-	defer readers.Wait()
+	finish := sync.OnceFunc(func() {
+		close(done)
+		readers.Wait()
+	})
+	defer finish()
+	await := func(ch <-chan struct{}, phase string) {
+		t.Helper()
+		timer := time.NewTimer(30 * time.Second)
+		defer timer.Stop()
+		for i := range workers {
+			select {
+			case <-ch:
+			case <-timer.C:
+				t.Fatalf("%s: only %d of %d readers reported", phase, i, workers)
+			}
+		}
+	}
+	await(ready, "initial version")
 	for i := 1; i <= rounds; i++ {
 		commitVersion(t, store, "key", fmt.Sprintf("current-%d", i), 2)
+		if i == 1 {
+			await(intermediate, "intermediate replacement")
+		}
 	}
-	readers.Wait()
+	finish()
 	stop()
 	if primaryFences.Load() == 0 {
 		t.Fatal("concurrent stress did not publish to PRIMARY")

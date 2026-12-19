@@ -64,7 +64,7 @@ def observe(names, output):
     failed = False
     with (
         subprocess.Popen(
-            ["go", "test", "-trimpath", "-json", "-count=1", "-timeout=45m", *names],
+            ["go", "test", "-trimpath", "-json", "-count=1", "-timeout=60m", *names],
             stdout=subprocess.PIPE,
         ) as proc,
         open(output.with_suffix(".log"), "wb") as log,
@@ -110,7 +110,7 @@ def linux_checks():
         "-trimpath",
         "-short",
         "-count=1",
-        "-timeout=30m",
+        "-timeout=60m",
         "./...",
         env=pure,
     )

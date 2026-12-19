@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -24,6 +25,68 @@ func makeCachedCompactionProducerPayload(keyIdx, version uint64) []byte {
 		}
 	}
 	return buf
+}
+
+// The cache can join a single backend error with a nil refresh error.
+// Never retry a multi-cause failure, even if one cause is a stale audit.
+func onlyProducerAuditStale(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		return len(causes) == 1 && onlyProducerAuditStale(causes[0])
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return onlyProducerAuditStale(inner)
+	}
+	return err == ErrCompactStorageAuditStale
+}
+
+// A full audit can lose both revalidation attempts when a writer rotates
+// segments. Require a successful strict pass. Each completed write batch
+// permits at most one more attempt and cannot mask other maintenance errors.
+func compactDuringProducerWrites(completed *atomic.Uint32, compact func() error) error {
+	lastRetry := completed.Load()
+	for {
+		err := compact()
+		if !onlyProducerAuditStale(err) {
+			return err
+		}
+		progress := completed.Load()
+		if progress == lastRetry {
+			return err
+		}
+		lastRetry = progress
+	}
+}
+
+func TestCompactDuringProducerWrites(t *testing.T) {
+	mixed := errors.Join(ErrCompactStorageAuditStale, errors.New("producer registration failed"))
+	for _, tc := range []struct {
+		name   string
+		first  error
+		second error
+		want   error
+		calls  int
+	}{
+		{"fresh_audit", errors.Join(ErrCompactStorageAuditStale), nil, nil, 2},
+		{"persistent_stale", ErrCompactStorageAuditStale, ErrCompactStorageAuditStale, ErrCompactStorageAuditStale, 2},
+		{"mixed_error", mixed, nil, mixed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var completed atomic.Uint32
+			calls := 0
+			err := compactDuringProducerWrites(&completed, func() error {
+				calls++
+				if calls == 1 {
+					completed.Add(1)
+					return tc.first
+				}
+				return tc.second
+			})
+			if err != tc.want || calls != tc.calls {
+				t.Fatalf("got %v after %d calls, want %v after %d", err, calls, tc.want, tc.calls)
+			}
+		})
+	}
 }
 
 // TestCachedCompactionConcurrentWritesFlushProducerRegistration reproduces the
@@ -100,6 +163,7 @@ func TestCachedCompactionConcurrentWritesFlushProducerRegistration(t *testing.T)
 	// overwrite/delete batches so writes routinely race between
 	// checkpointContextNoAutoVacuum and BeginValueLogMaintenanceFence AND
 	// rotate value_vlog segments while buffered in mutable shards.
+	var completed atomic.Uint32
 	var stop atomic.Bool
 	var compactErr atomic.Value
 	var wg sync.WaitGroup
@@ -108,7 +172,11 @@ func TestCachedCompactionConcurrentWritesFlushProducerRegistration(t *testing.T)
 		defer wg.Done()
 		ctx := context.Background()
 		for i := 0; i < 6 && !stop.Load(); i++ {
-			if _, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+			err := compactDuringProducerWrites(&completed, func() error {
+				_, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+				return err
+			})
+			if err != nil {
 				compactErr.Store(err)
 				stop.Store(true)
 				return
@@ -151,13 +219,18 @@ func TestCachedCompactionConcurrentWritesFlushProducerRegistration(t *testing.T)
 			t.Fatalf("round %d Write: %v", round, err)
 		}
 		_ = b.Close()
+		completed.Add(1)
 		time.Sleep(20 * time.Millisecond)
 	}
-	stop.Store(true)
+	// Let all six full passes finish even if the writer finishes first.
 	wg.Wait()
 
 	if v := compactErr.Load(); v != nil {
 		t.Fatalf("concurrent CompactStorage failed: %v", v.(error))
+	}
+	// After foreground writes stop, require a strict audit without retries.
+	if _, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("final CompactStorage failed: %v", err)
 	}
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("final Checkpoint failed: %v", err)

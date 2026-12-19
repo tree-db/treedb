@@ -1008,6 +1008,82 @@ func TestPendingIndexGrowthAccountsForBothRecoveryRoots(t *testing.T) {
 	}
 }
 
+func TestPendingIndexGrowthHoldsNewBuildersUntilSeal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	published := make(chan *PreparedRootCandidate, 2)
+	releaseFirst := make(chan struct{})
+	c, err := New(Options{
+		Clock:                    NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages: 200,
+		SoftPendingPageGrowth:    16,
+		MaxPendingPageGrowth:     40,
+		Publisher: PublisherFunc(func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+			published <- candidate
+			if candidate.Frontier().CommitSeq() == 1 {
+				select {
+				case <-releaseFirst:
+					return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 200}
+				case <-ctx.Done():
+					return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+				}
+			}
+			return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 248}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+
+	enqueue := func(seq, pages uint64) *BuilderHandoffReceipt {
+		t.Helper()
+		builder, err := c.AcquireBuilder(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer builder.Release()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier: NewFrontier(seq, seq, seq, seq, seq), TotalPages: pages,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := c.EnqueueBuilt(candidate, builder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return receipt
+	}
+
+	enqueue(1, 224)
+	waitForCall(t, published)
+	overLimit := enqueue(2, 246)
+	if _, _, hard := overLimit.AdmissionSnapshot(); !hard {
+		t.Fatal("expected hard admission for the in-flight growth")
+	}
+
+	blocked, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	builder, err := c.AcquireBuilder(blocked)
+	if builder != nil {
+		builder.Release()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("new builder admitted before outstanding growth was sealed: %v", err)
+	}
+
+	close(releaseFirst)
+	if err := c.WaitForAdmission(ctx, overLimit); err != nil {
+		t.Fatal(err)
+	}
+	builder, err = c.AcquireBuilder(ctx)
+	if err != nil {
+		t.Fatalf("builder blocked after durable progress: %v", err)
+	}
+	builder.Release()
+}
+
 func TestSoftPendingIndexGrowthLetsWritesOverlapPublication(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

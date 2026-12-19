@@ -70,7 +70,13 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 {
 			_, growthPreparePending = c.publisher.(PublisherPreparer)
 		}
-		if !c.preparing && !growthPreparePending {
+		// A hard growth request otherwise reaches admission only after the
+		// builder has already reserved index pages. While a seal is making
+		// progress, hold new builders when that backlog is over its limit.
+		// Already admitted builders keep their tokens through the seal.
+		awaitGrowthSeal := c.publishing &&
+			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2)
+		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()

@@ -2387,3 +2387,71 @@ func TestValueLogRefTrackerIgnoresLeafLogDecrements(t *testing.T) {
 		t.Fatalf("ordinary-decrease replace decrements=%d want 3", got)
 	}
 }
+
+func TestValueLogRefScanCannotRewindPublication(t *testing.T) {
+	for _, stage := range []string{"after_commit", "next_candidate_prepared"} {
+		t.Run(stage, func(t *testing.T) {
+			db, _, _ := openValueLogGCLeafFixture(t, 32)
+			ptrs := appendPointersInNewSegment(t, db.dir, 0, 1, 8_000, 1, func(int) []byte { return []byte("published") })
+			if err := db.RefreshValueLogSet(); err != nil {
+				t.Fatal(err)
+			}
+			requireValueLogRefTrackerValid(t, db)
+			before := db.currentCommitSeq()
+			// Pause a fallback scan of N after counting, then publish N+1.
+			// Resume either immediately or after N+2 prepared its exact delta.
+			scanned, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			restore := setMaintenanceReachabilityScanHookForTesting(func(_ maintenanceReachabilityResult) {
+				close(scanned)
+				<-resume
+			})
+			defer restore()
+			finish := sync.OnceFunc(func() { close(resume); <-done })
+			defer finish()
+			go func() {
+				defer close(done)
+				refs, source, seq, err := db.referencedValueLogSegmentsWithSourceAtSeq(context.Background())
+				if err != nil || source != valueLogRefResolutionSourceFallbackScan || seq != before {
+					t.Errorf("scan seq=%d before=%d source=%v err=%v", seq, before, source, err)
+				}
+				if _, ok := refs[ptrs[0].FileID]; ok {
+					t.Error("older snapshot included later publication")
+				}
+			}()
+			select {
+			case <-scanned:
+			case <-done:
+				t.Fatal("expected fallback scan")
+			}
+			restore()
+			setValueLogPointer(t, db, []byte("new"), ptrs[0])
+			check := func() {
+				finish()
+				if _, ok := db.valueLogRefTracker.referencedSet(before); ok {
+					t.Error("scan rewound the live tracker to the previous commit")
+				}
+			}
+			if stage == "after_commit" {
+				check()
+			} else {
+				db.testDurableRootCandidatePreparedHook = check
+				defer func() { db.testDurableRootCandidatePreparedHook = nil }()
+			}
+			if err := db.ApplySystemOps([]SystemKVOp{{Key: SystemDictBytesKey(42), ValuePtr: ptrs[0], IsPointer: true}}, true); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			default:
+				t.Fatal("scan never resumed before second commit")
+			}
+			requireValueLogRefTrackerValid(t, db)
+			tracker := db.valueLogRefTracker
+			tracker.mu.RLock()
+			defer tracker.mu.RUnlock()
+			if got := tracker.counts.get(ptrs[0].FileID); got != 2 {
+				t.Fatalf("live references after both publications = %d, want 2", got)
+			}
+		})
+	}
+}

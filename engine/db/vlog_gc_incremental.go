@@ -849,7 +849,19 @@ func (db *DB) referencedValueLogSegmentsWithSourceAtSeqPolicy(ctx context.Contex
 	}
 	defer counts.close()
 	refs := counts.referencedSet()
-	if db.valueLogRefTracker != nil {
+	// The scan owns a snapshot, not publication serialization. Its result
+	// still describes that snapshot if another commit won, but installing it
+	// could rewind the live tracker and strand the next publisher's delta.
+	// Also avoid racing the gap between visible activation and ordered delta
+	// application. This is an optional cache fill, so never wait on a publisher.
+	if db.valueLogRefTracker != nil && db.durablePublishMu.TryLock() {
+		defer db.durablePublishMu.Unlock()
+		view := db.snapshotViewRO.Load()
+		if view == nil || view.state == nil || view.idx == nil ||
+			view.idx.id != basis.incarnation.indexID || view.state.CommitSeq != basis.commitSeq ||
+			view.state.RootPageID != basis.userRootID || view.state.SystemRootPageID != basis.systemRootID {
+			return refs, valueLogRefResolutionSourceFallbackScan, basis.commitSeq, nil
+		}
 		if guardConcurrentAdvance {
 			db.valueLogRefTracker.replaceUnlessAdvancedOwnedWithBasis(&counts, basis.commitSeq, basis.incarnation, true, trackerRevisionBeforeScan, &basis)
 		} else {

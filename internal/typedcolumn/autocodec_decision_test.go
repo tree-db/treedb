@@ -77,11 +77,60 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	if err != nil || nCodec != CompressionNone || nDec.ActualCodec != "raw" || nDec.FallbackReason != "incompressible" {
 		t.Fatalf("expected noisy raw winner, got codec=%v dec=%+v err=%v", nCodec, nDec, err)
 	}
+	if nDec.ObservedClass != "noisy" {
+		t.Fatalf("noisy ObservedClass=%q, want noisy", nDec.ObservedClass)
+	}
 	if nDec.Counters.EffectiveIntent != zDec.Counters.EffectiveIntent {
 		t.Fatalf("noisy fast-path EffectiveIntent=%q != competitive-path %q", nDec.Counters.EffectiveIntent, zDec.Counters.EffectiveIntent)
 	}
 	if !bytes.Equal(nOut, noisy) {
 		t.Fatal("noisy round-trip mismatch")
+	}
+
+	// Production column-type and section-kind mapping propagates integer, vector,
+	// and string classes into EncodeAutoBlockWithDecision (and incompressible
+	// regular blocks report noisy).
+	cols := map[string]ColumnPartColumn{
+		"id":   {Definition: ColumnDefinition{Name: "id", Type: ColumnTypeInt64}},
+		"emb":  {Definition: ColumnDefinition{Name: "emb", Type: ColumnTypeFloat32Vector}},
+		"body": {Definition: ColumnDefinition{Name: "body", Type: ColumnTypeBytes}},
+	}
+	intClass := columnarBlockClassForSection(ColumnPartImageSection{Kind: ColumnPartImageSectionColumnData, Column: "id"}, cols)
+	vecClass := columnarBlockClassForSection(ColumnPartImageSection{Kind: ColumnPartImageSectionColumnData, Column: "emb"}, cols)
+	strClass := columnarBlockClassForSection(ColumnPartImageSection{Kind: ColumnPartImageSectionColumnValues, Column: "body"}, cols)
+	offClass := columnarBlockClassForSection(ColumnPartImageSection{Kind: ColumnPartImageSectionColumnOffsets, Column: "body"}, cols)
+	if intClass != compresspolicy.ColumnarBlockInteger || offClass != compresspolicy.ColumnarBlockInteger {
+		t.Fatalf("expected integer class for int64/offsets, got int=%v offsets=%v", intClass, offClass)
+	}
+	if vecClass != compresspolicy.ColumnarBlockVector {
+		t.Fatalf("expected vector class for float32_vector, got %v", vecClass)
+	}
+	if strClass != compresspolicy.ColumnarBlockString {
+		t.Fatalf("expected string class for bytes, got %v", strClass)
+	}
+	if got := columnarBlockClassForColumnType(ColumnTypeInt64); got != compresspolicy.ColumnarBlockInteger {
+		t.Fatalf("columnarBlockClassForColumnType(int64)=%v want integer", got)
+	}
+	if got := columnarBlockClassForColumnType(ColumnTypeFloat32Vector); got != compresspolicy.ColumnarBlockVector {
+		t.Fatalf("columnarBlockClassForColumnType(float32_vector)=%v want vector", got)
+	}
+	for _, tc := range []struct {
+		name      string
+		raw       []byte
+		cls       compresspolicy.ColumnarBlockClass
+		wantClass string
+	}{
+		{"integer", bytes.Repeat([]byte{0, 1, 2, 3, 4, 5, 6, 7}, 8<<10), intClass, "integer"},
+		{"vector", bytes.Repeat([]byte{0, 0, 0x80, 0x3f}, 16<<10), vecClass, "vector"},
+		{"noisy", noisy, compresspolicy.ColumnarBlockNoisy, "noisy"},
+	} {
+		_, _, clsDec, clsErr := EncodeAutoBlockWithDecision(nil, tc.raw, AutoCodecOptions{Profile: AutoCodecBalanced}, tc.cls)
+		if clsErr != nil {
+			t.Fatalf("EncodeAutoBlockWithDecision(%s): %v", tc.name, clsErr)
+		}
+		if clsDec.ObservedClass != tc.wantClass {
+			t.Fatalf("EncodeAutoBlockWithDecision(%s) ObservedClass=%q want %q", tc.name, clsDec.ObservedClass, tc.wantClass)
+		}
 	}
 
 	// Large logical string dictionary under balanced L1 excludes ZSTD because
@@ -170,9 +219,9 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		}
 		if len(zTrial) < len(mlzOut) && compresspolicy.ShouldPreferMinLZOverZSTD(coldSpec.ZSTDMinExtraSave, mlzRatio, zRatio) {
 			wantCands := []compresspolicy.CandidateObservation{
-				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(candRaw)), StoredPayloadBytes: int64(len(candRaw)), EncodeNs: int64(len(candRaw)), SampleCount: 1},
-				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: int64(len(candRaw)), StoredPayloadBytes: int64(len(mlzOut)), EncodeNs: int64(len(mlzOut)), SampleCount: 1},
-				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: coldSpec.ZSTDLevel}, RawBytes: int64(len(candRaw)), StoredPayloadBytes: int64(len(zTrial)), EncodeNs: int64(len(zTrial)) * 2, SampleCount: 1},
+				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, len(candRaw), len(candRaw), false),
+				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, len(candRaw), len(mlzOut), false),
+				makeColumnarCandidateObservation(compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: coldSpec.ZSTDLevel}, len(candRaw), len(zTrial), false),
 			}
 			wantRes, _, wErr := compresspolicy.CompeteColumnarCandidates(coldIntent, len(candRaw), compresspolicy.ColumnarClassRegular, 0, compresspolicy.CompetitionLimits{MinCompressibilitySave: coldSpec.MinSavingsRatio}, wantCands)
 			if wErr != nil {
@@ -334,6 +383,87 @@ func TestAutoColumnRawFallbackReason(t *testing.T) {
 	}
 }
 
+func TestAutoColumnCPUCostIndependentOfSize(t *testing.T) {
+	const rawLen = 64 << 10
+	rawID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}
+	minlzID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	zstdFastID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest}
+	zstdDefID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault}
+	zstdBetterID := compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelBetter}
+
+	// CPU cost estimates must be independent of stored payload length.
+	smallMinlz := makeColumnarCandidateObservation(minlzID, rawLen, rawLen/10, false)
+	largeMinlz := makeColumnarCandidateObservation(minlzID, rawLen, rawLen*9/10, false)
+	if smallMinlz.EncodeNs != largeMinlz.EncodeNs || smallMinlz.DecodeNs != largeMinlz.DecodeNs {
+		t.Fatalf("minlz CPU cost depends on stored size: small=(%d,%d) large=(%d,%d)",
+			smallMinlz.EncodeNs, smallMinlz.DecodeNs, largeMinlz.EncodeNs, largeMinlz.DecodeNs)
+	}
+
+	rawEnc, rawDec := columnarCandidateCPUCost(rawID, rawLen)
+	mEnc, mDec := columnarCandidateCPUCost(minlzID, rawLen)
+	zfEnc, zfDec := columnarCandidateCPUCost(zstdFastID, rawLen)
+	zdEnc, zdDec := columnarCandidateCPUCost(zstdDefID, rawLen)
+	zbEnc, zbDec := columnarCandidateCPUCost(zstdBetterID, rawLen)
+	if !(rawEnc+rawDec < mEnc+mDec && mEnc+mDec < zfEnc+zfDec && zfEnc+zfDec < zdEnc+zdDec && zdEnc+zdDec < zbEnc+zbDec) {
+		t.Fatalf("expected total CPU cost order raw < minlz < zstd_fastest < zstd_default < zstd_better, got %d %d %d %d %d",
+			rawEnc+rawDec, mEnc+mDec, zfEnc+zfDec, zdEnc+zdDec, zbEnc+zbDec)
+	}
+
+	// CPU cost changes the balanced winner independently of stored size:
+	// ZSTD (39%) is strictly smaller than MinLZ (40%), yet MinLZ wins under
+	// calibrated CPU costs while ZSTD wins when CPU costs are equalized.
+	balIntent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}
+	lim := compresspolicy.CompetitionLimits{MinCompressibilitySave: DefaultAutoCodecMinSavingsRatio}
+	minlzStored := rawLen * 40 / 100
+	zstdStored := rawLen * 39 / 100
+
+	calCands := []compresspolicy.CandidateObservation{
+		makeColumnarCandidateObservation(rawID, rawLen, rawLen, false),
+		makeColumnarCandidateObservation(minlzID, rawLen, minlzStored, false),
+		makeColumnarCandidateObservation(zstdDefID, rawLen, zstdStored, false),
+	}
+	calRes, _, err := compresspolicy.CompeteColumnarCandidates(balIntent, rawLen, compresspolicy.ColumnarClassRegular, 0, lim, calCands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calRes.Winner.Codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("calibrated balanced CPU costs: winner=%s, want minlz despite zstd being smaller", calRes.Winner.Name())
+	}
+
+	eqCands := []compresspolicy.CandidateObservation{
+		{ID: rawID, RawBytes: rawLen, StoredPayloadBytes: rawLen, EncodeNs: 1000, DecodeNs: 1000, SampleCount: 1},
+		{ID: minlzID, RawBytes: rawLen, StoredPayloadBytes: int64(minlzStored), EncodeNs: 1000, DecodeNs: 1000, SampleCount: 1},
+		{ID: zstdDefID, RawBytes: rawLen, StoredPayloadBytes: int64(zstdStored), EncodeNs: 1000, DecodeNs: 1000, SampleCount: 1},
+	}
+	eqRes, _, err := compresspolicy.CompeteColumnarCandidates(balIntent, rawLen, compresspolicy.ColumnarClassRegular, 0, lim, eqCands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eqRes.Winner.Codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("equal CPU costs: winner=%s, want zstd (strictly smaller)", eqRes.Winner.Name())
+	}
+
+	// Same raw and ZSTD payload (70% of raw): balanced L1 chooses raw on CPU
+	// cost (raw_cost_win), while cold compaction chooses ZSTD on net bytes.
+	raw1k := make([]byte, 1000)
+	zstd700 := make([]byte, 700)
+	balC, _, balDec, err := finalizeColumnarRawVsZSTD(raw1k, zstd700, balIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelDefault, lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if balC != CompressionNone || balDec.FallbackReason != "raw_cost_win" {
+		t.Fatalf("balanced 70%% ZSTD got codec=%v dec=%+v, want raw/raw_cost_win", balC, balDec)
+	}
+	coldIntent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}
+	coldC, _, coldDec, err := finalizeColumnarRawVsZSTD(raw1k, zstd700, coldIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelBetter, lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coldC != CompressionZSTD || coldDec.ActualCodec != "zstd" {
+		t.Fatalf("cold 70%% ZSTD got codec=%v dec=%+v, want zstd", coldC, coldDec)
+	}
+}
+
 func BenchmarkAutoColumnClassProfiles(b *testing.B) {
 	intRaw := make([]byte, 64<<10)
 	for i := 0; i < len(intRaw); i += 8 {
@@ -348,9 +478,9 @@ func BenchmarkAutoColumnClassProfiles(b *testing.B) {
 		raw  []byte
 		cls  compresspolicy.ColumnarBlockClass
 	}{
-		{"integer", intRaw, compresspolicy.ColumnarBlockRegular},
-		{"string", strRaw, compresspolicy.ColumnarBlockRegular},
-		{"noisy", noisyRaw, compresspolicy.ColumnarBlockRegular},
+		{"integer", intRaw, compresspolicy.ColumnarBlockInteger},
+		{"string", strRaw, compresspolicy.ColumnarBlockString},
+		{"noisy", noisyRaw, compresspolicy.ColumnarBlockNoisy},
 	}
 	profiles := []AutoCodecProfile{AutoCodecBalanced, AutoCodecSpeed, AutoCodecDensity}
 	var encBuf, decBuf []byte

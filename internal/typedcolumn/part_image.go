@@ -2241,11 +2241,11 @@ func (b *columnPartImageBuilder) sectionUsesAutoCodec(kind ColumnPartImageSectio
 }
 
 func (b *columnPartImageBuilder) selectSectionPayload(section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
-	return selectImageSectionPayloadWithAutoCodec(section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions)
+	return selectImageSectionPayloadWithAutoCodecForColumns(section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
 }
 
 func (b *columnPartImageBuilder) selectSectionPayloadInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, []byte, error) {
-	return selectImageSectionPayloadWithAutoCodecInto(dst, section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions)
+	return selectImageSectionPayloadWithAutoCodecIntoForColumns(dst, section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions, b.part.Columns)
 }
 
 func (b *columnPartImageBuilder) sectionCompression(kind ColumnPartImageSectionKind) Compression {
@@ -2275,18 +2275,33 @@ func selectImageSectionPayloadWithCodec(section ColumnPartImageSection, data []b
 }
 
 func selectImageSectionPayloadWithAutoCodec(section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, error) {
-	selected, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, section, data, compression, codec, autoCodec, autoOpts)
+	return selectImageSectionPayloadWithAutoCodecForColumns(section, data, compression, codec, autoCodec, autoOpts, nil)
+}
+
+func selectImageSectionPayloadWithAutoCodecForColumns(section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions, columns map[string]ColumnPartColumn) (columnPartImageSectionData, error) {
+	selected, _, err := selectImageSectionPayloadWithAutoCodecIntoForColumns(nil, section, data, compression, codec, autoCodec, autoOpts, columns)
 	return selected, err
 }
 
-func columnarBlockClassForSection(section ColumnPartImageSection) compresspolicy.ColumnarBlockClass {
-	if section.Kind == ColumnPartImageSectionDictionaries {
+func columnarBlockClassForSection(section ColumnPartImageSection, columns map[string]ColumnPartColumn) compresspolicy.ColumnarBlockClass {
+	switch section.Kind {
+	case ColumnPartImageSectionDictionaries:
 		return compresspolicy.ColumnarBlockDictionary
+	case ColumnPartImageSectionColumnOffsets:
+		return compresspolicy.ColumnarBlockInteger
+	case ColumnPartImageSectionColumnData, ColumnPartImageSectionColumnValues:
+		if col, ok := columns[section.Column]; ok {
+			return columnarBlockClassForColumnType(col.Definition.Type)
+		}
 	}
 	return compresspolicy.ColumnarBlockRegular
 }
 
 func selectImageSectionPayloadWithAutoCodecInto(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, []byte, error) {
+	return selectImageSectionPayloadWithAutoCodecIntoForColumns(dst, section, data, compression, codec, autoCodec, autoOpts, nil)
+}
+
+func selectImageSectionPayloadWithAutoCodecIntoForColumns(dst []byte, section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions, columns map[string]ColumnPartColumn) (columnPartImageSectionData, []byte, error) {
 	if autoCodec {
 		if !canCompressImageSectionWithAuto(section, len(data), compression, true) {
 			section.Compression = CompressionNone
@@ -2296,7 +2311,7 @@ func selectImageSectionPayloadWithAutoCodecInto(dst []byte, section ColumnPartIm
 			}
 			return columnPartImageSectionData{section: section, data: data}, dst, nil
 		}
-		chosen, encoded, err := encodeAutoBlockWithClass(dst[:0], data, autoOpts, columnarBlockClassForSection(section), nil)
+		chosen, encoded, err := encodeAutoBlockWithClass(dst[:0], data, autoOpts, columnarBlockClassForSection(section, columns), nil)
 		if err != nil {
 			return columnPartImageSectionData{}, dst, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
 		}

@@ -2039,10 +2039,28 @@ func columnDefinitionSupportsAutoCodec(def ColumnDefinition) bool {
 	}
 }
 
-func (b *ColumnPartBuilder) applyAutoCodecToGranule(g EncodedGranule) (EncodedGranule, error) {
+func columnarBlockClassForColumnType(colType ColumnType) compresspolicy.ColumnarBlockClass {
+	switch colType {
+	case ColumnTypeInt8, ColumnTypeUint8, ColumnTypeInt16, ColumnTypeUint16,
+		ColumnTypeInt32, ColumnTypeUint32, ColumnTypeInt64, ColumnTypeUint64,
+		ColumnTypeLowCardinalityCode, ColumnTypeBool:
+		return compresspolicy.ColumnarBlockInteger
+	case ColumnTypeUint8Vector, ColumnTypeInt8Vector, ColumnTypeUint16Vector, ColumnTypeInt16Vector,
+		ColumnTypeUint32Vector, ColumnTypeInt32Vector, ColumnTypeUint64Vector, ColumnTypeInt64Vector,
+		ColumnTypeFloat16Vector, ColumnTypeBFloat16Vector, ColumnTypeFloat32Vector, ColumnTypeFloat64Vector,
+		ColumnTypePackedBitVector, ColumnTypePackedUint2Vector, ColumnTypePackedUint4Vector:
+		return compresspolicy.ColumnarBlockVector
+	case ColumnTypeBytes:
+		return compresspolicy.ColumnarBlockString
+	default:
+		return compresspolicy.ColumnarBlockRegular
+	}
+}
+
+func (b *ColumnPartBuilder) applyAutoCodecToGranule(g EncodedGranule, colType ColumnType) (EncodedGranule, error) {
 	raw := g.Payload
 	start := time.Now()
-	chosen, encoded, err := EncodeAutoBlock(b.autoCodecScratch[:0], raw, b.opts.Compression.AutoCodecOptions)
+	chosen, encoded, err := encodeAutoBlockWithClass(b.autoCodecScratch[:0], raw, b.opts.Compression.AutoCodecOptions, columnarBlockClassForColumnType(colType), nil)
 	elapsed := time.Since(start).Nanoseconds()
 	if err != nil {
 		return EncodedGranule{}, err
@@ -2177,7 +2195,7 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}
-			g, err = b.applyAutoCodecToGranule(g)
+			g, err = b.applyAutoCodecToGranule(g, def.Type)
 			if err != nil {
 				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
 			}

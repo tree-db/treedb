@@ -58,6 +58,14 @@ const (
 	// which must be decoded in full on dictionary open rather than lazily per
 	// pruned granule.
 	ColumnarBlockDictionary
+	// ColumnarBlockInteger represents integer/boolean/code column blocks.
+	ColumnarBlockInteger
+	// ColumnarBlockString represents variable-length string/byte column blocks.
+	ColumnarBlockString
+	// ColumnarBlockVector represents dense or packed vector column blocks.
+	ColumnarBlockVector
+	// ColumnarBlockNoisy represents incompressible/high-entropy blocks.
+	ColumnarBlockNoisy
 )
 
 // ColumnarCodecSpec is the compiled AutoCodec admission, level, and Pareto
@@ -346,13 +354,23 @@ func (c ColumnarDataClass) String() string {
 // ColumnarDataClassForBlock maps a ColumnarBlockClass and raw block length onto
 // the corresponding ColumnarDataClass.
 func ColumnarDataClassForBlock(class ColumnarBlockClass, blockBytes int) ColumnarDataClass {
-	if class == ColumnarBlockDictionary && blockBytes >= DefaultColumnarBalancedLargeBlockBytes {
-		return ColumnarClassLargeDictionary
-	}
-	if class == ColumnarBlockDictionary {
+	switch class {
+	case ColumnarBlockDictionary:
+		if blockBytes >= DefaultColumnarBalancedLargeBlockBytes {
+			return ColumnarClassLargeDictionary
+		}
 		return ColumnarClassString
+	case ColumnarBlockInteger:
+		return ColumnarClassInteger
+	case ColumnarBlockString:
+		return ColumnarClassString
+	case ColumnarBlockVector:
+		return ColumnarClassVector
+	case ColumnarBlockNoisy:
+		return ColumnarClassNoisy
+	default:
+		return ColumnarClassRegular
 	}
-	return ColumnarClassRegular
 }
 
 // DefaultLargeDictReadAmpFactor models the full-dictionary decode amplification

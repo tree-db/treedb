@@ -73,8 +73,30 @@ func rawTxnPressureParkedHandoff(t *testing.T, usePressure bool) rawTxnHandoffOu
 	cache, backend := cowAutomaticFallbackFixture(t, "cow_btree")
 	cache.SetCommandWALCheckpointCutoverHook(func() {})
 	cache.SetCommandWALCheckpointCleanupHook(backend.CleanupCommandWALCoveredSegmentsAtCheckpoint)
-	cache.SetAutoCheckpointWALBytesHook(backend.CommandWALActiveBytes)
+	// Keep the real size worker armed, but pause its first resample so its
+	// generation-pressure pass cannot settle the parked handoff before the
+	// foreground checkpoint or reservation retry under test gets ownership.
+	resampling := make(chan struct{})
+	releaseResample := make(chan struct{})
+	defer close(releaseResample)
+	var firstSample atomic.Bool
+	cache.SetAutoCheckpointWALBytesHook(func() int64 {
+		if firstSample.CompareAndSwap(false, true) {
+			close(resampling)
+			<-releaseResample
+		}
+		return backend.CommandWALActiveBytes()
+	})
 	cache.StartAutoCheckpoint(0, 2<<30, 0)
+	select {
+	case cache.autoCheckpointResampleCh <- struct{}{}:
+	default:
+	}
+	select {
+	case <-resampling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("size worker did not reach the resample gate")
+	}
 	if !cache.nativePressureDrainEnabled() {
 		t.Fatal("fixture did not arm the original size-maintenance capability")
 	}

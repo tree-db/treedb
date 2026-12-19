@@ -1107,6 +1107,28 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			unlockWrite()
 			return 0, false, false, false, nil, err
 		}
+		// Prevent direct deletions or chunk mutations from invalidating already
+		// accepted staged/in-flight references (which would wedge future piggybacks).
+		if db.stagedSystemOpsCount.Load() > 0 || db.stagedSystemOpsInFlightCount.Load() > 0 {
+			db.stagedSystemOpsMu.Lock()
+			combined := make([]SystemKVOp, 0, len(sortedOps)+int(db.stagedSystemOpsCount.Load()+db.stagedSystemOpsInFlightCount.Load())*4)
+			combined = append(combined, sortedOps...)
+			for _, inFlight := range db.stagedSystemOpsInFlight {
+				for _, batch := range inFlight.batches {
+					combined = append(combined, batch.ops...)
+				}
+			}
+			for _, batch := range db.stagedSystemOps {
+				combined = append(combined, batch.ops...)
+			}
+			combinedSorted, _, _ := normalizeSystemKVOps(combined)
+			err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, combinedSorted)
+			db.stagedSystemOpsMu.Unlock()
+			if err != nil {
+				unlockWrite()
+				return 0, false, false, false, nil, err
+			}
+		}
 
 		systemOpts := systemRootOrderedPublishOptions(db)
 
@@ -1440,24 +1462,66 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 		return entry.Flags&node.FlagTombstone == 0, nil
 	}
 	validateChunkedDict := func(id uint64, header []byte) error {
-		chunkCount, _, _, err := DecodeSystemDictChunkHeader(header)
+		chunkCount, totalLen, wantSum, err := DecodeSystemDictChunkHeader(header)
 		if err != nil {
 			return fmt.Errorf("treedb: invalid chunk header for dict %d: %w", id, err)
 		}
+		if totalLen > MaxSystemDictBytes {
+			return fmt.Errorf("treedb: dict %d chunk length %d exceeds max %d", id, totalLen, MaxSystemDictBytes)
+		}
+		if binary.BigEndian.Uint64(wantSum[:8]) != id {
+			return fmt.Errorf("treedb: dict %d chunk header sha256 prefix mismatch", id)
+		}
 		pending := dictChunks[id]
+		var out []byte
+		if len(pending) > 0 {
+			out = make([]byte, 0, totalLen)
+		}
 		for i := uint32(0); i < chunkCount; i++ {
 			if op, ok := pending[i]; ok {
 				if op.Delete {
 					return fmt.Errorf("treedb: cannot activate dict %d with deleted chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
 				}
+				if op.IsPointer {
+					return fmt.Errorf("treedb: dict %d chunk %d invalid pointer flag", id, i)
+				}
+				if out != nil {
+					if uint64(len(out))+uint64(len(op.Value)) > uint64(totalLen) {
+						return fmt.Errorf("treedb: dict %d chunk length mismatch: got>%d want=%d", id, totalLen, totalLen)
+					}
+					out = append(out, op.Value...)
+				}
 				continue
 			}
-			ok, err := entryExists(SystemDictChunkKey(id, i))
+			if tr == nil {
+				return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+			}
+			chunkEntry, err := tr.GetEntry(SystemDictChunkKey(id, i))
 			if err != nil {
+				if errors.Is(err, tree.ErrKeyNotFound) {
+					return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+				}
 				return err
 			}
-			if !ok {
+			if chunkEntry.Flags&node.FlagTombstone != 0 {
 				return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+			}
+			if chunkEntry.Flags&node.FlagPointer != 0 {
+				return fmt.Errorf("treedb: dict %d chunk %d invalid pointer flag", id, i)
+			}
+			if out != nil {
+				if uint64(len(out))+uint64(len(chunkEntry.Value)) > uint64(totalLen) {
+					return fmt.Errorf("treedb: dict %d chunk length mismatch: got>%d want=%d", id, totalLen, totalLen)
+				}
+				out = append(out, chunkEntry.Value...)
+			}
+		}
+		if out != nil {
+			if uint32(len(out)) != totalLen {
+				return fmt.Errorf("treedb: dict %d chunk length mismatch: got=%d want=%d", id, len(out), totalLen)
+			}
+			if sha256.Sum256(out) != wantSum {
+				return fmt.Errorf("treedb: dict %d chunk sha256 mismatch", id)
 			}
 		}
 		return nil

@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -254,6 +256,94 @@ func TestStagedSystemOps_RejectsHashReferenceToDeletedDict(t *testing.T) {
 		}
 		if got, err := d.GetSystem(systemDictCurrentKey); err != nil || len(got) != 0 {
 			t.Fatalf("broken chunked dict became current: val=%x err=%v", got, err)
+		}
+	})
+
+	t.Run("direct_delete_blocked_by_staged_ref_without_wedging_writes", func(t *testing.T) {
+		d, dictID, hashKey, hashVal := setup(t)
+		defer func() { _ = d.Close() }()
+
+		if err := d.StageSystemOps([]SystemKVOp{{Key: hashKey, Value: hashVal}}, nil); err != nil {
+			t.Fatalf("StageSystemOps(hash): %v", err)
+		}
+		// Direct deletion of a dict referenced by queued StageSystemOps must fail closed.
+		if err := d.ApplySystemOps([]SystemKVOp{{Key: SystemDictBytesKey(dictID), Delete: true}}, true); !errors.Is(err, valuelog.ErrMissingDict) {
+			t.Fatalf("ApplySystemOps(delete while staged hash pending) err=%v, want ErrMissingDict", err)
+		}
+		// Ordinary WriteSync must succeed cleanly (piggyback not wedged).
+		b := d.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Set([]byte("ok"), []byte("val")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("ordinary WriteSync failed after blocked direct delete: %v", err)
+		}
+		if got, err := d.LookupSystemDictBytesUncached(dictID); err != nil || len(got) == 0 {
+			t.Fatalf("expected live dict definition after WriteSync: len=%d err=%v", len(got), err)
+		}
+		if got, err := d.GetSystem(hashKey); err != nil || len(got) != 8 || binary.BigEndian.Uint64(got) != dictID {
+			t.Fatalf("expected live hash key after WriteSync: val=%x err=%v", got, err)
+		}
+	})
+
+	t.Run("staged_chunk_corrupt_inline_bytes_and_pointer_chunk_blocked", func(t *testing.T) {
+		makeChunkedDB := func(t *testing.T) (*DB, uint64, []byte) {
+			t.Helper()
+			d, err := Open(Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			dictBytes := bytes.Repeat([]byte("chunked-dict-corrupt-test-"), (SystemDictChunkSize/10)+16)
+			sum := sha256.Sum256(dictBytes)
+			dictID := binary.BigEndian.Uint64(sum[:8])
+			chunkCount := uint32((len(dictBytes) + SystemDictChunkSize - 1) / SystemDictChunkSize)
+			ops := make([]SystemKVOp, 0, 1+int(chunkCount))
+			ops = append(ops, SystemKVOp{
+				Key:   SystemDictBytesKey(dictID),
+				Value: EncodeSystemDictChunkHeader(chunkCount, uint32(len(dictBytes)), sum),
+			})
+			for i := uint32(0); i < chunkCount; i++ {
+				start := int(i) * SystemDictChunkSize
+				end := start + SystemDictChunkSize
+				if end > len(dictBytes) {
+					end = len(dictBytes)
+				}
+				chunk := make([]byte, end-start)
+				copy(chunk, dictBytes[start:end])
+				ops = append(ops, SystemKVOp{Key: SystemDictChunkKey(dictID, i), Value: chunk})
+			}
+			if err := d.ApplySystemOps(ops, true); err != nil {
+				_ = d.Close()
+				t.Fatalf("ApplySystemOps(chunked dict): %v", err)
+			}
+			return d, dictID, dictBytes
+		}
+
+		// Case 1: corrupted inline chunk bytes (same length, bad checksum).
+		d1, dictID1, dictBytes1 := makeChunkedDB(t)
+		defer func() { _ = d1.Close() }()
+		corruptChunk := append([]byte(nil), dictBytes1[:SystemDictChunkSize]...)
+		corruptChunk[0] ^= 0xff
+		if err := d1.StageSystemOps([]SystemKVOp{{Key: SystemDictChunkKey(dictID1, 0), Value: corruptChunk}}, nil); err != nil {
+			t.Fatalf("StageSystemOps(corrupt chunk): %v", err)
+		}
+		cur1 := make([]byte, 8)
+		binary.BigEndian.PutUint64(cur1, dictID1)
+		if err := d1.StageSystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: cur1}}, nil); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch activating dict with corrupt staged chunk, got %v", err)
+		}
+
+		// Case 2: pointer-backed chunk mutation.
+		d2, dictID2, _ := makeChunkedDB(t)
+		defer func() { _ = d2.Close() }()
+		if err := d2.StageSystemOps([]SystemKVOp{{Key: SystemDictChunkKey(dictID2, 0), IsPointer: true, ValuePtr: page.ValuePtr{FileID: 1, Offset: 4, Length: 16}}}, nil); err != nil {
+			t.Fatalf("StageSystemOps(pointer chunk): %v", err)
+		}
+		cur2 := make([]byte, 8)
+		binary.BigEndian.PutUint64(cur2, dictID2)
+		if err := d2.StageSystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: cur2}}, nil); err == nil || !strings.Contains(err.Error(), "invalid pointer flag") {
+			t.Fatalf("expected invalid pointer flag activating dict with pointer-backed chunk, got %v", err)
 		}
 	})
 }

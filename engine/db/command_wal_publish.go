@@ -123,6 +123,7 @@ type finalizeCommitOptions struct {
 	// PublishedWriteBytes for clean-latch invalidation, but must not notify the
 	// foreground write-volume observer.
 	maintenanceCommit    bool
+	refreshDeletedLeaves bool
 	maxEntryRevision     page.EntryRevision
 	durablePublishLocked bool
 	// durablePublishRelease transfers a caller-owned durablePublishMu lease to
@@ -302,6 +303,7 @@ func (db *DB) publishCommandWALRootsWithMode(newRootID uint64, sysRootID uint64,
 		appliedRanges:            covered,
 		skipPrePublishFlush:      true,
 		maintenanceCommit:        maintenanceCommit,
+		refreshDeletedLeaves:     forceExactDependencyScan,
 		durablePublishLocked:     true,
 		durablePublishRelease:    releaseDurablePublish,
 		rootPublicationBuilder:   builder,
@@ -521,11 +523,11 @@ func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner)
 }
 
 // refreshDurableRootSlotsForDeletedOuterLeafFiles converges durable meta slots
-// whose on-disk dependency closures still conservatively pin raw outer-leaf
+// whose on-disk dependency closures still conservatively pin raw or packed outer-leaf
 // segments that LeafGenerationGC has already proved unreachable from both live
 // and recoverable roots (State == deleted). Each refresh is a same-root,
 // same-LSN metadata publication using an exact dependency scan so both durable
-// slots drop those dead raw-leaf identity pins safely on disk before GC unlinks
+// slots drop those dead leaf identity pins safely on disk before GC unlinks
 // the files.
 func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transactionowner.Owner) (bool, error) {
 	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
@@ -588,7 +590,7 @@ func (db *DB) refreshDurableRootSlotsForDeletedOuterLeafFiles(owner *transaction
 			if needsRefresh || resources == nil {
 				return
 			}
-			kinds := [...]rootpublication.ResourceKind{rootpublication.ResourceOuterLeafLog}
+			kinds := [...]rootpublication.ResourceKind{rootpublication.ResourceOuterLeafLog, rootpublication.ResourceOuterLeafPack}
 			_ = resources.WalkPhysicalResourceIdentities(kinds[:], func(_ rootpublication.ResourceKind, generation uint64, _ rootpublication.StableIdentity, _ [32]byte) error {
 				if generation == 0 || generation > uint64(^uint32(0)) {
 					return nil

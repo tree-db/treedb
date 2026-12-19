@@ -1,6 +1,8 @@
+import hashlib
+import json
 import unittest
 
-from consumer import EXPECTED, check_module, check_origin, check_records
+from consumer import EXPECTED, check_module, check_origin, check_records, check_stream
 
 
 class Consumer(unittest.TestCase):
@@ -29,3 +31,19 @@ class Consumer(unittest.TestCase):
         for module in ({}, {"Origin": {"Hash": "b" * 40}}):
             with self.assertRaises(ValueError):
                 check_origin(module, sha)
+
+    def test_export_structure(self):
+        def encode(obj):
+            return json.dumps(obj).encode() + b"\n"
+        header = encode(dict(type="header", collections=["docs"], version=1))
+        schema = encode(dict(type="collection", name="docs", meta={"name": "docs"}))
+        docs = b"".join(encode(dict(type="doc", collection="docs", id_b64=k, doc=v))
+                        for k, v in EXPECTED)
+        trailer = encode(dict(type="trailer", documents=2, collections=1,
+                              sha256=hashlib.sha256(schema + docs).hexdigest()))
+        stream = header + schema + docs + trailer
+        check_stream(stream)
+        for bad in (docs + trailer, stream + docs, stream.replace(b"docs", b"other"),
+                    stream.replace(b'"n": 2', b'"n":  2')):
+            with self.assertRaises(ValueError):
+                check_stream(bad)

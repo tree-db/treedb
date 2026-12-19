@@ -1,6 +1,7 @@
 """Exercise a fresh module, two independent CLIs, and a cold tag download."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -59,20 +60,23 @@ def build_external(directory, version, candidate):
 
 def export(cli, db, path):
     run(cli, "collections-export-jsonl", db, "--out", path)
-    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
-    if (
-        rows[-1]["type"] != "trailer"
-        or rows[-1]["documents"] != 2
-        or rows[-1]["collections"] != 1
-    ):
-        raise ValueError("wrong export counts")
-    check_records(
-        [
-            (row["id_b64"], row["doc"])
-            for row in rows
-            if row["type"] == "doc" and row["collection"] == "docs"
-        ]
-    )
+    check_stream(path.read_bytes())
+
+
+def check_stream(data):
+    lines = data.splitlines(keepends=True)
+    rows = [json.loads(line) for line in lines]
+    if [row.get("type") for row in rows] != ["header", "collection", "doc", "doc", "trailer"]:
+        raise ValueError("wrong export record sequence")
+    header, schema, first, second, trailer = rows
+    if (header.get("collections") != ["docs"] or header.get("version") != 1
+            or schema.get("name") != "docs" or not schema.get("meta")
+            or any(doc.get("collection") != "docs" for doc in (first, second))):
+        raise ValueError("wrong schema or document collection")
+    if (trailer.get("documents") != 2 or trailer.get("collections") != 1
+            or trailer.get("sha256") != hashlib.sha256(b"".join(lines[1:-1])).hexdigest()):
+        raise ValueError("wrong export counts or checksum")
+    check_records([(row["id_b64"], row["doc"]) for row in (first, second)])
 
 
 def local(tmp, previous, target):
@@ -107,6 +111,9 @@ def local(tmp, previous, target):
         "--command-wal",
     )
     export(new / "cli", tmp / "fresh", tmp / "migrated.jsonl")
+    for name in ("reopened", "migrated"):
+        run(new / "cli", "collections-import-jsonl", tmp / ("verify-" + name),
+            "--in", tmp / (name + ".jsonl"), "--command-wal")
     return ["module-hygiene", "external-build", "cli-reopen", "logical-migration"]
 
 

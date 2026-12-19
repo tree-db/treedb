@@ -20,6 +20,46 @@ var errStoreUnavailable = errors.New("dictdb: store unavailable")
 // Store provides dictionary storage directly inside a TreeDB backend's
 // SystemRootPageID (inline/chunked by default, or optionally backed by raw
 // dictID=0 value-log pointers when PointerThreshold > 0).
+//
+// # Dictionary Lifetime & Durability Contract
+//
+//   - Identity: dictID is the big-endian uint64 prefix of SHA-256(dictBytes).
+//     dictID 0 is reserved ("unset"). Every reuse via dict/hash/<sum> or
+//     dict/bytes/<id> verifies that the definition still exists and matches
+//     dictBytes byte-for-byte, failing closed on missing or conflicting content.
+//   - Direct publishes (PutDictBytes, PublishDict, PublishRewriteLeafDict)
+//     commit bytes, hash, optional K / leaf payload mode, and current marker
+//     atomically in a single durable SystemRootPageID commit via
+//     ApplySystemOps(ops, true).
+//   - Staged publishes (StagePublishDict, StageSetK) queue ops inside the
+//     backend's stagedSystemOps buffer so the next maindb flush/checkpoint
+//     piggybacks them atomically with user-root updates. onDurable fires only
+//     after the committed SystemRootPageID is durable (synced when WAL/
+//     CommandWAL requires it, or immediately on commit in WALOffRelaxed mode).
+//     Failed or pre-sync flushes leave callbacks pending in stagedSystemOps or
+//     stagedSystemSyncWaiters until a subsequent durable flush/checkpoint
+//     succeeds (or drops them on Close).
+//   - Pointer-backed dicts (> PointerThreshold) append raw dictID=0 records to
+//     the dedicated system value-log lane via AppendRawSystemValueLog, which
+//     protects the pending ValuePtr until ApplySystemOps returns or
+//     StageSystemOps rejects/completes/closes.
+//   - Readers & GC: DictionaryReadDefinition copies bytes under a temporary
+//     stable snapshot (releasing the snapshot immediately via ReleaseCapture
+//     and holding any physical value-log IdentityPin until Close).
+//     SystemMetadataGC preserves dict/current*, staged/in-flight ops,
+//     ProtectedDictIDs, session-recent IDs, and every ID referenced by on-disk
+//     value_vlog/leaf_vlog segments.
+//
+// # Lock Order (delegated to engine/db)
+//
+// Store holds no mutexes of its own (pointerThreshold is atomic). Underlying
+// backend calls respect engine/db's lock order:
+//   - AppendRawSystemValueLog: publishPrepareMu.RLock -> systemVLogMu.Lock
+//   - StageSystemOps: systemMetaPublishMu.RLock -> stagedSystemOpsMu.Lock
+//   - FlushStagedSystemOps: systemRootMutationFence -> stagedSystemOpsMu.Lock
+//     -> writeMu.Lock -> mu.RLock (and teardownMu.RLock when waiting on sync)
+//   - SystemMetadataGC: maintenanceMu.Lock -> systemRootMutationFence ->
+//     systemMetaPublishMu.Lock -> writeMu.Lock -> mu.RLock
 type Store struct {
 	backend          *db.DB
 	ownsBackend      bool
@@ -122,41 +162,27 @@ func (s *Store) PutDictBytes(_ context.Context, dictBytes []byte) (uint64, error
 	checksum := sha256.Sum256(dictBytes)
 	hKey := hashKey(checksum)
 
-	val, err := s.backend.GetSystem(hKey)
+	dictID, needWriteBytes, needWriteHash, err := s.resolvePublishIdentityLocked(hKey, checksum, dictBytes)
 	if err != nil {
 		return 0, err
 	}
-	if val != nil {
-		if len(val) != 8 {
-			return 0, fmt.Errorf("dictdb: invalid hash entry size %d", len(val))
-		}
-		return binary.BigEndian.Uint64(val), nil
+	if !needWriteBytes && !needWriteHash {
+		return dictID, nil
 	}
 
-	dictID := binary.BigEndian.Uint64(checksum[:8])
-	existing, err := s.getDictBytesIfPresent(dictID)
-	if err != nil {
-		return 0, err
-	}
-	if existing != nil {
-		if bytes.Equal(existing, dictBytes) {
-			valBuf := make([]byte, 8)
-			binary.BigEndian.PutUint64(valBuf, dictID)
-			if err := s.backend.ApplySystemOps([]db.SystemKVOp{{Key: hKey, Value: valBuf}}, true); err != nil {
-				return 0, err
-			}
-			return dictID, nil
+	var ops []db.SystemKVOp
+	if needWriteBytes {
+		payloadOps, err := s.buildDictPayloadOpsLocked(dictID, checksum, dictBytes)
+		if err != nil {
+			return 0, err
 		}
-		return 0, fmt.Errorf("dictdb: dict id collision for %d", dictID)
+		ops = append(ops, payloadOps...)
 	}
-
-	ops, err := s.buildDictPayloadOpsLocked(dictID, checksum, dictBytes)
-	if err != nil {
-		return 0, err
+	if needWriteHash {
+		valBuf := make([]byte, 8)
+		binary.BigEndian.PutUint64(valBuf, dictID)
+		ops = append(ops, db.SystemKVOp{Key: hKey, Value: valBuf})
 	}
-	valBuf := make([]byte, 8)
-	binary.BigEndian.PutUint64(valBuf, dictID)
-	ops = append(ops, db.SystemKVOp{Key: hKey, Value: valBuf})
 	if err := s.backend.ApplySystemOps(ops, true); err != nil {
 		return 0, err
 	}
@@ -386,9 +412,26 @@ func (s *Store) resolvePublishIdentityLocked(hKey []byte, checksum [32]byte, dic
 		if len(val) != 8 {
 			return 0, false, false, fmt.Errorf("dictdb: invalid hash entry size %d", len(val))
 		}
-		return binary.BigEndian.Uint64(val), false, false, nil
+		existingID := binary.BigEndian.Uint64(val)
+		if existingID == 0 {
+			return 0, false, false, errors.New("dictdb: hash entry references reserved dict id 0")
+		}
+		existing, err := s.getDictBytesIfPresent(existingID)
+		if err != nil {
+			return 0, false, false, err
+		}
+		if existing == nil {
+			return 0, false, false, fmt.Errorf("dictdb: hash entry references missing dict %d: %w", existingID, valuelog.ErrMissingDict)
+		}
+		if !bytes.Equal(existing, dictBytes) {
+			return 0, false, false, fmt.Errorf("dictdb: dict id collision for %d", existingID)
+		}
+		return existingID, false, false, nil
 	}
 	dictID = binary.BigEndian.Uint64(checksum[:8])
+	if dictID == 0 {
+		return 0, false, false, errors.New("dictdb: reserved dict id 0")
+	}
 	existing, err := s.getDictBytesIfPresent(dictID)
 	if err != nil {
 		return 0, false, false, err

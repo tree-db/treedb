@@ -27548,7 +27548,15 @@ func (db *DB) computeBackendRange() (keyRange, bool, error) {
 		return keyRange{}, false, err
 	}
 	defer minIter.Close()
+	// An unreadable endpoint must never establish an empty or partial range.
+	// Check before Seek as repositioning can clear the initial read error.
+	if err := minIter.Error(); err != nil {
+		return keyRange{}, false, err
+	}
 	minIter.Seek(nil)
+	if err := minIter.Error(); err != nil {
+		return keyRange{}, false, err
+	}
 
 	r := keyRange{}
 	if minIter.Valid() && !minIter.IsDeleted() {
@@ -27561,6 +27569,9 @@ func (db *DB) computeBackendRange() (keyRange, bool, error) {
 		return r, false, nil
 	}
 	defer maxIter.Close()
+	if err := maxIter.Error(); err != nil {
+		return keyRange{}, false, err
+	}
 
 	if maxIter.Valid() && !maxIter.IsDeleted() {
 		r.add(maxIter.UnsafeKey())

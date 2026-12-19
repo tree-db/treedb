@@ -998,7 +998,7 @@ func TestLeafGenerationPack_RewritesCollectionLeafRefRoot(t *testing.T) {
 		t.Fatalf("ReserveRIDs reserved %d records, want at least LeafPagesCopied=%d", reservedRIDs, stats.LeafPagesCopied)
 	}
 	newSystemLeaf := requireLeafLogRootChildren(t, db, db.State().SystemRootPageID)[0]
-	if newSystemLeaf == oldSystemLeaf || newSystemLeaf.FileID != rebaseFileID {
+	if newSystemLeaf == oldSystemLeaf || newSystemLeaf.ValueLogFileID() != rebaseFileID {
 		t.Fatalf("system leaf %v did not move to descriptor append file %d: %v", oldSystemLeaf, rebaseFileID, newSystemLeaf)
 	}
 	func() {

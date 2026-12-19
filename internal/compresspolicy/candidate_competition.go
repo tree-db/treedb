@@ -459,6 +459,9 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 		return CandidateExcludePolicyDisallows
 	}
 	if id.IsDict {
+		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
+			return CandidateExcludePolicyDisallows
+		}
 		if !isDictWireCodecLegal(id.Codec) {
 			return CandidateExcludeDictCodecIllegal
 		}
@@ -734,6 +737,21 @@ func CompeteCandidates(
 		eligibleCount++
 		net := obs.NetStoredBytes()
 		ratio := float64(net) / float64(obs.RawBytes)
+		if !obs.ID.IsRaw() {
+			compEligible++
+			if obs.SampleCount > maxCompSamples {
+				maxCompSamples = obs.SampleCount
+			}
+			if ratio < bestCompRatio {
+				bestCompRatio = ratio
+			}
+		}
+		// Exclude non-beneficial non-raw candidates from both incumbent selection
+		// and throughput normalization so an unusable expanding probe cannot skew
+		// relative throughput scores for remaining candidates.
+		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+			continue
+		}
 		if obs.IsIncumbent && incumbentIdx < 0 {
 			incumbentIdx = i
 			incumbentNet = net
@@ -743,15 +761,6 @@ func CompeteCandidates(
 			tp := float64(obs.RawBytes) / float64(cpu)
 			if tp > fastestTP {
 				fastestTP = tp
-			}
-		}
-		if !obs.ID.IsRaw() {
-			compEligible++
-			if obs.SampleCount > maxCompSamples {
-				maxCompSamples = obs.SampleCount
-			}
-			if ratio < bestCompRatio {
-				bestCompRatio = ratio
 			}
 		}
 	}

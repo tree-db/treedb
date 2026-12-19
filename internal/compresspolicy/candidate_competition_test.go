@@ -349,6 +349,80 @@ func TestAutoCandidateCompetition(t *testing.T) {
 			t.Fatalf("expanding incumbent resurrected over raw: %+v", res)
 		}
 	})
+
+	t.Run("block_only_mode_rejects_dict_candidates", func(t *testing.T) {
+		blockMinLZ := Intent{
+			Goal: GoalAuto,
+			Tier: TierGen0HotValue,
+			Override: ExplicitOverride{
+				HasMode:       true,
+				Mode:          ModeBlock,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecMinLZ,
+			},
+		}
+		dictZSTD := CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}
+		dictLZ4 := CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}
+		if got := IsCandidateLegalForStream(blockMinLZ, StreamValueVLog, dictZSTD, 16384, true); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("ModeBlock allowed dict_zstd: %v", got)
+		}
+		if got := IsCandidateLegalForStream(blockMinLZ, StreamValueVLog, dictLZ4, 16384, true); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("ModeBlock allowed dict_lz4: %v", got)
+		}
+		blockNoPin := Intent{
+			Goal:     GoalAuto,
+			Tier:     TierGen0HotValue,
+			Override: ExplicitOverride{HasMode: true, Mode: ModeBlock},
+		}
+		if got := IsCandidateLegalForStream(blockNoPin, StreamValueVLog, dictZSTD, 16384, true); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("ModeBlock (no codec pin) allowed dict_zstd: %v", got)
+		}
+		// CompeteCandidates must select MinLZ over an available dict_zstd under ModeBlock.
+		cands := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 16384, StoredPayloadBytes: 16384, EncodeNs: 500, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 16384, StoredPayloadBytes: 9000, EncodeNs: 600, SampleCount: 4},
+			{ID: dictZSTD, RawBytes: 16384, StoredPayloadBytes: 4000, EncodeNs: 400, DictAvailable: true, SampleCount: 4},
+		}
+		res, err := CompeteCandidates(blockMinLZ, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Winner.IsDict || res.Winner.Codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("ModeBlock winner=%s want minlz", res.Winner.Name())
+		}
+	})
+
+	t.Run("nonbeneficial_candidate_excluded_from_throughput_baseline", func(t *testing.T) {
+		intent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		base := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 1000, StoredPayloadBytes: 1000, EncodeNs: 1000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 2000, SampleCount: 4},
+		}
+		baseRes, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseRes.Winner.IsRaw() {
+			t.Fatalf("baseline winner=%s want raw", baseRes.Winner.Name())
+		}
+
+		// Adding a super-fast expanding MinLZ probe (1100 B at 10 ns) must NOT
+		// skew fastestTP or change the winner from raw to LZ4.
+		withExpanding := append(append([]CandidateObservation(nil), base...), CandidateObservation{
+			ID:                 CandidateID{Codec: valuelog.BlockCodecMinLZ},
+			RawBytes:           1000,
+			StoredPayloadBytes: 1100,
+			EncodeNs:           10,
+			SampleCount:        4,
+		})
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, withExpanding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Winner.IsRaw() {
+			t.Fatalf("expanding probe skewed winner to %s, want raw", res.Winner.Name())
+		}
+	})
 }
 
 func maximalCandidateSet() []CandidateObservation {

@@ -80,9 +80,9 @@ func TestAutoIntentCompatibility(t *testing.T) {
 		}
 	}
 
-	// On-disk format string helper emits concrete codec strings (no "codec_0").
-	if got := formatValueLogBlockCodec(ValueLogBlockAuto); got != "snappy" {
-		t.Fatalf("formatValueLogBlockCodec(ValueLogBlockAuto) = %q, want %q", got, "snappy")
+	// On-disk format string helper emits unambiguous "auto" for ValueLogBlockAuto.
+	if got := formatValueLogBlockCodec(ValueLogBlockAuto); got != "auto" {
+		t.Fatalf("formatValueLogBlockCodec(ValueLogBlockAuto) = %q, want %q", got, "auto")
 	}
 
 	// Low-level Open accepts Auto (0) and explicit Snappy/LZ4/ZSTD/MinLZ, and rejects invalid codec values.

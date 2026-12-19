@@ -125,9 +125,9 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		IndexInternalBaseDelta:    opts.IndexInternalBaseDelta,
 		IndexAdaptiveLeafEncoding: opts.IndexAdaptiveLeafEncoding,
 
-		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(opts.ValueLog.Compression)),
-		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(opts.ValueLog.BlockCodec)),
-		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(opts.ValueLog.AutoPolicy)),
+		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(formatOptionCompressionMode(opts))),
+		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(formatOptionBlockCodec(opts))),
+		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(formatOptionAutoPolicy(opts))),
 		AllowOuterLeafZSTD:  opts.ValueLog.AllowOuterLeafZSTD,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
@@ -157,9 +157,9 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 	}
 	if ok {
 		cfg.RelaxedStandaloneWALStream = existing.RelaxedStandaloneWALStream
-		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
-			// Runtime CompressionGoal overrides must not clobber persisted
-			// format.json value-log codec settings on an existing store.
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto || opts.ValueLogIntent.PreservePersisted {
+			// Runtime CompressionGoal or transient caller/env overrides must not
+			// clobber persisted format.json value-log codec settings on an existing store.
 			cfg.ValueLogCompression = existing.ValueLogCompression
 			cfg.ValueLogBlockCodec = existing.ValueLogBlockCodec
 			cfg.ValueLogAutoPolicy = existing.ValueLogAutoPolicy
@@ -218,6 +218,56 @@ func (cfg FormatConfig) ApplyToOptions(opts *Options) {
 		opts.ValueLog.AutoPolicy = p
 	}
 	opts.ValueLog.AllowOuterLeafZSTD = cfg.AllowOuterLeafZSTD
+}
+
+// ApplyCompressionFormatToOptions merges persisted value-log compression
+// provenance from cfg into opts for fields not explicitly overridden by the
+// caller or environment. An explicit persisted pin ("off", "block", "dict",
+// concrete block codec, non-default auto policy) is preserved; persisted
+// "auto"/empty block codec leaves the caller/profile runtime default intact.
+func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts == nil {
+		return
+	}
+	if !hasCallerMode {
+		if m, ok := parseValueLogCompressionMode(cfg.ValueLogCompression); ok && m != 0 && m != ValueLogCompressionAuto {
+			opts.ValueLog.Compression = m
+		}
+	}
+	if !hasCallerCodec {
+		if c, ok := parseValueLogBlockCodec(cfg.ValueLogBlockCodec); ok && c != ValueLogBlockAuto {
+			opts.ValueLog.BlockCodec = c
+		}
+	}
+	if !hasCallerPolicy {
+		if p, ok := parseValueLogAutoPolicy(cfg.ValueLogAutoPolicy); ok && p != ValueLogAutoBalanced {
+			opts.ValueLog.AutoPolicy = p
+		}
+	}
+	if !hasCallerAllowLeafZSTD && cfg.AllowOuterLeafZSTD {
+		opts.ValueLog.AllowOuterLeafZSTD = true
+	}
+}
+
+func formatOptionCompressionMode(opts Options) ValueLogCompressionMode {
+	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerMode && opts.ValueLog.Compression == opts.ValueLogIntent.SeededCompression {
+		return ValueLogCompressionAuto
+	}
+	return opts.ValueLog.Compression
+}
+
+func formatOptionBlockCodec(opts Options) ValueLogBlockCodec {
+	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerCodec && opts.ValueLog.BlockCodec == opts.ValueLogIntent.SeededBlockCodec {
+		return ValueLogBlockAuto
+	}
+	return opts.ValueLog.BlockCodec
+}
+
+func formatOptionAutoPolicy(opts Options) ValueLogAutoPolicy {
+	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerPolicy && opts.ValueLog.AutoPolicy == opts.ValueLogIntent.SeededAutoPolicy {
+		return ValueLogAutoBalanced
+	}
+	return opts.ValueLog.AutoPolicy
 }
 
 // ApplyIndexFormatToOptions overwrites index-format-affecting knobs in opts
@@ -298,6 +348,21 @@ func LoadFormatConfig(dir string) (FormatConfig, bool, error) {
 	}
 	if cfg.DurabilityProfile != "" && !cfg.DurabilityProfile.Valid() {
 		return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported durability_profile %q", filepath.Base(path), cfg.DurabilityProfile)
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogCompression); raw != "" {
+		if _, ok := parseValueLogCompressionMode(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_compression %q", filepath.Base(path), cfg.ValueLogCompression)
+		}
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogBlockCodec); raw != "" {
+		if _, ok := parseValueLogBlockCodec(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_block_codec %q", filepath.Base(path), cfg.ValueLogBlockCodec)
+		}
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogAutoPolicy); raw != "" {
+		if _, ok := parseValueLogAutoPolicy(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_auto_policy %q", filepath.Base(path), cfg.ValueLogAutoPolicy)
+		}
 	}
 	return cfg, true, nil
 }
@@ -765,7 +830,7 @@ func formatValueLogCompressionMode(mode ValueLogCompressionMode) string {
 		return "block"
 	case ValueLogCompressionDict:
 		return "dict"
-	case ValueLogCompressionAuto:
+	case 0, ValueLogCompressionAuto:
 		return "auto"
 	default:
 		return fmt.Sprintf("mode_%d", mode)
@@ -780,7 +845,7 @@ func parseValueLogCompressionMode(raw string) (ValueLogCompressionMode, bool) {
 		return ValueLogCompressionBlock, true
 	case "dict":
 		return ValueLogCompressionDict, true
-	case "auto":
+	case "", "auto":
 		return ValueLogCompressionAuto, true
 	default:
 		return 0, false
@@ -790,9 +855,7 @@ func parseValueLogCompressionMode(raw string) (ValueLogCompressionMode, bool) {
 func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 	switch codec {
 	case ValueLogBlockAuto:
-		// Persisted "auto" format.json support lands under #657; keep low-level
-		// format config emission concrete until then.
-		return "snappy"
+		return "auto"
 	case ValueLogBlockSnappy:
 		return "snappy"
 	case ValueLogBlockLZ4:
@@ -808,6 +871,8 @@ func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 
 func parseValueLogBlockCodec(raw string) (ValueLogBlockCodec, bool) {
 	switch normalizeFormatConfigMode(raw) {
+	case "", "auto":
+		return ValueLogBlockAuto, true
 	case "snappy":
 		return ValueLogBlockSnappy, true
 	case "lz4":
@@ -836,7 +901,7 @@ func formatValueLogAutoPolicy(policy ValueLogAutoPolicy) string {
 
 func parseValueLogAutoPolicy(raw string) (ValueLogAutoPolicy, bool) {
 	switch normalizeFormatConfigMode(raw) {
-	case "balanced":
+	case "", "balanced":
 		return ValueLogAutoBalanced, true
 	case "throughput":
 		return ValueLogAutoThroughput, true

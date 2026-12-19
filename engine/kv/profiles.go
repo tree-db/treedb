@@ -394,6 +394,12 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
+	if opts.ValueLogIntent.HasSeeded {
+		opts.ValueLogIntent.SeededCompression = opts.ValueLog.Compression
+		opts.ValueLogIntent.SeededBlockCodec = opts.ValueLog.BlockCodec
+		opts.ValueLogIntent.SeededAutoPolicy = opts.ValueLog.AutoPolicy
+		opts.ValueLogIntent.SeededAllowLeafZSTD = opts.ValueLog.AllowOuterLeafZSTD
+	}
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}
@@ -496,6 +502,8 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 		return
 	}
 
+	raw := opts.ValueLog
+	prior := opts.ValueLogIntent
 	opts.ResolvedProfile = resolved
 	opts.DeprecatedProfileAlias = deprecatedAlias
 	opts.UnsafeBenchmarkProfile = resolved == ProfileBenchUnsafe
@@ -509,6 +517,33 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 	case ProfileBenchUnsafe:
 		applyBenchUnsafeProfile(opts)
 	}
+	if !prior.HasSeeded {
+		opts.ValueLogIntent = db.ValueLogIntentProvenance{
+			HasSeeded:           true,
+			SeededCompression:   opts.ValueLog.Compression,
+			SeededBlockCodec:    opts.ValueLog.BlockCodec,
+			SeededAutoPolicy:    opts.ValueLog.AutoPolicy,
+			SeededAllowLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
+			CallerMode:          raw.Compression != 0 && raw.Compression != ValueLogCompressionAuto,
+			CallerCodec:         raw.BlockCodec != ValueLogBlockAuto,
+			CallerPolicy:        raw.AutoPolicy != ValueLogAutoBalanced,
+			CallerAllowLeafZSTD: raw.AllowOuterLeafZSTD,
+			PreservePersisted:   prior.PreservePersisted,
+		}
+	}
+}
+
+func resolveCallerValueLogExplicitness(opts Options) (hasMode, hasCodec, hasPolicy, hasAllowLeafZSTD bool) {
+	if !opts.ValueLogIntent.HasSeeded {
+		return opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto,
+			opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+			opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+			opts.ValueLog.AllowOuterLeafZSTD
+	}
+	return opts.ValueLogIntent.CallerMode || opts.ValueLog.Compression != opts.ValueLogIntent.SeededCompression,
+		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != opts.ValueLogIntent.SeededBlockCodec,
+		opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != opts.ValueLogIntent.SeededAutoPolicy,
+		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD != opts.ValueLogIntent.SeededAllowLeafZSTD
 }
 
 func applyDurableProfile(opts *Options) {

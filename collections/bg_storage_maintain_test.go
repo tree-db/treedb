@@ -3076,18 +3076,22 @@ func TestBgStorageMaintain_SubthresholdRewriteBeforeGCDebtDoesNotLatchClean(t *t
 	var afterDry ColumnAssetGCStats
 	for time.Now().Before(deadline) {
 		afterDry, err = gcCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			// The worker can advance the root while this read-only poll runs.
+			// Require a successful observation of zero eligible segments.
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
 		if err != nil {
 			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
 		}
 		if afterDry.SegmentsEligible == 0 {
-			break
+			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if afterDry.SegmentsEligible != 0 {
-		t.Fatalf("expected autonomous worker not to latch clean after subthreshold rewrite collection and to reclaim zz_gc; remaining=%d stats=%v",
-			afterDry.SegmentsEligible, backend.Stats())
-	}
+	t.Fatalf("expected autonomous worker not to latch clean after subthreshold rewrite collection and to reclaim zz_gc; remaining=%d lastPollErr=%v stats=%v",
+		afterDry.SegmentsEligible, err, backend.Stats())
 }
 
 func TestBgStorageMaintain_ExternalIdentityPinDoesNotAdvanceFallbackCommitSeq(t *testing.T) {

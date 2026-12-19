@@ -1136,9 +1136,9 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				afterCoreConverged := (coreDidWork || reclaimedBytes > 0) &&
 					coreStorageBytes(afterCoreStats) > 0 &&
 					assessBgStorageDebt(afterCoreStats, treedbdb.CollectionMaintenancePlan{}).band == bgStorageBandConverged
-				vacuumSucceeded := assessment.indexVacuumActionable &&
-					!afterIndexVacuumActionable &&
+				vacuumRan := assessment.indexVacuumActionable &&
 					compactStoragePhaseSucceeded(coreStats.Phases, "index-vacuum")
+				vacuumSucceeded := vacuumRan && !afterIndexVacuumActionable
 
 				// Scale minimum progress proportionally to planned reclaimable debt
 				// (10% of coreReclaimableBytes, floored at 64 KiB) so small/medium DBs
@@ -1186,7 +1186,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					coreStats.ValueLogRewrite.SourceBytesProcessed >= minProgress
 				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
 					afterActionableLeafGens < assessment.actionableLeafGens
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
+				// A successful vacuum can retire the last actionable leaf generations
+				// while the final plan still calls for another vacuum. Credit the
+				// retired generations even if their original count was below Band 1.
+				vacuumRetiredLeafDebt := vacuumRan && assessment.actionableLeafGens > 0 && afterActionableLeafGens == 0
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || vacuumRetiredLeafDebt || deferredOnContention || activeWriteDilution)
 			}
 		}
 

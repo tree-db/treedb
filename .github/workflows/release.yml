@@ -69,6 +69,16 @@ jobs:
           permission-actions: write
           permission-administration: read
           permission-actions-variables: read
+      - uses: actions/create-github-app-token@v2
+        if: inputs.mode != 'prepare'
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
       - name: Validate the pinned release
         env:
           MODE: ${{ inputs.mode }}
@@ -76,9 +86,9 @@ jobs:
           REQUEST: ${{ inputs.request }}
           WORKFLOWS: ${{ inputs.workflows }}
           COLD: ${{ inputs.cold }}
-          GH_TOKEN: ${{ steps.launcher.outputs.token || secrets.QUALIFICATION_READ_TOKEN }}
+          GH_TOKEN: ${{ steps.launcher.outputs.token || steps.reader.outputs.token }}
           WRITER_ID: ${{ vars.WRITER_APP_ID }}
-          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          QUALIFICATION_READ_TOKEN: ${{ steps.reader.outputs.token }}
           PUBLISH_TOKEN: ${{ steps.writer.outputs.token }}
         run: python3 -B .github/release/n/release.py
       - uses: actions/upload-artifact@v4

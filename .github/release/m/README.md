@@ -14,9 +14,19 @@ contains the exact tag SHAs, module versions, evidence digests and run attempts.
 Use the issue for status and leave its title and tracking comment under the
 reconciler's control.
 
-Configure `TREEDB_RECONCILE_TOKEN` for read access to engine and consumer
-release contents and Actions artifacts, access to the consumers' Actions
-variables, and Actions dispatch permission on the three consumers. The engine
+Before enabling publication, run
+`gh workflow run reconcile-release.yml --ref main -f check_access=true`
+in the engine repository. Verify successful variable, workflow and commit
+reads on all four repositories. This mode never mints a dispatcher token,
+changes tracking issues or starts downstream updates.
+
+Restrict the release-reconciliation environment to the main branch.
+Set READER_APP_ID and DISPATCH_APP_ID as environment variables with
+READER_APP_PRIVATE_KEY and DISPATCH_APP_PRIVATE_KEY as environment secrets.
+The reader needs contents, Actions and Actions variables read across
+the four repositories. The dispatcher needs Actions write on the three
+consumers only. The workflow requests short-lived installation tokens
+for these roles. The engine
 workflow's `GITHUB_TOKEN` owns the tracking issues. Each consumer
 `sync-treedb.yml` accepts `engine_tag` on `main` and uses the run name
 `Sync TreeDB <engine_tag>` for explicit dispatches. Set a consumer's

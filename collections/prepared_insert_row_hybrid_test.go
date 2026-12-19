@@ -11,6 +11,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -1539,5 +1540,161 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 			}
 			verify(reopenedCol, "after_reopen")
 		})
+	}
+}
+
+func TestPreparedCollectionWALReserveIncludesCompressionWorkspace(t *testing.T) {
+	const n = 64
+	entries := make([]noIndexBatchEntry, n)
+	var inputBytes int64
+	payloadSize := uint64(10 + len("col"))
+	pad := bytes.Repeat([]byte("a"), 1024)
+	for i := range entries {
+		id := []byte(fmt.Sprintf("id-%04d", i))
+		entries[i] = noIndexBatchEntry{id: id, document: pad}
+		inputBytes += int64(len(id) + len(pad))
+		payloadSize += uint64(8 + len(id) + len(pad))
+	}
+	wantWS := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(entries), payloadSize)
+	if wantWS == 0 {
+		t.Fatal("expected non-zero compression workspace for 64 KiB batch")
+	}
+	relaxed := preparedCollectionWALReserveBytes("col", entries, inputBytes, backenddb.DurabilityWALOnRelaxed)
+	durable := preparedCollectionWALReserveBytes("col", entries, inputBytes, backenddb.DurabilityDurable)
+	if durable != relaxed+int64(wantWS) {
+		t.Fatalf("durable reserve=%d want relaxed(%d)+ws(%d)=%d", durable, relaxed, wantWS, relaxed+int64(wantWS))
+	}
+	// When maxOwnedBytes can fit relaxed payload reserve but not durable payload+workspace,
+	// speculative WAL encoding must be skipped (durable >= maxOwnedBytes/2).
+	tightBudget := relaxed*2 + int64(wantWS)
+	if relaxed >= tightBudget/2 {
+		t.Fatalf("expected relaxed(%d) < tightBudget/2(%d)", relaxed, tightBudget/2)
+	}
+	if durable < tightBudget/2 {
+		t.Fatalf("expected durable(%d) >= tightBudget/2(%d) to skip speculative WAL encoding", durable, tightBudget/2)
+	}
+}
+
+func TestEncodeCollectionInsertBatchWALWithStats_RecordsDecision(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		CommandWAL: true,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	docs := make([]commitlog.CollectionDocument, 64)
+	pad := bytes.Repeat([]byte("compressible-prepared-wal-"), 64)
+	for i := range docs {
+		docs[i] = commitlog.CollectionDocument{
+			ID:       []byte(fmt.Sprintf("p-%04d", i)),
+			Document: pad,
+		}
+	}
+	payload, err := encodeCollectionInsertBatchWALWithStats(nil, d, "prebuilt_col", docs, d.DurabilityMode())
+	if err != nil {
+		t.Fatalf("encodeCollectionInsertBatchWALWithStats: %v", err)
+	}
+	if len(payload) == 0 {
+		t.Fatal("expected non-empty encoded payload")
+	}
+	snap := d.CommandWALDecisionStats()
+	if snap.Total != 1 || snap.RequestedAuto != 1 {
+		t.Fatalf("expected 1 recorded auto decision, got %+v", snap)
+	}
+	if snap.WinnerRaw+snap.WinnerMinLZ+snap.WinnerZSTD+snap.WinnerBSONMinLZ+snap.WinnerBSONZSTD != 1 {
+		t.Fatalf("expected 1 winner recorded, got %+v", snap)
+	}
+}
+
+func TestPreparedInsertHybridHTAP_WALReserveSkipsWhenWorkspaceExceedsBudget(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	}
+	ConfigureRowGroupValueLog(&openOpts.ValueLog, 32<<10)
+	d, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	sidecarCfg := NewProjectedColumnSidecarConfig(
+		cols,
+		[]ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}},
+		nil,
+	)
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "hybrid_ws_gate",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    sidecarCfg,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 256
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	entries := make([]noIndexBatchEntry, n)
+	pad := strings.Repeat("hybrid-wal-workspace-", 400)
+	for i := 0; i < n; i++ {
+		id := []byte(fmt.Sprintf("h-%05d", i))
+		doc := []byte(fmt.Sprintf(`{"row_id":%d,"kind":"evt_%02d","time_us":%d,"pad":"%s"}`, i, i%8, 1000+i, pad))
+		ids[i] = id
+		docs[i] = doc
+		entries[i] = noIndexBatchEntry{id: id, document: doc}
+	}
+	inputBytes := preparedInsertInputBytes(ids, docs)
+
+	payloadOnlyReserve := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, backenddb.DurabilityWALOnRelaxed)
+	durableReserve := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, backenddb.DurabilityDurable)
+	budget := durableReserve*2 - 1
+	if payloadOnlyReserve >= budget/2 {
+		t.Fatalf("expected payloadOnlyReserve(%d) < budget/2(%d)", payloadOnlyReserve, budget/2)
+	}
+	if durableReserve < budget/2 {
+		t.Fatalf("expected durableReserve(%d) >= budget/2(%d)", durableReserve, budget/2)
+	}
+
+	col.catalogMu.RLock()
+	colMeta := col.catalog.meta
+	col.catalogMu.RUnlock()
+	prep, err := col.prepHybridPrepareInsertBatchOwned(colMeta, ids, docs, budget)
+	if err == nil {
+		prep.Abandon()
+	} else if !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if snap := d.CommandWALDecisionStats(); snap.Total != 0 {
+		t.Fatalf("expected speculative WAL encoding to be skipped when durable workspace >= budget/2, got stats=%+v", snap)
+	}
+
+	// Positive control: once budget exceeds 2*durableReserve, speculative WAL launches.
+	largeBudget := durableReserve*2 + 1024
+	if prep2, err2 := col.prepHybridPrepareInsertBatchOwned(colMeta, ids, docs, largeBudget); err2 == nil {
+		prep2.Abandon()
+	} else if !errors.Is(err2, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("unexpected positive-control error: %v", err2)
+	}
+	if snap := d.CommandWALDecisionStats(); snap.Total != 1 {
+		t.Fatalf("expected speculative WAL encoding to launch when durable workspace < budget/2, got stats=%+v", snap)
 	}
 }

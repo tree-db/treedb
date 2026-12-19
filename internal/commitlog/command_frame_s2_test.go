@@ -14,6 +14,7 @@ import (
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/minlz"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crc"
 )
 
@@ -54,9 +55,9 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		if err != nil {
 			t.Fatalf("Encode raw: %v", err)
 		}
-		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressed("docs", docs)
+		comp, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
-			t.Fatalf("Encode compressed: %v", err)
+			t.Fatalf("Encode compressed (V4 ZSTD): %v", err)
 		}
 		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionZstd {
 			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionZstd)
@@ -145,7 +146,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		// Also verify buffer-reusing To variant matches identically (both
 		// small-cap scratch path and large-cap direct-into-dst path).
 		reuseBuf := make([]byte, 0, len(comp)+128)
-		compTo, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(reuseBuf, "docs", docs)
+		compTo, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(reuseBuf, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
 			t.Fatalf("EncodeCompressedTo: %v", err)
 		}
@@ -156,7 +157,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 			t.Fatalf("EncodeCompressedTo scratch path did not reuse caller dst backing array")
 		}
 		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+len(raw)+64)
-		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "docs", docs)
+		compDirect, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(directBuf, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
 			t.Fatalf("EncodeCompressedTo direct: %v", err)
 		}
@@ -309,9 +310,9 @@ func makeTestS2CommandStreamFrame(t *testing.T, lsn uint64) []byte {
 			)),
 		}
 	}
-	payload, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+	payload, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "users", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 	if err != nil {
-		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dense): %v", err)
 	}
 	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
 		t.Fatalf("expected V4 Zstd payload")
@@ -409,9 +410,9 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 					)),
 				}
 			}
-			payload, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+			payload, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "users", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 			if err != nil {
-				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dense): %v", err)
 			}
 			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
 				t.Fatalf("expected V4 Zstd payload")
@@ -589,9 +590,60 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		t.Fatalf("above-max workspace=%d want 0", got)
 	}
 	const raw = uint64(64 << 10)
-	want := raw + uint64(s2.MaxEncodedLen(int(raw)))
+	want := raw + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
 		t.Fatalf("eligible workspace=%d want %d", got, want)
+	}
+	const aboveMinLZ = uint64(minlz.MaxBlockSize + 1)
+	wantAbove := aboveMinLZ + collectionBatchS2HeaderSize + uint64(collectionBatchZstdMaxEncodedLen(int(aboveMinLZ)))
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, aboveMinLZ); got != wantAbove {
+		t.Fatalf("above-minlz workspace=%d want %d", got, wantAbove)
+	}
+	// Relaxed and no-fsync modes exclude ZSTD scratch both below and above minlz.MaxBlockSize.
+	wantRelaxed := raw + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
+	for _, dur := range []compresspolicy.DurabilitySensitivity{compresspolicy.DurabilityRelaxed, compresspolicy.DurabilityNoFsync} {
+		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(10, raw, dur); got != wantRelaxed {
+			t.Fatalf("dur=%s workspace=%d want %d", dur, got, wantRelaxed)
+		}
+		if got := CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(10, aboveMinLZ, dur); got != aboveMinLZ {
+			t.Fatalf("dur=%s above-minlz workspace=%d want %d", dur, got, aboveMinLZ)
+		}
+		if wantRelaxed >= want {
+			t.Fatalf("expected relaxed workspace (%d) < strict workspace (%d)", wantRelaxed, want)
+		}
+	}
+}
+
+func TestTryEncodeCollectionInsertBatchZstdTo_IncompressibleNoBufferGrowth(t *testing.T) {
+	noise := make([]byte, 64<<10)
+	if _, err := rand.Read(noise); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	maxZstd := collectionBatchZstdMaxEncodedLen(len(noise))
+	if maxZstd <= len(noise) {
+		t.Fatalf("expected MaxEncodedSize(%d)=%d > raw length", len(noise), maxZstd)
+	}
+	wantCap := collectionBatchS2HeaderSize + maxZstd
+	dst := make([]byte, 0, wantCap)
+	beforePtr := &dst[:1][0]
+	out, compLen, ok := tryEncodeCollectionInsertBatchZstdTo(dst, noise, len(noise))
+	if ok || out != nil || compLen != 0 {
+		t.Fatalf("expected incompressible ZSTD attempt to fail savings gate, got ok=%t compLen=%d len(out)=%d", ok, compLen, len(out))
+	}
+	if cap(dst) != wantCap || &dst[:1][0] != beforePtr {
+		t.Fatalf("incompressible ZSTD attempt altered dst backing buffer: cap=%d want=%d", cap(dst), wantCap)
+	}
+	// Verify pooled scratch sizing matches the encoder bound without growth.
+	bp := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, wantCap)
+	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, bp)
+	poolCapBefore := cap(*bp)
+	poolPtrBefore := &(*bp)[:1][0]
+	encOut, _, encOK := tryEncodeCollectionInsertBatchZstdTo((*bp)[:0], noise, len(noise))
+	if encOK || encOut != nil {
+		t.Fatalf("expected pooled incompressible ZSTD attempt to fail savings gate")
+	}
+	if cap(*bp) != poolCapBefore || &(*bp)[:1][0] != poolPtrBefore {
+		t.Fatalf("pooled incompressible ZSTD scratch grew: before=%d after=%d", poolCapBefore, cap(*bp))
 	}
 }
 

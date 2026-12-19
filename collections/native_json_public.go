@@ -90,8 +90,13 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		return nil, false, err
 	}
 	// Syntax precedes profile capability rejection. Keep the original request
-	// for the profile check: normalization can erase a disabled ColumnStore.
+	// for the profile check (normalization can erase a disabled ColumnStore)
+	// and also validate the normalized metadata (normalization can convert
+	// ColumnSidecars into an enabled ColumnStore before publication).
 	if err := nativeTypedProfile(m.db, meta); err != nil {
+		return nil, false, err
+	}
+	if err := nativeTypedProfilePtr(m.db, &normalized); err != nil {
 		return nil, false, err
 	}
 	if apply == nil {

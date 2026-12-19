@@ -896,11 +896,16 @@ func TestInsertBatchColumnStoreOverlappedPrepParity(t *testing.T) {
 			t.Fatalf("InsertBatch(procs=%d): %v", procs, err)
 		}
 		stats := col.LastInsertStats()
-		if stats.RetainedPayloadPrepare <= 0 {
-			t.Fatalf("procs=%d: expected RetainedPayloadPrepare > 0, got %+v", procs, stats)
+		// A preparation phase can finish within a single clock tick. Verify
+		// the work completed in both modes using row and asset counters.
+		if stats.RetainedPayloadRows != batchRows || stats.RetainedPayloadDeclaredRows != batchRows ||
+			stats.RetainedPayloadSemanticStreamBlocks < 1 || stats.RetainedPayloadPrepare < 0 {
+			t.Fatalf("procs=%d: incomplete retained payload preparation: %+v", procs, stats)
 		}
-		if stats.ColumnPublishAssetPreparation <= 0 {
-			t.Fatalf("procs=%d: expected ColumnPublishAssetPreparation > 0, got %+v", procs, stats)
+		if stats.ColumnPublishRows != batchRows || stats.ColumnPublishPreparedAssets < 2 ||
+			stats.ColumnPublishRowAssetCount < 1 || stats.ColumnPublishTypedColumnCount < 1 ||
+			stats.ColumnPublishAssetPreparation < 0 {
+			t.Fatalf("procs=%d: incomplete column asset preparation: %+v", procs, stats)
 		}
 		for _, idx := range []int{0, batchRows / 2, batchRows - 1} {
 			gotDoc, err := col.Get(ids[idx])

@@ -6100,6 +6100,9 @@ func TestVlogGenerationRewriteQueue_KeepsStillReferencedSegmentQueuedWhenBounded
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(1024)
 	db.vlogGenerationRewriteBudgetLastUnixNano.Store(0)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
+	// Observe only the explicit maintenance passes. A follow-up runner
+	// could otherwise consume the remainder before we inspect the ledger.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	forceVlogMaintenanceIdle(db)
 	runRewriteQueueMaintenanceForTest(db)
 
@@ -6222,6 +6225,9 @@ func TestVlogGenerationRewriteQueue_ChunkDebtCarriesPartialFileRemainder(t *test
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(172)
 	db.vlogGenerationRewriteBudgetLastUnixNano.Store(0)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
+	// Observe only the explicit maintenance passes. A follow-up runner
+	// could otherwise consume the remainder before we inspect the ledger.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	forceVlogMaintenanceIdle(db)
 	runRewriteQueueMaintenanceForTest(db)
 
@@ -6359,6 +6365,9 @@ func TestVlogGenerationRewriteQueue_BoundedSegmentEventuallyDrainsWithoutReplann
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(1024)
 	db.vlogGenerationRewriteBudgetLastUnixNano.Store(0)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
+	// Observe only the explicit maintenance passes. A follow-up runner
+	// could otherwise consume the remainder before we inspect the ledger.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	forceVlogMaintenanceIdle(db)
 	runRewriteQueueMaintenanceForTest(db)
 
@@ -6498,6 +6507,9 @@ func TestVlogGenerationRewriteQueue_CheckpointKickDebtDrainCapsSingleSegment(t *
 
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(defaultVlogGenerationWarmTargetBytes * 4)
 	db.vlogGenerationLastRewriteUnixNano.Store(time.Now().Add(-2 * vlogGenerationRewriteResumeMinInterval).UnixNano())
+	// Observe only the explicit maintenance passes. A follow-up runner
+	// could otherwise consume the remainder before we inspect the ledger.
+	holdVlogGenerationRewriteQueueRunnerForTest(t, db)
 	forceVlogMaintenanceIdle(db)
 	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
 		bypassQuiet:           true,

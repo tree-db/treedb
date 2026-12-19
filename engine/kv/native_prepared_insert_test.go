@@ -2,7 +2,11 @@ package kv
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"treedb.dev/collections"
@@ -277,9 +281,9 @@ func TestNativePreparedInsertRejectsNonDurableProfiles(t *testing.T) {
 	for _, profile := range []Profile{ProfileCommandWALRelaxed, ProfileNoWALFast} {
 		t.Run(string(profile), func(t *testing.T) {
 			opts := indexedSliceOptions(profile, t.TempDir())
-			// The maintained benchmark-relaxed catalog profile permits legacy
-			// creation under this same durability profile. Public native typed
-			// reads remain eligible; preparation must still refuse before a txn.
+			// Non-durable profiles must now fail closed at CreateCollection even
+			// when ColumnStore.ProfileSupport is benchmark-relaxed, matching
+			// OpenCollection and foreground writes.
 			backend, closeLegacy, err := OpenBackendWithCachedLeafLog(opts)
 			if err != nil {
 				t.Fatal(err)
@@ -294,55 +298,93 @@ func TestNativePreparedInsertRejectsNonDurableProfiles(t *testing.T) {
 			fixture := nativeColumnPendingCaseFor(t, "int64")
 			meta := nativeColumnPendingMeta(fixture)
 			meta.Options.ColumnStore.ProfileSupport = collections.ColumnStoreProfileBenchmarkRelaxed
-			if _, err := legacyManager.CreateCollection(meta); err != nil {
-				t.Fatal(err)
+			if _, err := legacyManager.CreateCollection(meta); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("CreateCollection err=%v, want ErrNativeSemanticUnsupported", err)
 			}
-			if err := legacyManager.Close(); err != nil {
-				t.Fatal(err)
+			if _, err := legacyManager.OpenCollection("events"); !errors.Is(err, collections.ErrCollectionNotFound) {
+				t.Fatalf("OpenCollection after rejected create err=%v, want ErrCollectionNotFound", err)
 			}
-			closeOriginal := closeLegacy
-			closeLegacy = nil
-			if err := closeOriginal(); err != nil {
-				t.Fatal(err)
-			}
-			database, err := Open(opts)
+		})
+
+		t.Run("reopen_existing_under_"+string(profile), func(t *testing.T) {
+			dir := t.TempDir()
+			seedOpts := indexedSliceOptions(ProfileCommandWALDurable, dir)
+			seedDB, err := Open(seedOpts)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = database.Close() })
-			handle, err := database.NativeSemanticBackend()
+			seedHandle, err := seedDB.NativeSemanticBackend()
+			if err != nil {
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			seedMgr := collections.NewCollectionManager(seedHandle)
+			fixture := nativeColumnPendingCaseFor(t, "int64")
+			meta := nativeColumnPendingMeta(fixture)
+			if _, err := seedMgr.CreateCollection(meta); err != nil {
+				_ = seedMgr.Close()
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			if err := seedMgr.Close(); err != nil {
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			if err := seedDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate reopening the existing durable-created ColumnStore
+			// catalog under a relaxed NativeSemanticBackend profile so
+			// openNativeCollection must reject it before returning a handle.
+			formatPath := filepath.Join(dir, "format.json")
+			rawFormat, err := os.ReadFile(formatPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			manager := collections.NewCollectionManager(handle)
-			t.Cleanup(func() { _ = manager.Close() })
-			col, err := manager.OpenCollection("events")
-			if err != nil {
+			var formatCfg map[string]any
+			dec := json.NewDecoder(bytes.NewReader(rawFormat))
+			dec.UseNumber()
+			if err := dec.Decode(&formatCfg); err != nil {
 				t.Fatal(err)
 			}
-			next, sequence := handle.CommandWALNextLSN(), database.Stats()["treedb.cache.cow.txn.logical_seq"]
-			physical := indexedCRUDAppliedLSN(t, handle)
-			before, pins := database.cached.COWMemoryStats(), handle.ValueLogIdentityPinRegistry().Stats()
-			if p, err := col.PrepareInsertBatchOwned([][]byte{[]byte("refused")}, [][]byte{fixture.docs[1]}, nativePreparedRequestLimit); p != nil || !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
-				if p != nil {
-					p.Abandon()
+			formatCfg["durability_profile"] = string(profile)
+			if profile == ProfileNoWALFast {
+				formatCfg["command_wal"] = false
+				if rawReqs, ok := formatCfg["required_features"].([]any); ok {
+					filtered := make([]any, 0, len(rawReqs))
+					for _, req := range rawReqs {
+						if s, ok := req.(string); ok && strings.HasPrefix(s, "command_wal_") {
+							continue
+						}
+						filtered = append(filtered, req)
+					}
+					formatCfg["required_features"] = filtered
 				}
-				t.Fatalf("unsupported profile preparation p=%v: %v", p, err)
 			}
-			if handle.CommandWALNextLSN() != next || database.Stats()["treedb.cache.cow.txn.logical_seq"] != sequence || indexedCRUDAppliedLSN(t, handle) != physical || database.cached.COWMemoryStats() != before || handle.ValueLogIdentityPinRegistry().Stats() != pins {
-				t.Fatal("unsupported profile changed frontiers or original admission")
-			}
-			if got, err := col.Get([]byte("refused")); err != nil || got != nil {
-				t.Fatalf("refused row became visible: %s %v", got, err)
-			}
-			if err := manager.Close(); err != nil {
+			updatedFormat, err := json.Marshal(formatCfg)
+			if err != nil {
 				t.Fatal(err)
 			}
-			cache := database.cached
-			if err := database.Close(); err != nil {
+			if err := os.WriteFile(formatPath, updatedFormat, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			requirePublicCOWFinalZero(t, cache)
+
+			reopenOpts := indexedSliceOptions(profile, dir)
+			reopenDB, err := Open(reopenOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopenDB.Close() })
+			reopenHandle, err := reopenDB.NativeSemanticBackend()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopenMgr := collections.NewCollectionManager(reopenHandle)
+			t.Cleanup(func() { _ = reopenMgr.Close() })
+			if _, err := reopenMgr.OpenCollection("events"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("OpenCollection(events) under %s err=%v, want ErrNativeSemanticUnsupported", profile, err)
+			}
 		})
 	}
 }

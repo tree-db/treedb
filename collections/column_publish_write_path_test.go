@@ -87,35 +87,16 @@ func TestColumnStoreBenchmarkRelaxedRejectsBufferedWritesM10B(t *testing.T) {
 	cfg := testColumnStoreConfig(nil)
 	cfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
 	mgr := NewCollectionManager(d)
-	if _, err := mgr.CreateCollection(&CollectionMeta{
+	_, err = mgr.CreateCollection(&CollectionMeta{
 		Name: "events",
 		Options: CollectionOptions{
 			DocumentFormat: DocumentFormatBSON,
 			ColumnStore:    cfg,
 		},
-	}); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("events")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-
-	doc, err := bson.Marshal(bson.D{
-		{Key: "time_us", Value: int64(1)},
-		{Key: "kind", Value: "like"},
-		{Key: "did", Value: "d1"},
 	})
-	if err != nil {
-		t.Fatalf("bson.Marshal: %v", err)
+	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("CreateCollection err=%v, want ErrNativeSemanticUnsupported", err)
 	}
-	_, err = col.Insert([]byte("e1"), doc)
-	assertColumnStoreCommandWALWriteRejectedM10B(t, err, "Insert")
-	assertColumnStoreDocumentMissingM10B(t, col, "e1")
-	_, err = col.InsertBatchValidatedBSON([][]byte{[]byte("e2")}, [][]byte{doc})
-	assertColumnStoreCommandWALWriteRejectedM10B(t, err, "InsertBatchValidatedBSON")
-	assertColumnStoreDocumentMissingM10B(t, col, "e2")
-	assertColumnStoreWriteDomainEmptyM10B(t, col)
 }
 
 func TestColumnStoreStaleNoIndexBufferedInsertRechecksCommandWALAfterCatalogRefreshM10B(t *testing.T) {
@@ -1127,25 +1108,31 @@ func TestColumnStoreReplayIntentBypassesRelaxedDurabilityGateM10C(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Open relaxed command WAL DB: %v", err)
 	}
-	defer func() { _ = reopen.Close() }()
-	reopened := openColumnStoreCollectionM10B(t, reopen)
-	assertCollectionDocument(t, reopened, "e1", `{"time_us":1,"kind":"like","did":"d1"}`)
-	assertColumnManifestStateM10B(t, reopened, 1, baseLSN+1)
 	if got := reopen.State().AppliedCommandLSN; got != baseLSN+1 {
+		_ = reopen.Close()
 		t.Fatalf("AppliedCommandLSN after relaxed replay=%d, want %d", got, baseLSN+1)
 	}
+	if _, err := NewCollectionManager(reopen).OpenCollection("events"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		_ = reopen.Close()
+		t.Fatalf("OpenCollection on relaxed DB err=%v, want ErrNativeSemanticUnsupported", err)
+	}
+	if err := reopen.Close(); err != nil {
+		t.Fatalf("Close relaxed command WAL DB: %v", err)
+	}
 
-	framesBefore := countCollectionCommandWALFrames(t, dir)
-	_, err = reopened.InsertBatch([][]byte{[]byte("e2")}, [][]byte{[]byte(`{"time_us":2,"kind":"post","did":"d2"}`)})
-	if !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("foreground relaxed InsertBatch error=%v, want ErrCommandWALRejected", err)
+	durable, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             backenddb.DurabilityDurable,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open durable command WAL DB: %v", err)
 	}
-	if framesAfter := countCollectionCommandWALFrames(t, dir); framesAfter != framesBefore {
-		t.Fatalf("command WAL frames after rejected foreground write=%d, want %d", framesAfter, framesBefore)
-	}
-	if err := reopen.CheckCommandWALPublishReady(); err != nil {
-		t.Fatalf("CheckCommandWALPublishReady after rejected foreground write: %v", err)
-	}
+	defer func() { _ = durable.Close() }()
+	reopened := openColumnStoreCollectionM10B(t, durable)
+	assertCollectionDocument(t, reopened, "e1", `{"time_us":1,"kind":"like","did":"d1"}`)
+	assertColumnManifestStateM10B(t, reopened, 1, baseLSN+1)
 }
 
 func TestColumnStoreAssignedForegroundIntentDoesNotBypassRelaxedDurabilityGateM10C(t *testing.T) {
@@ -1160,15 +1147,28 @@ func TestColumnStoreAssignedForegroundIntentDoesNotBypassRelaxedDurabilityGateM1
 		t.Fatalf("Open relaxed command WAL DB: %v", err)
 	}
 	defer func() { _ = d.Close() }()
-	col := openColumnStoreCollectionM10B(t, d)
+	if _, err := NewCollectionManager(d).OpenCollection("events"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("OpenCollection on relaxed DB err=%v, want ErrNativeSemanticUnsupported", err)
+	}
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot: nil")
+	}
+	catalog, err := loadCollectionCatalog(snap, "events")
+	_ = snap.Close()
+	if err != nil || catalog == nil {
+		t.Fatalf("loadCollectionCatalog(events): catalog=%v err=%v", catalog, err)
+	}
+	col := &Collection{db: d, manager: NewCollectionManager(d)}
+	meta := catalog.meta
 
 	docs := []commitlog.CollectionDocument{{
 		ID:       []byte("e1"),
 		Document: []byte(`{"time_us":1,"kind":"like","did":"d1"}`),
 	}}
-	intent, err := col.newCollectionInsertCommandWALIntent(docs, nil, nil)
+	intent, err := col.newCollectionInsertCommandWALIntentForMeta(meta, docs, nil, nil)
 	if err != nil {
-		t.Fatalf("newCollectionInsertCommandWALIntent: %v", err)
+		t.Fatalf("newCollectionInsertCommandWALIntentForMeta: %v", err)
 	}
 	lsn, err := d.AppendCommandWALIntent(intent, false)
 	if err != nil {
@@ -1178,12 +1178,12 @@ func TestColumnStoreAssignedForegroundIntentDoesNotBypassRelaxedDurabilityGateM1
 	if lsn == 0 || intent.AssignedLSN() != lsn || replay || replayLSN != 0 {
 		t.Fatalf("assigned foreground intent lsn=%d assigned=%d replay=(%d,%t)", lsn, intent.AssignedLSN(), replayLSN, replay)
 	}
-	if err := col.requireColumnStoreCommandWAL(col.currentMeta(), intent); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
+	if err := col.requireColumnStoreCommandWAL(meta, intent); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
 		!strings.Contains(err.Error(), "relaxed durability modes are unsupported") ||
 		!strings.Contains(err.Error(), "command_wal=true") {
 		t.Fatalf("assigned foreground relaxed intent error=%v, want ErrCommandWALRejected with relaxed durability diagnostics", err)
 	}
-	if err := col.requireColumnStoreCommandWAL(col.currentMeta(), nil); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
+	if err := col.requireColumnStoreCommandWAL(meta, nil); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
 		!strings.Contains(err.Error(), "relaxed durability modes are unsupported") ||
 		!strings.Contains(err.Error(), "command_wal=true") {
 		t.Fatalf("nil relaxed intent error=%v, want ErrCommandWALRejected with relaxed durability diagnostics", err)
@@ -1242,54 +1242,23 @@ func TestColumnStoreRelaxedProfileWritesRejectedBeforeCommandAppendM10C(t *testi
 			}
 			defer func() { _ = d.Close() }()
 
+			framesBefore := countCollectionCommandWALFrames(t, tt.opts.Dir)
 			cfg := testColumnStoreConfig(nil)
 			cfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
 			mgr := NewCollectionManager(d)
-			if _, err := mgr.CreateCollection(&CollectionMeta{
+			_, err = mgr.CreateCollection(&CollectionMeta{
 				Name:    "events",
 				Options: CollectionOptions{ColumnStore: cfg},
-			}); err != nil {
-				t.Fatalf("CreateCollection: %v", err)
-			}
-			col, err := mgr.OpenCollection("events")
-			if err != nil {
-				t.Fatalf("OpenCollection: %v", err)
-			}
-			framesBefore := countCollectionCommandWALFrames(t, tt.opts.Dir)
-
-			_, err = col.InsertBatch([][]byte{[]byte("e1")}, [][]byte{[]byte(`{"time_us":1,"kind":"like","did":"d1"}`)})
-			if !errors.Is(err, backenddb.ErrCommandWALRejected) {
-				t.Fatalf("InsertBatch error=%v, want ErrCommandWALRejected", err)
+			})
+			if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("CreateCollection err=%v, want ErrNativeSemanticUnsupported", err)
 			}
 			if framesAfter := countCollectionCommandWALFrames(t, tt.opts.Dir); framesAfter != framesBefore {
-				t.Fatalf("command WAL frames after rejected write=%d, want %d", framesAfter, framesBefore)
-			}
-			deleted, err := col.DeleteDocument([]byte("missing"))
-			if !errors.Is(err, backenddb.ErrCommandWALRejected) {
-				t.Fatalf("DeleteDocument missing error=%v, want ErrCommandWALRejected", err)
-			}
-			if deleted {
-				t.Fatalf("DeleteDocument missing deleted=true, want rejected before delete")
-			}
-			framesAfterDelete := countCollectionCommandWALFrames(t, tt.opts.Dir)
-			if framesAfterDelete != framesBefore {
-				t.Fatalf("command WAL frames after rejected no-op delete=%d, want %d", framesAfterDelete, framesBefore)
-			}
-			matched, modified, err := col.Update([]byte("missing"), func([]byte) ([]byte, bool, error) {
-				return nil, false, nil
-			})
-			if !errors.Is(err, backenddb.ErrCommandWALRejected) {
-				t.Fatalf("Update missing error=%v, want ErrCommandWALRejected", err)
-			}
-			if matched || modified {
-				t.Fatalf("Update missing matched=%v modified=%v, want false/false", matched, modified)
-			}
-			if framesAfter := countCollectionCommandWALFrames(t, tt.opts.Dir); framesAfter != framesAfterDelete {
-				t.Fatalf("command WAL frames after rejected no-op update=%d, want %d", framesAfter, framesAfterDelete)
+				t.Fatalf("command WAL frames after rejected create=%d, want %d", framesAfter, framesBefore)
 			}
 			if tt.commandWAL {
 				if err := d.CheckCommandWALPublishReady(); err != nil {
-					t.Fatalf("CheckCommandWALPublishReady after rejected write: %v", err)
+					t.Fatalf("CheckCommandWALPublishReady after rejected create: %v", err)
 				}
 			}
 		})
@@ -2274,7 +2243,7 @@ func openBufferedBSONColumnStoreSeedM10B(t *testing.T, indexed bool, profile Col
 			t.Fatalf("CreateIndex: %v", err)
 		}
 	}
-	col = enableColumnStoreForExistingCollectionM10B(t, d, "events", profile, mgr)
+	enableColumnStoreForExistingCollectionM10B(t, d, "events", profile, mgr)
 	return d, col
 }
 
@@ -2326,6 +2295,12 @@ func enableColumnStoreForExistingCollectionM10B(t *testing.T, d *backenddb.DB, c
 		mgr = NewCollectionManager(d)
 	}
 	col, err := mgr.OpenCollection(collectionName)
+	if d.DurabilityMode() != backenddb.DurabilityDurable {
+		if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			t.Fatalf("OpenCollection after column-store enable on relaxed DB err=%v, want ErrNativeSemanticUnsupported", err)
+		}
+		return nil
+	}
 	if err != nil {
 		t.Fatalf("OpenCollection after column-store enable: %v", err)
 	}

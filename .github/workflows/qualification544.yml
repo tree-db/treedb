@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-        subject: [7b88bd562689f46c30b90c969af5b63368706efd, 049483d7e638d3f2af6437d2b688303ccf54434c]
+        subject: [603f0dcbc04fa2e9c5a2de145c17c99fb538002d, fe1df954569df68c98291ea09fc948bbb348dc93]
     env:
       EXACT_HEAD: ${{ matrix.subject }}
       GOWORK: 'off'
@@ -37,6 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           go env CGO_ENABLED
+          go test -trimpath -count=3 -run "^TestRelaxedLeafLogDefaultIndexChunk$" ./engine/db
           go test -trimpath -c -o storage-test.exe ./internal/compactioncert
           go test -trimpath -c -o collection-test.exe ./collections
           go test -trimpath -c -o kv-test.exe ./engine/kv

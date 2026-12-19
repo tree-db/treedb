@@ -1,11 +1,14 @@
 package db
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
@@ -298,6 +301,105 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 		}
 		if unseeded.ValueLog.Compression != ValueLogCompressionAuto {
 			t.Fatalf("unseeded CallerMode=true clobbered to %v, want Auto", unseeded.ValueLog.Compression)
+		}
+	})
+
+	// 10) Explicit Block+Snappy offline rewrite converts grouped ZSTD frames to Snappy.
+	t.Run("offline_rewrite_explicit_block_snappy_converts_zstd_frames", func(t *testing.T) {
+		dir := t.TempDir()
+		baseOpts := Options{
+			Dir: dir,
+			ValueLog: ValueLogOptions{
+				Compression:      ValueLogCompressionBlock,
+				BlockCodec:       ValueLogBlockZSTD,
+				PointerThreshold: 64,
+			},
+		}
+		d, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+		fileID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		const count = 8
+		keys := make([][]byte, count)
+		vals := make([][]byte, count)
+		recs := make([]valuelog.Record, count)
+		for i := 0; i < count; i++ {
+			keys[i] = []byte(fmt.Sprintf("snappy-conv-k-%04d", i))
+			vals[i] = bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"payload":"explicit_snappy_offline_conversion_"}`, i)), 32)
+			recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
+		}
+		ptrs, err := w.AppendFrame(0, nil, recs)
+		if err != nil {
+			_ = w.Close()
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := d.valueLogManager.Refresh(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		b := d.NewBatch()
+		pb := b.(interface {
+			SetPointer(key []byte, ptr page.ValuePtr) error
+		})
+		for i := 0; i < count; i++ {
+			if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+				_ = b.Close()
+				_ = d.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		_ = b.Close()
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		rwOpts := baseOpts
+		rwOpts.ValueLog.CompressionGoal = CompressionGoalAuto
+		rwOpts.ValueLog.Compression = ValueLogCompressionBlock
+		rwOpts.ValueLog.BlockCodec = ValueLogBlockSnappy
+		if _, err := ValueLogRewriteOffline(rwOpts); err != nil {
+			t.Fatalf("ValueLogRewriteOffline(Block+Snappy): %v", err)
+		}
+		entries, err := os.ReadDir(ValueLogDirPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalCompressed, totalZSTD, totalMinLZ, totalDict := 0, 0, 0, 0
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			_, _, minlzF, zstdF, dictF, compF := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+			totalCompressed += compF
+			totalZSTD += zstdF
+			totalMinLZ += minlzF
+			totalDict += dictF
+		}
+		if totalCompressed == 0 || totalZSTD != 0 || totalMinLZ != 0 || totalDict != 0 {
+			t.Fatalf("expected ZSTD frames converted to Snappy only: compressed=%d zstd=%d minlz=%d dict=%d",
+				totalCompressed, totalZSTD, totalMinLZ, totalDict)
 		}
 	})
 }

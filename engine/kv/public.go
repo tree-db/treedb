@@ -980,7 +980,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			persistedFormat = &cfg
 		}
 	}
-	if err := applyCompressionGoalOptions(&opts); err != nil {
+	if err := applyCompressionGoalOptionsRespectingEnv(&opts, envMode, envCodec, envPolicy, envGoal); err != nil {
 		return nil, err
 	}
 	// Apply runtime-only index/cache overrides after loading persisted format.json
@@ -1638,6 +1638,30 @@ func applyEnvCompressionGoalOverride(opts *Options) bool {
 		log.Printf("treedb: unsupported %s=%q; keeping existing ValueLog.CompressionGoal", envCompressionGoal, val)
 	}
 	return false
+}
+
+func applyCompressionGoalOptionsRespectingEnv(opts *Options, envMode, envCodec, envPolicy, envGoal bool) error {
+	if opts == nil || envGoal {
+		return applyCompressionGoalOptions(opts)
+	}
+	savedMode, savedCodec, savedPolicy := opts.ValueLog.Compression, opts.ValueLog.BlockCodec, opts.ValueLog.AutoPolicy
+	if err := applyCompressionGoalOptions(opts); err != nil {
+		return err
+	}
+	if envMode {
+		opts.ValueLog.Compression = savedMode
+		if savedMode == ValueLogCompressionOff {
+			opts.ValueLog.CompressionGoal = CompressionGoalAuto
+			opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+		}
+	}
+	if envCodec {
+		opts.ValueLog.BlockCodec = savedCodec
+	}
+	if envPolicy {
+		opts.ValueLog.AutoPolicy = savedPolicy
+	}
+	return nil
 }
 
 func applyCompressionGoalOptions(opts *Options) error {

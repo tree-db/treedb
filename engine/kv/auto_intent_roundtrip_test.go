@@ -762,4 +762,77 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("r4_env_off_beats_caller_storage_dense_goal", func(t *testing.T) {
+		val := bytes.Repeat([]byte("env-off-beats-storage-dense-payload-"), 64)
+		for _, useBackend := range []bool{false, true} {
+			dir := t.TempDir()
+			t.Setenv(envVlogCompression, "off")
+			opts := OptionsFor(ProfileNoWALFast, dir)
+			opts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			opts.ValueLog.PointerThreshold = 64
+			opts.ValueLog.ForcePointers = true
+			if useBackend {
+				// Seed pointer-backed data via Open first, then reopen via OpenBackend with env off + GoalStorageDense.
+				sd, err := Open(opts)
+				if err != nil {
+					t.Fatalf("Open(seed): %v", err)
+				}
+				if err := sd.Set([]byte("k0"), val); err != nil {
+					_ = sd.Close()
+					t.Fatal(err)
+				}
+				if err := sd.Checkpoint(); err != nil {
+					_ = sd.Close()
+					t.Fatal(err)
+				}
+				if err := sd.Close(); err != nil {
+					t.Fatal(err)
+				}
+				_, closeFn, err := OpenBackend(opts)
+				if err != nil {
+					t.Fatalf("OpenBackend: %v", err)
+				}
+				if err := closeFn(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				d, err := Open(opts)
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				if err := d.Set([]byte("k0"), val); err != nil {
+					_ = d.Close()
+					t.Fatal(err)
+				}
+				if err := d.Checkpoint(); err != nil {
+					_ = d.Close()
+					t.Fatal(err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Verify directly via helper that envMode preserves Off and clears Goal under GoalStorageDense.
+			checkOpts := OptionsFor(ProfileNoWALFast, dir)
+			checkOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&checkOpts)
+			if err := applyCompressionGoalOptionsRespectingEnv(&checkOpts, envMode, envCodec, envPolicy, envGoal); err != nil {
+				t.Fatal(err)
+			}
+			if checkOpts.ValueLog.Compression != ValueLogCompressionOff || checkOpts.ValueLog.CompressionGoal != CompressionGoalAuto {
+				t.Fatalf("useBackend=%v: envMode=off overwritten to (comp=%v goal=%v)", useBackend, checkOpts.ValueLog.Compression, checkOpts.ValueLog.CompressionGoal)
+			}
+			// Offline rewrite with env off + caller GoalStorageDense must also stay uncompressed.
+			rwOpts := OptionsFor(ProfileNoWALFast, dir)
+			rwOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			stats, err := ValueLogRewriteOffline(rwOpts)
+			if err != nil {
+				t.Fatalf("ValueLogRewriteOffline: %v", err)
+			}
+			if stats.BytesAfter < int64(len(val)) {
+				t.Fatalf("useBackend=%v: expected uncompressed output under env off + GoalStorageDense, stats=%+v rawLen=%d", useBackend, stats, len(val))
+			}
+		}
+	})
 }

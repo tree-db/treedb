@@ -92,7 +92,7 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
 		}
 	}
-	if err := applyCompressionGoalOptions(&opts); err != nil {
+	if err := applyCompressionGoalOptionsRespectingEnv(&opts, envMode, envCodec, envPolicy, envGoal); err != nil {
 		return nil, nil, err
 	}
 

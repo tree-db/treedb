@@ -5688,7 +5688,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
 			disableDict:         !allowOfflineValueDict,
-			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto,
+			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto || (offlineIntent.Override.HasMode && offlineIntent.Override.Mode == compresspolicy.ModeBlock && offlineIntent.Override.HasBlockCodec),
 			intent:              offlineIntent,
 			baseDecision:        offlineDec,
 			baseBlockCodec:      offlineBaseBlockCodec,
@@ -8485,6 +8485,10 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 	return false
 }
 
+func (it *rewriteIterator) hasExplicitBlockCodecPin() bool {
+	return it != nil && it.intent.Override.HasMode && it.intent.Override.Mode == compresspolicy.ModeBlock && it.intent.Override.HasBlockCodec
+}
+
 func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw bool, err error) {
 	if it == nil || it.writer == nil {
 		return false, nil
@@ -8493,7 +8497,7 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 		return true, it.writer.setRuntimeBlockCodec(valuelog.BlockCodecNone, false, zstd.SpeedFastest)
 	}
 	segPromo, probed := it.segmentPromotion(fileID)
-	if !probed {
+	if !probed || it.hasExplicitBlockCodecPin() {
 		codec := it.baseDecision.Codec
 		if codec == valuelog.BlockCodecNone {
 			codec = it.baseBlockCodec
@@ -8543,38 +8547,40 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	if hasDict {
 		return false
 	}
-	segPromo, probed := it.segmentPromotion(fileID)
-	if probed {
-		switch segPromo.Action {
-		case compresspolicy.PromotionEmitRaw:
-			// Emit raw when segment is empirically incompressible so reads
-			// do not waste decode CPU on non-shrinking compressed frames.
-			return isCompressed
-		case compresspolicy.PromotionKeepMinLZ:
-			if isCompressed && valuelog.BlockCodec(frameHeader.Reserved) == valuelog.BlockCodecMinLZ {
+	if !it.hasExplicitBlockCodecPin() {
+		segPromo, probed := it.segmentPromotion(fileID)
+		if probed {
+			switch segPromo.Action {
+			case compresspolicy.PromotionEmitRaw:
+				// Emit raw when segment is empirically incompressible so reads
+				// do not waste decode CPU on non-shrinking compressed frames.
+				return isCompressed
+			case compresspolicy.PromotionKeepMinLZ:
+				if isCompressed && valuelog.BlockCodec(frameHeader.Reserved) == valuelog.BlockCodecMinLZ {
+					return false
+				}
+				// Under explicit target enforcement (e.g. GoalReadLatency),
+				// downgrade non-MinLZ compressed frames to MinLZ.
+				return it.enforceTargetCodec
+			case compresspolicy.PromotionUpgrade:
+				if !isCompressed {
+					return true
+				}
+				curCodec := valuelog.BlockCodec(frameHeader.Reserved)
+				if curCodec != segPromo.TargetCodec {
+					return true
+				}
+				// Cold ZSTD -> ZSTD@Better upgrade approved empirically by
+				// EvaluateSegmentPromotion.
+				if compresspolicy.IsZSTDCodec(curCodec) &&
+					it.intent.Tier == compresspolicy.TierColdCompact &&
+					segPromo.TargetZSTDLevel == compresspolicy.ZSTDLevelBetter {
+					return true
+				}
+				return false
+			case compresspolicy.PromotionKeepCurrent:
 				return false
 			}
-			// Under explicit target enforcement (e.g. GoalReadLatency),
-			// downgrade non-MinLZ compressed frames to MinLZ.
-			return it.enforceTargetCodec
-		case compresspolicy.PromotionUpgrade:
-			if !isCompressed {
-				return true
-			}
-			curCodec := valuelog.BlockCodec(frameHeader.Reserved)
-			if curCodec != segPromo.TargetCodec {
-				return true
-			}
-			// Cold ZSTD -> ZSTD@Better upgrade approved empirically by
-			// EvaluateSegmentPromotion.
-			if compresspolicy.IsZSTDCodec(curCodec) &&
-				it.intent.Tier == compresspolicy.TierColdCompact &&
-				segPromo.TargetZSTDLevel == compresspolicy.ZSTDLevelBetter {
-				return true
-			}
-			return false
-		case compresspolicy.PromotionKeepCurrent:
-			return false
 		}
 	}
 	if !it.enforceTargetCodec {

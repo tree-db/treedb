@@ -60,6 +60,9 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 	opts.ValueLogIntent.CallerCodec = explicitCodec
 	opts.ValueLogIntent.CallerPolicy = explicitPolicy
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if envMode && opts.ValueLog.Compression == ValueLogCompressionOff && !envGoal {
+		opts.ValueLog.CompressionGoal = CompressionGoalAuto
+	}
 	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
 	}

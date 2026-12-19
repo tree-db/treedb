@@ -12,7 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3]
-        subject: [561b23e927188a9329a584dc0fd890908c4ada14]
+        subject:
+          - 7870a74b765877337ef1957da0c3afbcab8018bf
+          - e0e85bf9948dde1d718ca0d46b35f6c33d728df1
     env:
       EXACT_HEAD: ${{ matrix.subject }}
       GOWORK: 'off'

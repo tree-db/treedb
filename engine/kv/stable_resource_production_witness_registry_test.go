@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -27,11 +28,11 @@ type productionWitness struct {
 // points at a package-local executable witness because several real producers
 // are intentionally unexported.
 var productionWitnesses = []productionWitness{
-	{"meta.index_file", "db/stable_resource_test.go", "TestCaptureStableIndexFileResourceProductionWitness", "db/stable_resource.go", "CaptureStableIndexFileResource", "db/stable_resource_test.go", "BenchmarkCaptureStableIndexFileResource", "db/stable_resource_test.go", "TestCaptureStableIndexFileResourceRejectsReboundPathBeforeFreeze"},
+	{"meta.index_file", "engine/db/stable_resource_test.go", "TestCaptureStableIndexFileResourceProductionWitness", "engine/db/stable_resource.go", "CaptureStableIndexFileResource", "engine/db/stable_resource_test.go", "BenchmarkCaptureStableIndexFileResource", "engine/db/stable_resource_test.go", "TestCaptureStableIndexFileResourceRejectsReboundPathBeforeFreeze"},
 	{"leaf.value_ptr", "internal/valuelog/stable_resource_supported_test.go", "TestRotateToWithStableResourcesRetainsClosedAndActiveIdentities", "internal/valuelog/stable_resource.go", "RotateToWithStableResources", "internal/valuelog/stable_resource_supported_test.go", "BenchmarkStableValueLogRotation", "internal/valuelog/stable_resource_supported_test.go", "TestStableWriterCreationProofCannotBeOmitted"},
-	{"leaf.outer_raw_ref", "db/standalone_leaf_page_stable_resource_test.go", "TestStandaloneLeafPageLogStableBatchCapturesExactRotatedSegments", "db/leaf_page_log_lanes.go", "AppendLeafPagesWithStableResources", "db/standalone_leaf_page_stable_resource_test.go", "BenchmarkStandaloneLeafPageStableBatchAuthority", "db/leaf_page_stable_contract_test.go", "TestLeafPageStableWrapperRejectsMalformedProviderAuthority"},
-	{"leaf.outer_packed_ref", "db/leaf_generation_pack_authority_test.go", "TestLeafGenerationPackPromotionAuthorityRetainsExactPackedResourceThroughRegistration", "db/leaf_generation_pack_authority.go", "newLeafGenerationPackPromotionAuthority", "db/leaf_generation_pack_authority_test.go", "BenchmarkLeafGenerationPackPromotionAuthority", "db/leaf_generation_pack_authority_test.go", "TestLeafGenerationPackPromotionAuthorityRejectsMalformedPointers"},
-	{"system.outer_leaf_generation_manifest", "db/leaf_generation_manifest_stable_test.go", "TestStableLeafGenerationManifestReplacementReturnsExactSyncedToken", "db/leaf_generation_manifest_store.go", "replaceStable", "db/leaf_generation_manifest_stable_test.go", "BenchmarkStableLeafGenerationManifestReplacement", "db/leaf_generation_manifest_stable_test.go", "TestStableLeafGenerationManifestDestinationRebindFailsClosed"},
+	{"leaf.outer_raw_ref", "engine/db/standalone_leaf_page_stable_resource_test.go", "TestStandaloneLeafPageLogStableBatchCapturesExactRotatedSegments", "engine/db/leaf_page_log_lanes.go", "AppendLeafPagesWithStableResources", "engine/db/standalone_leaf_page_stable_resource_test.go", "BenchmarkStandaloneLeafPageStableBatchAuthority", "engine/db/leaf_page_stable_contract_test.go", "TestLeafPageStableWrapperRejectsMalformedProviderAuthority"},
+	{"leaf.outer_packed_ref", "engine/db/leaf_generation_pack_authority_test.go", "TestLeafGenerationPackPromotionAuthorityRetainsExactPackedResourceThroughRegistration", "engine/db/leaf_generation_pack_authority.go", "newLeafGenerationPackPromotionAuthority", "engine/db/leaf_generation_pack_authority_test.go", "BenchmarkLeafGenerationPackPromotionAuthority", "engine/db/leaf_generation_pack_authority_test.go", "TestLeafGenerationPackPromotionAuthorityRejectsMalformedPointers"},
+	{"system.outer_leaf_generation_manifest", "engine/db/leaf_generation_manifest_stable_test.go", "TestStableLeafGenerationManifestReplacementReturnsExactSyncedToken", "engine/db/leaf_generation_manifest_store.go", "replaceStable", "engine/db/leaf_generation_manifest_stable_test.go", "BenchmarkStableLeafGenerationManifestReplacement", "engine/db/leaf_generation_manifest_stable_test.go", "TestStableLeafGenerationManifestDestinationRebindFailsClosed"},
 	{"column.manifest_asset_ref", "collections/stable_resource_supported_test.go", "TestStableColumnAppendSessionReturnsCoalescedPinnedAuthority", "collections/column_asset_manager.go", "closeWithStableResources", "collections/stable_resource_supported_test.go", "BenchmarkStableCentralColumnAppendSessionAuthority", "collections/stable_resource_inventory_test.go", "TestStableColumnPreparedValidationRejectsEachMissingProductionObligation"},
 	{"column.typed_multipart_ref", "collections/stable_resource_supported_test.go", "TestStableColumnAppendSessionReturnsCoalescedPinnedAuthority", "collections/column_asset_manager.go", "closeWithStableResources", "collections/stable_resource_supported_test.go", "BenchmarkStableCentralColumnAppendSessionAuthority", "collections/stable_resource_inventory_test.go", "TestStableColumnPreparedValidationRejectsEachMissingProductionObligation"},
 	{"column.typed_value_ref", "collections/stable_resource_supported_test.go", "TestStableColumnAppendSessionReturnsCoalescedPinnedAuthority", "collections/column_asset_manager.go", "closeWithStableResources", "collections/stable_resource_supported_test.go", "BenchmarkStableCentralColumnAppendSessionAuthority", "collections/stable_resource_inventory_test.go", "TestStableColumnPreparedValidationRejectsEachMissingProductionObligation"},
@@ -136,7 +137,7 @@ func TestProductionWitnessRegistryExactlyMatchesCanonicalPolicy(t *testing.T) {
 
 func requireNamedFunction(t *testing.T, filename, symbol string, requireTest bool) {
 	t.Helper()
-	parsed, err := parser.ParseFile(token.NewFileSet(), filename, nil, 0)
+	parsed, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "..", filename), nil, 0)
 	if err != nil {
 		t.Fatalf("parse %s for %s: %v", filename, symbol, err)
 	}

@@ -701,6 +701,7 @@ func compileProductionAuthorityOmissionPackage(t *testing.T, binDir, packagePath
 	// builds of large packages (e.g. ./collections) prevents cold-cache memory
 	// thrashing on constrained macOS runners.
 	command := exec.CommandContext(ctx, "go", "test", "-vet=off", "-c", "-o", binPath, packagePath)
+	command.Dir = filepath.Join("..", "..")
 	command.Env = productionAuthoritySubprocessEnv(os.Environ(), true)
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil {
@@ -782,7 +783,7 @@ func TestProductionAuthorityExecutableCompositeOmissionMatrix(t *testing.T) {
 			defer cancel()
 			command := exec.CommandContext(ctx, binPath,
 				"-test.run", "^"+regexp.QuoteMeta(witness.testName)+"$", "-test.count=1", "-test.v", "-test.timeout=5m")
-			command.Dir = witness.packagePath
+			command.Dir = filepath.Join("..", "..", witness.packagePath)
 			command.Env = productionAuthoritySubprocessEnv(os.Environ(), false)
 			output, err := command.CombinedOutput()
 			if ctx.Err() != nil {
@@ -806,14 +807,19 @@ func productionAuthorityTestFunctionNames(t testing.TB) map[string]struct{} {
 	t.Helper()
 	names := make(map[string]struct{})
 	fileSet := token.NewFileSet()
-	err := fs.WalkDir(os.DirFS("."), ".", func(path string, entry fs.DirEntry, walkErr error) error {
+	root := os.DirFS(filepath.Join("..", ".."))
+	err := fs.WalkDir(root, ".", func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
 			return nil
 		}
-		parsed, err := parser.ParseFile(fileSet, path, nil, 0)
+		src, err := fs.ReadFile(root, path)
+		if err != nil {
+			return err
+		}
+		parsed, err := parser.ParseFile(fileSet, path, src, 0)
 		if err != nil {
 			return err
 		}

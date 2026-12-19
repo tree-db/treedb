@@ -317,7 +317,7 @@ func TestTypedColumnAutoConverge_IdleTailMerge(t *testing.T) {
 		col := tieredCompactCreateCollection(t, mgr, "ac3_idle_tail_multi", tieredCompactTypedStorageConfig(nil))
 
 		const quiesce = 80 * time.Millisecond
-		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		cfg, err := normalizeBackgroundColumnCompactionConfig(col.currentMeta(), BackgroundColumnCompactionConfig{
 			L0CompactThresholdParts: 4,
 			TargetMergedPartRows:    500,
 			IdleQuiesceDelay:        quiesce,
@@ -326,9 +326,8 @@ func TestTypedColumnAutoConverge_IdleTailMerge(t *testing.T) {
 			DisableEagerGC:          true,
 		})
 		if err != nil {
-			t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+			t.Fatalf("normalizeBackgroundColumnCompactionConfig: %v", err)
 		}
-		defer ctrl.Stop()
 
 		// Insert 2 L0 parts (below L0CompactThresholdParts=4).
 		for b := 0; b < 2; b++ {
@@ -336,20 +335,28 @@ func TestTypedColumnAutoConverge_IdleTailMerge(t *testing.T) {
 			if _, err := col.InsertBatch(ids, docs); err != nil {
 				t.Fatalf("InsertBatch(%d): %v", b, err)
 			}
-			ctrl.NotifyWrite()
 		}
 
-		// Keep signaling write activity across several poll ticks: idle tail
-		// merge MUST stay deferred while writes remain active.
-		activeEnd := time.Now().Add(quiesce + 30*time.Millisecond)
-		for time.Now().Before(activeEnd) {
-			ctrl.NotifyWrite()
-			ctrl.Trigger()
-			time.Sleep(15 * time.Millisecond)
+		// Exercise real cycles before starting the polling goroutine. A slow
+		// insert or descheduled notifier must not turn an active tick into an
+		// idle one. Include the last nanosecond before the idle boundary.
+		active := &BackgroundColumnCompactionController{collection: col, cfg: cfg, ctx: context.Background()}
+		for _, age := range []time.Duration{0, cfg.PollInterval, quiesce - time.Nanosecond} {
+			active.NotifyWrite()
+			last := time.Unix(0, active.lastWriteUnixNano.Load())
+			active.runCycle(last.Add(age))
+			if st := active.Stats(); st.LastError != nil || st.CompactionsPerformed != 0 || st.IdleTailMerges != 0 {
+				t.Fatalf("unexpected cycle during write activity at %v: %+v", age, st)
+			}
 		}
-		if st := ctrl.Stats(); st.CompactionsPerformed != 0 || st.IdleTailMerges != 0 {
-			t.Fatalf("idle tail merge fired while writes were active: %+v", st)
+
+		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("StartBackgroundColumnCompaction: %v", err)
 		}
+		defer ctrl.Stop()
+		ctrl.NotifyWrite()
+		ctrl.Trigger()
 
 		// Stop signaling writes -> after IdleQuiesceDelay, idle tail merge runs.
 		ac3WaitUntil(t, 10*time.Second, "idle tail merge of 2 sub-threshold parts", func() bool {

@@ -3,12 +3,17 @@
 package treedb
 
 import (
+	"context"
+
 	"treedb.dev/engine/db"
 	"treedb.dev/engine/kv"
 )
 
 // Exported types re-exported 1:1 from treedb.dev/engine/kv.
 type (
+	SnapshotLayout                               = kv.SnapshotLayout
+	SnapshotPolicy                               = kv.SnapshotPolicy
+	SnapshotPreparation                          = kv.SnapshotPreparation
 	AutotuneMode                                 = kv.AutotuneMode
 	AutotuneOptions                              = kv.AutotuneOptions
 	Batch                                        = kv.Batch
@@ -473,4 +478,9 @@ func VacuumIndexOffline(opts kv.Options) error {
 // an exclusive lock and a clean commitlog.
 func ValueLogRewriteOffline(opts kv.Options) (kv.ValueLogRewriteStats, error) {
 	return kv.ValueLogRewriteOffline(opts)
+}
+
+// PrepareSnapshot verifies a closed private build directory before staging.
+func PrepareSnapshot(ctx context.Context, dir string, policy kv.SnapshotPolicy) (kv.SnapshotPreparation, error) {
+	return kv.PrepareSnapshot(ctx, dir, policy)
 }

@@ -9,6 +9,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "a"))
 import contract as c
+import lineage
 from contract import require
 
 REPO = c.REPOS["engine"]
@@ -16,8 +17,13 @@ WORKFLOW = ".github/workflows/release.yml"
 EXTERNAL = {"cluster-engine", "mcp-engine", "bench-engine", "bench-guardrails"}
 
 
-def authorize(sha, live, enabled):
-    require(c.matches(sha, c.SHA) and sha == live and enabled == "true", "release held or main moved")
+def authorize(sha, enabled):
+    require(enabled == "true", "release held")
+    lineage.check(lambda path: api(REPO, path), sha, controls=True)
+
+
+def consumer_history(key, expected):
+    lineage.check(lambda path: api(c.REPOS[key], path), expected)
 
 
 def complete(slots, runs):
@@ -79,19 +85,19 @@ def stable(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
-def pin(run_id, workflow, sha):
+def pin(run_id, workflow, sha, branch="main"):
     require(c.positive(run_id), "invalid run ID")
     run = api(REPO, f"actions/runs/{run_id}")
     require(run["id"] == run_id and run["path"] == ".github/workflows/" + workflow
-            and run["head_sha"] == sha and run["head_branch"] == "main"
+            and run["head_sha"] == sha and run["head_branch"] == branch
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO,
             "untrusted run")
     return {"run_id":run_id, "run_attempt":run["run_attempt"]}
 
 
-def dispatch(workflow, inputs):
+def dispatch(workflow, inputs, ref="main"):
     result = api(REPO, f"actions/workflows/{workflow}/dispatches",
-                 {"ref":"main", "inputs":inputs, "return_run_details":True})
+                 {"ref":ref, "inputs":inputs, "return_run_details":True})
     require(c.positive(result["workflow_run_id"]), "dispatch did not return a run")
     print(workflow, f"https://github.com/{REPO}/actions/runs/{result['workflow_run_id']}", flush=True)
     return result["workflow_run_id"]
@@ -159,7 +165,7 @@ def verify(policy, request, supplied, *, published=False):
         require(target(REPO, request["module_versions"]["engine"]) == sha, "missing original tag")
         return runs
     for key, expected in request["consumer_shas"].items():
-        require(api(c.REPOS[key], "commits/main")["sha"] == expected, f"{key} main moved")
+        consumer_history(key, expected)
     return runs
 
 
@@ -173,7 +179,7 @@ def require_coordinator():
 
 def protect(sha):
     require_coordinator()
-    authorize(sha, api(REPO, "commits/main")["sha"], api(REPO, "actions/variables/TREEDB_RELEASE_ENABLED")["value"])
+    authorize(sha, api(REPO, "actions/variables/TREEDB_RELEASE_ENABLED")["value"])
     rulesets = api(REPO, "rulesets?per_page=100")
     require(len(rulesets) < 100, "truncated rulesets")
     protected([api(REPO, f"rulesets/{int(r['id'])}") for r in rulesets
@@ -200,7 +206,7 @@ def current_attempts(policy, request, supplied, runs):
             require(run["id"] == run_id and run["run_attempt"] == attempt
                     and run["status"] == "completed", f"qualification changed: {repo} run {run_id}")
         for key, expected in request["consumer_shas"].items():
-            require(api(c.REPOS[key], "commits/main")["sha"] == expected, f"{key} main moved")
+            consumer_history(key, expected)
     finally:
         os.environ["GH_TOKEN"] = writer
 
@@ -225,7 +231,7 @@ def publish(request, resume, policy, supplied, runs):
     release = api(REPO, f"releases/tags/{tag}")
     check_release(release, tag, sha)
     require(not release["assets"], "already contains assets, inspect and use finish with the original cold run")
-    return dispatch("release-consumer.yml", {"request":json.dumps(request),"slot":"consumer-cold"})
+    return dispatch("release-consumer.yml", {"request":json.dumps(request),"slot":"consumer-cold"}, ref=tag)
 
 
 def finish(request, runs, cold):
@@ -265,10 +271,12 @@ def main():
     require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
             and os.environ["GITHUB_WORKFLOW_REF"] == f"{REPO}/{WORKFLOW}@refs/heads/main"
             and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-            and os.environ["GITHUB_SHA"] == os.environ["GITHUB_WORKFLOW_SHA"] == sha
-            and api(REPO,"commits/main")["sha"] == sha,"wrong workflow source")
+            and os.environ["GITHUB_SHA"] == os.environ["GITHUB_WORKFLOW_SHA"], "wrong workflow source")
+    for commit in dict.fromkeys([sha, os.environ["GITHUB_SHA"]]):
+        lineage.check(lambda path: api(REPO, path), commit, controls=True)
     supplied = c.parse_json(os.environ.get("WORKFLOWS") or "{}")
     if mode == "prepare":
+        require(sha == os.environ["GITHUB_SHA"], "prepare requires candidate workflow")
         prepare(policy,request,supplied)
         return
     require(mode in {"verify","publish","resume","finish"},"unsupported mode")
@@ -277,7 +285,7 @@ def main():
     if mode == "verify":
         return
     if mode == "finish":
-        cold = pin(int(os.environ["COLD"]), "release-consumer.yml", sha)
+        cold = pin(int(os.environ["COLD"]), "release-consumer.yml", sha, tag)
         result = c.verify(policy, "post-tag", request, {"consumer-cold":cold}, c.GitHub())
         require(result["passed"],str(result["errors"]))
     os.environ["GH_TOKEN"] = os.environ["PUBLISH_TOKEN"]

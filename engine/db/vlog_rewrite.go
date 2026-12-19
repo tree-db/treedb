@@ -5329,6 +5329,10 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			retErr = errors.Join(retErr, lock.Close())
 		}
 	}()
+	return valueLogRewriteOfflineLocked(opts, lock)
+}
+
+func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats ValueLogRewriteStats, retErr error) {
 	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	defer valueLogIdentityPins.Close()
 

@@ -58,7 +58,16 @@ def request(url, *, token=None, accept="application/vnd.github+json", body=None,
 
 
 def api(path, *, body=None, optional=False, state=False, raw=False, method=None):
-    token = os.environ["RELEASE_STATE_TOKEN" if state else "GH_TOKEN"]
+    if state:
+        token = os.environ["RELEASE_STATE_TOKEN"]
+    elif body is None and method in (None, "GET"):
+        token = os.environ["GH_TOKEN"]
+    else:
+        allowed = {f"/repos/{contract.REPOS[name]}/actions/workflows/sync-treedb.yml/dispatches"
+                   for name in ("bench", "cluster", "mcp")}
+        check(path in allowed and body is not None and method in (None, "POST"),
+              "unexpected downstream write")
+        token = os.environ["DISPATCH_TOKEN"]
     accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
     payload = request("https://api.github.com" + path, token=token, accept=accept,
                       body=body, optional=optional, method=method)

@@ -10,8 +10,12 @@ result from an earlier commit qualifies a newer one.
 Leave TREEDB_RELEASE_ENABLED unset until owners approve the configuration.
 Require reviewed changes on main. Limit release-qualification and
 release-publisher environments to main and require publisher approval.
-Provide QUALIFICATION_READ_TOKEN with contents and Actions read on the
-four repositories. Configure QUALIFICATION_APP_ID and
+Configure READER_APP_ID as an environment variable and
+READER_APP_PRIVATE_KEY as an environment secret in both environments.
+The App reads contents and Actions across the four repositories.
+For a sole maintainer, require a PR, current CI and resolved discussions,
+record an independent agent review and merge manually. Keep auto-merge off.
+This exception to a second GitHub approval does not change publisher review. Configure QUALIFICATION_APP_ID and
 QUALIFICATION_APP_PRIVATE_KEY for contents read, Actions dispatch and
 issue read for compatibility. Only release-publisher receives WRITER_APP_ID
 and WRITER_APP_PRIVATE_KEY for engine contents and Actions write,

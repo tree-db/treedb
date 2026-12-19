@@ -3,6 +3,11 @@ name: Reconcile TreeDB releases
 on:
   workflow_dispatch:
     inputs:
+      check_access:
+        description: Check read access only, without reconciling or dispatching
+        required: false
+        type: boolean
+        default: false
       engine_tag:
         description: Stable engine tag (empty sweeps outstanding releases)
         required: false
@@ -34,6 +39,7 @@ jobs:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s .github/release/m -p 'test_*.py'
   reconcile:
+    environment: release-reconciliation
     if: github.repository == 'tree-db/treedb' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -47,10 +53,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/create-github-app-token@v2
+        id: reader
+        with:
+          app-id: ${{ vars.READER_APP_ID }}
+          private-key: ${{ secrets.READER_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: read
+          permission-contents: read
+          permission-actions-variables: read
+      - name: Verify evidence reads without publication
+        if: inputs.check_access
+        env:
+          GH_TOKEN: ${{ steps.reader.outputs.token }}
+        run: |
+          set -euo pipefail
+          for repo in treedb treedb-bench treedb-cluster treedb-repo-mcp; do
+            gh api --silent "repos/tree-db/$repo/actions/variables?per_page=1"
+            gh api --silent "repos/tree-db/$repo/actions/workflows?per_page=1"
+            gh api --silent "repos/tree-db/$repo/commits/main"
+            echo "Verified release evidence access for $repo"
+          done
+      - uses: actions/create-github-app-token@v2
+        if: ${{ !inputs.check_access }}
+        id: dispatch
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-actions: write
       - name: Verify releases and reconcile outstanding publishers
+        if: ${{ !inputs.check_access }}
         env:
           ENGINE_TAG: ${{ inputs.engine_tag }}
           RETRY_FAILED: ${{ inputs.retry_failed || 'false' }}
-          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+          GH_TOKEN: ${{ steps.reader.outputs.token }}
+          DISPATCH_TOKEN: ${{ steps.dispatch.outputs.token }}
           RELEASE_STATE_TOKEN: ${{ github.token }}
         run: python3 -B .github/release/m/main.py

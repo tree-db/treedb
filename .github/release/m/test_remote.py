@@ -1,4 +1,6 @@
 from pathlib import Path
+import os
+import remote
 import unittest
 from unittest.mock import patch
 
@@ -63,6 +65,23 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual("sha256:" + PROOF_DIGEST, got["proof_digest"])
         self.assertEqual(["pre-tag", "post-tag"], [call.args[1] for call in verify.call_args_list])
         origin.assert_called_once_with("engine", TAG, ENGINE_SHA)
+
+    @patch.dict(os.environ, GH_TOKEN="evidence", DISPATCH_TOKEN="dispatch", RELEASE_STATE_TOKEN="state")
+    def test_credentials_are_scoped_to_each_operation(self):
+        with patch("remote.request", return_value=b"") as send:
+            remote.api(f"/repos/{ENGINE}/releases")
+            self.assertEqual("evidence", send.call_args.kwargs["token"])
+            remote.api(f"/repos/{ENGINE}/issues", state=True, body={})
+            self.assertEqual("state", send.call_args.kwargs["token"])
+            for name in ("bench", "cluster", "mcp"):
+                GitHubRemote().dispatch(name, TAG)
+                self.assertEqual("dispatch", send.call_args.kwargs["token"])
+            send.reset_mock()
+            with self.assertRaises(Blocked):
+                GitHubRemote().dispatch("engine", TAG)
+            with self.assertRaises(Blocked):
+                remote.api(f"/repos/{contract.REPOS['bench']}/releases", body={})
+            send.assert_not_called()
 
     def test_proxy_uses_declared_module_paths(self):
         for key, repo in contract.REPOS.items():

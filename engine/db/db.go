@@ -3332,6 +3332,10 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	p, err := pager.OpenWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
 		PrefetchOnRead: opts.PagerPrefetchOnRead,
+		// Avoid allocating spare chunks while the next root seal can make
+		// existing index pages reusable.
+		DisablePreGrow: runtime.GOOS == "windows" && opts.IndexOuterLeavesInValueLog &&
+			opts.CommandWAL && opts.Durability == DurabilityWALOnRelaxed,
 	})
 	if err != nil {
 		return nil, err

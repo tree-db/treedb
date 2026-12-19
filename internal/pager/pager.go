@@ -218,6 +218,9 @@ type OpenOptions struct {
 	// PrefetchOnRead enables best-effort read-side prefetch support (madvise
 	// WILLNEED). Callers can trigger prefetch explicitly via PrefetchPage.
 	PrefetchOnRead bool
+	// DisablePreGrow prevents speculative chunk allocation. Pages still grow
+	// the backing file on demand.
+	DisablePreGrow bool
 }
 
 type prefetchBitset struct {
@@ -491,7 +494,9 @@ func initializeFilePager(p *Pager, opts OpenOptions) error {
 		p.atomicChunks.Store(&chunkList{data: nil})
 	}
 
-	p.startGrower()
+	if !opts.DisablePreGrow {
+		p.startGrower()
+	}
 	return nil
 }
 

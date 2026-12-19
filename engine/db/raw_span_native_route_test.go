@@ -11,10 +11,16 @@ import (
 )
 
 func TestRawSpanNativeRouteStatsPointWritesUseDefaultAuto(t *testing.T) {
-	prev := runtime.GOMAXPROCS(8)
+	const workers = 8
+	prev := runtime.GOMAXPROCS(workers)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
 
-	d, err := Open(Options{Dir: t.TempDir()})
+	// Resolve the default Auto options for a host with enough physical cores
+	// to admit the route even when the test runner exposes only one.
+	opts := Options{Dir: t.TempDir()}
+	opts.flushAdmissionDecision = computeFlushAdmissionDecisionForHardware(&opts, workers, workers)
+	opts.flushAdmissionNormalized = true
+	d, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -36,6 +42,9 @@ func TestRawSpanNativeRouteStatsPointWritesUseDefaultAuto(t *testing.T) {
 	}
 	if got := stats["treedb.flush_admission.admitted"]; got != "true" {
 		t.Fatalf("admission admitted=%q want true", got)
+	}
+	if got := stats["treedb.flush_admission.flush_apply_concurrency_defaulted"]; got != "true" {
+		t.Fatalf("admission concurrency defaulted=%q want true", got)
 	}
 	if got := rawSpanNativeRouteStatUint(t, stats, "treedb.raw.span_native.route.point_put.used_ops_total"); got == 0 {
 		t.Fatalf("point_put used_ops_total=0, want default auto point puts to use span-native apply")

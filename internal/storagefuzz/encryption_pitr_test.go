@@ -290,7 +290,9 @@ func runEncryptedPITRScenario(t *testing.T, cfg encryptedPITRConfig, seed int64,
 			TargetLSN:         targetLSN,
 			EncryptionKeyRing: ring,
 		})
-		if wantLSN >= manifest.BaseLSN && !rootpublication.StableRelativeNamespaceSupported() {
+		// At or above BaseLSN, restore rebinds a copied snapshot using the
+		// namespace creation capability that snapshot rebind requires.
+		if wantLSN >= manifest.BaseLSN && !rootpublication.StableNamespaceCreationSupported() {
 			if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 				t.Fatalf("%s/%s: expected ErrNamespacePersistenceUnsupported, got %v", cfg.name, label, err)
 			}

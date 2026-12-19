@@ -235,6 +235,9 @@ type DB struct {
 	valueLogCompressionGoal        CompressionGoal
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
+	valueLogModeInherited          bool
+	valueLogBlockCodecInherited    bool
+	valueLogAutoPolicyInherited    bool
 	valueLogGenerationPolicy       ValueLogGenerationPolicy
 	valueLogColdSegmentTarget      int64
 	allowOuterLeafZSTD             bool
@@ -1105,6 +1108,43 @@ func (g CompressionGoal) String() string {
 	return compresspolicy.CompressionGoal(g).String()
 }
 
+// ValueLogIntentProvenance records transient profile-seed and caller-override
+// provenance for value-log compression options so Open and maintenance can
+// distinguish inherited profile defaults from explicit caller/env pins without
+// persisting runtime state or rewriting format.json on transient overrides.
+type ValueLogIntentProvenance struct {
+	HasSeeded           bool
+	SeededCompression   ValueLogCompressionMode
+	SeededBlockCodec    ValueLogBlockCodec
+	SeededAutoPolicy    ValueLogAutoPolicy
+	SeededAllowLeafZSTD bool
+
+	CallerMode          bool
+	CallerCodec         bool
+	CallerPolicy        bool
+	CallerAllowLeafZSTD bool
+
+	// Persisted* record explicit pins loaded from format.json so bare reopens
+	// preserve persisted values even when they match the profile seed default.
+	PersistedMode          bool
+	PersistedCodec         bool
+	PersistedPolicy        bool
+	PersistedAllowLeafZSTD bool
+
+	// PreservePersisted prevents format.json compression fields from being
+	// overwritten when a transient caller or environment override is active.
+	PreservePersisted bool
+
+	// HasNonEnvFormat preserves the pre-env value-log compression settings for
+	// fresh format.json writes so transient TREEDB_VLOG_* environment overrides
+	// apply at runtime without becoming persisted store intent.
+	HasNonEnvFormat     bool
+	NonEnvCompression   ValueLogCompressionMode
+	NonEnvBlockCodec    ValueLogBlockCodec
+	NonEnvAutoPolicy    ValueLogAutoPolicy
+	NonEnvAllowLeafZSTD bool
+}
+
 // ValueLogBlockCodec selects the block codec used for block compression modes.
 //
 // ValueLogBlockAuto (0) represents an unset/inherited block codec choice and is
@@ -1232,6 +1272,13 @@ type ValueLogGenerationConfig struct {
 	// background maintenance and CompactStorageFull / CompactStorageExhaustive
 	// upgrade hot MinLZ segments to BlockCodecZSTD.
 	HotBlockCodecMinLZ bool
+	// HotLeafBlockCodecMinLZ routes live hot outer-leaf leaf_vlog flushes
+	// through BlockCodecMinLZ (with LZ4 fallback when false) when
+	// ValueLog.AllowOuterLeafZSTD is false, while quiet background leaf-pack
+	// and CompactStorageFull upgrade sealed MinLZ leaf generations to ZSTD.
+	// Profile constructors set this explicitly; engine/caching does not read a
+	// hidden TREEDB_LEAF_VLOG_HOT_MINLZ default.
+	HotLeafBlockCodecMinLZ bool
 }
 
 // ValueLogDomainThreshold overrides inline-vs-pointer placement policy for keys
@@ -1902,6 +1949,10 @@ type Options struct {
 
 	// ValueLog configures value-log pointer behavior and read integrity.
 	ValueLog ValueLogOptions
+
+	// ValueLogIntent records transient profile-seed and caller-override
+	// provenance during Open/reopen/rewrite. It is never persisted directly.
+	ValueLogIntent ValueLogIntentProvenance
 
 	// NotifyError is an optional hook for background maintenance failures.
 	NotifyError func(error)
@@ -3484,6 +3535,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		flushApplyWorkerPool = zipper.NewApplyWorkerPool(flushApplyConcurrency)
 	}
 
+	modeInherited, codecInherited, policyInherited := valueLogIntentInheritance(opts)
 	*db = DB{
 		ownedFinishGuardV6:                     db.ownedFinishGuardV6,
 		commandWALReplayNativeCollectionLayout: nativeSemanticOwner,
@@ -3499,6 +3551,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogCompressionGoal:        opts.ValueLog.CompressionGoal,
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
+		valueLogModeInherited:          modeInherited,
+		valueLogBlockCodecInherited:    codecInherited,
+		valueLogAutoPolicyInherited:    policyInherited,
 		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
 		valueLogColdSegmentTarget:      opts.ValueLog.Generational.ColdSegmentTargetBytes,
 		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,

@@ -1,7 +1,9 @@
 package rootpublication
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -33,7 +35,7 @@ func (r *recycledIdentity) matches(file *os.File) (bool, error) {
 	}
 	// Only a complete scan can rule out membership. Returning the native
 	// ID on an inspection error would let one handle change identities.
-	err = filepath.WalkDir(r.imageDir, func(_ string, d os.DirEntry, err error) error {
+	err = walkIdentityImage(r.imageDir, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -51,6 +53,20 @@ func (r *recycledIdentity) matches(file *os.File) (bool, error) {
 		return false, err
 	}
 	return r.bound.Load(), nil
+}
+
+// Temporary metadata can disappear between ReadDir and DirEntry.Info.
+// Restart at the image root rather than skipping a vanished entry: a rename
+// may have moved the object into a directory we already visited. Persistent
+// churn and all other inspection errors still fail closed.
+func walkIdentityImage(root string, visit fs.WalkDirFunc) error {
+	const maxAttempts = 4
+	for attempt := 1; ; attempt++ {
+		err := filepath.WalkDir(root, visit)
+		if attempt == maxAttempts || !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 }
 
 var stableIdentityOverrides struct {

@@ -1,0 +1,55 @@
+name: Downstream compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        required: true
+        type: string
+      approval:
+        description: Optional MCP owner issue comment ID for a matched pre-existing UI or packaging hold
+        type: string
+      resume:
+        description: JSON map from policy slot to existing run ID
+        default: '{}'
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: downstream-compatibility-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  downstream-compatibility:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-qualification
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/release/i
+      - uses: actions/create-github-app-token@v2
+        id: dispatch
+        with:
+          app-id: ${{ vars.QUALIFICATION_APP_ID }}
+          private-key: ${{ secrets.QUALIFICATION_APP_PRIVATE_KEY }}
+          owner: tree-db
+          repositories: treedb,treedb-cluster,treedb-bench,treedb-repo-mcp
+          permission-contents: read
+          permission-issues: read
+          permission-actions: write
+      - name: Dispatch and validate immutable runs
+        env:
+          REQUEST: ${{ inputs.request }}
+          OWNER: ${{ vars.MCP_EXCEPTION_OWNER }}
+          APPROVAL: ${{ inputs.approval }}
+          RESUME: ${{ inputs.resume }}
+          GH_TOKEN: ${{ steps.dispatch.outputs.token }}
+        run: python3 -B .github/release/i/dispatch.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: downstream-compatibility
+          path: ${{ runner.temp }}/compatibility/decision.json
+          if-no-files-found: error
+          overwrite: true

@@ -2,7 +2,11 @@ package kv
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"treedb.dev/collections"
@@ -299,6 +303,87 @@ func TestNativePreparedInsertRejectsNonDurableProfiles(t *testing.T) {
 			}
 			if _, err := legacyManager.OpenCollection("events"); !errors.Is(err, collections.ErrCollectionNotFound) {
 				t.Fatalf("OpenCollection after rejected create err=%v, want ErrCollectionNotFound", err)
+			}
+		})
+
+		t.Run("reopen_existing_under_"+string(profile), func(t *testing.T) {
+			dir := t.TempDir()
+			seedOpts := indexedSliceOptions(ProfileCommandWALDurable, dir)
+			seedDB, err := Open(seedOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedHandle, err := seedDB.NativeSemanticBackend()
+			if err != nil {
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			seedMgr := collections.NewCollectionManager(seedHandle)
+			fixture := nativeColumnPendingCaseFor(t, "int64")
+			meta := nativeColumnPendingMeta(fixture)
+			if _, err := seedMgr.CreateCollection(meta); err != nil {
+				_ = seedMgr.Close()
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			if err := seedMgr.Close(); err != nil {
+				_ = seedDB.Close()
+				t.Fatal(err)
+			}
+			if err := seedDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate reopening the existing durable-created ColumnStore
+			// catalog under a relaxed NativeSemanticBackend profile so
+			// openNativeCollection must reject it before returning a handle.
+			formatPath := filepath.Join(dir, "format.json")
+			rawFormat, err := os.ReadFile(formatPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var formatCfg map[string]any
+			dec := json.NewDecoder(bytes.NewReader(rawFormat))
+			dec.UseNumber()
+			if err := dec.Decode(&formatCfg); err != nil {
+				t.Fatal(err)
+			}
+			formatCfg["durability_profile"] = string(profile)
+			if profile == ProfileNoWALFast {
+				formatCfg["command_wal"] = false
+				if rawReqs, ok := formatCfg["required_features"].([]any); ok {
+					filtered := make([]any, 0, len(rawReqs))
+					for _, req := range rawReqs {
+						if s, ok := req.(string); ok && strings.HasPrefix(s, "command_wal_") {
+							continue
+						}
+						filtered = append(filtered, req)
+					}
+					formatCfg["required_features"] = filtered
+				}
+			}
+			updatedFormat, err := json.Marshal(formatCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(formatPath, updatedFormat, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			reopenOpts := indexedSliceOptions(profile, dir)
+			reopenDB, err := Open(reopenOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopenDB.Close() })
+			reopenHandle, err := reopenDB.NativeSemanticBackend()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopenMgr := collections.NewCollectionManager(reopenHandle)
+			t.Cleanup(func() { _ = reopenMgr.Close() })
+			if _, err := reopenMgr.OpenCollection("events"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("OpenCollection(events) under %s err=%v, want ErrNativeSemanticUnsupported", profile, err)
 			}
 		})
 	}

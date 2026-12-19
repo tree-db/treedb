@@ -560,6 +560,11 @@ func columnStoreProfileAllowsForegroundDurability(profileSupport ColumnStoreProf
 	return durabilityMode == backenddb.DurabilityDurable
 }
 
+// validateColumnStoreProfileSupportForDB enforces DurabilityDurable for
+// foreground ColumnStore create/open regardless of ProfileSupport. It
+// intentionally does not require CommandWALEnabled() so durable metadata,
+// manifest, read-only, and offline/test setups continue to open; foreground
+// writes still fail closed via requireColumnStoreCommandWAL (ErrCommandWALRejected).
 func validateColumnStoreProfileSupportForDB(db *backenddb.DB, cfg *ColumnStoreConfig, operation string) error {
 	if cfg == nil || !cfg.Enabled {
 		return nil

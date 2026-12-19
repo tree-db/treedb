@@ -118,7 +118,7 @@ class FixtureGitHub:
             checksums = []
             for number in range(rule["minimum_checksummed_assets"]):
                 asset = f"release-{number}.tar.gz"
-                outputs[asset] = f"verified output {number}".encode()
+                outputs[asset] = f"verified output {number}".encode() + getattr(self, "suffix", b"")
                 checksums.append(f"{digest(outputs[asset])}  {asset}\n")
             outputs["SHA256SUMS"] = "".join(checksums).encode()
         outputs["evidence.json"] = json.dumps(evidence).encode()
@@ -242,6 +242,23 @@ class QualificationTest(unittest.TestCase):
             with self.subTest(refresh_digest=refresh_digest):
                 self.tamper_archive("evidence.json", b"{}", refresh_digest)
                 self.assertIn(expected, self.check("post-tag")["errors"]["consumer-cold"])
+
+    def test_failed_released_engine_and_split_qualification(self):
+        self.add_phase("publish-mcp")
+        pin = self.github.pins["mcp-engine"]
+        path = f"/repos/{REPOS['mcp']}/actions/runs/{pin['run_id']}/attempts/1"
+        self.github.responses[path]["conclusion"] = "failure"
+        self.assertIn("mcp-engine", self.check("publish-mcp")["errors"])
+        self.github.responses[path]["conclusion"] = "success"
+        self.github.pins["mcp-ui"] = dict(pin, run_attempt=2)
+        self.assertIn("multiple run attempts", self.check("publish-mcp")["errors"]["mcp-ui"])
+
+    def test_rebuilt_release_with_self_consistent_checksums(self):
+        for slot in self.policy["phases"]["publish-mcp"]:
+            if slot == "mcp-release":
+                self.github.suffix = b"rebuilt"
+            self.github.add(slot, mode="released")
+        self.assertIn("mcp-release", self.check("publish-mcp")["errors"])
 
     def test_original_engine_request_links_reconciled_consumer(self):
         self.github.add("consumer-cold")

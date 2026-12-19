@@ -222,7 +222,10 @@ def check_checksums(data, artifacts, minimum):
                 and name not in assets and artifacts.get(name) == checksum,
                 f"SHA256SUMS does not match a unique uploaded asset: {name}")
         assets[name] = checksum
+    require(set(artifacts) - {"SHA256SUMS", "evidence.json", "release-manifest.json"} == set(assets),
+            "unlisted asset outside SHA256SUMS")
     require(len(assets) >= minimum, "SHA256SUMS omits required release assets")
+    return assets
 
 
 def check_archive(archive, archive_digest, rule, workflow, slot, request, policy):
@@ -258,13 +261,15 @@ def check_archive(archive, archive_digest, rule, workflow, slot, request, policy
             require(manifest == expected and type(manifest["schema_version"]) is int,
                     "invalid release manifest or mismatched publication identity")
             check_request(manifest["request"])
+        assets = None
         if "minimum_checksummed_assets" in rule:
-            check_checksums(bundle.read("SHA256SUMS"), receipt["artifacts"], rule["minimum_checksummed_assets"])
+            assets = check_checksums(bundle.read("SHA256SUMS"), receipt["artifacts"], rule["minimum_checksummed_assets"])
         evidence = parse_json(bundle.read("evidence.json"))
         require(evidence.get("tests") == receipt["tests"], "receipt and evidence test results differ")
         require(evidence.get("mode") == rule["mode"], "wrong release qualification mode")
         if rule.get("package_inventory"):
             check_packages(evidence.get("packages"), policy["native_packages"])
+        return assets
 
 
 def verify_slot(rule, pin, request, slot, github, policy):
@@ -323,7 +328,9 @@ def verify_slot(rule, pin, request, slot, github, policy):
     require(positive(size) and size <= MAX_ARCHIVE_BYTES, "invalid GitHub artifact size")
     archive = github.download(f"/repos/{repo}/actions/artifacts/{artifact_id}/zip", size)
     require(len(archive) == size, "GitHub artifact size mismatch")
-    check_archive(archive, artifact.get("digest"), rule, workflow, slot, request, policy)
+    assets = check_archive(archive, artifact.get("digest"), rule, workflow, slot, request, policy)
+    if assets is not None:
+        result["assets"] = assets
     return dict(result, artifact_id=artifact_id, artifact_digest=artifact["digest"])
 
 
@@ -347,11 +354,16 @@ def verify(policy, phase, request, pins, github, engine_request=None):
                         f"{group} job evidence spans multiple run attempts")
             if not rule.get("api_only") and "mode" not in rule:
                 rule = dict(rule, mode="candidate" if phase == "pre-tag" else "released")
+            if slot == "mcp-engine" and phase != "pre-tag":
+                rule = dict(rule, run_conclusions=["success"])
             slot_request = engine_request if engine_request is not None and slot == "consumer-cold" else request
             evidence[slot] = verify_slot(rule, pins[slot], slot_request, slot, github, policy)
         except (ContractError, OSError, ValueError, TypeError, KeyError, AttributeError,
                 subprocess.SubprocessError, zipfile.BadZipFile) as error:
             errors[slot] = str(error)
+    if phase == "publish-mcp" and not errors:
+        if evidence["mcp-packaging"]["assets"] != evidence["mcp-release"]["assets"]:
+            errors["mcp-release"] = "release assets differ from qualified archives"
     return {"phase": phase, "release_id": request["release_id"], "passed": not errors,
             "evidence": evidence, "errors": errors}
 

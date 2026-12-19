@@ -388,6 +388,7 @@
       ]
     },
     "mcp-engine": {
+      "run_group": "mcp-qualification",
       "repository": "mcp",
       "workflow": "qualify-engine.yml",
       "branch": "main",
@@ -406,6 +407,7 @@
       ]
     },
     "mcp-ui": {
+      "run_group": "mcp-qualification",
       "repository": "mcp",
       "workflow": "qualify-engine.yml",
       "branch": "main",
@@ -423,6 +425,7 @@
       ]
     },
     "mcp-packaging": {
+      "run_group": "mcp-qualification",
       "repository": "mcp",
       "workflow": "qualify-engine.yml",
       "branch": "main",

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -520,7 +521,7 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 		t.Fatalf("expected MinLZ files preserved after CompactStorageQuick, got %+v", afterQuick)
 	}
 
-	// CompactStorageFull seals active MinLZ lanes, upgrades 100% to ZSTD, shrinks bytes, and clears debt.
+	// CompactStorageFull seals active MinLZ lanes, upgrades to ZSTD, and reclaims the old value logs.
 	fullStats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageFull,
 	})
@@ -534,10 +535,49 @@ func TestTieredHotMinLZ_CompactStorageFullVsQuick(t *testing.T) {
 	if afterFull.totalBytes >= before.totalBytes {
 		t.Fatalf("expected value_vlog bytes to shrink after CompactStorageFull: before=%d after=%d", before.totalBytes, afterFull.totalBytes)
 	}
-	if !fullStats.RemainingDebt.Empty() {
-		t.Fatalf("expected RemainingDebt.Empty() == true after CompactStorageFull, got %+v", fullStats.RemainingDebt)
+	if fullStats.ValueLogRewrite.ValueRecordsCopied == 0 {
+		t.Fatal("full compaction did not report rewriting any values")
+	}
+	plan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full): %v", err)
+	}
+	if fullStats.RemainingDebt != plan.RemainingDebt {
+		t.Fatalf("full compaction reported stale debt: applied=%+v fresh=%+v", fullStats.RemainingDebt, plan.RemainingDebt)
+	}
+	if reported := usageDomainBytes(fullStats.After, "value_vlog"); reported != afterFull.totalBytes {
+		t.Fatalf("full compaction reported stale value-log size: reported=%d disk=%d", reported, afterFull.totalBytes)
+	}
+	remaining := fullStats.RemainingDebt
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		const packUnsupported = "leaf-generation-pack-1: namespace persistence unsupported: leaf generation pack promotion"
+		var packRefused bool
+		for _, phase := range fullStats.Phases {
+			if phase.Name == "leaf-generation-pack-1" && phase.Status == CompactStoragePhaseStatusUnsupported &&
+				phase.Skipped && phase.Reason == packUnsupported && phase.SkipReason == packUnsupported {
+				packRefused = true
+			}
+		}
+		if !packRefused || remaining.LeafPackGenerations != 1 || remaining.LeafPackBytes <= 0 || remaining.LeafPackBytes > 8<<10 ||
+			fullStats.FullyCompacted || fullStats.PolicyFullyCompacted || fullStats.ByteMinimized {
+			t.Fatalf("expected one unsupported leaf pack after successful value-log compaction: %+v phases=%+v", remaining, fullStats.Phases)
+		}
+		remaining.LeafPackGenerations = 0
+		remaining.LeafPackBytes = 0
+	}
+	if !remaining.Empty() {
+		t.Fatalf("expected no supported compaction debt after CompactStorageFull: %+v", remaining)
 	}
 	verifyCompressibleTieredKeys(t, db, 0, 512)
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	verifyCompressibleTieredKeys(t, reopened, 0, 512)
 }
 
 func TestTieredHotMinLZ_BgStorageMaintainIgnoresPureCodecUpgradeDebt(t *testing.T) {

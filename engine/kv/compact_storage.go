@@ -247,6 +247,16 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 			} else {
 				return CompactStorageStats(stats), err
 			}
+		} else {
+			// The cache checkpoint can release retained files before the observed
+			// GC counts any deletions. Audit the result without assuming a fence
+			// after the cache has reopened writes.
+			opts.UnsafeValueLogReclaimFencedUnreferenced = false
+			stats.ValueLogGC.SegmentsPending = max(stats.ValueLogGC.SegmentsPending, reclaimStats.SegmentsPending)
+			stats.ValueLogGC.BytesPending = max(stats.ValueLogGC.BytesPending, reclaimStats.BytesPending)
+			if err := db.backend.RefreshCompactStorageReport(ctx, treedbdb.CompactStorageOptions(opts), &stats); err != nil {
+				return CompactStorageStats(stats), err
+			}
 		}
 	}
 	success = true

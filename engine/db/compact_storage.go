@@ -518,21 +518,7 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 	}
 	if stats != nil {
 		if leafGCReclaimed {
-			final, err := db.CompactStoragePlan(ctx, opts)
-			if err != nil {
-				return err
-			}
-			addCompactStorageAuditStats(&stats.Audit, final.Audit)
-			stats.After = final.After
-			stats.RemainingDebt = final.RemainingDebt
-			if stats.ValueLogGC.SegmentsPending > stats.RemainingDebt.ValueLogGCSegments {
-				stats.RemainingDebt.ValueLogGCSegments = stats.ValueLogGC.SegmentsPending
-			}
-			if stats.ValueLogGC.BytesPending > stats.RemainingDebt.ValueLogGCBytes {
-				stats.RemainingDebt.ValueLogGCBytes = stats.ValueLogGC.BytesPending
-			}
-			stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, stats.RemainingDebt)
-			return nil
+			return db.RefreshCompactStorageReport(ctx, opts, stats)
 		}
 		after, err := db.compactStorageUsage()
 		if err != nil {
@@ -540,6 +526,32 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 		}
 		stats.After = after
 	}
+	return nil
+}
+
+// RefreshCompactStorageReport audits the state after post-compaction cleanup.
+// Applied phase outcomes and work counters still describe the original run.
+func (db *DB) RefreshCompactStorageReport(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
+	final, err := db.CompactStoragePlan(ctx, opts)
+	if err != nil {
+		return err
+	}
+	addCompactStorageAuditStats(&stats.Audit, final.Audit)
+	stats.After = final.After
+	stats.ValueLogRewritePlan = final.ValueLogRewritePlan
+	stats.LeafGenerationPlan = final.LeafGenerationPlan
+	stats.RemainingDebt = final.RemainingDebt
+	// Pending zombies are outside the live set used by the fresh plan.
+	// GC samples pending files before its post-GC cleanup runs.
+	if stats.ValueLogGC.SegmentsPending > 0 && db.valueLogManager != nil {
+		if segments, _, _, _, _, _ := db.valueLogManager.ZombieStats(); segments == 0 {
+			stats.ValueLogGC.SegmentsPending = 0
+			stats.ValueLogGC.BytesPending = 0
+		}
+	}
+	stats.RemainingDebt.ValueLogGCSegments = max(stats.RemainingDebt.ValueLogGCSegments, stats.ValueLogGC.SegmentsPending)
+	stats.RemainingDebt.ValueLogGCBytes = max(stats.RemainingDebt.ValueLogGCBytes, stats.ValueLogGC.BytesPending)
+	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(normalizeCompactStorageOptions(opts), stats.RemainingDebt)
 	return nil
 }
 

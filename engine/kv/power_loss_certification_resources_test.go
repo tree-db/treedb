@@ -46,6 +46,7 @@ func TestPowerLossCertificationAuthoritativeResourcesPublicReopen(t *testing.T) 
 	opts.ValueLog.PointerThreshold = 1
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	opts.ValueLog.Compression = treedb.ValueLogCompressionDict
+	opts.ValueLog.AutoPolicy = treedb.ValueLogAutoSize
 	opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: treedb.AutotuneOff}
 	opts.ValueLog.DictAdaptiveRatio = -1
 	opts.ValueLog.DictTrain = treedb.TrainConfig{

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -438,21 +440,32 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats non-dict ZSTD on the holdout gate
+	// (charging retained dictionary storage), matching dict_mode_dx_test.go.
+	vocab := make([][]byte, 128)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`"acct_field_%03d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+			i, i%16, i%24, i%8, i%5,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(42))
 	writeBatch := func(prefix string, n int) {
 		for i := 0; i < n; i++ {
 			key := []byte(prefix + strconv.Itoa(i))
-			val := make([]byte, valueSize)
-			copy(val, base)
-			binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
-			if err := db.Set(key, val); err != nil {
+			var val bytes.Buffer
+			val.WriteByte('{')
+			val.Write(vocab[rng.Intn(len(vocab))])
+			val.Write(vocab[rng.Intn(len(vocab))])
+			fmt.Fprintf(&val, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+			if err := db.Set(key, val.Bytes()); err != nil {
 				t.Fatalf("Set(%q): %v", key, err)
 			}
 		}
 	}
 
-	writeBatch("phase1-", 128)
+	writeBatch("phase1-", 4096)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase1): %v", err)
@@ -473,7 +486,7 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	writeBatch("phase2-", 512)
+	writeBatch("phase2-", 16384)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase2): %v", err)

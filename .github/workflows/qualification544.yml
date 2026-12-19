@@ -1,4 +1,4 @@
-name: Windows idle merge comparison
+name: Linux short-suite comparison
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -6,14 +6,16 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
-        source: [51d2e5abe8298679f57364a8f103b9253947842d, 3f54aa60e92f5419e57033d0e5285938080c4796]
+        source: [b13099ff228a504981805bd51f02a35f9f429693]
     env:
       GOWORK: 'off'
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
       SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
@@ -25,16 +27,21 @@ jobs:
         with:
           go-version: '1.26.0'
           cache: false
-      - name: Exercise original guards on Windows
+      - name: Run unfiltered issue 544 command
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          go version
-          go test -trimpath -json -count=40 -timeout=15m -run '^TestTypedColumnAutoConverge_IdleTailMerge$/^MergesSubThresholdTailPartsAfterQuiesceAndConverges$' ./collections | tee "$RUNNER_TEMP/idle.jsonl"
+          {
+            git rev-parse HEAD
+            go version
+            go env CGO_ENABLED GOWORK
+            echo "GOMAXPROCS=$GOMAXPROCS"
+            time go test -trimpath -count=1 -short -p 2 -timeout=25m ./...
+          } 2>&1 | tee "$RUNNER_TEMP/short.log"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: idle-${{ matrix.source }}
-          path: ${{ runner.temp }}/idle.jsonl
+          name: short-${{ matrix.source }}
+          path: ${{ runner.temp }}/short.log
           if-no-files-found: error

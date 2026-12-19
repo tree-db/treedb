@@ -3,6 +3,8 @@ package remote_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,5 +109,94 @@ func TestExportOpen(t *testing.T) {
 				t.Fatal("unexpected network traffic", calls.Load())
 			}
 		}()
+	}
+}
+
+func TestSnapshotDependencies(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	opt := treedb.OptionsFor(treedb.ProfileNoWALFast, src)
+	opt.ValueLog.PointerThreshold = 64
+	w, err := treedb.Open(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range [][]byte{[]byte("small"), bytes.Repeat([]byte("x"), 4096)} {
+		if err := w.Set([]byte{byte(i)}, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := objstore.ExportStatic(ctx, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dst, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"nested", "missing"} {
+		t.Run(name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			var segments []any
+			changed := false
+			for _, item := range doc["remote_segments"].([]any) {
+				seg := item.(map[string]any)
+				path := seg["path"].(string)
+				if name == "nested" && strings.HasPrefix(path, "leaf_vlog/") {
+					seg["path"] = "leaf_vlog/archive/" + filepath.Base(path)
+					changed = true
+				}
+				if name == "missing" && strings.HasPrefix(path, "value_vlog/") {
+					changed = true
+					continue
+				}
+				segments = append(segments, item)
+			}
+			if !changed {
+				t.Fatal("missing fixture segment")
+			}
+			doc["remote_segments"] = segments
+			files := http.FileServer(http.Dir(dst))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/manifest.json" {
+					json.NewEncoder(w).Encode(doc)
+					return
+				}
+				files.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			cache := t.TempDir()
+			h, err := remote.Open(ctx, remote.Options{ManifestURL: srv.URL + "/manifest.json", CacheDir: cache})
+			if err == nil {
+				defer h.Close()
+			}
+			if name == "missing" {
+				if err == nil {
+					v, e := h.DB.Get([]byte{1})
+					t.Fatalf("accepted incomplete generation: got %d bytes, %v", len(v), e)
+				}
+				if !errors.Is(err, readonly.ErrNoValidMeta) {
+					t.Fatal(err)
+				}
+				if files, e := filepath.Glob(filepath.Join(cache, "meta-*")); e != nil || len(files) != 0 {
+					t.Fatal(files, e)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, e := h.DB.Get([]byte{1}); e != nil || len(v) != 4096 {
+				t.Fatalf("nested leaf got %d bytes: %v", len(v), e)
+			}
+		})
 	}
 }

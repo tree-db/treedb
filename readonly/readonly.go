@@ -72,6 +72,9 @@ type Options struct {
 	Dir             string
 	RemoteSegments  []RemoteSegment
 	VerifyChecksums bool
+	// RequireLatestRoot forbids falling back to an earlier checkpoint when
+	// the newest decoded root lacks dependencies. Use for published snapshots.
+	RequireLatestRoot bool
 }
 
 // DB is a minimal read-only TreeDB handle.
@@ -160,7 +163,7 @@ func Open(opts Options) (*DB, error) {
 		}
 	}
 
-	root, err := selectRoot(p, vs)
+	root, err := selectRoot(p, vs, opts.RequireLatestRoot)
 	if err != nil {
 		return cleanup(err)
 	}
@@ -332,7 +335,7 @@ func resolveIndexPath(dir string) (idxPath, baseDir string, err error) {
 	return "", "", fmt.Errorf("readonly: %q is a directory, not index.db", rootIdx)
 }
 
-func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
+func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot, error) {
 	pageCount := p.PageCount()
 	if pageCount < 2 {
 		return selectedRoot{}, fmt.Errorf("%w: index has %d pages", ErrNoValidMeta, pageCount)
@@ -388,6 +391,10 @@ func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
 	}
 	sortCandidatesDesc(durableCands)
 	sortCandidatesDesc(legacyCands)
+	if requireLatest {
+		durableCands = durableCands[:min(1, len(durableCands))]
+		legacyCands = legacyCands[:min(1, len(legacyCands))]
+	}
 
 	for _, cand := range durableCands {
 		if err := validateRootClosure(p, vs, cand, pageCount); err == nil {

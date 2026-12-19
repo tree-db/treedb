@@ -224,13 +224,17 @@ func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) 
 	if err := snapshotmeta.Unpack(ctx, data, dir, m.SnapshotID == "", 512<<20, metadataPath); err != nil {
 		return nil, err
 	}
-	opts := readonly.Options{Dir: dir, VerifyChecksums: true}
+	opts := readonly.Options{Dir: dir, VerifyChecksums: true, RequireLatestRoot: true}
 	ram := remotereader.NewRAMCache(o.RAMBytes)
 	h.ram = ram
 	for _, s := range m.Segments {
 		r := o.segment(readCtx, s, m.BlockSize, ram, disk)
 		h.readers = append(h.readers, r)
-		opts.RemoteSegments = append(opts.RemoteSegments, readonly.RemoteSegment{Path: s.Path, Size: s.Bytes, Reader: r, Closer: r})
+		// The decoder recognizes compact leaves by their immediate parent.
+		// Keep nested storage paths in the manifest and the HTTP reader.
+		namespace, _, _ := strings.Cut(s.Path, "/")
+		logical := namespace + "/" + filepath.Base(s.Path)
+		opts.RemoteSegments = append(opts.RemoteSegments, readonly.RemoteSegment{Path: logical, Size: s.Bytes, Reader: r, Closer: r})
 	}
 	h.DB, err = readonly.Open(opts)
 	if err != nil {

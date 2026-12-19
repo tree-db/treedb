@@ -19,7 +19,12 @@ import (
 
 func historyExpiryFixture(t *testing.T, meta *CollectionMeta) (*treedb.DB, *backenddb.DB, *CollectionManager, *Collection) {
 	t.Helper()
-	owner, err := treedb.Open(nativeTypedGroupOptions(t.TempDir()))
+	return historyExpiryFixtureWithOpen(t, meta, treedb.Open)
+}
+
+func historyExpiryFixtureWithOpen(t *testing.T, meta *CollectionMeta, openOwner func(treedb.Options) (*treedb.DB, error)) (*treedb.DB, *backenddb.DB, *CollectionManager, *Collection) {
+	t.Helper()
+	owner, err := openOwner(nativeTypedGroupOptions(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
 	}

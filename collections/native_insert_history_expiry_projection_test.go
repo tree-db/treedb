@@ -3,6 +3,8 @@ package collections
 import (
 	"math"
 	"testing"
+
+	treedb "treedb.dev"
 )
 
 // Characterize trusted projection custody across genuine history expiry using
@@ -34,7 +36,7 @@ func TestNativeOrdinaryInsertHistoryExpiryValidatedFloat32Projection(t *testing.
 	id := []byte("original-request")
 	document := []byte(`{"embedding":[1,-0],"marker":"exact acknowledged contents"}`)
 	vector := []float32{1, math.Float32frombits(1 << 31)}
-	stats := testNativeOrdinaryInsertHistoryExpiry(t, meta, id, document,
+	stats := testNativeOrdinaryInsertHistoryExpiry(t, treedb.Open, meta, id, document,
 		func(target *Collection) ([][]byte, CollectionInsertStats, error) {
 			return target.InsertBatchWithStatsValidatedFloat32Projection(
 				[][]byte{id}, [][]byte{document}, "embedding", VectorMetricCosine, [][]float32{vector},

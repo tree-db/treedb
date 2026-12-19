@@ -347,18 +347,23 @@ func TestAutoDictionaryLifetime_IdentityReuseFailsClosedOnMissingOrConflict(t *t
 	}
 
 	// 2. Orphaned hash mapping pointing to a non-existent dict ID must fail closed.
+	// 2. Direct ApplySystemOps must reject creating an orphaned hash entry referencing a missing dict.
 	dictC := []byte("orphaned-hash-dict-C")
 	sumC := sha256.Sum256(dictC)
 	missingIDBuf := make([]byte, 8)
 	binary.BigEndian.PutUint64(missingIDBuf, 0xdeadbeefcafebabe)
-	if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: hashKey(sumC), Value: missingIDBuf}}, true); err != nil {
-		t.Fatalf("seed orphaned hash: %v", err)
+	if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: hashKey(sumC), Value: missingIDBuf}}, true); !errors.Is(err, valuelog.ErrMissingDict) {
+		t.Fatalf("ApplySystemOps orphaned hash err=%v, want ErrMissingDict", err)
 	}
-	if _, err := store.PutDictBytes(ctx, dictC); !errors.Is(err, valuelog.ErrMissingDict) {
-		t.Fatalf("PutDictBytes orphaned hash err=%v, want ErrMissingDict", err)
+	if val, err := backend.GetSystem(hashKey(sumC)); err != nil || val != nil {
+		t.Fatalf("expected no orphaned hash entry committed, got val=%x err=%v", val, err)
 	}
-	if _, err := store.StagePublishDict(ctx, dictC, 4, "single_value", true, nil); !errors.Is(err, valuelog.ErrMissingDict) {
-		t.Fatalf("StagePublishDict orphaned hash err=%v, want ErrMissingDict", err)
+	// StagePublishDict and PutDictBytes must also recover cleanly after the rejected orphaned hash.
+	if _, err := store.PutDictBytes(ctx, dictC); err != nil {
+		t.Fatalf("PutDictBytes after rejected orphaned hash: %v", err)
+	}
+	if _, err := store.StagePublishDict(ctx, dictC, 4, "single_value", true, nil); err != nil {
+		t.Fatalf("StagePublishDict after rejected orphaned hash: %v", err)
 	}
 
 	// 3. Hash entry pointing to reserved ID 0 must fail closed.
@@ -553,4 +558,77 @@ func TestAutoDictionaryLifetime_UncachedPublicationValidation(t *testing.T) {
 			t.Fatalf("current changed after failed reuse: got=%d want=%d err=%v", cur, otherID, err)
 		}
 	})
+}
+
+// Regression test for PRRT_kwDOWSOVKs7Gju9C: when a definition exists without
+// its dict/hash/<sum> index entry and SystemMetadataGC reclaims the definition
+// between resolvePublishIdentityLocked and PutDictBytes' hash-only commit,
+// validateDirectSystemOpReferencesLocked must reject the dangling hash write
+// with ErrMissingDict so subsequent republication recovers cleanly.
+func TestAutoDictionaryLifetime_HashOnlyRepairFailsClosedOnConcurrentGC(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	backend, err := db.Open(db.Options{Dir: dir, ChunkSize: 64 * 1024})
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+	store := New(backend)
+
+	payload := []byte("hash-only-repair-concurrent-gc-dict-payload")
+	sum := sha256.Sum256(payload)
+	hKey := hashKey(sum)
+	dictID := binary.BigEndian.Uint64(sum[:8])
+
+	// Seed definition without its dict/hash/<sum> entry.
+	payloadOps, err := store.buildDictPayloadOpsLocked(dictID, sum, payload)
+	if err != nil {
+		t.Fatalf("buildDictPayloadOpsLocked: %v", err)
+	}
+	if err := backend.ApplySystemOps(payloadOps, true); err != nil {
+		t.Fatalf("seed definition: %v", err)
+	}
+
+	// Step 1: resolvePublishIdentityLocked sees existing definition and requests hash-only repair.
+	resolvedID, needWriteBytes, needWriteHash, err := store.resolvePublishIdentityLocked(hKey, sum, payload)
+	if err != nil {
+		t.Fatalf("resolvePublishIdentityLocked: %v", err)
+	}
+	if resolvedID != dictID || needWriteBytes || !needWriteHash {
+		t.Fatalf("resolvePublishIdentityLocked = (id=%d needBytes=%v needHash=%v), want (%d, false, true)",
+			resolvedID, needWriteBytes, needWriteHash, dictID)
+	}
+
+	// Step 2: Concurrent SystemMetadataGC reclaims the unreferenced definition.
+	if _, err := backend.SystemMetadataGC(ctx, db.SystemMetadataGCOptions{
+		Audit: db.SystemMetadataAuditOptions{KeepRecentPublishedDicts: -1},
+	}); err != nil {
+		t.Fatalf("SystemMetadataGC: %v", err)
+	}
+	if _, found, err := store.getDictBytesIfPresent(dictID); err != nil || found {
+		t.Fatalf("expected GC to reclaim unreferenced definition %d (found=%v err=%v)", dictID, found, err)
+	}
+
+	// Step 3: Stale hash-only repair commit MUST fail closed with ErrMissingDict.
+	valBuf := make([]byte, 8)
+	binary.BigEndian.PutUint64(valBuf, resolvedID)
+	if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: hKey, Value: valBuf}}, true); !errors.Is(err, valuelog.ErrMissingDict) {
+		t.Fatalf("stale hash-only ApplySystemOps err=%v, want ErrMissingDict", err)
+	}
+	if val, err := backend.GetSystem(hKey); err != nil || val != nil {
+		t.Fatalf("expected no dangling hash entry after rejected repair, got val=%x err=%v", val, err)
+	}
+
+	// Step 4: Republication recovers cleanly and stores both definition and hash atomically.
+	repubID, err := store.PutDictBytes(ctx, payload)
+	if err != nil {
+		t.Fatalf("PutDictBytes recovery: %v", err)
+	}
+	if repubID != dictID {
+		t.Fatalf("republished dictID=%d want %d", repubID, dictID)
+	}
+	got, err := store.GetDictBytes(ctx, repubID)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("GetDictBytes after recovery mismatch: err=%v", err)
+	}
 }

@@ -1364,7 +1364,7 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 					definedDicts[id] = struct{}{}
 				}
 			}
-		case !op.Delete && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix)):
+		case !op.Delete && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix)):
 			if !op.IsPointer && len(op.Value) == 8 {
 				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 					refDicts = append(refDicts, id)
@@ -1485,7 +1485,7 @@ func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
 				}
 				definedDicts[id] = struct{}{}
 			}
-		case bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix):
+		case bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix):
 			if !op.IsPointer && len(op.Value) == 8 {
 				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 					refDicts = append(refDicts, id)

@@ -17,24 +17,26 @@ import (
 	"treedb.dev/internal/valuelog"
 )
 
-func TestOrdinaryIndexRefillPressure(t *testing.T) {
+func TestOrdinaryIndexRefillReserve(t *testing.T) {
 	for _, tc := range []struct {
-		name                         string
-		mapped, total, free, retired uint64
-		want                         bool
+		name                                string
+		mapped, total, free, retired, built uint64
+		want                                uint64
 	}{
 		{name: "healthy growth", mapped: 192, total: 177, free: 70, retired: 42},
 		{name: "small absolute surplus", mapped: 80, total: 73, free: 42, retired: 14},
-		{name: "exact absolute surplus", mapped: 80, total: 73, free: 42, retired: 15, want: true},
-		{name: "exact relative surplus", mapped: 192, total: 176, free: 70, retired: 42, want: true},
+		{name: "exact absolute surplus", mapped: 80, total: 73, free: 42, retired: 15, want: 17},
+		{name: "exact relative surplus", mapped: 192, total: 176, free: 70, retired: 42, want: 8},
 		{name: "large live index", mapped: 8_192, total: 8_100, free: 3_000, retired: 2_000},
-		{name: "large surplus", mapped: 12_288, total: 12_100, free: 5_000, retired: 3_100, want: true},
+		{name: "room for another burst", mapped: 12_288, total: 12_100, free: 5_000, retired: 3_100},
+		{name: "last build predicts more pages than the floor", mapped: 192, total: 176, free: 70, retired: 42, built: 31, want: 15},
+		{name: "pending pages already exceed the mapping", mapped: 192, total: 196, free: 85, retired: 47, want: 24},
 		{name: "no occupied pages", mapped: 128, total: 32, free: 16, retired: 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			live := indexOccupiedPagesV1(tc.total, tc.free, tc.retired)
-			if got := ordinaryIndexRefillPressureV1(tc.mapped, live); got != tc.want {
-				t.Fatalf("mapped pages=%d live pages=%d pressure=%t want=%t", tc.mapped, live, got, tc.want)
+			if got := ordinaryIndexRefillReserveV1(tc.mapped, live, tc.total, tc.built); got != tc.want {
+				t.Fatalf("mapped pages=%d live pages=%d reserve=%d want=%d", tc.mapped, live, got, tc.want)
 			}
 		})
 	}

@@ -42,7 +42,7 @@ type rootPublicationRuntimeV1 struct {
 	mu sync.Mutex
 
 	coordinator        *rootpublication.Coordinator
-	indexPageReserve   uint64
+	waitForIndexRefill bool
 	visibleResources   *rootpublication.StableResourceSet
 	visibleMembers     []*rootPublicationVisibleMemberV1
 	metadataCharge     uint64
@@ -354,14 +354,23 @@ func indexOccupiedPagesV1(totalPages, freePages, retiredPages uint64) uint64 {
 	return occupied - min(occupied, retiredPages)
 }
 
-func ordinaryIndexRefillPressureV1(mappedPages, livePages uint64) bool {
+func ordinaryIndexRefillReserveV1(mappedPages, livePages, highWater, builderPages uint64) uint64 {
 	// Continue overlapping writes through ordinary working-set growth.
 	// A seal can help once the index carries both substantial absolute
 	// slack and several times the current occupied footprint.
 	const minSurplusPages = 64
 	const minExtentMultiple = 3
-	return livePages != 0 && mappedPages/minExtentMultiple >= livePages &&
-		mappedPages-livePages >= minSurplusPages
+	if livePages == 0 || mappedPages/minExtentMultiple < livePages ||
+		mappedPages-livePages < minSurplusPages {
+		return 0
+	}
+	// Leave room for a short burst of tree and allocator metadata pages.
+	// Pages already mapped above the high-water mark can serve that burst
+	// without extending the file, even when the freelist is currently empty.
+	const minForecastPages = 24
+	demand := max(minForecastPages, builderPages)
+	mappedTail := mappedPages - min(mappedPages, highWater)
+	return demand - min(demand, mappedTail)
 }
 
 func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootRuntimeV1, visible page.MetaPageBody, startup bool) (*rootPublicationRuntimeV1, error) {
@@ -399,7 +408,7 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 		db: db, idx: idx, lineage: rootPublicationLineageIDV1(db, idx, durable),
 		visibleResources: baseResources, metadataCharge: metadataCharge, metadata: metadata,
 		generationBorrowed: true,
-		indexPageReserve:   softPendingPageGrowth,
+		waitForIndexRefill: softPendingPageGrowth != 0,
 	}
 	runtime.disposalFailure.payload = runtime
 	idx.retainWrapperBorrow()
@@ -930,13 +939,14 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		return nil, false, errors.New("visible root COW candidate has no generation")
 	}
 	var refillFrom uint64
-	if runtime.indexPageReserve != 0 && !runtime.db.preferAppendAlloc && prepared != nil &&
-		ordinaryIndexRefillPressureV1(runtime.idx.pager.MappedCapacityPages(),
-			indexOccupiedPagesV1(generation.HighWater(), generation.FreeCount(), generation.RetiredCount())) {
+	if runtime.waitForIndexRefill && !runtime.db.preferAppendAlloc && prepared != nil {
 		// This hint can defer a builder briefly during an in-flight seal.
 		// Allocation still uses the actual reader and recovery slot fences.
 		durableSequence := runtime.db.durableRoot.record.CommitSeq
-		reserve := max(runtime.indexPageReserve, profile.AllocatedPages+uint64(prepared.Candidate().PageCount()))
+		highWater := generation.HighWater()
+		occupied := indexOccupiedPagesV1(highWater, generation.FreeCount(), generation.RetiredCount())
+		builderPages := profile.AllocatedPages + uint64(prepared.Candidate().PageCount())
+		reserve := ordinaryIndexRefillReserveV1(runtime.idx.pager.MappedCapacityPages(), occupied, highWater, builderPages)
 		if generation.CanRefillAfterRecoveryAdvance(reuseCapability, durableSequence, reserve) {
 			refillFrom = durableSequence
 		}

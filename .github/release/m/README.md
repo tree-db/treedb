@@ -3,7 +3,7 @@
 Run **Reconcile TreeDB releases** on `main` with a stable `engine_tag` to
 reconcile one engine release. The engine publisher and each downstream publisher
 use this same workflow dispatch after completing publication. Leave the tag empty
-to sweep all outstanding releases. An hourly schedule also discovers engine
+to sweep all outstanding releases. A daily sweep at 09:23 UTC also discovers engine
 releases with `release-proof.json` and revisits open tracking issues.
 
 The workflow keeps one GitHub Actions bot-authored tracking issue and state

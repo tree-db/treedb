@@ -41,6 +41,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          overwrite: true
           name: release-race-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/race-shard/
           if-no-files-found: error
@@ -76,6 +77,7 @@ jobs:
             --out "$RUNNER_TEMP/outcome/receipt.json"
       - uses: actions/upload-artifact@v4
         with:
+          overwrite: true
           name: release-race
           path: ${{ runner.temp }}/outcome/
           if-no-files-found: error
@@ -106,6 +108,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          overwrite: true
           name: ${{ matrix.suite }}-diagnostics
           path: ${{ runner.temp }}/diagnostics/
           if-no-files-found: warn
@@ -124,6 +127,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
+          overwrite: true
           name: ${{ matrix.suite }}
           path: ${{ runner.temp }}/outcome/
           if-no-files-found: error

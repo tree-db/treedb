@@ -227,6 +227,8 @@ def main():
            "TREEDB_STORAGEFUZZ_STRESS": "1" if stress else ""}
     metadata = {
         "mode": "candidate",
+        "attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
+        "run": os.getenv("GITHUB_RUN_ID"),
         "commit": run_output(["git", "rev-parse", "HEAD"]),
         "tree": run_output(["git", "rev-parse", "HEAD^{tree}"]),
         "go_version": run_output(["go", "version"], env=env),

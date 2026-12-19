@@ -5241,6 +5241,15 @@ func TestCollectionCompactStorageFoldedRootsUseCurrentDescriptorScan(t *testing.
 }
 
 func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Run("settled-codec", func(t *testing.T) {
+			testCollectionCompactStorageFoldsRoots(t, true)
+		})
+	}
+	testCollectionCompactStorageFoldsRoots(t, false)
+}
+
+func testCollectionCompactStorageFoldsRoots(t *testing.T, settledCodec bool) {
 	dir := t.TempDir()
 	opts := treedb.OptionsFor(treedb.ProfileFast, dir)
 	opts.BackgroundCheckpointInterval = -1
@@ -5249,6 +5258,15 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	opts.MaxWALBytes = -1
 	opts.ValueLog.PointerThreshold = 1
 	opts.ValueLog.ForcePointers = true
+	// A codec upgrade can require a pack independently of the production
+	// reclaim floor. On platforms that cannot promote a new generation,
+	// start with the settled codec so this fixture measures reclaim alone.
+	if settledCodec {
+		opts.ValueLog.AllowOuterLeafZSTD = true
+		opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = false
+		opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
+		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+	}
 
 	db, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
@@ -5417,9 +5435,36 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompactStoragePlan(production leaf-pack thresholds) after: %v", err)
 	}
-	assertStorageCompacted("post-compact production plan", prodPlan.Storage)
-	if prodPlan.HasDebt() && !(runtime.GOOS == "windows" && compactStoragePhaseUnsupported(prodPlan.Storage.Phases, "index-vacuum")) {
-		t.Fatalf("post-compact production plan still has debt: %+v", prodPlan)
+	leafPlan := prodPlan.Storage.LeafGenerationPlan
+	if settledCodec && leafPlan.CodecUpgradeCandidates != 0 {
+		t.Fatalf("unexpected codec upgrade debt in settled leaf fixture: %+v", leafPlan)
+	}
+	// A profitable codec upgrade overrides the byte floor even when pack
+	// promotion was refused. Dry runs report this debt without running a
+	// pack phase. Require the exact refused generation and no other debt.
+	if packUnsupported && leafPlan.CodecUpgradeCandidates != 0 {
+		debt := prodPlan.Storage.RemainingDebt
+		if prodPlan.Storage.FullyCompacted || !prodPlan.HasDebt() ||
+			leafPlan.CodecUpgradeCandidates != 1 || len(leafPlan.Candidates) != 1 ||
+			!leafPlan.Candidates[0].CodecUpgradeEligible || len(again.Storage.LeafGenerationPlan.Candidates) != 1 ||
+			leafPlan.Candidates[0].GenerationID != again.Storage.LeafGenerationPlan.Candidates[0].GenerationID ||
+			debt.LeafPackGenerations != rem.LeafPackGenerations || debt.LeafPackBytes != rem.LeafPackBytes {
+			t.Fatalf("production plan diverged from refused upgrade: debt=%+v plan=%+v", debt, leafPlan)
+		}
+		debt.LeafPackGenerations, debt.LeafPackBytes = 0, 0
+		if runtime.GOOS == "windows" && compactStoragePhaseUnsupported(prodPlan.Storage.Phases, "index-vacuum") {
+			debt.IndexVacuumRequired = false
+		}
+		other := prodPlan
+		other.Storage.RemainingDebt = debt
+		if other.HasDebt() {
+			t.Fatalf("other debt after refused codec upgrade: %+v", other)
+		}
+	} else {
+		assertStorageCompacted("post-compact production plan", prodPlan.Storage)
+		if prodPlan.HasDebt() && !(runtime.GOOS == "windows" && compactStoragePhaseUnsupported(prodPlan.Storage.Phases, "index-vacuum")) {
+			t.Fatalf("post-compact production plan still has debt: %+v", prodPlan)
+		}
 	}
 	if err := mgr.Close(); err != nil {
 		t.Fatalf("close collection manager: %v", err)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
 
@@ -507,6 +509,7 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 		totalRows    = batches * rowsPerBatch
 	)
 
+	canDeleteSegments := rootpublication.StableRelativeNamespaceSupported()
 	cases := []struct {
 		name               string
 		useBuffered        bool
@@ -545,6 +548,8 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			d, mgr := ac2OpenDB(t, dir, true)
+			closeInitial := sync.OnceValue(func() error { return errors.Join(mgr.Close(), d.Close()) })
+			t.Cleanup(func() { _ = closeInitial() })
 
 			preset := DefaultAutoConvergenceTypedStorageConfig()
 			preset.AutoCompaction.AdaptiveTargetRows = tc.adaptiveTargetRows
@@ -593,7 +598,8 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 
 			// Wait for autonomous convergence: L1 parts with AutoCodecProfile=="balanced",
 			// no mergeable adjacent pairs remaining, consolidated TCMR rollup (when
-			// multi-part L1), and eager GC reclamation.
+			// multi-part L1), and eager GC. Destructive reclamation requires
+			// exact relative namespace authority.
 			effectiveTarget := tc.targetMergedRows
 			if tc.adaptiveTargetRows {
 				effectiveTarget = AdaptiveTargetMergedPartRows(totalRows, tc.targetMergedRows)
@@ -629,6 +635,9 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				}
 				rollupOK := !tc.expectTCMRRollup || (foundRollup && coveredParts == uint64(len(parts)) && coveredRows == uint64(totalRows))
 				gcOK := st.SegmentsDeleted >= batches && (!tc.adaptiveTargetRows || st.PendingSupersededRefs == 0)
+				if !canDeleteSegments {
+					gcOK = st.GCRuns > 0 && st.PendingSupersededRefs == 0 && st.LastError == nil
+				}
 				if pErr == nil && partsConverged(parts) && allBalanced && rollupOK && st.CompactionsPerformed >= 1 && st.RowsCompacted >= totalRows && gcOK {
 					break
 				}
@@ -696,36 +705,50 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 			}
 			ac4VerifyMixedColumnSections(t, col, parts)
 
-			// 3. Verify eager GC reclaimed superseded .tca segments on disk.
-			if stAfterIdle.SegmentsDeleted < batches {
-				t.Fatalf("expected eager GC to reclaim superseded L0 .tca segments (>= %d), stats=%+v", batches, stAfterIdle)
-			}
-			if tc.adaptiveTargetRows {
-				gcDry, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
-					DryRun:         true,
-					SegmentDetails: true,
-				})
-				if err != nil {
-					t.Fatalf("ColumnAssetGC(DryRun): %v", err)
+			// 3. Check eager reclamation or the dry-run-only namespace contract.
+			if canDeleteSegments {
+				if stAfterIdle.SegmentsDeleted < batches {
+					t.Fatalf("expected eager GC to reclaim superseded L0 .tca segments (>= %d), stats=%+v", batches, stAfterIdle)
 				}
-				if gcDry.SegmentsEligible != 0 {
-					t.Fatalf("expected 0 unreferenced reclaimable segments after eager GC, got %d (stats=%+v)", gcDry.SegmentsEligible, gcDry)
+				if tc.adaptiveTargetRows {
+					gcDry, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+						DryRun:         true,
+						SegmentDetails: true,
+					})
+					if err != nil {
+						t.Fatalf("ColumnAssetGC(DryRun): %v", err)
+					}
+					if gcDry.SegmentsEligible != 0 {
+						t.Fatalf("expected 0 unreferenced reclaimable segments after eager GC, got %d (stats=%+v)", gcDry.SegmentsEligible, gcDry)
+					}
+				}
+			} else {
+				if stAfterIdle.GCRuns == 0 || stAfterIdle.SegmentsDeleted != 0 || stAfterIdle.BytesReclaimed != 0 || stAfterIdle.PendingSupersededRefs != 0 || stAfterIdle.LastError != nil {
+					t.Fatalf("expected eager GC to finish its dry run and retain superseded segments: %+v", stAfterIdle)
+				}
+				assetRoot := d.ColumnAssetRootDir()
+				before := listColumnAssetSegmentFiles(t, assetRoot)
+				gc, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{})
+				if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || !gc.Plan.Complete ||
+					gc.SegmentsEligible == 0 || gc.SegmentsDeleted != 0 || gc.BytesDeleted != 0 {
+					t.Fatalf("expected unsupported destructive GC to retain eligible segments: stats=%+v err=%v", gc, err)
+				}
+				if after := listColumnAssetSegmentFiles(t, assetRoot); !maps.Equal(before, after) {
+					t.Fatalf("destructive GC changed segment files: before=%v after=%v", before, after)
 				}
 			}
 
 			// 4. Clean close + reopen + cold rollup query (seg_misses == 1) + point/scan parity.
-			if err := mgr.Close(); err != nil {
-				t.Fatalf("mgr.Close: %v", err)
-			}
-			if err := d.Close(); err != nil {
-				t.Fatalf("d.Close: %v", err)
+			if err := closeInitial(); err != nil {
+				t.Fatalf("close initial manager and database: %v", err)
 			}
 
 			d2, mgr2 := ac2OpenDB(t, dir, false)
-			defer func() {
-				_ = mgr2.Close()
-				_ = d2.Close()
-			}()
+			t.Cleanup(func() {
+				if err := errors.Join(mgr2.Close(), d2.Close()); err != nil {
+					t.Errorf("close reopened manager and database: %v", err)
+				}
+			})
 			col2, err := mgr2.OpenCollection(colName)
 			if err != nil {
 				t.Fatalf("reopen OpenCollection: %v", err)

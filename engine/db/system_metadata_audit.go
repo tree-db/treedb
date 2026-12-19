@@ -278,7 +278,7 @@ func (db *DB) snapshotStagedSystemMetadataIDs() (dictIDs map[uint64]struct{}, tp
 						dictIDs = make(map[uint64]struct{}, 4)
 					}
 					dictIDs[id] = struct{}{}
-				} else if !op.IsPointer && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix)) {
+				} else if !op.IsPointer && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix)) {
 					if len(op.Value) == 8 {
 						if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 							if dictIDs == nil {

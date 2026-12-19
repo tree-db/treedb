@@ -22804,6 +22804,12 @@ func updateBatchBufferedSnapshotStaleLocked(domain *collectionWriteDomain, baseC
 	if domain.baseSystemRoot == 0 || domain.baseSystemRoot == baseSystemRoot {
 		return false
 	}
+	// Publication can be overtaken before the empty domain caches the
+	// returned catalog. A missing commit sequence supplies no evidence that
+	// the cache is newer than the snapshot.
+	if domain.count == 0 && domain.baseCommitSeq == 0 {
+		return false
+	}
 	if domain.baseCommitSeq != 0 && baseCommitSeq != 0 && domain.baseCommitSeq <= baseCommitSeq {
 		return false
 	}

@@ -212,6 +212,104 @@ func searchIDs5829(t *testing.T, col *Collection, opts TextSearchOptions) []stri
 	return ids
 }
 
+func TestTextV2CommandWALUpdateAfterOvertakenCatalogPublication(t *testing.T) {
+	const profile = treedb.ProfileCommandWALRelaxed
+	dir := t.TempDir()
+	d, closeDB := openTextV2CommandWALOrdinaryDB5829(t, profile, dir)
+	mgr, closeManager := newTextV2CommandWALManager5829(t, d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "docs",
+		Indexes: []IndexDefinition{{Name: "score", Field: "score", ValueType: IndexValueInt64}},
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := []byte("document")
+	if _, err := col.InsertBatch([][]byte{id}, [][]byte{[]byte(`{"body":"original","score":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := d.AcquireSnapshot()
+	if snapshot == nil {
+		t.Fatal("acquire the original publishing snapshot")
+	}
+	defer func() {
+		if snapshot != nil {
+			_ = snapshot.Close()
+		}
+	}()
+	olderCatalog, err := col.catalogForSnapshot(snapshot)
+	if err != nil || olderCatalog == nil {
+		t.Fatalf("load original catalog: %v", err)
+	}
+	olderRoot := snapshotSystemRoot(snapshot)
+	current := `{"body":"intermediate","score":2}`
+	matched, modified, err := col.Update(id, func([]byte) ([]byte, bool, error) {
+		return []byte(current), true, nil
+	})
+	if err != nil || !matched || !modified {
+		t.Fatalf("publish intermediate document: matched=%t modified=%t err=%v", matched, modified, err)
+	}
+	if _, root := dbCommitSeqAndSystemRoot(d); root == olderRoot {
+		t.Fatal("intermediate publication did not change the system root")
+	}
+
+	// Model maintenance advancing the system root before a writer records
+	// its already-published catalog. The empty write domain cannot stamp
+	// this catalog with a commit sequence once the root has been overtaken.
+	col.noteWriteDomainCatalog(olderRoot, olderCatalog)
+	domain := col.writeDomain
+	domain.mu.RLock()
+	count, sequence, root := domain.count, domain.baseCommitSeq, domain.baseSystemRoot
+	domain.mu.RUnlock()
+	if count != 0 || sequence != 0 || root != olderRoot {
+		t.Fatalf("expected empty write domain with unverified catalog root %d, got count=%d seq=%d root=%d", olderRoot, count, sequence, root)
+	}
+
+	nextLSN := d.CommandWALNextLSN()
+	final := `{"body":"updated","score":3}`
+	matched, modified, err = col.Update(id, func(doc []byte) ([]byte, bool, error) {
+		if string(doc) != current {
+			return nil, false, fmt.Errorf("callback read %s, want %s", doc, current)
+		}
+		return []byte(final), true, nil
+	})
+	if err != nil || !matched || !modified {
+		t.Fatalf("update after overtaken catalog: matched=%t modified=%t err=%v", matched, modified, err)
+	}
+	if got := d.CommandWALNextLSN(); got != nextLSN+1 {
+		t.Fatalf("next LSN=%d, want %d", got, nextLSN+1)
+	}
+	snapshotErr := snapshot.Close()
+	snapshot = nil
+	if err := errors.Join(snapshotErr, closeManager(), closeDB()); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, _ := openTextV2CommandWALOrdinaryDB5829(t, profile, dir)
+	reopenedManager, _ := newTextV2CommandWALManager5829(t, reopened)
+	reopenedCollection, err := reopenedManager.OpenCollection("docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reopenedCollection.Get(id); err != nil || string(got) != final {
+		t.Fatalf("reopened document=%s err=%v, want %s", got, err, final)
+	}
+	if got := searchIDs5829(t, reopenedCollection, TextSearchOptions{IndexName: "lexical", Query: "updated", TopK: 10}); len(got) != 1 || got[0] != string(id) {
+		t.Fatalf("reopened updated term matches %v, want %q", got, id)
+	}
+	if got := searchIDs5829(t, reopenedCollection, TextSearchOptions{IndexName: "lexical", Query: "intermediate", TopK: 10}); len(got) != 0 {
+		t.Fatalf("reopened old term still matches %v", got)
+	}
+}
+
 func TestTextV2CommandWALRewriteAndMaintain5829(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
 		t.Run(string(profile), func(t *testing.T) {

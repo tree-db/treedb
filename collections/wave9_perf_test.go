@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -809,6 +811,22 @@ func makeWave10BenchIDs(n int) [][]byte {
 }
 
 func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
+	// AllocsPerRun samples process-wide allocations. Run the strict pool
+	// measurement without goroutines started by earlier collection tests.
+	const child = "TREEDB_TEST_SEEN_ID_POOL_CHILD"
+	if !collectionsRaceEnabled && os.Getenv(child) != "1" {
+		bin, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), bin, "-test.run=^TestWave10SeenIDSetPool400kReuse$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated seenIDSet test: %v\n%s", err, output)
+		}
+		return
+	}
+
 	const totalUnique = 400_000
 	// Use a trailing non-digit suffix so this test specifically exercises the
 	// 400k seenIDTable (512k slots + >4 MiB slab) pool reuse path rather than

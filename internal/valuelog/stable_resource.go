@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -1567,6 +1568,22 @@ func (q *retirementQuarantine) removeDirectory(root *os.Root, parent *os.File, n
 	return retirementRemoveDirectory(parent, q.parent, name)
 }
 
+func (q *retirementQuarantine) removeCompletedDirectory(root *os.Root, parent *os.File, name string) error {
+	// On Windows a directory observer can briefly deny delete sharing after
+	// the segment has already been removed. Keep both parent handles and
+	// recheck the exact quarantine link on each cleanup attempt.
+	const attempts = 5
+	const windowsSharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+	backoff := 25 * time.Millisecond
+	err := q.removeDirectory(root, parent, name)
+	for attempt := 1; runtime.GOOS == "windows" && attempt < attempts && errors.Is(err, windowsSharingViolation); attempt++ {
+		time.Sleep(backoff)
+		backoff *= 2
+		err = q.removeDirectory(root, parent, name)
+	}
+	return err
+}
+
 // restoreRetirementQuarantine restores visibility without replacing a successor.
 // A crash after link and before unlink leaves two names for one inode; recovery
 // reconciles that state with alreadyLinked=true. Create follows exact q unlink.
@@ -1631,7 +1648,7 @@ func recoverStableDeleteQuarantine(root *os.Root, parent, quarantineName, base s
 		if err := q.root.Remove(base); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
-		cleanupErr := q.removeDirectory(root, parentHandle, quarantineName)
+		cleanupErr := q.removeCompletedDirectory(root, parentHandle, quarantineName)
 		completed := !originalExists || !rootpublication.SamePhysicalIdentity(originalIdentity, quarantinedIdentity)
 		return completed, cleanupErr
 	}
@@ -1772,7 +1789,7 @@ func removeStableSegmentFileOnce(path string, identity rootpublication.StableIde
 		}
 		return false, errors.Join(removeErr, q.removeDirectory(root, parentHandle, quarantineName))
 	}
-	cleanupErr := q.removeDirectory(root, parentHandle, quarantineName)
+	cleanupErr := q.removeCompletedDirectory(root, parentHandle, quarantineName)
 	return true, cleanupErr
 }
 

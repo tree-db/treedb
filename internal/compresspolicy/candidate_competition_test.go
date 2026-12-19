@@ -916,4 +916,64 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			t.Fatalf("expected StreamColumn to allow MinLZ, got %s", reason)
 		}
 	})
+	t.Run("codex_alpha_r2_raw_payload_frame_k_tiebreak_and_fallback_reason", func(t *testing.T) {
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		// 1) Raw observation with omitted/truncated StoredPayloadBytes (< RawBytes) is excluded
+		//    so it cannot beat a valid 4,000B LZ4 candidate.
+		rawRes, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rawRes.Winner.Codec != valuelog.BlockCodecLZ4 || rawRes.ExcludedCount != 1 {
+			t.Fatalf("expected truncated raw payload excluded and LZ4 winner, got %+v", rawRes)
+		}
+
+		// 2) Value-log FrameK accepts MaxFrameK (255) and excludes MaxFrameK+1 (256).
+		kRes, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, FrameK: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4000, FrameK: valuelog.MaxFrameK, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 10000, StoredPayloadBytes: 3000, FrameK: valuelog.MaxFrameK + 1, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kRes.Winner.Codec != valuelog.BlockCodecLZ4 || kRes.ExcludedCount != 1 {
+			t.Fatalf("expected FrameK=%d accepted and FrameK=%d excluded, got %+v", valuelog.MaxFrameK, valuelog.MaxFrameK+1, kRes)
+		}
+
+		// 3) Deterministic secondary tie-break across equal-rank dict ZSTD encodings
+		//    (legacy BlockCodecNone vs BlockCodecZSTD, both OrderRank == 9) and FrameK.
+		legacyDict := CandidateObservation{ID: CandidateID{Codec: valuelog.BlockCodecNone, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3000, FrameK: 8, DictAvailable: true, SampleCount: 4}
+		zstdDict := CandidateObservation{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3000, FrameK: 4, DictAvailable: true, SampleCount: 4}
+		rA, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{legacyDict, zstdDict})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rB, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{zstdDict, legacyDict})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rA.Winner != rB.Winner || rA.Winner.Codec != valuelog.BlockCodecNone || !rA.Winner.IsDict {
+			t.Fatalf("equal-rank tie-break was order-dependent: rA=%+v rB=%+v", rA, rB)
+		}
+
+		// 4) Sole surviving raw baseline with only failed/unsupported/ceiling-excluded compressed probes
+		//    preserves bounded fallback SkipReason ("no_valid_probe") instead of "none".
+		hotIntent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		fbRes, err := CompeteCandidates(hotIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{MaxReadAmpFactor: 2.0}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4000, EncodeNs: 500, ProbeFailed: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecSnappy}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 500, EncoderUnsupported: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 3800, EncodeNs: 500, ReadAmpFactor: 5.0, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fbRes.Winner.IsRaw() || fbRes.SkipReason != "no_valid_probe" || fbRes.Counters.SkipReason != "no_valid_probe" || fbRes.ExcludedCount != 3 {
+			t.Fatalf("expected fallback skip_reason=no_valid_probe with 3 excluded probes, got %+v", fbRes)
+		}
+	})
 }

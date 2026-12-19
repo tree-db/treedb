@@ -701,10 +701,17 @@ func validateCandidateObservation(
 		obs.EncodeNs < 0 || obs.TrainProbeNs < 0 || obs.DecodeNs < 0 {
 		return CandidateExcludeIncomparable
 	}
+	if obs.FrameK < 0 || ((stream == StreamValueVLog || stream == StreamLeafVLog) && obs.FrameK > valuelog.MaxFrameK) {
+		return CandidateExcludeIncomparable
+	}
 	if baselineRaw <= 0 || obs.RawBytes != baselineRaw {
 		return CandidateExcludeIncomparable
 	}
-	if !obs.ID.IsRaw() && obs.StoredPayloadBytes <= 0 {
+	if obs.ID.IsRaw() {
+		if obs.StoredPayloadBytes < obs.RawBytes {
+			return CandidateExcludeIncomparable
+		}
+	} else if obs.StoredPayloadBytes <= 0 {
 		return CandidateExcludeIncomparable
 	}
 	if math.IsNaN(obs.ReadAmpFactor) || math.IsInf(obs.ReadAmpFactor, 0) {
@@ -734,6 +741,22 @@ func validateCandidateObservation(
 		}
 	}
 	return CandidateExcludeNone
+}
+
+func candidateTieLess(a, b CandidateObservation) bool {
+	if ra, rb := a.ID.OrderRank(), b.ID.OrderRank(); ra != rb {
+		return ra < rb
+	}
+	if a.ID.Codec != b.ID.Codec {
+		return a.ID.Codec < b.ID.Codec
+	}
+	if a.ID.ZSTDLevel != b.ID.ZSTDLevel {
+		return a.ID.ZSTDLevel < b.ID.ZSTDLevel
+	}
+	if a.ID.IsDict != b.ID.IsDict {
+		return !a.ID.IsDict
+	}
+	return a.FrameK < b.FrameK
 }
 
 // CompeteCandidates runs bounded, deterministic, zero-allocation candidate
@@ -1051,7 +1074,7 @@ func CompeteCandidates(
 			if !tiedAtBest {
 				continue
 			}
-			if bestIdx < 0 || obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
+			if bestIdx < 0 || candidateTieLess(obs, cands[bestIdx]) {
 				bestIdx = i
 				bestScore = s
 				bestNet = net
@@ -1123,6 +1146,9 @@ func CompeteCandidates(
 	}
 
 	winner := cands[bestIdx].ID
+	if winner.IsRaw() && !keptIncumbent && compEligible == 0 && excludedCount > 0 {
+		skipReason = "no_valid_probe"
+	}
 	return CompetitionResult{
 		Winner:         winner,
 		WinnerIndex:    bestIdx,

@@ -15,7 +15,7 @@ func TestNativeBSONSetJournalReceiptOwnerNoopAndNoWAL(t *testing.T) {
 		t.Run(string(profile), func(t *testing.T) {
 			opts := treedb.OptionsFor(profile, t.TempDir())
 			opts.MemtableMode = "cow_btree"
-			owner, err := treedb.Open(opts)
+			owner, err := openNativeJournalReceiptTestOwner(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -84,7 +84,7 @@ func TestNativeBSONSetJournalReceiptOwnerNoopAndNoWAL(t *testing.T) {
 			if err := owner.Close(); err != nil {
 				t.Fatal(err)
 			}
-			fresh, err := treedb.Open(opts)
+			fresh, err := openNativeJournalReceiptTestOwner(opts)
 			if err != nil {
 				t.Fatal(err)
 			}

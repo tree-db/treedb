@@ -72,16 +72,33 @@ func TestTextV2SelectedSidecarRetention(t *testing.T) {
 			}
 		})
 	}
-	// Retained doc IDs borrow the original complete raw record. Selection does
-	// not permit refunding or dropping that source backing early.
+	// The decoder owns the selected IDs so the caller can immediately reuse
+	// its raw read buffer. Excluded IDs must stay out of the retained arena.
 	d, err := decodeTextV2SearchDocMapBlockSelected(docRaw, strict)
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := bytes.Index(docRaw, []byte("d-0001"))
-	docRaw[at] = 'X'
-	if d.Entries[0].DocumentID[0] != 'X' {
-		t.Fatal("selected ID lost original source ownership")
+	var expectedIDs []byte
+	for _, entry := range docmap.Entries {
+		if strict.contains(entry.Ordinal) {
+			expectedIDs = append(expectedIDs, entry.DocumentID...)
+		}
+	}
+	if !bytes.Equal(d.idArena, expectedIDs) {
+		t.Fatalf("retained ID arena=%q want %q", d.idArena, expectedIDs)
+	}
+	clear(docRaw)
+	at, offset := 0, 0
+	for _, entry := range docmap.Entries {
+		if !strict.contains(entry.Ordinal) {
+			continue
+		}
+		got := d.Entries[at].DocumentID
+		if !bytes.Equal(got, entry.DocumentID) || &got[0] != &d.idArena[offset] {
+			t.Fatalf("selected ID %d lost arena ownership after raw buffer reuse", at)
+		}
+		offset += len(got)
+		at++
 	}
 }
 

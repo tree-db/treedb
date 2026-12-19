@@ -5254,7 +5254,11 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	defer func() { _ = cleanup() }()
+	t.Cleanup(func() {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+	})
 
 	mgr := NewCollectionManager(db)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
@@ -5310,40 +5314,76 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if rootStats, ok := stats.RootOverlays["users"]; !ok || rootStats.OverlayRoots == 0 {
 		t.Fatalf("root overlay compaction stats=%+v", stats.RootOverlays)
 	}
+	const maxOuterLeafResidueBytes = int64(8 << 10)
 	assertStorageCompacted := func(label string, storage backenddb.CompactStorageStats) {
 		t.Helper()
 		if storage.FullyCompacted {
 			return
 		}
+		otherDebt := storage.RemainingDebt
 		if runtime.GOOS == "windows" && compactStoragePhaseUnsupported(storage.Phases, "index-vacuum") {
-			otherDebt := storage.RemainingDebt
 			otherDebt.IndexVacuumRequired = false
-			if otherDebt.Empty() {
-				return
-			}
+		}
+		if !rootpublication.StableRelativeNamespaceSupported() &&
+			compactStoragePhaseUnsupported(storage.Phases, "leaf-generation-pack-1") &&
+			otherDebt.LeafPackGenerations == 1 && otherDebt.LeafPackBytes > 0 &&
+			otherDebt.LeafPackBytes <= maxOuterLeafResidueBytes {
+			otherDebt.LeafPackGenerations = 0
+			otherDebt.LeafPackBytes = 0
+		}
+		if otherDebt != storage.RemainingDebt && otherDebt.Empty() {
+			return
 		}
 		t.Fatalf("%s FullyCompacted=false debt=%+v phases=%+v", label, storage.RemainingDebt, storage.Phases)
 	}
-	assertStorageCompacted("storage", stats.Storage)
+	const maxPostVacuumOuterLeafResidueBytes = int64(8 << 10)
+	packUnsupported := !rootpublication.StableRelativeNamespaceSupported()
+	if packUnsupported {
+		const phaseName = "leaf-generation-pack-1"
+		wantReason := phaseName + ": " + rootpublication.ErrNamespacePersistenceUnsupported.Error() + ": leaf generation pack promotion"
+		if !compactStoragePhaseUnsupported(stats.Storage.Phases, phaseName) {
+			t.Fatalf("expected explicit refusal of leaf-pack promotion: %+v", stats.Storage.Phases)
+		}
+		for _, phase := range stats.Storage.Phases {
+			if phase.Name == phaseName && (!phase.Skipped || phase.Reason != wantReason || phase.SkipReason != wantReason) {
+				t.Fatalf("leaf-pack refusal=%+v, want reason %q", phase, wantReason)
+			}
+		}
+		debt := stats.Storage.RemainingDebt
+		if stats.Storage.FullyCompacted || len(stats.Storage.LeafGenerationPacks) != 0 || debt.LeafPackGenerations != 1 || debt.LeafPackBytes <= 0 || debt.LeafPackBytes > maxPostVacuumOuterLeafResidueBytes {
+			t.Fatalf("refused pack should retain only the fixture's bounded leaf-pack debt: %+v", debt)
+		}
+		debt.LeafPackGenerations = 0
+		debt.LeafPackBytes = 0
+		if !debt.Empty() {
+			t.Fatalf("other debt after leaf-pack refusal: %+v", debt)
+		}
+	} else {
+		assertStorageCompacted("storage", stats.Storage)
+	}
 	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
 		t.Fatalf("empty value-log file remains or stat failed: %v", err)
 	}
 
-	got, err := col.Get([]byte("u1"))
-	if err != nil {
-		t.Fatalf("get after compact storage: %v", err)
+	assertParity := func(col *Collection) {
+		t.Helper()
+		got, err := col.Get([]byte("u1"))
+		if err != nil {
+			t.Fatalf("get after compact storage: %v", err)
+		}
+		want := []byte(`{"city":"sea","payload":"` + strings.Repeat("y", 512) + `"}`)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("doc after compact storage=%q want %q", got, want)
+		}
+		ids, err := col.FindByIndex("city", "sea")
+		if err != nil {
+			t.Fatalf("find by index after compact storage: %v", err)
+		}
+		if len(ids) != 1 || !bytes.Equal(ids[0], []byte("u1")) {
+			t.Fatalf("ids after compact storage=%q want [u1]", ids)
+		}
 	}
-	want := []byte(`{"city":"sea","payload":"` + strings.Repeat("y", 512) + `"}`)
-	if !bytes.Equal(got, want) {
-		t.Fatalf("doc after compact storage=%q want %q", got, want)
-	}
-	ids, err := col.FindByIndex("city", "sea")
-	if err != nil {
-		t.Fatalf("find by index after compact storage: %v", err)
-	}
-	if len(ids) != 1 || !bytes.Equal(ids[0], []byte("u1")) {
-		t.Fatalf("ids after compact storage=%q want [u1]", ids)
-	}
+	assertParity(col)
 
 	again, err := col.CompactStoragePlan(context.Background(), CompactStorageOptions{
 		LeafPackMinExpectedReclaimBytes: 1,
@@ -5356,11 +5396,13 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	// couple of outer-leaf metadata pages (~1-2 KiB) inside the freshly-packed
 	// generation. Under the 1-byte test floor, verify all non-pack debt is zero
 	// and any post-vacuum leaf-pack residue stays strictly bounded.
-	const maxPostVacuumOuterLeafResidueBytes = int64(8 << 10)
 	rem := again.Storage.RemainingDebt
-	if rem.LeafPackGenerations > 1 || rem.LeafPackBytes > maxPostVacuumOuterLeafResidueBytes {
+	if rem.LeafPackGenerations > 1 || rem.LeafPackBytes > maxOuterLeafResidueBytes {
 		t.Fatalf("post-compact plan retained excessive leaf-pack residue: gens=%d bytes=%d > %d (debt=%+v leafPlan=%+v)",
-			rem.LeafPackGenerations, rem.LeafPackBytes, maxPostVacuumOuterLeafResidueBytes, rem, again.Storage.LeafGenerationPlan)
+			rem.LeafPackGenerations, rem.LeafPackBytes, maxOuterLeafResidueBytes, rem, again.Storage.LeafGenerationPlan)
+	}
+	if packUnsupported && (rem.LeafPackGenerations != stats.Storage.RemainingDebt.LeafPackGenerations || rem.LeafPackBytes != stats.Storage.RemainingDebt.LeafPackBytes) {
+		t.Fatalf("refused leaf-pack debt diverged between apply and fresh plan: apply=%+v plan=%+v", stats.Storage.RemainingDebt, rem)
 	}
 	nonPackCheck := again.Storage
 	nonPackCheck.RemainingDebt.LeafPackGenerations = 0
@@ -5379,6 +5421,26 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if prodPlan.HasDebt() && !(runtime.GOOS == "windows" && compactStoragePhaseUnsupported(prodPlan.Storage.Phases, "index-vacuum")) {
 		t.Fatalf("post-compact production plan still has debt: %+v", prodPlan)
 	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("close collection manager: %v", err)
+	}
+	closeErr := cleanup()
+	cleanup = nil
+	if closeErr != nil {
+		t.Fatalf("close db: %v", closeErr)
+	}
+	reopened, closeReopened, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	t.Cleanup(func() { _ = closeReopened() })
+	reopenedMgr := NewCollectionManager(reopened)
+	t.Cleanup(func() { _ = reopenedMgr.Close() })
+	reopenedCol, err := reopenedMgr.OpenCollection("users")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+	assertParity(reopenedCol)
 }
 
 func TestCollectionIndexedWriteMemtablesReadFlushedDocumentWithBufferedRuns(t *testing.T) {

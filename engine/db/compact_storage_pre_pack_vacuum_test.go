@@ -71,12 +71,18 @@ func TestCompactStorage_RunsPrePackIndexVacuumBeforeLeafPackOnLargeBloatedIndex(
 	prevMin := compactStoragePrePackIndexVacuumMinBytesOverride.Swap(1)
 	defer compactStoragePrePackIndexVacuumMinBytesOverride.Store(prevMin)
 
+	verify := packRefusalWitness(t, d)
 	stats, err := d.CompactStorage(ctx, CompactStorageOptions{
 		Mode:                               CompactStorageExhaustive,
 		LeafPackForce:                      true,
 		LeafPackMinExpectedReclaimBytes:    1,
 		LeafPackMinExpectedReclaimRatioPPM: 1,
 	})
+	if verify != nil {
+		requirePackRefusal(t, err)
+		verify(d)
+		return
+	}
 	if err != nil {
 		t.Fatalf("CompactStorage: %v", err)
 	}

@@ -68,7 +68,7 @@ jobs:
           permission-contents: write
           permission-actions: write
           permission-administration: read
-          permission-variables: read
+          permission-actions-variables: read
       - name: Validate the pinned release
         env:
           MODE: ${{ inputs.mode }}

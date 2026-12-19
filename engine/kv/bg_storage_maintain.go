@@ -140,6 +140,8 @@ type bgStorageMaintainWorker struct {
 	backoffUntil         time.Time
 	backoffStartFgBytes  uint64
 
+	collectionPlanRetried bool
+
 	// Injectable test seams (guarded by stateMu; nil/zero uses production defaults).
 	nowFn                   func() time.Time
 	writeKickThresholdBytes uint64
@@ -479,6 +481,7 @@ func (w *bgStorageMaintainWorker) clearBacklogRetryLocked() {
 }
 
 func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, beforeFgBytes, afterFgBytes uint64) {
+	w.collectionPlanRetried = false
 	// If >= 64 MiB of foreground writes arrived concurrently during this pass,
 	// preserve beforeFgBytes as the baseline so the burst is not swallowed.
 	if afterFgBytes >= beforeFgBytes && afterFgBytes-beforeFgBytes >= defaultBgCompactBackoffResetWriteBytes {
@@ -797,6 +800,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	// Phase 1: Plan higher-layer coordinator hooks (e.g. CollectionManager) and
 	// core TreeDB storage debt in one unified assessment.
+	collectionPlanCommitSeq := w.readCommitSeq(db)
 	hookPlan, hookPlanErr := db.backend.PlanStorageMaintenanceCoordinatorHooks(hookCtx)
 	if hookPlanErr != nil {
 		w.runs.Add(1)
@@ -898,6 +902,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				// do not spin the worker every tick.
 				w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
 			} else if !hookPlan.IncompleteScan {
+				w.collectionPlanRetried = false
 				w.lastWriteKickFgBytes = beforeFgBytes
 				w.noProgressStreak = 0
 				w.backoffUntil = time.Time{}
@@ -966,6 +971,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		coreStats         CompactStorageStats
 	)
 
+	var collectionPlanStale bool
 	if assessment.collectionActionable {
 		hookDidWork, err = func() (bool, error) {
 			w.inHookMaintenance.Store(true)
@@ -996,6 +1002,8 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				return false, err
 			}
 		}
+		collectionPlanStale = autonomous && !hookDidWork && !hookBudgetYielded &&
+			w.readCommitSeq(db) != collectionPlanCommitSeq
 	}
 
 	if assessment.coreActionable || hookDidWork {
@@ -1136,9 +1144,9 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				afterCoreConverged := (coreDidWork || reclaimedBytes > 0) &&
 					coreStorageBytes(afterCoreStats) > 0 &&
 					assessBgStorageDebt(afterCoreStats, treedbdb.CollectionMaintenancePlan{}).band == bgStorageBandConverged
-				vacuumSucceeded := assessment.indexVacuumActionable &&
-					!afterIndexVacuumActionable &&
+				vacuumRan := assessment.indexVacuumActionable &&
 					compactStoragePhaseSucceeded(coreStats.Phases, "index-vacuum")
+				vacuumSucceeded := vacuumRan && !afterIndexVacuumActionable
 
 				// Scale minimum progress proportionally to planned reclaimable debt
 				// (10% of coreReclaimableBytes, floored at 64 KiB) so small/medium DBs
@@ -1186,16 +1194,27 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					coreStats.ValueLogRewrite.SourceBytesProcessed >= minProgress
 				leafGensReduced := assessment.actionableLeafGens >= defaultBgCompactBand1LeafGenCount &&
 					afterActionableLeafGens < assessment.actionableLeafGens
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || deferredOnContention || activeWriteDilution)
+				// A successful vacuum can retire the last actionable leaf generations
+				// while the final plan still calls for another vacuum. Credit the
+				// retired generations even if their original count was below Band 1.
+				vacuumRetiredLeafDebt := vacuumRan && assessment.actionableLeafGens > 0 && afterActionableLeafGens == 0
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress || boundedRewriteSliceProgress || leafGensReduced || vacuumRetiredLeafDebt || deferredOnContention || activeWriteDilution)
 			}
 		}
 
 		if collectionMadeProgress && coreMadeProgress {
+			w.collectionPlanRetried = false
 			w.lastWriteKickFgBytes = afterFgBytes
 			w.noProgressStreak = 0
 			w.backoffUntil = time.Time{}
 			w.noProgressStreakAtomic.Store(0)
 			w.backoffUntilUnix.Store(0)
+		} else if collectionPlanStale && coreMadeProgress && !w.collectionPlanRetried {
+			// A commit between collection planning and execution may invalidate
+			// the observed debt. Give the newer state one fresh pass before
+			// applying no-progress backoff.
+			w.collectionPlanRetried = true
+			w.Kick()
 		} else if collectionYieldedOnly && coreMadeProgress {
 			// A partial GC rotation yielded on pass budget without deleting any
 			// segments yet: keep backoff accounting neutral (neither reset an

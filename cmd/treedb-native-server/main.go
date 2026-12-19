@@ -21,13 +21,13 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(context.Background()); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
 }
 
-func run() (resultErr error) {
+func run(parent context.Context) (resultErr error) {
 	addr := flag.String("addr", "127.0.0.1:7100", "TCP address to listen on")
 	dataDir := flag.String("dir", "/tmp/treedb-native-server", "TreeDB data directory")
 	profile := flag.String("profile", string(treedb.ProfileCommandWALDurable), "TreeDB profile: "+treedb.ProfileFlagHelp+"; ColumnGraph requires command_wal_durable and offline public owner/API Optimize after vector writes")
@@ -98,7 +98,7 @@ func run() (resultErr error) {
 	fmt.Printf("TreeDB profile: %s\n", normalizedProfile)
 	fmt.Printf("TreeDB storage: %s\n", owner.Storage)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	err = server.Serve(ctx, ln)

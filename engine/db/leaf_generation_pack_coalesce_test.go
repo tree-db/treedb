@@ -317,11 +317,15 @@ func runOuterLeafLifecycleArm(t *testing.T, name string, numInitial int, batchSi
 	afterPruneReinsert = collectOuterLeafTreeCensus(t, db)
 
 	// Phase 4: CompactStorage (LeafGenerationPack + LeafGenerationGC + VacuumIndexOnline).
+	verifyRefusal := packRefusalWitness(t, db)
 	compactStart := time.Now()
 	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageExhaustive,
 	})
-	if err != nil {
+	if verifyRefusal != nil {
+		requirePackRefusal(t, err)
+		verifyRefusal(db)
+	} else if err != nil {
 		t.Fatalf("%s: CompactStorage: %v", name, err)
 	}
 	compactDur = time.Since(compactStart)
@@ -387,6 +391,15 @@ func TestOuterLeafCoalesce_SparsePackAndReopen(t *testing.T) {
 	t.Logf("Combined: pre leaves=%d (fill=%.1f%%) -> post leaves=%d (fill=%.1f%%) index=%dB leaf_vlog=%dB",
 		combPre.outerLeaves, combPre.avgLeafFillPct, combPost.outerLeaves, combPost.avgLeafFillPct, combPost.indexBytes, combPost.leafVLogBytes)
 
+	if noPackPromotion() {
+		if stockPre.outerLeaves != stockPost.outerLeaves || repairPre.outerLeaves != repairPost.outerLeaves || combPre.outerLeaves != combPost.outerLeaves {
+			t.Fatal("unsupported promotion changed outer leaf count")
+		}
+		if combPre.outerLeaves >= stockPre.outerLeaves*3/4 {
+			t.Fatal("prevention did not reduce sparse leaves")
+		}
+		return
+	}
 	if repairPost.outerLeaves >= stockPost.outerLeaves/2 {
 		t.Fatalf("expected Repair (#499) to cut outer leaves by >2x: repair=%d stock=%d", repairPost.outerLeaves, stockPost.outerLeaves)
 	}
@@ -499,12 +512,16 @@ func TestOuterLeafCoalesce_EmptyLeavesDroppedSafely(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); err != nil {
+	verifyRefusal := packRefusalWitness(t, db)
+	if _, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive}); verifyRefusal != nil {
+		requirePackRefusal(t, err)
+		verifyRefusal(db)
+	} else if err != nil {
 		t.Fatal(err)
 	}
 
 	c := collectOuterLeafTreeCensus(t, db)
-	if c.emptyLeaves != 0 {
+	if !noPackPromotion() && c.emptyLeaves != 0 {
 		t.Fatalf("expected 0 empty outer leaves after coalescing, got %d", c.emptyLeaves)
 	}
 	it, err := db.Iterator(nil, nil)
@@ -652,6 +669,7 @@ func TestOuterLeafCoalesce_BoundedStreamHeap(t *testing.T) {
 		}
 	}()
 
+	verifyRefusal := packRefusalWitness(t, db)
 	start := time.Now()
 	_, err = db.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode: CompactStorageExhaustive,
@@ -659,7 +677,10 @@ func TestOuterLeafCoalesce_BoundedStreamHeap(t *testing.T) {
 	dur := time.Since(start)
 	stopSample.Store(true)
 	<-doneSample
-	if err != nil {
+	if verifyRefusal != nil {
+		requirePackRefusal(t, err)
+		verifyRefusal(db)
+	} else if err != nil {
 		t.Fatalf("CompactStorage: %v", err)
 	}
 

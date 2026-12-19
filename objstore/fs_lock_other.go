@@ -37,6 +37,8 @@ func openRegularNoBlock(full string) (*os.File, os.FileInfo, error) {
 	return f, finfo, nil
 }
 
+func replaceFSObject(from, to string) error { return os.Rename(from, to) }
+
 // acquireFSProcessLock is an in-process-only no-op on targets without OS
 // kernel flock(2) or Windows LockFileEx (avoiding orphaned lockfiles on crash).
 // In-process cross-instance serialization is still enforced by

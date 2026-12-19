@@ -28,11 +28,22 @@ func retirementTestRenameParent(dir, saved string, files []*File) error {
 		if err != nil {
 			return err
 		}
+		if shared := file.sharedFile; shared != nil && (shared.File() != file.File || shared.Refs() != 1 || file.manager == nil) {
+			return fmt.Errorf("fixture parent rename requires sole shared read ownership")
+		}
 		identities[i] = identity
 	}
 	var closeErr error
 	for _, file := range files {
-		closeErr = errors.Join(closeErr, file.File.Close())
+		// The manager pool owns the descriptor when stable observation
+		// is active. Closing its raw alias leaves a stale pool entry.
+		if file.sharedFile != nil {
+			closeErr = errors.Join(closeErr, file.sharedFile.Release())
+			file.sharedFile = nil
+		} else {
+			closeErr = errors.Join(closeErr, file.File.Close())
+		}
+		file.File = nil
 	}
 	// Even a failed rename/close restores handles through the original parent.
 	original := dir
@@ -69,6 +80,11 @@ func retirementTestRenameParent(dir, saved string, files []*File) error {
 			continue
 		}
 		file.File = child
+		if m := file.manager; m != nil {
+			m.mu.Lock()
+			reopenErr = errors.Join(reopenErr, m.attachSharedReadFileLocked(file))
+			m.mu.Unlock()
+		}
 	}
 	return errors.Join(closeErr, renameErr, reopenErr)
 }

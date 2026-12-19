@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"time"
 
 	"treedb.dev/engine/caching"
 
@@ -182,7 +183,18 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		if err != nil {
 			return out, err
 		}
-		if err := db.cached.PruneRetainedValueLogsForMaintenanceContext(ctx); err != nil {
+		start := time.Now()
+		pruned, err := db.cached.PruneRetainedValueLogsForMaintenanceWithProgress(ctx)
+		if pruned {
+			// Retained segments can leave the current set before the backend
+			// compactor audits it. Report the fenced prune as compaction work.
+			out.Phases = append(out.Phases, treedbdb.CompactStoragePhaseStats{
+				Name:          "prune-retained-value-logs",
+				Status:        CompactStoragePhaseStatusSucceeded,
+				WallTimeNanos: time.Since(start).Nanoseconds(),
+			})
+		}
+		if err != nil {
 			finishValueLogFence()
 			return out, err
 		}
@@ -208,6 +220,9 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		}
 		err = db.runCachedBackendMaintenance(run)
 	}
+	if len(out.Phases) > 0 {
+		stats.Phases = append(out.Phases, stats.Phases...)
+	}
 	if err != nil {
 		return CompactStorageStats(stats), err
 	}
@@ -230,6 +245,16 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 					SkipReason: err.Error(),
 				})
 			} else {
+				return CompactStorageStats(stats), err
+			}
+		} else {
+			// The cache checkpoint can release retained files before the observed
+			// GC counts any deletions. Audit the result without assuming a fence
+			// after the cache has reopened writes.
+			opts.UnsafeValueLogReclaimFencedUnreferenced = false
+			stats.ValueLogGC.SegmentsPending = max(stats.ValueLogGC.SegmentsPending, reclaimStats.SegmentsPending)
+			stats.ValueLogGC.BytesPending = max(stats.ValueLogGC.BytesPending, reclaimStats.BytesPending)
+			if err := db.backend.RefreshCompactStorageReport(ctx, treedbdb.CompactStorageOptions(opts), &stats); err != nil {
 				return CompactStorageStats(stats), err
 			}
 		}

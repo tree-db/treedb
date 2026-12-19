@@ -2663,8 +2663,8 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 	}
 
 	out := make([]vacuumLeafChild, 0, 1024)
-	var walk func(uint64) (bool, error)
-	walk = func(id uint64) (bool, error) {
+	var walk func(uint64, []byte) (bool, error)
+	walk = func(id uint64, inherited []byte) (bool, error) {
 		data, err := p.Get(id)
 		if err != nil {
 			return false, err
@@ -2678,6 +2678,11 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 				if err != nil {
 					return false, err
 				}
+				// A page-local first key may be empty. The parent separator
+				// supplies its lower bound across repacked page boundaries.
+				if i == 0 && len(inherited) != 0 {
+					keyView = inherited
+				}
 				if childRef.Kind == page.ChildRefLeafLog {
 					out = append(out, vacuumLeafChild{
 						key:      append([]byte(nil), keyView...),
@@ -2685,7 +2690,7 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 					})
 					continue
 				}
-				allLeafRefs, err := walk(childRef.Page)
+				allLeafRefs, err := walk(childRef.Page, append([]byte(nil), keyView...))
 				if err != nil || !allLeafRefs {
 					return allLeafRefs, err
 				}
@@ -2702,7 +2707,7 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 			return false, fmt.Errorf("vacuum: unexpected page type %d at page %d", n.Type(), id)
 		}
 	}
-	allLeafRefs, err := walk(rootID)
+	allLeafRefs, err := walk(rootID, nil)
 	if err != nil || !allLeafRefs {
 		return nil, allLeafRefs, err
 	}

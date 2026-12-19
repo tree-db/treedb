@@ -19,6 +19,7 @@ HEAVY_PACKAGES = [
     ("treedb.dev/sql", "treedb.dev/engine/kv", "treedb.dev/protocol/mongo_gateway"),
 ]
 STORAGE = [
+    ("./engine/db", ("TestVacuumOnlineCatchupStress",)),
     ("./internal/storagefuzz", (
         "TestStorageCutMatrix", "TestStorageProcessKill",
         "TestStorageMaintenanceStress", "TestStorageFaultInjectStress",
@@ -47,9 +48,11 @@ STORAGE_RACE = [
 REQUIRED_CHILDREN = {
     "TestStorageMVCCRaceStress": ("cmdwal_durable_inline", "cmdwal_relaxed_pointers"),
     "TestStorageSQLMVCCRaceStress": ("cmdwal_durable_row", "cmdwal_relaxed_row", "wal_off_relaxed_json"),
+    "TestVacuumOnlineCatchupStress": (
+        "vacuum_online_catchup_durable", "vacuum_online_catchup_nowal",
+    ),
     "TestStorageMaintenanceStress": (
-        "compact_index_nowal_stress", "vacuum_online_catchup_durable",
-        "vacuum_online_catchup_nowal", "bg_storage_compaction_durable",
+        "compact_index_nowal_stress", "bg_storage_compaction_durable",
     ),
     "TestStorageRaceStress": (
         "stress_cmdwal_durable", "stress_cmdwal_relaxed",

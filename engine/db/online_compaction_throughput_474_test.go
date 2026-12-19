@@ -301,6 +301,7 @@ func TestCompactStorage_PrePackIndexVacuumRunsWhenProtectedRootFuncReturnsEmpty(
 	// Non-nil LeafGenerationProtectedRootIDPairFunc returning empty slices
 	// (matching OpenBackendWithCachedLeafLog when no extra roots are pinned)
 	// must allow pre-pack-index-vacuum to run.
+	verify := packRefusalWitness(t, d)
 	stats, err := d.CompactStorage(ctx, CompactStorageOptions{
 		Mode:                               CompactStorageExhaustive,
 		LeafPackForce:                      true,
@@ -310,6 +311,11 @@ func TestCompactStorage_PrePackIndexVacuumRunsWhenProtectedRootFuncReturnsEmpty(
 			return nil, nil
 		},
 	})
+	if verify != nil {
+		requirePackRefusal(t, err)
+		verify(d)
+		return
+	}
 	if err != nil {
 		t.Fatalf("CompactStorage: %v", err)
 	}
@@ -376,9 +382,9 @@ func TestCompactStorage_InitialAuditSeedsLeafPackCarrySkipsPass1Rescan(t *testin
 	defer restoreReach()
 
 	d.compactStorageBeforePhase = func(phase string) {
-		if phase == "leaf-generation-pack-1" {
-			inLeafPack1 = true
-		}
+		// On a refused phase the success-only After hook never runs.
+		// Do not count a subsequent GC or audit scan as a pack rescan.
+		inLeafPack1 = phase == "leaf-generation-pack-1"
 	}
 	d.compactStorageAfterPhase = func(phase string) {
 		if phase == "leaf-generation-pack-1" {
@@ -390,6 +396,7 @@ func TestCompactStorage_InitialAuditSeedsLeafPackCarrySkipsPass1Rescan(t *testin
 		d.compactStorageAfterPhase = nil
 	}()
 
+	verify := packRefusalWitness(t, d)
 	stats, err := d.CompactStorage(ctx, CompactStorageOptions{
 		Mode:                               CompactStorageFull,
 		LeafPackMinExpectedReclaimBytes:    1,
@@ -397,6 +404,18 @@ func TestCompactStorage_InitialAuditSeedsLeafPackCarrySkipsPass1Rescan(t *testin
 	})
 	if err != nil {
 		t.Fatalf("CompactStorage: %v", err)
+	}
+	if verify != nil {
+		verify(d)
+		if len(stats.LeafGenerationPacks) != 0 || scansDuringLeafPack1 != 0 {
+			t.Fatalf("unexpected packs or scans: %+v %d", stats.LeafGenerationPacks, scansDuringLeafPack1)
+		}
+		for _, p := range stats.Phases {
+			if p.Name == "leaf-generation-pack-1" && p.Skipped && p.Status == CompactStoragePhaseStatusUnsupported && p.Reason == p.Name+": "+leafGenerationPackPromotionPreflight().Error() {
+				return
+			}
+		}
+		t.Fatalf("missing unsupported promotion: %+v", stats.Phases)
 	}
 	if len(stats.LeafGenerationPacks) == 0 || !stats.LeafGenerationPacks[0].Ran {
 		t.Fatalf("expected leaf-generation-pack-1 to run; packs=%+v", stats.LeafGenerationPacks)

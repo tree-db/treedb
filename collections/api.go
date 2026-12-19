@@ -7146,6 +7146,19 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		}
 		catalog = currentCatalog
 	} else {
+		if columnStoreWriteEnabled(catalog.meta) {
+			// Maintenance can drain and rewrite the roots after the insert
+			// plan was validated but before we acquire domain.mu. An empty
+			// buffer has no pending roots for the revalidation above to check.
+			// Retry with a fresh plan before assigning a command WAL LSN.
+			currentCommitSeq, currentSystemRoot := dbCommitSeqAndSystemRoot(c.db)
+			if currentCommitSeq != baseCommitSeq || currentSystemRoot != baseSystemRoot || catalog.pager != c.db.Pager() {
+				if commandWALStageIntent.AssignedLSN() == 0 {
+					return 0, mutationNotAcceptedError(ErrConcurrentMutation)
+				}
+				return 0, ErrConcurrentMutation
+			}
+		}
 		c.initializeWriteDomainFromCatalogLocked(domain, catalog, baseCommitSeq, baseSystemRoot)
 	}
 
@@ -24999,9 +25012,15 @@ func cachedWriteDomainCatalogForState(domain *collectionWriteDomain, systemRoot,
 	if domain == nil || systemRoot == 0 {
 		return nil
 	}
-	domain.mu.RLock()
-	defer domain.mu.RUnlock()
-	return cachedWriteDomainCatalogForStateLocked(domain, systemRoot, commitSeq)
+	// Command-WAL publication may already hold the coordinator, while a
+	// foreground flush can hold domain.mu and need that coordinator. Read the
+	// immutable published cache; callers can reload from their pinned snapshot
+	// when the cache does not match the exact commit.
+	cached := domain.catalogCache.Load()
+	if cached == nil || cached.systemRoot != systemRoot || cached.commitSeq != commitSeq {
+		return nil
+	}
+	return cached.catalog
 }
 
 func cachedWriteDomainCatalogForStateLocked(domain *collectionWriteDomain, systemRoot, commitSeq uint64) *collectionCatalog {

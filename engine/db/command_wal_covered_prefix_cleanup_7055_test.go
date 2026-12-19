@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/rootpublication"
@@ -25,8 +26,11 @@ func openRelaxedCommandWAL7055DB(t *testing.T, dir string) (*DB, Options) {
 		CommandWAL:                      true,
 		WALMaxSegmentBytes:              64 << 10,
 		FreshRelaxedStandaloneWALStream: true,
-		IndexOuterLeavesInValueLog:      true,
-		DisableBackgroundPrune:          true,
+		// Advance durability through explicit waits. Timer-driven publication
+		// can otherwise cover the second batch before the cleanup under test.
+		rootPublicationClock:       rootpublication.NewFakeClock(time.Now()),
+		IndexOuterLeavesInValueLog: true,
+		DisableBackgroundPrune:     true,
 		ValueLog: ValueLogOptions{
 			PointerThreshold: 1 << 20,
 		},
@@ -164,6 +168,9 @@ func TestHelperPrepareCommandWALCoveredPrefixCrash7055(t *testing.T) {
 				uncoveredRotatedBase = filepath.Base(tok.DiagnosticPath())
 			}
 		}
+	}
+	if skippedSegBase == "" || uncoveredRotatedBase == "" {
+		t.Fatalf("expected both covered and uncovered rotated segments: skipped=%q uncovered=%q durableLSN=%d frontier=%d", skippedSegBase, uncoveredRotatedBase, durableAppliedLSN, frontier)
 	}
 	d.durablePublishMu.Lock()
 	finalDurableLSN := d.durableRoot.record.AppliedCommandLSN

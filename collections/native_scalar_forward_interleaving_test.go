@@ -6,9 +6,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 )
 
@@ -66,22 +68,33 @@ func scalarForwardRequireIDs(t *testing.T, r HybridSearchResponse, want ...strin
 // Consequently eight recorded misses, rather than eight merely simultaneous
 // goroutine starts, prove that duplicate cold constructions meet at publication.
 func TestNativeScalarForwardConcurrentColdPublication(t *testing.T) {
+	t.Run("short_tenant", func(t *testing.T) {
+		testNativeScalarForwardConcurrentColdPublication(t, "b")
+	})
+	t.Run("compressible_tenant", func(t *testing.T) {
+		testNativeScalarForwardConcurrentColdPublication(t, strings.Repeat("b", 512))
+	})
+}
+
+func testNativeScalarForwardConcurrentColdPublication(t *testing.T, otherTenant string) {
+	t.Helper()
 	owner, manager, c := openNativeScalarForwardPublic(t)
-	// Give non-matching doc "b" a compressible tenant value so the scalar outer
-	// leaf compresses under live LZ4 too, ensuring SearchHybrid reuses the same
-	// compressed leaf read path primed by SearchText rather than lazily growing
-	// b.reader.input for a tiny uncompressed leaf.
-	nonMatchingDoc := []byte(fmt.Sprintf(`{"tenant":"%s","content":"alpha beta"}`, strings.Repeat("b", 512)))
-	if _, err := c.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{[]byte(`{"tenant":"a","content":"alpha beta"}`), nonMatchingDoc}); err != nil {
+	otherDoc := fmt.Appendf(nil, `{"tenant":%q,"content":"alpha beta"}`, otherTenant)
+	if _, err := c.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{[]byte(`{"tenant":"a","content":"alpha beta"}`), otherDoc}); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	// Prime ordinary physical metadata without a scalar filter/cache entry.
-	if _, err := c.SearchText(TextSearchOptions{IndexName: "content", Query: "alpha", TopK: 8, CandidateLimit: 8}); err != nil {
+	// Warm the physical scalar and text reads through the default codec. A
+	// postfilter query uses those readers without publishing a forward plan.
+	warmup := scalarForwardCompactRequest()
+	warmup.ScalarFilterStrategy = HybridScalarFilterStrategyPostfilter
+	primed, err := c.SearchHybrid(warmup)
+	if err != nil {
 		t.Fatal(err)
 	}
+	scalarForwardRequireIDs(t, primed, "a")
 	pin, err := c.OpenCollectionReadView()
 	if err != nil {
 		t.Fatal(err)
@@ -153,8 +166,10 @@ func TestNativeScalarForwardConcurrentColdPublication(t *testing.T) {
 	count, bytes, lease := state.scalarForwardCount, state.scalarForwardBytes, state.scalarForwardLease
 	state.scalarForwardMu.Unlock()
 	after := budget.Stats()
-	if count != 1 || bytes == 0 || lease == nil || after.ExternalLeases != before.ExternalLeases+1 {
-		t.Fatalf("duplicate publication/lease: count=%d bytes=%d before=%+v after=%+v", count, bytes, before, after)
+	// AdmitNativeBytes rounds the plan and charges the lease allocation itself.
+	charge := memtable.COWAllocationCharge(bytes) + memtable.COWAllocationCharge(uint64(unsafe.Sizeof(*lease)))
+	if count != 1 || bytes == 0 || lease == nil || after.ExternalLeases != before.ExternalLeases+1 || after.ExternalBytes != before.ExternalBytes+charge {
+		t.Fatalf("duplicate publication/lease: count=%d bytes=%d charge=%d before=%+v after=%+v", count, bytes, charge, before, after)
 	}
 	current, err := c.OpenCollectionReadView()
 	if err != nil {
@@ -175,7 +190,7 @@ func TestNativeScalarForwardConcurrentColdPublication(t *testing.T) {
 	if err = owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if final := budget.Stats(); final.TotalBytes != 0 || final.ExternalLeases != 0 {
+	if final := budget.Stats(); final.TotalBytes != 0 || final.ExternalLeases != 0 || final.ExternalBytes != 0 {
 		t.Fatalf("cold publication Close: %+v", final)
 	}
 }

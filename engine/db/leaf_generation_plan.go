@@ -16,6 +16,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -70,6 +71,7 @@ type LeafGenerationPlanOptions struct {
 	// outer-leaf frames (LZ4 or MinLZ) are eligible for ZSTD repack when the
 	// database configures ZSTD compression (e.g. ProfileCommandWALDurable).
 	repackCodecUpgradeToZSTD bool
+	allowActivePackSources   bool
 	// compressionTier selects the compresspolicy lifecycle tier for promotion
 	// probe evaluation (defaults to TierGen1WarmRewrite; CompactStorage sets
 	// TierColdCompact).
@@ -324,6 +326,10 @@ func runLeafGenerationGCExclusivePhaseHook(entering bool) {
 // by scanning the current live tree once and attributing reachable leaf-log
 // pages back to manifest generations.
 func (db *DB) LeafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOptions) (LeafGenerationPlan, error) {
+	return db.leafGenerationPlan(ctx, opts, nil)
+}
+
+func (db *DB) leafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOptions, owner *transactionowner.Owner) (LeafGenerationPlan, error) {
 	var plan LeafGenerationPlan
 	if db == nil {
 		return plan, fmt.Errorf("missing db")
@@ -350,6 +356,12 @@ func (db *DB) LeafGenerationPlan(ctx context.Context, opts LeafGenerationPlanOpt
 	manifest := db.leafGenerationManifest.clone()
 	db.mu.RUnlock()
 	currentLeafLogRawFileIDs, err := db.currentLeafPageLogRawFileIDSet()
+	// Only the bound owner with an exact source handoff can pack a
+	// sealed generation that still contains an active append writer.
+	if owner != nil && owner == db.privateCOWOwner {
+		_, handoff := db.privateCOWLeafPackSourceHandoffLocked()
+		opts.allowActivePackSources = handoff != nil
+	}
 	if err != nil {
 		db.writeMu.RUnlock()
 		return plan, err
@@ -456,18 +468,19 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 		}
 		entry.DeadRatioPPM = ratioPPM(entry.BytesDead, entry.BytesTotal)
 		entry.LiveRatioPPM = ratioPPM(entry.BytesLive, entry.BytesTotal)
+		activeWriter := gen.State != leafGenerationStateWritable && leafGenerationRecordIntersectsFileIDSet(gen, currentLeafLogRawFileIDs)
 		if db.leafGenerationHasRemoteSegment(set, gen) {
 			entry.WholeGenerationGCEligible = false
 			entry.Eligible = false
 			entry.SkipReason = leafGenerationPlanSkipRemoteImmutable
 			plan.RemoteImmutableSkippedGenerations++
 			plan.RemoteImmutableSkippedBytes += entry.BytesTotal
-		} else if gen.State != leafGenerationStateWritable && leafGenerationRecordIntersectsFileIDSet(gen, currentLeafLogRawFileIDs) {
+		} else if activeWriter && (!opts.allowActivePackSources || gen.State != leafGenerationStateSealed || entry.BytesLive == 0) {
 			entry.WholeGenerationGCEligible = false
 			entry.Eligible = false
 			entry.SkipReason = leafGenerationPlanSkipActiveWriter
 		} else {
-			entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
+			entry.WholeGenerationGCEligible = !activeWriter && leafGenerationWholeGenerationGCEligible(entry)
 			entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
 		}
 		plan.Generations = append(plan.Generations, entry)

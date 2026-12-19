@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
-	"runtime"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -48,11 +47,9 @@ func (r *nativeStripedBuildRecorder) BuildNativeOrderedRoot(input backenddb.Orde
 }
 
 func TestNativeDomainBuildStripedPointerBatching(t *testing.T) {
-	// Deterministic mechanism control: the maintained native appender chooses
-	// eight writers at this parallelism. Public timing keeps host defaults and
-	// independently proves natural activation.
-	previous := runtime.GOMAXPROCS(8)
-	defer runtime.GOMAXPROCS(previous)
+	// Exercise the physical striped appender even on runners with fewer
+	// than eight available cores.
+	t.Setenv("TREEDB_VLOG_APPEND_LANES", "8")
 	for _, count := range []int{3, 257} {
 		t.Run(fmt.Sprintf("rows-%d", count), func(t *testing.T) {
 			testNativeDomainBuildStripedPointers(t, count)

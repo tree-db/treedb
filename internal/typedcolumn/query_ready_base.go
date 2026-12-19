@@ -1476,7 +1476,7 @@ func OpenQueryReadyBaseGenerationFileWithOptions(path string, expected QueryRead
 
 // OpenQueryReadyBaseGenerationFileRange maps one exact QRBG image embedded in
 // a segment file. Offset and length must either both be zero (whole file) or
-// describe a non-empty in-bounds range. The mapping owner may include page
+// describe a non-empty in-bounds range. The mapping owner may include
 // alignment prefix bytes; Stats.BytesMapped reports that actual mapped span.
 func OpenQueryReadyBaseGenerationFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity) (*QueryReadyBaseGeneration, error) {
 	return OpenQueryReadyBaseGenerationFileRangeWithOptions(path, offset, length, expected, QueryReadyBaseOpenOptions{})

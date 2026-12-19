@@ -3,20 +3,16 @@ package storagefuzz_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"runtime"
 	"strconv"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
 	treedb "treedb.dev"
-	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/storagefuzz"
 )
 
@@ -78,10 +74,6 @@ func TestStorageMaintenanceSmoke(t *testing.T) {
 		runCompactIndexControl(t, 20260450, 200)
 	})
 
-	t.Run("vacuum_online_catchup", func(t *testing.T) {
-		runVacuumOnlineCatchupWitness(t, treedb.ProfileNoWALFast, 20260460, 1024)
-	})
-
 	t.Run("bg_storage_compaction_admission", func(t *testing.T) {
 		runBackgroundStorageCompactionAdmission(t, treedb.ProfileCommandWALRelaxed, 20260470)
 	})
@@ -110,12 +102,6 @@ func TestStorageMaintenanceStress(t *testing.T) {
 
 	t.Run("compact_index_nowal_stress", func(t *testing.T) {
 		runCompactIndexControl(t, 20260590, 600)
-	})
-	t.Run("vacuum_online_catchup_durable", func(t *testing.T) {
-		runVacuumOnlineCatchupWitness(t, treedb.ProfileCommandWALDurable, 20260591, 320)
-	})
-	t.Run("vacuum_online_catchup_nowal", func(t *testing.T) {
-		runVacuumOnlineCatchupWitness(t, treedb.ProfileNoWALFast, 20260592, 320)
 	})
 	t.Run("bg_storage_compaction_durable", func(t *testing.T) {
 		runBackgroundStorageCompactionAdmission(t, treedb.ProfileCommandWALDurable, 20260593)
@@ -573,326 +559,6 @@ func runCompactIndexControl(t *testing.T, seed int64, keyCount int) {
 	defer func() { _ = reopened.Close() }()
 	if err := model.EqualMap(dumpDBMap(t, reopened)); err != nil {
 		t.Fatalf("reopen parity mismatch after CompactIndex: %v", err)
-	}
-}
-
-func runVacuumOnlineCatchupWitness(t *testing.T, profile treedb.Profile, seed int64, keyCount int) {
-	t.Helper()
-	defer goleak.VerifyNone(t,
-		goleak.IgnoreCurrent(),
-		goleak.IgnoreAnyFunction("treedb.dev/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-	)
-
-	dir := t.TempDir()
-	opts := treedb.OptionsFor(profile, dir)
-	opts.FlushThreshold = 1024
-	// Keep leaves inside index.db and values inline so VacuumIndexOnline rebuilds
-	// a multi-page user B-tree while small concurrent writes continuously flush
-	// memtables straight into the backend during the catch-up window.
-	opts.IndexOuterLeavesInValueLog = false
-	opts.IndexInternalBaseDelta = false
-	opts.ValueLog.PointerThreshold = 512
-	opts.ValueLog.AllowOuterLeafZSTD = true
-	opts.BackgroundIndexVacuumInterval = -1
-	opts.BackgroundStorageCompactionInterval = -1
-
-	db, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("Open(%s): %v", profile, err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = db.Close()
-		}
-	}()
-
-	model := storagefuzz.NewModel()
-	for i := 0; i < keyCount; i++ {
-		k := []byte(fmt.Sprintf("vac/%05d", i))
-		v := storagefuzz.ValueDesc{
-			Class:   storagefuzz.ValVLogSmall,
-			Pattern: storagefuzz.ValuePattern(i % 3),
-			Seed:    uint16((int(seed) + i) & 0xffff),
-			Length:  256,
-		}.Materialize()
-		if err := db.Set(k, v); err != nil {
-			t.Fatalf("seed Set(%d): %v", i, err)
-		}
-		model.Set(k, v)
-	}
-	// Fragment the index slightly before vacuum.
-	for i := 0; i < keyCount; i += 4 {
-		k := []byte(fmt.Sprintf("vac/%05d", i))
-		if err := db.Delete(k); err != nil {
-			t.Fatalf("seed Delete(%d): %v", i, err)
-		}
-		model.Delete(k)
-	}
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("seed Checkpoint: %v", err)
-	}
-
-	// Hold a Snapshot and a partially-advanced Iterator across VacuumIndexOnline.
-	preVacModel := model.Clone()
-	heldSnap := db.AcquireSnapshot()
-	if heldSnap == nil {
-		t.Fatalf("AcquireSnapshot before VacuumIndexOnline returned nil")
-	}
-	defer func() {
-		if heldSnap != nil {
-			_ = heldSnap.Close()
-		}
-	}()
-
-	heldIter, err := db.Iterator(nil, nil)
-	if err != nil {
-		t.Fatalf("Iterator before VacuumIndexOnline: %v", err)
-	}
-	defer func() {
-		if heldIter != nil {
-			_ = heldIter.Close()
-		}
-	}()
-	var heldIterHead []storagefuzz.KV
-	for step := 0; step < 3 && heldIter.Valid(); step++ {
-		k := append([]byte(nil), heldIter.Key()...)
-		v := make([]byte, len(heldIter.Value()))
-		copy(v, heldIter.Value())
-		heldIterHead = append(heldIterHead, storagefuzz.KV{Key: k, Value: v})
-		heldIter.Next()
-	}
-
-	// Concurrent writer goroutine drives continuous live mutations (with frequent
-	// 8 KiB memtable flushes into the backend) throughout VacuumIndexOnline so
-	// online vacuum genuinely exercises tail catch-up.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	stopWriter := make(chan struct{})
-	writerReady := make(chan struct{})
-	burstPermit := make(chan struct{}, 1)
-	writerErrCh := make(chan error, 1)
-	var (
-		writerWG   sync.WaitGroup
-		readyOnce  sync.Once
-		writesDone atomic.Int64
-	)
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		rng := rand.New(rand.NewSource(seed + 777))
-		writeOne := func(n int) bool {
-			idx := rng.Intn(keyCount + 40)
-			k := []byte(fmt.Sprintf("vac/%05d", idx))
-			if n%5 == 0 {
-				if err := db.Delete(k); err != nil {
-					writerErrCh <- fmt.Errorf("concurrent Delete(%q): %w", k, err)
-					return false
-				}
-				model.Delete(k)
-			} else {
-				v := storagefuzz.ValueDesc{
-					Class:   storagefuzz.ValVLogSmall,
-					Pattern: storagefuzz.ValuePattern(n % 3),
-					Seed:    uint16((int(seed) + 5000 + n) & 0xffff),
-					Length:  256,
-				}.Materialize()
-				if err := db.Set(k, v); err != nil {
-					writerErrCh <- fmt.Errorf("concurrent Set(%q): %w", k, err)
-					return false
-				}
-				model.Set(k, v)
-			}
-			writesDone.Add(1)
-			return true
-		}
-
-		// Execute one initial write and signal readiness via channel barrier so
-		// VacuumIndexOnline never starts before the writer is active.
-		n := 0
-		if !writeOne(n) {
-			return
-		}
-		n++
-		readyOnce.Do(func() { close(writerReady) })
-
-		for {
-			// Wait for one burst permit per VacuumIndexOnline attempt so flushes
-			// land inside the rebuild/catch-up window without repeatedly flooding
-			// cutover into ErrVacuumConcurrentMutation under -race.
-			select {
-			case <-stopWriter:
-				return
-			case <-ctx.Done():
-				return
-			case <-burstPermit:
-			}
-
-			for runtime.GOOS != "windows" && db.Stats()["treedb.bg_vacuum.online_phase"] != "rebuild" {
-				select {
-				case <-stopWriter:
-					return
-				case <-ctx.Done():
-					return
-				default:
-					runtime.Gosched()
-				}
-			}
-
-			for burst := 0; burst < 12; burst++ {
-				if !writeOne(n) {
-					return
-				}
-				n++
-			}
-		}
-	}()
-
-	// Synchronize via channel/barrier so the writer is actively mutating before
-	// VacuumIndexOnline starts, without spinning if the writer fails early.
-	select {
-	case <-writerReady:
-	case err := <-writerErrCh:
-		close(stopWriter)
-		writerWG.Wait()
-		t.Fatalf("concurrent writer failed before VacuumIndexOnline: %v", err)
-	case <-ctx.Done():
-		close(stopWriter)
-		writerWG.Wait()
-		t.Fatalf("timed out waiting for concurrent writer to start: %v", ctx.Err())
-	}
-
-	var (
-		vacErr             error
-		catchupMutations   uint64
-		writesBeforeVacuum = writesDone.Load()
-		lastVacStats       treedb.VacuumOnlineStats
-		expectBackendTail  = profile == treedb.ProfileNoWALFast
-	)
-	if runtime.GOOS == "windows" {
-		select {
-		case burstPermit <- struct{}{}:
-		default:
-		}
-		vacErr = db.VacuumIndexOnline(ctx)
-	} else {
-		// Retry up to 10 bounded attempts while issuing one synchronized mutation
-		// burst per attempt during VacuumIndexOnline's rebuild phase so we
-		// deterministically witness real concurrent foreground writes (and
-		// backend tail catch-up when expectBackendTail is true) both with and
-		// without -race.
-		const maxAttempts = 10
-		for attempt := 0; attempt < maxAttempts; attempt++ {
-			select {
-			case err := <-writerErrCh:
-				close(stopWriter)
-				writerWG.Wait()
-				t.Fatalf("concurrent writer failed during VacuumIndexOnline attempt %d: %v", attempt, err)
-			default:
-			}
-			select {
-			case burstPermit <- struct{}{}:
-			default:
-			}
-			vacErr = db.VacuumIndexOnline(ctx)
-			lastVacStats = db.VacuumOnlineStats()
-			catchupMutations += lastVacStats.LateCatchupMutations +
-				lastVacStats.UserTailMutations +
-				lastVacStats.DeferredCutovers +
-				lastVacStats.RecoverableSetRecaptures
-			if vacErr != nil {
-				if errors.Is(vacErr, treedbdb.ErrVacuumConcurrentMutation) || errors.Is(vacErr, treedbdb.ErrRecoverableRootSetStale) {
-					continue
-				}
-				break
-			}
-			if writesDone.Load() > writesBeforeVacuum && (!expectBackendTail || catchupMutations > 0) {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-
-	writesAfterVacuum := writesDone.Load()
-	close(stopWriter)
-	writerWG.Wait()
-	select {
-	case err := <-writerErrCh:
-		t.Fatalf("concurrent writer during VacuumIndexOnline: %v", err)
-	default:
-	}
-
-	if runtime.GOOS == "windows" {
-		if !errors.Is(vacErr, treedbdb.ErrVacuumUnsupported) {
-			t.Fatalf("VacuumIndexOnline on windows: got %v want ErrVacuumUnsupported", vacErr)
-		}
-	} else {
-		if vacErr != nil {
-			t.Fatalf("VacuumIndexOnline(%s): %v", profile, vacErr)
-		}
-		if !lastVacStats.WorkCompleted {
-			t.Fatalf("VacuumIndexOnline(%s) did not report WorkCompleted=true (stats=%+v)", profile, lastVacStats)
-		}
-		if writesAfterVacuum <= writesBeforeVacuum {
-			t.Fatalf("VacuumIndexOnline(%s) saw no concurrent foreground writes (before=%d after=%d)",
-				profile, writesBeforeVacuum, writesAfterVacuum)
-		}
-		if expectBackendTail && catchupMutations == 0 {
-			t.Fatalf("VacuumIndexOnline(%s) observed zero concurrent catch-up mutations (writesDone=%d stats=%+v)",
-				profile, writesAfterVacuum, lastVacStats)
-		}
-	}
-
-	// Held Snapshot and held Iterator must remain 100% consistent with preVacModel.
-	verifySnapshot(t, heldSnapshot{snap: heldSnap, model: preVacModel}, nil, nil, "vacuum-held-snap")
-	if err := heldSnap.Close(); err != nil {
-		t.Fatalf("heldSnap.Close: %v", err)
-	}
-	heldSnap = nil
-
-	gotIter := append([]storagefuzz.KV(nil), heldIterHead...)
-	for heldIter.Valid() {
-		k := append([]byte(nil), heldIter.Key()...)
-		v := make([]byte, len(heldIter.Value()))
-		copy(v, heldIter.Value())
-		gotIter = append(gotIter, storagefuzz.KV{Key: k, Value: v})
-		heldIter.Next()
-	}
-	if err := heldIter.Error(); err != nil {
-		t.Fatalf("heldIter.Error after vacuum: %v", err)
-	}
-	if err := heldIter.Close(); err != nil {
-		t.Fatalf("heldIter.Close after vacuum: %v", err)
-	}
-	heldIter = nil
-	compareKVSlices(t, "vacuum-held-iter", preVacModel.Range(nil, nil), gotIter)
-
-	// Verify live state matches post-catchup model, then checkpoint, close, and reopen.
-	if err := model.EqualMap(dumpDBMap(t, db)); err != nil {
-		t.Fatalf("live parity mismatch after VacuumIndexOnline catch-up: %v", err)
-	}
-	postKey := []byte("vac/post-vacuum-write")
-	postVal := bytes.Repeat([]byte("U"), 300)
-	if err := db.Set(postKey, postVal); err != nil {
-		t.Fatalf("Set after VacuumIndexOnline: %v", err)
-	}
-	model.Set(postKey, postVal)
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint after VacuumIndexOnline: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close after VacuumIndexOnline: %v", err)
-	}
-	closed = true
-
-	reopened, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("reopen after VacuumIndexOnline: %v", err)
-	}
-	defer func() { _ = reopened.Close() }()
-	if err := model.EqualMap(dumpDBMap(t, reopened)); err != nil {
-		t.Fatalf("reopen parity mismatch after VacuumIndexOnline: %v", err)
 	}
 }
 

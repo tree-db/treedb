@@ -2,3 +2,8 @@
 /.github/release/a/fixtures/*.json text eol=lf
 /.github/release/a/contract.py text eol=lf
 /internal/authorityinventory/authority-inventory.md text eol=lf
+/go.mod text eol=lf
+/engine/kv/testdata/power_loss_legacy_stale_build_v1/witness.go.txt text eol=lf
+/engine/kv/testdata/power_loss_legacy_stale_build_v1/ledger.json text eol=lf
+/engine/kv/testdata/power_loss_legacy_stale_build_v1/contracts.json text eol=lf
+/engine/kv/testdata/power_loss_legacy_stale_build_v1/original-replay.log text eol=lf

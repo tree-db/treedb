@@ -1040,6 +1040,76 @@ func TestCompactStorageFullRewriteDoesNotExemptSmallHighStaleValueLogSegment(t *
 	}
 }
 
+func TestCompactStorageSettlesNoWALValueLogFallback(t *testing.T) {
+	for _, name := range []string{"fallback_only", "with_snapshot"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			db := openCompactStorageRewritePolicyFixtureWithOptions(t, 2, 8, 1024, Options{
+				Durability:             DurabilityWALOffRelaxed,
+				DisableBackgroundPrune: true,
+			})
+			defer closeNoErr(t, db)
+			key := []byte("source-live-000000")
+			want := bytes.Repeat([]byte("a"), 1024)
+			source := filepath.Join(ValueLogDirPath(db.dir), "value-l0-000001.log")
+			var snapshot *Snapshot
+			if name == "with_snapshot" {
+				snapshot = db.AcquireSnapshot()
+				if snapshot == nil {
+					t.Fatal("acquire snapshot")
+				}
+				defer func() {
+					if snapshot != nil {
+						_ = snapshot.Close()
+					}
+				}()
+			}
+
+			opts := CompactStorageOptions{Mode: CompactStorageFull, AllowStaleAuditSnapshot: true}
+			first, err := db.CompactStorage(ctx, opts)
+			if err != nil || first.ValueLogRewrite.ValueRecordsCopied != 2 || first.RemainingDebt.ValueLogGCSegments != 1 {
+				t.Fatalf("first compaction: rewrite=%+v debt=%+v err=%v", first.ValueLogRewrite, first.RemainingDebt, err)
+			}
+			ordinaryGC, err := db.ValueLogGC(ctx, ValueLogGCOptions{})
+			if err != nil || ordinaryGC.SegmentsEligible != 0 {
+				t.Fatalf("ordinary GC must honor the durable fallback: stats=%+v err=%v", ordinaryGC, err)
+			}
+			if _, err := os.Stat(source); err != nil {
+				t.Fatalf("source segment must survive until fallback convergence: %v", err)
+			}
+
+			second, err := db.CompactStorage(ctx, opts)
+			if err != nil || second.ValueLogRewrite.ValueRecordsCopied != 0 {
+				t.Fatalf("second compaction: rewrite=%+v err=%v", second.ValueLogRewrite, err)
+			}
+			if snapshot != nil {
+				if _, err := os.Stat(source); err != nil {
+					t.Fatalf("snapshot must retain the source segment: %v", err)
+				}
+				if got, err := snapshot.Get(key); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("snapshot could not read the retained value: %v", err)
+				}
+				if err := snapshot.Close(); err != nil {
+					t.Fatalf("close snapshot: %v", err)
+				}
+				snapshot = nil
+			} else if second.ValueLogGC.BytesDeleted == 0 || second.RemainingDebt.ValueLogGCSegments != 0 {
+				t.Fatalf("second compaction must reclaim the old segment: gc=%+v debt=%+v", second.ValueLogGC, second.RemainingDebt)
+			}
+			if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("source segment should be gone after compaction and snapshot release: %v", err)
+			}
+			if got, err := db.Get(key); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("compacted DB could not read the rewritten value: %v", err)
+			}
+			third, err := db.CompactStorage(ctx, opts)
+			if err != nil || !third.RemainingDebt.Empty() || third.ValueLogGC.BytesDeleted != 0 {
+				t.Fatalf("third compaction should have no remaining work: gc=%+v debt=%+v err=%v", third.ValueLogGC, third.RemainingDebt, err)
+			}
+		})
+	}
+}
+
 func TestCompactStorageExhaustiveRewriteSelectsAnyStaleValueLogSegment(t *testing.T) {
 	db := openCompactStorageRewritePolicyFixture(t, 9, 1, 128)
 	defer func() { _ = db.Close() }()
@@ -1202,10 +1272,21 @@ func TestCompactStorageRewritePolicyBytesOnlyOverrideKeepsExactFloor(t *testing.
 
 func openCompactStorageRewritePolicyFixture(t *testing.T, liveRecords, staleRecords, valueSize int) *DB {
 	t.Helper()
+	return openCompactStorageRewritePolicyFixtureWithValueLog(t, liveRecords, staleRecords, valueSize, ValueLogOptions{})
+}
+
+func openCompactStorageRewritePolicyFixtureWithValueLog(t *testing.T, liveRecords, staleRecords, valueSize int, valueLog ValueLogOptions) *DB {
+	t.Helper()
+	return openCompactStorageRewritePolicyFixtureWithOptions(t, liveRecords, staleRecords, valueSize, Options{ValueLog: valueLog})
+}
+
+func openCompactStorageRewritePolicyFixtureWithOptions(t *testing.T, liveRecords, staleRecords, valueSize int, opts Options) *DB {
+	t.Helper()
 	if liveRecords <= 0 || staleRecords <= 0 {
 		t.Fatalf("liveRecords and staleRecords must be positive: live=%d stale=%d", liveRecords, staleRecords)
 	}
-	db, err := Open(Options{Dir: t.TempDir()})
+	opts.Dir = t.TempDir()
+	db, err := Open(opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

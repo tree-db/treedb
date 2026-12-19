@@ -919,6 +919,85 @@ func TestBackgroundStorageCompaction_StructuralNoProgressAndIndependentCoreBacko
 	}
 }
 
+func TestBgStorageMaintain_RetriesStaleCollectionNoOpOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staleAgain bool
+	}{
+		{name: "fresh_plan_clears_debt"},
+		{name: "repeated_staleness_backs_off", staleAgain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Open(Options{
+				Dir:                                 t.TempDir(),
+				BackgroundIndexVacuumInterval:       -1,
+				BackgroundStorageCompactionInterval: -1,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			now := time.Unix(1_700_000_000, 0)
+			w := &db.bgStorageMaintain
+			w.nowFn = func() time.Time { return now }
+			w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+				return CompactStorageStats{}, nil
+			}
+			w.queueBacklogFn = func(*DB) int64 { return 0 }
+
+			var plans, attempts int
+			unregister := db.backend.RegisterStorageMaintenanceCoordinatorHook("collection-debt", treedbdb.StorageMaintenanceCoordinatorHook{
+				PlanCollectionMaintenance: func(context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+					plans++
+					return treedbdb.CollectionMaintenancePlan{
+						StructuralDebt: attempts == 0 || tc.staleAgain,
+					}, nil
+				},
+				RunCollectionMaintenance: func(context.Context) (bool, error) {
+					attempts++
+					// Advance the commit sequence after planning without
+					// performing any collection maintenance work.
+					before := w.readCommitSeq(db)
+					key := []byte(fmt.Sprintf("write-%d", attempts))
+					if err := db.SetSync(key, []byte("new state")); err != nil {
+						t.Fatalf("SetSync: %v", err)
+					}
+					if err := db.Checkpoint(); err != nil {
+						t.Fatalf("Checkpoint: %v", err)
+					}
+					if after := w.readCommitSeq(db); after <= before {
+						t.Fatalf("checkpoint did not advance the commit sequence: %d -> %d", before, after)
+					}
+					return false, nil
+				},
+			})
+			defer unregister()
+
+			if worked, err := w.runOnceMode(context.Background(), db, true); err != nil || worked {
+				t.Fatalf("stale pass: worked=%t err=%v", worked, err)
+			}
+			if plans != 1 || attempts != 1 || w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+				t.Fatalf("stale pass should allow a fresh plan: plans=%d attempts=%d streak=%d backoff=%d", plans, attempts, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+			}
+
+			if worked, err := w.runOnceMode(context.Background(), db, true); err != nil || worked {
+				t.Fatalf("fresh pass: worked=%t err=%v", worked, err)
+			}
+			if plans != 2 {
+				t.Fatalf("fresh pass planned %d times, want 2 total", plans)
+			}
+			if tc.staleAgain {
+				if attempts != 2 || w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() != now.Add(defaultBgCompactBackoffBase).Unix() {
+					t.Fatalf("repeated stale pass should back off: attempts=%d streak=%d backoff=%d", attempts, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+				}
+			} else if attempts != 1 || !w.hasCleanLatch || w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+				t.Fatalf("fresh pass should settle clean: attempts=%d clean=%t streak=%d backoff=%d", attempts, w.hasCleanLatch, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+			}
+		})
+	}
+}
+
 func TestBackgroundStorageCompaction_E2E_COWIndexVacuumUnsupportedNoSpin(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(Options{
@@ -1299,7 +1378,7 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 		}
 		return CompactStorageStats{
 			Phases: []treedbdb.CompactStoragePhaseStats{
-				{Name: "index-vacuum", Status: CompactStoragePhaseStatusSucceeded},
+				{Name: "value-log-gc", Status: CompactStoragePhaseStatusSucceeded},
 			},
 		}, nil
 	}
@@ -1343,19 +1422,24 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 	// stale_audit_streak and keep last_err visible instead of resetting on plan.
 	w.staleAuditStreak.Store(0)
 	w.lastErr.Store("")
-	var sawCompactAllowStale bool
+	var compactCalls int
 	w.stateMu.Lock()
 	w.planCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
 		return CompactStorageStats{
-			Before: []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 256 << 20},
+				{Name: "value_vlog", Bytes: 128 << 20},
+			},
 			RemainingDebt: CompactStorageDebt{
-				IndexVacuumRequired: true,
+				ValueLogGCSegments: 1,
+				ValueLogGCBytes:    96 << 20,
 			},
 		}, nil
 	}
 	w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
-		if opts.AllowStaleAuditSnapshot {
-			sawCompactAllowStale = true
+		compactCalls++
+		if !opts.AllowStaleAuditSnapshot {
+			t.Error("expected compactCore to receive AllowStaleAuditSnapshot=true")
 		}
 		return CompactStorageStats{}, ErrCompactStorageAuditStale
 	}
@@ -1366,8 +1450,8 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 	now = now.Add(4 * time.Hour)
 	_, _ = w.runOnceMode(context.Background(), db, true)
 
-	if !sawCompactAllowStale {
-		t.Fatalf("expected compactCore to receive AllowStaleAuditSnapshot=true")
+	if compactCalls != 2 {
+		t.Fatalf("compactCalls=%d want 2", compactCalls)
 	}
 	stats = make(map[string]string)
 	bgStorageMaintainStatsInto(stats, w)

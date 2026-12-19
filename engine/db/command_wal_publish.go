@@ -1443,6 +1443,14 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 		}
 		results := make([]unlinkResult, len(leases))
 		wCount := min(len(leases), 4)
+		if allowRecycle {
+			// Preflight reopened one pathname while holding all the scan
+			// handles. Budget from that descriptor plus the handles just
+			// closed. A recycle worker can hold the parent, the child and
+			// a second child handle for exact-link validation at once.
+			const recycleWorkerDescriptors = 3
+			wCount = min(wCount, (len(leases)+1)/recycleWorkerDescriptors)
+		}
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(wCount)

@@ -114,10 +114,12 @@ func TestPreparedInsertColdCatalogRejectsBeforeReadOrWAL(t *testing.T) {
 	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
 	col.catalogMu.Lock()
 	col.catalog = nil
+	col.catalogCache.Store(nil)
 	col.catalogMu.Unlock()
 	col.writeDomain.mu.Lock()
 	col.writeDomain.catalog = nil
 	col.writeDomain.loaded = false
+	col.writeDomain.publishCatalogCacheLocked()
 	col.writeDomain.mu.Unlock()
 	var catalogLoads atomic.Int32
 	restore := setTestCollectionCatalogLoadHookForTest(func(ctx collectionCatalogLoadFaultContext) error {
@@ -1126,9 +1128,11 @@ func TestPreparedInsertCheckpointBeforeCommitAndReopen(t *testing.T) {
 	// sibling write and checkpoint changed the system root.
 	col.catalogMu.Lock()
 	col.catalog = nil
+	col.catalogCache.Store(nil)
 	col.catalogMu.Unlock()
 	col.writeDomain.mu.Lock()
 	col.writeDomain.catalog = nil
+	col.writeDomain.publishCatalogCacheLocked()
 	col.writeDomain.mu.Unlock()
 	select {
 	case err := <-commitDone:

@@ -254,8 +254,15 @@ type capturedRemoteSeg struct {
 
 func buildRemoteIndexOnlyFixture(t *testing.T, numKeys int) (dstDir string, captured []capturedRemoteSeg, want map[string][]byte) {
 	t.Helper()
+	return buildRemoteIndexOnlyFixtureBatched(t, numKeys, numKeys)
+}
+
+func buildRemoteIndexOnlyFixtureBatched(t *testing.T, numKeys, batchSize int) (dstDir string, captured []capturedRemoteSeg, want map[string][]byte) {
+	t.Helper()
 	srcDir := t.TempDir()
 	opts := OptionsFor(ProfileDurable, srcDir)
+	// Keep all batches in the same remote segment.
+	opts.JournalLanes = 1
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 64
 
@@ -264,20 +271,22 @@ func buildRemoteIndexOnlyFixture(t *testing.T, numKeys int) (dstDir string, capt
 		t.Fatalf("Open RW fixture: %v", err)
 	}
 	want = make(map[string][]byte, numKeys)
-	b := d.NewBatch()
-	for i := 0; i < numKeys; i++ {
-		k := fmt.Sprintf("cold-%04d", i)
-		v := []byte(fmt.Sprintf("cold-val-%04d-%s", i, strings.Repeat("remote-cold-payload-", 12)))
-		want[k] = v
-		if err := b.Set([]byte(k), v); err != nil {
-			t.Fatalf("batch Set %s: %v", k, err)
+	for start := 0; start < numKeys; start += batchSize {
+		b := d.NewBatch()
+		for i := start; i < min(start+batchSize, numKeys); i++ {
+			k := fmt.Sprintf("cold-%04d", i)
+			v := []byte(fmt.Sprintf("cold-val-%04d-%s", i, strings.Repeat("remote-cold-payload-", 12)))
+			want[k] = v
+			if err := b.Set([]byte(k), v); err != nil {
+				t.Fatalf("batch Set %s: %v", k, err)
+			}
 		}
-	}
-	if err := b.WriteSync(); err != nil {
-		t.Fatalf("WriteSync: %v", err)
-	}
-	if err := b.Close(); err != nil {
-		t.Fatalf("batch Close: %v", err)
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("batch Close: %v", err)
+		}
 	}
 	if err := d.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
@@ -1192,6 +1201,9 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if prePlan.RemainingDebt.RemoteImmutableSkippedSegments == 0 || prePlan.RemainingDebt.RemoteImmutableSkippedBytes == 0 {
 		t.Fatalf("expected remote immutable skipped stats, got %+v", prePlan.RemainingDebt)
 	}
+	if prePlan.RemainingDebt.LeafGCGenerations == 0 || prePlan.RemainingDebt.LeafGCBytes == 0 {
+		t.Fatalf("expected reclaimable local leaf generations, got debt=%+v", prePlan.RemainingDebt)
+	}
 	preAssess := assessBgStorageDebt(prePlan, db.CollectionMaintenancePlan{})
 	if preAssess.band != bgStorageBandBloated {
 		t.Fatalf("expected Band 2 on local hot churn, got assessment=%+v debt=%+v before=%+v", preAssess, prePlan.RemainingDebt, prePlan.Before)
@@ -1206,6 +1218,16 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if !didWork || w.compactions.Load() <= compactionsBeforeChurn {
 		t.Fatalf("expected autonomous compaction to reclaim local hot debt, didWork=%v compactions=%d->%d",
 			didWork, compactionsBeforeChurn, w.compactions.Load())
+	}
+
+	postPlan, err := rw.CompactStoragePlan(ctx, CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan after local reclaim: %v", err)
+	}
+	beforeLeafBytes := usageDomainBytes(prePlan.Before, "leaf_vlog")
+	afterLeafBytes := usageDomainBytes(postPlan.Before, "leaf_vlog")
+	if afterLeafBytes >= beforeLeafBytes {
+		t.Fatalf("expected autonomous GC to shrink local leaf_vlog: %d -> %d bytes", beforeLeafBytes, afterLeafBytes)
 	}
 
 	// Verify surviving local hot keys remain intact and remote readers were NOT closed.
@@ -1237,6 +1259,13 @@ func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t
 	if gotBand := bgStorageBand(w.lastBand.Load()); gotBand != bgStorageBandConverged {
 		t.Fatalf("expected Band 0 after reclaiming local hot churn, got band=%d ratioMilli=%d reclaimable=%d",
 			gotBand, w.lastBloatRatioMilli.Load(), w.lastReclaimableBytes.Load())
+	}
+
+	w.stateMu.Lock()
+	latched = w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latched {
+		t.Fatal("expected clean latch to re-arm after local reclamation")
 	}
 
 	if err := rw.Close(); err != nil {

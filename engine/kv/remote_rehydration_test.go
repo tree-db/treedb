@@ -14,7 +14,9 @@ import (
 )
 
 func TestHybridRemoteRehydration_DefaultSkipsAndOptInRewritesToLocalAndSurvivesUnmount(t *testing.T) {
-	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 80)
+	// Keep the first write batch live and delete the later batches, so the
+	// stale ratio reflects dead physical frames even when values are grouped.
+	dstDir, captured, want := buildRemoteIndexOnlyFixtureBatched(t, 80, 20)
 
 	// Materialize a copy of every remote segment on disk in a separate directory
 	// so we can independently assert that neither rewrite nor GC ever unlinks
@@ -67,7 +69,7 @@ func TestHybridRemoteRehydration_DefaultSkipsAndOptInRewritesToLocalAndSurvivesU
 	deleted := make(map[string]struct{})
 	b := rw.NewBatch()
 	for i, k := range keys {
-		if i%4 == 0 {
+		if i < len(keys)/4 {
 			surviving[k] = want[k]
 			continue
 		}
@@ -606,7 +608,9 @@ func TestHybridRemoteRehydration_SingleRemotePlusSingleLocalNotBlockedByRecentPr
 	// 1 active local segment (total <= valueLogKeepRecentSegmentsPerLane),
 	// recentValueLogIDsForProtectedPaths must not shield the immutable remote
 	// segment from AllowRemoteRehydration.
-	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 40)
+	// Keep the first write batch live and delete the later batches, so the
+	// stale ratio reflects dead physical frames even when values are grouped.
+	dstDir, captured, want := buildRemoteIndexOnlyFixtureBatched(t, 40, 10)
 	segs, readers := makeCapturedRemoteSegs(captured)
 	defer func() {
 		for _, r := range readers {
@@ -615,6 +619,7 @@ func TestHybridRemoteRehydration_SingleRemotePlusSingleLocalNotBlockedByRecentPr
 	}()
 
 	opts := OptionsFor(ProfileDurable, dstDir)
+	opts.JournalLanes = 1
 	opts.ReadOnly = false
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 64
@@ -637,7 +642,7 @@ func TestHybridRemoteRehydration_SingleRemotePlusSingleLocalNotBlockedByRecentPr
 	// remote segment + 1 local active segment.
 	b := rw.NewBatch()
 	for i, k := range keys {
-		if i%4 == 0 {
+		if i < len(keys)/4 {
 			continue
 		}
 		if err := b.Delete([]byte(k)); err != nil {
@@ -666,7 +671,10 @@ func TestHybridRemoteRehydration_SingleRemotePlusSingleLocalNotBlockedByRecentPr
 	if err != nil {
 		t.Fatalf("ValueLogRewriteOnline pass 1: %v", err)
 	}
-	if stats1.RecordsCopied == 0 {
+	if stats1.SegmentsBefore != 2 || stats1.SourceSegmentsRequested != 1 {
+		t.Fatalf("expected one remote source and one protected local segment, got %+v", stats1)
+	}
+	if stats1.ValueRecordsCopied == 0 {
 		t.Fatalf("expected rehydration to copy surviving cold records despite <=2 segments in lane, got %+v", stats1)
 	}
 }

@@ -2975,17 +2975,26 @@ func TestBgStorageMaintain_BudgetedCleanPlanningRotationConvergesToCleanLatch(t 
 	}
 	// Verify applyTypedStoragePlanStats preserves confirmed whole-segment GC debt
 	// even if rewrite planning subsequently times out.
-	var partialPlan backenddb.CollectionMaintenancePlan
-	applyTypedStoragePlanStats(&partialPlan, TypedStorageCompactionStats{
+	partialStats := TypedStorageCompactionStats{
 		Enabled:             true,
 		RemainingGCSegments: 2,
 		RemainingGCBytes:    4096,
-	})
-	if rootpublication.StableRelativeNamespaceSupported() && !partialPlan.StructuralDebt {
-		t.Fatalf("expected partial GC stats to mark StructuralDebt=true, got %+v", partialPlan)
 	}
-	if partialPlan.ReclaimableBytes != 4096 {
-		t.Fatalf("expected partial GC bytes=4096, got %+v", partialPlan)
+	for _, tc := range []struct {
+		name          string
+		deleteSupport bool
+		wantBytes     int64
+	}{
+		{name: "with_exact_deletion", deleteSupport: true, wantBytes: 4096},
+		{name: "without_exact_deletion"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var partialPlan backenddb.CollectionMaintenancePlan
+			entry := applyTypedStoragePlanStatsWithSupport(&partialPlan, partialStats, tc.deleteSupport)
+			if partialPlan.StructuralDebt != tc.deleteSupport || partialPlan.ReclaimableBytes != tc.wantBytes || entry.reclaimableBytes != tc.wantBytes {
+				t.Fatalf("partial GC plan=%+v entry=%+v, want structural debt=%t and reclaimable bytes=%d", partialPlan, entry, tc.deleteSupport, tc.wantBytes)
+			}
+		})
 	}
 }
 
@@ -3076,18 +3085,22 @@ func TestBgStorageMaintain_SubthresholdRewriteBeforeGCDebtDoesNotLatchClean(t *t
 	var afterDry ColumnAssetGCStats
 	for time.Now().Before(deadline) {
 		afterDry, err = gcCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+			// The worker can advance the root while this read-only poll runs.
+			// Require a successful observation of zero eligible segments.
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
 		if err != nil {
 			t.Fatalf("ColumnAssetGC dry-run poll: %v", err)
 		}
 		if afterDry.SegmentsEligible == 0 {
-			break
+			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if afterDry.SegmentsEligible != 0 {
-		t.Fatalf("expected autonomous worker not to latch clean after subthreshold rewrite collection and to reclaim zz_gc; remaining=%d stats=%v",
-			afterDry.SegmentsEligible, backend.Stats())
-	}
+	t.Fatalf("expected autonomous worker not to latch clean after subthreshold rewrite collection and to reclaim zz_gc; remaining=%d lastPollErr=%v stats=%v",
+		afterDry.SegmentsEligible, err, backend.Stats())
 }
 
 func TestBgStorageMaintain_ExternalIdentityPinDoesNotAdvanceFallbackCommitSeq(t *testing.T) {
@@ -3256,22 +3269,31 @@ func TestBgStorageMaintain_CleanGCPassResetsTimeoutStrikes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListCollections: %v", err)
 	}
-	deleted, attempted, _, err := mgr.autoMaintainColumnAssetGCPass(
-		ctx,
-		metas,
-		time.Now(),
-		defaultAutoMaintainColumnAssetGCPassBudget,
-		defaultAutoMaintainColumnAssetGCMaxDuration,
-	)
-	if err != nil {
-		t.Fatalf("autoMaintainColumnAssetGCPass: %v", err)
+	pass := func(deleteSupported bool, wantTimeout time.Duration) {
+		t.Helper()
+		deleted, attempted, budgetHit, err := mgr.autoMaintainColumnAssetGCPassWithSupport(
+			ctx,
+			metas,
+			time.Now(),
+			defaultAutoMaintainColumnAssetGCPassBudget,
+			defaultAutoMaintainColumnAssetGCMaxDuration,
+			deleteSupported,
+		)
+		if err != nil {
+			t.Fatalf("autoMaintainColumnAssetGCPass: %v", err)
+		}
+		if deleted != 0 || attempted != 0 || budgetHit {
+			t.Fatalf("expected clean pass (deleted=0 attempted=0 budgetHit=false), got deleted=%d attempted=%d budgetHit=%t", deleted, attempted, budgetHit)
+		}
+		if got := mgr.autoMaintainCollectionTimeout(false, "clean_strikes", defaultAutoMaintainColumnAssetGCMaxDuration); got != wantTimeout {
+			t.Fatalf("GC timeout after pass with exact deletion support=%t: got %v want %v", deleteSupported, got, wantTimeout)
+		}
 	}
-	if deleted != 0 || attempted != 0 {
-		t.Fatalf("expected clean pass (deleted=0 attempted=0), got deleted=%d attempted=%d", deleted, attempted)
-	}
-	if got := mgr.autoMaintainCollectionTimeout(false, "clean_strikes", defaultAutoMaintainColumnAssetGCMaxDuration); got != defaultAutoMaintainColumnAssetGCMaxDuration {
-		t.Fatalf("expected clean GC dry-run pass to reset timeout strikes to base %v, got %v", defaultAutoMaintainColumnAssetGCMaxDuration, got)
-	}
+	// An unavailable destructive GC pass cannot reset a collection's strikes.
+	pass(false, 2*time.Minute)
+	// A clean fixture exercises the read-only scan even without native
+	// deletion support. The assertions above require zero deletion attempts.
+	pass(true, defaultAutoMaintainColumnAssetGCMaxDuration)
 }
 
 func TestBgStorageMaintain_CoordinatorMutationLockDoesNotStallUnrelatedGCOrIgnoreCancel(t *testing.T) {

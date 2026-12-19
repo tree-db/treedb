@@ -2514,6 +2514,17 @@ func stableResourceDependencyObservationTokenPathsV1(tokens []*rootpublication.S
 			if path == "" {
 				return errors.New("stable resource handle has no observation name")
 			}
+			// Promotion preserves the pinned descriptor and basename but moves
+			// the file out of leaf_vlog/.leaf-pack-copy-*/leaf_vlog. Only
+			// translate an exact staging layout to its published sibling.
+			if token.Kind() == rootpublication.ResourceOuterLeafPack && token.LogicalLane() == "leaf-generation-pack" {
+				stage := filepath.Dir(filepath.Dir(path))
+				dest := filepath.Dir(stage)
+				if strings.HasPrefix(filepath.Base(stage), ".leaf-pack-copy-") &&
+					filepath.Base(dest) == "leaf_vlog" && filepath.Base(filepath.Dir(path)) == "leaf_vlog" {
+					path = filepath.Join(dest, filepath.Base(path))
+				}
+			}
 			// Outer-leaf manifest revisions are staged under manifest.stage.tmp.*
 			// and published to manifest.durable.<rev>.json via hard link + temp
 			// unlink while retaining the open file descriptor. Map the unlinked

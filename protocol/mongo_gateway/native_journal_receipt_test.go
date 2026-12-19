@@ -25,7 +25,7 @@ import (
 func TestStandaloneNativeJournalCoalescedInsertPhysicalReceiptNoRefence(t *testing.T) {
 	const wait = 5 * time.Second
 	opts := StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}}
-	s, err := OpenStandaloneServer(opts)
+	s, err := openStandaloneJournalReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestStandaloneNativeJournalCoalescedInsertPhysicalReceiptNoRefence(t *testi
 	active = false
 	stopStandaloneMongoClientForTest(t, client, cancel, listener, served, original)
 	t.Log("ORIGINAL_EXACT_BSON_CHECKED_CLOSE_PASS")
-	s, err = OpenStandaloneServer(opts)
+	s, err = openStandaloneJournalReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

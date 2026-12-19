@@ -921,6 +921,7 @@ func TestLeafGenerationPack_RewritesCollectionLeafRefRoot(t *testing.T) {
 	if !ok {
 		t.Fatal("missing state before pack")
 	}
+	oldSystemLeaf := requireLeafLogRootChildren(t, db, before.SystemRootPageID)[0]
 	leafDir := LeafLogDirPath(dir)
 	stableManifest := db.leafGenerationManifestStore != nil && db.leafGenerationManifestStore.mode == leafGenerationManifestStable
 	manifestCheckPath := leafGenerationManifestPath(leafDir)
@@ -990,11 +991,15 @@ func TestLeafGenerationPack_RewritesCollectionLeafRefRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LeafGenerationPack: %v", err)
 	}
-	if got := stats.LeafPagesCopied; got < 2 {
-		t.Fatalf("LeafPagesCopied=%d, want >= 2 for collection and system roots", got)
+	if got := stats.LeafPagesCopied; got != 1 {
+		t.Fatalf("LeafPagesCopied=%d, want one packed collection leaf", got)
 	}
 	if reservedRIDs < stats.LeafPagesCopied {
 		t.Fatalf("ReserveRIDs reserved %d records, want at least LeafPagesCopied=%d", reservedRIDs, stats.LeafPagesCopied)
+	}
+	newSystemLeaf := requireLeafLogRootChildren(t, db, db.State().SystemRootPageID)[0]
+	if newSystemLeaf == oldSystemLeaf || newSystemLeaf.ValueLogFileID() != rebaseFileID {
+		t.Fatalf("system leaf %v did not move to descriptor append file %d: %v", oldSystemLeaf, rebaseFileID, newSystemLeaf)
 	}
 	func() {
 		capture, err := db.CaptureRecoverableRootSetForInspection(context.Background())

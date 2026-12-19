@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,6 +18,7 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/rootpublication"
 )
 
 func listColumnAssetSegmentFiles(t *testing.T, rootDir string) map[string]int64 {
@@ -304,17 +305,43 @@ func TestColumnStoreCompactFencesInFlightBgStorageMaintainAndCompletesCleanly(t 
 	}
 }
 
+func requireGlobalSortAbortAssetState(t *testing.T, d *backenddb.DB, col *Collection, before map[string]int64) {
+	t.Helper()
+	after := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if !maps.Equal(after, before) {
+			t.Fatalf("aborted compaction changed segment files: before=%v after=%v", before, after)
+		}
+		return
+	}
+	for path, size := range before {
+		if got, ok := after[path]; !ok || got != size {
+			t.Fatalf("aborted compaction changed existing segment %q: present=%t size=%d want=%d", path, ok, got, size)
+		}
+	}
+	if len(after) <= len(before) {
+		t.Fatalf("without exact namespace authority, prepared segments must remain on disk: before=%v after=%v", before, after)
+	}
+	for _, ref := range columnManifestAssetRefsForCollectionM12A(t, d, col) {
+		path, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := before[path]; !ok {
+			t.Fatalf("aborted compaction published prepared segment %q", path)
+		}
+	}
+}
+
 // TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup proves
 // the #7212 P1 fix:
 //   - Pre-apply / preflight failures and cancellations in durable GlobalSortMerge
-//     clean up all unpublished .tca segments (0 leaked files, 0 leaked pins).
+//     release pins and clean up unpublished .tca segments where exact namespace
+//     authority is available. Other platforms retain the unreferenced files.
 //   - Ambiguous commit errors (!columnAssetRewritePublishFailedBeforeApply)
 //     preserve all prepared .tca segments intact for crash recovery / ColumnAssetGC.
 func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *testing.T) {
 	t.Run("preflight_failure_cleans_up_unpublished_segments", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("online vacuum root relocation preflight trigger not supported on windows")
-		}
 		dir := t.TempDir()
 		d := openGlobalSortCompactTestDB(t, dir)
 		defer func() { _ = d.Close() }()
@@ -358,11 +385,8 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 			if err := d.Checkpoint(); err != nil {
 				return err
 			}
-			if err := d.VacuumIndexOnline(context.Background()); err != nil {
-				return err
-			}
 			pinsDuringPrepare = registry.ActivePins()
-			return nil
+			return d.VacuumIndexOnline(context.Background())
 		})
 		defer restoreHook()
 
@@ -371,7 +395,11 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 			GlobalSortMerge:      true,
 			TargetMergedPartRows: 64,
 		})
-		if !errors.Is(err, ErrConcurrentMutation) || !errors.Is(err, errColumnAssetRewritePublishPreflightFailed) {
+		if runtime.GOOS == "windows" {
+			if !errors.Is(err, backenddb.ErrVacuumUnsupported) {
+				t.Fatalf("ColumnStoreCompact error=%v; want ErrVacuumUnsupported from the relocation hook", err)
+			}
+		} else if !errors.Is(err, ErrConcurrentMutation) || !errors.Is(err, errColumnAssetRewritePublishPreflightFailed) {
 			t.Fatalf("ColumnStoreCompact error=%v; want preflight ErrConcurrentMutation", err)
 		}
 		if ordinaryColumnStableAuthorityEnabled() && !sawStable {
@@ -381,17 +409,7 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 			t.Fatal("expected prepared .tca segment paths during GlobalSortMerge")
 		}
 
-		afterFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
-		var leaked []string
-		for path := range afterFiles {
-			if _, existed := beforeFiles[path]; !existed {
-				leaked = append(leaked, path)
-			}
-		}
-		sort.Strings(leaked)
-		if len(leaked) != 0 {
-			t.Fatalf("leaked %d unpublished durable compaction .tca segment(s) after preflight failure: %v", len(leaked), leaked)
-		}
+		requireGlobalSortAbortAssetState(t, d, col, beforeFiles)
 		if ordinaryColumnStableAuthorityEnabled() && registry.ActivePins() >= pinsDuringPrepare {
 			t.Fatalf("expected failed compaction pins released: after=%d duringPrepare=%d (baseline=%d)", registry.ActivePins(), pinsDuringPrepare, baselinePins)
 		}
@@ -430,17 +448,7 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 			t.Fatalf("ColumnStoreCompact error=%v; want context.Canceled", err)
 		}
 
-		afterFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
-		var leaked []string
-		for path := range afterFiles {
-			if _, existed := beforeFiles[path]; !existed {
-				leaked = append(leaked, path)
-			}
-		}
-		sort.Strings(leaked)
-		if len(leaked) != 0 {
-			t.Fatalf("leaked %d unpublished durable compaction .tca segment(s) after cancellation: %v", len(leaked), leaked)
-		}
+		requireGlobalSortAbortAssetState(t, d, col, beforeFiles)
 		if got := registry.ActivePins(); got != baselinePins {
 			t.Fatalf("stable pins after cancellation=%d want baseline %d", got, baselinePins)
 		}

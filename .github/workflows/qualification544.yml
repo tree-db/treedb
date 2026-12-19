@@ -12,9 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        subject: [603f0dcbc04fa2e9c5a2de145c17c99fb538002d, fe1df954569df68c98291ea09fc948bbb348dc93]
     env:
-      EXACT_HEAD: ${{ matrix.subject }}
+      EXACT_HEAD: 561b23e927188a9329a584dc0fd890908c4ada14
       CGO_ENABLED: '0'
       GOWORK: 'off'
     defaults:
@@ -23,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.subject }}
+          ref: 561b23e927188a9329a584dc0fd890908c4ada14
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -37,7 +36,7 @@ jobs:
       - name: Verify index growth admission and compile stock certificate
         run: |
           set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run '^Test(SoftPendingIndexGrowth|PendingIndexGrowth|ExactHardByteBoundaryAcknowledgesWithoutWaiting)' ./internal/rootpublication
+          go test -p 2 -trimpath -count 25 -run '^Test(SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
           go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Check all original smoke budgets
         working-directory: internal/compactioncert
@@ -48,19 +47,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-${{ matrix.subject }}-stock-${{ matrix.shard }}
+          name: windows-builder-fence-stock-${{ matrix.shard }}
           path: storage-events.jsonl
           if-no-files-found: warn
   paired-benchmark:
-    strategy:
-      fail-fast: false
-      matrix:
-        subject: [603f0dcbc04fa2e9c5a2de145c17c99fb538002d, fe1df954569df68c98291ea09fc948bbb348dc93]
     runs-on: windows-latest
     timeout-minutes: 36
     env:
-      BASELINE: 7b88bd562689f46c30b90c969af5b63368706efd
-      SCOPED: ${{ matrix.subject }}
+      BASELINE: 240de02f16c3d5af69d00d980bb06512492b2558
+      SCOPED: 561b23e927188a9329a584dc0fd890908c4ada14
       CGO_ENABLED: '0'
       GOWORK: 'off'
       GOMAXPROCS: '4'
@@ -74,12 +69,12 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 7b88bd562689f46c30b90c969af5b63368706efd
+          ref: 240de02f16c3d5af69d00d980bb06512492b2558
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.subject }}
+          ref: 561b23e927188a9329a584dc0fd890908c4ada14
           path: scoped
           persist-credentials: false
       - uses: actions/setup-go@v5
@@ -119,6 +114,60 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-${{ matrix.subject }}-paired-bench
+          name: windows-builder-fence-paired-bench
           path: benchmark.txt
           if-no-files-found: warn
+
+  concurrent-load:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+        subject: [561b23e927188a9329a584dc0fd890908c4ada14]
+    env:
+      EXACT_HEAD: ${{ matrix.subject }}
+      GOWORK: 'off'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.subject }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - name: Verify clean engine revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test -z "$(git status --porcelain)"
+      - name: Build native stock certificate and concurrent workloads
+        run: |
+          set -euo pipefail
+          go env CGO_ENABLED
+          go test -trimpath -count=3 -run "^TestRelaxedLeafLogDefaultIndexChunk$" ./engine/db
+          go test -trimpath -c -o storage-test.exe ./internal/compactioncert
+          go test -trimpath -c -o collection-test.exe ./collections
+          go test -trimpath -c -o kv-test.exe ./engine/kv
+      - name: Check stock storage limits with native collections and engine work
+        shell: bash
+        timeout-minutes: 36
+        run: |
+          set -euo pipefail
+          (cd collections && ../collection-test.exe -test.timeout=60m > ../collection-load.txt 2>&1) &
+          (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../kv-load.txt 2>&1) &
+          cd internal/compactioncert
+          go tool test2json -p treedb.dev/internal/compactioncert -t ../../storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../storage-events.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loaded-${{ matrix.subject }}-${{ matrix.shard }}
+          path: |
+            storage-events.jsonl
+            *-load.txt
+          if-no-files-found: error

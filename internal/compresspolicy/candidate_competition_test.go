@@ -564,12 +564,21 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 										}
 									}
 
-									// Invariant 2: dict legality parity with AllowsDict + ModeBlock + hot-leaf guard.
+									// Invariant 2: dict legality parity with AllowsDict + ModeBlock + hot-leaf guard + explicit Auto codec family.
 									if ts.stream == StreamValueVLog || ts.stream == StreamLeafVLog {
 										checks++
 										wantDict := AllowsDict(intent) &&
 											!(goal == GoalAuto && m.has && m.mode == ModeBlock) &&
 											!(ts.stream == StreamLeafVLog && isGen0Tier(ts.tier) && !allowLeafZSTD && goal != GoalStorageDense)
+										if wantDict && goal == GoalAuto && (!m.has || m.mode == ModeDefault || m.mode == ModeAuto) && c.has && isExplicitAutoBlockCodec(c.codec) {
+											family := c.codec
+											if hotValueMinLZDowngradeActive(intent) {
+												family = valuelog.BlockCodecMinLZ
+											} else if ts.stream == StreamLeafVLog && isGen0Tier(ts.tier) && !allowLeafZSTD && IsZSTDCodec(family) {
+												family = hotLeafFastCodec(intent.Override)
+											}
+											wantDict = candidateMatchesCodecFamily(family, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true})
+										}
 										gotDict := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 16, true) == CandidateExcludeNone
 										if gotDict != wantDict {
 											t.Fatalf("dict parity mismatch: intent=%+v stream=%s got=%v want=%v (AllowsDict=%v)",
@@ -584,7 +593,7 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 									if (ts.stream == StreamValueVLog || ts.stream == StreamLeafVLog) &&
 										isGen0Tier(ts.tier) &&
 										!(m.has && (m.mode == ModeBlock || m.mode == ModeDict)) &&
-										!(goal == GoalAuto && c.has && isExplicitAutoBlockCodec(c.codec) && !IsZSTDCodec(c.codec)) {
+										!(goal == GoalAuto && c.has && isExplicitAutoBlockCodec(c.codec)) {
 										for _, cc := range candCodecs {
 											if cc == valuelog.BlockCodecNone {
 												continue
@@ -1056,6 +1065,59 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 2 {
 				t.Fatalf("obj=%s: expected decode-only and train-only excluded and LZ4 winner, got %+v", obj, res)
 			}
+		}
+	})
+	t.Run("codex_alpha_r5_auto_codec_family_and_framed_raw_baseline", func(t *testing.T) {
+		// 1) GoalAuto + ModeAuto + HasBlockCodec=LZ4 restricts both dict and non-dict
+		//    candidates to the LZ4 family (out-of-family ZSTD / dict_zstd excluded).
+		lz4Auto := Intent{
+			Goal: GoalAuto,
+			Tier: TierColdCompact,
+			Override: ExplicitOverride{
+				HasMode:       true,
+				Mode:          ModeAuto,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecLZ4,
+			},
+		}
+		if reason := IsCandidateLegalForStream(lz4Auto, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 10000, true); reason != CandidateExcludePolicyDisallows {
+			t.Fatalf("expected ZSTD disallowed under GoalAuto+ModeAuto+LZ4, got %s", reason)
+		}
+		if reason := IsCandidateLegalForStream(lz4Auto, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 10000, true); reason != CandidateExcludePolicyDisallows {
+			t.Fatalf("expected dict_zstd disallowed under GoalAuto+ModeAuto+LZ4, got %s", reason)
+		}
+		if reason := IsCandidateLegalForStream(lz4Auto, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, 10000, true); reason != CandidateExcludeNone {
+			t.Fatalf("expected dict_lz4 allowed under GoalAuto+ModeAuto+LZ4, got %s", reason)
+		}
+		famRes, err := CompeteCandidates(lz4Auto, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 10000, StoredPayloadBytes: 2000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 1500, DictAvailable: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if famRes.Winner.Codec != valuelog.BlockCodecLZ4 || famRes.ExcludedCount != 2 {
+			t.Fatalf("expected out-of-family ZSTD/dict_zstd excluded and LZ4 winner, got %+v", famRes)
+		}
+
+		// 2) Framed raw baseline (1000B payload + 100B header = 1100B) vs compressed
+		//    (880B payload + 100B header = 980B) = 10.9% savings, passing 5% gate.
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact}
+		frameRes, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{MinCompressibilitySave: 0.05}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 1000, HeaderBytes: 100, StoredPayloadBytes: 1000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, HeaderBytes: 100, StoredPayloadBytes: 880, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frameRes.Winner.Codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("expected LZ4 (980B vs 1100B framed raw = 10.9%% save) to pass 5%% gate, got %+v", frameRes)
+		}
+		wantRatio := 980.0 / 1100.0
+		if math.Abs(frameRes.NetRatio-wantRatio) > 1e-6 {
+			t.Fatalf("NetRatio=%f want %f", frameRes.NetRatio, wantRatio)
 		}
 	})
 }

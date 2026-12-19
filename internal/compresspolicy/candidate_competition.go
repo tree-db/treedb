@@ -527,6 +527,19 @@ func isDictWireCodecLegal(codec valuelog.BlockCodec) bool {
 		codec == valuelog.BlockCodecLZ4
 }
 
+func candidateMatchesCodecFamily(pin valuelog.BlockCodec, id CandidateID) bool {
+	if id.IsDict {
+		if IsZSTDCodec(pin) {
+			return id.Codec == valuelog.BlockCodecNone || id.Codec == valuelog.BlockCodecZSTD
+		}
+		return id.Codec == pin
+	}
+	if IsZSTDCodec(pin) {
+		return IsZSTDCodec(id.Codec)
+	}
+	return id.Codec == pin
+}
+
 // IsCandidateLegalForStream filters candidate identity against stream class,
 // explicit intent, dictionary legality, and alignment before scoring.
 // Policy legality delegates to Resolve / AllowsDict so it cannot drift from
@@ -538,6 +551,24 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	dec := Resolve(intent, StreamObservation{})
 	if !dec.Enabled {
 		return CandidateExcludePolicyDisallows
+	}
+	// Explicit GoalAuto + ModeDefault/ModeAuto + concrete BlockCodec pin:
+	// restrict both dictionary and non-dictionary candidates to the configured
+	// codec family while preserving hot-tier downgrades.
+	explicitAutoPin := intent.Goal == GoalAuto &&
+		(!intent.Override.HasMode || intent.Override.Mode == ModeDefault || intent.Override.Mode == ModeAuto) &&
+		intent.Override.HasBlockCodec &&
+		isExplicitAutoBlockCodec(intent.Override.BlockCodec)
+	if explicitAutoPin {
+		family := intent.Override.BlockCodec
+		if hotValueMinLZDowngradeActive(intent) {
+			family = valuelog.BlockCodecMinLZ
+		} else if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && IsZSTDCodec(family) {
+			family = hotLeafFastCodec(intent.Override)
+		}
+		if !candidateMatchesCodecFamily(family, id) {
+			return CandidateExcludePolicyDisallows
+		}
 	}
 	if id.IsDict {
 		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
@@ -909,6 +940,32 @@ func CompeteCandidates(
 
 	baselineRaw := commonSampleRawBytes(intent, stream, effObj, effLim, cands)
 
+	// Use the best feasible framed raw candidate's NetStoredBytes as the savings
+	// and incompressibility baseline when available, falling back to RawBytes.
+	savingsBase := baselineRaw
+	hasRawFrame := false
+	for i := range cands {
+		obs := cands[i]
+		if !obs.ID.IsRaw() {
+			continue
+		}
+		if validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim) != CandidateExcludeNone {
+			continue
+		}
+		rawNet := obs.NetStoredBytes()
+		if rawNet > 0 && (!hasRawFrame || rawNet < savingsBase) {
+			hasRawFrame = true
+			savingsBase = rawNet
+		}
+	}
+	ratioOf := func(net, rawBytes int64) float64 {
+		base := savingsBase
+		if base <= 0 {
+			base = rawBytes
+		}
+		return float64(net) / float64(base)
+	}
+
 	// Pass 1: filter eligibility and find baseline throughput + incumbent.
 	var (
 		eligibleCount  int
@@ -930,7 +987,7 @@ func CompeteCandidates(
 		}
 		eligibleCount++
 		net := obs.NetStoredBytes()
-		ratio := float64(net) / float64(obs.RawBytes)
+		ratio := ratioOf(net, obs.RawBytes)
 		if !obs.ID.IsRaw() {
 			compEligible++
 			if obs.SampleCount > maxCompSamples {
@@ -1007,7 +1064,7 @@ func CompeteCandidates(
 	}
 	scoreOf := func(obs CandidateObservation) (score float64, net int64, ratio float64) {
 		net = obs.NetStoredBytes()
-		ratio = float64(net) / float64(obs.RawBytes)
+		ratio = ratioOf(net, obs.RawBytes)
 		if effObj == ObjectiveNetBytesCold {
 			if ratio <= 0 {
 				ratio = gen0MinCandidateRatio

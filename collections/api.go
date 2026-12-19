@@ -25012,9 +25012,15 @@ func cachedWriteDomainCatalogForState(domain *collectionWriteDomain, systemRoot,
 	if domain == nil || systemRoot == 0 {
 		return nil
 	}
-	domain.mu.RLock()
-	defer domain.mu.RUnlock()
-	return cachedWriteDomainCatalogForStateLocked(domain, systemRoot, commitSeq)
+	// Command-WAL publication may already hold the coordinator, while a
+	// foreground flush can hold domain.mu and need that coordinator. Read the
+	// immutable published cache; callers can reload from their pinned snapshot
+	// when the cache does not match the exact commit.
+	cached := domain.catalogCache.Load()
+	if cached == nil || cached.systemRoot != systemRoot || cached.commitSeq != commitSeq {
+		return nil
+	}
+	return cached.catalog
 }
 
 func cachedWriteDomainCatalogForStateLocked(domain *collectionWriteDomain, systemRoot, commitSeq uint64) *collectionCatalog {

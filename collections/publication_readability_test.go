@@ -297,6 +297,7 @@ func clearCatalogFaultTestCaches(col *Collection) {
 	col.catalog = nil
 	col.catalogCommitSeq = 0
 	col.catalogSystemRoot = 0
+	col.catalogCache.Store(nil)
 	col.catalogMu.Unlock()
 
 	if col.writeDomain == nil {
@@ -307,6 +308,7 @@ func clearCatalogFaultTestCaches(col *Collection) {
 	col.writeDomain.catalog = nil
 	col.writeDomain.baseCommitSeq = 0
 	col.writeDomain.baseSystemRoot = 0
+	col.writeDomain.publishCatalogCacheLocked()
 	col.writeDomain.mu.Unlock()
 }
 

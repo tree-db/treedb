@@ -22,6 +22,86 @@ import (
 	"treedb.dev/internal/workstats"
 )
 
+func TestCollectionCommandWALCatalogRefreshDoesNotWaitForWriteDomain(t *testing.T) {
+	dir := prepareCollectionCommandWALDir(t, CollectionMeta{Name: "users"}, collectionCommandWALSetupInsert{
+		ids:  [][]byte{[]byte("u1")},
+		docs: [][]byte{[]byte(`{"name":"Ada"}`)},
+	})
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	col, err := mgr.OpenCollection("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := col.writeDomain
+	cached := domain.catalogCache.Load()
+	if cached == nil || cached.catalog.rootID(collectionPrimaryRootName("users")) == 0 {
+		t.Fatal("missing published catalog with a primary root")
+	}
+	for _, name := range []string{"published_catalog", "stale_catalog"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "stale_catalog" {
+				// A raw write advances CommitSeq without replacing the SYSTEM root.
+				if err := d.Set([]byte("raw/unrelated"), []byte("value")); err != nil {
+					t.Fatal(err)
+				}
+				state := d.State()
+				if state.SystemRootPageID != cached.systemRoot || state.CommitSeq == cached.commitSeq {
+					t.Fatal("raw write did not make the published catalog stale")
+				}
+			}
+			reader := &Collection{db: d, name: "users", writeDomain: domain}
+			snap := d.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("missing snapshot")
+			}
+			defer func() { _ = snap.Close() }()
+
+			// A foreground flush can own domain.mu while waiting for the same
+			// coordinator. A publisher that already owns it must read the
+			// exact snapshot's catalog without waiting for domain.mu.
+			domain.mu.Lock()
+			entered := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- reader.withCommandWALPublishCoordinatorAdmission(nil, &collectionCommandWALAdmission{}, nil, func() error {
+					close(entered)
+					catalog, err := reader.catalogForSnapshot(snap)
+					if err != nil {
+						return err
+					}
+					if catalog == nil || catalog.rootID(collectionPrimaryRootName("users")) != cached.catalog.rootID(collectionPrimaryRootName("users")) {
+						return fmt.Errorf("wrong catalog for commit %d", snapshotCommitSeq(snap))
+					}
+					if (catalog == cached.catalog) != (name == "published_catalog") {
+						return fmt.Errorf("catalog cache hit disagrees with the snapshot commit %d", snapshotCommitSeq(snap))
+					}
+					return nil
+				})
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				domain.mu.Unlock()
+				_ = waitCollectionCommandWALErr(t, done, "publisher cleanup")
+				t.Fatal("publisher did not acquire command-WAL admission")
+			}
+			select {
+			case err := <-done:
+				domain.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				domain.mu.Unlock()
+				_ = waitCollectionCommandWALErr(t, done, "publisher cleanup")
+				t.Fatal("catalog refresh waited on the write domain under command-WAL admission")
+			}
+		})
+	}
+}
+
 func TestCollectionCommandWALCheckpointStaleOwnerDoesNotDeadlockDelete(t *testing.T) {
 	dir := prepareCollectionCommandWALDir(t, CollectionMeta{
 		Name: "users",

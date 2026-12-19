@@ -297,6 +297,7 @@ type DB struct {
 	durablePublishMu          sync.Mutex
 	rootPublication           *rootPublicationRuntimeV1
 	rootPublicationFixedDelay time.Duration
+	rootPublicationClock      rootpublication.Clock
 
 	// Protected by durablePublishMu.
 	ordinaryLeafManifestCache ordinaryLeafManifestCache
@@ -1603,6 +1604,8 @@ type Options struct {
 	// the adaptive production policy; non-zero values run the same coordinator
 	// and publisher path with a fixed timer delay.
 	rootPublicationFixedDelay time.Duration
+	// rootPublicationClock controls scheduler time in publication fixtures.
+	rootPublicationClock rootpublication.Clock
 	// DisableBackgroundPrune keeps pruning on the commit critical path (legacy
 	// behavior). When false (default), a bounded background pruner frees pages
 	// asynchronously to reduce commit latency under churn.
@@ -3483,6 +3486,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		resolvedProfile:                opts.ResolvedProfile,
 		deprecatedProfileAlias:         opts.DeprecatedProfileAlias,
 		rootPublicationFixedDelay:      opts.rootPublicationFixedDelay,
+		rootPublicationClock:           opts.rootPublicationClock,
 		commandWAL:                     opts.CommandWAL,
 		commandWALStatsScan:            opts.CommandWALStatsScan,
 		walMaxSegmentBytes:             opts.WALMaxSegmentBytes,

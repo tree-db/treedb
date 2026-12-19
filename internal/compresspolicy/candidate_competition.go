@@ -717,7 +717,7 @@ func validateCandidateObservationIntrinsic(
 		return reason
 	}
 	if !obs.ID.IsRaw() {
-		if (obj == ObjectiveThroughputHot || obj == ObjectiveBalanced) && obs.TotalCPUNs() <= 0 {
+		if (obj == ObjectiveThroughputHot || obj == ObjectiveBalanced) && obs.EncodeNs <= 0 {
 			return CandidateExcludeIncomparable
 		}
 		readAmp := obs.ReadAmpFactor
@@ -734,6 +734,15 @@ func validateCandidateObservationIntrinsic(
 			if float64(obs.DecodeNs)/float64(obs.RawBytes) > lim.MaxDecodeNsPerByte {
 				return CandidateExcludeDecodeCeiling
 			}
+		}
+	} else {
+		// Enforce measured read-amp / decode ceilings on raw observations too
+		// (keeping unmeasured raw costs allowed and preserving the emergency raw fallback).
+		if obs.ReadAmpFactor > 0 && obs.ReadAmpFactor > lim.MaxReadAmpFactor {
+			return CandidateExcludeReadAmpCeiling
+		}
+		if lim.MaxDecodeNsPerByte > 0 && obs.DecodeNs > 0 && float64(obs.DecodeNs)/float64(obs.RawBytes) > lim.MaxDecodeNsPerByte {
+			return CandidateExcludeDecodeCeiling
 		}
 	}
 	return CandidateExcludeNone

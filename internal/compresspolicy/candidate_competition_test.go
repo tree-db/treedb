@@ -1015,4 +1015,47 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			t.Fatalf("expected AdmitDictionary to reject negative DictStorageBytes, got %+v", adm)
 		}
 	})
+	t.Run("codex_alpha_r4_raw_ceilings_and_encode_ns_required", func(t *testing.T) {
+		hotIntent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		// 1a) Over-ceiling raw incumbent (ReadAmpFactor > MaxReadAmpFactor) loses to eligible LZ4.
+		raRes, err := CompeteCandidates(hotIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{MaxReadAmpFactor: 2.0}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, EncodeNs: 100, ReadAmpFactor: 4.0, IsIncumbent: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 500, DecodeNs: 200, ReadAmpFactor: 1.5, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raRes.Winner.Codec != valuelog.BlockCodecLZ4 || raRes.ExcludedCount != 1 {
+			t.Fatalf("expected over-read-amp raw incumbent excluded and LZ4 winner, got %+v", raRes)
+		}
+
+		// 1b) Over-ceiling raw incumbent (DecodeNs/RawBytes > MaxDecodeNsPerByte) loses to eligible LZ4.
+		dcRes, err := CompeteCandidates(hotIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{MaxDecodeNsPerByte: 0.2}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, EncodeNs: 100, DecodeNs: 5000, IsIncumbent: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 500, DecodeNs: 500, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dcRes.Winner.Codec != valuelog.BlockCodecLZ4 || dcRes.ExcludedCount != 1 {
+			t.Fatalf("expected over-decode-ceiling raw incumbent excluded and LZ4 winner, got %+v", dcRes)
+		}
+
+		// 2) Decode-only and train-only compressed candidates (EncodeNs == 0) must be excluded
+		//    under both ObjectiveThroughputHot and ObjectiveBalanced.
+		for _, obj := range []CompetitionObjective{ObjectiveThroughputHot, ObjectiveBalanced} {
+			res, err := CompeteCandidates(hotIntent, StreamValueVLog, obj, CompetitionLimits{}, 0, []CandidateObservation{
+				{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+				{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 3500, EncodeNs: 0, DecodeNs: 100, SampleCount: 4},
+				{ID: CandidateID{Codec: valuelog.BlockCodecSnappy}, RawBytes: 10000, StoredPayloadBytes: 3500, EncodeNs: 0, TrainProbeNs: 100, SampleCount: 4},
+				{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 1000, DecodeNs: 500, SampleCount: 4},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 2 {
+				t.Fatalf("obj=%s: expected decode-only and train-only excluded and LZ4 winner, got %+v", obj, res)
+			}
+		}
+	})
 }

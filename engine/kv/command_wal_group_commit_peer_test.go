@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -1348,91 +1349,96 @@ func TestPublicCommandWALGroupCommitBulkPeerMidWaitCrossingCapAnchored(t *testin
 	})
 
 	t.Run("RelaxedPeerCrossesMidWaitUsesWaitStartBulkDelay", func(t *testing.T) {
-		db := peerBulkTestOpenCOWDBProfile(t, ProfileCommandWALRelaxed)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		group.peerDelay = 40 * time.Millisecond
-		group.peerMaxDelay = 70 * time.Millisecond
-		group.bulkPeerMinBytes = 512
-		group.bulkPeerDelay = 120 * time.Millisecond
-		group.bulkPeerMaxDelay = 260 * time.Millisecond
-		group.mu.Unlock()
-
-		heldIntent := true
-		group.durableIntents.Add(1)
-		releaseHeld := func() {
-			if heldIntent {
-				heldIntent = false
-				group.releaseDurableIntent()
-			}
-		}
-		defer releaseHeld()
-
-		durableErr := make(chan error, 1)
-		relaxedErr := make(chan error, 1)
-
-		go func() {
-			durableErr <- db.SetSync([]byte("mid-relaxed-leader"), []byte("v0"))
-		}()
-		peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
-		waitStart := time.Now()
-
-		// A relaxed bulk batch joins mid-wait, crossing bulkPeerMinBytes without
-		// advancing pendingLastJoin. On the 40ms timer expiration, runLeader must
-		// extend to min(waitStart+120ms, waitStart+260ms) and flush near 120ms
-		// without extending to the 260ms cap.
-		peerSlidingTestWaitUntil(waitStart, 15*time.Millisecond)
-		go func() {
-			relaxedErr <- peerBulkTestWriteBatch(db, "mid-relaxed-bulk", 8, false)
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
-
-		peerSlidingTestWaitUntil(waitStart, 85*time.Millisecond)
-		if syncs := group.syncs.Load(); syncs != 0 {
-			t.Fatalf("leader did not extend to waitStart+bulkPeerDelay after relaxed bulk crossing: syncs=%d", syncs)
-		}
-		if !group.leaderWaitingPeer.Load() {
-			t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay after relaxed bulk crossing")
-		}
-		peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
-		waitElapsed := time.Since(waitStart)
-
-		for name, ch := range map[string]chan error{"durable": durableErr, "relaxed": relaxedErr} {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("%s writer failed: %v", name, err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("%s writer timed out", name)
-			}
-		}
-		releaseHeld()
-
-		if waitElapsed < 100*time.Millisecond {
-			t.Fatalf("relaxed bulk crossing exited peer wait in %v, expected wait until waitStart+120ms", waitElapsed)
-		}
-		if waitElapsed >= 240*time.Millisecond {
-			t.Fatalf("relaxed bulk crossing waited %v, expected flush near 120ms without stretching to 260ms cap", waitElapsed)
-		}
-		if got := group.groups.Load(); got != 1 {
-			t.Fatalf("groups=%d, want 1", got)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.participants.Load(); got != 2 {
-			t.Fatalf("participants=%d, want 2", got)
-		}
-		if got := group.commits.Load(); got != 1 {
-			t.Fatalf("commits=%d, want 1", got)
-		}
-		if got := group.triggerTimeout.Load(); got != 1 {
-			t.Fatalf("triggerTimeout=%d, want 1", got)
-		}
+		synctest.Test(t, testBulkPeerRelaxedMidWait)
 	})
+}
+
+// The timer policy is independent of the scheduler and WAL filesystem speed.
+func testBulkPeerRelaxedMidWait(t *testing.T) {
+	db := peerBulkTestOpenCOWDBProfile(t, ProfileCommandWALRelaxed)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	group.peerDelay = 40 * time.Millisecond
+	group.peerMaxDelay = 70 * time.Millisecond
+	group.bulkPeerMinBytes = 512
+	group.bulkPeerDelay = 120 * time.Millisecond
+	group.bulkPeerMaxDelay = 260 * time.Millisecond
+	group.mu.Unlock()
+
+	heldIntent := true
+	group.durableIntents.Add(1)
+	releaseHeld := func() {
+		if heldIntent {
+			heldIntent = false
+			group.releaseDurableIntent()
+		}
+	}
+	defer releaseHeld()
+
+	durableErr := make(chan error, 1)
+	relaxedErr := make(chan error, 1)
+
+	go func() {
+		durableErr <- db.SetSync([]byte("mid-relaxed-leader"), []byte("v0"))
+	}()
+	peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
+	waitStart := time.Now()
+
+	// A relaxed bulk batch joins mid-wait, crossing bulkPeerMinBytes without
+	// advancing pendingLastJoin. On the 40ms timer expiration, runLeader must
+	// extend to min(waitStart+120ms, waitStart+260ms) and flush near 120ms
+	// without extending to the 260ms cap.
+	peerSlidingTestWaitUntil(waitStart, 15*time.Millisecond)
+	go func() {
+		relaxedErr <- peerBulkTestWriteBatch(db, "mid-relaxed-bulk", 8, false)
+	}()
+	peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
+
+	peerSlidingTestWaitUntil(waitStart, 85*time.Millisecond)
+	if syncs := group.syncs.Load(); syncs != 0 {
+		t.Fatalf("leader did not extend to waitStart+bulkPeerDelay after relaxed bulk crossing: syncs=%d", syncs)
+	}
+	if !group.leaderWaitingPeer.Load() {
+		t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay after relaxed bulk crossing")
+	}
+	peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
+	waitElapsed := time.Since(waitStart)
+
+	for name, ch := range map[string]chan error{"durable": durableErr, "relaxed": relaxedErr} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s writer failed: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s writer timed out", name)
+		}
+	}
+	releaseHeld()
+
+	if waitElapsed < 100*time.Millisecond {
+		t.Fatalf("relaxed bulk crossing exited peer wait in %v, expected wait until waitStart+120ms", waitElapsed)
+	}
+	if waitElapsed >= 240*time.Millisecond {
+		t.Fatalf("relaxed bulk crossing waited %v, expected flush near 120ms without stretching to 260ms cap", waitElapsed)
+	}
+	if got := group.groups.Load(); got != 1 {
+		t.Fatalf("groups=%d, want 1", got)
+	}
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d, want 1", got)
+	}
+	if got := group.participants.Load(); got != 2 {
+		t.Fatalf("participants=%d, want 2", got)
+	}
+	if got := group.commits.Load(); got != 1 {
+		t.Fatalf("commits=%d, want 1", got)
+	}
+	if got := group.triggerTimeout.Load(); got != 1 {
+		t.Fatalf("triggerTimeout=%d, want 1", got)
+	}
 }
 
 func TestPublicCommandWALGroupCommitBulkPeerImmediateWake(t *testing.T) {
@@ -1714,6 +1720,10 @@ func TestPublicCommandWALGroupCommitBulkPeerImmediateWake(t *testing.T) {
 }
 
 func TestPublicCommandWALGroupCommitBulkPeerAdaptiveSlowCohortCoalesces(t *testing.T) {
+	synctest.Test(t, testBulkPeerAdaptiveSlowCohort)
+}
+
+func testBulkPeerAdaptiveSlowCohort(t *testing.T) {
 	db := peerSlidingTestOpenCOWDB(t)
 	defer func() { _ = db.Close() }()
 

@@ -3,6 +3,7 @@
 package rootpublication
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,4 +52,42 @@ func TestStableIdentityOverrideForTestingDoesNotFollowPathRebind(t *testing.T) {
 
 	release()
 	assertStableIdentityForFile(t, pinned, materializedIdentity)
+}
+
+func TestStableIdentityOverrideImageScanFailure(t *testing.T) {
+	dir := t.TempDir()
+	restored := filepath.Join(dir, "restored")
+	lane := filepath.Join(dir, "new-lane")
+	for _, path := range []string{restored, lane} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	displaced := nativeStableIdentityForPath(t, restored)
+	recycled := nativeStableIdentityForPath(t, lane)
+	release, err := InstallStableIdentityOverridesForTesting(dir, map[string]StableIdentity{restored: recycled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	file, err := os.Open(lane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	// Make the image unscannable while keeping the same valid file
+	// handle. Renaming avoids process-wide resource limits or permissions.
+	hidden := dir + "-hidden"
+	if err := os.Rename(dir, hidden); err != nil {
+		t.Fatal(err)
+	}
+	got, scanErr := StableIdentityFromFile(file)
+	if err := os.Rename(hidden, dir); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(scanErr, os.ErrNotExist) || got != (StableIdentity{}) {
+		t.Fatalf("unavailable image returned identity=%+v err=%v, want no identity and missing image", got, scanErr)
+	}
+	assertStableIdentityForFile(t, file, displaced)
 }

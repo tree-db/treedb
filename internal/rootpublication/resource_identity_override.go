@@ -23,25 +23,34 @@ type recycledIdentity struct {
 // original object may still be live outside it. Retained-parent handles can
 // have synthetic diagnostic names, so verify the open object itself. Once
 // bound, the mapping follows the handle even across renames and unlinks.
-func (r *recycledIdentity) matches(file *os.File) bool {
+func (r *recycledIdentity) matches(file *os.File) (bool, error) {
 	if r.bound.Load() {
-		return true
+		return true, nil
 	}
 	info, err := file.Stat()
 	if err != nil {
-		return false
+		return false, err
 	}
-	// Only a collision with a captured ID requires an image scan.
-	_ = filepath.WalkDir(r.imageDir, func(_ string, d os.DirEntry, err error) error {
-		if err == nil {
-			if candidate, err := d.Info(); err == nil && os.SameFile(info, candidate) {
-				r.bound.Store(true)
-				return filepath.SkipAll
-			}
+	// Only a complete scan can rule out membership. Returning the native
+	// ID on an inspection error would let one handle change identities.
+	err = filepath.WalkDir(r.imageDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		candidate, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if os.SameFile(info, candidate) {
+			r.bound.Store(true)
+			return filepath.SkipAll
 		}
 		return nil
 	})
-	return r.bound.Load()
+	if err != nil {
+		return false, err
+	}
+	return r.bound.Load(), nil
 }
 
 var stableIdentityOverrides struct {
@@ -58,24 +67,31 @@ func stableIdentityFromFile(file *os.File) (StableIdentity, error) {
 	if err != nil {
 		return StableIdentity{}, err
 	}
-	if identity, ok := testingStableIdentityOverride(native, file); ok {
-		return identity, nil
-	}
-	return native, nil
+	return testingStableIdentityOverride(native, file)
 }
 
-func testingStableIdentityOverride(native StableIdentity, file *os.File) (StableIdentity, bool) {
-	native.Generation = 0
+func testingStableIdentityOverride(native StableIdentity, file *os.File) (StableIdentity, error) {
 	stableIdentityOverrides.RLock()
 	defer stableIdentityOverrides.RUnlock()
 	if len(stableIdentityOverrides.byNative) == 0 {
-		return StableIdentity{}, false
+		return native, nil
 	}
-	entry, ok := stableIdentityOverrides.byNative[native]
-	if !ok || (entry.recycled != nil && !entry.recycled.matches(file)) {
-		return StableIdentity{}, false
+	key := native
+	key.Generation = 0
+	entry, ok := stableIdentityOverrides.byNative[key]
+	if !ok {
+		return native, nil
 	}
-	return entry.identity, true
+	if entry.recycled != nil {
+		match, err := entry.recycled.matches(file)
+		if err != nil {
+			return StableIdentity{}, fmt.Errorf("inspect recycled identity in test image: %w", err)
+		}
+		if !match {
+			return native, nil
+		}
+	}
+	return entry.identity, nil
 }
 
 // InstallStableIdentityOverridesForTesting installs a scoped physical-identity

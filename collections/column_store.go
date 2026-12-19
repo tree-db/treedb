@@ -190,6 +190,12 @@ const (
 	ColumnLocatorStrategyRoot      ColumnLocatorStrategy = "primary-id-row-root"
 )
 
+// ColumnStoreProfileSupport records the column-store profile policy stored in
+// catalog metadata. Foreground CreateCollection, OpenCollection, and writes
+// require DurabilityDurable with Command WAL (ProfileCommandWALDurable) for
+// all profiles; ColumnStoreProfileBenchmarkRelaxed is retained strictly for
+// non-foreground/internal benchmark policy checks (replay, plan tests, and
+// applyTypedColumnBenchmarkPolicyFromEnv).
 type ColumnStoreProfileSupport string
 
 const (
@@ -538,6 +544,22 @@ func columnStoreCacheIdentity(catalog *collectionCatalog, systemRoot, commitSeq 
 	return id, true
 }
 
+func validateColumnStoreProfileSupport(profileSupport ColumnStoreProfileSupport) error {
+	switch profileSupport {
+	case ColumnStoreProfileDurableOnly, ColumnStoreProfileBenchmarkRelaxed:
+		return nil
+	default:
+		return fmt.Errorf("collections: unsupported column profile support %q", profileSupport)
+	}
+}
+
+func columnStoreProfileAllowsForegroundDurability(profileSupport ColumnStoreProfileSupport, durabilityMode backenddb.DurabilityMode) bool {
+	if err := validateColumnStoreProfileSupport(profileSupport); err != nil {
+		return false
+	}
+	return durabilityMode == backenddb.DurabilityDurable
+}
+
 func validateColumnStoreProfileSupportForDB(db *backenddb.DB, cfg *ColumnStoreConfig, operation string) error {
 	if cfg == nil || !cfg.Enabled {
 		return nil
@@ -549,16 +571,18 @@ func validateColumnStoreProfileSupportForDB(db *backenddb.DB, cfg *ColumnStoreCo
 	if profileSupport == "" {
 		profileSupport = ColumnStoreProfileDurableOnly
 	}
-	switch db.DurabilityMode() {
-	case backenddb.DurabilityDurable:
+	if err := validateColumnStoreProfileSupport(profileSupport); err != nil {
+		return err
+	}
+	durabilityMode := db.DurabilityMode()
+	if columnStoreProfileAllowsForegroundDurability(profileSupport, durabilityMode) {
 		return nil
+	}
+	switch durabilityMode {
 	case backenddb.DurabilityWALOnRelaxed, backenddb.DurabilityWALOffRelaxed:
-		if profileSupport == ColumnStoreProfileBenchmarkRelaxed {
-			return nil
-		}
-		return fmt.Errorf("%w: collections: column_store profile support %q requires durable backend for %s (durability=%s)", backenddb.ErrNativeSemanticUnsupported, profileSupport, operation, columnStoreDurabilityModeName(db.DurabilityMode()))
+		return fmt.Errorf("%w: collections: column_store profile support %q requires durable backend for %s (durability=%s)", backenddb.ErrNativeSemanticUnsupported, profileSupport, operation, columnStoreDurabilityModeName(durabilityMode))
 	default:
-		return fmt.Errorf("collections: unsupported backend durability mode %s for column_store %s", columnStoreDurabilityModeName(db.DurabilityMode()), operation)
+		return fmt.Errorf("collections: unsupported backend durability mode %s for column_store %s", columnStoreDurabilityModeName(durabilityMode), operation)
 	}
 }
 
@@ -1123,10 +1147,8 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	if cfg.ManifestRoot.StoragePolicy != cfg.ControlRootStoragePolicy {
 		return fmt.Errorf("collections: column manifest root descriptor storage policy %q does not match control root storage policy %q", cfg.ManifestRoot.StoragePolicy, cfg.ControlRootStoragePolicy)
 	}
-	switch cfg.ProfileSupport {
-	case ColumnStoreProfileDurableOnly, ColumnStoreProfileBenchmarkRelaxed:
-	default:
-		return fmt.Errorf("collections: unsupported column profile support %q", cfg.ProfileSupport)
+	if err := validateColumnStoreProfileSupport(cfg.ProfileSupport); err != nil {
+		return err
 	}
 	if !compresspolicy.CompressionGoal(cfg.CompressionGoal).Valid() {
 		return fmt.Errorf("collections: unsupported typed-column compression goal %d", cfg.CompressionGoal)

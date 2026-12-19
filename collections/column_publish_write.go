@@ -109,7 +109,7 @@ func (c *Collection) requireColumnStoreCommandWAL(meta CollectionMeta, commandWA
 		return nil
 	}
 	durabilityMode := c.db.DurabilityMode()
-	if durabilityMode != backenddb.DurabilityDurable {
+	if !columnStoreProfileAllowsForegroundCommandWAL(profileSupport, durabilityMode) {
 		return fmt.Errorf("%w: column-store writes require durable DB durability mode with command WAL enabled; relaxed durability modes are unsupported for column-store writes (collection=%q durability=%s command_wal=%t profile=%s)",
 			backenddb.ErrCommandWALRejected,
 			meta.Name,
@@ -178,12 +178,7 @@ func requireColumnStoreWriteOperationSupportedWithSourceImportV2(meta Collection
 }
 
 func columnStoreProfileAllowsForegroundCommandWAL(profileSupport ColumnStoreProfileSupport, durabilityMode backenddb.DurabilityMode) bool {
-	switch profileSupport {
-	case ColumnStoreProfileDurableOnly, ColumnStoreProfileBenchmarkRelaxed:
-		return durabilityMode == backenddb.DurabilityDurable
-	default:
-		return false
-	}
+	return columnStoreProfileAllowsForegroundDurability(profileSupport, durabilityMode)
 }
 
 func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.OrderedRootDeltaPublishInput, input columnWritePublishInput) (uint64, []uint64, CollectionMeta, []string, error) {

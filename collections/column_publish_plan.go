@@ -931,12 +931,7 @@ func validateColumnPublishPlanConfig(collection string, cfg *ColumnStoreConfig) 
 	if cfg.ProfileSupport == "" {
 		return errors.New("collections: column publish plan requires normalized profile support")
 	}
-	switch cfg.ProfileSupport {
-	case ColumnStoreProfileDurableOnly, ColumnStoreProfileBenchmarkRelaxed:
-	default:
-		return fmt.Errorf("collections: unsupported column profile support %q", cfg.ProfileSupport)
-	}
-	return nil
+	return validateColumnStoreProfileSupport(cfg.ProfileSupport)
 }
 
 func validateColumnManifestRootDeltaForPlan(delta ColumnManifestRootDelta, currentRecords []columnManifestRecord, baseRootID uint64, cfg ColumnStoreConfig, identity ColumnManifestIdentity) error {

@@ -1036,8 +1036,8 @@ func TestColumnStoreProfileSupportMatrix(t *testing.T) {
 		{name: "durable default", durability: backenddb.DurabilityDurable},
 		{name: "wal on relaxed default rejected", durability: backenddb.DurabilityWALOnRelaxed, wantCreate: "durable-only", wantOpen: "durable-only"},
 		{name: "wal off relaxed default rejected", durability: backenddb.DurabilityWALOffRelaxed, wantCreate: "durable-only", wantOpen: "durable-only"},
-		{name: "wal on relaxed benchmark allowed", durability: backenddb.DurabilityWALOnRelaxed, profile: ColumnStoreProfileBenchmarkRelaxed},
-		{name: "wal off relaxed benchmark allowed", durability: backenddb.DurabilityWALOffRelaxed, profile: ColumnStoreProfileBenchmarkRelaxed},
+		{name: "wal on relaxed benchmark rejected", durability: backenddb.DurabilityWALOnRelaxed, profile: ColumnStoreProfileBenchmarkRelaxed, wantCreate: "benchmark-relaxed", wantOpen: "benchmark-relaxed"},
+		{name: "wal off relaxed benchmark rejected", durability: backenddb.DurabilityWALOffRelaxed, profile: ColumnStoreProfileBenchmarkRelaxed, wantCreate: "benchmark-relaxed", wantOpen: "benchmark-relaxed"},
 	}
 	for _, tt := range tests {
 		wantProfile := tt.profile
@@ -1057,8 +1057,8 @@ func TestColumnStoreProfileSupportMatrix(t *testing.T) {
 				Options: CollectionOptions{ColumnStore: cfg},
 			})
 			if tt.wantCreate != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantCreate) {
-					t.Fatalf("CreateCollection err=%v want %q", err, tt.wantCreate)
+				if err == nil || !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) || !strings.Contains(err.Error(), tt.wantCreate) {
+					t.Fatalf("CreateCollection err=%v want ErrNativeSemanticUnsupported containing %q", err, tt.wantCreate)
 				}
 				return
 			}
@@ -1067,8 +1067,8 @@ func TestColumnStoreProfileSupportMatrix(t *testing.T) {
 			}
 			col, err := NewCollectionManager(d).OpenCollection("events")
 			if tt.wantOpen != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantOpen) {
-					t.Fatalf("OpenCollection err=%v want %q", err, tt.wantOpen)
+				if err == nil || !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) || !strings.Contains(err.Error(), tt.wantOpen) {
+					t.Fatalf("OpenCollection err=%v want ErrNativeSemanticUnsupported containing %q", err, tt.wantOpen)
 				}
 				return
 			}
@@ -1103,8 +1103,8 @@ func TestColumnStoreProfileSupportMatrix(t *testing.T) {
 			defer func() { _ = openDB.Close() }()
 			col, err := NewCollectionManager(openDB).OpenCollection("events")
 			if tt.wantOpen != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantOpen) {
-					t.Fatalf("OpenCollection err=%v want %q", err, tt.wantOpen)
+				if err == nil || !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) || !strings.Contains(err.Error(), tt.wantOpen) {
+					t.Fatalf("OpenCollection err=%v want ErrNativeSemanticUnsupported containing %q", err, tt.wantOpen)
 				}
 				return
 			}

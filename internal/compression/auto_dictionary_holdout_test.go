@@ -375,3 +375,529 @@ func TestAutoDictionaryHoldout(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoDictionaryHoldout_SharedBoundedHoldoutHeterogeneousCorpus(t *testing.T) {
+	// Build a heterogeneous corpus whose raw size (>256 KiB) exceeds
+	// maxChooseKEvalBytes (128 KiB): structured records matching dict A
+	// interleaved with records matching dict B. Verify ChooseKForDictOptions
+	// with PreboundedEval and maybeAcceptProfile compare incumbent and
+	// candidate over the exact same bounded records, including differing K.
+	records := make([][]byte, 0, 256)
+	aSet := makeSharedVocabRecords(11, 128, "alpha_hetero")
+	bSet := makeSharedVocabRecords(22, 128, "bravo_hetero")
+	for i := 0; i < 128; i++ {
+		// Pad each record to ~1 KiB so 256 records > 256 KiB (> 128 KiB budget).
+		pad := bytes.Repeat([]byte("x"), 900)
+		records = append(records, append(append([]byte(nil), aSet[i]...), pad...))
+		records = append(records, append(append([]byte(nil), bSet[i]...), pad...))
+	}
+
+	ks := resolveCandidateK([]int{1, 2, 4, 8})
+	sharedEval, sharedRaw := chooseKEvalSamples(records, ks)
+	var fullRaw int64
+	for _, r := range records {
+		fullRaw += int64(len(r))
+	}
+	if fullRaw <= maxChooseKEvalBytes {
+		t.Fatalf("fixture too small: fullRaw=%d <= maxChooseKEvalBytes=%d", fullRaw, maxChooseKEvalBytes)
+	}
+	if sharedRaw >= fullRaw {
+		t.Fatalf("expected bounded holdout < full corpus: sharedRaw=%d fullRaw=%d", sharedRaw, fullRaw)
+	}
+
+	// Build two dictionaries from disjoint subsets of the corpus.
+	histA := buildStridedHistory(aSet[:64], 8<<10)
+	dictA, err := buildAndValidateDict(1, aSet[:64], histA, zstd.SpeedFastest, nil, nil)
+	if err != nil {
+		t.Fatalf("buildAndValidateDict(A): %v", err)
+	}
+	histB := buildStridedHistory(bSet[:64], 8<<10)
+	dictB, err := buildAndValidateDict(2, bSet[:64], histB, zstd.SpeedFastest, nil, nil)
+	if err != nil {
+		t.Fatalf("buildAndValidateDict(B): %v", err)
+	}
+
+	// Compare with PreboundedEval on sharedEval: repeated calls must stay
+	// identical to the same bounded holdout.
+	profB := ChooseKForDictOptions(dictB, sharedEval, ChooseKOptions{
+		CandidateK:         []int{1, 2, 4},
+		EncodeNsPerRawByte: 1.0,
+		DecodeNsPerRawByte: 1.0,
+		PreboundedEval:     true,
+	})
+	if profB == nil {
+		t.Fatal("ChooseKForDictOptions(dictB) returned nil")
+	}
+	candUsed := (len(sharedEval) / profB.K) * profB.K
+	var wantCandRaw int64
+	for _, r := range sharedEval[:candUsed] {
+		wantCandRaw += int64(len(r))
+	}
+	if profB.HoldoutRawBytes != wantCandRaw {
+		t.Fatalf("candidate HoldoutRawBytes=%d != sharedEval[:%d] raw=%d", profB.HoldoutRawBytes, candUsed, wantCandRaw)
+	}
+
+	// Exercise differing K values where len(sharedEval) is not divisible by oldK
+	// and also where lcm(candK, oldK) > len(sharedEval) (partial-group fallback).
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:          32 << 10,
+		DictBytes:           8 << 10,
+		MinRecords:          8,
+		MaxRecordBytes:      4 << 10,
+		SampleStride:        1,
+		ExpectedUsefulBytes: 1 << 20,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatal("NewTrainer returned nil")
+	}
+	defer tr.Close()
+
+	// Seed an incumbent with K=15 over a subset whose length forces trailing
+	// partial-group alignment when compared with candK=4.
+	subEval := sharedEval
+	if len(subEval) > 20 {
+		subEval = subEval[:20]
+	}
+	incStored, incRaw, _, ok := evalDictOnHoldoutExact(dictA, 15, subEval, nil, 1.0, nil, nil)
+	if !ok || incRaw <= 0 {
+		t.Fatal("evalDictOnHoldoutExact failed")
+	}
+	var sumSub int64
+	for _, r := range subEval {
+		sumSub += int64(len(r))
+	}
+	if incRaw != sumSub {
+		t.Fatalf("evalDictOnHoldoutExact raw=%d != sum=%d", incRaw, sumSub)
+	}
+	if incStored <= 0 {
+		t.Fatalf("expected positive incStored, got %d", incStored)
+	}
+
+	// Seed identical incumbent and verify maybeAcceptProfile rejects a
+	// non-improving candidate over the exact same bounded records.
+	profA := ChooseKForDictOptions(dictA, sharedEval, ChooseKOptions{
+		CandidateK:         []int{1, 2, 4, 8},
+		EncodeNsPerRawByte: 1.0,
+		DecodeNsPerRawByte: 1.0,
+		PreboundedEval:     true,
+	})
+	if profA == nil {
+		t.Fatal("ChooseKForDictOptions(dictA) returned nil")
+	}
+	profA.HoldoutExpectedUsefulBytes = 1 << 20
+	profA.HoldoutAmortizedDictBytes = ceilMulDivInt64(int64(len(dictA)), profA.HoldoutRawBytes, 1<<20)
+	profA.HoldoutMinSavingsRatio = 0.01
+	profA.K = 8
+	tr.AcceptProfile(profA)
+
+	sameCand := *profA
+	sameCand.K = 4
+	tr.maybeAcceptProfile(&sameCand, sharedEval)
+	if tr.Stats().ProfileRejectReason != "not_better" {
+		t.Fatalf("expected not_better reject for equivalent dict with differing K, got %q", tr.Stats().ProfileRejectReason)
+	}
+}
+
+func TestAutoDictionaryHoldout_SetAdmitProfilePreservesIncumbent(t *testing.T) {
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:          32 << 10,
+		DictBytes:           8 << 10,
+		MinRecords:          8,
+		MaxRecordBytes:      4 << 10,
+		SampleStride:        1,
+		ExpectedUsefulBytes: 1 << 20,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatal("NewTrainer returned nil")
+	}
+	defer func() {
+		tr.Close()
+		tr.Wait()
+	}()
+
+	onAcceptCalls := 0
+	tr.SetOnAccept(func(_ *ActiveProfile) {
+		onAcceptCalls++
+	})
+	tr.SetAdmitProfile(func(p *ActiveProfile) bool {
+		return p.DictHash != 0x2222
+	})
+
+	incumbent := &ActiveProfile{
+		DictHash:   0x1111,
+		DictBytes:  64,
+		Dict:       bytes.Repeat([]byte("a"), 64),
+		K:          4,
+		TotalRatio: 0.40,
+		Timestamp:  time.Now(),
+	}
+	tr.AcceptProfile(incumbent)
+	if onAcceptCalls != 1 {
+		t.Fatalf("expected initial accept callback, got %d", onAcceptCalls)
+	}
+
+	rejected := &ActiveProfile{
+		DictHash:   0x2222,
+		DictBytes:  64,
+		Dict:       bytes.Repeat([]byte("b"), 64),
+		K:          16,
+		TotalRatio: 0.20, // better ratio, but rejected by policy hook
+		Timestamp:  time.Now(),
+	}
+	tr.maybeAcceptProfile(rejected, nil)
+
+	cur, ok := tr.ActiveProfile()
+	if !ok || cur == nil || cur.DictHash != incumbent.DictHash || cur.K != incumbent.K {
+		t.Fatalf("expected policy rejection to preserve incumbent (hash=%x k=%d), got %+v",
+			incumbent.DictHash, incumbent.K, cur)
+	}
+	if onAcceptCalls != 1 {
+		t.Fatalf("expected policy rejection not to invoke onAccept, got %d calls", onAcceptCalls)
+	}
+	if got := tr.Stats().ProfileRejectReason; got != "policy_rejected" {
+		t.Fatalf("expected ProfileRejectReason=policy_rejected, got %q", got)
+	}
+}
+
+func TestAutoDictionaryHoldout_MaxCopiedSampleBudgetReachable(t *testing.T) {
+	waitFor := func(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal(msg)
+	}
+
+	t.Run("oversized_bootstrap_target_and_non_divisible_records", func(t *testing.T) {
+		// 1000-byte records do not evenly divide 16 KiB (16 * 1000 = 16000 < 16384),
+		// and configured TrainBytes (32 KiB) exceeds MaxCopiedSampleBytes (16 KiB).
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:           32 << 10,
+			DictBytes:            8 << 10,
+			MinRecords:           32,
+			MaxRecordBytes:       4 << 10,
+			MaxCopiedSampleBytes: 16 << 10,
+			SampleStride:         1,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+
+		rec := bytes.Repeat([]byte(`{"k":"v"},`), 100) // 1000 bytes
+		for i := 0; i < 40; i++ {
+			tr.Collect(rec)
+		}
+		waitFor(t, 5*time.Second, func() bool {
+			return tr.Stats().TrainCount >= 1
+		}, "expected bootstrap training to launch despite TrainBytes > MaxCopiedSampleBytes and non-divisible records")
+	})
+
+	t.Run("oversized_steady_state_target", func(t *testing.T) {
+		// Steady-state TrainBytes (16 MiB) exceeds MaxCopiedSampleBytes (64 KiB)
+		// and 1500-byte records do not evenly divide 64 KiB.
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:           16 << 20,
+			DictBytes:            8 << 10,
+			MinRecords:           64,
+			MaxRecordBytes:       4 << 10,
+			MaxCopiedSampleBytes: 64 << 10,
+			SampleStride:         1,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+
+		// Seed an active profile so appendSample uses steady-state targetBytes.
+		tr.AcceptProfile(&ActiveProfile{
+			DictHash:  99,
+			DictBytes: 64,
+			Dict:      bytes.Repeat([]byte("d"), 64),
+			K:         4,
+			Timestamp: time.Now(),
+		})
+		tr.ForceCollecting()
+
+		rec := bytes.Repeat([]byte("steady_state_val_"), 88) // 1496 bytes
+		for i := 0; i < 80; i++ {
+			tr.Collect(rec)
+		}
+		waitFor(t, 5*time.Second, func() bool {
+			return tr.Stats().TrainCount >= 1
+		}, "expected steady-state training to launch despite TrainBytes > MaxCopiedSampleBytes")
+	})
+
+	t.Run("first_record_over_cap_dropped", func(t *testing.T) {
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:           32 << 10,
+			DictBytes:            8 << 10,
+			MinRecords:           8,
+			MaxRecordBytes:       64 << 10,
+			MaxCopiedSampleBytes: 16 << 10,
+			SampleStride:         1,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+
+		oversized := bytes.Repeat([]byte("Z"), 20<<10) // > 16 KiB cap
+		for i := 0; i < 5; i++ {
+			tr.Collect(oversized)
+		}
+		waitFor(t, 2*time.Second, func() bool {
+			return tr.Stats().Dropped >= 5
+		}, "expected oversized first records to be dropped")
+		if got := tr.Stats().TrainCount; got != 0 {
+			t.Fatalf("expected TrainCount=0 when all records exceed cap, got %d", got)
+		}
+		tr.mu.Lock()
+		sb := tr.sampleBytes
+		sr := tr.sampleRecords
+		tr.mu.Unlock()
+		if sb != 0 || sr != 0 {
+			t.Fatalf("expected buffer to remain empty after oversized records, got bytes=%d records=%d", sb, sr)
+		}
+	})
+
+	t.Run("insufficient_full_buffer_resets_and_recovers", func(t *testing.T) {
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:           32 << 10,
+			DictBytes:            8 << 10,
+			MinRecords:           16,
+			MaxRecordBytes:       16 << 10,
+			MaxCopiedSampleBytes: 16 << 10,
+			SampleStride:         1,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+
+		// Two 8 KiB records fill the 16 KiB budget with only 2 records (< 8).
+		// A third 8 KiB record triggers a reset rather than a permanent wedge.
+		big := bytes.Repeat([]byte("B"), 8<<10)
+		tr.Collect(big)
+		tr.Collect(big)
+		tr.Collect(big)
+
+		// Subsequent small records must be able to form a trainable cohort.
+		small := bytes.Repeat([]byte(`{"a":"b","c":"d"}`), 60) // ~1 KiB
+		for i := 0; i < 20; i++ {
+			tr.Collect(small)
+		}
+		waitFor(t, 5*time.Second, func() bool {
+			return tr.Stats().TrainCount >= 1
+		}, "expected trainer to reset insufficient full buffer and train on subsequent records")
+	})
+}
+
+func TestAutoDictionaryHoldout_BootstrapResumesAfterConsecutiveLosses(t *testing.T) {
+	waitFor := func(t *testing.T, timeout time.Duration, fn func() bool, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal(msg)
+	}
+
+	makeNoise := func(count, size int) [][]byte {
+		out := make([][]byte, count)
+		for i := range out {
+			buf := make([]byte, size)
+			_, _ = rand.Read(buf)
+			out[i] = buf
+		}
+		return out
+	}
+
+	t.Run("resumes_after_cooldown", func(t *testing.T) {
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:          16 << 10,
+			DictBytes:           8 << 10,
+			MinRecords:          16,
+			MaxRecordBytes:      4 << 10,
+			SampleStride:        1,
+			ExpectedUsefulBytes: 16 << 20,
+			LossCooldown:        60 * time.Millisecond,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+		tr.SetAutotuneCandidates([]int{1, 2, 4}, []int{8 << 10}, []int{8 << 10})
+
+		for round := 0; round < DefaultTrainMaxConsecutiveLosses; round++ {
+			if round > 0 {
+				time.Sleep(80 * time.Millisecond)
+			}
+			wantRejects := uint64(round + 1)
+			for _, rec := range makeNoise(24, 1024) {
+				tr.Collect(rec)
+			}
+			waitFor(t, 5*time.Second, func() bool {
+				return tr.Stats().ProfileRejects >= wantRejects
+			}, fmt.Sprintf("expected reject %d", wantRejects))
+			if round+1 < DefaultTrainMaxConsecutiveLosses {
+				waitFor(t, 2*time.Second, func() bool { return tr.ShouldCollect() }, "expected collecting before next round")
+			}
+		}
+		waitFor(t, 2*time.Second, func() bool {
+			return !tr.ShouldCollect() && !tr.Stats().Training
+		}, "expected collecting to pause after 4 consecutive losses")
+
+		// Wait for cooldown to elapse, then feed a stable workload purely via Collect.
+		time.Sleep(90 * time.Millisecond)
+		stable := makeSharedVocabRecords(777, 128, "resume_cd")
+		for _, rec := range stable {
+			tr.Collect(rec)
+		}
+		waitFor(t, 5*time.Second, func() bool {
+			p, ok := tr.ActiveProfile()
+			return ok && p != nil
+		}, "expected bootstrap training to resume via Collect after cooldown and accept stable dict")
+	})
+
+	t.Run("resumes_after_workload_growth", func(t *testing.T) {
+		tr := NewTrainer(TrainConfig{
+			TrainBytes:          16 << 10,
+			DictBytes:           8 << 10,
+			MinRecords:          16,
+			MaxRecordBytes:      4 << 10,
+			SampleStride:        1,
+			ExpectedUsefulBytes: 16 << 20,
+			LossCooldown:        10 * time.Minute,
+		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+		if tr == nil {
+			t.Fatal("NewTrainer returned nil")
+		}
+		defer func() {
+			tr.Close()
+			tr.Wait()
+		}()
+		tr.SetAutotuneCandidates([]int{1, 2, 4}, []int{8 << 10}, []int{8 << 10})
+
+		// Drive 4 consecutive losses purely through Collect. In rounds 2..4,
+		// feed enough distinct random bytes (while collecting) to exceed
+		// allowRetrain's 4x growth gate (at least +128 KiB) even while
+		// LossCooldown is 10 minutes.
+		for round := 0; round < DefaultTrainMaxConsecutiveLosses; round++ {
+			wantRejects := uint64(round + 1)
+			if round > 0 {
+				// Feed distinct random bytes in small bursts until this round rejects.
+				deadline := time.Now().Add(5 * time.Second)
+				for tr.Stats().ProfileRejects < wantRejects {
+					if time.Now().After(deadline) {
+						t.Fatalf("timed out waiting for reject %d (got %d)", wantRejects, tr.Stats().ProfileRejects)
+					}
+					if tr.ShouldCollect() {
+						for _, rec := range makeNoise(24, 1024) {
+							tr.Collect(rec)
+						}
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			} else {
+				for _, rec := range makeNoise(24, 1024) {
+					tr.Collect(rec)
+				}
+				waitFor(t, 5*time.Second, func() bool {
+					return tr.Stats().ProfileRejects >= wantRejects
+				}, fmt.Sprintf("expected reject %d", wantRejects))
+			}
+			if round+1 < DefaultTrainMaxConsecutiveLosses {
+				waitFor(t, 2*time.Second, func() bool { return tr.ShouldCollect() }, "expected collecting before next round")
+			}
+		}
+		waitFor(t, 2*time.Second, func() bool {
+			return !tr.ShouldCollect() && !tr.Stats().Training
+		}, "expected collecting to pause after 4 consecutive losses")
+
+		// Feed a large volume (>4x rejected bytes) of stable compressible records
+		// purely via Collect without touching trainer internals.
+		stable := makeSharedVocabRecords(888, 256, "resume_grow")
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, rec := range stable {
+				tr.Collect(rec)
+			}
+			if p, ok := tr.ActiveProfile(); ok && p != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("expected bootstrap training to resume via Collect after workload growth and accept stable dict (stats=%+v)", tr.Stats())
+	})
+}
+
+func TestAutoDictionaryHoldout_ComparableNoDictDecodeCost(t *testing.T) {
+	samples := makeSharedVocabRecords(303, 128, "decode_cmp")
+	hist := buildStridedHistory(samples[:64], 8<<10)
+	dict, err := buildAndValidateDict(1, samples[:64], hist, zstd.SpeedFastest, nil, nil)
+	if err != nil {
+		t.Fatalf("buildAndValidateDict: %v", err)
+	}
+
+	t.Run("default_zero_override_measures_nonzero_decode", func(t *testing.T) {
+		p := ChooseKForDictOptions(dict, samples[64:], ChooseKOptions{
+			CandidateK: []int{1, 2, 4},
+		})
+		if p == nil {
+			t.Fatal("ChooseKForDictOptions returned nil")
+		}
+		if p.HoldoutBestNoDictCodec == "" || p.HoldoutBestNoDictCodec == "raw" {
+			t.Fatalf("expected compressed no-dict baseline, got %q", p.HoldoutBestNoDictCodec)
+		}
+		if p.HoldoutBestNoDictDecodeNs <= 0 {
+			t.Fatalf("expected nonzero HoldoutBestNoDictDecodeNs with default DecodeNsPerRawByte=0, got %d (codec=%s)",
+				p.HoldoutBestNoDictDecodeNs, p.HoldoutBestNoDictCodec)
+		}
+		if p.DecodeNsEstimate <= 0 {
+			t.Fatalf("expected nonzero DecodeNsEstimate, got %d", p.DecodeNsEstimate)
+		}
+	})
+
+	t.Run("explicit_override_applies_k_amplification", func(t *testing.T) {
+		const decNsPerByte = 2.0
+		p := ChooseKForDictOptions(dict, samples[64:], ChooseKOptions{
+			CandidateK:         []int{4},
+			EncodeNsPerRawByte: 1.0,
+			DecodeNsPerRawByte: decNsPerByte,
+		})
+		if p == nil {
+			t.Fatal("ChooseKForDictOptions returned nil")
+		}
+		if p.HoldoutBestNoDictCodec == "raw" {
+			t.Fatalf("expected compressed no-dict baseline, got raw")
+		}
+		want := int64(decNsPerByte * float64(p.K) * float64(p.HoldoutRawBytes))
+		if p.HoldoutBestNoDictDecodeNs != want {
+			t.Fatalf("HoldoutBestNoDictDecodeNs=%d != K-amplified %d (k=%d raw=%d)",
+				p.HoldoutBestNoDictDecodeNs, want, p.K, p.HoldoutRawBytes)
+		}
+	})
+}

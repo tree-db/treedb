@@ -496,7 +496,7 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		_ = db.Close()
 		t.Fatalf("Stats: nil")
 	}
-	if stats["treedb.cache.vlog_auto.frames.dict"] == "0" {
+	if stats["treedb.cache.vlog_auto.frames.dict"] == "0" && stats["treedb.cache.vlog_auto.frames.dict_lz4"] == "0" {
 		_ = db.Close()
 		t.Fatalf("expected dict frames, got stats=%v", stats)
 	}

@@ -1092,6 +1092,18 @@ func (db *DB) ensureValueLogDictTrainer() {
 		if tr == nil {
 			return nil
 		}
+		tr.SetAdmitProfile(func(profile *compression.ActiveProfile) bool {
+			// Enforce publication policy before committing the profile into
+			// active trainer state so a policy-rejected candidate never
+			// replaces a usable incumbent.
+			if profile == nil || len(profile.Dict) == 0 {
+				return false
+			}
+			if profile.HoldoutRawBytes > 0 && profile.HoldoutBestNoDictBytes > 0 {
+				return db.admitTrainedValueLogDictProfile(class, profile)
+			}
+			return profile.PayloadRatio < 1.0-db.valueLogDictMinSavingsRatioForClass(class)
+		})
 		tr.SetOnAccept(func(_ *compression.ActiveProfile) {
 			// Stage or publish accepted profiles immediately so active flushes
 			// and checkpoints piggyback them with zero extra fsyncs, and short
@@ -1361,7 +1373,6 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	if !ok || profile == nil || len(profile.Dict) == 0 {
 		return
 	}
-	db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
 	ioNsPerStoredByte := 0.0
 	if db.valueLogAutotuneOptions.Mode != valuelog.AutotuneOff {
 		ioNsPerStoredByte = db.valueLogAutotuneMetrics.snapshot().IoNsPerStoredByte
@@ -1376,6 +1387,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	}
 	prevHash := db.valueLogDictLastAppliedDictHashByClass[class].Load()
 	if prevHash == profile.DictHash {
+		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
 		// Dict bytes unchanged; allow updating K for the current dict.
 		if profileK <= 1 {
 			return
@@ -1438,6 +1450,9 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	if db.valueLogDictStagedHashByClass[class].Load() == profile.DictHash {
 		return
 	}
+	if db.valueLogDictLastRejectedDictHashByClass[class].Load() == profile.DictHash {
+		return
+	}
 	minSavings := db.valueLogDictMinSavingsRatio()
 	if profile.HoldoutRawBytes > 0 && profile.HoldoutBestNoDictBytes > 0 {
 		// Locks held: valueLogDictApplyMu only (valueLogDictTrainerMu released).
@@ -1445,18 +1460,15 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// compresspolicy scorer, charging amortized retained dictionary storage
 		// and comparing against the strongest legal non-dict block codec.
 		if !db.admitTrainedValueLogDictProfile(class, profile) {
-			db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
-			if class == vlogDictClassSingleValue {
-				db.valueLogDictLastAppliedDictHash.Store(profile.DictHash)
-			}
+			// Track rejected hashes separately so subsequent kicks do not
+			// treat this unpublished candidate as the applied dictionary or
+			// mutate the incumbent's K.
+			db.valueLogDictLastRejectedDictHashByClass[class].Store(profile.DictHash)
 			return
 		}
 	} else if profile.PayloadRatio >= 1.0-minSavings {
 		// Do not publish no-op dictionaries (common for incompressible payloads).
-		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
-		if class == vlogDictClassSingleValue {
-			db.valueLogDictLastAppliedDictHash.Store(profile.DictHash)
-		}
+		db.valueLogDictLastRejectedDictHashByClass[class].Store(profile.DictHash)
 		return
 	}
 	if !db.valueLogAutotuneShouldSwitch(candidate, ioNsPerStoredByte) {
@@ -1505,6 +1517,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			db.dictCurrentOps.Store(0)
 		}
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
+		db.valueLogDictLastRejectedDictHashByClass[class].Store(0)
 		db.valueLogDictLastAppliedDictIDByClass[class].Store(dictID)
 		db.valueLogDictCurrentKByClass[class].Store(uint32(profileK))
 		if class == vlogDictClassSingleValue {
@@ -1512,6 +1525,7 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			db.valueLogDictLastAppliedDictID.Store(dictID)
 			db.valueLogDictCurrentK.Store(uint32(profileK))
 		}
+		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
 		db.valueLogDictLastPublishUnixNano.Store(time.Now().UnixNano())
 
 		// Reset shared ratio tracking only when the publish updates the global current.

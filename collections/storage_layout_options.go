@@ -33,8 +33,11 @@ const (
 
 // ProjectedColumnSidecarsConfig declares projected typed column parts and
 // aggregate metadata sidecars maintained alongside a row-primary collection.
-// Like ColumnStore, foreground CreateCollection, OpenCollection, and writes
-// require DurabilityDurable with Command WAL (ProfileCommandWALDurable).
+// Like ColumnStore, legacy CreateCollection and OpenCollection reject relaxed
+// durability modes (permitting DurabilityDurable without Command WAL for
+// read-only, metadata, manifest, and replay setup), native CreateCollection
+// and OpenCollection require ProfileCommandWALDurable, and foreground writes
+// require CommandWALEnabled().
 type ProjectedColumnSidecarsConfig struct {
 	Columns           []ColumnStoreColumn       `json:"columns,omitempty"`
 	SortKey           []ColumnSortKey           `json:"sort_key,omitempty"`

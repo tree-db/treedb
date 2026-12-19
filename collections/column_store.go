@@ -191,10 +191,15 @@ const (
 )
 
 // ColumnStoreProfileSupport records the column-store profile policy stored in
-// catalog metadata. Foreground CreateCollection, OpenCollection, and writes
-// require DurabilityDurable with Command WAL (ProfileCommandWALDurable) for
-// all profiles; ColumnStoreProfileBenchmarkRelaxed is retained strictly for
-// non-foreground/internal benchmark policy checks (replay, plan tests, and
+// catalog metadata. Legacy CreateCollection and OpenCollection reject relaxed
+// durability modes (DurabilityWALOnRelaxed, DurabilityWALOffRelaxed) for all
+// profiles while permitting DurabilityDurable without Command WAL for
+// read-only, metadata, manifest, and replay setup. Native CreateCollection and
+// OpenCollection require ProfileCommandWALDurable (durable Command WAL).
+// Foreground writes require CommandWALEnabled() (failing closed via
+// requireColumnStoreCommandWAL / ErrCommandWALRejected).
+// ColumnStoreProfileBenchmarkRelaxed is retained strictly for non-foreground
+// and internal benchmark policy checks (replay, plan tests, and
 // applyTypedColumnBenchmarkPolicyFromEnv).
 type ColumnStoreProfileSupport string
 

@@ -72,6 +72,9 @@ type Options struct {
 	Dir             string
 	RemoteSegments  []RemoteSegment
 	VerifyChecksums bool
+	// RequireLatestRoot forbids falling back to an earlier checkpoint when
+	// the latest decoded meta refers to a bad record or missing dependencies. Use for published snapshots.
+	RequireLatestRoot bool
 }
 
 // DB is a minimal read-only TreeDB handle.
@@ -160,7 +163,7 @@ func Open(opts Options) (*DB, error) {
 		}
 	}
 
-	root, err := selectRoot(p, vs)
+	root, err := selectRoot(p, vs, opts.RequireLatestRoot)
 	if err != nil {
 		return cleanup(err)
 	}
@@ -332,13 +335,14 @@ func resolveIndexPath(dir string) (idxPath, baseDir string, err error) {
 	return "", "", fmt.Errorf("readonly: %q is a directory, not index.db", rootIdx)
 }
 
-func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
+func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot, error) {
 	pageCount := p.PageCount()
 	if pageCount < 2 {
 		return selectedRoot{}, fmt.Errorf("%w: index has %d pages", ErrNoValidMeta, pageCount)
 	}
 
 	var (
+		latest       *page.DurableMetaV1
 		durableCands []selectedRoot
 		legacyCands  []selectedRoot
 		lastErr      error
@@ -359,6 +363,14 @@ func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
 		body := img[page.PageHeaderSize:]
 		meta, err := page.DecodeDurableMetaV1(body)
 		if err == nil {
+			// A published snapshot selects by meta sequence *before* any
+			// fallible record lookup. Never substitute an older checkpoint.
+			if requireLatest {
+				if latest == nil || meta.CommitSeq > latest.CommitSeq {
+					latest = &meta
+				}
+				continue
+			}
 			rec, recErr := loadDurableRootRecordV1(p, meta, pageCount)
 			if recErr != nil {
 				lastErr = recErr
@@ -369,7 +381,7 @@ func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
 		}
 		if errors.Is(err, page.ErrDurableMetaLegacyFormat) {
 			legacy := page.DecodeMetaBodyCommandWALV1(body)
-			if legacy.UserRootPageID == 0 || (legacy.TotalPages != 0 && legacy.TotalPages > pageCount) {
+			if !requireLatest && (legacy.UserRootPageID == 0 || (legacy.TotalPages != 0 && legacy.TotalPages > pageCount)) {
 				continue
 			}
 			legacyCands = append(legacyCands, selectedRoot{
@@ -388,6 +400,16 @@ func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
 	}
 	sortCandidatesDesc(durableCands)
 	sortCandidatesDesc(legacyCands)
+	if requireLatest {
+		if latest != nil {
+			rec, err := loadDurableRootRecordV1(p, *latest, pageCount)
+			if err != nil {
+				return selectedRoot{}, fmt.Errorf("%w: %v", ErrNoValidMeta, err)
+			}
+			durableCands = append(durableCands, rec)
+		}
+		legacyCands = legacyCands[:min(1, len(legacyCands))]
+	}
 
 	for _, cand := range durableCands {
 		if err := validateRootClosure(p, vs, cand, pageCount); err == nil {

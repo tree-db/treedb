@@ -1134,6 +1134,15 @@ type ValueLogIntentProvenance struct {
 	// PreservePersisted prevents format.json compression fields from being
 	// overwritten when a transient caller or environment override is active.
 	PreservePersisted bool
+
+	// HasNonEnvFormat preserves the pre-env value-log compression settings for
+	// fresh format.json writes so transient TREEDB_VLOG_* environment overrides
+	// apply at runtime without becoming persisted store intent.
+	HasNonEnvFormat     bool
+	NonEnvCompression   ValueLogCompressionMode
+	NonEnvBlockCodec    ValueLogBlockCodec
+	NonEnvAutoPolicy    ValueLogAutoPolicy
+	NonEnvAllowLeafZSTD bool
 }
 
 // ValueLogBlockCodec selects the block codec used for block compression modes.

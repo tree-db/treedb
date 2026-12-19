@@ -546,6 +546,44 @@ func resolveCallerValueLogExplicitness(opts Options) (hasMode, hasCodec, hasPoli
 		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD != opts.ValueLogIntent.SeededAllowLeafZSTD
 }
 
+// recordNonEnvValueLogFormat captures pre-env value-log compression intent for
+// fresh format.json writes so temporary TREEDB_VLOG_* environment overrides
+// apply at runtime without becoming persisted store defaults.
+func recordNonEnvValueLogFormat(preEnv Options, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD bool) db.ValueLogIntentProvenance {
+	intent := preEnv.ValueLogIntent
+	intent.CallerMode = callerMode
+	intent.CallerCodec = callerCodec
+	intent.CallerPolicy = callerPolicy
+	intent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	if preEnv.ValueLog.CompressionGoal != CompressionGoalAuto {
+		_ = applyCompressionGoalOptions(&preEnv)
+	}
+	if !intent.HasSeeded {
+		intent.NonEnvCompression = preEnv.ValueLog.Compression
+		intent.NonEnvBlockCodec = preEnv.ValueLog.BlockCodec
+		intent.NonEnvAutoPolicy = preEnv.ValueLog.AutoPolicy
+	} else {
+		if callerMode || preEnv.ValueLog.Compression != intent.SeededCompression {
+			intent.NonEnvCompression = preEnv.ValueLog.Compression
+		} else {
+			intent.NonEnvCompression = ValueLogCompressionAuto
+		}
+		if callerCodec || preEnv.ValueLog.BlockCodec != intent.SeededBlockCodec {
+			intent.NonEnvBlockCodec = preEnv.ValueLog.BlockCodec
+		} else {
+			intent.NonEnvBlockCodec = ValueLogBlockAuto
+		}
+		if callerPolicy || preEnv.ValueLog.AutoPolicy != intent.SeededAutoPolicy {
+			intent.NonEnvAutoPolicy = preEnv.ValueLog.AutoPolicy
+		} else {
+			intent.NonEnvAutoPolicy = ValueLogAutoBalanced
+		}
+	}
+	intent.NonEnvAllowLeafZSTD = preEnv.ValueLog.AllowOuterLeafZSTD
+	intent.HasNonEnvFormat = true
+	return intent
+}
+
 func applyDurableProfile(opts *Options) {
 	opts.Durability = DurabilityDurable
 	opts.ValueLog.ReadIntegrity = IntegrityVerify

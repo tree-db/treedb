@@ -928,6 +928,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	preEnvOpts := opts
 	envMode, envCodec, envPolicy, envGoal := applyEnvMaintenanceOverridesReturningFlags(&opts)
 
 	dir, err := resolveOpenDir(opts.Dir)
@@ -941,10 +942,16 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	explicitCodec := envCodec || callerCodec
 	explicitPolicy := envPolicy || callerPolicy
 	explicitAllowLeafZSTD := callerAllowLeafZSTD
-	opts.ValueLogIntent.CallerMode = explicitMode
-	opts.ValueLogIntent.CallerCodec = explicitCodec
-	opts.ValueLogIntent.CallerPolicy = explicitPolicy
-	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if envMode || envCodec || envPolicy || envGoal {
+		// Keep environment overrides transient on fresh DB creation: record
+		// pre-env values for format.json while letting explicit* govern runtime.
+		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+	} else {
+		opts.ValueLogIntent.CallerMode = callerMode
+		opts.ValueLogIntent.CallerCodec = callerCodec
+		opts.ValueLogIntent.CallerPolicy = callerPolicy
+		opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	}
 
 	// Apply persisted index encoding knobs so tools and apps can open existing
 	// dirs without needing to re-specify format-affecting flags.

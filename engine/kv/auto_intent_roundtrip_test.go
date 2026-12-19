@@ -475,4 +475,117 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			t.Fatalf("expected persisted Off pin to remain uncompressed even with bogus env: stats=%+v rawLen=%d", stats, len(val))
 		}
 	})
+
+	t.Run("fresh_create_env_override_stays_transient", func(t *testing.T) {
+		val := bytes.Repeat([]byte("fresh-create-env-transient-payload-"), 64)
+
+		t.Run("open_profile_env_compression_off", func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(envVlogCompression, "off")
+			opts := OptionsFor(ProfileNoWALFast, dir)
+			opts.ValueLog.PointerThreshold = 64
+			opts.ValueLog.ForcePointers = true
+			d, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			for i := 0; i < 16; i++ {
+				if err := d.Set([]byte(fmt.Sprintf("f%02d", i)), val); err != nil {
+					_ = d.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := d.Checkpoint(); err != nil {
+				_ = d.Close()
+				t.Fatal(err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Persisted intent must be non-env "auto", not "off".
+			cfg := mustLoadFormatConfigKV(t, dir)
+			if cfg.ValueLogCompression != "auto" || cfg.ValueLogBlockCodec != "auto" {
+				t.Fatalf("fresh create with %s=off persisted (comp=%q codec=%q), want (auto, auto)",
+					envVlogCompression, cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+			}
+
+			// Clear env and verify (a) runtime actually used "off" (rewriting compresses heavily)
+			// and (b) bare reopen keeps persisted "auto".
+			t.Setenv(envVlogCompression, "")
+			stats, err := ValueLogRewriteOffline(OptionsFor(ProfileNoWALFast, dir))
+			if err != nil {
+				t.Fatalf("ValueLogRewriteOffline: %v", err)
+			}
+			if stats.BytesBefore <= stats.BytesAfter*4 {
+				t.Fatalf("expected runtime %s=off on fresh create to write uncompressed segments before rewrite: stats=%+v",
+					envVlogCompression, stats)
+			}
+			d, err = Open(Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("bare reopen: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg = mustLoadFormatConfigKV(t, dir)
+			if cfg.ValueLogCompression != "auto" || cfg.ValueLogBlockCodec != "auto" {
+				t.Fatalf("reopen after clearing env got (comp=%q codec=%q), want (auto, auto)",
+					cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+			}
+		})
+
+		t.Run("open_bare_env_codec_and_goal_transient", func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(envVlogBlockCodec, "zstd")
+			t.Setenv(envCompressionGoal, "off")
+			d, err := Open(Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg := mustLoadFormatConfigKV(t, dir)
+			if cfg.ValueLogCompression != "auto" || cfg.ValueLogBlockCodec != "auto" {
+				t.Fatalf("fresh bare Open with env codec+goal persisted (comp=%q codec=%q), want (auto, auto)",
+					cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+			}
+		})
+
+		t.Run("open_backend_env_compression_off", func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(envVlogCompression, "off")
+			opts := OptionsFor(ProfileNoWALFast, dir)
+			backend, closeFn, err := OpenBackend(opts)
+			if err != nil {
+				t.Fatalf("OpenBackend: %v", err)
+			}
+			_ = backend
+			if err := closeFn(); err != nil {
+				t.Fatalf("OpenBackend close: %v", err)
+			}
+
+			cfg := mustLoadFormatConfigKV(t, dir)
+			if cfg.ValueLogCompression != "auto" || cfg.ValueLogBlockCodec != "auto" {
+				t.Fatalf("fresh OpenBackend with %s=off persisted (comp=%q codec=%q), want (auto, auto)",
+					envVlogCompression, cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+			}
+
+			t.Setenv(envVlogCompression, "")
+			backend, closeFn, err = OpenBackend(Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("OpenBackend bare reopen: %v", err)
+			}
+			_ = backend
+			if err := closeFn(); err != nil {
+				t.Fatalf("OpenBackend reopen close: %v", err)
+			}
+			cfg = mustLoadFormatConfigKV(t, dir)
+			if cfg.ValueLogCompression != "auto" || cfg.ValueLogBlockCodec != "auto" {
+				t.Fatalf("OpenBackend reopen after clearing env got (comp=%q codec=%q), want (auto, auto)",
+					cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+			}
+		})
+	})
 }

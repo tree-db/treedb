@@ -55,15 +55,22 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 	}
 
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	preEnvOpts := opts
 	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
 	explicitMode := envMode || callerMode
 	explicitCodec := envCodec || callerCodec
 	explicitPolicy := envPolicy || callerPolicy
 	explicitAllowLeafZSTD := callerAllowLeafZSTD
-	opts.ValueLogIntent.CallerMode = explicitMode
-	opts.ValueLogIntent.CallerCodec = explicitCodec
-	opts.ValueLogIntent.CallerPolicy = explicitPolicy
-	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if envMode || envCodec || envPolicy || envGoal {
+		// Keep environment overrides transient on fresh DB creation: record
+		// pre-env values for format.json while letting explicit* govern runtime.
+		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+	} else {
+		opts.ValueLogIntent.CallerMode = callerMode
+		opts.ValueLogIntent.CallerCodec = callerCodec
+		opts.ValueLogIntent.CallerPolicy = callerPolicy
+		opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	}
 
 	// Apply persisted storage/runtime knobs so direct maintenance opens agree
 	// with the on-disk format and compression policy used by the DB while

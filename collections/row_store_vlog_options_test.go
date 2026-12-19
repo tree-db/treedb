@@ -322,3 +322,75 @@ func TestRowStoreStorageOptions_FormatConfigReopenAndZSTDDiskReduction(t *testin
 		t.Fatalf("expected microblock-zstd (%d bytes) to be smaller than default-lz4 (%d bytes)", microZSTDBytes, lz4Bytes)
 	}
 }
+
+func TestRowStoreStorageOptions_ExplicitPresetPersistsOverProfileDefault(t *testing.T) {
+	t.Run("default_lz4_on_nowal_fast", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		if err := ConfigureRowStoreStorage(&opts, RowStoreCompressionDefaultLZ4, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage: %v", err)
+		}
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		assertPinned := func(stage string) {
+			t.Helper()
+			cfg, ok, err := backenddb.LoadFormatConfig(dir)
+			if err != nil || !ok {
+				t.Fatalf("%s LoadFormatConfig: ok=%v err=%v", stage, ok, err)
+			}
+			if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "lz4" || cfg.AllowOuterLeafZSTD {
+				t.Fatalf("%s format.json = (comp=%q codec=%q allowOuterLeafZSTD=%v), want (block, lz4, false)",
+					stage, cfg.ValueLogCompression, cfg.ValueLogBlockCodec, cfg.AllowOuterLeafZSTD)
+			}
+		}
+		assertPinned("initial")
+
+		// Bare reopen and profile-seeded reopen must preserve the explicit pin.
+		for _, tc := range []struct {
+			stage string
+			opts  treedb.Options
+		}{
+			{stage: "bare_reopen", opts: treedb.Options{Dir: dir}},
+			{stage: "profile_reopen", opts: treedb.OptionsFor(treedb.ProfileNoWALFast, dir)},
+		} {
+			d, err = treedb.Open(tc.opts)
+			if err != nil {
+				t.Fatalf("%s Open: %v", tc.stage, err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("%s Close: %v", tc.stage, err)
+			}
+			assertPinned(tc.stage)
+		}
+	})
+
+	t.Run("outer_zstd_on_command_wal_durable", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		if err := ConfigureRowStoreStorage(&opts, RowStoreCompressionOuterLeafZSTD, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage: %v", err)
+		}
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		cfg, ok, err := backenddb.LoadFormatConfig(dir)
+		if err != nil || !ok {
+			t.Fatalf("LoadFormatConfig: ok=%v err=%v", ok, err)
+		}
+		if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "zstd" || !cfg.AllowOuterLeafZSTD {
+			t.Fatalf("format.json = (comp=%q codec=%q allowOuterLeafZSTD=%v), want (block, zstd, true)",
+				cfg.ValueLogCompression, cfg.ValueLogBlockCodec, cfg.AllowOuterLeafZSTD)
+		}
+	})
+}

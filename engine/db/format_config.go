@@ -113,6 +113,16 @@ func normalizeFormatConfigMode(raw string) string {
 }
 
 func formatConfigFromOptions(opts Options) FormatConfig {
+	vlogMode := formatOptionCompressionMode(opts)
+	vlogCodec := formatOptionBlockCodec(opts)
+	vlogPolicy := formatOptionAutoPolicy(opts)
+	allowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	if opts.ValueLogIntent.HasNonEnvFormat {
+		vlogMode = opts.ValueLogIntent.NonEnvCompression
+		vlogCodec = opts.ValueLogIntent.NonEnvBlockCodec
+		vlogPolicy = opts.ValueLogIntent.NonEnvAutoPolicy
+		allowOuterLeafZSTD = opts.ValueLogIntent.NonEnvAllowLeafZSTD
+	}
 	cfg := FormatConfig{
 		Version:           formatConfigVersion,
 		DurabilityProfile: opts.ResolvedProfile,
@@ -125,10 +135,10 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		IndexInternalBaseDelta:    opts.IndexInternalBaseDelta,
 		IndexAdaptiveLeafEncoding: opts.IndexAdaptiveLeafEncoding,
 
-		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(formatOptionCompressionMode(opts))),
-		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(formatOptionBlockCodec(opts))),
-		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(formatOptionAutoPolicy(opts))),
-		AllowOuterLeafZSTD:  opts.ValueLog.AllowOuterLeafZSTD,
+		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(vlogMode)),
+		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(vlogCodec)),
+		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(vlogPolicy)),
+		AllowOuterLeafZSTD:  allowOuterLeafZSTD,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
 	// child IDs, so keep base-delta disabled for outer-leaf-in-vlog roots until

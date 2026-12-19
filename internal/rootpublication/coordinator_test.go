@@ -1008,7 +1008,7 @@ func TestPendingIndexGrowthAccountsForBothRecoveryRoots(t *testing.T) {
 	}
 }
 
-func TestPendingIndexGrowthHoldsNewBuildersUntilSeal(t *testing.T) {
+func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	published := make(chan *PreparedRootCandidate, 2)
@@ -1056,9 +1056,15 @@ func TestPendingIndexGrowthHoldsNewBuildersUntilSeal(t *testing.T) {
 		return receipt
 	}
 
-	enqueue(1, 224)
+	enqueue(1, 228)
 	waitForCall(t, published)
-	overLimit := enqueue(2, 246)
+	firstSuccessor := enqueue(2, 241)
+	if _, _, hard := firstSuccessor.AdmissionSnapshot(); !hard {
+		t.Fatal("expected hard acknowledgement for the total pending growth")
+	}
+	// The captured prefix accounts for most of the growth. Let another
+	// builder start while the still-uncaptured tail is below its allowance.
+	overLimit := enqueue(3, 246)
 	if _, _, hard := overLimit.AdmissionSnapshot(); !hard {
 		t.Fatal("expected hard admission for the in-flight growth")
 	}

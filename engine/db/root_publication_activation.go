@@ -378,7 +378,7 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 	if runtime.GOOS == "windows" && idx.primary == nil && db.indexOuterLeavesInValueLog &&
 		db.commandWAL && db.durability == DurabilityWALOnRelaxed {
 		softPendingPageGrowth = 16
-		maxPendingPageGrowth = 48
+		maxPendingPageGrowth = 64
 	}
 	runtime := &rootPublicationRuntimeV1{
 		db: db, idx: idx, lineage: rootPublicationLineageIDV1(db, idx, durable),

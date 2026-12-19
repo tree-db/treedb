@@ -1241,116 +1241,122 @@ func TestPublicCommandWALGroupCommitBulkPeerCoalescingAndImmediateDrain(t *testi
 
 func TestPublicCommandWALGroupCommitBulkPeerMidWaitCrossingCapAnchored(t *testing.T) {
 	t.Run("DurablePeerCrossesMidWait", func(t *testing.T) {
-		db := peerSlidingTestOpenCOWDB(t)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		group.peerDelay = 50 * time.Millisecond
-		group.peerMaxDelay = 90 * time.Millisecond
-		group.bulkPeerMinBytes = 512
-		group.bulkPeerDelay = 120 * time.Millisecond
-		group.bulkPeerMaxDelay = 210 * time.Millisecond
-		group.mu.Unlock()
-
-		heldIntent := true
-		group.durableIntents.Add(1)
-		releaseHeld := func() {
-			if heldIntent {
-				heldIntent = false
-				group.releaseDurableIntent()
-			}
-		}
-		defer releaseHeld()
-
-		const totalWriters = 4
-		errCh := make([]chan error, totalWriters)
-		for i := range errCh {
-			errCh[i] = make(chan error, 1)
-		}
-
-		// Writer 0 starts BELOW bulkPeerMinBytes (64B < 512B), entering the small
-		// 50ms/90ms peer wait window anchored at waitStart.
-		go func() {
-			errCh[0] <- db.SetSync([]byte("mid-small-0"), []byte("v0"))
-		}()
-		peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
-		waitStart := time.Now()
-
-		// Writer 1 joins at 20ms with 512B, pushing pendingBytes >= 512B mid-wait.
-		// When the 50ms timer fires, runLeader promotes to bulk limits (120ms/210ms)
-		// with capDeadline strictly anchored to waitStart+210ms (NOT now+210ms).
-		peerSlidingTestWaitUntil(waitStart, 20*time.Millisecond)
-		go func() {
-			errCh[1] <- peerBulkTestWriteBatch(db, "mid-bulk-1", 8, true)
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
-
-		// At 105ms (strictly past the 90ms small peerMaxDelay, before ~140ms slid
-		// bulk target), the leader must still be waiting on the promoted bulk window.
-		peerSlidingTestWaitUntil(waitStart, 105*time.Millisecond)
-		if syncs := group.syncs.Load(); syncs != 0 {
-			t.Fatalf("leader did not promote to bulk window after mid-wait crossing: syncs=%d", syncs)
-		}
-		if !group.leaderWaitingPeer.Load() {
-			t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay after mid-wait crossing")
-		}
-
-		// Writers 2 and 3 arrive at 115ms and 165ms, attempting to push the quiet
-		// window to 235ms and 285ms; capDeadline anchored to waitStart+210ms must
-		// terminate the wait near 210ms without drifting.
-		peerSlidingTestWaitUntil(waitStart, 115*time.Millisecond)
-		go func() {
-			errCh[2] <- db.SetSync([]byte("mid-small-2"), []byte("v2"))
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 3, 2*time.Second)
-
-		peerSlidingTestWaitUntil(waitStart, 165*time.Millisecond)
-		go func() {
-			errCh[3] <- db.SetSync([]byte("mid-small-3"), []byte("v3"))
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 4, 2*time.Second)
-		peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
-		waitElapsed := time.Since(waitStart)
-
-		for i, ch := range errCh {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("mid-wait writer %d failed: %v", i, err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("mid-wait writer %d timed out", i)
-			}
-		}
-		releaseHeld()
-
-		if waitElapsed < 185*time.Millisecond {
-			t.Fatalf("mid-wait crossing exited peer wait in %v, expected anchored bulk cap near 210ms", waitElapsed)
-		}
-		if waitElapsed >= 350*time.Millisecond {
-			t.Fatalf("mid-wait crossing waited %v, capDeadline drifted past waitStart+210ms", waitElapsed)
-		}
-		if got := group.groups.Load(); got != 1 {
-			t.Fatalf("groups=%d, want 1", got)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.participants.Load(); got != totalWriters {
-			t.Fatalf("participants=%d, want %d", got, totalWriters)
-		}
-		if got := group.triggerTimeout.Load(); got != 1 {
-			t.Fatalf("triggerTimeout=%d, want 1", got)
-		}
-		if group.leaderWaitingPeer.Load() {
-			t.Fatal("leaderWaitingPeer remained true after mid-wait crossing commit")
-		}
+		synctest.Test(t, testBulkPeerDurableMidWait)
 	})
 
 	t.Run("RelaxedPeerCrossesMidWaitUsesWaitStartBulkDelay", func(t *testing.T) {
 		synctest.Test(t, testBulkPeerRelaxedMidWait)
 	})
+}
+
+// Drive the real durable writers on the same virtual clock as the relaxed
+// case. A filesystem stall must not consume the 30ms left for writer 1.
+func testBulkPeerDurableMidWait(t *testing.T) {
+	db := peerSlidingTestOpenCOWDB(t)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	group.peerDelay = 50 * time.Millisecond
+	group.peerMaxDelay = 90 * time.Millisecond
+	group.bulkPeerMinBytes = 512
+	group.bulkPeerDelay = 120 * time.Millisecond
+	group.bulkPeerMaxDelay = 210 * time.Millisecond
+	group.mu.Unlock()
+
+	heldIntent := true
+	group.durableIntents.Add(1)
+	releaseHeld := func() {
+		if heldIntent {
+			heldIntent = false
+			group.releaseDurableIntent()
+		}
+	}
+	defer releaseHeld()
+
+	const totalWriters = 4
+	errCh := make([]chan error, totalWriters)
+	for i := range errCh {
+		errCh[i] = make(chan error, 1)
+	}
+
+	// Writer 0 starts BELOW bulkPeerMinBytes (64B < 512B), entering the small
+	// 50ms/90ms peer wait window anchored at waitStart.
+	go func() {
+		errCh[0] <- db.SetSync([]byte("mid-small-0"), []byte("v0"))
+	}()
+	peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
+	waitStart := time.Now()
+
+	// Writer 1 joins at 20ms with 512B, pushing pendingBytes >= 512B mid-wait.
+	// When the 50ms timer fires, runLeader promotes to bulk limits (120ms/210ms)
+	// with capDeadline strictly anchored to waitStart+210ms (NOT now+210ms).
+	peerSlidingTestWaitUntil(waitStart, 20*time.Millisecond)
+	go func() {
+		errCh[1] <- peerBulkTestWriteBatch(db, "mid-bulk-1", 8, true)
+	}()
+	peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
+
+	// At 105ms (strictly past the 90ms small peerMaxDelay, before ~140ms slid
+	// bulk target), the leader must still be waiting on the promoted bulk window.
+	peerSlidingTestWaitUntil(waitStart, 105*time.Millisecond)
+	if syncs := group.syncs.Load(); syncs != 0 {
+		t.Fatalf("leader did not promote to bulk window after mid-wait crossing: syncs=%d", syncs)
+	}
+	if !group.leaderWaitingPeer.Load() {
+		t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay after mid-wait crossing")
+	}
+
+	// Writers 2 and 3 arrive at 115ms and 165ms, attempting to push the quiet
+	// window to 235ms and 285ms; capDeadline anchored to waitStart+210ms must
+	// terminate the wait near 210ms without drifting.
+	peerSlidingTestWaitUntil(waitStart, 115*time.Millisecond)
+	go func() {
+		errCh[2] <- db.SetSync([]byte("mid-small-2"), []byte("v2"))
+	}()
+	peerSlidingTestWaitPendingCount(t, group, 3, 2*time.Second)
+
+	peerSlidingTestWaitUntil(waitStart, 165*time.Millisecond)
+	go func() {
+		errCh[3] <- db.SetSync([]byte("mid-small-3"), []byte("v3"))
+	}()
+	peerSlidingTestWaitPendingCount(t, group, 4, 2*time.Second)
+	peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
+	waitElapsed := time.Since(waitStart)
+
+	for i, ch := range errCh {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("mid-wait writer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("mid-wait writer %d timed out", i)
+		}
+	}
+	releaseHeld()
+
+	if waitElapsed < 185*time.Millisecond {
+		t.Fatalf("mid-wait crossing exited peer wait in %v, expected anchored bulk cap near 210ms", waitElapsed)
+	}
+	if waitElapsed >= 350*time.Millisecond {
+		t.Fatalf("mid-wait crossing waited %v, capDeadline drifted past waitStart+210ms", waitElapsed)
+	}
+	if got := group.groups.Load(); got != 1 {
+		t.Fatalf("groups=%d, want 1", got)
+	}
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d, want 1", got)
+	}
+	if got := group.participants.Load(); got != totalWriters {
+		t.Fatalf("participants=%d, want %d", got, totalWriters)
+	}
+	if got := group.triggerTimeout.Load(); got != 1 {
+		t.Fatalf("triggerTimeout=%d, want 1", got)
+	}
+	if group.leaderWaitingPeer.Load() {
+		t.Fatal("leaderWaitingPeer remained true after mid-wait crossing commit")
+	}
 }
 
 // The timer policy is independent of the scheduler and WAL filesystem speed.

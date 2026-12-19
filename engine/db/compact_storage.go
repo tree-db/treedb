@@ -977,6 +977,24 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 
+	// A no-WAL checkpoint can leave the same alternate durable root in place.
+	// Settle GC debt found on entry when this pass hasn't created fresh rewrite
+	// debt. Advance the fallback through the ordinary durable publisher so GC
+	// still revalidates both recovery slots and honors independent snapshot pins.
+	if opts.Mode != CompactStorageQuick && db.durability == DurabilityWALOffRelaxed &&
+		owner == nil && !db.nativeSemanticActive.Load() && initialValueLogGCEligible > 0 &&
+		stats.ValueLogRewrite.RecordsCopied == 0 && db.compactStorageDurableSlotsDiverged() {
+		if err := db.runCompactStoragePhase(ctx, &stats, "converge-value-log-gc-fallback", func() error {
+			err := db.refreshDurableRootFallback()
+			if compactStorageFallbackRefreshNonConvergence(err) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			return stats, err
+		}
+	}
+
 	skipValueLogGC := initialValueLogGCEligible == 0 && stats.ValueLogRewrite.RecordsCopied == 0 && len(stats.ValueLogRewrite.SourceFileIDsUnreferenced) == 0 && initialStateUnchanged()
 	if skipValueLogGC {
 		if err := db.runCompactStoragePhase(ctx, &stats, "value-log-gc", func() error { return nil }); err != nil {

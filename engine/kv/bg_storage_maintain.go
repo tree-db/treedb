@@ -142,6 +142,9 @@ type bgStorageMaintainWorker struct {
 	backoffStartFgBytes  uint64
 
 	collectionPlanRetried bool
+	leafRetryArmed        bool
+	leafRetryCommitSeq    uint64
+	leafRetryQuietSince   time.Time
 
 	// Injectable test seams (guarded by stateMu; nil/zero uses production defaults).
 	nowFn                   func() time.Time
@@ -481,8 +484,25 @@ func (w *bgStorageMaintainWorker) clearBacklogRetryLocked() {
 	}
 }
 
+// A stalled leaf pass can be overtaken by many small publications without
+// reaching the byte threshold for resetting backoff. Observe a newer stable
+// root on ordinary worker ticks before allowing one fresh assessment. There
+// is no extra timer, I/O or maintenance while commits keep arriving.
+func (w *bgStorageMaintainWorker) leafRetryReadyLocked(now time.Time, seq uint64) bool {
+	if !w.leafRetryArmed {
+		return false
+	}
+	if seq != w.leafRetryCommitSeq {
+		w.leafRetryCommitSeq = seq
+		w.leafRetryQuietSince = now
+		return false
+	}
+	return !w.leafRetryQuietSince.IsZero() && now.Sub(w.leafRetryQuietSince) >= defaultBgCompactWriteQuietWindow
+}
+
 func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, beforeFgBytes, afterFgBytes uint64) {
 	w.collectionPlanRetried = false
+	w.leafRetryArmed = false
 	// If >= 64 MiB of foreground writes arrived concurrently during this pass,
 	// preserve beforeFgBytes as the baseline so the burst is not swallowed.
 	if afterFgBytes >= beforeFgBytes && afterFgBytes-beforeFgBytes >= defaultBgCompactBackoffResetWriteBytes {
@@ -710,6 +730,12 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				w.noProgressStreak = 0
 				w.backoffUntil = time.Time{}
 				w.noProgressStreakAtomic.Store(0)
+				w.backoffUntilUnix.Store(0)
+			} else if w.leafRetryReadyLocked(now, beforeCommitSeq) {
+				// Consume the retry without crediting progress. A second
+				// stall must escalate the original exponential backoff.
+				w.leafRetryArmed = false
+				w.backoffUntil = time.Time{}
 				w.backoffUntilUnix.Store(0)
 			} else {
 				w.stateMu.Unlock()
@@ -1224,6 +1250,16 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			w.lastWriteKickFgBytes = afterFgBytes
 		} else {
 			w.recordAutonomousBackoffLocked(now, beforeFgBytes, afterFgBytes)
+			// Only a successful first stall with leaf work can earn a
+			// retry. Baseline after maintenance so its own publications
+			// cannot reawaken an unchanged, irreducible database.
+			remainingPacks, _ := actionableCoreLeafPackDebt(coreStats)
+			if w.noProgressStreak == 1 && coreRan && (assessment.actionableLeafGens > 0 ||
+				coreStats.RemainingDebt.LeafGCGenerations > 0 || remainingPacks > 0) {
+				w.leafRetryArmed = true
+				w.leafRetryCommitSeq = w.readCommitSeq(db)
+				w.leafRetryQuietSince = time.Time{}
+			}
 		}
 	} else {
 		w.lastWriteKickFgBytes = afterFgBytes

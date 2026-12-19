@@ -550,21 +550,49 @@ func compresspolicyIntentFromOptions(
 	allowOuterLeafZSTD bool,
 	disableGenerational bool,
 ) compresspolicy.Intent {
+	hasMode := compression != 0 && compression != ValueLogCompressionAuto
+	hasBlockCodec := configured != ValueLogBlockAuto
+	hasAutoPolicy := autoPolicy != ValueLogAutoBalanced
+	var blockCodec valuelog.BlockCodec
+	if hasBlockCodec {
+		blockCodec = valuelogBlockCodecFromDB(configured)
+	}
 	return compresspolicy.Intent{
 		Goal:       compresspolicy.CompressionGoal(goal),
 		Tier:       tier,
 		Durability: dbDurabilityToPolicy(durability),
 		Override: compresspolicy.ExplicitOverride{
-			HasMode:             true,
+			HasMode:             hasMode,
 			Mode:                dbCompressionModeToPolicy(compression),
-			HasBlockCodec:       true,
-			BlockCodec:          valuelogBlockCodecFromDB(configured),
-			HasAutoPolicy:       true,
+			HasBlockCodec:       hasBlockCodec,
+			BlockCodec:          blockCodec,
+			HasAutoPolicy:       hasAutoPolicy,
 			AutoPolicy:          dbAutoPolicyToPolicy(autoPolicy),
 			AllowOuterLeafZSTD:  allowOuterLeafZSTD,
 			DisableGenerational: disableGenerational,
 		},
 	}
+}
+
+func (db *DB) effectiveValueLogCompression() ValueLogCompressionMode {
+	if db.valueLogModeInherited {
+		return ValueLogCompressionAuto
+	}
+	return db.valueLogCompression
+}
+
+func (db *DB) effectiveValueLogBlockCodec() ValueLogBlockCodec {
+	if db.valueLogBlockCodecInherited {
+		return ValueLogBlockAuto
+	}
+	return db.valueLogBlockCodec
+}
+
+func (db *DB) effectiveValueLogAutoPolicy() ValueLogAutoPolicy {
+	if db.valueLogAutoPolicyInherited {
+		return ValueLogAutoBalanced
+	}
+	return db.valueLogAutoPolicy
 }
 
 func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspolicy.Intent {
@@ -575,9 +603,9 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 		tier,
 		db.valueLogCompressionGoal,
 		db.durability,
-		db.valueLogCompression,
-		db.valueLogAutoPolicy,
-		db.valueLogBlockCodec,
+		db.effectiveValueLogCompression(),
+		db.effectiveValueLogAutoPolicy(),
+		db.effectiveValueLogBlockCodec(),
 		db.allowOuterLeafZSTD,
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
 	)
@@ -1071,9 +1099,9 @@ func (db *DB) leafPageBlockCodecForTier(tier compresspolicy.LifecycleTier) value
 		tier,
 		db.valueLogCompressionGoal,
 		db.durability,
-		db.valueLogCompression,
-		db.valueLogAutoPolicy,
-		db.valueLogBlockCodec,
+		db.effectiveValueLogCompression(),
+		db.effectiveValueLogAutoPolicy(),
+		db.effectiveValueLogBlockCodec(),
 		db.indexOuterLeavesInValueLog,
 		db.allowOuterLeafZSTD,
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
@@ -5489,22 +5517,35 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 	if compressionMode == 0 {
 		compressionMode = ValueLogCompressionAuto
 	}
+	blockCodec := opts.ValueLog.BlockCodec
+	autoPolicy := opts.ValueLog.AutoPolicy
+	if modeInh, codecInh, policyInh := valueLogIntentInheritance(opts); modeInh || codecInh || policyInh {
+		if modeInh {
+			compressionMode = ValueLogCompressionAuto
+		}
+		if codecInh {
+			blockCodec = ValueLogBlockAuto
+		}
+		if policyInh {
+			autoPolicy = ValueLogAutoBalanced
+		}
+	}
 	offlineIntent := compresspolicyIntentFromOptions(
 		compresspolicy.TierColdCompact,
 		opts.ValueLog.CompressionGoal,
 		opts.Durability,
 		compressionMode,
-		opts.ValueLog.AutoPolicy,
-		opts.ValueLog.BlockCodec,
+		autoPolicy,
+		blockCodec,
 		opts.ValueLog.AllowOuterLeafZSTD,
 		opts.ValueLog.Generational.Policy == ValueLogGenerationOff,
 	)
 	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = offlineDec.Enabled
 	writer.setLeafBlockCompression(offlineDec.Enabled)
-	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockCodec = offlineBaseBlockCodec
-	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	var offlineLeafIncompressible bool
@@ -5596,7 +5637,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 
 	alloc := &pagerAllocator{p: newPager}
 	ptrMap := make(map[recordKey]recordLoc)
-	allowOfflineValueDict := allowRewriteDictForIntent(offlineIntent)
+	allowOfflineValueDict := allowValueRewriteDictForIntent(offlineIntent)
 	preferredDictGlobal := uint64(0)
 	if allowOfflineValueDict {
 		var dictScanErr error
@@ -5647,7 +5688,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
 			disableDict:         !allowOfflineValueDict,
-			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto,
+			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto || (offlineIntent.Override.HasMode && offlineIntent.Override.Mode == compresspolicy.ModeBlock && offlineIntent.Override.HasBlockCodec),
 			intent:              offlineIntent,
 			baseDecision:        offlineDec,
 			baseBlockCodec:      offlineBaseBlockCodec,
@@ -8295,13 +8336,13 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 			return page.ValuePtr{}, err
 		}
 		if !ok {
-			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
+			reencoded, ok, err = it.reencodeSingleRecord(ptr, frameHeader, rids, offsets, payload)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
 		if !ok {
-			reencoded, ok, err = it.reencodeSingleRecord(ptr, frameHeader, rids, offsets, payload)
+			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err
@@ -8444,6 +8485,10 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 	return false
 }
 
+func (it *rewriteIterator) hasExplicitBlockCodecPin() bool {
+	return it != nil && it.intent.Override.HasMode && it.intent.Override.Mode == compresspolicy.ModeBlock && it.intent.Override.HasBlockCodec
+}
+
 func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw bool, err error) {
 	if it == nil || it.writer == nil {
 		return false, nil
@@ -8452,7 +8497,7 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 		return true, it.writer.setRuntimeBlockCodec(valuelog.BlockCodecNone, false, zstd.SpeedFastest)
 	}
 	segPromo, probed := it.segmentPromotion(fileID)
-	if !probed {
+	if !probed || it.hasExplicitBlockCodecPin() {
 		codec := it.baseDecision.Codec
 		if codec == valuelog.BlockCodecNone {
 			codec = it.baseBlockCodec
@@ -8502,38 +8547,40 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	if hasDict {
 		return false
 	}
-	segPromo, probed := it.segmentPromotion(fileID)
-	if probed {
-		switch segPromo.Action {
-		case compresspolicy.PromotionEmitRaw:
-			// Emit raw when segment is empirically incompressible so reads
-			// do not waste decode CPU on non-shrinking compressed frames.
-			return isCompressed
-		case compresspolicy.PromotionKeepMinLZ:
-			if isCompressed && valuelog.BlockCodec(frameHeader.Reserved) == valuelog.BlockCodecMinLZ {
+	if !it.hasExplicitBlockCodecPin() {
+		segPromo, probed := it.segmentPromotion(fileID)
+		if probed {
+			switch segPromo.Action {
+			case compresspolicy.PromotionEmitRaw:
+				// Emit raw when segment is empirically incompressible so reads
+				// do not waste decode CPU on non-shrinking compressed frames.
+				return isCompressed
+			case compresspolicy.PromotionKeepMinLZ:
+				if isCompressed && valuelog.BlockCodec(frameHeader.Reserved) == valuelog.BlockCodecMinLZ {
+					return false
+				}
+				// Under explicit target enforcement (e.g. GoalReadLatency),
+				// downgrade non-MinLZ compressed frames to MinLZ.
+				return it.enforceTargetCodec
+			case compresspolicy.PromotionUpgrade:
+				if !isCompressed {
+					return true
+				}
+				curCodec := valuelog.BlockCodec(frameHeader.Reserved)
+				if curCodec != segPromo.TargetCodec {
+					return true
+				}
+				// Cold ZSTD -> ZSTD@Better upgrade approved empirically by
+				// EvaluateSegmentPromotion.
+				if compresspolicy.IsZSTDCodec(curCodec) &&
+					it.intent.Tier == compresspolicy.TierColdCompact &&
+					segPromo.TargetZSTDLevel == compresspolicy.ZSTDLevelBetter {
+					return true
+				}
+				return false
+			case compresspolicy.PromotionKeepCurrent:
 				return false
 			}
-			// Under explicit target enforcement (e.g. GoalReadLatency),
-			// downgrade non-MinLZ compressed frames to MinLZ.
-			return it.enforceTargetCodec
-		case compresspolicy.PromotionUpgrade:
-			if !isCompressed {
-				return true
-			}
-			curCodec := valuelog.BlockCodec(frameHeader.Reserved)
-			if curCodec != segPromo.TargetCodec {
-				return true
-			}
-			// Cold ZSTD -> ZSTD@Better upgrade approved empirically by
-			// EvaluateSegmentPromotion.
-			if compresspolicy.IsZSTDCodec(curCodec) &&
-				it.intent.Tier == compresspolicy.TierColdCompact &&
-				segPromo.TargetZSTDLevel == compresspolicy.ZSTDLevelBetter {
-				return true
-			}
-			return false
-		case compresspolicy.PromotionKeepCurrent:
-			return false
 		}
 	}
 	if !it.enforceTargetCodec {

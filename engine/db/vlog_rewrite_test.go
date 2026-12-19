@@ -3219,7 +3219,8 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	value1 := bytes.Repeat([]byte("celestia/state/value/alpha|"), 1700)
 	value2 := bytes.Repeat([]byte("celestia/state/value/beta|"), 1700)
 	value3 := bytes.Repeat([]byte("celestia/state/value/gamma|"), 1700)
-	samples := [][]byte{value1, value2, value3}
+	value4 := bytes.Repeat([]byte("celestia/state/value/delta|"), 1700)
+	samples := [][]byte{value1, value2, value3, value4}
 	history := append([]byte(nil), value1[:8<<10]...)
 	dictID := uint64(90321)
 	dict, err := zstd.BuildDict(zstd.BuildDictOptions{
@@ -3245,7 +3246,7 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	opts := Options{
 		Dir: dir,
 		ValueLog: ValueLogOptions{
-			Compression: ValueLogCompressionBlock,
+			Compression: ValueLogCompressionAuto,
 			BlockCodec:  ValueLogBlockSnappy,
 			DictLookup:  dictLookup,
 		},
@@ -3282,6 +3283,10 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	if err != nil {
 		t.Fatalf("append block2: %v", err)
 	}
+	ptrBlock3, err := w.Append(0, nil, 4, value4)
+	if err != nil {
+		t.Fatalf("append block3: %v", err)
+	}
 	if err := w.Close(); err != nil {
 		t.Fatalf("close writer: %v", err)
 	}
@@ -3296,6 +3301,9 @@ func TestValueLogRewriteOffline_ReencodesLargeBlockFramesWithObservedDict(t *tes
 	}
 	if err := b.SetPointer([]byte("k3"), ptrBlock2); err != nil {
 		t.Fatalf("set pointer k3: %v", err)
+	}
+	if err := b.SetPointer([]byte("k4"), ptrBlock3); err != nil {
+		t.Fatalf("set pointer k4: %v", err)
 	}
 	if err := b.Write(); err != nil {
 		t.Fatalf("seed write: %v", err)
@@ -3428,7 +3436,7 @@ func TestValueLogRewriteOffline_ReencodesGroupedBlockFramesWithObservedDict(t *t
 	opts := Options{
 		Dir: dir,
 		ValueLog: ValueLogOptions{
-			Compression: ValueLogCompressionBlock,
+			Compression: ValueLogCompressionAuto,
 			BlockCodec:  ValueLogBlockSnappy,
 			DictLookup:  dictLookup,
 		},
@@ -3840,7 +3848,7 @@ func TestValueLogRewriteOffline_ReencodesGroupedBlockOuterLeafPagesWithObservedD
 	opts := Options{
 		Dir: dir,
 		ValueLog: ValueLogOptions{
-			Compression: ValueLogCompressionBlock,
+			Compression: ValueLogCompressionAuto,
 			BlockCodec:  ValueLogBlockSnappy,
 			DictLookup:  dictLookup,
 		},

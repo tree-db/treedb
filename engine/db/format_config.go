@@ -113,6 +113,16 @@ func normalizeFormatConfigMode(raw string) string {
 }
 
 func formatConfigFromOptions(opts Options) FormatConfig {
+	vlogMode := formatOptionCompressionMode(opts)
+	vlogCodec := formatOptionBlockCodec(opts)
+	vlogPolicy := formatOptionAutoPolicy(opts)
+	allowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	if opts.ValueLogIntent.HasNonEnvFormat {
+		vlogMode = opts.ValueLogIntent.NonEnvCompression
+		vlogCodec = opts.ValueLogIntent.NonEnvBlockCodec
+		vlogPolicy = opts.ValueLogIntent.NonEnvAutoPolicy
+		allowOuterLeafZSTD = opts.ValueLogIntent.NonEnvAllowLeafZSTD
+	}
 	cfg := FormatConfig{
 		Version:           formatConfigVersion,
 		DurabilityProfile: opts.ResolvedProfile,
@@ -125,10 +135,10 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		IndexInternalBaseDelta:    opts.IndexInternalBaseDelta,
 		IndexAdaptiveLeafEncoding: opts.IndexAdaptiveLeafEncoding,
 
-		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(opts.ValueLog.Compression)),
-		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(opts.ValueLog.BlockCodec)),
-		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(opts.ValueLog.AutoPolicy)),
-		AllowOuterLeafZSTD:  opts.ValueLog.AllowOuterLeafZSTD,
+		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(vlogMode)),
+		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(vlogCodec)),
+		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(vlogPolicy)),
+		AllowOuterLeafZSTD:  allowOuterLeafZSTD,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
 	// child IDs, so keep base-delta disabled for outer-leaf-in-vlog roots until
@@ -157,9 +167,9 @@ func formatConfigFromOptionsPreservingRequiredFeatures(opts Options) (FormatConf
 	}
 	if ok {
 		cfg.RelaxedStandaloneWALStream = existing.RelaxedStandaloneWALStream
-		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
-			// Runtime CompressionGoal overrides must not clobber persisted
-			// format.json value-log codec settings on an existing store.
+		if opts.ValueLog.CompressionGoal != CompressionGoalAuto || opts.ValueLogIntent.PreservePersisted {
+			// Runtime CompressionGoal or transient caller/env overrides must not
+			// clobber persisted format.json value-log codec settings on an existing store.
 			cfg.ValueLogCompression = existing.ValueLogCompression
 			cfg.ValueLogBlockCodec = existing.ValueLogBlockCodec
 			cfg.ValueLogAutoPolicy = existing.ValueLogAutoPolicy
@@ -218,6 +228,69 @@ func (cfg FormatConfig) ApplyToOptions(opts *Options) {
 		opts.ValueLog.AutoPolicy = p
 	}
 	opts.ValueLog.AllowOuterLeafZSTD = cfg.AllowOuterLeafZSTD
+}
+
+// ApplyCompressionFormatToOptions merges persisted value-log compression
+// provenance from cfg into opts for fields not explicitly overridden by the
+// caller or environment. An explicit persisted pin ("off", "block", "dict",
+// concrete block codec, non-default auto policy) is preserved; persisted
+// "auto"/empty block codec leaves the caller/profile runtime default intact.
+func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool) {
+	if opts == nil {
+		return
+	}
+	if !hasCallerMode {
+		if m, ok := parseValueLogCompressionMode(cfg.ValueLogCompression); ok && m != 0 && m != ValueLogCompressionAuto {
+			opts.ValueLog.Compression = m
+			opts.ValueLogIntent.PersistedMode = true
+		}
+	}
+	if !hasCallerCodec {
+		if c, ok := parseValueLogBlockCodec(cfg.ValueLogBlockCodec); ok && c != ValueLogBlockAuto {
+			opts.ValueLog.BlockCodec = c
+			opts.ValueLogIntent.PersistedCodec = true
+		}
+	}
+	if !hasCallerPolicy {
+		if p, ok := parseValueLogAutoPolicy(cfg.ValueLogAutoPolicy); ok && p != ValueLogAutoBalanced {
+			opts.ValueLog.AutoPolicy = p
+			opts.ValueLogIntent.PersistedPolicy = true
+		}
+	}
+	if !hasCallerAllowLeafZSTD && cfg.AllowOuterLeafZSTD {
+		opts.ValueLog.AllowOuterLeafZSTD = true
+		opts.ValueLogIntent.PersistedAllowLeafZSTD = true
+	}
+}
+
+func valueLogIntentInheritance(opts Options) (modeInherited, codecInherited, policyInherited bool) {
+	if !opts.ValueLogIntent.HasSeeded {
+		return false, false, false
+	}
+	return !opts.ValueLogIntent.CallerMode && !opts.ValueLogIntent.PersistedMode && opts.ValueLog.Compression == opts.ValueLogIntent.SeededCompression,
+		!opts.ValueLogIntent.CallerCodec && !opts.ValueLogIntent.PersistedCodec && opts.ValueLog.BlockCodec == opts.ValueLogIntent.SeededBlockCodec,
+		!opts.ValueLogIntent.CallerPolicy && !opts.ValueLogIntent.PersistedPolicy && opts.ValueLog.AutoPolicy == opts.ValueLogIntent.SeededAutoPolicy
+}
+
+func formatOptionCompressionMode(opts Options) ValueLogCompressionMode {
+	if modeInh, _, _ := valueLogIntentInheritance(opts); modeInh {
+		return ValueLogCompressionAuto
+	}
+	return opts.ValueLog.Compression
+}
+
+func formatOptionBlockCodec(opts Options) ValueLogBlockCodec {
+	if _, codecInh, _ := valueLogIntentInheritance(opts); codecInh {
+		return ValueLogBlockAuto
+	}
+	return opts.ValueLog.BlockCodec
+}
+
+func formatOptionAutoPolicy(opts Options) ValueLogAutoPolicy {
+	if _, _, policyInh := valueLogIntentInheritance(opts); policyInh {
+		return ValueLogAutoBalanced
+	}
+	return opts.ValueLog.AutoPolicy
 }
 
 // ApplyIndexFormatToOptions overwrites index-format-affecting knobs in opts
@@ -298,6 +371,21 @@ func LoadFormatConfig(dir string) (FormatConfig, bool, error) {
 	}
 	if cfg.DurabilityProfile != "" && !cfg.DurabilityProfile.Valid() {
 		return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported durability_profile %q", filepath.Base(path), cfg.DurabilityProfile)
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogCompression); raw != "" {
+		if _, ok := parseValueLogCompressionMode(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_compression %q", filepath.Base(path), cfg.ValueLogCompression)
+		}
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogBlockCodec); raw != "" {
+		if _, ok := parseValueLogBlockCodec(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_block_codec %q", filepath.Base(path), cfg.ValueLogBlockCodec)
+		}
+	}
+	if raw := normalizeFormatConfigMode(cfg.ValueLogAutoPolicy); raw != "" {
+		if _, ok := parseValueLogAutoPolicy(raw); !ok {
+			return FormatConfig{}, false, fmt.Errorf("treedb: decode %s: unsupported vlog_auto_policy %q", filepath.Base(path), cfg.ValueLogAutoPolicy)
+		}
 	}
 	return cfg, true, nil
 }
@@ -661,6 +749,52 @@ func commandWALFormatNeedsActivation(opts Options) (bool, error) {
 	return !requiresCommandWAL, nil
 }
 
+func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConfig, error) {
+	if gateErr := ValidateDurabilityProfileGate(opts.Dir, opts.ResolvedProfile); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	if gateErr := ValidateFormatRequiredFeatureGate(opts.Dir); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	if _, gateErr := validateFreelistTopologyGateV2(opts.Dir); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	persistedProfile, hasProfile, profileErr := LoadPersistedDurabilityProfile(opts.Dir)
+	if profileErr != nil {
+		return FormatConfig{}, profileErr
+	}
+	persistedStoreID, _, storeIDErr := LoadPersistedStoreID(opts.Dir)
+	if storeIDErr != nil {
+		return FormatConfig{}, storeIDErr
+	}
+	raw, readErr := os.ReadFile(formatConfigPath(opts.Dir))
+	if readErr != nil {
+		return FormatConfig{}, readErr
+	}
+	var gate struct {
+		RequiredFeatures           []string `json:"required_features"`
+		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_wal_stream"`
+	}
+	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil &&
+		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_wal_stream"))) {
+		return FormatConfig{}, loadErr
+	}
+	cfg := formatConfigFromOptions(opts)
+	if hasProfile && cfg.DurabilityProfile == "" {
+		cfg.DurabilityProfile = persistedProfile
+	}
+	if persistedStoreID != 0 {
+		cfg.StoreID = persistedStoreID
+	}
+	if gate.RelaxedStandaloneWALStream != nil && *gate.RelaxedStandaloneWALStream {
+		cfg.RelaxedStandaloneWALStream = true
+	}
+	for _, feature := range gate.RequiredFeatures {
+		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
+	}
+	return cfg, nil
+}
+
 // saveFreshFreelistFormatConfig runs under the store lock, before creating the
 // first index page. IgnoreFormatConfig may replace malformed ordinary options,
 // but never bypass a required-feature or durability contract.
@@ -684,35 +818,9 @@ func saveFreshFreelistFormatConfig(opts Options, nativeSemanticOwner bool) error
 	if !opts.IgnoreFormatConfig {
 		return err
 	}
-	if gateErr := ValidateDurabilityProfileGate(opts.Dir, opts.ResolvedProfile); gateErr != nil {
-		return gateErr
-	}
-	if gateErr := ValidateFormatRequiredFeatureGate(opts.Dir); gateErr != nil {
-		return gateErr
-	}
-	if _, gateErr := validateFreelistTopologyGateV2(opts.Dir); gateErr != nil {
-		return gateErr
-	}
-	persistedStoreID, _, storeIDErr := LoadPersistedStoreID(opts.Dir)
-	if storeIDErr != nil {
-		return storeIDErr
-	}
-	raw, readErr := os.ReadFile(formatConfigPath(opts.Dir))
-	if readErr != nil {
-		return readErr
-	}
-	var gate struct {
-		RequiredFeatures []string `json:"required_features"`
-	}
-	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil && bytes.Contains(raw, []byte("required_features")) {
+	cfg, err = recoverFormatConfigForIgnoreFormat(opts, err)
+	if err != nil {
 		return err
-	}
-	cfg = formatConfigFromOptions(opts)
-	if persistedStoreID != 0 {
-		cfg.StoreID = persistedStoreID
-	}
-	for _, feature := range gate.RequiredFeatures {
-		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
 	}
 	if cfg.RequiresCommandWALV1() {
 		if activationErr := ValidateCommandWALActivationClean(opts.Dir); activationErr != nil {
@@ -740,11 +848,36 @@ func saveOpenFormatConfigWithStoreID(opts Options, storeID uint64) error {
 		return nil
 	}
 	cfg, err := formatConfigFromOptionsPreservingRequiredFeatures(opts)
+	recovered := false
 	if err != nil {
-		return err
+		if !opts.IgnoreFormatConfig {
+			return err
+		}
+		cfg, err = recoverFormatConfigForIgnoreFormat(opts, err)
+		if err != nil {
+			return err
+		}
+		recovered = true
 	}
 	if storeID != 0 {
+		if cfg.StoreID != 0 && cfg.StoreID != storeID {
+			return fmt.Errorf(
+				"%w: %s store_id=%d cannot be replaced with %d",
+				ErrStoreIdentityMismatch,
+				formatConfigFileName,
+				cfg.StoreID,
+				storeID,
+			)
+		}
 		cfg.StoreID = storeID
+	}
+	if recovered {
+		if cfg.RequiresCommandWALV1() && !opts.CommandWAL {
+			if activationErr := ValidateCommandWALActivationClean(opts.Dir); activationErr != nil {
+				return activationErr
+			}
+		}
+		return writeFormatConfig(opts.Dir, cfg)
 	}
 	if opts.CommandWAL {
 		// By the time saveOpenFormatConfig is called at the end of openWithLock,
@@ -765,7 +898,7 @@ func formatValueLogCompressionMode(mode ValueLogCompressionMode) string {
 		return "block"
 	case ValueLogCompressionDict:
 		return "dict"
-	case ValueLogCompressionAuto:
+	case 0, ValueLogCompressionAuto:
 		return "auto"
 	default:
 		return fmt.Sprintf("mode_%d", mode)
@@ -780,7 +913,7 @@ func parseValueLogCompressionMode(raw string) (ValueLogCompressionMode, bool) {
 		return ValueLogCompressionBlock, true
 	case "dict":
 		return ValueLogCompressionDict, true
-	case "auto":
+	case "", "auto":
 		return ValueLogCompressionAuto, true
 	default:
 		return 0, false
@@ -790,9 +923,7 @@ func parseValueLogCompressionMode(raw string) (ValueLogCompressionMode, bool) {
 func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 	switch codec {
 	case ValueLogBlockAuto:
-		// Persisted "auto" format.json support lands under #657; keep low-level
-		// format config emission concrete until then.
-		return "snappy"
+		return "auto"
 	case ValueLogBlockSnappy:
 		return "snappy"
 	case ValueLogBlockLZ4:
@@ -808,6 +939,8 @@ func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 
 func parseValueLogBlockCodec(raw string) (ValueLogBlockCodec, bool) {
 	switch normalizeFormatConfigMode(raw) {
+	case "", "auto":
+		return ValueLogBlockAuto, true
 	case "snappy":
 		return ValueLogBlockSnappy, true
 	case "lz4":
@@ -836,7 +969,7 @@ func formatValueLogAutoPolicy(policy ValueLogAutoPolicy) string {
 
 func parseValueLogAutoPolicy(raw string) (ValueLogAutoPolicy, bool) {
 	switch normalizeFormatConfigMode(raw) {
-	case "balanced":
+	case "", "balanced":
 		return ValueLogAutoBalanced, true
 	case "throughput":
 		return ValueLogAutoThroughput, true
@@ -881,7 +1014,20 @@ func applyFormatConfigForMaintenanceWithOptions(opts *Options, allowCommandWAL b
 		return ErrCommandWALUnsupported
 	}
 	opts.CommandWAL = opts.CommandWAL || requiresCommandWAL
-	cfg.ApplyToOptions(opts)
+	cfg.ApplyIndexFormatToOptions(opts)
+	var hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool
+	if opts.ValueLogIntent.HasSeeded {
+		hasCallerMode = opts.ValueLogIntent.CallerMode
+		hasCallerCodec = opts.ValueLogIntent.CallerCodec
+		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy
+		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD
+	} else {
+		hasCallerMode = opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto)
+		hasCallerCodec = opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto
+		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
+		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
+	}
+	cfg.ApplyCompressionFormatToOptions(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 	return nil
 }
 

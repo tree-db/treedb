@@ -1024,8 +1024,11 @@ func TestValueLogRewriteOffline_LegacyAutoOffPreservesCompressedSource(t *testin
 		t.Fatalf("Close: %v", err)
 	}
 
-	// 1. Legacy GoalAuto + ValueLogCompressionOff preserves existing compressed
-	// frames verbatim via raw copy.
+	// 1. Explicit GoalAuto + ValueLogCompressionOff overrides persisted
+	// Block+ZSTD in format.json under #652/#657 precedence (previously
+	// applyFormatConfigForMaintenance called cfg.ApplyToOptions and silently
+	// overwrote CompressionOff back to Block+ZSTD), decompressing frames to
+	// raw without mutating format.json.
 	legacyOffOpts := baseOpts
 	legacyOffOpts.ValueLog.CompressionGoal = CompressionGoalAuto
 	legacyOffOpts.ValueLog.Compression = ValueLogCompressionOff
@@ -1036,16 +1039,18 @@ func TestValueLogRewriteOffline_LegacyAutoOffPreservesCompressedSource(t *testin
 	if err != nil {
 		t.Fatalf("ReadDir(GoalAuto+Off): %v", err)
 	}
-	zstdAfterLegacyOff := 0
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
 			continue
 		}
-		_, _, _, zstdFrames, _, _ := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
-		zstdAfterLegacyOff += zstdFrames
+		_, _, minlzFrames, zstdFrames, dictFrames, compressedFrames := scanSegmentFrameStats(t, filepath.Join(ValueLogDirPath(dir), e.Name()))
+		if compressedFrames != 0 || minlzFrames != 0 || zstdFrames != 0 || dictFrames != 0 {
+			t.Fatalf("GoalAuto+ValueLogCompressionOff segment %s had compressed=%d minlz=%d zstd=%d dict=%d, want all 0",
+				e.Name(), compressedFrames, minlzFrames, zstdFrames, dictFrames)
+		}
 	}
-	if zstdAfterLegacyOff == 0 {
-		t.Fatalf("GoalAuto+ValueLogCompressionOff expected verbatim ZSTD frames preserved, got 0")
+	if cfg, ok, err := LoadFormatConfig(dir); err != nil || !ok || cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "zstd" {
+		t.Fatalf("GoalAuto+ValueLogCompressionOff unexpectedly mutated format.json: ok=%v err=%v cfg=%+v", ok, err, cfg)
 	}
 
 	// 2. Explicit CompressionGoalOff decompresses compressed frames to raw.

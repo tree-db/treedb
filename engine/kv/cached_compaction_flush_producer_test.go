@@ -44,17 +44,15 @@ func onlyProducerAuditStale(err error) bool {
 // segments. Require a successful strict pass. Each completed write batch
 // permits at most one more attempt and cannot mask other maintenance errors.
 func compactDuringProducerWrites(completed *atomic.Uint32, compact func() error) error {
-	lastRetry := completed.Load()
 	for {
+		before := completed.Load()
 		err := compact()
 		if !onlyProducerAuditStale(err) {
 			return err
 		}
-		progress := completed.Load()
-		if progress == lastRetry {
+		if completed.Load() == before {
 			return err
 		}
-		lastRetry = progress
 	}
 }
 

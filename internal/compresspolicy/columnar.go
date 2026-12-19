@@ -407,6 +407,14 @@ func ColumnarEffectiveIntentLabel(intent Intent) string {
 	return effectiveIntentLabel(StreamColumn, effObj)
 }
 
+// ColumnarEffectiveMaxReadAmpFactor returns the effective read-amplification
+// ceiling enforced by CompeteColumnarCandidates for intent and lim.
+func ColumnarEffectiveMaxReadAmpFactor(intent Intent, lim CompetitionLimits) float64 {
+	effObj := resolveCompetitionObjective(intent, resolveColumnarCompetitionObjective(intent))
+	effLim := normalizeCompetitionLimits(intent, effObj, lim)
+	return effLim.MaxReadAmpFactor
+}
+
 // CompeteColumnarCandidates evaluates legal StreamColumn candidates using the
 // shared #658 CompeteCandidates engine with zero heap allocations.
 //

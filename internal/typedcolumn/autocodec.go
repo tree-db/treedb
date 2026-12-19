@@ -451,6 +451,10 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 		// dictionaries where default balanced/hot limits enforce 4.0 read-amp.
 		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
+	zstdReadAmpRejected := dataClass == compresspolicy.ColumnarClassLargeDictionary &&
+		len(raw) >= compresspolicy.DefaultColumnarBalancedLargeBlockBytes &&
+		compresspolicy.DefaultLargeDictReadAmpFactor > compresspolicy.ColumnarEffectiveMaxReadAmpFactor(intent, lim)
+	zstdEligible := zstdLegal && !zstdReadAmpRejected
 
 	// Try MinLZ first when the block fits within minlz.MaxBlockSize.
 	minlzNeed := minlz.MaxEncodedLen(len(raw))
@@ -475,9 +479,9 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 			// Incompressible fast-reject: if MinLZ cannot shrink raw at all, skip
 			// full ZSTD unless policy enables a 4 KiB density ZSTD probe.
 			if minlzLen >= len(raw) {
-				if !zstdLegal || !spec.ProbeZSTDOnMinLZReject {
+				if !zstdEligible || !spec.ProbeZSTDOnMinLZReject {
 					eligible := 2
-					if zstdLegal {
+					if zstdEligible {
 						eligible = 3
 					}
 					dec := autoCodecResultToDecision(intent, dataClass, eligible, CompressionNone, "incompressible")
@@ -487,8 +491,10 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 				return c, out, dec, pErr
 			}
 
-			// MinLZ-only goal (e.g. GoalReadLatency or GoalWriteSpeed@L0): skip ZSTD trial completely.
-			if !zstdLegal {
+			// MinLZ-only or read-amp-rejected goal (e.g. GoalReadLatency,
+			// GoalWriteSpeed@L0, or balanced L1 large dictionary where 4.5 > 4.0):
+			// skip ZSTD trial completely.
+			if !zstdEligible {
 				cands := [2]compresspolicy.CandidateObservation{
 					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(len(raw)), EncodeNs: int64(len(raw)), SampleCount: 1},
 					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(minlzLen), EncodeNs: int64(minlzLen), SampleCount: 1},
@@ -581,10 +587,15 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 		}
 	}
 
-	// Blocks exceeding minlz.MaxBlockSize (8 MiB): honor MinLZ-only / ZSTD-disallowed
-	// goals by staying Raw instead of introducing ZSTD decode overhead.
-	if !zstdLegal {
-		dec := autoCodecResultToDecision(intent, dataClass, 1, CompressionNone, "block_exceeds_minlz_limit")
+	// Blocks exceeding minlz.MaxBlockSize (8 MiB): honor MinLZ-only /
+	// ZSTD-disallowed goals and read-amp ceilings by staying Raw instead of
+	// running a wasted ZSTD encode.
+	if !zstdEligible {
+		fallback := "block_exceeds_minlz_limit"
+		if zstdReadAmpRejected {
+			fallback = "read_amp_ceiling"
+		}
+		dec := autoCodecResultToDecision(intent, dataClass, 1, CompressionNone, fallback)
 		return CompressionNone, append(dst[:0], raw...), dec, nil
 	}
 

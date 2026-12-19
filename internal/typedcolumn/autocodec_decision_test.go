@@ -91,9 +91,13 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		fmt.Fprintf(&dictBuf, "https://example.org/assets/namespace-%02d/item-%06d/segment\n", i%32, i)
 	}
 	dRaw := dictBuf.Bytes()
-	dCodec, dOut, dDec, err := EncodeAutoBlockWithDecision(nil, dRaw, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary)
+	var dStats autoCodecEncodeStats
+	dCodec, dOut, dDec, err := encodeAutoBlockWithClassAndDecision(nil, dRaw, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, &dStats)
 	if err != nil {
 		t.Fatalf("large dict encode: %v", err)
+	}
+	if dStats.zstdTrials != 0 || dStats.zstdProbes != 0 {
+		t.Fatalf("balanced L1 large dict ran wasted ZSTD work: stats=%+v", dStats)
 	}
 	if dDec.ObservedClass != "large_dictionary" {
 		t.Fatalf("expected observed_class=large_dictionary, got %+v", dDec)
@@ -106,6 +110,27 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	}
 	if got, err := DecodeAutoBlock(nil, dCodec, len(dRaw), dOut, 0); err != nil || !bytes.Equal(got, dRaw) {
 		t.Fatalf("large dict decode failed: err=%v", err)
+	}
+	// Cold balanced and explicit ZSTDExtraSavingsRatio override still trial ZSTD
+	// on large logical dictionaries (8.0 read-amp ceiling > 4.5).
+	for _, tc := range []struct {
+		name string
+		opts AutoCodecOptions
+	}{
+		{"cold", AutoCodecOptions{Goal: compresspolicy.GoalBalanced, HasGoal: true, Tier: compresspolicy.TierColdCompact}},
+		{"override", AutoCodecOptions{Profile: AutoCodecBalanced, ZSTDExtraSavingsRatio: 0.01}},
+	} {
+		var stats autoCodecEncodeStats
+		c, out, _, encErr := encodeAutoBlockWithClassAndDecision(nil, dRaw, tc.opts, compresspolicy.ColumnarBlockDictionary, &stats)
+		if encErr != nil {
+			t.Fatalf("large dict %s encode: %v", tc.name, encErr)
+		}
+		if stats.zstdTrials != 1 {
+			t.Fatalf("large dict %s expected 1 ZSTD trial, got stats=%+v", tc.name, stats)
+		}
+		if got, decErr := DecodeAutoBlock(nil, c, len(dRaw), out, 0); decErr != nil || !bytes.Equal(got, dRaw) {
+			t.Fatalf("large dict %s decode failed: err=%v", tc.name, decErr)
+		}
 	}
 
 	// Encoder must honor CompeteColumnarCandidates winner even when ZSTD misses
@@ -144,15 +169,6 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			continue
 		}
 		if len(zTrial) < len(mlzOut) && compresspolicy.ShouldPreferMinLZOverZSTD(coldSpec.ZSTDMinExtraSave, mlzRatio, zRatio) {
-			foundDivergent = true
-			c, out, dec, encErr := EncodeAutoBlockWithDecision(nil, candRaw, AutoCodecOptions{
-				Goal:    compresspolicy.GoalBalanced,
-				HasGoal: true,
-				Tier:    compresspolicy.TierColdCompact,
-			}, compresspolicy.ColumnarBlockRegular)
-			if encErr != nil {
-				t.Fatalf("EncodeAutoBlockWithDecision(cold divergent): %v", encErr)
-			}
 			wantCands := []compresspolicy.CandidateObservation{
 				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(candRaw)), StoredPayloadBytes: int64(len(candRaw)), EncodeNs: int64(len(candRaw)), SampleCount: 1},
 				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: int64(len(candRaw)), StoredPayloadBytes: int64(len(mlzOut)), EncodeNs: int64(len(mlzOut)), SampleCount: 1},
@@ -165,6 +181,14 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			if wantRes.Winner.Codec != valuelog.BlockCodecZSTD {
 				continue
 			}
+			c, out, dec, encErr := EncodeAutoBlockWithDecision(nil, candRaw, AutoCodecOptions{
+				Goal:    compresspolicy.GoalBalanced,
+				HasGoal: true,
+				Tier:    compresspolicy.TierColdCompact,
+			}, compresspolicy.ColumnarBlockRegular)
+			if encErr != nil {
+				t.Fatalf("EncodeAutoBlockWithDecision(cold divergent): %v", encErr)
+			}
 			if c != CompressionZSTD || dec.ActualCodec != "zstd" || dec.Counters.WinnerCodec != "zstd" {
 				t.Fatalf("mix=%d expected ZSTD winner (minlz=%.4f zstd=%.4f), got codec=%v dec=%+v", mix, mlzRatio, zRatio, c, dec)
 			}
@@ -174,12 +198,13 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			if got, decErr := DecodeAutoBlock(nil, c, len(candRaw), out, 0); decErr != nil || !bytes.Equal(got, candRaw) {
 				t.Fatalf("cold divergent decode failed: err=%v", decErr)
 			}
+			foundDivergent = true
 			t.Logf("verified shared winner overrides legacy extra-save gate: mix=%d minlz_ratio=%.4f zstd_ratio=%.4f", mix, mlzRatio, zRatio)
 			break
 		}
 	}
 	if !foundDivergent {
-		t.Fatal("failed to construct a balanced cold block where ZSTD beats MinLZ by less than legacy ZSTDMinExtraSave")
+		t.Fatal("failed to construct a balanced cold block where ZSTD misses legacy ZSTDMinExtraSave yet wins CompeteColumnarCandidates")
 	}
 
 	// Malformed and oversized decode fail closed.
@@ -220,12 +245,13 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	// speed profile skips ZSTD completely -> raw.
 	if !testing.Short() {
 		over8M := bytes.Repeat([]byte("https://example.org/assets/ns-00/item-000001/segment\n"), (minlz.MaxBlockSize+64)/53+1)
-		balOverCodec, _, balOverDec, balOverErr := EncodeAutoBlockWithDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary)
+		var balOverStats autoCodecEncodeStats
+		balOverCodec, _, balOverDec, balOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, &balOverStats)
 		if balOverErr != nil {
 			t.Fatalf(">8MiB balanced dict encode: %v", balOverErr)
 		}
-		if balOverCodec != CompressionNone || balOverDec.ActualCodec != "raw" {
-			t.Fatalf(">8MiB balanced large dict must exclude ZSTD (4.5 > 4.0) and stay raw, got codec=%v dec=%+v", balOverCodec, balOverDec)
+		if balOverCodec != CompressionNone || balOverDec.ActualCodec != "raw" || balOverDec.FallbackReason != "read_amp_ceiling" || balOverStats.zstdTrials != 0 || balOverStats.zstdProbes != 0 {
+			t.Fatalf(">8MiB balanced large dict must skip ZSTD (4.5 > 4.0) and stay raw, got codec=%v dec=%+v stats=%+v", balOverCodec, balOverDec, balOverStats)
 		}
 		var spdOverStats autoCodecEncodeStats
 		spdOverCodec, _, spdOverDec, spdOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecSpeed}, compresspolicy.ColumnarBlockRegular, &spdOverStats)

@@ -550,16 +550,23 @@ func compresspolicyIntentFromOptions(
 	allowOuterLeafZSTD bool,
 	disableGenerational bool,
 ) compresspolicy.Intent {
+	hasMode := compression != 0 && compression != ValueLogCompressionAuto
+	hasBlockCodec := configured != ValueLogBlockAuto
+	hasAutoPolicy := autoPolicy != ValueLogAutoBalanced
+	var blockCodec valuelog.BlockCodec
+	if hasBlockCodec {
+		blockCodec = valuelogBlockCodecFromDB(configured)
+	}
 	return compresspolicy.Intent{
 		Goal:       compresspolicy.CompressionGoal(goal),
 		Tier:       tier,
 		Durability: dbDurabilityToPolicy(durability),
 		Override: compresspolicy.ExplicitOverride{
-			HasMode:             true,
+			HasMode:             hasMode,
 			Mode:                dbCompressionModeToPolicy(compression),
-			HasBlockCodec:       true,
-			BlockCodec:          valuelogBlockCodecFromDB(configured),
-			HasAutoPolicy:       true,
+			HasBlockCodec:       hasBlockCodec,
+			BlockCodec:          blockCodec,
+			HasAutoPolicy:       hasAutoPolicy,
 			AutoPolicy:          dbAutoPolicyToPolicy(autoPolicy),
 			AllowOuterLeafZSTD:  allowOuterLeafZSTD,
 			DisableGenerational: disableGenerational,

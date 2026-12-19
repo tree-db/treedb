@@ -24,6 +24,8 @@ jobs:
       SLOT: ${{ inputs.slot }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.0'
@@ -34,7 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          previous=$(gh release view --json tagName --jq .tagName)
+          previous=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           [[ "$previous" =~ ^v0\.[0-9]+\.[0-9]+$ ]]
           echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
       - name: Check exact candidate or published module
@@ -48,5 +50,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.slot }}
+          overwrite: true
           path: out/
           if-no-files-found: error

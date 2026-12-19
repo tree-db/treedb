@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 )
 
 // Profiles are intentionally defined in the public package so downstream users
@@ -267,9 +268,10 @@ func resolveOpenProfileOptions(opts *Options) error {
 }
 
 // validateProfileOwnedOptionEnums rejects corrupt or misspelled low-level enum
-// values before the selected profile reapplies its immutable contract. Valid
-// legacy values may be superseded by the resolved profile, but invalid values
-// must never be silently normalized into a different configuration.
+// values before the selected profile reapplies its immutable contract and
+// before Open acquires directory/lock ownership. Valid legacy values may be
+// superseded by the resolved profile, but invalid values must never be silently
+// normalized into a different configuration.
 func validateProfileOwnedOptionEnums(opts Options) error {
 	switch opts.Durability {
 	case DurabilityDurable, DurabilityWALOnRelaxed, DurabilityWALOffRelaxed:
@@ -280,6 +282,27 @@ func validateProfileOwnedOptionEnums(opts Options) error {
 	case IntegrityVerify, IntegritySkipChecksums:
 	default:
 		return fmt.Errorf("treedb: invalid value-log integrity mode %d", opts.ValueLog.ReadIntegrity)
+	}
+	switch opts.ValueLog.Compression {
+	case 0, ValueLogCompressionOff, ValueLogCompressionBlock, ValueLogCompressionDict, ValueLogCompressionAuto:
+	default:
+		return fmt.Errorf("treedb: invalid value-log compression mode %d", opts.ValueLog.Compression)
+	}
+	if !compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal).Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
+	if _, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockSnappy); err != nil {
+		return err
+	}
+	switch opts.ValueLog.AutoPolicy {
+	case ValueLogAutoBalanced, ValueLogAutoThroughput, ValueLogAutoSize:
+	default:
+		return fmt.Errorf("treedb: invalid value-log auto policy %d", opts.ValueLog.AutoPolicy)
+	}
+	switch opts.ValueLog.Generational.Policy {
+	case ValueLogGenerationDefault, ValueLogGenerationOff, ValueLogGenerationHotWarmCold:
+	default:
+		return fmt.Errorf("treedb: invalid value-log generation policy %d", opts.ValueLog.Generational.Policy)
 	}
 	return nil
 }
@@ -371,6 +394,12 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
+	if opts.ValueLogIntent.HasSeeded {
+		opts.ValueLogIntent.SeededCompression = opts.ValueLog.Compression
+		opts.ValueLogIntent.SeededBlockCodec = opts.ValueLog.BlockCodec
+		opts.ValueLogIntent.SeededAutoPolicy = opts.ValueLog.AutoPolicy
+		opts.ValueLogIntent.SeededAllowLeafZSTD = opts.ValueLog.AllowOuterLeafZSTD
+	}
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}
@@ -473,6 +502,8 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 		return
 	}
 
+	raw := opts.ValueLog
+	prior := opts.ValueLogIntent
 	opts.ResolvedProfile = resolved
 	opts.DeprecatedProfileAlias = deprecatedAlias
 	opts.UnsafeBenchmarkProfile = resolved == ProfileBenchUnsafe
@@ -486,6 +517,33 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 	case ProfileBenchUnsafe:
 		applyBenchUnsafeProfile(opts)
 	}
+	if !prior.HasSeeded {
+		opts.ValueLogIntent = db.ValueLogIntentProvenance{
+			HasSeeded:           true,
+			SeededCompression:   opts.ValueLog.Compression,
+			SeededBlockCodec:    opts.ValueLog.BlockCodec,
+			SeededAutoPolicy:    opts.ValueLog.AutoPolicy,
+			SeededAllowLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
+			CallerMode:          raw.Compression != 0 && raw.Compression != ValueLogCompressionAuto,
+			CallerCodec:         raw.BlockCodec != ValueLogBlockAuto,
+			CallerPolicy:        raw.AutoPolicy != ValueLogAutoBalanced,
+			CallerAllowLeafZSTD: raw.AllowOuterLeafZSTD,
+			PreservePersisted:   prior.PreservePersisted,
+		}
+	}
+}
+
+func resolveCallerValueLogExplicitness(opts Options) (hasMode, hasCodec, hasPolicy, hasAllowLeafZSTD bool) {
+	if !opts.ValueLogIntent.HasSeeded {
+		return opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto,
+			opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+			opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+			opts.ValueLog.AllowOuterLeafZSTD
+	}
+	return opts.ValueLogIntent.CallerMode || opts.ValueLog.Compression != opts.ValueLogIntent.SeededCompression,
+		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != opts.ValueLogIntent.SeededBlockCodec,
+		opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != opts.ValueLogIntent.SeededAutoPolicy,
+		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD != opts.ValueLogIntent.SeededAllowLeafZSTD
 }
 
 func applyDurableProfile(opts *Options) {
@@ -516,8 +574,8 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 			opts.ValueLog.DictTrain.TrainBytes = -1
 		}
 	}
-	if opts.ValueLog.BlockCodec == 0 {
-		opts.ValueLog.BlockCodec = ValueLogBlockLZ4
+	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockLZ4); err == nil {
+		opts.ValueLog.BlockCodec = resolved
 	}
 	if opts.ValueLog.AutoPolicy == 0 {
 		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
@@ -534,8 +592,8 @@ func applyBlockZSTDVLogCompressionProfile(opts *Options) {
 			opts.ValueLog.DictTrain.TrainBytes = -1
 		}
 	}
-	if opts.ValueLog.BlockCodec == 0 {
-		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockZSTD); err == nil {
+		opts.ValueLog.BlockCodec = resolved
 	}
 	if opts.ValueLog.AutoPolicy == 0 {
 		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced

@@ -38,6 +38,9 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 
 	// Preserve the persisted on-disk format knobs by default so offline rewrite
 	// doesn't accidentally rebuild the index/value-log into a different layout.
+	// Persisted "auto" stays ValueLogBlockAuto (free for compresspolicy);
+	// explicit persisted pins stay pinned unless explicitly overridden.
+	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
 	if opts.IgnoreFormatConfig {
 		requiresCommandWAL, err := treedbdb.CommandWALRequiredFeatureEnabled(dir)
 		if err != nil {
@@ -53,7 +56,20 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 			if cfg.RequiresCommandWALV1() {
 				return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
 			}
-			cfg.ApplyToOptions(&opts)
+			cfg.ApplyIndexFormatToOptions(&opts)
+			if !callerMode {
+				opts.ValueLog.Compression = 0
+			}
+			if !callerCodec {
+				opts.ValueLog.BlockCodec = treedbdb.ValueLogBlockAuto
+			}
+			if !callerPolicy {
+				opts.ValueLog.AutoPolicy = treedbdb.ValueLogAutoBalanced
+			}
+			cfg.ApplyCompressionFormatToOptions(&opts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+			if callerMode || callerCodec || callerPolicy || callerAllowLeafZSTD || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+				opts.ValueLogIntent.PreservePersisted = true
+			}
 		}
 	}
 	if opts.ValueLog.TemplateMode != template.TemplateOff {

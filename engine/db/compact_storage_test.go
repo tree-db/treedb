@@ -1202,10 +1202,15 @@ func TestCompactStorageRewritePolicyBytesOnlyOverrideKeepsExactFloor(t *testing.
 
 func openCompactStorageRewritePolicyFixture(t *testing.T, liveRecords, staleRecords, valueSize int) *DB {
 	t.Helper()
+	return openCompactStorageRewritePolicyFixtureWithValueLog(t, liveRecords, staleRecords, valueSize, ValueLogOptions{})
+}
+
+func openCompactStorageRewritePolicyFixtureWithValueLog(t *testing.T, liveRecords, staleRecords, valueSize int, valueLog ValueLogOptions) *DB {
+	t.Helper()
 	if liveRecords <= 0 || staleRecords <= 0 {
 		t.Fatalf("liveRecords and staleRecords must be positive: live=%d stale=%d", liveRecords, staleRecords)
 	}
-	db, err := Open(Options{Dir: t.TempDir()})
+	db, err := Open(Options{Dir: t.TempDir(), ValueLog: valueLog})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

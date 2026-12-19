@@ -187,11 +187,13 @@ func (db *DB) newBatchWithReserveHint(reserveHint int) batch.Interface {
 	if reserveHint < 0 {
 		reserveHint = 0
 	}
+	// The backend Batch.Replay resolves pointers when needed. Batch creation
+	// stays independent of the value-log manager that Close detaches.
 	var internal *batch.Batch
 	if reserveHint >= batch.StrongLargeEntryBatchMinCap {
-		internal = batch.AcquireRetainingLargeEntries(db.valueLogManager, threshold)
+		internal = batch.AcquireRetainingLargeEntries(nil, threshold)
 	} else {
-		internal = batch.New(db.valueLogManager, threshold)
+		internal = batch.New(nil, threshold)
 	}
 	if threshold > 0 && len(domains) > 0 {
 		internal.SetInlineThresholdResolver(func(key []byte) int {
@@ -1010,10 +1012,16 @@ func (b *Batch) Replay(fn func(batch.Entry) error) error {
 			if !page.IsValueLogFileID(ptr.FileID) {
 				return fmt.Errorf("expected value-log pointer, got file=%d", ptr.FileID)
 			}
-			if b.db == nil || b.db.valueLogManager == nil {
+			if b.db == nil {
 				return fmt.Errorf("missing value log manager")
 			}
-			val, err := b.db.valueLogManager.Read(ptr)
+			b.db.mu.RLock()
+			manager := b.db.valueLogManager
+			b.db.mu.RUnlock()
+			if manager == nil {
+				return fmt.Errorf("missing value log manager")
+			}
+			val, err := manager.Read(ptr)
 			if err != nil {
 				return err
 			}

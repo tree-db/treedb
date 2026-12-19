@@ -78,7 +78,10 @@ func TestBatchArenaPoolAccountingRecoversOnUnexpectedCap(t *testing.T) {
 		t.Fatal("batchArenaClassForCap failed")
 	}
 	wrong := make([]byte, 0, classCap*2)
-	batchArenaPools[idx].Put(wrong)
+	// Pool.Put may discard the fixture before Get, especially under -race.
+	// Supply the wrong class on a miss so the recovery branch always runs.
+	defer resetBatchArenaPoolsForTest()
+	batchArenaPools[idx].New = func() any { return wrong }
 	batchArenaPoolBytes.Store(int64(cap(wrong)))
 
 	buf := getBatchArena(classCap)

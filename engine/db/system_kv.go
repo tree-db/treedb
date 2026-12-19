@@ -1308,17 +1308,11 @@ func (db *DB) StageSystemOps(ops []SystemKVOp, onDurable func()) error {
 		return nil
 	}
 	cloned := cloneSystemKVOps(ops)
-	// Serialize staging against destructive SystemMetadataGC so a staged
-	// activation marker (e.g. dict/current* or template/fp/*) cannot be queued
-	// concurrently with GC deleting the referenced definition.
+	// Serialize staging against destructive SystemMetadataGC and hold
+	// stagedSystemOpsMu across validation + enqueue so concurrent StageSystemOps
+	// cannot interleave a delete with a reference and wedge subsequent writes.
 	db.systemMetaPublishMu.RLock()
 	defer db.systemMetaPublishMu.RUnlock()
-	if err := db.validateStagedSystemOpReferencesLocked(cloned); err != nil {
-		if len(pendingPtrs) > 0 {
-			db.releasePendingValueLogAppendPtrCounts(pendingPtrs)
-		}
-		return err
-	}
 	db.stagedSystemOpsMu.Lock()
 	if db.closing.Load() {
 		db.stagedSystemOpsMu.Unlock()
@@ -1326,6 +1320,13 @@ func (db *DB) StageSystemOps(ops []SystemKVOp, onDurable func()) error {
 			db.releasePendingValueLogAppendPtrCounts(pendingPtrs)
 		}
 		return ErrClosed
+	}
+	if err := db.validateStagedSystemOpReferencesLocked(cloned); err != nil {
+		db.stagedSystemOpsMu.Unlock()
+		if len(pendingPtrs) > 0 {
+			db.releasePendingValueLogAppendPtrCounts(pendingPtrs)
+		}
+		return err
 	}
 	db.stagedSystemOps = append(db.stagedSystemOps, stagedSystemOpBatch{
 		ops:         cloned,
@@ -1339,30 +1340,61 @@ func (db *DB) StageSystemOps(ops []SystemKVOp, onDurable func()) error {
 }
 
 // validateDirectSystemOpReferencesLocked verifies inside db.writeMu against
-// baseSystemRoot that any dict/current* or template/fp/* activation in ops
-// references a definition either written in ops (and not deleted) or present
-// in baseSystemRoot. This prevents direct publishes (PublishDict, SetCurrent,
-// PutTemplateDef) from committing a dangling activation after a concurrent
-// SystemMetadataGC deletes an unreferenced definition.
+// baseSystemRoot that any dict/current*, dict/hash/*, or template/fp/*
+// activation in ops references a valid definition (including required chunks
+// for chunked dictionaries) either written in ops and not deleted or present
+// in baseSystemRoot.
 func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops []SystemKVOp) error {
-	var definedDicts, deletedDicts map[uint64]struct{}
-	var definedTpls, deletedTpls map[uint64]struct{}
+	var tr *tree.Tree
+	if baseSystemRoot != 0 {
+		idx := db.idx.Load()
+		if idx == nil || idx.pager == nil {
+			return ErrClosed
+		}
+		var set *valuelog.Set
+		if db.valueLogManager != nil {
+			set = db.valueLogManager.CurrentSetNoRefresh()
+			defer func() {
+				if set != nil {
+					_ = db.valueLogManager.Release(set)
+				}
+			}()
+		}
+		tr = tree.New(idx.pager, newValueReader(set), baseSystemRoot)
+	}
+	return validateSystemOpSetWithTree(tr, ops)
+}
+
+// validateSystemOpSetWithTree validates a normalized (last-write-wins) system
+// op set against base tree tr: every dict/current*, dict/hash/*, and
+// template/fp/* reference must resolve to a live definition, and chunked
+// dictionary definitions must have a valid header and all required chunks live
+// after pending chunk mutations/deletions.
+func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
+	var dictDefs map[uint64]SystemKVOp
+	var dictChunks map[uint64]map[uint32]SystemKVOp
+	var tplDefs map[uint64]bool
 	var refDicts, refTpls []uint64
 	for _, op := range ops {
 		switch {
 		case bytes.HasPrefix(op.Key, systemDictBytesPrefix):
 			if id, ok := parseSystemDictBytesKey(op.Key); ok {
-				if op.Delete {
-					if deletedDicts == nil {
-						deletedDicts = make(map[uint64]struct{}, 2)
-					}
-					deletedDicts[id] = struct{}{}
-				} else {
-					if definedDicts == nil {
-						definedDicts = make(map[uint64]struct{}, 2)
-					}
-					definedDicts[id] = struct{}{}
+				if dictDefs == nil {
+					dictDefs = make(map[uint64]SystemKVOp, 2)
 				}
+				dictDefs[id] = op
+			}
+		case bytes.HasPrefix(op.Key, systemDictChunkPrefix):
+			if id, chunkIdx, ok := parseSystemDictChunkKey(op.Key); ok {
+				if dictChunks == nil {
+					dictChunks = make(map[uint64]map[uint32]SystemKVOp, 2)
+				}
+				perDict := dictChunks[id]
+				if perDict == nil {
+					perDict = make(map[uint32]SystemKVOp, 4)
+					dictChunks[id] = perDict
+				}
+				perDict[chunkIdx] = op
 			}
 		case !op.Delete && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix)):
 			if !op.IsPointer && len(op.Value) == 8 {
@@ -1372,17 +1404,10 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 			}
 		case bytes.HasPrefix(op.Key, systemTemplateDefPrefix):
 			if id, ok := parseSystemTemplateDefKey(op.Key); ok {
-				if op.Delete {
-					if deletedTpls == nil {
-						deletedTpls = make(map[uint64]struct{}, 2)
-					}
-					deletedTpls[id] = struct{}{}
-				} else {
-					if definedTpls == nil {
-						definedTpls = make(map[uint64]struct{}, 2)
-					}
-					definedTpls[id] = struct{}{}
+				if tplDefs == nil {
+					tplDefs = make(map[uint64]bool, 2)
 				}
+				tplDefs[id] = !op.Delete
 			}
 		case !op.Delete && bytes.HasPrefix(op.Key, systemTemplateFPPrefix):
 			if !op.IsPointer && len(op.Value) > 0 {
@@ -1401,23 +1426,6 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 	if len(refDicts) == 0 && len(refTpls) == 0 {
 		return nil
 	}
-	var tr *tree.Tree
-	if baseSystemRoot != 0 {
-		idx := db.idx.Load()
-		if idx == nil || idx.pager == nil {
-			return ErrClosed
-		}
-		var set *valuelog.Set
-		if db.valueLogManager != nil {
-			set = db.valueLogManager.CurrentSetNoRefresh()
-			defer func() {
-				if set != nil {
-					_ = db.valueLogManager.Release(set)
-				}
-			}()
-		}
-		tr = tree.New(idx.pager, newValueReader(set), baseSystemRoot)
-	}
 	entryExists := func(key []byte) (bool, error) {
 		if tr == nil {
 			return false, nil
@@ -1431,27 +1439,76 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 		}
 		return entry.Flags&node.FlagTombstone == 0, nil
 	}
-	for _, id := range refDicts {
-		if _, deleted := deletedDicts[id]; deleted {
-			return fmt.Errorf("treedb: cannot activate deleted dict %d: %w", id, valuelog.ErrMissingDict)
+	validateChunkedDict := func(id uint64, header []byte) error {
+		chunkCount, _, _, err := DecodeSystemDictChunkHeader(header)
+		if err != nil {
+			return fmt.Errorf("treedb: invalid chunk header for dict %d: %w", id, err)
 		}
-		if _, defined := definedDicts[id]; defined {
+		pending := dictChunks[id]
+		for i := uint32(0); i < chunkCount; i++ {
+			if op, ok := pending[i]; ok {
+				if op.Delete {
+					return fmt.Errorf("treedb: cannot activate dict %d with deleted chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+				}
+				continue
+			}
+			ok, err := entryExists(SystemDictChunkKey(id, i))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+			}
+		}
+		return nil
+	}
+	for _, id := range refDicts {
+		if defOp, ok := dictDefs[id]; ok {
+			if defOp.Delete {
+				return fmt.Errorf("treedb: cannot activate deleted dict %d: %w", id, valuelog.ErrMissingDict)
+			}
+			if !defOp.IsPointer {
+				if len(defOp.Value) == 0 {
+					return fmt.Errorf("treedb: cannot activate empty inline dict %d", id)
+				}
+				if defOp.Value[0] == SystemDictEncodingChunked {
+					if err := validateChunkedDict(id, defOp.Value); err != nil {
+						return err
+					}
+				}
+			}
 			continue
 		}
-		ok, err := entryExists(SystemDictBytesKey(id))
+		if tr == nil {
+			return fmt.Errorf("treedb: cannot activate missing dict %d: %w", id, valuelog.ErrMissingDict)
+		}
+		entry, err := tr.GetEntry(SystemDictBytesKey(id))
 		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return fmt.Errorf("treedb: cannot activate missing dict %d: %w", id, valuelog.ErrMissingDict)
+			}
 			return err
 		}
-		if !ok {
+		if entry.Flags&node.FlagTombstone != 0 {
 			return fmt.Errorf("treedb: cannot activate missing dict %d: %w", id, valuelog.ErrMissingDict)
+		}
+		if entry.Flags&node.FlagPointer == 0 {
+			if len(entry.Value) == 0 {
+				return fmt.Errorf("treedb: cannot activate empty inline dict %d", id)
+			}
+			if entry.Value[0] == SystemDictEncodingChunked {
+				if err := validateChunkedDict(id, entry.Value); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	for _, id := range refTpls {
-		if _, deleted := deletedTpls[id]; deleted {
+		if defined, ok := tplDefs[id]; ok {
+			if defined {
+				continue
+			}
 			return fmt.Errorf("treedb: cannot index deleted template %d: %w", id, templ.ErrMissingTemplate)
-		}
-		if _, defined := definedTpls[id]; defined {
-			continue
 		}
 		ok, err := entryExists(SystemTemplateDefKey(id))
 		if err != nil {
@@ -1464,109 +1521,66 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 	return nil
 }
 
-// validateStagedSystemOpReferencesLocked verifies that any dict/current*,
-// dict/hash/*, or template/fp/* activation queued in ops refers to a definition
-// either created in ops, already queued in stagedSystemOps (and not deleted),
-// or currently present in SystemRootPageID. Callers must hold
-// db.systemMetaPublishMu.RLock().
+// validateStagedSystemOpReferencesLocked verifies that the effective combined
+// last-write-wins op set across (in-flight + queued + ops) leaves every
+// surviving dict/current*, dict/hash/*, and template/fp/* reference pointing
+// to a valid live definition (including required chunks for chunked dicts).
+// Callers must hold db.systemMetaPublishMu.RLock() and db.stagedSystemOpsMu.Lock().
 func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
-	var dictState map[uint64]bool
-	var tplState map[uint64]bool
-	var refDicts []uint64
-	var refTpls []uint64
-	setState := func(m *map[uint64]bool, id uint64, defined bool) {
-		if *m == nil {
-			*m = make(map[uint64]bool, 4)
-		}
-		(*m)[id] = defined
-	}
-	applyDefOp := func(op SystemKVOp) {
-		switch {
-		case bytes.HasPrefix(op.Key, systemDictBytesPrefix):
-			if id, ok := parseSystemDictBytesKey(op.Key); ok {
-				setState(&dictState, id, !op.Delete)
-			}
-		case bytes.HasPrefix(op.Key, systemTemplateDefPrefix):
-			if id, ok := parseSystemTemplateDefKey(op.Key); ok {
-				setState(&tplState, id, !op.Delete)
-			}
-		}
-	}
-	db.stagedSystemOpsMu.Lock()
+	total := len(ops)
 	for _, inFlight := range db.stagedSystemOpsInFlight {
 		for _, batch := range inFlight.batches {
-			for _, op := range batch.ops {
-				applyDefOp(op)
-			}
+			total += len(batch.ops)
 		}
 	}
 	for _, batch := range db.stagedSystemOps {
-		for _, op := range batch.ops {
-			applyDefOp(op)
+		total += len(batch.ops)
+	}
+	allOps := make([]SystemKVOp, 0, total)
+	for _, inFlight := range db.stagedSystemOpsInFlight {
+		for _, batch := range inFlight.batches {
+			allOps = append(allOps, batch.ops...)
 		}
 	}
-	db.stagedSystemOpsMu.Unlock()
-
-	for _, op := range ops {
-		applyDefOp(op)
-		if op.Delete {
-			continue
-		}
-		switch {
-		case bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix):
-			if !op.IsPointer && len(op.Value) == 8 {
-				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
-					refDicts = append(refDicts, id)
-				}
-			}
-		case bytes.HasPrefix(op.Key, systemTemplateFPPrefix):
-			if !op.IsPointer && len(op.Value) > 0 {
-				cands, err := decodeSystemTemplateFPCandidates(op.Value)
-				if err != nil {
-					return err
-				}
-				for _, c := range cands {
-					if c.id != 0 {
-						refTpls = append(refTpls, c.id)
-					}
-				}
-			}
-		}
+	for _, batch := range db.stagedSystemOps {
+		allOps = append(allOps, batch.ops...)
 	}
-	if len(refDicts) == 0 && len(refTpls) == 0 {
+	allOps = append(allOps, ops...)
+	sortedOps, _, _ := normalizeSystemKVOps(allOps)
+	if len(sortedOps) == 0 {
 		return nil
 	}
-	for _, id := range refDicts {
-		if defined, ok := dictState[id]; ok {
-			if defined {
-				continue
-			}
-			return fmt.Errorf("treedb: cannot stage reference to deleted dict %d: %w", id, valuelog.ErrMissingDict)
+
+	snap := db.AcquireSnapshot()
+	if snap != nil {
+		defer func() { _ = snap.Close() }()
+		var tr *tree.Tree
+		if snap.state != nil && snap.state.SystemRootPageID != 0 {
+			tr = tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
 		}
-		raw, err := db.GetSystem(SystemDictBytesKey(id))
-		if err != nil {
-			return err
-		}
-		if len(raw) == 0 {
-			return fmt.Errorf("treedb: cannot stage current marker for missing dict %d: %w", id, valuelog.ErrMissingDict)
-		}
+		return validateSystemOpSetWithTree(tr, sortedOps)
 	}
-	for _, id := range refTpls {
-		if defined, ok := tplState[id]; ok {
-			if defined {
-				continue
-			}
-			return fmt.Errorf("treedb: cannot stage reference to deleted template %d: %w", id, templ.ErrMissingTemplate)
-		}
-		raw, err := db.GetSystem(SystemTemplateDefKey(id))
-		if err != nil {
-			return err
-		}
-		if len(raw) == 0 {
-			return fmt.Errorf("treedb: cannot stage routing entry for missing template %d: %w", id, templ.ErrMissingTemplate)
-		}
+	idx := db.idx.Load()
+	if idx == nil || idx.pager == nil {
+		return ErrClosed
 	}
-	return nil
+	db.mu.RLock()
+	sysRoot := db.meta.SystemRootPageID
+	db.mu.RUnlock()
+	var tr *tree.Tree
+	if sysRoot != 0 {
+		var set *valuelog.Set
+		if db.valueLogManager != nil {
+			set = db.valueLogManager.CurrentSetNoRefresh()
+			defer func() {
+				if set != nil {
+					_ = db.valueLogManager.Release(set)
+				}
+			}()
+		}
+		tr = tree.New(idx.pager, newValueReader(set), sysRoot)
+	}
+	return validateSystemOpSetWithTree(tr, sortedOps)
 }
 
 // GetSystemIncludingStaged returns the newest pending staged value for key (if

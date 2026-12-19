@@ -36,6 +36,13 @@ func TestPrepareSnapshot(t *testing.T) {
 	dir := preparedFixture(t, ProfileNoWALFast, 4)
 	ctx := context.Background()
 	opts := OptionsForSemantic(ProfileNoWALFast, dir)
+	if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{SegmentTargetBytes: -1}); err == nil {
+		t.Fatal("accepted negative target")
+	}
+	small, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{SegmentTargetBytes: 1})
+	if err != nil || small.NeedsRewrite || small.Rewritten {
+		t.Fatalf("already full at small target %+v err=%v", small, err)
+	}
 	check, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{VerifyOnly: true})
 	if err != nil || !check.NeedsRewrite || check.Rewritten || check.Before != check.After {
 		t.Fatalf("verify fragmented input %+v err=%v", check, err)

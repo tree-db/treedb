@@ -80,7 +80,9 @@ and readback succeed.
 Call `treedb.PrepareSnapshot(ctx, dir, policy)` **before** creating the
 archive, hashes, or uploads. The default policy verifies recoverable roots
 and runs offline value-log rewrite when the ordinary value or leaf files
-could fit in fewer target segments. It verifies the rewritten database
+could fit in fewer target segments. Set `SegmentTargetBytes` to tune
+rotation (default 128 MiB). Check actual file sizes against destination
+limits since a single frame can exceed the target. It verifies the rewritten database
 and compares the visible key/value digest. Record `Before`, `After` and
 `SkipReason`. This check targets file count. It does not estimate stale
 bytes or schedule a vacuum.

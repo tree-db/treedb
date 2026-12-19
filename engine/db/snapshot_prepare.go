@@ -18,6 +18,9 @@ import (
 
 // SnapshotPolicy controls preparation of a closed, private build directory.
 type SnapshotPolicy struct {
+	// SegmentTargetBytes controls the consolidation decision and offline rotation.
+	// Zero selects 128 MiB. Individual frames can exceed the target.
+	SegmentTargetBytes int64
 	// VerifyOnly forbids rewriting, including on command-WAL stores.
 	VerifyOnly bool
 	// ReadOnlySource requires VerifyOnly and shares an existing LOCK without
@@ -45,7 +48,7 @@ type SnapshotPreparation struct {
 	Rewrite      ValueLogRewriteStats
 }
 
-func snapshotLayout(dir string) (SnapshotLayout, bool, error) {
+func snapshotLayout(dir string, target int64) (SnapshotLayout, bool, error) {
 	var result SnapshotLayout
 	segments, err := listValueLogSegments(dir)
 	if err != nil {
@@ -72,7 +75,7 @@ func snapshotLayout(dir string) (SnapshotLayout, bool, error) {
 	// Require room to eliminate at least one file per affected stream.
 	// Individually full segments are not evidence of fragmentation.
 	sparse := func(files int, size int64) bool {
-		return files > 1 && size <= int64(files-1)*defaultValueLogRewriteSegmentBytes
+		return files > 1 && (size-1)/target < int64(files-1)
 	}
 	return result, sparse(ordinary.ValueFiles, ordinary.ValueBytes) || sparse(result.LeafFiles, result.LeafBytes), nil
 }
@@ -88,6 +91,13 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	}
 	if dir == "" {
 		return out, errors.New("snapshot directory required")
+	}
+	target := policy.SegmentTargetBytes
+	if target < 0 {
+		return out, errors.New("negative snapshot segment target")
+	}
+	if target == 0 {
+		target = defaultValueLogRewriteSegmentBytes
 	}
 	dir = filepath.Clean(dir)
 	fi, err := os.Lstat(filepath.Join(dir, indexFileName))
@@ -140,7 +150,7 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 			return out, fmt.Errorf("%w: dirty log %s", ErrRecoveryRequired, filepath.Base(seg.path))
 		}
 	}
-	layout, rewrite, err := snapshotLayout(dir)
+	layout, rewrite, err := snapshotLayout(dir, target)
 	if err != nil {
 		return out, err
 	}
@@ -158,7 +168,10 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		out.Rewrite, err = valueLogRewriteOfflineLocked(opts, lock)
+		rewriteOpts := opts
+		// The offline writer takes its segment target from this legacy option.
+		rewriteOpts.WALMaxSegmentBytes = target
+		out.Rewrite, err = valueLogRewriteOfflineLocked(rewriteOpts, lock)
 		if err != nil {
 			return out, err
 		}
@@ -173,7 +186,7 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		if before != after {
 			return out, errors.New("snapshot visible data changed during rewrite")
 		}
-		out.After, _, err = snapshotLayout(dir)
+		out.After, _, err = snapshotLayout(dir, target)
 		if err != nil {
 			return out, err
 		}

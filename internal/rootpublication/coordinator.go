@@ -23,9 +23,10 @@ type Options struct {
 	FixedPublishDelay          time.Duration
 	InitialDurableFrontier     Frontier
 	OldestRecoverableCommitSeq uint64
-	// MaxPendingPageGrowth triggers normal hard admission when a pending
+	// MaxPendingPageGrowth triggers immediate publication when a pending
 	// candidate adds pages beyond the latest durable high-water mark and
-	// exceeds the growth allowance across the retained recovery roots. The
+	// exceeds the growth allowance across the retained recovery roots. Hard
+	// admission permits a bounded successor tail during a prepared seal. The
 	// allowance is the larger of this floor and half the occupied pages at
 	// the latest durable root. Zero disables the additional limit.
 	MaxPendingPageGrowth            uint64
@@ -406,8 +407,11 @@ func (c *Coordinator) enqueueLocked(candidate *PreparedRootCandidate, supersede 
 		c.requestPublishLocked(WakeSoftIndexGrowth)
 	}
 	if hard {
-		c.admissionWaits++
 		c.requestPublishLocked(WakeHardAdmission)
+		hard = c.hardPendingCapacityLocked() || !c.mayAcknowledgeIndexGrowthLocked(candidate)
+		if hard {
+			c.admissionWaits++
+		}
 	}
 	return enqueueDecision{sequence: candidate.frontier.commitSeq, failureGeneration: c.failureGeneration, hard: hard}, nil
 }
@@ -558,10 +562,11 @@ func activateDurableRootGroup(group durableRootGroupExtension) error {
 }
 
 func (c *Coordinator) hardAdmissionLocked() bool {
-	if c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits {
-		return true
-	}
-	return c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2)
+	return c.hardPendingCapacityLocked() || c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2)
+}
+
+func (c *Coordinator) hardPendingCapacityLocked() bool {
+	return c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits
 }
 
 func (c *Coordinator) hasPendingPageGrowthLocked(floor, scaledLimit uint64) bool {

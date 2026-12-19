@@ -841,20 +841,36 @@ func TestExactHardByteBoundaryAcknowledgesWithoutWaiting(t *testing.T) {
 	}
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	c, err := New(Options{Clock: NewFakeClock(time.Unix(250, 0)), Publisher: PublisherFunc(func(ctx context.Context, _ *PreparedRootCandidate) PublishResult {
-		entered <- struct{}{}
-		select {
-		case <-release:
-			return PublishResult{Outcome: PublishSucceeded}
-		case <-ctx.Done():
-			return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
-		}
-	})})
+	c, err := New(Options{
+		Clock:                    NewFakeClock(time.Unix(250, 0)),
+		InitialDurableTotalPages: 200,
+		SoftPendingPageGrowth:    16,
+		MaxPendingPageGrowth:     40,
+		Publisher: PublisherFunc(func(ctx context.Context, _ *PreparedRootCandidate) PublishResult {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return PublishResult{Outcome: PublishSucceeded}
+			case <-ctx.Done():
+				return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+			}
+		}),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stopClean(t, c)
-	if err := c.Enqueue(context.Background(), candidate(t, 1, HardPendingBytes)); err != nil {
+	build := func(seq, pages, bytes uint64) *PreparedRootCandidate {
+		t.Helper()
+		candidate, err := NewPreparedRootCandidate(CandidateSpec{
+			Frontier: NewFrontier(seq, seq, seq, seq, seq), TotalPages: pages, DependencyBytes: bytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return candidate
+	}
+	if err := c.Enqueue(context.Background(), build(1, 228, HardPendingBytes)); err != nil {
 		t.Fatalf("exact hard boundary waited/failed: %v", err)
 	}
 	select {
@@ -862,8 +878,11 @@ func TestExactHardByteBoundaryAcknowledgesWithoutWaiting(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("soft trigger did not start publisher")
 	}
+	// The new pages fit the prepared seal's successor allowance, while the
+	// hard retained-byte limit still requires a durable admission wait.
+	successor := build(2, 244, 1)
 	done := make(chan error, 1)
-	go func() { done <- c.Supersede(context.Background(), candidate(t, 2, 1)) }()
+	go func() { done <- c.Supersede(context.Background(), successor) }()
 	waitFor(t, func() bool { return c.Stats().AdmissionWaits == 1 })
 	select {
 	case err := <-done:
@@ -1013,6 +1032,7 @@ func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
 	defer cancel()
 	published := make(chan *PreparedRootCandidate, 2)
 	releaseFirst := make(chan struct{})
+	releaseSuccessor := make(chan struct{})
 	c, err := New(Options{
 		Clock:                    NewFakeClock(time.Unix(250, 0)),
 		InitialDurableTotalPages: 200,
@@ -1028,7 +1048,12 @@ func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
 					return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
 				}
 			}
-			return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 248}
+			select {
+			case <-releaseSuccessor:
+				return PublishResult{Outcome: PublishSucceeded, DurableTotalPages: 248, OldestRecoveryTotalPages: 248}
+			case <-ctx.Done():
+				return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+			}
 		}),
 	})
 	if err != nil {
@@ -1058,12 +1083,18 @@ func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
 
 	enqueue(1, 228)
 	waitForCall(t, published)
-	firstSuccessor := enqueue(2, 241)
-	if _, _, hard := firstSuccessor.AdmissionSnapshot(); !hard {
-		t.Fatal("expected hard acknowledgement for the total pending growth")
+	firstSuccessor := enqueue(2, 244)
+	if _, _, hard := firstSuccessor.AdmissionSnapshot(); hard {
+		t.Fatal("successor at the overlap limit must acknowledge during the active seal")
 	}
-	// The captured prefix accounts for most of the growth. Let another
-	// builder start while the still-uncaptured tail is below its allowance.
+	if err := c.WaitForAdmission(ctx, firstSuccessor); err != nil {
+		t.Fatalf("bounded successor did not acknowledge: %v", err)
+	}
+	if stats := c.Stats(); stats.WakeReason != WakeHardAdmission || stats.DurableCommitSeq != 0 || stats.VisibleCommitSeq != 2 {
+		t.Fatalf("relaxed acknowledgement changed the durable prefix or lost the publication request: %+v", stats)
+	}
+	// A builder can start with exactly the allowed successor debt. Crossing
+	// that limit waits at acknowledgement and prevents further build-ahead.
 	overLimit := enqueue(3, 246)
 	if _, _, hard := overLimit.AdmissionSnapshot(); !hard {
 		t.Fatal("expected hard admission for the in-flight growth")
@@ -1078,8 +1109,26 @@ func TestPendingIndexGrowthBoundsBuildAheadDuringSeal(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("new builder admitted before outstanding growth was sealed: %v", err)
 	}
+	if err := c.WaitForAdmission(blocked, overLimit); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("oversized successor acknowledged before a seal: %v", err)
+	}
+	durable := make(chan error, 1)
+	go func() { durable <- c.WaitThrough(ctx, 2) }()
+	waitFor(t, func() bool { return c.Stats().WaiterCount == 1 })
 
 	close(releaseFirst)
+	if call := waitForCall(t, published); call.Frontier().CommitSeq() != 3 || c.Stats().DurableCommitSeq != 1 {
+		t.Fatalf("first seal did not preserve the successor prefix: call=%d stats=%+v", call.Frontier().CommitSeq(), c.Stats())
+	}
+	select {
+	case err := <-durable:
+		t.Fatalf("explicit durability acknowledged before the successor seal: %v", err)
+	default:
+	}
+	close(releaseSuccessor)
+	if err := <-durable; err != nil {
+		t.Fatalf("wait through successor seal: %v", err)
+	}
 	if err := c.WaitForAdmission(ctx, overLimit); err != nil {
 		t.Fatal(err)
 	}

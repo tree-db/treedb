@@ -76,9 +76,7 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 		awaitGrowthSeal := false
 		if active := c.activeAttempt.candidate; active != nil &&
 			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
-			pages := c.pending[len(c.pending)-1].candidate.totalPages
-			awaitGrowthSeal = pages > active.totalPages &&
-				pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+			awaitGrowthSeal = !c.indexGrowthFitsActiveSealTailLocked(active, c.pending[len(c.pending)-1].candidate)
 		}
 		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
 			c.activeBuilders++
@@ -97,6 +95,21 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 		case <-changed:
 		}
 	}
+}
+
+func (c *Coordinator) indexGrowthFitsActiveSealTailLocked(active, successor *PreparedRootCandidate) bool {
+	return successor.totalPages <= active.totalPages ||
+		successor.totalPages-active.totalPages <= max(c.softPendingPageGrowth, c.durableLivePages/8)
+}
+
+// A relaxed acknowledgement may use the same bounded overlap as builder
+// admission once the earlier prefix is prepared. The acknowledged successor
+// stays pending for its own seal, and the full span still requests publication.
+func (c *Coordinator) mayAcknowledgeIndexGrowthLocked(successor *PreparedRootCandidate) bool {
+	active := c.activeAttempt.candidate
+	return c.softPendingPageGrowth != 0 && !c.startupSynchronous && !c.preparing && !c.reportingAttempt &&
+		active != nil && successor.frontier.commitSeq > active.frontier.commitSeq &&
+		c.indexGrowthFitsActiveSealTailLocked(active, successor)
 }
 
 // EnqueueBuilt atomically moves a prepared candidate into pending publication

@@ -43,11 +43,16 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 	// (persisted "auto" stays ValueLogBlockAuto; explicit caller overrides win over
 	// persisted pins without mutating format.json).
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
-	opts.ValueLogIntent.CallerMode = callerMode
-	opts.ValueLogIntent.CallerCodec = callerCodec
-	opts.ValueLogIntent.CallerPolicy = callerPolicy
-	opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
-	if callerMode || callerCodec || callerPolicy || callerAllowLeafZSTD || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
+	explicitMode := envMode || callerMode
+	explicitCodec := envCodec || callerCodec
+	explicitPolicy := envPolicy || callerPolicy
+	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
 	}
 	if !opts.IgnoreFormatConfig {

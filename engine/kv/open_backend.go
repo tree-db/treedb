@@ -54,9 +54,20 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 		return nil, nil, err
 	}
 
-	callerAllowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
+	explicitMode := envMode || callerMode
+	explicitCodec := envCodec || callerCodec
+	explicitPolicy := envPolicy || callerPolicy
+	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+
 	// Apply persisted storage/runtime knobs so direct maintenance opens agree
-	// with the on-disk format and compression policy used by the DB.
+	// with the on-disk format and compression policy used by the DB while
+	// preserving explicit persisted pins and provenance.
 	if opts.IgnoreFormatConfig {
 		requiresCommandWAL, err := db.CommandWALRequiredFeatureEnabled(dir)
 		if err != nil {
@@ -68,11 +79,14 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 			return nil, nil, err
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
-			cfg.ApplyToOptions(&opts)
+			cfg.ApplyIndexFormatToOptions(&opts)
+			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
+			if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+				opts.ValueLogIntent.PreservePersisted = true
+			}
 		}
 	}
-	applyEnvCompressionGoalOverride(&opts)
-	if opts.ValueLog.CompressionGoal != CompressionGoalAuto && callerAllowOuterLeafZSTD {
+	if opts.ValueLog.CompressionGoal != CompressionGoalAuto && explicitAllowLeafZSTD {
 		opts.ValueLog.AllowOuterLeafZSTD = true
 	}
 	if err := applyCompressionGoalOptions(&opts); err != nil {

@@ -335,4 +335,144 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			t.Fatalf("post-rewrite format.json clobbered: (%q, %q)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
 		}
 	})
+
+	t.Run("open_backend_preserves_persisted_pin_matching_profile_default", func(t *testing.T) {
+		dir := t.TempDir()
+		initOpts := OptionsFor(ProfileNoWALFast, dir)
+		initOpts.ValueLog.Compression = ValueLogCompressionBlock
+		initOpts.ValueLog.BlockCodec = ValueLogBlockLZ4
+		initOpts.ValueLogIntent.CallerMode = true
+		initOpts.ValueLogIntent.CallerCodec = true
+		d, err := Open(initOpts)
+		if err != nil {
+			t.Fatalf("Open(initial): %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cfg := mustLoadFormatConfigKV(t, dir)
+		if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "lz4" {
+			t.Fatalf("initial format.json = (%q, %q), want (block, lz4)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+		}
+		backend, closeFn, err := OpenBackend(OptionsFor(ProfileNoWALFast, dir))
+		if err != nil {
+			t.Fatalf("OpenBackend: %v", err)
+		}
+		_ = backend
+		if err := closeFn(); err != nil {
+			t.Fatalf("OpenBackend close: %v", err)
+		}
+		cfg = mustLoadFormatConfigKV(t, dir)
+		if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "lz4" {
+			t.Fatalf("OpenBackend overwrote persisted pin matching profile default: got (%q, %q), want (block, lz4)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+		}
+	})
+
+	t.Run("offline_rewrite_applies_env_override_over_caller_and_persisted", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := OptionsFor(ProfileNoWALFast, dir)
+		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.ForcePointers = true
+		opts.ValueLog.Compression = ValueLogCompressionBlock
+		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		val := bytes.Repeat([]byte("env-override-offline-rewrite-payload-"), 64)
+		for i := 0; i < 16; i++ {
+			if err := d.Set([]byte(fmt.Sprintf("e%02d", i)), val); err != nil {
+				_ = d.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Env Compression=off overrides both persisted block/zstd and caller block/snappy.
+		t.Setenv(envVlogCompression, "off")
+		rwOpts := OptionsFor(ProfileNoWALFast, dir)
+		rwOpts.ValueLog.Compression = ValueLogCompressionBlock
+		rwOpts.ValueLog.BlockCodec = ValueLogBlockSnappy
+		stats, err := ValueLogRewriteOffline(rwOpts)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteOffline(env off): %v", err)
+		}
+		if stats.BytesAfter <= stats.BytesBefore*4 {
+			t.Fatalf("expected env TREEDB_VLOG_COMPRESSION=off to override caller/persisted compression: stats=%+v", stats)
+		}
+		if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("env override clobbered format.json: (%q, %q)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+		}
+	})
+
+	t.Run("bogus_env_does_not_clobber_persisted_off_pin", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := OptionsFor(ProfileNoWALFast, dir)
+		opts.ValueLog.Compression = ValueLogCompressionOff
+		opts.ValueLogIntent.CallerMode = true
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open(off): %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "off" {
+			t.Fatalf("initial format.json compression=%q, want off", cfg.ValueLogCompression)
+		}
+
+		// Bogus env string is ignored by applyEnvValueLogCompressionOverrides, so
+		// it must NOT set appliedMode=true or block the persisted "off" pin.
+		t.Setenv(envVlogCompression, "bogus")
+		reopenOpts := OptionsFor(ProfileNoWALFast, dir)
+		reopenOpts.ValueLog.PointerThreshold = 64
+		reopenOpts.ValueLog.ForcePointers = true
+		d, err = Open(reopenOpts)
+		if err != nil {
+			t.Fatalf("Open(bogus env): %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "off" {
+			t.Fatalf("bogus env clobbered persisted off pin in format.json to %q", cfg.ValueLogCompression)
+		}
+		// Verify directly via applyEnvValueLogCompressionOverrides.
+		var testOpts Options
+		if m, c, p, g := applyEnvValueLogCompressionOverrides(&testOpts); m || c || p || g {
+			t.Fatalf("expected all applied flags false for bogus env, got (%v,%v,%v,%v)", m, c, p, g)
+		}
+		// Also verify Open with bogus env against persisted off leaves effective mode Off on rewrite.
+		val := bytes.Repeat([]byte("persisted-off-bogus-env-payload-"), 64)
+		d, err = Open(reopenOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Set([]byte("b0"), val); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		stats, err := ValueLogRewriteOffline(OptionsFor(ProfileNoWALFast, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.BytesAfter < int64(len(val)) {
+			t.Fatalf("expected persisted Off pin to remain uncompressed even with bogus env: stats=%+v rawLen=%d", stats, len(val))
+		}
+	})
 }

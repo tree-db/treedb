@@ -680,14 +680,17 @@ func TestChooseValueLogBlockWriteK_ThroughputFastPathUsesAveragePayload(t *testi
 	rawPayloadBytes := records * avgPayloadBytes
 
 	got := db.chooseValueLogBlockWriteK(l, records, rawPayloadBytes, valuelog.BlockCodecSnappy)
-	want := valuelog.ChooseBlockGroupK(
-		records,
-		rawPayloadBytes,
-		db.valueLogBlockTargetBytes,
-		selector.blockObservedRatio(valuelog.BlockCodecSnappy),
-	)
+	want := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               records,
+		RawPayloadBytes:       rawPayloadBytes,
+		TargetCompressedBytes: db.valueLogBlockTargetBytes,
+		ObservedRatio:         selector.blockObservedRatio(valuelog.BlockCodecSnappy),
+		Codec:                 valuelog.BlockCodecSnappy,
+		PointReadTrace:        true,
+		MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+	}).K
 	if got != want {
-		t.Fatalf("expected selector-ratio K for small average payloads, got=%d want=%d", got, want)
+		t.Fatalf("expected geometry-bounded selector-ratio K for small average payloads, got=%d want=%d", got, want)
 	}
 	if got <= 1 {
 		t.Fatalf("expected K>1 when avg payload=%d is below throughput fast-path threshold=%d", avgPayloadBytes, throughputAutoBlockMinPayloadBytes)

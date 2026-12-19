@@ -2896,7 +2896,20 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 	if goalTargetBytes > 0 && (targetCompressedBytes <= 0 || targetCompressedBytes > goalTargetBytes) {
 		targetCompressedBytes = goalTargetBytes
 	}
-	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	var k int
+	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
+		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+			Records:               records,
+			RawPayloadBytes:       rawPayloadBytes,
+			TargetCompressedBytes: targetCompressedBytes,
+			ObservedRatio:         ratio,
+			Codec:                 codec,
+			PointReadTrace:        true,
+			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+		}).K
+	} else {
+		k = valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	}
 	if k < 1 {
 		k = 1
 	}

@@ -335,3 +335,25 @@ func BenchmarkAutoFrameGeometryBudget(b *testing.B) {
 		b.ReportMetric(float64(last.EstimatedScratch), "peak_scratch_bytes")
 	})
 }
+
+func TestEstimateFrameScratchBytes_SimultaneousBuffers(t *testing.T) {
+	const raw int64 = 16 << 10
+	const k = 16
+	meta := int64(BlockGroupMetadataBytes(k))
+
+	wantMinLZ := raw + (raw + raw/6 + 64) + meta
+	if got := estimateFrameScratchBytes(BlockCodecMinLZ, raw, k); got != wantMinLZ {
+		t.Fatalf("MinLZ scratch=%d want %d", got, wantMinLZ)
+	}
+	wantZSTD := raw + (raw + raw/8 + 128) + meta
+	if got := estimateFrameScratchBytes(BlockCodecZSTD, raw, k); got != wantZSTD {
+		t.Fatalf("ZSTD scratch=%d want %d", got, wantZSTD)
+	}
+	wantByteSplit4 := raw + raw + (raw + raw/8 + 128) + meta
+	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, raw, k); got != wantByteSplit4 {
+		t.Fatalf("ZSTDByteSplit4 scratch=%d want %d (must include simultaneous split-plane buffer)", got, wantByteSplit4)
+	}
+	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, math.MaxInt64-16, k); got != math.MaxInt64 {
+		t.Fatalf("overflow saturation scratch=%d want %d", got, math.MaxInt64)
+	}
+}

@@ -121,26 +121,40 @@ type FrameGeometryDecision struct {
 	UsesMinLZSIMD      bool
 }
 
+func satAddInt64(a, b int64) int64 {
+	if a > 0 && b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	if a < 0 && b < math.MinInt64-a {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 func estimateFrameScratchBytes(codec BlockCodec, rawBytes int64, k int) int64 {
 	if rawBytes < 0 {
 		rawBytes = 0
 	}
 	meta := int64(BlockGroupMetadataBytes(k))
-	// Overflow-safe upper bound on encode/decode scratch.
+	// Overflow-safe upper bound on simultaneously live encode/decode scratch:
+	//   rawBytes (input buffer) +
+	//   transformBytes (ByteSplit4 split-plane buffer when active) +
+	//   compBound (worst-case encoded output buffer) +
+	//   meta (grouped frame header, RIDs, and offsets).
 	var compBound int64
 	if codec == BlockCodecMinLZ {
 		// MinLZ worst-case expansion is ~raw/6 + 64 bytes.
-		compBound = rawBytes + rawBytes/6 + 64
+		compBound = satAddInt64(rawBytes, satAddInt64(rawBytes/6, 64))
 	} else {
-		compBound = rawBytes + rawBytes/8 + 128
+		compBound = satAddInt64(rawBytes, satAddInt64(rawBytes/8, 128))
 	}
-	if compBound > math.MaxInt64-meta {
-		return math.MaxInt64
+	var transformBytes int64
+	if codec == BlockCodecZSTDByteSplit4 {
+		transformBytes = rawBytes
 	}
-	total := compBound + meta
-	if rawBytes > math.MaxInt64-total {
-		return math.MaxInt64
-	}
+	total := satAddInt64(rawBytes, transformBytes)
+	total = satAddInt64(total, compBound)
+	total = satAddInt64(total, meta)
 	return total
 }
 

@@ -374,6 +374,7 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 	}
 	coordinator, err := rootpublication.New(rootpublication.Options{
 		Publisher:                  runtime,
+		Clock:                      db.rootPublicationClock,
 		StartupSynchronous:         startup,
 		FixedPublishDelay:          db.rootPublicationFixedDelay,
 		InitialDurableFrontier:     rootPublicationFrontierV1(visible),

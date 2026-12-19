@@ -118,6 +118,9 @@ class FixtureGitHub:
             checksums = []
             for number in range(rule["minimum_checksummed_assets"]):
                 asset = f"release-{number}.tar.gz"
+                if repo_key == "mcp" and not getattr(self, "unnamed", False):
+                    target = ("linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64")[number]
+                    asset = f"treedb-repo-mcp_{self.request['module_versions']['mcp']}_{target}.tar.gz"
                 outputs[asset] = f"verified output {number}".encode() + getattr(self, "suffix", b"")
                 checksums.append(f"{digest(outputs[asset])}  {asset}\n")
             outputs["SHA256SUMS"] = "".join(checksums).encode()
@@ -252,6 +255,20 @@ class QualificationTest(unittest.TestCase):
         self.github.responses[path]["conclusion"] = "success"
         self.github.pins["mcp-ui"] = dict(pin, run_attempt=2)
         self.assertIn("multiple run attempts", self.check("publish-mcp")["errors"]["mcp-ui"])
+
+    def test_missing_target_with_four_valid_checksums(self):
+        self.github.unnamed = True
+        self.add_phase("publish-mcp")
+        errors = self.check("publish-mcp")["errors"]
+        for slot in ("mcp-packaging", "mcp-release"):
+            self.assertIn("archive targets", errors[slot])
+
+    def test_policy_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            data = (ROOT / ".github/release-policy.json").read_text()
+            path.write_bytes(data.replace("\n", "\r\n").encode())
+            self.assertEqual(read_policy(path)[1], self.policy_sha)
 
     def test_rebuilt_release_with_self_consistent_checksums(self):
         for slot in self.policy["phases"]["publish-mcp"]:

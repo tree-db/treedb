@@ -1,0 +1,3 @@
+/.github/release-policy.json text eol=lf
+/.github/release/a/fixtures/*.json text eol=lf
+/.github/release/a/contract.py text eol=lf

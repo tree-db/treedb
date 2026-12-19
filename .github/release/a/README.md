@@ -75,3 +75,5 @@ version. Verify the actual tag and public assets separately before recording
 success. This manifest identifies what the publisher attests to.
 
 For MCP publication, engine, UI and packaging jobs must pass together on one successful attempt. Only pre-tag qualification tolerates an unrelated failed job alongside a passing MCP engine job. Publication must carry the exact qualified archive names and digests. Every binary asset must appear in SHA256SUMS.
+
+Use the SHA-256 of policy bytes with CRLF converted to LF. Archive names for MCP are treedb-repo-mcp_VERSION_TARGET.tar.gz with the full v-prefixed version and each mcp_archive_targets entry exactly once.

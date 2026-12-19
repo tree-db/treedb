@@ -264,6 +264,11 @@ def check_archive(archive, archive_digest, rule, workflow, slot, request, policy
         assets = None
         if "minimum_checksummed_assets" in rule:
             assets = check_checksums(bundle.read("SHA256SUMS"), receipt["artifacts"], rule["minimum_checksummed_assets"])
+            if rule["repository"] == "mcp":
+                version = request["module_versions"]["mcp"]
+                expected = {f"treedb-repo-mcp_{version}_{target}.tar.gz"
+                            for target in policy["mcp_archive_targets"]}
+                require(assets.keys() == expected, "wrong MCP archive targets or version")
         evidence = parse_json(bundle.read("evidence.json"))
         require(evidence.get("tests") == receipt["tests"], "receipt and evidence test results differ")
         require(evidence.get("mode") == rule["mode"], "wrong release qualification mode")
@@ -369,7 +374,7 @@ def verify(policy, phase, request, pins, github, engine_request=None):
 
 
 def read_policy(path):
-    data = Path(path).read_bytes()
+    data = Path(path).read_bytes().replace(b"\r\n", b"\n")
     policy = parse_json(data)
     require(type(policy["schema_version"]) is int and policy["schema_version"] == VERSION,
             "unsupported policy version")

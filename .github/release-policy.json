@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "mcp_archive_targets": ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"],
   "phases": {
     "pre-tag": [
       "vet-guards-and-wasm",

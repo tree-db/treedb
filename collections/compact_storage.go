@@ -145,6 +145,13 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 		stats.Storage = storage
 		return stats, err
 	}
+	// A nested column compaction or asset rewrite can wake deferred
+	// maintenance on release. Keep the outer scope through vector rebuild,
+	// segment reclamation and backend leaf sealing.
+	defer c.db.BeginBulkIngest()()
+	if err := c.db.WaitBackgroundStorageMaintenanceIdle(ctx); err != nil {
+		return stats, err
+	}
 	rootResult, err := c.compactRootOverlays(ctx)
 	if err != nil {
 		return stats, err
@@ -227,6 +234,12 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		}
 		storage, err := m.db.CompactStoragePlan(ctx, backenddb.CompactStorageOptions(opts))
 		stats.Storage = storage
+		return stats, err
+	}
+	// As in Collection.CompactStorage, defer autonomous maintenance for
+	// the entire foreground pass, including the gaps between collections.
+	defer m.db.BeginBulkIngest()()
+	if err := m.db.WaitBackgroundStorageMaintenanceIdle(ctx); err != nil {
 		return stats, err
 	}
 	metas, err := m.ListCollections()

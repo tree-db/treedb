@@ -3327,11 +3327,11 @@ func deleteUnpublishedRebuildOwnedSegment(registry *rootpublication.IdentityPinR
 	}
 	clearColumnAssetSegmentDirSyncKnown(target.assetPath)
 	forgetErr := registry.ForgetStableNamespaceLink(parent, resource, target.fileName)
-	closeErr := closeResource()
 	syncErr := parent.Sync()
 	abort = false
+	// Keep this inode unavailable for reuse until the registry retires it.
 	lease.Commit()
-	return errors.Join(forgetErr, closeErr, syncErr)
+	return errors.Join(forgetErr, closeResource(), syncErr)
 }
 
 func (c *Collection) validateColumnGraphRebuildSource(catalog *collectionCatalog, expectedCommitSeq, expectedSystemRoot uint64) error {

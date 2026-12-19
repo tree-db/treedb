@@ -521,3 +521,52 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 		}
 	})
 }
+
+// A nested column compaction must not wake autonomous maintenance while
+// foreground vector rebuilding, segment GC and leaf sealing are still pending.
+func TestCompactStorageDefersBackgroundThroughColumnGC(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("destructive column-asset GC requires stable relative namespace support")
+	}
+	for _, scope := range []string{"collection", "manager"} {
+		t.Run(scope, func(t *testing.T) {
+			d, closeDB := openVectorCompactionSoakDB(t, treedb.ProfileCommandWALDurable, t.TempDir())
+			mgr := NewCollectionManager(d)
+			defer func() {
+				if err := errors.Join(mgr.Close(), closeDB()); err != nil {
+					t.Error(err)
+				}
+			}()
+			col := createVectorCompactionSoakCollection(t, mgr, vectorCompactionSoakCollectionName, vectorCompactionSoakDimensions)
+			for i := 1; i <= DefaultTypedStorageCompactPartThreshold+1; i++ {
+				id := fmt.Sprintf("doc-%03d", i)
+				raw, _ := makeVectorCompactionSoakDoc(t, id, i, int64(i), "frag", vectorCompactionSoakDimensions)
+				if _, err := col.InsertBatch([][]byte{[]byte(id)}, [][]byte{raw}); err != nil {
+					t.Fatal(err)
+				}
+				if err := col.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			compact := col.CompactStorage
+			if scope == "manager" {
+				compact = mgr.CompactStorage
+			}
+			var releases, deletes, unguarded atomic.Int32
+			d.SetBulkIngestEndObserver(func() { releases.Add(1) })
+			defer d.SetBulkIngestEndObserver(nil)
+			defer setColumnAssetStableDeleteBeforeUnlinkTestHook(func() {
+				deletes.Add(1)
+				if !d.BulkIngestActive() || releases.Load() != 0 {
+					unguarded.Add(1)
+				}
+			})()
+			if _, err := compact(context.Background(), CompactStorageOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if deletes.Load() == 0 || unguarded.Load() != 0 || releases.Load() != 1 || d.BulkIngestActive() {
+				t.Fatalf("deletes=%d unguarded=%d releases=%d active=%v", deletes.Load(), unguarded.Load(), releases.Load(), d.BulkIngestActive())
+			}
+		})
+	}
+}

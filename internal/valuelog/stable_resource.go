@@ -1295,6 +1295,13 @@ func removeStableSegmentFileForRetirement(file *File, identity rootpublication.S
 
 const stableDeleteQuarantineMarker = ".delete-"
 
+// IsStableDeleteQuarantineName reports whether name has the format of a
+// value-log retirement quarantine directory. It does not verify its identity.
+func IsStableDeleteQuarantineName(name string) bool {
+	_, _, ok := parseStableDeleteQuarantineName(name)
+	return ok
+}
+
 func stableDeleteQuarantinePaths(path string, identity rootpublication.StableIdentity) (string, string, error) {
 	base := filepath.Base(path)
 	if path == "" || base == "." || base == string(filepath.Separator) || identity.Platform == "" || identity.ObjectID == [16]byte{} {

@@ -282,5 +282,22 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 		if opts.ValueLog.BlockCodec != ValueLogBlockZSTD || !opts.ValueLogIntent.PersistedCodec {
 			t.Fatalf("unoverridden persisted codec not loaded: codec=%v persisted=%v", opts.ValueLog.BlockCodec, opts.ValueLogIntent.PersistedCodec)
 		}
+		// Unseeded options (e.g. ResolvedProfile already set) must also honor CallerMode=true.
+		unseeded := Options{
+			Dir: mDir,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionAuto,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:  false,
+				CallerMode: true,
+			},
+		}
+		if err := applyFormatConfigForMaintenance(&unseeded); err != nil {
+			t.Fatal(err)
+		}
+		if unseeded.ValueLog.Compression != ValueLogCompressionAuto {
+			t.Fatalf("unseeded CallerMode=true clobbered to %v, want Auto", unseeded.ValueLog.Compression)
+		}
 	})
 }

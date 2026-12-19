@@ -977,10 +977,10 @@ func applyFormatConfigForMaintenanceWithOptions(opts *Options, allowCommandWAL b
 		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy
 		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD
 	} else {
-		hasCallerMode = opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto
-		hasCallerCodec = opts.ValueLog.BlockCodec != ValueLogBlockAuto
-		hasCallerPolicy = opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
-		hasCallerAllowLeafZSTD = opts.ValueLog.AllowOuterLeafZSTD
+		hasCallerMode = opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto)
+		hasCallerCodec = opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto
+		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
+		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
 	}
 	cfg.ApplyCompressionFormatToOptions(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 	return nil

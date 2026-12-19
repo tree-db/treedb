@@ -946,11 +946,13 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		// Keep environment overrides transient on fresh DB creation: record
 		// pre-env values for format.json while letting explicit* govern runtime.
 		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
-	} else {
-		opts.ValueLogIntent.CallerMode = callerMode
-		opts.ValueLogIntent.CallerCodec = callerCodec
-		opts.ValueLogIntent.CallerPolicy = callerPolicy
-		opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	}
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+		opts.ValueLogIntent.PreservePersisted = true
 	}
 
 	// Apply persisted index encoding knobs so tools and apps can open existing
@@ -975,9 +977,6 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
 			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
-			if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
-				opts.ValueLogIntent.PreservePersisted = true
-			}
 			persistedFormat = &cfg
 		}
 	}

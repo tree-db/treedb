@@ -588,4 +588,178 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("r3_env_seed_runtime_explicit_profile_preserve_and_ignore_format_config", func(t *testing.T) {
+		// 1) Env codec matching profile seed keeps CallerCodec=true for runtime
+		//    while NonEnv* keeps format.json at "auto".
+		t.Run("env_codec_matching_seed_preserves_caller_codec_and_non_env_auto", func(t *testing.T) {
+			opts := OptionsFor(ProfileNoWALFast, t.TempDir())
+			callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+			preEnv := opts
+			t.Setenv(envVlogBlockCodec, "lz4")
+			envMode, envCodec, envPolicy, _ := applyEnvValueLogCompressionOverrides(&opts)
+			if !envCodec {
+				t.Fatal("expected envCodec=true for TREEDB_VLOG_BLOCK_CODEC=lz4")
+			}
+			opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnv, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+			opts.ValueLogIntent.CallerMode = envMode || callerMode
+			opts.ValueLogIntent.CallerCodec = envCodec || callerCodec
+			opts.ValueLogIntent.CallerPolicy = envPolicy || callerPolicy
+			opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+			if !opts.ValueLogIntent.CallerCodec || !opts.ValueLogIntent.HasNonEnvFormat || opts.ValueLogIntent.NonEnvBlockCodec != ValueLogBlockAuto {
+				t.Fatalf("unexpected ValueLogIntent provenance: %+v", opts.ValueLogIntent)
+			}
+		})
+
+		// 2) Offline rewrite with ResolvedProfile set, persisted "off", and TREEDB_VLOG_COMPRESSION=auto
+		//    must honor env "auto" (compressing data) without clobbering format.json.
+		t.Run("offline_rewrite_resolved_profile_honors_env_auto_over_persisted_off", func(t *testing.T) {
+			dir := t.TempDir()
+			initOpts := OptionsFor(ProfileNoWALFast, dir)
+			initOpts.ValueLog.PointerThreshold = 64
+			initOpts.ValueLog.ForcePointers = true
+			initOpts.ValueLog.Compression = ValueLogCompressionOff
+			initOpts.ValueLogIntent.CallerMode = true
+			d, err := Open(initOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			val := bytes.Repeat([]byte("env-auto-over-persisted-off-payload-"), 64)
+			for i := 0; i < 16; i++ {
+				if err := d.Set([]byte(fmt.Sprintf("r%02d", i)), val); err != nil {
+					_ = d.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := d.Checkpoint(); err != nil {
+				_ = d.Close()
+				t.Fatal(err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "off" {
+				t.Fatalf("initial format.json compression=%q, want off", cfg.ValueLogCompression)
+			}
+
+			t.Setenv(envVlogCompression, "auto")
+			rwOpts := Options{
+				Dir:             dir,
+				ResolvedProfile: ProfileNoWALFast,
+			}
+			stats, err := ValueLogRewriteOffline(rwOpts)
+			if err != nil {
+				t.Fatalf("ValueLogRewriteOffline(env auto): %v", err)
+			}
+			if stats.BytesAfter*2 >= stats.BytesBefore {
+				t.Fatalf("expected env auto to compress persisted off segments: stats=%+v", stats)
+			}
+			if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "off" {
+				t.Fatalf("env auto clobbered format.json to %q, want off", cfg.ValueLogCompression)
+			}
+		})
+
+		// 3) applyResolvedProfile preserves prior CallerAllowLeafZSTD=true on bare Options.
+		t.Run("apply_resolved_profile_preserves_prior_caller_allow_leaf_zstd", func(t *testing.T) {
+			bare := Options{Dir: t.TempDir()}
+			bare.ValueLogIntent.CallerAllowLeafZSTD = true
+			bare.ValueLog.AllowOuterLeafZSTD = false
+			if err := resolveOpenProfileOptions(&bare); err != nil {
+				t.Fatal(err)
+			}
+			if !bare.ValueLogIntent.CallerAllowLeafZSTD {
+				t.Fatalf("resolveOpenProfileOptions wiped prior CallerAllowLeafZSTD: %+v", bare.ValueLogIntent)
+			}
+			if bare.ValueLog.AllowOuterLeafZSTD {
+				t.Fatal("expected AllowOuterLeafZSTD to remain false")
+			}
+		})
+
+		// 4) Open and OpenBackend keep AllowOuterLeafZSTD=false when CallerAllowLeafZSTD=true
+		//    and AllowOuterLeafZSTD=false under GoalWriteSpeed.
+		t.Run("open_and_open_backend_keep_explicit_allow_leaf_zstd_false", func(t *testing.T) {
+			for _, useBackend := range []bool{false, true} {
+				dir := t.TempDir()
+				// Seed persisted AllowOuterLeafZSTD=true.
+				seedOpts := OptionsFor(ProfileNoWALFast, dir)
+				seedOpts.ValueLog.AllowOuterLeafZSTD = true
+				seedOpts.ValueLogIntent.CallerAllowLeafZSTD = true
+				sd, err := Open(seedOpts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sd.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				reopenOpts := OptionsFor(ProfileNoWALFast, dir)
+				reopenOpts.ValueLog.CompressionGoal = CompressionGoalWriteSpeed
+				reopenOpts.ValueLog.AllowOuterLeafZSTD = false
+				reopenOpts.ValueLogIntent.CallerAllowLeafZSTD = true
+				if useBackend {
+					_, closeFn, err := OpenBackend(reopenOpts)
+					if err != nil {
+						t.Fatalf("OpenBackend: %v", err)
+					}
+					if err := closeFn(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					rd, err := Open(reopenOpts)
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					if err := rd.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if cfg := mustLoadFormatConfigKV(t, dir); !cfg.AllowOuterLeafZSTD {
+					t.Fatalf("useBackend=%v: transient AllowOuterLeafZSTD=false clobbered persisted true", useBackend)
+				}
+			}
+		})
+
+		// 5) Writable Open and OpenBackend with IgnoreFormatConfig=true + transient override
+		//    must leave persisted format.json intact.
+		t.Run("ignore_format_config_with_transient_override_preserves_format_json", func(t *testing.T) {
+			for _, useBackend := range []bool{false, true} {
+				dir := t.TempDir()
+				seedOpts := OptionsFor(ProfileNoWALFast, dir)
+				seedOpts.ValueLog.Compression = ValueLogCompressionOff
+				seedOpts.ValueLogIntent.CallerMode = true
+				sd, err := Open(seedOpts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sd.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				opts := OptionsFor(ProfileNoWALFast, dir)
+				opts.IgnoreFormatConfig = true
+				opts.ValueLog.Compression = ValueLogCompressionBlock
+				opts.ValueLog.BlockCodec = ValueLogBlockMinLZ
+				if useBackend {
+					_, closeFn, err := OpenBackend(opts)
+					if err != nil {
+						t.Fatalf("OpenBackend(IgnoreFormatConfig): %v", err)
+					}
+					if err := closeFn(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					rd, err := Open(opts)
+					if err != nil {
+						t.Fatalf("Open(IgnoreFormatConfig): %v", err)
+					}
+					if err := rd.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "off" {
+					t.Fatalf("useBackend=%v: IgnoreFormatConfig+transient override clobbered format.json to %q, want off", useBackend, cfg.ValueLogCompression)
+				}
+			}
+		})
+	})
 }

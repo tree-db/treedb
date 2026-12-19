@@ -524,10 +524,10 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 			SeededBlockCodec:    opts.ValueLog.BlockCodec,
 			SeededAutoPolicy:    opts.ValueLog.AutoPolicy,
 			SeededAllowLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
-			CallerMode:          raw.Compression != 0 && raw.Compression != ValueLogCompressionAuto,
-			CallerCodec:         raw.BlockCodec != ValueLogBlockAuto,
-			CallerPolicy:        raw.AutoPolicy != ValueLogAutoBalanced,
-			CallerAllowLeafZSTD: raw.AllowOuterLeafZSTD,
+			CallerMode:          prior.CallerMode || (raw.Compression != 0 && raw.Compression != ValueLogCompressionAuto),
+			CallerCodec:         prior.CallerCodec || raw.BlockCodec != ValueLogBlockAuto,
+			CallerPolicy:        prior.CallerPolicy || raw.AutoPolicy != ValueLogAutoBalanced,
+			CallerAllowLeafZSTD: prior.CallerAllowLeafZSTD || raw.AllowOuterLeafZSTD,
 			PreservePersisted:   prior.PreservePersisted,
 		}
 	}
@@ -535,10 +535,10 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 
 func resolveCallerValueLogExplicitness(opts Options) (hasMode, hasCodec, hasPolicy, hasAllowLeafZSTD bool) {
 	if !opts.ValueLogIntent.HasSeeded {
-		return opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto,
-			opts.ValueLog.BlockCodec != ValueLogBlockAuto,
-			opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
-			opts.ValueLog.AllowOuterLeafZSTD
+		return opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto),
+			opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+			opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+			opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
 	}
 	return opts.ValueLogIntent.CallerMode || opts.ValueLog.Compression != opts.ValueLogIntent.SeededCompression,
 		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != opts.ValueLogIntent.SeededBlockCodec,

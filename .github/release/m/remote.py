@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "a"))
 import contract
 
 ENGINE = contract.REPOS["engine"]
-MODULES = dict(contract.REPOS, engine="treedb.dev")
+MODULES = {k: "treedb.dev" if k == "engine" else "github.com/" + repo for k, repo in contract.REPOS.items()}
 SYNC = ".github/workflows/sync-treedb.yml"
 MANIFEST = "release-manifest.json"
 PROOF = "release-proof.json"

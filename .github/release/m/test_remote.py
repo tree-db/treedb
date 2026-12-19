@@ -64,6 +64,14 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual(["pre-tag", "post-tag"], [call.args[1] for call in verify.call_args_list])
         origin.assert_called_once_with("engine", TAG, ENGINE_SHA)
 
+    def test_proxy_uses_declared_module_paths(self):
+        for key, repo in contract.REPOS.items():
+            module = "treedb.dev" if key == "engine" else "github.com/" + repo
+            with patch("remote.request", return_value=None) as request:
+                with self.assertRaises(Pending):
+                    proxy(key, TAG, ENGINE_SHA)
+                request.assert_called_once_with(f"https://proxy.golang.org/{module}/@v/{TAG}.info", optional=True)
+
     def test_proxy_failures_distinguish_lag_from_wrong_origin(self):
         with patch("remote.request", return_value=None):
             with self.assertRaisesRegex(Pending, "not visible"):

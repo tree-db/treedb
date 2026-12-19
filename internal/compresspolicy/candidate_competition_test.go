@@ -1,0 +1,289 @@
+package compresspolicy
+
+import (
+	"errors"
+	"math"
+	"testing"
+
+	"treedb.dev/internal/valuelog"
+)
+
+func TestAutoCandidateCompetition(t *testing.T) {
+	t.Run("cold_cheapest_outside_single_promotion_target", func(t *testing.T) {
+		coldIntent := Intent{
+			Goal:       GoalStorageDense,
+			Tier:       TierColdCompact,
+			Durability: DurabilityStrictFsync,
+		}
+		res, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, HeaderBytes: 20, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecSnappy}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 5200, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 4800, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 4500, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 3400, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 3100, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelBetter}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 3000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 2200, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, RawBytes: 10000, HeaderBytes: 40, StoredPayloadBytes: 2500, DictAvailable: true, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatalf("CompeteCandidates: %v", err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecZSTDByteSplit4 || res.NetStoredBytes != 2240 {
+			t.Fatalf("expected ZSTDByteSplit4 (2240 B) to beat single target ZSTD/Better (3040 B), got %+v", res)
+		}
+		if res.Counters.WinnerCodec != "zstd_bytesplit4" || res.Counters.HoldoffActive {
+			t.Fatalf("unexpected 5-key counters: %+v", res.Counters)
+		}
+	})
+
+	t.Run("dict_loses_after_amortized_storage_charge", func(t *testing.T) {
+		intent := Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite, Durability: DurabilityStrictFsync}
+
+		// Legacy AdmitDictionary now charges optional DictStorageBytes.
+		dictDec := AdmitDictionary(intent, DictVerificationObservation{
+			RawBytes:         100000,
+			BestNoDictBytes:  40000,
+			DictBytes:        32000,
+			DictStorageBytes: 16000, // net 48000 > best no-dict 40000
+			AvgRecordBytes:   512,
+			SampleCount:      195,
+		})
+		if dictDec.Admit {
+			t.Fatalf("AdmitDictionary should reject dict whose amortized storage pushes net bytes past no-dict: %+v", dictDec)
+		}
+
+		// Unified CompeteCandidates agrees when charging AmortizedDictBytes.
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 100000, HeaderBytes: 100, StoredPayloadBytes: 40000, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 100000, HeaderBytes: 100, StoredPayloadBytes: 32000, AmortizedDictBytes: 16000, DictAvailable: true, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, RawBytes: 100000, HeaderBytes: 100, StoredPayloadBytes: 36000, AmortizedDictBytes: 16000, DictAvailable: true, SampleCount: 8},
+		})
+		if err != nil {
+			t.Fatalf("CompeteCandidates: %v", err)
+		}
+		if res.Winner.IsDict || res.Winner.Codec != valuelog.BlockCodecZSTD {
+			t.Fatalf("expected non-dict ZSTD to beat dicts after storage charge, got %+v", res)
+		}
+	})
+
+	t.Run("hot_candidate_excluded_by_read_amp_ceiling", func(t *testing.T) {
+		intent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue, Durability: DurabilityNoFsync}
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{MaxReadAmpFactor: 3.0}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, EncodeNs: 500, DecodeNs: 500, ReadAmpFactor: 1.0, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 4000, EncodeNs: 200, DecodeNs: 100, ReadAmpFactor: 6.5, SampleCount: 8},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4500, EncodeNs: 400, DecodeNs: 200, ReadAmpFactor: 2.0, SampleCount: 8},
+		})
+		if err != nil {
+			t.Fatalf("CompeteCandidates: %v", err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 1 {
+			t.Fatalf("expected MinLZ excluded by read-amp ceiling and LZ4 selected, got %+v", res)
+		}
+	})
+
+	t.Run("disallowed_dict_codecs_and_stream_legality", func(t *testing.T) {
+		intent := Intent{Goal: GoalBalanced, Tier: TierGen1WarmRewrite, Durability: DurabilityStrictFsync}
+		for _, illegal := range []CandidateID{
+			{Codec: valuelog.BlockCodecMinLZ, IsDict: true},
+			{Codec: valuelog.BlockCodecSnappy, IsDict: true},
+			{Codec: valuelog.BlockCodecZSTDByteSplit4, IsDict: true},
+		} {
+			if reason := IsCandidateLegalForStream(intent, StreamValueVLog, illegal, 1024, true); reason != CandidateExcludeDictCodecIllegal {
+				t.Fatalf("%+v reason=%s, want dict_codec_illegal", illegal, reason)
+			}
+		}
+		// ByteSplit4 requires >= 4 bytes and 4-byte alignment.
+		if reason := IsCandidateLegalForStream(intent, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, 1023, false); reason != CandidateExcludeAlignment {
+			t.Fatalf("unaligned ByteSplit4 reason=%s, want alignment", reason)
+		}
+		// WAL forbids dicts and relaxed ZSTD.
+		walRelaxed := Intent{Goal: GoalBalanced, Tier: TierGen0CommandWAL, Durability: DurabilityRelaxed}
+		if reason := IsCandidateLegalForStream(walRelaxed, StreamWAL, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 4096, true); reason != CandidateExcludeStreamIllegal {
+			t.Fatalf("WAL dict reason=%s, want stream_illegal", reason)
+		}
+		if reason := IsCandidateLegalForStream(walRelaxed, StreamWAL, CandidateID{Codec: valuelog.BlockCodecZSTD}, 4096, false); reason != CandidateExcludePolicyDisallows {
+			t.Fatalf("WAL relaxed ZSTD reason=%s, want policy_disallows", reason)
+		}
+		// Column stream forbids value-log dicts.
+		if reason := IsCandidateLegalForStream(intent, StreamColumn, CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, 4096, true); reason != CandidateExcludeStreamIllegal {
+			t.Fatalf("column dict reason=%s, want stream_illegal", reason)
+		}
+	})
+
+	t.Run("real_encode_error_surfaced_speculative_probe_excluded", func(t *testing.T) {
+		intent := Intent{Goal: GoalBalanced, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}
+		boom := errors.New("real encode failure")
+		_, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1024, StoredPayloadBytes: 512, EncodeErr: boom, SampleCount: 1},
+		})
+		if !errors.Is(err, boom) {
+			t.Fatalf("expected real EncodeErr %v to surface, got %v", boom, err)
+		}
+
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 4096, StoredPayloadBytes: 1000, ProbeFailed: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 4096, StoredPayloadBytes: 2000, EncodeNs: 500, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error for ProbeFailed: %v", err)
+		}
+		if res.Winner.Codec != valuelog.BlockCodecLZ4 || res.ExcludedCount != 1 {
+			t.Fatalf("expected ProbeFailed excluded and LZ4 selected, got %+v", res)
+		}
+	})
+
+	t.Run("hysteresis_ties_incompressible_bypass_overflow_and_no_samples", func(t *testing.T) {
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact, Durability: DurabilityStrictFsync}
+
+		// Incumbent within 0.5% hysteresis retained.
+		hyst, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 100000, StoredPayloadBytes: 40000, IsIncumbent: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 100000, StoredPayloadBytes: 39900, SampleCount: 4}, // 0.25% better
+		})
+		if err != nil || !hyst.KeptIncumbent || hyst.Winner.Codec != valuelog.BlockCodecLZ4 || hyst.SkipReason != "within_hysteresis" {
+			t.Fatalf("expected incumbent retained within hysteresis, got %+v err=%v", hyst, err)
+		}
+
+		// Exact tie breaks deterministically by OrderRank (Snappy < LZ4 < MinLZ).
+		tie, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 4000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 10000, StoredPayloadBytes: 4000, SampleCount: 4},
+		})
+		if err != nil || tie.Winner.Codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("expected deterministic tie break to LZ4, got %+v err=%v", tie, err)
+		}
+
+		// Incompressible streak triggers bypass + holdoff + periodic probe cadence.
+		bypass, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, Gen0IncompressibleBypassStreak, nil)
+		if err != nil || !bypass.BypassToOff || !bypass.HoldoffActive || bypass.HoldBytes == 0 || bypass.ProbeBytes == 0 {
+			t.Fatalf("expected incompressible holdoff bypass, got %+v err=%v", bypass, err)
+		}
+
+		// Zero-length / no samples / NaN excluded safely -> no_valid_probe.
+		empty, err := CompeteCandidates(coldIntent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 0, StoredPayloadBytes: 0, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 4096, StoredPayloadBytes: 1000, SampleCount: 0},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 4096, StoredPayloadBytes: 1000, ReadAmpFactor: math.NaN(), SampleCount: 4},
+		})
+		if err != nil || empty.WinnerIndex != -1 || empty.SkipReason != "no_valid_probe" || empty.ExcludedCount != 3 {
+			t.Fatalf("expected safe raw fallback with no_valid_probe, got %+v err=%v", empty, err)
+		}
+
+		// Overflow-safe NetStoredBytes addition.
+		ov := CandidateObservation{HeaderBytes: math.MaxInt64 - 10, StoredPayloadBytes: 100, AmortizedDictBytes: 100}
+		if got := ov.NetStoredBytes(); got != math.MaxInt64 {
+			t.Fatalf("NetStoredBytes overflowed: got %d want MaxInt64", got)
+		}
+	})
+
+	t.Run("cache_key_invalidation_across_all_dimensions", func(t *testing.T) {
+		baseIntent := Intent{Goal: GoalBalanced, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}
+		base := BuildCompetitionCacheKey(baseIntent, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 8)
+		variants := []struct {
+			name string
+			key  CompetitionCacheKey
+		}{
+			{"intent_goal", BuildCompetitionCacheKey(Intent{Goal: GoalStorageDense, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 8)},
+			{"generation_tier", BuildCompetitionCacheKey(Intent{Goal: GoalBalanced, Tier: TierColdCompact, Durability: DurabilityStrictFsync}, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 8)},
+			{"stream_class", BuildCompetitionCacheKey(baseIntent, StreamLeafVLog, ObjectiveBalanced, 1, 32<<10, 8)},
+			{"dict_generation", BuildCompetitionCacheKey(baseIntent, StreamValueVLog, ObjectiveBalanced, 2, 32<<10, 8)},
+			{"geometry_target", BuildCompetitionCacheKey(baseIntent, StreamValueVLog, ObjectiveBalanced, 1, 64<<10, 8)},
+			{"geometry_max_k", BuildCompetitionCacheKey(baseIntent, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 16)},
+			{"objective", BuildCompetitionCacheKey(baseIntent, StreamValueVLog, ObjectiveNetBytesCold, 1, 32<<10, 8)},
+		}
+		for _, v := range variants {
+			if v.key == base {
+				t.Fatalf("cache key failed to invalidate on %s", v.name)
+			}
+		}
+
+		// Verify CompetitionCache Lookup/Store hits cleanly and isolates changed keys.
+		var cache CompetitionCache
+		want := CompetitionResult{Winner: CandidateID{Codec: valuelog.BlockCodecLZ4}, WinnerIndex: 1}
+		cache.Store(base, want)
+		if got, ok := cache.Lookup(base); !ok || got.Winner != want.Winner {
+			t.Fatalf("expected cache hit for base key, got ok=%v res=%+v", ok, got)
+		}
+		if _, ok := cache.Lookup(variants[0].key); ok {
+			t.Fatalf("expected cache miss after goal change")
+		}
+	})
+
+	t.Run("zero_alloc_guardrails", func(t *testing.T) {
+		intent := Intent{Goal: GoalBalanced, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}
+		key := BuildCompetitionCacheKey(intent, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 8)
+		var cache CompetitionCache
+		cands := maximalCandidateSet()
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Store(key, res)
+
+		cachedAllocs := testing.AllocsPerRun(100, func() {
+			if _, ok := cache.Lookup(key); !ok {
+				t.Fatal("cache miss")
+			}
+		})
+		if cachedAllocs != 0 {
+			t.Fatalf("cached decision allocated %.1f allocs/op, want 0", cachedAllocs)
+		}
+
+		compAllocs := testing.AllocsPerRun(100, func() {
+			if _, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if compAllocs != 0 {
+			t.Fatalf("CompeteCandidates allocated %.1f allocs/op, want 0", compAllocs)
+		}
+	})
+}
+
+func maximalCandidateSet() []CandidateObservation {
+	return []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 16384, HeaderBytes: 20, StoredPayloadBytes: 16384, EncodeNs: 50, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecSnappy}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 9000, EncodeNs: 400, DecodeNs: 200, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 8200, EncodeNs: 450, DecodeNs: 180, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 7900, EncodeNs: 350, DecodeNs: 140, SampleCount: 8, IsIncumbent: true},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelFastest}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 6400, EncodeNs: 1200, DecodeNs: 400, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 5800, EncodeNs: 2500, DecodeNs: 450, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelBetter}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 5500, EncodeNs: 4800, DecodeNs: 500, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 5200, EncodeNs: 2900, DecodeNs: 600, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 5900, AmortizedDictBytes: 1024, EncodeNs: 500, DecodeNs: 220, DictAvailable: true, SampleCount: 8},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 4900, AmortizedDictBytes: 1024, EncodeNs: 1800, DecodeNs: 500, DictAvailable: true, SampleCount: 8},
+	}
+}
+
+func BenchmarkAutoCandidateCompetition(b *testing.B) {
+	intent := Intent{Goal: GoalBalanced, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}
+	key := BuildCompetitionCacheKey(intent, StreamValueVLog, ObjectiveBalanced, 1, 32<<10, 8)
+	cands := maximalCandidateSet()
+	res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var cache CompetitionCache
+	cache.Store(key, res)
+
+	b.Run("cached_fast_decision", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, ok := cache.Lookup(key); !ok {
+				b.Fatal("cache miss")
+			}
+		}
+	})
+
+	b.Run("maximal_10_candidates", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

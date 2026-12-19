@@ -127,6 +127,9 @@ func TestVacuumIndexOffline_WithTemplateFrames_PreservesSystemTemplateLookup(t *
 		t.Fatalf("writer.Close: %v", err)
 	}
 
+	if _, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{}); !errors.Is(err, rootpublication.ErrUnresolvedResource) {
+		t.Fatalf("snapshot preparation with template definitions: %v", err)
+	}
 	verifyDecoded := func(stage string) {
 		reader, cleanup, err := OpenBackend(OptionsFor(ProfileNoWALFast, dir))
 		if err != nil {

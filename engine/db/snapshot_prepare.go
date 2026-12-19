@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -203,31 +204,79 @@ func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.L
 		if snap == nil {
 			return digest, ErrRecoveryRequired
 		}
-		h := sha256.New()
-		var lengths [16]byte
-		err := snap.Iterate(nil, nil, func(k, v []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if root.Visible {
-				binary.LittleEndian.PutUint64(lengths[:8], uint64(len(k)))
-				binary.LittleEndian.PutUint64(lengths[8:], uint64(len(v)))
-				h.Write(lengths[:])
-				h.Write(k)
-				h.Write(v)
-			}
-			return nil
-		})
+		sum, err := snapshotRootDigest(ctx, snap, root)
 		if err := errors.Join(err, snap.Close()); err != nil {
 			return digest, err
 		}
 		if root.Visible {
 			visible = true
-			copy(digest[:], h.Sum(nil))
+			digest = sum
 		}
 	}
 	if !visible {
 		return digest, ErrRecoveryRequired
 	}
 	return digest, roots.Revalidate()
+}
+
+// A collections-only store can have an empty user tree. Include its system
+// catalog and every referenced tree. Physical page IDs change on rewrite,
+// so replace them with first-seen ordinals, preserving descriptor aliases.
+func snapshotRootDigest(ctx context.Context, snap *Snapshot, root RecoverableRoot) (out [32]byte, err error) {
+	ids := []uint64{root.UserRootPageID, root.SystemRootPageID}
+	ordinals := map[uint64]uint64{}
+	total := sha256.New()
+	var sizes [16]byte
+	for i := 0; i < len(ids); i++ {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		h := sha256.New()
+		if ids[i] != 0 {
+			it, err := snap.IteratorAtRoot(ids[i], nil, nil)
+			if err != nil {
+				return out, err
+			}
+			scan := func() error {
+				for ; it.Valid(); it.Next() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					k, v := it.Key(), it.Value()
+					if i == 1 {
+						overlay := bytes.HasPrefix(k, vacuumCollectionRootOverlayDescriptorPrefixBytes)
+						if overlay || bytes.HasPrefix(k, vacuumCollectionRootDescriptorPrefixBytes) {
+							targets, err := decodeCollectionRootDescriptorRootIDs(k, v, overlay)
+							if err != nil {
+								return err
+							}
+							v = make([]byte, len(v))
+							for j, id := range targets {
+								if id == 0 {
+									continue
+								}
+								if ordinals[id] == 0 {
+									ids = append(ids, id)
+									ordinals[id] = uint64(len(ids) - 2)
+								}
+								binary.BigEndian.PutUint64(v[j*8:], ordinals[id])
+							}
+						}
+					}
+					binary.BigEndian.PutUint64(sizes[:8], uint64(len(k)))
+					binary.BigEndian.PutUint64(sizes[8:], uint64(len(v)))
+					h.Write(sizes[:])
+					h.Write(k)
+					h.Write(v)
+				}
+				return it.Error()
+			}
+			if err := errors.Join(scan(), it.Close()); err != nil {
+				return out, err
+			}
+		}
+		total.Write(h.Sum(nil))
+	}
+	copy(out[:], total.Sum(nil))
+	return out, nil
 }

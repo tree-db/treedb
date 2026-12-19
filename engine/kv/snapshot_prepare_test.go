@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 )
 
@@ -129,5 +130,52 @@ func TestPrepareSnapshotPreflight(t *testing.T) {
 				t.Fatal("unexpected recovery")
 			}
 		})
+	}
+}
+
+func TestPrepareSnapshotCollections(t *testing.T) {
+	dir := preparedFixture(t, ProfileNoWALFast, 3)
+	opts := OptionsForSemantic(ProfileNoWALFast, dir)
+	open := func() (*DB, *collections.CollectionManager) {
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend, err := d.NativeSemanticBackend()
+		if err != nil {
+			d.Close()
+			t.Fatal(err)
+		}
+		return d, collections.NewCollectionManager(backend)
+	}
+	d, m := open()
+	if _, err := m.CreateCollection(&collections.CollectionMeta{Name: "rows"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := m.OpenCollection("rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, val := []byte("a"), []byte(`{"n":1234}`)
+	if _, err := c.InsertBatch([][]byte{key}, [][]byte{val}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(m.Close(), d.Checkpoint(), d.Close()); err != nil {
+		t.Fatal(err)
+	}
+	result, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{})
+	if err != nil || !result.Rewritten {
+		t.Fatalf("collections: rewritten=%v err=%v", result.Rewritten, err)
+	}
+	d, m = open()
+	defer d.Close()
+	defer m.Close()
+	c, err = m.OpenCollection("rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Get(key)
+	if err != nil || !bytes.Equal(got, val) {
+		t.Fatalf("collection get=%q err=%v", got, err)
 	}
 }

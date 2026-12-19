@@ -234,6 +234,12 @@ func copyDirTreeForCrashTest(t *testing.T, src, dst string) {
 		if err != nil {
 			return err
 		}
+		// Process ownership is lost on crash. These files can have locked
+		// byte ranges on Windows. Preserve every data and journal file.
+		if strings.EqualFold(rel, "LOCK") || strings.EqualFold(rel, "INIT.LOCK") ||
+			strings.EqualFold(rel, filepath.Join("wal", "command-wal-journal-owner.lock")) {
+			return nil
+		}
 		target := filepath.Join(dst, rel)
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode())

@@ -90,3 +90,25 @@ console.log((await response.arrayBuffer()).byteLength);
 
 Expect `206`, a `Content-Range` beginning with `bytes 0-15/`, the origin's
 ETag if it provides one, and 16 bytes.
+
+## Private R2 origin
+
+Instead of setting `ORIGIN_PREFIX`, bind a dedicated Standard bucket at the
+export root. Keep the bucket's public access disabled. **Every key in the
+bucket is public through the Worker**. Store only published snapshot data.
+
+```jsonc
+{
+  "name": "treedb-r2",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "vars": { "PUBLIC_PREFIX": "/release" },
+  "r2_buckets": [{ "binding": "SNAPSHOTS", "bucket_name": "my-public-snapshots" }]
+}
+```
+
+Upload the export unchanged, verify immutable objects first, then replace
+`manifest.json` last. Preserve earlier snapshots for active readers.
+The binding reads the path without the mount, leading slash or query.
+It streams single ranges directly and applies the same response checks
+as the HTTP origin. HEAD reads metadata only.

@@ -47,7 +47,9 @@ def failure(c, github, policy, request, slot, run_id):
     c.verify_slot(dict(policy["slots"]["mcp-engine"], mode="candidate"),
                   {"run_id":run_id, "run_attempt":1}, observed, "mcp-engine", github, policy)
     jobs = c.api_list(github.json(base + "/attempts/1/jobs?per_page=100"), "jobs")
-    failed = [j for j in jobs if j["conclusion"] != "success"]
+    pr_only = {"fixtures", "native-archive-fixture"}
+    failed = [j for j in jobs if j["conclusion"] != "success"
+              and not (j["name"] in pr_only and j["conclusion"] == "skipped")]
     c.require(len(failed) == 1 and failed[0]["name"] == slot and failed[0]["conclusion"] == "failure",
               "ambiguous job failure")
     job = failed[0]

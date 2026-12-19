@@ -1,0 +1,27 @@
+package main
+
+import (
+	"os"
+
+	"treedb.dev"
+	"treedb.dev/collections"
+)
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	db, closeDB, err := treedb.OpenBackend(treedb.Options{Dir: os.Args[1], CommandWAL: true})
+	check(err)
+	m := collections.NewCollectionManager(db)
+	_, err = m.CreateCollection(&collections.CollectionMeta{Name: "docs"})
+	check(err)
+	c, err := m.OpenCollection("docs")
+	check(err)
+	_, err = c.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{[]byte(`{"n":1}`), []byte(`{"n":2}`)})
+	check(err)
+	check(closeDB())
+}

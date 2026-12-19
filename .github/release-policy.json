@@ -3,6 +3,7 @@
   "mcp_archive_targets": ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64"],
   "phases": {
     "pre-tag": [
+      "remote-snapshot",
       "vet-guards-and-wasm",
       "pure-go-core",
       "race-smoke",
@@ -45,6 +46,22 @@
     ]
   },
   "slots": {
+    "remote-snapshot": {
+      "repository": "engine",
+      "workflow": "ci.yml",
+      "branch": "main",
+      "events": [
+        "push"
+      ],
+      "run_conclusions": [
+        "success"
+      ],
+      "api_only": true,
+      "run_group": "ci",
+      "steps": [
+        "Verify native and Chromium remote reads on the same export"
+      ]
+    },
     "vet-guards-and-wasm": {
       "repository": "engine",
       "workflow": "ci.yml",
@@ -544,6 +561,7 @@
     "treedb.dev/examples/treedb_browser": 0,
     "treedb.dev/examples/treedb_wasi/native": 0,
     "treedb.dev/examples/typed_rows": 0,
+    "treedb.dev/examples/remote_snapshot": 0,
     "treedb.dev/internal/adaptive": 0,
     "treedb.dev/internal/atomicfile": 1,
     "treedb.dev/internal/authorityinventory": 1,

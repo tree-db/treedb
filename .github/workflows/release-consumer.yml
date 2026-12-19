@@ -1,0 +1,55 @@
+name: External consumer and migration
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Release request JSON for this commit
+        type: string
+        required: true
+      slot:
+        description: Qualification phase
+        type: choice
+        options: [consumer-local, consumer-cold]
+        required: true
+permissions:
+  contents: read
+jobs:
+  consumer:
+    name: ${{ inputs.slot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GOWORK: 'off'
+      CGO_ENABLED: '0'
+      SLOT: ${{ inputs.slot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - run: python3 -m unittest discover -s .github/release/d
+      - name: Select previous stable release
+        if: inputs.slot == 'consumer-local'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ "$previous" =~ ^v0\.[0-9]+\.[0-9]+$ ]]
+          echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
+      - name: Check exact candidate or published module
+        env:
+          REQUEST: ${{ inputs.request }}
+        run: |
+          umask 0022
+          python3 .github/release/d/consumer.py "$SLOT"
+          python3 .github/release/a/contract.py receipt --request request.json --slot "$SLOT" \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')" --artifact out/evidence.json --out out/receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slot }}
+          overwrite: true
+          path: out/
+          if-no-files-found: error

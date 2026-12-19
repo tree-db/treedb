@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [ca7aa0e1341b3b3c051e9a4f792aaed231af97fc, 04354fc6d2c8f10374eb8f9848916ac196458fdb]
+        source: [04354fc6d2c8f10374eb8f9848916ac196458fdb, 44934c3111bf2fd504b5b27030f45e614a78a623]
     env:
       GOWORK: 'off'
       SOURCE: ${{ matrix.source }}
@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
           go version
-          go test -trimpath -json -count=40 -timeout=15m -run '^TestPublicCommandWALGroupCommitEWMAAdaptiveWindow$/^FastNVMEEWMAStillCoalescesCOWPeersAndCapsStall$' ./engine/kv | tee "$RUNNER_TEMP/peer.jsonl"
+          go test -trimpath -json -count=120 -timeout=15m -run '^TestPublicCommandWALGroupCommitEWMAAdaptiveWindow$/^FastNVMEEWMAStillCoalescesCOWPeersAndCapsStall$' ./engine/kv | tee "$RUNNER_TEMP/peer.jsonl"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

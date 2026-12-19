@@ -93,5 +93,6 @@ and start from a fresh working copy. An in-progress offline rewrite can
 finish before cancellation is reported.
 
 `VerifyOnly` explicitly skips consolidation for compatible read-only
-exports, including clean command-WAL snapshots. Do not fall back to this
-mode after a required rewrite fails.
+exports, including clean command-WAL snapshots. Check `NeedsRewrite` for the
+input layout. When consolidation is required, reject a verification-only
+result with that flag set. Never fall back after a required rewrite fails.

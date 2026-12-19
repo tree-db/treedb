@@ -36,10 +36,14 @@ func TestPrepareSnapshot(t *testing.T) {
 	dir := preparedFixture(t, ProfileNoWALFast, 4)
 	ctx := context.Background()
 	opts := OptionsForSemantic(ProfileNoWALFast, dir)
+	check, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{VerifyOnly: true})
+	if err != nil || !check.NeedsRewrite || check.Rewritten || check.Before != check.After {
+		t.Fatalf("verify fragmented input %+v err=%v", check, err)
+	}
 	staged := false
 	result, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{Stage: func(ctx context.Context, s SnapshotPreparation) error {
 		staged = true
-		if !s.Rewritten || s.Before.ValueFiles < 4 || s.After.ValueFiles != 1 {
+		if !s.NeedsRewrite || !s.Rewritten || s.Before.ValueFiles < 4 || s.After.ValueFiles != 1 {
 			t.Fatalf("layout %+v -> %+v", s.Before, s.After)
 		}
 		if d, e := Open(opts); e == nil {
@@ -64,7 +68,7 @@ func TestPrepareSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{})
-	if err != nil || again.Rewritten || again.SkipReason == "" || again.After != result.After {
+	if err != nil || again.NeedsRewrite || again.Rewritten || again.SkipReason == "" || again.After != result.After {
 		t.Fatalf("retry %+v err=%v", again, err)
 	}
 	after, err := os.Stat(paths[0])

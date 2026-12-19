@@ -34,9 +34,12 @@ type SnapshotLayout struct {
 // SnapshotPreparation describes the verified local artifact.
 type SnapshotPreparation struct {
 	Before, After SnapshotLayout
-	Rewritten     bool
-	SkipReason    string
-	Rewrite       ValueLogRewriteStats
+	// NeedsRewrite reports whether Before meets the consolidation threshold,
+	// including when VerifyOnly prevents the operation.
+	NeedsRewrite bool
+	Rewritten    bool
+	SkipReason   string
+	Rewrite      ValueLogRewriteStats
 }
 
 func snapshotLayout(dir string) (SnapshotLayout, bool, error) {
@@ -131,7 +134,7 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if err != nil {
 		return out, err
 	}
-	out.Before, out.After = layout, layout
+	out.Before, out.After, out.NeedsRewrite = layout, layout, rewrite
 	before, err := inspectPreparedSnapshot(ctx, opts, lock, !policy.VerifyOnly)
 	if err != nil {
 		return out, err

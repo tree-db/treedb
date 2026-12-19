@@ -7146,6 +7146,19 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		}
 		catalog = currentCatalog
 	} else {
+		if columnStoreWriteEnabled(catalog.meta) {
+			// Maintenance can drain and rewrite the roots after the insert
+			// plan was validated but before we acquire domain.mu. An empty
+			// buffer has no pending roots for the revalidation above to check.
+			// Retry with a fresh plan before assigning a command WAL LSN.
+			currentCommitSeq, currentSystemRoot := dbCommitSeqAndSystemRoot(c.db)
+			if currentCommitSeq != baseCommitSeq || currentSystemRoot != baseSystemRoot || catalog.pager != c.db.Pager() {
+				if commandWALStageIntent.AssignedLSN() == 0 {
+					return 0, mutationNotAcceptedError(ErrConcurrentMutation)
+				}
+				return 0, ErrConcurrentMutation
+			}
+		}
 		c.initializeWriteDomainFromCatalogLocked(domain, catalog, baseCommitSeq, baseSystemRoot)
 	}
 

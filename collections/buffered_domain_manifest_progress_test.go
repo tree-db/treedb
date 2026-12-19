@@ -12,6 +12,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 )
 
 func newBufferedColumnStoreTestMeta(name string, asyncFlush bool, withSecondaryIndexes bool) CollectionMeta {
@@ -516,6 +517,105 @@ func TestBufferedWriteDomainRejectsGenuineSchemaChangeFailClosed(t *testing.T) {
 			t.Fatalf("tryRebaseBufferedIndexedInsertsLocked err=%v, want concurrent schema modification [diff=options]", rebaseErr)
 		}
 	})
+}
+
+// A writer can pin the catalog while an older batch is buffered and then
+// acquire the buffer lock after its publication drains the buffer.
+func TestBufferedColumnInsertRejectsStaleEmptyDomainBase(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{
+		Dir: t.TempDir(), CommandWAL: true, Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+	meta := newBufferedColumnStoreTestMeta("stale_buffered_base", false, true)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatal(err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIDs, seedDocs := makeSpanBatchDocs("seed", 0, 1)
+	if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+		t.Fatal(err)
+	}
+	domain := col.writeDomain
+	domain.mu.RLock()
+	seedCount := domain.count
+	domain.mu.RUnlock()
+	if seedCount != len(seedIDs) {
+		t.Fatalf("buffered seed count=%d, want %d", seedCount, len(seedIDs))
+	}
+	pin := db.AcquireSnapshot()
+	if pin == nil {
+		t.Fatal("missing planning snapshot")
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	catalog, err := col.catalogForSnapshot(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := collectionPlannerOptionsForDB(db, catalog.meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, docs := makeSpanBatchDocs("next", 0, 1)
+	planner := insertBatchPlanner{
+		collection: meta.Name, primaryRoot: catalog.primaryRootName,
+		indexes: plannerIndexes(catalog.meta.Indexes), options: opts,
+	}
+	plan, err := planner.planInsertBatch(ids, docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planOwned := true
+	defer func() {
+		if planOwned {
+			resetCollectionRunTables(plan.runs)
+		}
+	}()
+	walDocs := []commitlog.CollectionDocument{{ID: ids[0], Document: docs[0]}}
+	columnDocs := columnWriteDocumentsFromCommitLog(walDocs)
+	textInserts, err := prepareTextIndexInsertDocuments(catalog.meta, opts, columnDocs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := col.newCollectionInsertCommandWALIntent(walDocs, nil, nil)
+	if err != nil || intent == nil {
+		t.Fatalf("new intent: intent=%v err=%v", intent, err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	_, currentRoot := dbCommitSeqAndSystemRoot(db)
+	if currentRoot == snapshotSystemRoot(pin) {
+		t.Fatal("seed publication left the planning catalog current")
+	}
+	nextLSN := db.CommandWALNextLSN()
+	unlock := col.lockMutation()
+	_, stageErr := col.bufferIndexedInsertPlanLocked(pin, catalog, snapshotCommitSeq(pin), snapshotSystemRoot(pin),
+		plan, columnDocs, nil, textInserts, columnWriteDocumentsBytes(columnDocs), intent, false, nil)
+	unlock.Unlock()
+	planOwned = stageErr != nil
+	if !errors.Is(stageErr, ErrConcurrentMutation) || !errors.Is(stageErr, ErrMutationNotAccepted) {
+		t.Fatalf("stale staging error=%v, want retryable rejection", stageErr)
+	}
+	if got := db.CommandWALNextLSN(); got != nextLSN || intent.AssignedLSN() != 0 {
+		t.Fatalf("stale staging assigned intent=%d nextLSN=%d, want 0/%d", intent.AssignedLSN(), got, nextLSN)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("insert with fresh catalog: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := col.Get(ids[0]); err != nil || !bytes.Equal(got, docs[0]) {
+		t.Fatalf("Get(%q)=%s err=%v, want %s", ids[0], got, err, docs[0])
+	}
 }
 
 // TestBufferedInsertBatchConcurrentColumnStoreCompactAndBgMaintainRace stresses

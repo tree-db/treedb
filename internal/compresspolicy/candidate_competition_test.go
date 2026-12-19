@@ -306,6 +306,49 @@ func TestAutoCandidateCompetition(t *testing.T) {
 			t.Fatalf("Gen1 rejected ZSTD under ZSTD pin: %v", got)
 		}
 	})
+
+	t.Run("hot_leaf_fast_downgrade_before_codec_pin", func(t *testing.T) {
+		hotLeaf := Intent{
+			Goal: GoalAuto,
+			Tier: TierGen0HotLeaf,
+			Override: ExplicitOverride{
+				HasMode:       true,
+				Mode:          ModeBlock,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecZSTD,
+			},
+		}
+		if got := IsCandidateLegalForStream(hotLeaf, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16384, false); got != CandidateExcludeNone {
+			t.Fatalf("hot leaf downgrade rejected MinLZ: %v", got)
+		}
+		if got := IsCandidateLegalForStream(hotLeaf, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("hot leaf downgrade allowed ZSTD without AllowOuterLeafZSTD: %v", got)
+		}
+		hotLeafNoMinLZ := hotLeaf
+		hotLeafNoMinLZ.Override.DisableLeafHotMinLZ = true
+		if got := IsCandidateLegalForStream(hotLeafNoMinLZ, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecLZ4}, 16384, false); got != CandidateExcludeNone {
+			t.Fatalf("hot leaf DisableLeafHotMinLZ rejected LZ4: %v", got)
+		}
+		if got := IsCandidateLegalForStream(hotLeafNoMinLZ, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("hot leaf DisableLeafHotMinLZ allowed MinLZ: %v", got)
+		}
+	})
+
+	t.Run("expanding_incumbent_cannot_be_resurrected_by_hysteresis", func(t *testing.T) {
+		intent := Intent{Goal: GoalBalanced, Tier: TierGen0HotValue, Durability: DurabilityStrictFsync}
+		cands := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 16384, HeaderBytes: 20, StoredPayloadBytes: 16384, EncodeNs: 50, SampleCount: 8},
+			// Expanding compressed incumbent (net > raw) must be discarded before incumbent/hysteresis handling.
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 16384, HeaderBytes: 60, StoredPayloadBytes: 16500, EncodeNs: 200, DecodeNs: 100, IsIncumbent: true, SampleCount: 8},
+		}
+		res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveBalanced, CompetitionLimits{}, 0, cands)
+		if err != nil {
+			t.Fatalf("CompeteCandidates: %v", err)
+		}
+		if !res.Winner.IsRaw() || res.KeptIncumbent {
+			t.Fatalf("expanding incumbent resurrected over raw: %+v", res)
+		}
+	})
 }
 
 func maximalCandidateSet() []CandidateObservation {

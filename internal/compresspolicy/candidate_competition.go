@@ -530,6 +530,9 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 	// Explicit ModeBlock + concrete BlockCodec pin (when GoalAuto).
 	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock && intent.Override.HasBlockCodec {
 		pinned := intent.Override.BlockCodec
+		if intent.Tier == TierGen0HotLeaf && !intent.Override.AllowOuterLeafZSTD && IsZSTDCodec(pinned) {
+			pinned = hotLeafFastCodec(intent.Override)
+		}
 		if intent.Tier == TierGen0HotValue &&
 			intent.Override.HotValueLogMinLZ &&
 			!intent.Override.DisableGenerational &&
@@ -837,11 +840,14 @@ func CompeteCandidates(
 			continue
 		}
 		s, net, ratio := scoreOf(obs)
+		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+			if i == incumbentIdx {
+				incumbentIdx = -1
+			}
+			continue
+		}
 		if i == incumbentIdx {
 			incScore = s
-		}
-		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
-			continue
 		}
 		better := false
 		if bestIdx < 0 {

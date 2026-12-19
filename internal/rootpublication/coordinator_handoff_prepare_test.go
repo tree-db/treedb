@@ -251,6 +251,56 @@ func TestEnqueueBuiltConcurrentReleaseHasNoLockInversionOrDoubleConsume(t *testi
 	}
 }
 
+func TestWaiterPreservesPendingIndexGrowthCapturePriority(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pages     uint64
+		publish   bool
+		wantBlock bool
+	}{
+		{name: "growing pending prefix", pages: 317, publish: true, wantBlock: true},
+		{name: "within growth budget", pages: 316, publish: true},
+		{name: "no scheduled publication", pages: 317},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Coordinator{
+				ctx: t.Context(), changed: make(chan struct{}), wake: make(chan struct{}, 1),
+				clock: NewFakeClock(time.Unix(300, 0)), publisher: &testPreparingPublisher{}, softPendingPageGrowth: 16,
+				maxPendingPageGrowth: 48, durableTotalPages: 300,
+			}
+			pending, err := NewPreparedRootCandidate(CandidateSpec{
+				Frontier: NewFrontier(1, 1, 1, 1, 1), TotalPages: tc.pages,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Enqueue(t.Context(), pending); err != nil {
+				t.Fatal(err)
+			}
+			if tc.publish {
+				// Observe the idle boundary before the scheduled dispatcher
+				// runs. WaitThrough can replace a pending growth wake here.
+				c.requestPublishLocked(WakeWaiter)
+			} else {
+				c.clearPublishRequestLocked()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			token, err := c.AcquireBuilder(ctx)
+			if token != nil {
+				token.Release()
+			}
+			if tc.wantBlock {
+				if !errors.Is(err, context.DeadlineExceeded) || token != nil {
+					t.Fatalf("AcquireBuilder = (%v, %v), want to await prefix capture", token, err)
+				}
+			} else if err != nil || token == nil {
+				t.Fatalf("AcquireBuilder = (%v, %v), want immediate admission", token, err)
+			}
+		})
+	}
+}
+
 func TestPublisherPrepareBlocksBuildersButStablePublishDoesNot(t *testing.T) {
 	prepareEntered := make(chan struct{})
 	prepareRelease := make(chan struct{})

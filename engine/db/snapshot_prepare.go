@@ -269,6 +269,10 @@ func snapshotRootDigest(ctx context.Context, snap *Snapshot, root RecoverableRoo
 						return err
 					}
 					k, v := it.Key(), it.Value()
+					// A failed value read invalidates the iterator. Next would panic.
+					if err := it.Error(); err != nil {
+						return err
+					}
 					if i == 1 {
 						overlay := bytes.HasPrefix(k, vacuumCollectionRootOverlayDescriptorPrefixBytes)
 						if overlay || bytes.HasPrefix(k, vacuumCollectionRootDescriptorPrefixBytes) {

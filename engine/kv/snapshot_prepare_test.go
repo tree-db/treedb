@@ -229,3 +229,48 @@ func TestPrepareSnapshotBorrowedSource(t *testing.T) {
 		t.Fatalf("created lock %v", err)
 	}
 }
+
+func TestPrepareSnapshotCorruptCollectionValue(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(OptionsForSemantic(ProfileNoWALFast, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := d.NativeSemanticBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := collections.NewCollectionManager(backend)
+	if _, err := m.CreateCollection(&collections.CollectionMeta{Name: "rows"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := m.OpenCollection("rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := bytes.Join([][]byte{[]byte(`{"text":"`), bytes.Repeat([]byte("abc"), 8192), []byte(`"}`)}, nil)
+	if _, err := c.InsertBatch([][]byte{[]byte("a")}, [][]byte{val}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(m.Close(), d.Checkpoint(), d.Close()); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "value_vlog", "*.log"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("value logs %v: %v", paths, err)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil || len(data) == 0 {
+		t.Fatalf("value log: %v", err)
+	}
+	data[len(data)-1] ^= 1
+	if err := os.WriteFile(paths[0], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{Stage: func(context.Context, SnapshotPreparation) error {
+		t.Fatal("staged corrupt collection")
+		return nil
+	}}); err == nil {
+		t.Fatal("accepted corrupt collection")
+	}
+}

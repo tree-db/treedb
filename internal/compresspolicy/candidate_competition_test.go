@@ -607,6 +607,24 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 											}
 										}
 									}
+
+									// Invariant 4: explicit GoalAuto + ModeBlock pins match the exact
+									// wire codec resolved by Resolve (distinct ZSTD vs ZSTDByteSplit4,
+									// while allowing different ZSTD levels of the same wire codec).
+									if goal == GoalAuto && m.has && m.mode == ModeBlock && dec.Enabled && !hotValueMinLZDowngradeActive(intent) {
+										for _, cc := range candCodecs {
+											if cc == valuelog.BlockCodecNone || !streamSupportsCodec(ts.stream, cc, intent.Durability) {
+												continue
+											}
+											checks++
+											want := cc == dec.Codec
+											got := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: cc}, 16, true) == CandidateExcludeNone
+											if got != want {
+												t.Fatalf("ModeBlock exact codec parity mismatch: intent=%+v stream=%s cand=%v dec.Codec=%v got=%v want=%v",
+													intent, ts.stream, cc, dec.Codec, got, want)
+											}
+										}
+									}
 								}
 							}
 						}
@@ -647,6 +665,35 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			if reason := IsCandidateLegalForStream(intent, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 4096, false); reason == CandidateExcludeNone {
 				t.Fatalf("expected non-pinned MinLZ to be excluded when hot-leaf ModeBlock is pinned to %v", pin)
 			}
+		}
+	})
+	t.Run("cold_mode_block_exact_zstd_vs_bytesplit4_pin", func(t *testing.T) {
+		zstdPin := Intent{
+			Goal: GoalAuto,
+			Tier: TierColdCompact,
+			Override: ExplicitOverride{
+				HasMode:       true,
+				Mode:          ModeBlock,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecZSTD,
+			},
+		}
+		if reason := IsCandidateLegalForStream(zstdPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, 4096, false); reason != CandidateExcludePolicyDisallows {
+			t.Fatalf("expected plain ZSTD pin to reject ByteSplit4, got %s", reason)
+		}
+		for _, lvl := range []ZSTDLevelHint{ZSTDLevelFastest, ZSTDLevelDefault, ZSTDLevelBetter} {
+			if reason := IsCandidateLegalForStream(zstdPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: lvl}, 4096, false); reason != CandidateExcludeNone {
+				t.Fatalf("expected plain ZSTD pin to allow ZSTD level %s, got %s", lvl, reason)
+			}
+		}
+
+		bsPin := zstdPin
+		bsPin.Override.BlockCodec = valuelog.BlockCodecZSTDByteSplit4
+		if reason := IsCandidateLegalForStream(bsPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 4096, false); reason != CandidateExcludePolicyDisallows {
+			t.Fatalf("expected ByteSplit4 pin to reject plain ZSTD, got %s", reason)
+		}
+		if reason := IsCandidateLegalForStream(bsPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, 4096, false); reason != CandidateExcludeNone {
+			t.Fatalf("expected ByteSplit4 pin to allow ByteSplit4, got %s", reason)
 		}
 	})
 }

@@ -517,11 +517,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			}
 			return CandidateExcludeNone
 		}
-		if IsZSTDCodec(dec.Codec) {
-			if !IsZSTDCodec(id.Codec) {
-				return CandidateExcludePolicyDisallows
-			}
-		} else if id.Codec != dec.Codec {
+		if id.Codec != dec.Codec {
 			return CandidateExcludePolicyDisallows
 		}
 		return CandidateExcludeNone

@@ -5862,6 +5862,11 @@ func TestPublishOrderedRootGroup_NonSystemWarmApplyPreservesValueLogRefTracker(t
 	if err != nil {
 		t.Fatalf("publish initial non-system root: %v", err)
 	}
+	// A durable predecessor with the same roots can project dependencies
+	// without the full scan that would otherwise refresh the tracker.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint initial non-system root: %v", err)
+	}
 	if _, err := db.referencedValueLogSegments(context.Background()); err != nil {
 		t.Fatalf("refresh value-log refs: %v", err)
 	}

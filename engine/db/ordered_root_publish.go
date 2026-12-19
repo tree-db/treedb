@@ -5119,7 +5119,10 @@ func (db *DB) publishOrderedRootGroup(systemIter iterator.UnsafeIterator, ordere
 		return 0, nil, errors.New("concurrent modification detected during ordered root group publish")
 	}
 
-	forceRefTrackerRebuild := len(ordered) > 0 || ((systemIter != nil || buildSystemIter != nil) && systemStats.collectionRootDescriptorReachabilityMayChange())
+	// A group without a system write leaves both maintenance roots and their
+	// collection descriptors unchanged, as with PublishOrderedRootIterator.
+	hasSystemWrite := systemIter != nil || buildSystemIter != nil
+	forceRefTrackerRebuild := hasSystemWrite && (len(ordered) > 0 || systemStats.collectionRootDescriptorReachabilityMayChange())
 	touchedValueLogSegments = positiveValueLogRefDeltaFileIDs(vlogRefDelta, touchedValueLogSegments)
 	if forceRefTrackerRebuild {
 		// Collection descriptors make non-system roots part of value-log

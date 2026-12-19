@@ -64,8 +64,21 @@ func TestQueryReadyBuildProducesDeterministicCompleteAssetSet(t *testing.T) {
 	if len(first.Dependencies) != len(parts) || len(second.Dependencies) != len(parts) || first.Dependencies[0] != second.Dependencies[0] {
 		t.Fatalf("incomplete/non-deterministic dependencies: first=%+v second=%+v", first.Dependencies, second.Dependencies)
 	}
-	if first.Stats.AssetsProduced != 1 || first.Stats.PartsProduced != len(parts) || first.Stats.Rows == 0 || first.Stats.ManagerRegistrationTime <= 0 || first.Stats.HandoffTime <= 0 {
-		t.Fatalf("incomplete build/handoff stats: %+v", first.Stats)
+	for _, prepared := range []*queryReadyPreparedGeneration{first, second} {
+		id := prepared.lease.ID()
+		columnAssetLifecycleProcessRegistries.Lock()
+		record, registered := columnAssetLifecycleProcessRegistries.records[id]
+		columnAssetLifecycleProcessRegistries.Unlock()
+		if !registered || record.Class != ColumnAssetLifecycleRegistryPreparedAsset || record.Source != "query_ready_build" || !slices.Equal(record.Refs, []ColumnAssetRef{prepared.Asset.Ref}) {
+			t.Fatalf("prepared asset %+v missing its live lifecycle registration: %+v", prepared.Asset.Ref, record)
+		}
+		stats := prepared.Stats
+		// A completed phase can take less than one tick of the monotonic clock.
+		if stats.AssetsProduced != 1 || stats.PartsProduced != len(parts) || stats.Rows == 0 ||
+			stats.AssetPreparationTime < 0 || stats.ManagerRegistrationTime < 0 ||
+			stats.HandoffTime != stats.AssetPreparationTime+stats.ManagerRegistrationTime || stats.TotalTime < stats.HandoffTime {
+			t.Fatalf("incomplete build/handoff stats: %+v", stats)
+		}
 	}
 }
 

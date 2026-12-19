@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -30,11 +31,40 @@ func TestNativeServerCommandProcess(t *testing.T) {
 	}
 	os.Args = append([]string{os.Args[0]}, strings.Split(os.Getenv("GOMAP_NATIVE_COMMAND_ARGS"), "\n")...)
 	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	if runtime.GOOS == "windows" && os.Getenv("TREEDB_TEST_STOP_PIPE") == "1" {
+		// Windows cannot deliver os.Interrupt with Process.Signal. Only a
+		// deliberate byte on the test pipe requests graceful cancellation.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			var b [1]byte
+			if _, err := io.ReadFull(os.Stdin, b[:]); err == nil && b[0] == 1 {
+				cancel()
+			}
+		}()
+		if err := run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	main()
 	os.Exit(0)
 }
 
-func startNativeCommand(t *testing.T, dir string, extra ...string) (*exec.Cmd, *nativewire.Client) {
+type nativeChild struct {
+	*exec.Cmd
+	stopPipe io.WriteCloser
+}
+
+func (c *nativeChild) interrupt() error {
+	if c.stopPipe == nil {
+		return c.Process.Signal(os.Interrupt)
+	}
+	_, err := c.stopPipe.Write([]byte{1})
+	return err
+}
+
+func startNativeCommand(t *testing.T, dir string, extra ...string) (*nativeChild, *nativewire.Client) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -54,6 +84,15 @@ func startNativeCommand(t *testing.T, dir string, extra ...string) (*exec.Cmd, *
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	cmd.Stdout, cmd.Stderr = log, log
+	child := &nativeChild{Cmd: cmd}
+	if runtime.GOOS == "windows" {
+		child.stopPipe, err = cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, "TREEDB_TEST_STOP_PIPE=1")
+		t.Cleanup(func() { _ = child.stopPipe.Close() })
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +108,7 @@ func startNativeCommand(t *testing.T, dir string, extra ...string) (*exec.Cmd, *
 		client, err := nativewire.DialContext(ctx, "tcp", addr)
 		if err == nil {
 			t.Cleanup(func() { _ = client.Close() })
-			return cmd, client
+			return child, client
 		}
 		if ctx.Err() != nil {
 			raw, _ := os.ReadFile(log.Name())
@@ -115,7 +154,7 @@ func TestNativeServerCommandCOWMaintenanceCapacity(t *testing.T) {
 			if err := client.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			if err := cmd.interrupt(); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {
@@ -161,7 +200,7 @@ func TestNativeServerCommandSyncedACKSurvivesHardExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = client.Close()
-	if err := reopened.Process.Signal(os.Interrupt); err != nil {
+	if err := reopened.interrupt(); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopened.Wait(); err != nil {
@@ -256,7 +295,7 @@ func TestNativeServerCommandIndexedCRUDAndDense(t *testing.T) {
 				checkPending()
 			}
 			_ = client.Close()
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			if err := cmd.interrupt(); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {
@@ -284,7 +323,7 @@ func TestNativeServerCommandIndexedCRUDAndDense(t *testing.T) {
 				checkDense(client)
 			}
 			_ = client.Close()
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			if err := cmd.interrupt(); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {
@@ -301,7 +340,7 @@ func TestNativeServerCommandIndexedCRUDAndDense(t *testing.T) {
 				checkDense(client)
 			}
 			_ = client.Close()
-			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			if err := cmd.interrupt(); err != nil {
 				t.Fatal(err)
 			}
 			if err := cmd.Wait(); err != nil {

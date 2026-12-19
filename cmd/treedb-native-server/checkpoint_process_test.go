@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"os"
 	"testing"
 
 	treedb "treedb.dev"
@@ -76,7 +75,7 @@ func TestNativeServerCommandVisiblePrefixSyncedBoundarySurvivesHardExit(t *testi
 					}
 				}
 				_ = client.Close()
-				if err := reopened.Process.Signal(os.Interrupt); err != nil {
+				if err := reopened.interrupt(); err != nil {
 					t.Fatal(err)
 				}
 				if err := reopened.Wait(); err != nil {

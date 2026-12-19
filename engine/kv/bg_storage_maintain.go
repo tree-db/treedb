@@ -146,6 +146,12 @@ type bgStorageMaintainWorker struct {
 	leafRetryCommitSeq    uint64
 	leafRetryQuietSince   time.Time
 
+	// Guarded by runSem. A core pass can release the last pins only
+	// after its final GC. Allow one quiet whole-generation sweep.
+	leafSettleAfter   time.Time
+	leafSettleSeq     uint64
+	leafSettleFgBytes uint64
+
 	// Injectable test seams (guarded by stateMu; nil/zero uses production defaults).
 	nowFn                   func() time.Time
 	writeKickThresholdBytes uint64
@@ -500,6 +506,16 @@ func (w *bgStorageMaintainWorker) leafRetryReadyLocked(now time.Time, seq uint64
 	return !w.leafRetryQuietSince.IsZero() && now.Sub(w.leafRetryQuietSince) >= defaultBgCompactWriteQuietWindow
 }
 
+// Caller holds runSem. Only a successful compaction with residual whole
+// generations can earn a sweep. The sweep itself never calls this helper.
+func (w *bgStorageMaintainWorker) armLeafSettle(db *DB, stats CompactStorageStats) {
+	if stats.LeafGenerationGC.GenerationsRetiring == 0 && stats.RemainingDebt.LeafGCGenerations == 0 {
+		return
+	}
+	w.leafSettleAfter = w.now().Add(defaultBgCompactWriteQuietWindow)
+	w.leafSettleSeq, w.leafSettleFgBytes = w.readCommitSeq(db), w.foregroundWriteBytes.Load()
+}
+
 func (w *bgStorageMaintainWorker) recordAutonomousBackoffLocked(now time.Time, beforeFgBytes, afterFgBytes uint64) {
 	w.collectionPlanRetried = false
 	w.leafRetryArmed = false
@@ -720,6 +736,15 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	beforeCoordEpoch := db.backend.StorageMaintenanceCoordinatorEpoch()
 	hasLegacyHooks := db.backend.HasLegacyStorageMaintenanceHooks()
 
+	leafSettleReady := false
+	if autonomous && !w.leafSettleAfter.IsZero() {
+		if w.leafSettleSeq != beforeCommitSeq || w.leafSettleFgBytes != beforeFgBytes {
+			w.leafSettleAfter = now.Add(defaultBgCompactWriteQuietWindow)
+			w.leafSettleSeq, w.leafSettleFgBytes = beforeCommitSeq, beforeFgBytes
+		}
+		leafSettleReady = !now.Before(w.leafSettleAfter)
+	}
+
 	// Autonomous-only pre-plan gates:
 	// 1. Exponential backoff takes precedence over ticks, write kicks, and backlog deadline.
 	// 2. 0-I/O dirty gate parks unchanged converged DBs with 0 plans and 0 hook calls.
@@ -751,7 +776,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 			beforeCoordEpoch == w.lastCleanCoordEpoch
 		w.stateMu.Unlock()
 
-		if cleanLatched && !db.backend.HasDirtyStorageMaintenanceCoordinatorHooks() {
+		if cleanLatched && !leafSettleReady && !db.backend.HasDirtyStorageMaintenanceCoordinatorHooks() {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
 			return false, nil
@@ -909,8 +934,21 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	w.lastBloatRatioMilli.Store(uint64(math.Round(assessment.bloatRatio * 1000)))
 	w.lastReclaimableBytes.Store(assessment.reclaimableBytes)
 
+	// A fresh plan is only an admission hint. The GC executor revalidates
+	// current roots, recoverable slots, active writers and snapshot pins.
+	// Consume the opportunity before applying, even on error or no progress.
+	settleOnly := false
 	if autonomous {
-		if assessment.band == bgStorageBandConverged {
+		if assessment.band == bgStorageBandConverged && !w.leafSettleAfter.IsZero() {
+			eligible := corePlan.RemainingDebt.LeafGCGenerations > 0
+			if leafSettleReady || (!eligible && corePlan.LeafGenerationGC.GenerationsRetiring == 0) {
+				w.leafSettleAfter = time.Time{}
+			}
+			settleOnly = leafSettleReady && eligible && backlog == 0 &&
+				!assessment.collectionActionable && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut &&
+				beforeCommitSeq == w.readCommitSeq(db) && beforeFgBytes == w.foregroundWriteBytes.Load()
+		}
+		if assessment.band == bgStorageBandConverged && !settleOnly {
 			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt && !hookPlan.IncompleteScan && !hookPlan.PlanTimedOut
 			afterFgBytes := w.foregroundWriteBytes.Load()
 			w.stateMu.Lock()
@@ -1041,7 +1079,15 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		if autonomous {
 			coreOpts = autonomousCompactStorageOptions(mode)
 		}
-		coreStats, err = w.compactCore(runCtx, db, coreOpts)
+		if settleOnly {
+			var gc LeafGenerationGCStats
+			gc, err = db.leafGenerationGC(runCtx, LeafGenerationGCOptions{}, true)
+			coreStats.LeafGenerationGC.GenerationsDeleted = gc.GenerationsDeleted
+			coreStats.LeafGenerationGC.FilesDeleted = gc.FilesDeleted
+		} else {
+			w.leafSettleAfter = time.Time{}
+			coreStats, err = w.compactCore(runCtx, db, coreOpts)
+		}
 		if err != nil {
 			partialCoreWork := compactStorageDidWork(coreStats)
 			anyWork := hookDidWork || partialCoreWork
@@ -1086,6 +1132,9 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		}
 		coreRan = true
 		coreDidWork = compactStorageDidWork(coreStats)
+		if autonomous && !settleOnly && coreDidWork {
+			w.armLeafSettle(db, coreStats)
+		}
 	}
 
 	didWork := hookDidWork || coreDidWork
@@ -1271,6 +1320,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx context.Context, db *DB, now time.Time, beforeFgBytes uint64) (bool, error) {
 	w.inMaintenance.Store(true)
+	w.leafSettleAfter = time.Time{}
 	coreStats, err := w.compactCore(ctx, db, autonomousCompactStorageOptions(CompactStorageFull))
 	w.inMaintenance.Store(false)
 
@@ -1301,6 +1351,7 @@ func (w *bgStorageMaintainWorker) runFallbackFullCompactionOnStalePlan(ctx conte
 	w.staleAuditStreak.Store(0)
 	w.lastErr.Store("")
 	if didWork {
+		w.armLeafSettle(db, coreStats)
 		w.compactions.Add(1)
 		w.lastCompactUnix.Store(now.Unix())
 	}

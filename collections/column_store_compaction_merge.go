@@ -2798,7 +2798,11 @@ func (c *Collection) materializeInsertOnlyWindowIntoCompactBucket(
 			if err != nil {
 				return totalBytes, fmt.Errorf("collections: column physical scan read generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
 			}
-			ws.rawScratch = raw
+			// The worker outlives this window. The cache reuses its own
+			// pooled scratch until close, when a sibling can acquire it.
+			if readCache.operationLocal {
+				ws.rawScratch = raw
+			}
 			physBytes = int64(len(raw))
 			meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, assetRef.Reason)
 			if err != nil {

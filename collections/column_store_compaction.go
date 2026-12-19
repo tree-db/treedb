@@ -328,6 +328,18 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
 		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
 	}
+	if opts.TypedColumnCompression != "" {
+		switch opts.TypedColumnCompression {
+		case ColumnStoreTypedColumnCompressionNone,
+			ColumnStoreTypedColumnCompressionSnappy,
+			ColumnStoreTypedColumnCompressionLZ4,
+			TypedColumnCompressionMinLZ,
+			ColumnStoreTypedColumnCompressionZSTD,
+			ColumnStoreTypedColumnCompressionAuto:
+		default:
+			return stats, fmt.Errorf("collections: unsupported typed_column_compression %q", opts.TypedColumnCompression)
+		}
+	}
 	if opts.AutoCodecProfile != "" {
 		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)
 		if err != nil {

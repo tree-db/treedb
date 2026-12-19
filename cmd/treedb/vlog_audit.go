@@ -538,7 +538,9 @@ func classifyPhysicalFrame(grouped bool, h valuelog.FrameHeader) (codecKey strin
 	}
 	switch valuelog.BlockCodec(h.Reserved) {
 	case valuelog.BlockCodecNone:
-		return "grouped_block_none", h.Reserved, true, true
+		// decodeFramePayloadTo routes compressed DictID==0, Reserved==0 frames
+		// to getNoDictDecoder() (legacy no-dictionary ZSTD). Keep codecTag=0.
+		return "grouped_block_zstd", h.Reserved, true, true
 	case valuelog.BlockCodecSnappy:
 		return "grouped_block_snappy", h.Reserved, true, true
 	case valuelog.BlockCodecLZ4:

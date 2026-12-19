@@ -752,6 +752,51 @@ func TestAutoPhysicalFrameAudit_BucketOverflowCollapsesAllDimensions(t *testing.
 	assertOverflowSum("segment", scan.Segments[0].Buckets)
 }
 
+func TestAutoPhysicalFrameAudit_LegacyTagZeroCompressedIsZSTD(t *testing.T) {
+	codecKey, codecTag, compressed, known := classifyPhysicalFrame(true, valuelog.FrameHeader{
+		Version:  valuelog.FrameVersion,
+		Flags:    valuelog.FrameFlagCompressed,
+		K:        1,
+		Reserved: uint8(valuelog.BlockCodecNone),
+		DictID:   0,
+	})
+	if codecKey != "grouped_block_zstd" || codecTag != 0 || !compressed || !known {
+		t.Fatalf("classifyPhysicalFrame(tag=0, dict=0, compressed) = (%q, %d, %v, %v), want (%q, 0, true, true)", codecKey, codecTag, compressed, known, "grouped_block_zstd")
+	}
+
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, "value-l0-000001.log")
+	frame := writeGroupedFrameRecordBytes(1, valuelog.FrameFlagCompressed, uint8(valuelog.BlockCodecNone), 0, []byte("legacy-zstd"))
+	if err := os.WriteFile(segPath, frame, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scan, err := scanValueLogFrames([]valueLogSegmentAudit{{Name: filepath.Base(segPath), Path: segPath}}, valueLogFrameScanAuditOptions{Enabled: true})
+	if err != nil {
+		t.Fatalf("scanValueLogFrames: %v", err)
+	}
+	if len(scan.PhysicalBuckets) != 1 {
+		t.Fatalf("PhysicalBuckets len=%d want 1 (%+v)", len(scan.PhysicalBuckets), scan.PhysicalBuckets)
+	}
+	b := scan.PhysicalBuckets[0]
+	if b.CodecKey != "grouped_block_zstd" || b.CodecTag != 0 || !b.Compressed || !b.KnownCodec || b.DictID != 0 {
+		t.Fatalf("bucket=%+v want codec_key=grouped_block_zstd codec_tag=0 compressed=true known=true dict_id=0", b)
+	}
+	stream, ok := scan.Streams["value_vlog"]
+	if !ok {
+		t.Fatalf("missing value_vlog stream summary in %+v", scan.Streams)
+	}
+	if _, ok := stream.Modes["grouped_block_zstd"]; !ok {
+		t.Fatalf("stream.Modes=%+v missing grouped_block_zstd", stream.Modes)
+	}
+	// Existing aggregate Modes compatibility label remains unchanged.
+	if _, ok := scan.Modes["grouped_block_none"]; !ok {
+		t.Fatalf("aggregate scan.Modes=%+v expected legacy grouped_block_none compatibility key", scan.Modes)
+	}
+	if !scan.Reconciliation.Reconciled || scan.Reconciliation.DeltaBytes != 0 {
+		t.Fatalf("reconciliation mismatch: %+v", scan.Reconciliation)
+	}
+}
+
 func BenchmarkScanValueLogFrames(b *testing.B) {
 	writeSeg := func(frames int, codec valuelog.BlockCodec) (valueLogSegmentAudit, int64) {
 		dir := b.TempDir()

@@ -1,19 +1,102 @@
-name: Windows integrated certificate footprint and slot attribution
+name: Windows certificate reserve, value frames, and Close attribution
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
 permissions:
   contents: read
 jobs:
+  paired-benchmark:
+    runs-on: windows-latest
+    timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: early-capture
+            sha: 60df8d4be5b32ff4cbb17acf1cdfe01777ebe5df
+          - arm: await-refill
+            sha: a07850c4ce0096c7144707e7b22d69a7497f9253
+    env:
+      BASELINE: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+      SCOPED: ${{ matrix.sha }}
+      CGO_ENABLED: '0'
+      GOWORK: 'off'
+      GOMAXPROCS: '4'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          path: scoped
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - name: Compile the same benchmark on each clean source tree
+        run: |
+          set -euo pipefail
+          for arm in baseline scoped; do
+            (
+              cd "$arm"
+              expected=${arm^^}
+              test "$(git rev-parse HEAD)" = "${!expected}"
+              test -z "$(git status --porcelain)"
+              cp ../harness/.github/qualification544/index_growth544_collection_bench_test.go internal/compactioncert/
+              cp ../harness/.github/qualification544/index_growth544_bench_test.go engine/db/
+              go test -c -trimpath -p 2 -o collection-benchmark.exe ./internal/compactioncert
+              go test -c -trimpath -p 2 -o raw-benchmark.exe ./engine/db
+            )
+          done
+      - name: Compare leaf-log collection updates and the raw in-index control
+        run: |
+          set -euo pipefail
+          for rep in $(seq 0 5); do
+            if (( rep % 2 == 0 )); then
+              order="baseline scoped"
+            else
+              order="scoped baseline"
+            fi
+            for arm in $order; do
+              printf '%s %s\n' "$rep" "$arm" | tee -a benchmark.txt
+              "$arm/collection-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedCollectionIndexGrowth$' -test.benchtime=512x -test.cpu=4 -test.timeout=2m | tee -a benchmark.txt
+              "$arm/raw-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedIndexGrowth$/^overwrite-16k$' -test.benchtime=512x -test.cpu=1,4 -test.timeout=2m | tee -a benchmark.txt
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: refill-paired-bench-${{ matrix.arm }}
+          path: benchmark.txt
+          if-no-files-found: warn
   concurrent-load:
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [0, 1, 2, 3]
+        arm: [control, early-capture, await-refill]
+        include:
+          - arm: control
+            sha: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+          - arm: early-capture
+            sha: 60df8d4be5b32ff4cbb17acf1cdfe01777ebe5df
+          - arm: await-refill
+            sha: a07850c4ce0096c7144707e7b22d69a7497f9253
     env:
-      EXACT_HEAD: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+      EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
     defaults:
       run:
@@ -22,7 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+          ref: ${{ matrix.sha }}
           path: subject
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -43,10 +126,13 @@ jobs:
           set -euo pipefail
           go env CGO_ENABLED
           go test -trimpath -count=3 -run "^TestRelaxedLeafLogDefaultIndexChunk$" ./engine/db
-          python ../harness/.github/qualification544/loaded_footprint_probe.py
-          go test -trimpath -c -o storage-test.exe ./internal/compactioncert
+          go test -trimpath -count=10 -run '^Test(FreelistGenerationRefill|ReuseReserveRequests|BuilderWaitsForActiveSeal|WaiterPreservesPendingIndexGrowth)' ./internal/freelist ./internal/rootpublication
           go test -trimpath -c -o collection-test.exe ./collections
           go test -trimpath -c -o kv-test.exe ./engine/kv
+          python ../harness/.github/qualification544/loaded_footprint_probe.py
+          python ../harness/.github/qualification544/value_occupancy_probe.py
+          python ../harness/.github/qualification544/close_stage_probe.py
+          go test -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Attribute certificate file bytes under concurrent native work
         shell: bash
         timeout-minutes: 36
@@ -59,7 +145,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: footprint-loaded-e08f0e893ecf6a61501fc8397276fd5e627c7db3-${{ matrix.shard }}
+          name: refill-footprint-${{ matrix.arm }}-${{ matrix.shard }}
           path: |
             subject/storage-events.jsonl
             subject/*-load.txt

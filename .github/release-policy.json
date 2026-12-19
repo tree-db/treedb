@@ -602,6 +602,7 @@
     "treedb.dev/internal/rootpublication": 1,
     "treedb.dev/internal/schemaadvisor": 1,
     "treedb.dev/internal/skiplist": 1,
+    "treedb.dev/internal/snapshotmeta": 0,
     "treedb.dev/internal/sourcepartition": 1,
     "treedb.dev/internal/stableio": 1,
     "treedb.dev/internal/storagefuzz": 1,

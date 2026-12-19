@@ -1144,6 +1144,7 @@ func TestColumnStoreProfileSupportRejectsWriteDomainCacheOpen(t *testing.T) {
 		baseSystemRoot: state.SystemRootPageID,
 		baseCommitSeq:  state.CommitSeq,
 	}
+	domain.publishCatalogCacheLocked()
 	mgr.domainMu.Lock()
 	mgr.domains = map[string]*collectionWriteDomain{"events": domain}
 	mgr.domainMu.Unlock()

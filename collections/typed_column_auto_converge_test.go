@@ -906,13 +906,19 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 		}
 	}
 
-	const quiesce = 100 * time.Millisecond
+	const (
+		quiesce            = 100 * time.Millisecond
+		writeInterval      = 20 * time.Millisecond
+		replacementQuiesce = 40 * time.Millisecond
+	)
+	// Drive polls explicitly so a runner pause cannot create an idle interval
+	// in the middle of the test's active write window.
 	ctrl, err := col1.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
 		L0CompactThresholdParts: 4,
 		TargetMergedPartRows:    500,
 		IdleQuiesceDelay:        quiesce,
 		IdleTailMerge:           true,
-		PollInterval:            15 * time.Millisecond,
+		PollInterval:            time.Hour,
 		DisableEagerGC:          true,
 	})
 	if err != nil {
@@ -925,7 +931,8 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 	if _, err := col2.InsertBatch(idsDirect, docsDirect); err != nil {
 		t.Fatalf("col2.InsertBatch: %v", err)
 	}
-	if !ctrl.IsWriteActive(time.Now()) {
+	lastWrite := ctrl.lastWriteUnixNano.Load()
+	if lastWrite <= 0 || !ctrl.IsWriteActive(time.Unix(0, lastWrite)) {
 		t.Fatal("expected col2.InsertBatch to mark col1's background compaction controller write-active")
 	}
 
@@ -934,10 +941,14 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 	// IdleTailMerge from flushing col2's pending buffer.
 	nextIdx := 100
 	appended := 0
-	activeUntil := time.Now().Add(quiesce + 60*time.Millisecond)
-	for time.Now().Before(activeUntil) {
+	var pollAt time.Time
+	for elapsed := time.Duration(0); elapsed < quiesce+60*time.Millisecond; elapsed += writeInterval {
 		ids, docs := tieredCompactMakeBatch(nextIdx, 2)
 		nextIdx += 2
+		// Ensure a new notification is distinguishable on coarse clocks.
+		ac3WaitUntil(t, 10*time.Second, "clock advance past the previous write", func() bool {
+			return time.Now().UnixNano() > lastWrite
+		})
 		res, err := col2.InsertBatchColumnarBuffered(ids, docs)
 		if err != nil {
 			t.Fatalf("col2.InsertBatchColumnarBuffered: %v", err)
@@ -946,11 +957,16 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 			t.Fatalf("unexpected flush below WriteBufferRows on col2: %+v", res)
 		}
 		appended += 2
-		ctrl.Trigger()
-		time.Sleep(20 * time.Millisecond)
+		write := ctrl.lastWriteUnixNano.Load()
+		if write <= lastWrite {
+			t.Fatal("expected each buffered sibling write to refresh the controller's activity time")
+		}
+		lastWrite = write
+		pollAt = time.Unix(0, write).Add(writeInterval)
+		ctrl.runCycle(pollAt)
 	}
 
-	if !ctrl.IsWriteActive(time.Now()) {
+	if !ctrl.IsWriteActive(pollAt) {
 		t.Fatal("expected sub-threshold col2.InsertBatchColumnarBuffered appends to keep col1's controller write-active")
 	}
 	if got := col1.ColumnarBufferStats().BufferedRows; got != appended {
@@ -965,9 +981,9 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 	ctrl2, err := col2.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
 		L0CompactThresholdParts: 4,
 		TargetMergedPartRows:    500,
-		IdleQuiesceDelay:        40 * time.Millisecond,
+		IdleQuiesceDelay:        replacementQuiesce,
 		IdleTailMerge:           true,
-		PollInterval:            15 * time.Millisecond,
+		PollInterval:            time.Hour,
 		DisableEagerGC:          true,
 	})
 	if err != nil {
@@ -984,14 +1000,16 @@ func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) 
 	if _, err := col1.InsertBatchColumnarBuffered(idsCheck, docsCheck); err != nil {
 		t.Fatalf("col1.InsertBatchColumnarBuffered after replacement: %v", err)
 	}
-	if !ctrl2.IsWriteActive(time.Now()) {
+	replacementWrite := time.Unix(0, ctrl2.lastWriteUnixNano.Load())
+	if !ctrl2.IsWriteActive(replacementWrite) {
 		t.Fatal("expected col1 write to notify replacement controller ctrl2 after old ctrl.Stop()")
 	}
 
 	// Once writes quiesce, ctrl2 runs idle tail merge cleanly.
-	ac3WaitUntil(t, 10*time.Second, "post-quiesce idle tail merge on replacement controller", func() bool {
-		return ctrl2.Stats().IdleTailMerges >= 1
-	})
+	ctrl2.runCycle(replacementWrite.Add(replacementQuiesce))
+	if st := ctrl2.Stats(); st.IdleTailMerges < 1 {
+		t.Fatalf("expected idle tail merge on replacement controller after writes quiesce: %+v", st)
+	}
 }
 
 func TestTypedColumnAutoConverge_IdleTailVectorColumnNoSpin(t *testing.T) {

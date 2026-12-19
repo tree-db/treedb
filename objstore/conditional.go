@@ -433,7 +433,7 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
@@ -477,14 +477,7 @@ func (b *FSBackend) PutIfAbsent(ctx context.Context, key string, data []byte, _ 
 		cleanup = false
 	}
 
-	info, statErr := os.Stat(full)
-	b.mu.Lock()
-	if statErr == nil {
-		b.putCachedETagLocked(cleanKey, info, etag)
-	} else {
-		delete(b.etagCache, cleanKey)
-	}
-	b.mu.Unlock()
+	b.cachePublishedETag(cleanKey, info, etag)
 	return etag, nil
 }
 
@@ -507,7 +500,7 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if err != nil {
 		return "", err
 	}
-	tmpPath, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
+	tmpPath, info, etag, err := b.writeTempFileBytes(filepath.Dir(full), data)
 	if err != nil {
 		return "", err
 	}
@@ -542,18 +535,11 @@ func (b *FSBackend) PutIfMatch(ctx context.Context, key string, data []byte, _, 
 	if !etagsMatch(curETag, expected) {
 		return "", fmt.Errorf("%w: key %q etag %s != expected %s", ErrPreconditionFailed, key, curETag, expected)
 	}
-	if err := os.Rename(tmpPath, full); err != nil {
+	if err := replaceFSObject(tmpPath, full); err != nil {
 		return "", err
 	}
 	cleanup = false
-	info, statErr := os.Stat(full)
-	b.mu.Lock()
-	if statErr == nil {
-		b.putCachedETagLocked(cleanKey, info, etag)
-	} else {
-		delete(b.etagCache, cleanKey)
-	}
-	b.mu.Unlock()
+	b.cachePublishedETag(cleanKey, info, etag)
 	return etag, nil
 }
 
@@ -608,6 +594,7 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 		_ = tmp.Close()
 		return "", err
 	}
+	info, _ := tmp.Stat()
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
@@ -619,17 +606,10 @@ func (b *FSBackend) PutReader(ctx context.Context, key string, r io.Reader, size
 	}
 	defer unlock()
 
-	if err := os.Rename(tmpPath, full); err != nil {
+	if err := replaceFSObject(tmpPath, full); err != nil {
 		return "", err
 	}
 	cleanup = false
-	info, statErr := os.Stat(full)
-	b.mu.Lock()
-	if statErr == nil {
-		b.putCachedETagLocked(cleanKey, info, etag)
-	} else {
-		delete(b.etagCache, cleanKey)
-	}
-	b.mu.Unlock()
+	b.cachePublishedETag(cleanKey, info, etag)
 	return etag, nil
 }

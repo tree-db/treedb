@@ -14,6 +14,7 @@ import (
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/minlz"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crc"
 )
 
@@ -54,9 +55,9 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		if err != nil {
 			t.Fatalf("Encode raw: %v", err)
 		}
-		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressed("docs", docs)
+		comp, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
-			t.Fatalf("Encode compressed: %v", err)
+			t.Fatalf("Encode compressed (V4 ZSTD): %v", err)
 		}
 		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionZstd {
 			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionZstd)
@@ -145,7 +146,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		// Also verify buffer-reusing To variant matches identically (both
 		// small-cap scratch path and large-cap direct-into-dst path).
 		reuseBuf := make([]byte, 0, len(comp)+128)
-		compTo, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(reuseBuf, "docs", docs)
+		compTo, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(reuseBuf, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
 			t.Fatalf("EncodeCompressedTo: %v", err)
 		}
@@ -156,7 +157,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 			t.Fatalf("EncodeCompressedTo scratch path did not reuse caller dst backing array")
 		}
 		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+len(raw)+64)
-		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "docs", docs)
+		compDirect, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(directBuf, "docs", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 		if err != nil {
 			t.Fatalf("EncodeCompressedTo direct: %v", err)
 		}
@@ -309,9 +310,9 @@ func makeTestS2CommandStreamFrame(t *testing.T, lsn uint64) []byte {
 			)),
 		}
 	}
-	payload, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+	payload, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "users", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 	if err != nil {
-		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dense): %v", err)
 	}
 	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
 		t.Fatalf("expected V4 Zstd payload")
@@ -409,9 +410,9 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 					)),
 				}
 			}
-			payload, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+			payload, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(nil, "users", docs, compresspolicy.GoalStorageDense, compresspolicy.DurabilityStrictFsync)
 			if err != nil {
-				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(dense): %v", err)
 			}
 			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
 				t.Fatalf("expected V4 Zstd payload")

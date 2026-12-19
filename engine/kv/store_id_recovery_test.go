@@ -94,6 +94,16 @@ func listWALSegmentFilesForStoreIDTest(t *testing.T, dir string) []string {
 	return out
 }
 
+// Capture the synced journal before Close checkpoints the database and
+// can retire or truncate stream segments. A preallocated fixed segment can
+// remain nonempty even after checkpoint, masking a missing replay fixture.
+func snapshotWithStoreIDJournal(t *testing.T, dir string) string {
+	t.Helper()
+	image := t.TempDir()
+	copyDirForCrashReplay(t, dir, image)
+	return image
+}
+
 func TestStoreIDForeignWALRejectedOnOpen(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -120,6 +130,7 @@ func TestStoreIDForeignWALRejectedOnOpen(t *testing.T) {
 		_ = dbB.Close()
 		t.Fatalf("dbB SetSync: %v", err)
 	}
+	dirB = snapshotWithStoreIDJournal(t, dirB)
 	if err := dbB.Close(); err != nil {
 		t.Fatalf("close dbB: %v", err)
 	}
@@ -265,6 +276,7 @@ func TestStoreIDRebindMintsFreshIdentity(t *testing.T) {
 		_ = srcDB.Close()
 		t.Fatalf("SetSync k2: %v", err)
 	}
+	srcDir = snapshotWithStoreIDJournal(t, srcDir)
 	if err := srcDB.Close(); err != nil {
 		t.Fatalf("close src: %v", err)
 	}
@@ -703,6 +715,7 @@ func TestStoreIDRebindRotatesRetainedWALAndRejectsForeignWAL(t *testing.T) {
 		_ = srcDB.Close()
 		t.Fatalf("SetSync k2: %v", err)
 	}
+	srcDir = snapshotWithStoreIDJournal(t, srcDir)
 	if err := srcDB.Close(); err != nil {
 		t.Fatalf("close src: %v", err)
 	}
@@ -762,6 +775,7 @@ func TestStoreIDRebindRotatesRetainedWALAndRejectsForeignWAL(t *testing.T) {
 		_ = otherDB.Close()
 		t.Fatalf("other SetSync: %v", err)
 	}
+	otherDir = snapshotWithStoreIDJournal(t, otherDir)
 	if err := otherDB.Close(); err != nil {
 		t.Fatalf("close other: %v", err)
 	}

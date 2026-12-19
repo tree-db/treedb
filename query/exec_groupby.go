@@ -130,6 +130,19 @@ func newArenaGroupTable(
 	maxMemBytes int64,
 	sharedMem *atomic.Int64,
 ) (*arenaGroupTable, error) {
+	return newArenaGroupTableWithPool(keyCount, aggSpecs, semantics, byteArena, valArena, maxMemBytes, sharedMem, &arenaGroupTablePool)
+}
+
+func newArenaGroupTableWithPool(
+	keyCount int,
+	aggSpecs []compiledAggSpec,
+	semantics NullSemantics,
+	byteArena *ByteArena,
+	valArena *ValueArena,
+	maxMemBytes int64,
+	sharedMem *atomic.Int64,
+	pool *sync.Pool,
+) (*arenaGroupTable, error) {
 	t := &arenaGroupTable{
 		semantics:   semantics,
 		keyCount:    keyCount,
@@ -140,7 +153,7 @@ func newArenaGroupTable(
 		sharedMem:   sharedMem,
 	}
 	if keyCount > 0 {
-		if p := arenaGroupTablePool.Get(); p != nil {
+		if p := pool.Get(); p != nil {
 			bufs := p.(*arenaGroupTableBufs)
 			pooledCapBytes := bufs.approxBytes()
 			bucketBytes := int64(len(bufs.buckets)) * groupBucketSize
@@ -152,13 +165,13 @@ func newArenaGroupTable(
 				t.aggExtras = bufs.aggExtras[:0]
 				t.extraBytes = bucketBytes
 				if err := t.commitMemory(); err != nil {
-					t.releaseMemory()
+					t.releaseMemoryToPool(pool)
 					return nil, err
 				}
 				return t, nil
 			}
 			// Pooled buffer is too large for this query's tight memory budget; return it.
-			arenaGroupTablePool.Put(bufs)
+			pool.Put(bufs)
 		}
 	}
 	initBuckets := groupTableInitialCap
@@ -199,7 +212,7 @@ func newArenaGroupTable(
 		}
 	}
 	if err := t.commitMemory(); err != nil {
-		t.releaseMemory()
+		t.releaseMemoryToPool(pool)
 		return nil, err
 	}
 	return t, nil
@@ -1440,6 +1453,10 @@ func (t *arenaGroupTable) addAggSumUint(st *aggState, v uint64) error {
 }
 
 func (t *arenaGroupTable) releaseMemory() {
+	t.releaseMemoryToPool(&arenaGroupTablePool)
+}
+
+func (t *arenaGroupTable) releaseMemoryToPool(pool *sync.Pool) {
 	if t == nil {
 		return
 	}
@@ -1461,7 +1478,7 @@ func (t *arenaGroupTable) releaseMemory() {
 			bufs.entries = bufs.entries[:0]
 			bufs.aggs = bufs.aggs[:0]
 			bufs.aggExtras = bufs.aggExtras[:0]
-			arenaGroupTablePool.Put(bufs)
+			pool.Put(bufs)
 		}
 	}
 	t.buckets = nil

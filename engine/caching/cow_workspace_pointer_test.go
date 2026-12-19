@@ -22,7 +22,7 @@ func cowPointerWorkspaceFixture(t testing.TB, compressed bool) (*DB, []byte) {
 	if compressed {
 		compression = vlogCompressionBlock
 	}
-	db, e := Open(dir, backend, Options{DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_ordered", FlushThreshold: 1 << 30, IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 1, ValueLogCompression: uint8(compression), ValueLogBlockCodec: 0})
+	db, e := Open(dir, backend, Options{DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_ordered", FlushThreshold: 1 << 30, IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 1, ValueLogCompression: uint8(compression), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockSnappy)})
 	if e != nil {
 		_ = backend.Close()
 		t.Fatal(e)

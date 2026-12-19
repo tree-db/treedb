@@ -28,7 +28,7 @@ func BenchmarkCOWReadWorkspace7446_ReadPinnedLeafMiss(b *testing.B) {
 		IndexOuterLeavesInValueLog: true,
 		ValueLogPointerThreshold:   256,
 		ValueLogCompression:        uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:         uint8(valuelog.BlockCodecLZ4),
+		ValueLogBlockCodec:         uint8(backenddb.ValueLogBlockLZ4),
 	})
 	if err != nil {
 		_ = backend.Close()

@@ -482,8 +482,16 @@ func orderRewriteCandidates(candidates []rewriteCandidate, policy ValueLogRewrit
 	})
 }
 
+// valuelogBlockCodecFromDB maps Go option codecs onto concrete on-disk
+// internal/valuelog wire IDs. ValueLogBlockAuto (0) never leaks onto the wire;
+// ResolveValueLogBlockCodec resolves it to ValueLogBlockSnappy (wire tag 1)
+// unless a caller explicitly pinned a concrete codec.
 func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
-	switch codec {
+	resolved, err := ResolveValueLogBlockCodec(codec, ValueLogBlockSnappy)
+	if err != nil {
+		return valuelog.BlockCodecSnappy
+	}
+	switch resolved {
 	case ValueLogBlockLZ4:
 		return valuelog.BlockCodecLZ4
 	case ValueLogBlockZSTD:
@@ -5321,6 +5329,10 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			retErr = errors.Join(retErr, lock.Close())
 		}
 	}()
+	return valueLogRewriteOfflineLocked(opts, lock)
+}
+
+func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats ValueLogRewriteStats, retErr error) {
 	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	defer valueLogIdentityPins.Close()
 

@@ -33,6 +33,7 @@ const (
 
 	systemDictEncodingInline  byte = 0x00
 	systemDictEncodingChunked byte = 0x01
+	systemDictChunkSize            = 2048
 	systemDictChunkHeaderSize      = 1 + 4 + 4 + 32
 	maxSystemDictBytes             = 64 << 20
 )
@@ -837,6 +838,9 @@ func (db *DB) lookupSystemDictBytes(dictID uint64) ([]byte, error) {
 		}
 		switch entry.Value[0] {
 		case systemDictEncodingInline:
+			if len(entry.Value) <= 1 {
+				return nil, fmt.Errorf("%w: dictID=%d", ErrMissingDict, dictID)
+			}
 			out = append([]byte(nil), entry.Value[1:]...)
 			sum := sha256.Sum256(out)
 			if binary.BigEndian.Uint64(sum[:8]) != dictID {
@@ -846,10 +850,17 @@ func (db *DB) lookupSystemDictBytes(dictID uint64) ([]byte, error) {
 			if len(entry.Value) != systemDictChunkHeaderSize {
 				return nil, fmt.Errorf("readonly: dict %d invalid chunk header length %d", dictID, len(entry.Value))
 			}
-			chunkCount := binary.LittleEndian.Uint32(entry.Value[1:5])
-			totalLen := binary.LittleEndian.Uint32(entry.Value[5:9])
+			chunkCount := binary.BigEndian.Uint32(entry.Value[1:5])
+			totalLen := binary.BigEndian.Uint32(entry.Value[5:9])
 			if totalLen > maxSystemDictBytes {
 				return nil, fmt.Errorf("readonly: dict %d exceeds max size %d", dictID, maxSystemDictBytes)
+			}
+			var wantChunks uint32
+			if totalLen > 0 {
+				wantChunks = uint32((uint64(totalLen) + systemDictChunkSize - 1) / systemDictChunkSize)
+			}
+			if chunkCount != wantChunks {
+				return nil, fmt.Errorf("readonly: dict %d invalid chunk header (chunks=%d want=%d len=%d)", dictID, chunkCount, wantChunks, totalLen)
 			}
 			var wantSum [32]byte
 			copy(wantSum[:], entry.Value[9:41])
@@ -865,10 +876,16 @@ func (db *DB) lookupSystemDictBytes(dictID uint64) ([]byte, error) {
 				binary.BigEndian.PutUint32(chunkKey[len("dict/chunk/")+9:], i)
 				ce, err := db.sysTree.GetEntry(chunkKey)
 				if err != nil {
+					if errors.Is(err, tree.ErrKeyNotFound) {
+						return nil, fmt.Errorf("%w: dict %d chunk %d/%d missing", ErrMissingDict, dictID, i, chunkCount)
+					}
 					return nil, fmt.Errorf("readonly: dict %d chunk %d/%d: %w", dictID, i, chunkCount, err)
 				}
 				if ce.Flags&node.FlagTombstone != 0 || ce.Flags&node.FlagPointer != 0 {
 					return nil, fmt.Errorf("readonly: dict %d chunk %d/%d invalid flags", dictID, i, chunkCount)
+				}
+				if uint64(len(out))+uint64(len(ce.Value)) > uint64(totalLen) {
+					return nil, fmt.Errorf("readonly: dict %d chunked length exceeds %d", dictID, totalLen)
 				}
 				out = append(out, ce.Value...)
 			}

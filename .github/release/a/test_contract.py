@@ -66,7 +66,8 @@ class FixtureGitHub:
         repo_key = rule["repository"]
         repo = REPOS[repo_key]
         sha = self.request["engine_sha"] if repo_key == "engine" else self.request["consumer_shas"][repo_key]
-        branch = rule["branch"]
+        branch = self.request["module_versions"]["engine"] if slot == "consumer-cold" else rule["branch"]
+        namespace = "tags" if slot == "consumer-cold" else "heads"
         workflow_path = ".github/workflows/" + rule["workflow"]
         if group is None:
             group = next((existing for existing in self.pins
@@ -127,7 +128,7 @@ class FixtureGitHub:
         outputs["evidence.json"] = json.dumps(evidence).encode()
         receipt = {
             "schema_version": 1, "request": self.request, "slot": slot, "job": slot, "tests": tests,
-            "workflow": {"repository": repo, "ref": f"{repo}/{workflow_path}@refs/heads/{branch}",
+            "workflow": {"repository": repo, "ref": f"{repo}/{workflow_path}@refs/{namespace}/{branch}",
                          "event": run["event"], "sha": sha, "tree_sha": tree_sha, "run_id": run_id,
                          "run_attempt": 1},
             "artifacts": {name: digest(data) for name, data in outputs.items()},
@@ -200,7 +201,7 @@ class QualificationTest(unittest.TestCase):
         self.assertIn("superseded", self.check("post-tag")["errors"]["consumer-cold"])
 
     def test_rejects_api_pin_drift(self):
-        for field, value in (("head_sha", "0" * 40), ("head_branch", "elsewhere"),
+        for field, value in (("head_sha", "0" * 40), ("head_branch", "elsewhere"), ("head_branch", "main"),
                              ("path", ".github/workflows/elsewhere.yml"), ("event", "pull_request"),
                              ("conclusion", "cancelled")):
             with self.subTest(field=field):

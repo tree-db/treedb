@@ -456,12 +456,18 @@ func TestPublicCommandWALGroupCommitSlidingPeerMaxDelayCap(t *testing.T) {
 }
 
 func TestPublicCommandWALGroupCommitSlidingPeerNoJoinStopsAtInitialPeerDelay(t *testing.T) {
+	// Measure the peer timer independently of filesystem and scheduler latency.
+	synctest.Test(t, testSlidingPeerNoJoin)
+}
+
+func testSlidingPeerNoJoin(t *testing.T) {
 	db := peerSlidingTestOpenCOWDB(t)
 	defer func() { _ = db.Close() }()
 
 	group := &db.commandWALGroupCommit
 	group.mu.Lock()
-	group.peerDelay = 30 * time.Millisecond
+	const initial = 30 * time.Millisecond
+	group.peerDelay = initial
 	group.peerMaxDelay = 300 * time.Millisecond
 	group.mu.Unlock()
 
@@ -482,8 +488,8 @@ func TestPublicCommandWALGroupCommitSlidingPeerNoJoinStopsAtInitialPeerDelay(t *
 	heldIntent = false
 	group.releaseDurableIntent()
 
-	if elapsed >= 200*time.Millisecond {
-		t.Fatalf("quiet peer wait took %v, expected flush near 30ms peerDelay without extending to 300ms cap", elapsed)
+	if elapsed != initial {
+		t.Fatalf("quiet peer wait took %v, want exactly the initial peer delay %v", elapsed, initial)
 	}
 	if got := group.syncs.Load(); got != 1 {
 		t.Fatalf("syncs=%d, want 1", got)

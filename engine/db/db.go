@@ -1106,14 +1106,43 @@ func (g CompressionGoal) String() string {
 }
 
 // ValueLogBlockCodec selects the block codec used for block compression modes.
+//
+// ValueLogBlockAuto (0) represents an unset/inherited block codec choice and is
+// resolved by profile/policy or format configuration to a concrete wire codec.
+// It is never written as an on-disk frame tag; internal/valuelog wire IDs remain
+// unchanged (0=none, 1=snappy, 2=lz4, 3=zstd, 4=zstd_bytesplit4, 5=minlz).
+//
+// Previously, 0 collided with ValueLogBlockSnappy, so explicit Snappy could
+// not be distinguished from an unset/inherited option.
 type ValueLogBlockCodec uint8
 
 const (
-	ValueLogBlockSnappy ValueLogBlockCodec = iota
+	ValueLogBlockAuto ValueLogBlockCodec = iota
+	ValueLogBlockSnappy
 	ValueLogBlockLZ4
 	ValueLogBlockZSTD
 	ValueLogBlockMinLZ
 )
+
+// ResolveValueLogBlockCodec is the single resolver for unset/inherited
+// (ValueLogBlockAuto) versus explicit ValueLogBlockCodec selections.
+// ValueLogBlockAuto resolves to fallback when fallback is a concrete codec, or
+// ValueLogBlockSnappy otherwise. Unknown enum values fail closed.
+func ResolveValueLogBlockCodec(codec, fallback ValueLogBlockCodec) (ValueLogBlockCodec, error) {
+	switch codec {
+	case ValueLogBlockAuto:
+		switch fallback {
+		case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+			return fallback, nil
+		default:
+			return ValueLogBlockSnappy, nil
+		}
+	case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+		return codec, nil
+	default:
+		return ValueLogBlockAuto, fmt.Errorf("treedb: invalid value-log block codec %d", codec)
+	}
+}
 
 // ValueLogAutoPolicy controls auto-mode dict vs block selection bias.
 type ValueLogAutoPolicy uint8
@@ -3152,7 +3181,7 @@ func validateOptions(opts Options) error {
 		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
 	}
 	switch opts.ValueLog.BlockCodec {
-	case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+	case ValueLogBlockAuto, ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
 	default:
 		return fmt.Errorf("treedb: invalid value-log block codec %d", opts.ValueLog.BlockCodec)
 	}

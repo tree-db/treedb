@@ -789,6 +789,10 @@ func parseValueLogCompressionMode(raw string) (ValueLogCompressionMode, bool) {
 
 func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 	switch codec {
+	case ValueLogBlockAuto:
+		// Persisted "auto" format.json support lands under #657; keep low-level
+		// format config emission concrete until then.
+		return "snappy"
 	case ValueLogBlockSnappy:
 		return "snappy"
 	case ValueLogBlockLZ4:

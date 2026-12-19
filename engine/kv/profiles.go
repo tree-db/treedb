@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/compresspolicy"
 )
 
 // Profiles are intentionally defined in the public package so downstream users
@@ -267,9 +268,10 @@ func resolveOpenProfileOptions(opts *Options) error {
 }
 
 // validateProfileOwnedOptionEnums rejects corrupt or misspelled low-level enum
-// values before the selected profile reapplies its immutable contract. Valid
-// legacy values may be superseded by the resolved profile, but invalid values
-// must never be silently normalized into a different configuration.
+// values before the selected profile reapplies its immutable contract and
+// before Open acquires directory/lock ownership. Valid legacy values may be
+// superseded by the resolved profile, but invalid values must never be silently
+// normalized into a different configuration.
 func validateProfileOwnedOptionEnums(opts Options) error {
 	switch opts.Durability {
 	case DurabilityDurable, DurabilityWALOnRelaxed, DurabilityWALOffRelaxed:
@@ -280,6 +282,27 @@ func validateProfileOwnedOptionEnums(opts Options) error {
 	case IntegrityVerify, IntegritySkipChecksums:
 	default:
 		return fmt.Errorf("treedb: invalid value-log integrity mode %d", opts.ValueLog.ReadIntegrity)
+	}
+	switch opts.ValueLog.Compression {
+	case 0, ValueLogCompressionOff, ValueLogCompressionBlock, ValueLogCompressionDict, ValueLogCompressionAuto:
+	default:
+		return fmt.Errorf("treedb: invalid value-log compression mode %d", opts.ValueLog.Compression)
+	}
+	if !compresspolicy.CompressionGoal(opts.ValueLog.CompressionGoal).Valid() {
+		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
+	}
+	if _, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockSnappy); err != nil {
+		return err
+	}
+	switch opts.ValueLog.AutoPolicy {
+	case ValueLogAutoBalanced, ValueLogAutoThroughput, ValueLogAutoSize:
+	default:
+		return fmt.Errorf("treedb: invalid value-log auto policy %d", opts.ValueLog.AutoPolicy)
+	}
+	switch opts.ValueLog.Generational.Policy {
+	case ValueLogGenerationDefault, ValueLogGenerationOff, ValueLogGenerationHotWarmCold:
+	default:
+		return fmt.Errorf("treedb: invalid value-log generation policy %d", opts.ValueLog.Generational.Policy)
 	}
 	return nil
 }
@@ -516,8 +539,8 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 			opts.ValueLog.DictTrain.TrainBytes = -1
 		}
 	}
-	if opts.ValueLog.BlockCodec == 0 {
-		opts.ValueLog.BlockCodec = ValueLogBlockLZ4
+	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockLZ4); err == nil {
+		opts.ValueLog.BlockCodec = resolved
 	}
 	if opts.ValueLog.AutoPolicy == 0 {
 		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
@@ -534,8 +557,8 @@ func applyBlockZSTDVLogCompressionProfile(opts *Options) {
 			opts.ValueLog.DictTrain.TrainBytes = -1
 		}
 	}
-	if opts.ValueLog.BlockCodec == 0 {
-		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockZSTD); err == nil {
+		opts.ValueLog.BlockCodec = resolved
 	}
 	if opts.ValueLog.AutoPolicy == 0 {
 		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced

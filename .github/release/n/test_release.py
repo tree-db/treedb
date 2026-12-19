@@ -7,9 +7,23 @@ import release as r
 
 class Publication(unittest.TestCase):
     def test_wrong_head_or_hold(self):
-        for head, enabled in (("b"*40, "true"), ("a"*40, "false"), ("a"*40, None)):
+        for enabled in ("false", None):
             with self.assertRaises(ValueError):
-                r.authorize("a"*40, head, enabled)
+                r.authorize("a"*40, enabled)
+
+    def test_pinned_history(self):
+        def root(char):
+            return dict(truncated=False, tree=[dict(path=".github", type="tree", sha=char*40)])
+        comparison = dict(status="ahead", merge_base_commit=dict(sha="a"*40))
+        for status, base, tree in (("ahead", "a", "c"), ("diverged", "a", "c"),
+                                   ("ahead", "b", "c"), ("ahead", "a", "d")):
+            comparison.update(status=status, merge_base_commit=dict(sha=base*40))
+            with patch.object(r, "api", side_effect=[dict(sha="b"*40), comparison, root("c"), root(tree)]):
+                if (status, base, tree) == ("ahead", "a", "c"):
+                    r.authorize("a"*40, "true")
+                else:
+                    with self.assertRaises(ValueError):
+                        r.authorize("a"*40, "true")
 
     def test_tag_conflict_and_resume(self):
         self.assertEqual(r.route(None, "a"*40, False), "create")
@@ -134,8 +148,9 @@ class Chain(unittest.TestCase):
         sha = self.request["engine_sha"]
         release = {"tag_name":tag,"target_commitish":sha,"draft":False,"prerelease":False,"assets":[]}
         with patch.object(r,"api",return_value=release) as api, patch.object(r,"target",return_value=sha), \
-                patch.object(r,"dispatch",return_value=12):
+                patch.object(r,"dispatch",return_value=12) as dispatched:
             self.assertEqual(r.publish(self.request, True, self.policy, self.supplied, self.gh.pins),12)
+        self.assertEqual(dispatched.call_args.kwargs["ref"], tag)
         self.assertTrue(all(len(call.args)==2 for call in api.call_args_list))
 
     def test_rerun_during_verification_prevents_ref_creation(self):

@@ -28,6 +28,13 @@ func TestValueLogChurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	windows := 1
+	if raw := os.Getenv("TREEDB_CHURN_WINDOWS"); raw != "" {
+		windows, err = strconv.Atoi(raw)
+		if err != nil || windows < 1 {
+			t.Fatal("invalid window count")
+		}
+	}
 	for _, reopen := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reopen=%t", reopen), func(t *testing.T) {
 			dir := t.TempDir()
@@ -74,8 +81,11 @@ func TestValueLogChurn(t *testing.T) {
 			})
 			defer restore()
 
+			window := 0
+			valueChanges := 0
 			previous := map[string]os.FileInfo{}
 			record := func(stage string) {
+				t.Logf("window=%d phase=%s", window, stage)
 				next := map[string]os.FileInfo{}
 				for _, sub := range []string{"value_vlog", "leaf_vlog"} {
 					entries, err := os.ReadDir(filepath.Join(dir, sub))
@@ -111,6 +121,14 @@ func TestValueLogChurn(t *testing.T) {
 							}
 						}
 					}
+					if windows > 1 {
+						if sub == "value_vlog" && (replaced != 0 || len(files) > 3 || (reopen && len(files) > 1)) {
+							t.Fatalf("%s unexpected value files %d replaced %d", stage, len(files), replaced)
+						}
+						if sub == "leaf_vlog" && stage == "compact-verified" && len(files) > 1 {
+							t.Fatalf("leaf drift %d", len(files))
+						}
+					}
 					t.Logf("%s %s count=%d tiny=%d bytes=%d created=%d replaced=%d deleted=%d", stage, sub, len(files), small, size, created, replaced, deleted)
 				}
 				previous = next
@@ -118,6 +136,19 @@ func TestValueLogChurn(t *testing.T) {
 				batch := events
 				events = nil
 				mu.Unlock()
+				if windows > 1 {
+					for _, event := range batch {
+						if strings.Contains(event, ":value_vlog/") {
+							valueChanges++
+							if window > 1 || !strings.HasPrefix(stage, "append-") || valueChanges > 3 || (reopen && valueChanges > 1) {
+								t.Fatalf("unexpected churn %s %s", stage, event)
+							}
+						}
+						if strings.HasPrefix(stage, "idle-") || strings.HasPrefix(stage, "unchanged-") {
+							t.Fatalf("idle churn %s %s", stage, event)
+						}
+					}
+				}
 				if len(batch) > 0 {
 					t.Logf("%s events=%v", stage, batch)
 				}
@@ -141,61 +172,67 @@ func TestValueLogChurn(t *testing.T) {
 				check(db.SetSync(key(i), v))
 				want[i] = v
 			}
-			for _, stage := range []string{"append", "idle", "unchanged", "replace", "delete", "compact", "rewrite"} {
-				var a, b runtime.MemStats
-				runtime.ReadMemStats(&a)
-				start := time.Now()
-				switch stage {
-				case "compact":
-					open()
-					_, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
-					check(err)
-				case "rewrite":
-					closeDB()
-					stats, err := ValueLogRewriteOffline(Options{Dir: dir})
-					check(err)
-					t.Logf("offline before=%d after=%d records=%d bytes_before=%d bytes_after=%d", stats.SegmentsBefore, stats.SegmentsAfter, stats.RecordsCopied, stats.BytesBefore, stats.BytesAfter)
-				default:
-					for i := 0; i < 100; i++ {
+			stages := []string{"append", "idle", "unchanged", "replace", "delete", "compact"}
+			if windows == 1 {
+				stages = append(stages, "rewrite")
+			}
+			for window = 1; window <= windows; window++ {
+				for _, stage := range stages {
+					var a, b runtime.MemStats
+					runtime.ReadMemStats(&a)
+					start := time.Now()
+					switch stage {
+					case "compact":
 						open()
-						switch stage {
-						case "append", "replace":
-							write(i)
-						case "delete":
-							if i%2 == 0 {
-								check(db.DeleteSync(key(i)))
-								delete(want, i)
+						_, err := db.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+						check(err)
+					case "rewrite":
+						closeDB()
+						stats, err := ValueLogRewriteOffline(Options{Dir: dir})
+						check(err)
+						t.Logf("offline before=%d after=%d records=%d bytes_before=%d bytes_after=%d", stats.SegmentsBefore, stats.SegmentsAfter, stats.RecordsCopied, stats.BytesBefore, stats.BytesAfter)
+					default:
+						for i := 0; i < 100; i++ {
+							open()
+							switch stage {
+							case "append", "replace":
+								write(i)
+							case "delete":
+								if i%2 == 0 {
+									check(db.DeleteSync(key(i)))
+									delete(want, i)
+								}
+							}
+							if stage != "idle" {
+								check(db.Checkpoint())
+							}
+							if reopen {
+								closeDB()
+							}
+							if i == 33 || i == 99 {
+								record(fmt.Sprintf("%s-%d", stage, i+1))
 							}
 						}
-						if stage != "idle" {
-							check(db.Checkpoint())
-						}
-						if reopen {
-							closeDB()
-						}
-						if i == 33 || i == 99 {
-							record(fmt.Sprintf("%s-%d", stage, i+1))
+					}
+					closeDB()
+					runtime.ReadMemStats(&b)
+					t.Logf("%s seed=%d elapsed=%s alloc_bytes=%d", stage, seed, time.Since(start), b.TotalAlloc-a.TotalAlloc)
+					t.Logf("%s live payload=%d", stage, len(want)*8192)
+					if files, err := os.ReadDir("/proc/self/fd"); err == nil {
+						t.Logf("%s open_fds=%d", stage, len(files))
+					}
+					if status, err := os.ReadFile("/proc/self/status"); err == nil {
+						for _, line := range strings.Split(string(status), "\n") {
+							if strings.HasPrefix(line, "VmRSS:") || strings.HasPrefix(line, "VmHWM:") {
+								t.Logf("%s %s", stage, line)
+							}
 						}
 					}
+					record(stage + "-closed")
+					verify()
+					closeDB()
+					record(stage + "-verified")
 				}
-				closeDB()
-				runtime.ReadMemStats(&b)
-				t.Logf("%s seed=%d elapsed=%s alloc_bytes=%d", stage, seed, time.Since(start), b.TotalAlloc-a.TotalAlloc)
-				t.Logf("%s live payload=%d", stage, len(want)*8192)
-				if files, err := os.ReadDir("/proc/self/fd"); err == nil {
-					t.Logf("%s open_fds=%d", stage, len(files))
-				}
-				if status, err := os.ReadFile("/proc/self/status"); err == nil {
-					for _, line := range strings.Split(string(status), "\n") {
-						if strings.HasPrefix(line, "VmRSS:") || strings.HasPrefix(line, "VmHWM:") {
-							t.Logf("%s %s", stage, line)
-						}
-					}
-				}
-				record(stage + "-closed")
-				verify()
-				closeDB()
-				record(stage + "-verified")
 			}
 		})
 	}

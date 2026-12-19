@@ -1,6 +1,8 @@
 package caching
 
 import (
+	"path/filepath"
+
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
 )
@@ -65,7 +67,9 @@ func maxValueLogRIDFromSegmentsWithCacheStats(dir string, segments []logSegmentI
 // best-effort because the watermark is purely an advisory cache; if missing,
 // stale, or corrupt, Open() transparently falls back to scanning any uncached
 // or modified segments.
-func (db *DB) persistValueLogRIDWatermark() {
+func (db *DB) persistValueLogRIDWatermark() { db.saveRIDWatermark(nil) }
+
+func (db *DB) saveRIDWatermark(tokens map[uint32]string) {
 	if db == nil || db.rootDir == "" {
 		return
 	}
@@ -92,6 +96,7 @@ func (db *DB) persistValueLogRIDWatermark() {
 			continue
 		}
 		vSegs = append(vSegs, valuelog.RIDWatermarkSegment{
+			WriterToken:     tokens[fileID],
 			Path:            seg.path,
 			FileID:          fileID,
 			Lane:            uint32(seg.lane),
@@ -100,4 +105,75 @@ func (db *DB) persistValueLogRIDWatermark() {
 		})
 	}
 	_ = valuelog.SaveRIDWatermark(db.rootDir, maxRID, vSegs)
+}
+
+func (db *DB) canResumeValueWriters() bool {
+	if !db.disableJournal || db.externalCommandWAL || db.frameCipher != nil || db.valueLogTemplateEnabled {
+		return false
+	}
+	remote, ok := db.backend.(interface{ RemoteValueLogMaxSeqByLane() map[uint32]uint32 })
+	return ok && len(remote.RemoteValueLogMaxSeqByLane()) == 0
+}
+
+// Exclusive Open only, before workers, read barriers and GC start.
+func (db *DB) resumeValueWriters() {
+	wm, ok := loadValueLogRIDWatermark(db.rootDir)
+	if !ok {
+		return
+	}
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		// A shared sequence allocator still gives each physical writer a
+		// distinct file. Only the canonical writer can save a token. If an
+		// auxiliary writer has a higher sequence, this lookup misses.
+		if l.vlogSeq == 0 {
+			continue
+		}
+		id, err := valuelog.EncodeFileID(uint32(i), uint32(l.vlogSeq))
+		if err != nil {
+			continue
+		}
+		e := wm.Segments[id]
+		if e.WriterToken == "" {
+			continue
+		}
+		if limit := db.valueLogMaxSegmentBytesForLane(l); limit > 0 && e.Size >= limit {
+			continue
+		}
+		path := filepath.Join(db.valueLogDirForLane(l), valueLogName(i, l.vlogSeq))
+
+		w := valuelog.ResumeWriter(path, id, e, db.valueLogIdentityPins)
+		if w == nil {
+			continue
+		}
+		if !db.promoteResumedWriter(path, id) {
+			_ = w.Close()
+			continue
+		}
+		db.installValueWriter(l, w)
+		l.vlogPath = path
+		l.vlogLiveBytes.Store(w.Size())
+	}
+}
+
+// A resume miss must never run new-segment rollback. RemoveSegment can
+// delete a committed file. Only undo the provisional writable promotion.
+func (db *DB) promoteResumedWriter(path string, id uint32) bool {
+	registrar, ok := db.backend.(interface {
+		RegisterValueLogSegmentReplacing(string, uint32, uint32) error
+	})
+	if !ok || db.valueLogReader == nil {
+		return false
+	}
+	if err := db.valueLogReader.RegisterSegment(path, id); err != nil {
+		return false
+	}
+	if err := db.valueLogReader.PromoteCurrentWritableReplacing(id, 0); err != nil {
+		return false
+	}
+	if err := registrar.RegisterValueLogSegmentReplacing(path, id, 0); err != nil {
+		db.valueLogReader.DemoteCurrentWritable(id)
+		return false
+	}
+	return true
 }

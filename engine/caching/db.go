@@ -15286,6 +15286,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			}
 		}
 	}
+	// Admit clean current writers before closed-byte accounting or workers.
+	if db.canResumeValueWriters() && len(segments) > 0 {
+		db.resumeValueWriters()
+	}
 	if len(segments) > 0 {
 		for _, seg := range segments {
 			// The backend owns external command WAL, including its initialized
@@ -30144,6 +30148,10 @@ func (db *DB) Close() error {
 	var walBytes int64
 	var walPaths []string
 	walPaths = make([]string, 0, len(db.lanes))
+	var writerTokens map[uint32]string
+	if db.canResumeValueWriters() {
+		writerTokens = make(map[uint32]string)
+	}
 	for i := range db.lanes {
 		l := &db.lanes[i]
 		l.walMu.Lock()
@@ -30166,7 +30174,16 @@ func (db *DB) Close() error {
 
 		l.vlogMu.Lock()
 		if l.vlog != nil {
-			_ = l.vlog.Close()
+			if writerTokens != nil {
+				if w, ok := l.vlog.(*valuelog.Writer); ok {
+					if token := w.HandoffToken(); token != "" {
+						writerTokens[w.FileID()] = token
+					}
+				}
+			}
+			if err := l.vlog.Close(); err != nil {
+				errs = append(errs, err)
+			}
 			l.vlog = nil
 			l.vlogCaps = vlogWriterCaps{}
 			l.vlogLiveBytes.Store(0)
@@ -30227,7 +30244,7 @@ func (db *DB) Close() error {
 	}
 	db.waitForRetainedValueLogPrune()
 	if len(errs) == 0 {
-		db.persistValueLogRIDWatermark()
+		db.saveRIDWatermark(writerTokens)
 	}
 	if db.journalOwner != nil {
 		if err := db.journalOwner.Close(); err != nil {
@@ -33364,6 +33381,11 @@ func (db *DB) restoreValueLogWriterMuHeld(l *lane, path string, seq int) error {
 	if err != nil {
 		return err
 	}
+	db.installValueWriter(l, w)
+	return nil
+}
+
+func (db *DB) installValueWriter(l *lane, w *valuelog.Writer) {
 	w.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
 	w.SetCipher(db.frameCipher)
 	db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
@@ -33372,7 +33394,6 @@ func (db *DB) restoreValueLogWriterMuHeld(l *lane, path string, seq int) error {
 	w.SetAsyncWriteback(!db.valueLogAsyncWritebackDisabled)
 	l.vlog = w
 	l.vlogCaps = computeVlogWriterCaps(w)
-	return nil
 }
 
 func (db *DB) noteValueLogFlushedFileSize(fileID uint32, flushedBytes int64) {

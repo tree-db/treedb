@@ -27,14 +27,22 @@ const (
 // index.db to reference the new log. This is an offline operation that requires
 // an exclusive lock and a clean commitlog.
 func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
-	if err := resolveOpenProfileOptions(&opts); err != nil {
-		return ValueLogRewriteStats{}, err
-	}
 	dir, err := resolveOpenDir(opts.Dir)
 	if err != nil {
 		return ValueLogRewriteStats{}, err
 	}
 	opts.Dir = dir
+	// Check the CommandWAL required-feature gate before durability-profile
+	// resolution so command_wal_v2 stores always report ErrCommandWALUnsupported
+	// regardless of IgnoreFormatConfig or missing legacy durability_profile.
+	if requiresCommandWAL, err := treedbdb.CommandWALRequiredFeatureEnabled(dir); err != nil {
+		return ValueLogRewriteStats{}, err
+	} else if requiresCommandWAL {
+		return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
+	}
+	if err := resolveOpenProfileOptions(&opts); err != nil {
+		return ValueLogRewriteStats{}, err
+	}
 
 	// Preserve the persisted on-disk format knobs by default so offline rewrite
 	// doesn't accidentally rebuild the index/value-log into a different layout.
@@ -54,13 +62,6 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
 	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true
-	}
-	if !opts.IgnoreFormatConfig {
-		if cfg, ok, err := treedbdb.LoadFormatConfig(dir); err != nil {
-			return ValueLogRewriteStats{}, err
-		} else if ok && cfg.RequiresCommandWALV1() {
-			return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
-		}
 	}
 	if opts.ValueLog.TemplateMode != template.TemplateOff {
 		return ValueLogRewriteStats{}, fmt.Errorf("%w: offline template rewrite requires dependency-closed rewritten-root publication (#3679)", rootpublication.ErrUnresolvedResource)

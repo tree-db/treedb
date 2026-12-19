@@ -141,6 +141,21 @@ func collectRangeIDs(tb testing.TB, col *Collection, indexName string, value any
 	return ids
 }
 
+// Setup publications can still be refunding leases from the same budget as
+// the seek. Join that cleanup after warming the lanes, before sizing any
+// blocker. Keep the captured view and its overlay intact without checkpointing.
+func nativeIndexSeekBudgetAfterCleanup(t *testing.T, owner *treedb.DB, read *NativeJSONRead) nativeHNSWAdmissionBudget {
+	t.Helper()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.JoinNativeSemanticCleanupForTest(); err != nil {
+		t.Fatalf("join native seek setup cleanup: %v", err)
+	}
+	return read.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
+}
+
 func TestNativeIndexSeekUniqueWarmFastPathAvoidsProjectionAdmission(t *testing.T) {
 	owner, _, col := openNativeIndexSeekFixture(t, nativeIndexSeekFixtureOpts{
 		outerLeavesDict: runtime.GOOS != "windows",
@@ -189,7 +204,7 @@ func TestNativeIndexSeekUniqueWarmFastPathAvoidsProjectionAdmission(t *testing.T
 		t.Fatalf("expected strQueryCharge (%d) < projSize (%d)", strQueryCharge, projSize)
 	}
 
-	budget := read.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
+	budget := nativeIndexSeekBudgetAfterCleanup(t, owner, read)
 	// Leave headroom = strQueryCharge + 1024, strictly below projSize.
 	headroom := strQueryCharge + 1024
 	if headroom >= projSize {
@@ -575,7 +590,7 @@ func TestNativeIndexSeekUniqueCapacityExhaustion(t *testing.T) {
 		t.Fatalf("warm lookup e1 got=%v want [z0001]", got)
 	}
 
-	budget := read.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
+	budget := nativeIndexSeekBudgetAfterCleanup(t, owner, read)
 
 	// Case 1: Completely full budget -> upfront AdmitNativeBytes fails with ErrCOWCapacity, zero leaks.
 	blocker, err := read.capture.NativeAllocator().AdmitNativeBytes(0)

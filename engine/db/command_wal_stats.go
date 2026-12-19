@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crypto"
 )
 
@@ -593,4 +594,22 @@ func summarizeCommandWALSegmentWithCipher(path string, maxSegmentBytes int64, al
 		}
 		return typed, frames, maxLSN, fmt.Errorf("treedb: summarize command WAL segment %s: %w", filepath.Base(path), readErr)
 	}
+}
+
+// RecordCommandWALDecision records a bounded 5-key Command WAL compression
+// decision counter snapshot on db with zero allocations.
+func (db *DB) RecordCommandWALDecision(counters compresspolicy.BoundedDecisionCounters) {
+	if db == nil {
+		return
+	}
+	db.commandWALDecisionStats.Record(counters)
+}
+
+// CommandWALDecisionStats returns a lock-free snapshot of bounded Command WAL
+// compression decision counters accumulated for db.
+func (db *DB) CommandWALDecisionStats() commitlog.CommandWALDecisionStatsSnapshot {
+	if db == nil {
+		return commitlog.CommandWALDecisionStatsSnapshot{}
+	}
+	return db.commandWALDecisionStats.Snapshot()
 }

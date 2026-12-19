@@ -91,6 +91,9 @@ type CommandWALDecision struct {
 	CompeteMinLZFirst bool
 	MinSavingsRatio   float64
 	ZSTDMinExtraSave  float64
+	// Counters records the shared 5-key bounded observability contract
+	// (requested_intent, effective_intent, winner_codec, skip_reason, holdoff_active).
+	Counters BoundedDecisionCounters
 }
 
 func validPositiveFloat(v float64) bool {
@@ -533,14 +536,59 @@ func SelectGen0CandidateWithStreak(intent Intent, offStats Gen0CandidateStats, c
 //   - DurabilityStrictFsync (and GoalStorageDense under strict fsync) enables
 //     MinLZ-vs-ZSTD competition (CommandWALModeZSTD with CompeteMinLZFirst).
 func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySensitivity, rawLen int, probeRatio float64) CommandWALDecision {
+	reqGoal := goal
 	if !goal.Valid() {
 		goal = GoalAuto
 	}
-	if goal == GoalOff || rawLen < gen0CommandWALCompressMinBytes || rawLen > gen0CommandWALCompressMaxBytes {
-		return CommandWALDecision{Mode: CommandWALModeRaw}
+	reqIntent := reqGoal.String()
+	if !reqGoal.Valid() {
+		reqIntent = GoalAuto.String()
+	}
+	effIntent := goal.String()
+	if goal == GoalOff {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "goal_off",
+			},
+		}
+	}
+	if rawLen < gen0CommandWALCompressMinBytes {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "below_min_size",
+			},
+		}
+	}
+	if rawLen > gen0CommandWALCompressMaxBytes {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "above_max_size",
+			},
+		}
 	}
 	if validPositiveFloat(probeRatio) && normalizeGen0Ratio(probeRatio) >= Gen0IncompressibleRatioThreshold {
-		return CommandWALDecision{Mode: CommandWALModeRaw}
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "incompressible",
+				HoldoffActive:   false,
+			},
+		}
 	}
 
 	dec := Resolve(Intent{
@@ -557,15 +605,108 @@ func ResolveCommandWALCompression(goal CompressionGoal, durability DurabilitySen
 			CompeteMinLZFirst: false,
 			MinSavingsRatio:   gen0CommandWALMinSavingsFraction,
 			ZSTDMinExtraSave:  dec.ZSTDMinExtraSave,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "minlz",
+				SkipReason:      "none",
+			},
 		}
 	}
 
 	// DurabilityStrictFsync (including GoalStorageDense, GoalBalanced, GoalAuto):
 	// compete MinLZ vs ZSTD so ZSTD is used when it saves meaningful fsync bytes.
+	competeFirst := goal != GoalStorageDense
+	winner := "zstd"
+	if competeFirst {
+		winner = "minlz"
+	}
 	return CommandWALDecision{
 		Mode:              CommandWALModeZSTD,
-		CompeteMinLZFirst: goal != GoalStorageDense,
+		CompeteMinLZFirst: competeFirst,
 		MinSavingsRatio:   gen0CommandWALMinSavingsFraction,
 		ZSTDMinExtraSave:  dec.ZSTDMinExtraSave,
+		Counters: BoundedDecisionCounters{
+			RequestedIntent: reqIntent,
+			EffectiveIntent: effIntent,
+			WinnerCodec:     winner,
+			SkipReason:      "none",
+		},
 	}
+}
+
+// ResolveCommandWALCompetition runs shared bounded candidate competition
+// (CompeteCandidates) for StreamWAL using caller-measured, replay-safe
+// observations. Dictionaries and codecs illegal on StreamWAL (including ZSTD
+// under relaxed/no-fsync durability) are excluded unconditionally.
+func ResolveCommandWALCompetition(goal CompressionGoal, durability DurabilitySensitivity, rawLen int, cands []CandidateObservation) (CommandWALDecision, error) {
+	reqGoal := goal
+	if !goal.Valid() {
+		goal = GoalAuto
+	}
+	reqIntent := reqGoal.String()
+	if !reqGoal.Valid() {
+		reqIntent = GoalAuto.String()
+	}
+	effIntent := goal.String()
+	if goal == GoalOff {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "goal_off",
+			},
+		}, nil
+	}
+	if rawLen < gen0CommandWALCompressMinBytes {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "below_min_size",
+			},
+		}, nil
+	}
+	if rawLen > gen0CommandWALCompressMaxBytes {
+		return CommandWALDecision{
+			Mode: CommandWALModeRaw,
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: reqIntent,
+				EffectiveIntent: effIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "above_max_size",
+			},
+		}, nil
+	}
+	intent := Intent{
+		Goal:       goal,
+		Tier:       TierGen0CommandWAL,
+		Durability: durability,
+	}
+	dec := Resolve(intent, StreamObservation{PayloadBytes: rawLen})
+	lim := CompetitionLimits{MinCompressibilitySave: gen0CommandWALMinSavingsFraction}
+	res, err := CompeteCandidates(intent, StreamWAL, ObjectiveAuto, lim, 0, cands)
+	if err != nil {
+		return CommandWALDecision{}, err
+	}
+	mode := CommandWALModeRaw
+	if !res.Winner.IsRaw() && !res.Winner.IsDict {
+		switch res.Winner.Codec {
+		case valuelog.BlockCodecMinLZ:
+			mode = CommandWALModeMinLZ
+		case valuelog.BlockCodecZSTD:
+			mode = CommandWALModeZSTD
+		}
+	}
+	return CommandWALDecision{
+		Mode:              mode,
+		CompeteMinLZFirst: mode == CommandWALModeZSTD && goal != GoalStorageDense,
+		MinSavingsRatio:   gen0CommandWALMinSavingsFraction,
+		ZSTDMinExtraSave:  dec.ZSTDMinExtraSave,
+		Counters:          res.Counters,
+	}, nil
 }

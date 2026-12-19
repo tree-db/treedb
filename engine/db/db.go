@@ -293,6 +293,7 @@ type DB struct {
 	piggybackCompaction            bool
 	maintenanceOpsPerCoalesce      int
 	zipperParallelMergeSource      zipper.ParallelMergePressureSource
+	commandWALDecisionStats        commitlog.CommandWALDecisionStats
 
 	mu                        sync.RWMutex
 	writeMu                   sync.RWMutex

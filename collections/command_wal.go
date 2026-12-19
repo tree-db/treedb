@@ -11,6 +11,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/workstats"
 )
@@ -157,7 +158,13 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 			err     error
 		)
 		if compressWAL {
-			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(meta.Name, docs)
+			var counters compresspolicy.BoundedDecisionCounters
+			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+				nil, meta.Name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+			)
+			if err == nil {
+				c.db.RecordCommandWALDecision(counters)
+			}
 		} else {
 			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(meta.Name, docs)
 		}
@@ -178,7 +185,13 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		err     error
 	)
 	if compressWAL {
-		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], meta.Name, docs)
+		var counters compresspolicy.BoundedDecisionCounters
+		payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+			lease.buf[:0], meta.Name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+		)
+		if err == nil {
+			c.db.RecordCommandWALDecision(counters)
+		}
 	} else {
 		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], meta.Name, docs)
 	}

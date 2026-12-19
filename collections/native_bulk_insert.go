@@ -16,6 +16,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -1346,9 +1347,10 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// data-independent COW/index preimage construction on multi-core CPUs
 		// for both durable and relaxed modes (BSON-columnar MinLZ SIMD shrinks
 		// WAL writes ~19x while encoding asynchronously in <0.6 ms/batch).
+		walDurability := compressPolicyDurabilityForMode(m.db.DurabilityMode())
 		if !payloadOverflow && n >= 256 && runtime.GOMAXPROCS(0) > 1 && (m.db.DurabilityMode() == backenddb.DurabilityDurable || m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed) {
 			payloadCharge := memtable.COWAllocationCharge(payloadSize)
-			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, walDurability)
 			if workspaceBytes > 0 {
 				wsCharge := memtable.COWAllocationCharge(workspaceBytes)
 				if wsCharge <= ^uint64(0)-payloadCharge {
@@ -1360,16 +1362,19 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 						if hook := nativeBulkAsyncWALLaunchHook; hook != nil {
 							hook()
 						}
-						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte) {
+						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte, walDurability compresspolicy.DurabilitySensitivity) {
 							defer close(asyncWALDone)
 							buf := (*bufPtr)[:0]
-							enc, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+							enc, counters, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+								buf, name, docs, compresspolicy.GoalAuto, walDurability,
+							)
 							if encErr != nil {
 								*bufPtr = buf[:0]
 								nativeBulkWALPayloadPool.Put(bufPtr)
 								asyncWALErr = encErr
 								return
 							}
+							m.db.RecordCommandWALDecision(counters)
 							if cap(enc) <= nativeBulkWALPayloadPoolMaxCap {
 								*bufPtr = enc
 								asyncWALPooled = bufPtr
@@ -1382,7 +1387,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 								asyncWALCRC = commitlog.ChecksumCommandPayload(enc)
 								asyncWALHasCRC = true
 							}
-						}(name, docs, bufPtr)
+						}(name, docs, bufPtr, walDurability)
 					}
 				}
 			}
@@ -2010,7 +2015,7 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		// shrinks WAL bandwidth ~19x in durable mode and also avoids writing
 		// hundreds of MiB of raw relaxed WAL on large batches (>=256 docs).
 		if m.db.DurabilityMode() == backenddb.DurabilityDurable || (m.db.DurabilityMode() == backenddb.DurabilityWALOnRelaxed && n >= 256) {
-			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytesForDurability(len(docs), payloadSize, compressPolicyDurabilityForMode(m.db.DurabilityMode()))
 		}
 		useCompressed := false
 		admittedCharge := payloadCharge
@@ -2053,12 +2058,16 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		} else {
 			bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
 			buf := (*bufPtr)[:0]
-			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+			var counters compresspolicy.BoundedDecisionCounters
+			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+				buf, name, docs, compresspolicy.GoalAuto, compressPolicyDurabilityForMode(m.db.DurabilityMode()),
+			)
 			if err != nil {
 				*bufPtr = buf[:0]
 				nativeBulkWALPayloadPool.Put(bufPtr)
 				return nil, err
 			}
+			m.db.RecordCommandWALDecision(counters)
 			if cap(payload) <= nativeBulkWALPayloadPoolMaxCap {
 				*bufPtr = payload
 				payloadPooled = bufPtr

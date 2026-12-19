@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
@@ -25,6 +27,45 @@ var ErrPreparedInsertIneligible = errors.New("collections: prepared insert ineli
 // returned due to buffered writes, callers must drain buffered writes and
 // prepare again rather than shrinking the batch.
 var ErrPreparedInsertResourceLimit = errors.New("collections: prepared insert resource limit")
+
+// preparedCollectionWALReserveBytes computes the memory reservation for
+// speculative Command WAL encoding, including transient compression workspace
+// on durable batches so combined payload + workspace stays inside maxOwnedBytes.
+func preparedCollectionWALReserveBytes(name string, entries []noIndexBatchEntry, inputBytes int64, durability backenddb.DurabilityMode) int64 {
+	walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(entries))*64+4096)
+	if durability != backenddb.DurabilityDurable {
+		return walReserveBytes
+	}
+	payloadSize := uint64(10 + len(name))
+	for i := range entries {
+		extra := uint64(8) + uint64(len(entries[i].id)) + uint64(len(entries[i].document))
+		if extra > ^uint64(0)-payloadSize {
+			return math.MaxInt64
+		}
+		payloadSize += extra
+	}
+	ws := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(entries), payloadSize)
+	if ws > uint64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return saturatingAddNonNegativeInt64(walReserveBytes, int64(ws))
+}
+
+// encodeCollectionInsertBatchWALWithStats encodes a compressed Command WAL
+// collection batch using the DB's real durability sensitivity and records the
+// bounded decision counters when db is non-nil.
+func encodeCollectionInsertBatchWALWithStats(dst []byte, db *backenddb.DB, name string, docs []commitlog.CollectionDocument, durability backenddb.DurabilityMode) ([]byte, error) {
+	payload, counters, err := commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+		dst, name, docs, compresspolicy.GoalAuto, compressPolicyDurabilityForMode(durability),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if db != nil {
+		db.RecordCommandWALDecision(counters)
+	}
+	return payload, nil
+}
 
 // wrapPreparedOrderedRootLimitError classifies pre-WAL ordered-root
 // materialization and point-profile limit rejections as
@@ -498,10 +539,11 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	var walDone chan preparedWALResult
 	semanticMaxOwned := maxOwnedBytes
 	if c.db != nil && c.db.CommandWALEnabled() {
-		walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(orderedIDs))*64+4096)
+		walDB := c.db
+		walDurability := walDB.DurabilityMode()
+		walReserveBytes := preparedCollectionWALReserveBytes(meta.Name, entries, inputBytes, walDurability)
 		if walReserveBytes < maxOwnedBytes/2 {
 			semanticMaxOwned = maxOwnedBytes - walReserveBytes
-			walDurability := c.db.DurabilityMode()
 			walName := meta.Name
 			walDone = make(chan preparedWALResult, 1)
 			go func() {
@@ -510,7 +552,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 				var payload []byte
 				var encodeErr error
 				if walDurability == backenddb.DurabilityDurable {
-					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
+					payload, encodeErr = encodeCollectionInsertBatchWALWithStats(lease.buf[:0], walDB, walName, docs, walDurability)
 				} else {
 					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 				}

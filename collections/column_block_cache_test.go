@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -125,7 +126,7 @@ func i5BlockCacheOpenCollection(tb testing.TB, name string, parts, rowsPerPart i
 
 func i5BlockCachePartKey(root, ns string, fileID uint32, offset int64) columnBlockPartKey {
 	return columnBlockPartKey{
-		rootDir:          root,
+		rootDir:          filepath.Clean(root),
 		namespace:        ns,
 		fileID:           fileID,
 		offset:           offset,
@@ -1173,7 +1174,9 @@ func TestColumnBlockCache_PointerFreeTypesAndIntrusiveArena(t *testing.T) {
 			t.Fatalf("putGranule(%d) failed", i)
 		}
 		if i%25 == 0 {
-			cache.InvalidateSegment("/tmp/arena_reuse", "ns", 1)
+			if removed := cache.InvalidateSegment("/tmp/arena_reuse", "ns", 1); removed == 0 {
+				t.Fatalf("InvalidateSegment removed no entries after insertion %d", i)
+			}
 		}
 	}
 	shard := &cache.shards[0]

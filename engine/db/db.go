@@ -1105,6 +1105,27 @@ func (g CompressionGoal) String() string {
 	return compresspolicy.CompressionGoal(g).String()
 }
 
+// ValueLogIntentProvenance records transient profile-seed and caller-override
+// provenance for value-log compression options so Open and maintenance can
+// distinguish inherited profile defaults from explicit caller/env pins without
+// persisting runtime state or rewriting format.json on transient overrides.
+type ValueLogIntentProvenance struct {
+	HasSeeded           bool
+	SeededCompression   ValueLogCompressionMode
+	SeededBlockCodec    ValueLogBlockCodec
+	SeededAutoPolicy    ValueLogAutoPolicy
+	SeededAllowLeafZSTD bool
+
+	CallerMode          bool
+	CallerCodec         bool
+	CallerPolicy        bool
+	CallerAllowLeafZSTD bool
+
+	// PreservePersisted prevents format.json compression fields from being
+	// overwritten when a transient caller or environment override is active.
+	PreservePersisted bool
+}
+
 // ValueLogBlockCodec selects the block codec used for block compression modes.
 //
 // ValueLogBlockAuto (0) represents an unset/inherited block codec choice and is
@@ -1902,6 +1923,10 @@ type Options struct {
 
 	// ValueLog configures value-log pointer behavior and read integrity.
 	ValueLog ValueLogOptions
+
+	// ValueLogIntent records transient profile-seed and caller-override
+	// provenance during Open/reopen/rewrite. It is never persisted directly.
+	ValueLogIntent ValueLogIntentProvenance
 
 	// NotifyError is an optional hook for background maintenance failures.
 	NotifyError func(error)

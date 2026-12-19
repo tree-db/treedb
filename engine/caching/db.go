@@ -28543,16 +28543,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		if liveBytes*3 >= uint64(indexFileSize) {
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
-		defer cancel()
-		if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
-			if errors.Is(err, backenddb.ErrVacuumUnsupported) {
-				return nil
-			}
-			return err
-		}
-		db.checkpointAutoVacuumRuns.Add(1)
-		return nil
+		return db.runCheckpointVacuum(vacuumer)
 	}
 
 	runs := db.checkpointRuns.Load() + 1
@@ -28595,8 +28586,18 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		return nil
 	}
 
+	return db.runCheckpointVacuum(vacuumer)
+}
+
+func (db *DB) runCheckpointVacuum(vacuumer backendIndexVacuumer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
 	defer cancel()
+	// The checkpoint cutover fences writers throughout the read-only
+	// eligibility checks. Only a physical mutation can invalidate the
+	// basis. Mark it before entering the backend, including panic paths.
+	if db.cow != nil {
+		db.cow.refreshRequired.Store(true)
+	}
 	if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
 		if errors.Is(err, backenddb.ErrVacuumUnsupported) {
 			return nil

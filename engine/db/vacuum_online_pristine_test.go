@@ -208,6 +208,9 @@ func TestVacuumIndexOnlineNoopAfterVacuumAndInvalidationOnWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Finish collecting the replacement's temporary objects outside the
+	// timed interval. Measure each no-op once, including the public wrapper.
+	runtime.GC()
 	// Second vacuum with 0 intervening writes must no-op in < 1ms.
 	start := time.Now()
 	noopStats, err := db.VacuumIndexOnlineWithStats(context.Background())
@@ -249,6 +252,7 @@ func TestVacuumIndexOnlineNoopAfterVacuumAndInvalidationOnWrite(t *testing.T) {
 	}
 
 	// Subsequent vacuum with 0 writes no-ops again.
+	runtime.GC()
 	start2 := time.Now()
 	noopStats2, err := db.VacuumIndexOnlineWithStats(context.Background())
 	elapsed2 := time.Since(start2)

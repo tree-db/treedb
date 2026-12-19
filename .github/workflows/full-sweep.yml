@@ -1,5 +1,14 @@
 name: Native full sweep
 on:
+  pull_request:
+    paths:
+      - '**/*.go'
+      - '.github/release-policy.json'
+      - '.github/release/a/**'
+      - '.github/release/b/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/formal-and-durability-nightly.yml'
+      - '.github/workflows/full-sweep.yml'
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
@@ -13,7 +22,19 @@ permissions:
 env:
   GOWORK: 'off'
 jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B .github/release/a/check_policy.py
+      - run: python3 -B -m unittest discover -s .github/release/a
+      - run: python3 -B -m unittest discover -s .github/release/b
   native:
+    needs: policy
+    if: github.event_name != 'pull_request'
     name: native-${{ matrix.platform }}-${{ matrix.shard }}
     strategy:
       fail-fast: false
@@ -51,7 +72,7 @@ jobs:
   coverage:
     name: full-sweep-${{ matrix.platform }}
     needs: native
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:

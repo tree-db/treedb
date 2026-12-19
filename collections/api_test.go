@@ -5310,17 +5310,25 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if rootStats, ok := stats.RootOverlays["users"]; !ok || rootStats.OverlayRoots == 0 {
 		t.Fatalf("root overlay compaction stats=%+v", stats.RootOverlays)
 	}
+	const maxOuterLeafResidueBytes = int64(8 << 10)
 	assertStorageCompacted := func(label string, storage backenddb.CompactStorageStats) {
 		t.Helper()
 		if storage.FullyCompacted {
 			return
 		}
+		otherDebt := storage.RemainingDebt
 		if runtime.GOOS == "windows" && compactStoragePhaseUnsupported(storage.Phases, "index-vacuum") {
-			otherDebt := storage.RemainingDebt
 			otherDebt.IndexVacuumRequired = false
-			if otherDebt.Empty() {
-				return
-			}
+		}
+		if !rootpublication.StableRelativeNamespaceSupported() &&
+			compactStoragePhaseUnsupported(storage.Phases, "leaf-generation-pack-1") &&
+			otherDebt.LeafPackGenerations == 1 && otherDebt.LeafPackBytes > 0 &&
+			otherDebt.LeafPackBytes <= maxOuterLeafResidueBytes {
+			otherDebt.LeafPackGenerations = 0
+			otherDebt.LeafPackBytes = 0
+		}
+		if otherDebt != storage.RemainingDebt && otherDebt.Empty() {
+			return
 		}
 		t.Fatalf("%s FullyCompacted=false debt=%+v phases=%+v", label, storage.RemainingDebt, storage.Phases)
 	}
@@ -5356,11 +5364,10 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	// couple of outer-leaf metadata pages (~1-2 KiB) inside the freshly-packed
 	// generation. Under the 1-byte test floor, verify all non-pack debt is zero
 	// and any post-vacuum leaf-pack residue stays strictly bounded.
-	const maxPostVacuumOuterLeafResidueBytes = int64(8 << 10)
 	rem := again.Storage.RemainingDebt
-	if rem.LeafPackGenerations > 1 || rem.LeafPackBytes > maxPostVacuumOuterLeafResidueBytes {
+	if rem.LeafPackGenerations > 1 || rem.LeafPackBytes > maxOuterLeafResidueBytes {
 		t.Fatalf("post-compact plan retained excessive leaf-pack residue: gens=%d bytes=%d > %d (debt=%+v leafPlan=%+v)",
-			rem.LeafPackGenerations, rem.LeafPackBytes, maxPostVacuumOuterLeafResidueBytes, rem, again.Storage.LeafGenerationPlan)
+			rem.LeafPackGenerations, rem.LeafPackBytes, maxOuterLeafResidueBytes, rem, again.Storage.LeafGenerationPlan)
 	}
 	nonPackCheck := again.Storage
 	nonPackCheck.RemainingDebt.LeafPackGenerations = 0

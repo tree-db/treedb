@@ -3,9 +3,12 @@ package collections
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -341,64 +344,89 @@ func TestNativeBulkInsertDurableGroupCommitIdx32DualPath(t *testing.T) {
 
 	for _, tc := range paths {
 		t.Run(tc.name, func(t *testing.T) {
-			const (
-				producers  = 8
-				waves      = 3
-				batchSize  = 250
-				indexCount = 32
-			)
-			owner, _, _, col := openDurableBulkGroupCommitTestCollection(t, "idx32_"+tc.name, indexCount)
-			coord := col.collectionSchemaCoordinator()
-
-			batchIDs := make([][][][]byte, producers)
-			batchDocs := make([][][][]byte, producers)
-			batchBacking := make([][]uint64, producers)
-			for p := 0; p < producers; p++ {
-				batchIDs[p] = make([][][]byte, waves)
-				batchDocs[p] = make([][][]byte, waves)
-				batchBacking[p] = make([]uint64, waves)
-				for w := 0; w < waves; w++ {
-					batchIDs[p][w], batchDocs[p][w], batchBacking[p][w] = buildIndexedBulkBSONBatch(t, p*waves+w, batchSize, indexCount, 64)
+			// Cached value-log workers pool channels process-wide. Keep each
+			// virtual clock in a fresh process so pooled channels never cross
+			// synctest bubbles or escape to other tests.
+			const child = "TREEDB_IDX32_WAVE_CHILD"
+			if os.Getenv(child) != tc.name {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestNativeBulkInsertDurableGroupCommitIdx32DualPath$/^"+tc.name+"$", "-test.timeout=2m", "-test.v")
+				cmd.Env = append(os.Environ(), child+"="+tc.name)
+				out, err := cmd.CombinedOutput()
+				if err != nil || !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" ")) {
+					t.Fatalf("idx32 child: %v\n%s", err, out)
 				}
+				return
 			}
+			// The WAL bounds the time it will wait for peers. Use virtual time
+			// so race instrumentation and CPU scheduling cannot consume that
+			// budget while a producer is still actively building 32 indexes.
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					producers  = 8
+					waves      = 3
+					batchSize  = 250
+					indexCount = 32
+				)
+				owner, _, _, col := openDurableBulkGroupCommitTestCollection(t, "idx32_"+tc.name, indexCount)
+				coord := col.collectionSchemaCoordinator()
 
-			statsBefore := owner.Stats()
-			syncsBefore := parseStatUint64(t, statsBefore, "treedb.command_wal.group_commit.syncs_total")
-
-			start := make(chan struct{})
-			errs := make([]error, producers)
-			var wg sync.WaitGroup
-			for p := 0; p < producers; p++ {
-				wg.Add(1)
-				go func(pid int) {
-					defer wg.Done()
-					<-start
+				batchIDs := make([][][][]byte, producers)
+				batchDocs := make([][][][]byte, producers)
+				batchBacking := make([][]uint64, producers)
+				for p := 0; p < producers; p++ {
+					batchIDs[p] = make([][][]byte, waves)
+					batchDocs[p] = make([][][]byte, waves)
+					batchBacking[p] = make([]uint64, waves)
 					for w := 0; w < waves; w++ {
-						if err := tc.run(col, batchIDs[pid][w], batchDocs[pid][w], batchBacking[pid][w]); err != nil {
-							errs[pid] = err
-							return
+						batchIDs[p][w], batchDocs[p][w], batchBacking[p][w] = buildIndexedBulkBSONBatch(t, p*waves+w, batchSize, indexCount, 64)
+					}
+				}
+
+				statsBefore := owner.Stats()
+				syncsBefore := parseStatUint64(t, statsBefore, "treedb.command_wal.group_commit.syncs_total")
+
+				for w := range waves {
+					start := make(chan struct{})
+					var errs [producers]error
+					var wg sync.WaitGroup
+					for pid := range producers {
+						wg.Go(func() {
+							<-start
+							errs[pid] = tc.run(col, batchIDs[pid][w], batchDocs[pid][w], batchBacking[pid][w])
+						})
+					}
+					close(start)
+					wg.Wait()
+					for pid, err := range errs {
+						if err != nil {
+							t.Fatalf("wave %d producer %d failed: %v", w, pid, err)
 						}
 					}
-				}(p)
-			}
-			close(start)
-			wg.Wait()
-			for p, err := range errs {
-				if err != nil {
-					t.Fatalf("producer %d failed: %v", p, err)
 				}
-			}
 
-			assertCoordinatorDurablePrepClean(t, coord)
+				assertCoordinatorDurablePrepClean(t, coord)
 
-			statsAfter := owner.Stats()
-			syncDelta := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.syncs_total") - syncsBefore
-			maxGroup := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.group_size_max")
-			totalBatches := uint64(producers * waves)
-			if syncDelta > uint64(waves+2) || maxGroup < 4 {
-				t.Fatalf("idx=32 bulk waves did not coalesce cleanly on %s: batches=%d waves=%d syncs=%d max_group=%d",
-					tc.name, totalBatches, waves, syncDelta, maxGroup)
-			}
+				statsAfter := owner.Stats()
+				syncDelta := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.syncs_total") - syncsBefore
+				maxGroup := parseStatUint64(t, statsAfter, "treedb.command_wal.group_commit.group_size_max")
+				totalBatches := uint64(producers * waves)
+				if syncDelta > uint64(waves+2) || maxGroup < 4 {
+					t.Fatalf("idx=32 bulk waves did not coalesce cleanly on %s: batches=%d waves=%d syncs=%d max_group=%d",
+						tc.name, totalBatches, waves, syncDelta, maxGroup)
+				}
+				durable := parseStatUint64(t, statsAfter, "treedb.command_wal.durable_wal_lsn")
+				if maxLSN := parseStatUint64(t, statsAfter, "treedb.command_wal.max_lsn"); durable < maxLSN {
+					t.Fatalf("post-ACK durable_wal_lsn=%d < max_lsn=%d", durable, maxLSN)
+				}
+				for pid := range producers {
+					for w := range waves {
+						got, err := col.Get(batchIDs[pid][w][0])
+						if err != nil || !bytes.Equal(got, batchDocs[pid][w][0]) {
+							t.Fatalf("wave %d producer %d doc mismatch: %v", w, pid, err)
+						}
+					}
+				}
+			})
 		})
 	}
 }

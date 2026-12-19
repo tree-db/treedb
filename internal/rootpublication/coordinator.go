@@ -23,6 +23,19 @@ type Options struct {
 	FixedPublishDelay          time.Duration
 	InitialDurableFrontier     Frontier
 	OldestRecoverableCommitSeq uint64
+	// MaxPendingPageGrowth triggers normal hard admission when a pending
+	// candidate adds pages beyond the latest durable high-water mark and
+	// exceeds the growth allowance across the retained recovery roots. The
+	// allowance is the larger of this floor and half the occupied pages at
+	// the latest durable root. Zero disables the additional limit.
+	MaxPendingPageGrowth            uint64
+	InitialDurableTotalPages        uint64
+	InitialDurableLivePages         uint64
+	InitialOldestRecoveryTotalPages uint64
+	// SoftPendingPageGrowth requests a publication without gating mutation
+	// acknowledgement. The threshold is the larger of this floor and one
+	// eighth of the occupied pages at the last durable root. Zero disables it.
+	SoftPendingPageGrowth uint64
 	// DurableRootLineage and DurableRootSequence seed an already-open durable
 	// allocator lineage. Both must be zero for legacy/dormant callers or both
 	// must identify InitialDurableFrontier.
@@ -59,15 +72,17 @@ type Coordinator struct {
 	metadataHeaderCharge, metadataPhysicalCharge uint64
 	physicalMetadataDone                         bool
 
-	clock              Clock
-	publisher          Publisher
-	fixedPublishDelay  time.Duration
-	startupSynchronous bool
-	ctx                context.Context
-	cancel             context.CancelFunc
-	wake               chan struct{}
-	changed            chan struct{}
-	done               chan struct{}
+	clock                 Clock
+	publisher             Publisher
+	fixedPublishDelay     time.Duration
+	startupSynchronous    bool
+	maxPendingPageGrowth  uint64
+	softPendingPageGrowth uint64
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	wake                  chan struct{}
+	changed               chan struct{}
+	done                  chan struct{}
 
 	pending         []pendingEntry
 	pendingBytes    uint64
@@ -83,34 +98,38 @@ type Coordinator struct {
 	stopErr         error
 	poison          error
 
-	visible           Frontier
-	durable           Frontier
-	oldestRecoverable uint64
-	waiters           []*durabilityWaiter
-	activeBuilders    uint64
-	preparing         bool
+	visible                  Frontier
+	durable                  Frontier
+	durableTotalPages        uint64
+	durableLivePages         uint64
+	oldestRecoveryTotalPages uint64
+	oldestRecoverable        uint64
+	waiters                  []*durabilityWaiter
+	activeBuilders           uint64
+	preparing                bool
 
-	ewmaService            time.Duration
-	lastService            time.Duration
-	lastGroupSize          uint64
-	admissionWaits         uint64
-	preMetaFailures        uint64
-	retries                uint64
-	publishCalls           uint64
-	timerPublishes         uint64
-	waiterPublishes        uint64
-	softBytesPublishes     uint64
-	hardAdmissionPublishes uint64
-	retryPublishes         uint64
-	drainPublishes         uint64
-	failureGeneration      uint64
-	lastRetryableError     error
-	lastFailureSeq         uint64
-	nextAttemptID          uint64
-	activeAttempt          PublishAttempt
-	retryAttempt           PublishAttempt
-	reportingAttempt       bool
-	activeDispatch         uint64
+	ewmaService              time.Duration
+	lastService              time.Duration
+	lastGroupSize            uint64
+	admissionWaits           uint64
+	preMetaFailures          uint64
+	retries                  uint64
+	publishCalls             uint64
+	timerPublishes           uint64
+	waiterPublishes          uint64
+	softBytesPublishes       uint64
+	softIndexGrowthPublishes uint64
+	hardAdmissionPublishes   uint64
+	retryPublishes           uint64
+	drainPublishes           uint64
+	failureGeneration        uint64
+	lastRetryableError       error
+	lastFailureSeq           uint64
+	nextAttemptID            uint64
+	activeAttempt            PublishAttempt
+	retryAttempt             PublishAttempt
+	reportingAttempt         bool
+	activeDispatch           uint64
 
 	resourceCoalesces    uint64
 	resourceConflicts    uint64
@@ -193,8 +212,12 @@ func New(options Options) (*Coordinator, error) {
 		clock: clock, publisher: options.Publisher, fixedPublishDelay: options.FixedPublishDelay, startupSynchronous: options.StartupSynchronous, ctx: ctx, cancel: cancel,
 		wake: make(chan struct{}, 1), changed: make(chan struct{}), done: make(chan struct{}), wakeReason: WakeNone,
 		visible: options.InitialDurableFrontier, durable: options.InitialDurableFrontier,
-		oldestRecoverable:  options.OldestRecoverableCommitSeq,
-		resourceActivePins: make(map[ResourceKind]uint64), resourcePinHighWater: make(map[ResourceKind]uint64),
+		oldestRecoverable:    options.OldestRecoverableCommitSeq,
+		maxPendingPageGrowth: options.MaxPendingPageGrowth, durableTotalPages: options.InitialDurableTotalPages,
+		softPendingPageGrowth:    options.SoftPendingPageGrowth,
+		durableLivePages:         min(options.InitialDurableLivePages, options.InitialDurableTotalPages),
+		oldestRecoveryTotalPages: options.InitialOldestRecoveryTotalPages,
+		resourceActivePins:       make(map[ResourceKind]uint64), resourcePinHighWater: make(map[ResourceKind]uint64),
 		durableRootLineage: options.DurableRootLineage, durableRootSequence: options.DurableRootSequence,
 		reachabilityEpoch: 1,
 	}
@@ -206,7 +229,7 @@ func New(options Options) (*Coordinator, error) {
 }
 
 // Enqueue transfers one immutable candidate into the pending frontier. Below
-// hard admission this never waits for Publish. If accepting it crosses either
+// hard admission this never waits for Publish. If accepting it crosses a
 // hard limit, acknowledgement waits for durable progress or a publisher error.
 func (c *Coordinator) Enqueue(ctx context.Context, candidate *PreparedRootCandidate) error {
 	return c.enqueue(ctx, candidate, false)
@@ -376,9 +399,11 @@ func (c *Coordinator) enqueueLocked(candidate *PreparedRootCandidate, supersede 
 		c.firstPendingAt = c.clock.Now()
 		c.installTimerLocked()
 	}
-	hard := c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits
+	hard := c.hardAdmissionLocked()
 	if c.pendingBytes >= SoftPendingBytes {
 		c.requestPublishLocked(WakeSoftBytes)
+	} else if !c.publishNow && c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8) {
+		c.requestPublishLocked(WakeSoftIndexGrowth)
 	}
 	if hard {
 		c.admissionWaits++
@@ -532,6 +557,31 @@ func activateDurableRootGroup(group durableRootGroupExtension) error {
 	return nil
 }
 
+func (c *Coordinator) hardAdmissionLocked() bool {
+	if c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits {
+		return true
+	}
+	return c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2)
+}
+
+func (c *Coordinator) hasPendingPageGrowthLocked(floor, scaledLimit uint64) bool {
+	if floor == 0 || len(c.pending) == 0 {
+		return false
+	}
+	pages := c.pending[len(c.pending)-1].candidate.totalPages
+	if pages <= c.durableTotalPages {
+		return false
+	}
+	// A seal advances the newest root and preserves the other recovery
+	// slot. Appended pages across both generations can still represent
+	// versions that neither slot lets the allocator reuse.
+	baseline := c.durableTotalPages
+	if c.oldestRecoveryTotalPages != 0 {
+		baseline = min(baseline, c.oldestRecoveryTotalPages)
+	}
+	return pages-baseline > max(floor, scaledLimit)
+}
+
 func (c *Coordinator) waitForAdmission(ctx context.Context, seq, failureGeneration uint64) error {
 	for {
 		c.dispatchPublication(true)
@@ -540,8 +590,7 @@ func (c *Coordinator) waitForAdmission(ctx context.Context, seq, failureGenerati
 			c.mu.Unlock()
 			return err
 		}
-		if c.durable.commitSeq >= seq ||
-			(c.pendingBytes <= HardPendingBytes && uint64(len(c.pending)) <= HardPendingCommits) {
+		if c.durable.commitSeq >= seq || !c.hardAdmissionLocked() {
 			c.mu.Unlock()
 			return nil
 		}
@@ -801,7 +850,8 @@ func (c *Coordinator) Stats() Stats {
 		WakeReason: c.wakeReason, PublishCalls: c.publishCalls,
 		TimerPublishes: c.timerPublishes, WaiterPublishes: c.waiterPublishes,
 		SoftBytesPublishes: c.softBytesPublishes, HardAdmissionPublishes: c.hardAdmissionPublishes,
-		RetryPublishes: c.retryPublishes, DrainPublishes: c.drainPublishes,
+		SoftIndexGrowthPublishes: c.softIndexGrowthPublishes,
+		RetryPublishes:           c.retryPublishes, DrainPublishes: c.drainPublishes,
 		ResourceCoalesces: c.resourceCoalesces, ResourceConflicts: c.resourceConflicts,
 		RejectedCandidates: c.rejectedCandidates, Resources: c.resourceStatsLocked(),
 	}
@@ -1073,6 +1123,10 @@ func (c *Coordinator) finishPublishLocked(candidate *PreparedRootCandidate, grou
 		completion.frontier = candidate.frontier
 		completion.frontier.commitSeq = durableSeq
 		completion.oldest = oldest
+		sealedTotalPages := result.DurableTotalPages
+		if sealedTotalPages == 0 {
+			sealedTotalPages = candidate.totalPages
+		}
 		completion.groupSize, completion.service = groupSize, service
 		if latest := (DurableRootGroup{members: group.members}).Latest(); latest != nil {
 			completion.lineage, completion.sequence = latest.Lineage(), latest.Sequence()
@@ -1128,6 +1182,9 @@ func (c *Coordinator) finishPublishLocked(candidate *PreparedRootCandidate, grou
 		// The consumed group is now the predecessor for admission. Its physical
 		// terminal accounting remains joined below before durable waiters/ACK.
 		// A late older Finish must never restore an older admission frontier.
+		c.durableTotalPages = sealedTotalPages
+		c.durableLivePages = min(result.DurableLivePages, sealedTotalPages)
+		c.oldestRecoveryTotalPages = result.OldestRecoveryTotalPages
 		if completion.sequence > c.durableRootSequence {
 			c.durableRootLineage, c.durableRootSequence = completion.lineage, completion.sequence
 		}
@@ -1212,7 +1269,7 @@ func (c *Coordinator) recomputePublishRequestLocked(resetWindow bool) {
 		c.firstPendingAt = c.clock.Now()
 	}
 	switch {
-	case c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits:
+	case c.hardAdmissionLocked():
 		c.requestPublishLocked(WakeHardAdmission)
 	case len(c.waiters) != 0:
 		c.requestPublishLocked(WakeWaiter)
@@ -1220,6 +1277,8 @@ func (c *Coordinator) recomputePublishRequestLocked(resetWindow bool) {
 		c.requestPublishLocked(WakeSoftBytes)
 	case hasLiveDrain(c.drains):
 		c.requestPublishLocked(WakeDrain)
+	case c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8):
+		c.requestPublishLocked(WakeSoftIndexGrowth)
 	case !c.publishing:
 		c.installTimerLocked()
 	}
@@ -1236,12 +1295,14 @@ func (c *Coordinator) recomputeRetryPublishRequestLocked(attempt PublishAttempt)
 	}
 	remaining := c.pending[start:]
 	switch {
-	case len(remaining) != 0 && (c.pendingBytes > HardPendingBytes || uint64(len(c.pending)) > HardPendingCommits):
+	case len(remaining) != 0 && c.hardAdmissionLocked():
 		c.requestPublishLocked(WakeHardAdmission)
 	case len(c.waiters) != 0:
 		c.requestPublishLocked(WakeWaiter)
 	case len(remaining) != 0 && c.pendingBytes >= SoftPendingBytes:
 		c.requestPublishLocked(WakeSoftBytes)
+	case len(remaining) != 0 && c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8):
+		c.requestPublishLocked(WakeSoftIndexGrowth)
 	case hasUncapturedDrain(c.drains, attempt.drains):
 		c.requestPublishLocked(WakeDrain)
 	}
@@ -1375,6 +1436,8 @@ func (c *Coordinator) recordPublishTriggerLocked(reason WakeReason) {
 		c.waiterPublishes++
 	case WakeSoftBytes:
 		c.softBytesPublishes++
+	case WakeSoftIndexGrowth:
+		c.softIndexGrowthPublishes++
 	case WakeHardAdmission:
 		c.hardAdmissionPublishes++
 	case WakeRetry:

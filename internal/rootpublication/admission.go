@@ -62,7 +62,15 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 			c.mu.Unlock()
 			return nil, err
 		}
-		if !c.preparing {
+		// At an idle builder boundary, let an early index-growth request
+		// capture its prefix before a new write extends it again. Once
+		// preparation finishes, new builders can overlap the durable I/O.
+		growthPreparePending := false
+		if c.wakeReason == WakeSoftIndexGrowth && c.activeBuilders == 0 &&
+			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 {
+			_, growthPreparePending = c.publisher.(PublisherPreparer)
+		}
+		if !c.preparing && !growthPreparePending {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()

@@ -202,7 +202,7 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 					t.Fatalf("pack did not relocate collection root %d", before)
 				}
 				for ptr := range newSystemLeaves {
-					if _, existed := oldSystemLeaves[ptr]; existed || slices.Contains(packed.CreatedFileIDs, ptr.ValueLogFileID()) {
+					if _, existed := oldSystemLeaves[ptr]; existed || slices.Contains(packed.CreatedFileIDs, page.ValueLogSegmentID(ptr.FileID)) {
 						t.Fatalf("published SYSTEM leaf %v must be a new descriptor append outside promoted files %v", ptr, packed.CreatedFileIDs)
 					}
 				}

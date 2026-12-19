@@ -66,6 +66,98 @@ func TestNativeTextPreparedStateOwnership(t *testing.T) {
 	}
 }
 
+func TestNativeTextPreparedDeleteWithinBudget(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewCollectionManager(backend)
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	meta := CollectionMeta{
+		Name:    "docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		TextIndexes: []TextIndexDefinition{{
+			Name: "content", Version: TextIndexVersionV2, Analyzer: TextAnalyzerSimple,
+			Fields: []TextIndexField{{Field: "content"}}, StorePositions: true, StoreOffsets: true,
+		}},
+	}
+	if _, err := manager.CreateCollection(&meta); err != nil {
+		t.Fatal(err)
+	}
+	c, err := manager.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := func(term, padding string) []byte {
+		t.Helper()
+		doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"content":"` + term + `","padding":"` + padding + `"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	id := []byte("delete")
+	if _, err := c.Insert(id, encode("alpha", strings.Repeat("z", 64<<10))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Insert([]byte("keep"), encode("alpha", "")); err != nil {
+		t.Fatal(err)
+	}
+	requireNativeTextIDs(t, c, "alpha", "delete", "keep")
+	capture, err := backend.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := capture.NativeAllocator().(*memtable.COWBudget)
+	if err = capture.Close(); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	// Each conversion of the 64 KiB opening image reserves ~48 MiB.
+	// Leave room for one conversion and reduction under competing writes.
+	const available = 72 << 20
+	limit, reserved := budget.Limits().MaxInFlightBytes, budget.Stats().ReservedBytes
+	if limit < reserved || limit-reserved <= available {
+		t.Fatalf("cannot reserve competing budget: limit=%d reserved=%d", limit, reserved)
+	}
+	if err = blocker.Resize(limit - reserved - available); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Delete(id); err != nil {
+		t.Fatal(err)
+	}
+	blocker.Close()
+	if got, err := c.Get(id); err != nil || got != nil {
+		t.Fatalf("deleted primary row: %q, %v", got, err)
+	}
+	requireNativeTextIDs(t, c, "alpha", "keep")
+	if stats, err := c.TextIndexStorageStats("content"); err != nil || stats.Documents != 1 {
+		t.Fatalf("text index after delete: %+v, %v", stats, err)
+	}
+}
+
 // An actual captured native catalog and original admitted lease feed the same
 // reducer twice. Poisoning only the newDocument of the prepared route proves it
 // consumes preparedNew rather than parsing/analyzing the document again. The

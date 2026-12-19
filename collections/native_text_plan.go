@@ -349,6 +349,7 @@ func nativeTextPrepareCurrent(def TextIndexDefinition, values []jsonParserIndexV
 
 type nativeTextPreparation struct {
 	states    []textDocumentStateValue
+	oldStates []textDocumentStateValue
 	mutations []textDocumentMutation
 }
 
@@ -399,9 +400,8 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 				if doc == nil {
 					continue
 				}
-				// Size the same maintained stored-to-JSON representation that the
-				// reducer analyzes. Conversion cohorts remain charged: the reducer
-				// converts again while the sizing buffer may await collection.
+				// Size from the stored-to-JSON representation used by the reducer.
+				// In prepared mode its analyzed state is reused for both images.
 				var err error
 				doc, err = materializeTextBackfillDocumentJSON(doc, opts)
 				if err != nil {
@@ -450,6 +450,9 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 					if imageIndex == 1 {
 						preparation.states[rowIndex] = state
 						preparation.mutations[rowIndex].preparedNew = &preparation.states[rowIndex]
+					} else {
+						preparation.oldStates = append(preparation.oldStates, state)
+						preparation.mutations[rowIndex].preparedOld = &preparation.oldStates[len(preparation.oldStates)-1]
 					}
 					var distinct uint64
 					for _, field := range state.Fields {
@@ -738,13 +741,22 @@ func nativeTextMutationDomains(snap *backenddb.Snapshot, catalog *collectionCata
 	var policies []backenddb.OrderedRootStoragePolicy
 	var tables []memtable.Table
 	defer func() { resetCollectionTables(tables) }()
+	oldCount := 0
+	for _, row := range rows {
+		if row.opening != nil {
+			oldCount++
+		}
+	}
 	for _, def := range catalog.meta.TextIndexes {
 		// Prepared state is local to this definition and this captured plan.
 		// The maintained reducer receives no state prepared for another index.
 		var descriptors nativeTextAdmissionSum
 		descriptors.array(1, uint64(unsafe.Sizeof(CollectionMeta{}))+uint64(unsafe.Sizeof(TextIndexDefinition{})))
 		descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentMutation{})))
+		// The reducer sorts its own copy of the mutation descriptors.
+		descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentMutation{})))
 		descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentStateValue{})))
+		descriptors.array(uint64(oldCount), uint64(unsafe.Sizeof(textDocumentStateValue{})))
 		descriptors.array(1, uint64(unsafe.Sizeof(nativeTextPreparation{})))
 		if descriptors.bad {
 			return nil, memtable.ErrCOWCapacity
@@ -756,7 +768,11 @@ func nativeTextMutationDomains(snap *backenddb.Snapshot, catalog *collectionCata
 		for i, row := range rows {
 			mutations[i] = textDocumentMutation{documentID: row.id, oldDocument: row.opening, deleteOld: row.opening != nil, newDocument: row.current, setNew: row.current != nil}
 		}
-		preparation := &nativeTextPreparation{states: make([]textDocumentStateValue, len(rows)), mutations: mutations}
+		preparation := &nativeTextPreparation{
+			states:    make([]textDocumentStateValue, len(rows)),
+			oldStates: make([]textDocumentStateValue, 0, oldCount),
+			mutations: mutations,
+		}
 		oneMeta := catalog.meta
 		oneDefinition := [1]TextIndexDefinition{def}
 		oneMeta.TextIndexes = oneDefinition[:]

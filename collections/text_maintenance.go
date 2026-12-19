@@ -16,9 +16,10 @@ import (
 type textDocumentMutation struct {
 	documentID  []byte
 	oldDocument []byte
-	deleteOld   bool
 	newDocument []byte
+	preparedOld *textDocumentStateValue
 	preparedNew *textDocumentStateValue
+	deleteOld   bool
 	setNew      bool
 }
 
@@ -299,6 +300,8 @@ func appendSingleTextV2IndexMutationDeltas(
 			}
 			if typedOldStates != nil {
 				oldState = typedOldStates[mutationIndex]
+			} else if mutation.preparedOld != nil {
+				oldState = *mutation.preparedOld
 			} else {
 				oldDocument, err := loadTextV2StoredDocumentForMutation(snap, catalog, mutation.documentID, mutation.oldDocument)
 				if err != nil {

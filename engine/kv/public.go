@@ -927,10 +927,10 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		opts.ValueLog.Compression = db.ValueLogCompressionAuto
 	}
 
+	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	envMode, envCodec, envPolicy, envGoal := envHasValueLogCompressionOverrides()
+
 	applyEnvMaintenanceOverrides(&opts)
-	if err := applyCompressionGoalOptions(&opts); err != nil {
-		return nil, err
-	}
 
 	dir, err := resolveOpenDir(opts.Dir)
 	if err != nil {
@@ -942,9 +942,11 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	// Apply persisted index encoding knobs so tools and apps can open existing
 	// dirs without needing to re-specify format-affecting flags.
 	//
-	// This is intentionally limited to index encoding flags; runtime policies
-	// (like value-log compression) remain controlled by opts/env unless the
-	// caller opts out via IgnoreFormatConfig.
+	// ApplyIndexFormatToOptions remains strictly index-only; persisted value-log
+	// compression pins are merged separately via ApplyCompressionFormatToOptions
+	// using the accepted #652 precedence:
+	//   (1) structural safety, (2) explicit env, (3) explicit caller pins,
+	//   (4) persisted explicit pins in format.json, (5) Auto.
 	var persistedFormat *db.FormatConfig
 	if opts.IgnoreFormatConfig {
 		requiresCommandWAL, err := db.CommandWALRequiredFeatureEnabled(maindbDir)
@@ -958,8 +960,19 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
+			explicitMode := envMode || callerMode
+			explicitCodec := envCodec || callerCodec
+			explicitPolicy := envPolicy || callerPolicy
+			explicitAllowLeafZSTD := callerAllowLeafZSTD
+			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
+			if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+				opts.ValueLogIntent.PreservePersisted = true
+			}
 			persistedFormat = &cfg
 		}
+	}
+	if err := applyCompressionGoalOptions(&opts); err != nil {
+		return nil, err
 	}
 	// Apply runtime-only index/cache overrides after loading persisted format.json
 	// so downstream apps can toggle safe behavior without plumbing new CLI flags.
@@ -1389,6 +1402,14 @@ const (
 	envIndexOuterLeavesInValueLog = "TREEDB_INDEX_OUTER_LEAVES_IN_VALUE_LOG" // bool
 	envIndexAdaptiveLeafEncoding  = "TREEDB_INDEX_ADAPTIVE_LEAF_ENCODING"    // bool
 )
+
+func envHasValueLogCompressionOverrides() (hasMode, hasCodec, hasPolicy, hasGoal bool) {
+	_, hasMode = envString(envVlogCompression)
+	_, hasCodec = envString(envVlogBlockCodec)
+	_, hasPolicy = envString(envVlogAutoPolicy)
+	_, hasGoal = envString(envCompressionGoal)
+	return hasMode, hasCodec, hasPolicy, hasGoal
+}
 
 func applyEnvMaintenanceOverrides(opts *Options) {
 	if opts == nil {

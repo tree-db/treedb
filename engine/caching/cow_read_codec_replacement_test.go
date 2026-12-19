@@ -23,7 +23,7 @@ func TestCOWReadCodecReplacementRefusalRetry(t *testing.T) {
 	}
 	db, err := Open(dir, backend, Options{
 		DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_btree", FlushThreshold: 1 << 30,
-		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: 2,
+		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockZSTD),
 	})
 	if err != nil {
 		if closeErr := backend.Close(); closeErr != nil {

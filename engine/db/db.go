@@ -1105,15 +1105,65 @@ func (g CompressionGoal) String() string {
 	return compresspolicy.CompressionGoal(g).String()
 }
 
+// ValueLogIntentProvenance records transient profile-seed and caller-override
+// provenance for value-log compression options so Open and maintenance can
+// distinguish inherited profile defaults from explicit caller/env pins without
+// persisting runtime state or rewriting format.json on transient overrides.
+type ValueLogIntentProvenance struct {
+	HasSeeded           bool
+	SeededCompression   ValueLogCompressionMode
+	SeededBlockCodec    ValueLogBlockCodec
+	SeededAutoPolicy    ValueLogAutoPolicy
+	SeededAllowLeafZSTD bool
+
+	CallerMode          bool
+	CallerCodec         bool
+	CallerPolicy        bool
+	CallerAllowLeafZSTD bool
+
+	// PreservePersisted prevents format.json compression fields from being
+	// overwritten when a transient caller or environment override is active.
+	PreservePersisted bool
+}
+
 // ValueLogBlockCodec selects the block codec used for block compression modes.
+//
+// ValueLogBlockAuto (0) represents an unset/inherited block codec choice and is
+// resolved by profile/policy or format configuration to a concrete wire codec.
+// It is never written as an on-disk frame tag; internal/valuelog wire IDs remain
+// unchanged (0=none, 1=snappy, 2=lz4, 3=zstd, 4=zstd_bytesplit4, 5=minlz).
+//
+// Previously, 0 collided with ValueLogBlockSnappy, so explicit Snappy could
+// not be distinguished from an unset/inherited option.
 type ValueLogBlockCodec uint8
 
 const (
-	ValueLogBlockSnappy ValueLogBlockCodec = iota
+	ValueLogBlockAuto ValueLogBlockCodec = iota
+	ValueLogBlockSnappy
 	ValueLogBlockLZ4
 	ValueLogBlockZSTD
 	ValueLogBlockMinLZ
 )
+
+// ResolveValueLogBlockCodec is the single resolver for unset/inherited
+// (ValueLogBlockAuto) versus explicit ValueLogBlockCodec selections.
+// ValueLogBlockAuto resolves to fallback when fallback is a concrete codec, or
+// ValueLogBlockSnappy otherwise. Unknown enum values fail closed.
+func ResolveValueLogBlockCodec(codec, fallback ValueLogBlockCodec) (ValueLogBlockCodec, error) {
+	switch codec {
+	case ValueLogBlockAuto:
+		switch fallback {
+		case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+			return fallback, nil
+		default:
+			return ValueLogBlockSnappy, nil
+		}
+	case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+		return codec, nil
+	default:
+		return ValueLogBlockAuto, fmt.Errorf("treedb: invalid value-log block codec %d", codec)
+	}
+}
 
 // ValueLogAutoPolicy controls auto-mode dict vs block selection bias.
 type ValueLogAutoPolicy uint8
@@ -1873,6 +1923,10 @@ type Options struct {
 
 	// ValueLog configures value-log pointer behavior and read integrity.
 	ValueLog ValueLogOptions
+
+	// ValueLogIntent records transient profile-seed and caller-override
+	// provenance during Open/reopen/rewrite. It is never persisted directly.
+	ValueLogIntent ValueLogIntentProvenance
 
 	// NotifyError is an optional hook for background maintenance failures.
 	NotifyError func(error)
@@ -3152,7 +3206,7 @@ func validateOptions(opts Options) error {
 		return fmt.Errorf("treedb: invalid value-log compression goal %d", opts.ValueLog.CompressionGoal)
 	}
 	switch opts.ValueLog.BlockCodec {
-	case ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
+	case ValueLogBlockAuto, ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ:
 	default:
 		return fmt.Errorf("treedb: invalid value-log block codec %d", opts.ValueLog.BlockCodec)
 	}

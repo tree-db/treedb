@@ -1,0 +1,252 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"testing"
+
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
+)
+
+func TestAutoLeafPackDecisions(t *testing.T) {
+	t.Run("enforces_stream_leaf_vlog_legality_under_read_latency_and_write_speed", func(t *testing.T) {
+		rlIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalReadLatency,
+			Tier: compresspolicy.TierGen0HotLeaf,
+		}
+		rlDec := compresspolicy.Resolve(rlIntent, compresspolicy.StreamObservation{})
+		// Pass an illegal ZSTD codec into baseLeafPackEncodingProfile and an
+		// illegal ZSTD PromotionUpgrade into resolveLeafPackEncodingProfile.
+		base := baseLeafPackEncodingProfile(rlIntent, rlDec, valuelog.BlockCodecZSTD)
+		if reason := compresspolicy.IsCandidateLegalForStream(rlIntent, compresspolicy.StreamLeafVLog, compresspolicy.CandidateID{Codec: base.codec}, page.PageSize, base.allowDict); base.blockCompression && reason != compresspolicy.CandidateExcludeNone {
+			t.Fatalf("RED: baseLeafPackEncodingProfile returned illegal codec %v for GoalReadLatency hot leaf (reason=%s)", base.codec, reason)
+		}
+
+		badPromo := compresspolicy.PromotionDecision{
+			Action:          compresspolicy.PromotionUpgrade,
+			TargetCodec:     valuelog.BlockCodecZSTD,
+			TargetZSTDLevel: compresspolicy.ZSTDLevelDefault,
+			ShouldRewrite:   true,
+		}
+		resolved := resolveLeafPackEncodingProfile(base, badPromo, true)
+		if resolved.blockCompression && compresspolicy.IsZSTDCodec(resolved.codec) {
+			t.Fatalf("RED: resolveLeafPackEncodingProfile emitted ZSTD (%v) for GoalReadLatency hot leaf", resolved.codec)
+		}
+
+		wsIntent := compresspolicy.Intent{
+			Goal:     compresspolicy.GoalWriteSpeed,
+			Tier:     compresspolicy.TierGen0HotLeaf,
+			Override: compresspolicy.ExplicitOverride{AllowOuterLeafZSTD: false},
+		}
+		wsDec := compresspolicy.Resolve(wsIntent, compresspolicy.StreamObservation{})
+		wsBase := baseLeafPackEncodingProfile(wsIntent, wsDec, valuelog.BlockCodecZSTD)
+		if wsBase.blockCompression && compresspolicy.IsZSTDCodec(wsBase.codec) {
+			t.Fatalf("RED: baseLeafPackEncodingProfile emitted ZSTD (%v) for GoalWriteSpeed hot leaf without opt-in", wsBase.codec)
+		}
+		if wsBase.allowDict {
+			t.Fatalf("RED: baseLeafPackEncodingProfile allowed dict for GoalWriteSpeed hot leaf")
+		}
+	})
+
+	t.Run("raw_mode_and_policy_disabled_never_allow_dict", func(t *testing.T) {
+		offIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalOff,
+			Tier: compresspolicy.TierGen1WarmRewrite,
+		}
+		offDec := compresspolicy.Resolve(offIntent, compresspolicy.StreamObservation{})
+		offBase := baseLeafPackEncodingProfile(offIntent, offDec, valuelog.BlockCodecZSTD)
+		if offBase.blockCompression || offBase.allowDict {
+			t.Fatalf("expected GoalOff base profile raw & no-dict, got %+v", offBase)
+		}
+		rawPromo := compresspolicy.PromotionDecision{
+			Action: compresspolicy.PromotionEmitRaw,
+		}
+		rawResolved := resolveLeafPackEncodingProfile(offBase, rawPromo, true)
+		if rawResolved.blockCompression || rawResolved.allowDict || rawResolved.codec != valuelog.BlockCodecNone {
+			t.Fatalf("expected PromotionEmitRaw to emit raw & no-dict, got %+v", rawResolved)
+		}
+	})
+
+	t.Run("heterogeneous_snapshot_pack_pinned_reopen_and_gc", func(t *testing.T) {
+		dir := t.TempDir()
+		openDB := func() (*DB, *rewriteWriter) {
+			d, err := Open(Options{
+				Dir:                        dir,
+				Durability:                 DurabilityWALOffRelaxed,
+				DisableBackgroundPrune:     true,
+				IndexOuterLeavesInValueLog: true,
+				LeafPrefixCompression:      true,
+				IndexColumnarLeaves:        true,
+				IndexPackedValuePtr:        true,
+				ValueLog: ValueLogOptions{
+					CompressionGoal: CompressionGoalAuto,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			ll := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+			ll.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+			d.SetLeafPageLog(ll)
+			return d, ll
+		}
+
+		d, leafLog := openDB()
+		expected := make(map[string][]byte)
+		putBatch := func(prefix string, count int, randomVal bool, valLen int) {
+			b := d.NewBatch()
+			for i := 0; i < count; i++ {
+				k := fmt.Sprintf("%s-%05d", prefix, i)
+				var v []byte
+				if randomVal {
+					v = make([]byte, valLen)
+					if _, err := rand.Read(v); err != nil {
+						t.Fatalf("rand.Read: %v", err)
+					}
+				} else {
+					v = bytes.Repeat([]byte(fmt.Sprintf(`{"k":"%s","s":"comp"},`, k)), (valLen/24)+1)[:valLen]
+				}
+				expected[k] = v
+				if err := b.Set([]byte(k), v); err != nil {
+					t.Fatalf("Batch.Set: %v", err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
+				t.Fatalf("Batch.WriteSync: %v", err)
+			}
+			_ = b.Close()
+		}
+
+		// Generation 1: compressible long run.
+		putBatch("c", 180, false, 192)
+		_, fid1 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFID1 := page.ValueLogSegmentID(fid1)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(1): %v", err)
+		}
+
+		// Generation 2: incompressible short & medium runs.
+		putBatch("r", 96, true, 256)
+		_, fid2 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFID2 := page.ValueLogSegmentID(fid2)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf(2): %v", err)
+		}
+
+		// Overwrite subset in gen 3 so gen 1 and gen 2 have dead bytes.
+		putBatch("c", 40, false, 192)
+		putBatch("r", 20, true, 256)
+		putBatch("s", 12, false, 64)
+
+		// Pin an old snapshot before packing.
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		verifySnap := func(label string) {
+			t.Helper()
+			for k, want := range expected {
+				got, err := snap.Get([]byte(k))
+				if err != nil {
+					t.Fatalf("%s snap.Get(%s): %v", label, k, err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("%s snap.Get(%s) mismatch", label, k)
+				}
+			}
+			it, err := snap.Iterator(nil, nil)
+			if err != nil {
+				t.Fatalf("%s snap.Iterator: %v", label, err)
+			}
+			seen := 0
+			for ; it.Valid(); it.Next() {
+				seen++
+			}
+			_ = it.Close()
+			if seen != len(expected) {
+				t.Fatalf("%s snap scan count=%d want=%d", label, seen, len(expected))
+			}
+		}
+		verifySnap("before_pack")
+
+		manifest := loadLeafGenerationManifestOrFatal(t, dir)
+		gen1 := findLeafGenerationByFileID(t, manifest, rawFID1)
+		gen2 := findLeafGenerationByFileID(t, manifest, rawFID2)
+
+		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{gen1.GenerationID, gen2.GenerationID},
+			Force:         true,
+			Sync:          true,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		t.Logf("leaf_pack: pages_copied=%d bytes_copied=%d frames=%d max_k=%d chosen_k=%d classes=%d counters=%+v source_bytes_live=%d source_bytes_dead=%d",
+			stats.LeafPagesCopied, stats.BytesCopied, stats.LeafFramesWritten, stats.MaxLeafFrameK, stats.LeafFrameKChosen, stats.LeafProfileClasses, stats.CompressionCounters, stats.SourceBytesLive, stats.SourceBytesDead)
+		if stats.CompressionCounters.RequestedIntent == "" || stats.CompressionCounters.EffectiveIntent == "" || stats.CompressionCounters.WinnerCodec == "" || stats.CompressionCounters.SkipReason == "" {
+			t.Fatalf("expected all bounded counter keys populated, got %+v", stats.CompressionCounters)
+		}
+		if stats.LeafFrameKChosen < 1 || stats.LeafFrameKChosen > valuelog.MaxFrameK {
+			t.Fatalf("LeafFrameKChosen=%d out of [1, %d]", stats.LeafFrameKChosen, valuelog.MaxFrameK)
+		}
+		if stats.LeafProfileClasses < 1 {
+			t.Fatalf("LeafProfileClasses=%d want >= 1", stats.LeafProfileClasses)
+		}
+
+		verifySnap("after_pack")
+		_ = snap.Close()
+
+		// Run GC and verify current state + reopen.
+		if _, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); err != nil {
+			t.Fatalf("LeafGenerationGC: %v", err)
+		}
+		closeNoErr(t, leafLog)
+		closeNoErr(t, d)
+
+		d2, ll2 := openDB()
+		defer func() {
+			closeNoErr(t, ll2)
+			closeNoErr(t, d2)
+		}()
+		for k, want := range expected {
+			got, err := d2.Get([]byte(k))
+			if err != nil {
+				t.Fatalf("reopen Get(%s): %v", k, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("reopen Get(%s) mismatch", k)
+			}
+		}
+	})
+
+	t.Run("raw_mode_guards_dict_encoder_in_append_leaf_pages", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(LeafLogDirPath(dir), 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		w := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		w.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 1)
+		defer func() { _ = w.Close() }()
+		w.setLeafBlockCompression(false)
+		w.leafBlockCodec = valuelog.BlockCodecNone
+		w.SetLeafDictMode(99, []byte("unused-dict-in-raw-mode"), false)
+
+		rc := &leafRefRewriteCtx{
+			writer:   w,
+			ridAlloc: newRewriteRIDAllocator(1, nil),
+		}
+		pg := bytes.Repeat([]byte("r"), page.PageSize)
+		ptrs, err := rc.appendLeafPagesWithDictControl([][]byte{pg}, false)
+		if err != nil {
+			t.Fatalf("appendLeafPagesWithDictControl(raw): %v", err)
+		}
+		if len(ptrs) != 1 {
+			t.Fatalf("expected 1 ptr, got %d", len(ptrs))
+		}
+	})
+}

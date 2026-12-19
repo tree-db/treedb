@@ -271,6 +271,8 @@ func (c *leafRefRewriteCtx) hasPerSourceLeafProfiles() bool {
 	return c != nil && len(c.sourceLeafProfileByFile) > 0
 }
 
+// Locks held: none; sourceLeafProfileByFile is immutable for the lifetime of
+// one leaf-generation pack copy attempt.
 func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingProfile {
 	if c == nil {
 		return leafPackEncodingProfile{}
@@ -877,12 +879,18 @@ func (c *leafRefRewriteCtx) appendLeafPages(leafPages [][]byte) ([]page.LeafLogP
 	return c.appendLeafPagesWithDictControl(leafPages, false)
 }
 
+// Locks held: maintenanceMu held by caller; db.writeMu is NOT held during the
+// copy stage. Guards against attaching a dictionary encoder when block
+// compression is disabled and raw-page dictionary mode is inactive.
 func (c *leafRefRewriteCtx) appendLeafPagesWithDictControl(leafPages [][]byte, disableLeafDict bool) ([]page.LeafLogPtr, error) {
 	if c == nil || c.writer == nil || c.ridAlloc == nil {
 		return nil, errors.New("vlog-rewrite: missing leaf-ref rewrite appender state")
 	}
 	if len(leafPages) == 0 {
 		return nil, nil
+	}
+	if !disableLeafDict && c.writer.leafDictID != 0 && !c.writer.leafBlockCompression && !c.writer.leafDictUseRawPages {
+		disableLeafDict = true
 	}
 	if c.ctx != nil {
 		if err := c.ctx.Err(); err != nil {

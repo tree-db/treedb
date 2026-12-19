@@ -232,7 +232,7 @@ func cowSuccessorCompressedPointerFixture(t *testing.T) (*DB, []byte) {
 	}
 	db, err := Open(dir, backend, Options{
 		DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_ordered", FlushThreshold: 1 << 30,
-		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: 2,
+		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockZSTD),
 	})
 	if err != nil {
 		_ = backend.Close()

@@ -31,7 +31,7 @@ func TestCOWColdLeafCacheReopenAdmission(t *testing.T) {
 					}
 					opts := Options{DisableWAL: true, AllowUnsafe: true, MemtableMode: mode, FlushThreshold: 1 << 30,
 						IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 256,
-						ValueLogCompression: uint8(compression), ValueLogBlockCodec: 0}
+						ValueLogCompression: uint8(compression), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockSnappy)}
 					open := func() (*DB, *backenddb.DB) {
 						t.Helper()
 						backend, err := backenddb.Open(backendOpts)

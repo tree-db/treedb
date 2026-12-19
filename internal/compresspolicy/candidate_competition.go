@@ -1,0 +1,966 @@
+package compresspolicy
+
+import (
+	"fmt"
+	"math"
+
+	"treedb.dev/internal/valuelog"
+)
+
+// StreamClass identifies the physical stream whose legal encodings and
+// feasibility limits govern candidate competition.
+type StreamClass uint8
+
+const (
+	StreamValueVLog StreamClass = iota
+	StreamLeafVLog
+	StreamWAL
+	StreamColumn
+)
+
+// String returns the canonical snake_case name of s.
+func (s StreamClass) String() string {
+	switch s {
+	case StreamValueVLog:
+		return "value_vlog"
+	case StreamLeafVLog:
+		return "leaf_vlog"
+	case StreamWAL:
+		return "wal"
+	case StreamColumn:
+		return "column"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(s))
+	}
+}
+
+// CompetitionObjective selects the primary optimization axis when ranking
+// feasible candidates.
+type CompetitionObjective uint8
+
+const (
+	ObjectiveAuto CompetitionObjective = iota
+	ObjectiveThroughputHot
+	ObjectiveNetBytesCold
+	ObjectiveBalanced
+)
+
+// String returns the canonical snake_case name of o.
+func (o CompetitionObjective) String() string {
+	switch o {
+	case ObjectiveAuto:
+		return "auto"
+	case ObjectiveThroughputHot:
+		return "throughput_hot"
+	case ObjectiveNetBytesCold:
+		return "net_bytes_cold"
+	case ObjectiveBalanced:
+		return "balanced"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(o))
+	}
+}
+
+// CandidateID uniquely identifies one concrete compression candidate.
+//
+// Dictionary legality matches internal/valuelog: only ZSTD (wire tag 0 legacy /
+// BlockCodecNone or BlockCodecZSTD) and LZ4 (wire tag 2) support dictionaries.
+// MinLZ-dict, Snappy-dict, and ByteSplit4-dict do not exist on disk.
+type CandidateID struct {
+	Codec     valuelog.BlockCodec
+	ZSTDLevel ZSTDLevelHint
+	IsDict    bool
+}
+
+// IsRaw reports whether c represents the uncompressed baseline.
+func (c CandidateID) IsRaw() bool {
+	return !c.IsDict && c.Codec == valuelog.BlockCodecNone
+}
+
+// Name returns a bounded canonical name for metrics and diagnostics.
+func (c CandidateID) Name() string {
+	if c.IsRaw() {
+		return "raw"
+	}
+	if c.IsDict {
+		switch c.Codec {
+		case valuelog.BlockCodecNone, valuelog.BlockCodecZSTD:
+			return "dict_zstd"
+		case valuelog.BlockCodecLZ4:
+			return "dict_lz4"
+		default:
+			return "dict_unsupported"
+		}
+	}
+	switch c.Codec {
+	case valuelog.BlockCodecSnappy:
+		return "snappy"
+	case valuelog.BlockCodecLZ4:
+		return "lz4"
+	case valuelog.BlockCodecMinLZ:
+		return "minlz"
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return "zstd_bytesplit4"
+	case valuelog.BlockCodecZSTD:
+		switch c.ZSTDLevel {
+		case ZSTDLevelDefault:
+			return "zstd_default"
+		case ZSTDLevelBetter:
+			return "zstd_better"
+		default:
+			return "zstd_fastest"
+		}
+	default:
+		return "unknown"
+	}
+}
+
+// OrderRank returns the stable deterministic tie-break rank for c.
+func (c CandidateID) OrderRank() int {
+	if c.IsRaw() {
+		return 0
+	}
+	if c.IsDict {
+		switch c.Codec {
+		case valuelog.BlockCodecLZ4:
+			return 8
+		case valuelog.BlockCodecNone, valuelog.BlockCodecZSTD:
+			return 9
+		default:
+			return 99
+		}
+	}
+	switch c.Codec {
+	case valuelog.BlockCodecSnappy:
+		return 1
+	case valuelog.BlockCodecLZ4:
+		return 2
+	case valuelog.BlockCodecMinLZ:
+		return 3
+	case valuelog.BlockCodecZSTD:
+		switch c.ZSTDLevel {
+		case ZSTDLevelDefault:
+			return 5
+		case ZSTDLevelBetter:
+			return 6
+		default:
+			return 4
+		}
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return 7
+	default:
+		return 99
+	}
+}
+
+// CandidateExclusionReason records why a candidate was filtered before scoring.
+type CandidateExclusionReason uint8
+
+const (
+	CandidateExcludeNone CandidateExclusionReason = iota
+	CandidateExcludePolicyDisallows
+	CandidateExcludeStreamIllegal
+	CandidateExcludeUnsupported
+	CandidateExcludeAlignment
+	CandidateExcludeDictUnavailable
+	CandidateExcludeDictCodecIllegal
+	CandidateExcludeReadAmpCeiling
+	CandidateExcludeDecodeCeiling
+	CandidateExcludeIncomparable
+	CandidateExcludeProbeFailed
+	CandidateExcludeIncompressible
+)
+
+// String returns the canonical snake_case name of r.
+func (r CandidateExclusionReason) String() string {
+	switch r {
+	case CandidateExcludeNone:
+		return "none"
+	case CandidateExcludePolicyDisallows:
+		return "policy_disallows"
+	case CandidateExcludeStreamIllegal:
+		return "stream_illegal"
+	case CandidateExcludeUnsupported:
+		return "unsupported"
+	case CandidateExcludeAlignment:
+		return "alignment"
+	case CandidateExcludeDictUnavailable:
+		return "dict_unavailable"
+	case CandidateExcludeDictCodecIllegal:
+		return "dict_codec_illegal"
+	case CandidateExcludeReadAmpCeiling:
+		return "read_amp_ceiling"
+	case CandidateExcludeDecodeCeiling:
+		return "decode_ceiling"
+	case CandidateExcludeIncomparable:
+		return "incomparable"
+	case CandidateExcludeProbeFailed:
+		return "probe_failed"
+	case CandidateExcludeIncompressible:
+		return "incompressible"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(r))
+	}
+}
+
+const (
+	// DefaultMaxHotReadAmpFactor caps point-read amplification for hot writes.
+	// Calibrated later by treedb-bench#67 prior to #671.
+	DefaultMaxHotReadAmpFactor = 4.0
+	// DefaultMaxColdReadAmpFactor caps point-read amplification for cold rewrites.
+	DefaultMaxColdReadAmpFactor = 8.0
+	// DefaultHotHysteresisMargin preserves the incumbent within 1% hot.
+	DefaultHotHysteresisMargin = 0.01
+	// DefaultColdHysteresisMargin preserves the incumbent within 0.5% cold.
+	DefaultColdHysteresisMargin = 0.005
+)
+
+// CompetitionLimits defines bounded feasibility ceilings and hysteresis margins.
+// Zero fields resolve to conservative built-in defaults (calibrated in
+// treedb-bench#67 before #671).
+type CompetitionLimits struct {
+	MaxReadAmpFactor          float64
+	MaxDecodeNsPerByte        float64
+	MinCompressibilitySave    float64
+	IncompressibleBypassRatio float64
+	HysteresisMargin          float64
+}
+
+func normalizeCompetitionLimits(intent Intent, obj CompetitionObjective, lim CompetitionLimits) CompetitionLimits {
+	if !validPositiveFloat(lim.MaxReadAmpFactor) {
+		if obj == ObjectiveNetBytesCold {
+			lim.MaxReadAmpFactor = DefaultMaxColdReadAmpFactor
+		} else {
+			lim.MaxReadAmpFactor = DefaultMaxHotReadAmpFactor
+		}
+	}
+	if lim.MaxDecodeNsPerByte < 0 || math.IsNaN(lim.MaxDecodeNsPerByte) || math.IsInf(lim.MaxDecodeNsPerByte, 0) {
+		lim.MaxDecodeNsPerByte = 0
+	}
+	if !validPositiveFloat(lim.MinCompressibilitySave) || lim.MinCompressibilitySave >= 1.0 {
+		lim.MinCompressibilitySave = PromotionMinCompressibilitySave
+	}
+	if !validPositiveFloat(lim.IncompressibleBypassRatio) || lim.IncompressibleBypassRatio > 1.0 {
+		lim.IncompressibleBypassRatio = Gen0IncompressibleRatioThreshold
+	}
+	if lim.HysteresisMargin < 0 || math.IsNaN(lim.HysteresisMargin) || math.IsInf(lim.HysteresisMargin, 0) {
+		lim.HysteresisMargin = 0
+	}
+	if lim.HysteresisMargin == 0 {
+		if obj == ObjectiveNetBytesCold || intent.Goal == GoalStorageDense {
+			lim.HysteresisMargin = DefaultColdHysteresisMargin
+		} else {
+			lim.HysteresisMargin = DefaultHotHysteresisMargin
+		}
+	}
+	return lim
+}
+
+// CandidateObservation holds measured cost inputs for one immutable sample.
+// Callers supply one observation per legal candidate (never per-record inside
+// a WAL/flush/publish lock).
+type CandidateObservation struct {
+	ID                 CandidateID
+	RawBytes           int64
+	HeaderBytes        int64
+	StoredPayloadBytes int64
+	AmortizedDictBytes int64
+	EncodeNs           int64
+	TrainProbeNs       int64
+	DecodeNs           int64
+	ReadAmpFactor      float64 // <= 0 treated as 1.0 (unmeasured baseline)
+	SampleCount        uint64
+	FrameK             int
+	DictAvailable      bool
+	EncoderUnsupported bool
+	ReaderUnsupported  bool
+	ProbeFailed        bool
+	EncodeErr          error // real encode failure; surfaced immediately, never swallowed
+	IsIncumbent        bool
+}
+
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+// NetStoredBytes returns overflow-safe header + stored payload + amortized dict bytes.
+func (o CandidateObservation) NetStoredBytes() int64 {
+	return satAddInt64(satAddInt64(o.HeaderBytes, o.StoredPayloadBytes), o.AmortizedDictBytes)
+}
+
+// TotalCPUNs returns overflow-safe encode + train/probe + decode nanoseconds.
+func (o CandidateObservation) TotalCPUNs() int64 {
+	return satAddInt64(satAddInt64(o.EncodeNs, o.TrainProbeNs), o.DecodeNs)
+}
+
+// BoundedDecisionCounters implements the shared 5-key bounded observability
+// contract folded from #652/#670. All fields have small fixed cardinality (no
+// per-key or per-dict-ID labels).
+type BoundedDecisionCounters struct {
+	RequestedIntent string `json:"requested_intent"`
+	EffectiveIntent string `json:"effective_intent"`
+	WinnerCodec     string `json:"winner_codec"`
+	SkipReason      string `json:"skip_reason"`
+	HoldoffActive   bool   `json:"holdoff_active"`
+}
+
+// CompetitionResult is the deterministic output of CompeteCandidates.
+type CompetitionResult struct {
+	Winner         CandidateID
+	WinnerIndex    int // index into cands, or -1 if fallback raw
+	Objective      CompetitionObjective
+	NetStoredBytes int64
+	NetRatio       float64
+	Score          float64
+	KeptIncumbent  bool
+	BypassToOff    bool
+	HoldoffActive  bool
+	HoldBytes      uint64
+	ProbeBytes     uint64
+	SkipReason     string
+	EligibleCount  int
+	ExcludedCount  int
+	Counters       BoundedDecisionCounters
+}
+
+// CompetitionCacheKey invalidates cached competition results across intent,
+// generation/tier, stream class, dictionary generation, geometry, and objective.
+// It is a pure comparable value type so lookups allocate zero bytes.
+type CompetitionCacheKey struct {
+	Goal                CompressionGoal
+	Tier                LifecycleTier
+	Stream              StreamClass
+	Durability          DurabilitySensitivity
+	Objective           CompetitionObjective
+	DictGeneration      uint64
+	TargetFrameBytes    int
+	MaxFrameK           int
+	HasMode             bool
+	Mode                CompressionMode
+	HasBlockCodec       bool
+	BlockCodec          valuelog.BlockCodec
+	HasAutoPolicy       bool
+	AutoPolicy          AutoPolicy
+	AllowOuterLeafZSTD  bool
+	DisableGenerational bool
+	DisableLeafHotMinLZ bool
+	HotValueLogMinLZ    bool
+}
+
+// BuildCompetitionCacheKey constructs a cache key capturing all invalidation dimensions.
+func BuildCompetitionCacheKey(intent Intent, stream StreamClass, obj CompetitionObjective, dictGen uint64, targetFrameBytes, maxFrameK int) CompetitionCacheKey {
+	effObj := resolveCompetitionObjective(intent, obj)
+	ov := intent.Override
+	return CompetitionCacheKey{
+		Goal:                intent.Goal,
+		Tier:                intent.Tier,
+		Stream:              stream,
+		Durability:          intent.Durability,
+		Objective:           effObj,
+		DictGeneration:      dictGen,
+		TargetFrameBytes:    targetFrameBytes,
+		MaxFrameK:           maxFrameK,
+		HasMode:             ov.HasMode,
+		Mode:                ov.Mode,
+		HasBlockCodec:       ov.HasBlockCodec,
+		BlockCodec:          ov.BlockCodec,
+		HasAutoPolicy:       ov.HasAutoPolicy,
+		AutoPolicy:          ov.AutoPolicy,
+		AllowOuterLeafZSTD:  ov.AllowOuterLeafZSTD,
+		DisableGenerational: ov.DisableGenerational,
+		DisableLeafHotMinLZ: ov.DisableLeafHotMinLZ,
+		HotValueLogMinLZ:    ov.HotValueLogMinLZ,
+	}
+}
+
+const competitionCacheSlots = 8
+
+type competitionCacheEntry struct {
+	valid bool
+	key   CompetitionCacheKey
+	res   CompetitionResult
+}
+
+// CompetitionCache is a bounded, caller-owned, zero-allocation cache for
+// repeated competition decisions under identical intent/stream/dict/geometry.
+// Not safe for concurrent use without external synchronization.
+type CompetitionCache struct {
+	slots [competitionCacheSlots]competitionCacheEntry
+	next  int
+}
+
+// Lookup returns the cached result for key with zero heap allocations.
+func (c *CompetitionCache) Lookup(key CompetitionCacheKey) (CompetitionResult, bool) {
+	if c == nil {
+		return CompetitionResult{}, false
+	}
+	for i := range c.slots {
+		if c.slots[i].valid && c.slots[i].key == key {
+			return c.slots[i].res, true
+		}
+	}
+	return CompetitionResult{}, false
+}
+
+// Store inserts or replaces key in the bounded ring cache with zero allocations.
+func (c *CompetitionCache) Store(key CompetitionCacheKey, res CompetitionResult) {
+	if c == nil {
+		return
+	}
+	for i := range c.slots {
+		if c.slots[i].valid && c.slots[i].key == key {
+			c.slots[i].res = res
+			return
+		}
+	}
+	c.slots[c.next] = competitionCacheEntry{valid: true, key: key, res: res}
+	c.next = (c.next + 1) % competitionCacheSlots
+}
+
+func resolveCompetitionObjective(intent Intent, obj CompetitionObjective) CompetitionObjective {
+	if obj != ObjectiveAuto {
+		return obj
+	}
+	switch intent.Tier {
+	case TierGen1WarmRewrite, TierGen1ColumnL1, TierColdCompact:
+		return ObjectiveNetBytesCold
+	}
+	if intent.Goal == GoalStorageDense || (intent.Goal == GoalAuto && intent.Override.HasAutoPolicy && intent.Override.AutoPolicy == AutoPolicySize) {
+		return ObjectiveNetBytesCold
+	}
+	if intent.Goal == GoalWriteSpeed || intent.Goal == GoalReadLatency ||
+		(intent.Goal == GoalAuto && intent.Override.HasAutoPolicy && intent.Override.AutoPolicy == AutoPolicyThroughput) {
+		return ObjectiveThroughputHot
+	}
+	return ObjectiveBalanced
+}
+
+// isDictWireCodecLegal reports whether codec supports dictionary compression on
+// disk in internal/valuelog. Only legacy ZSTD (0/BlockCodecZSTD) and LZ4 (2) are legal.
+func isDictWireCodecLegal(codec valuelog.BlockCodec) bool {
+	return codec == valuelog.BlockCodecNone ||
+		codec == valuelog.BlockCodecZSTD ||
+		codec == valuelog.BlockCodecLZ4
+}
+
+// IsCandidateLegalForStream filters candidate identity against stream class,
+// explicit intent, dictionary legality, and alignment before scoring.
+func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID, rawBytes int64, dictAvailable bool) CandidateExclusionReason {
+	if id.IsRaw() {
+		return CandidateExcludeNone
+	}
+	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		return CandidateExcludePolicyDisallows
+	}
+	if id.IsDict {
+		if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
+			return CandidateExcludePolicyDisallows
+		}
+		if !isDictWireCodecLegal(id.Codec) {
+			return CandidateExcludeDictCodecIllegal
+		}
+		if stream == StreamWAL || stream == StreamColumn {
+			return CandidateExcludeStreamIllegal
+		}
+		if !AllowsDict(intent) {
+			return CandidateExcludePolicyDisallows
+		}
+		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD {
+			return CandidateExcludePolicyDisallows
+		}
+		if !dictAvailable {
+			return CandidateExcludeDictUnavailable
+		}
+		return CandidateExcludeNone
+	}
+
+	// Non-dictionary concrete block codecs.
+	switch id.Codec {
+	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4, valuelog.BlockCodecMinLZ:
+	default:
+		return CandidateExcludeUnsupported
+	}
+	if id.Codec == valuelog.BlockCodecZSTDByteSplit4 && (rawBytes < 4 || rawBytes&3 != 0) {
+		return CandidateExcludeAlignment
+	}
+	switch stream {
+	case StreamWAL:
+		if id.Codec != valuelog.BlockCodecMinLZ && id.Codec != valuelog.BlockCodecZSTD {
+			return CandidateExcludeStreamIllegal
+		}
+		if id.Codec == valuelog.BlockCodecZSTD && intent.Durability != DurabilityStrictFsync {
+			return CandidateExcludePolicyDisallows
+		}
+	case StreamColumn:
+		if id.Codec != valuelog.BlockCodecMinLZ && id.Codec != valuelog.BlockCodecZSTD && id.Codec != valuelog.BlockCodecZSTDByteSplit4 {
+			return CandidateExcludeStreamIllegal
+		}
+	case StreamLeafVLog:
+		if isGen0Tier(intent.Tier) {
+			fastLeaf := hotLeafFastCodec(intent.Override)
+			if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+				if id.Codec != fastLeaf {
+					return CandidateExcludePolicyDisallows
+				}
+			} else if id.Codec != fastLeaf && !IsZSTDCodec(id.Codec) {
+				return CandidateExcludePolicyDisallows
+			}
+		}
+	}
+
+	// Explicit goal restrictions.
+	switch intent.Goal {
+	case GoalReadLatency:
+		if IsZSTDCodec(id.Codec) {
+			return CandidateExcludePolicyDisallows
+		}
+	case GoalWriteSpeed:
+		if IsZSTDCodec(id.Codec) {
+			settledAllowed := intent.Tier == TierColdCompact ||
+				((intent.Tier == TierGen1WarmRewrite || intent.Tier == TierGen1ColumnL1) && !intent.Override.DisableGenerational)
+			leafHotAllowed := stream == StreamLeafVLog && isGen0Tier(intent.Tier) && intent.Override.AllowOuterLeafZSTD
+			if !settledAllowed && !leafHotAllowed {
+				return CandidateExcludePolicyDisallows
+			}
+		}
+	}
+	// Explicit ModeBlock + concrete BlockCodec pin (when GoalAuto).
+	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock && intent.Override.HasBlockCodec {
+		pinned := intent.Override.BlockCodec
+		if intent.Tier == TierGen0HotLeaf && !intent.Override.AllowOuterLeafZSTD && IsZSTDCodec(pinned) {
+			pinned = hotLeafFastCodec(intent.Override)
+		}
+		if intent.Tier == TierGen0HotValue &&
+			intent.Override.HotValueLogMinLZ &&
+			!intent.Override.DisableGenerational &&
+			IsZSTDCodec(pinned) {
+			if id.Codec != valuelog.BlockCodecMinLZ {
+				return CandidateExcludePolicyDisallows
+			}
+			return CandidateExcludeNone
+		}
+		if IsZSTDCodec(pinned) {
+			if !IsZSTDCodec(id.Codec) {
+				return CandidateExcludePolicyDisallows
+			}
+		} else if id.Codec != pinned {
+			return CandidateExcludePolicyDisallows
+		}
+	}
+	return CandidateExcludeNone
+}
+
+func validateCandidateObservation(intent Intent, stream StreamClass, obs CandidateObservation, lim CompetitionLimits) CandidateExclusionReason {
+	if obs.EncoderUnsupported || obs.ReaderUnsupported {
+		return CandidateExcludeUnsupported
+	}
+	if obs.ProbeFailed {
+		return CandidateExcludeProbeFailed
+	}
+	if obs.SampleCount == 0 || obs.RawBytes <= 0 || obs.HeaderBytes < 0 || obs.StoredPayloadBytes < 0 || obs.AmortizedDictBytes < 0 ||
+		obs.EncodeNs < 0 || obs.TrainProbeNs < 0 || obs.DecodeNs < 0 {
+		return CandidateExcludeIncomparable
+	}
+	if math.IsNaN(obs.ReadAmpFactor) || math.IsInf(obs.ReadAmpFactor, 0) {
+		return CandidateExcludeIncomparable
+	}
+	if reason := IsCandidateLegalForStream(intent, stream, obs.ID, obs.RawBytes, obs.DictAvailable); reason != CandidateExcludeNone {
+		return reason
+	}
+	if !obs.ID.IsRaw() {
+		readAmp := obs.ReadAmpFactor
+		if readAmp <= 0 {
+			readAmp = 1.0
+		}
+		if readAmp > lim.MaxReadAmpFactor {
+			return CandidateExcludeReadAmpCeiling
+		}
+		if lim.MaxDecodeNsPerByte > 0 && obs.DecodeNs > 0 {
+			if float64(obs.DecodeNs)/float64(obs.RawBytes) > lim.MaxDecodeNsPerByte {
+				return CandidateExcludeDecodeCeiling
+			}
+		}
+	}
+	return CandidateExcludeNone
+}
+
+// CompeteCandidates runs bounded, deterministic, zero-allocation candidate
+// competition over an immutable sample set.
+//
+// Invariants:
+//   - Real EncodeErr failures are returned immediately and never swallowed.
+//   - Speculative ProbeFailed candidates are excluded cleanly.
+//   - Every candidate is filtered by intent, tier, stream, encoder/reader
+//     support, alignment, dict legality/availability, and feasibility ceilings
+//     before scoring.
+//   - Cold objectives minimize NetStoredBytes (header + stored payload +
+//     amortized dict storage); hot objectives maximize throughput-weighted score.
+//   - An incumbent within hysteresis is retained; exact ties break by OrderRank.
+//   - When no valid compressed probe exists, returns incumbent (if feasible) or
+//     raw with a bounded skip_reason.
+func effectiveIntentLabel(stream StreamClass, obj CompetitionObjective) string {
+	switch stream {
+	case StreamValueVLog:
+		switch obj {
+		case ObjectiveThroughputHot:
+			return "value_vlog:throughput_hot"
+		case ObjectiveNetBytesCold:
+			return "value_vlog:net_bytes_cold"
+		case ObjectiveBalanced:
+			return "value_vlog:balanced"
+		default:
+			return "value_vlog:auto"
+		}
+	case StreamLeafVLog:
+		switch obj {
+		case ObjectiveThroughputHot:
+			return "leaf_vlog:throughput_hot"
+		case ObjectiveNetBytesCold:
+			return "leaf_vlog:net_bytes_cold"
+		case ObjectiveBalanced:
+			return "leaf_vlog:balanced"
+		default:
+			return "leaf_vlog:auto"
+		}
+	case StreamWAL:
+		switch obj {
+		case ObjectiveThroughputHot:
+			return "wal:throughput_hot"
+		case ObjectiveNetBytesCold:
+			return "wal:net_bytes_cold"
+		case ObjectiveBalanced:
+			return "wal:balanced"
+		default:
+			return "wal:auto"
+		}
+	case StreamColumn:
+		switch obj {
+		case ObjectiveThroughputHot:
+			return "column:throughput_hot"
+		case ObjectiveNetBytesCold:
+			return "column:net_bytes_cold"
+		case ObjectiveBalanced:
+			return "column:balanced"
+		default:
+			return "column:auto"
+		}
+	default:
+		return "unknown:auto"
+	}
+}
+
+func CompeteCandidates(
+	intent Intent,
+	stream StreamClass,
+	obj CompetitionObjective,
+	lim CompetitionLimits,
+	incompressibleStreak int,
+	cands []CandidateObservation,
+) (CompetitionResult, error) {
+	effObj := resolveCompetitionObjective(intent, obj)
+	effLim := normalizeCompetitionLimits(intent, effObj, lim)
+	holdBytes, probeBytes := Gen0IncompressibleHoldCadence(intent)
+
+	requestedIntent := intent.Goal.String()
+	effectiveIntent := effectiveIntentLabel(stream, effObj)
+	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+		return CompetitionResult{
+			Winner:      CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex: -1,
+			Objective:   effObj,
+			NetRatio:    1.0,
+			SkipReason:  "policy_disabled",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "policy_disabled",
+				HoldoffActive:   false,
+			},
+		}, nil
+	}
+
+	// Surface real encode errors immediately before any scoring or bypass.
+	for i := range cands {
+		if cands[i].EncodeErr != nil {
+			return CompetitionResult{}, cands[i].EncodeErr
+		}
+	}
+
+	// Fast-bypass on sustained incompressible streak.
+	if incompressibleStreak >= Gen0IncompressibleBypassStreak {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			BypassToOff:   true,
+			HoldoffActive: true,
+			HoldBytes:     holdBytes,
+			ProbeBytes:    probeBytes,
+			SkipReason:    "incompressible_holdoff",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "incompressible_holdoff",
+				HoldoffActive:   true,
+			},
+		}, nil
+	}
+
+	// Pass 1: filter eligibility and find baseline throughput + incumbent.
+	var (
+		eligibleCount  int
+		excludedCount  int
+		incumbentIdx   = -1
+		incumbentNet   int64
+		incumbentRatio = 1.0
+		fastestTP      float64
+		maxCompSamples uint64
+		compEligible   int
+		bestCompRatio  = math.Inf(1)
+	)
+	for i := range cands {
+		obs := cands[i]
+		reason := validateCandidateObservation(intent, stream, obs, effLim)
+		if reason != CandidateExcludeNone {
+			excludedCount++
+			continue
+		}
+		eligibleCount++
+		net := obs.NetStoredBytes()
+		ratio := float64(net) / float64(obs.RawBytes)
+		if !obs.ID.IsRaw() {
+			compEligible++
+			if obs.SampleCount > maxCompSamples {
+				maxCompSamples = obs.SampleCount
+			}
+			if ratio < bestCompRatio {
+				bestCompRatio = ratio
+			}
+		}
+		// Exclude non-beneficial non-raw candidates from both incumbent selection
+		// and throughput normalization so an unusable expanding probe cannot skew
+		// relative throughput scores for remaining candidates.
+		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+			continue
+		}
+		if obs.IsIncumbent && incumbentIdx < 0 {
+			incumbentIdx = i
+			incumbentNet = net
+			incumbentRatio = ratio
+		}
+		if cpu := obs.TotalCPUNs(); cpu > 0 {
+			tp := float64(obs.RawBytes) / float64(cpu)
+			if tp > fastestTP {
+				fastestTP = tp
+			}
+		}
+	}
+
+	// No valid probes at all: fall back safely to raw with explicit reason.
+	if eligibleCount == 0 {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			EligibleCount: 0,
+			ExcludedCount: excludedCount,
+			SkipReason:    "no_valid_probe",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "no_valid_probe",
+			},
+		}, nil
+	}
+
+	// Sustained incompressible stream detection across feasible compressed candidates.
+	if compEligible > 0 && maxCompSamples >= Gen0IncompressibleBypassStreak && bestCompRatio >= effLim.IncompressibleBypassRatio {
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			BypassToOff:   true,
+			HoldoffActive: true,
+			HoldBytes:     holdBytes,
+			ProbeBytes:    probeBytes,
+			EligibleCount: eligibleCount,
+			ExcludedCount: excludedCount,
+			SkipReason:    "incompressible",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "incompressible",
+				HoldoffActive:   true,
+			},
+		}, nil
+	}
+
+	if fastestTP <= 0 {
+		fastestTP = 1.0
+	}
+	scoreOf := func(obs CandidateObservation) (score float64, net int64, ratio float64) {
+		net = obs.NetStoredBytes()
+		ratio = float64(net) / float64(obs.RawBytes)
+		if effObj == ObjectiveNetBytesCold {
+			if ratio <= 0 {
+				ratio = gen0MinCandidateRatio
+			}
+			return 1.0 / ratio, net, ratio
+		}
+		tp := fastestTP
+		if cpu := obs.TotalCPUNs(); cpu > 0 {
+			tp = float64(obs.RawBytes) / float64(cpu)
+		}
+		relTP := tp / fastestTP
+		wT, wS := 0.65, 0.35
+		if effObj == ObjectiveThroughputHot {
+			wT, wS = 0.85, 0.15
+		} else {
+			wT, wS = gen0ScoreWeights(intent)
+		}
+		normRatio := normalizeGen0Ratio(ratio)
+		return wT*relTP + wS*(1.0/normRatio), net, ratio
+	}
+
+	// Pass 2: select best feasible candidate (excluding incompressible non-raw candidates).
+	var (
+		bestIdx   = -1
+		bestScore = -1.0
+		bestNet   int64
+		bestRatio = 1.0
+		incScore  = -1.0
+	)
+	for i := range cands {
+		obs := cands[i]
+		if validateCandidateObservation(intent, stream, obs, effLim) != CandidateExcludeNone {
+			continue
+		}
+		s, net, ratio := scoreOf(obs)
+		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+			if i == incumbentIdx {
+				incumbentIdx = -1
+			}
+			continue
+		}
+		if i == incumbentIdx {
+			incScore = s
+		}
+		better := false
+		if bestIdx < 0 {
+			better = true
+		} else if effObj == ObjectiveNetBytesCold {
+			if net < bestNet {
+				better = true
+			} else if net == bestNet && obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
+				better = true
+			}
+		} else {
+			if s > bestScore+promotionRatioEpsilon {
+				better = true
+			} else if math.Abs(s-bestScore) <= promotionRatioEpsilon && obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
+				better = true
+			}
+		}
+		if better {
+			bestIdx = i
+			bestScore = s
+			bestNet = net
+			bestRatio = ratio
+		}
+	}
+
+	// If no compressed candidate beat raw, return feasible incumbent or raw.
+	if bestIdx < 0 {
+		if incumbentIdx >= 0 {
+			win := cands[incumbentIdx]
+			return CompetitionResult{
+				Winner:         win.ID,
+				WinnerIndex:    incumbentIdx,
+				Objective:      effObj,
+				NetStoredBytes: incumbentNet,
+				NetRatio:       incumbentRatio,
+				Score:          incScore,
+				KeptIncumbent:  true,
+				EligibleCount:  eligibleCount,
+				ExcludedCount:  excludedCount,
+				SkipReason:     "incumbent_retained",
+				Counters: BoundedDecisionCounters{
+					RequestedIntent: requestedIntent,
+					EffectiveIntent: effectiveIntent,
+					WinnerCodec:     win.ID.Name(),
+					SkipReason:      "incumbent_retained",
+				},
+			}, nil
+		}
+		return CompetitionResult{
+			Winner:        CandidateID{Codec: valuelog.BlockCodecNone},
+			WinnerIndex:   -1,
+			Objective:     effObj,
+			NetRatio:      1.0,
+			EligibleCount: eligibleCount,
+			ExcludedCount: excludedCount,
+			SkipReason:    "no_beneficial_candidate",
+			Counters: BoundedDecisionCounters{
+				RequestedIntent: requestedIntent,
+				EffectiveIntent: effectiveIntent,
+				WinnerCodec:     "raw",
+				SkipReason:      "no_beneficial_candidate",
+			},
+		}, nil
+	}
+
+	// Preserve feasible incumbent within hysteresis margin.
+	keptIncumbent := false
+	skipReason := "none"
+	if incumbentIdx >= 0 && incumbentIdx != bestIdx {
+		keep := false
+		if effObj == ObjectiveNetBytesCold {
+			if incumbentNet <= bestNet || float64(incumbentNet-bestNet) <= float64(incumbentNet)*effLim.HysteresisMargin+promotionRatioEpsilon {
+				keep = true
+			}
+		} else if incScore >= bestScore*(1.0-effLim.HysteresisMargin)-promotionRatioEpsilon {
+			keep = true
+		}
+		if keep {
+			bestIdx = incumbentIdx
+			bestNet = incumbentNet
+			bestRatio = incumbentRatio
+			bestScore = incScore
+			keptIncumbent = true
+			skipReason = "within_hysteresis"
+		}
+	}
+
+	winner := cands[bestIdx].ID
+	return CompetitionResult{
+		Winner:         winner,
+		WinnerIndex:    bestIdx,
+		Objective:      effObj,
+		NetStoredBytes: bestNet,
+		NetRatio:       bestRatio,
+		Score:          bestScore,
+		KeptIncumbent:  keptIncumbent,
+		EligibleCount:  eligibleCount,
+		ExcludedCount:  excludedCount,
+		SkipReason:     skipReason,
+		Counters: BoundedDecisionCounters{
+			RequestedIntent: requestedIntent,
+			EffectiveIntent: effectiveIntent,
+			WinnerCodec:     winner.Name(),
+			SkipReason:      skipReason,
+		},
+	}, nil
+}

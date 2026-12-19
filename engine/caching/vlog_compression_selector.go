@@ -202,14 +202,16 @@ func normalizeVlogAutoPolicy(v uint8) vlogAutoPolicy {
 }
 
 func normalizeVlogBlockCodec(v uint8) valuelog.BlockCodec {
-	switch v {
-	case 0:
+	resolved, err := backenddb.ResolveValueLogBlockCodec(backenddb.ValueLogBlockCodec(v), backenddb.ValueLogBlockSnappy)
+	if err != nil {
 		return valuelog.BlockCodecSnappy
-	case 1:
+	}
+	switch resolved {
+	case backenddb.ValueLogBlockLZ4:
 		return valuelog.BlockCodecLZ4
-	case 2:
+	case backenddb.ValueLogBlockZSTD:
 		return valuelog.BlockCodecZSTD
-	case 3:
+	case backenddb.ValueLogBlockMinLZ:
 		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy

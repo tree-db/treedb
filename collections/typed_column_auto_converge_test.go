@@ -212,7 +212,9 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 
 	var mu sync.Mutex
 	var recordedWorkers []int
-	const quiesce = 120 * time.Millisecond
+	// Keep writes active throughout the bounded waits, even on a slow
+	// filesystem. Advance the write age explicitly for the idle phase.
+	const quiesce = time.Hour
 
 	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
 		L0CompactThresholdParts:  3,
@@ -265,15 +267,27 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 
 	// Phase 1: insert >= L0CompactThresholdParts (3) batches; InsertBatch marks
 	// writes active automatically so compaction uses ActiveWriteWindowWorkers (1).
+	// Seed an active but distinguishable timestamp so even a poll that
+	// overlaps the first insert cannot observe a false idle interval.
+	seed := tWrite.Add(-quiesce / 2).UnixNano()
+	ctrl.lastWriteUnixNano.Store(seed)
 	for b := 0; b < 3; b++ {
 		ids, docs := tieredCompactMakeBatch(b*25+1, 25)
 		if _, err := col.InsertBatch(ids, docs); err != nil {
 			t.Fatalf("phase1 InsertBatch(%d): %v", b, err)
 		}
 	}
+	if ctrl.lastWriteUnixNano.Load() <= seed {
+		t.Fatal("phase1 InsertBatch did not notify the controller")
+	}
 	ctrl.Trigger()
 	ac3WaitUntil(t, 10*time.Second, "active-write compaction cycle", func() bool {
-		return ctrl.Stats().CompactionsPerformed >= 1
+		if ctrl.Stats().CompactionsPerformed < 1 {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return len(recordedWorkers) > 0
 	})
 
 	mu.Lock()
@@ -291,6 +305,10 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 	if _, err := col.InsertBatch(ids4, docs4); err != nil {
 		t.Fatalf("phase2 InsertBatch(3): %v", err)
 	}
+	// Cross the exact idle boundary without sleeping. Let the real worker
+	// select its window size and invoke OnCycleComplete outside mu.
+	ctrl.lastWriteUnixNano.Store(time.Now().Add(-quiesce).UnixNano())
+	ctrl.Trigger()
 	ac3WaitUntil(t, 10*time.Second, "idle ramp-up compaction cycle", func() bool {
 		mu.Lock()
 		defer mu.Unlock()

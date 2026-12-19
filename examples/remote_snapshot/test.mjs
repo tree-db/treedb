@@ -64,6 +64,11 @@ const serve = async (req, res) => {
       res.setHeader("Content-Type", "application/javascript");
     if (req.headers.range) {
       requests++;
+      if (fault === "stale") {
+        fault = "";
+        res.writeHead(412).end();
+        return;
+      }
       if (fault === "miss") {
         fault = "";
         res.setHeader("Cache-Control", "public,max-age=31536000,immutable");
@@ -143,7 +148,7 @@ try {
     assert.equal(result?.error, undefined);
     assert.equal(result.wire, bytes + metadata);
     assert.equal(result.size, 4096);
-    if (mode) assert.equal(result.persistent, false);
+    if (mode && mode !== "refresh") assert.equal(result.persistent, false);
     assert.equal(result.bytes, bytes);
     assert(bytes <= 262144);
     return result;
@@ -157,6 +162,9 @@ try {
   if (process.argv.includes("--faults")) {
     fault = "miss";
     await run("retry");
+    assert.equal(requests, 3);
+    fault = "stale";
+    await run("fresh", "refresh");
     assert.equal(requests, 3);
     await run("fallback", "unavailable");
     assert.equal(requests, 2);

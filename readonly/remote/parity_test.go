@@ -17,6 +17,7 @@ import (
 
 	"treedb.dev"
 	"treedb.dev/objstore"
+	"treedb.dev/readonly"
 	"treedb.dev/readonly/remote"
 )
 
@@ -77,7 +78,7 @@ func TestTwoBlock(t *testing.T) {
 		name  string
 		calls int64
 		bad   bool
-	}{{"cold", 2, false}, {"warm", 0, false}, {"miss", 3, false}, {"ignored", 1, true}, {"stall", 1, true}} {
+	}{{"cold", 2, false}, {"warm", 0, false}, {"miss", 3, false}, {"stale", 3, false}, {"ignored", 1, true}, {"stall", 1, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls, metadata atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +99,11 @@ func TestTwoBlock(t *testing.T) {
 					return
 				}
 				switch tc.name {
+				case "stale":
+					if n == 1 {
+						w.WriteHeader(412)
+						return
+					}
 				case "miss":
 					if n == 1 {
 						w.Header().Set("Cache-Control", "public,max-age=31536000,immutable")
@@ -136,12 +142,21 @@ func TestTwoBlock(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			start := time.Now()
-			h, err := remote.Open(ctx, remote.Options{ManifestURL: server.URL + "/manifest.json", CacheDir: dir, RAMBytes: 4 << 20})
+			h, err := remote.OpenSession(ctx, remote.Options{ManifestURL: server.URL + "/manifest.json", CacheDir: dir, RAMBytes: 4 << 20})
 			var got []byte
 			var stats remote.Stats
 			if err == nil {
-				got, err = h.DB.Get([]byte("key"))
-				stats = h.Stats()
+				if tc.name == "stale" {
+					err = h.Read(ctx, func(db *readonly.DB) error { var e error; got, e = db.Get([]byte("key")); return e })
+				} else {
+					pin, e := h.Pin()
+					if e != nil {
+						t.Fatal(e)
+					}
+					got, err = pin.DB.Get([]byte("key"))
+					pin.Release()
+				}
+				stats = h.Stats().Stats
 				if e := h.Close(); e != nil {
 					t.Fatal(e)
 				}

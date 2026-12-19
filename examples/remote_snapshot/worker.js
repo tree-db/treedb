@@ -14,6 +14,7 @@ onmessage = async ({ data }) => {
       });
     mount = await installRemoteCache(data.store, 16 << 20);
     globalThis.locationURL = data.url;
+    globalThis.refresh = data.mode === "refresh";
     globalThis.stall = data.mode === "stall";
     globalThis.report = (value) => {
       result = { ...value, persistent: mount.persistent ?? true };

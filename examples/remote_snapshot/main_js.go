@@ -12,6 +12,7 @@ import (
 	"syscall/js"
 	"time"
 
+	"treedb.dev/readonly"
 	"treedb.dev/readonly/remote"
 )
 
@@ -28,12 +29,27 @@ func main() {
 		return
 	}
 	var wire atomic.Int64
-	h, err := remote.Open(ctx, remote.Options{Transport: remote.FetchTransport{OnBytes: func(n int) { wire.Add(int64(n)) }}, ManifestURL: js.Global().Get("locationURL").String(), CacheDir: "/cache", RAMBytes: 4 << 20})
+	h, err := remote.OpenSession(ctx, remote.Options{Transport: remote.FetchTransport{OnBytes: func(n int) { wire.Add(int64(n)) }}, ManifestURL: js.Global().Get("locationURL").String(), CacheDir: "/cache", RAMBytes: 4 << 20})
 	if err != nil {
 		report.Invoke(map[string]any{"error": err.Error()})
 		return
 	}
-	v, err := h.DB.Get([]byte("key"))
+	var v []byte
+	if js.Global().Get("refresh").Truthy() {
+		err = h.Read(ctx, func(db *readonly.DB) error {
+			var e error
+			v, e = db.Get([]byte("key"))
+			return e
+		})
+	} else {
+		// Pin tests the transport's attempt budget without session replay.
+		var pin *remote.Snapshot
+		pin, err = h.Pin()
+		if err == nil {
+			v, err = pin.DB.Get([]byte("key"))
+			pin.Release()
+		}
+	}
 	stats := h.Stats()
 	closeErr := h.Close()
 	if err != nil || closeErr != nil || !bytes.Equal(v, bytes.Repeat([]byte("a"), 4096)) {

@@ -18,7 +18,7 @@ func TestNativeBSONJournalReceiptGenuineHistoryExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	testNativeOrdinaryInsertHistoryExpiry(t,
+	testNativeOrdinaryInsertHistoryExpiry(t, openNativeJournalReceiptTestOwner,
 		&CollectionMeta{Name: "target", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}, id, document,
 		func(target *Collection) ([][]byte, CollectionInsertStats, error) {
 			ids, completion, err := target.InsertBatchValidatedBSONWithJournalReceipt([][]byte{id}, [][]byte{document})

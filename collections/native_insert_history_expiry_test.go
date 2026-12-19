@@ -25,7 +25,7 @@ func TestNativeOrdinaryInsertHistoryExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	testNativeOrdinaryInsertHistoryExpiry(t,
+	testNativeOrdinaryInsertHistoryExpiry(t, treedb.Open,
 		&CollectionMeta{Name: "target", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}, id, document,
 		func(target *Collection) ([][]byte, CollectionInsertStats, error) {
 			ids, err := target.InsertBatchValidatedBSON([][]byte{id}, [][]byte{document})
@@ -35,13 +35,13 @@ func TestNativeOrdinaryInsertHistoryExpiry(t *testing.T) {
 
 // Keep genuine eviction, acceptance, held reads, checkpoint, checked original
 // Close and fresh reopen identical for the BSON and trusted projection routes.
-func testNativeOrdinaryInsertHistoryExpiry(t *testing.T, meta *CollectionMeta, id, document []byte,
+func testNativeOrdinaryInsertHistoryExpiry(t *testing.T, openOwner func(treedb.Options) (*treedb.DB, error), meta *CollectionMeta, id, document []byte,
 	insert func(*Collection) ([][]byte, CollectionInsertStats, error), verifyTyped func(*Collection, bool),
 ) CollectionInsertStats {
 	t.Helper()
 	dir := t.TempDir()
 	opts := nativeTypedGroupOptions(dir)
-	owner, err := treedb.Open(opts)
+	owner, err := openOwner(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func testNativeOrdinaryInsertHistoryExpiry(t *testing.T, meta *CollectionMeta, i
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := treedb.Open(opts)
+	reopened, err := openOwner(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

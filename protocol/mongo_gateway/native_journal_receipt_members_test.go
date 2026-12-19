@@ -42,7 +42,7 @@ func TestStandaloneNativeJournalReceiptCoalescerMembership(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		for _, split := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/split=%t", profile, split), func(t *testing.T) {
-				s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
+				s, err := openStandaloneJournalReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -141,7 +141,7 @@ func TestStandaloneNativeJournalReceiptCoalescerMembership(t *testing.T) {
 func TestStandaloneNativeJournalReceiptFallbackAndFailure(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
+			s, err := openStandaloneJournalReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -379,7 +379,7 @@ func TestStandaloneNativeJournalDefaultHeldReceiptQueuesSuccessor(t *testing.T) 
 func TestStandaloneNativeJournalPartialInsertPreservesItemErrorOnFenceFailure(t *testing.T) {
 	for _, ordered := range []bool{true, false} {
 		t.Run(fmt.Sprintf("ordered=%t", ordered), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALRelaxed,
+			s, err := openStandaloneJournalReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALRelaxed,
 				DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)

@@ -61,6 +61,36 @@ func peerSlidingTestWaitUntil(start time.Time, offset time.Duration) {
 	}
 }
 
+// The timed peer fixtures use the real database and group timer inside a
+// synctest bubble. Wait settles the current work without spending any of
+// the next producer's virtual arrival window on scheduling or I/O.
+func requirePeerTestPendingCount(t *testing.T, group *publicCommandWALGroupCommit, want int) {
+	t.Helper()
+	synctest.Wait()
+	group.mu.Lock()
+	got := group.pendingCount
+	group.mu.Unlock()
+	if got != want {
+		t.Fatalf("pendingCount=%d, want %d", got, want)
+	}
+}
+
+func requirePeerTestLeaderWaiting(t *testing.T, group *publicCommandWALGroupCommit) {
+	t.Helper()
+	synctest.Wait()
+	if !group.leaderWaitingPeer.Load() {
+		t.Fatal("leader is not waiting for peers")
+	}
+}
+
+func requirePeerTestLeaderWoke(t *testing.T, group *publicCommandWALGroupCommit) {
+	t.Helper()
+	synctest.Wait()
+	if group.leaderWaitingPeer.Load() {
+		t.Fatal("leader still waiting for peers before any further clock advance")
+	}
+}
+
 func TestPublicCommandWALGroupCommitPeerWakeOnDurableIntentsDrain(t *testing.T) {
 	dir := t.TempDir()
 	opts := OptionsFor(ProfileCommandWALDurable, dir)
@@ -213,6 +243,10 @@ func TestPublicCommandWALGroupCommitSoloDurableImmediateNoPeerDelay(t *testing.T
 }
 
 func TestPublicCommandWALGroupCommitSlidingPeerCoalescingMultiWave(t *testing.T) {
+	synctest.Test(t, testSlidingPeerCoalescingMultiWave)
+}
+
+func testSlidingPeerCoalescingMultiWave(t *testing.T) {
 	db := peerSlidingTestOpenCOWDB(t)
 	defer func() { _ = db.Close() }()
 
@@ -244,7 +278,7 @@ func TestPublicCommandWALGroupCommitSlidingPeerCoalescingMultiWave(t *testing.T)
 	go func() {
 		errCh[0] <- db.SetSync([]byte("wave-1"), []byte("v1"))
 	}()
-	peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
+	requirePeerTestLeaderWaiting(t, group)
 	waitStart := time.Now()
 
 	// Wave 2 arrives inside the initial 80ms quiet window, sliding the quiet
@@ -253,12 +287,13 @@ func TestPublicCommandWALGroupCommitSlidingPeerCoalescingMultiWave(t *testing.T)
 	go func() {
 		errCh[1] <- db.SetSync([]byte("wave-2"), []byte("v2"))
 	}()
-	peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
+	requirePeerTestPendingCount(t, group, 2)
 	releaseOneAnnounced()
 
 	// Advance strictly past the initial 80ms peerDelay (still well before the
 	// ~115ms slid quiet target) and verify the leader is still waiting.
 	peerSlidingTestWaitUntil(waitStart, 95*time.Millisecond)
+	synctest.Wait()
 	if syncs := group.syncs.Load(); syncs != 0 {
 		t.Fatalf("leader synced early before sliding window expired: syncs=%d", syncs)
 	}
@@ -271,9 +306,9 @@ func TestPublicCommandWALGroupCommitSlidingPeerCoalescingMultiWave(t *testing.T)
 	go func() {
 		errCh[2] <- db.SetSync([]byte("wave-3"), []byte("v3"))
 	}()
-	peerSlidingTestWaitPendingCount(t, group, 3, 2*time.Second)
-	drainAt := time.Now()
+	requirePeerTestPendingCount(t, group, 3)
 	releaseOneAnnounced()
+	requirePeerTestLeaderWoke(t, group)
 
 	for i, ch := range errCh {
 		select {
@@ -284,9 +319,6 @@ func TestPublicCommandWALGroupCommitSlidingPeerCoalescingMultiWave(t *testing.T)
 		case <-time.After(2 * time.Second):
 			t.Fatalf("producer %d timed out", i+1)
 		}
-	}
-	if wakeElapsed := time.Since(drainAt); wakeElapsed >= 120*time.Millisecond {
-		t.Fatalf("leader took %v after durableIntents drained to 0, expected immediate wake", wakeElapsed)
 	}
 
 	if got := group.groups.Load(); got != 1 {
@@ -1000,213 +1032,11 @@ func TestPublicCommandWALGroupCommitBulkPeerSmallStaysOnSmallWindow(t *testing.T
 
 func TestPublicCommandWALGroupCommitBulkPeerCoalescingAndImmediateDrain(t *testing.T) {
 	t.Run("StaggeredArrivalsAndIntentDrain", func(t *testing.T) {
-		db := peerSlidingTestOpenCOWDB(t)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		group.peerDelay = 25 * time.Millisecond
-		group.peerMaxDelay = 50 * time.Millisecond
-		group.bulkPeerMinBytes = 512
-		group.bulkPeerDelay = 100 * time.Millisecond
-		group.bulkPeerMaxDelay = 280 * time.Millisecond
-		group.mu.Unlock()
-
-		announced := 2
-		group.durableIntents.Add(int64(announced))
-		releaseOneAnnounced := func() {
-			if announced > 0 {
-				announced--
-				group.releaseDurableIntent()
-			}
-		}
-		defer func() {
-			for announced > 0 {
-				releaseOneAnnounced()
-			}
-		}()
-
-		errCh := []chan error{
-			make(chan error, 1),
-			make(chan error, 1),
-			make(chan error, 1),
-		}
-
-		// Producer 0 registers 8 ops (8*64 = 512B >= bulkPeerMinBytes).
-		go func() {
-			errCh[0] <- peerBulkTestWriteBatch(db, "bulk-w0", 8, true)
-		}()
-		peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
-		waitStart := time.Now()
-
-		// Advance past the 50ms small peerMaxDelay (still below 100ms bulkPeerDelay)
-		// and prove the leader is still waiting on the bulk window.
-		peerSlidingTestWaitUntil(waitStart, 65*time.Millisecond)
-		if syncs := group.syncs.Load(); syncs != 0 {
-			t.Fatalf("leader synced at small window instead of bulk window: syncs=%d", syncs)
-		}
-		if !group.leaderWaitingPeer.Load() {
-			t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay for bulk commit")
-		}
-
-		// Wave 2 arrives at ~65ms, sliding the bulk quiet target to ~165ms.
-		go func() {
-			errCh[1] <- peerBulkTestWriteBatch(db, "bulk-w1", 8, true)
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
-		releaseOneAnnounced()
-
-		// Advance strictly past initial 100ms bulkPeerDelay (still below ~165ms
-		// slid quiet target) and verify the sliding bulk extension holds.
-		peerSlidingTestWaitUntil(waitStart, 125*time.Millisecond)
-		if syncs := group.syncs.Load(); syncs != 0 {
-			t.Fatalf("leader synced early before slid bulk quiet target: syncs=%d", syncs)
-		}
-		if !group.leaderWaitingPeer.Load() {
-			t.Fatal("expected leaderWaitingPeer=true during sliding bulk extension")
-		}
-
-		// Wave 3 arrives and draining durableIntents to 0 must wake immediately.
-		go func() {
-			errCh[2] <- peerBulkTestWriteBatch(db, "bulk-w2", 8, true)
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 3, 2*time.Second)
-		drainAt := time.Now()
-		releaseOneAnnounced()
-		peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
-		wakeElapsed := time.Since(drainAt)
-
-		for i, ch := range errCh {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("bulk producer %d failed: %v", i, err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("bulk producer %d timed out", i)
-			}
-		}
-		if wakeElapsed >= 120*time.Millisecond {
-			t.Fatalf("leader took %v to exit peer wait after durableIntents drained to 0, expected immediate wake", wakeElapsed)
-		}
-
-		if got := group.groups.Load(); got != 1 {
-			t.Fatalf("groups=%d, want 1", got)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.participants.Load(); got != 3 {
-			t.Fatalf("participants=%d, want 3", got)
-		}
-		if got := group.commits.Load(); got != 3 {
-			t.Fatalf("commits=%d, want 3", got)
-		}
-		if got := group.triggerTimeout.Load(); got != 0 {
-			t.Fatalf("triggerTimeout=%d, want 0 when woken by durableIntents drain", got)
-		}
-		if got := group.durableIntents.Load(); got != 0 {
-			t.Fatalf("durableIntents=%d, want 0", got)
-		}
-		if group.leaderWaitingPeer.Load() {
-			t.Fatal("leaderWaitingPeer remained true after bulk commit")
-		}
-
-		for w := 0; w < 3; w++ {
-			key := []byte(fmt.Sprintf("bulk-w%d-0000", w))
-			want := []byte(fmt.Sprintf("val-bulk-w%d-0000", w))
-			got, err := db.Get(key)
-			if err != nil {
-				t.Fatalf("Get(%q): %v", key, err)
-			}
-			if !bytes.Equal(got, want) {
-				t.Fatalf("Get(%q)=%q, want %q", key, got, want)
-			}
-		}
+		synctest.Test(t, testBulkPeerStaggeredArrivalsAndIntentDrain)
 	})
 
 	t.Run("BulkMaxCap", func(t *testing.T) {
-		db := peerSlidingTestOpenCOWDB(t)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		group.peerDelay = 25 * time.Millisecond
-		group.peerMaxDelay = 50 * time.Millisecond
-		group.bulkPeerMinBytes = 512
-		group.bulkPeerDelay = 90 * time.Millisecond
-		group.bulkPeerMaxDelay = 190 * time.Millisecond
-		group.mu.Unlock()
-
-		heldIntent := true
-		group.durableIntents.Add(1)
-		releaseHeld := func() {
-			if heldIntent {
-				heldIntent = false
-				group.releaseDurableIntent()
-			}
-		}
-		defer releaseHeld()
-
-		const totalWriters = 4
-		errCh := make([]chan error, totalWriters)
-		for i := range errCh {
-			errCh[i] = make(chan error, 1)
-		}
-
-		go func() {
-			errCh[0] <- peerBulkTestWriteBatch(db, "bulk-cap-0", 8, true)
-		}()
-		peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
-		waitStart := time.Now()
-
-		arrivalOffsets := []time.Duration{
-			45 * time.Millisecond,
-			100 * time.Millisecond,
-			145 * time.Millisecond,
-		}
-		for idx, offset := range arrivalOffsets {
-			peerSlidingTestWaitUntil(waitStart, offset)
-			writerIdx := idx + 1
-			go func(i int) {
-				errCh[i] <- peerBulkTestWriteBatch(db, fmt.Sprintf("bulk-cap-%d", i), 8, true)
-			}(writerIdx)
-			peerSlidingTestWaitPendingCount(t, group, writerIdx+1, 2*time.Second)
-		}
-
-		peerBulkTestWaitLeaderWaitingPeerCleared(t, group, 2*time.Second)
-		waitElapsed := time.Since(waitStart)
-
-		for i, ch := range errCh {
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("bulk cap writer %d failed: %v", i, err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("bulk cap writer %d timed out", i)
-			}
-		}
-		releaseHeld()
-
-		if waitElapsed < 165*time.Millisecond {
-			t.Fatalf("bulk capped group exited peer wait in %v, expected wait up to ~190ms bulkPeerMaxDelay", waitElapsed)
-		}
-		if waitElapsed >= 350*time.Millisecond {
-			t.Fatalf("bulk capped group waited %v, expected clean cap near 190ms", waitElapsed)
-		}
-		if got := group.groups.Load(); got != 1 {
-			t.Fatalf("groups=%d, want 1", got)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.participants.Load(); got != totalWriters {
-			t.Fatalf("participants=%d, want %d", got, totalWriters)
-		}
-		if got := group.triggerTimeout.Load(); got != 1 {
-			t.Fatalf("triggerTimeout=%d, want 1", got)
-		}
+		synctest.Test(t, testBulkPeerMaxCap)
 	})
 
 	t.Run("SoloBulkDurableImmediate", func(t *testing.T) {
@@ -1237,6 +1067,210 @@ func TestPublicCommandWALGroupCommitBulkPeerCoalescingAndImmediateDrain(t *testi
 			t.Fatalf("triggerTimeout=%d, want 0", got)
 		}
 	})
+}
+
+func testBulkPeerStaggeredArrivalsAndIntentDrain(t *testing.T) {
+	db := peerSlidingTestOpenCOWDB(t)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	group.peerDelay = 25 * time.Millisecond
+	group.peerMaxDelay = 50 * time.Millisecond
+	group.bulkPeerMinBytes = 512
+	group.bulkPeerDelay = 100 * time.Millisecond
+	group.bulkPeerMaxDelay = 280 * time.Millisecond
+	group.mu.Unlock()
+
+	announced := 2
+	group.durableIntents.Add(int64(announced))
+	releaseOneAnnounced := func() {
+		if announced > 0 {
+			announced--
+			group.releaseDurableIntent()
+		}
+	}
+	defer func() {
+		for announced > 0 {
+			releaseOneAnnounced()
+		}
+	}()
+
+	errCh := []chan error{
+		make(chan error, 1),
+		make(chan error, 1),
+		make(chan error, 1),
+	}
+
+	// Producer 0 registers 8 ops (8*64 = 512B >= bulkPeerMinBytes).
+	go func() {
+		errCh[0] <- peerBulkTestWriteBatch(db, "bulk-w0", 8, true)
+	}()
+	requirePeerTestLeaderWaiting(t, group)
+	waitStart := time.Now()
+
+	// Advance past the 50ms small peerMaxDelay (still below 100ms bulkPeerDelay)
+	// and prove the leader is still waiting on the bulk window.
+	peerSlidingTestWaitUntil(waitStart, 65*time.Millisecond)
+	synctest.Wait()
+	if syncs := group.syncs.Load(); syncs != 0 {
+		t.Fatalf("leader synced at small window instead of bulk window: syncs=%d", syncs)
+	}
+	if !group.leaderWaitingPeer.Load() {
+		t.Fatal("expected leaderWaitingPeer=true past small peerMaxDelay for bulk commit")
+	}
+
+	// Wave 2 arrives at ~65ms, sliding the bulk quiet target to ~165ms.
+	go func() {
+		errCh[1] <- peerBulkTestWriteBatch(db, "bulk-w1", 8, true)
+	}()
+	requirePeerTestPendingCount(t, group, 2)
+	releaseOneAnnounced()
+
+	// Advance strictly past initial 100ms bulkPeerDelay (still below ~165ms
+	// slid quiet target) and verify the sliding bulk extension holds.
+	peerSlidingTestWaitUntil(waitStart, 125*time.Millisecond)
+	synctest.Wait()
+	if syncs := group.syncs.Load(); syncs != 0 {
+		t.Fatalf("leader synced early before slid bulk quiet target: syncs=%d", syncs)
+	}
+	if !group.leaderWaitingPeer.Load() {
+		t.Fatal("expected leaderWaitingPeer=true during sliding bulk extension")
+	}
+
+	// Wave 3 arrives and draining durableIntents to 0 must wake immediately.
+	go func() {
+		errCh[2] <- peerBulkTestWriteBatch(db, "bulk-w2", 8, true)
+	}()
+	requirePeerTestPendingCount(t, group, 3)
+	releaseOneAnnounced()
+	requirePeerTestLeaderWoke(t, group)
+	for i, ch := range errCh {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("bulk producer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("bulk producer %d timed out", i)
+		}
+	}
+
+	if got := group.groups.Load(); got != 1 {
+		t.Fatalf("groups=%d, want 1", got)
+	}
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d, want 1", got)
+	}
+	if got := group.participants.Load(); got != 3 {
+		t.Fatalf("participants=%d, want 3", got)
+	}
+	if got := group.commits.Load(); got != 3 {
+		t.Fatalf("commits=%d, want 3", got)
+	}
+	if got := group.triggerTimeout.Load(); got != 0 {
+		t.Fatalf("triggerTimeout=%d, want 0 when woken by durableIntents drain", got)
+	}
+	if got := group.durableIntents.Load(); got != 0 {
+		t.Fatalf("durableIntents=%d, want 0", got)
+	}
+	if group.leaderWaitingPeer.Load() {
+		t.Fatal("leaderWaitingPeer remained true after bulk commit")
+	}
+
+	for w := 0; w < 3; w++ {
+		key := []byte(fmt.Sprintf("bulk-w%d-0000", w))
+		want := []byte(fmt.Sprintf("val-bulk-w%d-0000", w))
+		got, err := db.Get(key)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", key, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q)=%q, want %q", key, got, want)
+		}
+	}
+}
+
+func testBulkPeerMaxCap(t *testing.T) {
+	db := peerSlidingTestOpenCOWDB(t)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	group.peerDelay = 25 * time.Millisecond
+	group.peerMaxDelay = 50 * time.Millisecond
+	group.bulkPeerMinBytes = 512
+	group.bulkPeerDelay = 90 * time.Millisecond
+	group.bulkPeerMaxDelay = 190 * time.Millisecond
+	group.mu.Unlock()
+
+	heldIntent := true
+	group.durableIntents.Add(1)
+	releaseHeld := func() {
+		if heldIntent {
+			heldIntent = false
+			group.releaseDurableIntent()
+		}
+	}
+	defer releaseHeld()
+
+	const totalWriters = 4
+	errCh := make([]chan error, totalWriters)
+	for i := range errCh {
+		errCh[i] = make(chan error, 1)
+	}
+
+	go func() {
+		errCh[0] <- peerBulkTestWriteBatch(db, "bulk-cap-0", 8, true)
+	}()
+	requirePeerTestLeaderWaiting(t, group)
+	waitStart := time.Now()
+
+	arrivalOffsets := []time.Duration{
+		45 * time.Millisecond,
+		100 * time.Millisecond,
+		145 * time.Millisecond,
+	}
+	for idx, offset := range arrivalOffsets {
+		peerSlidingTestWaitUntil(waitStart, offset)
+		writerIdx := idx + 1
+		go func(i int) {
+			errCh[i] <- peerBulkTestWriteBatch(db, fmt.Sprintf("bulk-cap-%d", i), 8, true)
+		}(writerIdx)
+		requirePeerTestPendingCount(t, group, writerIdx+1)
+	}
+
+	// The last join slides the quiet deadline beyond the 190ms cap.
+	// The leader must still be waiting just before the cap and wake at it.
+	peerSlidingTestWaitUntil(waitStart, 190*time.Millisecond-time.Nanosecond)
+	requirePeerTestLeaderWaiting(t, group)
+	time.Sleep(time.Nanosecond)
+	requirePeerTestLeaderWoke(t, group)
+
+	for i, ch := range errCh {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("bulk cap writer %d failed: %v", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("bulk cap writer %d timed out", i)
+		}
+	}
+	releaseHeld()
+
+	if got := group.groups.Load(); got != 1 {
+		t.Fatalf("groups=%d, want 1", got)
+	}
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d, want 1", got)
+	}
+	if got := group.participants.Load(); got != totalWriters {
+		t.Fatalf("participants=%d, want %d", got, totalWriters)
+	}
+	if got := group.triggerTimeout.Load(); got != 1 {
+		t.Fatalf("triggerTimeout=%d, want 1", got)
+	}
 }
 
 func TestPublicCommandWALGroupCommitBulkPeerMidWaitCrossingCapAnchored(t *testing.T) {
@@ -1813,6 +1847,10 @@ func testBulkPeerAdaptiveSlowCohort(t *testing.T) {
 }
 
 func TestPublicCommandWALGroupCommitBulkQueuedBehindLeaderGraceRecoalesces(t *testing.T) {
+	synctest.Test(t, testBulkQueuedBehindLeaderGraceRecoalesces)
+}
+
+func testBulkQueuedBehindLeaderGraceRecoalesces(t *testing.T) {
 	db := peerSlidingTestOpenCOWDB(t)
 	defer func() { _ = db.Close() }()
 
@@ -1835,7 +1873,7 @@ func TestPublicCommandWALGroupCommitBulkQueuedBehindLeaderGraceRecoalesces(t *te
 	go func() {
 		errCh0 <- peerBulkTestWriteBatch(db, "queued-0", 8, true)
 	}()
-	peerSlidingTestWaitPendingCount(t, group, 1, 2*time.Second)
+	requirePeerTestPendingCount(t, group, 1)
 
 	group.mu.Lock()
 	if !group.pendingQueuedBehindLeader {
@@ -1848,15 +1886,16 @@ func TestPublicCommandWALGroupCommitBulkQueuedBehindLeaderGraceRecoalesces(t *te
 	group.cond.Broadcast()
 	group.mu.Unlock()
 
-	peerSlidingTestWaitLeaderWaitingPeer(t, group, 2*time.Second)
+	requirePeerTestLeaderWaiting(t, group)
 	// Returning peer arrives immediately during the grace window.
 	group.durableIntents.Add(1)
 	errCh1 := make(chan error, 1)
 	go func() {
 		errCh1 <- peerBulkTestWriteBatch(db, "queued-1", 8, true)
 	}()
-	peerSlidingTestWaitPendingCount(t, group, 2, 2*time.Second)
+	requirePeerTestPendingCount(t, group, 2)
 	group.releaseDurableIntent()
+	requirePeerTestLeaderWoke(t, group)
 
 	for name, ch := range map[string]chan error{"queued-0": errCh0, "queued-1": errCh1} {
 		select {
@@ -1961,60 +2000,61 @@ func TestPublicCommandWALGroupCommitPointWrites4To8KiBNoBulkLeakAndZeroQueuedGra
 	})
 
 	t.Run("MidSized8KiBQueuedBehindLeaderIncursZeroQueuedGrace", func(t *testing.T) {
-		db := peerSlidingTestOpenCOWDB(t)
-		defer func() { _ = db.Close() }()
-
-		group := &db.commandWALGroupCommit
-		group.mu.Lock()
-		// Make queuedGrace conspicuously large so any leak onto ordinary 8 KiB
-		// writes fails loudly; default bulkPeerMinBytes remains 64 KiB.
-		group.bulkQueuedGraceDelay = 300 * time.Millisecond
-		group.bulkPeerDelay = 500 * time.Millisecond
-		group.bulkPeerMaxDelay = time.Second
-		group.leaderActive = true
-		group.mu.Unlock()
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- peerBulkTestWriteBatch(db, "pt8k-queued", 128, true)
-		}()
-		peerSlidingTestWaitPendingCount(t, group, 1, 2*time.Second)
-
-		group.mu.Lock()
-		if !group.pendingQueuedBehindLeader {
-			group.mu.Unlock()
-			t.Fatal("expected pendingQueuedBehindLeader=true")
-		}
-		if group.pendingBulkCohort {
-			group.mu.Unlock()
-			t.Fatal("ordinary 8 KiB queued write unexpectedly set pendingBulkCohort=true")
-		}
-		group.pendingDeadline = time.Now().Add(-40 * time.Millisecond)
-		group.leaderActive = false
-		group.cond.Broadcast()
-		group.mu.Unlock()
-
-		releaseStart := time.Now()
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Fatalf("queued 8 KiB write failed: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("queued 8 KiB write timed out")
-		}
-		elapsed := time.Since(releaseStart)
-
-		if elapsed >= 150*time.Millisecond {
-			t.Fatalf("ordinary 8 KiB queued write waited %v, expected immediate sync with zero 300ms queuedGrace", elapsed)
-		}
-		if got := group.syncs.Load(); got != 1 {
-			t.Fatalf("syncs=%d, want 1", got)
-		}
-		if got := group.triggerTimeout.Load(); got != 1 {
-			t.Fatalf("triggerTimeout=%d, want 1 (expired pendingDeadline without queuedGrace)", got)
-		}
+		synctest.Test(t, testMidSizedQueuedWriteWithoutBulkGrace)
 	})
+}
+
+func testMidSizedQueuedWriteWithoutBulkGrace(t *testing.T) {
+	db := peerSlidingTestOpenCOWDB(t)
+	defer func() { _ = db.Close() }()
+
+	group := &db.commandWALGroupCommit
+	group.mu.Lock()
+	// Make queuedGrace conspicuously large so any leak onto ordinary 8 KiB
+	// writes fails loudly; default bulkPeerMinBytes remains 64 KiB.
+	group.bulkQueuedGraceDelay = 300 * time.Millisecond
+	group.bulkPeerDelay = 500 * time.Millisecond
+	group.bulkPeerMaxDelay = time.Second
+	group.leaderActive = true
+	group.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- peerBulkTestWriteBatch(db, "pt8k-queued", 128, true)
+	}()
+	requirePeerTestPendingCount(t, group, 1)
+
+	group.mu.Lock()
+	if !group.pendingQueuedBehindLeader {
+		group.mu.Unlock()
+		t.Fatal("expected pendingQueuedBehindLeader=true")
+	}
+	if group.pendingBulkCohort {
+		group.mu.Unlock()
+		t.Fatal("ordinary 8 KiB queued write unexpectedly set pendingBulkCohort=true")
+	}
+	group.pendingDeadline = time.Now().Add(-40 * time.Millisecond)
+	group.leaderActive = false
+	group.cond.Broadcast()
+	group.mu.Unlock()
+
+	// The expired ordinary epoch must have crossed the physical sync
+	// without advancing the virtual clock to any grace deadline.
+	synctest.Wait()
+	if got := group.syncs.Load(); got != 1 {
+		t.Fatalf("syncs=%d before clock advance, want 1 for an ordinary queued write", got)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("queued 8 KiB write failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued 8 KiB write timed out")
+	}
+	if got := group.triggerTimeout.Load(); got != 1 {
+		t.Fatalf("triggerTimeout=%d, want 1 (expired pendingDeadline without queuedGrace)", got)
+	}
 }
 
 // Keep the 30 ms peer window independent of how long the host takes to

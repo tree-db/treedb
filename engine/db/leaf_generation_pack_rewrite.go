@@ -2390,6 +2390,29 @@ func (c *leafRefRewriteCtx) applySystemRootCollectionRootReplacements(rootID uin
 	return newRoot, newRoot != rootID || len(retired) > 0, nil
 }
 
+// leafPackSingleSystemOuterLeaf recognizes when any collection descriptor
+// change must replace the system root's only outer leaf.
+func leafPackSingleSystemOuterLeaf(p *pager.Pager, rootID uint64) (page.LeafLogPtr, bool) {
+	if rootID == 0 {
+		return page.LeafLogPtr{}, false
+	}
+	data, err := p.Get(rootID)
+	if err != nil {
+		return page.LeafLogPtr{}, false
+	}
+	n := node.NewNodeView(data)
+	if n.Type() != page.PageTypeInternal || n.Count() != 1 {
+		return page.LeafLogPtr{}, false
+	}
+	var children []uint64
+	var leaf page.LeafLogPtr
+	err = n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
+		leaf = ptr
+		return nil
+	})
+	return leaf, err == nil && len(children) == 0 && leaf.FileID != 0
+}
+
 func captureLeafGenerationPackCopyBasis(snap *Snapshot, sourceIDs map[uint32]struct{}, singleSourceID uint32, hasSingleSourceID bool) leafGenerationPackCopyBasis {
 	basis := leafGenerationPackCopyBasis{sourceGenerations: make(map[uint64]leafGenerationPackSourceGeneration)}
 	if snap == nil || snap.state == nil {
@@ -3030,6 +3053,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			disableSystemLeafDict = true
 		}
 	}
+	deferredSystemLeaf := false
 	rewriteRootsForSnapshot := func(targetSnap *Snapshot, targetDescriptors []vacuumCollectionRootDescriptor) (
 		replacements []vacuumCollectionRootReplacement,
 		stagedColRoots map[uint64]uint64,
@@ -3065,6 +3089,19 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		outUserRoot, outUserChanged, rewriteErr = leafCtx.rewriteNode(targetSnap.state.RootPageID)
 		if rewriteErr != nil {
 			return nil, nil, 0, false, 0, false, fmt.Errorf("vlog-rewrite: rewrite user leaf root: %w", rewriteErr)
+		}
+		deferredSystemLeaf = false
+		if len(replacements) > 0 && leafCtx.maxCopiedBytes == 0 {
+			if ptr, ok := leafPackSingleSystemOuterLeaf(targetSnap.idx.pager, targetSnap.state.SystemRootPageID); ok {
+				// The descriptor updates are reapplied with real root IDs at
+				// publish. Let that single append also relocate this leaf.
+				deferredSystemLeaf = true
+				shouldRewrite, err := leafCtx.shouldRewriteLeafRef(ptr)
+				if err == nil && shouldRewrite {
+					err = leafCtx.noteSourceLeafMoved(ptr)
+				}
+				return replacements, stagedColRoots, outUserRoot, outUserChanged, targetSnap.state.SystemRootPageID, false, err
+			}
 		}
 		savedLeafDictID, savedLeafDict := writer.leafDictID, writer.leafDict
 		if disableSystemLeafDict && !leafCtx.fencedRebase {
@@ -3151,7 +3188,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			writer.leafDictID, writer.leafDict = savedLeafDictID, savedLeafDict
 		}
 	}
-	if len(collectionRootReplacements) > 0 {
+	if len(collectionRootReplacements) > 0 && !deferredSystemLeaf {
 		if sysChanged {
 			if err := writer.Flush(); err != nil {
 				restoreSystemLeafDict()
@@ -3177,7 +3214,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	restoreSystemLeafDict()
 	_ = newSysRoot
-	if !sysChanged && !userChanged {
+	if !sysChanged && !userChanged && !deferredSystemLeaf {
 		if runStats != nil {
 			runStats.ApplyStages.TreeRewriteTimeNanos += time.Since(copyStarted).Nanoseconds()
 			runStats.CopyTimeNanos = time.Since(copyStarted).Nanoseconds()
@@ -3587,9 +3624,13 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			alloc:      publishAlloc,
 		}
 		publishCtx.initSystemZipper(idx.zipper, db.valueLogManager, db.leafPageLog)
-		publishedSysRoot, _, err = publishCtx.applySystemRootCollectionRootReplacements(publishedSysRoot, publishCollectionReplacements)
+		var changed bool
+		publishedSysRoot, changed, err = publishCtx.applySystemRootCollectionRootReplacements(publishedSysRoot, publishCollectionReplacements)
 		if err != nil {
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: publish collection descriptors: %w", err))
+		}
+		if deferredSystemLeaf && !changed {
+			return cleanupAndUnlock(errors.New("vlog-rewrite: collection publication did not replace deferred system leaf"))
 		}
 		publishRetired = append(publishRetired, publishCtx.retired...)
 		// Expose the append frontier to exact resource capture without performing

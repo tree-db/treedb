@@ -16,7 +16,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -558,8 +561,36 @@ func resolveHeadSHA(repoRoot string) string {
 }
 
 func measureStorageDir(dir string) (diskMetrics, error) {
-	var m diskMetrics
+	const maxRetryDelay = 200 * time.Millisecond
 	cleanRoot := filepath.Clean(dir)
+	for delay := 25 * time.Millisecond; ; delay *= 2 {
+		metrics, err := measureStorageDirOnce(cleanRoot)
+		if delay > maxRetryDelay || !isRetirementSampleSharingViolation(cleanRoot, err) {
+			return metrics, err
+		}
+		// Windows directory enumeration can overlap the DELETE handle used
+		// to finish retirement. Retry the complete sample so every file
+		// still on disk is counted and a lasting conflict fails the sample.
+		time.Sleep(delay)
+	}
+}
+
+func isRetirementSampleSharingViolation(root string, err error) bool {
+	const windowsSharingViolation = syscall.Errno(32)
+	if runtime.GOOS != "windows" || !errors.Is(err, windowsSharingViolation) {
+		return false
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "open" {
+		return false
+	}
+	parent, name := filepath.Dir(pathErr.Path), filepath.Base(pathErr.Path)
+	return (parent == filepath.Join(root, "leaf_vlog") || parent == filepath.Join(root, "value_vlog")) &&
+		valuelog.IsStableDeleteQuarantineName(name)
+}
+
+func measureStorageDirOnce(cleanRoot string) (diskMetrics, error) {
+	var m diskMetrics
 	err := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrNotExist) {

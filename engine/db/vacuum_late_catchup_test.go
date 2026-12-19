@@ -68,6 +68,10 @@ func TestVacuumLateCatchupConcurrentResidualPreservesOrderAndReopens(t *testing.
 		for _, invalidate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("wal-off=%t/catalog-invalidate=%t", walOff, invalidate), func(t *testing.T) {
 				opts := Options{Dir: t.TempDir(), ChunkSize: 64 << 10, DisableBackgroundPrune: true}
+				// Make the source catalog occupy a later page than the compact
+				// rebuild. With freelist reuse both generations can legitimately
+				// assign page 5 to the root, hiding the relocation under test.
+				opts.PreferAppendAlloc = true
 				if walOff {
 					opts.ResolvedProfile = ProfileNoWALFast
 					opts.Durability = DurabilityWALOffRelaxed

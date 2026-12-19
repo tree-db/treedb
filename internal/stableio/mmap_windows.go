@@ -1,5 +1,4 @@
-// Package winmmap implements the Windows file mapping primitives used by TreeDB.
-package winmmap
+package stableio
 
 import (
 	"errors"
@@ -34,11 +33,11 @@ var allocationGranularity = func() int64 {
 	return int64(info.dwAllocationGranularity)
 }()
 
-// OffsetGranularity returns the alignment required for file view offsets.
-func OffsetGranularity() int64 { return allocationGranularity }
+// MmapOffsetGranularity returns the alignment required for file view offsets.
+func MmapOffsetGranularity() int64 { return allocationGranularity }
 
-// ReadOnly maps an aligned file range. The caller owns the view and must unmap it.
-func ReadOnly(fd uintptr, offset int64, length int) ([]byte, error) {
+// MapFileReadOnly maps an aligned file range. The caller owns the view and must unmap it.
+func MapFileReadOnly(fd uintptr, offset int64, length int) ([]byte, error) {
 	if length == 0 {
 		return nil, nil
 	}
@@ -54,7 +53,10 @@ func ReadOnly(fd uintptr, offset int64, length int) ([]byte, error) {
 	addr, err := windows.MapViewOfFile(h, windows.FILE_MAP_READ, uint32(offset>>32), uint32(offset), uintptr(length))
 	closeErr := windows.CloseHandle(h)
 	if err != nil {
-		return nil, errors.Join(err, closeErr)
+		if closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		return nil, err
 	}
 	if closeErr != nil {
 		return nil, errors.Join(closeErr, windows.UnmapViewOfFile(addr))
@@ -62,19 +64,19 @@ func ReadOnly(fd uintptr, offset int64, length int) ([]byte, error) {
 	if addr == 0 {
 		return nil, windows.ERROR_INVALID_ADDRESS
 	}
-	return Slice(addr, length), nil
+	return MappedFileViewBytes(addr, length), nil
 }
 
-// Unmap releases the original file view.
-func Unmap(b []byte) error {
+// UnmapFileView releases the original file view.
+func UnmapFileView(b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
 	return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(&b[0])))
 }
 
-// Slice describes the address range returned by MapViewOfFile.
-func Slice(addr uintptr, length int) []byte {
+// MappedFileViewBytes describes the address range returned by MapViewOfFile.
+func MappedFileViewBytes(addr uintptr, length int) []byte {
 	var dummy byte
 	// MapViewOfFile returns a uintptr that refers to memory outside the Go heap.
 	ptr := unsafe.Pointer(uintptr(unsafe.Pointer(&dummy)) + (addr - uintptr(unsafe.Pointer(&dummy))))

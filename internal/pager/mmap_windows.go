@@ -8,14 +8,14 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"treedb.dev/internal/winmmap"
+	"treedb.dev/internal/stableio"
 )
 
 func mmapFile(fd uintptr, offset int64, length int, _ bool) ([]byte, error) {
 	if length == 0 {
 		return nil, nil
 	}
-	if granularity := winmmap.OffsetGranularity(); granularity != 0 && offset%granularity != 0 {
+	if granularity := stableio.MmapOffsetGranularity(); granularity != 0 && offset%granularity != 0 {
 		return nil, windows.ERROR_MAPPED_ALIGNMENT
 	}
 	size := offset + int64(length)
@@ -32,18 +32,18 @@ func mmapFile(fd uintptr, offset int64, length int, _ bool) ([]byte, error) {
 	if addr == 0 {
 		return nil, windows.ERROR_INVALID_ADDRESS
 	}
-	return winmmap.Slice(addr, length), nil
+	return stableio.MappedFileViewBytes(addr, length), nil
 }
 
 func mmapFileReadOnly(fd uintptr, offset int64, length int, _ bool) ([]byte, error) {
-	return winmmap.ReadOnly(fd, offset, length)
+	return stableio.MapFileReadOnly(fd, offset, length)
 }
 
 func mmapAvailable() error {
 	return nil
 }
 
-func munmapFile(b []byte) error { return winmmap.Unmap(b) }
+func munmapFile(b []byte) error { return stableio.UnmapFileView(b) }
 
 func msyncFile(b []byte) error {
 	if len(b) == 0 {

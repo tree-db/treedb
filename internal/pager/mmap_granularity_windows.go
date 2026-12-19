@@ -6,11 +6,11 @@ package pager
 import (
 	"os"
 
-	"treedb.dev/internal/winmmap"
+	"treedb.dev/internal/stableio"
 )
 
 func mmapOffsetGranularity() int64 {
-	if granularity := winmmap.OffsetGranularity(); granularity > 0 {
+	if granularity := stableio.MmapOffsetGranularity(); granularity > 0 {
 		return granularity
 	}
 	return int64(os.Getpagesize())

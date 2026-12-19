@@ -7,14 +7,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/winmmap"
+	"treedb.dev/internal/stableio"
 )
 
 func TestQueryReadyWindowsMmapRange(t *testing.T) {
 	if !QueryReadyGenerationFileOpenSupported() {
 		t.Fatal("Windows must support query-ready mmap")
 	}
-	granularity := winmmap.OffsetGranularity()
+	granularity := stableio.MmapOffsetGranularity()
 	offset := 2*granularity - 3
 	const length = 19
 	data := make([]byte, 2*granularity+32)

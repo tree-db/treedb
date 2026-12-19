@@ -7,10 +7,10 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"treedb.dev/internal/winmmap"
+	"treedb.dev/internal/stableio"
 )
 
-func queryReadyBaseMmapSupported() bool { return winmmap.OffsetGranularity() > 0 }
+func queryReadyBaseMmapSupported() bool { return stableio.MmapOffsetGranularity() > 0 }
 
 func mmapQueryReadyBaseFileRange(file *os.File, offset int64, length int) (view, mapping []byte, err error) {
 	if length <= 0 {
@@ -19,7 +19,7 @@ func mmapQueryReadyBaseFileRange(file *os.File, offset int64, length int) (view,
 	if _, err := queryReadyGenerationFileRange(file, offset, int64(length)); err != nil {
 		return nil, nil, err
 	}
-	granularity := winmmap.OffsetGranularity()
+	granularity := stableio.MmapOffsetGranularity()
 	if granularity <= 0 {
 		return nil, nil, windows.ERROR_MAPPED_ALIGNMENT
 	}
@@ -28,7 +28,7 @@ func mmapQueryReadyBaseFileRange(file *os.File, offset int64, length int) (view,
 	if prefix > int64(math.MaxInt-length) {
 		return nil, nil, os.ErrInvalid
 	}
-	mapping, err = winmmap.ReadOnly(file.Fd(), aligned, int(prefix)+length)
+	mapping, err = stableio.MapFileReadOnly(file.Fd(), aligned, int(prefix)+length)
 	runtime.KeepAlive(file)
 	if err != nil {
 		return nil, nil, err
@@ -36,4 +36,4 @@ func mmapQueryReadyBaseFileRange(file *os.File, offset int64, length int) (view,
 	return mapping[prefix:], mapping, nil
 }
 
-func munmapQueryReadyBaseFile(data []byte) error { return winmmap.Unmap(data) }
+func munmapQueryReadyBaseFile(data []byte) error { return stableio.UnmapFileView(data) }

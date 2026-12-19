@@ -12,6 +12,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 )
@@ -501,7 +502,8 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(orderedIDs))*64+4096)
 		if walReserveBytes < maxOwnedBytes/2 {
 			semanticMaxOwned = maxOwnedBytes - walReserveBytes
-			walDurability := c.db.DurabilityMode()
+			walDB := c.db
+			walDurability := walDB.DurabilityMode()
 			walName := meta.Name
 			walDone = make(chan preparedWALResult, 1)
 			go func() {
@@ -510,7 +512,13 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 				var payload []byte
 				var encodeErr error
 				if walDurability == backenddb.DurabilityDurable {
-					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
+					var counters compresspolicy.BoundedDecisionCounters
+					payload, counters, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+						lease.buf[:0], walName, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+					)
+					if encodeErr == nil {
+						walDB.RecordCommandWALDecision(counters)
+					}
 				} else {
 					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 				}

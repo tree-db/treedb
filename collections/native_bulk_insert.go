@@ -16,6 +16,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
@@ -1363,13 +1364,16 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte) {
 							defer close(asyncWALDone)
 							buf := (*bufPtr)[:0]
-							enc, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+							enc, counters, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+								buf, name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+							)
 							if encErr != nil {
 								*bufPtr = buf[:0]
 								nativeBulkWALPayloadPool.Put(bufPtr)
 								asyncWALErr = encErr
 								return
 							}
+							m.db.RecordCommandWALDecision(counters)
 							if cap(enc) <= nativeBulkWALPayloadPoolMaxCap {
 								*bufPtr = enc
 								asyncWALPooled = bufPtr
@@ -2053,12 +2057,16 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 		} else {
 			bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
 			buf := (*bufPtr)[:0]
-			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+			var counters compresspolicy.BoundedDecisionCounters
+			payload, counters, err = commitlog.EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+				buf, name, docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+			)
 			if err != nil {
 				*bufPtr = buf[:0]
 				nativeBulkWALPayloadPool.Put(bufPtr)
 				return nil, err
 			}
+			m.db.RecordCommandWALDecision(counters)
 			if cap(payload) <= nativeBulkWALPayloadPoolMaxCap {
 				*bufPtr = payload
 				payloadPooled = bufPtr

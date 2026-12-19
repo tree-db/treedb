@@ -590,9 +590,14 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		t.Fatalf("above-max workspace=%d want 0", got)
 	}
 	const raw = uint64(64 << 10)
-	want := raw + uint64(s2.MaxEncodedLen(int(raw)))
+	want := raw + collectionBatchS2HeaderSize + uint64(s2.MaxEncodedLen(int(raw))) + collectionBatchS2HeaderSize + uint64(minlz.MaxEncodedLen(int(raw)))
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
 		t.Fatalf("eligible workspace=%d want %d", got, want)
+	}
+	const aboveMinLZ = uint64(minlz.MaxBlockSize + 1)
+	wantAbove := aboveMinLZ + collectionBatchS2HeaderSize + uint64(s2.MaxEncodedLen(int(aboveMinLZ)))
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, aboveMinLZ); got != wantAbove {
+		t.Fatalf("above-minlz workspace=%d want %d", got, wantAbove)
 	}
 }
 

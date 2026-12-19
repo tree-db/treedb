@@ -202,10 +202,29 @@ func TestAutoWALReplayCompetition_ZSTDWinsAndNoDoubleRawCopy(t *testing.T) {
 	// 2) Verify CommandWALDecisionStats accumulates bounded counts cleanly.
 	var stats CommandWALDecisionStats
 	stats.Record(counters)
-	stats.Record(compresspolicy.BoundedDecisionCounters{WinnerCodec: "minlz", SkipReason: "none"})
-	stats.Record(compresspolicy.BoundedDecisionCounters{WinnerCodec: "raw", SkipReason: "below_min_size"})
+	stats.Record(compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: "balanced",
+		EffectiveIntent: "wal:balanced",
+		WinnerCodec:     "minlz",
+		SkipReason:      "none",
+	})
+	stats.Record(compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: "write_speed",
+		EffectiveIntent: "wal:throughput_hot",
+		WinnerCodec:     "raw",
+		SkipReason:      "below_min_size",
+	})
+	stats.Record(compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: "off",
+		EffectiveIntent: "off",
+		WinnerCodec:     "raw",
+		SkipReason:      "goal_off",
+	})
 	snap := stats.Snapshot()
-	if snap.Total != 3 || snap.WinnerZSTD != 1 || snap.WinnerMinLZ != 1 || snap.WinnerRaw != 1 || snap.SkipBelowMinSize != 1 {
+	if snap.Total != 4 || snap.WinnerZSTD != 1 || snap.WinnerMinLZ != 1 || snap.WinnerRaw != 2 ||
+		snap.SkipBelowMinSize != 1 || snap.SkipGoalOff != 1 ||
+		snap.RequestedAuto != 1 || snap.RequestedBalanced != 1 || snap.RequestedWriteSpd != 1 || snap.RequestedOff != 1 ||
+		snap.EffectiveBalanced != 2 || snap.EffectiveHot != 1 || snap.EffectiveOff != 1 {
 		t.Fatalf("unexpected CommandWALDecisionStats snapshot: %+v", snap)
 	}
 

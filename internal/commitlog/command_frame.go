@@ -41,26 +41,52 @@ type CommandWALDecisionStats struct {
 	SkipNoBeneficial  atomic.Uint64
 	SkipIncompress    atomic.Uint64
 	SkipOther         atomic.Uint64
+	RequestedAuto     atomic.Uint64
+	RequestedBalanced atomic.Uint64
+	RequestedReadLat  atomic.Uint64
+	RequestedWriteSpd atomic.Uint64
+	RequestedDense    atomic.Uint64
+	RequestedOff      atomic.Uint64
+	RequestedOther    atomic.Uint64
+	EffectiveAuto     atomic.Uint64
+	EffectiveBalanced atomic.Uint64
+	EffectiveHot      atomic.Uint64
+	EffectiveCold     atomic.Uint64
+	EffectiveOff      atomic.Uint64
+	EffectiveOther    atomic.Uint64
 	LastWinnerRaw     atomic.Uint64
 	LastRequestedCode atomic.Int32
 }
 
 // CommandWALDecisionStatsSnapshot is an immutable copy of CommandWALDecisionStats.
 type CommandWALDecisionStatsSnapshot struct {
-	Total            uint64
-	WinnerRaw        uint64
-	WinnerMinLZ      uint64
-	WinnerS2         uint64
-	WinnerZSTD       uint64
-	WinnerBSONMinLZ  uint64
-	WinnerBSONZSTD   uint64
-	HoldoffActive    uint64
-	SkipBelowMinSize uint64
-	SkipAboveMaxSize uint64
-	SkipGoalOff      uint64
-	SkipNoBeneficial uint64
-	SkipIncompress   uint64
-	SkipOther        uint64
+	Total             uint64
+	WinnerRaw         uint64
+	WinnerMinLZ       uint64
+	WinnerS2          uint64
+	WinnerZSTD        uint64
+	WinnerBSONMinLZ   uint64
+	WinnerBSONZSTD    uint64
+	HoldoffActive     uint64
+	SkipBelowMinSize  uint64
+	SkipAboveMaxSize  uint64
+	SkipGoalOff       uint64
+	SkipNoBeneficial  uint64
+	SkipIncompress    uint64
+	SkipOther         uint64
+	RequestedAuto     uint64
+	RequestedBalanced uint64
+	RequestedReadLat  uint64
+	RequestedWriteSpd uint64
+	RequestedDense    uint64
+	RequestedOff      uint64
+	RequestedOther    uint64
+	EffectiveAuto     uint64
+	EffectiveBalanced uint64
+	EffectiveHot      uint64
+	EffectiveCold     uint64
+	EffectiveOff      uint64
+	EffectiveOther    uint64
 }
 
 // Record increments bounded atomic counters for one Command WAL decision.
@@ -69,6 +95,38 @@ func (s *CommandWALDecisionStats) Record(counters compresspolicy.BoundedDecision
 		return
 	}
 	s.Total.Add(1)
+	switch counters.RequestedIntent {
+	case "auto":
+		s.RequestedAuto.Add(1)
+	case "balanced":
+		s.RequestedBalanced.Add(1)
+	case "read_latency":
+		s.RequestedReadLat.Add(1)
+	case "write_speed":
+		s.RequestedWriteSpd.Add(1)
+	case "storage_dense":
+		s.RequestedDense.Add(1)
+	case "off":
+		s.RequestedOff.Add(1)
+	case "":
+	default:
+		s.RequestedOther.Add(1)
+	}
+	switch counters.EffectiveIntent {
+	case "wal:auto", "auto":
+		s.EffectiveAuto.Add(1)
+	case "wal:balanced", "balanced":
+		s.EffectiveBalanced.Add(1)
+	case "wal:throughput_hot", "write_speed", "read_latency":
+		s.EffectiveHot.Add(1)
+	case "wal:net_bytes_cold", "storage_dense":
+		s.EffectiveCold.Add(1)
+	case "off", "goal_off":
+		s.EffectiveOff.Add(1)
+	case "":
+	default:
+		s.EffectiveOther.Add(1)
+	}
 	switch counters.WinnerCodec {
 	case "raw":
 		s.WinnerRaw.Add(1)
@@ -109,20 +167,33 @@ func (s *CommandWALDecisionStats) Snapshot() CommandWALDecisionStatsSnapshot {
 		return CommandWALDecisionStatsSnapshot{}
 	}
 	return CommandWALDecisionStatsSnapshot{
-		Total:            s.Total.Load(),
-		WinnerRaw:        s.WinnerRaw.Load(),
-		WinnerMinLZ:      s.WinnerMinLZ.Load(),
-		WinnerS2:         s.WinnerS2.Load(),
-		WinnerZSTD:       s.WinnerZSTD.Load(),
-		WinnerBSONMinLZ:  s.WinnerBSONMinLZ.Load(),
-		WinnerBSONZSTD:   s.WinnerBSONZSTD.Load(),
-		HoldoffActive:    s.HoldoffActive.Load(),
-		SkipBelowMinSize: s.SkipBelowMinSize.Load(),
-		SkipAboveMaxSize: s.SkipAboveMaxSize.Load(),
-		SkipGoalOff:      s.SkipGoalOff.Load(),
-		SkipNoBeneficial: s.SkipNoBeneficial.Load(),
-		SkipIncompress:   s.SkipIncompress.Load(),
-		SkipOther:        s.SkipOther.Load(),
+		Total:             s.Total.Load(),
+		WinnerRaw:         s.WinnerRaw.Load(),
+		WinnerMinLZ:       s.WinnerMinLZ.Load(),
+		WinnerS2:          s.WinnerS2.Load(),
+		WinnerZSTD:        s.WinnerZSTD.Load(),
+		WinnerBSONMinLZ:   s.WinnerBSONMinLZ.Load(),
+		WinnerBSONZSTD:    s.WinnerBSONZSTD.Load(),
+		HoldoffActive:     s.HoldoffActive.Load(),
+		SkipBelowMinSize:  s.SkipBelowMinSize.Load(),
+		SkipAboveMaxSize:  s.SkipAboveMaxSize.Load(),
+		SkipGoalOff:       s.SkipGoalOff.Load(),
+		SkipNoBeneficial:  s.SkipNoBeneficial.Load(),
+		SkipIncompress:    s.SkipIncompress.Load(),
+		SkipOther:         s.SkipOther.Load(),
+		RequestedAuto:     s.RequestedAuto.Load(),
+		RequestedBalanced: s.RequestedBalanced.Load(),
+		RequestedReadLat:  s.RequestedReadLat.Load(),
+		RequestedWriteSpd: s.RequestedWriteSpd.Load(),
+		RequestedDense:    s.RequestedDense.Load(),
+		RequestedOff:      s.RequestedOff.Load(),
+		RequestedOther:    s.RequestedOther.Load(),
+		EffectiveAuto:     s.EffectiveAuto.Load(),
+		EffectiveBalanced: s.EffectiveBalanced.Load(),
+		EffectiveHot:      s.EffectiveHot.Load(),
+		EffectiveCold:     s.EffectiveCold.Load(),
+		EffectiveOff:      s.EffectiveOff.Load(),
+		EffectiveOther:    s.EffectiveOther.Load(),
 	}
 }
 
@@ -157,6 +228,7 @@ const (
 	RawKVBatchPayloadVersion              = rawKVBatchPayloadVersion
 	RawKVBatchPayloadVersionWithRevisions = rawKVBatchPayloadVersionWithRevisions
 	RawKVBatchHeaderSize                  = rawKVBatchHeaderSize
+	RawKVBatchCompressMaxBytes            = rawKVBatchCompressMaxBytes
 	RawKVOpHeaderSize                     = rawKVOpHeaderSize
 	RawKVOpRevisionHeaderSize             = rawKVOpRevisionHeaderSize
 	rawKVZeroOpHeaderSize                 = 4
@@ -3816,18 +3888,27 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 }
 
 // CollectionInsertBatchByIDCompressionWorkspaceBytes returns the peak transient
-// workspace bytes (raw scratch + compression output buffer) required by
-// EncodeCollectionInsertBatchByIDPayloadCompressed for a batch of docCount
-// documents with canonical version-1 payload size rawPayloadBytes.
+// workspace bytes (raw scratch + simultaneously retained candidate compression
+// buffers) required by EncodeCollectionInsertBatchByIDPayloadCompressed for a
+// batch of docCount documents with canonical version-1 payload size rawPayloadBytes.
 func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
 	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
 		return 0
 	}
-	maxComp := s2.MaxEncodedLen(int(rawPayloadBytes))
-	if maxComp <= 0 {
+	maxS2 := s2.MaxEncodedLen(int(rawPayloadBytes))
+	if maxS2 <= 0 {
 		return 0
 	}
-	return rawPayloadBytes + uint64(maxComp)
+	// ZSTD/S2 output buffer is bounded by collectionBatchS2HeaderSize + s2.MaxEncodedLen.
+	ws := rawPayloadBytes + collectionBatchS2HeaderSize + uint64(maxS2)
+	// When rawPayloadBytes <= minlz.MaxBlockSize, MinLZ-vs-ZSTD competition
+	// retains both candidate buffers simultaneously until the winner is copied out.
+	if rawPayloadBytes <= minlz.MaxBlockSize {
+		if maxMLZ := minlz.MaxEncodedLen(int(rawPayloadBytes)); maxMLZ > 0 {
+			ws += collectionBatchS2HeaderSize + uint64(maxMLZ)
+		}
+	}
+	return ws
 }
 
 const collectionBatchZstdWindowSize = 512 << 10

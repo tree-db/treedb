@@ -1339,9 +1339,10 @@ func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
 	for _, format := range formats {
 		for _, ap := range ackPolicies {
 			t.Run(string(format)+"_"+ap.name, func(t *testing.T) {
-				// Earlier format and policy cases must leave this case its own
-				// deadline, including on filesystems with slower fsync.
-				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				// Bound setup, each mutation and readback separately. Earlier
+				// durable fsyncs must not consume later requests' deadlines.
+				const requestTimeout = 20 * time.Second
+				ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
 				defer cancel()
 
 				_, srv, mgr, _ := serveCollectionPipeWithServerAndOptions(t, ServerOptions{
@@ -1403,7 +1404,9 @@ func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
 									{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldFloat64(float64(idx + 1))},
 								},
 							}
-							res, err := c.MutateDocument(ctx, ref, ids[idx], mut, collections.MutateOptions{})
+							opCtx, stop := context.WithTimeout(t.Context(), requestTimeout)
+							res, err := c.MutateDocument(opCtx, ref, ids[idx], mut, collections.MutateOptions{})
+							stop()
 							if err != nil {
 								errCh <- fmt.Errorf("worker %d op %d: %w", worker, j, err)
 								return
@@ -1426,7 +1429,9 @@ func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
 				if err != nil {
 					t.Fatalf("OpenCollection: %v", err)
 				}
-				gotDocs, present, err := clients[0].GetMany(ctx, collName, ids)
+				readCtx, stop := context.WithTimeout(t.Context(), requestTimeout)
+				defer stop()
+				gotDocs, present, err := clients[0].GetMany(readCtx, collName, ids)
 				if err != nil {
 					t.Fatalf("GetMany: %v", err)
 				}

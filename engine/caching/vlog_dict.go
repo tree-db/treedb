@@ -1640,6 +1640,16 @@ func (db *DB) admitTrainedValueLogDictProfile(class vlogDictClass, profile *comp
 		stream = compresspolicy.StreamLeafVLog
 	}
 	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	if intent.Goal == compresspolicy.GoalAuto &&
+		(intent.Override.Mode == compresspolicy.ModeDefault || intent.Override.Mode == compresspolicy.ModeAuto) {
+		// Holdout admission compares the trained dictionary against raw and the
+		// strongest non-dict block codec on the same holdout groups. Clear any
+		// default block-codec pin (e.g. LZ4 from ProfileNoWALFast) for this
+		// admission check so explicitAutoPin does not exclude both dict_zstd
+		// and a zstd holdout baseline and reject every trained dictionary.
+		intent.Override.HasBlockCodec = false
+		intent.Override.BlockCodec = valuelog.BlockCodecNone
+	}
 	adm := compresspolicy.AdmitDictionary(intent, compresspolicy.DictVerificationObservation{
 		RawBytes:         profile.HoldoutRawBytes,
 		BestNoDictBytes:  profile.HoldoutBestNoDictBytes,

@@ -322,3 +322,40 @@ func TestAutoDictionaryHoldout_BalancedPolicyNonzeroDecodeBothSides(t *testing.T
 		t.Fatal("expected balanced policy to admit dictionary once comparable nonzero baseline decode cost is supplied")
 	}
 }
+
+func TestAutoDictionaryHoldout_LZ4BlockCodecPinStillAdmitsTrainedDict(t *testing.T) {
+	// Mirrors ProfileNoWALFast + ValueLogCompressionAuto + ValueLogAutoSize +
+	// EnableValueLogDictCompression: BlockCodec defaults to LZ4, which must not
+	// exclude the trained dictionary candidate or zstd baseline during holdout
+	// admission.
+	db := &DB{
+		disableJournal:          true,
+		valueLogCompressionMode: uint8(vlogCompressionAuto),
+		valueLogAutoPolicy:      uint8(vlogAutoSize),
+		valueLogBlockCodec:      valuelog.BlockCodecLZ4,
+	}
+	winning := &compression.ActiveProfile{
+		DictHash:                  42,
+		DictBytes:                 4190,
+		Dict:                      make([]byte, 4190),
+		K:                         4,
+		PayloadRatio:              0.170,
+		TotalRatio:                0.256,
+		AvgSampleBytes:            245,
+		Samples:                   134,
+		EncodeNsEstimate:          100,
+		DecodeNsEstimate:          100,
+		HoldoutRawBytes:           32830,
+		HoldoutDictStoredBytes:    8404,
+		HoldoutBestNoDictBytes:    12500,
+		HoldoutBestNoDictCodec:    "zstd",
+		HoldoutBestNoDictEncodeNs: 13400,
+		HoldoutBestNoDictDecodeNs: 13400,
+		HoldoutAmortizedDictBytes: 1024,
+		HoldoutLegacyRatio:        0.256,
+		HoldoutNetMarginBytes:     3072,
+	}
+	if !db.admitTrainedValueLogDictProfile(vlogDictClassSingleValue, winning) {
+		t.Fatal("expected winning trained dictionary to be admitted when Auto mode has BlockCodecLZ4 default")
+	}
+}

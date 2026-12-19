@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
+	mrand "math/rand"
 	"strconv"
 	"testing"
 	"time"
@@ -42,23 +42,33 @@ func TestVlogGC_BackendOpenWithDictFrames_WiresDictLookup(t *testing.T) {
 		}
 	})
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
-
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats non-dict block codecs on the holdout
+	// gate (charging retained dictionary storage), matching buildDictCompressedDBForAudit.
+	vocab := make([][]byte, 128)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`"acct_field_%03d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+			i, i%16, i%24, i%8, i%5,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(42))
 	writeBatch := func(prefix string, n int) {
 		for i := 0; i < n; i++ {
 			key := []byte(fmt.Sprintf("%s%06d", prefix, i))
-			val := make([]byte, valueSize)
-			copy(val, base)
-			binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
-			if err := db.Set(key, val); err != nil {
+			var val bytes.Buffer
+			val.WriteByte('{')
+			val.Write(vocab[rng.Intn(len(vocab))])
+			val.Write(vocab[rng.Intn(len(vocab))])
+			fmt.Fprintf(&val, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+			if err := db.Set(key, val.Bytes()); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
 		}
 	}
 
 	// Phase 1: publish a dictionary.
-	writeBatch("a", 128) // ~2MiB
+	writeBatch("a", 4096)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase1): %v", err)
@@ -109,8 +119,9 @@ func TestVlogGC_BackendOpenWithDictFrames_WiresDictLookup(t *testing.T) {
 		t.Fatalf("timed out waiting for dict publish: stats=%#v", lastStats)
 	}
 
-	// Phase 2: write enough bytes for auto mode to probe dict frames.
-	writeBatch("b", 512) // ~8MiB
+	// Phase 2: write ~8MiB (matching the original 512x16KiB byte volume) so
+	// auto mode finishes initial block probes and emits dict frames.
+	writeBatch("b", 32768)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase2): %v", err)
@@ -120,20 +131,32 @@ func TestVlogGC_BackendOpenWithDictFrames_WiresDictLookup(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("Stats: nil")
 	}
-	rawDictFrames, ok := stats["treedb.cache.vlog_auto.frames.dict"]
-	if !ok {
+	rawDictFrames := stats["treedb.cache.vlog_auto.frames.dict"]
+	rawDictLZ4Frames := stats["treedb.cache.vlog_auto.frames.dict_lz4"]
+	if rawDictFrames == "" && rawDictLZ4Frames == "" {
 		_ = db.Close()
-		t.Fatalf("missing treedb.cache.vlog_auto.frames.dict stat: %#v", stats)
+		t.Fatalf("missing treedb.cache.vlog_auto.frames.dict* stats: %#v", stats)
 	}
-	dictFrames, err := strconv.ParseUint(rawDictFrames, 10, 64)
-	if err != nil {
-		_ = db.Close()
-		t.Fatalf("invalid treedb.cache.vlog_auto.frames.dict stat %q: %v (all stats: %#v)", rawDictFrames, err, stats)
+	var dictFrames, dictLZ4Frames uint64
+	if rawDictFrames != "" {
+		dictFrames, err = strconv.ParseUint(rawDictFrames, 10, 64)
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("invalid treedb.cache.vlog_auto.frames.dict stat %q: %v (all stats: %#v)", rawDictFrames, err, stats)
+		}
 	}
-	if dictFrames == 0 {
+	if rawDictLZ4Frames != "" {
+		dictLZ4Frames, err = strconv.ParseUint(rawDictLZ4Frames, 10, 64)
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("invalid treedb.cache.vlog_auto.frames.dict_lz4 stat %q: %v (all stats: %#v)", rawDictLZ4Frames, err, stats)
+		}
+	}
+	if dictFrames+dictLZ4Frames == 0 {
 		_ = db.Close()
-		t.Fatalf("expected at least one dict frame, got frames.dict=%q last_applied_dict_id=%q",
+		t.Fatalf("expected at least one dict frame, got frames.dict=%q frames.dict_lz4=%q last_applied_dict_id=%q",
 			rawDictFrames,
+			rawDictLZ4Frames,
 			stats["treedb.cache.vlog_dict.last_applied_dict_id"],
 		)
 	}

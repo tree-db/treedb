@@ -263,6 +263,34 @@ func TestCollectValueLogAudit_FrameScanIncludesModeAndLengthBreakdown(t *testing
 	dir := t.TempDir()
 	buildDictCompressedDBForAudit(t, dir)
 
+	// Append a few 16KiB records so the frame scan verifies both grouped_dict
+	// frames (from the shared-vocabulary corpus) and the 16KiB top-length breakdown.
+	reopenOpts := treedb.Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: treedb.ValueLogOptions{
+			PointerThreshold: 1,
+		},
+	}
+	db, err := treedb.Open(reopenOpts)
+	if err != nil {
+		t.Fatalf("Open(16KiB append): %v", err)
+	}
+	bigVal := bytes.Repeat([]byte("audit-16k-"), (16<<10)/len("audit-16k-")+1)[:16<<10]
+	for i := 0; i < 4; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("big16k-%02d", i)), bigVal); err != nil {
+			_ = db.Close()
+			t.Fatalf("Set(big16k-%02d): %v", i, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
+		t.Fatalf("Checkpoint(16KiB append): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(16KiB append): %v", err)
+	}
+
 	report, err := collectValueLogAudit(dir, true, treedbdb.ValueLogRewriteOnlineOptions{}, valueLogRIDAuditOptions{}, valueLogFrameScanAuditOptions{
 		Enabled:    true,
 		TopLengths: 8,

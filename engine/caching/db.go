@@ -9857,8 +9857,9 @@ type Options struct {
 	// 0=default(unset; normalized to auto by TreeDB Open), 1=off, 2=block,
 	// 3=dict, 4=auto.
 	ValueLogCompression uint8
-	// ValueLogBlockCodec selects block codec when block compression is enabled:
-	// 0=snappy, 1=lz4, 2=zstd, 3=minlz.
+	// ValueLogBlockCodec selects block codec when block compression is enabled,
+	// using backenddb.ValueLogBlockCodec values (0=auto/unset -> snappy fallback,
+	// 1=snappy, 2=lz4, 3=zstd, 4=minlz).
 	ValueLogBlockCodec uint8
 	// ValueLogAllowOuterLeafZSTD opts live outer-leaf (leaf_vlog) writes into
 	// ZSTD / Dict-ZSTD when ValueLogBlockCodec is ZSTD.

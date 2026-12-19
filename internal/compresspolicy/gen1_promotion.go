@@ -119,11 +119,12 @@ type PromotionDecision struct {
 // DictVerificationObservation carries bounded holdout measurements comparing a
 // candidate dictionary against both raw bytes and the best no-dict block codec.
 type DictVerificationObservation struct {
-	RawBytes        int64
-	BestNoDictBytes int64
-	DictBytes       int64
-	AvgRecordBytes  int
-	SampleCount     int
+	RawBytes         int64
+	BestNoDictBytes  int64
+	DictBytes        int64
+	DictStorageBytes int64 // amortized shared dictionary storage bytes charged to this cohort
+	AvgRecordBytes   int
+	SampleCount      int
 }
 
 // DictAdmissionDecision reports whether a trained or cached dictionary is
@@ -438,8 +439,9 @@ func AdmitDictionary(intent Intent, obs DictVerificationObservation) DictAdmissi
 			Reason: "avg_record_too_large",
 		}
 	}
-	savingsVsRaw := fractionalSavings(obs.RawBytes, obs.DictBytes)
-	if float64(obs.DictBytes) >= float64(obs.RawBytes)*adaptiveDictMaxRatio {
+	netDictBytes := satAddInt64(obs.DictBytes, obs.DictStorageBytes)
+	savingsVsRaw := fractionalSavings(obs.RawBytes, netDictBytes)
+	if float64(netDictBytes) >= float64(obs.RawBytes)*adaptiveDictMaxRatio {
 		return DictAdmissionDecision{
 			Admit:        false,
 			Reason:       "insufficient_raw_savings",
@@ -462,8 +464,8 @@ func AdmitDictionary(intent Intent, obs DictVerificationObservation) DictAdmissi
 	if minExtraSave <= 0 {
 		minExtraSave = zstdMinExtraSaveBalanced
 	}
-	savingsVsBest := fractionalSavings(obs.BestNoDictBytes, obs.DictBytes)
-	if !beatsByMargin(obs.BestNoDictBytes, obs.DictBytes, minExtraSave) {
+	savingsVsBest := fractionalSavings(obs.BestNoDictBytes, netDictBytes)
+	if !beatsByMargin(obs.BestNoDictBytes, netDictBytes, minExtraSave) {
 		return DictAdmissionDecision{
 			Admit:         false,
 			Reason:        "no_dict_codec_competitive",

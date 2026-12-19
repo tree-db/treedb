@@ -423,8 +423,27 @@ func defaultZSTDLevelForTier(tier LifecycleTier, goal CompressionGoal) ZSTDLevel
 	}
 }
 
-// Resolve compiles an Intent and optional StreamObservation into a concrete
-// compression Decision.
+// Resolve compiles Intent and StreamObservation into a single deterministic
+// Decision across value-log, outer-leaf, WAL, and column tiers.
+//
+// For multi-candidate empirical comparison over an immutable sample, use
+// CompeteCandidates (candidate_competition.go):
+//   - Filters candidates BEFORE scoring by explicit intent, tier, stream class
+//     (value_vlog/leaf_vlog/wal/column), encoder/reader support, alignment
+//     (ByteSplit4 requires rawBytes >= 4 && rawBytes%4 == 0), dictionary legality
+//     (only ZSTD and LZ4 support dicts; no MinLZ/Snappy/ByteSplit4 dicts),
+//     dictionary availability, and feasibility ceilings (MaxReadAmpFactor,
+//     MaxDecodeNsPerByte).
+//   - Excludes failed speculative probes (ProbeFailed) with reason; surfaces
+//     real EncodeErr immediately without swallowing.
+//   - Charges headers + stored payload + amortized dictionary storage bytes and
+//     encode + train/probe + decode CPU nanoseconds.
+//   - Minimizes net stored bytes cold, maximizes throughput-weighted score hot,
+//     retains a feasible incumbent within hysteresis, and breaks exact ties by
+//     stable OrderRank.
+//   - Emits bounded 5-key counters (requested_intent, effective_intent,
+//     winner_codec, skip_reason, holdoff_active) with zero per-key or per-dict
+//     cardinality.
 func Resolve(intent Intent, obs StreamObservation) Decision {
 	if intent.Goal == GoalOff {
 		return Decision{

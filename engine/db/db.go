@@ -1272,6 +1272,13 @@ type ValueLogGenerationConfig struct {
 	// background maintenance and CompactStorageFull / CompactStorageExhaustive
 	// upgrade hot MinLZ segments to BlockCodecZSTD.
 	HotBlockCodecMinLZ bool
+	// HotLeafBlockCodecMinLZ routes live hot outer-leaf leaf_vlog flushes
+	// through BlockCodecMinLZ (with LZ4 fallback when false) when
+	// ValueLog.AllowOuterLeafZSTD is false, while quiet background leaf-pack
+	// and CompactStorageFull upgrade sealed MinLZ leaf generations to ZSTD.
+	// Profile constructors set this explicitly; engine/caching does not read a
+	// hidden TREEDB_LEAF_VLOG_HOT_MINLZ default.
+	HotLeafBlockCodecMinLZ bool
 }
 
 // ValueLogDomainThreshold overrides inline-vs-pointer placement policy for keys

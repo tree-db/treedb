@@ -3,11 +3,15 @@
 
 package pager
 
-import "os"
+import (
+	"os"
+
+	"treedb.dev/internal/stableio"
+)
 
 func mmapOffsetGranularity() int64 {
-	if allocationGranularity > 0 {
-		return allocationGranularity
+	if granularity := stableio.MmapOffsetGranularity(); granularity > 0 {
+		return granularity
 	}
 	return int64(os.Getpagesize())
 }

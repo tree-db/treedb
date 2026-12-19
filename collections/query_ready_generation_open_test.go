@@ -177,12 +177,18 @@ func TestCollectionQueryReadyGenerationCacheRejectsStaleAndReplacesByColumnStore
 
 func TestCollectionQueryReadyGenerationCacheInvalidatesWhenFileSelectionChanges(t *testing.T) {
 	collection := &Collection{}
+	defer func() {
+		if err := collection.closeCollectionQueryReadyGenerationCache(); err != nil {
+			t.Errorf("close collection cache: %v", err)
+		}
+	}()
 	identity := queryReadyCollectionTestIdentity()
 	firstFiles := queryReadyCollectionValidFiles(t, identity, 8051)
 	first, err := collection.openCollectionQueryReadyGenerationForIdentity(identity, firstFiles)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = first.Close() }()
 	firstPart, ok := first.Prepared().Part(0)
 	if !ok {
 		t.Fatal("first prepared generation has no part")
@@ -204,7 +210,8 @@ func TestCollectionQueryReadyGenerationCacheInvalidatesWhenFileSelectionChanges(
 		t.Fatal(err)
 	}
 	defer func() { _ = second.Close() }()
-	secondPart, ok := second.Prepared().Part(0)
+	secondPrepared := second.Prepared()
+	secondPart, ok := secondPrepared.Part(0)
 	if !ok {
 		t.Fatal("second prepared generation has no part")
 	}
@@ -216,6 +223,18 @@ func TestCollectionQueryReadyGenerationCacheInvalidatesWhenFileSelectionChanges(
 	}
 	if snapshot := collection.collectionQueryReadyGenerationCacheSnapshot(); snapshot.CacheBuilds != 2 || snapshot.Invalidations != 1 || snapshot.CacheHits != 0 {
 		t.Fatalf("replacement snapshot=%+v", snapshot)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("release second lease: %v", err)
+	}
+	if secondPrepared.Closed() {
+		t.Fatal("current mapping closed while retained by the collection cache")
+	}
+	if err := collection.closeCollectionQueryReadyGenerationCache(); err != nil {
+		t.Fatalf("close collection cache: %v", err)
+	}
+	if !secondPrepared.Closed() {
+		t.Fatal("collection cache close did not release the current mapping")
 	}
 }
 

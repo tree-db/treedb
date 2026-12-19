@@ -939,6 +939,15 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	rootDir := dir
 	maindbDir := dir
 
+	explicitMode := envMode || callerMode
+	explicitCodec := envCodec || callerCodec
+	explicitPolicy := envPolicy || callerPolicy
+	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+
 	// Apply persisted index encoding knobs so tools and apps can open existing
 	// dirs without needing to re-specify format-affecting flags.
 	//
@@ -960,10 +969,6 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
 			cfg.ApplyIndexFormatToOptions(&opts)
-			explicitMode := envMode || callerMode
-			explicitCodec := envCodec || callerCodec
-			explicitPolicy := envPolicy || callerPolicy
-			explicitAllowLeafZSTD := callerAllowLeafZSTD
 			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
 			if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 				opts.ValueLogIntent.PreservePersisted = true

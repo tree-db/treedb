@@ -232,39 +232,52 @@ func (cfg FormatConfig) ApplyCompressionFormatToOptions(opts *Options, hasCaller
 	if !hasCallerMode {
 		if m, ok := parseValueLogCompressionMode(cfg.ValueLogCompression); ok && m != 0 && m != ValueLogCompressionAuto {
 			opts.ValueLog.Compression = m
+			opts.ValueLogIntent.PersistedMode = true
 		}
 	}
 	if !hasCallerCodec {
 		if c, ok := parseValueLogBlockCodec(cfg.ValueLogBlockCodec); ok && c != ValueLogBlockAuto {
 			opts.ValueLog.BlockCodec = c
+			opts.ValueLogIntent.PersistedCodec = true
 		}
 	}
 	if !hasCallerPolicy {
 		if p, ok := parseValueLogAutoPolicy(cfg.ValueLogAutoPolicy); ok && p != ValueLogAutoBalanced {
 			opts.ValueLog.AutoPolicy = p
+			opts.ValueLogIntent.PersistedPolicy = true
 		}
 	}
 	if !hasCallerAllowLeafZSTD && cfg.AllowOuterLeafZSTD {
 		opts.ValueLog.AllowOuterLeafZSTD = true
+		opts.ValueLogIntent.PersistedAllowLeafZSTD = true
 	}
 }
 
+func valueLogIntentInheritance(opts Options) (modeInherited, codecInherited, policyInherited bool) {
+	if !opts.ValueLogIntent.HasSeeded {
+		return false, false, false
+	}
+	return !opts.ValueLogIntent.CallerMode && !opts.ValueLogIntent.PersistedMode && opts.ValueLog.Compression == opts.ValueLogIntent.SeededCompression,
+		!opts.ValueLogIntent.CallerCodec && !opts.ValueLogIntent.PersistedCodec && opts.ValueLog.BlockCodec == opts.ValueLogIntent.SeededBlockCodec,
+		!opts.ValueLogIntent.CallerPolicy && !opts.ValueLogIntent.PersistedPolicy && opts.ValueLog.AutoPolicy == opts.ValueLogIntent.SeededAutoPolicy
+}
+
 func formatOptionCompressionMode(opts Options) ValueLogCompressionMode {
-	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerMode && opts.ValueLog.Compression == opts.ValueLogIntent.SeededCompression {
+	if modeInh, _, _ := valueLogIntentInheritance(opts); modeInh {
 		return ValueLogCompressionAuto
 	}
 	return opts.ValueLog.Compression
 }
 
 func formatOptionBlockCodec(opts Options) ValueLogBlockCodec {
-	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerCodec && opts.ValueLog.BlockCodec == opts.ValueLogIntent.SeededBlockCodec {
+	if _, codecInh, _ := valueLogIntentInheritance(opts); codecInh {
 		return ValueLogBlockAuto
 	}
 	return opts.ValueLog.BlockCodec
 }
 
 func formatOptionAutoPolicy(opts Options) ValueLogAutoPolicy {
-	if opts.ValueLogIntent.HasSeeded && !opts.ValueLogIntent.CallerPolicy && opts.ValueLog.AutoPolicy == opts.ValueLogIntent.SeededAutoPolicy {
+	if _, _, policyInh := valueLogIntentInheritance(opts); policyInh {
 		return ValueLogAutoBalanced
 	}
 	return opts.ValueLog.AutoPolicy
@@ -946,7 +959,20 @@ func applyFormatConfigForMaintenanceWithOptions(opts *Options, allowCommandWAL b
 		return ErrCommandWALUnsupported
 	}
 	opts.CommandWAL = opts.CommandWAL || requiresCommandWAL
-	cfg.ApplyToOptions(opts)
+	cfg.ApplyIndexFormatToOptions(opts)
+	var hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD bool
+	if opts.ValueLogIntent.HasSeeded {
+		hasCallerMode = opts.ValueLogIntent.CallerMode
+		hasCallerCodec = opts.ValueLogIntent.CallerCodec
+		hasCallerPolicy = opts.ValueLogIntent.CallerPolicy
+		hasCallerAllowLeafZSTD = opts.ValueLogIntent.CallerAllowLeafZSTD
+	} else {
+		hasCallerMode = opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto
+		hasCallerCodec = opts.ValueLog.BlockCodec != ValueLogBlockAuto
+		hasCallerPolicy = opts.ValueLog.AutoPolicy != ValueLogAutoBalanced
+		hasCallerAllowLeafZSTD = opts.ValueLog.AllowOuterLeafZSTD
+	}
+	cfg.ApplyCompressionFormatToOptions(opts, hasCallerMode, hasCallerCodec, hasCallerPolicy, hasCallerAllowLeafZSTD)
 	return nil
 }
 

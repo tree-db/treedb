@@ -38,38 +38,23 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 
 	// Preserve the persisted on-disk format knobs by default so offline rewrite
 	// doesn't accidentally rebuild the index/value-log into a different layout.
-	// Persisted "auto" stays ValueLogBlockAuto (free for compresspolicy);
-	// explicit persisted pins stay pinned unless explicitly overridden.
+	// Record caller explicitness on opts.ValueLogIntent so treedbdb.ValueLogRewriteOffline
+	// runs a single precedence-aware merge via applyFormatConfigForMaintenance
+	// (persisted "auto" stays ValueLogBlockAuto; explicit caller overrides win over
+	// persisted pins without mutating format.json).
 	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
-	if opts.IgnoreFormatConfig {
-		requiresCommandWAL, err := treedbdb.CommandWALRequiredFeatureEnabled(dir)
-		if err != nil {
-			return ValueLogRewriteStats{}, err
-		}
-		if requiresCommandWAL {
-			return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
-		}
-	} else {
+	opts.ValueLogIntent.CallerMode = callerMode
+	opts.ValueLogIntent.CallerCodec = callerCodec
+	opts.ValueLogIntent.CallerPolicy = callerPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	if callerMode || callerCodec || callerPolicy || callerAllowLeafZSTD || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+		opts.ValueLogIntent.PreservePersisted = true
+	}
+	if !opts.IgnoreFormatConfig {
 		if cfg, ok, err := treedbdb.LoadFormatConfig(dir); err != nil {
 			return ValueLogRewriteStats{}, err
-		} else if ok {
-			if cfg.RequiresCommandWALV1() {
-				return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
-			}
-			cfg.ApplyIndexFormatToOptions(&opts)
-			if !callerMode {
-				opts.ValueLog.Compression = 0
-			}
-			if !callerCodec {
-				opts.ValueLog.BlockCodec = treedbdb.ValueLogBlockAuto
-			}
-			if !callerPolicy {
-				opts.ValueLog.AutoPolicy = treedbdb.ValueLogAutoBalanced
-			}
-			cfg.ApplyCompressionFormatToOptions(&opts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
-			if callerMode || callerCodec || callerPolicy || callerAllowLeafZSTD || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
-				opts.ValueLogIntent.PreservePersisted = true
-			}
+		} else if ok && cfg.RequiresCommandWALV1() {
+			return ValueLogRewriteStats{}, treedbdb.ErrCommandWALUnsupported
 		}
 	}
 	if opts.ValueLog.TemplateMode != template.TemplateOff {

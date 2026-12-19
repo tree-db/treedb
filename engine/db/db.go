@@ -235,6 +235,9 @@ type DB struct {
 	valueLogCompressionGoal        CompressionGoal
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
+	valueLogModeInherited          bool
+	valueLogBlockCodecInherited    bool
+	valueLogAutoPolicyInherited    bool
 	valueLogGenerationPolicy       ValueLogGenerationPolicy
 	valueLogColdSegmentTarget      int64
 	allowOuterLeafZSTD             bool
@@ -1120,6 +1123,13 @@ type ValueLogIntentProvenance struct {
 	CallerCodec         bool
 	CallerPolicy        bool
 	CallerAllowLeafZSTD bool
+
+	// Persisted* record explicit pins loaded from format.json so bare reopens
+	// preserve persisted values even when they match the profile seed default.
+	PersistedMode          bool
+	PersistedCodec         bool
+	PersistedPolicy        bool
+	PersistedAllowLeafZSTD bool
 
 	// PreservePersisted prevents format.json compression fields from being
 	// overwritten when a transient caller or environment override is active.
@@ -3509,6 +3519,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		flushApplyWorkerPool = zipper.NewApplyWorkerPool(flushApplyConcurrency)
 	}
 
+	modeInherited, codecInherited, policyInherited := valueLogIntentInheritance(opts)
 	*db = DB{
 		ownedFinishGuardV6:                     db.ownedFinishGuardV6,
 		commandWALReplayNativeCollectionLayout: nativeSemanticOwner,
@@ -3524,6 +3535,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogCompressionGoal:        opts.ValueLog.CompressionGoal,
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
+		valueLogModeInherited:          modeInherited,
+		valueLogBlockCodecInherited:    codecInherited,
+		valueLogAutoPolicyInherited:    policyInherited,
 		valueLogGenerationPolicy:       opts.ValueLog.Generational.Policy,
 		valueLogColdSegmentTarget:      opts.ValueLog.Generational.ColdSegmentTargetBytes,
 		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,

@@ -228,4 +228,111 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			t.Fatalf("dict opt-out format.json compression=%q, want dict", cfg.ValueLogCompression)
 		}
 	})
+
+	t.Run("persisted_pin_matching_profile_default_preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			profile Profile
+			codec   ValueLogBlockCodec
+			want    string
+			reopen  func(dir string) Options
+		}{
+			{
+				name:    "lz4_on_nowal_fast",
+				profile: ProfileNoWALFast,
+				codec:   ValueLogBlockLZ4,
+				want:    "lz4",
+				reopen:  func(dir string) Options { return OptionsFor(ProfileNoWALFast, dir) },
+			},
+			{
+				name:    "zstd_on_command_wal_durable",
+				profile: ProfileCommandWALDurable,
+				codec:   ValueLogBlockZSTD,
+				want:    "zstd",
+				reopen:  func(dir string) Options { return Options{Dir: dir} },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				opts := OptionsFor(tc.profile, dir)
+				opts.ValueLog.Compression = ValueLogCompressionBlock
+				opts.ValueLog.BlockCodec = tc.codec
+				// Ensure explicit codec provenance matches what a real caller pin writes.
+				opts.ValueLogIntent.CallerCodec = true
+				opts.ValueLogIntent.CallerMode = true
+				d, err := Open(opts)
+				if err != nil {
+					t.Fatalf("Open(initial): %v", err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+				cfg := mustLoadFormatConfigKV(t, dir)
+				if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != tc.want {
+					t.Fatalf("initial format.json = (%q, %q), want (block, %q)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec, tc.want)
+				}
+				// Bare reopen must preserve the explicit persisted pin even though it matches the profile default.
+				d, err = Open(tc.reopen(dir))
+				if err != nil {
+					t.Fatalf("Open(bare reopen): %v", err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+				cfg = mustLoadFormatConfigKV(t, dir)
+				if cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != tc.want {
+					t.Fatalf("reopen overwrote persisted pin: got (%q, %q), want (block, %q)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("offline_rewrite_caller_off_overrides_persisted_block_zstd", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := OptionsFor(ProfileNoWALFast, dir)
+		opts.ValueLog.PointerThreshold = 64
+		opts.ValueLog.ForcePointers = true
+		opts.ValueLog.Compression = ValueLogCompressionBlock
+		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		val := bytes.Repeat([]byte("highly-compressible-offline-override-payload-"), 64)
+		for i := 0; i < 16; i++ {
+			if err := d.Set([]byte(fmt.Sprintf("o%02d", i)), val); err != nil {
+				_ = d.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("pre-rewrite format.json = (%q, %q), want (block, zstd)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+		}
+
+		// Explicitly force CompressionOff on offline rewrite against persisted block/zstd store.
+		rwOpts := OptionsFor(ProfileNoWALFast, dir)
+		rwOpts.ValueLog.Compression = ValueLogCompressionOff
+		stats, err := ValueLogRewriteOffline(rwOpts)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteOffline(off): %v", err)
+		}
+		// Uncompressed rewrite of 16 * ~2.9 KiB payloads (~46 KiB) must be far larger than
+		// the ZSTD-compressed source segments.
+		if stats.BytesAfter <= stats.BytesBefore*4 {
+			t.Fatalf("expected CompressionOff offline rewrite to expand ZSTD segments: stats=%+v", stats)
+		}
+		// Transient override must not clobber persisted format.json.
+		if cfg := mustLoadFormatConfigKV(t, dir); cfg.ValueLogCompression != "block" || cfg.ValueLogBlockCodec != "zstd" {
+			t.Fatalf("post-rewrite format.json clobbered: (%q, %q)", cfg.ValueLogCompression, cfg.ValueLogBlockCodec)
+		}
+	})
 }

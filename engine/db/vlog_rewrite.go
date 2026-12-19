@@ -574,6 +574,27 @@ func compresspolicyIntentFromOptions(
 	}
 }
 
+func (db *DB) effectiveValueLogCompression() ValueLogCompressionMode {
+	if db.valueLogModeInherited {
+		return ValueLogCompressionAuto
+	}
+	return db.valueLogCompression
+}
+
+func (db *DB) effectiveValueLogBlockCodec() ValueLogBlockCodec {
+	if db.valueLogBlockCodecInherited {
+		return ValueLogBlockAuto
+	}
+	return db.valueLogBlockCodec
+}
+
+func (db *DB) effectiveValueLogAutoPolicy() ValueLogAutoPolicy {
+	if db.valueLogAutoPolicyInherited {
+		return ValueLogAutoBalanced
+	}
+	return db.valueLogAutoPolicy
+}
+
 func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspolicy.Intent {
 	if db == nil {
 		return compresspolicy.Intent{Tier: tier}
@@ -582,9 +603,9 @@ func (db *DB) compressPolicyIntent(tier compresspolicy.LifecycleTier) compresspo
 		tier,
 		db.valueLogCompressionGoal,
 		db.durability,
-		db.valueLogCompression,
-		db.valueLogAutoPolicy,
-		db.valueLogBlockCodec,
+		db.effectiveValueLogCompression(),
+		db.effectiveValueLogAutoPolicy(),
+		db.effectiveValueLogBlockCodec(),
 		db.allowOuterLeafZSTD,
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
 	)
@@ -1078,9 +1099,9 @@ func (db *DB) leafPageBlockCodecForTier(tier compresspolicy.LifecycleTier) value
 		tier,
 		db.valueLogCompressionGoal,
 		db.durability,
-		db.valueLogCompression,
-		db.valueLogAutoPolicy,
-		db.valueLogBlockCodec,
+		db.effectiveValueLogCompression(),
+		db.effectiveValueLogAutoPolicy(),
+		db.effectiveValueLogBlockCodec(),
 		db.indexOuterLeavesInValueLog,
 		db.allowOuterLeafZSTD,
 		db.valueLogGenerationPolicy == ValueLogGenerationOff,
@@ -5496,22 +5517,35 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 	if compressionMode == 0 {
 		compressionMode = ValueLogCompressionAuto
 	}
+	blockCodec := opts.ValueLog.BlockCodec
+	autoPolicy := opts.ValueLog.AutoPolicy
+	if modeInh, codecInh, policyInh := valueLogIntentInheritance(opts); modeInh || codecInh || policyInh {
+		if modeInh {
+			compressionMode = ValueLogCompressionAuto
+		}
+		if codecInh {
+			blockCodec = ValueLogBlockAuto
+		}
+		if policyInh {
+			autoPolicy = ValueLogAutoBalanced
+		}
+	}
 	offlineIntent := compresspolicyIntentFromOptions(
 		compresspolicy.TierColdCompact,
 		opts.ValueLog.CompressionGoal,
 		opts.Durability,
 		compressionMode,
-		opts.ValueLog.AutoPolicy,
-		opts.ValueLog.BlockCodec,
+		autoPolicy,
+		blockCodec,
 		opts.ValueLog.AllowOuterLeafZSTD,
 		opts.ValueLog.Generational.Policy == ValueLogGenerationOff,
 	)
 	offlineDec := compresspolicy.Resolve(offlineIntent, compresspolicy.StreamObservation{})
 	writer.blockCompression = offlineDec.Enabled
 	writer.setLeafBlockCompression(offlineDec.Enabled)
-	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	offlineBaseBlockCodec := valueLogBlockCodecForOptionsAndTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockCodec = offlineBaseBlockCodec
-	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
+	writer.leafBlockCodec = leafPageBlockCodecForTier(compresspolicy.TierColdCompact, opts.ValueLog.CompressionGoal, opts.Durability, compressionMode, autoPolicy, blockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD, opts.ValueLog.Generational.Policy == ValueLogGenerationOff)
 	writer.blockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	writer.leafBlockZSTDLevel = zstdEncoderLevelFromPolicy(offlineDec.ZSTDLevel)
 	var offlineLeafIncompressible bool

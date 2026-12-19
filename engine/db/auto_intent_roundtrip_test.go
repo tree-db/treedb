@@ -153,4 +153,134 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 	if merged.ValueLogCompression != "auto" || merged.ValueLogBlockCodec != "auto" || merged.ValueLogAutoPolicy != "balanced" {
 		t.Fatalf("transient override clobbered persisted format.json: %+v", merged)
 	}
+
+	// 7) Persisted explicit pin equal to profile seed default is preserved on formatConfigFromOptions.
+	t.Run("persisted_pin_matching_seed_preserved", func(t *testing.T) {
+		pinDir := t.TempDir()
+		pinCfg := formatConfigFromOptions(Options{
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionBlock,
+				BlockCodec:  ValueLogBlockLZ4,
+				AutoPolicy:  ValueLogAutoBalanced,
+			},
+		})
+		if err := SaveFormatConfig(pinDir, pinCfg); err != nil {
+			t.Fatal(err)
+		}
+		seedOpts := Options{
+			Dir: pinDir,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionAuto,
+				BlockCodec:  ValueLogBlockLZ4,
+				AutoPolicy:  ValueLogAutoBalanced,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:         true,
+				SeededCompression: ValueLogCompressionAuto,
+				SeededBlockCodec:  ValueLogBlockLZ4,
+				SeededAutoPolicy:  ValueLogAutoBalanced,
+			},
+		}
+		pinCfg.ApplyCompressionFormatToOptions(&seedOpts, false, false, false, false)
+		if !seedOpts.ValueLogIntent.PersistedCodec || !seedOpts.ValueLogIntent.PersistedMode {
+			t.Fatalf("expected persisted provenance flags set, got %+v", seedOpts.ValueLogIntent)
+		}
+		out := formatConfigFromOptions(seedOpts)
+		if out.ValueLogCompression != "block" || out.ValueLogBlockCodec != "lz4" {
+			t.Fatalf("persisted pin matching seed overwritten: got (%q, %q), want (block, lz4)", out.ValueLogCompression, out.ValueLogBlockCodec)
+		}
+	})
+
+	// 8) Inherited profile codec does not become an explicit override in online rewrite policy intent.
+	t.Run("inherited_profile_codec_stays_auto_in_compressPolicyIntent", func(t *testing.T) {
+		inhDir := t.TempDir()
+		d, err := Open(Options{
+			Dir: inhDir,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionAuto,
+				BlockCodec:  ValueLogBlockLZ4,
+				AutoPolicy:  ValueLogAutoBalanced,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:         true,
+				SeededCompression: ValueLogCompressionAuto,
+				SeededBlockCodec:  ValueLogBlockLZ4,
+				SeededAutoPolicy:  ValueLogAutoBalanced,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		if !d.valueLogBlockCodecInherited {
+			t.Fatal("expected valueLogBlockCodecInherited=true for unpinned profile seed")
+		}
+		got := d.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+		if got.Override.HasBlockCodec || got.Override.HasMode || got.Override.HasAutoPolicy {
+			t.Fatalf("inherited profile seed leaked into compressPolicyIntent overrides: %+v", got.Override)
+		}
+		// Compare against explicit persisted LZ4 pin: must carry HasBlockCodec=true.
+		pinDir := t.TempDir()
+		pd, err := Open(Options{
+			Dir: pinDir,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionBlock,
+				BlockCodec:  ValueLogBlockLZ4,
+				AutoPolicy:  ValueLogAutoBalanced,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:         true,
+				SeededCompression: ValueLogCompressionAuto,
+				SeededBlockCodec:  ValueLogBlockLZ4,
+				SeededAutoPolicy:  ValueLogAutoBalanced,
+				PersistedMode:     true,
+				PersistedCodec:    true,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pd.Close() }()
+		pinGot := pd.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite)
+		if !pinGot.Override.HasBlockCodec || pinGot.Override.BlockCodec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("persisted LZ4 pin lost in compressPolicyIntent: %+v", pinGot.Override)
+		}
+	})
+
+	// 9) applyFormatConfigForMaintenance preserves explicit caller overrides over persisted pins.
+	t.Run("maintenance_preserves_caller_override", func(t *testing.T) {
+		mDir := t.TempDir()
+		cfg := formatConfigFromOptions(Options{
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionBlock,
+				BlockCodec:  ValueLogBlockZSTD,
+				AutoPolicy:  ValueLogAutoSize,
+			},
+		})
+		if err := SaveFormatConfig(mDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+		opts := Options{
+			Dir: mDir,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionOff,
+				BlockCodec:  ValueLogBlockLZ4,
+			},
+			ValueLogIntent: ValueLogIntentProvenance{
+				HasSeeded:         true,
+				SeededCompression: ValueLogCompressionAuto,
+				SeededBlockCodec:  ValueLogBlockLZ4,
+				CallerMode:        true,
+			},
+		}
+		if err := applyFormatConfigForMaintenance(&opts); err != nil {
+			t.Fatal(err)
+		}
+		if opts.ValueLog.Compression != ValueLogCompressionOff {
+			t.Fatalf("caller CompressionOff clobbered to %v", opts.ValueLog.Compression)
+		}
+		if opts.ValueLog.BlockCodec != ValueLogBlockZSTD || !opts.ValueLogIntent.PersistedCodec {
+			t.Fatalf("unoverridden persisted codec not loaded: codec=%v persisted=%v", opts.ValueLog.BlockCodec, opts.ValueLogIntent.PersistedCodec)
+		}
+	})
 }

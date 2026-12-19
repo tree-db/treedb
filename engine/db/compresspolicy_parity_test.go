@@ -149,7 +149,7 @@ func TestRewriteWriter_ReadLatencyBoundsFrameKAndRawBytes(t *testing.T) {
 	}
 	payload := bytes.Repeat([]byte("a"), 256)
 	for i := 1; i <= 20; i++ {
-		if _, err := w.appendBlockValue(uint64(i), payload); err != nil {
+		if _, err := w.appendBlockValue(rewriteTemplateClassPointerValue, uint64(i), payload); err != nil {
 			t.Fatalf("appendBlockValue(%d): %v", i, err)
 		}
 		if len(w.pendingBlockRecords) > dec.MaxFrameK {

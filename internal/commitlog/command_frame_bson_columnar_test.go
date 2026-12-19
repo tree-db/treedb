@@ -121,7 +121,7 @@ func TestCollectionBatchBSONColumnarV7AndV6RoundTripAndExactBytes(t *testing.T) 
 }
 
 func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *testing.T) {
-	// 1. Heterogeneous BSON (different field in last doc) -> falls back to v5 MinLZ under GoalAuto.
+	// 1. Heterogeneous BSON (different field in last doc) -> falls back to v4 Zstd under GoalAuto competition.
 	docs := makeBSONColumnarTestDocs(t, 128)
 	extraDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "doc-99999999"}, {Key: "other", Value: "x"}})
 	if err != nil {
@@ -132,15 +132,15 @@ func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *t
 	if err != nil {
 		t.Fatalf("heterogeneous encode: %v", err)
 	}
-	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionMinLZ {
-		t.Fatalf("heterogeneous version=%d want %d (v5 MinLZ fallback)", got, collectionBatchPayloadVersionMinLZ)
+	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("heterogeneous version=%d want %d (v4 fallback)", got, collectionBatchPayloadVersionZstd)
 	}
 	decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
 	if err != nil || len(decoded.Documents) != len(docs) || !bytes.Equal(decoded.Documents[len(docs)-1].Document, extraDoc) {
 		t.Fatalf("heterogeneous decode failed: err=%v len=%d", err, len(decoded.Documents))
 	}
 
-	// 2. Unsupported BSON type (Regex 0x0B) -> falls back cleanly to v5 MinLZ under GoalAuto.
+	// 2. Unsupported BSON type (Regex 0x0B) -> falls back cleanly to v4 Zstd under GoalAuto competition.
 	regexDocs := make([]CollectionDocument, 256)
 	for i := range regexDocs {
 		id := fmt.Sprintf("r-%06d", i)
@@ -158,8 +158,8 @@ func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *t
 	if err != nil {
 		t.Fatalf("regex encode: %v", err)
 	}
-	if got := binary.LittleEndian.Uint16(compRegex[:2]); got != collectionBatchPayloadVersionMinLZ {
-		t.Fatalf("regex version=%d want %d (v5 MinLZ fallback)", got, collectionBatchPayloadVersionMinLZ)
+	if got := binary.LittleEndian.Uint16(compRegex[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("regex version=%d want %d (v4 fallback)", got, collectionBatchPayloadVersionZstd)
 	}
 }
 
@@ -650,7 +650,7 @@ func TestCollectionBatchBSONColumnarConcurrentRace(t *testing.T) {
 		{name: "1shard", docs: smallDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
 		{name: "2shard", docs: twoShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: true},
 		{name: "4shard", docs: fourShardDocs, wantVer: collectionBatchPayloadVersionBSONColumnarMinLZ, checkFull: false},
-		{name: "fallback", docs: fallbackDocs, wantVer: collectionBatchPayloadVersionMinLZ, checkFull: false},
+		{name: "fallback", docs: fallbackDocs, wantVer: collectionBatchPayloadVersionZstd, checkFull: false},
 	}
 
 	const workers = 12

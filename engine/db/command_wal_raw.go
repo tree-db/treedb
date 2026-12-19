@@ -3938,12 +3938,14 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 				overflow := compScratch
 				defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
 			}
-			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadWithRetention(
+			compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithDecision(
 				compScratch,
 				appendPayload,
 				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
 				dbDurabilityToPolicy(db.durability), retain,
-			); compressed {
+			)
+			db.RecordCommandWALDecision(compDec.Counters)
+			if compressed {
 				appendPayload = compPayload
 				appendPayloadCRC = 0
 				appendHasPayloadCRC = false

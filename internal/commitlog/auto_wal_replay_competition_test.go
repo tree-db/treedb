@@ -8,6 +8,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
 )
 
 func makeJSONCollectionBatchForWALTest(targetBytes int) []CollectionDocument {
@@ -26,18 +27,36 @@ func makeJSONCollectionBatchForWALTest(targetBytes int) []CollectionDocument {
 }
 
 func TestAutoWALReplayCompetition(t *testing.T) {
-	// Legal ~64 KiB JSON collection batch (bypasses BSON-columnar) under
-	// strict fsync + GoalAuto must prefer MinLZ over ZSTD when MinLZ meets the
-	// savings gate, and decode identically across replay.
-	docs := makeJSONCollectionBatchForWALTest(64 << 10)
+	// Legal ~64 KiB collection batch (bypasses BSON-columnar) with 50%
+	// repeated bytes + 50% incompressible bytes so MinLZ and ZSTD both save
+	// ~50% (comparable ratios):
+	//   - Fast MinLZ beats slow ZSTD -> MinLZ (v5) wins ResolveCommandWALCompetition.
+	//   - Tied encode cost (below) lets ZSTD's better ratio win (v4).
+	docs := make([]CollectionDocument, 0, 128)
+	sharedBlock := bytes.Repeat([]byte("shared-wal-record-field-0123456789abcdef"), 6)
+	for i := 0; i < 128; i++ {
+		id := []byte(fmt.Sprintf("doc-%06d", i))
+		doc := make([]byte, 0, len(sharedBlock)+240)
+		doc = append(doc, sharedBlock...)
+		doc = append(doc, splitMix64Bytes(uint64(i+1), 240)...)
+		docs = append(docs, CollectionDocument{ID: id, Document: doc})
+	}
+	prevHook := testCommandWALEncodeElapsed
+	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
+		if codec == valuelog.BlockCodecMinLZ {
+			return 100
+		}
+		return 100000
+	}
 	out, counters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(nil, "items", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync)
+	testCommandWALEncodeElapsed = prevHook
 	if err != nil {
 		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo: %v", err)
 	}
 	if got := binary.LittleEndian.Uint16(out[0:2]); got != collectionBatchPayloadVersionMinLZ {
-		t.Fatalf("GoalAuto strict_fsync 64KiB JSON emitted version=%d, want %d (MinLZ)", got, collectionBatchPayloadVersionMinLZ)
+		t.Fatalf("GoalAuto strict_fsync 64KiB (fast MinLZ) emitted version=%d, want %d (MinLZ); counters=%+v", got, collectionBatchPayloadVersionMinLZ, counters)
 	}
-	if counters.RequestedIntent != "auto" || counters.EffectiveIntent != "auto" || counters.WinnerCodec != "minlz" || counters.SkipReason != "none" || counters.HoldoffActive {
+	if counters.RequestedIntent != "auto" || counters.EffectiveIntent != "wal:balanced" || counters.WinnerCodec != "minlz" || counters.SkipReason != "none" || counters.HoldoffActive {
 		t.Fatalf("unexpected GoalAuto 5-key counters: %+v", counters)
 	}
 	decoded, err := DecodeCollectionInsertBatchByIDPayload(out)
@@ -150,5 +169,59 @@ func TestAutoWALReplayCompetition(t *testing.T) {
 		if _, err := DecodeCollectionInsertBatchByIDPayload(corrupt); err == nil {
 			t.Fatalf("expected malformed collection batch payload to fail decode")
 		}
+	}
+}
+
+func TestAutoWALReplayCompetition_ZSTDWinsAndNoDoubleRawCopy(t *testing.T) {
+	docs := makeJSONCollectionBatchForWALTest(64 << 10)
+
+	// 1) When both MinLZ and ZSTD qualify under GoalAuto + strict fsync and
+	//    encode latency is tied, ZSTD's better ratio wins ResolveCommandWALCompetition.
+	prevHook := testCommandWALEncodeElapsed
+	testCommandWALEncodeElapsed = func(codec valuelog.BlockCodec, measured int64) int64 {
+		return 1000
+	}
+	t.Cleanup(func() { testCommandWALEncodeElapsed = prevHook })
+
+	out, counters, err := EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
+		nil, "items", docs, compresspolicy.GoalAuto, compresspolicy.DurabilityStrictFsync,
+	)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(out[0:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("expected ZSTD to win ResolveCommandWALCompetition when encode cost is tied, got version=%d counters=%+v", got, counters)
+	}
+	if counters.WinnerCodec != "zstd" || counters.SkipReason != "none" {
+		t.Fatalf("unexpected ZSTD winner counters: %+v", counters)
+	}
+	if decoded, err := DecodeCollectionInsertBatchByIDPayload(out); err != nil || len(decoded.Documents) != len(docs) {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(zstd): err=%v n=%d", err, len(decoded.Documents))
+	}
+
+	// 2) Verify CommandWALDecisionStats accumulates bounded counts cleanly.
+	var stats CommandWALDecisionStats
+	stats.Record(counters)
+	stats.Record(compresspolicy.BoundedDecisionCounters{WinnerCodec: "minlz", SkipReason: "none"})
+	stats.Record(compresspolicy.BoundedDecisionCounters{WinnerCodec: "raw", SkipReason: "below_min_size"})
+	snap := stats.Snapshot()
+	if snap.Total != 3 || snap.WinnerZSTD != 1 || snap.WinnerMinLZ != 1 || snap.WinnerRaw != 1 || snap.SkipBelowMinSize != 1 {
+		t.Fatalf("unexpected CommandWALDecisionStats snapshot: %+v", snap)
+	}
+
+	// 3) Verify tryEncodeCollectionInsertBatchMinLZTo returns ok=false without
+	//    copying raw bytes into dst when compression fails the savings gate.
+	noise := splitMix64Bytes(77, 32<<10)
+	dst := make([]byte, len(noise)+64)
+	if gotOut, _, ok := tryEncodeCollectionInsertBatchMinLZTo(dst, noise, len(noise), commitLogMinLZEncodeLevel(len(noise))); ok || gotOut != nil {
+		t.Fatalf("expected (nil, 0, false) for incompressible MinLZ attempt, got ok=%t len=%d", ok, len(gotOut))
+	}
+	for i := 0; i < collectionBatchS2HeaderSize; i++ {
+		if dst[i] != 0 {
+			t.Fatalf("expected header bytes untouched on MinLZ miss (found non-zero byte at %d)", i)
+		}
+	}
+	if bytes.Equal(dst[collectionBatchS2HeaderSize:collectionBatchS2HeaderSize+64], noise[:64]) {
+		t.Fatalf("expected raw payload NOT copied into dst on MinLZ miss")
 	}
 }

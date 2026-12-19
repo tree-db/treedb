@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
@@ -18,7 +20,111 @@ import (
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
+	"treedb.dev/internal/valuelog"
 )
+
+// CommandWALDecisionStats tracks fixed-cardinality atomic counts of Command WAL
+// compression decisions (5-key contract folded from #652/#670) with zero
+// per-batch allocations.
+type CommandWALDecisionStats struct {
+	Total             atomic.Uint64
+	WinnerRaw         atomic.Uint64
+	WinnerMinLZ       atomic.Uint64
+	WinnerS2          atomic.Uint64
+	WinnerZSTD        atomic.Uint64
+	WinnerBSONMinLZ   atomic.Uint64
+	WinnerBSONZSTD    atomic.Uint64
+	HoldoffActive     atomic.Uint64
+	SkipBelowMinSize  atomic.Uint64
+	SkipAboveMaxSize  atomic.Uint64
+	SkipGoalOff       atomic.Uint64
+	SkipNoBeneficial  atomic.Uint64
+	SkipIncompress    atomic.Uint64
+	SkipOther         atomic.Uint64
+	LastWinnerRaw     atomic.Uint64
+	LastRequestedCode atomic.Int32
+}
+
+// CommandWALDecisionStatsSnapshot is an immutable copy of CommandWALDecisionStats.
+type CommandWALDecisionStatsSnapshot struct {
+	Total            uint64
+	WinnerRaw        uint64
+	WinnerMinLZ      uint64
+	WinnerS2         uint64
+	WinnerZSTD       uint64
+	WinnerBSONMinLZ  uint64
+	WinnerBSONZSTD   uint64
+	HoldoffActive    uint64
+	SkipBelowMinSize uint64
+	SkipAboveMaxSize uint64
+	SkipGoalOff      uint64
+	SkipNoBeneficial uint64
+	SkipIncompress   uint64
+	SkipOther        uint64
+}
+
+// Record increments bounded atomic counters for one Command WAL decision.
+func (s *CommandWALDecisionStats) Record(counters compresspolicy.BoundedDecisionCounters) {
+	if s == nil {
+		return
+	}
+	s.Total.Add(1)
+	switch counters.WinnerCodec {
+	case "raw":
+		s.WinnerRaw.Add(1)
+	case "minlz":
+		s.WinnerMinLZ.Add(1)
+	case "s2":
+		s.WinnerS2.Add(1)
+	case "zstd", "zstd_fastest", "zstd_default", "zstd_better":
+		s.WinnerZSTD.Add(1)
+	case "bson_columnar_minlz":
+		s.WinnerBSONMinLZ.Add(1)
+	case "bson_columnar_zstd":
+		s.WinnerBSONZSTD.Add(1)
+	}
+	if counters.HoldoffActive {
+		s.HoldoffActive.Add(1)
+	}
+	switch counters.SkipReason {
+	case "", "none":
+	case "below_min_size", "below_min_docs":
+		s.SkipBelowMinSize.Add(1)
+	case "above_max_size":
+		s.SkipAboveMaxSize.Add(1)
+	case "goal_off", "policy_disabled":
+		s.SkipGoalOff.Add(1)
+	case "no_beneficial_candidate":
+		s.SkipNoBeneficial.Add(1)
+	case "incompressible", "incompressible_holdoff":
+		s.SkipIncompress.Add(1)
+	default:
+		s.SkipOther.Add(1)
+	}
+}
+
+// Snapshot returns a lock-free snapshot of the bounded Command WAL decision counters.
+func (s *CommandWALDecisionStats) Snapshot() CommandWALDecisionStatsSnapshot {
+	if s == nil {
+		return CommandWALDecisionStatsSnapshot{}
+	}
+	return CommandWALDecisionStatsSnapshot{
+		Total:            s.Total.Load(),
+		WinnerRaw:        s.WinnerRaw.Load(),
+		WinnerMinLZ:      s.WinnerMinLZ.Load(),
+		WinnerS2:         s.WinnerS2.Load(),
+		WinnerZSTD:       s.WinnerZSTD.Load(),
+		WinnerBSONMinLZ:  s.WinnerBSONMinLZ.Load(),
+		WinnerBSONZSTD:   s.WinnerBSONZSTD.Load(),
+		HoldoffActive:    s.HoldoffActive.Load(),
+		SkipBelowMinSize: s.SkipBelowMinSize.Load(),
+		SkipAboveMaxSize: s.SkipAboveMaxSize.Load(),
+		SkipGoalOff:      s.SkipGoalOff.Load(),
+		SkipNoBeneficial: s.SkipNoBeneficial.Load(),
+		SkipIncompress:   s.SkipIncompress.Load(),
+		SkipOther:        s.SkipOther.Load(),
+	}
+}
 
 const (
 	CommandFrameVersion uint16 = 1
@@ -3777,6 +3883,22 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyTo(
 	return out, err
 }
 
+// Optional package-internal test hook to make encode-cost competition
+// deterministic across CPU speeds. Always nil in production.
+var testCommandWALEncodeElapsed func(codec valuelog.BlockCodec, measured int64) int64
+
+func commandWALEncodeElapsed(codec valuelog.BlockCodec, measured int64) int64 {
+	if measured <= 0 {
+		measured = 1
+	}
+	if testCommandWALEncodeElapsed != nil {
+		if v := testCommandWALEncodeElapsed(codec, measured); v > 0 {
+			return v
+		}
+	}
+	return measured
+}
+
 // EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo matches
 // EncodeCollectionInsertBatchByIDPayloadWithPolicyTo and also returns the
 // shared 5-key bounded decision counters.
@@ -3858,30 +3980,148 @@ func EncodeCollectionInsertBatchByIDPayloadWithPolicyAndStatsTo(
 		}
 	}
 
-	if dec.Mode == compresspolicy.CommandWALModeMinLZ || (dec.Mode == compresspolicy.CommandWALModeZSTD && dec.CompeteMinLZFirst) {
+	if dec.Mode == compresspolicy.CommandWALModeZSTD && dec.CompeteMinLZFirst {
+		var (
+			cands    [3]compresspolicy.CandidateObservation
+			nCands   int
+			minlzBuf *[]byte
+			minlzOut []byte
+			minlzOK  bool
+			zstdBuf  *[]byte
+			zstdOut  []byte
+			zstdOK   bool
+		)
+		cands[nCands] = compresspolicy.CandidateObservation{
+			ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+			RawBytes:           int64(total),
+			StoredPayloadBytes: int64(total),
+			SampleCount:        1,
+		}
+		nCands++
 		if total <= minlz.MaxBlockSize {
-			out := encodeCollectionInsertBatchMinLZTo(dst, raw, total, commitLogMinLZEncodeLevel(total))
-			if binary.LittleEndian.Uint16(out[0:2]) == collectionBatchPayloadVersionMinLZ {
+			if maxComp := minlz.MaxEncodedLen(total); maxComp > 0 {
+				minlzBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+maxComp)
+				defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, minlzBuf)
+				t0 := time.Now()
+				out, compLen, ok := tryEncodeCollectionInsertBatchMinLZTo((*minlzBuf)[:0], raw, total, commitLogMinLZEncodeLevel(total))
+				elapsed := commandWALEncodeElapsed(valuelog.BlockCodecMinLZ, time.Since(t0).Nanoseconds())
+				if ok {
+					minlzOut = out
+					minlzOK = true
+					cands[nCands] = compresspolicy.CandidateObservation{
+						ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
+						RawBytes:           int64(total),
+						HeaderBytes:        collectionBatchS2HeaderSize,
+						StoredPayloadBytes: int64(compLen),
+						EncodeNs:           elapsed,
+						SampleCount:        1,
+					}
+					nCands++
+				}
+			}
+		}
+		zstdBuf = acquireCollectionBatchScratch(&collectionBatchCompScratchPool, collectionBatchS2HeaderSize+total)
+		defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, zstdBuf)
+		t0 := time.Now()
+		out, compLen, ok := tryEncodeCollectionInsertBatchZstdTo((*zstdBuf)[:0], raw, total)
+		elapsed := commandWALEncodeElapsed(valuelog.BlockCodecZSTD, time.Since(t0).Nanoseconds())
+		if ok {
+			zstdOut = out
+			zstdOK = true
+			cands[nCands] = compresspolicy.CandidateObservation{
+				ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelFastest},
+				RawBytes:           int64(total),
+				HeaderBytes:        collectionBatchS2HeaderSize,
+				StoredPayloadBytes: int64(compLen),
+				EncodeNs:           elapsed,
+				SampleCount:        1,
+			}
+			nCands++
+		}
+		if !minlzOK && !zstdOK {
+			dec.Counters.WinnerCodec = "raw"
+			dec.Counters.SkipReason = "no_beneficial_candidate"
+			return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
+		}
+		compDec, compErr := compresspolicy.ResolveCommandWALCompetition(goal, durability, total, cands[:nCands])
+		if compErr == nil {
+			switch compDec.Mode {
+			case compresspolicy.CommandWALModeMinLZ:
+				if minlzOK {
+					var res []byte
+					if cap(dst) >= len(minlzOut) {
+						res = dst[:len(minlzOut)]
+					} else {
+						res = make([]byte, len(minlzOut))
+					}
+					copy(res, minlzOut)
+					compDec.Counters.WinnerCodec = "minlz"
+					compDec.Counters.SkipReason = "none"
+					return res, compDec.Counters, nil
+				}
+			case compresspolicy.CommandWALModeZSTD:
+				if zstdOK {
+					var res []byte
+					if cap(dst) >= len(zstdOut) {
+						res = dst[:len(zstdOut)]
+					} else {
+						res = make([]byte, len(zstdOut))
+					}
+					copy(res, zstdOut)
+					compDec.Counters.WinnerCodec = "zstd"
+					compDec.Counters.SkipReason = "none"
+					return res, compDec.Counters, nil
+				}
+			default:
+				compDec.Counters.WinnerCodec = "raw"
+				return copyCollectionInsertBatchRawTo(dst, raw, total), compDec.Counters, nil
+			}
+		}
+		if minlzOK {
+			var res []byte
+			if cap(dst) >= len(minlzOut) {
+				res = dst[:len(minlzOut)]
+			} else {
+				res = make([]byte, len(minlzOut))
+			}
+			copy(res, minlzOut)
+			dec.Counters.WinnerCodec = "minlz"
+			dec.Counters.SkipReason = "none"
+			return res, dec.Counters, nil
+		}
+		var res []byte
+		if cap(dst) >= len(zstdOut) {
+			res = dst[:len(zstdOut)]
+		} else {
+			res = make([]byte, len(zstdOut))
+		}
+		copy(res, zstdOut)
+		dec.Counters.WinnerCodec = "zstd"
+		dec.Counters.SkipReason = "none"
+		return res, dec.Counters, nil
+	}
+
+	if dec.Mode == compresspolicy.CommandWALModeMinLZ {
+		if total <= minlz.MaxBlockSize {
+			if out, _, ok := tryEncodeCollectionInsertBatchMinLZTo(dst, raw, total, commitLogMinLZEncodeLevel(total)); ok {
 				dec.Counters.WinnerCodec = "minlz"
 				dec.Counters.SkipReason = "none"
 				return out, dec.Counters, nil
 			}
 		}
-		if dec.Mode == compresspolicy.CommandWALModeMinLZ {
-			dec.Counters.WinnerCodec = "raw"
-			dec.Counters.SkipReason = "no_beneficial_candidate"
-			return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
-		}
-	}
-	out := encodeCollectionInsertBatchZstdTo(dst, raw, total)
-	if binary.LittleEndian.Uint16(out[0:2]) == collectionBatchPayloadVersionZstd {
-		dec.Counters.WinnerCodec = "zstd"
-		dec.Counters.SkipReason = "none"
-	} else {
 		dec.Counters.WinnerCodec = "raw"
 		dec.Counters.SkipReason = "no_beneficial_candidate"
+		return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 	}
-	return out, dec.Counters, nil
+
+	if out, _, ok := tryEncodeCollectionInsertBatchZstdTo(dst, raw, total); ok {
+		dec.Counters.WinnerCodec = "zstd"
+		dec.Counters.SkipReason = "none"
+		return out, dec.Counters, nil
+	}
+	dec.Counters.WinnerCodec = "raw"
+	dec.Counters.SkipReason = "no_beneficial_candidate"
+	return copyCollectionInsertBatchRawTo(dst, raw, total), dec.Counters, nil
 }
 
 func copyCollectionInsertBatchRawTo(dst, raw []byte, total int) []byte {
@@ -3896,9 +4136,16 @@ func copyCollectionInsertBatchRawTo(dst, raw []byte, total int) []byte {
 }
 
 func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byte {
+	if out, _, ok := tryEncodeCollectionInsertBatchMinLZTo(dst, raw, total, level); ok {
+		return out
+	}
+	return copyCollectionInsertBatchRawTo(dst, raw, total)
+}
+
+func tryEncodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) (out []byte, compLen int, ok bool) {
 	maxComp := minlz.MaxEncodedLen(total)
 	if maxComp < 0 {
-		return copyCollectionInsertBatchRawTo(dst, raw, total)
+		return nil, 0, false
 	}
 
 	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
@@ -3907,18 +4154,16 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 		if len(comp) > 0 {
 			outLen := collectionBatchS2HeaderSize + len(comp)
 			if outLen <= total-total/8 {
-				out := dst[:outLen]
+				out = dst[:outLen]
 				if &comp[0] != &out[collectionBatchS2HeaderSize] {
 					copy(out[collectionBatchS2HeaderSize:], comp)
 				}
 				binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionMinLZ)
 				binary.LittleEndian.PutUint32(out[2:6], uint32(total))
-				return out
+				return out, len(comp), true
 			}
 		}
-		out := dst[:total]
-		copy(out, raw)
-		return out
+		return nil, 0, false
 	}
 
 	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
@@ -3927,7 +4172,6 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 	if len(comp) > 0 {
 		outLen := collectionBatchS2HeaderSize + len(comp)
 		if outLen <= total-total/8 {
-			var out []byte
 			if cap(dst) >= outLen {
 				out = dst[:outLen]
 			} else {
@@ -3936,30 +4180,35 @@ func encodeCollectionInsertBatchMinLZTo(dst, raw []byte, total, level int) []byt
 			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionMinLZ)
 			binary.LittleEndian.PutUint32(out[2:6], uint32(total))
 			copy(out[collectionBatchS2HeaderSize:], comp)
-			return out
+			return out, len(comp), true
 		}
+	}
+	return nil, 0, false
+}
+
+func encodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) []byte {
+	if out, _, ok := tryEncodeCollectionInsertBatchZstdTo(dst, raw, total); ok {
+		return out
 	}
 	return copyCollectionInsertBatchRawTo(dst, raw, total)
 }
 
-func encodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) []byte {
+func tryEncodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) (out []byte, compLen int, ok bool) {
 	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
 	if enc == nil {
-		return copyCollectionInsertBatchRawTo(dst, raw, total)
+		return nil, 0, false
 	}
 	defer collectionBatchZstdEncPool.Put(enc)
 
 	if cap(dst) >= collectionBatchS2HeaderSize+total {
-		out := dst[:collectionBatchS2HeaderSize]
+		out = dst[:collectionBatchS2HeaderSize]
 		out = enc.EncodeAll(raw, out)
 		if len(out) <= total-total/8 {
 			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionZstd)
 			binary.LittleEndian.PutUint32(out[2:6], uint32(total))
-			return out
+			return out, len(out) - collectionBatchS2HeaderSize, true
 		}
-		out = dst[:total]
-		copy(out, raw)
-		return out
+		return nil, 0, false
 	}
 
 	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, total)
@@ -3969,7 +4218,6 @@ func encodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) []byte {
 
 	outLen := collectionBatchS2HeaderSize + len(comp)
 	if outLen <= total-total/8 {
-		var out []byte
 		if cap(dst) >= outLen {
 			out = dst[:outLen]
 		} else {
@@ -3978,10 +4226,10 @@ func encodeCollectionInsertBatchZstdTo(dst, raw []byte, total int) []byte {
 		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionZstd)
 		binary.LittleEndian.PutUint32(out[2:6], uint32(total))
 		copy(out[collectionBatchS2HeaderSize:], comp)
-		return out
+		return out, len(comp), true
 	}
 
-	return copyCollectionInsertBatchRawTo(dst, raw, total)
+	return nil, 0, false
 }
 
 func collectionInsertBatchRawLen(collection string, ordered []CollectionDocument) (int, error) {

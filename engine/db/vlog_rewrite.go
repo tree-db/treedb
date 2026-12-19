@@ -3181,6 +3181,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	maxBytes := opts.MaxSegmentBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultValueLogRewriteSegmentBytes
+		// Cold compaction writes to a fresh lane. Its newest segment stays
+		// active for rewrite selection, and any surviving group member keeps
+		// its entire frame live. Honor smaller configured cold targets so
+		// earlier segments can become independently reclaimable.
+		if rewriteTier == compresspolicy.TierColdCompact &&
+			db.valueLogGenerationPolicy == ValueLogGenerationHotWarmCold && db.valueLogColdSegmentTarget > 0 {
+			maxBytes = min(maxBytes, db.valueLogColdSegmentTarget)
+		}
 	}
 	if db.indexPackedValuePtr {
 		// Packed on-disk pointers store Offset as u32. Ensure rewritten segments

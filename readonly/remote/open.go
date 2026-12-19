@@ -125,12 +125,15 @@ func (o Options) segment(ctx context.Context, s Object, size int64, ram *remoter
 			result, err := rangehttp.Read(ctx, off, n, s.Bytes, s.ETag, func(ctx context.Context, span string, fresh bool) (*http.Response, error) {
 				return o.request(ctx, s.URL, span, fresh)
 			})
+			if err == nil && off == 0 && n == s.Bytes && !verified(result.Data, s) {
+				return nil, fmt.Errorf("%w: segment digest mismatch for %q", rangehttp.ErrStale, s.Path)
+			}
 			return result.Data, err
 		}})
 }
 
-func verified(data []byte, meta Object) bool {
-	return int64(len(data)) == meta.Bytes && fmt.Sprintf("%x", sha256.Sum256(data)) == meta.SHA256
+func verified(data []byte, obj Object) bool {
+	return int64(len(data)) == obj.Bytes && fmt.Sprintf("%x", sha256.Sum256(data)) == obj.SHA256
 }
 
 // Keep immutable compressed metadata only. Every open verifies the archive

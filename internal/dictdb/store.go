@@ -490,15 +490,11 @@ func (s *Store) getDictBytesIfPresent(dictID uint64) ([]byte, bool, error) {
 	if dictID == 0 {
 		return nil, false, nil
 	}
-	_, ok, err := s.backend.GetSystemEntry(db.SystemDictBytesKey(dictID))
+	b, err := s.backend.LookupSystemDictBytesUncached(dictID)
 	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	b, err := s.backend.LookupSystemDictBytes(dictID)
-	if err != nil {
+		if errors.Is(err, valuelog.ErrMissingDict) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	return b, true, nil

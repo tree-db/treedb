@@ -387,6 +387,20 @@ func (db *DB) LookupSystemDictBytes(dictID uint64) ([]byte, error) {
 	return raw, nil
 }
 
+// LookupSystemDictBytesUncached resolves and validates dictionary bytes for
+// dictID directly from a single snapshot of SystemRootPageID without consulting
+// or populating systemDictCache. Publication identity validation uses this path
+// so a warm cache cannot hide corrupted inline bytes or deleted chunks.
+func (db *DB) LookupSystemDictBytesUncached(dictID uint64) ([]byte, error) {
+	if db == nil {
+		return nil, ErrClosed
+	}
+	if dictID == 0 {
+		return nil, valuelog.ErrMissingDict
+	}
+	return db.loadSystemDictBytesUncached(dictID)
+}
+
 func (db *DB) cacheSystemDictBytes(dictID uint64, dictBytes []byte) {
 	if db == nil || dictID == 0 {
 		return

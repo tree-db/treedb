@@ -455,3 +455,102 @@ func TestAutoDictionaryLifetime_RotationBoundedRetention(t *testing.T) {
 	t.Logf("dict_rotation_bounded: rotations=%d budget_bytes=%d peak_bytes=%d budget_hits=%d",
 		rotations, acct.budgetBytes, peak, budgetHits)
 }
+
+func TestAutoDictionaryLifetime_UncachedPublicationValidation(t *testing.T) {
+	t.Run("inline_corrupt_with_warm_cache", func(t *testing.T) {
+		ctx := context.Background()
+		backend, err := db.Open(db.Options{Dir: t.TempDir(), ChunkSize: 64 * 1024})
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		defer func() { _ = backend.Close() }()
+		store := New(backend)
+
+		dictBytes := bytes.Repeat([]byte("inline-dict-"), 32)
+		dictID, err := store.PublishDict(ctx, dictBytes, 4, "single_value", true)
+		if err != nil {
+			t.Fatalf("PublishDict(initial): %v", err)
+		}
+		// Warm systemDictCache with the valid payload.
+		if got, err := store.GetDictBytes(ctx, dictID); err != nil || !bytes.Equal(got, dictBytes) {
+			t.Fatalf("GetDictBytes warm failed: len=%d err=%v", len(got), err)
+		}
+		// Move current pointer to another healthy dict so we can assert failed reuse does not activate dictID.
+		otherBytes := bytes.Repeat([]byte("other-healthy-"), 32)
+		otherID, err := store.PublishDict(ctx, otherBytes, 4, "single_value", true)
+		if err != nil {
+			t.Fatalf("PublishDict(other): %v", err)
+		}
+
+		// Corrupt persisted inline definition directly via ApplySystemOps without evicting systemDictCache.
+		corrupt := make([]byte, 1+len(dictBytes))
+		corrupt[0] = db.SystemDictEncodingInline
+		copy(corrupt[1:], dictBytes)
+		corrupt[1] ^= 0xff
+		if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: db.SystemDictBytesKey(dictID), Value: corrupt}}, true); err != nil {
+			t.Fatalf("ApplySystemOps(corrupt inline): %v", err)
+		}
+		// Confirm cache still holds the old valid bytes.
+		if cached, err := backend.LookupSystemDictBytes(dictID); err != nil || !bytes.Equal(cached, dictBytes) {
+			t.Fatalf("expected warm cache before reuse check: len=%d err=%v", len(cached), err)
+		}
+
+		if _, err := store.PublishDict(ctx, dictBytes, 4, "single_value", true); err == nil {
+			t.Fatal("PublishDict unexpectedly succeeded with corrupted persisted inline definition")
+		}
+		if _, err := store.StagePublishDict(ctx, dictBytes, 4, "single_value", true, nil); err == nil {
+			t.Fatal("StagePublishDict unexpectedly succeeded with corrupted persisted inline definition")
+		}
+		cur, err := store.GetCurrentForClass(ctx, "single_value")
+		if err != nil || cur != otherID {
+			t.Fatalf("current changed after failed reuse: got=%d want=%d err=%v", cur, otherID, err)
+		}
+	})
+
+	t.Run("chunked_missing_chunk_with_warm_cache", func(t *testing.T) {
+		ctx := context.Background()
+		backend, err := db.Open(db.Options{Dir: t.TempDir(), ChunkSize: 64 * 1024})
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		defer func() { _ = backend.Close() }()
+		store := New(backend)
+
+		dictBytes := bytes.Repeat([]byte("chunked-dict-payload-"), (db.SystemDictChunkSize/10)+16)
+		if len(dictBytes) <= db.SystemDictChunkSize {
+			t.Fatalf("expected chunked dict > %d bytes, got %d", db.SystemDictChunkSize, len(dictBytes))
+		}
+		dictID, err := store.PublishDict(ctx, dictBytes, 4, "single_value", true)
+		if err != nil {
+			t.Fatalf("PublishDict(chunked): %v", err)
+		}
+		// Warm systemDictCache with the valid payload.
+		if got, err := store.GetDictBytes(ctx, dictID); err != nil || !bytes.Equal(got, dictBytes) {
+			t.Fatalf("GetDictBytes warm failed: len=%d err=%v", len(got), err)
+		}
+		otherBytes := bytes.Repeat([]byte("other-chunked-ok-"), 24)
+		otherID, err := store.PublishDict(ctx, otherBytes, 4, "single_value", true)
+		if err != nil {
+			t.Fatalf("PublishDict(other): %v", err)
+		}
+
+		// Delete chunk 0 directly via ApplySystemOps without evicting systemDictCache.
+		if err := backend.ApplySystemOps([]db.SystemKVOp{{Key: db.SystemDictChunkKey(dictID, 0), Delete: true}}, true); err != nil {
+			t.Fatalf("ApplySystemOps(delete chunk 0): %v", err)
+		}
+		if cached, err := backend.LookupSystemDictBytes(dictID); err != nil || !bytes.Equal(cached, dictBytes) {
+			t.Fatalf("expected warm cache before reuse check: len=%d err=%v", len(cached), err)
+		}
+
+		if _, err := store.PublishDict(ctx, dictBytes, 4, "single_value", true); err == nil {
+			t.Fatal("PublishDict unexpectedly succeeded with deleted persisted chunk")
+		}
+		if _, err := store.StagePublishDict(ctx, dictBytes, 4, "single_value", true, nil); err == nil {
+			t.Fatal("StagePublishDict unexpectedly succeeded with deleted persisted chunk")
+		}
+		cur, err := store.GetCurrentForClass(ctx, "single_value")
+		if err != nil || cur != otherID {
+			t.Fatalf("current changed after failed reuse: got=%d want=%d err=%v", cur, otherID, err)
+		}
+	})
+}

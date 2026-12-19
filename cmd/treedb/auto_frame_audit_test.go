@@ -555,13 +555,19 @@ func TestAutoPhysicalFrameAudit_UnknownTruncatedCorruptAndEmpty(t *testing.T) {
 
 func TestAutoPhysicalFrameAudit_CLIGolden(t *testing.T) {
 	binPath := filepath.Join(t.TempDir(), "treedb")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/treedb: %v\n%s", err, out)
 	}
 
 	// 1) Help text includes exact reconciliation rule.
-	helpOut, _ := exec.Command(binPath, "vlog-audit", "-h").CombinedOutput()
+	helpOut, helpErr := exec.Command(binPath, "vlog-audit", "-h").CombinedOutput()
+	if helpErr != nil {
+		t.Fatalf("vlog-audit -h: %v\n%s", helpErr, helpOut)
+	}
 	if !strings.Contains(string(helpOut), frameAuditReconciliationRule) {
 		t.Fatalf("vlog-audit -h missing reconciliation rule %q:\n%s", frameAuditReconciliationRule, helpOut)
 	}

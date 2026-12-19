@@ -176,6 +176,9 @@ func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
 	s := leafLogReadAheadSessionPool.Get().(*leafLogReadAheadSession)
 	s.reader = r
 	s.win.Reset()
+	if _, ok := r.vlogs.(snapshotLogs); ok {
+		s.win.EnableSnapshotFrameReuse()
+	}
 	return s
 }
 

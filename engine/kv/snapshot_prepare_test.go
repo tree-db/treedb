@@ -274,3 +274,47 @@ func TestPrepareSnapshotCorruptCollectionValue(t *testing.T) {
 		t.Fatal("accepted corrupt collection")
 	}
 }
+
+func TestPrepareSnapshotRejectsCorruptLeafOnRepeat(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(OptionsForSemantic(ProfileNoWALFast, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4096; i++ {
+		key := []byte{byte(i >> 8), byte(i)}
+		if err := d.Set(key, bytes.Repeat(key, 32)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(d.Checkpoint(), d.Close()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := filepath.Glob(filepath.Join(dir, "leaf_vlog", "*.log"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("leaf logs %v: %v", paths, err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) == 0 {
+			continue
+		}
+		data[0] ^= 1
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := PrepareSnapshot(ctx, dir, SnapshotPolicy{Stage: func(context.Context, SnapshotPreparation) error {
+		t.Fatal("staged snapshot after leaf corruption")
+		return nil
+	}}); err == nil {
+		t.Fatal("accepted changed leaf log")
+	}
+}

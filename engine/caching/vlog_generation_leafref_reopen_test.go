@@ -1566,6 +1566,8 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 	t.Setenv(envDisableVlogGenerationGC, "1")
 	t.Setenv(envDisableVlogGenerationVacuum, "1")
 
+	const segmentBytes = 128 << 10
+
 	dir := t.TempDir()
 
 	backend, err := backenddb.Open(backenddb.Options{
@@ -1579,7 +1581,7 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		ValueLog: backenddb.ValueLogOptions{
 			PointerThreshold: 1,
 			Generational: backenddb.ValueLogGenerationConfig{
-				HotSegmentTargetBytes: 16 << 10,
+				HotSegmentTargetBytes: segmentBytes,
 			},
 		},
 	})
@@ -1594,10 +1596,10 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		IndexOuterLeavesInValueLog:               true,
 		ValueLogPointerThreshold:                 1,
 		ValueLogGenerationPolicy:                 uint8(backenddb.ValueLogGenerationHotWarmCold),
-		ValueLogMaxSegmentBytes:                  16 << 10,
-		ValueLogGenerationHotSegmentTargetBytes:  16 << 10,
-		ValueLogGenerationWarmSegmentTargetBytes: 16 << 10,
-		ValueLogGenerationColdSegmentTargetBytes: 16 << 10,
+		ValueLogMaxSegmentBytes:                  segmentBytes,
+		ValueLogGenerationHotSegmentTargetBytes:  segmentBytes,
+		ValueLogGenerationWarmSegmentTargetBytes: segmentBytes,
+		ValueLogGenerationColdSegmentTargetBytes: segmentBytes,
 		ValueLogRewriteTriggerTotalBytes:         1,
 		FlushThreshold:                           1 << 30,
 	})
@@ -1613,10 +1615,10 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		}
 	})
 
-	writeBatch := func(prefix string, n int) {
+	writeBatch := func(prefix string, start, n int) {
 		t.Helper()
 		b := db.NewBatch()
-		for i := 0; i < n; i++ {
+		for i := start; i < start+n; i++ {
 			key := []byte(fmt.Sprintf("%s-%05d", prefix, i))
 			val := bytes.Repeat([]byte(fmt.Sprintf("%s-direct-value-", prefix)), 96)
 			if err := b.Set(key, val); err != nil {
@@ -1639,8 +1641,17 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 		rounds = 2
 		postRoundWrites = 256
 	}
+	// Seal each seed group explicitly so the test exercises rewriting
+	// several sources regardless of the physical size of compressed values.
+	const seedBatchSize = 256
 	for i := 0; i < seedBatches; i++ {
-		writeBatch(fmt.Sprintf("seed-%02d", i), 1024)
+		prefix := fmt.Sprintf("seed-%02d", i)
+		for start := 0; start < 1024; start += seedBatchSize {
+			writeBatch(prefix, start, seedBatchSize)
+			if err := db.RotateActiveValueLogSegments(); err != nil {
+				t.Fatalf("seal seed %s at %d: %v", prefix, start, err)
+			}
+		}
 	}
 
 	rewriteRounds := 0
@@ -1698,6 +1709,7 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 			}
 			sort.Slice(sourceIDs, func(i, j int) bool { return sourceIDs[i] < sourceIDs[j] })
 			if len(sourceIDs) < 4 {
+				t.Logf("round %d has %d eligible sealed sources among direct pointers %v", round, len(sourceIDs), postCheckpointCounts)
 				return nil
 			}
 			stats, err := backend.ValueLogRewriteOnline(context.Background(), backenddb.ValueLogRewriteOnlineOptions{
@@ -1722,6 +1734,9 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 				}
 				return fmt.Errorf("rewrite round %d: %w", round, err)
 			}
+			if stats.ValueRecordsCopied == 0 {
+				t.Fatalf("rewrite round %d copied no direct pointers from %v", round, sourceIDs[:4])
+			}
 			rewriteRounds++
 			db.maybeRunVlogGenerationIndexVacuum(int64(stats.BytesBefore), false)
 			return nil
@@ -1730,7 +1745,7 @@ func TestCachedManualMaintenanceDirectPointersRemainReopenable_WALOn(t *testing.
 			t.Fatalf("maintenance round %d: %v", round, err)
 		}
 
-		writeBatch(fmt.Sprintf("round-%02d", round), postRoundWrites)
+		writeBatch(fmt.Sprintf("round-%02d", round), 0, postRoundWrites)
 		postRoundCounts, err := tryCollectBackendLiveFileCounts(t, backend)
 		if err != nil {
 			var missingID uint32

@@ -565,8 +565,9 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 	}
 	assetRootDir := db.ColumnAssetRootDir()
 
-	// Map each unique live .tca file to its highest-offset live ref so we can
-	// apply precise header/payload/tail mutations.
+	// Target the last live part image in each segment. The aggregate and
+	// point probes can bypass optional dictionary and int64 sidecars, so a
+	// mutation of one of those blocks may leave every probed read intact.
 	type liveSegInfo struct {
 		relPath string
 		absPath string
@@ -575,6 +576,9 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 	}
 	segMap := make(map[string]liveSegInfo)
 	for _, ref := range liveRefs {
+		if ref.Kind != ColumnAssetKindTCS1PartImage {
+			continue
+		}
 		segPath, err := columnAssetSegmentPath(assetRootDir, ref)
 		if err != nil {
 			continue
@@ -598,7 +602,7 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		}
 	}
 	if len(segMap) == 0 {
-		t.Fatalf("%s(enc=%v): could not resolve any live .tca segment files on disk", layout, encrypted)
+		t.Fatalf("%s(enc=%v): could not resolve any live .tca part images on disk", layout, encrypted)
 	}
 
 	var liveSegs []liveSegInfo
@@ -622,6 +626,7 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 	}
 	db = nil
 
+	t.Logf("primary TCA mutation target: %s offset=%d segment=%s", liveSegs[0].ref.Kind, liveSegs[0].ref.Offset, liveSegs[0].relPath)
 	// Direct production decoder / AEAD / checksum witness on the primary live ref.
 	runDirectTCADecoderWitness(t, liveSegs[0].absPath, liveSegs[0].ref, ring, encrypted)
 

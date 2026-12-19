@@ -35,6 +35,11 @@ func TestSnapshotInventory(t *testing.T) {
 	check(d.SetSync([]byte("key"), value))
 	check(d.Checkpoint())
 	check(d.Close())
+	for _, rel := range []string{"nested/wal/unused", "reader.Lock", "unfinished.TMP/file"} {
+		p := filepath.Join(src, rel)
+		check(os.MkdirAll(filepath.Dir(p), 0755))
+		check(os.WriteFile(p, []byte("unused"), 0600))
+	}
 	var inventory objstore.SnapshotInventory
 	_, err = treedb.PrepareSnapshot(ctx, src, treedb.SnapshotPolicy{Stage: func(ctx context.Context, s treedb.SnapshotPreparation) error {
 		var err error
@@ -42,6 +47,11 @@ func TestSnapshotInventory(t *testing.T) {
 		return err
 	}})
 	check(err)
+	for _, f := range inventory.Files {
+		if strings.HasPrefix(f.Path, "nested/") || f.Path == "reader.Lock" || strings.HasPrefix(f.Path, "unfinished.TMP/") {
+			t.Fatalf("temporary path captured %s", f.Path)
+		}
+	}
 	if inventory.CheckLimits(1, 0) == nil || inventory.CheckLimits(0, 1) == nil {
 		t.Fatal("ignored limits")
 	}

@@ -720,13 +720,20 @@ func StageIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string
 			}
 			relSlash := filepath.ToSlash(rel)
 
+			if expected != nil && skipSnapshotPath(relSlash) {
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if entry.IsDir() {
 				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if skipSnapshotPath(relSlash) {
+			base := path.Base(relSlash)
+			if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
 				return nil
 			}
 			if !entry.Type().IsRegular() {

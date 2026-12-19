@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 )
@@ -48,8 +47,13 @@ func (i SnapshotInventory) CheckLimits(maxFiles int, maxFileBytes int64) error {
 }
 
 func skipSnapshotPath(rel string) bool {
-	base := path.Base(rel)
-	return rel == "wal" || strings.HasPrefix(rel, "wal/") || base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp")
+	for _, part := range strings.Split(rel, "/") {
+		lower := strings.ToLower(part)
+		if part == "wal" || part == "LOCK" || part == validityMarkerFileName || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".lock") {
+			return true
+		}
+	}
+	return false
 }
 
 // CaptureSnapshotInventory reads a private, closed snapshot during
@@ -77,7 +81,7 @@ func CaptureSnapshotInventory(ctx context.Context, dir string) (SnapshotInventor
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if rel == "wal" {
+			if skipSnapshotPath(rel) {
 				return filepath.SkipDir
 			}
 			return nil

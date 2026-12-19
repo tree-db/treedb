@@ -73,7 +73,7 @@ type Options struct {
 	RemoteSegments  []RemoteSegment
 	VerifyChecksums bool
 	// RequireLatestRoot forbids falling back to an earlier checkpoint when
-	// the newest decoded root lacks dependencies. Use for published snapshots.
+	// the latest decoded meta refers to a bad record or missing dependencies. Use for published snapshots.
 	RequireLatestRoot bool
 }
 
@@ -342,6 +342,7 @@ func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot
 	}
 
 	var (
+		latest       *page.DurableMetaV1
 		durableCands []selectedRoot
 		legacyCands  []selectedRoot
 		lastErr      error
@@ -362,6 +363,14 @@ func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot
 		body := img[page.PageHeaderSize:]
 		meta, err := page.DecodeDurableMetaV1(body)
 		if err == nil {
+			// A published snapshot selects by meta sequence *before* any
+			// fallible record lookup. Never substitute an older checkpoint.
+			if requireLatest {
+				if latest == nil || meta.CommitSeq > latest.CommitSeq {
+					latest = &meta
+				}
+				continue
+			}
 			rec, recErr := loadDurableRootRecordV1(p, meta, pageCount)
 			if recErr != nil {
 				lastErr = recErr
@@ -372,7 +381,7 @@ func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot
 		}
 		if errors.Is(err, page.ErrDurableMetaLegacyFormat) {
 			legacy := page.DecodeMetaBodyCommandWALV1(body)
-			if legacy.UserRootPageID == 0 || (legacy.TotalPages != 0 && legacy.TotalPages > pageCount) {
+			if !requireLatest && (legacy.UserRootPageID == 0 || (legacy.TotalPages != 0 && legacy.TotalPages > pageCount)) {
 				continue
 			}
 			legacyCands = append(legacyCands, selectedRoot{
@@ -392,7 +401,13 @@ func selectRoot(p *pager.Pager, vs *vlogStore, requireLatest bool) (selectedRoot
 	sortCandidatesDesc(durableCands)
 	sortCandidatesDesc(legacyCands)
 	if requireLatest {
-		durableCands = durableCands[:min(1, len(durableCands))]
+		if latest != nil {
+			rec, err := loadDurableRootRecordV1(p, *latest, pageCount)
+			if err != nil {
+				return selectedRoot{}, fmt.Errorf("%w: %v", ErrNoValidMeta, err)
+			}
+			durableCands = append(durableCands, rec)
+		}
 		legacyCands = legacyCands[:min(1, len(legacyCands))]
 	}
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"treedb.dev"
+	"treedb.dev/engine/page"
 	"treedb.dev/objstore"
 	"treedb.dev/readonly"
 	"treedb.dev/readonly/remote"
@@ -199,4 +200,101 @@ func TestSnapshotDependencies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStrictRootAndRelativeCache(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	opt := treedb.OptionsFor(treedb.ProfileNoWALFast, src)
+	w, err := treedb.Open(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"old", "new"} {
+		if err := w.Set([]byte(k), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := objstore.ExportStatic(ctx, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("relative", func(t *testing.T) {
+		server := httptest.NewServer(http.FileServer(http.Dir(dst)))
+		defer server.Close()
+		base := t.TempDir()
+		t.Chdir(base)
+		h, err := remote.Open(ctx, remote.Options{ManifestURL: server.URL + "/manifest.json", CacheDir: "cache"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, err := filepath.Glob(filepath.Join(base, "cache", "snapshot-*"))
+		if err != nil || len(paths) != 1 {
+			t.Fatal(paths, err)
+		}
+		t.Chdir(t.TempDir())
+		other := filepath.Join("cache", filepath.Base(paths[0]))
+		if err := os.MkdirAll(other, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(other); err != nil {
+			t.Error("unrelated directory removed", err)
+		}
+		if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+			t.Error("staging leaked", err)
+		}
+	})
+	t.Run("root", func(t *testing.T) {
+		name := filepath.Join(src, "maindb", "index.db")
+		if _, err := os.Stat(name); os.IsNotExist(err) {
+			name = filepath.Join(src, "index.db")
+		}
+		f, err := os.OpenFile(name, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		var latest page.DurableMetaV1
+		for i := range 2 {
+			buf := make([]byte, page.PageSize)
+			if _, err := f.ReadAt(buf, int64(i*page.PageSize)); err != nil {
+				t.Fatal(err)
+			}
+			m, err := page.DecodeDurableMetaV1(buf[page.PageHeaderSize:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.CommitSeq > latest.CommitSeq {
+				latest = m
+			}
+		}
+		if _, err := f.WriteAt(make([]byte, page.PageSize), int64(latest.RootRecordPageID)*page.PageSize); err != nil {
+			t.Fatal(err)
+		}
+		db, err := readonly.Open(readonly.Options{Dir: src})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := db.Get([]byte("old"))
+		if err != nil || string(v) != "v" {
+			t.Fatal("older checkpoint unusable", err)
+		}
+		db.Close()
+		db, err = readonly.Open(readonly.Options{Dir: src, RequireLatestRoot: true})
+		if err == nil {
+			db.Close()
+			t.Fatal("strict open downgraded past damaged record")
+		}
+		if !errors.Is(err, readonly.ErrNoValidMeta) {
+			t.Fatal(err)
+		}
+	})
 }

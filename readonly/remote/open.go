@@ -173,8 +173,23 @@ func Open(ctx context.Context, o Options) (*Handle, error) {
 	return openWithContexts(ctx, ctx, o)
 }
 
+func (o *Options) resolveCacheDir() error {
+	if o.CacheDir == "" {
+		return nil
+	}
+	dir, err := filepath.Abs(o.CacheDir)
+	if err != nil {
+		return err
+	}
+	o.CacheDir = dir
+	return nil
+}
+
 func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := o.resolveCacheDir(); err != nil {
 		return nil, err
 	}
 	u, err := url.Parse(o.ManifestURL)
@@ -210,7 +225,14 @@ func openWithContexts(ctx, readCtx context.Context, o Options) (*Handle, error) 
 			return nil, err
 		}
 	}
-	dir, err := os.MkdirTemp(o.CacheDir, "snapshot-*")
+	base := o.CacheDir
+	if base == "" {
+		base, err = filepath.Abs(os.TempDir())
+		if err != nil {
+			return nil, err
+		}
+	}
+	dir, err := os.MkdirTemp(base, "snapshot-*")
 	if err != nil {
 		return nil, err
 	}

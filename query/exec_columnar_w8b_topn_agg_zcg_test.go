@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -741,14 +742,32 @@ func TestW8B_GroupTablePoolingAndBudgetSafety(t *testing.T) {
 			{op: AggMin},
 			{op: AggMax},
 		}
-		ba := NewByteArena(0)
-		va := NewValueArena(0)
-		tbl, err := newArenaGroupTable(1, specs, NullSemanticsSQL, ba, va, 0, nil)
+		var emptyPool sync.Pool
+		fresh, err := newArenaGroupTableWithPool(1, specs, NullSemanticsSQL, NewByteArena(0), NewValueArena(0), 0, nil, &emptyPool)
 		if err != nil {
 			t.Fatalf("newArenaGroupTable: %v", err)
 		}
-		if cap(tbl.entries) == 0 || cap(tbl.aggs) == 0 || cap(tbl.aggExtras) == 0 {
-			t.Fatalf("expected pre-sized entries/aggs/aggExtras, got caps=%d/%d/%d", cap(tbl.entries), cap(tbl.aggs), cap(tbl.aggExtras))
+		if cap(fresh.entries) == 0 || cap(fresh.aggs) == 0 || cap(fresh.aggExtras) == 0 {
+			t.Fatalf("expected pre-sized entries/aggs/aggExtras, got caps=%d/%d/%d", cap(fresh.entries), cap(fresh.aggs), cap(fresh.aggExtras))
+		}
+		fresh.releaseMemoryToPool(&emptyPool)
+
+		// Scalar-only queries can leave reusable buffers with no aggregate extras.
+		// Seed the pool on demand so reuse also works when the runtime drops pooled buffers.
+		capacity := groupTableInitialCap * groupTableLoadNum / groupTableLoadDen
+		scalarPool := sync.Pool{New: func() any {
+			return &arenaGroupTableBufs{
+				buckets: make([]groupBucket, groupTableInitialCap),
+				entries: make([]groupEntry, 0, capacity),
+				aggs:    make([]aggState, 0, 2*capacity),
+			}
+		}}
+		tbl, err := newArenaGroupTableWithPool(1, specs, NullSemanticsSQL, NewByteArena(0), NewValueArena(0), 0, nil, &scalarPool)
+		if err != nil {
+			t.Fatalf("newArenaGroupTable with scalar buffers: %v", err)
+		}
+		if len(tbl.entries) != 0 || len(tbl.aggs) != 0 || cap(tbl.aggExtras) != 0 {
+			t.Fatalf("expected empty reused scalar buffers, got entries=%d aggs=%d extras cap=%d", len(tbl.entries), len(tbl.aggs), cap(tbl.aggExtras))
 		}
 		for i := 0; i < 1500; i++ {
 			k := []Value{StringValue(fmt.Sprintf("k-%05d", i))}
@@ -768,12 +787,12 @@ func TestW8B_GroupTablePoolingAndBudgetSafety(t *testing.T) {
 		if len(tbl.aggExtras) != 3000 {
 			t.Fatalf("aggExtras len=%d want 3000", len(tbl.aggExtras))
 		}
-		tbl.releaseMemory()
+		tbl.releaseMemoryToPool(&scalarPool)
 
 		// Tight-budget caller must succeed with small table and fail cleanly when exceeded.
 		ba2 := NewByteArena(8192)
 		va2 := NewValueArena(8192)
-		tightTbl, err := newArenaGroupTable(1, specs, NullSemanticsSQL, ba2, va2, 8192, nil)
+		tightTbl, err := newArenaGroupTableWithPool(1, specs, NullSemanticsSQL, ba2, va2, 8192, nil, &scalarPool)
 		if err != nil {
 			t.Fatalf("tight newArenaGroupTable unexpectedly failed (oversized pooled buffer leak?): %v", err)
 		}
@@ -801,7 +820,7 @@ func TestW8B_GroupTablePoolingAndBudgetSafety(t *testing.T) {
 		if !hitLimit {
 			t.Fatalf("expected ErrMemoryLimitExceeded under 8192B budget")
 		}
-		tightTbl.releaseMemory()
+		tightTbl.releaseMemoryToPool(&scalarPool)
 	})
 
 	t.Run("arenaGroupTable_many_aggs_bounded_prealloc_and_accounting", func(t *testing.T) {

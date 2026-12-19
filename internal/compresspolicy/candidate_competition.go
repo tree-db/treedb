@@ -341,6 +341,8 @@ type CompetitionCacheKey struct {
 	DictGeneration      uint64
 	TargetFrameBytes    int
 	MaxFrameK           int
+	Limits              CompetitionLimits
+	DecisionEpoch       uint64
 	HasMode             bool
 	Mode                CompressionMode
 	HasBlockCodec       bool
@@ -353,9 +355,27 @@ type CompetitionCacheKey struct {
 	HotValueLogMinLZ    bool
 }
 
-// BuildCompetitionCacheKey constructs a cache key capturing all invalidation dimensions.
+// BuildCompetitionCacheKey constructs a cache key capturing all invalidation
+// dimensions using default normalized limits and epoch 0. For full-result reuse
+// across changing limits, holdoff state, or observation slices (where
+// WinnerIndex addresses the caller slice), use BuildCompetitionCacheKeyWithEpoch.
 func BuildCompetitionCacheKey(intent Intent, stream StreamClass, obj CompetitionObjective, dictGen uint64, targetFrameBytes, maxFrameK int) CompetitionCacheKey {
+	return BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, dictGen, targetFrameBytes, maxFrameK, CompetitionLimits{}, 0)
+}
+
+// BuildCompetitionCacheKeyWithEpoch constructs a cache key bound to effective
+// normalized limits and a caller/observation decision epoch with zero allocations.
+func BuildCompetitionCacheKeyWithEpoch(
+	intent Intent,
+	stream StreamClass,
+	obj CompetitionObjective,
+	dictGen uint64,
+	targetFrameBytes, maxFrameK int,
+	lim CompetitionLimits,
+	decisionEpoch uint64,
+) CompetitionCacheKey {
 	effObj := resolveCompetitionObjective(intent, obj)
+	effLim := normalizeCompetitionLimits(intent, effObj, lim)
 	ov := intent.Override
 	return CompetitionCacheKey{
 		Goal:                intent.Goal,
@@ -366,6 +386,8 @@ func BuildCompetitionCacheKey(intent Intent, stream StreamClass, obj Competition
 		DictGeneration:      dictGen,
 		TargetFrameBytes:    targetFrameBytes,
 		MaxFrameK:           maxFrameK,
+		Limits:              effLim,
+		DecisionEpoch:       decisionEpoch,
 		HasMode:             ov.HasMode,
 		Mode:                ov.Mode,
 		HasBlockCodec:       ov.HasBlockCodec,
@@ -377,6 +399,62 @@ func BuildCompetitionCacheKey(intent Intent, stream StreamClass, obj Competition
 		DisableLeafHotMinLZ: ov.DisableLeafHotMinLZ,
 		HotValueLogMinLZ:    ov.HotValueLogMinLZ,
 	}
+}
+
+// CompetitionDecisionEpoch computes a zero-allocation FNV-1a digest binding
+// incompressible streak/holdoff state and the exact ordered observation slice
+// (so cached WinnerIndex values cannot be reused after reordering).
+func CompetitionDecisionEpoch(incompressibleStreak int, cands []CandidateObservation) uint64 {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	mix := func(h, v uint64) uint64 {
+		h ^= v
+		h *= prime64
+		return h
+	}
+	h := mix(offset64, uint64(incompressibleStreak))
+	h = mix(h, uint64(len(cands)))
+	for i := range cands {
+		obs := cands[i]
+		h = mix(h, uint64(obs.ID.Codec))
+		h = mix(h, uint64(obs.ID.ZSTDLevel))
+		if obs.ID.IsDict {
+			h = mix(h, 1)
+		}
+		h = mix(h, uint64(obs.RawBytes))
+		h = mix(h, uint64(obs.HeaderBytes))
+		h = mix(h, uint64(obs.StoredPayloadBytes))
+		h = mix(h, uint64(obs.AmortizedDictBytes))
+		h = mix(h, uint64(obs.EncodeNs))
+		h = mix(h, uint64(obs.TrainProbeNs))
+		h = mix(h, uint64(obs.DecodeNs))
+		h = mix(h, math.Float64bits(obs.ReadAmpFactor))
+		h = mix(h, obs.SampleCount)
+		h = mix(h, uint64(obs.FrameK))
+		var flags uint64
+		if obs.DictAvailable {
+			flags |= 1 << 0
+		}
+		if obs.EncoderUnsupported {
+			flags |= 1 << 1
+		}
+		if obs.ReaderUnsupported {
+			flags |= 1 << 2
+		}
+		if obs.ProbeFailed {
+			flags |= 1 << 3
+		}
+		if obs.EncodeErr != nil {
+			flags |= 1 << 4
+		}
+		if obs.IsIncumbent {
+			flags |= 1 << 5
+		}
+		h = mix(h, flags)
+	}
+	return h
 }
 
 const competitionCacheSlots = 8
@@ -675,6 +753,14 @@ func CompeteCandidates(
 
 	requestedIntent := intent.Goal.String()
 	effectiveIntent := effectiveIntentLabel(stream, effObj)
+
+	// Surface real encode errors immediately before policy-disabled, scoring, or bypass.
+	for i := range cands {
+		if cands[i].EncodeErr != nil {
+			return CompetitionResult{}, cands[i].EncodeErr
+		}
+	}
+
 	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
 		return CompetitionResult{
 			Winner:      CandidateID{Codec: valuelog.BlockCodecNone},
@@ -690,13 +776,6 @@ func CompeteCandidates(
 				HoldoffActive:   false,
 			},
 		}, nil
-	}
-
-	// Surface real encode errors immediately before any scoring or bypass.
-	for i := range cands {
-		if cands[i].EncodeErr != nil {
-			return CompetitionResult{}, cands[i].EncodeErr
-		}
 	}
 
 	// Fast-bypass on sustained incompressible streak.
@@ -841,13 +920,13 @@ func CompeteCandidates(
 		return wT*relTP + wS*(1.0/normRatio), net, ratio
 	}
 
-	// Pass 2: select best feasible candidate (excluding incompressible non-raw candidates).
+	// Pass 2: determine the order-independent maximum score (or minimum net
+	// bytes cold) and incumbent score before applying OrderRank tie-breaking.
 	var (
-		bestIdx   = -1
-		bestScore = -1.0
-		bestNet   int64
-		bestRatio = 1.0
-		incScore  = -1.0
+		hasBest  bool
+		maxScore = -1.0
+		minNet   int64
+		incScore = -1.0
 	)
 	for i := range cands {
 		obs := cands[i]
@@ -864,27 +943,54 @@ func CompeteCandidates(
 		if i == incumbentIdx {
 			incScore = s
 		}
-		better := false
-		if bestIdx < 0 {
-			better = true
+		if !hasBest {
+			hasBest = true
+			maxScore = s
+			minNet = net
 		} else if effObj == ObjectiveNetBytesCold {
-			if net < bestNet {
-				better = true
-			} else if net == bestNet && obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
-				better = true
+			if net < minNet {
+				minNet = net
+				maxScore = s
 			}
-		} else {
-			if s > bestScore+promotionRatioEpsilon {
-				better = true
-			} else if math.Abs(s-bestScore) <= promotionRatioEpsilon && obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
-				better = true
-			}
+		} else if s > maxScore {
+			maxScore = s
 		}
-		if better {
-			bestIdx = i
-			bestScore = s
-			bestNet = net
-			bestRatio = ratio
+	}
+
+	// Pass 3: select the lowest OrderRank among candidates tied within epsilon
+	// of the true maximum score (or minimum net bytes cold), so observation
+	// order cannot change the winning codec. Incumbent hysteresis runs separately below.
+	var (
+		bestIdx   = -1
+		bestScore = -1.0
+		bestNet   int64
+		bestRatio = 1.0
+	)
+	if hasBest {
+		for i := range cands {
+			obs := cands[i]
+			if validateCandidateObservation(intent, stream, obs, effLim) != CandidateExcludeNone {
+				continue
+			}
+			s, net, ratio := scoreOf(obs)
+			if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
+				continue
+			}
+			tiedAtBest := false
+			if effObj == ObjectiveNetBytesCold {
+				tiedAtBest = net == minNet
+			} else {
+				tiedAtBest = maxScore-s <= promotionRatioEpsilon
+			}
+			if !tiedAtBest {
+				continue
+			}
+			if bestIdx < 0 || obs.ID.OrderRank() < cands[bestIdx].ID.OrderRank() {
+				bestIdx = i
+				bestScore = s
+				bestNet = net
+				bestRatio = ratio
+			}
 		}
 	}
 

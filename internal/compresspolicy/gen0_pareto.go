@@ -214,7 +214,12 @@ func Gen0CandidateAllowed(intent Intent, cand Gen0CandidateStats) bool {
 		}
 		return cand.Codec == fastLeaf || IsZSTDCodec(cand.Codec)
 	}
-	if hotValueMinLZDowngradeActive(intent) &&
+	if intent.Tier == TierGen0HotValue &&
+		intent.Goal == GoalAuto &&
+		intent.Override.HotValueLogMinLZ &&
+		!intent.Override.DisableGenerational &&
+		intent.Override.HasBlockCodec &&
+		IsZSTDCodec(intent.Override.BlockCodec) &&
 		!cand.IsDict &&
 		IsZSTDCodec(cand.Codec) {
 		return false

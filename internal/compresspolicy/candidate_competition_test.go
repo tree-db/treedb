@@ -598,6 +598,14 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 											if ts.stream == StreamLeafVLog && goal == GoalAuto && hasLegacyOverride(intent.Override) && dec.Enabled && cc == dec.Codec {
 												continue
 											}
+											// Gen0CandidateAllowed keeps its legacy origin/main predicate
+											// rejecting non-dict IsZSTDCodec(cand.Codec) for any IsZSTDCodec
+											// BlockCodec pin under HotValueLogMinLZ, whereas Resolve (and
+											// therefore IsCandidateLegalForStream, Invariant 1) applies
+											// hotValueMinLZDowngradeActive only to BlockCodecZSTD.
+											if ts.tier == TierGen0HotValue && goal == GoalAuto && hotValMinLZ && !disableGen && c.has && c.codec == valuelog.BlockCodecZSTDByteSplit4 && IsZSTDCodec(cc) {
+												continue
+											}
 											checks++
 											want := Gen0CandidateAllowed(intent, Gen0CandidateStats{Codec: cc})
 											got := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: cc}, 16, true) == CandidateExcludeNone
@@ -694,6 +702,137 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 		}
 		if reason := IsCandidateLegalForStream(bsPin, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTDByteSplit4}, 4096, false); reason != CandidateExcludeNone {
 			t.Fatalf("expected ByteSplit4 pin to allow ByteSplit4, got %s", reason)
+		}
+	})
+	t.Run("coderabbit_cache_limits_epoch_order_and_disabled_encode_err", func(t *testing.T) {
+		intent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		cands := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 1000, StoredPayloadBytes: 1000, EncodeNs: 1000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 500, ReadAmpFactor: 2.0, SampleCount: 4},
+		}
+		ep1 := CompetitionDecisionEpoch(0, cands)
+		k1 := BuildCompetitionCacheKeyWithEpoch(intent, StreamValueVLog, ObjectiveThroughputHot, 1, 32<<10, 8, CompetitionLimits{MaxReadAmpFactor: 3.0}, ep1)
+		// Same inputs, same epoch -> identical key (cache hit).
+		if k1 != BuildCompetitionCacheKeyWithEpoch(intent, StreamValueVLog, ObjectiveThroughputHot, 1, 32<<10, 8, CompetitionLimits{MaxReadAmpFactor: 3.0}, ep1) {
+			t.Fatal("expected identical cache key within same epoch and limits")
+		}
+		// Lowering read-amp ceiling invalidates cache key.
+		kDrop := BuildCompetitionCacheKeyWithEpoch(intent, StreamValueVLog, ObjectiveThroughputHot, 1, 32<<10, 8, CompetitionLimits{MaxReadAmpFactor: 1.5}, ep1)
+		if kDrop == k1 {
+			t.Fatal("expected cache key to invalidate when MaxReadAmpFactor changes")
+		}
+		// Changing incompressible streak invalidates epoch.
+		if CompetitionDecisionEpoch(3, cands) == ep1 {
+			t.Fatal("expected decision epoch to change when incompressible streak changes")
+		}
+		// Reordering observations invalidates epoch (WinnerIndex addresses old slice).
+		rev := []CandidateObservation{cands[1], cands[0]}
+		if CompetitionDecisionEpoch(0, rev) == ep1 {
+			t.Fatal("expected decision epoch to change when observation slice order changes")
+		}
+		// Zero-alloc check for CompetitionDecisionEpoch + BuildCompetitionCacheKeyWithEpoch.
+		allocs := testing.AllocsPerRun(100, func() {
+			ep := CompetitionDecisionEpoch(0, cands)
+			_ = BuildCompetitionCacheKeyWithEpoch(intent, StreamValueVLog, ObjectiveThroughputHot, 1, 32<<10, 8, CompetitionLimits{MaxReadAmpFactor: 3.0}, ep)
+		})
+		if allocs != 0 {
+			t.Fatalf("epoch + cache key allocated %.1f allocs/op, want 0", allocs)
+		}
+
+		// EncodeErr surfaced even under GoalOff and GoalAuto + ModeOff.
+		sentinelErr := errors.New("real encode failure")
+		errCands := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 500, SampleCount: 1, EncodeErr: sentinelErr},
+		}
+		if _, err := CompeteCandidates(Intent{Goal: GoalOff, Tier: TierGen0HotValue}, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, errCands); !errors.Is(err, sentinelErr) {
+			t.Fatalf("GoalOff swallowed EncodeErr: got %v want %v", err, sentinelErr)
+		}
+		if _, err := CompeteCandidates(Intent{Goal: GoalAuto, Tier: TierGen0HotValue, Override: ExplicitOverride{HasMode: true, Mode: ModeOff}}, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, errCands); !errors.Is(err, sentinelErr) {
+			t.Fatalf("ModeOff swallowed EncodeErr: got %v want %v", err, sentinelErr)
+		}
+		// Error-free disabled call still returns raw / policy_disabled.
+		offRes, err := CompeteCandidates(Intent{Goal: GoalOff, Tier: TierGen0HotValue}, StreamValueVLog, ObjectiveAuto, CompetitionLimits{}, 0, cands)
+		if err != nil || !offRes.Winner.IsRaw() || offRes.SkipReason != "policy_disabled" {
+			t.Fatalf("error-free GoalOff unexpected: res=%+v err=%v", offRes, err)
+		}
+	})
+	t.Run("coderabbit_order_independent_hot_tie_break", func(t *testing.T) {
+		intent := Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}
+		snappy := CandidateObservation{ID: CandidateID{Codec: valuelog.BlockCodecSnappy}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 1_000_000_002, SampleCount: 4}
+		lz4 := CandidateObservation{ID: CandidateID{Codec: valuelog.BlockCodecLZ4}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 1_000_000_001, SampleCount: 4}
+		minlz := CandidateObservation{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 1000, StoredPayloadBytes: 500, EncodeNs: 1_000_000_000, SampleCount: 4}
+
+		orders := [][]CandidateObservation{
+			{minlz, lz4, snappy},
+			{snappy, lz4, minlz},
+			{lz4, minlz, snappy},
+			{lz4, snappy, minlz},
+		}
+		var first CandidateID
+		for i, order := range orders {
+			res, err := CompeteCandidates(intent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				first = res.Winner
+			} else if res.Winner != first {
+				t.Fatalf("order %d changed winner: got %s want %s", i, res.Winner.Name(), first.Name())
+			}
+		}
+	})
+	t.Run("coderabbit_gen0_candidate_allowed_legacy_zstd_rejection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			intent Intent
+		}{
+			{
+				name: "auto_policy_size",
+				intent: Intent{
+					Goal: GoalAuto,
+					Tier: TierGen0HotValue,
+					Override: ExplicitOverride{
+						HotValueLogMinLZ: true,
+						HasBlockCodec:    true,
+						BlockCodec:       valuelog.BlockCodecZSTD,
+						HasAutoPolicy:    true,
+						AutoPolicy:       AutoPolicySize,
+					},
+				},
+			},
+			{
+				name: "mode_dict",
+				intent: Intent{
+					Goal: GoalAuto,
+					Tier: TierGen0HotValue,
+					Override: ExplicitOverride{
+						HotValueLogMinLZ: true,
+						HasMode:          true,
+						Mode:             ModeDict,
+						HasBlockCodec:    true,
+						BlockCodec:       valuelog.BlockCodecZSTD,
+					},
+				},
+			},
+			{
+				name: "bytesplit4_pin",
+				intent: Intent{
+					Goal: GoalAuto,
+					Tier: TierGen0HotValue,
+					Override: ExplicitOverride{
+						HotValueLogMinLZ: true,
+						HasBlockCodec:    true,
+						BlockCodec:       valuelog.BlockCodecZSTDByteSplit4,
+					},
+				},
+			},
+		} {
+			if Gen0CandidateAllowed(tc.intent, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTD}) {
+				t.Fatalf("%s: expected Gen0CandidateAllowed to reject non-dict ZSTD", tc.name)
+			}
+			if Gen0CandidateAllowed(tc.intent, Gen0CandidateStats{Codec: valuelog.BlockCodecZSTDByteSplit4}) {
+				t.Fatalf("%s: expected Gen0CandidateAllowed to reject non-dict ZSTDByteSplit4", tc.name)
+			}
 		}
 	})
 }

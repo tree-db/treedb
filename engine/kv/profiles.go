@@ -69,17 +69,19 @@ const (
 	//
 	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
 	// verified read integrity, and ZSTD block compression with
-	// AllowOuterLeafZSTD=false so live leaf_vlog flushes use fast MinLZ (with
-	// TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while quiet background
-	// leaf-pack and CompactStorage (CompactStorageFull) seal/repack outer
-	// leaves with ZSTD.
+	// AllowOuterLeafZSTD=false and HotLeafBlockCodecMinLZ=true so live
+	// leaf_vlog flushes use fast MinLZ (falling back to LZ4 when
+	// HotLeafBlockCodecMinLZ=false or TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet
+	// background leaf-pack and CompactStorage (CompactStorageFull) seal/repack
+	// outer leaves with ZSTD.
 	ProfileCommandWALDurable = db.ProfileCommandWALDurable
 	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
 	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
-	// block compression with AllowOuterLeafZSTD=false so live leaf_vlog flushes
-	// use fast MinLZ (with TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while
-	// quiet background leaf-pack and CompactStorage (CompactStorageFull)
-	// seal/repack outer leaves with ZSTD.
+	// block compression with AllowOuterLeafZSTD=false and
+	// HotLeafBlockCodecMinLZ=true so live leaf_vlog flushes use fast MinLZ
+	// (falling back to LZ4 when HotLeafBlockCodecMinLZ=false or
+	// TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet background leaf-pack and
+	// CompactStorage (CompactStorageFull) seal/repack outer leaves with ZSTD.
 	ProfileCommandWALRelaxed = db.ProfileCommandWALRelaxed
 	// ProfileNoWALFast supports authoritative data without command WAL and uses
 	// LZ4 block compression with verified read integrity. Ordinary ACKs are
@@ -394,6 +396,7 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = true
 	if opts.ValueLogIntent.HasSeeded {
 		opts.ValueLogIntent.SeededCompression = opts.ValueLog.Compression
 		opts.ValueLogIntent.SeededBlockCodec = opts.ValueLog.BlockCodec
@@ -449,6 +452,7 @@ func ApplyEmbeddedSizing(opts *Options) {
 	opts.FlushBuildConcurrency = embeddedFlushBuildConcurrency
 	opts.ValueLog.Generational.Policy = ValueLogGenerationOff
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = false
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = embeddedLeafPageReadCacheEntries
 	}
@@ -625,6 +629,7 @@ func applyUnsafeFastLayoutProfile(opts *Options) {
 		opts.ValueLog.DictProbeIntervalBytes = 32 << 20
 	}
 	opts.ValueLog.CurrentWritableMmap = true
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = true
 
 	applyIndexOptimizationsProfile(opts)
 }

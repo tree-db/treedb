@@ -1834,7 +1834,6 @@ func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *t
 	t.Setenv(envDisableVlogGenerationLoop, "1")
 	t.Setenv(envDisableVlogGenerationCheckpointKick, "1")
 	t.Setenv(envEnableLeafGenerationPackMaintenance, "1")
-	t.Setenv(envLeafVlogHotMinLZ, "")
 	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "10")
 	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "10")
 
@@ -1857,6 +1856,7 @@ func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *t
 				PointerThreshold:   512,
 				Generational: backenddb.ValueLogGenerationConfig{
 					Policy:                 backenddb.ValueLogGenerationHotWarmCold,
+					HotLeafBlockCodecMinLZ: true,
 					LeafSegmentTargetBytes: 64 << 10,
 				},
 			},
@@ -1883,6 +1883,7 @@ func TestPrivateCOWLeafPackQuietUpgradesSealedMinLZToZSTDAndReopenConverges(t *t
 			ValueLogBlockCodec:                       uint8(backenddb.ValueLogBlockZSTD),
 			ValueLogAllowOuterLeafZSTD:               false,
 			ValueLogGenerationPolicy:                 uint8(backenddb.ValueLogGenerationHotWarmCold),
+			ValueLogGenerationHotLeafBlockCodecMinLZ: true,
 			ValueLogGenerationLeafSegmentTargetBytes: 64 << 10,
 		})
 		if err != nil {

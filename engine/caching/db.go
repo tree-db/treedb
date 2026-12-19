@@ -2708,7 +2708,6 @@ func SetPointSuccessorDebug(enabled bool) {
 }
 
 const (
-	envLeafVlogHotMinLZ   = "TREEDB_LEAF_VLOG_HOT_MINLZ"
 	envVlogAsyncWriteback = "TREEDB_VLOG_ASYNC_WRITEBACK"
 )
 
@@ -9892,6 +9891,12 @@ type Options struct {
 	// ValueLogBlockCodec is ZSTD, upgrading hot MinLZ segments to ZSTD during
 	// quiet background maintenance and CompactStorageFull / Exhaustive.
 	ValueLogGenerationHotBlockCodecMinLZ bool
+	// ValueLogGenerationHotLeafBlockCodecMinLZ routes live hot outer-leaf
+	// leaf_vlog flushes through BlockCodecMinLZ when
+	// ValueLogAllowOuterLeafZSTD is false (falling back to LZ4 when false).
+	// Callers populate this explicitly via Options; engine/caching does not
+	// read TREEDB_LEAF_VLOG_HOT_MINLZ directly.
+	ValueLogGenerationHotLeafBlockCodecMinLZ bool
 	// ValueLogGenerationLeafSegmentTargetBytes configures leaf_vlog segment target size.
 	ValueLogGenerationLeafSegmentTargetBytes int64
 	// ValueLogGenerationHotSegmentTargetBytes configures hot segment target size.
@@ -14781,6 +14786,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
 	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
 	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
+	valueLogHotLeafBlockCodecMinLZ := opts.ValueLogGenerationHotLeafBlockCodecMinLZ
 	policyDurability := compresspolicy.DurabilityStrictFsync
 	if disableJournal && !opts.ExternalCommandWAL {
 		policyDurability = compresspolicy.DurabilityNoFsync
@@ -14813,6 +14819,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
 			valueLogHotBlockCodecMinLZ = false
+			valueLogHotLeafBlockCodecMinLZ = false
 		} else {
 			valueLogCompressionMode = vlogCompressionAuto
 			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
@@ -14840,7 +14847,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			HasAutoPolicy:       true,
 			AutoPolicy:          vlogAutoPolicyToPolicy(uint8(valueLogAutoPolicy)),
 			AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
-			DisableLeafHotMinLZ: !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+			DisableLeafHotMinLZ: !valueLogHotLeafBlockCodecMinLZ,
 			HotValueLogMinLZ:    valueLogHotBlockCodecMinLZ,
 			DisableGenerational: policyDisableGen,
 		},
@@ -15133,7 +15140,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
 		valueLogAllowOuterLeafZSTD:                 valueLogAllowOuterLeafZSTD,
-		valueLogLeafHotMinLZDisabled:               !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+		valueLogLeafHotMinLZDisabled:               !valueLogHotLeafBlockCodecMinLZ,
 		valueLogAsyncWritebackDisabled:             !envBoolDefaultTrue(envVlogAsyncWriteback),
 		valueLogAppendLanesOverride:                envNativeRootValueLogAppendLanesOverride(),
 		valueLogBlockTargetBytes:                   valueLogBlockTargetBytes,

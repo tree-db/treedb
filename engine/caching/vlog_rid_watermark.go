@@ -123,7 +123,10 @@ func (db *DB) resumeValueWriters() {
 	}
 	for i := range db.lanes {
 		l := &db.lanes[i]
-		if l.vlogSeq == 0 || db.isSharedNativeRootValueLogAppendLane(l) {
+		// A shared sequence allocator still gives each physical writer a
+		// distinct file. Only the canonical writer can save a token. If an
+		// auxiliary writer has a higher sequence, this lookup misses.
+		if l.vlogSeq == 0 {
 			continue
 		}
 		id, err := valuelog.EncodeFileID(uint32(i), uint32(l.vlogSeq))

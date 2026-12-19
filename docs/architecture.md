@@ -46,7 +46,7 @@ TreeDB's value log is the only value storage path for values.
   next exclusive open may append to the same ordinary lane below its size
   limit after checking file identity, change time, length, link count and
   protected byte frontiers. Existing root prefixes remain unchanged.
-  A missing or stale hint falls back to lazy creation. Leaf, shared native,
+  A missing or stale hint falls back to lazy creation. Leaf, auxiliary native,
   encrypted, template, remote and command-WAL writers do not resume this way.
 - Stores large values and grouped frames.
 - Is persistent storage, not a transient write-ahead buffer.

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
 )
 
@@ -59,6 +60,9 @@ func TestValueLogWriterHandoff(t *testing.T) {
 				check(err)
 				check(os.Rename(p, filepath.Join(dir, "saved")))
 				check(os.WriteFile(p, data, 0600))
+				// A copied snapshot requires both durable roots to be rebound before Open.
+				// Rebinding must not make the previous inode's writer hint usable.
+				check(backenddb.RebindDurableRootSnapshotV1(dir))
 			}
 			write(1)
 			n, _ := countValueVLogFilesAndBytes(t, dir)
@@ -91,7 +95,15 @@ func TestValueLogHandoffCrash(t *testing.T) {
 			os.Exit(exit)
 		}
 		defer durabilitycut.Install(func(event durabilitycut.Event) error {
-			if string(event.Point) == cut && event.Resource == durabilitycut.ResourceValueLog {
+			if string(event.Point) != cut {
+				return nil
+			}
+			for _, path := range event.Paths {
+				if filepath.Base(filepath.Dir(path)) == "value_vlog" {
+					os.Exit(exit)
+				}
+			}
+			if event.Resource == durabilitycut.ResourceValueLog {
 				os.Exit(exit)
 			}
 			return nil
@@ -100,7 +112,7 @@ func TestValueLogHandoffCrash(t *testing.T) {
 		check(t, db.Checkpoint())
 		t.Fatal("cut not reached")
 	}
-	for _, cut := range []string{"open", string(durabilitycut.AfterDependencyAppend), string(durabilitycut.AfterDependencyFileSync)} {
+	for _, cut := range []string{"open", string(durabilitycut.BeforeDependencyFileSync), string(durabilitycut.AfterDependencyFileSync)} {
 		t.Run(cut, func(t *testing.T) {
 			dir := t.TempDir()
 			db := open(t, dir)

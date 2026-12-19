@@ -8,7 +8,10 @@ import (
 )
 
 func TestNegativeLookupCachedMutableQueuedAndCheckpoint(t *testing.T) {
-	opts := Options{Dir: t.TempDir(), NegativeLookupFilterBytes: 1024, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1, BackgroundIndexVacuumInterval: -1, DisableBackgroundPrune: true}
+	// Rotating multiple nonempty shards for a range iterator wakes the
+	// background flusher. Rotate one shard into an empty queue so the reads
+	// below actually exercise queued writes before the explicit checkpoint.
+	opts := Options{Dir: t.TempDir(), MemtableShards: 1, NegativeLookupFilterBytes: 1024, BackgroundCheckpointInterval: -1, BackgroundCheckpointIdleDuration: -1, BackgroundIndexVacuumInterval: -1, DisableBackgroundPrune: true}
 	d, e := Open(opts)
 	if e != nil {
 		t.Fatal(e)

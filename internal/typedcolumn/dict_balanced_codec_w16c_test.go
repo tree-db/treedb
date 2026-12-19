@@ -926,9 +926,11 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 		frontBalLen[name] = len(fout)
 		frontBalCodec[name] = fc
 	}
-	// Verify cliff_10m genuinely reproduces the Stage R >8 MiB -> <=8 MiB MinLZ regression.
-	if frontBalCodec["cliff_10m"] != CompressionMinLZ || frontBalLen["cliff_10m"] <= denseBalLen["cliff_10m"] {
-		t.Fatalf("cliff_10m fixture did not reproduce MinLZ cliff: front=(%s,%d) dense=%d",
+	// Under the shared #668 4.0 balanced read-amp ceiling applied uniformly
+	// across <=8 MiB and >8 MiB blocks, dense >8 MiB cliff_10m excludes ZSTD
+	// (stays raw) so front-coded MinLZ is strictly smaller instead of hitting a cliff.
+	if frontBalCodec["cliff_10m"] != CompressionMinLZ || frontBalLen["cliff_10m"] >= denseBalLen["cliff_10m"] {
+		t.Fatalf("cliff_10m expected front-coded MinLZ < dense raw under uniform 4.0 read-amp ceiling: front=(%s,%d) dense=%d",
 			frontBalCodec["cliff_10m"], frontBalLen["cliff_10m"], denseBalLen["cliff_10m"])
 	}
 
@@ -984,10 +986,10 @@ func TestW16CEndToEndBalancedDictGatingAndParity(t *testing.T) {
 				wantMinLZ4M, byNameBal[wantMinLZ4M].flags, byNameBal[wantMinLZ4M].codec)
 		}
 	}
-	for _, wantDense := range []string{"cliff_10m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
-		if byNameBal[wantDense].flags != dictionaryIndexedFlagDense || byNameBal[wantDense].codec != CompressionZSTD {
-			t.Fatalf("balanced %s got flags=0x%x codec=%s want dense+zstd (avoid MinLZ cliff / marginal unpack CPU)",
-				wantDense, byNameBal[wantDense].flags, byNameBal[wantDense].codec)
+	for _, wantNoZSTD := range []string{"cliff_10m", "nattitle_10m", "cyrtitle_10m", "jsonparams_10m"} {
+		if byNameBal[wantNoZSTD].codec == CompressionZSTD {
+			t.Fatalf("balanced %s got flags=0x%x codec=%s, expected ZSTD excluded under uniform 4.0 read-amp ceiling",
+				wantNoZSTD, byNameBal[wantNoZSTD].flags, byNameBal[wantNoZSTD].codec)
 		}
 	}
 

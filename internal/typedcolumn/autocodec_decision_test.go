@@ -192,6 +192,50 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	if _, err := DecodeAutoBlock(nil, Compression(99), 16, make([]byte, 16), 0); err == nil {
 		t.Fatal("expected error for unsupported compression tag")
 	}
+
+	// AutoCodecSpeed (GoalWriteSpeed@L0) skips ZSTD trials completely, even
+	// when caller supplies an explicit ZSTDExtraSavingsRatio override.
+	for _, opts := range []AutoCodecOptions{
+		{Profile: AutoCodecSpeed},
+		{Profile: AutoCodecSpeed, ZSTDExtraSavingsRatio: 0.01},
+	} {
+		var stats autoCodecEncodeStats
+		sCodec, sOut, sDec, sErr := encodeAutoBlockWithClassAndDecision(nil, log64k, opts, compresspolicy.ColumnarBlockRegular, &stats)
+		if sErr != nil {
+			t.Fatalf("AutoCodecSpeed(%+v): %v", opts, sErr)
+		}
+		if stats.zstdTrials != 0 || stats.zstdProbes != 0 {
+			t.Fatalf("AutoCodecSpeed(%+v) ran wasted ZSTD work: stats=%+v", opts, stats)
+		}
+		if sCodec == CompressionZSTD || sDec.ActualCodec == "zstd" || sDec.EligibleChoices > 2 {
+			t.Fatalf("AutoCodecSpeed(%+v) must exclude ZSTD, got codec=%v dec=%+v", opts, sCodec, sDec)
+		}
+		if got, decErr := DecodeAutoBlock(nil, sCodec, len(log64k), sOut, 0); decErr != nil || !bytes.Equal(got, log64k) {
+			t.Fatalf("AutoCodecSpeed decode failed: err=%v", decErr)
+		}
+	}
+
+	// >8 MiB blocks still honor shared eligibility and read-amp ceilings:
+	// balanced large logical dictionary excludes ZSTD (4.5 > 4.0) -> raw;
+	// speed profile skips ZSTD completely -> raw.
+	if !testing.Short() {
+		over8M := bytes.Repeat([]byte("https://example.org/assets/ns-00/item-000001/segment\n"), (minlz.MaxBlockSize+64)/53+1)
+		balOverCodec, _, balOverDec, balOverErr := EncodeAutoBlockWithDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary)
+		if balOverErr != nil {
+			t.Fatalf(">8MiB balanced dict encode: %v", balOverErr)
+		}
+		if balOverCodec != CompressionNone || balOverDec.ActualCodec != "raw" {
+			t.Fatalf(">8MiB balanced large dict must exclude ZSTD (4.5 > 4.0) and stay raw, got codec=%v dec=%+v", balOverCodec, balOverDec)
+		}
+		var spdOverStats autoCodecEncodeStats
+		spdOverCodec, _, spdOverDec, spdOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecSpeed}, compresspolicy.ColumnarBlockRegular, &spdOverStats)
+		if spdOverErr != nil {
+			t.Fatalf(">8MiB speed encode: %v", spdOverErr)
+		}
+		if spdOverCodec != CompressionNone || spdOverDec.ActualCodec != "raw" || spdOverStats.zstdTrials != 0 {
+			t.Fatalf(">8MiB speed must skip ZSTD and stay raw, got codec=%v dec=%+v stats=%+v", spdOverCodec, spdOverDec, spdOverStats)
+		}
+	}
 }
 
 func BenchmarkAutoColumnClassProfiles(b *testing.B) {

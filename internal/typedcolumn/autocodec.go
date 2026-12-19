@@ -437,7 +437,15 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 	lim := compresspolicy.CompetitionLimits{
 		MinCompressibilitySave: spec.MinSavingsRatio,
 	}
-	if opts.ZSTDExtraSavingsRatio > 0 {
+	zstdLegal := spec.AllowZSTD &&
+		compresspolicy.IsCandidateLegalForStream(
+			intent,
+			compresspolicy.StreamColumn,
+			compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: spec.ZSTDLevel},
+			int64(len(raw)),
+			false,
+		) == compresspolicy.CandidateExcludeNone
+	if opts.ZSTDExtraSavingsRatio > 0 && zstdLegal {
 		// An explicit caller ZSTDExtraSavingsRatio opts into controlling the
 		// MinLZ-vs-ZSTD margin directly, including on large logical string
 		// dictionaries where default balanced/hot limits enforce 4.0 read-amp.
@@ -467,20 +475,20 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 			// Incompressible fast-reject: if MinLZ cannot shrink raw at all, skip
 			// full ZSTD unless policy enables a 4 KiB density ZSTD probe.
 			if minlzLen >= len(raw) {
-				if !spec.AllowZSTD || !spec.ProbeZSTDOnMinLZReject {
+				if !zstdLegal || !spec.ProbeZSTDOnMinLZReject {
 					eligible := 2
-					if spec.AllowZSTD {
+					if zstdLegal {
 						eligible = 3
 					}
 					dec := autoCodecResultToDecision(intent, dataClass, eligible, CompressionNone, "incompressible")
 					return CompressionNone, append(minlzBuf[:0], raw...), dec, nil
 				}
-				c, out, dec, pErr := encodeAutoBlockZSTDProbeWithDecision(minlzBuf, raw, intent, dataClass, cfg, stats)
+				c, out, dec, pErr := encodeAutoBlockZSTDProbeWithDecision(minlzBuf, raw, intent, dataClass, cfg, lim, stats)
 				return c, out, dec, pErr
 			}
 
-			// MinLZ-only goal (e.g. GoalReadLatency): skip ZSTD trial completely.
-			if !spec.AllowZSTD {
+			// MinLZ-only goal (e.g. GoalReadLatency or GoalWriteSpeed@L0): skip ZSTD trial completely.
+			if !zstdLegal {
 				cands := [2]compresspolicy.CandidateObservation{
 					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(len(raw)), EncodeNs: int64(len(raw)), SampleCount: 1},
 					{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(minlzLen), EncodeNs: int64(minlzLen), SampleCount: 1},
@@ -544,7 +552,7 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 				return CompressionNone, nil, AutoCodecDecision{}, cErr
 			}
 			winner := columnarCandidateToCompression(res.Winner)
-			if opts.ZSTDExtraSavingsRatio > 0 && autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio) && (!minlzMeetsMinSavings || !zstdProbeFailed) {
+			if opts.ZSTDExtraSavingsRatio > 0 && zstdLegal && autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio) && (!minlzMeetsMinSavings || !zstdProbeFailed) {
 				winner = CompressionZSTD
 				summary.FallbackReason = ""
 				summary.Counters.SkipReason = "none"
@@ -573,9 +581,9 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 		}
 	}
 
-	// Blocks exceeding minlz.MaxBlockSize (8 MiB): honor MinLZ-only goals by
-	// staying Raw instead of introducing ZSTD decode overhead.
-	if !spec.AllowZSTD {
+	// Blocks exceeding minlz.MaxBlockSize (8 MiB): honor MinLZ-only / ZSTD-disallowed
+	// goals by staying Raw instead of introducing ZSTD decode overhead.
+	if !zstdLegal {
 		dec := autoCodecResultToDecision(intent, dataClass, 1, CompressionNone, "block_exceeds_minlz_limit")
 		return CompressionNone, append(dst[:0], raw...), dec, nil
 	}
@@ -614,17 +622,34 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 		}
 		zstdOut := zstdEnc.EncodeAll(raw, dst[:0])
 		putZstdEncoderForLevel(spec.ZSTDLevel, zstdEnc)
-		if autoCodecMeetsSavings(len(zstdOut), len(raw), spec.MinSavingsRatio) {
-			dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionZSTD, "")
-			return CompressionZSTD, zstdOut, dec, nil
-		}
-		dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionNone, "below_min_savings")
-		return CompressionNone, append(zstdOut[:0], raw...), dec, nil
+		return finalizeColumnarRawVsZSTD(raw, zstdOut, intent, dataClass, spec.ZSTDLevel, lim)
 	}
-	return encodeAutoBlockZSTDProbeWithDecision(dst, raw, intent, dataClass, cfg, stats)
+	return encodeAutoBlockZSTDProbeWithDecision(dst, raw, intent, dataClass, cfg, lim, stats)
 }
 
-func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy.Intent, dataClass compresspolicy.ColumnarDataClass, cfg normalizedAutoCodecOptions, stats *autoCodecEncodeStats) (Compression, []byte, AutoCodecDecision, error) {
+func finalizeColumnarRawVsZSTD(raw, zstdOut []byte, intent compresspolicy.Intent, dataClass compresspolicy.ColumnarDataClass, level compresspolicy.ZSTDLevelHint, lim compresspolicy.CompetitionLimits) (Compression, []byte, AutoCodecDecision, error) {
+	cands := [2]compresspolicy.CandidateObservation{
+		{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(len(raw)), EncodeNs: int64(len(raw)), SampleCount: 1},
+		{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: level}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(len(zstdOut)), EncodeNs: int64(len(zstdOut)) * 2, SampleCount: 1},
+	}
+	res, summary, err := compresspolicy.CompeteColumnarCandidates(intent, len(raw), dataClass, 0, lim, cands[:])
+	if err != nil {
+		return CompressionNone, nil, AutoCodecDecision{}, err
+	}
+	if columnarCandidateToCompression(res.Winner) == CompressionZSTD {
+		summary.ActualCodec = "zstd"
+		summary.Counters.WinnerCodec = "zstd"
+		return CompressionZSTD, zstdOut, summary, nil
+	}
+	summary.ActualCodec = "raw"
+	summary.Counters.WinnerCodec = "raw"
+	if summary.FallbackReason == "" {
+		summary.FallbackReason = "below_min_savings"
+	}
+	return CompressionNone, append(zstdOut[:0], raw...), summary, nil
+}
+
+func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy.Intent, dataClass compresspolicy.ColumnarDataClass, cfg normalizedAutoCodecOptions, lim compresspolicy.CompetitionLimits, stats *autoCodecEncodeStats) (Compression, []byte, AutoCodecDecision, error) {
 	spec := cfg.spec
 	zstdEnc, err := getZstdEncoderForLevel(spec.ZSTDLevel)
 	if err != nil {
@@ -652,12 +677,7 @@ func encodeAutoBlockZSTDProbeWithDecision(dst, raw []byte, intent compresspolicy
 		stats.zstdTrials++
 	}
 	zstdOut := zstdEnc.EncodeAll(raw, dst[:0])
-	if autoCodecMeetsSavings(len(zstdOut), len(raw), spec.MinSavingsRatio) {
-		dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionZSTD, "")
-		return CompressionZSTD, zstdOut, dec, nil
-	}
-	dec := autoCodecResultToDecision(intent, dataClass, 2, CompressionNone, "below_min_savings")
-	return CompressionNone, append(zstdOut[:0], raw...), dec, nil
+	return finalizeColumnarRawVsZSTD(raw, zstdOut, intent, dataClass, spec.ZSTDLevel, lim)
 }
 
 // DecodeAutoBlock decodes a block produced by EncodeAutoBlock into dst (reusing

@@ -1356,7 +1356,9 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		res, err := treedbdb.RestorePITRBackup(archiveDir, restoreDir, treedbdb.PITRRestoreOptions{
 			TargetLSN: targetLSN,
 		})
-		if wantLSN >= manifest.BaseLSN && !rootpublication.StableRelativeNamespaceSupported() {
+		// At or above BaseLSN, restore rebinds a copied snapshot using the
+		// namespace creation capability that snapshot rebind requires.
+		if wantLSN >= manifest.BaseLSN && !rootpublication.StableNamespaceCreationSupported() {
 			if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 				t.Fatalf("%s: expected ErrNamespacePersistenceUnsupported on unsupported namespace, got %v", label, err)
 			}

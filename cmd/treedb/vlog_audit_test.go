@@ -450,9 +450,13 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 			Compression:      treedb.ValueLogCompressionAuto,
 			AutoPolicy:       treedb.ValueLogAutoSize,
 			CompressionAutotune: treedb.AutotuneOptions{
-				Mode: treedb.AutotuneOff,
+				Mode:       treedb.AutotuneOff,
+				CandidateK: []int{1, 2, 4, 8},
 			},
 			DictAdaptiveRatio: -1,
+			DictTrain: treedb.TrainConfig{
+				ExpectedUsefulBytes: 8 << 20,
+			},
 		},
 		NotifyError: func(err error) {
 			select {
@@ -499,6 +503,7 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		t.Fatalf("Checkpoint(phase1): %v", err)
 	}
 
+	published := false
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -509,9 +514,15 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		}
 		stats := db.Stats()
 		if stats != nil && stats["treedb.cache.vlog_dict.last_applied_dict_id"] != "0" {
+			published = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !published {
+		stats := db.Stats()
+		_ = db.Close()
+		t.Fatalf("timed out waiting for dict publish before phase2: stats=%v", stats)
 	}
 
 	writeBatch("phase2-", 16384)

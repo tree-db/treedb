@@ -1065,6 +1065,12 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			return 0, false, false, false, nil, err
 		}
 	}
+	touchesMetaRefs := systemOpsTouchMetadataRefs(sortedOps)
+	if hasPointer && touchesMetaRefs {
+		if err := db.RefreshValueLogSet(); err != nil {
+			return 0, false, false, false, nil, err
+		}
+	}
 
 	const maxConcurrentRetries = 8
 	for attempt := 0; attempt <= maxConcurrentRetries; attempt++ {
@@ -1075,12 +1081,12 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 				publishLocked = false
 			}
 		}
-		// Serialize direct system-root mutations against StageSystemOps from
-		// reference validation through in-memory SystemRootPageID activation.
-		// SystemMetadataGC (maintenanceCommit=true) already holds this lock and
-		// unlocks it inside onAccepted.
+		// Serialize direct metadata-affecting system-root mutations against
+		// StageSystemOps from reference validation through in-memory
+		// SystemRootPageID activation. SystemMetadataGC (maintenanceCommit=true)
+		// already holds this lock and unlocks it inside onAccepted.
 		// Lock order: systemMetaPublishMu -> writeMu -> stagedSystemOpsMu -> db.mu.
-		if !maintenanceCommit {
+		if touchesMetaRefs && !maintenanceCommit {
 			db.systemMetaPublishMu.Lock()
 			publishLocked = true
 		}
@@ -1124,37 +1130,55 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			unlockPublish()
 			return 0, false, false, true, nil, nil
 		}
-		if err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, sortedOps); err != nil {
-			unlockWrite()
-			unlockPublish()
-			return 0, false, false, false, nil, err
-		}
-		// Always check staged/in-flight ops under stagedSystemOpsMu (no lock-free
-		// counter skip) so direct deletions or chunk mutations cannot invalidate
-		// already-accepted references. systemMetaPublishMu stays held through
-		// in-memory SystemRootPageID activation below.
-		db.stagedSystemOpsMu.Lock()
-		if len(db.stagedSystemOps) > 0 || len(db.stagedSystemOpsInFlight) > 0 {
-			combined := make([]SystemKVOp, 0, len(sortedOps)+int(db.stagedSystemOpsCount.Load()+db.stagedSystemOpsInFlightCount.Load())*4)
-			combined = append(combined, sortedOps...)
-			for _, inFlight := range db.stagedSystemOpsInFlight {
-				for _, batch := range inFlight.batches {
-					combined = append(combined, batch.ops...)
-				}
-			}
-			for _, batch := range db.stagedSystemOps {
-				combined = append(combined, batch.ops...)
-			}
-			combinedSorted, _, _ := normalizeSystemKVOps(combined)
-			err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, combinedSorted)
-			db.stagedSystemOpsMu.Unlock()
-			if err != nil {
+		if touchesMetaRefs {
+			if err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, sortedOps); err != nil {
 				unlockWrite()
 				unlockPublish()
 				return 0, false, false, false, nil, err
 			}
-		} else {
-			db.stagedSystemOpsMu.Unlock()
+			// Always check staged/in-flight ops under stagedSystemOpsMu (no lock-free
+			// counter skip) so direct deletions or chunk mutations cannot invalidate
+			// already-accepted references. systemMetaPublishMu stays held through
+			// in-memory SystemRootPageID activation below.
+			db.stagedSystemOpsMu.Lock()
+			if len(db.stagedSystemOps) > 0 || len(db.stagedSystemOpsInFlight) > 0 {
+				var combined []SystemKVOp
+				for _, inFlight := range db.stagedSystemOpsInFlight {
+					for _, batch := range inFlight.batches {
+						for _, op := range batch.ops {
+							if systemOpTouchesMetadataRefs(op) {
+								combined = append(combined, op)
+							}
+						}
+					}
+				}
+				for _, batch := range db.stagedSystemOps {
+					for _, op := range batch.ops {
+						if systemOpTouchesMetadataRefs(op) {
+							combined = append(combined, op)
+						}
+					}
+				}
+				if len(combined) > 0 {
+					for _, op := range sortedOps {
+						if systemOpTouchesMetadataRefs(op) {
+							combined = append(combined, op)
+						}
+					}
+					combinedSorted, _, _ := normalizeSystemKVOps(combined)
+					err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, combinedSorted)
+					db.stagedSystemOpsMu.Unlock()
+					if err != nil {
+						unlockWrite()
+						unlockPublish()
+						return 0, false, false, false, nil, err
+					}
+				} else {
+					db.stagedSystemOpsMu.Unlock()
+				}
+			} else {
+				db.stagedSystemOpsMu.Unlock()
+			}
 		}
 
 		systemOpts := systemRootOrderedPublishOptions(db)
@@ -1365,9 +1389,39 @@ func (db *DB) StageSystemOps(ops []SystemKVOp, onDurable func()) error {
 		return nil
 	}
 	cloned := cloneSystemKVOps(ops)
-	// Serialize staging against destructive SystemMetadataGC and hold
-	// stagedSystemOpsMu across validation + enqueue so concurrent StageSystemOps
-	// cannot interleave a delete with a reference and wedge subsequent writes.
+	if !systemOpsTouchMetadataRefs(cloned) {
+		db.stagedSystemOpsMu.Lock()
+		if db.closing.Load() {
+			db.stagedSystemOpsMu.Unlock()
+			if len(pendingPtrs) > 0 {
+				db.releasePendingValueLogAppendPtrCounts(pendingPtrs)
+			}
+			return ErrClosed
+		}
+		db.stagedSystemOps = append(db.stagedSystemOps, stagedSystemOpBatch{
+			ops:         cloned,
+			pendingPtrs: pendingPtrs,
+			onDurable:   onDurable,
+		})
+		db.updateStagedSystemOpsCountLocked()
+		db.stagedSystemOpsMu.Unlock()
+		db.recordRecentSystemMetadataIDs(cloned)
+		return nil
+	}
+	if len(pendingPtrs) > 0 {
+		// Refresh before acquiring publish/staging locks so newly appended
+		// pointer-backed dict definitions (e.g. from StagePublishDict) are
+		// visible to checksum validation without calling RefreshValueLogSet
+		// under stagedSystemOpsMu.
+		if err := db.RefreshValueLogSet(); err != nil {
+			db.releasePendingValueLogAppendPtrCounts(pendingPtrs)
+			return err
+		}
+	}
+	// Serialize staging against destructive SystemMetadataGC / direct deletes
+	// and hold stagedSystemOpsMu across validation + enqueue so concurrent
+	// StageSystemOps cannot interleave a delete with a reference and wedge
+	// subsequent writes.
 	db.systemMetaPublishMu.RLock()
 	defer db.systemMetaPublishMu.RUnlock()
 	db.stagedSystemOpsMu.Lock()
@@ -1396,42 +1450,72 @@ func (db *DB) StageSystemOps(ops []SystemKVOp, onDurable func()) error {
 	return nil
 }
 
+func systemOpTouchesMetadataRefs(op SystemKVOp) bool {
+	k := op.Key
+	return bytes.HasPrefix(k, systemDictBytesPrefix) ||
+		bytes.HasPrefix(k, systemDictChunkPrefix) ||
+		bytes.HasPrefix(k, systemDictHashPrefix) ||
+		bytes.Equal(k, systemDictCurrentKey) ||
+		bytes.HasPrefix(k, systemDictCurrentPrefix) ||
+		bytes.HasPrefix(k, systemTemplateDefPrefix) ||
+		bytes.HasPrefix(k, systemTemplateFPPrefix)
+}
+
+func systemOpsTouchMetadataRefs(ops []SystemKVOp) bool {
+	for i := range ops {
+		if systemOpTouchesMetadataRefs(ops[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateDirectSystemOpReferencesLocked verifies inside db.writeMu against
 // baseSystemRoot that any dict/current*, dict/hash/*, or template/fp/*
 // activation in ops references a valid definition (including required chunks
-// for chunked dictionaries) either written in ops and not deleted or present
-// in baseSystemRoot.
+// for chunked dictionaries and pointer payload checksums) either written in ops
+// and not deleted or present in baseSystemRoot.
 func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops []SystemKVOp) error {
+	if !systemOpsTouchMetadataRefs(ops) {
+		return nil
+	}
+	var set *valuelog.Set
+	var reader valueReader
+	if db.valueLogManager != nil {
+		set = db.valueLogManager.CurrentSetNoRefresh()
+		defer func() {
+			if set != nil {
+				_ = db.valueLogManager.Release(set)
+			}
+		}()
+		reader = newValueReader(set)
+	}
 	var tr *tree.Tree
 	if baseSystemRoot != 0 {
 		idx := db.idx.Load()
 		if idx == nil || idx.pager == nil {
 			return ErrClosed
 		}
-		var set *valuelog.Set
-		if db.valueLogManager != nil {
-			set = db.valueLogManager.CurrentSetNoRefresh()
-			defer func() {
-				if set != nil {
-					_ = db.valueLogManager.Release(set)
-				}
-			}()
-		}
-		tr = tree.New(idx.pager, newValueReader(set), baseSystemRoot)
+		tr = tree.New(idx.pager, &reader, baseSystemRoot)
 	}
-	return validateSystemOpSetWithTree(tr, ops)
+	var readPtr func(page.ValuePtr) ([]byte, error)
+	if set != nil {
+		readPtr = reader.Read
+	}
+	return validateSystemOpSetWithTree(tr, readPtr, ops)
 }
 
 // validateSystemOpSetWithTree validates a normalized (last-write-wins) system
 // op set against base tree tr: every dict/current*, dict/hash/*, and
-// template/fp/* reference must resolve to a live definition, and chunked
-// dictionary definitions must have a valid header and all required chunks live
-// after pending chunk mutations/deletions.
-func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
+// template/fp/* reference (including surviving committed dict/current* markers
+// when dict definitions or chunks are mutated) must resolve to a live, valid
+// definition (inline, pointer, or chunked).
+func validateSystemOpSetWithTree(tr *tree.Tree, readPtr func(page.ValuePtr) ([]byte, error), ops []SystemKVOp) error {
 	var dictDefs map[uint64]SystemKVOp
 	var dictChunks map[uint64]map[uint32]SystemKVOp
 	var tplDefs map[uint64]bool
 	var refDicts, refTpls []uint64
+	var overriddenCurrent map[string]struct{}
 	for _, op := range ops {
 		switch {
 		case bytes.HasPrefix(op.Key, systemDictBytesPrefix):
@@ -1453,7 +1537,17 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 				}
 				perDict[chunkIdx] = op
 			}
-		case !op.Delete && (bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix)):
+		case bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix):
+			if overriddenCurrent == nil {
+				overriddenCurrent = make(map[string]struct{}, 2)
+			}
+			overriddenCurrent[string(op.Key)] = struct{}{}
+			if !op.Delete && !op.IsPointer && len(op.Value) == 8 {
+				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
+					refDicts = append(refDicts, id)
+				}
+			}
+		case !op.Delete && bytes.HasPrefix(op.Key, systemDictHashPrefix):
 			if !op.IsPointer && len(op.Value) == 8 {
 				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 					refDicts = append(refDicts, id)
@@ -1480,6 +1574,42 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 			}
 		}
 	}
+	// Protect surviving committed dict/current* markers when a batch deletes or
+	// replaces a dict definition or mutates its chunks without rotating current.
+	if tr != nil && (len(dictDefs) > 0 || len(dictChunks) > 0) {
+		addCommittedCurrent := func(key, val []byte) {
+			if _, replaced := overriddenCurrent[string(key)]; replaced {
+				return
+			}
+			if len(val) != 8 {
+				return
+			}
+			id := binary.BigEndian.Uint64(val)
+			if id == 0 {
+				return
+			}
+			_, defMutated := dictDefs[id]
+			_, chunkMutated := dictChunks[id]
+			if defMutated || chunkMutated {
+				refDicts = append(refDicts, id)
+			}
+		}
+		if entry, err := tr.GetEntry(systemDictCurrentKey); err == nil && entry.Flags&(node.FlagTombstone|node.FlagPointer) == 0 {
+			addCommittedCurrent(systemDictCurrentKey, entry.Value)
+		} else if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+			return err
+		}
+		it := tr.Iterator(systemDictCurrentPrefix, []byte("dict/current0"))
+		for it.Valid() {
+			addCommittedCurrent(it.Key(), it.Value())
+			it.Next()
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			return err
+		}
+		_ = it.Close()
+	}
 	if len(refDicts) == 0 && len(refTpls) == 0 {
 		return nil
 	}
@@ -1495,6 +1625,20 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 			return false, err
 		}
 		return entry.Flags&node.FlagTombstone == 0, nil
+	}
+	validatePointerDict := func(id uint64, ptr page.ValuePtr) error {
+		if readPtr == nil {
+			return fmt.Errorf("treedb: dict %d requires value log reader", id)
+		}
+		val, err := readPtr(ptr)
+		if err != nil {
+			return fmt.Errorf("treedb: dict %d pointer read failed: %w", id, err)
+		}
+		sum := sha256.Sum256(val)
+		if binary.BigEndian.Uint64(sum[:8]) != id {
+			return fmt.Errorf("treedb: dict %d pointer sha256 mismatch", id)
+		}
+		return nil
 	}
 	validateInlineDictEntry := func(id uint64, encoded []byte) error {
 		if len(encoded) == 0 {
@@ -1577,7 +1721,11 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 			if defOp.Delete {
 				return fmt.Errorf("treedb: cannot activate deleted dict %d: %w", id, valuelog.ErrMissingDict)
 			}
-			if !defOp.IsPointer {
+			if defOp.IsPointer {
+				if err := validatePointerDict(id, defOp.ValuePtr); err != nil {
+					return err
+				}
+			} else {
 				if err := validateInlineDictEntry(id, defOp.Value); err != nil {
 					return err
 				}
@@ -1602,7 +1750,11 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 		if entry.Flags&node.FlagTombstone != 0 {
 			return fmt.Errorf("treedb: cannot activate missing dict %d: %w", id, valuelog.ErrMissingDict)
 		}
-		if entry.Flags&node.FlagPointer == 0 {
+		if entry.Flags&node.FlagPointer != 0 {
+			if err := validatePointerDict(id, entry.ValuePtr); err != nil {
+				return err
+			}
+		} else {
 			if err := validateInlineDictEntry(id, entry.Value); err != nil {
 				return err
 			}
@@ -1637,25 +1789,31 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 // to a valid live definition (including required chunks for chunked dicts).
 // Callers must hold db.systemMetaPublishMu.RLock() and db.stagedSystemOpsMu.Lock().
 func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
-	total := len(ops)
+	if !systemOpsTouchMetadataRefs(ops) {
+		return nil
+	}
+	var allOps []SystemKVOp
 	for _, inFlight := range db.stagedSystemOpsInFlight {
 		for _, batch := range inFlight.batches {
-			total += len(batch.ops)
+			for _, op := range batch.ops {
+				if systemOpTouchesMetadataRefs(op) {
+					allOps = append(allOps, op)
+				}
+			}
 		}
 	}
 	for _, batch := range db.stagedSystemOps {
-		total += len(batch.ops)
-	}
-	allOps := make([]SystemKVOp, 0, total)
-	for _, inFlight := range db.stagedSystemOpsInFlight {
-		for _, batch := range inFlight.batches {
-			allOps = append(allOps, batch.ops...)
+		for _, op := range batch.ops {
+			if systemOpTouchesMetadataRefs(op) {
+				allOps = append(allOps, op)
+			}
 		}
 	}
-	for _, batch := range db.stagedSystemOps {
-		allOps = append(allOps, batch.ops...)
+	for _, op := range ops {
+		if systemOpTouchesMetadataRefs(op) {
+			allOps = append(allOps, op)
+		}
 	}
-	allOps = append(allOps, ops...)
 	sortedOps, _, _ := normalizeSystemKVOps(allOps)
 	if len(sortedOps) == 0 {
 		return nil
@@ -1668,7 +1826,7 @@ func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
 		if snap.state != nil && snap.state.SystemRootPageID != 0 {
 			tr = tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
 		}
-		return validateSystemOpSetWithTree(tr, sortedOps)
+		return validateSystemOpSetWithTree(tr, snap.reader.Read, sortedOps)
 	}
 	idx := db.idx.Load()
 	if idx == nil || idx.pager == nil {
@@ -1677,20 +1835,26 @@ func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
 	db.mu.RLock()
 	sysRoot := db.meta.SystemRootPageID
 	db.mu.RUnlock()
+	var set *valuelog.Set
+	var reader valueReader
+	if db.valueLogManager != nil {
+		set = db.valueLogManager.CurrentSetNoRefresh()
+		defer func() {
+			if set != nil {
+				_ = db.valueLogManager.Release(set)
+			}
+		}()
+		reader = newValueReader(set)
+	}
 	var tr *tree.Tree
 	if sysRoot != 0 {
-		var set *valuelog.Set
-		if db.valueLogManager != nil {
-			set = db.valueLogManager.CurrentSetNoRefresh()
-			defer func() {
-				if set != nil {
-					_ = db.valueLogManager.Release(set)
-				}
-			}()
-		}
-		tr = tree.New(idx.pager, newValueReader(set), sysRoot)
+		tr = tree.New(idx.pager, &reader, sysRoot)
 	}
-	return validateSystemOpSetWithTree(tr, sortedOps)
+	var readPtr func(page.ValuePtr) ([]byte, error)
+	if set != nil {
+		readPtr = reader.Read
+	}
+	return validateSystemOpSetWithTree(tr, readPtr, sortedOps)
 }
 
 // GetSystemIncludingStaged returns the newest pending staged value for key (if

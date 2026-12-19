@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -497,6 +499,100 @@ func TestStagedSystemOps_RejectsHashReferenceToDeletedDict(t *testing.T) {
 		}
 		if got, err := d.GetSystem(systemDictCurrentKey); err != nil || len(got) != 0 {
 			t.Fatalf("corrupted chunked dict became current: val=%x err=%v", got, err)
+		}
+	})
+
+	t.Run("stage_non_metadata_ops_no_quadratic_allocs", func(t *testing.T) {
+		measure := func(n int) uint64 {
+			d, err := Open(Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+
+			val := []byte("4")
+			keys := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				keys[i] = []byte(fmt.Sprintf("dict/k/%06d", i))
+			}
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			for i := 0; i < n; i++ {
+				if err := d.StageSystemOps([]SystemKVOp{{Key: keys[i], Value: val}}, nil); err != nil {
+					t.Fatalf("StageSystemOps(%d): %v", i, err)
+				}
+			}
+			runtime.ReadMemStats(&after)
+			return after.TotalAlloc - before.TotalAlloc
+		}
+
+		alloc500 := measure(500)
+		alloc1000 := measure(1000)
+		t.Logf("StageSetK TotalAlloc: n=500 -> %d B, n=1000 -> %d B", alloc500, alloc1000)
+		if alloc500 > 2<<20 {
+			t.Fatalf("StageSystemOps(500 non-metadata ops) allocated %d B (expected linear << 2 MiB, not quadratic 31 MB)", alloc500)
+		}
+		if alloc1000 > 4<<20 {
+			t.Fatalf("StageSystemOps(1000 non-metadata ops) allocated %d B (expected linear << 4 MiB, not quadratic 121 MB)", alloc1000)
+		}
+	})
+
+	t.Run("staged_pointer_dict_bad_checksum_rejected", func(t *testing.T) {
+		d, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		goodBytes := bytes.Repeat([]byte("pointer-dict-good-bytes-"), 24)
+		wrongBytes := bytes.Repeat([]byte("pointer-dict-WRONG-byte-"), 24)
+		sum := sha256.Sum256(goodBytes)
+		dictID := binary.BigEndian.Uint64(sum[:8])
+		ptr, err := d.AppendRawSystemValueLog(dictID, wrongBytes)
+		if err != nil {
+			t.Fatalf("AppendRawSystemValueLog: %v", err)
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		curVal := make([]byte, 8)
+		binary.BigEndian.PutUint64(curVal, dictID)
+		if err := d.StageSystemOps([]SystemKVOp{
+			{Key: SystemDictBytesKey(dictID), ValuePtr: ptr, IsPointer: true},
+			{Key: systemDictCurrentKey, Value: curVal},
+		}, nil); err == nil || !strings.Contains(err.Error(), "pointer sha256 mismatch") {
+			t.Fatalf("expected pointer sha256 mismatch on StageSystemOps, got %v", err)
+		}
+
+		// Also verify persisted pointer-backed dict with bad bytes fails closed on activation.
+		if err := d.ApplySystemOps([]SystemKVOp{
+			{Key: SystemDictBytesKey(dictID), ValuePtr: ptr, IsPointer: true},
+		}, true); err != nil {
+			t.Fatalf("ApplySystemOps(unreferenced pointer def): %v", err)
+		}
+		if err := d.StageSystemOps([]SystemKVOp{
+			{Key: systemDictCurrentKey, Value: curVal},
+		}, nil); err == nil || !strings.Contains(err.Error(), "pointer sha256 mismatch") {
+			t.Fatalf("expected pointer sha256 mismatch activating persisted corrupt pointer dict, got %v", err)
+		}
+	})
+
+	t.Run("direct_delete_of_committed_current_dict_rejected", func(t *testing.T) {
+		d, dictID, _, _ := setup(t)
+		defer func() { _ = d.Close() }()
+
+		curVal := make([]byte, 8)
+		binary.BigEndian.PutUint64(curVal, dictID)
+		if err := d.ApplySystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: curVal}}, true); err != nil {
+			t.Fatalf("ApplySystemOps(set current): %v", err)
+		}
+		if err := d.ApplySystemOps([]SystemKVOp{{Key: SystemDictBytesKey(dictID), Delete: true}}, true); !errors.Is(err, valuelog.ErrMissingDict) {
+			t.Fatalf("ApplySystemOps(delete committed current dict) err=%v, want ErrMissingDict", err)
+		}
+		if got, err := d.LookupSystemDictBytesUncached(dictID); err != nil || len(got) == 0 {
+			t.Fatalf("committed current dict lost after rejected delete: len=%d err=%v", len(got), err)
 		}
 	})
 }

@@ -107,7 +107,7 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 					t.Fatalf("persisted format present=%t want pager catalog=%t: %+v %v", present, tc.pager, format, err)
 				}
 			}
-			inspect := func(stage string, snapshot *backenddb.Snapshot) (uint64, map[page.LeafLogPtr]struct{}) {
+			inspect := func(stage string, snapshot *backenddb.Snapshot) (primary uint64, primaryLeaves, systemLeaves map[page.LeafLogPtr]struct{}) {
 				t.Helper()
 				if snapshot == nil {
 					t.Fatal("missing snapshot")
@@ -124,8 +124,13 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 					}
 					return refs
 				}
-				if refs := walk(state.SystemRootPageID); (len(refs) == 0) != tc.pager {
-					t.Errorf("%s: SYSTEM contains %d external leaves, want pager=%t", stage, len(refs), tc.pager)
+				systemLeaves = walk(state.SystemRootPageID)
+				wantSystemLeaves := 1
+				if tc.pager {
+					wantSystemLeaves = 0
+				}
+				if len(systemLeaves) != wantSystemLeaves {
+					t.Fatalf("%s: SYSTEM contains %d external leaves, want %d", stage, len(systemLeaves), wantSystemLeaves)
 				}
 				if refs := walk(state.RootPageID); len(refs) != 0 {
 					t.Fatalf("%s: unexpected raw-user external leaves %v", stage, refs)
@@ -134,19 +139,19 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 				if err != nil || len(desc) != 8 {
 					t.Fatalf("%s: primary descriptor %x: %v", stage, desc, err)
 				}
-				primary := binary.BigEndian.Uint64(desc)
+				primary = binary.BigEndian.Uint64(desc)
 				got, err := snapshot.GetAtRoot(primary, keepKey)
 				if err != nil || !bytes.Equal(got, keepDoc) {
 					t.Fatalf("%s: wrong physical BSON for %q (%d bytes): %v", stage, keepKey, len(got), err)
 				}
-				refs := walk(primary)
-				if len(refs) == 0 {
+				primaryLeaves = walk(primary)
+				if len(primaryLeaves) == 0 {
 					t.Fatalf("%s: primary %d has no external collection leaves", stage, primary)
 				}
-				return primary, refs
+				return primary, primaryLeaves, systemLeaves
 			}
 			checkPolicy()
-			packedRoot := func() uint64 {
+			packedRoot, publishedSystemLeaves := func() (uint64, map[page.LeafLogPtr]struct{}) {
 				maintenance, closeMaintenance, err := treedb.OpenBackend(treedb.OptionsFor(opts.Profile, opts.Dir))
 				if err != nil {
 					t.Fatal(err)
@@ -166,7 +171,7 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 						t.Error(err)
 					}
 				}()
-				before, source := inspect("before pack", held)
+				before, source, oldSystemLeaves := inspect("before pack", held)
 				packed, err := maintenance.LeafGenerationPack(ctx, backenddb.LeafGenerationPackOptions{GenerationIDs: plan.CandidateGenerationIDs, Force: true, Sync: true})
 				if err != nil || len(packed.CreatedFileIDs) == 0 {
 					t.Fatalf("pack did not create committed files: %+v %v", packed, err)
@@ -180,17 +185,11 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 				if selected == 0 {
 					t.Fatalf("pack selected no reachable primary leaves: source files=%v", packed.SourceFileIDs)
 				}
-				// With a pager SYSTEM and an empty user root, every staged leaf
-				// must be a previously reachable primary leaf from the selected files.
+				// Staging copies the selected primary leaves. The legacy catalog's
+				// single SYSTEM leaf is appended at descriptor publication.
 				t.Logf("selected primary leaves=%d staged leaf pages=%d promoted=%v", selected, packed.LeafPagesCopied, packed.CreatedFileIDs)
-				if tc.pager && packed.LeafPagesCopied != selected {
+				if packed.LeafPagesCopied != selected {
 					t.Errorf("staging packed %d leaf pages for %d selected primary leaves", packed.LeafPagesCopied, selected)
-				}
-				if !tc.pager && packed.LeafPagesCopied <= selected {
-					t.Errorf("legacy pack staged %d leaves for %d primary leaves, want a SYSTEM append", packed.LeafPagesCopied, selected)
-				}
-				if err := maintenance.Checkpoint(); err != nil {
-					t.Fatal(err)
 				}
 				current := maintenance.AcquireSnapshot()
 				defer func() {
@@ -198,9 +197,14 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 						t.Error(err)
 					}
 				}()
-				after, leaves := inspect("published pack", current)
+				after, leaves, newSystemLeaves := inspect("published pack", current)
 				if after == before {
 					t.Fatalf("pack did not relocate collection root %d", before)
+				}
+				for ptr := range newSystemLeaves {
+					if _, existed := oldSystemLeaves[ptr]; existed || slices.Contains(packed.CreatedFileIDs, page.ValueLogSegmentID(ptr.FileID)) {
+						t.Fatalf("published SYSTEM leaf %v must be a new descriptor append outside promoted files %v", ptr, packed.CreatedFileIDs)
+					}
 				}
 				moved := 0
 				for ptr := range leaves {
@@ -211,10 +215,13 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 				if moved != selected {
 					t.Fatalf("published pack moved %d of %d selected collection leaves", moved, selected)
 				}
-				if heldRoot, heldLeaves := inspect("held after pack", held); heldRoot != before || !maps.Equal(heldLeaves, source) {
-					t.Fatal("pack changed the held collection root or its leaf references")
+				if heldRoot, heldLeaves, heldSystemLeaves := inspect("held after pack", held); heldRoot != before || !maps.Equal(heldLeaves, source) || !maps.Equal(heldSystemLeaves, oldSystemLeaves) {
+					t.Fatal("pack changed the held collection root or its primary or SYSTEM leaf references")
 				}
-				return after
+				if err := maintenance.Checkpoint(); err != nil {
+					t.Fatal(err)
+				}
+				return after, newSystemLeaves
 			}()
 			openOwner()
 			checkPolicy()
@@ -224,8 +231,8 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if root, _ := inspect("reopened pack", reopened); root != packedRoot {
-				t.Fatalf("reopened primary %d differs from packed primary %d", root, packedRoot)
+			if root, _, systemLeaves := inspect("reopened pack", reopened); root != packedRoot || !maps.Equal(systemLeaves, publishedSystemLeaves) {
+				t.Fatalf("reopened primary %d and SYSTEM leaves %v differ from packed primary %d and SYSTEM leaves %v", root, systemLeaves, packedRoot, publishedSystemLeaves)
 			}
 			collection, err = owner.Collections.OpenCollection(name)
 			if err != nil {

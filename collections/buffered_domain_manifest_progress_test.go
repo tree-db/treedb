@@ -803,3 +803,97 @@ func TestBufferedInsertBatchConcurrentColumnStoreCompactAndBgMaintainRace(t *tes
 		})
 	}
 }
+
+// Observe the first Cond.Wait on one domain without sleeps or global hooks.
+type indexedFlushWaitLocker struct {
+	sync.Locker
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (l *indexedFlushWaitLocker) Unlock() {
+	l.once.Do(func() { close(l.entered) })
+	l.Locker.Unlock()
+}
+
+func TestMaintenanceFlushRechecksAsyncPublisherAfterPrepareFreeze(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mgr := NewCollectionManager(db)
+	defer mgr.Close()
+	meta := newBufferedColumnStoreTestMeta("freeze", true, true)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatal(err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, docs := makeSpanBatchDocs("batch", 0, 3)
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatal(err)
+	}
+
+	domain := col.writeDomain
+	// Pause preparation until maintenance drops domain.mu in Cond.Wait.
+	freeze := &indexedFlushWaitLocker{Locker: &domain.mu, entered: make(chan struct{})}
+	publisher := &indexedFlushWaitLocker{Locker: &domain.indexedAsyncMu, entered: make(chan struct{})}
+	domain.indexedAsyncMu.Lock()
+	domain.indexedAsyncCond = sync.NewCond(publisher)
+	domain.indexedAsyncMu.Unlock()
+	domain.mu.Lock()
+	domain.indexedPrepareCond = sync.NewCond(freeze)
+	domain.beginIndexedPrepareFreezeLocked()
+	domain.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- col.flushBufferedWrites() }()
+	select {
+	case <-freeze.entered:
+	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+		domain.mu.Lock()
+		domain.finishIndexedPrepareFreezeLocked()
+		domain.mu.Unlock()
+		t.Fatal("maintenance did not wait for prepare")
+	}
+
+	// Finish the freeze and claim the batch before maintenance can reacquire
+	// the lock. Keep the publication open until maintenance joins it.
+	domain.mu.Lock()
+	domain.finishIndexedPrepareFreezeLocked()
+	if !domain.beginIndexedAsyncFlush() {
+		domain.mu.Unlock()
+		t.Fatal("publisher already running")
+	}
+	work, err := col.prepareIndexedAsyncPublishLocked(domain)
+	domain.mu.Unlock()
+	if err != nil || work == nil {
+		domain.finishIndexedAsyncFlush(err)
+		t.Fatalf("expected prepared publication, got %v", err)
+	}
+	select {
+	case <-publisher.entered:
+	case err := <-done:
+		t.Errorf("maintenance returned during async publication: %v", err)
+		done = nil
+	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+		t.Error("maintenance did not join publisher")
+	}
+	err = col.publishPreparedIndexedFlush(work)
+	domain.finishIndexedAsyncFlush(err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done != nil {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range ids {
+		if doc, err := col.Get(id); err != nil || !bytes.Equal(doc, docs[i]) {
+			t.Fatalf("read %s after publication: %s, %v", id, doc, err)
+		}
+	}
+}

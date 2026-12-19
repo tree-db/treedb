@@ -6685,6 +6685,10 @@ func (c *Collection) flushBufferedWritesWithRawPublishStateAndCoverage(rawPublis
 	for {
 		domain.waitIndexedAsyncFlush()
 		domain.mu.Lock()
+		// Waiting for a table freeze releases domain.mu. The writer can
+		// schedule an async publisher before we reacquire it, so finish the
+		// wait before checking ownership or capturing publication coverage.
+		domain.waitIndexedPrepareFreezeLocked()
 		if domain.indexedAsyncFlushRunning() {
 			domain.mu.Unlock()
 			continue

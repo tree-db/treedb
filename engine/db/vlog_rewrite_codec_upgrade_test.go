@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
 )
@@ -844,6 +845,132 @@ func TestValueLogRewriteOffline_GroupedMinLZTranscodesToZSTD(t *testing.T) {
 		if !bytes.Equal(got, vals[i]) {
 			t.Fatalf("Reopen value mismatch for %q: got len=%d want len=%d", k, len(got), len(vals[i]))
 		}
+	}
+}
+
+func TestRewriteIterator_TargetPolicyReadsGroupedRecordOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		compress   bool
+		corrupt    bool
+		pointReads bool
+	}{
+		{name: "off"},
+		{name: "zstd-upgrade", compress: true},
+		{name: "checksum-error", corrupt: true},
+		{name: "custom-point-reader", pointReads: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const frameK, firstRID = 8, 17
+			want := make([][]byte, 2*frameK)
+			for i := range want {
+				want[i] = makeCompressibleValue(i, 4096+i%frameK)
+			}
+			sourceDir := t.TempDir()
+			fileID, sourcePath, ptrs := writeCustomValueLogSegment(t, sourceDir, 0, 1, valuelog.BlockCodecMinLZ, true, firstRID, want)
+			if got := scanValueLogSegmentCodecStats(t, sourcePath).codecCounts[valuelog.BlockCodecMinLZ]; got != 2 {
+				t.Fatalf("fixture contains %d compressed frames, want 2", got)
+			}
+			if tc.corrupt {
+				data, err := os.ReadFile(sourcePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[0] ^= 1 // Damage only the first record's stored checksum.
+				if err := os.WriteFile(sourcePath, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader, err := valuelog.NewManager(ValueLogDirPath(sourceDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reader.Close() }()
+			reader.SetCurrentWritableMmapEnabled(false)
+			reader.SetGroupedFrameCacheEntries(0)
+			if err := reader.PromoteCurrentWritable(fileID); err != nil {
+				t.Fatal(err)
+			}
+			set := reader.CurrentSetNoRefresh()
+			defer func() { _ = reader.Release(set) }()
+
+			destDir := t.TempDir()
+			writer := newRewriteWriter(destDir, 1, 0, defaultValueLogRewriteSegmentBytes)
+			defer func() { _ = writer.Close() }()
+			it := rewriteIterator{vlogs: set, writer: writer, readValue: reader.Read}
+			readsPerFrame := uint64(1)
+			if tc.pointReads {
+				readsPerFrame = frameK
+			} else {
+				it.readValueBatch = reader.ReadUnsafeAppendBatch
+			}
+			if tc.compress {
+				it.baseDecision = compresspolicy.Decision{Enabled: true, Codec: valuelog.BlockCodecZSTD}
+				it.segmentPromotions = map[uint32]segmentPromotionCacheEntry{fileID: {
+					probed: true,
+					decision: compresspolicy.PromotionDecision{
+						Action: compresspolicy.PromotionUpgrade, TargetCodec: valuelog.BlockCodecZSTD,
+					},
+				}}
+			}
+
+			if tc.corrupt {
+				_, err := it.rewritePtr(ptrs[3])
+				if !errors.Is(err, valuelog.ErrCorrupt) || len(it.ptrMap) != 0 || writer.records != 0 {
+					t.Fatalf("corrupt frame yielded err=%v, mapped=%d, records=%d", err, len(it.ptrMap), writer.records)
+				}
+				if got := reader.ReadStats().RecordCRCChecks; got != 1 {
+					t.Fatalf("corrupt frame checks=%d, want 1", got)
+				}
+				return
+			}
+
+			mapped := make([]page.ValuePtr, len(ptrs))
+			// Visit each frame out of subindex order. A second source frame
+			// reuses the scratch while compressed output is still queued.
+			for frame := range 2 {
+				for step := range frameK {
+					i := frame*frameK + (step+3)%frameK
+					mapped[i], err = it.rewritePtr(ptrs[i])
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				hits, _, _, _, fallbacks := reader.MmapReadStats()
+				checks := reader.ReadStats().RecordCRCChecks
+				if expected := uint64(frame+1) * readsPerFrame; hits != 0 || fallbacks != expected || checks != expected {
+					t.Fatalf("read counts after %d frame(s): mmap=%d ReadAt=%d CRC=%d, want 0/%d/%d", frame+1, hits, fallbacks, checks, expected, expected)
+				}
+				if frame == 0 && tc.compress && len(writer.pendingBlockRecords) != frameK {
+					t.Fatalf("first frame must remain queued for scratch reuse, pending records=%d", len(writer.pendingBlockRecords))
+				}
+			}
+			destPath, _, ok := writer.CurrentValueLogSegment()
+			if !ok {
+				t.Fatal("rewrite did not create a destination segment")
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if fs := scanValueLogSegmentCodecStats(t, destPath); (fs.zstdMultiFrames > 0) != tc.compress || fs.codecCounts[valuelog.BlockCodecMinLZ] != 0 {
+				t.Fatalf("unexpected destination frames: %+v", fs)
+			}
+			dest, err := valuelog.NewManager(destDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dest.Close() }()
+			for i, ptr := range mapped {
+				got, err := dest.Read(ptr)
+				if err != nil || !bytes.Equal(got, want[i]) {
+					t.Fatalf("destination subvalue %d: length=%d want=%d err=%v", i, len(got), len(want[i]), err)
+				}
+				rid, err := dest.ReadRIDUnverified(ptr)
+				if wantRID := uint64(firstRID + i); rid != wantRID || err != nil {
+					t.Fatalf("destination subvalue %d: RID=%d want=%d err=%v", i, rid, wantRID, err)
+				}
+			}
+		})
 	}
 }
 

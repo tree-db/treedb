@@ -6143,15 +6143,23 @@ func (db *DB) PruneRetainedValueLogsForMaintenance() {
 // value-log prune before full backend maintenance computes reclaim candidates,
 // preempting any opportunistic background prune and respecting ctx cancellation.
 func (db *DB) PruneRetainedValueLogsForMaintenanceContext(ctx context.Context) error {
+	_, err := db.PruneRetainedValueLogsForMaintenanceWithProgress(ctx)
+	return err
+}
+
+// PruneRetainedValueLogsForMaintenanceWithProgress reports whether this
+// invocation retired any cached retention entries or handed segments off for
+// retirement. A marked segment can remain on disk while it is still pinned.
+func (db *DB) PruneRetainedValueLogsForMaintenanceWithProgress(ctx context.Context) (bool, error) {
 	if db == nil || !db.valueLogEnabled() {
-		return nil
+		return false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		// Preempt any opportunistic background prune before waiting so callers
 		// holding writeMu (e.g. BeginValueLogMaintenanceFence) cannot deadlock
@@ -6160,10 +6168,10 @@ func (db *DB) PruneRetainedValueLogsForMaintenanceContext(ctx context.Context) e
 		// checkpointing to clear.
 		db.cancelBackgroundRetainedValueLogPrune(errRetainedPrunePreempted)
 		if err := db.waitForRetainedValueLogPruneContext(ctx); err != nil {
-			return err
+			return false, err
 		}
-		if _, ran := db.runRetainedValueLogPruneInlineWithContext(ctx, true, nil); ran {
-			return ctx.Err()
+		if stats, ran := db.runRetainedValueLogPruneInlineWithContext(ctx, true, nil); ran {
+			return stats.RemovedSegments > 0 || stats.ZombieMarkedSegments > 0, ctx.Err()
 		}
 		db.retainedPruneMu.Lock()
 		done := db.retainedPruneDone
@@ -6171,7 +6179,7 @@ func (db *DB) PruneRetainedValueLogsForMaintenanceContext(ctx context.Context) e
 		closing := db.closing.Load()
 		db.retainedPruneMu.Unlock()
 		if closing || done == nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 		if bg {
 			db.cancelBackgroundRetainedValueLogPrune(errRetainedPrunePreempted)
@@ -6179,7 +6187,7 @@ func (db *DB) PruneRetainedValueLogsForMaintenanceContext(ctx context.Context) e
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
 }

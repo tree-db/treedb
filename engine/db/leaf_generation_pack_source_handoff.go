@@ -18,22 +18,13 @@ func (db *DB) handoffPrivateCOWLeafPackSources(ctx context.Context, owner *trans
 		return transition, ErrNativeSemanticUnsupported
 	}
 	db.writeMu.RLock()
-	log := db.leafPageLog
-	for {
-		wrapped, ok := log.(*leafPageLogWithRecordLengthHints)
-		if !ok {
-			break
-		}
-		log = wrapped.inner
-	}
+	log, handoff := db.privateCOWLeafPackSourceHandoffLocked()
 	db.writeMu.RUnlock()
 	// Backend-owned rewrite fixtures have no cached active append owner.
-	cached, ok := log.(LeafPageLogCachedWrapperOwner)
-	if !ok || !cached.CompactStorageCachedWrapperOwner() {
+	if log == nil {
 		return transition, nil
 	}
-	handoff, ok := log.(LeafPageLogPrivateCOWPackHandoff)
-	if !ok {
+	if handoff == nil {
 		return transition, fmt.Errorf("leaf generation pack: cached leaf-page-log owner %T lacks private source handoff", log)
 	}
 	sources := make([]LeafPageLogPackSource, 0, len(ids))
@@ -106,4 +97,23 @@ func (db *DB) handoffPrivateCOWLeafPackSources(ctx context.Context, owner *trans
 		return leafGenerationPackHandoffTransition{}, ErrRootPublicationBasisMismatch
 	}
 	return transition, nil
+}
+
+// privateCOWLeafPackSourceHandoffLocked inspects the installed append owner
+// under writeMu. A non-nil owner without the capability must refuse handoff.
+func (db *DB) privateCOWLeafPackSourceHandoffLocked() (LeafPageLogCachedWrapperOwner, LeafPageLogPrivateCOWPackHandoff) {
+	log := db.leafPageLog
+	for {
+		wrapped, ok := log.(*leafPageLogWithRecordLengthHints)
+		if !ok {
+			break
+		}
+		log = wrapped.inner
+	}
+	cached, ok := log.(LeafPageLogCachedWrapperOwner)
+	if !ok || !cached.CompactStorageCachedWrapperOwner() {
+		return nil, nil
+	}
+	handoff, _ := log.(LeafPageLogPrivateCOWPackHandoff)
+	return cached, handoff
 }

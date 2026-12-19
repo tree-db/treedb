@@ -14,6 +14,7 @@ import (
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
 )
 
 // SnapshotPolicy controls preparation of a closed, private build directory.
@@ -230,6 +231,10 @@ func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.L
 		if snap == nil {
 			return digest, ErrRecoveryRequired
 		}
+		// Only this private snapshot traverses immutable logs under the preparation lock.
+		if set, ok := snap.reader.vlogs.(*valuelog.Set); ok && set != nil {
+			snap.reader.vlogs = snapshotLogs{set}
+		}
 		sum, err := snapshotRootDigest(ctx, snap, root)
 		if err := errors.Join(err, snap.Close()); err != nil {
 			return digest, err
@@ -244,6 +249,8 @@ func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.L
 	}
 	return digest, roots.Revalidate()
 }
+
+type snapshotLogs struct{ *valuelog.Set }
 
 // A collections-only store can have an empty user tree. Include its system
 // catalog and every referenced tree. Physical page IDs change on rewrite,

@@ -163,7 +163,16 @@ def verify(policy, request, supplied, *, published=False):
     return runs
 
 
+def require_coordinator():
+    path = ".github/workflows/reconcile-release.yml"
+    require(Path(path).is_file(), "reconciliation workflow missing from candidate")
+    workflow = api(REPO, "actions/workflows/reconcile-release.yml")
+    require(workflow["path"] == path and workflow["state"] == "active",
+            "reconciliation workflow is not active")
+
+
 def protect(sha):
+    require_coordinator()
     authorize(sha, api(REPO, "commits/main")["sha"], api(REPO, "actions/variables/TREEDB_RELEASE_ENABLED")["value"])
     rulesets = api(REPO, "rulesets?per_page=100")
     require(len(rulesets) < 100, "truncated rulesets")
@@ -177,7 +186,26 @@ def check_release(release, tag, sha):
             and target(REPO, tag) == sha, "release identity mismatch")
 
 
-def publish(request, resume):
+def current_attempts(policy, request, supplied, runs):
+    # The writer is scoped to the engine. Use the cross-repository reader
+    # while checking for retries that started during artifact verification.
+    writer = os.environ["GH_TOKEN"]
+    try:
+        os.environ["GH_TOKEN"] = os.environ["QUALIFICATION_READ_TOKEN"]
+        required = {(c.REPOS[policy["slots"][slot]["repository"]], pin["run_id"], pin["run_attempt"])
+                    for slot, pin in runs.items()}
+        required.add((REPO, supplied["downstream-compatibility.yml"], 1))
+        for repo, run_id, attempt in sorted(required):
+            run = api(repo, f"actions/runs/{run_id}")
+            require(run["id"] == run_id and run["run_attempt"] == attempt
+                    and run["status"] == "completed", f"qualification changed: {repo} run {run_id}")
+        for key, expected in request["consumer_shas"].items():
+            require(api(c.REPOS[key], "commits/main")["sha"] == expected, f"{key} main moved")
+    finally:
+        os.environ["GH_TOKEN"] = writer
+
+
+def publish(request, resume, policy, supplied, runs):
     tag = request["module_versions"]["engine"]
     sha = request["engine_sha"]
     release = api(REPO, f"releases/tags/{tag}", optional=True)
@@ -187,6 +215,7 @@ def publish(request, resume):
         latest = api(REPO, "releases/latest")
         require(stable(latest["tag_name"]) < stable(tag), "version must increase")
         protect(sha)
+        current_attempts(policy, request, supplied, runs)
         api(REPO, "git/refs", {"ref":"refs/tags/"+tag, "sha":sha})
     require(target(REPO, tag) == sha, "tag verification failed")
     if release is None:
@@ -256,7 +285,7 @@ def main():
     if mode == "finish":
         finish(request,runs,cold)
     else:
-        cold_id = publish(request,mode == "resume")
+        cold_id = publish(request,mode == "resume",policy,supplied,runs)
         print("Run finish after successful consumer-cold with cold =",cold_id,flush=True)
 
 

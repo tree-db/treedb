@@ -59,11 +59,24 @@ Set PREPARE to the numeric ID returned for this prepare. Check the dispatch,
 inputs and URL. Save the request, workflow IDs, attempts and logs together.
 
 ```sh
-gh run watch "$PREPARE" --exit-status --fail-fast
+wait_for_success() {
+  while true; do
+    state=$(gh run view "$1" --json status,conclusion,jobs --jq '
+      if .status == "completed" then .conclusion
+      elif any(.jobs[]; .conclusion == "failure" or .conclusion == "cancelled") then "failure"
+      else "waiting" end')
+    case "$state" in
+      success) return 0 ;;
+      waiting) sleep 30 ;;
+      *) gh run view "$1"; return 1 ;;
+    esac
+  done
+}
+wait_for_success "$PREPARE"
 gh run download "$PREPARE" -n release-workflows -D "$evidence"
 ids="$evidence/workflows.json"
 jq . "$ids"
-for id in $(jq -r '.[]' "$ids"); do gh run view "$id"; done
+for id in $(jq -r '.[]' "$ids"); do wait_for_success "$id"; done
 release_step -f mode=verify -F workflows=@"$ids"
 ```
 
@@ -93,8 +106,11 @@ No exception waives mandatory engine checks or authorizes MCP distribution.
 
 ## Publish and confirm
 
-Watch the verify run by ID with `gh run watch "$VERIFY" --exit-status --fail-fast`.
-After success and approval run the following command once.
+Watch the verify run by ID with `wait_for_success "$VERIFY"`.
+After success and approval run the following command once. Freeze reruns
+until the publication finishes. The last attempt and branch reads and tag
+creation are separate GitHub requests. A rerun in that interval requires
+maintainer investigation before finish.
 
 ```sh
 release_step -f mode=publish -F workflows=@"$ids"
@@ -118,7 +134,7 @@ reads back release-proof.json and dispatches reconciliation. Retry finish
 with identical inputs if the dispatch failed after upload.
 
 ```sh
-gh run watch "$COLD" --exit-status --fail-fast
+wait_for_success "$COLD"
 release_step -f mode=finish -F workflows=@"$ids" -f cold="$COLD"
 gh run list --workflow reconcile-release.yml
 gh issue list --search "in:title $TAG"

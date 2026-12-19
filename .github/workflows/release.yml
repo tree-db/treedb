@@ -78,6 +78,7 @@ jobs:
           COLD: ${{ inputs.cold }}
           GH_TOKEN: ${{ steps.launcher.outputs.token || secrets.QUALIFICATION_READ_TOKEN }}
           WRITER_ID: ${{ vars.WRITER_APP_ID }}
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
           PUBLISH_TOKEN: ${{ steps.writer.outputs.token }}
         run: python3 -B .github/release/n/release.py
       - uses: actions/upload-artifact@v4

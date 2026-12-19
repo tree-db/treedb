@@ -18,6 +18,16 @@ class Publication(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r.route(target, "a"*40, resume)
 
+    def test_reconciliation_must_exist_and_be_enabled(self):
+        with patch.object(r.Path, "is_file", return_value=False), self.assertRaisesRegex(ValueError, "missing"):
+            r.require_coordinator()
+        workflow = dict(path=".github/workflows/reconcile-release.yml", state="disabled_manually")
+        with patch.object(r.Path, "is_file", return_value=True), patch.object(r, "api", return_value=workflow):
+            with self.assertRaisesRegex(ValueError, "not active"):
+                r.require_coordinator()
+            workflow["state"] = "active"
+            r.require_coordinator()
+
     def test_direct_tag_denied(self):
         with self.assertRaises(ValueError):
             r.protected([], 10)
@@ -125,5 +135,21 @@ class Chain(unittest.TestCase):
         release = {"tag_name":tag,"target_commitish":sha,"draft":False,"prerelease":False,"assets":[]}
         with patch.object(r,"api",return_value=release) as api, patch.object(r,"target",return_value=sha), \
                 patch.object(r,"dispatch",return_value=12):
-            self.assertEqual(r.publish(self.request,True),12)
+            self.assertEqual(r.publish(self.request, True, self.policy, self.supplied, self.gh.pins),12)
         self.assertTrue(all(len(call.args)==2 for call in api.call_args_list))
+
+    def test_rerun_during_verification_prevents_ref_creation(self):
+        def api(repo, path, *args, **kwargs):
+            if path.startswith("releases/tags/"):
+                return None
+            if path == "releases/latest":
+                return {"tag_name":"v0.0.1"}
+            self.assertTrue(path.startswith("actions/runs/"))
+            self.assertEqual(r.os.environ["GH_TOKEN"], "reader")
+            return dict(id=int(path.split("/")[-1]), run_attempt=2, status="in_progress")
+
+        with (patch.object(r,"api",side_effect=api), patch.object(r,"target",return_value=None),
+              patch.object(r,"protect"), patch.dict(r.os.environ, GH_TOKEN="writer", QUALIFICATION_READ_TOKEN="reader")):
+            with self.assertRaisesRegex(ValueError, "qualification changed"):
+                r.publish(self.request, False, self.policy, self.supplied, self.gh.pins)
+            self.assertEqual(r.os.environ["GH_TOKEN"], "writer")

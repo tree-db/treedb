@@ -239,6 +239,73 @@ func TestAutoCandidateCompetition(t *testing.T) {
 			t.Fatalf("CompeteCandidates allocated %.1f allocs/op, want 0", compAllocs)
 		}
 	})
+
+	t.Run("write_speed_allows_settled_zstd_only", func(t *testing.T) {
+		zstd := CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}
+		for _, tc := range []struct {
+			name   string
+			intent Intent
+			stream StreamClass
+			want   CandidateExclusionReason
+		}{
+			{name: "gen0_hot_value_excluded", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotValue}, stream: StreamValueVLog, want: CandidateExcludePolicyDisallows},
+			{name: "gen1_warm_rewrite_allowed", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen1WarmRewrite}, stream: StreamValueVLog, want: CandidateExcludeNone},
+			{name: "gen1_column_l1_allowed", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen1ColumnL1}, stream: StreamColumn, want: CandidateExcludeNone},
+			{name: "gen1_warm_rewrite_disabled_gen_excluded", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen1WarmRewrite, Override: ExplicitOverride{DisableGenerational: true}}, stream: StreamValueVLog, want: CandidateExcludePolicyDisallows},
+			{name: "gen1_column_l1_disabled_gen_excluded", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen1ColumnL1, Override: ExplicitOverride{DisableGenerational: true}}, stream: StreamColumn, want: CandidateExcludePolicyDisallows},
+			{name: "cold_compact_allowed", intent: Intent{Goal: GoalWriteSpeed, Tier: TierColdCompact}, stream: StreamValueVLog, want: CandidateExcludeNone},
+			{name: "cold_compact_disabled_gen_allowed", intent: Intent{Goal: GoalWriteSpeed, Tier: TierColdCompact, Override: ExplicitOverride{DisableGenerational: true}}, stream: StreamValueVLog, want: CandidateExcludeNone},
+			{name: "gen0_hot_leaf_opt_in_allowed", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotLeaf, Override: ExplicitOverride{AllowOuterLeafZSTD: true}}, stream: StreamLeafVLog, want: CandidateExcludeNone},
+			{name: "gen0_hot_leaf_default_excluded", intent: Intent{Goal: GoalWriteSpeed, Tier: TierGen0HotLeaf}, stream: StreamLeafVLog, want: CandidateExcludePolicyDisallows},
+		} {
+			if got := IsCandidateLegalForStream(tc.intent, tc.stream, zstd, 16384, false); got != tc.want {
+				t.Fatalf("%s: got=%v want=%v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("hot_value_minlz_override_before_codec_pin", func(t *testing.T) {
+		hotOverride := Intent{
+			Goal: GoalAuto,
+			Tier: TierGen0HotValue,
+			Override: ExplicitOverride{
+				HasMode:          true,
+				Mode:             ModeBlock,
+				HasBlockCodec:    true,
+				BlockCodec:       valuelog.BlockCodecZSTD,
+				HotValueLogMinLZ: true,
+			},
+		}
+		if got := IsCandidateLegalForStream(hotOverride, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16384, false); got != CandidateExcludeNone {
+			t.Fatalf("hot MinLZ override rejected MinLZ: %v", got)
+		}
+		if got := IsCandidateLegalForStream(hotOverride, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("hot MinLZ override allowed ZSTD: %v", got)
+		}
+		if got := IsCandidateLegalForStream(hotOverride, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecLZ4}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("hot MinLZ override allowed LZ4: %v", got)
+		}
+
+		// With generational maintenance disabled, the ZSTD pin applies directly.
+		genOff := hotOverride
+		genOff.Override.DisableGenerational = true
+		if got := IsCandidateLegalForStream(genOff, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("DisableGenerational allowed MinLZ under ZSTD pin: %v", got)
+		}
+		if got := IsCandidateLegalForStream(genOff, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16384, false); got != CandidateExcludeNone {
+			t.Fatalf("DisableGenerational rejected ZSTD under ZSTD pin: %v", got)
+		}
+
+		// At Gen 1, the ZSTD pin applies directly even with HotValueLogMinLZ.
+		gen1 := hotOverride
+		gen1.Tier = TierGen1WarmRewrite
+		if got := IsCandidateLegalForStream(gen1, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 16384, false); got != CandidateExcludePolicyDisallows {
+			t.Fatalf("Gen1 allowed MinLZ under ZSTD pin: %v", got)
+		}
+		if got := IsCandidateLegalForStream(gen1, StreamValueVLog, CandidateID{Codec: valuelog.BlockCodecZSTD}, 16384, false); got != CandidateExcludeNone {
+			t.Fatalf("Gen1 rejected ZSTD under ZSTD pin: %v", got)
+		}
+	})
 }
 
 func maximalCandidateSet() []CandidateObservation {

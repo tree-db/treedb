@@ -518,13 +518,27 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			return CandidateExcludePolicyDisallows
 		}
 	case GoalWriteSpeed:
-		if IsZSTDCodec(id.Codec) && !(stream == StreamLeafVLog && intent.Override.AllowOuterLeafZSTD) {
-			return CandidateExcludePolicyDisallows
+		if IsZSTDCodec(id.Codec) {
+			settledAllowed := intent.Tier == TierColdCompact ||
+				((intent.Tier == TierGen1WarmRewrite || intent.Tier == TierGen1ColumnL1) && !intent.Override.DisableGenerational)
+			leafHotAllowed := stream == StreamLeafVLog && isGen0Tier(intent.Tier) && intent.Override.AllowOuterLeafZSTD
+			if !settledAllowed && !leafHotAllowed {
+				return CandidateExcludePolicyDisallows
+			}
 		}
 	}
 	// Explicit ModeBlock + concrete BlockCodec pin (when GoalAuto).
 	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock && intent.Override.HasBlockCodec {
 		pinned := intent.Override.BlockCodec
+		if intent.Tier == TierGen0HotValue &&
+			intent.Override.HotValueLogMinLZ &&
+			!intent.Override.DisableGenerational &&
+			IsZSTDCodec(pinned) {
+			if id.Codec != valuelog.BlockCodecMinLZ {
+				return CandidateExcludePolicyDisallows
+			}
+			return CandidateExcludeNone
+		}
 		if IsZSTDCodec(pinned) {
 			if !IsZSTDCodec(id.Codec) {
 				return CandidateExcludePolicyDisallows

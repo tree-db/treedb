@@ -3,9 +3,9 @@ package valuelog
 import (
 	"errors"
 
+	"os"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"os"
 )
 
 // FileCleanupFailure retains the same original File and first physical result.

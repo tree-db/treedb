@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/memtable"
 	"testing"
+	"treedb.dev/internal/memtable"
 	"unsafe"
 
 	"treedb.dev/internal/mvcckey"

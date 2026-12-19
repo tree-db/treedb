@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func TestExecuteDurableRootStorageTransactionSingleBarrierSameRootFallback(t *testing.T) {

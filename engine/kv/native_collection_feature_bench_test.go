@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/collections"
 )
 
 // Each operation replaces the same 32 documents through ordinary UpdateBatch

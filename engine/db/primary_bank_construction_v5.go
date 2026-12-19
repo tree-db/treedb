@@ -2,11 +2,11 @@ package db
 
 import (
 	"errors"
+	"math"
+	"sync"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"math"
-	"sync"
 	"unsafe"
 )
 

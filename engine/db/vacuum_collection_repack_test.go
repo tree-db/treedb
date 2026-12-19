@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

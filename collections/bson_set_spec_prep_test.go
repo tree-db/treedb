@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	treedb "treedb.dev"
 )
 
 func bsonSetSpecPrepRawInt64(v int64) bson.RawValue {

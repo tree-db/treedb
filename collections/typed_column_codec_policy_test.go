@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/typedcolumn"
 )
 

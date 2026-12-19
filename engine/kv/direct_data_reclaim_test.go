@@ -12,8 +12,8 @@ import (
 
 	tree "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/freelist"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 )
 
 // Exercise real backend-root writes and natural value-log rotations through the

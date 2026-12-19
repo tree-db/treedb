@@ -13,9 +13,9 @@ import (
 	"unicode/utf8"
 
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/internal/vectorops"
+	"treedb.dev/protocol/documentservice"
 )
 
 const (

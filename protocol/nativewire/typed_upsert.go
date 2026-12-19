@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 // decodeTypedUpsert borrows residual/ID bytes for the synchronous service call.

@@ -12,8 +12,8 @@ import (
 
 	batchpkg "treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCachingValueLogExternalRefSyncCoalescingGuards(t *testing.T) {

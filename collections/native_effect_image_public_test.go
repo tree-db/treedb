@@ -8,8 +8,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/protocol/documentservice"
 )
 
 // Keep this public-input regression runnable on the original source. The exact

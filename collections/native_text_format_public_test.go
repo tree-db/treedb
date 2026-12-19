@@ -11,9 +11,9 @@ import (
 	"sort"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/internal/memtable"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // This is the same stored-format lifecycle on the maintained legacy owner and

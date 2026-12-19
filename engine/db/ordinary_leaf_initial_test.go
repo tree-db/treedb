@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // Like cached COW, this producer immediately registers rotations without

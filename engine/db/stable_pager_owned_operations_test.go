@@ -3,17 +3,17 @@ package db
 import (
 	"context"
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/valuelog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestOwnedPagerOperationWaitsForActualSnapshotFinalization(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 )
 
 // The optional capability is asserted only after the original APIs have read a

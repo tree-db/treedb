@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // KeyRange represents a half-open key interval [Start, End).

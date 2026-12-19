@@ -8,8 +8,8 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // Use the public COW owner, including its original complete-cut transaction.

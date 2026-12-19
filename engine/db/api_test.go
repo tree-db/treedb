@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCRUD(t *testing.T) {

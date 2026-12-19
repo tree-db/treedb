@@ -3,8 +3,8 @@ package kv
 import (
 	"errors"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // Snapshot returns the transaction's pinned opening snapshot when available.

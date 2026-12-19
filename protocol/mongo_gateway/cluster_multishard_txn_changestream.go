@@ -11,10 +11,10 @@ import (
 	"strings"
 	"sync"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (

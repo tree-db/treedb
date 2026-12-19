@@ -4,17 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/tree"
 	"path/filepath"
 	"testing"
 	"time"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/transactionowner"
+	"treedb.dev/internal/tree"
 	"unsafe"
 
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 // Deliberately reduced valid test-only limits isolate each finite dimension.

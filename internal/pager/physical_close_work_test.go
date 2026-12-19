@@ -2,11 +2,11 @@ package pager
 
 import (
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

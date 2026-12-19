@@ -173,17 +173,17 @@ func collectProjectedRows(
 				}
 			}
 			row := zcDecodedRow{
-				partIdx:     batch.PartIdx,
-				physRow:     physRow,
-				day:         cDay.Int64s[r],
-				amount:      cAmt.Int64s[r],
-				optNumValid: cOpt.Valid == nil || cOpt.Valid[r],
+				partIdx:       batch.PartIdx,
+				physRow:       physRow,
+				day:           cDay.Int64s[r],
+				amount:        cAmt.Int64s[r],
+				optNumValid:   cOpt.Valid == nil || cOpt.Valid[r],
 				optNumMissing: cOpt.Missing != nil && cOpt.Missing[r],
-				score:       cScore.Float64s[r],
-				flag:        cFlag.Bools[r],
-				url:         dictStr(cURL, cURL.DictCodes[r]),
-				tagValid:    cTag.Valid == nil || cTag.Valid[r],
-				tagMissing:  cTag.Missing != nil && cTag.Missing[r],
+				score:         cScore.Float64s[r],
+				flag:          cFlag.Bools[r],
+				url:           dictStr(cURL, cURL.DictCodes[r]),
+				tagValid:      cTag.Valid == nil || cTag.Valid[r],
+				tagMissing:    cTag.Missing != nil && cTag.Missing[r],
 			}
 			if row.optNumValid {
 				row.optNum = cOpt.Int64s[r]

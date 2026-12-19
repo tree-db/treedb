@@ -18,10 +18,10 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/engine/page"
 )
 
 const preparedInsertTestRequestLimit = 2 << 30

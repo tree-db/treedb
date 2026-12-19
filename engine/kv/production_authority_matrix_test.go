@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -23,16 +22,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 type productionAuthorityContext interface {

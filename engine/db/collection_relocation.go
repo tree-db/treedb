@@ -1,9 +1,9 @@
 package db
 
 import (
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/pager"
 	"sync"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 // CollectionRootRelocationPrepare prepares snapshot-free collection metadata

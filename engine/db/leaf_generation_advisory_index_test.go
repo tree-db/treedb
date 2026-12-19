@@ -11,10 +11,10 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestLeafGenerationPlan_ReopensWithUnusableAdvisoryIndex(t *testing.T) {

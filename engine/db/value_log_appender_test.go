@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestAppendValueLogValuesEmitsExactDependencyPath(t *testing.T) {

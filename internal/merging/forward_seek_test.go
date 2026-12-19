@@ -7,8 +7,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 type forwardProbe struct {

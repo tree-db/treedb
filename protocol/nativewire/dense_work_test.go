@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestDenseWorkGoldenStrictOwnershipAndAllocations(t *testing.T) {

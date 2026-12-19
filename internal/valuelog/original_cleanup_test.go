@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func originalTerminalFixture(t *testing.T) (*Manager, *File, *rootpublication.IdentityPinRegistry) {

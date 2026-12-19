@@ -10,9 +10,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Reuse the real relaxed COW owner and checked manager/database cleanup. The

@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openTestManager(t testing.TB) (*collections.CollectionManager, func()) {

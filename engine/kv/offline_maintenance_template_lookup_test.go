@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
+	templ "treedb.dev/internal/template"
 	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	templ "treedb.dev/internal/template"
 )
 
 func TestVacuumIndexOffline_WithTemplateFrames_PreservesSystemTemplateLookup(t *testing.T) {

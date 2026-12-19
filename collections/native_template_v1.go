@@ -11,9 +11,9 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 // This resolver has no cache or independent lifetime. Each read is against its

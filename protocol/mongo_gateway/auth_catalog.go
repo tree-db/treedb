@@ -20,11 +20,11 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/xdg-go/stringprep"
+	"golang.org/x/crypto/pbkdf2"
 	treedb "treedb.dev"
 	batchpkg "treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
-	"github.com/xdg-go/stringprep"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 const (

@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // One cell per fresh process. GC samples are diagnostics outside throughput

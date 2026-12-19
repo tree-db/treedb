@@ -5,11 +5,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCOWPublicAcceptedFullCheckpointRetriesOriginalWrite(t *testing.T) {

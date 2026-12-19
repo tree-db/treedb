@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/iterator"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCollectionBSONFormatStoresNativeBSONAndIndexes(t *testing.T) {

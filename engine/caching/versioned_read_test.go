@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/tree"
 )
 

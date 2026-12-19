@@ -10,8 +10,8 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 // Reproduce the public command fixture without its timing loop or external

@@ -2,10 +2,10 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"reflect"
 	"slices"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 type requirementStreamFixture struct {

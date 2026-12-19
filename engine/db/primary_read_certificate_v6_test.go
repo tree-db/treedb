@@ -3,10 +3,10 @@ package db
 import (
 	"context"
 	"errors"
+	"testing"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"testing"
 )
 
 func TestPrimaryProducerCertificateV6ActualImmutableCuts(t *testing.T) {

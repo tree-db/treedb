@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"treedb.dev"
+	"treedb.dev/internal/documentserviceowner"
 	"treedb.dev/protocol/documentservice"
 	"treedb.dev/protocol/nativewire"
-	"treedb.dev/internal/documentserviceowner"
 )
 
 func main() {

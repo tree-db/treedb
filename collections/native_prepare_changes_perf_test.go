@@ -8,12 +8,12 @@ import (
 	"testing"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type failingNativeDomainLifetime struct {

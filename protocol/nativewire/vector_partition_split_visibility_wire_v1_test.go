@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	iwire "treedb.dev/internal/nativewire"
 	public "treedb.dev/collections/vectorpartition"
+	iwire "treedb.dev/internal/nativewire"
 )
 
 func TestSplitInsertVisibilityWireOwnedAndBoundedV1(t *testing.T) {

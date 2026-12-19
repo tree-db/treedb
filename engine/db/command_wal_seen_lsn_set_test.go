@@ -6,8 +6,8 @@ import (
 	"math"
 	"testing"
 
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestCommandWALSeenLSNSet_ContiguousCoalescingAndNoMapAlloc(t *testing.T) {

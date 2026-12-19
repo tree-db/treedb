@@ -8,10 +8,10 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestPrimaryDataParentCoverageV6ReceiptMismatchFallsBack(t *testing.T) {

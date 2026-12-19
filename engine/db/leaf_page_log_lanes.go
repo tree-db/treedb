@@ -6,9 +6,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type leafPageLogLaneCloner interface {

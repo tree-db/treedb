@@ -14,12 +14,12 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestColumnRetainedPayloadValueLogPlacementReopen(t *testing.T) {

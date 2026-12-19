@@ -9,11 +9,11 @@ import (
 	"sort"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (

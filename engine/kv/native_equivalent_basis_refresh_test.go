@@ -9,10 +9,10 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // CRUD uses the ordinary activated public frontend. The existing fenced

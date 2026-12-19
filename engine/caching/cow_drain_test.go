@@ -3,11 +3,11 @@ package caching
 import (
 	"bytes"
 	"errors"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/memtable"
 	"unsafe"
 )
 

@@ -3,17 +3,17 @@ package db
 import (
 	"context"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/primaryarena"
-	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/zipper"
 )
 

@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"treedb.dev/collections/chunking"
-	"treedb.dev/collections/embedding"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"treedb.dev/collections/chunking"
+	"treedb.dev/collections/embedding"
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"

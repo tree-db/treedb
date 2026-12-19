@@ -11,10 +11,10 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/tree-db/minlz"
 	"github.com/tree-db/compress/s2"
-	"treedb.dev/internal/crc"
+	"github.com/tree-db/minlz"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/crc"
 )
 
 func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T) {

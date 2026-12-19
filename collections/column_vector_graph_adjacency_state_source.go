@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/engine/page"
 )
 
 const columnVectorGraphAdjacencyStateSourceScopeID = "column-vector-graph-adjacency-state"

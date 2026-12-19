@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 // Frozen independent oracles from f5bf0f1988f5768123e6ed1eafeea027ae3ff5ca.

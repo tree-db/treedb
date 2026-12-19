@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/memtable"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
 )
 
 // Exercise the actual DATA publisher, with V2 selected before its first Open.

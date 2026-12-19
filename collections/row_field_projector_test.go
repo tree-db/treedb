@@ -6,9 +6,9 @@ import (
 	"math"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"github.com/tidwall/gjson"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestRowFieldProjector_Contracts(t *testing.T) {

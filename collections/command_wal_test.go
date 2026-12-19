@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/workstats"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCollectionCommandWALCheckpointStaleOwnerDoesNotDeadlockDelete(t *testing.T) {

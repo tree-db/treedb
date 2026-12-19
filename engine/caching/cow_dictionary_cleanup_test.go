@@ -10,8 +10,8 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // These tests exercise the real pure dictionary provider and private COW

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	treedb "treedb.dev"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 type indexStats struct {

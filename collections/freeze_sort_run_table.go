@@ -7,10 +7,10 @@ import (
 	"sync"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 type freezeSortRunEntry struct {

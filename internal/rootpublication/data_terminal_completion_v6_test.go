@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // Reuses the original DATA allocator/publisher fixture through the selected

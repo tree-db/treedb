@@ -2,10 +2,10 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"sync/atomic"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

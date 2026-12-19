@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 const (

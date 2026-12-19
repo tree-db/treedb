@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/node"
 	"reflect"
 	"strings"
 	"testing"
+	"treedb.dev/internal/node"
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/memtable"

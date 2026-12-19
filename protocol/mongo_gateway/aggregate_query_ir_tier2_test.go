@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"treedb.dev/collections"
 )
 
 func TestAggregateQueryIR_Tier2MatchOperators(t *testing.T) {

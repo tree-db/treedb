@@ -18,15 +18,15 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/storagemaintenance"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 type closeCountingUnsafeIterator struct {

@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/collections"
 )
 
 const mongoTypeMaskRawBSONExact uint32 = ^uint32(0)

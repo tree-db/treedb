@@ -2,11 +2,11 @@ package db
 
 import (
 	"errors"
-	"treedb.dev/internal/commandwalbarrier"
 	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
+	"treedb.dev/internal/commandwalbarrier"
 )
 
 func TestCommandWALAssignedCaptureAbnormalUnwind(t *testing.T) {

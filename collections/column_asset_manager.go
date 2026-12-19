@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/durabilitycut"
@@ -25,7 +26,6 @@ import (
 	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/engine/page"
 )
 
 const (

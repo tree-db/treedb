@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {

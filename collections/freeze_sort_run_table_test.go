@@ -6,9 +6,9 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestFreezeSortRunTableLatestSortedAndTombstoneSemantics(t *testing.T) {

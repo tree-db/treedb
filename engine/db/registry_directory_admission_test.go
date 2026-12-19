@@ -6,8 +6,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/lifecycle"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // Observe the existing original-owner enrollment, without a second production

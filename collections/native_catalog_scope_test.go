@@ -7,11 +7,11 @@ import (
 	"testing"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func nativeCatalogFixture(t testing.TB, dir string, create bool) (*treedb.DB, *CollectionManager, *Collection, func() error) {

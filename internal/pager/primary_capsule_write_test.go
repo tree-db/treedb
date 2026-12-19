@@ -3,12 +3,12 @@ package pager
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/engine/page"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/iterator"
 )
 
 func TestPrimaryCapsuleFixedSpanDurabilityAndIndependentSlots(t *testing.T) {

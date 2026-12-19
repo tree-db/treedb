@@ -16,10 +16,10 @@ import (
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/lifecycle"
 )
 
 func TestCOWGenerationBasisRefreshDistinguishesFixedAndTemporaryLimits(t *testing.T) {

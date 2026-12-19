@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func buildTestInternalPrefixNode(t *testing.T, leafLog, compact bool) *Node {

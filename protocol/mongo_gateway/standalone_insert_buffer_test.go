@@ -11,10 +11,10 @@ import (
 	"sync"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func insertBufferFrame(tb testing.TB, query bool, requestID int32, command bson.D) []byte {

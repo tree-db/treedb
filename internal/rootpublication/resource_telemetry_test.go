@@ -2,9 +2,9 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"testing"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestOwnedTelemetryActualCoordinatorDeduplicatesAndDetaches(t *testing.T) {

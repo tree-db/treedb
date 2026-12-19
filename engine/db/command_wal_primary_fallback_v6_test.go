@@ -6,9 +6,9 @@ import (
 	"errors"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // These backend tests bind scalar coverage as existing command_wal_publish_test

@@ -34,13 +34,13 @@ func TestW15BValidateAndCountUTF8RunesParity(t *testing.T) {
 
 	// 2. Valid multi-byte UTF-8 runes placed at every offset around 8/16/32-byte boundaries.
 	samples := []string{
-		"é",          // 2-byte U+00E9
-		"Ж",          // 2-byte Cyrillic U+0416
-		"€",          // 3-byte U+20AC
-		"中",          // 3-byte CJK U+4E2D
+		"é",            // 2-byte U+00E9
+		"Ж",            // 2-byte Cyrillic U+0416
+		"€",            // 3-byte U+20AC
+		"中",            // 3-byte CJK U+4E2D
 		"\xef\xbf\xbd", // valid 3-byte U+FFFD replacement char
-		"🚀",          // 4-byte U+1F680
-		"é€🚀Ж中",      // mixed consecutive multi-byte
+		"🚀",            // 4-byte U+1F680
+		"é€🚀Ж中",        // mixed consecutive multi-byte
 	}
 	for _, sample := range samples {
 		wantSampleRunes := utf8.RuneCountInString(sample)

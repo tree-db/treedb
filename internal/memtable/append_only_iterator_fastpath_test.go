@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func collectIteratorKeys(t *testing.T, it interface {

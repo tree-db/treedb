@@ -15,10 +15,10 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 )
 
 type rawIndexPageSource struct {

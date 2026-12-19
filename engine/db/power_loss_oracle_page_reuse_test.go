@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/powerlossoracle"
-	"treedb.dev/engine/page"
 )
 
 // TestPowerLossOracleCounterexampleRecoverablePageReuse retains the historical

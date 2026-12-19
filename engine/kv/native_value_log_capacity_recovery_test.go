@@ -7,12 +7,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestStandaloneNativeBSONRecoverValueLogCapacity(t *testing.T) {

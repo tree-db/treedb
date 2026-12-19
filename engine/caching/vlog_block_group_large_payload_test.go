@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 const recordFlagGroupedTest byte = 1 << 0

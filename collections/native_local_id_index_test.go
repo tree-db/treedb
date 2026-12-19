@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"treedb.dev/internal/memtable"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/memtable"
 )
 
 func TestNativeLocalIDIndexCollisionBoundaryAndPresence(t *testing.T) {

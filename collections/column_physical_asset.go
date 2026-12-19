@@ -15,10 +15,10 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	"github.com/tidwall/gjson"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/workstats"
-	"treedb.dev/engine/page"
-	"github.com/tidwall/gjson"
 )
 
 const (

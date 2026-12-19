@@ -9,11 +9,11 @@ import (
 	"time"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/zipper"
 )
 

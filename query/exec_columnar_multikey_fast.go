@@ -47,15 +47,15 @@ import (
 //      surviving owned tuples to finalizeGroupedTuples.
 
 const (
-	mkPartBits           = 6
-	mkPartCount          = 1 << mkPartBits // 64 L2-resident partitions
-	mkPartShift          = 64 - mkPartBits // top 6 bits: h >> 58
-	mkMaxGroupsPerTbl    = (1 << 24) - 2   // 24-bit group index in 4-byte packed bucket
-	mkLocalBuckets       = 2048            // 8 KiB buckets -> L1d resident
-	mkLocalMaxEntries    = 1024            // 50% load factor -> zero rehashes
-	mkLocalEarlyCheck    = 256             // bail early on near-unique streams
-	mkSlabSmallCap       = 4 << 10         // 4 KiB first chunk per partition
-	mkSlabLargeCap       = 64 << 10        // 64 KiB subsequent chunks per partition
+	mkPartBits            = 6
+	mkPartCount           = 1 << mkPartBits // 64 L2-resident partitions
+	mkPartShift           = 64 - mkPartBits // top 6 bits: h >> 58
+	mkMaxGroupsPerTbl     = (1 << 24) - 2   // 24-bit group index in 4-byte packed bucket
+	mkLocalBuckets        = 2048            // 8 KiB buckets -> L1d resident
+	mkLocalMaxEntries     = 1024            // 50% load factor -> zero rehashes
+	mkLocalEarlyCheck     = 256             // bail early on near-unique streams
+	mkSlabSmallCap        = 4 << 10         // 4 KiB first chunk per partition
+	mkSlabLargeCap        = 64 << 10        // 64 KiB subsequent chunks per partition
 	mkTopKMaxKeep         = 65536
 	mkMaxPooledP2Mem      = 4 << 20
 	mkDictRefMaxPinBytes  = int64(256 << 20)
@@ -7580,9 +7580,9 @@ func (cp *CompiledPlan) tryExecColumnarMultiKeyGroupBy(
 		}
 
 		multiKeyFastExecHits.Add(1)
-	if wordModePhase2 {
-		mkWordFastExecHits.Add(1)
-	}
+		if wordModePhase2 {
+			mkWordFastExecHits.Add(1)
+		}
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0

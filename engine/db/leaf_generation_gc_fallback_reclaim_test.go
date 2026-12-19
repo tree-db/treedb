@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func openCommandWALLeafGCTestDB(t *testing.T) (*DB, *rewriteWriter, string) {

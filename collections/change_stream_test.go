@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func mustCreateAndOpenCollection(t testing.TB, mgr *CollectionManager, name string) *Collection {

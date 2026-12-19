@@ -363,13 +363,17 @@ func (it *nativeDomainColdIterator) advance(start []byte, forward bool) {
 	}
 }
 
-func (it *nativeDomainColdIterator) Valid() bool               { return it.valid && it.err == nil }
-func (it *nativeDomainColdIterator) Next()                     { if it.valid { it.advance(append(it.keyBuf, 0), true) } }
-func (it *nativeDomainColdIterator) Seek(key []byte)           { it.advance(key, false) }
-func (it *nativeDomainColdIterator) Key() []byte               { return it.keyBuf }
-func (it *nativeDomainColdIterator) Value() []byte             { return it.valBuf }
-func (it *nativeDomainColdIterator) UnsafeKey() []byte         { return it.keyBuf }
-func (it *nativeDomainColdIterator) UnsafeValue() []byte       { return it.valBuf }
+func (it *nativeDomainColdIterator) Valid() bool { return it.valid && it.err == nil }
+func (it *nativeDomainColdIterator) Next() {
+	if it.valid {
+		it.advance(append(it.keyBuf, 0), true)
+	}
+}
+func (it *nativeDomainColdIterator) Seek(key []byte)     { it.advance(key, false) }
+func (it *nativeDomainColdIterator) Key() []byte         { return it.keyBuf }
+func (it *nativeDomainColdIterator) Value() []byte       { return it.valBuf }
+func (it *nativeDomainColdIterator) UnsafeKey() []byte   { return it.keyBuf }
+func (it *nativeDomainColdIterator) UnsafeValue() []byte { return it.valBuf }
 func (it *nativeDomainColdIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
 	return it.valBuf, page.ValuePtr{}, node.FlagInline
 }

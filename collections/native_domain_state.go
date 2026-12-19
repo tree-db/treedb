@@ -20,20 +20,20 @@ import (
 // sourceGeneration records the primary generation covered by a named saved
 // image; physical rollover/handoff and ordinary domain deltas preserve it.
 type nativeDomainState struct {
-	refs             atomic.Int64
-	name             string
-	baseRoot         uint64
-	catalogRoot      uint64 // authenticated physical catalog provenance; not a read source
-	interpretation   uint64
-	sourceGeneration uint64
-	storagePolicy    backenddb.OrderedRootStoragePolicy
-	pending          *memtable.COWRoot
-	typed            *nativeTypedDelta
+	refs                atomic.Int64
+	name                string
+	baseRoot            uint64
+	catalogRoot         uint64 // authenticated physical catalog provenance; not a read source
+	interpretation      uint64
+	sourceGeneration    uint64
+	storagePolicy       backenddb.OrderedRootStoragePolicy
+	pending             *memtable.COWRoot
+	typed               *nativeTypedDelta
 	captured            *nativePendingSources
 	pendingTextBackfill *nativePendingTextBackfill // transient in-memory CREATE TEXT INDEX coordinator; never persisted
 	privateSource       *nativePendingSource       // partial rollover edge; never published
-	refund           *cowbtree.OwnedMapRefund
-	finished         bool
+	refund              *cowbtree.OwnedMapRefund
+	finished            bool
 }
 
 // nativeOwnedRefundWithLease fuses an independent OwnedMapRefund with its

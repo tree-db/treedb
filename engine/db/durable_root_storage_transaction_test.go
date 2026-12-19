@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 type recordingDurableRootSinkV1 struct {

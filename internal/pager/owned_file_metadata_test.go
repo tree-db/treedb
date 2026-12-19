@@ -2,10 +2,10 @@ package pager
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
 	"os"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestOwnedChildFileContributionActualCompletion(t *testing.T) {

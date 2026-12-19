@@ -2,11 +2,11 @@ package tree
 
 import (
 	"crypto/sha256"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 )
 
 func TestOwnedSuccessorPrimarySelectionAndErrors(t *testing.T) {

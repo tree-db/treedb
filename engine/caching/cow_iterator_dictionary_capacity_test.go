@@ -15,8 +15,8 @@ import (
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // This unchanged-API regression also runs on the predecessor: its second

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 )
 
 func TestCommandWALNoIndexLargeBatchDirectPublishAndMixedFlush(t *testing.T) {

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestCOWOrderedLocalLazyRoutingMatchesQualification(t *testing.T) {

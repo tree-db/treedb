@@ -20,10 +20,10 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestPublicCommandWALDirectRoutesEmitAppendAndFlushCuts(t *testing.T) {

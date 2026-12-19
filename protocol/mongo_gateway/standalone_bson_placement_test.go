@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/leafrefscan"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/leafrefscan"
+	"treedb.dev/internal/node"
 )
 
 func TestStandaloneRelaxedBSONValuePlacementCrashReplay(t *testing.T) {

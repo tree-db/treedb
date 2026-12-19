@@ -14,12 +14,12 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 var missingValueLogIDPattern = regexp.MustCompile(`valuelog file ([0-9]+) not found(?: in snapshot)?`)

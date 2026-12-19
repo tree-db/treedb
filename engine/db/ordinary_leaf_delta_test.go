@@ -5,16 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"path/filepath"
+	"testing"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
-	"maps"
-	"math"
-	"path/filepath"
-	"testing"
 )
 
 func TestOrdinaryDATAOuterLeafOverwritesAvoidCandidateScan(t *testing.T) {

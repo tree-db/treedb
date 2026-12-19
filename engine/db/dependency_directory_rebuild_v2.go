@@ -5,11 +5,11 @@ import (
 	"errors"
 	"iter"
 
-	"treedb.dev/internal/bulk"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/bulk"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 // A pull adapter lets the existing bulk builder consume the validated stream

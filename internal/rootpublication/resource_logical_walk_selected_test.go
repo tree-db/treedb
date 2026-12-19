@@ -2,8 +2,8 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestSelectedLogicalWalkPreadmitsBorrowedScratch(t *testing.T) {

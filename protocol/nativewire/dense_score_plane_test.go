@@ -14,9 +14,9 @@ import (
 
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/protocol/documentservice"
 )
 
 func TestDenseScorePlaneCodecOwnedAndStrict(t *testing.T) {

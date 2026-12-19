@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 type preparedDictionaryInspectorStub struct {

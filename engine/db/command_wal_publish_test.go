@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 // cleanupCommandWALSegmentsCoveredByAppliedLSN is intentionally test-only.

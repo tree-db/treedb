@@ -6,15 +6,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/stableio"
 	"hash/fnv"
 	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/stableio"
 )
 
 type stableResourceEntry struct {

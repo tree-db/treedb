@@ -12,9 +12,9 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
-	"treedb.dev/engine/page"
 )
 
 func TestTypedColumnPublicationCheckpointReopen(t *testing.T) {

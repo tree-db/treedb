@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 var errStaleValueLogWriterUsed = errors.New("test: stale value-log writer used after rotation")

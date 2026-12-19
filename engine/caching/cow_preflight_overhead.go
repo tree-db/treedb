@@ -2,8 +2,8 @@ package caching
 
 import (
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 	"unsafe"
 )
 

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 )
 
 func TestBytesOpenSet_UTF8AndHighCardinality(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/iterator"
 	publiciterator "treedb.dev/engine/iterator"
+	"treedb.dev/internal/iterator"
 )
 
 func TestSnapshotIteratorCreationSerializesCloseAndRelease(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 )
 
 func TestDependencyManifestV1DeterministicMultiPageRoundTrip(t *testing.T) {

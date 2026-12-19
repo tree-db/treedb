@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 const leafLogMaxSegmentSeqForTest = 1<<23 - 1

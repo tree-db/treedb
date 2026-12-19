@@ -13,9 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"sort"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

@@ -8,8 +8,8 @@ import (
 	"maps"
 	"testing"
 
-	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
 )
 
 func assertOrdinaryRawCensusWithSystem(t *testing.T, d *DB) {

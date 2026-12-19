@@ -8,9 +8,9 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/txnhistory"
 )
 
 // Read only the opening cut's index state. Private members are reduced once to

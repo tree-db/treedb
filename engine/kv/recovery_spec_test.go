@@ -12,10 +12,10 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	treedb "treedb.dev"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func legacyCachedRecoveryOptions(dir string) treedb.Options {

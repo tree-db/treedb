@@ -3,13 +3,13 @@ package db
 import (
 	"bytes"
 	"fmt"
+	"testing"
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/zipper"
-	"testing"
 )
 
 func TestPrimaryOwnedPromotionV6ConstructorSurvivesVisibilityAndPromotion(t *testing.T) {

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"testing"
 
-	"treedb.dev/internal/commandwalapply"
-	"treedb.dev/internal/commitlog"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/internal/commandwalapply"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestBSONSetDocumentFormatUsesPublishedCatalogDuringMetadataRefresh(t *testing.T) {

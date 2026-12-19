@@ -2,11 +2,11 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestPrimaryNamespaceMetadataRefusalAndIndependentBinding(t *testing.T) {

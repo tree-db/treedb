@@ -3,13 +3,13 @@ package db
 import (
 	"context"
 	"errors"
-	"treedb.dev/internal/rootpublication"
 	"maps"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/rootpublication"
 
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 type candidateTrackerSnapshot struct {

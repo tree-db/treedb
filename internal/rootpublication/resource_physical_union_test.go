@@ -13,10 +13,10 @@ import (
 	"time"
 	"unsafe"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func bindPhysicalUnionTestDirectory(t *testing.T, source *StableResourceSet, release func()) *StableResourceSet {

@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"testing"
 
-	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/leafrefscan"
 )
 
 func TestMaintenanceReachabilityCollectorsSharePageWalkAndMatchStandaloneConsumers(t *testing.T) {

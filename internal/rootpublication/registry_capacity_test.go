@@ -2,11 +2,11 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

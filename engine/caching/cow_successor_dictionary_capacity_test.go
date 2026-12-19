@@ -14,10 +14,10 @@ import (
 
 	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/dictdb"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // Hide only the optional independent definition capture capability.

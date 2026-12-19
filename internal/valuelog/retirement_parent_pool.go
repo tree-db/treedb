@@ -1,10 +1,10 @@
 package valuelog
 
 import (
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"sync"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/rootpublication"
 	"unsafe"
 )
 

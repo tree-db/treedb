@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"math"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/mappedresource"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/typeddecode"
-	"treedb.dev/engine/page"
 )
 
 const columnVectorGraphTypedColumnVectorScopeID = "column-vector-graph-typed-column-vector"

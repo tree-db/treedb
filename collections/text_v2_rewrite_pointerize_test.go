@@ -14,9 +14,9 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/workstats"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/workstats"
 )
 
 func openTextV2RewritePointerizeNoWALDB5838(t *testing.T, dir string) (*backenddb.DB, func() error) {

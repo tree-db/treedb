@@ -11,8 +11,8 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/workstats"
 )
 
 var registerCommandWALReplayHandlersOnce sync.Once

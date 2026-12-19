@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Exercise the public admission/copy boundary with actual V2 numeric expansion

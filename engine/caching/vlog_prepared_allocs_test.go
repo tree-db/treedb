@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func newPreparedAppendAllocTestLog(tb testing.TB) (*DB, *cachingLeafPageLog) {

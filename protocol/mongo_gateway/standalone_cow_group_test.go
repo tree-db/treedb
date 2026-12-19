@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/internal/durabilitycut"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	treedb "treedb.dev"
+	"treedb.dev/internal/durabilitycut"
 )
 
 // Use the product defaults and real outgoing driver requests. Holding the first

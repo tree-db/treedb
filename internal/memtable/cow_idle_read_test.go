@@ -2,9 +2,9 @@ package memtable
 
 import (
 	"errors"
-	"treedb.dev/internal/iterator"
 	"sync"
 	"testing"
+	"treedb.dev/internal/iterator"
 	"unsafe"
 )
 

@@ -2,12 +2,12 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestPrimaryDependencyMetadataAdmissionAndLastRead(t *testing.T) {

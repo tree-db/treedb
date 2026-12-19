@@ -8,10 +8,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/lifecycle"
+	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestOneShotReadAllocationBudget(t *testing.T) {

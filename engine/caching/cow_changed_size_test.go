@@ -4,10 +4,10 @@ import (
 	"math"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 func TestCOWChangedSizeCanonicalFinalMutations(t *testing.T) {

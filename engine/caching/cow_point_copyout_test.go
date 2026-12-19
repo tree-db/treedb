@@ -9,9 +9,9 @@ import (
 	"unsafe"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // This is the observed pending-row length, not a pending-key special case.

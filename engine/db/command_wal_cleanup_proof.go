@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 var (

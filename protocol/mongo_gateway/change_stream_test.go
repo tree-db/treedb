@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func extractCursorFromResp(t *testing.T, resp bson.Raw, batchField string) (cursorID int64, ns string, batch []bson.Raw, postToken bson.Raw) {

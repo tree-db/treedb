@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/commitlog"
 	"testing"
+	"treedb.dev/internal/commitlog"
 )
 
 func vectorPrepareReplayOwnershipDBV1(t *testing.T) *DB {

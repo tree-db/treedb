@@ -9,8 +9,8 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func mustEncodeTestIndexScalar(t *testing.T, valueType IndexValueType, value any) []byte {

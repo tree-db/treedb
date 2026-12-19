@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/lockfile"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/lockfile"
 )
 
 func TestRetainedPhysicalRootsRestoreTornSlotsAndRetry(t *testing.T) {

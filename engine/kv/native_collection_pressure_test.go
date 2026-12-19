@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Pause the real checkpoint cutover, then exercise ordinary scalar reads.

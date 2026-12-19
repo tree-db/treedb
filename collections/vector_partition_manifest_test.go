@@ -1378,8 +1378,6 @@ func legacyVectorPartitionStoreV1PublishActiveTempReboundV1(t *testing.T) {
 	}
 }
 
-
-
 func TestVectorPartitionStoreV1CleanupRefusesReachableGeneration(t *testing.T) {
 	requireVectorPartitionPersistenceV1(t)
 	s, err := OpenVectorPartitionStoreV1(t.TempDir())

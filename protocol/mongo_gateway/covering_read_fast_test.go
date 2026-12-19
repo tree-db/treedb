@@ -3,8 +3,8 @@ package mongogateway
 import (
 	"testing"
 
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/collections"
 )
 
 func TestCoveringCountAndDistinctParity(t *testing.T) {

@@ -3,9 +3,9 @@ package mongogateway
 import (
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // This is the public adoption contract: ordinary Mongo index DDL must not

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // Four fresh-cut readers share each original physical basis while a disjoint

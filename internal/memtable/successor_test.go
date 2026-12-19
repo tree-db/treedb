@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestTableSeekGE_ModeMatrix(t *testing.T) {

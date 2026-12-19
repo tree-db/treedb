@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	tdbsql "treedb.dev/sql"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openCTASTestDB(t *testing.T) *stdsql.DB {

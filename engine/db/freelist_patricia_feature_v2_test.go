@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestFreelistPatriciaV2FreshFeatureBeforeIndexAndReopen5131(t *testing.T) {

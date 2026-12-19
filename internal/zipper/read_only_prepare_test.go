@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/pager"
 )
 
 func requireValidReadOnlyPrepare(tb testing.TB, prepared ReadOnlyPrepareResult) {

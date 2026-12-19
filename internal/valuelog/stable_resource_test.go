@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 func TestStableExistingPhysicalResourceTokenRejectsDiagnosticPathWithoutParentNamespace(t *testing.T) {

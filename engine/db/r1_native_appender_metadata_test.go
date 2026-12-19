@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // The private 16 KiB estimate produces several real native rotations without

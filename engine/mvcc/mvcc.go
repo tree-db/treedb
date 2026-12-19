@@ -9,8 +9,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/mvccadmission"
 	"sync"
+	"treedb.dev/internal/mvccadmission"
 
 	treedb "treedb.dev"
 	"treedb.dev/internal/mvcckey"

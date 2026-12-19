@@ -5,8 +5,8 @@ import (
 	"errors"
 
 	"treedb.dev/collections"
-	"treedb.dev/protocol/documentservice"
 	iwire "treedb.dev/internal/nativewire"
+	"treedb.dev/protocol/documentservice"
 )
 
 // Typed v2/v3 and explicitly diagnostic normalized v4 calls supply this

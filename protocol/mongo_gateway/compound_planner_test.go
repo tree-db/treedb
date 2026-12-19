@@ -9,9 +9,9 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // BenchmarkMongoCompoundPlannerCursor is the reproducible local shape used by

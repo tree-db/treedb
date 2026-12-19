@@ -1,9 +1,9 @@
 package primaryarena
 
 import (
-	"treedb.dev/internal/retainedalloc"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 type closeBudget struct{ bytes uint64 }

@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // Representation-only storage selection has no behavioral prechange red.

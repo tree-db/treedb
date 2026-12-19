@@ -1,8 +1,8 @@
 package mvcc
 
 import (
-	treedb "treedb.dev"
 	"testing"
+	treedb "treedb.dev"
 )
 
 func TestCOWSuccessorLogicalTombstoneAndEmptyValue(t *testing.T) {

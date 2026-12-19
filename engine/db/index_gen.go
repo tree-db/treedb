@@ -8,13 +8,13 @@ import (
 	"unsafe"
 
 	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/lifecycle"
-	"treedb.dev/internal/pager"
 	"treedb.dev/internal/zipper"
 )
 

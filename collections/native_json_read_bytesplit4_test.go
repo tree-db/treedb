@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestNativeCOWDecoder_AdmitsAndDecodesByteSplit4(t *testing.T) {

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"sort"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 // WalkPages visits each pager-backed page reachable from the Tree's current

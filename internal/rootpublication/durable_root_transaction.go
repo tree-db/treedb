@@ -3,12 +3,12 @@ package rootpublication
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"sync"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
-	"treedb.dev/internal/freelist"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
 )
 
 var (

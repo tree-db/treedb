@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/transactionowner"
 	"runtime"
 	"strconv"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/transactionowner"
 )
 
 // backendMaintenanceError adds no allocations on successful calls while

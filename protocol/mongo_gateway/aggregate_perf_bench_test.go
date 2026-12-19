@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
 	"treedb.dev/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openBenchCollectionManager(b *testing.B, profile treedb.Profile) (*collections.CollectionManager, func()) {

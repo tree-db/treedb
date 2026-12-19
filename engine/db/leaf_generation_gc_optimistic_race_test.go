@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"treedb.dev/engine/batch"
-	"treedb.dev/internal/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 // detachableSealedLaneTestLeafLog models a multi-lane leaf page log where one

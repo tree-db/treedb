@@ -1,9 +1,9 @@
 package db
 
 import (
+	"testing"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
-	"testing"
 )
 
 func TestPrimaryMetadataCaptureFinalizesAfterLastRead(t *testing.T) {

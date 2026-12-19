@@ -1,9 +1,9 @@
 package collections
 
 import (
+	"strings"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"strings"
 )
 
 // Qualified key bytes are copied once from the captured schema. They and their

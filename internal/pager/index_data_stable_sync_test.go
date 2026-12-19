@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func TestDirtyChunkSyncRetainsFlushAndRetriesStableFileBarrier(t *testing.T) {

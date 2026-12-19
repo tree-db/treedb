@@ -7,12 +7,12 @@ import (
 	"os"
 	"path/filepath"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/transactionowner"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // LeafPageLog appends and flushes B+Tree leaf pages stored in the value log.

@@ -3,11 +3,11 @@ package caching
 import (
 	"bytes"
 	"fmt"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/tree"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 	"unsafe"
 
 	"treedb.dev/internal/mvcckey"

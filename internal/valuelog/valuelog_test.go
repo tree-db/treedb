@@ -17,8 +17,8 @@ import (
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/crc"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
 	templ "treedb.dev/internal/template"
 )
 

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/collections"
-	treenativewire "treedb.dev/protocol/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"treedb.dev/collections"
+	treenativewire "treedb.dev/protocol/nativewire"
 )
 
 // driverMultiShardSubmitter wraps testMultiShardSubmitter with

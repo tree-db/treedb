@@ -9,8 +9,8 @@ import (
 	"slices"
 	"testing"
 
-	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
 )
 
 func TestInlineLeafManifestCompatibilityFollowsDurableOutcome(t *testing.T) {

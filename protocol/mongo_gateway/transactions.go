@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // mongoTxnOKReply is the immutable pre-marshaled BSON document {ok: 1.0}.

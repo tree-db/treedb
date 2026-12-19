@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/retainedalloc"
 	"golang.org/x/sys/unix"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestImportedOriginalObservationKeepsFailedLastPhysicalCustody(t *testing.T) {

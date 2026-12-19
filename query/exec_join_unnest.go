@@ -11,9 +11,9 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/collections"
 )
 
 const lookupIndexBatchSize = 512

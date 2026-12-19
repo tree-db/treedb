@@ -17,13 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	treedb "treedb.dev"
 	"treedb.dev/engine/caching"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/crypto"
 	"treedb.dev/internal/storagefuzz"
 	"treedb.dev/internal/valuelog"
-	"go.uber.org/goleak"
 )
 
 func newEncryptionTestKeyRing(t testing.TB, keyID uint32, seed byte) *treedb.StaticKeyRing {

@@ -7,9 +7,9 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // The maintained reconstruction owns no retained codec or cache. One quota

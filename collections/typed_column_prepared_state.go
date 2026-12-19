@@ -9,10 +9,10 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/tree-db/minlz"
 	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 	"treedb.dev/internal/columnlayout"
 	"treedb.dev/internal/columnsemantics"
 	"treedb.dev/internal/typedcolumn"

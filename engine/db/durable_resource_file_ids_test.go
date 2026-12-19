@@ -2,10 +2,10 @@ package db
 
 import (
 	"fmt"
-	"treedb.dev/internal/rootpublication"
 	"math"
 	"slices"
 	"testing"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestDurableResourceFileIDs(t *testing.T) {

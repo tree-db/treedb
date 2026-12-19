@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func TestOrderPredicatesForFastEval(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func readFirstValueLogFrameHeader(t *testing.T, path string) valuelog.FrameHeader {

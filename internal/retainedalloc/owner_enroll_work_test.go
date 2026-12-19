@@ -2,9 +2,9 @@ package retainedalloc_test
 
 import (
 	"errors"
+	"testing"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
-	"testing"
 )
 
 func enrollmentBudget(t *testing.T, total uint64) *memtable.COWBudget {

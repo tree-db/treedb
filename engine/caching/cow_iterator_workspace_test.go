@@ -9,8 +9,8 @@ import (
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/merging"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // A warmed public physical iterator needs one bound-reader lease and one

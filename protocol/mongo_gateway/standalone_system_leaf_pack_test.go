@@ -10,13 +10,13 @@ import (
 	"slices"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {

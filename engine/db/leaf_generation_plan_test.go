@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 func TestLeafGenerationPlan_ReportsZeroBytesForMissingManifestFile(t *testing.T) {

@@ -15,10 +15,10 @@ import (
 	"testing"
 
 	tree "treedb.dev"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 func directDATAFixtureDir(t *testing.T, name string) string {

@@ -13,8 +13,8 @@ import (
 	"github.com/buger/jsonparser"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 // Legacy analyzer option normalization constructs stopword slices/maps on every

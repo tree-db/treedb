@@ -3,9 +3,9 @@ package db
 import (
 	"bytes"
 	"errors"
+	"testing"
 	"treedb.dev/engine/batch"
 	"treedb.dev/internal/iterator"
-	"testing"
 )
 
 // The external leaf is created AFTER the captured Snapshot. A source-only

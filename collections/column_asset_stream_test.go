@@ -9,8 +9,8 @@ import (
 	"os"
 	"testing"
 
-	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/typedcolumn"
 )
 
 func TestWriteColumnAssetStreamToManagerChecksumParityAndRollback(t *testing.T) {

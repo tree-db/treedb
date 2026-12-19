@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/internal/workstats"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openNativeScalarStateReuse(t *testing.T, format DocumentFormat, multiKey bool) *Collection {

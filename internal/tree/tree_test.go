@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 )
 

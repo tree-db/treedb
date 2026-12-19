@@ -11,8 +11,8 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/tree"
 )
 

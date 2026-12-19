@@ -4,9 +4,9 @@ import (
 	"errors"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 var ErrOwnedIteratorLeafReader = errors.New("tree: bounded external-leaf reader required")

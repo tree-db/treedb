@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 func buildElemMatchPerfDocs(tb testing.TB, count int) []wire.Document {

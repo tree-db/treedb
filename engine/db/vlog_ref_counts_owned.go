@@ -2,8 +2,8 @@ package db
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"math"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

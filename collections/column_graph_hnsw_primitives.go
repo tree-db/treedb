@@ -14,10 +14,10 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 
-	"treedb.dev/internal/vectorops"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/vectorops"
+	"treedb.dev/internal/workstats"
 )
 
 const (

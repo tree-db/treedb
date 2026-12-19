@@ -9,10 +9,10 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/dictdb"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/dictdb"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/valuelog"
 )
 
 // The producer is the public pack operation, with the original side-store

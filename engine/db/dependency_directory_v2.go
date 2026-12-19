@@ -3,16 +3,16 @@ package db
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/bulk"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/zipper"
 )
 

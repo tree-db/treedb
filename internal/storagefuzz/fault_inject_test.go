@@ -10,10 +10,10 @@ import (
 	"syscall"
 	"testing"
 
+	"go.uber.org/goleak"
 	treedb "treedb.dev"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/storagefuzz"
-	"go.uber.org/goleak"
 )
 
 type faultTriggerKind uint8

@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/mvcckey"
-	"treedb.dev/engine/page"
 )
 
 // Count exact-key re-resolution independently of the successor stream. The

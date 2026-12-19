@@ -43,10 +43,10 @@ func TestDictRuneLens_UnitAndAccumulatorsParity(t *testing.T) {
 		"valid-ascii",
 		string([]byte{0xff}),
 		string([]byte{0xfe, 0x80, 0x80}),
-		string([]byte{'a', 'b', 0xc2}),                  // truncated 2-byte
-		string([]byte{'x', 0xe2, 0x82}),                 // truncated 3-byte
-		string([]byte{'y', 0xf0, 0x9f, 0x98}),           // truncated 4-byte
-		string([]byte{0xed, 0xa0, 0x80, 'z'}),           // UTF-16 surrogate
+		string([]byte{'a', 'b', 0xc2}),                   // truncated 2-byte
+		string([]byte{'x', 0xe2, 0x82}),                  // truncated 3-byte
+		string([]byte{'y', 0xf0, 0x9f, 0x98}),            // truncated 4-byte
+		string([]byte{0xed, 0xa0, 0x80, 'z'}),            // UTF-16 surrogate
 		string([]byte{0xc0, 0xaf, 0xf5, 0x80, 'o', 'k'}), // overlong + >U+10FFFF
 		"Привет" + string([]byte{0x80, 0xff}) + "🚀",
 	}

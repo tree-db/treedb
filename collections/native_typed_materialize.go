@@ -17,11 +17,11 @@ import (
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/typedcolumn"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
-	"treedb.dev/internal/tree"
 )
 
 // All inputs are borrowed from the SAME captured native prefix and physical

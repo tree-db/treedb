@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // External leaf reads are observable physical loads through the real owned

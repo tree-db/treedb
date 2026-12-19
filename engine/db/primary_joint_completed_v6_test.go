@@ -3,11 +3,11 @@ package db
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/lockfile"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/lockfile"
+	"treedb.dev/internal/rootpublication"
 )
 
 // Restore the exact original COMMIT bytes after a completed canonical pair has

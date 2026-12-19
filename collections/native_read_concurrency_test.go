@@ -8,10 +8,10 @@ import (
 	"sync"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openNativeReadConcurrencyFixture(t *testing.T, pointerThreshold int) (*treedb.DB, *CollectionManager, *Collection) {

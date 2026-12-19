@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"treedb.dev/internal/durabilitycut"
 	"golang.org/x/sys/unix"
+	"treedb.dev/internal/durabilitycut"
 )
 
 const fixedWALRelaxedFrontierOffset = 40

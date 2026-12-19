@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestIterator_PrefetchPointerRunPreservesUnsafeKey_6223(t *testing.T) {

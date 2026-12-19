@@ -3,10 +3,10 @@ package rootpublication
 import (
 	"context"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"testing"
 	"time"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

@@ -5,9 +5,9 @@ import (
 	"sync"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 type cachingLeafPageLogGroup struct {

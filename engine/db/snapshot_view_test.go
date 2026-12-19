@@ -5,11 +5,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/lifecycle"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/lifecycle"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestDBAndSnapshotStateReturnCopies(t *testing.T) {

@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/memtable"
 	"testing"
+	"treedb.dev/internal/memtable"
 )
 
 type nativeSealRefundObserver struct {

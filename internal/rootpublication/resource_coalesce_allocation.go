@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"math"
 	"slices"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

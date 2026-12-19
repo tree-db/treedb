@@ -6,10 +6,10 @@ import (
 	"sync"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // ErrCOWUnsupported denotes a surface outside the explicit COW cache contract.

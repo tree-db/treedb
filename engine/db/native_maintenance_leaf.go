@@ -1,8 +1,8 @@
 package db
 
 import (
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 // NativeMaintenanceLeafReader is borrowed only during one cache-owned physical

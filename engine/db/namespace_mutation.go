@@ -3,10 +3,10 @@ package db
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/stableio"
 	"os"
 	"path/filepath"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/stableio"
 	"unsafe"
 
 	"treedb.dev/internal/durabilitycut"

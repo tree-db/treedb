@@ -11,8 +11,8 @@ import (
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/cowbtree"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/txnhistory"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/txnhistory"
 )
 
 // The private member chain precedes the captured opening cut. A tombstone is

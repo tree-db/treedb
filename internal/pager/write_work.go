@@ -1,12 +1,12 @@
 package pager
 
 import (
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/engine/page"
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/iterator"
 )
 
 func pagerReserve(work *iterator.OrdinalScanWork, records, bytes uint64) (bool, error) {

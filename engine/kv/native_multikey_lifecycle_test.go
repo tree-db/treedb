@@ -9,9 +9,9 @@ import (
 	"reflect"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/internal/workstats"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // One maintained planner must preserve effective array sets through pending

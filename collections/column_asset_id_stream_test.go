@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"treedb.dev/internal/rootpublication"
 	"testing"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestColumnAssetSegmentIDStreamingNames(t *testing.T) {

@@ -10,10 +10,10 @@ import (
 	"testing"
 	"unsafe"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 type refCountsBudget struct{ cap, bytes uint64 }

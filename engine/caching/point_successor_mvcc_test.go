@@ -9,10 +9,10 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/mvcckey"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // Use an optional interface so the concurrency regression is red before the

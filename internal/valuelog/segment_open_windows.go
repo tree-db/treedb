@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"unsafe"
 
-	"treedb.dev/internal/rootpublication"
 	"golang.org/x/sys/windows"
+	"treedb.dev/internal/rootpublication"
 )
 
 // openSegmentReadHandle allows another manager to quarantine a sealed segment

@@ -11,10 +11,10 @@ import (
 
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/rootpublication"
 )
 
 func openNativeScalarForwardPublic(t *testing.T) (*treedb.DB, *CollectionManager, *Collection) {

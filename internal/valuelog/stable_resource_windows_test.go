@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"golang.org/x/sys/windows"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestStableValueLogRotationUsesCreateOnlyWindowsEvidence(t *testing.T) {

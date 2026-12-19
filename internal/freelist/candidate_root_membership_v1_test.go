@@ -1,10 +1,10 @@
 package freelist
 
 import (
-	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/pager"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/pager"
 )
 
 func TestCandidateRootMembershipRejectsRetiredAndForeignGenerationV1(t *testing.T) {

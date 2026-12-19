@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"testing"
 
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 func TestCommandWALParallelCleanupScan_DeterministicOrderAndCleanup(t *testing.T) {

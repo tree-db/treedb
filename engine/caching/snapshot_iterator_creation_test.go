@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/merging"
 	publiciterator "treedb.dev/engine/iterator"
+	"treedb.dev/internal/merging"
 )
 
 func TestCachedSnapshotIteratorCreationSerializesCloseAndRelease(t *testing.T) {

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func TestCommandWALOpen_CleanCloseAndReopenSkipsScan(t *testing.T) {

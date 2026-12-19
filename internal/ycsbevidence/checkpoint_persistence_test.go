@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	mongogateway "treedb.dev/protocol/mongo_gateway"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // No command WAL and no graceful owner Close may rescue the checkpoint. The

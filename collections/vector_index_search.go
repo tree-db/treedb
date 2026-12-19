@@ -3,9 +3,9 @@ package collections
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/memtable"
 	"math"
 	"sync"
+	"treedb.dev/internal/memtable"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/mappedresource"

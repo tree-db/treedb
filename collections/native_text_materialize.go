@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"unsafe"
 
-	"treedb.dev/internal/memtable"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/internal/memtable"
 )
 
 // The maintained validator checks child spans, not their document minimum or

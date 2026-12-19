@@ -11,9 +11,9 @@ import (
 	"github.com/cespare/xxhash/v2"
 	treedb "treedb.dev"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/powerlossreopen"
-	"treedb.dev/internal/node"
 )
 
 func singleStablePublicStat(t *testing.T, stats map[string]string, key string) uint64 {

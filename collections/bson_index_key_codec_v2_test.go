@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	backenddb "treedb.dev/engine/db"
 )
 
 func TestBSONIndexKeyCodecV2Golden(t *testing.T) {

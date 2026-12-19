@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"sync"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/valuelog"
 )
 
 type bulkLeafBatchSlab struct {

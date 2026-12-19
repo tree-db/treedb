@@ -10,8 +10,8 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 // Real logged leaves exercise raw ZSTD compatibility as well as shared-basis

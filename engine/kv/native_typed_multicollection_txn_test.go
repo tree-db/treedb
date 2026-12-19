@@ -12,8 +12,8 @@ import (
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/workstats"
 )
 
 func TestNativeTypedMultiCollectionTxn(t *testing.T) {

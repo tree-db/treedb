@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/freelist"
-	"treedb.dev/internal/durabilitycut"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/freelist"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestOpenFreshUsesOneDurableRootSlotAndReopens(t *testing.T) {

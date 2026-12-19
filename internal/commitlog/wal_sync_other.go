@@ -3,8 +3,8 @@
 package commitlog
 
 import (
-	"treedb.dev/internal/stableio"
 	"os"
+	"treedb.dev/internal/stableio"
 )
 
 func syncWALData(file *os.File) error { return stableio.SyncFile(file) }

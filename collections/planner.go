@@ -19,14 +19,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	"github.com/tidwall/gjson"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/workstats"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"treedb.dev/internal/tree"
-	"github.com/tidwall/gjson"
+	"treedb.dev/internal/workstats"
 )
 
 const documentIndexStateVersion = 2

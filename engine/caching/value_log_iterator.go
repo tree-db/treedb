@@ -4,9 +4,9 @@ import (
 	"errors"
 	"sync"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 const valueLogIteratorMaxScratchBytes = 64 << 10

@@ -10,8 +10,8 @@ import (
 	"time"
 	"unsafe"
 
-	"treedb.dev/collections"
 	"github.com/zeebo/xxh3"
+	"treedb.dev/collections"
 )
 
 // ValueKind discriminates the active payload of a zero-boxing Value.

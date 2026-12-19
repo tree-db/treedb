@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/cowbtree"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"treedb.dev/internal/cowbtree"
 )
 
 func TestNativeNoPendingTypedFlagTransitions(t *testing.T) {

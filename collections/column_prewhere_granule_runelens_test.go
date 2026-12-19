@@ -371,9 +371,9 @@ func TestTypedColumnAdapterComputeBlockMask_StringRangeAndPredicates(t *testing.
 	}
 
 	type testCase struct {
-		name      string
-		preds     []ColumnZonePredicate
-		wantKept  []int // expected kept granule indices (0..7)
+		name     string
+		preds    []ColumnZonePredicate
+		wantKept []int // expected kept granule indices (0..7)
 	}
 	cases := []testCase{
 		{

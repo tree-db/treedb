@@ -1,10 +1,10 @@
 package primaryarena
 
 import (
-	"treedb.dev/internal/memtable"
 	"os"
 	"path/filepath"
 	"testing"
+	"treedb.dev/internal/memtable"
 )
 
 func TestPrimaryMetadataPhysicalCloseFailureRetainsActualBacking(t *testing.T) {

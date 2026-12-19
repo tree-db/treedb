@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/tree-db/compress/zstd"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
 	templ "treedb.dev/internal/template"
+	"treedb.dev/internal/valuelog"
 )
 
 type queueDictStore struct {

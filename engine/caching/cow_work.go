@@ -4,9 +4,9 @@ import (
 	"unsafe"
 
 	"treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/valuelog"
-	"treedb.dev/engine/page"
 )
 
 // MVCCWriteWorkEstimator is an immutable composable shaping bound, not admission authority.

@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"treedb.dev/protocol/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"treedb.dev/protocol/mongo_gateway/wire"
 )
 
 const (

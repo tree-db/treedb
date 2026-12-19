@@ -13,9 +13,9 @@ import (
 
 	"treedb.dev/engine/db"
 	"treedb.dev/internal/dictdb"
+	templ "treedb.dev/internal/template"
 	"treedb.dev/internal/templatedb"
 	"treedb.dev/internal/valuelog"
-	templ "treedb.dev/internal/template"
 )
 
 func TestSystemMetadataGC_DeletesDeadDictsAndTemplatesPreservesLive(t *testing.T) {

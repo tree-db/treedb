@@ -2,10 +2,10 @@ package pager
 
 import (
 	"bytes"
-	"treedb.dev/internal/iterator"
-	"treedb.dev/engine/page"
 	"path/filepath"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/iterator"
 )
 
 func TestPrimaryAdjacentWriteAdmissionPhysicalViewsAndDurability(t *testing.T) {

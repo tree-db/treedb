@@ -6,8 +6,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"treedb.dev/internal/crypto"
 	"strings"
+	"treedb.dev/internal/crypto"
 
 	"treedb.dev/engine/page"
 )

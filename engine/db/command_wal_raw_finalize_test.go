@@ -6,10 +6,10 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/engine/page"
 )
 
 func TestPrivateCOWInlinePointFinalizerRequiresOriginalOwner(t *testing.T) {

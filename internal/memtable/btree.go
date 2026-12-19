@@ -5,11 +5,11 @@ import (
 	"strings"
 	"sync"
 
+	btree "github.com/tidwall/btree"
 	batchpkg "treedb.dev/engine/batch"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	btree "github.com/tidwall/btree"
 )
 
 const btreeDefaultDegree = 32

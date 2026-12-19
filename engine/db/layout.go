@@ -3,7 +3,6 @@ package db
 import (
 	"errors"
 	"fmt"
-	"treedb.dev/internal/stableio"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"treedb.dev/internal/stableio"
 
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/rootpublication"

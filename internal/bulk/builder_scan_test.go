@@ -9,10 +9,10 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/valuelog"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/valuelog"
 )
 
 type mockLeafBatchLog struct {

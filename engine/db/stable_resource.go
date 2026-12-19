@@ -9,10 +9,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/rootpublication"
 )
 
 // StableResourceCaptureLease admits a producer that must retain DB-scoped

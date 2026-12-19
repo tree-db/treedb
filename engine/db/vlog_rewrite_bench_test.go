@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/valuelog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/valuelog"
 )
 
 func BenchmarkValueLogRewriteOnline_ValuePointers(b *testing.B) {

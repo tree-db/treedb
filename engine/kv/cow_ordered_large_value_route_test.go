@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	treedb "treedb.dev"
-	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/engine/mvcc"
+	"treedb.dev/internal/mvccadmission"
 	"treedb.dev/internal/node"
 )
 

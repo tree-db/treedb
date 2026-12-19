@@ -3,9 +3,9 @@ package db
 import (
 	"bytes"
 	"fmt"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 	"testing"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestPrimaryUnchangedOuterLeafBaseReusesExactDependencies(t *testing.T) {

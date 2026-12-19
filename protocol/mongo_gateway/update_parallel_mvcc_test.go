@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestUpdateCoalescerParallelMVCCDisjointW4Reopen(t *testing.T) {

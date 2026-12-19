@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestOuterLeafBaseDependencyReuseDeclinesRetiredZombieSegment(t *testing.T) {

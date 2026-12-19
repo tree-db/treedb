@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
 	"treedb.dev/internal/storagefuzz"
-	"go.uber.org/goleak"
 )
 
 type raceScenarioConfig struct {

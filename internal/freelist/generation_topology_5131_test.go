@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"treedb.dev/internal/iterator"
 	"testing"
+	"treedb.dev/internal/iterator"
 	"unsafe"
 
 	"treedb.dev/engine/page"

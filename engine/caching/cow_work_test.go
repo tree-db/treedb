@@ -1,8 +1,8 @@
 package caching
 
 import (
-	"treedb.dev/internal/memtable"
 	"testing"
+	"treedb.dev/internal/memtable"
 )
 
 func TestCOWLogicalWorkUnsupportedVersusNoHeadroom(t *testing.T) {

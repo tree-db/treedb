@@ -3,9 +3,9 @@ package mongogateway
 import (
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestStandaloneInsertCoalescerIndependentIndexErrors(t *testing.T) {

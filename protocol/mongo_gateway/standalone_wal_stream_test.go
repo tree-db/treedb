@@ -8,11 +8,11 @@ import (
 	"strconv"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func requireStandaloneExt4(t *testing.T, dir string) {

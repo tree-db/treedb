@@ -1,8 +1,8 @@
 package tree
 
 import (
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 type successorFrame struct {

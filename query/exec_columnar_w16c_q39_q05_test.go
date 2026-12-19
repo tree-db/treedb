@@ -470,9 +470,9 @@ func TestW16C_Q05_InlineShortEntryAndExactCacheParity(t *testing.T) {
 			"brand-new-dictref-long-string-over-24-bytes",
 		})
 		var refBuf []byte
-		refBuf = appendTestRefRec(refBuf, hCol, 1, 0)                      // dup of inline 23B
-		refBuf = appendTestRefRec(refBuf, hCol, 1, 1)                      // dup of out-of-line 24B
-		refBuf = appendTestRefRec(refBuf, hCol, 1, 2)                      // new (colliding hash)
+		refBuf = appendTestRefRec(refBuf, hCol, 1, 0)                                                             // dup of inline 23B
+		refBuf = appendTestRefRec(refBuf, hCol, 1, 1)                                                             // dup of out-of-line 24B
+		refBuf = appendTestRefRec(refBuf, hCol, 1, 2)                                                             // new (colliding hash)
 		refBuf = appendTestRefRec(refBuf, xxh3.Hash([]byte("brand-new-dictref-long-string-over-24-bytes")), 1, 3) // new
 		if err := set.consumeRefChunkMixed(ctx, nil, refBuf, 4, reg, 0, &curMem, &peakMem); err != nil {
 			t.Fatalf("consumeRefChunkMixed: %v", err)

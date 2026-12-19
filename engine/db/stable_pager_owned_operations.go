@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/pager"
 )
 
 // This is the actual private pager/Snapshot callback environment. Descriptor

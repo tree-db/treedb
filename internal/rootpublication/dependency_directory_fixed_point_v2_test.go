@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 // A real prefix-compressed, pinned directory makes reconstructed key aliases

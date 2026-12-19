@@ -6,10 +6,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	backenddb "treedb.dev/engine/db"
 	iwire "treedb.dev/internal/nativewire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openBSONSpecPrepNativewireServer(tb testing.TB, docCount int) (*Server, *collections.Collection, [][]byte, func()) {

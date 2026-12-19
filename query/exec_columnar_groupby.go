@@ -2807,7 +2807,7 @@ func (c *dictPairCache) seenOrRecord(code uint32, val int64) bool {
 }
 
 const (
-	partPairDedupCap        = 8192                  // L2-resident open-addressed table (160 KiB)
+	partPairDedupCap        = 8192 // L2-resident open-addressed table (160 KiB)
 	partPairDedupMask       = partPairDedupCap - 1
 	partPairDedupMaxEntries = 4096                  // 50% max load factor (~1.5 avg probe)
 	partPairDedupBytes      = partPairDedupCap * 20 // 4B gen + 16B pairHashKV = 160 KiB

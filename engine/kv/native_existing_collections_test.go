@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"testing"
 
-	"treedb.dev/engine/caching"
 	"treedb.dev/collections"
+	"treedb.dev/engine/caching"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/workstats"
 )

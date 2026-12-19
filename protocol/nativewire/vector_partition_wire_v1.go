@@ -8,8 +8,8 @@ import (
 	"math"
 	"time"
 
-	iwire "treedb.dev/internal/nativewire"
 	public "treedb.dev/collections/vectorpartition"
+	iwire "treedb.dev/internal/nativewire"
 )
 
 // VectorPartitionRouteV1 identifies the typed vector commands carried by the

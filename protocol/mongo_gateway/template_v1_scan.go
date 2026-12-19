@@ -10,9 +10,9 @@ import (
 	"strings"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
 	"treedb.dev/protocol/mongo_gateway/wire"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // tryExecuteTemplateV1Find executes a findPlan against a DocumentFormatTemplateV1

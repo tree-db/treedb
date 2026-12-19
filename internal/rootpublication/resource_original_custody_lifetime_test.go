@@ -2,9 +2,9 @@ package rootpublication
 
 import (
 	"errors"
+	"testing"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/retainedalloc"
-	"testing"
 	"unsafe"
 )
 

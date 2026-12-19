@@ -9,8 +9,8 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestAppendOnlyNextCapacityGrowthPolicy(t *testing.T) {

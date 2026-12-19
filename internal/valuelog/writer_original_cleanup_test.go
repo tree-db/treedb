@@ -2,11 +2,11 @@ package valuelog
 
 import (
 	"errors"
-	"treedb.dev/internal/rootpublication"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestOriginalWriterClosePhysicalRefusalRetainsOperand(t *testing.T) {

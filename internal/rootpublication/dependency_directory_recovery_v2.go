@@ -3,9 +3,9 @@ package rootpublication
 import (
 	"bytes"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"sort"
+	"treedb.dev/internal/retainedalloc"
 	"unsafe"
 )
 

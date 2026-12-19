@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"testing"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 
 	"treedb.dev/engine/batch"
 )

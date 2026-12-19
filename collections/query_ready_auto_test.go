@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/typedcolumn"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func queryReadyAutoAllSixCases() []struct {

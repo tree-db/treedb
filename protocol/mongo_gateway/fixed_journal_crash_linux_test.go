@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	treedb "treedb.dev"
-	"treedb.dev/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 func TestStandaloneFixedJournalFenceKillReopen(t *testing.T) {

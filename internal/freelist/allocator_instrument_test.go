@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func validateAllocatorPageOperationCounts(pageID uint64, got, want allocatorPageOperationCounts) error {

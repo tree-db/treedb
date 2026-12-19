@@ -117,19 +117,19 @@ func TestAlwaysTrueZoneMask_IntAndStringOperatorsAndOverflow(t *testing.T) {
 
 	// Build > 64 predicates to exercise both AlwaysTrueZoneMask (< 64) and AlwaysTrueZonePreds (>= 64).
 	preds := []ColumnZonePredicate{
-		{Column: "CounterID", Op: ColumnZoneOpEq, IntVal: 62},                                // 0
-		{Column: "EventDate", Op: ColumnZoneOpGte, IsString: true, StrVal: "2013-07-01"},     // 1
-		{Column: "EventDate", Op: ColumnZoneOpLte, IsString: true, StrVal: "2013-07-31"},     // 2
-		{Column: "DontCountHits", Op: ColumnZoneOpEq, IntVal: 0},                             // 3
-		{Column: "IsRefresh", Op: ColumnZoneOpNeq, IntVal: 1},                                // 4
-		{Column: "URL", Op: ColumnZoneOpNeq, IsString: true, StrVal: ""},                     // 5
-		{Column: "OptInt", Op: ColumnZoneOpEq, IntVal: 7},                                    // 6 (true on p0 & p2, FALSE on p1 due to NULL)
-		{Column: "OptDate", Op: ColumnZoneOpEq, IsString: true, StrVal: "2013-07-08"},        // 7 (true on p0 & p2, FALSE on p1 due to Missing)
-		{Column: "CounterID", Op: ColumnZoneOpIn, IntSet: []int64{10, 62, 99}},               // 8
-		{Column: "DontCountHits", Op: ColumnZoneOpIn, IntSet: []int64{1, 2}, Negated: true},  // 9 (NOT IN)
-		{Column: "EventDate", Op: ColumnZoneOpGt, IsString: true, StrVal: "2013-07-00"},      // 10
-		{Column: "EventDate", Op: ColumnZoneOpLt, IsString: true, StrVal: "2013-08-01"},      // 11
-		{Column: "URL", Op: ColumnZoneOpLike, IsString: true, StrVal: "%site%"},              // 12 (LIKE never always-true)
+		{Column: "CounterID", Op: ColumnZoneOpEq, IntVal: 62},                                                 // 0
+		{Column: "EventDate", Op: ColumnZoneOpGte, IsString: true, StrVal: "2013-07-01"},                      // 1
+		{Column: "EventDate", Op: ColumnZoneOpLte, IsString: true, StrVal: "2013-07-31"},                      // 2
+		{Column: "DontCountHits", Op: ColumnZoneOpEq, IntVal: 0},                                              // 3
+		{Column: "IsRefresh", Op: ColumnZoneOpNeq, IntVal: 1},                                                 // 4
+		{Column: "URL", Op: ColumnZoneOpNeq, IsString: true, StrVal: ""},                                      // 5
+		{Column: "OptInt", Op: ColumnZoneOpEq, IntVal: 7},                                                     // 6 (true on p0 & p2, FALSE on p1 due to NULL)
+		{Column: "OptDate", Op: ColumnZoneOpEq, IsString: true, StrVal: "2013-07-08"},                         // 7 (true on p0 & p2, FALSE on p1 due to Missing)
+		{Column: "CounterID", Op: ColumnZoneOpIn, IntSet: []int64{10, 62, 99}},                                // 8
+		{Column: "DontCountHits", Op: ColumnZoneOpIn, IntSet: []int64{1, 2}, Negated: true},                   // 9 (NOT IN)
+		{Column: "EventDate", Op: ColumnZoneOpGt, IsString: true, StrVal: "2013-07-00"},                       // 10
+		{Column: "EventDate", Op: ColumnZoneOpLt, IsString: true, StrVal: "2013-08-01"},                       // 11
+		{Column: "URL", Op: ColumnZoneOpLike, IsString: true, StrVal: "%site%"},                               // 12 (LIKE never always-true)
 		{Column: "OptDate", Op: ColumnZoneOpIn, IsString: true, StrSet: []string{"2013-07-08", "2013-07-09"}}, // 13
 	}
 	for len(preds) < 66 {

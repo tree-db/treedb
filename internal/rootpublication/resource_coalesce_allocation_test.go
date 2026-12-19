@@ -4,10 +4,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func admittedCoalescingFixture(t *testing.T, owner *retainedalloc.Owner, registry *IdentityPinRegistry, file *os.File, lane string, frontier DurableFrontier, values []StableLogicalObligation) *StableResourceSet {

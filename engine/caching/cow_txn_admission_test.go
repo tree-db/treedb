@@ -9,10 +9,10 @@ import (
 
 	"treedb.dev/engine/batch"
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/memtable"
-	"treedb.dev/internal/transactionowner"
 	publiciterator "treedb.dev/engine/iterator"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/memtable"
+	"treedb.dev/internal/transactionowner"
 )
 
 func TestCOWTxnCanceledPublicationReleasesStagingBeforeNextWriter(t *testing.T) {

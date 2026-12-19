@@ -8,10 +8,10 @@ import (
 	"sort"
 	"testing"
 
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/retainedalloc"
 )
 
 type importedDirectoryLifetimeRelease struct{ calls int }

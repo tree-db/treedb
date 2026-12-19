@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	backenddb "treedb.dev/engine/db"
 	"go.uber.org/goleak"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (

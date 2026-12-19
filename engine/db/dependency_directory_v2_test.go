@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/rootpublication"
 )
 
 func TestDependencyDirectoryV2SealRecoveryBothSlotsAndCorruptFallback(t *testing.T) {

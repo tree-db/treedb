@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"treedb.dev/internal/crc"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/crc"
 )
 
 func TestFileReadAppend_CompressedFallbackNilDstAvoidsExtraGrow(t *testing.T) {

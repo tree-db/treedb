@@ -2,9 +2,9 @@ package tree
 
 import (
 	"bytes"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
 )
 
 // primaryIterator merges the independently complete directory with its base.

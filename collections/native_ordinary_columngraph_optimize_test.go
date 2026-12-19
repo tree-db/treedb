@@ -3,11 +3,11 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"testing"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/tree"
-	"testing"
 )
 
 // No checkpoint is inserted between accepted pending rows and Optimize. The

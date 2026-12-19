@@ -2575,11 +2575,11 @@ func loadPublicationGuardImmutableMetadata(dir string) (*publicationGuardImmutab
 		// types. Source-check every local reverse dependency of the body-audited
 		// package so all callers share the same original type identities.
 		sourcePaths := map[string]bool{
-			"errors": true,
-			"fmt":    true,
+			"errors":                                true,
+			"fmt":                                   true,
 			"treedb.dev/internal/rootpublication":   true,
-			"treedb.dev/internal/pager":                      true,
-			"treedb.dev/internal/freelist":                   true,
+			"treedb.dev/internal/pager":             true,
+			"treedb.dev/internal/freelist":          true,
 			"treedb.dev/internal/bulk":              true,
 			"treedb.dev/internal/commandwalbarrier": true,
 			"treedb.dev/internal/iterator":          true,

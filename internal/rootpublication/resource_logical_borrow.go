@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"treedb.dev/internal/retainedalloc"
-	"treedb.dev/internal/node"
-	"treedb.dev/engine/page"
-	"treedb.dev/internal/tree"
 	"math"
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
+	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/tree"
 	"unsafe"
 )
 

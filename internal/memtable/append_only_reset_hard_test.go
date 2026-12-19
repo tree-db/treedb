@@ -7,8 +7,8 @@ import (
 	"time"
 
 	batchpkg "treedb.dev/engine/batch"
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func TestAppendOnlyResetWithCapacityHard_DropsObservedSpike(t *testing.T) {

@@ -2,10 +2,10 @@ package rootpublication
 
 import (
 	"errors"
-	"treedb.dev/internal/retainedalloc"
 	"os"
 	"reflect"
 	"testing"
+	"treedb.dev/internal/retainedalloc"
 )
 
 func TestStablePhysicalKindSelectionRetainsExactAuthorityAndOtherDomains(t *testing.T) {

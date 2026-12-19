@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"treedb.dev/internal/commitlog"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/commitlog"
 )
 
 type checkpointTestLeafPageLog struct {

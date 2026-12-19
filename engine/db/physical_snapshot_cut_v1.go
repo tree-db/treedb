@@ -9,11 +9,11 @@ import (
 	"os"
 	"sync"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // PhysicalSnapshotCutV1 owns a fully published index generation and both

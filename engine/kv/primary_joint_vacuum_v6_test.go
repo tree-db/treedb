@@ -5,12 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"treedb.dev/internal/rootpublication"
-	"treedb.dev/internal/tree"
 	"io"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 )
 
 func TestPrimaryJointVacuumV6DefaultOuterLeafMaterializationReaderAndCut(t *testing.T) {

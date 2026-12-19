@@ -72,12 +72,12 @@ func TestRadixW13_FuncDepGroupKeyElimination_CompileAndParity(t *testing.T) {
 	// 2. End-to-end parity across PreProject-aliased FD plans (which bypass
 	//    foldColumnarGroupByPlan and exercise radix FD elimination directly).
 	cases := []struct {
-		name           string
-		plan           QueryPlan
-		expectDerived  bool
-		expectRadix    bool
-		ordered        bool
-		wantErrSubstr  string
+		name          string
+		plan          QueryPlan
+		expectDerived bool
+		expectRadix   bool
+		ordered       bool
+		wantErrSubstr string
 	}{
 		{
 			name:          "PreProject_4Keys_Sub_TopK",

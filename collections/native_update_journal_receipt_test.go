@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"testing"
 
-	treedb "treedb.dev"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	treedb "treedb.dev"
 )
 
 func TestNativeBSONSetJournalReceiptOwnerNoopAndNoWAL(t *testing.T) {

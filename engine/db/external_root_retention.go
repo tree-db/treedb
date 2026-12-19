@@ -6,10 +6,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/durabilitycut"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/rootpublication"
-	"treedb.dev/engine/page"
 )
 
 // RetainedPhysicalRootV1 is the bounded recovery operand of an existing DATA

@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"treedb.dev/internal/node"
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/node"
 )
 
 func benchModeTable(b *testing.B, mode Mode) Table {

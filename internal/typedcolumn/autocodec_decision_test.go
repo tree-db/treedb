@@ -303,13 +303,30 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 			t.Fatalf(">8MiB balanced large dict must skip ZSTD (4.5 > 4.0) and stay raw, got codec=%v dec=%+v stats=%+v", balOverCodec, balOverDec, balOverStats)
 		}
 		var spdOverStats autoCodecEncodeStats
-		spdOverCodec, _, spdOverDec, spdOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecSpeed}, compresspolicy.ColumnarBlockRegular, &spdOverStats)
+		spdOverCodec, _, spdOverDec, spdOverErr := encodeAutoBlockWithClassAndDecision(nil, over8M, AutoCodecOptions{Profile: AutoCodecSpeed}, compresspolicy.ColumnarBlockDictionary, &spdOverStats)
 		if spdOverErr != nil {
-			t.Fatalf(">8MiB speed encode: %v", spdOverErr)
+			t.Fatalf(">8MiB speed dict encode: %v", spdOverErr)
 		}
-		if spdOverCodec != CompressionNone || spdOverDec.ActualCodec != "raw" || spdOverStats.zstdTrials != 0 {
-			t.Fatalf(">8MiB speed must skip ZSTD and stay raw, got codec=%v dec=%+v stats=%+v", spdOverCodec, spdOverDec, spdOverStats)
+		if spdOverCodec != CompressionNone || spdOverDec.ActualCodec != "raw" || spdOverDec.FallbackReason != "block_exceeds_minlz_limit" || spdOverStats.zstdTrials != 0 {
+			t.Fatalf(">8MiB speed dict must report block_exceeds_minlz_limit (not read_amp_ceiling), got codec=%v dec=%+v stats=%+v", spdOverCodec, spdOverDec, spdOverStats)
 		}
+	}
+
+	// Front-coded dictionary crossing the 256 KiB threshold keeps large_dictionary
+	// classification and 4.5 > 4.0 read-amp rejection when denseRawSize >= 256 KiB
+	// is supplied as logicalSize.
+	const denseLogicalSize = DefaultAutoCodecBalancedLargeBlockBytes + 64<<10
+	frontPayload := dRaw[:80<<10]
+	var fcStats autoCodecEncodeStats
+	fcCodec, fcOut, fcDec, fcErr := encodeAutoBlockWithClassLogicalSizeAndDecision(nil, frontPayload, AutoCodecOptions{Profile: AutoCodecBalanced}, compresspolicy.ColumnarBlockDictionary, denseLogicalSize, &fcStats)
+	if fcErr != nil {
+		t.Fatalf("front-coded large dict encode: %v", fcErr)
+	}
+	if fcDec.ObservedClass != "large_dictionary" || fcStats.zstdTrials != 0 || fcCodec != CompressionMinLZ {
+		t.Fatalf("front-coded large dict expected large_dictionary + 0 ZSTD trials + minlz, got codec=%v dec=%+v stats=%+v", fcCodec, fcDec, fcStats)
+	}
+	if got, decErr := DecodeAutoBlock(nil, fcCodec, len(frontPayload), fcOut, 0); decErr != nil || !bytes.Equal(got, frontPayload) {
+		t.Fatalf("front-coded large dict decode failed: err=%v", decErr)
 	}
 }
 
@@ -380,6 +397,53 @@ func TestAutoColumnRawFallbackReason(t *testing.T) {
 	}
 	if c != CompressionNone || dec.ActualCodec != "raw" || dec.FallbackReason != "below_min_savings" || dec.Counters.SkipReason != "below_min_savings" {
 		t.Fatalf("EncodeAutoBlockWithDecision(below_min_savings) got codec=%v dec=%+v, want raw/below_min_savings", c, dec)
+	}
+
+	// 4. Strict MinSavingsRatio enforcement (no 1e-9 scorer tolerance leak) across
+	// MinLZ-only, 3-way cold, and finalizeColumnarRawVsZSTD paths.
+	coldIntent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}
+	exactSave := 1.0 - float64(900)/float64(len(raw1k)) // 0.10 exactly
+	if c, _, dec, err = finalizeColumnarRawVsZSTD(raw1k, make([]byte, 900), coldIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelBetter, compresspolicy.CompetitionLimits{MinCompressibilitySave: exactSave + 5e-10}); err != nil || c != CompressionNone || dec.FallbackReason != "below_min_savings" {
+		t.Fatalf("finalizeColumnarRawVsZSTD(+5e-10) expected raw/below_min_savings, got codec=%v dec=%+v err=%v", c, dec, err)
+	}
+	if c, _, dec, err = finalizeColumnarRawVsZSTD(raw1k, make([]byte, 900), coldIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelBetter, compresspolicy.CompetitionLimits{MinCompressibilitySave: exactSave}); err != nil || c != CompressionZSTD {
+		t.Fatalf("finalizeColumnarRawVsZSTD(exact) expected zstd, got codec=%v dec=%+v err=%v", c, dec, err)
+	}
+
+	// MinLZ-only path (GoalReadLatency) enforces exact MinSavingsRatio.
+	mlzBuf, err := minlz.Encode(nil, buf, typedColumnMinLZEncodeLevel(len(buf)))
+	if err != nil {
+		t.Fatalf("minlz encode buf: %v", err)
+	}
+	mlzExactSave := 1.0 - float64(len(mlzBuf))/float64(len(buf))
+	if c, _, dec, err = EncodeAutoBlockWithDecision(nil, buf, AutoCodecOptions{
+		Goal:            compresspolicy.GoalReadLatency,
+		HasGoal:         true,
+		Tier:            compresspolicy.TierGen1ColumnL1,
+		MinSavingsRatio: mlzExactSave + 5e-10,
+	}, compresspolicy.ColumnarBlockRegular); err != nil || c != CompressionNone || dec.FallbackReason != "below_min_savings" {
+		t.Fatalf("MinLZ-only(+5e-10) expected raw/below_min_savings, got codec=%v dec=%+v err=%v", c, dec, err)
+	}
+
+	// 3-way cold path: MinSavingsRatio = best achieved savings + 5e-10 must return raw.
+	zEnc, err := getZstdEncoderForLevel(compresspolicy.ZSTDLevelBetter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zBuf := zEnc.EncodeAll(buf, nil)
+	putZstdEncoderForLevel(compresspolicy.ZSTDLevelBetter, zEnc)
+	bestLen := len(mlzBuf)
+	if len(zBuf) < bestLen {
+		bestLen = len(zBuf)
+	}
+	bestExactSave := 1.0 - float64(bestLen)/float64(len(buf))
+	if c, _, dec, err = EncodeAutoBlockWithDecision(nil, buf, AutoCodecOptions{
+		Goal:            compresspolicy.GoalBalanced,
+		HasGoal:         true,
+		Tier:            compresspolicy.TierColdCompact,
+		MinSavingsRatio: bestExactSave + 5e-10,
+	}, compresspolicy.ColumnarBlockRegular); err != nil || c != CompressionNone || dec.FallbackReason != "below_min_savings" {
+		t.Fatalf("3-way cold(+5e-10) expected raw/below_min_savings, got codec=%v dec=%+v err=%v", c, dec, err)
 	}
 }
 

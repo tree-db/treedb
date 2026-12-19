@@ -89,11 +89,12 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 				Enabled:                true,
 				TypedColumnCompression: ColumnStoreTypedColumnCompressionAuto,
 				CompressionGoal:        CompressionGoalBalanced,
+				L0Buffer:               &TypedColumnL0BufferConfig{Enabled: true, WriteBufferRows: 100},
 				Columns: []ColumnStoreColumn{
-					{Name: "num", Path: "num", ValueType: ColumnStoreValueInt64, Nullable: true},
-					{Name: "label", Path: "label", ValueType: ColumnStoreValueString, Nullable: true},
-					{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble, Nullable: true},
-					{Name: "vec", Path: "vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4, Nullable: true},
+					{Name: "num", Path: "num", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "label", Path: "label", ValueType: ColumnStoreValueString, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+					{Name: "vec", Path: "vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4, Owner: TypedStorageOwnerColumnPart},
 				},
 			},
 		},
@@ -139,7 +140,19 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 		t.Fatalf("expected alias TypedColumnCompression override to succeed: %v", err)
 	}
 
-	// Unsupported TypedColumnCompression must fail closed before publish.
+	// Unsupported TypedColumnCompression must fail closed before flushing pending L0 rows or publishing.
+	if _, err := col.InsertBatchColumnarBuffered(
+		[][]byte{[]byte("row-buffered-guard")},
+		[][]byte{[]byte(`{"num":999,"label":"guard-payload","score":9.5,"vec":[1,2,3,4]}`)},
+	); err != nil {
+		_ = cleanup()
+		t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+	}
+	beforePending := col.ColumnarBufferStats().BufferedRows
+	if beforePending == 0 {
+		_ = cleanup()
+		t.Fatal("expected pending L0 rows before invalid compaction override")
+	}
 	if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		Force:                  true,
 		TypedColumnCompression: ColumnStoreTypedColumnCompression("bogus_codec"),
@@ -147,6 +160,15 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 		_ = cleanup()
 		t.Fatal("expected error for unsupported TypedColumnCompression override")
 	}
+	if afterPending := col.ColumnarBufferStats().BufferedRows; afterPending != beforePending {
+		_ = cleanup()
+		t.Fatalf("invalid compaction override flushed pending L0 rows: before=%d after=%d", beforePending, afterPending)
+	}
+	if _, err := col.FlushColumnarBuffer(); err != nil {
+		_ = cleanup()
+		t.Fatalf("FlushColumnarBuffer: %v", err)
+	}
+	expected["row-buffered-guard"] = map[string]any{"num": float64(999), "label": "guard-payload", "score": 9.5, "vec": []any{1.0, 2.0, 3.0, 4.0}}
 
 	// Cancelled context must fail without publishing a partial generation.
 	cancelledCtx, cancel := context.WithCancel(ctx)
@@ -169,7 +191,7 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 		_ = cleanup()
 		t.Fatalf("ColumnStoreCompact: %v", err)
 	}
-	if !compactStats.Compacted || compactStats.RowsCompacted != numRows {
+	if !compactStats.Compacted || compactStats.RowsCompacted != numRows+1 {
 		_ = cleanup()
 		t.Fatalf("unexpected compact stats: %+v", compactStats)
 	}

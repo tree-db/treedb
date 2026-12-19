@@ -112,6 +112,20 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 		if !noisyRes.Winner.IsRaw() || noisySummary.ObservedClass != "noisy" {
 			t.Fatalf("expected noisy raw winner, got %s (%+v)", noisyRes.Winner.Name(), noisySummary)
 		}
+
+		// Negative HeaderBytes must remain invalid and excluded even when
+		// transformMetaBytes > 0.
+		negHeaderObs := []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 16384, StoredPayloadBytes: 16384, EncodeNs: 10, SampleCount: 1},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 16384, HeaderBytes: -1, StoredPayloadBytes: 2000, EncodeNs: 900, SampleCount: 1},
+		}
+		negRes, _, err := CompeteColumnarCandidates(Intent{Goal: GoalStorageDense, Tier: TierColdCompact}, 16384, ColumnarClassRegular, 16, CompetitionLimits{}, negHeaderObs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !negRes.Winner.IsRaw() || negRes.ExcludedCount != 1 {
+			t.Fatalf("expected negative HeaderBytes excluded despite transformMetaBytes=16, got winner=%s excluded=%d", negRes.Winner.Name(), negRes.ExcludedCount)
+		}
 	})
 
 	t.Run("goal_off_read_latency_and_zero_alloc", func(t *testing.T) {

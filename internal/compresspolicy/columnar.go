@@ -474,7 +474,7 @@ func CompeteColumnarCandidates(
 		if work[i].ID.IsRaw() {
 			continue
 		}
-		if transformMetaBytes > 0 {
+		if transformMetaBytes > 0 && work[i].HeaderBytes >= 0 {
 			work[i].HeaderBytes = satAddInt64(work[i].HeaderBytes, transformMetaBytes)
 		}
 		if class == ColumnarClassLargeDictionary && blockBytes >= DefaultColumnarBalancedLargeBlockBytes &&

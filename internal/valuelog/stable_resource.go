@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -1572,9 +1573,10 @@ func (q *retirementQuarantine) removeCompletedDirectory(root *os.Root, parent *o
 	// the segment has already been removed. Keep both parent handles and
 	// recheck the exact quarantine link on each cleanup attempt.
 	const attempts = 5
+	const windowsSharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
 	backoff := 25 * time.Millisecond
 	err := q.removeDirectory(root, parent, name)
-	for attempt := 1; attempt < attempts && isWindowsSharingViolationError(err); attempt++ {
+	for attempt := 1; runtime.GOOS == "windows" && attempt < attempts && errors.Is(err, windowsSharingViolation); attempt++ {
 		time.Sleep(backoff)
 		backoff *= 2
 		err = q.removeDirectory(root, parent, name)

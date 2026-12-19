@@ -1068,6 +1068,22 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 
 	const maxConcurrentRetries = 8
 	for attempt := 0; attempt <= maxConcurrentRetries; attempt++ {
+		publishLocked := false
+		unlockPublish := func() {
+			if publishLocked {
+				db.systemMetaPublishMu.Unlock()
+				publishLocked = false
+			}
+		}
+		// Serialize direct system-root mutations against StageSystemOps from
+		// reference validation through in-memory SystemRootPageID activation.
+		// SystemMetadataGC (maintenanceCommit=true) already holds this lock and
+		// unlocks it inside onAccepted.
+		// Lock order: systemMetaPublishMu -> writeMu -> stagedSystemOpsMu -> db.mu.
+		if !maintenanceCommit {
+			db.systemMetaPublishMu.Lock()
+			publishLocked = true
+		}
 		db.writeMu.Lock()
 		writeLocked := true
 		unlockWrite := func() {
@@ -1078,14 +1094,17 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 		}
 		if db.closing.Load() {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, false, nil, ErrClosed
 		}
 		if err := db.checkWriteAdmissionLocked(); err != nil {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, false, nil, err
 		}
 		if db.readOnly {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, false, nil, ErrReadOnly
 		}
 
@@ -1097,20 +1116,25 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 
 		if checkGuard && (baseSeq != wantSeq || baseSystemRoot != wantSystemRoot) {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, true, nil, nil
 		}
 		if preCommitCheck != nil && !preCommitCheck() {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, true, nil, nil
 		}
 		if err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, sortedOps); err != nil {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, false, nil, err
 		}
-		// Prevent direct deletions or chunk mutations from invalidating already
-		// accepted staged/in-flight references (which would wedge future piggybacks).
-		if db.stagedSystemOpsCount.Load() > 0 || db.stagedSystemOpsInFlightCount.Load() > 0 {
-			db.stagedSystemOpsMu.Lock()
+		// Always check staged/in-flight ops under stagedSystemOpsMu (no lock-free
+		// counter skip) so direct deletions or chunk mutations cannot invalidate
+		// already-accepted references. systemMetaPublishMu stays held through
+		// in-memory SystemRootPageID activation below.
+		db.stagedSystemOpsMu.Lock()
+		if len(db.stagedSystemOps) > 0 || len(db.stagedSystemOpsInFlight) > 0 {
 			combined := make([]SystemKVOp, 0, len(sortedOps)+int(db.stagedSystemOpsCount.Load()+db.stagedSystemOpsInFlightCount.Load())*4)
 			combined = append(combined, sortedOps...)
 			for _, inFlight := range db.stagedSystemOpsInFlight {
@@ -1126,8 +1150,11 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			db.stagedSystemOpsMu.Unlock()
 			if err != nil {
 				unlockWrite()
+				unlockPublish()
 				return 0, false, false, false, nil, err
 			}
+		} else {
+			db.stagedSystemOpsMu.Unlock()
 		}
 
 		systemOpts := systemRootOrderedPublishOptions(db)
@@ -1139,6 +1166,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 		)
 		if err != nil {
 			unlockWrite()
+			unlockPublish()
 			return 0, false, false, false, nil, err
 		}
 
@@ -1151,6 +1179,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 				releaseValueLogRefDelta(vlogRefDelta)
 			}
 			unlockWrite()
+			unlockPublish()
 			if checkGuard {
 				return 0, false, false, true, nil, nil
 			}
@@ -1165,7 +1194,12 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 		if db.privateCOWOwner != nil {
 			finalizeOpts.privateCOWRewrite = newPrivateCOWRewriteFinalization(db.privateCOWOwner, nil)
 		}
-		finalizeOpts.onAccepted = onAccepted
+		finalizeOpts.onAccepted = func() {
+			if onAccepted != nil {
+				onAccepted()
+			}
+			unlockPublish()
+		}
 		forceRefresh := hasPointer || len(touchedValueLogSegments) > 0
 		post, err := db.finalizeCommitReleasingRootSerialization(
 			userRoot, newSystemRoot, retired, sync, metrics, touchedValueLogSegments,
@@ -1175,6 +1209,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			nil,
 		)
 		unlockWrite()
+		unlockPublish()
 		if err != nil {
 			if vlogRefDelta != nil && !post.accepted {
 				releaseValueLogRefDelta(vlogRefDelta)
@@ -1461,6 +1496,23 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 		}
 		return entry.Flags&node.FlagTombstone == 0, nil
 	}
+	validateInlineDictEntry := func(id uint64, encoded []byte) error {
+		if len(encoded) == 0 {
+			return fmt.Errorf("treedb: cannot activate empty inline dict %d", id)
+		}
+		switch encoded[0] {
+		case SystemDictEncodingInline:
+			sum := sha256.Sum256(encoded[1:])
+			if binary.BigEndian.Uint64(sum[:8]) != id {
+				return fmt.Errorf("treedb: dict %d inline sha256 mismatch", id)
+			}
+			return nil
+		case SystemDictEncodingChunked:
+			return nil
+		default:
+			return fmt.Errorf("treedb: dict %d unsupported encoding tag %#x", id, encoded[0])
+		}
+	}
 	validateChunkedDict := func(id uint64, header []byte) error {
 		chunkCount, totalLen, wantSum, err := DecodeSystemDictChunkHeader(header)
 		if err != nil {
@@ -1473,11 +1525,10 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 			return fmt.Errorf("treedb: dict %d chunk header sha256 prefix mismatch", id)
 		}
 		pending := dictChunks[id]
-		var out []byte
-		if len(pending) > 0 {
-			out = make([]byte, 0, totalLen)
-		}
+		h := sha256.New()
+		var gotLen uint64
 		for i := uint32(0); i < chunkCount; i++ {
+			var chunkVal []byte
 			if op, ok := pending[i]; ok {
 				if op.Delete {
 					return fmt.Errorf("treedb: cannot activate dict %d with deleted chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
@@ -1485,44 +1536,39 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 				if op.IsPointer {
 					return fmt.Errorf("treedb: dict %d chunk %d invalid pointer flag", id, i)
 				}
-				if out != nil {
-					if uint64(len(out))+uint64(len(op.Value)) > uint64(totalLen) {
-						return fmt.Errorf("treedb: dict %d chunk length mismatch: got>%d want=%d", id, totalLen, totalLen)
-					}
-					out = append(out, op.Value...)
-				}
-				continue
-			}
-			if tr == nil {
-				return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
-			}
-			chunkEntry, err := tr.GetEntry(SystemDictChunkKey(id, i))
-			if err != nil {
-				if errors.Is(err, tree.ErrKeyNotFound) {
+				chunkVal = op.Value
+			} else {
+				if tr == nil {
 					return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
 				}
-				return err
-			}
-			if chunkEntry.Flags&node.FlagTombstone != 0 {
-				return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
-			}
-			if chunkEntry.Flags&node.FlagPointer != 0 {
-				return fmt.Errorf("treedb: dict %d chunk %d invalid pointer flag", id, i)
-			}
-			if out != nil {
-				if uint64(len(out))+uint64(len(chunkEntry.Value)) > uint64(totalLen) {
-					return fmt.Errorf("treedb: dict %d chunk length mismatch: got>%d want=%d", id, totalLen, totalLen)
+				chunkEntry, err := tr.GetEntry(SystemDictChunkKey(id, i))
+				if err != nil {
+					if errors.Is(err, tree.ErrKeyNotFound) {
+						return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+					}
+					return err
 				}
-				out = append(out, chunkEntry.Value...)
+				if chunkEntry.Flags&node.FlagTombstone != 0 {
+					return fmt.Errorf("treedb: cannot activate dict %d missing chunk %d/%d: %w", id, i, chunkCount, valuelog.ErrMissingDict)
+				}
+				if chunkEntry.Flags&node.FlagPointer != 0 {
+					return fmt.Errorf("treedb: dict %d chunk %d invalid pointer flag", id, i)
+				}
+				chunkVal = chunkEntry.Value
 			}
+			if gotLen+uint64(len(chunkVal)) > uint64(totalLen) {
+				return fmt.Errorf("treedb: dict %d chunk length mismatch: got>%d want=%d", id, totalLen, totalLen)
+			}
+			gotLen += uint64(len(chunkVal))
+			_, _ = h.Write(chunkVal)
 		}
-		if out != nil {
-			if uint32(len(out)) != totalLen {
-				return fmt.Errorf("treedb: dict %d chunk length mismatch: got=%d want=%d", id, len(out), totalLen)
-			}
-			if sha256.Sum256(out) != wantSum {
-				return fmt.Errorf("treedb: dict %d chunk sha256 mismatch", id)
-			}
+		if gotLen != uint64(totalLen) {
+			return fmt.Errorf("treedb: dict %d chunk length mismatch: got=%d want=%d", id, gotLen, totalLen)
+		}
+		var gotSum [sha256.Size]byte
+		h.Sum(gotSum[:0])
+		if gotSum != wantSum {
+			return fmt.Errorf("treedb: dict %d chunk sha256 mismatch", id)
 		}
 		return nil
 	}
@@ -1532,8 +1578,8 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 				return fmt.Errorf("treedb: cannot activate deleted dict %d: %w", id, valuelog.ErrMissingDict)
 			}
 			if !defOp.IsPointer {
-				if len(defOp.Value) == 0 {
-					return fmt.Errorf("treedb: cannot activate empty inline dict %d", id)
+				if err := validateInlineDictEntry(id, defOp.Value); err != nil {
+					return err
 				}
 				if defOp.Value[0] == SystemDictEncodingChunked {
 					if err := validateChunkedDict(id, defOp.Value); err != nil {
@@ -1557,8 +1603,8 @@ func validateSystemOpSetWithTree(tr *tree.Tree, ops []SystemKVOp) error {
 			return fmt.Errorf("treedb: cannot activate missing dict %d: %w", id, valuelog.ErrMissingDict)
 		}
 		if entry.Flags&node.FlagPointer == 0 {
-			if len(entry.Value) == 0 {
-				return fmt.Errorf("treedb: cannot activate empty inline dict %d", id)
+			if err := validateInlineDictEntry(id, entry.Value); err != nil {
+				return err
 			}
 			if entry.Value[0] == SystemDictEncodingChunked {
 				if err := validateChunkedDict(id, entry.Value); err != nil {

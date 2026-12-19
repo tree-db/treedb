@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
@@ -344,6 +345,158 @@ func TestStagedSystemOps_RejectsHashReferenceToDeletedDict(t *testing.T) {
 		binary.BigEndian.PutUint64(cur2, dictID2)
 		if err := d2.StageSystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: cur2}}, nil); err == nil || !strings.Contains(err.Error(), "invalid pointer flag") {
 			t.Fatalf("expected invalid pointer flag activating dict with pointer-backed chunk, got %v", err)
+		}
+	})
+
+	t.Run("concurrent_direct_delete_and_stage_serialized", func(t *testing.T) {
+		d, dictID, hashKey, hashVal := setup(t)
+		defer func() { _ = d.Close() }()
+
+		enteredHook := make(chan struct{})
+		releaseHook := make(chan struct{})
+		d.testBeforeFinalizeCommitHook = func() {
+			close(enteredHook)
+			<-releaseHook
+		}
+
+		delErrCh := make(chan error, 1)
+		go func() {
+			delErrCh <- d.ApplySystemOps([]SystemKVOp{{Key: SystemDictBytesKey(dictID), Delete: true}}, true)
+		}()
+
+		<-enteredHook
+		stageErrCh := make(chan error, 1)
+		go func() {
+			stageErrCh <- d.StageSystemOps([]SystemKVOp{{Key: hashKey, Value: hashVal}}, nil)
+		}()
+
+		// StageSystemOps must remain blocked while ApplySystemOps holds
+		// systemMetaPublishMu across validation and root activation.
+		select {
+		case err := <-stageErrCh:
+			close(releaseHook)
+			t.Fatalf("StageSystemOps bypassed direct-delete serialization barrier (err=%v)", err)
+		case <-time.After(75 * time.Millisecond):
+		}
+
+		close(releaseHook)
+		if err := <-delErrCh; err != nil {
+			t.Fatalf("ApplySystemOps(delete): %v", err)
+		}
+		if err := <-stageErrCh; !errors.Is(err, valuelog.ErrMissingDict) {
+			t.Fatalf("StageSystemOps(hash after direct delete) err=%v, want ErrMissingDict", err)
+		}
+		if got, err := d.GetSystem(hashKey); err != nil || len(got) != 0 {
+			t.Fatalf("orphaned hash persisted after concurrent delete+stage: val=%x err=%v", got, err)
+		}
+		// Ensure writes remain un-wedged.
+		b := d.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Set([]byte("after-race"), []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync after concurrent delete+stage failed: %v", err)
+		}
+	})
+
+	t.Run("staged_corrupt_inline_replacement_and_bad_tag_rejected", func(t *testing.T) {
+		d, dictID, hashKey, hashVal := setup(t)
+		defer func() { _ = d.Close() }()
+
+		corruptPayload := bytes.Repeat([]byte("staged-delete-plus-hash-"), 16)
+		corruptPayload[0] ^= 0xff
+		corruptEncoded := append([]byte{SystemDictEncodingInline}, corruptPayload...)
+		curVal := make([]byte, 8)
+		binary.BigEndian.PutUint64(curVal, dictID)
+
+		// Corrupt inline replacement fails closed on StageSystemOps.
+		if err := d.StageSystemOps([]SystemKVOp{
+			{Key: SystemDictBytesKey(dictID), Value: corruptEncoded},
+			{Key: systemDictCurrentKey, Value: curVal},
+		}, nil); err == nil || !strings.Contains(err.Error(), "inline sha256 mismatch") {
+			t.Fatalf("expected inline sha256 mismatch on StageSystemOps, got %v", err)
+		}
+
+		// Unsupported encoding tag fails closed on StageSystemOps.
+		badTag := append([]byte{0x7f}, corruptPayload...)
+		if err := d.StageSystemOps([]SystemKVOp{
+			{Key: SystemDictBytesKey(dictID), Value: badTag},
+			{Key: hashKey, Value: hashVal},
+		}, nil); err == nil || !strings.Contains(err.Error(), "unsupported encoding tag") {
+			t.Fatalf("expected unsupported encoding tag on StageSystemOps, got %v", err)
+		}
+
+		// Defense-in-depth: bypassing StageSystemOps still fails closed on piggybacked WriteSync.
+		d.stagedSystemOpsMu.Lock()
+		d.stagedSystemOps = append(d.stagedSystemOps, stagedSystemOpBatch{
+			ops: []SystemKVOp{
+				{Key: SystemDictBytesKey(dictID), Value: corruptEncoded},
+				{Key: hashKey, Value: hashVal},
+			},
+		})
+		d.updateStagedSystemOpsCountLocked()
+		d.stagedSystemOpsMu.Unlock()
+
+		b := d.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Set([]byte("piggy"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WriteSync(); err == nil || !strings.Contains(err.Error(), "inline sha256 mismatch") {
+			t.Fatalf("expected inline sha256 mismatch on piggybacked WriteSync, got %v", err)
+		}
+		if got, err := d.GetSystem(hashKey); err != nil || len(got) != 0 {
+			t.Fatalf("hash persisted after corrupt inline replacement: val=%x err=%v", got, err)
+		}
+	})
+
+	t.Run("persisted_corrupt_chunk_rejected_without_pending_chunk_ops", func(t *testing.T) {
+		d, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		dictBytes := bytes.Repeat([]byte("persisted-corrupt-chunk-"), (SystemDictChunkSize/10)+16)
+		sum := sha256.Sum256(dictBytes)
+		dictID := binary.BigEndian.Uint64(sum[:8])
+		chunkCount := uint32((len(dictBytes) + SystemDictChunkSize - 1) / SystemDictChunkSize)
+		ops := make([]SystemKVOp, 0, 1+int(chunkCount))
+		ops = append(ops, SystemKVOp{
+			Key:   SystemDictBytesKey(dictID),
+			Value: EncodeSystemDictChunkHeader(chunkCount, uint32(len(dictBytes)), sum),
+		})
+		for i := uint32(0); i < chunkCount; i++ {
+			start := int(i) * SystemDictChunkSize
+			end := start + SystemDictChunkSize
+			if end > len(dictBytes) {
+				end = len(dictBytes)
+			}
+			chunk := make([]byte, end-start)
+			copy(chunk, dictBytes[start:end])
+			ops = append(ops, SystemKVOp{Key: SystemDictChunkKey(dictID, i), Value: chunk})
+		}
+		if err := d.ApplySystemOps(ops, true); err != nil {
+			t.Fatalf("ApplySystemOps(chunked dict): %v", err)
+		}
+
+		// Corrupt chunk 0 in-place with same length via direct ApplySystemOps.
+		corruptChunk := append([]byte(nil), dictBytes[:SystemDictChunkSize]...)
+		corruptChunk[0] ^= 0xff
+		if err := d.ApplySystemOps([]SystemKVOp{{Key: SystemDictChunkKey(dictID, 0), Value: corruptChunk}}, true); err != nil {
+			t.Fatalf("ApplySystemOps(corrupt chunk 0): %v", err)
+		}
+
+		// Activating with ZERO pending chunk ops must still stream and verify all
+		// persisted chunks and reject the corrupted dict.
+		curVal := make([]byte, 8)
+		binary.BigEndian.PutUint64(curVal, dictID)
+		if err := d.StageSystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: curVal}}, nil); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch activating dict with persisted corrupt chunk, got %v", err)
+		}
+		if got, err := d.GetSystem(systemDictCurrentKey); err != nil || len(got) != 0 {
+			t.Fatalf("corrupted chunked dict became current: val=%x err=%v", got, err)
 		}
 	})
 }

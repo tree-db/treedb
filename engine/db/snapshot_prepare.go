@@ -20,7 +20,10 @@ import (
 type SnapshotPolicy struct {
 	// VerifyOnly forbids rewriting, including on command-WAL stores.
 	VerifyOnly bool
-	// Stage may read the verified files while the exclusive lock is held.
+	// ReadOnlySource requires VerifyOnly and shares an existing LOCK without
+	// creating or modifying it. Use this when copying a borrowed source.
+	ReadOnlySource bool
+	// Stage may read the verified files while the database lock is held.
 	// It must not reopen or modify the DB. Publish only after PrepareSnapshot succeeds.
 	Stage func(context.Context, SnapshotPreparation) error
 }
@@ -74,7 +77,7 @@ func snapshotLayout(dir string) (SnapshotLayout, bool, error) {
 	return result, sparse(ordinary.ValueFiles, ordinary.ValueBytes) || sparse(result.LeafFiles, result.LeafBytes), nil
 }
 
-// PrepareSnapshot verifies an exclusively owned, checkpointed and closed store.
+// PrepareSnapshot verifies a checkpointed, closed store. Rewriting requires sole ownership.
 // It never runs recovery on a dirty input. On failure discard the working copy.
 func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (out SnapshotPreparation, retErr error) {
 	if ctx == nil {
@@ -94,7 +97,14 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if !fi.Mode().IsRegular() {
 		return out, errors.New("snapshot requires regular index.db")
 	}
-	lock, err := lockfile.Acquire(filepath.Join(dir, "LOCK"))
+	acquire := lockfile.Acquire
+	if policy.ReadOnlySource {
+		if !policy.VerifyOnly {
+			return out, errors.New("read-only snapshot source requires VerifyOnly")
+		}
+		acquire = lockfile.AcquireShared
+	}
+	lock, err := acquire(filepath.Join(dir, "LOCK"))
 	if err != nil {
 		return out, err
 	}

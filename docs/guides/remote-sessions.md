@@ -85,7 +85,11 @@ and compares the visible key/value digest. Record `Before`, `After` and
 `SkipReason`. This check targets file count. It does not estimate stale
 bytes or schedule a vacuum.
 
-Use `SnapshotPolicy.Stage` to read the verified files while the exclusive
+To copy a borrowed, closed source set both `ReadOnlySource` and `VerifyOnly`.
+This mode takes a shared lock on an existing `LOCK` file and fails if it is
+missing. Copy during `Stage`, then rebind and prepare the private copy.
+
+Use `SnapshotPolicy.Stage` to read the verified files while the database
 lock is held. Stage into a separate destination. Do not reopen the database
 or change the public manifest from the callback. Promote only after the
 whole call succeeds. On cancellation or error discard the staged output

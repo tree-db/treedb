@@ -183,3 +183,42 @@ func TestPrepareSnapshotCollections(t *testing.T) {
 		t.Fatalf("collection get=%q err=%v", got, err)
 	}
 }
+
+func TestPrepareSnapshotBorrowedSource(t *testing.T) {
+	dir := preparedFixture(t, ProfileNoWALFast, 2)
+	ctx := context.Background()
+	lock := filepath.Join(dir, "LOCK")
+	if err := os.WriteFile(lock, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy := SnapshotPolicy{ReadOnlySource: true}
+	if _, err := PrepareSnapshot(ctx, dir, policy); err == nil {
+		t.Fatal("accepted mutating policy")
+	}
+	policy.VerifyOnly = true
+	staged := false
+	policy.Stage = func(context.Context, SnapshotPreparation) error {
+		staged = true
+		if d, err := Open(OptionsForSemantic(ProfileNoWALFast, dir)); err == nil {
+			d.Close()
+			t.Fatal("writer admitted while copying")
+		}
+		return nil
+	}
+	if s, err := PrepareSnapshot(ctx, dir, policy); err != nil || !s.NeedsRewrite || s.Rewritten || !staged {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if b, err := os.ReadFile(lock); err != nil || string(b) != "original" {
+		t.Fatalf("lock changed %q %v", b, err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	staged = false
+	if _, err := PrepareSnapshot(ctx, dir, policy); !os.IsNotExist(err) || staged {
+		t.Fatalf("missing lock %v", err)
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Fatalf("created lock %v", err)
+	}
+}

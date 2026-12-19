@@ -306,6 +306,23 @@ func TestApplyValueLogDictProfileForClass_SameHashDowngradesToK1(t *testing.T) {
 	if !ok || inc == nil || inc.K != 1 {
 		t.Fatalf("incumbent=%+v want K=1", inc)
 	}
+	// Write-time selection must preserve the authoritative K=1 downgrade even for tiny values.
+	if got := db.chooseValueLogDictWriteK(1, 128, 128*256); got != 1 {
+		t.Fatalf("chooseValueLogDictWriteK after K=1 downgrade=%d want 1", got)
+	}
+	// Fresh reopen restoring persisted K=1 must also keep K=1.
+	reopened := &DB{
+		dictStore:                store,
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+		valueLogBlockTargetBytes: 16384,
+		valueLogDictMaxK:         128,
+	}
+	if restored := reopened.valueLogDictK(dictID); restored != 1 {
+		t.Fatalf("reopened valueLogDictK=%d want 1", restored)
+	} else if got := reopened.chooseValueLogDictWriteK(restored, 128, 128*256); got != 1 {
+		t.Fatalf("reopened chooseValueLogDictWriteK(1)=%d want 1", got)
+	}
 }
 
 func TestChooseValueLogDictWriteK_ReopenPreservesPersistedBoundedK(t *testing.T) {
@@ -329,5 +346,77 @@ func TestChooseValueLogDictWriteK_ReopenPreservesPersistedBoundedK(t *testing.T)
 	writeK := reopened.chooseValueLogDictWriteK(restoredK, 100, 12800) // avg=128
 	if writeK > 16 {
 		t.Fatalf("after reopen, tiny-value boost raised K=%d above 16x point-read cap (restoredK=%d)", writeK, restoredK)
+	}
+}
+
+func TestDictMixedSizeFrameBoundaries(t *testing.T) {
+	const dictID = uint64(42)
+	store := &geometryRecordingDictStore{dictID: dictID, currentID: dictID, k: 8}
+	db := &DB{
+		dictStore:                store,
+		valueLogCompressionMode:  uint8(vlogCompressionDict),
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockTargetBytes: 16 << 10,
+		valueLogDictMaxK:         128,
+	}
+	baseK := db.valueLogDictK(dictID)
+	l := &lane{}
+	rawLimit := db.valueLogBlockRawLimit(l, vlogWriteDict, valuelog.BlockCodecZSTD, false)
+	if rawLimit != valuelog.DefaultPointReadMaxDecodedBytes {
+		t.Fatalf("dict rawLimit=%d want %d", rawLimit, valuelog.DefaultPointReadMaxDecodedBytes)
+	}
+
+	recs := make([]valuelog.Record, 0, 129)
+	recs = append(recs, valuelog.Record{RID: 1, Value: make([]byte, 20<<10)})
+	recs = append(recs, valuelog.Record{RID: 2, Value: make([]byte, 20<<10)})
+	for i := 0; i < 126; i++ {
+		recs = append(recs, valuelog.Record{RID: uint64(i + 3), Value: make([]byte, 512)})
+	}
+	recs = append(recs, valuelog.Record{RID: 129, Value: make([]byte, 40<<10)})
+
+	totalRaw := 0
+	for _, r := range recs {
+		totalRaw += len(r.Value)
+	}
+	k := db.chooseValueLogDictWriteK(baseK, len(recs), totalRaw)
+
+	var frames [][2]int
+	for start := 0; start < len(recs); {
+		end := nextValueLogFrameEnd(recs, start, k, rawLimit)
+		if end <= start {
+			t.Fatalf("nextValueLogFrameEnd did not advance at %d", start)
+		}
+		frameRaw := 0
+		for i := start; i < end; i++ {
+			frameRaw += len(recs[i].Value)
+		}
+		if end-start > 1 && frameRaw > rawLimit {
+			t.Fatalf("dict mixed frame [%d,%d) raw=%d exceeds point-read cap %d", start, end, frameRaw, rawLimit)
+		}
+		frames = append(frames, [2]int{start, end})
+		start = end
+	}
+	if frames[0] != [2]int{0, 1} || frames[1][0] != 1 {
+		t.Fatalf("expected adjacent 20KiB dict records split across frames, got first frames=%v", frames[:min(3, len(frames))])
+	}
+	if last := frames[len(frames)-1]; last != [2]int{len(recs) - 1, len(recs)} {
+		t.Fatalf("expected trailing 40KiB dict singleton escape, got last frame=%v", last)
+	}
+}
+
+func TestBalancedBlockWriteK_SmallRecordPointReadCap(t *testing.T) {
+	db := &DB{
+		valueLogCompressionMode:  uint8(vlogCompressionBlock),
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockTargetBytes: 16 << 10,
+	}
+	l := &lane{}
+	for i := 0; i < 8; i++ {
+		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecSnappy, 256, 256, 64, false, 1000)
+	}
+	// 128 x 256 B at 0.25 ratio previously yielded K=128 (128x read amp) under balanced.
+	got := db.chooseValueLogBlockWriteK(l, 128, 128*256, valuelog.BlockCodecSnappy)
+	if got < 1 || got > 16 {
+		t.Fatalf("balanced small-record K=%d exceeds 16x point-read cap", got)
 	}
 }

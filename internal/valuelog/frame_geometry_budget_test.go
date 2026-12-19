@@ -369,9 +369,14 @@ func TestEstimateFrameScratchBytes_SimultaneousBuffers(t *testing.T) {
 	if dec.K >= 32 || dec.EstimatedScratch > int(need32-1) {
 		t.Fatalf("Snappy MaxScratchBytes=%d picked K=%d estScratch=%d (>%d)", need32-1, dec.K, dec.EstimatedScratch, need32-1)
 	}
-	wantByteSplit4 := raw + raw + (raw + raw/8 + 128) + meta
+	wantByteSplit4 := raw + raw + (raw/4 + 128) + (raw + raw/8 + 128) + meta
 	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, raw, k); got != wantByteSplit4 {
-		t.Fatalf("ZSTDByteSplit4 scratch=%d want %d (must include simultaneous split-plane buffer)", got, wantByteSplit4)
+		t.Fatalf("ZSTDByteSplit4 scratch=%d want %d (must include split-plane + per-plane scratch)", got, wantByteSplit4)
+	}
+	// Exact regression from PRRT_kwDOWSOVKs7Gk9f7: 32 KiB ByteSplit4 frame needs
+	// raw + raw + (raw/4+128) + (raw+raw/8+128) + meta = 111,252 B > 105,000 B.
+	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, 32<<10, 32); got <= 105000 {
+		t.Fatalf("32KiB ByteSplit4 scratch=%d, want > 105000", got)
 	}
 	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, math.MaxInt64-16, k); got != math.MaxInt64 {
 		t.Fatalf("overflow saturation scratch=%d want %d", got, math.MaxInt64)

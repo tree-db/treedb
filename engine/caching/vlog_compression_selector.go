@@ -2779,7 +2779,8 @@ func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFram
 // CompressionGoalReadLatency explicitly bounds raw frame size across all lanes
 // (including retained streams) to cap point-read decode latency.
 func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
-	if db == nil || writeMode != vlogWriteBlock {
+	isDict := isVlogWriteDictMode(writeMode)
+	if db == nil || (writeMode != vlogWriteBlock && !isDict) {
 		return 0
 	}
 	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
@@ -2788,6 +2789,12 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
 	if retained || db.valueLogTemplateEnabled ||
 		(policy != vlogAutoBalanced && policy != vlogAutoThroughput) || db.isLeafLogAppendLane(l) {
+		return 0
+	}
+	if isDict {
+		if policy == vlogAutoThroughput || db.valueLogDictPointReadCapActive() {
+			return valuelog.DefaultPointReadMaxDecodedBytes
+		}
 		return 0
 	}
 	mode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
@@ -2901,7 +2908,16 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		targetCompressedBytes = goalTargetBytes
 	}
 	var k int
-	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
+	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
+	balRawLimit := 0
+	if policy == vlogAutoBalanced &&
+		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
+		avgPayloadBytes < largePayloadBlockTargetMinPayloadBytes {
+		if limit := db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false); limit > 0 && targetCompressedBytes <= limit {
+			balRawLimit = limit
+		}
+	}
+	if policy == vlogAutoThroughput || balRawLimit > 0 {
 		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 			Records:               records,
 			RawPayloadBytes:       rawPayloadBytes,
@@ -2909,6 +2925,7 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			ObservedRatio:         ratio,
 			Codec:                 codec,
 			PointReadTrace:        true,
+			MaxDecodedBytes:       balRawLimit,
 			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
 		}).K
 	} else {

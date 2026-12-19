@@ -166,7 +166,9 @@ func estimateFrameScratchBytes(codec BlockCodec, rawBytes int64, k int) int64 {
 	}
 	var transformBytes int64
 	if codec == BlockCodecZSTDByteSplit4 {
-		transformBytes = rawBytes
+		// encodeByteSplit4PayloadWithScratch retains both the full split-plane
+		// buffer and per-plane compression scratch (~raw/4 + 128) simultaneously.
+		transformBytes = satAddInt64(rawBytes, satAddInt64(rawBytes/4, 128))
 	}
 	total := satAddInt64(rawBytes, transformBytes)
 	total = satAddInt64(total, compBound)

@@ -1726,10 +1726,30 @@ func (db *DB) clampValueLogDictK(k int) int {
 	return k
 }
 
+func (db *DB) valueLogDictPointReadCapActive() bool {
+	if db == nil || normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+		return false
+	}
+	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput ||
+		db.valueLogDictCurrentK.Load() > 0 {
+		return true
+	}
+	db.valueLogDictKMu.RLock()
+	hasCached := len(db.valueLogDictKCache) > 0
+	db.valueLogDictKMu.RUnlock()
+	return hasCached
+}
+
 func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int {
 	k := db.clampValueLogDictK(baseK)
 	if records <= 1 || rawPayloadBytes <= 0 {
 		return k
+	}
+	pointReadCap := db != nil && db.valueLogDictPointReadCapActive()
+	// Preserve an authoritative K=1 downgrade (persisted or published on this DB)
+	// so tiny-value boosts cannot raise it back to 4/32/96/128.
+	if k == 1 && pointReadCap {
+		return 1
 	}
 	avg := rawPayloadBytes / records
 	tinyTarget := 96
@@ -1751,27 +1771,18 @@ func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int 
 	// Enforce the point-read frame geometry cap after write-time tiny-value
 	// adjustments based on durable policy or restored/published dictionary K
 	// state (never relying solely on process-local autotune profile memory).
-	if db != nil && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize {
-		enforcePointRead := normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput ||
-			db.valueLogDictCurrentK.Load() > 0
-		if !enforcePointRead && baseK > 0 {
-			db.valueLogDictKMu.RLock()
-			enforcePointRead = len(db.valueLogDictKCache) > 0
-			db.valueLogDictKMu.RUnlock()
-		}
-		if enforcePointRead {
-			geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-				Records:               records,
-				RawPayloadBytes:       rawPayloadBytes,
-				TargetCompressedBytes: db.valueLogBlockTargetBytes,
-				ObservedRatio:         0.50,
-				Codec:                 db.valueLogBlockCodec,
-				PointReadTrace:        true,
-				MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
-			})
-			if geom.K > 0 && geom.K < k {
-				k = geom.K
-			}
+	if pointReadCap {
+		geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+			Records:               records,
+			RawPayloadBytes:       rawPayloadBytes,
+			TargetCompressedBytes: db.valueLogBlockTargetBytes,
+			ObservedRatio:         0.50,
+			Codec:                 db.valueLogBlockCodec,
+			PointReadTrace:        true,
+			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+		})
+		if geom.K > 0 && geom.K < k {
+			k = geom.K
 		}
 	}
 	return db.clampValueLogDictK(k)

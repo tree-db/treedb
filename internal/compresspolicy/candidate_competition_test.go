@@ -1156,9 +1156,30 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 		if fallbackRes.Winner.IsDict || fallbackRes.Winner.Codec != valuelog.BlockCodecMinLZ {
 			t.Fatalf("expected fallback to MinLZ when no dict is available under ModeDict, got %+v", fallbackRes)
 		}
+		// Under ModeDict with eligible dicts, an excluded ultra-fast raw
+		// observation must not skew throughput normalization or flip the dict winner.
+		withoutRaw, err := CompeteCandidates(dictIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 4000, EncodeNs: 1000, DictAvailable: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3000, EncodeNs: 10000, DictAvailable: true, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		withFastRaw, err := CompeteCandidates(dictIntent, StreamValueVLog, ObjectiveThroughputHot, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, EncodeNs: 10, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 4000, EncodeNs: 1000, DictAvailable: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3000, EncodeNs: 10000, DictAvailable: true, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withoutRaw.Winner != withFastRaw.Winner || !withFastRaw.Winner.IsDict || withFastRaw.Winner.Codec != valuelog.BlockCodecLZ4 || math.Abs(withoutRaw.Score-withFastRaw.Score) > 1e-12 {
+			t.Fatalf("expected ultra-fast excluded raw obs not to flip ModeDict winner or score (without=%+v with=%+v)", withoutRaw, withFastRaw)
+		}
 
 		// 2) Value-log single-frame observations exceeding limits.MaxRecordSize
-		//    (65 MiB) are rejected, while multi-frame aggregates stay allowed.
+		//    (65 MiB) are rejected (including when FrameK == 0), while
+		//    multi-frame aggregates stay allowed.
 		const sixtyFiveMiB = 65 * 1024 * 1024
 		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact, Durability: DurabilityStrictFsync}
 		for _, stream := range []StreamClass{StreamValueVLog, StreamLeafVLog} {
@@ -1172,6 +1193,16 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			}, lim)
 			if singleReason != CandidateExcludeIncomparable {
 				t.Fatalf("stream=%s: expected 65 MiB single-frame obs rejected as incomparable, got %s", stream, singleReason)
+			}
+			singleNoFrameKReason := validateCandidateObservationIntrinsic(coldIntent, stream, ObjectiveNetBytesCold, CandidateObservation{
+				ID:                 CandidateID{Codec: valuelog.BlockCodecZSTD},
+				RawBytes:           sixtyFiveMiB,
+				StoredPayloadBytes: 1024,
+				SampleCount:        1,
+				FrameK:             0,
+			}, lim)
+			if singleNoFrameKReason != CandidateExcludeIncomparable {
+				t.Fatalf("stream=%s: expected 65 MiB single-sample obs with FrameK=0 rejected as incomparable, got %s", stream, singleNoFrameKReason)
 			}
 			singleNetReason := validateCandidateObservationIntrinsic(coldIntent, stream, ObjectiveNetBytesCold, CandidateObservation{
 				ID:                 CandidateID{Codec: valuelog.BlockCodecZSTD},

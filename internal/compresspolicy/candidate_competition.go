@@ -735,7 +735,7 @@ func validateCandidateObservationIntrinsic(
 	if obs.FrameK < 0 || ((stream == StreamValueVLog || stream == StreamLeafVLog) && obs.FrameK > valuelog.MaxFrameK) {
 		return CandidateExcludeIncomparable
 	}
-	if (stream == StreamValueVLog || stream == StreamLeafVLog) && limits.MaxRecordSize > 0 && obs.SampleCount == 1 && obs.FrameK > 0 {
+	if (stream == StreamValueVLog || stream == StreamLeafVLog) && limits.MaxRecordSize > 0 && obs.SampleCount == 1 {
 		if obs.RawBytes > limits.MaxRecordSize || obs.NetStoredBytes() > limits.MaxRecordSize {
 			return CandidateExcludeIncomparable
 		}
@@ -981,6 +981,7 @@ func CompeteCandidates(
 		incumbentNet    int64
 		incumbentRatio  = 1.0
 		fastestTP       float64
+		fastestDictTP   float64
 		maxCompSamples  uint64
 		compEligible    int
 		bestCompRatio   = math.Inf(1)
@@ -1024,11 +1025,17 @@ func CompeteCandidates(
 			if tp > fastestTP {
 				fastestTP = tp
 			}
+			if preferDictMode && obs.ID.IsDict && tp > fastestDictTP {
+				fastestDictTP = tp
+			}
 		}
 	}
 	preferDictOnly := preferDictMode && hasEligibleDict
-	if preferDictOnly && incumbentIdx >= 0 && !cands[incumbentIdx].ID.IsDict {
-		incumbentIdx = -1
+	if preferDictOnly {
+		fastestTP = fastestDictTP
+		if incumbentIdx >= 0 && !cands[incumbentIdx].ID.IsDict {
+			incumbentIdx = -1
+		}
 	}
 
 	// No valid probes at all: fall back safely to raw with explicit reason.

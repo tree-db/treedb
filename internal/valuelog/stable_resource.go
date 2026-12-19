@@ -2354,6 +2354,14 @@ func openStableValueLogFile(parent *os.File, path string) (*os.File, error) {
 	return rootpublication.OpenStableChildFile(parent, filepath.Base(path), os.O_RDWR|os.O_APPEND|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
+func createExactAppendSegment(parent *os.File, path string) (*os.File, error) {
+	f, err := openStableValueLogFile(parent, path)
+	if err != nil {
+		return nil, err
+	}
+	return f, durabilitycut.EmitNamespace(durabilitycut.NamespaceCreate, segmentNamespaceResource(path), filepath.Dir(path), "", path)
+}
+
 func pendingValueLogFailure(parent, file *os.File, path string, err error) error {
 	return errors.Join(err, rootpublication.ValidateStableChildLink(parent, file, filepath.Base(path)))
 }

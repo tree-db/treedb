@@ -119,6 +119,7 @@ type Writer struct {
 	creationProofCustody    *rootpublication.OriginalCleanupCustody
 	creationUnsupported     bool
 	creationUncertified     bool
+	exactAppendCreation     bool
 	pendingStableSuccessor  *pendingValueLogSuccessor
 	stableResourcePins      *rootpublication.IdentityPinRegistry
 	stableResourceIdentity  rootpublication.StableIdentity
@@ -885,6 +886,19 @@ func NewWriterWithStableResourcePinRegistry(path string, fileID uint32, registry
 	return newFileWriter(path, fileID, true, func(file *os.File) error { return file.Sync() }, registry)
 }
 
+// NewWriterWithExactAppendCreation creates a new append-only segment relative
+// to its retained parent and certifies that child's creation. Ordinary
+// rotations preserve this contract even on create-only platforms.
+func NewWriterWithExactAppendCreation(path string, fileID uint32, registry *rootpublication.IdentityPinRegistry) (*Writer, error) {
+	if registry == nil {
+		return nil, errors.New("valuelog: nil stable resource pin registry")
+	}
+	if !rootpublication.StableNamespaceCreationSupported() {
+		return nil, rootpublication.ErrNamespacePersistenceUnsupported
+	}
+	return newFileWriterWithPreopenedAndDirSync(path, nil, fileID, true, func(f *os.File) error { return f.Sync() }, nil, registry, true)
+}
+
 // NewWriterWithStableResourcePinRegistryDeferredDirSync creates a writer like
 // NewWriterWithStableResourcePinRegistry, except on platforms with stable
 // relative namespace support it defers syncing the parent directory on new
@@ -916,7 +930,7 @@ func NewWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owne
 // customSyncDirFn is non-nil it invokes customSyncDirFn(filepath.Dir(path))
 // strictly after creating the segment file and before returning the writer.
 func NewWriterWithMetadataAndDirSync(path string, fileID uint32, owner *retainedalloc.Owner, customSyncDirFn func(dir string) error) (*Writer, error) {
-	return newFileWriterWithPreopenedAndDirSync(path, nil, fileID, true, func(f *os.File) error { return f.Sync() }, customSyncDirFn, nil, owner)
+	return newFileWriterWithPreopenedAndDirSync(path, nil, fileID, true, func(f *os.File) error { return f.Sync() }, customSyncDirFn, nil, false, owner)
 }
 func NewStagingWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owner) (*Writer, error) {
 	return newFileWriter(path, fileID, false, syncStagingFileData, nil, owner)
@@ -938,10 +952,10 @@ func newFileWriter(path string, fileID uint32, syncDirectory bool, syncFn func(*
 }
 
 func newFileWriterWithPreopened(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
-	return newFileWriterWithPreopenedAndDirSync(path, preopened, fileID, syncDirectory, syncFn, nil, registry, explicitOwner...)
+	return newFileWriterWithPreopenedAndDirSync(path, preopened, fileID, syncDirectory, syncFn, nil, registry, false, explicitOwner...)
 }
 
-func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, customSyncDirFn func(dir string) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
+func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, customSyncDirFn func(dir string) error, registry *rootpublication.IdentityPinRegistry, exactAppendCreation bool, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
 	var owner *retainedalloc.Owner
 	if registry != nil {
 		owner = registry.MetadataOwner()
@@ -967,7 +981,7 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 			return nil, err
 		}
 	}
-	w := &Writer{metadata: owner, metadataCharge: charge, fileMetadataCharge: fileCharge, parentMetadataCharge: parentCharge, syncFn: syncFn, dirSyncFn: customSyncDirFn}
+	w := &Writer{metadata: owner, metadataCharge: charge, fileMetadataCharge: fileCharge, parentMetadataCharge: parentCharge, syncFn: syncFn, dirSyncFn: customSyncDirFn, exactAppendCreation: exactAppendCreation}
 	w.cleanupFailure.writer = w
 	defer func() {
 		if resultErr != nil {
@@ -981,7 +995,13 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 		f       *os.File
 		created bool
 	)
-	if preopened != nil {
+	if exactAppendCreation {
+		w.stableParent, err = rootpublication.OpenStableParent(filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
+		f, err = createExactAppendSegment(w.stableParent, path)
+	} else if preopened != nil {
 		f = preopened
 		created = false
 	} else {
@@ -991,7 +1011,9 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 	if err != nil {
 		return nil, err
 	}
-	w.stableParent, w.stableParentErr = captureStableValueLogParent(path, f)
+	if !exactAppendCreation {
+		w.stableParent, w.stableParentErr = captureStableValueLogParent(path, f)
+	}
 	if w.stableParentErr != nil && w.stableParent != nil {
 		w.parentCloseAttempted = true
 		if closeErr := w.stableParent.Close(); closeErr != nil {
@@ -1005,12 +1027,14 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 	if err = w.observeStableResourceFile(f, registry); err != nil {
 		return nil, err
 	}
-	proof, unsupported, uncertified, err := w.prepareStableCreationProof(w.stableParent, f, path, created, syncDirectory, registry != nil)
-	w.creationProof = proof
+	if exactAppendCreation {
+		w.creationProof, err = w.newStableCreationProof(w.stableParent, f, path, w.metadata)
+	} else {
+		w.creationProof, w.creationUnsupported, w.creationUncertified, err = w.prepareStableCreationProof(w.stableParent, f, path, created, syncDirectory, registry != nil)
+	}
 	if err != nil {
 		return nil, err
 	}
-	w.creationUnsupported, w.creationUncertified = unsupported, uncertified
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -1402,12 +1426,27 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 		}
 		return cause
 	}
-	f, created, err := openLogFile(path)
+	var f *os.File
+	var created bool
+	if w.exactAppendCreation {
+		dir := filepath.Dir(path)
+		if dir != w.stableParent.Name() {
+			return rollback(fmt.Errorf("%w: exact append rotation changed parent directory", rootpublication.ErrResourceConflict))
+		}
+		pending.parent, err = stableio.DuplicateFile(w.stableParent, dir)
+		if err == nil {
+			f, err = createExactAppendSegment(pending.parent, path)
+		}
+	} else {
+		f, created, err = openLogFile(path)
+	}
 	pending.file = f
 	if err != nil {
 		return rollback(err)
 	}
-	pending.parent, w.stableParentErr = captureStableValueLogParent(path, f)
+	if !w.exactAppendCreation {
+		pending.parent, w.stableParentErr = captureStableValueLogParent(path, f)
+	}
 	if w.stableParentErr != nil && pending.parent != nil {
 		pending.parentCloseAttempted = true
 		if closeErr := pending.parent.Close(); closeErr != nil {
@@ -1424,8 +1463,12 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 		return rollback(err)
 	}
 	pending.stableObserved = w.stableResourcePins != nil
-	proof, unsupported, uncertified, err := w.prepareStableCreationProof(pending.parent, f, path, created, syncCurrent, w.stableResourcePins != nil)
-	pending.creationProof = proof
+	var unsupported, uncertified bool
+	if w.exactAppendCreation {
+		pending.creationProof, err = w.newStableCreationProof(pending.parent, f, path, w.metadata)
+	} else {
+		pending.creationProof, unsupported, uncertified, err = w.prepareStableCreationProof(pending.parent, f, path, created, syncCurrent, w.stableResourcePins != nil)
+	}
 	if err != nil {
 		return rollback(err)
 	}

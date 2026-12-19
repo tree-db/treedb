@@ -13,7 +13,7 @@ jobs:
       matrix:
         shard: [0, 1, 2]
     env:
-      EXACT_HEAD: 0ab3c6fd864acb1b2ed20e1069ec95a117322d62
+      EXACT_HEAD: aa88c0be079f2af6a8e138185aef9228e75f8ad3
       CGO_ENABLED: '0'
       GOWORK: 'off'
     defaults:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0ab3c6fd864acb1b2ed20e1069ec95a117322d62
+          ref: aa88c0be079f2af6a8e138185aef9228e75f8ad3
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 36
     env:
       BASELINE: 357c3bc9a2357c85bdb9b0609ceed09fd10862af
-      SCOPED: 0ab3c6fd864acb1b2ed20e1069ec95a117322d62
+      SCOPED: aa88c0be079f2af6a8e138185aef9228e75f8ad3
       CGO_ENABLED: '0'
       GOWORK: 'off'
       GOMAXPROCS: '4'
@@ -74,7 +74,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 0ab3c6fd864acb1b2ed20e1069ec95a117322d62
+          ref: aa88c0be079f2af6a8e138185aef9228e75f8ad3
           path: scoped
           persist-credentials: false
       - uses: actions/setup-go@v5

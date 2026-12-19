@@ -414,3 +414,91 @@ func TestBgStorageMaintain_Sub1MiBZeroDeadLeafGenerationsConvergeToNoOp(t *testi
 		}
 	}
 }
+
+func TestBgStorageMaintain_LeafBackoffAfterNewCommitsSettle(t *testing.T) {
+	for _, outcome := range []string{"progress", "stalled", "error", "no-leaf-debt"} {
+		t.Run(outcome, func(t *testing.T) {
+			db, err := openBackendWithCachedServices(Options{
+				Dir:                                 t.TempDir(),
+				BackgroundIndexVacuumInterval:       -1,
+				BackgroundStorageCompactionInterval: time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			w := &db.bgStorageMaintain
+			now := time.Unix(1_700_000_000, 0)
+			var plans int
+			usage := []CompactStorageUsage{{Name: "value_vlog", Bytes: 5 << 20}, {Name: "leaf_vlog", Bytes: 4 << 20}}
+			debt := CompactStorageDebt{ValueLogGCSegments: 16, ValueLogGCBytes: 3 << 20}
+			if outcome != "no-leaf-debt" {
+				debt.LeafPackGenerations, debt.LeafGCGenerations = 7, 21
+			}
+			w.stateMu.Lock()
+			w.nowFn = func() time.Time { return now }
+			w.planCoreFn = func(context.Context, *DB, CompactStorageOptions) (CompactStorageStats, error) {
+				plans++
+				return CompactStorageStats{Before: usage, RemainingDebt: debt}, nil
+			}
+			w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+				if opts.Mode != CompactStorageFull {
+					t.Fatalf("mode %v, want full", opts.Mode)
+				}
+				if outcome == "error" {
+					return CompactStorageStats{}, fmt.Errorf("storage failure")
+				}
+				if plans == 1 {
+					// This publication belongs to the pass, so it must not
+					// count as a later commit that can trigger a retry.
+					if err := db.backend.Set([]byte("during-pass"), []byte("value")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if plans == 2 && outcome == "progress" {
+					return CompactStorageStats{After: usage, LeafGenerationGC: treedbdb.LeafGenerationGCStats{FilesDeleted: 21}}, nil
+				}
+				return CompactStorageStats{After: usage, RemainingDebt: debt}, nil
+			}
+			w.stateMu.Unlock()
+
+			run := func(after time.Duration, wantPlans int, wantStreak uint64) {
+				t.Helper()
+				now = now.Add(after)
+				_, err := w.runOnceMode(context.Background(), db, true)
+				if (err != nil) != (after == 0 && outcome == "error") {
+					t.Fatalf("unexpected run result: %v", err)
+				}
+				if plans != wantPlans || w.noProgressStreakAtomic.Load() != wantStreak || (w.backoffUntilUnix.Load() != 0) != (wantStreak != 0) {
+					t.Fatalf("plans=%d streak=%d deadline=%d, want plans=%d streak=%d", plans, w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load(), wantPlans, wantStreak)
+				}
+			}
+			write := func(v byte) {
+				t.Helper()
+				if err := db.backend.Set([]byte("key"), []byte{v}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(0, 1, 1)
+			run(time.Second, 1, 1)
+			run(time.Minute, 1, 1) // unchanged database
+			write(1)
+			run(time.Second, 1, 1)
+			write(2)
+			run(defaultBgCompactWriteQuietWindow, 1, 1) // another commit restarts the quiet period
+			run(defaultBgCompactWriteQuietWindow-time.Millisecond, 1, 1)
+			switch outcome {
+			case "progress":
+				run(time.Millisecond, 2, 0)
+			case "stalled":
+				run(time.Millisecond, 2, 2)
+				write(3)
+				run(time.Second, 2, 2)
+				run(time.Minute, 2, 2)
+			default:
+				run(time.Minute, 1, 1)
+			}
+		})
+	}
+}

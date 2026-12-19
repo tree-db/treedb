@@ -5583,6 +5583,17 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 		}
 	}
 
+	readValueBatch := d.valueLogManager.ReadUnsafeAppendBatch
+	if d.valueLogManager.PreparedReadProfile().HasTemplateLookup {
+		// Template expansion can exceed the source frame's raw size. Keep
+		// decoding one value at a time when that expansion is possible.
+		readValueBatch = nil
+	} else {
+		// Each offline iterator maps all subrecords of a rewritten frame
+		// together. Avoid retaining decoded frames and per-segment cache
+		// metadata in this private source.
+		d.valueLogManager.SetGroupedFrameCacheEntries(0)
+	}
 	buildTreeFromIterator := func(iter iteratorWithEntry, useLeafLog bool, rawOnly bool) (uint64, error) {
 		if rawOnly && writer != nil && (writer.leafDictID != 0 || len(writer.leafDict) > 0) {
 			savedID, savedDict := writer.leafDictID, writer.leafDict
@@ -5597,6 +5608,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			vlogs:               state.ValueLogSet,
 			writer:              writer,
 			readValue:           d.valueLogManager.Read,
+			readValueBatch:      readValueBatch,
 			dictLookup:          opts.ValueLog.DictLookup,
 			preferredDictGlobal: preferredDictGlobal,
 			rawOnly:             rawOnly,
@@ -8045,18 +8057,20 @@ type rewriteDictAdmissionKey struct {
 }
 
 type rewriteIterator struct {
-	inner      iteratorWithEntry
-	ptrMap     map[recordKey]recordLoc
-	vlogs      *valuelog.Set
-	writer     *rewriteWriter
-	readValue  func(page.ValuePtr) ([]byte, error)
-	dictLookup valuelog.DictLookup
-	err        error
-	cached     bool
-	val        []byte
-	ptr        page.ValuePtr
-	revision   page.EntryRevision
-	flags      byte
+	inner          iteratorWithEntry
+	ptrMap         map[recordKey]recordLoc
+	vlogs          *valuelog.Set
+	writer         *rewriteWriter
+	readValue      func(page.ValuePtr) ([]byte, error)
+	readValueBatch func([]page.ValuePtr, [][]byte) ([][]byte, error)
+	dictLookup     valuelog.DictLookup
+	err            error
+	cached         bool
+	val            []byte
+	ptr            page.ValuePtr
+	revision       page.EntryRevision
+	flags          byte
+	policyFrame    *rewritePolicyFrameScratch
 
 	preferredDictByFile map[uint32]uint64
 	preferredDictGlobal uint64
@@ -8069,6 +8083,12 @@ type rewriteIterator struct {
 	baseBlockCodec      valuelog.BlockCodec
 	segmentPromotions   map[uint32]segmentPromotionCacheEntry
 	dictAdmissionCache  map[rewriteDictAdmissionKey]bool
+}
+
+type rewritePolicyFrameScratch struct {
+	ptrs   [valuelog.MaxFrameK]page.ValuePtr
+	values [valuelog.MaxFrameK][]byte
+	arena  []byte
 }
 
 type iteratorWithEntry interface {
@@ -8214,7 +8234,7 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 		// K/rawCap bounds) before opportunistic dict reuse so disabled-dict or
 		// GoalOff policies never retain compressed/dict frames.
 		if it.frameViolatesHardTargetPolicy(frameHeader, offsets) {
-			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, frameHeader, rids, offsets)
+			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err
@@ -8232,7 +8252,7 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 			return page.ValuePtr{}, err
 		}
 		if !ok {
-			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, frameHeader, rids, offsets)
+			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err
@@ -8486,7 +8506,7 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	return !isCompressed || valuelog.BlockCodec(frameHeader.Reserved) != targetCodec
 }
 
-func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
+func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, recordLen int, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32) (page.ValuePtr, bool, error) {
 	if it == nil || it.writer == nil || it.readValue == nil {
 		return page.ValuePtr{}, false, nil
 	}
@@ -8501,18 +8521,46 @@ func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, frame
 	if err != nil {
 		return page.ValuePtr{}, false, err
 	}
-	for i := 0; i < k; i++ {
-		src := ptr
-		if k > 1 {
-			src = page.ValuePtr{
-				Offset: ptr.Offset,
-				FileID: ptr.FileID,
-				Length: page.ValuePtrMarkGrouped(0, uint8(i)),
-			}
+	var values [][]byte
+	if k > 1 && it.readValueBatch != nil && len(offsets) == k+1 && offsets[k] <= rewriteBlockBatchMaxRawBytes {
+		if it.policyFrame == nil {
+			it.policyFrame = &rewritePolicyFrameScratch{}
 		}
-		value, err := it.readValue(src)
+		scratch := it.policyFrame
+		if rawLen := int(offsets[k]); cap(scratch.arena) < rawLen {
+			scratch.arena = make([]byte, rawLen, max(rawLen, min(2*cap(scratch.arena), rewriteBlockBatchMaxRawBytes)))
+		}
+		arena := scratch.arena[:offsets[k]]
+		if recordLen > int(page.ValuePtrGroupedMaxRecordLen) {
+			recordLen = 0
+		}
+		ptrs, dst := scratch.ptrs[:k], scratch.values[:k]
+		defer clear(dst)
+		for i := range ptrs {
+			ptrs[i] = page.ValuePtr{FileID: ptr.FileID, Offset: ptr.Offset, Length: page.ValuePtrMarkGrouped(uint32(recordLen), uint8(i))}
+			dst[i] = arena[offsets[i]:offsets[i]:offsets[i+1]]
+		}
+		// The batch reader validates and decodes the physical record once,
+		// copying its values into the caller-owned scratch. The writer copies
+		// any values it queues before the next source frame reuses the arena.
+		values, err = it.readValueBatch(ptrs, dst)
 		if err != nil {
 			return page.ValuePtr{}, false, err
+		}
+	}
+	for i := 0; i < k; i++ {
+		var value []byte
+		if values != nil {
+			value = values[i]
+		} else {
+			src := ptr
+			if k > 1 {
+				src.Length = page.ValuePtrMarkGrouped(0, uint8(i))
+			}
+			value, err = it.readValue(src)
+			if err != nil {
+				return page.ValuePtr{}, false, err
+			}
 		}
 		var dst page.ValuePtr
 		if !emitRaw && it.writer.blockCompression {

@@ -200,7 +200,11 @@ func cowCheckpointRecoveryFrameOffsets(t *testing.T, path string, target uint64)
 			t.Error(err)
 		}
 	}()
-	var start int64
+	// The reader has already consumed the stream store-ID preamble.
+	start, err := r.Offset()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for {
 		env, err := r.ReadCommandFrameV2()
 		if errors.Is(err, io.EOF) {

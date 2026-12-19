@@ -1179,6 +1179,62 @@ func TestStableResourceDependencyObservationMapsStagedOuterLeafManifestPath(t *t
 	}
 }
 
+func TestStableResourceDependencyObservationMapsPromotedOuterLeafPackPath(t *testing.T) {
+	root := t.TempDir()
+	leafDir := filepath.Join(root, "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	publishedName := "value-l255-000002.log"
+	staging := filepath.Join(leafDir, ".leaf-pack-copy-test", "leaf_vlog")
+	if err := os.MkdirAll(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tempPath := filepath.Join(staging, publishedName)
+	publishedPath := filepath.Join(leafDir, publishedName)
+
+	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.WriteString(`{"version":2}`); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := os.Link(tempPath, publishedPath); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Remove(tempPath); err != nil {
+			t.Fatalf("Remove temp: %v", err)
+		}
+	}
+
+	token, err := rootpublication.NewStableResourceToken(rootpublication.StableResourceSpec{
+		Kind:           rootpublication.ResourceOuterLeafPack,
+		LogicalLane:    "leaf-generation-pack",
+		ResourceID:     "2139095042",
+		Generation:     4,
+		DiagnosticPath: filepath.Join("leaf_vlog", publishedName),
+		File:           f,
+		Frontier:       rootpublication.DurableFrontier{Bytes: 13},
+		Reachability:   rootpublication.ReachabilityOuterLeafPackedPointer,
+		ContentSynced:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewStableResourceToken: %v", err)
+	}
+	defer token.Release()
+
+	paths, err := stableResourceDependencyObservationTokenPathsV1([]*rootpublication.StableResourceToken{token}, root)
+	if err != nil {
+		t.Fatalf("stableResourceDependencyObservationTokenPathsV1: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != publishedPath {
+		t.Fatalf("observation paths=%v want [%q]", paths, publishedPath)
+	}
+}
+
 func TestCompactStorageAdaptiveMmapChunkSlackConverges(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online index vacuum is unsupported on windows")

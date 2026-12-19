@@ -195,9 +195,11 @@ func TestStandaloneBulkInsertChunkedOrderedAndUnorderedErrorOffsets(t *testing.T
 					t.Errorf("close standalone: %v", err)
 				}
 			}()
+			// Keep the full multi-chunk fixture independent of runner disk speed.
+			standalone.Server.mongoWriteDurationLimit = time.Minute
 			createBulkCapacityTestIndexes(t, standalone.Server, "app", "chunked_err")
 
-			// Seed two conflicting docs so index 750 hits duplicate _id and index 1650 hits duplicate unique email.
+			// Seed the duplicate _id and duplicate unique email at distinct indexes.
 			seed := serveCommand(t, standalone.Server, 2, bson.D{
 				{Key: "insert", Value: "chunked_err"},
 				{Key: "documents", Value: bson.A{

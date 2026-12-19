@@ -2761,12 +2761,16 @@ func newMongoWriteBudget(limit int) *mongoWriteBudget {
 
 func (s *Server) initMongoWriteBudget(budget *mongoWriteBudget) {
 	limit := s.maxFindScanDocuments()
+	duration := mongoWriteCommandMaxDuration
+	if s != nil && s.mongoWriteDurationLimit > 0 {
+		duration = s.mongoWriteDurationLimit
+	}
 	*budget = mongoWriteBudget{
 		examinedRemaining:         limit,
 		targetsRemaining:          s.maxMongoWriteTargets(),
 		retainedKeyBytesRemaining: mongoWriteCommandMaxRetainedKeyBytes,
 		errorsRemaining:           mongoWriteCommandMaxErrorEntries - 1,
-		deadline:                  time.Now().Add(mongoWriteCommandMaxDuration),
+		deadline:                  time.Now().Add(duration),
 	}
 	if s != nil && s.mongoWriteRetainedKeyBytesLimit > 0 {
 		budget.retainedKeyBytesRemaining = s.mongoWriteRetainedKeyBytesLimit

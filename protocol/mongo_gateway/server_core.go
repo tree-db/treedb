@@ -173,6 +173,9 @@ type Server struct {
 	// mongoWriteRetainedKeyBytesLimit is a test-only override of the command
 	// retained-key ceiling; zero uses mongoWriteCommandMaxRetainedKeyBytes.
 	mongoWriteRetainedKeyBytesLimit int
+	// mongoWriteDurationLimit is a test-only override of the default write
+	// command duration. Explicit command and context deadlines still apply.
+	mongoWriteDurationLimit time.Duration
 	// mongoWriteTargetLimit is a test-only override of the command-wide target
 	// ceiling. It is distinct from MaxFindScanDocuments because inserts and
 	// exact-ID writes do not consume scan work.

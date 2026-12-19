@@ -4,6 +4,7 @@ package rootpublication
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,4 +91,59 @@ func TestStableIdentityOverrideImageScanFailure(t *testing.T) {
 		t.Fatalf("unavailable image returned identity=%+v err=%v, want no identity and missing image", got, scanErr)
 	}
 	assertStableIdentityForFile(t, file, displaced)
+}
+
+func TestIdentityImageRescansAfterMetadataRename(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "meta.tmp")
+	final := filepath.Join(dir, "meta")
+	if err := os.WriteFile(tmp, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scans := 0
+	found := false
+	err := walkIdentityImage(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch path {
+		case dir:
+			scans++
+		case tmp:
+			if err := os.Rename(tmp, final); err != nil {
+				t.Fatal(err)
+			}
+			// Force a fresh lookup even on platforms that cache DirEntry.Info.
+			_, err := os.Lstat(path)
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected vanished entry, got %v", err)
+			}
+			return err
+		case final:
+			found = true
+		}
+		return nil
+	})
+	if err != nil || scans != 2 || !found {
+		t.Fatalf("scans=%d found=%v err=%v", scans, found, err)
+	}
+}
+
+func TestIdentityImageScanFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{fs.ErrPermission, 1}, {fs.ErrNotExist, 4}} {
+		scans := 0
+		err := walkIdentityImage(t.TempDir(), func(path string, _ fs.DirEntry, _ error) error {
+			scans++
+			if scans > tc.want {
+				t.Fatal("unexpected retry")
+			}
+			return &os.PathError{Op: "lstat", Path: path, Err: tc.err}
+		})
+		if !errors.Is(err, tc.err) || scans != tc.want {
+			t.Fatalf("got %d scans and %v, want %d and %v", scans, err, tc.want, tc.err)
+		}
+	}
 }

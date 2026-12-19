@@ -26,6 +26,7 @@ type readAheadWindowSlot struct {
 // allocate only 128 KiB. It supports both forward and reverse scans, is not
 // concurrency-safe, and must be Reset before reuse.
 type ReadAheadWindow struct {
+	frame  *snapshotFrame
 	slots  [readAheadWindowSlots]readAheadWindowSlot
 	active int
 	clock  uint64
@@ -39,6 +40,12 @@ type ReadAheadWindow struct {
 func (w *ReadAheadWindow) Reset() {
 	if w == nil {
 		return
+	}
+	if w.frame != nil {
+		putDecodeScratch(w.frame.raw)
+		putDecodeScratch(w.frame.encoded)
+		*w.frame = snapshotFrame{}
+		w.frame = nil
 	}
 	clear(w.slots[:])
 	w.active = 0
@@ -122,6 +129,9 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 	if s := &w.slots[w.active]; s.base == base && s.fileID == fileID {
 		s.tick = w.clock
 		return w
+	}
+	if w.frame != nil {
+		w.frame.encoded = w.frame.encoded[:0]
 	}
 	// Check other slots for an existing warm window for this segment.
 	evict := 0
@@ -232,4 +242,12 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.ErrUnexpectedEOF
 	}
 	return 0, err
+}
+
+// EnableSnapshotFrameReuse keeps one decoded frame per private scan until Reset.
+// Only use with an immutable snapshot and a stable codec configuration.
+func (w *ReadAheadWindow) EnableSnapshotFrameReuse() {
+	if w.frame == nil {
+		w.frame = &snapshotFrame{}
+	}
 }

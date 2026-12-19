@@ -391,13 +391,14 @@ func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte
 	}
 	var walDone chan prebuiltWALResult
 	if c.db != nil && c.db.CommandWALEnabled() {
-		walDurability := c.db.DurabilityMode()
+		walDB := c.db
+		walDurability := walDB.DurabilityMode()
 		walName := meta.Name
 		walDone = make(chan prebuiltWALResult, 1)
 		go func() {
 			docs := collectionDocumentsFromNoIndexEntries(entries)
 			lease := acquireCommandWALPayloadBuf()
-			payload, encodeErr := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
+			payload, encodeErr := encodeCollectionInsertBatchWALWithStats(lease.buf[:0], walDB, walName, docs, walDurability)
 			if encodeErr != nil {
 				releaseCommandWALPayloadBuf(lease)
 				lease = nil

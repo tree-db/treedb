@@ -69,17 +69,19 @@ const (
 	//
 	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
 	// verified read integrity, and ZSTD block compression with
-	// AllowOuterLeafZSTD=false so live leaf_vlog flushes use fast MinLZ (with
-	// TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while quiet background
-	// leaf-pack and CompactStorage (CompactStorageFull) seal/repack outer
-	// leaves with ZSTD.
+	// AllowOuterLeafZSTD=false and HotLeafBlockCodecMinLZ=true so live
+	// leaf_vlog flushes use fast MinLZ (falling back to LZ4 when
+	// HotLeafBlockCodecMinLZ=false or TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet
+	// background leaf-pack and CompactStorage (CompactStorageFull) seal/repack
+	// outer leaves with ZSTD.
 	ProfileCommandWALDurable = db.ProfileCommandWALDurable
 	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
 	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
-	// block compression with AllowOuterLeafZSTD=false so live leaf_vlog flushes
-	// use fast MinLZ (with TREEDB_LEAF_VLOG_HOT_MINLZ=0 LZ4 fallback) while
-	// quiet background leaf-pack and CompactStorage (CompactStorageFull)
-	// seal/repack outer leaves with ZSTD.
+	// block compression with AllowOuterLeafZSTD=false and
+	// HotLeafBlockCodecMinLZ=true so live leaf_vlog flushes use fast MinLZ
+	// (falling back to LZ4 when HotLeafBlockCodecMinLZ=false or
+	// TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet background leaf-pack and
+	// CompactStorage (CompactStorageFull) seal/repack outer leaves with ZSTD.
 	ProfileCommandWALRelaxed = db.ProfileCommandWALRelaxed
 	// ProfileNoWALFast supports authoritative data without command WAL and uses
 	// LZ4 block compression with verified read integrity. Ordinary ACKs are
@@ -394,6 +396,13 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = true
+	if opts.ValueLogIntent.HasSeeded {
+		opts.ValueLogIntent.SeededCompression = opts.ValueLog.Compression
+		opts.ValueLogIntent.SeededBlockCodec = opts.ValueLog.BlockCodec
+		opts.ValueLogIntent.SeededAutoPolicy = opts.ValueLog.AutoPolicy
+		opts.ValueLogIntent.SeededAllowLeafZSTD = opts.ValueLog.AllowOuterLeafZSTD
+	}
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}
@@ -443,6 +452,7 @@ func ApplyEmbeddedSizing(opts *Options) {
 	opts.FlushBuildConcurrency = embeddedFlushBuildConcurrency
 	opts.ValueLog.Generational.Policy = ValueLogGenerationOff
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = false
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = embeddedLeafPageReadCacheEntries
 	}
@@ -496,6 +506,8 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 		return
 	}
 
+	raw := opts.ValueLog
+	prior := opts.ValueLogIntent
 	opts.ResolvedProfile = resolved
 	opts.DeprecatedProfileAlias = deprecatedAlias
 	opts.UnsafeBenchmarkProfile = resolved == ProfileBenchUnsafe
@@ -509,6 +521,71 @@ func applyResolvedProfile(opts *Options, profile Profile, allowBenchUnsafe bool)
 	case ProfileBenchUnsafe:
 		applyBenchUnsafeProfile(opts)
 	}
+	if !prior.HasSeeded {
+		opts.ValueLogIntent = db.ValueLogIntentProvenance{
+			HasSeeded:           true,
+			SeededCompression:   opts.ValueLog.Compression,
+			SeededBlockCodec:    opts.ValueLog.BlockCodec,
+			SeededAutoPolicy:    opts.ValueLog.AutoPolicy,
+			SeededAllowLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
+			CallerMode:          prior.CallerMode || (raw.Compression != 0 && raw.Compression != ValueLogCompressionAuto),
+			CallerCodec:         prior.CallerCodec || raw.BlockCodec != ValueLogBlockAuto,
+			CallerPolicy:        prior.CallerPolicy || raw.AutoPolicy != ValueLogAutoBalanced,
+			CallerAllowLeafZSTD: prior.CallerAllowLeafZSTD || raw.AllowOuterLeafZSTD,
+			PreservePersisted:   prior.PreservePersisted,
+		}
+	}
+}
+
+func resolveCallerValueLogExplicitness(opts Options) (hasMode, hasCodec, hasPolicy, hasAllowLeafZSTD bool) {
+	if !opts.ValueLogIntent.HasSeeded {
+		return opts.ValueLogIntent.CallerMode || (opts.ValueLog.Compression != 0 && opts.ValueLog.Compression != ValueLogCompressionAuto),
+			opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != ValueLogBlockAuto,
+			opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != ValueLogAutoBalanced,
+			opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD
+	}
+	return opts.ValueLogIntent.CallerMode || opts.ValueLog.Compression != opts.ValueLogIntent.SeededCompression,
+		opts.ValueLogIntent.CallerCodec || opts.ValueLog.BlockCodec != opts.ValueLogIntent.SeededBlockCodec,
+		opts.ValueLogIntent.CallerPolicy || opts.ValueLog.AutoPolicy != opts.ValueLogIntent.SeededAutoPolicy,
+		opts.ValueLogIntent.CallerAllowLeafZSTD || opts.ValueLog.AllowOuterLeafZSTD != opts.ValueLogIntent.SeededAllowLeafZSTD
+}
+
+// recordNonEnvValueLogFormat captures pre-env value-log compression intent for
+// fresh format.json writes so temporary TREEDB_VLOG_* environment overrides
+// apply at runtime without becoming persisted store defaults.
+func recordNonEnvValueLogFormat(preEnv Options, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD bool) db.ValueLogIntentProvenance {
+	intent := preEnv.ValueLogIntent
+	intent.CallerMode = callerMode
+	intent.CallerCodec = callerCodec
+	intent.CallerPolicy = callerPolicy
+	intent.CallerAllowLeafZSTD = callerAllowLeafZSTD
+	if preEnv.ValueLog.CompressionGoal != CompressionGoalAuto {
+		_ = applyCompressionGoalOptions(&preEnv)
+	}
+	if !intent.HasSeeded {
+		intent.NonEnvCompression = preEnv.ValueLog.Compression
+		intent.NonEnvBlockCodec = preEnv.ValueLog.BlockCodec
+		intent.NonEnvAutoPolicy = preEnv.ValueLog.AutoPolicy
+	} else {
+		if callerMode || preEnv.ValueLog.Compression != intent.SeededCompression {
+			intent.NonEnvCompression = preEnv.ValueLog.Compression
+		} else {
+			intent.NonEnvCompression = ValueLogCompressionAuto
+		}
+		if callerCodec || preEnv.ValueLog.BlockCodec != intent.SeededBlockCodec {
+			intent.NonEnvBlockCodec = preEnv.ValueLog.BlockCodec
+		} else {
+			intent.NonEnvBlockCodec = ValueLogBlockAuto
+		}
+		if callerPolicy || preEnv.ValueLog.AutoPolicy != intent.SeededAutoPolicy {
+			intent.NonEnvAutoPolicy = preEnv.ValueLog.AutoPolicy
+		} else {
+			intent.NonEnvAutoPolicy = ValueLogAutoBalanced
+		}
+	}
+	intent.NonEnvAllowLeafZSTD = preEnv.ValueLog.AllowOuterLeafZSTD
+	intent.HasNonEnvFormat = true
+	return intent
 }
 
 func applyDurableProfile(opts *Options) {
@@ -590,6 +667,7 @@ func applyUnsafeFastLayoutProfile(opts *Options) {
 		opts.ValueLog.DictProbeIntervalBytes = 32 << 20
 	}
 	opts.ValueLog.CurrentWritableMmap = true
+	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = true
 
 	applyIndexOptimizationsProfile(opts)
 }

@@ -468,38 +468,57 @@ func TestLeafVlogHotMinLZ_QuietBackgroundPrivateCOWLeafPackUpgradesAndConverges(
 
 	deadline := time.Now().Add(15 * time.Second)
 	var (
-		after leafVlogCodecSummary
-		plan  CompactStorageStats
+		after         leafVlogCodecSummary
+		plan          CompactStorageStats
+		paretoSkipped uint64
 	)
 	for time.Now().Before(deadline) {
 		after = scanLeafVlogCodecsForTest(t, dir)
 		if after.zstdFrames > 0 && after.minlzFiles < before.minlzFiles {
 			var planErr error
 			plan, planErr = db2.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
-			if planErr == nil && plan.LeafGenerationPlan.CodecUpgradeCandidates == 0 {
+			paretoSkipped = statUint64(db2.Stats(), "treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_pareto")
+			if planErr == nil && (plan.LeafGenerationPlan.CodecUpgradeCandidates == 0 ||
+				(paretoSkipped > 0 && plan.LeafGenerationPlan.CodecUpgradeCandidates <= int(paretoSkipped))) {
 				break
 			}
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+	stAfterWarm := db2.Stats()
 	if after.zstdFrames == 0 || after.lz4Frames != 0 || after.minlzFiles >= before.minlzFiles {
-		st := db2.Stats()
 		t.Fatalf("expected quiet privateCOWLeafPack to upgrade sealed MinLZ->ZSTD: before=%+v after=%+v runs=%s skip=%q",
 			before, after,
-			st["treedb.cache.vlog_generation.leaf_pack.runs"],
-			st["treedb.cache.vlog_generation.leaf_pack.last_skip_reason"])
+			stAfterWarm["treedb.cache.vlog_generation.leaf_pack.runs"],
+			stAfterWarm["treedb.cache.vlog_generation.leaf_pack.last_skip_reason"])
 	}
+	deletedGens := statUint64(stAfterWarm, "treedb.cache.vlog_generation.leaf_pack.gc.deleted_generations")
+	if deletedGens == 0 {
+		t.Fatalf("expected leaf_pack.gc.deleted_generations > 0 after quiet warm upgrade, got %s",
+			stAfterWarm["treedb.cache.vlog_generation.leaf_pack.gc.deleted_generations"])
+	}
+	paretoSkipped = statUint64(stAfterWarm, "treedb.cache.vlog_generation.leaf_pack.codec_upgrade_skipped_pareto")
 
-	// Deterministic convergence check: full-mode leaf plan (RepackCodecUpgradeToZSTD=true)
-	// must report 0 codec-upgrade candidates and 0 packable leaf generations.
+	// Under GoalAuto (#657), quiet background privateCOWLeafPack uses
+	// TierGen1WarmRewrite (ZSTDLevelDefault, 10% extra save), whereas
+	// CompactStoragePlan(Full) uses TierColdCompact (ZSTDLevelBetter, 3% extra
+	// save). Any remaining cold-tier codec-upgrade candidates after the warm
+	// pass must be accounted for by leaf_pack.codec_upgrade_skipped_pareto.
 	finalPlan, err := db2.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
 	if err != nil {
 		t.Fatalf("CompactStoragePlan(Full) after quiet upgrade: %v", err)
 	}
-	if finalPlan.LeafGenerationPlan.CodecUpgradeCandidates != 0 || len(finalPlan.LeafGenerationPlan.Candidates) != 0 || finalPlan.RemainingDebt.LeafPackGenerations != 0 {
-		t.Fatalf("expected 0 remaining leaf-pack/codec-upgrade candidates after quiet upgrade, got codec_upgrade=%d candidates=%d debt=%+v",
-			finalPlan.LeafGenerationPlan.CodecUpgradeCandidates, len(finalPlan.LeafGenerationPlan.Candidates), finalPlan.RemainingDebt)
+	if finalPlan.LeafGenerationPlan.CodecUpgradeCandidates > int(paretoSkipped) ||
+		len(finalPlan.LeafGenerationPlan.Candidates) != finalPlan.LeafGenerationPlan.CodecUpgradeCandidates {
+		t.Fatalf("expected remaining candidates after quiet warm upgrade to be strictly warm-Pareto-skipped codec upgrades (skipped_pareto=%d), got codec_upgrade=%d candidates=%d debt=%+v",
+			paretoSkipped, finalPlan.LeafGenerationPlan.CodecUpgradeCandidates, len(finalPlan.LeafGenerationPlan.Candidates), finalPlan.RemainingDebt)
 	}
+	for _, cand := range finalPlan.LeafGenerationPlan.Candidates {
+		if !cand.CodecUpgradeEligible || cand.BytesDead != 0 {
+			t.Fatalf("expected remaining warm-skipped candidate to be pure 0-dead codec upgrade, got %+v", cand)
+		}
+	}
+
 	// Exercise an autonomous bgStorageMaintain check and another scheduler tick
 	// to verify zero rewrite loops and Band-0 convergence.
 	didWork, err := db2.bgStorageMaintain.runOnceMode(context.Background(), db2, true)
@@ -514,6 +533,24 @@ func TestLeafVlogHotMinLZ_QuietBackgroundPrivateCOWLeafPackUpgradesAndConverges(
 	runs2 := statUint64(db2.Stats(), "treedb.cache.vlog_generation.leaf_pack.runs")
 	if runs2 != runs1 {
 		t.Fatalf("rewrite loop detected after converged quiet leaf-pack upgrade: runs %d -> %d", runs1, runs2)
+	}
+
+	// Explicit cold-tier CompactStorage(Full) clears any remaining borderline
+	// generation skipped under the warmer TierGen1WarmRewrite threshold.
+	if _, err := db2.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageFull}); err != nil {
+		t.Fatalf("CompactStorage(Full): %v", err)
+	}
+	postCompactPlan, err := db2.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full) after CompactStorage(Full): %v", err)
+	}
+	if postCompactPlan.LeafGenerationPlan.CodecUpgradeCandidates != 0 ||
+		len(postCompactPlan.LeafGenerationPlan.Candidates) != 0 ||
+		postCompactPlan.RemainingDebt.LeafPackGenerations != 0 {
+		t.Fatalf("expected 0 remaining leaf-pack/codec-upgrade candidates after CompactStorage(Full), got codec_upgrade=%d candidates=%d debt=%+v",
+			postCompactPlan.LeafGenerationPlan.CodecUpgradeCandidates,
+			len(postCompactPlan.LeafGenerationPlan.Candidates),
+			postCompactPlan.RemainingDebt)
 	}
 
 	for k, want := range expected {

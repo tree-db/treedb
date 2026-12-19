@@ -303,3 +303,64 @@ func TestGen0ParetoZeroAllocs(t *testing.T) {
 		t.Fatalf("expected 0 allocs/op in Gen0 pareto helpers, got %.2f", allocs)
 	}
 }
+
+func TestResolveCommandWALCompetition_ReplaySafeAndCounters(t *testing.T) {
+	// Strict fsync + GoalAuto: MinLZ and ZSTD both save 40% incl. headers,
+	// with MinLZ faster -> MinLZ wins with bounded 5-key counters.
+	cands := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 64 << 10, EncodeNs: 500, SampleCount: 4},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: (64<<10)*6/10 - 6, EncodeNs: 80_000, DecodeNs: 25_000, SampleCount: 4},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: (64<<10)*6/10 - 6, EncodeNs: 900_000, DecodeNs: 120_000, SampleCount: 4},
+		// Dictionary candidate must always be excluded on StreamWAL.
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 16 << 10, EncodeNs: 100_000, DictAvailable: true, SampleCount: 4},
+	}
+	dec, err := ResolveCommandWALCompetition(GoalAuto, DurabilityStrictFsync, 64<<10, cands)
+	if err != nil {
+		t.Fatalf("ResolveCommandWALCompetition: %v", err)
+	}
+	if dec.Mode != CommandWALModeMinLZ {
+		t.Fatalf("strict_fsync GoalAuto tie at 40%% saved: mode=%v, want minlz", dec.Mode)
+	}
+	if dec.Counters.RequestedIntent != "auto" || dec.Counters.EffectiveIntent != "wal:balanced" || dec.Counters.WinnerCodec != "minlz" || dec.Counters.HoldoffActive {
+		t.Fatalf("unexpected 5-key counters: %+v", dec.Counters)
+	}
+
+	// Relaxed and no-fsync modes must exclude ZSTD even if ZSTD saves more bytes.
+	zstdSmaller := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 64 << 10, EncodeNs: 500, SampleCount: 4},
+		{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: ZSTDLevelDefault}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 16 << 10, EncodeNs: 100_000, DecodeNs: 50_000, SampleCount: 4},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 64 << 10, HeaderBytes: 6, StoredPayloadBytes: 40 << 10, EncodeNs: 80_000, DecodeNs: 25_000, SampleCount: 4},
+	}
+	for _, dur := range []DurabilitySensitivity{DurabilityRelaxed, DurabilityNoFsync} {
+		got, err := ResolveCommandWALCompetition(GoalStorageDense, dur, 64<<10, zstdSmaller)
+		if err != nil {
+			t.Fatalf("ResolveCommandWALCompetition(dur=%s): %v", dur, err)
+		}
+		if got.Mode != CommandWALModeMinLZ || got.Counters.WinnerCodec != "minlz" {
+			t.Fatalf("dur=%s got=%+v, want minlz (ZSTD excluded)", dur, got)
+		}
+	}
+
+	// GoalOff and below-min-size bypass cleanly to raw with bounded skip reason.
+	offDec, err := ResolveCommandWALCompetition(GoalOff, DurabilityStrictFsync, 64<<10, cands)
+	if err != nil || offDec.Mode != CommandWALModeRaw || offDec.Counters.SkipReason != "goal_off" {
+		t.Fatalf("GoalOff got=%+v err=%v", offDec, err)
+	}
+	smallDec, err := ResolveCommandWALCompetition(GoalAuto, DurabilityStrictFsync, 1024, cands)
+	if err != nil || smallDec.Mode != CommandWALModeRaw || smallDec.Counters.SkipReason != "below_min_size" {
+		t.Fatalf("below_min_size got=%+v err=%v", smallDec, err)
+	}
+}
+
+func TestResolveCommandWALCompression_SingleIncompressibleBatchNoHoldoff(t *testing.T) {
+	dec := ResolveCommandWALCompression(GoalAuto, DurabilityStrictFsync, 400<<10, 0.99)
+	if dec.Mode != CommandWALModeRaw {
+		t.Fatalf("expected raw mode for incompressible probe, got %+v", dec)
+	}
+	if dec.Counters.SkipReason != "incompressible" {
+		t.Fatalf("expected skip_reason=incompressible, got %+v", dec.Counters)
+	}
+	if dec.Counters.HoldoffActive {
+		t.Fatalf("single-batch incompressible bypass must not set HoldoffActive=true, got %+v", dec.Counters)
+	}
+}

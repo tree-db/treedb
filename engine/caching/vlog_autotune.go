@@ -14,6 +14,8 @@ type vlogAutotuneProfile struct {
 	TotalRatio       float64
 	EncodeNsEstimate int64
 	AvgSampleBytes   int
+	LowConfidence    bool
+	GeometryReason   string
 }
 
 func (db *DB) valueLogAutotuneSafetyMargin() float64 {
@@ -28,17 +30,67 @@ func (db *DB) valueLogAutotuneSafetyMargin() float64 {
 	}
 }
 
+const (
+	defaultPointReadMaxScratchBytes  = 256 << 10
+	defaultSequentialMaxScratchBytes = 4 << 20
+)
+
+// defaultFrameGeometryMaxScratchBytes returns a finite per-frame scratch budget
+// for production ChooseFrameGeometry calls.
+func (db *DB) defaultFrameGeometryMaxScratchBytes() int {
+	if db != nil && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize {
+		return defaultSequentialMaxScratchBytes
+	}
+	return defaultPointReadMaxScratchBytes
+}
+
+// valueLogAutotuneCandidate builds a candidate autotune profile whose grouped
+// frame size K is bounded by valuelog.ChooseFrameGeometry (read-amplification,
+// decoded-bytes, and scratch limits). Both hot writers and cold rewriters reuse
+// the same geometry budget so autotune cannot promote a denser group that
+// violates point-read or memory ceilings.
 func (db *DB) valueLogAutotuneCandidate(profile *compression.ActiveProfile, k int) *vlogAutotuneProfile {
 	if profile == nil {
 		return nil
 	}
+	chosenK := k
+	reason := ""
+	lowConf := profile.TotalRatio <= 0 || profile.AvgSampleBytes <= 0
+	if chosenK > 1 && profile.AvgSampleBytes > 0 {
+		incumbentK := 0
+		if current, ok := db.valueLogAutotuneLastProfile.Load().(*vlogAutotuneProfile); ok && current != nil {
+			incumbentK = current.K
+		}
+		pointRead := normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize
+		maxRecords := valuelog.MaxFrameK
+		if chosenK > maxRecords {
+			maxRecords = chosenK
+		}
+		geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+			Records:               maxRecords,
+			RawPayloadBytes:       profile.AvgSampleBytes * maxRecords,
+			TargetCompressedBytes: db.valueLogBlockTargetBytes,
+			ObservedRatio:         profile.TotalRatio,
+			Codec:                 db.valueLogBlockCodec,
+			PointReadTrace:        pointRead,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
+			IncumbentK:            incumbentK,
+			LowConfidence:         lowConf,
+		})
+		if geom.K > 0 && geom.K < chosenK {
+			chosenK = geom.K
+		}
+		reason = geom.Reason
+	}
 	return &vlogAutotuneProfile{
 		DictHash:         profile.DictHash,
 		HistoryBytes:     profile.HistoryBytes,
-		K:                k,
+		K:                chosenK,
 		TotalRatio:       profile.TotalRatio,
 		EncodeNsEstimate: profile.EncodeNsEstimate,
 		AvgSampleBytes:   profile.AvgSampleBytes,
+		LowConfidence:    lowConf,
+		GeometryReason:   reason,
 	}
 }
 
@@ -71,6 +123,12 @@ func (db *DB) valueLogAutotuneShouldSwitch(candidate *vlogAutotuneProfile, ioNsP
 	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
 	if opts.Mode == valuelog.AutotuneOff {
 		return true
+	}
+	if candidate.LowConfidence {
+		// Retain incumbent when observation confidence is too low to switch.
+		if current, _ := db.valueLogAutotuneLastProfile.Load().(*vlogAutotuneProfile); current != nil {
+			return false
+		}
 	}
 	if opts.MinDwellFrames > 0 {
 		last := db.valueLogAutotuneLastSwitchFrames.Load()

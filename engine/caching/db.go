@@ -2708,7 +2708,6 @@ func SetPointSuccessorDebug(enabled bool) {
 }
 
 const (
-	envLeafVlogHotMinLZ   = "TREEDB_LEAF_VLOG_HOT_MINLZ"
 	envVlogAsyncWriteback = "TREEDB_VLOG_ASYNC_WRITEBACK"
 )
 
@@ -9892,6 +9891,12 @@ type Options struct {
 	// ValueLogBlockCodec is ZSTD, upgrading hot MinLZ segments to ZSTD during
 	// quiet background maintenance and CompactStorageFull / Exhaustive.
 	ValueLogGenerationHotBlockCodecMinLZ bool
+	// ValueLogGenerationHotLeafBlockCodecMinLZ routes live hot outer-leaf
+	// leaf_vlog flushes through BlockCodecMinLZ when
+	// ValueLogAllowOuterLeafZSTD is false (falling back to LZ4 when false).
+	// Callers populate this explicitly via Options; engine/caching does not
+	// read TREEDB_LEAF_VLOG_HOT_MINLZ directly.
+	ValueLogGenerationHotLeafBlockCodecMinLZ bool
 	// ValueLogGenerationLeafSegmentTargetBytes configures leaf_vlog segment target size.
 	ValueLogGenerationLeafSegmentTargetBytes int64
 	// ValueLogGenerationHotSegmentTargetBytes configures hot segment target size.
@@ -14781,6 +14786,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	valueLogBlockCodec := normalizeVlogBlockCodec(opts.ValueLogBlockCodec)
 	valueLogAllowOuterLeafZSTD := opts.ValueLogAllowOuterLeafZSTD
 	valueLogHotBlockCodecMinLZ := opts.ValueLogGenerationHotBlockCodecMinLZ
+	valueLogHotLeafBlockCodecMinLZ := opts.ValueLogGenerationHotLeafBlockCodecMinLZ
 	policyDurability := compresspolicy.DurabilityStrictFsync
 	if disableJournal && !opts.ExternalCommandWAL {
 		policyDurability = compresspolicy.DurabilityNoFsync
@@ -14813,6 +14819,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		if !gen0Val.Enabled && !gen1.Enabled {
 			valueLogCompressionMode = vlogCompressionOff
 			valueLogHotBlockCodecMinLZ = false
+			valueLogHotLeafBlockCodecMinLZ = false
 		} else {
 			valueLogCompressionMode = vlogCompressionAuto
 			if gen1.Enabled && gen1.Codec != valuelog.BlockCodecNone {
@@ -14840,7 +14847,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			HasAutoPolicy:       true,
 			AutoPolicy:          vlogAutoPolicyToPolicy(uint8(valueLogAutoPolicy)),
 			AllowOuterLeafZSTD:  valueLogAllowOuterLeafZSTD,
-			DisableLeafHotMinLZ: !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+			DisableLeafHotMinLZ: !valueLogHotLeafBlockCodecMinLZ,
 			HotValueLogMinLZ:    valueLogHotBlockCodecMinLZ,
 			DisableGenerational: policyDisableGen,
 		},
@@ -15133,7 +15140,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
 		valueLogAllowOuterLeafZSTD:                 valueLogAllowOuterLeafZSTD,
-		valueLogLeafHotMinLZDisabled:               !envBoolDefaultTrue(envLeafVlogHotMinLZ),
+		valueLogLeafHotMinLZDisabled:               !valueLogHotLeafBlockCodecMinLZ,
 		valueLogAsyncWritebackDisabled:             !envBoolDefaultTrue(envVlogAsyncWriteback),
 		valueLogAppendLanesOverride:                envNativeRootValueLogAppendLanesOverride(),
 		valueLogBlockTargetBytes:                   valueLogBlockTargetBytes,
@@ -18636,10 +18643,14 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		k := 1
 		if end-i > 1 {
 			if isVlogWriteDictMode(writeMode) && dictID != 0 {
-				k = db.valueLogDictK(dictID)
-				k = db.chooseValueLogDictWriteK(k, end-i, rawBytes)
-				if db.disableJournal {
-					k = valuelog.MaxFrameK
+				baseDictK := db.valueLogDictK(dictID)
+				if db.disableJournal && !(baseDictK == 1 && db.valueLogDictPointReadCapActive()) {
+					k = db.chooseValueLogDictWriteK(valuelog.MaxFrameK, end-i, rawBytes)
+				} else {
+					k = db.chooseValueLogDictWriteK(baseDictK, end-i, rawBytes)
+				}
+				if mode == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize && k > 16 {
+					k = 16
 				}
 			} else if writeMode == vlogWriteBlock {
 				if retainedStorageFirst {
@@ -18680,7 +18691,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 			dict:                 dict,
 			k:                    k,
 			rawLimit:             db.valueLogBlockRawLimit(l, writeMode, blockCodec, retainedStorageFirst || valueLogRecordsLookRetainedJSONLike(records[i:end])),
-			recordBlockK:         !retainedStorageFirst && db.valueLogBlockRawLimit(l, writeMode, blockCodec, false) > 0,
+			recordBlockK:         !retainedStorageFirst && writeMode == vlogWriteBlock && db.valueLogBlockRawLimit(l, writeMode, blockCodec, false) > 0,
 			probe:                probe,
 			rawBytes:             rawBytes,
 			retainedStorageFirst: retainedStorageFirst,
@@ -20258,10 +20269,14 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 	}
 	if dictID != 0 && len(dict) > 0 && db.disableJournal {
 		// When the redo/journal log is disabled (ingest-mode), favor maximum frame
-		// grouping for throughput. This reduces per-record framing overhead and
-		// syscall pressure, and is typically safe for write-heavy workloads where
-		// random point reads are not the dominant cost.
-		k = valuelog.MaxFrameK
+		// grouping for throughput unless an authoritative K=1 downgrade or
+		// point-read geometry budget bounds it.
+		if !(k == 1 && db.valueLogDictPointReadCapActive()) {
+			k = db.chooseValueLogDictWriteK(valuelog.MaxFrameK, len(records), rawPayloadBytes)
+			if mode == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize && k > 16 {
+				k = 16
+			}
+		}
 	}
 	if dictID != 0 && len(dict) > 0 {
 		k = db.clampValueLogDictK(k)
@@ -20329,7 +20344,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		prepareWriteMode = vlogWriteOff
 	}
 	rawLimit := db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, retainedStorageFirstBatch || valueLogRecordsLookRetainedJSONLike(records))
-	recordBlockK := !retainedStorageFirstBatch && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
+	recordBlockK := !retainedStorageFirstBatch && finalWriteMode == vlogWriteBlock && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
 	preparedDictFrames, prepEncodeWallNs, prepareErr := db.prepareAppendFramesWithOptions(
 		l,
 		dictID,

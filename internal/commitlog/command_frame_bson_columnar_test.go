@@ -121,7 +121,7 @@ func TestCollectionBatchBSONColumnarV7AndV6RoundTripAndExactBytes(t *testing.T) 
 }
 
 func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *testing.T) {
-	// 1. Heterogeneous BSON (different field in last doc) -> falls back to v4 Zstd.
+	// 1. Heterogeneous BSON (different field in last doc) -> falls back to v4 Zstd under GoalAuto competition.
 	docs := makeBSONColumnarTestDocs(t, 128)
 	extraDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "doc-99999999"}, {Key: "other", Value: "x"}})
 	if err != nil {
@@ -140,7 +140,7 @@ func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *t
 		t.Fatalf("heterogeneous decode failed: err=%v len=%d", err, len(decoded.Documents))
 	}
 
-	// 2. Unsupported BSON type (Regex 0x0B) -> falls back cleanly to v4 Zstd.
+	// 2. Unsupported BSON type (Regex 0x0B) -> falls back cleanly to v4 Zstd under GoalAuto competition.
 	regexDocs := make([]CollectionDocument, 256)
 	for i := range regexDocs {
 		id := fmt.Sprintf("r-%06d", i)

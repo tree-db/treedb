@@ -307,6 +307,17 @@ func openVacuumM0Fixture(tb testing.TB, opts Options) (*DB, vacuumM0Fixture) {
 		_ = d.Close()
 		tb.Fatalf("publish collection root roots=%v err=%v", roots, err)
 	}
+	// Ordered-root publishes return after admission. Seal each generation
+	// separately so scheduler timing cannot coalesce durable publications
+	// and change the amount of metadata debt before compaction.
+	sealCollection := func(generation int) {
+		tb.Helper()
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			tb.Fatalf("checkpoint collection generation=%d: %v", generation, err)
+		}
+	}
+	sealCollection(0)
 	for generation := 0; generation < 2; generation++ {
 		delta := newVacuumM0Delta(tb, generation)
 		_, roots, err = d.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder([]OrderedRootDeltaBatchPublishInput{{BaseRoot: roots[0], Delta: delta, StoragePolicy: OrderedRootStoragePagerLeaves}}, vacuumCollectionFixtureCatalog)
@@ -315,6 +326,7 @@ func openVacuumM0Fixture(tb testing.TB, opts Options) (*DB, vacuumM0Fixture) {
 			_ = d.Close()
 			tb.Fatalf("publish collection delta roots=%v err=%v", roots, err)
 		}
+		sealCollection(generation + 1)
 	}
 	// Manufacture debt from replaced user trees, not incidental publication
 	// metadata growth: metadata can itself reuse free pages. CompactIndex's

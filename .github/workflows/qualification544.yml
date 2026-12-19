@@ -1,4 +1,4 @@
-name: Windows growth capture priority stock and paired benchmark
+name: Windows storage certificate with integrated index and leaf maintenance
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -13,7 +13,7 @@ jobs:
       matrix:
         shard: [0, 1, 2]
     env:
-      EXACT_HEAD: e0e85bf9948dde1d718ca0d46b35f6c33d728df1
+      EXACT_HEAD: e08f0e893ecf6a61501fc8397276fd5e627c7db3
       CGO_ENABLED: '0'
       GOWORK: 'off'
     defaults:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e0e85bf9948dde1d718ca0d46b35f6c33d728df1
+          ref: e08f0e893ecf6a61501fc8397276fd5e627c7db3
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -54,8 +54,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 36
     env:
-      BASELINE: 7870a74b765877337ef1957da0c3afbcab8018bf
-      SCOPED: e0e85bf9948dde1d718ca0d46b35f6c33d728df1
+      BASELINE: 3e34ef3f4ba5e3ab6571f9b2fac173a320de63df
+      SCOPED: e08f0e893ecf6a61501fc8397276fd5e627c7db3
       CGO_ENABLED: '0'
       GOWORK: 'off'
       GOMAXPROCS: '4'
@@ -69,12 +69,12 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 7870a74b765877337ef1957da0c3afbcab8018bf
+          ref: 3e34ef3f4ba5e3ab6571f9b2fac173a320de63df
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: e0e85bf9948dde1d718ca0d46b35f6c33d728df1
+          ref: e08f0e893ecf6a61501fc8397276fd5e627c7db3
           path: scoped
           persist-credentials: false
       - uses: actions/setup-go@v5
@@ -117,3 +117,57 @@ jobs:
           name: windows-builder-fence-paired-bench
           path: benchmark.txt
           if-no-files-found: warn
+  concurrent-load:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      EXACT_HEAD: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+      GOWORK: 'off'
+    defaults:
+      run:
+        shell: bash
+        working-directory: subject
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e08f0e893ecf6a61501fc8397276fd5e627c7db3
+          path: subject
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+      - name: Verify clean engine revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test -z "$(git status --porcelain)"
+      - name: Build native certificate and concurrent workloads
+        run: |
+          set -euo pipefail
+          go env CGO_ENABLED
+          go test -trimpath -count=3 -run "^TestRelaxedLeafLogDefaultIndexChunk$" ./engine/db
+          go test -trimpath -c -o storage-test.exe ./internal/compactioncert
+          go test -trimpath -c -o collection-test.exe ./collections
+          go test -trimpath -c -o kv-test.exe ./engine/kv
+      - name: Check all original smoke budgets under concurrent native work
+        shell: bash
+        timeout-minutes: 36
+        run: |
+          set -euo pipefail
+          (cd collections && ../collection-test.exe -test.timeout=60m > ../collection-load.txt 2>&1) &
+          (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../kv-load.txt 2>&1) &
+          cd internal/compactioncert
+          go tool test2json -p treedb.dev/internal/compactioncert -t ../../storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../storage-events.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-builder-fence-loaded-${{ matrix.shard }}
+          path: |
+            subject/storage-events.jsonl
+            subject/*-load.txt
+          if-no-files-found: error

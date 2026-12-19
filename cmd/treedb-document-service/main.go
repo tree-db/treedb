@@ -25,6 +25,10 @@ import (
 )
 
 func main() {
+	runDocumentService(context.Background())
+}
+
+func runDocumentService(parent context.Context) {
 	exitCode := 0
 	var shutdownFailed atomic.Bool
 	defer func() {
@@ -111,7 +115,7 @@ func main() {
 		return
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *nativeAddr != "" {
 		nativeListener, err := net.Listen("tcp", *nativeAddr)

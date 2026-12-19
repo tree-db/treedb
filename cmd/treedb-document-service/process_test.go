@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +30,19 @@ func TestDocumentServiceCommandProcess(t *testing.T) {
 	}
 	os.Args = append([]string{os.Args[0]}, strings.Split(os.Getenv("GOMAP_DOCUMENT_COMMAND_ARGS"), "\n")...)
 	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	if runtime.GOOS == "windows" && os.Getenv("TREEDB_TEST_STOP_PIPE") == "1" {
+		// Only the explicit shutdown byte substitutes for os.Interrupt.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			var b [1]byte
+			if _, err := io.ReadFull(os.Stdin, b[:]); err == nil && b[0] == 1 {
+				cancel()
+			}
+		}()
+		runDocumentService(ctx)
+		return
+	}
 	main()
 	os.Exit(0)
 }
@@ -69,6 +83,7 @@ func commandListenerAddresses(raw []byte) (base, diagnostics, native string, err
 }
 
 type documentCommand struct {
+	stopPipe                  io.WriteCloser
 	cmd                       *exec.Cmd
 	base, diagnostics, native string
 	client                    *http.Client
@@ -84,6 +99,14 @@ func startDocumentCommand(t *testing.T, dir, profile string, extra ...string) *d
 	args := append([]string{"-dir", dir, "-profile", profile, "-addr", "127.0.0.1:0", "-pprof", "127.0.0.1:0", "-native-addr", "127.0.0.1:0"}, extra...)
 	p.cmd.Env = append(os.Environ(), "GOMAP_DOCUMENT_COMMAND_CHILD=1", "GOMAP_DOCUMENT_COMMAND_ARGS="+strings.Join(args, "\n"))
 	var err error
+	if runtime.GOOS == "windows" {
+		p.stopPipe, err = p.cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.cmd.Env = append(p.cmd.Env, "TREEDB_TEST_STOP_PIPE=1")
+		t.Cleanup(func() { _ = p.stopPipe.Close() })
+	}
 	p.log, err = os.CreateTemp(t.TempDir(), "command-*.log")
 	if err != nil {
 		t.Fatal(err)
@@ -199,7 +222,11 @@ func (p *documentCommand) postError(t *testing.T, path string, input any, wantSt
 
 func (p *documentCommand) stop(t *testing.T) {
 	t.Helper()
-	if err := p.cmd.Process.Signal(os.Interrupt); err != nil {
+	if p.stopPipe != nil {
+		if _, err := p.stopPipe.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := p.cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.cmd.Wait(); err != nil {

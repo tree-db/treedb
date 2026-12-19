@@ -1271,19 +1271,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 		if refreshed {
 			protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-			prior := stats.LeafGenerationGC
 			gc, err := db.leafGenerationGC(ctx, LeafGenerationGCOptions{
 				ProtectedRootIDs:           protectedRootIDs,
 				ProtectedSystemRootIDs:     protectedSystemRootIDs,
 				DetachSealedCurrentWriters: true,
 				maxStaleRetries:            compactStorageLeafGenerationGCMaxStaleRetries,
 			}, !maintenanceLocked)
-			gc.BytesDeleted += prior.BytesDeleted
-			gc.BytesEligible += prior.BytesEligible
-			gc.FilesDeleted += prior.FilesDeleted
-			gc.GenerationsDeleted += prior.GenerationsDeleted
-			gc.GenerationsEligible += prior.GenerationsEligible
-			stats.LeafGenerationGC = gc
+			stats.LeafGenerationGC = mergeLeafGenerationGCStats(stats.LeafGenerationGC, gc)
 			return err
 		}
 		return nil
@@ -2091,7 +2085,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 					DetachSealedCurrentWriters: true,
 					maxStaleRetries:            compactStorageLeafGenerationGCMaxStaleRetries,
 				}, lockMaintenance)
-				stats.LeafGenerationGC = gc
+				stats.LeafGenerationGC = mergeLeafGenerationGCStats(stats.LeafGenerationGC, gc)
 				return err
 			}); err != nil {
 				return err
@@ -2106,19 +2100,13 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 				}
 				if refreshed {
 					protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-					prior := stats.LeafGenerationGC
 					gc, err := db.leafGenerationGC(ctx, LeafGenerationGCOptions{
 						ProtectedRootIDs:           protectedRootIDs,
 						ProtectedSystemRootIDs:     protectedSystemRootIDs,
 						DetachSealedCurrentWriters: true,
 						maxStaleRetries:            compactStorageLeafGenerationGCMaxStaleRetries,
 					}, lockMaintenance)
-					gc.BytesDeleted += prior.BytesDeleted
-					gc.BytesEligible += prior.BytesEligible
-					gc.FilesDeleted += prior.FilesDeleted
-					gc.GenerationsDeleted += prior.GenerationsDeleted
-					gc.GenerationsEligible += prior.GenerationsEligible
-					stats.LeafGenerationGC = gc
+					stats.LeafGenerationGC = mergeLeafGenerationGCStats(stats.LeafGenerationGC, gc)
 					return err
 				}
 				return nil

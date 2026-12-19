@@ -1322,9 +1322,6 @@ func BenchmarkNativeWireIndexLookupDocuments(b *testing.B) {
 }
 
 func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
 	formats := []collections.DocumentFormat{
 		collections.DocumentFormatBSON,
 		collections.DocumentFormatJSON,
@@ -1342,6 +1339,11 @@ func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
 	for _, format := range formats {
 		for _, ap := range ackPolicies {
 			t.Run(string(format)+"_"+ap.name, func(t *testing.T) {
+				// Earlier format and policy cases must leave this case its own
+				// deadline, including on filesystems with slower fsync.
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+
 				_, srv, mgr, _ := serveCollectionPipeWithServerAndOptions(t, ServerOptions{
 					DefaultAckPolicy: ap.ack,
 				})

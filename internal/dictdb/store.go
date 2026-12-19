@@ -416,11 +416,11 @@ func (s *Store) resolvePublishIdentityLocked(hKey []byte, checksum [32]byte, dic
 		if existingID == 0 {
 			return 0, false, false, errors.New("dictdb: hash entry references reserved dict id 0")
 		}
-		existing, err := s.getDictBytesIfPresent(existingID)
+		existing, found, err := s.getDictBytesIfPresent(existingID)
 		if err != nil {
 			return 0, false, false, err
 		}
-		if existing == nil {
+		if !found {
 			return 0, false, false, fmt.Errorf("dictdb: hash entry references missing dict %d: %w", existingID, valuelog.ErrMissingDict)
 		}
 		if !bytes.Equal(existing, dictBytes) {
@@ -432,11 +432,11 @@ func (s *Store) resolvePublishIdentityLocked(hKey []byte, checksum [32]byte, dic
 	if dictID == 0 {
 		return 0, false, false, errors.New("dictdb: reserved dict id 0")
 	}
-	existing, err := s.getDictBytesIfPresent(dictID)
+	existing, found, err := s.getDictBytesIfPresent(dictID)
 	if err != nil {
 		return 0, false, false, err
 	}
-	if existing != nil {
+	if found {
 		if !bytes.Equal(existing, dictBytes) {
 			return 0, false, false, fmt.Errorf("dictdb: dict id collision for %d", dictID)
 		}
@@ -486,18 +486,22 @@ func (s *Store) buildDictPayloadOpsLocked(dictID uint64, checksum [32]byte, dict
 	return ops, nil
 }
 
-func (s *Store) getDictBytesIfPresent(dictID uint64) ([]byte, error) {
+func (s *Store) getDictBytesIfPresent(dictID uint64) ([]byte, bool, error) {
 	if dictID == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	_, ok, err := s.backend.GetSystemEntry(db.SystemDictBytesKey(dictID))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !ok {
-		return nil, nil
+		return nil, false, nil
 	}
-	return s.backend.LookupSystemDictBytes(dictID)
+	b, err := s.backend.LookupSystemDictBytes(dictID)
+	if err != nil {
+		return nil, false, err
+	}
+	return b, true, nil
 }
 
 func (s *Store) dictExists(dictID uint64) (bool, error) {

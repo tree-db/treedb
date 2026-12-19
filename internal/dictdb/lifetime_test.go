@@ -371,6 +371,24 @@ func TestAutoDictionaryLifetime_IdentityReuseFailsClosedOnMissingOrConflict(t *t
 	if _, err := store.PutDictBytes(ctx, dictD); err == nil {
 		t.Fatalf("PutDictBytes accepted reserved dict id 0")
 	}
+
+	// 4. Existing empty dictionary definition must be distinguished from missing and reused cleanly.
+	emptyID, err := store.PutDictBytes(ctx, []byte{})
+	if err != nil {
+		t.Fatalf("PutDictBytes(empty): %v", err)
+	}
+	reuseID, err := store.PutDictBytes(ctx, []byte{})
+	if err != nil || reuseID != emptyID {
+		t.Fatalf("PutDictBytes(empty reuse) = (%d, %v), want (%d, nil)", reuseID, err, emptyID)
+	}
+	pubID, err := store.PublishDict(ctx, []byte{}, 4, "single_value", true)
+	if err != nil || pubID != emptyID {
+		t.Fatalf("PublishDict(empty reuse) = (%d, %v), want (%d, nil)", pubID, err, emptyID)
+	}
+	stagedID, err := store.StagePublishDict(ctx, []byte{}, 4, "single_value", true, nil)
+	if err != nil || stagedID != emptyID {
+		t.Fatalf("StagePublishDict(empty reuse) = (%d, %v), want (%d, nil)", stagedID, err, emptyID)
+	}
 }
 
 func TestAutoDictionaryLifetime_RotationBoundedRetention(t *testing.T) {

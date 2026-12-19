@@ -130,6 +130,15 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 		}
 	}
 
+	// Previously accepted aliases must still be accepted during compaction.
+	if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		Force:                  true,
+		TypedColumnCompression: ColumnStoreTypedColumnCompression(" default "),
+	}); err != nil {
+		_ = cleanup()
+		t.Fatalf("expected alias TypedColumnCompression override to succeed: %v", err)
+	}
+
 	// Unsupported TypedColumnCompression must fail closed before publish.
 	if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		Force:                  true,
@@ -189,6 +198,38 @@ func TestAutoColumnClassCompetition_CollectionRoundTrip(t *testing.T) {
 		want := expected[id]
 		if got["num"] != want["num"] || got["label"] != want["label"] || got["score"] != want["score"] {
 			t.Fatalf("Get(%s)=%v want %v", id, got, want)
+		}
+	}
+}
+
+func TestCanonicalCompactionTypedColumnCompression(t *testing.T) {
+	for _, tc := range []struct {
+		raw  ColumnStoreTypedColumnCompression
+		want ColumnStoreTypedColumnCompression
+	}{
+		{"off", ColumnStoreTypedColumnCompressionNone},
+		{"OFF", ColumnStoreTypedColumnCompressionNone},
+		{"compression_off", ColumnStoreTypedColumnCompressionNone},
+		{" none ", ColumnStoreTypedColumnCompressionNone},
+		{"default", ColumnStoreTypedColumnCompressionLZ4},
+		{"LZ4", ColumnStoreTypedColumnCompressionLZ4},
+		{" Snappy ", ColumnStoreTypedColumnCompressionSnappy},
+		{"MiNLz", TypedColumnCompressionMinLZ},
+		{" AUTO ", ColumnStoreTypedColumnCompressionAuto},
+		{"zstd", ColumnStoreTypedColumnCompressionZSTD},
+		{" ZSTD ", ColumnStoreTypedColumnCompressionZSTD},
+	} {
+		got, err := canonicalCompactionTypedColumnCompression(tc.raw)
+		if err != nil {
+			t.Fatalf("canonicalCompactionTypedColumnCompression(%q): unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("canonicalCompactionTypedColumnCompression(%q)=%q want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, bad := range []ColumnStoreTypedColumnCompression{"bogus_codec", "zstd_dict", "zstd-dict", "brotli"} {
+		if got, err := canonicalCompactionTypedColumnCompression(bad); err == nil {
+			t.Fatalf("canonicalCompactionTypedColumnCompression(%q)=%q, want error", bad, got)
 		}
 	}
 }

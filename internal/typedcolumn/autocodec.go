@@ -395,6 +395,18 @@ func autoCodecResultToDecision(intent compresspolicy.Intent, dataClass compressp
 	}
 }
 
+func setRawFallbackReason(summary *AutoCodecDecision, anyCompressedMetSavings bool) {
+	if summary.FallbackReason != "" {
+		return
+	}
+	if anyCompressedMetSavings {
+		summary.FallbackReason = "raw_cost_win"
+	} else {
+		summary.FallbackReason = "below_min_savings"
+	}
+	summary.Counters.SkipReason = summary.FallbackReason
+}
+
 func columnarCandidateToCompression(id compresspolicy.CandidateID) Compression {
 	if id.IsRaw() {
 		return CompressionNone
@@ -506,9 +518,7 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 				if columnarCandidateToCompression(res.Winner) == CompressionMinLZ {
 					return CompressionMinLZ, minlzOut, summary, nil
 				}
-				if summary.FallbackReason == "" {
-					summary.FallbackReason = "below_min_savings"
-				}
+				setRawFallbackReason(&summary, minlzMeetsMinSavings)
 				summary.ActualCodec = "raw"
 				return CompressionNone, append(minlzBuf[:0], raw...), summary, nil
 			}
@@ -579,9 +589,8 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 				putAutoCodecScratch(scratch)
 				summary.ActualCodec = "raw"
 				summary.Counters.WinnerCodec = "raw"
-				if summary.FallbackReason == "" {
-					summary.FallbackReason = "below_min_savings"
-				}
+				anyCompressedMetSavings := minlzMeetsMinSavings || (!zstdProbeFailed && autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio))
+				setRawFallbackReason(&summary, anyCompressedMetSavings)
 				return CompressionNone, append(minlzBuf[:0], raw...), summary, nil
 			}
 		}
@@ -654,9 +663,15 @@ func finalizeColumnarRawVsZSTD(raw, zstdOut []byte, intent compresspolicy.Intent
 	}
 	summary.ActualCodec = "raw"
 	summary.Counters.WinnerCodec = "raw"
-	if summary.FallbackReason == "" {
-		summary.FallbackReason = "below_min_savings"
+	minSave := lim.MinCompressibilitySave
+	if minSave <= 0 {
+		minSave = compresspolicy.PromotionMinCompressibilitySave
 	}
+	zstdEligible := dataClass != compresspolicy.ColumnarClassLargeDictionary ||
+		len(raw) < compresspolicy.DefaultColumnarBalancedLargeBlockBytes ||
+		compresspolicy.DefaultLargeDictReadAmpFactor <= compresspolicy.ColumnarEffectiveMaxReadAmpFactor(intent, lim)
+	zstdMetSavings := zstdEligible && autoCodecMeetsSavings(len(zstdOut), len(raw), minSave)
+	setRawFallbackReason(&summary, zstdMetSavings)
 	return CompressionNone, append(zstdOut[:0], raw...), summary, nil
 }
 

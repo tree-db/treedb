@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -313,6 +314,13 @@ func (c *Collection) closeCollectionAndSiblingVectorIndexPreparedSearchCaches() 
 	}
 }
 
+func canonicalCompactionTypedColumnCompression(raw ColumnStoreTypedColumnCompression) (ColumnStoreTypedColumnCompression, error) {
+	if strings.EqualFold(strings.TrimSpace(string(raw)), string(ColumnStoreTypedColumnCompressionZSTD)) {
+		return ColumnStoreTypedColumnCompressionZSTD, nil
+	}
+	return canonicalColumnStoreTypedColumnCompression("typed_column_compression", raw)
+}
+
 func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
@@ -329,16 +337,11 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
 	}
 	if opts.TypedColumnCompression != "" {
-		switch opts.TypedColumnCompression {
-		case ColumnStoreTypedColumnCompressionNone,
-			ColumnStoreTypedColumnCompressionSnappy,
-			ColumnStoreTypedColumnCompressionLZ4,
-			TypedColumnCompressionMinLZ,
-			ColumnStoreTypedColumnCompressionZSTD,
-			ColumnStoreTypedColumnCompressionAuto:
-		default:
-			return stats, fmt.Errorf("collections: unsupported typed_column_compression %q", opts.TypedColumnCompression)
+		canonicalComp, err := canonicalCompactionTypedColumnCompression(opts.TypedColumnCompression)
+		if err != nil {
+			return stats, err
 		}
+		opts.TypedColumnCompression = canonicalComp
 	}
 	if opts.AutoCodecProfile != "" {
 		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)

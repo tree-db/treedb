@@ -264,6 +264,76 @@ func TestAutoColumnClassCompetition(t *testing.T) {
 	}
 }
 
+func TestAutoColumnRawFallbackReason(t *testing.T) {
+	balIntent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierGen1ColumnL1}
+	lim := compresspolicy.CompetitionLimits{MinCompressibilitySave: DefaultAutoCodecMinSavingsRatio}
+	raw1k := make([]byte, 1000)
+
+	// 1. finalizeColumnarRawVsZSTD: ZSTD clears 5% savings (90%), raw still wins on score.
+	c, _, dec, err := finalizeColumnarRawVsZSTD(raw1k, make([]byte, 900), balIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelDefault, lim)
+	if err != nil {
+		t.Fatalf("finalizeColumnarRawVsZSTD(90%%): %v", err)
+	}
+	if c != CompressionNone || dec.ActualCodec != "raw" || dec.FallbackReason != "raw_cost_win" || dec.Counters.SkipReason != "raw_cost_win" {
+		t.Fatalf("finalizeColumnarRawVsZSTD(90%%) got codec=%v dec=%+v, want raw/raw_cost_win", c, dec)
+	}
+
+	// 2. finalizeColumnarRawVsZSTD: ZSTD misses 5% savings (97%).
+	c, _, dec, err = finalizeColumnarRawVsZSTD(raw1k, make([]byte, 970), balIntent, compresspolicy.ColumnarClassRegular, compresspolicy.ZSTDLevelDefault, lim)
+	if err != nil {
+		t.Fatalf("finalizeColumnarRawVsZSTD(97%%): %v", err)
+	}
+	if c != CompressionNone || dec.ActualCodec != "raw" || dec.FallbackReason != "below_min_savings" || dec.Counters.SkipReason != "below_min_savings" {
+		t.Fatalf("finalizeColumnarRawVsZSTD(97%%) got codec=%v dec=%+v, want raw/below_min_savings", c, dec)
+	}
+
+	// 3. Three-way EncodeAutoBlockWithDecision path: 128-symbol PRNG payload
+	// with a 2048-byte repeated prefix yields MinLZ ratio ~0.8510 (misses 15%
+	// savings) and ZSTD ratio ~0.8492 (clears 15% savings, loses to raw on
+	// balanced score because 0.675 / 0.8492 < 1.0).
+	buf := make([]byte, 64<<10)
+	copy(buf, bytes.Repeat([]byte("A"), 2048))
+	seed := uint64(0x9e3779b97f4a7c15)
+	for i := 2048; i < len(buf); i++ {
+		seed = seed*6364136223846793005 + 1442695040888963407
+		buf[i] = byte((seed >> 48) % 128)
+	}
+
+	mlzOut, err := minlz.Encode(nil, buf, typedColumnMinLZEncodeLevel(len(buf)))
+	if err != nil {
+		t.Fatalf("minlz encode fixture: %v", err)
+	}
+	if len(mlzOut) >= len(buf) || autoCodecMeetsSavings(len(mlzOut), len(buf), 0.15) {
+		t.Fatalf("fixture unexpected MinLZ ratio=%.4f (want <1.0 and >0.85)", float64(len(mlzOut))/float64(len(buf)))
+	}
+
+	c, out, dec, err := EncodeAutoBlockWithDecision(nil, buf, AutoCodecOptions{
+		Profile:         AutoCodecBalanced,
+		MinSavingsRatio: 0.15,
+	}, compresspolicy.ColumnarBlockRegular)
+	if err != nil {
+		t.Fatalf("EncodeAutoBlockWithDecision(raw_cost_win): %v", err)
+	}
+	if c != CompressionNone || dec.ActualCodec != "raw" || dec.FallbackReason != "raw_cost_win" || dec.Counters.SkipReason != "raw_cost_win" {
+		t.Fatalf("EncodeAutoBlockWithDecision(raw_cost_win) got codec=%v dec=%+v, want raw/raw_cost_win", c, dec)
+	}
+	if !bytes.Equal(out, buf) {
+		t.Fatal("raw_cost_win round-trip mismatch")
+	}
+
+	// Same 3-way path with MinSavingsRatio=0.20 so neither MinLZ nor ZSTD clears savings.
+	c, _, dec, err = EncodeAutoBlockWithDecision(nil, buf, AutoCodecOptions{
+		Profile:         AutoCodecBalanced,
+		MinSavingsRatio: 0.20,
+	}, compresspolicy.ColumnarBlockRegular)
+	if err != nil {
+		t.Fatalf("EncodeAutoBlockWithDecision(below_min_savings): %v", err)
+	}
+	if c != CompressionNone || dec.ActualCodec != "raw" || dec.FallbackReason != "below_min_savings" || dec.Counters.SkipReason != "below_min_savings" {
+		t.Fatalf("EncodeAutoBlockWithDecision(below_min_savings) got codec=%v dec=%+v, want raw/below_min_savings", c, dec)
+	}
+}
+
 func BenchmarkAutoColumnClassProfiles(b *testing.B) {
 	intRaw := make([]byte, 64<<10)
 	for i := 0; i < len(intRaw); i += 8 {

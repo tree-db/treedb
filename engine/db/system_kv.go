@@ -1143,6 +1143,12 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 			db.stagedSystemOpsMu.Lock()
 			if len(db.stagedSystemOps) > 0 || len(db.stagedSystemOpsInFlight) > 0 {
 				var combined []SystemKVOp
+				for _, op := range sortedOps {
+					if systemOpTouchesMetadataRefs(op) {
+						combined = append(combined, op)
+					}
+				}
+				directCount := len(combined)
 				for _, inFlight := range db.stagedSystemOpsInFlight {
 					for _, batch := range inFlight.batches {
 						for _, op := range batch.ops {
@@ -1159,12 +1165,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 						}
 					}
 				}
-				if len(combined) > 0 {
-					for _, op := range sortedOps {
-						if systemOpTouchesMetadataRefs(op) {
-							combined = append(combined, op)
-						}
-					}
+				if len(combined) > directCount {
 					combinedSorted, _, _ := normalizeSystemKVOps(combined)
 					err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, combinedSorted)
 					db.stagedSystemOpsMu.Unlock()
@@ -1542,13 +1543,21 @@ func validateSystemOpSetWithTree(tr *tree.Tree, readPtr func(page.ValuePtr) ([]b
 				overriddenCurrent = make(map[string]struct{}, 2)
 			}
 			overriddenCurrent[string(op.Key)] = struct{}{}
-			if !op.Delete && !op.IsPointer && len(op.Value) == 8 {
-				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
-					refDicts = append(refDicts, id)
+			if !op.Delete {
+				if op.IsPointer {
+					return fmt.Errorf("treedb: dict current key %q must be inline", op.Key)
+				}
+				if len(op.Value) == 8 {
+					if id := binary.BigEndian.Uint64(op.Value); id != 0 {
+						refDicts = append(refDicts, id)
+					}
 				}
 			}
 		case !op.Delete && bytes.HasPrefix(op.Key, systemDictHashPrefix):
-			if !op.IsPointer && len(op.Value) == 8 {
+			if op.IsPointer {
+				return fmt.Errorf("treedb: dict hash key %q must be inline", op.Key)
+			}
+			if len(op.Value) == 8 {
 				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 					refDicts = append(refDicts, id)
 				}
@@ -1783,13 +1792,30 @@ func validateSystemOpSetWithTree(tr *tree.Tree, readPtr func(page.ValuePtr) ([]b
 	return nil
 }
 
+func systemOpsRequireStagedRefValidation(ops []SystemKVOp) bool {
+	for i := range ops {
+		op := ops[i]
+		if !systemOpTouchesMetadataRefs(op) {
+			continue
+		}
+		// Purely additive template definition inserts can only satisfy
+		// template/fp/* references; they never invalidate any existing or
+		// staged reference.
+		if !op.Delete && bytes.HasPrefix(op.Key, systemTemplateDefPrefix) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // validateStagedSystemOpReferencesLocked verifies that the effective combined
 // last-write-wins op set across (in-flight + queued + ops) leaves every
 // surviving dict/current*, dict/hash/*, and template/fp/* reference pointing
 // to a valid live definition (including required chunks for chunked dicts).
 // Callers must hold db.systemMetaPublishMu.RLock() and db.stagedSystemOpsMu.Lock().
 func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
-	if !systemOpsTouchMetadataRefs(ops) {
+	if !systemOpsRequireStagedRefValidation(ops) {
 		return nil
 	}
 	var allOps []SystemKVOp

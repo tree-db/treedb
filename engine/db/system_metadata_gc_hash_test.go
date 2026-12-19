@@ -595,4 +595,107 @@ func TestStagedSystemOps_RejectsHashReferenceToDeletedDict(t *testing.T) {
 			t.Fatalf("committed current dict lost after rejected delete: len=%d err=%v", len(got), err)
 		}
 	})
+
+	t.Run("direct_rotate_and_delete_respects_queued_current", func(t *testing.T) {
+		d, dictA, _, _ := setup(t)
+		defer func() { _ = d.Close() }()
+
+		payloadB := bytes.Repeat([]byte("dict-b-rotate-payload-"), 16)
+		sumB := sha256.Sum256(payloadB)
+		dictB := binary.BigEndian.Uint64(sumB[:8])
+		encodedB := append([]byte{SystemDictEncodingInline}, payloadB...)
+		if err := d.ApplySystemOps([]SystemKVOp{
+			{Key: SystemDictBytesKey(dictB), Value: encodedB},
+		}, true); err != nil {
+			t.Fatalf("ApplySystemOps(dictB): %v", err)
+		}
+
+		curA := make([]byte, 8)
+		binary.BigEndian.PutUint64(curA, dictA)
+		curB := make([]byte, 8)
+		binary.BigEndian.PutUint64(curB, dictB)
+
+		// Stage dict/current=A without committing yet.
+		if err := d.StageSystemOps([]SystemKVOp{{Key: systemDictCurrentKey, Value: curA}}, nil); err != nil {
+			t.Fatalf("StageSystemOps(current=A): %v", err)
+		}
+		// Actual commit order is direct -> inFlight -> queued, so direct
+		// current=B + delete(A) must fail closed because queued current=A
+		// would run afterward and reference deleted A.
+		if err := d.ApplySystemOps([]SystemKVOp{
+			{Key: systemDictCurrentKey, Value: curB},
+			{Key: SystemDictBytesKey(dictA), Delete: true},
+		}, true); !errors.Is(err, valuelog.ErrMissingDict) {
+			t.Fatalf("ApplySystemOps(current=B + delete(A)) err=%v, want ErrMissingDict", err)
+		}
+		// Subsequent ordinary write piggybacks queued current=A cleanly.
+		b := d.NewBatch()
+		defer func() { _ = b.Close() }()
+		if err := b.Set([]byte("after-direct-reject"), []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync after rejected direct rotate+delete failed: %v", err)
+		}
+		gotCur, err := d.GetSystem(systemDictCurrentKey)
+		if err != nil || !bytes.Equal(gotCur, curA) {
+			t.Fatalf("dict/current=%x err=%v, want %x", gotCur, err, curA)
+		}
+		if got, err := d.LookupSystemDictBytesUncached(dictA); err != nil || len(got) == 0 {
+			t.Fatalf("dictA missing after rejected delete: len=%d err=%v", len(got), err)
+		}
+	})
+
+	t.Run("pointer_dict_current_and_hash_rejected", func(t *testing.T) {
+		d, _, hashKey, _ := setup(t)
+		defer func() { _ = d.Close() }()
+
+		ptr := page.ValuePtr{FileID: 1, Offset: 4, Length: 8}
+		keys := [][]byte{
+			systemDictCurrentKey,
+			append(append([]byte(nil), systemDictCurrentPrefix...), "default"...),
+			hashKey,
+		}
+		for _, k := range keys {
+			op := SystemKVOp{Key: k, ValuePtr: ptr, IsPointer: true}
+			if err := d.StageSystemOps([]SystemKVOp{op}, nil); err == nil || !strings.Contains(err.Error(), "must be inline") {
+				t.Fatalf("StageSystemOps(pointer %q) err=%v, want 'must be inline'", k, err)
+			}
+			if err := d.ApplySystemOps([]SystemKVOp{op}, true); err == nil || !strings.Contains(err.Error(), "must be inline") {
+				t.Fatalf("ApplySystemOps(pointer %q) err=%v, want 'must be inline'", k, err)
+			}
+		}
+	})
+
+	t.Run("stage_template_def_additive_fast_path_linear_allocs", func(t *testing.T) {
+		d, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		const count = 500
+		keys := make([][]byte, count)
+		vals := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			keys[i] = SystemTemplateDefKey(uint64(i + 1))
+			vals[i] = []byte(fmt.Sprintf("template-def-payload-%04d", i))
+		}
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < count; i++ {
+			if err := d.StageSystemOps([]SystemKVOp{{Key: keys[i], Value: vals[i]}}, nil); err != nil {
+				t.Fatalf("StageSystemOps(template %d): %v", i, err)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		allocBytes := after.TotalAlloc - before.TotalAlloc
+		t.Logf("StageSystemOps(%d additive template/def ops) TotalAlloc=%d bytes (%.2f KiB)", count, allocBytes, float64(allocBytes)/1024)
+		// Previously O(N^2) queue validation allocated ~55.5 MB for 500 calls.
+		const maxLinearAllocBytes = 8 << 20
+		if allocBytes > maxLinearAllocBytes {
+			t.Fatalf("StageSystemOps(%d additive template/def ops) allocated %d bytes (> %d)", count, allocBytes, maxLinearAllocBytes)
+		}
+	})
 }

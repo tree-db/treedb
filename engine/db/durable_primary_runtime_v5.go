@@ -82,13 +82,20 @@ func (db *DB) primaryCurrentRootV5() *primaryStateRootV5 {
 	return db.durableRoot.primary.current
 }
 
+func primaryArenaExistsV5(dir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, primaryIndexFileName))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // PRIMARY remains available through its existing explicit option or persisted arena.
 // Ordinary fresh stores, including NoWAL and COW, continue to select DATA.
 func (db *DB) attachPrimaryArenaV5(idx *indexGen, opts Options) error {
 	path := filepath.Join(db.dir, primaryIndexFileName)
-	_, e := os.Stat(path)
-	existing := e == nil
-	if e != nil && !os.IsNotExist(e) {
+	existing, e := primaryArenaExistsV5(db.dir)
+	if e != nil {
 		return e
 	}
 	if !existing && !opts.IndexPrimaryDirectory {

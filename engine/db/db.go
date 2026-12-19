@@ -3279,6 +3279,27 @@ func resolveInlineThresholdAndAdaptive(opts Options) (*adaptive.Controller, int)
 	return adaptiveCtrl, inlineThreshold
 }
 
+func usesOnDemandLeafIndex(opts Options) bool {
+	return runtime.GOOS == "windows" && opts.IndexOuterLeavesInValueLog &&
+		opts.CommandWAL && opts.Durability == DurabilityWALOnRelaxed
+}
+
+func resolveIndexChunkSize(opts *Options) error {
+	if !usesOnDemandLeafIndex(*opts) || opts.IndexPrimaryDirectory || opts.ChunkSize != defaultChunkSize {
+		return nil
+	}
+	existingPrimary, err := primaryArenaExistsV5(opts.Dir)
+	if err != nil || existingPrimary {
+		return err
+	}
+	// Extend only to the next valid mapping offset when the index grows.
+	// An existing index extent and a nondefault chunk size are preserved.
+	if granularity := pager.MappingOffsetGranularity(); granularity > 0 && defaultChunkSize%granularity == 0 {
+		opts.ChunkSize = granularity
+	}
+	return nil
+}
+
 func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (result *DB, retErr error) {
 	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	registryTransferred := false
@@ -3328,14 +3349,16 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	}
 	db.ghostManager = ghostManager
 
-	idxPath := filepath.Join(opts.Dir, "index.db")
+	if err := resolveIndexChunkSize(&opts); err != nil {
+		return nil, err
+	}
+	idxPath := filepath.Join(opts.Dir, indexFileName)
 	p, err := pager.OpenWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
 		PrefetchOnRead: opts.PagerPrefetchOnRead,
 		// Avoid allocating spare chunks while the next root seal can make
 		// existing index pages reusable.
-		DisablePreGrow: runtime.GOOS == "windows" && opts.IndexOuterLeavesInValueLog &&
-			opts.CommandWAL && opts.Durability == DurabilityWALOnRelaxed,
+		DisablePreGrow: usesOnDemandLeafIndex(opts),
 	})
 	if err != nil {
 		return nil, err

@@ -13,7 +13,7 @@ import (
 // Uses the original real owner and the existing conditional transaction wrapper;
 // no fabricated successful publication or manual receipt invalidation is used.
 func TestNativeBSONSetJournalReceiptCheckedCleanupInvalidatesSuccess(t *testing.T) {
-	_, backend, _, col := historyExpiryFixture(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}})
+	_, backend, _, col := historyExpiryFixtureWithOpen(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}, openNativeJournalReceiptTestOwner)
 	doc, err := bson.Marshal(bson.D{{Key: "n", Value: int32(1)}})
 	if err != nil {
 		t.Fatal(err)

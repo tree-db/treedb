@@ -36,7 +36,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 	expectedDurableCommits := uint64(2) // Predecessor and shared strict target batch.
 	const wait = 5 * time.Second
 	opts := StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}}
-	s, err := OpenStandaloneServer(opts)
+	s, err := openStandaloneJournalReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 	active = false
 	stopStandaloneMongoClientForTest(t, client, cancel, listener, served, original)
 	t.Log("BSON_SET_ORIGINAL_EXACT_BSON_CHECKED_CLOSE_PASS")
-	s, err = OpenStandaloneServer(opts)
+	s, err = openStandaloneJournalReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

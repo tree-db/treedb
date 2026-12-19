@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -413,6 +414,9 @@ func IsCommandSegmentName(name string) bool {
 }
 
 func OpenCommandJournal(walDir string, opts CommandJournalOptions) (*CommandJournal, error) {
+	if runtime.GOOS == "darwin" && !opts.AllowFixedOnAPFS {
+		_, opts.AllowFixedOnAPFS = fixedWALOnAPFSForTest.Load(filepath.Clean(walDir))
+	}
 	return openCommandJournal(walDir, opts, true)
 }
 

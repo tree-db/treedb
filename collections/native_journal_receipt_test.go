@@ -13,8 +13,17 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	treedb "treedb.dev"
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/durabilitycut"
 )
+
+func openNativeJournalReceiptTestOwner(opts treedb.Options) (*treedb.DB, error) {
+	if opts.ResolvedProfile == treedb.ProfileCommandWALDurable {
+		restore := commitlog.UseFixedWALOnAPFSForTest(backenddb.WALDirPath(opts.Dir))
+		defer restore()
+	}
+	return treedb.Open(opts)
+}
 
 func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed, treedb.ProfileNoWALFast} {
@@ -22,7 +31,7 @@ func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 			dir := t.TempDir()
 			opts := treedb.OptionsFor(profile, dir)
 			opts.MemtableMode = "cow_btree"
-			owner, err := treedb.Open(opts)
+			owner, err := openNativeJournalReceiptTestOwner(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,7 +75,7 @@ func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 				}
 				otherOpts := treedb.OptionsFor(profile, t.TempDir())
 				otherOpts.MemtableMode = "cow_btree"
-				other, err := treedb.Open(otherOpts)
+				other, err := openNativeJournalReceiptTestOwner(otherOpts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -113,7 +122,7 @@ func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 			if err := owner.Close(); err != nil {
 				t.Fatal(err)
 			}
-			fresh, err := treedb.Open(opts)
+			fresh, err := openNativeJournalReceiptTestOwner(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -151,7 +160,7 @@ func TestNativeBSONJournalReceiptPhysicalFailureIsTerminal(t *testing.T) {
 		t.Run(string(profile), func(t *testing.T) {
 			opts := treedb.OptionsFor(profile, t.TempDir())
 			opts.MemtableMode = "cow_btree"
-			owner, err := treedb.Open(opts)
+			owner, err := openNativeJournalReceiptTestOwner(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -229,7 +238,7 @@ func (t *journalCleanupTxn) Close() error {
 }
 
 func TestNativeBSONJournalReceiptCheckedCleanupInvalidatesSuccess(t *testing.T) {
-	_, _, _, col := historyExpiryFixture(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}})
+	_, _, _, col := historyExpiryFixtureWithOpen(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}, openNativeJournalReceiptTestOwner)
 	tx, err := col.nativeJSON.beginPrepared("docs")
 	if err != nil {
 		t.Fatal(err)

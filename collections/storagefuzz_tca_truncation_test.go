@@ -165,6 +165,8 @@ type tcaTruncProbeResult struct {
 	groupQueryErr    error
 	hourQueryErr     error
 	getErr           error
+	physicalScanErr  error
+	liveRefs         []ColumnAssetRef
 	silentCorruptErr error
 	panicked         bool
 	panicVal         any
@@ -172,7 +174,7 @@ type tcaTruncProbeResult struct {
 }
 
 func (r tcaTruncProbeResult) anyFailClosedErr() error {
-	for _, err := range []error{r.openErr, r.openColErr, r.groupQueryErr, r.hourQueryErr, r.getErr} {
+	for _, err := range []error{r.openErr, r.openColErr, r.groupQueryErr, r.hourQueryErr, r.getErr, r.physicalScanErr} {
 		if err != nil {
 			return err
 		}
@@ -326,6 +328,27 @@ func probeTCATruncatedDB(
 			return res
 		}
 	}
+	// Optimized queries can answer from alternate representations. A verified
+	// row scan must decode every row asset in the reopened active manifest.
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotView()
+	if err != nil {
+		res.physicalScanErr = err
+		return res
+	}
+	defer closeView()
+	for _, entry := range view.AssetRefs {
+		res.liveRefs = append(res.liveRefs, entry.Ref)
+	}
+	diag, err := col.scanColumnPhysicalRowsInSnapshotView(view, columnPhysicalScanRequest{
+		ProjectedColumns: []string{"tag", "time_us"},
+		ReadIntegrity:    ColumnAssetReadIntegrityVerify,
+	})
+	if err != nil {
+		res.physicalScanErr = err
+	} else if len(res.liveRefs) == 0 || diag.DecodedBlocks != len(res.liveRefs) {
+		res.silentCorruptErr = fmt.Errorf("verified physical scan decoded %d of %d active row assets", diag.DecodedBlocks, len(res.liveRefs))
+	}
+
 	return res
 }
 
@@ -558,16 +581,40 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		}
 	}
 
-	// Capture live manifest refs before closing so we target genuinely live .tca blocks.
-	liveRefs := columnManifestAssetRefsForCollectionM12A(t, db, col)
-	if len(liveRefs) == 0 {
-		t.Fatalf("%s(enc=%v): expected >=1 live manifest .tca asset ref after CompactStorage", layout, encrypted)
-	}
 	assetRootDir := db.ColumnAssetRootDir()
 
-	// Target the last live part image in each segment. The aggregate and
-	// point probes can bypass optional dictionary and int64 sidecars, so a
-	// mutation of one of those blocks may leave every probed read intact.
+	// Cleanly close source DB before cloning.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	mgr = nil
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	db = nil
+
+	closedModel, err := powerlossoracle.Capture(dir)
+	if err != nil {
+		t.Fatalf("powerlossoracle.Capture(closed): %v", err)
+	}
+
+	// Positive control: intact clone with preserved physical identities opens
+	// cleanly and matches all docs & column queries.
+	posDir, releasePos := materializeTCATruncClone(t, closedModel, "tca_positive")
+	posRes := probeTCATruncatedDB(posDir, colName, ring, model, docs, keySpace)
+	releasePos()
+	if posRes.panicked {
+		t.Fatalf("positive control panicked: %v\n%s", posRes.panicVal, posRes.panicStack)
+	}
+	if posRes.silentCorruptErr != nil {
+		t.Fatalf("positive control silent mismatch: %v", posRes.silentCorruptErr)
+	}
+	if err := posRes.anyFailClosedErr(); err != nil {
+		t.Fatalf("positive control failed unexpectedly: %v", err)
+	}
+
+	// Choose the last row asset per segment from the intact clone's reopened
+	// manifest. This is the actual dependency set exercised by the verified scan.
 	type liveSegInfo struct {
 		relPath string
 		absPath string
@@ -575,7 +622,7 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		ref     ColumnAssetRef
 	}
 	segMap := make(map[string]liveSegInfo)
-	for _, ref := range liveRefs {
+	for _, ref := range posRes.liveRefs {
 		if ref.Kind != ColumnAssetKindTCS1PartImage {
 			continue
 		}
@@ -616,39 +663,9 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		return liveSegs[i].relPath < liveSegs[j].relPath
 	})
 
-	// Cleanly close source DB before cloning.
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("mgr.Close: %v", err)
-	}
-	mgr = nil
-	if err := db.Close(); err != nil {
-		t.Fatalf("db.Close: %v", err)
-	}
-	db = nil
-
-	t.Logf("primary TCA mutation target: %s offset=%d segment=%s", liveSegs[0].ref.Kind, liveSegs[0].ref.Offset, liveSegs[0].relPath)
+	t.Logf("primary TCA mutation target: %s generation=%d offset=%d length=%d segment=%s", liveSegs[0].ref.Kind, liveSegs[0].ref.Generation, liveSegs[0].ref.Offset, liveSegs[0].ref.Length, liveSegs[0].relPath)
 	// Direct production decoder / AEAD / checksum witness on the primary live ref.
 	runDirectTCADecoderWitness(t, liveSegs[0].absPath, liveSegs[0].ref, ring, encrypted)
-
-	closedModel, err := powerlossoracle.Capture(dir)
-	if err != nil {
-		t.Fatalf("powerlossoracle.Capture(closed): %v", err)
-	}
-
-	// Positive control: intact clone with preserved physical identities opens
-	// cleanly and matches all docs & column queries.
-	posDir, releasePos := materializeTCATruncClone(t, closedModel, "tca_positive")
-	posRes := probeTCATruncatedDB(posDir, colName, ring, model, docs, keySpace)
-	releasePos()
-	if posRes.panicked {
-		t.Fatalf("positive control panicked: %v\n%s", posRes.panicVal, posRes.panicStack)
-	}
-	if posRes.silentCorruptErr != nil {
-		t.Fatalf("positive control silent mismatch: %v", posRes.silentCorruptErr)
-	}
-	if err := posRes.anyFailClosedErr(); err != nil {
-		t.Fatalf("positive control failed unexpectedly: %v", err)
-	}
 
 	// Build mutation plans against live .tca segment(s).
 	segLimit := 1

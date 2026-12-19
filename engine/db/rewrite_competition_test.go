@@ -332,8 +332,17 @@ func TestAutoRewriteCompetition(t *testing.T) {
 		}
 		t.Logf("offline_rewrite_1: bytes_before=%d bytes_after=%d records_copied=%d segments_before=%d segments_after=%d",
 			stats1.BytesBefore, stats1.BytesAfter, stats1.RecordsCopied, stats1.SegmentsBefore, stats1.SegmentsAfter)
+		codecs1 := scanCompressedFrameCodecs(t, ValueLogDirPath(dir))
+		if len(codecs1) == 0 {
+			t.Fatal("expected compressed frames after offline rewrite 1")
+		}
+		for _, c := range codecs1 {
+			if c != valuelog.BlockCodecZSTDByteSplit4 {
+				t.Fatalf("expected persisted codec ZSTDByteSplit4 after rewrite 1, got %v (all=%v)", c, codecs1)
+			}
+		}
 
-		// Reopen and verify exact logical readback.
+		// Reopen and verify exact logical readback of live keys and absence of deleted keys.
 		d2, err := Open(opts)
 		if err != nil {
 			t.Fatalf("Reopen(1): %v", err)
@@ -345,18 +354,218 @@ func TestAutoRewriteCompetition(t *testing.T) {
 				t.Fatalf("Get(%s): err=%v len=%d want=%d", k, err, len(got), len(want))
 			}
 		}
+		for i := 0; i < numKeys; i += 4 {
+			got, err := d2.Get(keys[i])
+			if err != nil || got != nil {
+				_ = d2.Close()
+				t.Fatalf("deleted key %s still present after rewrite 1: err=%v len=%d", keys[i], err, len(got))
+			}
+		}
 		if err := d2.Close(); err != nil {
 			t.Fatal(err)
 		}
 
-		// Second offline rewrite must preserve identical bytes/records without error.
+		// Second offline rewrite must preserve identical bytes, record count, and codec.
 		stats2, err := ValueLogRewriteOffline(opts)
 		if err != nil {
 			t.Fatalf("ValueLogRewriteOffline(2): %v", err)
 		}
 		t.Logf("offline_rewrite_2: bytes_before=%d bytes_after=%d records_copied=%d segments_before=%d segments_after=%d",
 			stats2.BytesBefore, stats2.BytesAfter, stats2.RecordsCopied, stats2.SegmentsBefore, stats2.SegmentsAfter)
+		if stats2.BytesBefore != stats1.BytesAfter || stats2.BytesAfter != stats2.BytesBefore || stats2.RecordsCopied != 1 {
+			t.Fatalf("second offline rewrite did not copy the single grouped frame verbatim: stats1=%+v stats2=%+v", stats1, stats2)
+		}
+		codecs2 := scanCompressedFrameCodecs(t, ValueLogDirPath(dir))
+		if len(codecs2) != len(codecs1) {
+			t.Fatalf("frame count changed on rewrite 2: %d -> %d", len(codecs1), len(codecs2))
+		}
+		for i, c := range codecs2 {
+			if c != valuelog.BlockCodecZSTDByteSplit4 {
+				t.Fatalf("expected persisted codec ZSTDByteSplit4 after rewrite 2 frame %d, got %v", i, c)
+			}
+		}
+		d3, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Reopen(2): %v", err)
+		}
+		for k, want := range expected {
+			got, err := d3.Get([]byte(k))
+			if err != nil || !bytes.Equal(got, want) {
+				_ = d3.Close()
+				t.Fatalf("Get(%s) after rewrite 2: err=%v len=%d want=%d", k, err, len(got), len(want))
+			}
+		}
+		for i := 0; i < numKeys; i += 4 {
+			got, err := d3.Get(keys[i])
+			if err != nil || got != nil {
+				_ = d3.Close()
+				t.Fatalf("deleted key %s still present after rewrite 2: err=%v len=%d", keys[i], err, len(got))
+			}
+		}
+		if err := d3.Close(); err != nil {
+			t.Fatal(err)
+		}
 	})
+
+	t.Run("sealed_bytesplit4_cache_preserves_codec", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := Options{
+			Dir: dir,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 64,
+				Compression:      ValueLogCompressionAuto,
+				BlockCodec:       ValueLogBlockZSTD,
+				CompressionGoal:  CompressionGoalStorageDense,
+			},
+		}
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		fileID, err := valuelog.EncodeFileID(0, 9)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vlogDir := ValueLogDirPath(dir)
+		if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTypedSampleSegment(t, vlogDir, "value-l0-000009.log", fileID, valuelog.BlockCodecMinLZ, makeVectorVal, 128)
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+		set := d.valueLogManager.CurrentSetNoRefresh()
+		defer d.valueLogManager.Release(set)
+		vf := set.Files[fileID]
+		if vf == nil {
+			t.Fatalf("missing valuelog.File for fileID=%d", fileID)
+		}
+
+		intent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalStorageDense,
+			Tier: compresspolicy.TierColdCompact,
+		}
+		dec1, probed1, err := evaluateValueLogFilePromotion(ctx, vf, intent)
+		if err != nil || !probed1 {
+			t.Fatalf("eval 1: probed=%t err=%v", probed1, err)
+		}
+		dec2, probed2, err := evaluateValueLogFilePromotion(ctx, vf, intent)
+		if err != nil || !probed2 {
+			t.Fatalf("eval 2: probed=%t err=%v", probed2, err)
+		}
+		if dec1.TargetCodec != valuelog.BlockCodecZSTDByteSplit4 {
+			t.Fatalf("eval 1 expected ZSTDByteSplit4, got %+v", dec1)
+		}
+		if dec2.Action != dec1.Action || dec2.TargetCodec != dec1.TargetCodec || dec2.TargetZSTDLevel != dec1.TargetZSTDLevel {
+			t.Fatalf("sealed promotion eval diverged: dec1=%+v dec2=%+v", dec1, dec2)
+		}
+	})
+
+	t.Run("mixed_raw_dominant_keeps_source_over_uniform_encodings", func(t *testing.T) {
+		dir := t.TempDir()
+		fileID, err := valuelog.EncodeFileID(0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		segPath := filepath.Join(dir, "value-l0-000010.log")
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Majority raw incompressible frames so CurrentCodec == BlockCodecNone,
+		// paired with highly compressible ZSTD frames so CurrentStoredBytes
+		// strictly beats both uniform all-raw and uniform compressed encodings.
+		rid := uint64(1)
+		w.SetBlockCompression(valuelog.BlockCodecNone, false)
+		for f := 0; f < 5; f++ {
+			recs := make([]valuelog.Record, 8)
+			for i := range recs {
+				b := make([]byte, 1024)
+				_, _ = rand.Read(b)
+				recs[i] = valuelog.Record{RID: rid, Value: b}
+				rid++
+			}
+			if _, err := w.AppendFrame(0, nil, recs); err != nil {
+				_ = w.Close()
+				t.Fatal(err)
+			}
+		}
+		w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		for f := 0; f < 3; f++ {
+			recs := make([]valuelog.Record, 8)
+			for i := range recs {
+				recs[i] = valuelog.Record{RID: rid, Value: bytes.Repeat([]byte("highly-compressible-mixed-segment-text-"), 32)}
+				rid++
+			}
+			if _, err := w.AppendFrame(0, nil, recs); err != nil {
+				_ = w.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(segPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		intent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalStorageDense,
+			Tier: compresspolicy.TierColdCompact,
+		}
+		rwDec, probed, _, err := evaluateReaderAtRewriteCompetition(ctx, f, info.Size(), intent, compresspolicy.StreamValueVLog)
+		if err != nil || !probed {
+			t.Fatalf("mixed raw-dominant: probed=%t err=%v", probed, err)
+		}
+		if !rwDec.KeepSource || rwDec.Promotion.Action != compresspolicy.PromotionKeepCurrent {
+			t.Fatalf("expected mixed raw-dominant segment to be kept as-is, got keep=%t promo=%+v comp=%+v",
+				rwDec.KeepSource, rwDec.Promotion, rwDec.Competition)
+		}
+	})
+}
+
+func scanCompressedFrameCodecs(t *testing.T, vlogDir string) []valuelog.BlockCodec {
+	t.Helper()
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+	}
+	var codecs []valuelog.BlockCodec
+	for _, ent := range entries {
+		if ent.IsDir() || filepath.Ext(ent.Name()) != ".log" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(vlogDir, ent.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", ent.Name(), err)
+		}
+		off := 0
+		for off+valuelog.HeaderSize <= len(data) {
+			valLen := int(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+			end := off + valuelog.HeaderSize + valLen
+			if valLen <= 0 || end > len(data) {
+				break
+			}
+			if data[off+5]&1 != 0 {
+				hdr, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+				if decErr != nil {
+					t.Fatalf("DecodeFrame(%s@%d): %v", ent.Name(), off, decErr)
+				}
+				if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
+					codecs = append(codecs, valuelog.BlockCodec(hdr.Reserved))
+				}
+			}
+			off = end
+		}
+	}
+	return codecs
 }
 
 func TestRewriteIterator_DisableDictIndependentOfEnforceTargetCodec(t *testing.T) {

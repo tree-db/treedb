@@ -1253,6 +1253,10 @@ func BenchmarkCollectionMixedReadWriteScalingSecondaryUnique(b *testing.B) {
 // before snapshotting span-native counters, so post-insert production evidence
 // is populated even when all inserted documents fit in RAM during the timed loop.
 func TestCollectionShapeInsertBatchNoWALFastReportsSpanNativeEvidence(t *testing.T) {
+	const flushWorkers = 2
+	prev := runtime.GOMAXPROCS(flushWorkers)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
 	t.Setenv("TREEDB_COLLECTION_BENCH_ENGINE", "no_wal_fast")
 	t.Setenv("TREEDB_COLLECTION_BENCH_DOCUMENT_FORMAT", "json")
 	t.Setenv("TREEDB_COLLECTION_REPORT_DISK_USAGE", "true")
@@ -1262,6 +1266,9 @@ func TestCollectionShapeInsertBatchNoWALFastReportsSpanNativeEvidence(t *testing
 	opts := treedb.OptionsForBenchmark(treedb.ProfileFast, t.TempDir())
 	opts.IndexOuterLeavesInValueLog = true
 	opts.IndexInternalBaseDelta = false
+	// Give Auto enough configured workers to exercise span-native reporting
+	// independently of the host's physical-core count.
+	opts.FlushApplyConcurrency = flushWorkers
 	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
 		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)

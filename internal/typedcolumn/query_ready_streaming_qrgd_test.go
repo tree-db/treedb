@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -620,5 +621,20 @@ func TestQueryReadyStreamingRepeatedShortStringsWorkspaceBound(t *testing.T) {
 	}
 	if res.Stats.PeakEncodedBufferBytes > filePeakEst {
 		t.Fatalf("repeated short strings PeakEncodedBufferBytes=%d exceeds EstimatedStreamingFilePeakBytes=%d", res.Stats.PeakEncodedBufferBytes, filePeakEst)
+	}
+}
+
+func TestStreamingFilePeakIncludesEmitterCarryOver(t *testing.T) {
+	plan := &QueryReadyBaseStreamingPlan{maxLiveBytes: 2 << 20, emitWorkers: 3, maxGlobalDictBytes: 8 << 20}
+	peak, err := plan.EstimatedStreamingFilePeakBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(6<<20) + int64(plan.maxGlobalDictBytes)*QueryReadyGlobalDictMergeWorkspaceMultiplier; peak < want {
+		t.Fatalf("peak %d omits retained emitter workspace, want at least %d", peak, want)
+	}
+	plan.maxLiveBytes = math.MaxInt64 / 3
+	if _, err = plan.EstimatedStreamingFilePeakBytes(); err == nil {
+		t.Fatal("accepted overflow across phases")
 	}
 }

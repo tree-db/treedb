@@ -1378,7 +1378,7 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 		}
 		return CompactStorageStats{
 			Phases: []treedbdb.CompactStoragePhaseStats{
-				{Name: "index-vacuum", Status: CompactStoragePhaseStatusSucceeded},
+				{Name: "value-log-gc", Status: CompactStoragePhaseStatusSucceeded},
 			},
 		}, nil
 	}
@@ -1422,19 +1422,24 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 	// stale_audit_streak and keep last_err visible instead of resetting on plan.
 	w.staleAuditStreak.Store(0)
 	w.lastErr.Store("")
-	var sawCompactAllowStale bool
+	var compactCalls int
 	w.stateMu.Lock()
 	w.planCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
 		return CompactStorageStats{
-			Before: []CompactStorageUsage{{Name: "index", Bytes: 256 << 20}},
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 256 << 20},
+				{Name: "value_vlog", Bytes: 128 << 20},
+			},
 			RemainingDebt: CompactStorageDebt{
-				IndexVacuumRequired: true,
+				ValueLogGCSegments: 1,
+				ValueLogGCBytes:    96 << 20,
 			},
 		}, nil
 	}
 	w.compactCoreFn = func(_ context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
-		if opts.AllowStaleAuditSnapshot {
-			sawCompactAllowStale = true
+		compactCalls++
+		if !opts.AllowStaleAuditSnapshot {
+			t.Error("expected compactCore to receive AllowStaleAuditSnapshot=true")
 		}
 		return CompactStorageStats{}, ErrCompactStorageAuditStale
 	}
@@ -1445,8 +1450,8 @@ func TestBgStorageMaintain_BackendModeStalePlanFallbackAndStreakVisibility(t *te
 	now = now.Add(4 * time.Hour)
 	_, _ = w.runOnceMode(context.Background(), db, true)
 
-	if !sawCompactAllowStale {
-		t.Fatalf("expected compactCore to receive AllowStaleAuditSnapshot=true")
+	if compactCalls != 2 {
+		t.Fatalf("compactCalls=%d want 2", compactCalls)
 	}
 	stats = make(map[string]string)
 	bgStorageMaintainStatsInto(stats, w)

@@ -22,7 +22,7 @@ for this cache. The exclusive mount discards interrupted staging under
 `/cache` on restart. Never use a writable database's store. Close your
 snapshot before releasing the mount.
 
-Use `remote.Open` as in [main_js.go](main_js.go). Supply an absolute
+Use `remote.OpenSession` as in [main_js.go](main_js.go). Supply an absolute
 manifest URL and keep its context alive through reads. The default worker
 transport uses Fetch. Set `FetchTransport.OnBytes` to report stream bytes.
 A public [range origin](../remote_http/) must expose Content-Range and
@@ -31,3 +31,8 @@ The memory budget passed to installRemoteCache applies to fallback file
 contents when the mount fails. It does not bound Go heap, live reads,
 or the persistent store. Check `mount.persistent` before reporting offline
 reuse. Quota errors after a successful mount can still fail writes.
+
+[fixture.go](fixture.go) shows how to close the writer and publish with
+`objstore.ExportStatic`. Upload all referenced immutable objects before
+switching the public manifest. Keep earlier objects available to pinned
+readers. For native use, see the [session example](../../docs/guides/remote-sessions.md).

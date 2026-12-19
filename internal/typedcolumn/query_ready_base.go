@@ -592,8 +592,9 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedStreamingFilePeakBytes() (int64, 
 		return 0, errors.New("typedcolumn: query-ready streaming live workspace overflow")
 	}
 	liveWorkspace := p.maxLiveBytes * emitWorkers
-	// Phase 2 (column-at-a-time QRGD loser-tree merge + streaming WriteAt) runs
-	// strictly after Phase 1 emitter buffers are released.
+	// The dictionary merge follows part emission, but the heap can still
+	// contain emitter scratch marked during the same GC cycle. Budget both
+	// workspaces without charging for a monolithic output buffer.
 	var dictMergeWorkspace int64
 	if p.maxGlobalDictBytes > 0 {
 		if int64(p.maxGlobalDictBytes) > math.MaxInt64/QueryReadyGlobalDictMergeWorkspaceMultiplier {
@@ -601,10 +602,10 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedStreamingFilePeakBytes() (int64, 
 		}
 		dictMergeWorkspace = int64(p.maxGlobalDictBytes) * QueryReadyGlobalDictMergeWorkspaceMultiplier
 	}
-	phasePeak := liveWorkspace
-	if dictMergeWorkspace > phasePeak {
-		phasePeak = dictMergeWorkspace
+	if liveWorkspace > math.MaxInt64-dictMergeWorkspace {
+		return 0, errors.New("typedcolumn: streaming file workspace overflow")
 	}
+	phasePeak := liveWorkspace + dictMergeWorkspace
 	if phasePeak > math.MaxInt64-headerAndTable || phasePeak+headerAndTable > math.MaxInt64-fixedBuildBytes || phasePeak+headerAndTable+fixedBuildBytes > math.MaxInt64-metadata {
 		return 0, errors.New("typedcolumn: query-ready streaming file peak size overflow")
 	}

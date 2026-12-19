@@ -28,8 +28,8 @@ class EventGateTests(unittest.TestCase):
         self.assertEqual(result["skips"], {package: [name]})
 
     def test_skipped_maintenance_witness(self):
-        pkg = "treedb.dev/internal/storagefuzz"
-        name = "TestStorageMaintenanceStress"
+        pkg = "treedb.dev/engine/db"
+        name = "TestVacuumOnlineCatchupStress"
         child = name + "/vacuum_online_catchup_nowal"
         required = [(pkg, name + "/" + case) for case in REQUIRED_CHILDREN.get(name, ())]
         stream = events(pkg, ("skip", child), ("pass", name), ("pass", None))

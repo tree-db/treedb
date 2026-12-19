@@ -41,6 +41,10 @@ type legacyOnlineVacuumCapabilityV1 interface {
 // online vacuum tests. It remains nil in production.
 var testHookVacuumAfterBaseSnapshot func()
 
+// testHookVacuumBeforeLateDrain runs after the ordinary replay passes and
+// before the counted late drain, while foreground writes are still admitted.
+var testHookVacuumBeforeLateDrain func()
+
 const (
 	vacuumDeltaBatchSize        = 4096
 	vacuumCatchupPassesMax      = 3
@@ -1346,6 +1350,9 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		if err := ctx.Err(); err != nil {
 			cleanupNewPager()
 			return err
+		}
+		if testHookVacuumBeforeLateDrain != nil {
+			testHookVacuumBeforeLateDrain()
 		}
 		lateStarted := time.Now()
 		lateOps, lateRanges := db.vacuum.DrainApplyPlan()

@@ -2,6 +2,8 @@
 
 `tree-db/treedb` (`module treedb.dev`) is the standalone, 100% pure-Go (`CGO_ENABLED=0`), MIT-licensed TreeDB database engine.
 
+Use the [release runbook](docs/release-runbook.md) for candidate qualification, publication and downstream recovery.
+
 ## Project Status (Pre-Alpha)
 
 - TreeDB is **Pre-Alpha (`v0.1.x`)**. On-disk formats and public APIs may change without binary backward-compatibility guarantees.

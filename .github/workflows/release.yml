@@ -1,0 +1,89 @@
+name: Qualify and release TreeDB
+run-name: TreeDB ${{ inputs.version }} / ${{ inputs.mode }}
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/release/n/**'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [prepare, verify, publish, resume, finish]
+        required: true
+      version:
+        description: Stable v0 module tag
+        type: string
+        required: true
+      request:
+        description: Exact release request JSON
+        type: string
+        required: true
+      workflows:
+        description: JSON object keyed by workflow filename with numeric run IDs
+        type: string
+        default: '{}'
+      cold:
+        description: Consumer cold run ID for finish
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: engine-release-${{ github.event_name }}
+  cancel-in-progress: false
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -B .github/release/a/check_policy.py
+          python3 -B -m unittest discover -s .github/release/n
+  release:
+    needs: fixtures
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: ${{ (inputs.mode == 'prepare' || inputs.mode == 'verify') && 'release-qualification' || 'release-publisher' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v2
+        if: inputs.mode == 'prepare'
+        id: launcher
+        with:
+          app-id: ${{ vars.QUALIFICATION_APP_ID }}
+          private-key: ${{ secrets.QUALIFICATION_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-actions: write
+      - uses: actions/create-github-app-token@v2
+        if: inputs.mode == 'publish' || inputs.mode == 'resume' || inputs.mode == 'finish'
+        id: writer
+        with:
+          app-id: ${{ vars.WRITER_APP_ID }}
+          private-key: ${{ secrets.WRITER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-actions: write
+          permission-administration: read
+          permission-variables: read
+      - name: Validate the pinned release
+        env:
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          REQUEST: ${{ inputs.request }}
+          WORKFLOWS: ${{ inputs.workflows }}
+          COLD: ${{ inputs.cold }}
+          GH_TOKEN: ${{ steps.launcher.outputs.token || secrets.QUALIFICATION_READ_TOKEN }}
+          WRITER_ID: ${{ vars.WRITER_APP_ID }}
+          QUALIFICATION_READ_TOKEN: ${{ secrets.QUALIFICATION_READ_TOKEN }}
+          PUBLISH_TOKEN: ${{ steps.writer.outputs.token }}
+        run: python3 -B .github/release/n/release.py
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'prepare'
+        with:
+          name: release-workflows
+          path: ${{ runner.temp }}/workflows.json
+          if-no-files-found: error

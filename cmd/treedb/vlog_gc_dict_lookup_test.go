@@ -21,9 +21,16 @@ func TestVlogGC_BackendOpenWithDictFrames_WiresDictLookup(t *testing.T) {
 	opts.ValueLog.PointerThreshold = 1
 	opts.ValueLog.Compression = treedb.ValueLogCompressionAuto
 	opts.ValueLog.AutoPolicy = treedb.ValueLogAutoSize
-	opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: treedb.AutotuneOff}
-	// Keep dict training/publish deterministic across hosts.
+	opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{
+		Mode:       treedb.AutotuneOff,
+		CandidateK: []int{1, 2, 4, 8},
+	}
+	// Keep dict training/publish deterministic across slow/fast CI hosts:
+	// size ExpectedUsefulBytes to the ~8MiB phase-2 corpus and cap CandidateK
+	// at 8 so wall-clock jitter during bootstrap cannot push amortization or K
+	// into the 16/32 range where non-dict ZSTD catches up on 245B records.
 	opts.ValueLog.DictAdaptiveRatio = -1
+	opts.ValueLog.DictTrain.ExpectedUsefulBytes = 8 << 20
 	opts.NotifyError = func(err error) {
 		select {
 		case bgErrCh <- err:

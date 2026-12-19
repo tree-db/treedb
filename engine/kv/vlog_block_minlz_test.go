@@ -9,12 +9,13 @@ import (
 )
 
 func TestValueLogBlockMinLZ_EnumAndEnv(t *testing.T) {
-	if ValueLogBlockSnappy != 0 ||
-		ValueLogBlockLZ4 != 1 ||
-		ValueLogBlockZSTD != 2 ||
-		ValueLogBlockMinLZ != 3 {
-		t.Fatalf("unexpected ValueLogBlockCodec enum values: snappy=%d lz4=%d zstd=%d minlz=%d",
-			ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ)
+	if ValueLogBlockAuto != 0 ||
+		ValueLogBlockSnappy != 1 ||
+		ValueLogBlockLZ4 != 2 ||
+		ValueLogBlockZSTD != 3 ||
+		ValueLogBlockMinLZ != 4 {
+		t.Fatalf("unexpected ValueLogBlockCodec enum values: auto=%d snappy=%d lz4=%d zstd=%d minlz=%d",
+			ValueLogBlockAuto, ValueLogBlockSnappy, ValueLogBlockLZ4, ValueLogBlockZSTD, ValueLogBlockMinLZ)
 	}
 
 	// Default options must remain unchanged (MinLZ is strictly opt-in).

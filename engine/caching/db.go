@@ -9857,8 +9857,9 @@ type Options struct {
 	// 0=default(unset; normalized to auto by TreeDB Open), 1=off, 2=block,
 	// 3=dict, 4=auto.
 	ValueLogCompression uint8
-	// ValueLogBlockCodec selects block codec when block compression is enabled:
-	// 0=snappy, 1=lz4, 2=zstd, 3=minlz.
+	// ValueLogBlockCodec selects block codec when block compression is enabled,
+	// using backenddb.ValueLogBlockCodec values (0=auto/unset -> snappy fallback,
+	// 1=snappy, 2=lz4, 3=zstd, 4=minlz).
 	ValueLogBlockCodec uint8
 	// ValueLogAllowOuterLeafZSTD opts live outer-leaf (leaf_vlog) writes into
 	// ZSTD / Dict-ZSTD when ValueLogBlockCodec is ZSTD.
@@ -28543,16 +28544,7 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		if liveBytes*3 >= uint64(indexFileSize) {
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
-		defer cancel()
-		if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
-			if errors.Is(err, backenddb.ErrVacuumUnsupported) {
-				return nil
-			}
-			return err
-		}
-		db.checkpointAutoVacuumRuns.Add(1)
-		return nil
+		return db.runCheckpointVacuum(vacuumer)
 	}
 
 	runs := db.checkpointRuns.Load() + 1
@@ -28595,8 +28587,18 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		return nil
 	}
 
+	return db.runCheckpointVacuum(vacuumer)
+}
+
+func (db *DB) runCheckpointVacuum(vacuumer backendIndexVacuumer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
 	defer cancel()
+	// The checkpoint cutover fences writers throughout the read-only
+	// eligibility checks. Only a physical mutation can invalidate the
+	// basis. Mark it before entering the backend, including panic paths.
+	if db.cow != nil {
+		db.cow.refreshRequired.Store(true)
+	}
 	if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
 		if errors.Is(err, backenddb.ErrVacuumUnsupported) {
 			return nil

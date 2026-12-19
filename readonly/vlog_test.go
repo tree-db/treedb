@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"testing"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/s2"
 	"github.com/tree-db/compress/zstd"
 	"github.com/tree-db/minlz"
+	"treedb.dev/internal/limits"
 )
 
 func TestAllowsCompactLeafPayload_RequiresLeafVLogNamespace(t *testing.T) {
@@ -245,4 +248,233 @@ func TestDecompressFrame_MinLZ(t *testing.T) {
 	if _, err := vs.decompressFrame(blockCodecMinLZ, 0, oversized[:1+n+4], 64); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("oversized header err = %v, want ErrCorrupt", err)
 	}
+}
+
+func makeDictBenchData(tb testing.TB) (dict []byte, raw []byte, lz4Enc []byte, zstdEnc []byte) {
+	tb.Helper()
+	samples := make([][]byte, 32)
+	var hist bytes.Buffer
+	for i := range samples {
+		samples[i] = []byte(fmt.Sprintf(
+			`{"$type":"app.bsky.feed.post","createdAt":"2026-04-01T12:%02d:%02d.%03dZ","langs":["en"],"did":"did:plc:%08x%08x","text":"dictionary codec parity bench sample %06d with repeated json schema fields"}`,
+			(i/60)%60, i%60, (i*37)%1000, uint32(i*2654435761), uint32(i*1597334677+1), i,
+		))
+		if hist.Len() < 4096 {
+			hist.Write(samples[i])
+		}
+	}
+	var err error
+	dict, err = zstd.BuildDict(zstd.BuildDictOptions{
+		ID:       1,
+		Contents: samples,
+		History:  hist.Bytes(),
+		Offsets:  [3]int{1, 4, 8},
+		Level:    zstd.SpeedFastest,
+	})
+	if err != nil {
+		tb.Fatalf("zstd.BuildDict: %v", err)
+	}
+	raw = bytes.Join([][]byte{samples[0], samples[1], samples[2]}, nil)
+	lz4Buf := make([]byte, lz4.CompressBlockBound(len(raw)))
+	n, err := lz4.CompressBlockWithDict(raw, lz4Buf, dict)
+	if err != nil || n <= 0 {
+		tb.Fatalf("lz4.CompressBlockWithDict: n=%d err=%v", n, err)
+	}
+	lz4Enc = lz4Buf[:n]
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderDict(dict), zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		tb.Fatalf("zstd.NewWriter: %v", err)
+	}
+	defer enc.Close()
+	zstdEnc = enc.EncodeAll(raw, nil)
+	return dict, raw, lz4Enc, zstdEnc
+}
+
+func TestAutoDictionaryReaderParity_FailClosedCodecMatrix(t *testing.T) {
+	dict, raw, lz4Enc, zstdEnc := makeDictBenchData(t)
+	const dictID uint64 = 42
+
+	t.Run("reject_disallowed_dict_tags_without_fallback", func(t *testing.T) {
+		for _, tag := range []uint8{blockCodecSnappy, blockCodecZSTD, blockCodecZSTDByteSplit4, blockCodecMinLZ, 99} {
+			lookupCalls := 0
+			vs := newVLogStore(true)
+			vs.setDictLookup(func(uint64) ([]byte, error) {
+				lookupCalls++
+				return dict, nil
+			})
+			_, err := vs.decompressFrame(tag, dictID, zstdEnc, uint32(len(raw)))
+			_ = vs.close()
+			if err == nil {
+				t.Fatalf("tag=%d with dictID!=0 unexpectedly succeeded", tag)
+			}
+			if lookupCalls != 0 {
+				t.Fatalf("tag=%d called dictLookup %d times; must reject tag before lookup/fallback", tag, lookupCalls)
+			}
+		}
+	})
+
+	t.Run("reject_missing_and_empty_dict_for_both_tags", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			tag     uint8
+			payload []byte
+		}{
+			{name: "zstd_legacy_tag0", tag: blockCodecNone, payload: zstdEnc},
+			{name: "lz4_tag2", tag: blockCodecLZ4, payload: lz4Enc},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// nil dictLookup
+				vs := newVLogStore(true)
+				if _, err := vs.decompressFrame(tc.tag, dictID, tc.payload, uint32(len(raw))); !errors.Is(err, ErrMissingDict) {
+					t.Fatalf("nil lookup err=%v, want ErrMissingDict", err)
+				}
+				_ = vs.close()
+
+				// empty dict
+				vs = newVLogStore(true)
+				vs.setDictLookup(func(uint64) ([]byte, error) { return nil, nil })
+				if _, err := vs.decompressFrame(tc.tag, dictID, tc.payload, uint32(len(raw))); !errors.Is(err, ErrMissingDict) {
+					t.Fatalf("empty dict err=%v, want ErrMissingDict", err)
+				}
+				_ = vs.close()
+
+				// lookup error propagated
+				sentinel := errors.New("dict store unavailable")
+				vs = newVLogStore(true)
+				vs.setDictLookup(func(uint64) ([]byte, error) { return nil, sentinel })
+				if _, err := vs.decompressFrame(tc.tag, dictID, tc.payload, uint32(len(raw))); !errors.Is(err, sentinel) {
+					t.Fatalf("lookup err=%v, want %v", err, sentinel)
+				}
+				_ = vs.close()
+			})
+		}
+	})
+
+	t.Run("reject_corrupt_lz4_dict_lengths_and_limits", func(t *testing.T) {
+		vs := newVLogStore(true)
+		defer func() { _ = vs.close() }()
+		vs.setDictLookup(func(uint64) ([]byte, error) { return dict, nil })
+
+		// Valid round-trip control.
+		got, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw)))
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("valid lz4-dict decode failed: err=%v len=%d", err, len(got))
+		}
+
+		// Truncated payload.
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc[:len(lz4Enc)/2], uint32(len(raw))); err == nil {
+			t.Fatalf("expected error on truncated lz4-dict payload")
+		}
+		// Bit-flipped payload.
+		corrupt := append([]byte(nil), lz4Enc...)
+		corrupt[0] ^= 0xff
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, corrupt, uint32(len(raw))); err == nil {
+			t.Fatalf("expected error on corrupt lz4-dict payload")
+		}
+		// Mismatched declared rawLen (too small / too large).
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw)-1)); err == nil {
+			t.Fatalf("expected error when declared rawLen < decoded len")
+		}
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw)+8)); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("declared rawLen > decoded len err=%v, want ErrCorrupt", err)
+		}
+		// Zero rawLen with non-empty payload.
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, 0); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("rawLen=0 non-empty payload err=%v, want ErrCorrupt", err)
+		}
+		// Oversized declared rawLen exceeding limits.MaxRecordSize.
+		if limits.MaxRecordSize > 0 {
+			if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(limits.MaxRecordSize+1)); !errors.Is(err, ErrRecordTooLarge) {
+				t.Fatalf("oversized rawLen err=%v, want ErrRecordTooLarge", err)
+			}
+		}
+	})
+
+	t.Run("reject_unknown_or_encrypted_frame_flags", func(t *testing.T) {
+		vs := newVLogStore(true)
+		defer func() { _ = vs.close() }()
+		body := make([]byte, frameHeaderSize+8+8+len(raw))
+		body[0] = frameVersion
+		body[1] = 1 << 1 // FrameFlagEncrypted (unsupported by readonly)
+		body[2] = 1
+		body[3] = blockCodecLZ4
+		binary.LittleEndian.PutUint64(body[4:12], dictID)
+		binary.LittleEndian.PutUint64(body[12:20], 1)
+		binary.LittleEndian.PutUint32(body[24:28], uint32(len(raw)))
+		copy(body[28:], raw)
+		if _, _, _, err := vs.decodeGroupedBody(body); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("encrypted frame flags err=%v, want ErrCorrupt", err)
+		}
+	})
+}
+
+func BenchmarkDecompressFrame_Dict(b *testing.B) {
+	dict, raw, lz4Enc, zstdEnc := makeDictBenchData(b)
+	const dictID uint64 = 42
+
+	b.Run("zstd_tag0_warm", func(b *testing.B) {
+		vs := newVLogStore(true)
+		defer func() { _ = vs.close() }()
+		vs.setDictLookup(func(uint64) ([]byte, error) { return dict, nil })
+		if _, err := vs.decompressFrame(blockCodecNone, dictID, zstdEnc, uint32(len(raw))); err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := vs.decompressFrame(blockCodecNone, dictID, zstdEnc, uint32(len(raw)))
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("err=%v len=%d", err, len(out))
+			}
+		}
+	})
+
+	b.Run("lz4_tag2_warm", func(b *testing.B) {
+		vs := newVLogStore(true)
+		defer func() { _ = vs.close() }()
+		vs.setDictLookup(func(uint64) ([]byte, error) { return dict, nil })
+		if _, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw))); err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw)))
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("err=%v len=%d", err, len(out))
+			}
+		}
+	})
+
+	b.Run("lz4_tag2_cold_store", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			vs := newVLogStore(true)
+			vs.setDictLookup(func(uint64) ([]byte, error) { return dict, nil })
+			out, err := vs.decompressFrame(blockCodecLZ4, dictID, lz4Enc, uint32(len(raw)))
+			_ = vs.close()
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("err=%v len=%d", err, len(out))
+			}
+		}
+	})
+
+	b.Run("zstd_tag0_cold_store", func(b *testing.B) {
+		b.SetBytes(int64(len(raw)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			vs := newVLogStore(true)
+			vs.setDictLookup(func(uint64) ([]byte, error) { return dict, nil })
+			out, err := vs.decompressFrame(blockCodecNone, dictID, zstdEnc, uint32(len(raw)))
+			_ = vs.close()
+			if err != nil || len(out) != len(raw) {
+				b.Fatalf("err=%v len=%d", err, len(out))
+			}
+		}
+	})
 }

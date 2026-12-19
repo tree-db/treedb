@@ -69,3 +69,58 @@ entries, matching persistent blocks, and metadata archive. Persistent blocks
 are shared by content hash and alignment, and metadata archives are shared
 by content hash. Clearing an entry can cause a snapshot with the same
 identity to fetch it again. Live operations can also refill evicted entries.
+
+## Preparing the publisher's working copy
+
+Use a private build directory. Flush pending writes, checkpoint and close
+the database. Rebind physical dependencies after copying. Never prepare
+a directory that readers still use. Keep the original until publication
+and readback succeed.
+
+Call `treedb.PrepareSnapshot(ctx, dir, policy)` **before** creating the
+archive, hashes, or uploads. The default policy verifies recoverable roots
+and runs offline value-log rewrite when the ordinary value or leaf files
+could fit in fewer target segments. Set `SegmentTargetBytes` to tune
+rotation (default 128 MiB). Check actual file sizes against destination
+limits since a single frame can exceed the target. It verifies the rewritten database
+and compares the visible key/value digest. Record `Before`, `After` and
+`SkipReason`. This check targets file count. It does not estimate stale
+bytes or schedule a vacuum.
+
+To copy a borrowed, closed source set both `ReadOnlySource` and `VerifyOnly`.
+This mode takes a shared lock on an existing `LOCK` file and fails if it is
+missing. Copy during `Stage`, then rebind and prepare the private copy.
+
+Use `SnapshotPolicy.Stage` to read the verified files while the database
+lock is held. Stage into a separate destination. Do not reopen the database
+or change the public manifest from the callback. Promote only after the
+whole call succeeds. On cancellation or error discard the staged output
+and start from a fresh working copy. An in-progress offline rewrite can
+finish before cancellation is reported.
+
+`VerifyOnly` explicitly skips consolidation for compatible read-only
+exports, including clean command-WAL snapshots. Check `NeedsRewrite` for the
+input layout. When consolidation is required, reject a verification-only
+result with that flag set. Never fall back after a required rewrite fails.
+
+## Binding several outputs to one snapshot
+
+Inside the preparation callback use
+`objstore.CaptureSnapshotInventory(ctx, dir)` to record relative file names,
+lengths and SHA-256 digests. Keep sole ownership of that directory. Check
+destination file limits with `inventory.CheckLimits(maxFiles, maxFileBytes)`.
+Count generated archives, sidecars and retained generations separately
+against provider quotas.
+
+After preparation succeeds, pass the same inventory by pointer in
+`StaticOptions.Inventory` to `ExportStaticWithOptions` or in
+`PublishOptions.Inventory` to `StageSnapshot` with a nil database handle.
+The static exporter opens a shared reader, so call it after the exclusive
+callback returns. Use an unpublished output directory when delivering more
+than one format. Check every artifact before promoting it. Immutable objects
+staged before an error may remain unreferenced. Apply the destination's
+retention and reader protection rules before reclaiming them.
+
+The inventory is local to the publisher. Existing readers use the same
+versioned manifest. Omitting the inventory preserves live checkpoint,
+incremental and hybrid behavior.

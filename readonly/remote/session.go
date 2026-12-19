@@ -59,6 +59,9 @@ type Snapshot struct {
 // OpenSession stages the initial generation. ctx governs opens and the
 // lifetime of network reads.
 func OpenSession(ctx context.Context, options Options) (*Session, error) {
+	if err := options.resolveCacheDir(); err != nil {
+		return nil, err
+	}
 	stageCtx, cancelStage := context.WithCancel(ctx)
 	handle, err := openWithContexts(stageCtx, ctx, options)
 	if err != nil {

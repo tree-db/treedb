@@ -579,3 +579,26 @@ func TestSessionClearScopesRAMDiskAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSessionAnchorsCacheAcrossRefresh(t *testing.T) {
+	f := newSessionFixture(t, nil)
+	t.Chdir(t.TempDir())
+	f.options.CacheDir = "cache"
+	ctx := context.Background()
+	s, err := remote.OpenSession(ctx, f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	other := t.TempDir()
+	t.Chdir(other)
+	if err := s.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clear(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "cache")); !os.IsNotExist(err) {
+		t.Fatal("refresh used new cwd", err)
+	}
+}

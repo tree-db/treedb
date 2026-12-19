@@ -94,6 +94,9 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 			}
 		}
 	}()
+	if err := resolveIndexChunkSize(&opts); err != nil {
+		return nil, err
+	}
 	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
 		PrefetchOnRead: opts.PagerPrefetchOnRead,
@@ -467,6 +470,9 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 			}
 		}
 	}()
+	if err := resolveIndexChunkSize(&opts); err != nil {
+		return nil, err
+	}
 	p, err := pager.OpenReadOnlyWithOptions(idxPath, opts.ChunkSize, pager.OpenOptions{
 		MmapPopulate:   opts.PagerMmapPopulate,
 		PrefetchOnRead: opts.PagerPrefetchOnRead,

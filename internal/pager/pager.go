@@ -223,6 +223,9 @@ type OpenOptions struct {
 	DisablePreGrow bool
 }
 
+// MappingOffsetGranularity reports the required alignment of file view offsets.
+func MappingOffsetGranularity() int64 { return mmapOffsetGranularity() }
+
 type prefetchBitset struct {
 	words []uint64
 }

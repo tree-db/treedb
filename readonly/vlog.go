@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ const (
 	maxFrameK           = 255
 	frameFlagCompressed = byte(1 << 0)
 
+	blockCodecNone           = uint8(0)
 	blockCodecSnappy         = uint8(1)
 	blockCodecLZ4            = uint8(2)
 	blockCodecZSTD           = uint8(3)
@@ -542,6 +544,9 @@ func (s *vlogStore) decodeGroupedBody(body []byte) ([]byte, [maxFrameK + 1]uint3
 		return nil, offsets, 0, ErrRecordTooLarge
 	}
 
+	if frameFlags&^frameFlagCompressed != 0 {
+		return nil, offsets, 0, ErrCorrupt
+	}
 	framePayload := body[headerEnd:]
 	if len(framePayload) == 0 && rawLen != 0 {
 		return nil, offsets, 0, ErrCorrupt
@@ -560,7 +565,25 @@ func (s *vlogStore) decodeGroupedBody(body []byte) ([]byte, [maxFrameK + 1]uint3
 	return raw, offsets, k, nil
 }
 
+// Supported on-disk compressed frame codec tag matrix (mirrors
+// internal/valuelog/reader.go decodeFramePayloadTo and FrameHeader.Reserved):
+//
+//   - Dictionary frames (dictID != 0):
+//     0 (blockCodecNone): legacy ZSTD dictionary frame
+//     2 (blockCodecLZ4):  LZ4 block compressed with dictionary
+//     all other tags (1, 3, 4, 5, ...): rejected; never fall back to another decoder
+//
+//   - Non-dictionary frames (dictID == 0):
+//     1 (blockCodecSnappy):         Snappy/S2 block
+//     2 (blockCodecLZ4):            LZ4 block
+//     3 (blockCodecZSTD):           ZSTD block
+//     4 (blockCodecZSTDByteSplit4): ByteSplit4-transformed ZSTD planes
+//     5 (blockCodecMinLZ):          MinLZ block
+//     all other tags (0, 6+):       rejected
 func (s *vlogStore) decompressFrame(codecID uint8, dictID uint64, payload []byte, rawLen uint32) ([]byte, error) {
+	if uint64(rawLen) > uint64(math.MaxInt) || (limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize) {
+		return nil, ErrRecordTooLarge
+	}
 	if rawLen == 0 {
 		if len(payload) != 0 {
 			return nil, ErrCorrupt
@@ -568,20 +591,39 @@ func (s *vlogStore) decompressFrame(codecID uint8, dictID uint64, payload []byte
 		return nil, nil
 	}
 	if dictID != 0 {
-		pool, err := s.getDictDecoderPool(dictID)
-		if err != nil {
-			return nil, err
+		switch codecID {
+		case blockCodecNone:
+			pool, err := s.getDictDecoderPool(dictID)
+			if err != nil {
+				return nil, err
+			}
+			dec := pool.Get().(*zstd.Decoder)
+			out, err := dec.DecodeAll(payload, make([]byte, 0, int(rawLen)))
+			pool.Put(dec)
+			if err != nil {
+				return nil, err
+			}
+			if uint32(len(out)) != rawLen {
+				return nil, ErrCorrupt
+			}
+			return out, nil
+		case blockCodecLZ4:
+			dict, err := s.getDictBytes(dictID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]byte, int(rawLen))
+			n, err := lz4.UncompressBlockWithDict(payload, out, dict)
+			if err != nil {
+				return nil, err
+			}
+			if n != int(rawLen) {
+				return nil, ErrCorrupt
+			}
+			return out[:n], nil
+		default:
+			return nil, fmt.Errorf("readonly: unsupported value-log dict codec id %d", codecID)
 		}
-		dec := pool.Get().(*zstd.Decoder)
-		out, err := dec.DecodeAll(payload, make([]byte, 0, int(rawLen)))
-		pool.Put(dec)
-		if err != nil {
-			return nil, err
-		}
-		if uint32(len(out)) != rawLen {
-			return nil, ErrCorrupt
-		}
-		return out, nil
 	}
 
 	switch codecID {
@@ -743,13 +785,7 @@ func (s *vlogStore) getZstdDecoder() (*zstd.Decoder, error) {
 	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
 }
 
-func (s *vlogStore) getDictDecoderPool(dictID uint64) (*sync.Pool, error) {
-	s.dictMu.RLock()
-	pool, ok := s.dictDecoders[dictID]
-	s.dictMu.RUnlock()
-	if ok {
-		return pool, nil
-	}
+func (s *vlogStore) getDictBytes(dictID uint64) ([]byte, error) {
 	if s.dictLookup == nil {
 		return nil, fmt.Errorf("%w: dictID=%d", ErrMissingDict, dictID)
 	}
@@ -759,6 +795,20 @@ func (s *vlogStore) getDictDecoderPool(dictID uint64) (*sync.Pool, error) {
 	}
 	if len(dictBytes) == 0 {
 		return nil, fmt.Errorf("%w: dictID=%d", ErrMissingDict, dictID)
+	}
+	return dictBytes, nil
+}
+
+func (s *vlogStore) getDictDecoderPool(dictID uint64) (*sync.Pool, error) {
+	s.dictMu.RLock()
+	pool, ok := s.dictDecoders[dictID]
+	s.dictMu.RUnlock()
+	if ok {
+		return pool, nil
+	}
+	dictBytes, err := s.getDictBytes(dictID)
+	if err != nil {
+		return nil, err
 	}
 	dictCopy := append([]byte(nil), dictBytes...)
 	// Validate the dictionary once eagerly so decode errors surface cleanly.

@@ -1264,7 +1264,7 @@ func (m *Model) InstallStableIdentityOverrides(root string) (func(), error) {
 			overrides[filepath.Join(root, filepath.FromSlash(path))] = physicalStableIdentity(identity)
 		}
 	}
-	return rootpublication.InstallStableIdentityOverridesForTesting(overrides)
+	return rootpublication.InstallStableIdentityOverridesForTesting(root, overrides)
 }
 
 // StablePaths returns stable regular-file paths in deterministic order.

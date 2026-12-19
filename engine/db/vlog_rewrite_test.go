@@ -1040,6 +1040,72 @@ func TestValueLogRewriteOnline_RewritesCollectionLeafRefRootPointers(t *testing.
 	}
 }
 
+func TestValueLogRewriteOnline_PrunesDeadLeafGenerationDuringCleanup(t *testing.T) {
+	db, leafLog, dir := openCommandWALLeafGCTestDB(t)
+	writeLeafGenerationKeys(t, db, "replaced", 64, 'a')
+	deadPath, deadFileID := currentLeafSegmentOrFatal(t, leafLog)
+	deadRawFileID := page.ValueLogSegmentID(deadFileID)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotate leaf producer: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "replaced", 64, 'b')
+
+	wantValue := bytes.Repeat([]byte("rewrite-with-dead-leaf-generation|"), 24)
+	ptr := appendPointersInNewSegment(t, dir, 0, 1, 522_000, 1, func(int) []byte {
+		return wantValue
+	})[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("refresh value log set: %v", err)
+	}
+	batch := db.NewBatch().(*Batch)
+	if err := batch.SetPointer([]byte("value"), ptr); err != nil {
+		closeNoErr(t, batch)
+		t.Fatalf("set value pointer: %v", err)
+	}
+	if err := batch.WriteSync(); err != nil {
+		closeNoErr(t, batch)
+		t.Fatalf("write value pointer: %v", err)
+	}
+	closeNoErr(t, batch)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := db.refreshDurableRootFallback(); err != nil {
+		t.Fatalf("refresh durable fallback: %v", err)
+	}
+	before, err := db.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("plan leaf generation GC: %v", err)
+	}
+	if before.GenerationsEligible != 1 || before.BytesEligible <= 0 {
+		t.Fatalf("want a dead leaf generation eligible for GC, got %+v", before)
+	}
+
+	stats, err := db.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{ptr.FileID},
+	})
+	if err != nil {
+		t.Fatalf("rewrite and collect dead leaf generations: %v", err)
+	}
+	if stats.RecordsCopied != 1 || stats.SegmentsAfter == 0 || stats.BytesAfter <= 0 {
+		t.Fatalf("want one rewritten value and a nonempty value log, got %+v", stats)
+	}
+	for _, generation := range loadLeafGenerationManifestOrFatal(t, dir).Generations {
+		if slices.Contains(generation.FileIDs, deadRawFileID) {
+			t.Fatalf("rewrite finished without pruning dead leaf generation %+v", generation)
+		}
+	}
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("dead leaf segment still present after rewrite: %s (stat error %v)", deadPath, err)
+	}
+	if got, err := db.Get([]byte("value")); err != nil || !bytes.Equal(got, wantValue) {
+		t.Fatalf("rewritten value mismatch, err=%v", err)
+	}
+	if got, err := db.Get([]byte("replaced-0000")); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{'b'}, 32)) {
+		t.Fatalf("live leaf value mismatch, err=%v", err)
+	}
+}
+
 func TestValueLogRewriteOnline_RetainsStaleTrailingLeafGenerationCleanup(t *testing.T) {
 	db, leafLog := openLeafGenerationGCTestDB(t)
 	dir := db.dir

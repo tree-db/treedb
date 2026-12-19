@@ -3878,11 +3878,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, err
 	}
 	postSet := db.valueLogManager.CurrentSetNoRefresh()
+	healthErr := updateValueLogHealthAfterRewrite(db.dir, oldValueIDs, postSet)
+	var segmentsAfter int
+	var bytesAfter int64
 	if postSet != nil {
-		defer func() { _ = db.valueLogManager.Release(postSet) }()
+		segmentsAfter, bytesAfter = valueLogSegmentStatsFromFiles(db.valueOnlyValueLogFiles(postSet.Files))
+		// This set pins leaf segments as well as value segments. Release it
+		// before leaf GC so the rewrite cannot delay its own physical cleanup.
+		_ = db.valueLogManager.Release(postSet)
 	}
-	if err := updateValueLogHealthAfterRewrite(db.dir, oldValueIDs, postSet); err != nil {
-		return stats, err
+	if healthErr != nil {
+		return stats, healthErr
 	}
 	if db.indexOuterLeavesInValueLog && stats.RecordsCopied > 0 {
 		_, cleanupErr := db.leafGenerationGC(context.WithoutCancel(ctx), LeafGenerationGCOptions{
@@ -3895,7 +3901,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 
 	if postSet != nil {
-		stats.SegmentsAfter, stats.BytesAfter = valueLogSegmentStatsFromFiles(db.valueOnlyValueLogFiles(postSet.Files))
+		stats.SegmentsAfter, stats.BytesAfter = segmentsAfter, bytesAfter
 	} else {
 		afterSegs, afterBytes, err := db.valueLogSegmentStatsValueOnly(db.dir)
 		if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,11 +98,15 @@ func testOversizedBatchWALReopen(t *testing.T, opts treedb.Options) {
 
 	// Write a single >2 MiB inline batch (exceeds WALMaxSegmentBytes: 1 MiB).
 	const numKeys = 6000
-	val := bytes.Repeat([]byte("x"), 400) // 6000 * 400 = 2.4 MiB inline WAL batch
+	// Keep the encoded batch oversized even when WAL compression is enabled.
+	const size = 400
+	values := make([]byte, numKeys*size)
+	rand.NewChaCha8([32]byte{1}).Read(values)
+	value := func(i int) []byte { return values[i*size : (i+1)*size] }
 	b := db.NewBatch()
 	for i := 0; i < numKeys; i++ {
 		key := []byte(fmt.Sprintf("big-key-%04d", i))
-		if err := b.Set(key, val); err != nil {
+		if err := b.Set(key, value(i)); err != nil {
 			t.Fatalf("Set %d: %v", i, err)
 		}
 	}
@@ -152,8 +157,8 @@ func testOversizedBatchWALReopen(t *testing.T, opts treedb.Options) {
 			if err != nil {
 				t.Fatalf("%s Get %s: %v", label, key, err)
 			}
-			if !bytes.Equal(got, val) {
-				t.Fatalf("%s Get %s value mismatch: len=%d want=%d", label, key, len(got), len(val))
+			if !bytes.Equal(got, value(i)) {
+				t.Fatalf("%s Get %s value mismatch: len=%d want=%d", label, key, len(got), len(value(i)))
 			}
 		}
 		if got, err := db2.Get([]byte("after-key")); err != nil || string(got) != "after-val" {
@@ -176,6 +181,7 @@ func TestWALMaxSegmentBytesOversizedBatchReopen(t *testing.T) {
 	t.Run("CommandWALDurable", func(t *testing.T) {
 		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
 		opts.WALMaxSegmentBytes = 1 << 20
+		opts.CommandWALSegmentTargetBytes = opts.WALMaxSegmentBytes
 		testOversizedBatchWALReopen(t, opts)
 	})
 }

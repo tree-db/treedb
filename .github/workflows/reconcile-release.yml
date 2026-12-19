@@ -1,0 +1,56 @@
+name: Reconcile TreeDB releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: Stable engine tag (empty sweeps outstanding releases)
+        required: false
+        type: string
+      retry_failed:
+        description: Resume failed or stalled publishers after repair
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 9 * * *'
+  pull_request:
+    paths:
+      - '.github/workflows/reconcile-release.yml'
+      - '.github/release/m/**'
+      - '.github/release/a/contract.py'
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile-fixtures:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/release/m -p 'test_*.py'
+  reconcile:
+    if: github.repository == 'tree-db/treedb' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: treedb-release-reconciliation
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify releases and reconcile outstanding publishers
+        env:
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+          RETRY_FAILED: ${{ inputs.retry_failed || 'false' }}
+          GH_TOKEN: ${{ secrets.TREEDB_RECONCILE_TOKEN }}
+          RELEASE_STATE_TOKEN: ${{ github.token }}
+        run: python3 -B .github/release/m/main.py

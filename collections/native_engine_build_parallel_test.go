@@ -478,6 +478,12 @@ func TestNativeEngineBuildParallelMaterializeDomainsErrorUnwindingAndDeterminism
 		_ = group.Close()
 		t.Fatalf("expected deterministic lowest-index error (%s / %v), got: %v", wantPrefix, errLow, matErr)
 	}
+	// A sibling that starts failing first may poison the shared group.
+	// A lower-index rejection must not hide the higher-index cause.
+	if !errors.Is(matErr, errHigh) || !strings.HasPrefix(matErr.Error(), wantPrefix) {
+		_ = group.Close()
+		t.Fatalf("lost sibling cause or deterministic error order: %v", matErr)
+	}
 	if build.failure != matErr {
 		_ = group.Close()
 		t.Fatalf("build.failure=%v want %v", build.failure, matErr)

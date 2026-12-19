@@ -528,11 +528,12 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 			}(delta, deltaEntries)
 		}
 		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				b.failure = err
-				return b.failure
-			}
+		// A failing worker poisons the shared build group. Keep every
+		// cause in domain order so a lower-index cancellation cannot
+		// obscure the worker that failed first.
+		if err := errors.Join(errs...); err != nil {
+			b.failure = err
+			return err
 		}
 	}
 	if len(b.workerDeltas) != 0 {

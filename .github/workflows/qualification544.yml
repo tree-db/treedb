@@ -1,4 +1,4 @@
-name: Windows storage certificate with excess index extent refill
+name: Windows storage certificate with cold grouping and index refill
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -12,12 +12,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        arm: [surplus-refill, control]
+        arm: [surplus-refill, tail24, control]
         include:
           - arm: surplus-refill
-            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+            sha: f13efbbadaef2046d55e80e017eb732897973e60
+          - arm: tail24
+            sha: be2df808f572aea8de9d9de170224c1a340c96b4
           - arm: control
-            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
+            sha: c4507e7a8036c428022effb12c69cd564556b413
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       CGO_ENABLED: '0'
@@ -43,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -p 2 -trimpath -count 25 -run '^Test(BuilderWaitsForActiveSealOnlyWhenItCanRefillReserve|IndexRefillHintDoesNotRequestEarlyCapture|WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
-          go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget|OrdinaryIndexRefillPressure)$' ./engine/db
+          go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget|OrdinaryIndexRefillPressure|OrdinaryIndexRefillReserve)$' ./engine/db
           go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Check all original smoke budgets
         working-directory: internal/compactioncert
@@ -63,12 +65,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [surplus-refill]
+        arm: [surplus-refill, tail24]
         include:
           - arm: surplus-refill
-            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+            sha: f13efbbadaef2046d55e80e017eb732897973e60
+          - arm: tail24
+            sha: be2df808f572aea8de9d9de170224c1a340c96b4
     env:
-      BASELINE: 27af28290ec54d30eb18f3eb293ed555371efc79
+      BASELINE: c4507e7a8036c428022effb12c69cd564556b413
       SCOPED: ${{ matrix.sha }}
       CGO_ENABLED: '0'
       GOWORK: 'off'
@@ -83,7 +87,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
+          ref: c4507e7a8036c428022effb12c69cd564556b413
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -138,12 +142,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
-        arm: [surplus-refill, control]
+        arm: [surplus-refill, tail24, control]
         include:
           - arm: surplus-refill
-            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+            sha: f13efbbadaef2046d55e80e017eb732897973e60
+          - arm: tail24
+            sha: be2df808f572aea8de9d9de170224c1a340c96b4
           - arm: control
-            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
+            sha: c4507e7a8036c428022effb12c69cd564556b413
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
@@ -198,12 +204,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-        arm: [surplus-refill, control]
+        arm: [surplus-refill, tail24, control]
         include:
           - arm: surplus-refill
-            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+            sha: f13efbbadaef2046d55e80e017eb732897973e60
+          - arm: tail24
+            sha: be2df808f572aea8de9d9de170224c1a340c96b4
           - arm: control
-            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
+            sha: c4507e7a8036c428022effb12c69cd564556b413
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'

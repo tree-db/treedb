@@ -3017,19 +3017,11 @@ func releaseDictPairCache(c *dictPairCache) {
 }
 
 func pairHashChargeMem(usedMem, peakMem *atomic.Int64, maxMem, delta int64) bool {
-	if delta <= 0 {
-		if delta < 0 {
-			usedMem.Add(delta)
-		}
+	if delta < 0 {
+		usedMem.Add(delta)
 		return true
 	}
-	cur := usedMem.Add(delta)
-	updateAtomicMax(peakMem, cur)
-	if maxMem > 0 && cur > maxMem {
-		usedMem.Add(-delta)
-		return false
-	}
-	return true
+	return tryReserveAtomicMem(usedMem, peakMem, delta, maxMem)
 }
 
 // pairFlatTag derives an 8-bit non-zero fingerprint tag from bits 47..54 of h,

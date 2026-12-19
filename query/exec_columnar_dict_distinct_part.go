@@ -742,9 +742,9 @@ type dictDistinctWorkerParts struct {
 	cachedCapBytes int64
 }
 
-var dictDistinctWorkerPartsPool sync.Pool // *dictDistinctWorkerParts
+var dictDistinctWorkerPartsPool = new(sync.Pool) // *dictDistinctWorkerParts
 
-func acquireDictDistinctWorkerParts(numParts int, perWorkerMemCap int64) *dictDistinctWorkerParts {
+func acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap int, perWorkerMemCap int64) *dictDistinctWorkerParts {
 	if p := dictDistinctWorkerPartsPool.Get(); p != nil {
 		wp := p.(*dictDistinctWorkerParts)
 		var sum int64
@@ -758,7 +758,7 @@ func acquireDictDistinctWorkerParts(numParts int, perWorkerMemCap int64) *dictDi
 			pb.compactedRecs = 0
 			pb.compactedBytes = 0
 			pb.capBytes = int64(cap(pb.buf))
-			if perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap {
+			if cap(pb.buf) > maxWarmSlabCap || (perWorkerMemCap > 0 && sum+pb.capBytes > perWorkerMemCap) {
 				pb.releaseAll(nil)
 				continue
 			}
@@ -2069,6 +2069,13 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 	sem := cp.opts.NullSemantics
 	minSlabCap, maxSlabCap := chooseDictSlabBounds(workers, numParts, maxMem)
 
+	// A reduced slab layout grows from small buffers as partitions receive
+	// rows. Oversized warm slabs for untouched partitions would compete with
+	// batch scratch and partition growth before the scan can release them.
+	maxWarmSlabCap := dictSlabTier2Size
+	if minSlabCap < dictSlabTier0Size {
+		maxWarmSlabCap = minSlabCap
+	}
 	perWorkerPoolCap := int64(0)
 	if maxMem > 0 {
 		perWorkerPoolCap = max((maxMem*5)/(int64(workers)*8), 1)
@@ -2078,7 +2085,7 @@ func (cp *CompiledPlan) execColumnarDictKeyPartitionedCountDistinct(
 			workerParts[w] = &dictDistinctWorkerParts{}
 			continue
 		}
-		wp := acquireDictDistinctWorkerParts(numParts, perWorkerPoolCap)
+		wp := acquireDictDistinctWorkerParts(numParts, maxWarmSlabCap, perWorkerPoolCap)
 		workerParts[w] = wp
 		if wp.cachedCapBytes > 0 {
 			if !tryReserveAtomicMem(&curMem, &peakMem, wp.cachedCapBytes, maxMem) {

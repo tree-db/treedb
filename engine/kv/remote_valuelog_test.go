@@ -254,8 +254,15 @@ type capturedRemoteSeg struct {
 
 func buildRemoteIndexOnlyFixture(t *testing.T, numKeys int) (dstDir string, captured []capturedRemoteSeg, want map[string][]byte) {
 	t.Helper()
+	return buildRemoteIndexOnlyFixtureBatched(t, numKeys, numKeys)
+}
+
+func buildRemoteIndexOnlyFixtureBatched(t *testing.T, numKeys, batchSize int) (dstDir string, captured []capturedRemoteSeg, want map[string][]byte) {
+	t.Helper()
 	srcDir := t.TempDir()
 	opts := OptionsFor(ProfileDurable, srcDir)
+	// Keep all batches in the same remote segment.
+	opts.JournalLanes = 1
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 64
 
@@ -264,20 +271,22 @@ func buildRemoteIndexOnlyFixture(t *testing.T, numKeys int) (dstDir string, capt
 		t.Fatalf("Open RW fixture: %v", err)
 	}
 	want = make(map[string][]byte, numKeys)
-	b := d.NewBatch()
-	for i := 0; i < numKeys; i++ {
-		k := fmt.Sprintf("cold-%04d", i)
-		v := []byte(fmt.Sprintf("cold-val-%04d-%s", i, strings.Repeat("remote-cold-payload-", 12)))
-		want[k] = v
-		if err := b.Set([]byte(k), v); err != nil {
-			t.Fatalf("batch Set %s: %v", k, err)
+	for start := 0; start < numKeys; start += batchSize {
+		b := d.NewBatch()
+		for i := start; i < min(start+batchSize, numKeys); i++ {
+			k := fmt.Sprintf("cold-%04d", i)
+			v := []byte(fmt.Sprintf("cold-val-%04d-%s", i, strings.Repeat("remote-cold-payload-", 12)))
+			want[k] = v
+			if err := b.Set([]byte(k), v); err != nil {
+				t.Fatalf("batch Set %s: %v", k, err)
+			}
 		}
-	}
-	if err := b.WriteSync(); err != nil {
-		t.Fatalf("WriteSync: %v", err)
-	}
-	if err := b.Close(); err != nil {
-		t.Fatalf("batch Close: %v", err)
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("batch Close: %v", err)
+		}
 	}
 	if err := d.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)

@@ -3625,6 +3625,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			}
 		}
 	}
+	// No more appends are possible in this rewrite. Close the producer before
+	// retirement so an unused output can be removed on Windows, where the
+	// producer's open file handle prevents reopening the segment for deletion.
+	if err := writer.Close(); err != nil {
+		return stats, err
+	}
+	writer = nil
 
 	// After swaps are published (i.e. pointer updates have been flushed and made
 	// visible), run cleanup against a non-cancelable context. At this point the

@@ -8,8 +8,15 @@ Rerun the entire workflow after failures. Compare the run SHA with the
 candidate and reject a dispatch that raced a change on main.
 
 Each runner enumerates its own packages with Go 1.26.0. Four interleaved
-shards distribute the sorted inventory including the root module. A package
-with no tests still needs a terminal go test event. The Windows coverage job
+shards distribute the sorted inventory including the root module. The assigned
+runner runs the entire compactioncert package before starting other packages
+in that shard. This keeps unrelated disk load out of its timed measurements.
+The certificate still runs its continuous writers and background maintenance
+together under the original storage and time limits. All three platforms
+require a passing TestRunSmokeFullScenario event. Both groups contribute to
+one log and package inventory, and either group can fail the shard.
+
+A package with no tests still needs a terminal go test event. The Windows coverage job
 requires passing events for both collection rollup regressions. The Linux
 coverage job also checks the nested generator module separately, pure-Go
 short tests and vet, cross builds and formatting of all tracked Go files.

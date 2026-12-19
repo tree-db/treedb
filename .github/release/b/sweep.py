@@ -11,6 +11,8 @@ ROLLUPS = {
     "treedb.dev/collections/TestColumnAggregateRollupAutoConsolidateOnQueryReady",
     "treedb.dev/collections/TestColumnAggregateRollupSingleReadConsolidation",
 }
+CERT_PACKAGE = "treedb.dev/internal/compactioncert"
+CERT_TEST = CERT_PACKAGE + "/TestRunSmokeFullScenario"
 SHARDS = 4
 
 
@@ -36,10 +38,12 @@ def validate(names, parts, platform):
             raise ValueError("invalid test count")
         for name in report["passed"]:
             pkg = name.rsplit("/", 1)[0]
-            if name not in ROLLUPS or not report["packages"].get(pkg):
-                raise ValueError("rollup is outside its shard")
+            if name not in ROLLUPS | {CERT_TEST} or not report["packages"].get(pkg):
+                raise ValueError("required test is outside its shard")
         counts.update(report["packages"])
         passed.update(report["passed"])
+    if CERT_PACKAGE not in counts or CERT_TEST not in passed:
+        raise ValueError("missing continuous-writer certificate")
     if not sum(counts.values()):
         raise ValueError("no tests ran")
     if platform == "windows" and not ROLLUPS <= passed:
@@ -59,17 +63,40 @@ def inventory():
 
 
 def observe(names, output):
-    counts = dict.fromkeys(names, 0)
-    passed, skipped, finished = set(), set(), set()
+    counts = {}
+    passed, skipped = set(), set()
+    # Keep unrelated test processes off the runner during the timed workload.
+    groups = [[name for name in names if name != CERT_PACKAGE]]
+    if CERT_PACKAGE in names:
+        groups.insert(0, [CERT_PACKAGE])
     failed = False
     with (
-        subprocess.Popen(
-            ["go", "test", "-trimpath", "-json", "-count=1", "-timeout=60m", *names],
-            stdout=subprocess.PIPE,
-        ) as proc,
         open(output.with_suffix(".log"), "wb") as log,
         open(output.with_suffix(".jsonl"), "wb") as events,
     ):
+        for group in groups:
+            if not group:
+                continue
+            results, ok = observe_group(group, log, events, passed, skipped)
+            counts.update(results)
+            failed |= not ok
+    if failed or (CERT_PACKAGE in names and CERT_TEST not in passed):
+        raise ValueError("failed or missing package results")
+    output.write_text(
+        json.dumps(
+            {"identity": identity(), "packages": counts, "passed": sorted(passed), "skipped": sorted(skipped)}
+        )
+    )
+
+
+def observe_group(names, log, events, passed, skipped):
+    counts = dict.fromkeys(names, 0)
+    finished = set()
+    failed = False
+    with subprocess.Popen(
+        ["go", "test", "-trimpath", "-json", "-count=1", "-timeout=60m", *names],
+        stdout=subprocess.PIPE,
+    ) as proc:
         for line in proc.stdout:
             events.write(line)
             event = json.loads(line)
@@ -89,17 +116,11 @@ def observe(names, output):
                 finished.add(pkg)
             elif action == "pass":
                 counts[pkg] += 1
-                if pkg + "/" + test in ROLLUPS:
+                if pkg + "/" + test in ROLLUPS | {CERT_TEST}:
                     passed.add(pkg + "/" + test)
             else:
                 skipped.add(pkg + "/" + test)
-        if proc.wait() or failed or finished != set(names):
-            raise ValueError("failed or missing package results")
-    output.write_text(
-        json.dumps(
-            {"identity": identity(), "packages": counts, "passed": sorted(passed), "skipped": sorted(skipped)}
-        )
-    )
+        return counts, proc.wait() == 0 and not failed and finished == set(names)
 
 
 def linux_checks():

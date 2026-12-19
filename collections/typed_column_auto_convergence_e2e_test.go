@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,11 @@ func ac4WaitUntil(t *testing.T, timeout time.Duration, desc string, cond func() 
 		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
 	}
 }
+
+const (
+	ac4TextValueBytes = 48
+	ac4BlobValueBytes = 32
+)
 
 func ac4MixedColumnsConfig(base *ColumnStoreConfig) *ColumnStoreConfig {
 	cfg := base.copy()
@@ -77,11 +83,11 @@ func ac4MixedColumnsConfig(base *ColumnStoreConfig) *ColumnStoreConfig {
 }
 
 // ac4MakeMixedDocs generates rows exercising all three per-column AutoCodec
-// outcomes plus automatic dictionary rollup counts:
-//   - minlz_val: repeated pseudo-random int64 runs -> CompressionMinLZ
+// outcomes and automatic dictionary rollup counts:
+//   - minlz_val: repeated pseudo-random int64 blocks -> CompressionMinLZ
 //   - collection: skewed low-cardinality dictionary string -> CompressionZSTD + auto_count_by_collection
-//   - text: compressible high-cardinality prose -> CompressionZSTD
-//   - entropy_blob: 32 random bytes per row -> CompressionNone
+//   - text: compressible high-cardinality strings -> compressed part dictionary values
+//   - entropy_blob: 32 random bytes per row -> raw offset and value sections
 func ac4MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, map[string]int64) {
 	rng := rand.New(rand.NewSource(seed))
 	ids := make([][]byte, count)
@@ -94,19 +100,13 @@ func ac4MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, map[
 	}
 	motif := [16]int{0, 1, 0, 2, 0, 1, 3, 0, 0, 1, 2, 0, 4, 0, 1, 0}
 
-	minlzState := uint64(0x9e3779b97f4a7c15) ^ uint64(seed)
-	if minlzState == 0 {
-		minlzState = 0x2468ace113579bdf
-	}
-	var curMinLZ int64
-	minlzRunRem := 0
+	nextMinLZ := ac2MinLZFixtureValues(seed)
 
-	// Skewed 16-char alphabet without repeated multi-byte substrings: LZ77-only
-	// MinLZ achieves modest savings while ZSTD entropy coding shrinks by >45%.
+	// Keep text high-cardinality and its dictionary values compressible.
 	skewedAlphabet := "aaaaaabbbbcccdddeeffgghhiijjklmn"
 
-	var blobBuf [32]byte
-	var textBuf [48]byte
+	var blobBuf [ac4BlobValueBytes]byte
+	var textBuf [ac4TextValueBytes]byte
 	var sb strings.Builder
 	sb.Grow(512)
 
@@ -114,14 +114,7 @@ func ac4MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, map[
 		idx := startIdx + i
 		id := fmt.Sprintf("ac4-%07d", idx)
 		ts := int64(1736000000000000) + int64(idx)*1000
-		if minlzRunRem == 0 {
-			minlzState ^= minlzState << 13
-			minlzState ^= minlzState >> 7
-			minlzState ^= minlzState << 17
-			curMinLZ = int64(minlzState)
-			minlzRunRem = 5 + int(minlzState%6)
-		}
-		minlzRunRem--
+		curMinLZ := nextMinLZ()
 
 		var colIdx int
 		if (i/16)%2 == 0 {
@@ -173,6 +166,81 @@ func ac4MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, map[
 		docs[i] = []byte(sb.String())
 	}
 	return ids, docs, collectionCounts
+}
+
+func ac4VerifyMixedColumnSections(t *testing.T, col *Collection, parts []CompactedPartMetadataSummary) {
+	t.Helper()
+	state, closeState, err := col.loadColumnStoreCompactionState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeState()
+
+	wantRows := make(map[uint64]int, len(parts))
+	for _, part := range parts {
+		wantRows[part.Generation] = part.Rows
+	}
+	for _, record := range state.records {
+		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(record.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := part.AssetRef
+		rows, active := wantRows[ref.Generation]
+		if !active || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.PartID != typedColumnPartAssetPartID {
+			continue
+		}
+		raw, err := readColumnPhysicalAssetFromManager(col.db.ColumnAssetRootDir(), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image, err := typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, found, err := image.DictionaryEntriesForColumn("text")
+		if err != nil || !found || len(entries) != rows {
+			t.Fatalf("L1 gen=%d text dictionary found=%t entries=%d want %d, err=%v", ref.Generation, found, len(entries), rows, err)
+		}
+		// The section contains one distinct text value per row as well as the
+		// collection dictionary. It should be smaller than the text values alone.
+		dictionary, found := typedcolumn.ColumnPartImageSectionByteAccounting{}, false
+		for _, section := range image.SectionByteAccounting() {
+			if section.Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+				dictionary, found = section, true
+				break
+			}
+		}
+		if !found || (dictionary.Compression != typedcolumn.CompressionZSTD && dictionary.Compression != typedcolumn.CompressionMinLZ) || dictionary.StoredBytes >= rows*ac4TextValueBytes {
+			t.Fatalf("L1 gen=%d dictionaries found=%t codec=%s stored=%d want compressed below %d text bytes", ref.Generation, found, dictionary.Compression, dictionary.StoredBytes, rows*ac4TextValueBytes)
+		}
+
+		offsets, values, ok := image.ColumnOffsetsListSections("entropy_blob")
+		if !ok {
+			t.Fatalf("L1 gen=%d entropy_blob missing unique offsets and values sections", ref.Generation)
+		}
+		offsetBytes, err := image.SectionBytes(offsets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		valueBytes, err := image.SectionBytes(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := typedcolumn.ValidateRawBytesOffsetsSections(offsets, values, offsetBytes, valueBytes, rows); err != nil {
+			t.Fatalf("L1 gen=%d entropy_blob: %v", ref.Generation, err)
+		}
+		if len(valueBytes) != rows*ac4BlobValueBytes {
+			t.Fatalf("L1 gen=%d entropy_blob bytes=%d want %d", ref.Generation, len(valueBytes), rows*ac4BlobValueBytes)
+		}
+		delete(wantRows, ref.Generation)
+	}
+	if len(wantRows) != 0 {
+		t.Fatalf("could not verify dictionary and raw byte sections for L1 generations %v", wantRows)
+	}
 }
 
 func ac4MergeCountMaps(dst, src map[string]int64) {
@@ -619,16 +687,14 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				if got := p.ColumnCodecs["collection"]; got != typedcolumn.CompressionZSTD {
 					t.Fatalf("L1 gen=%d collection codec=%s want zstd", p.Generation, got)
 				}
-				if got := p.ColumnCodecs["text"]; got != typedcolumn.CompressionZSTD && got != typedcolumn.CompressionMinLZ {
-					t.Fatalf("L1 gen=%d text codec=%s want zstd or minlz", p.Generation, got)
-				}
-				if got := p.ColumnCodecs["entropy_blob"]; got != typedcolumn.CompressionNone {
-					t.Fatalf("L1 gen=%d entropy_blob codec=%s want none", p.Generation, got)
+				if got, ok := p.ColumnCodecs["text"]; !ok || got != typedcolumn.CompressionNone {
+					t.Fatalf("L1 gen=%d text code stream present=%t codec=%s want none", p.Generation, ok, got)
 				}
 			}
 			if gotRows != totalRows {
 				t.Fatalf("converged rows=%d want %d", gotRows, totalRows)
 			}
+			ac4VerifyMixedColumnSections(t, col, parts)
 
 			// 3. Verify eager GC reclaimed superseded .tca segments on disk.
 			if stAfterIdle.SegmentsDeleted < batches {

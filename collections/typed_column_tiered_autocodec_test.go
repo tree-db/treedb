@@ -85,6 +85,36 @@ func ac2TieredAutoCodecConfig(policy TypedColumnCompressionPolicy, profile strin
 	}
 }
 
+// ac2MinLZFixtureValues repeats short blocks of high-entropy int64s.
+func ac2MinLZFixtureValues(seed int64) func() int64 {
+	minlzState := uint64(0x9e3779b97f4a7c15) ^ uint64(seed)
+	if minlzState == 0 {
+		minlzState = 0x2468ace113579bdf
+	}
+	nextMinLZ := func() int64 {
+		minlzState ^= minlzState << 13
+		minlzState ^= minlzState >> 7
+		minlzState ^= minlzState << 17
+		return int64(minlzState)
+	}
+	var minlzBlock [4]int64
+	minlzRunRem := 0
+	minlzBlockIdx := 0
+	return func() int64 {
+		if minlzRunRem == 0 {
+			for k := range minlzBlock {
+				minlzBlock[k] = nextMinLZ()
+			}
+			minlzRunRem = (4 + int(minlzState%3)) * len(minlzBlock)
+			minlzBlockIdx = 0
+		}
+		curMinLZ := minlzBlock[minlzBlockIdx%len(minlzBlock)]
+		minlzBlockIdx++
+		minlzRunRem--
+		return curMinLZ
+	}
+}
+
 // ac2MakeMixedDocs builds rows whose columns exercise all three AutoCodec
 // outcomes:
 //   - minlz_val: raw uint32 runs of repeated pseudo-random values (MinLZ-friendly,
@@ -105,34 +135,13 @@ func ac2MakeMixedDocs(startIdx, count int, seed int64) ([][]byte, [][]byte, []in
 	}
 	motif := [16]int{0, 1, 0, 2, 0, 1, 3, 0, 0, 1, 2, 0, 4, 0, 1, 0}
 
-	minlzState := uint64(0x9e3779b97f4a7c15) ^ uint64(seed)
-	if minlzState == 0 {
-		minlzState = 0x2468ace113579bdf
-	}
-	nextMinLZ := func() int64 {
-		minlzState ^= minlzState << 13
-		minlzState ^= minlzState >> 7
-		minlzState ^= minlzState << 17
-		return int64(minlzState)
-	}
-	var minlzBlock [4]int64
-	minlzRunRem := 0
-	minlzBlockIdx := 0
+	nextMinLZ := ac2MinLZFixtureValues(seed)
 
 	for i := 0; i < count; i++ {
 		idx := startIdx + i
 		id := fmt.Sprintf("ac2-%07d", idx)
 		ts := int64(1736000000000000) + int64(idx)*1000
-		if minlzRunRem == 0 {
-			for k := range minlzBlock {
-				minlzBlock[k] = nextMinLZ()
-			}
-			minlzRunRem = (4 + int(minlzState%3)) * len(minlzBlock)
-			minlzBlockIdx = 0
-		}
-		curMinLZ := minlzBlock[minlzBlockIdx%len(minlzBlock)]
-		minlzBlockIdx++
-		minlzRunRem--
+		curMinLZ := nextMinLZ()
 		var zIdx int
 		if (i/16)%2 == 0 {
 			zIdx = motif[i%16]

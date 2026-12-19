@@ -61,15 +61,67 @@ function rejectUpstream(upstream, message) {
   return localResponse(message, 502);
 }
 
+// Bind a dedicated bucket. Every key is publicly readable through this mount.
+async function fromBucket(bucket, key, method, headers, range) {
+  if (!key) return new Response(null, { status: 404 });
+  let obj;
+  try {
+    obj = method === "HEAD" ? await bucket.head(key)
+      : await bucket.get(key, range ? { range: headers } : {});
+  } catch (err) {
+    if (!range || !err.message?.endsWith("(10039)")) throw err;
+    const info = await bucket.head(key);
+    if (!info) return new Response(null, { status: 404 });
+    return new Response(null, { status: 416, headers: { "Content-Range": "bytes */" + info.size } });
+  }
+  if (!obj) return new Response(null, { status: 404 });
+
+  const modified = obj.uploaded.toUTCString();
+  const out = new Headers({
+    "Accept-Ranges": "bytes",
+    "Last-Modified": modified,
+    "ETag": obj.httpEtag,
+    "Content-Type": key.endsWith(".json") ? "application/json" : "application/octet-stream",
+  });
+  const tags = headers.get("If-None-Match");
+  const unchanged = tags !== null
+    ? tags.split(",").some(tag => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === obj.httpEtag)
+    : Date.parse(modified) <= Date.parse(headers.get("If-Modified-Since") ?? "");
+  if (unchanged) {
+    if (obj.body) void obj.body.cancel().catch(() => {});
+    return new Response(null, { status: 304, headers: out });
+  }
+
+  let status = 200;
+  if (range && (obj.size === 0 || range.start >= obj.size)) {
+    if (obj.body) void obj.body.cancel().catch(() => {});
+    out.set("Content-Range", "bytes */" + obj.size);
+    return new Response(null, { status: 416, headers: out });
+  }
+  if (range && obj.range) {
+    const { offset, length } = obj.range;
+    out.set("Content-Range", `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+    out.set("Content-Length", String(length));
+    status = 206;
+  } else {
+    out.set("Content-Length", String(obj.size));
+  }
+  return new Response(obj.body ?? null, { status, headers: out });
+}
+
 export default {
   async fetch(request, env) {
     const incoming = new URL(request.url);
     let mount, target;
     try {
       mount = publicPrefix(env?.PUBLIC_PREFIX);
-      target = new URL(env?.ORIGIN_PREFIX);
-      if (!/^https?:$/.test(target.protocol) || target.username || target.password || target.search || target.hash) {
-        throw new Error("invalid origin prefix");
+      if (env?.SNAPSHOTS) {
+        if (env.ORIGIN_PREFIX !== undefined) throw new Error("multiple origins");
+      } else {
+        target = new URL(env?.ORIGIN_PREFIX);
+        if (!/^https?:$/.test(target.protocol) || target.username || target.password || target.search || target.hash) {
+          throw new Error("invalid origin prefix");
+        }
       }
     } catch {
       return localResponse("Invalid release Worker configuration", 500);
@@ -92,8 +144,6 @@ export default {
 
     const path = incoming.pathname.slice(mount.length) || "/";
     if (/%(?:2f|5c|00)/i.test(path)) return localResponse("Invalid release path", 400);
-    target.pathname = target.pathname.replace(/\/$/, "") + path;
-    target.search = incoming.search;
 
     const addressed = isContentAddressed(path);
     const requestedRange = request.method === "GET" ? request.headers.get("Range") : null;
@@ -109,13 +159,19 @@ export default {
 
     let upstream;
     try {
-      upstream = await fetch(target, {
-        method: request.method,
-        headers,
-        redirect: "manual",
-        cache: "no-store",
-        signal: request.signal,
-      });
+      if (target) {
+        target.pathname = target.pathname.replace(/\/$/, "") + path;
+        target.search = incoming.search;
+        upstream = await fetch(target, {
+          method: request.method,
+          headers,
+          redirect: "manual",
+          cache: "no-store",
+          signal: request.signal,
+        });
+      } else {
+        upstream = await fromBucket(env.SNAPSHOTS, path.slice(1), request.method, headers, range);
+      }
     } catch {
       return localResponse("Release origin fetch failed", 502);
     }

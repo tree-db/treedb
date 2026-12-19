@@ -234,3 +234,40 @@ test("preflight, invalid requests and an unreachable origin all carry no-store",
   assert.equal(unavailable.headers.get("Cache-Control"), "no-store");
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+test("private R2 streams through the same cache and range checks", async () => {
+  const bytes = new TextEncoder().encode("0123456789");
+  const info = { size: 10, httpEtag: '"tag"', uploaded: new Date(0) };
+  const bucket = {
+    async head() { return info; },
+    async get(key, options) {
+      if (key === "missing") return null;
+      if (key === "error") throw new Error("unavailable");
+      if (key === "short") throw new Error("unsatisfiable (10039)");
+      if (key === "ignored") return { ...info, body: bytes };
+      assert.equal(key, object.slice(1));
+      assert.equal(options.range.get("Range"), "bytes=5-9");
+      return { ...info, body: bytes.slice(5), range: { offset: 5, length: 5 } };
+    },
+  };
+  const config = { PUBLIC_PREFIX: "/release", SNAPSHOTS: bucket };
+  function read(path, headers = { Range: "bytes=5-9" }, method = "GET") {
+    return worker.fetch(new Request(publicRoot + "/release" + path, { method, headers }), config);
+  }
+  const r = await read(object);
+  assert.equal(r.status, 206);
+  assert.equal(r.headers.get("Content-Range"), "bytes 5-9/10");
+  assert.equal(r.headers.get("Cache-Control"), immutable);
+  assert.equal(await r.text(), "56789");
+  const head = await read(object, {}, "HEAD");
+  assert.equal(head.headers.get("Content-Length"), "10");
+  assert.equal(head.body, null);
+  assert.equal((await read(object, { "If-None-Match": 'W/"tag"' }, "HEAD")).status, 304);
+  for (const [path, code] of [["/missing?v=1", 404], ["/error", 502], ["/ignored", 502], ["/short", 416]]) {
+    const res = await read(path);
+    assert.equal(res.status, code);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
+  const conflict = await worker.fetch(new Request(publicRoot + object), { ...env, SNAPSHOTS: bucket });
+  assert.equal(conflict.status, 500);
+});

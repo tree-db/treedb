@@ -171,7 +171,7 @@ func testCOWNativeValueWorkspaceAdmissionAndLifetime(t *testing.T, trained, cold
 	db, err := Open(dir, backend, Options{
 		TransactionOwner: owner, DisableWAL: true, AllowUnsafe: true,
 		MemtableMode: "cow_btree", FlushThreshold: 1 << 30,
-		ValueLogPointerThreshold: 1, ValueLogCompression: compression, ValueLogBlockCodec: 2,
+		ValueLogPointerThreshold: 1, ValueLogCompression: compression, ValueLogBlockCodec: uint8(backenddb.ValueLogBlockZSTD),
 		ValueLogAutoPolicy: uint8(vlogAutoSize), ValueLogDictIncompressibleHoldBytes: -1,
 	})
 	if err != nil {
@@ -505,7 +505,7 @@ func TestCOWNativeLeafWorkspaceAdmissionAndLifetime(t *testing.T) {
 		TransactionOwner: owner, DisableWAL: true, AllowUnsafe: true,
 		MemtableMode: "cow_btree", FlushThreshold: 1 << 30,
 		IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 256,
-		ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: 0,
+		ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockSnappy),
 	})
 	if err != nil {
 		if closeErr := backend.Close(); closeErr != nil {
@@ -746,7 +746,7 @@ func TestCOWNativePhysicalReadContendedFallbackAndIdleScratch(t *testing.T) {
 		IndexOuterLeavesInValueLog: true,
 		ValueLogPointerThreshold:   128,
 		ValueLogCompression:        uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:         0, // Snappy
+		ValueLogBlockCodec:         uint8(backenddb.ValueLogBlockSnappy), // Snappy
 	})
 	if err != nil {
 		_ = backend.Close()
@@ -1020,7 +1020,7 @@ func TestCOWNativeValueBlockMultiLaneAndGroupedFrameCache(t *testing.T) {
 		IndexOuterLeavesInValueLog: true,
 		ValueLogPointerThreshold:   128,
 		ValueLogCompression:        uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:         1, // LZ4
+		ValueLogBlockCodec:         uint8(backenddb.ValueLogBlockLZ4), // LZ4
 	})
 	if err != nil {
 		_ = backend.Close()
@@ -1166,7 +1166,7 @@ func TestCOWReadNativePhysicalLeafByteSplit4(t *testing.T) {
 		IndexOuterLeavesInValueLog: true,
 		ValueLogPointerThreshold:   512,
 		ValueLogCompression:        uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:         2, // ZSTD (auto-selects BlockCodecZSTDByteSplit4 on compact 308B leaf)
+		ValueLogBlockCodec:         uint8(backenddb.ValueLogBlockZSTD), // ZSTD (auto-selects BlockCodecZSTDByteSplit4 on compact 308B leaf)
 		ValueLogAllowOuterLeafZSTD: true,
 	})
 	if err != nil {

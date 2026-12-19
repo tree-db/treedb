@@ -34,7 +34,7 @@ func cowLeafCacheModeFixture(t testing.TB, entries int, compressed bool, mode st
 	db, err := Open(dir, backend, Options{
 		DisableWAL: true, AllowUnsafe: true, MemtableMode: mode, FlushThreshold: 1 << 30,
 		IndexOuterLeavesInValueLog: true, ValueLogPointerThreshold: 256,
-		ValueLogCompression: uint8(compression), ValueLogBlockCodec: 0,
+		ValueLogCompression: uint8(compression), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockSnappy),
 	})
 	if err != nil {
 		backend.Close()

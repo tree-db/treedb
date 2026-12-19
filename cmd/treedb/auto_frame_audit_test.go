@@ -632,6 +632,124 @@ func TestAutoPhysicalFrameAudit_CLIGolden(t *testing.T) {
 	if emptyReport.FrameScan == nil || !emptyReport.FrameScan.Complete || !emptyReport.FrameScan.Reconciliation.Reconciled || emptyReport.FrameScan.FileBytesTotal != 0 {
 		t.Fatalf("unexpected CLI empty report: %+v", emptyReport.FrameScan)
 	}
+
+	// 5) Corruption and encrypted frames rejected by scanValueLogRIDs still emit
+	//    reconciled incomplete diagnostic JSON and exit non-zero.
+	invalidRecordVer := make([]byte, valuelog.HeaderSize+8)
+	invalidRecordVer[4] = 99
+	invalidFrameVer := writeGroupedFrameRecordBytes(1, 0, 0, 0, []byte("bad-frame-ver"))
+	invalidFrameVer[valuelog.HeaderSize] = 99 // invalid FrameHeader.Version
+	encryptedFrame := writeGroupedFrameRecordBytes(1, valuelog.FrameFlagEncrypted, 0, 0, []byte("encrypted-frame"))
+
+	for _, tc := range []struct {
+		name        string
+		data        []byte
+		wantReason  string
+		wantCorrupt int
+		wantUnknown int
+	}{
+		{name: "invalid_record_version", data: invalidRecordVer, wantReason: "corrupt_frame", wantCorrupt: 1},
+		{name: "invalid_frame_version", data: invalidFrameVer, wantReason: "corrupt_frame", wantCorrupt: 1},
+		{name: "encrypted_frame", data: encryptedFrame, wantReason: "unknown_frame_flags", wantUnknown: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			_, c, err := treedb.OpenBackend(treedb.Options{Dir: d})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c(); err != nil {
+				t.Fatal(err)
+			}
+			vd := treedbdb.ValueLogDirPath(d)
+			if err := os.MkdirAll(vd, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(vd, "value-l0-000001.log"), tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cCmd := exec.Command(binPath, "vlog-audit", d, "-frame-stats", "-json")
+			cOut, cErr := cCmd.Output()
+			if cErr == nil {
+				t.Fatalf("expected non-zero exit for %s, got nil\n%s", tc.name, cOut)
+			}
+			var r valueLogAuditReport
+			if err := json.Unmarshal(cOut, &r); err != nil {
+				t.Fatalf("json.Unmarshal CLI %s output: %v\n%s", tc.name, err, cOut)
+			}
+			if r.RIDScan.Error == "" {
+				t.Fatalf("expected RIDScan.Error for %s, got empty", tc.name)
+			}
+			if r.FrameScan == nil || r.FrameScan.Complete || !r.FrameScan.Reconciliation.Reconciled || r.FrameScan.Reconciliation.DeltaBytes != 0 {
+				t.Fatalf("unexpected CLI %s frame scan: %+v", tc.name, r.FrameScan)
+			}
+			if r.FrameScan.CorruptSegments != tc.wantCorrupt || r.FrameScan.UnknownFrames != int64(tc.wantUnknown) {
+				t.Fatalf("CLI %s corrupt=%d (want %d) unknown=%d (want %d)", tc.name, r.FrameScan.CorruptSegments, tc.wantCorrupt, r.FrameScan.UnknownFrames, tc.wantUnknown)
+			}
+			if r.FrameScan.UnclassifiedBytes != int64(len(tc.data)) {
+				t.Fatalf("CLI %s unclassified=%d want %d", tc.name, r.FrameScan.UnclassifiedBytes, len(tc.data))
+			}
+			hasReason := false
+			for _, reason := range r.FrameScan.IncompleteReasons {
+				if reason == tc.wantReason {
+					hasReason = true
+					break
+				}
+			}
+			if !hasReason {
+				t.Fatalf("CLI %s IncompleteReasons=%v missing %q", tc.name, r.FrameScan.IncompleteReasons, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestAutoPhysicalFrameAudit_BucketOverflowCollapsesAllDimensions(t *testing.T) {
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, "value-l0-000001.log")
+	const extra = 25
+	totalFrames := maxPhysicalFrameBuckets + extra
+	var buf bytes.Buffer
+	for i := 1; i <= totalFrames; i++ {
+		frame := writeGroupedFrameRecordBytes(uint64(i), valuelog.FrameFlagCompressed, uint8(valuelog.BlockCodecNone), uint64(i), []byte("x"))
+		buf.Write(frame)
+	}
+	if err := os.WriteFile(segPath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scan, err := scanValueLogFrames([]valueLogSegmentAudit{{Name: filepath.Base(segPath), Path: segPath}}, valueLogFrameScanAuditOptions{Enabled: true})
+	if err != nil {
+		t.Fatalf("scanValueLogFrames: %v", err)
+	}
+	if !scan.BucketOverflow {
+		t.Fatalf("expected BucketOverflow=true for %d distinct dict IDs", totalFrames)
+	}
+	if !scan.Reconciliation.Reconciled || scan.Reconciliation.DeltaBytes != 0 {
+		t.Fatalf("reconciliation mismatch: %+v", scan.Reconciliation)
+	}
+	if len(scan.PhysicalBuckets) > maxPhysicalFrameBuckets+1 {
+		t.Fatalf("global buckets=%d exceeds maxPhysicalFrameBuckets+1=%d", len(scan.PhysicalBuckets), maxPhysicalFrameBuckets+1)
+	}
+	if len(scan.Segments) != 1 || len(scan.Segments[0].Buckets) > maxPhysicalFrameBuckets+1 {
+		t.Fatalf("segment buckets=%d exceeds maxPhysicalFrameBuckets+1=%d", len(scan.Segments[0].Buckets), maxPhysicalFrameBuckets+1)
+	}
+	assertOverflowSum := func(label string, buckets []valueLogFrameBucketAudit) {
+		var sumBytes, overflowFrames int64
+		for _, b := range buckets {
+			sumBytes += b.HeaderBytes + b.EncodedBytes + b.PaddingBytes + b.UnclassifiedByte
+			if b.Stream == "overflow" && b.CodecKey == "overflow" && b.DictID == 0 && b.RecordsPerFrame == 0 {
+				overflowFrames += b.Frames
+			}
+		}
+		if overflowFrames != extra {
+			t.Fatalf("%s overflow frames=%d want %d", label, overflowFrames, extra)
+		}
+		if sumBytes != scan.FileBytesTotal {
+			t.Fatalf("%s bucket sum=%d want file_bytes_total=%d", label, sumBytes, scan.FileBytesTotal)
+		}
+	}
+	assertOverflowSum("global", scan.PhysicalBuckets)
+	assertOverflowSum("segment", scan.Segments[0].Buckets)
 }
 
 func BenchmarkScanValueLogFrames(b *testing.B) {

@@ -51,6 +51,7 @@ type valueLogRIDAudit struct {
 	TruncatedSegments int    `json:"truncated_segments,omitempty"`
 	FirstDuplicateRID uint64 `json:"first_duplicate_rid,omitempty"`
 	MaxRID            uint64 `json:"max_rid"`
+	Error             string `json:"error,omitempty"`
 }
 
 type valueLogRIDAuditOptions struct {
@@ -249,16 +250,19 @@ func runVlogAudit(dir string, args []string) {
 		TopLengths: *frameTopLengths,
 	})
 	if err != nil {
-		fatalf("ValueLog audit error: %v", err)
+		if report.FrameScan == nil {
+			fatalf("ValueLog audit error: %v", err)
+		}
+		fmt.Fprintf(os.Stderr, "ValueLog audit error: %v\n", err)
 	}
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(report); err != nil {
-			fatalf("json encode: %v", err)
+		if encErr := enc.Encode(report); encErr != nil {
+			fatalf("json encode: %v", encErr)
 		}
-		if report.FrameScan != nil && !report.FrameScan.Complete {
+		if err != nil || (report.FrameScan != nil && !report.FrameScan.Complete) {
 			os.Exit(1)
 		}
 		return
@@ -280,6 +284,9 @@ func runVlogAudit(dir string, args []string) {
 	)
 	if report.RIDScan.TruncatedSegments > 0 {
 		fmt.Printf("rid_scan_truncated_segments=%d\n", report.RIDScan.TruncatedSegments)
+	}
+	if report.RIDScan.Error != "" {
+		fmt.Printf("rid_scan_error=%q\n", report.RIDScan.Error)
 	}
 	fmt.Printf("gc_dry_run: segments_total=%d referenced=%d active=%d protected=%d eligible=%d deleted=%d bytes_total=%d bytes_referenced=%d bytes_active=%d bytes_protected=%d bytes_eligible=%d bytes_deleted=%d\n",
 		report.GCDryRun.SegmentsTotal,
@@ -408,7 +415,7 @@ func runVlogAudit(dir string, args []string) {
 			fmt.Printf("  %s bytes=%d\n", seg.Path, seg.Bytes)
 		}
 	}
-	if report.FrameScan != nil && !report.FrameScan.Complete {
+	if err != nil || (report.FrameScan != nil && !report.FrameScan.Complete) {
 		os.Exit(1)
 	}
 }
@@ -433,7 +440,22 @@ func collectValueLogAudit(dir string, readOnly bool, rewriteOpts treedbdb.ValueL
 	report.BytesOnDisk = bytesOnDisk
 	report.RIDScan, err = scanValueLogRIDs(segs, ridOpts)
 	if err != nil {
-		return report, err
+		if !frameOpts.Enabled {
+			return report, err
+		}
+		ridErr := err
+		report.RIDScan.Error = ridErr.Error()
+		var frameErr error
+		report.FrameScan, frameErr = scanValueLogFrames(segs, frameOpts)
+		if frameErr != nil {
+			return report, errors.Join(ridErr, frameErr)
+		}
+		if report.FrameScan != nil && report.FrameScan.Complete {
+			report.FrameScan.Complete = false
+			report.FrameScan.IncompleteReasons = append(report.FrameScan.IncompleteReasons, "rid_scan_error")
+			sort.Strings(report.FrameScan.IncompleteReasons)
+		}
+		return report, ridErr
 	}
 	if frameOpts.Enabled {
 		report.FrameScan, err = scanValueLogFrames(segs, frameOpts)
@@ -614,9 +636,13 @@ func scanValueLogFrames(segments []valueLogSegmentAudit, opts valueLogFrameScanA
 
 	globalBuckets := make(map[physicalBucketKey]*valueLogFrameBucketAudit)
 	dictAggs := make(map[uint64]*dictAuditAgg)
+	overflowKey := physicalBucketKey{
+		stream:   "overflow",
+		codecKey: "overflow",
+	}
 	addBucket := func(dst map[physicalBucketKey]*valueLogFrameBucketAudit, key physicalBucketKey, frames, records, headerBytes, encodedBytes, decodedBytes, paddingBytes, unclassifiedBytes int64) {
 		if _, exists := dst[key]; !exists && len(dst) >= maxPhysicalFrameBuckets {
-			key.recordsPerFrame = 0
+			key = overflowKey
 			out.BucketOverflow = true
 		}
 		b, exists := dst[key]

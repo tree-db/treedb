@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 
 	treedb "treedb.dev"
@@ -498,19 +499,21 @@ func openW13DistinctFixture(
 
 func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t *testing.T) {
 	ctx := context.Background()
+	type parityPlan struct {
+		name               string
+		plan               QueryPlan
+		expectGranPruned   bool
+		expectSkippedFOnly bool
+		forcePairHash      bool
+		semantics          NullSemantics
+		checkWarmPool      bool
+	}
 
 	runParitySuite := func(
 		t *testing.T,
 		col *collections.Collection,
 		mgr *collections.CollectionManager,
-		plans []struct {
-			name               string
-			plan               QueryPlan
-			expectGranPruned   bool
-			expectSkippedFOnly bool
-			forcePairHash      bool
-			semantics          NullSemantics
-		},
+		plans []parityPlan,
 	) {
 		for _, tc := range plans {
 			t.Run(tc.name, func(t *testing.T) {
@@ -580,6 +583,30 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 						}
 						assertRowsExactMatch(t, tc.name+"/"+cfg.label, res.Rows, refRes.Rows, len(tc.plan.OrderBy) > 0)
 
+						if tc.checkWarmPool && cfg.label == "tight_mem" {
+							t.Run("warm_worker_pool", func(t *testing.T) {
+								original := dictDistinctWorkerPartsPool
+								t.Cleanup(func() { dictDistinctWorkerPartsPool = original })
+								// Seed 640 KiB of worker slabs per worker. Pool.New makes
+								// this independent of GC and the race runtime dropping entries.
+								dictDistinctWorkerPartsPool = &sync.Pool{New: func() any {
+									wp := &dictDistinctWorkerParts{}
+									for i := 0; i < 40; i++ {
+										wp.parts[i].sealAndAllocSlab(dictSlabTier1Size)
+									}
+									return wp
+								}}
+								warm, err := cp.Execute(ctx)
+								if err != nil {
+									t.Fatalf("Execute with warm worker pool: %v", err)
+								}
+								assertRowsExactMatch(t, t.Name(), warm.Rows, refRes.Rows, len(tc.plan.OrderBy) > 0)
+								if warm.Stats.MemoryBytesUsed > cfg.maxMem {
+									t.Fatalf("accounted memory %d exceeds query budget %d", warm.Stats.MemoryBytesUsed, cfg.maxMem)
+								}
+							})
+						}
+
 						if cfg.checkStats {
 							if tc.expectGranPruned && scanStats.PreFilterGranulesPruned == 0 {
 								t.Fatalf("expected PreFilterGranulesPruned > 0, got stats=%+v", scanStats)
@@ -601,16 +628,10 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 		col, mgr, cleanup := openW13DistinctFixture(t, 4, 24576, false, false, true)
 		defer cleanup()
 
-		runParitySuite(t, col, mgr, []struct {
-			name               string
-			plan               QueryPlan
-			expectGranPruned   bool
-			expectSkippedFOnly bool
-			forcePairHash      bool
-			semantics          NullSemantics
-		}{
+		runParitySuite(t, col, mgr, []parityPlan{
 			{
 				name:               "DictPart_FilterOnlyCol_CounterEq62",
+				checkWarmPool:      true,
 				expectGranPruned:   true,
 				expectSkippedFOnly: true,
 				plan: QueryPlan{
@@ -740,14 +761,7 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 		col, mgr, cleanup := openW13DistinctFixture(t, 4, 8192, true, false, false)
 		defer cleanup()
 
-		runParitySuite(t, col, mgr, []struct {
-			name               string
-			plan               QueryPlan
-			expectGranPruned   bool
-			expectSkippedFOnly bool
-			forcePairHash      bool
-			semantics          NullSemantics
-		}{
+		runParitySuite(t, col, mgr, []parityPlan{
 			{
 				name: "DictPart_Unfiltered_ZeroCopy_LowCard",
 				plan: QueryPlan{
@@ -824,14 +838,7 @@ func TestW13Distinct_PreFilterGranule_FilterOnlyColumns_And_PerPartDedupParity(t
 		col, mgr, cleanup := openW13DistinctFixture(t, 3, 6144, true, true, true)
 		defer cleanup()
 
-		runParitySuite(t, col, mgr, []struct {
-			name               string
-			plan               QueryPlan
-			expectGranPruned   bool
-			expectSkippedFOnly bool
-			forcePairHash      bool
-			semantics          NullSemantics
-		}{
+		runParitySuite(t, col, mgr, []parityPlan{
 			{
 				name: "DictPart_Nullable_Unfiltered_SQL",
 				plan: QueryPlan{

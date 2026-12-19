@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -203,18 +205,7 @@ func TestFixedWALRecycleTDBWAL4_ReadAndScanStalePriorIdentityTail(t *testing.T) 
 				})
 			}
 
-			// Verify TryScanFixedWALFileLSNs fast path on TDBWAL4.
-			var scannedLSNs []uint64
-			logSize, emptyFixed, handled, scanErr := TryScanFixedWALFileLSNs(f, Options{}, 2, func(lsn uint64, _ int64) error {
-				scannedLSNs = append(scannedLSNs, lsn)
-				return nil
-			})
-			if scanErr != nil || !handled || emptyFixed || logSize != newLogical {
-				t.Fatalf("TryScanFixedWALFileLSNs=(logSize=%d empty=%v handled=%v err=%v), want (%d, false, true, nil)", logSize, emptyFixed, handled, scanErr, newLogical)
-			}
-			if len(scannedLSNs) != 6 || scannedLSNs[0] != 100 || scannedLSNs[5] != 105 {
-				t.Fatalf("TryScanFixedWALFileLSNs LSNs=%v, want [100..105]", scannedLSNs)
-			}
+			verifyRecycledWALScan(t, f, newLogical, []uint64{100, 101, 102, 103, 104, 105})
 		})
 	}
 }
@@ -441,13 +432,40 @@ func TestFixedWALRecycleTDBWAL4_TrailingRemainderUnder192Bytes(t *testing.T) {
 		})
 	}
 
-	var scanned []uint64
-	logSize, emptyFixed, handled, scanErr := TryScanFixedWALFileLSNs(f, Options{}, 2, func(lsn uint64, _ int64) error {
-		scanned = append(scanned, lsn)
-		return nil
-	})
-	if scanErr != nil || !handled || emptyFixed || logSize != int64(len(rec1)) || len(scanned) != 1 || scanned[0] != 7 {
-		t.Fatalf("TryScanFixedWALFileLSNs=(log=%d empty=%v handled=%v err=%v scanned=%v), want (%d, false, true, nil, [7])", logSize, emptyFixed, handled, scanErr, scanned, len(rec1))
+	verifyRecycledWALScan(t, f, int64(len(rec1)), []uint64{7})
+}
+
+func verifyRecycledWALScan(t *testing.T, f *os.File, wantSize int64, want []uint64) {
+	t.Helper()
+	var got []uint64
+	emit := func(lsn uint64, _ int64) error { got = append(got, lsn); return nil }
+	size, empty, handled, err := TryScanFixedWALFileLSNs(f, Options{}, 2, emit)
+	// Match the read-only mapping split in fixed_wal_mmap_{unix,other}.go.
+	switch runtime.GOOS {
+	case "darwin", "linux", "freebsd", "netbsd", "openbsd":
+		if !handled || err != nil || empty {
+			t.Fatalf("fixed scan handled=%v empty=%v err=%v", handled, empty, err)
+		}
+	default:
+		if handled || err != nil || empty || size != 0 || len(got) != 0 {
+			t.Fatalf("unsupported scan returned handled=%v empty=%v size=%d LSNs=%v err=%v", handled, empty, size, got, err)
+		}
+		r, err := NewReader(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		var fixed bool
+		size, fixed = r.FixedLogicalSize()
+		if !fixed || r.IsEmptyFixedContainer() {
+			t.Fatal("expected nonempty fixed WAL")
+		}
+		if err := r.ScanValidatedCommandFrameLSNs(2, emit); err != io.EOF {
+			t.Fatalf("buffered scan ended with %v, want EOF", err)
+		}
+	}
+	if size != wantSize || !slices.Equal(got, want) {
+		t.Fatalf("scan size=%d LSNs=%v, want %d %v", size, got, wantSize, want)
 	}
 }
 

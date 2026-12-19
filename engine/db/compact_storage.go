@@ -269,6 +269,11 @@ type CompactStorageOptions struct {
 	LeafPackForce      bool
 	LeafPackLeafFrameK int
 
+	// AllowOrdinaryLeafRelocation lets bounded maintenance reclaim mixed leaf
+	// generations through the cached append owner on Windows. Explicit packing
+	// and exhaustive maintenance still require stable namespace replacement.
+	AllowOrdinaryLeafRelocation bool
+
 	// ReserveRIDs lets cached-mode callers share the live RID allocator with
 	// foreground writers.
 	ReserveRIDs func(count int) (start uint64, err error)
@@ -1176,15 +1181,21 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 
+	ordinaryLeafRelocation := db.canRelocateOrdinaryLeaves(opts)
+	leafWorkPhase := "leaf-generation-pack"
+	if ordinaryLeafRelocation {
+		leafWorkPhase = "leaf-generation-relocation"
+	}
 	leafPackPassesRemaining := opts.LeafPackMaxPasses
 	for pass := 0; pass < opts.LeafPackMaxPasses; pass++ {
 		leafPackPassesRemaining--
 		var pack LeafGenerationPackRunOnceStats
-		phaseName := fmt.Sprintf("leaf-generation-pack-%d", pass+1)
+		phaseName := fmt.Sprintf("%s-%d", leafWorkPhase, pass+1)
 		packErr := db.runCompactStoragePhase(ctx, &stats, phaseName, func() error {
 			var err error
 			protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-			pack, err = db.compactStorageLeafGenerationPackRunOnceWithOwner(ctx, compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs), !maintenanceLocked, compactLeafPackCreatedFileIDs, &compactLeafPackPlanState, owner)
+			packOpts := compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs)
+			pack, err = db.compactStorageLeafGenerationPackOrRelocate(ctx, packOpts, !maintenanceLocked, compactLeafPackCreatedFileIDs, &compactLeafPackPlanState, owner, ordinaryLeafRelocation)
 			return err
 		})
 		if packErr != nil {
@@ -1954,6 +1965,11 @@ func (db *DB) settleCompactStorageGC(ctx context.Context, opts CompactStorageOpt
 
 func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, lockMaintenance bool, compactLeafLog *rewriteWriter, ignoredLeafPackRawFileIDs map[uint32]struct{}, leafPackPassesRemaining *int, auditSession *compactStorageAuditSession, leafPackPlanState *compactStorageLeafPackPlanState, owner *transactionowner.Owner) error {
 	const maxSettlePasses = 4
+	ordinaryLeafRelocation := db.canRelocateOrdinaryLeaves(opts)
+	leafWorkPhase := "leaf-generation-pack"
+	if ordinaryLeafRelocation {
+		leafWorkPhase = "leaf-generation-relocation"
+	}
 	for pass := 0; pass < maxSettlePasses; pass++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2014,11 +2030,12 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 		if leafPackDebtActionable {
 			(*leafPackPassesRemaining)--
 			var pack LeafGenerationPackRunOnceStats
-			phaseName := fmt.Sprintf("settle-leaf-generation-pack-%d", pass+1)
+			phaseName := fmt.Sprintf("settle-%s-%d", leafWorkPhase, pass+1)
 			packErr := db.runCompactStoragePhase(ctx, stats, phaseName, func() error {
 				var err error
 				protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-				pack, err = db.compactStorageLeafGenerationPackRunOnceWithOwner(ctx, compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs), lockMaintenance, ignoredLeafPackRawFileIDs, leafPackPlanState, owner)
+				packOpts := compactStorageLeafPackFromPlanOptions(opts, protectedRootIDs, protectedSystemRootIDs)
+				pack, err = db.compactStorageLeafGenerationPackOrRelocate(ctx, packOpts, lockMaintenance, ignoredLeafPackRawFileIDs, leafPackPlanState, owner, ordinaryLeafRelocation)
 				return err
 			})
 			if packErr != nil {
@@ -2452,6 +2469,10 @@ func (db *DB) compactStorageLeafGenerationPackRunOnce(ctx context.Context, opts 
 }
 
 func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, ignoredRawFileIDs map[uint32]struct{}, carry *compactStorageLeafPackPlanState, owner *transactionowner.Owner) (LeafGenerationPackRunOnceStats, error) {
+	return db.compactStorageLeafGenerationPackOrRelocate(ctx, opts, lockMaintenance, ignoredRawFileIDs, carry, owner, false)
+}
+
+func (db *DB) compactStorageLeafGenerationPackOrRelocate(ctx context.Context, opts LeafGenerationPackFromPlanOptions, lockMaintenance bool, ignoredRawFileIDs map[uint32]struct{}, carry *compactStorageLeafPackPlanState, owner *transactionowner.Owner, relocate bool) (LeafGenerationPackRunOnceStats, error) {
 	var stats LeafGenerationPackRunOnceStats
 	leafPlanOpts := leafGenerationPackFromPlanPlanOptions(opts)
 	leafPlanOpts.compressionTier = compresspolicy.TierColdCompact
@@ -2465,7 +2486,15 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 		stats.SkipReason = "plan_admission:" + string(plan.Admission)
 		return stats, nil
 	}
-	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, leafGenerationPackFromPlanSelectOptions(opts))
+	selectOpts := leafGenerationPackFromPlanSelectOptions(opts)
+	if relocate {
+		run, err := db.relocateOrdinaryLeafGenerations(ctx, plan, selectOpts, opts.MaintenanceLimits, lockMaintenance)
+		if run.Ran || err != nil {
+			carry.invalidate()
+		}
+		return run, err
+	}
+	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, selectOpts)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return stats, err

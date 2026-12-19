@@ -52,6 +52,7 @@ func autonomousCompactStorageOptions(mode CompactStorageMode) CompactStorageOpti
 	opts := CompactStorageOptions{
 		Mode:                          mode,
 		AllowStaleAuditSnapshot:       true,
+		AllowOrdinaryLeafRelocation:   true,
 		ValueLogRewriteMaxCopiedBytes: defaultBgCompactAutonomousValueLogRewriteMaxCopiedBytes,
 	}
 	if mode != CompactStorageQuick {

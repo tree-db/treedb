@@ -33234,7 +33234,9 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		var w *valuelog.Writer
 		deferredLeafDirSync := false
 		if db.isLeafLogAppendLane(l) {
-			if capture == nil && hasLeafDirNotifier && rootpublication.StableRelativeNamespaceSupported() {
+			if runtime.GOOS == "windows" && db.cow == nil && rootpublication.StableNamespaceCreationSupported() {
+				w, err = valuelog.NewWriterWithExactAppendCreation(path, fileID, db.valueLogIdentityPins)
+			} else if capture == nil && hasLeafDirNotifier && rootpublication.StableRelativeNamespaceSupported() {
 				w, err = valuelog.NewWriterWithStableResourcePinRegistryDeferredDirSync(path, fileID, db.valueLogIdentityPins)
 				deferredLeafDirSync = true
 			} else {

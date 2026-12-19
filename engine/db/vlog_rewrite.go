@@ -901,6 +901,34 @@ func rewriteCodecDecodeNsEstimate(codec valuelog.BlockCodec, rawBytes int64) int
 	}
 }
 
+// zstdMinExtraSaveAction checks PromotionTarget's minimum extra-savings margin
+// before approving a ZSTD-family upgrade over the incumbent or a competitive
+// MinLZ baseline. Returns:
+//   - "keep_incumbent" if savings vs currentStoredBytes < minExtraSave
+//   - "keep_minlz" if savings vs minLZBytes < minExtraSave (and current != MinLZ)
+//   - "" if the ZSTD upgrade clears the threshold.
+func zstdMinExtraSaveAction(currentCodec valuelog.BlockCodec, currentStoredBytes, minLZBytes, rawBytes, winnerStoredBytes int64, minExtraSave float64) string {
+	if minExtraSave <= 0 {
+		return ""
+	}
+	if currentStoredBytes > 0 {
+		extraSave := 0.0
+		if winnerStoredBytes < currentStoredBytes {
+			extraSave = float64(currentStoredBytes-winnerStoredBytes) / float64(currentStoredBytes)
+		}
+		if extraSave < minExtraSave {
+			return "keep_incumbent"
+		}
+	}
+	if minLZBytes > 0 && minLZBytes < rawBytes && winnerStoredBytes < minLZBytes && currentCodec != valuelog.BlockCodecMinLZ {
+		saveVsMinLZ := float64(minLZBytes-winnerStoredBytes) / float64(minLZBytes)
+		if saveVsMinLZ < minExtraSave {
+			return "keep_minlz"
+		}
+	}
+	return ""
+}
+
 func evaluateReaderAtRewriteCompetition(
 	ctx context.Context,
 	r io.ReaderAt,
@@ -909,7 +937,7 @@ func evaluateReaderAtRewriteCompetition(
 	stream compresspolicy.StreamClass,
 ) (RewriteCompetitionDecision, bool, bool, error) {
 	obj := rewriteCompetitionObjective(intent)
-	enabled, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
+	enabled, targetCodec, targetLevel, minExtraSave := compresspolicy.PromotionTarget(intent)
 	if !enabled || targetCodec == valuelog.BlockCodecNone {
 		res, _ := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, 0, nil)
 		return RewriteCompetitionDecision{
@@ -1103,8 +1131,12 @@ func evaluateReaderAtRewriteCompetition(
 	if comp.Winner.IsRaw() {
 		winnerCodec = valuelog.BlockCodecNone
 	}
+	geomRecords := probe.TotalRecords
+	if geomRecords <= 0 {
+		geomRecords = probe.SampledFrames
+	}
 	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-		Records:               probe.SampledFrames,
+		Records:               geomRecords,
 		RawPayloadBytes:       int(min(probe.RawBytes, int64(math.MaxInt/2))),
 		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(0),
 		ObservedRatio:         comp.NetRatio,
@@ -1136,6 +1168,25 @@ func evaluateReaderAtRewriteCompetition(
 			mixedKeepBetter = true
 			mixedKeepReason = compresspolicy.PromotionSkipParetoOptimal
 			mixedKeepCounterReason = "within_hysteresis"
+		}
+	}
+	// Preserve PromotionTarget's minimum extra-savings threshold (e.g. 3% for
+	// cold ZSTD) before approving a ZSTD-family upgrade over the incumbent or
+	// a competitive MinLZ baseline.
+	if !wonIncumbent && !mixedKeepBetter && compresspolicy.IsZSTDCodec(winnerCodec) {
+		switch zstdMinExtraSaveAction(probe.CurrentCodec, probe.CurrentStoredBytes, probe.MinLZBytes, probe.RawBytes, comp.NetStoredBytes, minExtraSave) {
+		case "keep_incumbent":
+			mixedKeepBetter = true
+			mixedKeepReason = compresspolicy.PromotionSkipParetoOptimal
+			mixedKeepCounterReason = "within_hysteresis"
+		case "keep_minlz":
+			winnerCodec = valuelog.BlockCodecMinLZ
+			comp.NetStoredBytes = probe.MinLZBytes
+			comp.NetRatio = float64(probe.MinLZBytes) / float64(probe.RawBytes)
+			comp.Counters.WinnerCodec = "minlz"
+			comp.Counters.SkipReason = "within_hysteresis"
+			promo.TargetCodec = valuelog.BlockCodecMinLZ
+			promo.TargetZSTDLevel = compresspolicy.ZSTDLevelFastest
 		}
 	}
 	switch {
@@ -1262,6 +1313,68 @@ func evaluateReaderAtPromotion(ctx context.Context, r io.ReaderAt, size int64, i
 		SampledFrames:        probe.SampledFrames,
 	}
 	return compresspolicy.EvaluateSegmentPromotion(intent, obs), true, probe.Complete, nil
+}
+
+func evaluateValueLogFileRewriteCompetition(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent, stream compresspolicy.StreamClass) (RewriteCompetitionDecision, bool, error) {
+	enabled, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
+	if !enabled || targetCodec == valuelog.BlockCodecNone {
+		return RewriteCompetitionDecision{
+			Promotion: compresspolicy.PromotionDecision{
+				Action:      compresspolicy.PromotionEmitRaw,
+				SkipReason:  compresspolicy.PromotionSkipPolicyDisabled,
+				TargetCodec: valuelog.BlockCodecNone,
+			},
+			WinnerCodec: valuelog.BlockCodecNone,
+		}, true, nil
+	}
+	if f == nil || f.IsRemote() {
+		return RewriteCompetitionDecision{
+			Promotion: compresspolicy.PromotionDecision{
+				Action:          compresspolicy.PromotionKeepCurrent,
+				SkipReason:      compresspolicy.PromotionSkipNoSamples,
+				TargetCodec:     targetCodec,
+				TargetZSTDLevel: targetLevel,
+			},
+			WinnerCodec: targetCodec,
+			KeepSource:  true,
+		}, false, nil
+	}
+	cacheKey := compresspolicy.PromotionCacheKey(intent)
+	if verdict, known := f.CachedSealedPromotion(cacheKey); known && verdict == valuelog.SealedPromotionNoSamples {
+		return RewriteCompetitionDecision{
+			Promotion:   promotionDecisionFromSealedVerdict(verdict, intent),
+			WinnerCodec: targetCodec,
+			KeepSource:  true,
+		}, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return RewriteCompetitionDecision{}, false, err
+		}
+	}
+	epoch, cacheable := f.SealedCodecEpoch()
+	r := f.ReaderAt()
+	if r == nil {
+		return RewriteCompetitionDecision{
+			Promotion: compresspolicy.PromotionDecision{
+				Action:          compresspolicy.PromotionKeepCurrent,
+				SkipReason:      compresspolicy.PromotionSkipNoSamples,
+				TargetCodec:     targetCodec,
+				TargetZSTDLevel: targetLevel,
+			},
+			WinnerCodec: targetCodec,
+			KeepSource:  true,
+		}, false, nil
+	}
+	size := fileSize(f)
+	rwDec, probed, complete, err := evaluateReaderAtRewriteCompetition(ctx, r, size, intent, stream)
+	if err != nil {
+		return RewriteCompetitionDecision{}, false, err
+	}
+	if complete && cacheable && !probed {
+		f.SetCachedSealedPromotionIfEpoch(epoch, cacheKey, valuelog.SealedPromotionNoSamples)
+	}
+	return rwDec, probed, nil
 }
 
 func evaluateValueLogFilePromotion(ctx context.Context, f *valuelog.File, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, error) {
@@ -3157,7 +3270,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 					}
 					// Transient ReadAt I/O error during probe: leave false and retry next scan.
 				} else if probed {
-					if decision.ShouldRewrite {
+					if decision.ShouldRewrite && decision.Action == compresspolicy.PromotionUpgrade && compresspolicy.IsZSTDCodec(decision.TargetCodec) {
 						codecUpgrade = true
 					} else if decision.Incompressible {
 						stats.codecUpgradeSkippedIncompressible++
@@ -8538,6 +8651,8 @@ func (w *rewriteWriter) MarkLeafPageLogSegmentsRegistered(segments []LeafPageLog
 
 type segmentPromotionCacheEntry struct {
 	decision compresspolicy.PromotionDecision
+	geometry valuelog.FrameGeometryDecision
+	counters compresspolicy.BoundedDecisionCounters
 	probed   bool
 }
 
@@ -8562,17 +8677,19 @@ type rewriteIterator struct {
 	flags          byte
 	policyFrame    *rewritePolicyFrameScratch
 
-	preferredDictByFile map[uint32]uint64
-	preferredDictGlobal uint64
-	dictCache           map[uint64]rewriteDictCacheEntry
-	rawOnly             bool
-	disableDict         bool
-	enforceTargetCodec  bool
-	intent              compresspolicy.Intent
-	baseDecision        compresspolicy.Decision
-	baseBlockCodec      valuelog.BlockCodec
-	segmentPromotions   map[uint32]segmentPromotionCacheEntry
-	dictAdmissionCache  map[rewriteDictAdmissionKey]bool
+	preferredDictByFile     map[uint32]uint64
+	preferredDictGlobal     uint64
+	dictCache               map[uint64]rewriteDictCacheEntry
+	rawOnly                 bool
+	disableDict             bool
+	enforceTargetCodec      bool
+	intent                  compresspolicy.Intent
+	baseDecision            compresspolicy.Decision
+	baseBlockCodec          valuelog.BlockCodec
+	segmentPromotions       map[uint32]segmentPromotionCacheEntry
+	dictAdmissionCache      map[rewriteDictAdmissionKey]bool
+	hasBaseBlockBatchMaxK   bool
+	baseBlockBatchMaxKLimit int
 }
 
 type rewritePolicyFrameScratch struct {
@@ -8797,26 +8914,46 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}, nil
 }
 
-func (it *rewriteIterator) segmentPromotion(fileID uint32) (compresspolicy.PromotionDecision, bool) {
+func (it *rewriteIterator) segmentPromotionEntry(fileID uint32) segmentPromotionCacheEntry {
 	if it == nil || fileID == 0 || it.vlogs == nil {
-		return compresspolicy.PromotionDecision{}, false
+		return segmentPromotionCacheEntry{}
 	}
 	if entry, ok := it.segmentPromotions[fileID]; ok {
-		return entry.decision, entry.probed
+		return entry
 	}
 	f := it.vlogs.Files[fileID]
-	dec, probed, err := evaluateValueLogFilePromotion(context.Background(), f, it.intent)
-	if err != nil {
-		probed = false
+	var entry segmentPromotionCacheEntry
+	if isMultiCandidatePromotionIntent(it.intent) {
+		rwDec, probed, err := evaluateValueLogFileRewriteCompetition(context.Background(), f, it.intent, compresspolicy.StreamValueVLog)
+		if err != nil {
+			probed = false
+		}
+		entry = segmentPromotionCacheEntry{
+			decision: rwDec.Promotion,
+			geometry: rwDec.Geometry,
+			counters: rwDec.Counters,
+			probed:   probed,
+		}
+	} else {
+		dec, probed, err := evaluateValueLogFilePromotion(context.Background(), f, it.intent)
+		if err != nil {
+			probed = false
+		}
+		entry = segmentPromotionCacheEntry{
+			decision: dec,
+			probed:   probed,
+		}
 	}
 	if it.segmentPromotions == nil {
 		it.segmentPromotions = make(map[uint32]segmentPromotionCacheEntry)
 	}
-	it.segmentPromotions[fileID] = segmentPromotionCacheEntry{
-		decision: dec,
-		probed:   probed,
-	}
-	return dec, probed
+	it.segmentPromotions[fileID] = entry
+	return entry
+}
+
+func (it *rewriteIterator) segmentPromotion(fileID uint32) (compresspolicy.PromotionDecision, bool) {
+	entry := it.segmentPromotionEntry(fileID)
+	return entry.decision, entry.probed
 }
 
 func (it *rewriteIterator) dictAdmittedForFile(fileID uint32, dictID uint64, dict []byte) bool {
@@ -8902,8 +9039,14 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 	if !it.baseDecision.Enabled {
 		return true, it.writer.setRuntimeBlockCodec(valuelog.BlockCodecNone, false, zstd.SpeedFastest)
 	}
-	segPromo, probed := it.segmentPromotion(fileID)
+	if !it.hasBaseBlockBatchMaxK {
+		it.baseBlockBatchMaxKLimit = it.writer.blockBatchMaxKLimit
+		it.hasBaseBlockBatchMaxK = true
+	}
+	entry := it.segmentPromotionEntry(fileID)
+	segPromo, probed := entry.decision, entry.probed
 	if !probed || it.hasExplicitBlockCodecPin() {
+		it.writer.blockBatchMaxKLimit = it.baseBlockBatchMaxKLimit
 		codec := it.baseDecision.Codec
 		if codec == valuelog.BlockCodecNone {
 			codec = it.baseBlockCodec
@@ -8913,6 +9056,11 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 		}
 		return false, it.writer.setRuntimeBlockCodec(codec, true, zstdEncoderLevelFromPolicy(it.baseDecision.ZSTDLevel))
 	}
+	limitK := it.baseBlockBatchMaxKLimit
+	if entry.geometry.K > 0 && (limitK == 0 || entry.geometry.K < limitK) {
+		limitK = entry.geometry.K
+	}
+	it.writer.blockBatchMaxKLimit = limitK
 	switch segPromo.Action {
 	case compresspolicy.PromotionUpgrade:
 		return false, it.writer.setRuntimeBlockCodec(segPromo.TargetCodec, true, zstdEncoderLevelFromPolicy(segPromo.TargetZSTDLevel))

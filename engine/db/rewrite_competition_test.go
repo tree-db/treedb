@@ -613,3 +613,205 @@ func TestRewriteIterator_DisableDictIndependentOfEnforceTargetCodec(t *testing.T
 		t.Fatalf("frameViolatesTargetPolicy unexpectedly rejected non-dict block frame")
 	}
 }
+
+func TestRewriteCompetition_ZSTDMinExtraSaveThreshold(t *testing.T) {
+	// Savings between 0.5% cold hysteresis and 3.0% PromotionTarget minExtraSave
+	// must keep the incumbent rather than trigger a ZSTD upgrade.
+	if got := zstdMinExtraSaveAction(valuelog.BlockCodecMinLZ, 10000, 10000, 20000, 9850, 0.03); got != "keep_incumbent" {
+		t.Fatalf("1.5%% save vs MinLZ incumbent = %q, want keep_incumbent", got)
+	}
+	if got := zstdMinExtraSaveAction(valuelog.BlockCodecZSTD, 10000, 10500, 20000, 9850, 0.03); got != "keep_incumbent" {
+		t.Fatalf("1.5%% save vs ZSTD incumbent = %q, want keep_incumbent", got)
+	}
+	// Savings >= 3.0% pass the upgrade gate.
+	if got := zstdMinExtraSaveAction(valuelog.BlockCodecMinLZ, 10000, 10000, 20000, 9650, 0.03); got != "" {
+		t.Fatalf("3.5%% save vs MinLZ incumbent = %q, want upgrade allowed", got)
+	}
+	// When source is raw but MinLZ already compresses well and ZSTD only beats
+	// MinLZ by 1.5%, keep MinLZ instead of promoting to ZSTD.
+	if got := zstdMinExtraSaveAction(valuelog.BlockCodecNone, 20000, 10000, 20000, 9850, 0.03); got != "keep_minlz" {
+		t.Fatalf("1.5%% extra over MinLZ from raw = %q, want keep_minlz", got)
+	}
+}
+
+func TestRewriteCompetition_SparseCodecUpgradeRejectsRawWinnerOnZeroStaleMinLZ(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 64,
+			Compression:      ValueLogCompressionAuto,
+			BlockCodec:       ValueLogBlockZSTD,
+			CompressionGoal:  CompressionGoalStorageDense,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	fileID, err := valuelog.EncodeFileID(0, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlogDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// One compressible MinLZ frame (so hasMinLZ=true) plus incompressible random
+	// frames (so competition selects PromotionEmitRaw with ShouldRewrite=true).
+	segPath := filepath.Join(vlogDir, "value-l0-000011.log")
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetBlockCompression(valuelog.BlockCodecMinLZ, true)
+	rid := uint64(1)
+	for f := 0; f < 10; f++ {
+		recs := make([]valuelog.Record, 8)
+		for i := range recs {
+			var v []byte
+			if f == 0 {
+				v = bytes.Repeat([]byte("minlz-marker-compressible-"), 32)
+			} else {
+				v = make([]byte, 512)
+				_, _ = rand.Read(v)
+			}
+			recs[i] = valuelog.Record{RID: rid, Value: v}
+			rid++
+		}
+		if _, err := w.AppendFrame(0, nil, recs); err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	defer d.valueLogManager.Release(set)
+	vf := set.Files[fileID]
+	if vf == nil {
+		t.Fatalf("missing valuelog.File for fileID=%d", fileID)
+	}
+	info, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalStorageDense,
+		Tier: compresspolicy.TierColdCompact,
+	}
+	liveByID := map[uint32]int64{fileID: info.Size()}
+	selected, stats, err := selectRewriteSourceSegmentsWithStatsForCodec(
+		context.Background(),
+		ValueLogRewriteOnlineOptions{
+			CodecUpgradeToZSTD: true,
+			compressionTier:    compresspolicy.TierColdCompact,
+			promotionIntent:    &intent,
+		},
+		map[uint32]*valuelog.File{fileID: vf},
+		nil,
+		liveByID,
+		true,
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegmentsWithStatsForCodec: %v", err)
+	}
+	if len(selected) != 0 {
+		t.Fatalf("zero-stale MinLZ segment must not be admitted for sparse ZSTD upgrade when winner is raw/non-ZSTD; selected=%v stats=%+v", selected, stats)
+	}
+	if stats.codecUpgradeSkippedIncompressible == 0 && stats.codecUpgradeSkippedPareto == 0 {
+		t.Fatalf("expected skip stat recorded, got %+v", stats)
+	}
+}
+
+func TestRewriteCompetition_GeometryUsesTotalRecordsAndPropagatesToWriter(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 64,
+			Compression:      ValueLogCompressionAuto,
+			BlockCodec:       ValueLogBlockZSTD,
+			CompressionGoal:  CompressionGoalStorageDense,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	fileID, err := valuelog.EncodeFileID(0, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlogDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, size := writeTypedSampleSegment(t, vlogDir, "value-l0-000012.log", fileID, valuelog.BlockCodecMinLZ, makeVectorVal, 128)
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	defer d.valueLogManager.Release(set)
+	vf := set.Files[fileID]
+	if vf == nil {
+		t.Fatalf("missing valuelog.File for fileID=%d", fileID)
+	}
+	intent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalStorageDense,
+		Tier: compresspolicy.TierColdCompact,
+	}
+	rwDec, probed, err := evaluateValueLogFileRewriteCompetition(context.Background(), vf, intent, compresspolicy.StreamValueVLog)
+	if err != nil || !probed {
+		t.Fatalf("evaluateValueLogFileRewriteCompetition: probed=%t err=%v", probed, err)
+	}
+	// Verify TotalRecords (128) was passed instead of SampledFrames (8).
+	wantGeom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               128,
+		RawPayloadBytes:       int(rwDec.RawBytes),
+		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(0),
+		ObservedRatio:         rwDec.Competition.NetRatio,
+		Codec:                 rwDec.WinnerCodec,
+		PointReadTrace:        false,
+	})
+	if rwDec.Geometry.K != wantGeom.K {
+		t.Fatalf("Geometry.K=%d != expected for TotalRecords=128 (K=%d); sampledFrames=%d size=%d",
+			rwDec.Geometry.K, wantGeom.K, rwDec.SampledFrames, size)
+	}
+
+	it := &rewriteIterator{
+		vlogs:  set,
+		writer: &rewriteWriter{blockCodec: valuelog.BlockCodecZSTD},
+		intent: intent,
+		baseDecision: compresspolicy.Decision{
+			Enabled: true,
+			Codec:   valuelog.BlockCodecZSTD,
+		},
+		baseBlockCodec: valuelog.BlockCodecZSTD,
+	}
+	if _, err := it.configureWriterForSegment(fileID); err != nil {
+		t.Fatalf("configureWriterForSegment: %v", err)
+	}
+	if it.writer.blockBatchMaxKLimit != rwDec.Geometry.K {
+		t.Fatalf("writer blockBatchMaxKLimit=%d, want Geometry.K=%d", it.writer.blockBatchMaxKLimit, rwDec.Geometry.K)
+	}
+	entry := it.segmentPromotions[fileID]
+	if entry.geometry.K != rwDec.Geometry.K || entry.counters.WinnerCodec == "" {
+		t.Fatalf("expected geometry & counters cached on segmentPromotionCacheEntry, got %+v", entry)
+	}
+	// Switching to an unprobed file must restore the base limit (0) without leaking.
+	if _, err := it.configureWriterForSegment(99999); err != nil {
+		t.Fatalf("configureWriterForSegment(unprobed): %v", err)
+	}
+	if it.writer.blockBatchMaxKLimit != 0 {
+		t.Fatalf("unprobed segment leaked blockBatchMaxKLimit=%d", it.writer.blockBatchMaxKLimit)
+	}
+}

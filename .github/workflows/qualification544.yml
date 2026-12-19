@@ -1,119 +1,47 @@
-name: Windows builder admission under pending index growth
+name: Linux short-suite comparison
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
 permissions:
   contents: read
 jobs:
-  stock-certificate:
-    runs-on: windows-latest
-    timeout-minutes: 45
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        source: [357c3bc9a2357c85bdb9b0609ceed09fd10862af]
     env:
-      EXACT_HEAD: 049483d7e638d3f2af6437d2b688303ccf54434c
-      CGO_ENABLED: '0'
       GOWORK: 'off'
-    defaults:
-      run:
-        shell: bash
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+      SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 049483d7e638d3f2af6437d2b688303ccf54434c
+          repository: tree-db/treedb
+          ref: ${{ matrix.source }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.0'
           cache: false
-      - name: Verify clean engine revision
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test -z "$(git status --porcelain)"
-      - name: Verify index growth admission and compile stock certificate
-        run: |
-          set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run '^Test(SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
-          go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
-      - name: Check all original smoke budgets
-        working-directory: internal/compactioncert
-        timeout-minutes: 28
-        run: |
-          set -euo pipefail
-          go tool test2json -p treedb.dev/internal/compactioncert -t ../../storage-test.exe -test.v=test2json -test.count=15 -test.timeout=27m -test.run '^TestRunSmokeFullScenario$' | tee ../../storage-events.jsonl
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-builder-fence-stock-${{ matrix.shard }}
-          path: storage-events.jsonl
-          if-no-files-found: warn
-  paired-benchmark:
-    runs-on: windows-latest
-    timeout-minutes: 36
-    env:
-      BASELINE: 357c3bc9a2357c85bdb9b0609ceed09fd10862af
-      SCOPED: 049483d7e638d3f2af6437d2b688303ccf54434c
-      CGO_ENABLED: '0'
-      GOWORK: 'off'
-      GOMAXPROCS: '4'
-    defaults:
-      run:
+      - name: Run unfiltered issue 544 command
         shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: harness
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 357c3bc9a2357c85bdb9b0609ceed09fd10862af
-          path: baseline
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          ref: 049483d7e638d3f2af6437d2b688303ccf54434c
-          path: scoped
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-      - name: Compile the same benchmark on each clean source tree
         run: |
           set -euo pipefail
-          for arm in baseline scoped; do
-            (
-              cd "$arm"
-              expected=${arm^^}
-              test "$(git rev-parse HEAD)" = "${!expected}"
-              test -z "$(git status --porcelain)"
-              cp ../harness/.github/qualification544/index_growth544_collection_bench_test.go internal/compactioncert/
-              cp ../harness/.github/qualification544/index_growth544_bench_test.go engine/db/
-              go test -c -trimpath -p 2 -o collection-benchmark.exe ./internal/compactioncert
-              go test -c -trimpath -p 2 -o raw-benchmark.exe ./engine/db
-            )
-          done
-      - name: Compare leaf-log collection updates and the raw in-index control
-        run: |
-          set -euo pipefail
-          for rep in $(seq 0 5); do
-            if (( rep % 2 == 0 )); then
-              order="baseline scoped"
-            else
-              order="scoped baseline"
-            fi
-            for arm in $order; do
-              printf '%s %s\n' "$rep" "$arm" | tee -a benchmark.txt
-              "$arm/collection-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedCollectionIndexGrowth$' -test.benchtime=512x -test.cpu=4 -test.timeout=2m | tee -a benchmark.txt
-              "$arm/raw-benchmark.exe" -test.run='^$' -test.bench='^BenchmarkWindowsRelaxedIndexGrowth$/^overwrite-16k$' -test.benchtime=512x -test.cpu=1,4 -test.timeout=2m | tee -a benchmark.txt
-            done
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          {
+            git rev-parse HEAD
+            go version
+            go env CGO_ENABLED GOWORK
+            echo "GOMAXPROCS=$GOMAXPROCS"
+            time go test -trimpath -count=1 -short -p 2 -timeout=25m ./...
+          } 2>&1 | tee "$RUNNER_TEMP/short.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: windows-builder-fence-paired-bench
-          path: benchmark.txt
-          if-no-files-found: warn
+          name: short-${{ matrix.source }}
+          path: ${{ runner.temp }}/short.log
+          if-no-files-found: error

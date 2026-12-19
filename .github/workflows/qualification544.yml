@@ -1,4 +1,4 @@
-name: Windows storage certificate with mapped growth and active-seal waits
+name: Windows storage certificate with excess index extent refill
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -12,12 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        arm: [mapped-growth, await-refill]
+        arm: [surplus-refill, control]
         include:
-          - arm: mapped-growth
-            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
-          - arm: await-refill
-            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
+          - arm: surplus-refill
+            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+          - arm: control
+            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       CGO_ENABLED: '0'
@@ -42,8 +42,8 @@ jobs:
       - name: Verify index growth admission and compile stock certificate
         run: |
           set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run '^Test(BuilderWaitsForActiveSealOnlyWhenItCanRefillReserve|WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
-          go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget)$' ./engine/db
+          go test -p 2 -trimpath -count 25 -run '^Test(BuilderWaitsForActiveSealOnlyWhenItCanRefillReserve|IndexRefillHintDoesNotRequestEarlyCapture|WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
+          go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget|OrdinaryIndexRefillPressure)$' ./engine/db
           go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Check all original smoke budgets
         working-directory: internal/compactioncert
@@ -63,12 +63,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [mapped-growth, await-refill]
+        arm: [surplus-refill]
         include:
-          - arm: mapped-growth
-            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
-          - arm: await-refill
-            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
+          - arm: surplus-refill
+            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
     env:
       BASELINE: 27af28290ec54d30eb18f3eb293ed555371efc79
       SCOPED: ${{ matrix.sha }}
@@ -115,7 +113,7 @@ jobs:
       - name: Compare leaf-log collection updates and the raw in-index control
         run: |
           set -euo pipefail
-          for rep in $(seq 0 5); do
+          for rep in $(seq 0 9); do
             if (( rep % 2 == 0 )); then
               order="baseline scoped"
             else
@@ -140,12 +138,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
-        arm: [mapped-growth, await-refill]
+        arm: [surplus-refill, control]
         include:
-          - arm: mapped-growth
-            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
-          - arm: await-refill
-            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
+          - arm: surplus-refill
+            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+          - arm: control
+            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
@@ -200,12 +198,12 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-        arm: [mapped-growth, await-refill]
+        arm: [surplus-refill, control]
         include:
-          - arm: mapped-growth
-            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
-          - arm: await-refill
-            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
+          - arm: surplus-refill
+            sha: 0705f7515b3d963a84ce7bd91048c51a7ce74733
+          - arm: control
+            sha: 27af28290ec54d30eb18f3eb293ed555371efc79
     env:
       EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
@@ -242,6 +240,7 @@ jobs:
           python ../harness/.github/qualification544/close_stage_probe.py
           python ../harness/.github/qualification544/close_cache_stage_probe.py
           python ../harness/.github/qualification544/maintenance_cadence_probe.py
+          python ../harness/.github/qualification544/checkpoint_resource_probe.py
           go test -trimpath -c -o footprint-storage-test.exe ./internal/compactioncert
       - name: Attribute file, background maintenance and Close stages under equivalent concurrent work
         timeout-minutes: 36
@@ -249,6 +248,11 @@ jobs:
           set -euo pipefail
           (cd collections && ../collection-test.exe -test.timeout=60m > ../footprint-collection-load.txt 2>&1) &
           (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../footprint-kv-load.txt 2>&1) &
+          pressure_script="$(cygpath -w ../harness/.github/qualification544/windows_pressure_probe.ps1)"
+          pressure_output="$(cygpath -w "$PWD/footprint-pressure.jsonl")"
+          pwsh -NoProfile -File "$pressure_script" -OutputFile "$pressure_output" > footprint-pressure-error.txt 2>&1 &
+          pressure_pid=$!
+          trap 'kill "$pressure_pid" 2>/dev/null || true' EXIT
           cd internal/compactioncert
           go tool test2json -p treedb.dev/internal/compactioncert -t ../../footprint-storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../footprint-storage-events.jsonl
       - uses: actions/upload-artifact@v4
@@ -258,4 +262,6 @@ jobs:
           path: |
             subject/footprint-storage-events.jsonl
             subject/footprint-*-load.txt
+            subject/footprint-pressure.jsonl
+            subject/footprint-pressure-error.txt
           if-no-files-found: error

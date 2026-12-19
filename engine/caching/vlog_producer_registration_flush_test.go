@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
-	"treedb.dev/internal/valuelog"
 )
 
 func openProducerRegistrationTestDB(t *testing.T) (*DB, *backenddb.DB, string) {
@@ -33,7 +32,7 @@ func openProducerRegistrationTestDB(t *testing.T) (*DB, *backenddb.DB, string) {
 		ValueLogPointerThreshold:                 256,
 		ForceValueLogPointers:                    true,
 		ValueLogCompression:                      uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:                       uint8(valuelog.BlockCodecLZ4),
+		ValueLogBlockCodec:                       uint8(backenddb.ValueLogBlockLZ4),
 		ValueLogGenerationPolicy:                 uint8(backenddb.ValueLogGenerationHotWarmCold),
 		ValueLogGenerationHotSegmentTargetBytes:  64 << 10,
 		ValueLogGenerationWarmSegmentTargetBytes: 64 << 10,

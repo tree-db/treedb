@@ -69,3 +69,36 @@ entries, matching persistent blocks, and metadata archive. Persistent blocks
 are shared by content hash and alignment, and metadata archives are shared
 by content hash. Clearing an entry can cause a snapshot with the same
 identity to fetch it again. Live operations can also refill evicted entries.
+
+## Preparing the publisher's working copy
+
+Use a private build directory. Flush pending writes, checkpoint and close
+the database. Rebind physical dependencies after copying. Never prepare
+a directory that readers still use. Keep the original until publication
+and readback succeed.
+
+Call `treedb.PrepareSnapshot(ctx, dir, policy)` **before** creating the
+archive, hashes, or uploads. The default policy verifies recoverable roots
+and runs offline value-log rewrite when the ordinary value or leaf files
+could fit in fewer target segments. Set `SegmentTargetBytes` to tune
+rotation (default 128 MiB). Check actual file sizes against destination
+limits since a single frame can exceed the target. It verifies the rewritten database
+and compares the visible key/value digest. Record `Before`, `After` and
+`SkipReason`. This check targets file count. It does not estimate stale
+bytes or schedule a vacuum.
+
+To copy a borrowed, closed source set both `ReadOnlySource` and `VerifyOnly`.
+This mode takes a shared lock on an existing `LOCK` file and fails if it is
+missing. Copy during `Stage`, then rebind and prepare the private copy.
+
+Use `SnapshotPolicy.Stage` to read the verified files while the database
+lock is held. Stage into a separate destination. Do not reopen the database
+or change the public manifest from the callback. Promote only after the
+whole call succeeds. On cancellation or error discard the staged output
+and start from a fresh working copy. An in-progress offline rewrite can
+finish before cancellation is reported.
+
+`VerifyOnly` explicitly skips consolidation for compatible read-only
+exports, including clean command-WAL snapshots. Check `NeedsRewrite` for the
+input layout. When consolidation is required, reject a verification-only
+result with that flag set. Never fall back after a required rewrite fails.

@@ -194,3 +194,140 @@ func TestChooseValueLogBlockWriteK_PointReadVsSequentialBudget(t *testing.T) {
 		t.Fatalf("expected sequential K (%d) > point-read K (%d)", seqK, pointK)
 	}
 }
+
+func TestThroughputMixedSizeFrameBoundaries(t *testing.T) {
+	db := &DB{
+		valueLogCompressionMode:  uint8(vlogCompressionAuto),
+		valueLogAutoPolicy:       uint8(vlogAutoThroughput),
+		valueLogBlockTargetBytes: 16 << 10,
+	}
+	l := &lane{}
+	for i := 0; i < 8; i++ {
+		db.observeVlogWriteMode(l, vlogWriteBlock, valuelog.BlockCodecSnappy, 1024, 1024, 256, false, 1000)
+	}
+	rawLimit := db.valueLogBlockRawLimit(l, vlogWriteBlock, valuelog.BlockCodecSnappy, false)
+	if rawLimit != valuelog.DefaultPointReadMaxDecodedBytes {
+		t.Fatalf("throughput rawLimit=%d want %d", rawLimit, valuelog.DefaultPointReadMaxDecodedBytes)
+	}
+
+	// Build mixed batch: two adjacent 20 KiB values, 126x512 B values, and one 40 KiB oversized singleton.
+	recs := make([]valuelog.Record, 0, 129)
+	recs = append(recs, valuelog.Record{RID: 1, Value: make([]byte, 20<<10)})
+	recs = append(recs, valuelog.Record{RID: 2, Value: make([]byte, 20<<10)})
+	for i := 0; i < 126; i++ {
+		recs = append(recs, valuelog.Record{RID: uint64(i + 3), Value: make([]byte, 512)})
+	}
+	recs = append(recs, valuelog.Record{RID: 129, Value: make([]byte, 40<<10)})
+
+	totalRaw := 0
+	for _, r := range recs {
+		totalRaw += len(r.Value)
+	}
+	k := db.chooseValueLogBlockWriteK(l, len(recs), totalRaw, valuelog.BlockCodecSnappy)
+
+	var frames [][2]int
+	for start := 0; start < len(recs); {
+		end := nextValueLogFrameEnd(recs, start, k, rawLimit)
+		if end <= start {
+			t.Fatalf("nextValueLogFrameEnd did not advance at %d", start)
+		}
+		frameRaw := 0
+		for i := start; i < end; i++ {
+			frameRaw += len(recs[i].Value)
+		}
+		if end-start > 1 && frameRaw > rawLimit {
+			t.Fatalf("mixed frame [%d,%d) raw=%d exceeds point-read cap %d", start, end, frameRaw, rawLimit)
+		}
+		frames = append(frames, [2]int{start, end})
+		start = end
+	}
+	// Two adjacent 20 KiB records must never share a frame (> 32 KiB cap).
+	if frames[0] != [2]int{0, 1} || frames[1][0] != 1 {
+		t.Fatalf("expected adjacent 20KiB records split into separate frames, got first frames=%v", frames[:min(3, len(frames))])
+	}
+	// Trailing 40 KiB oversized singleton escapes cleanly as k=1.
+	last := frames[len(frames)-1]
+	if last != [2]int{len(recs) - 1, len(recs)} {
+		t.Fatalf("expected trailing 40KiB singleton escape, got last frame=%v", last)
+	}
+}
+
+func TestApplyValueLogDictProfileForClass_SameHashDowngradesToK1(t *testing.T) {
+	dictBytes := []byte("same-hash-downgrade-dict")
+	dictHash := xxhash.Sum64(dictBytes)
+	const dictID = uint64(42)
+
+	store := &geometryRecordingDictStore{dictID: dictID, currentID: dictID, k: 16}
+	tr := &compression.Trainer{}
+	tr.AcceptProfile(&compression.ActiveProfile{
+		DictHash:         dictHash,
+		DictBytes:        len(dictBytes),
+		Dict:             dictBytes,
+		K:                16,
+		PayloadRatio:     0.99, // incompressible drift -> ChooseFrameGeometry returns K=1
+		TotalRatio:       0.99,
+		AvgSampleBytes:   256,
+		EncodeNsEstimate: 500,
+		Timestamp:        time.Now(),
+	})
+
+	db := &DB{
+		dictStore:                store,
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+		valueLogBlockTargetBytes: 16384,
+		valueLogDictMaxK:         128,
+	}
+	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
+	db.valueLogDictLastAppliedDictHashByClass[vlogDictClassSingleValue].Store(dictHash)
+	db.valueLogDictLastAppliedDictIDByClass[vlogDictClassSingleValue].Store(dictID)
+	db.valueLogDictCurrentKByClass[vlogDictClassSingleValue].Store(16)
+	db.valueLogDictCurrentK.Store(16)
+	db.dictCurrentCached.Store(dictID)
+
+	db.applyValueLogDictProfileForClass(vlogDictClassSingleValue)
+
+	if store.setKCalls != 1 || store.k != 1 {
+		t.Fatalf("expected SetK(1) on same-hash downgrade, got calls=%d k=%d", store.setKCalls, store.k)
+	}
+	if got := int(db.valueLogDictCurrentKByClass[vlogDictClassSingleValue].Load()); got != 1 {
+		t.Fatalf("currentKByClass=%d want 1", got)
+	}
+	if got := int(db.valueLogDictCurrentK.Load()); got != 1 {
+		t.Fatalf("currentK=%d want 1", got)
+	}
+	db.valueLogDictKMu.Lock()
+	cachedK := db.valueLogDictKCache[dictID]
+	db.valueLogDictKMu.Unlock()
+	if cachedK != 1 {
+		t.Fatalf("valueLogDictKCache=%d want 1", cachedK)
+	}
+	inc, ok := db.valueLogAutotuneLastProfile.Load().(*vlogAutotuneProfile)
+	if !ok || inc == nil || inc.K != 1 {
+		t.Fatalf("incumbent=%+v want K=1", inc)
+	}
+}
+
+func TestChooseValueLogDictWriteK_ReopenPreservesPersistedBoundedK(t *testing.T) {
+	const dictID = uint64(42)
+	store := &geometryRecordingDictStore{dictID: dictID, currentID: dictID, k: 8}
+	// Simulate freshly reopened DB with no in-memory valueLogAutotuneLastProfile.
+	reopened := &DB{
+		dictStore:                store,
+		valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+		valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+		valueLogBlockTargetBytes: 16384,
+		valueLogDictMaxK:         128,
+	}
+	restoredK := reopened.valueLogDictK(dictID)
+	if restoredK != 8 {
+		t.Fatalf("valueLogDictK=%d want 8", restoredK)
+	}
+	if reopened.valueLogAutotuneLastProfile.Load() != nil {
+		t.Fatal("expected nil in-memory autotune profile on fresh reopen")
+	}
+	writeK := reopened.chooseValueLogDictWriteK(restoredK, 100, 12800) // avg=128
+	if writeK > 16 {
+		t.Fatalf("after reopen, tiny-value boost raised K=%d above 16x point-read cap (restoredK=%d)", writeK, restoredK)
+	}
+}

@@ -1315,11 +1315,13 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	selectedK := db.clampValueLogDictK(candidate.K)
 	prevHash := db.valueLogDictLastAppliedDictHashByClass[class].Load()
 	if prevHash == profile.DictHash {
-		// Dict bytes unchanged; allow updating K for the current dict.
-		if selectedK <= 1 {
+		// Dict bytes unchanged; allow updating K (including downgrading to K=1)
+		// for the current dict whenever it differs from current/staged K.
+		curK := int(db.valueLogDictCurrentKByClass[class].Load())
+		if selectedK < 1 || (curK <= 1 && selectedK == 1) {
 			return
 		}
-		if curK := int(db.valueLogDictCurrentKByClass[class].Load()); curK == selectedK {
+		if curK == selectedK {
 			return
 		}
 		if int(db.valueLogDictStagedKByClass[class].Load()) == selectedK {
@@ -1747,14 +1749,15 @@ func (db *DB) chooseValueLogDictWriteK(baseK, records, rawPayloadBytes int) int 
 		k = 32
 	}
 	// Enforce the point-read frame geometry cap after write-time tiny-value
-	// adjustments whenever throughput policy or a geometry-bounded autotune
-	// profile is active (so tiny-value boosts cannot undo ChooseFrameGeometry).
+	// adjustments based on durable policy or restored/published dictionary K
+	// state (never relying solely on process-local autotune profile memory).
 	if db != nil && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize {
-		enforcePointRead := normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput
-		if !enforcePointRead {
-			if cur, ok := db.valueLogAutotuneLastProfile.Load().(*vlogAutotuneProfile); ok && cur != nil && cur.GeometryReason != "" && cur.GeometryReason != "explicit_k" {
-				enforcePointRead = true
-			}
+		enforcePointRead := normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput ||
+			db.valueLogDictCurrentK.Load() > 0
+		if !enforcePointRead && baseK > 0 {
+			db.valueLogDictKMu.RLock()
+			enforcePointRead = len(db.valueLogDictKCache) > 0
+			db.valueLogDictKMu.RUnlock()
 		}
 		if enforcePointRead {
 			geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{

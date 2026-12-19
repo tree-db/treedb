@@ -2785,13 +2785,17 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
 		return targetBytes
 	}
+	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
 	if retained || db.valueLogTemplateEnabled ||
-		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoBalanced || db.isLeafLogAppendLane(l) {
+		(policy != vlogAutoBalanced && policy != vlogAutoThroughput) || db.isLeafLogAppendLane(l) {
 		return 0
 	}
 	mode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if mode != vlogCompressionAuto && mode != vlogCompressionBlock {
 		return 0
+	}
+	if policy == vlogAutoThroughput {
+		return valuelog.DefaultPointReadMaxDecodedBytes
 	}
 	if codec == valuelog.BlockCodecZSTD {
 		return 8 << 10

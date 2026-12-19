@@ -1,6 +1,10 @@
 package valuelog
 
-import "math"
+import (
+	"math"
+
+	"github.com/tree-db/compress/s2"
+)
 
 const (
 	defaultBlockTargetCompressedBytes = 16384
@@ -142,10 +146,22 @@ func estimateFrameScratchBytes(codec BlockCodec, rawBytes int64, k int) int64 {
 	//   compBound (worst-case encoded output buffer) +
 	//   meta (grouped frame header, RIDs, and offsets).
 	var compBound int64
-	if codec == BlockCodecMinLZ {
+	switch codec {
+	case BlockCodecMinLZ:
 		// MinLZ worst-case expansion is ~raw/6 + 64 bytes.
 		compBound = satAddInt64(rawBytes, satAddInt64(rawBytes/6, 64))
-	} else {
+	case BlockCodecSnappy:
+		// encodeBlockPayloadWithLevelAndScratch allocates s2.MaxEncodedLen(raw)
+		// (32 + raw + raw/6) for Snappy frames.
+		if rawBytes > math.MaxInt/2 {
+			return math.MaxInt64
+		}
+		maxSnappy := s2.MaxEncodedLen(int(rawBytes))
+		if maxSnappy <= 0 {
+			return math.MaxInt64
+		}
+		compBound = int64(maxSnappy)
+	default:
 		compBound = satAddInt64(rawBytes, satAddInt64(rawBytes/8, 128))
 	}
 	var transformBytes int64

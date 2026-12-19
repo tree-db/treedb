@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tree-db/compress/s2"
 	"treedb.dev/engine/page"
 )
 
@@ -348,6 +349,25 @@ func TestEstimateFrameScratchBytes_SimultaneousBuffers(t *testing.T) {
 	wantZSTD := raw + (raw + raw/8 + 128) + meta
 	if got := estimateFrameScratchBytes(BlockCodecZSTD, raw, k); got != wantZSTD {
 		t.Fatalf("ZSTD scratch=%d want %d", got, wantZSTD)
+	}
+	wantSnappy := raw + int64(s2.MaxEncodedLen(int(raw))) + meta
+	if got := estimateFrameScratchBytes(BlockCodecSnappy, raw, k); got != wantSnappy {
+		t.Fatalf("Snappy scratch=%d want %d (must match s2.MaxEncodedLen allocation)", got, wantSnappy)
+	}
+	// Verify MaxScratchBytes rejects K=32 at (exact Snappy allocation bound - 1).
+	// Note: github.com/tree-db/compress/s2.MaxEncodedLen is used directly by
+	// encodeBlockPayloadWithLevelAndScratch.
+	need32 := estimateFrameScratchBytes(BlockCodecSnappy, 32<<10, 32)
+	dec := ChooseFrameGeometry(FrameGeometryBudget{
+		Records:               64,
+		RawPayloadBytes:       64 << 10,
+		TargetCompressedBytes: 16 << 10,
+		ObservedRatio:         0.3,
+		Codec:                 BlockCodecSnappy,
+		MaxScratchBytes:       int(need32 - 1),
+	})
+	if dec.K >= 32 || dec.EstimatedScratch > int(need32-1) {
+		t.Fatalf("Snappy MaxScratchBytes=%d picked K=%d estScratch=%d (>%d)", need32-1, dec.K, dec.EstimatedScratch, need32-1)
 	}
 	wantByteSplit4 := raw + raw + (raw + raw/8 + 128) + meta
 	if got := estimateFrameScratchBytes(BlockCodecZSTDByteSplit4, raw, k); got != wantByteSplit4 {

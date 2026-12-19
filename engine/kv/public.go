@@ -1644,24 +1644,14 @@ func applyCompressionGoalOptionsRespectingEnv(opts *Options, envMode, envCodec, 
 	if opts == nil || envGoal {
 		return applyCompressionGoalOptions(opts)
 	}
-	savedMode, savedCodec, savedPolicy := opts.ValueLog.Compression, opts.ValueLog.BlockCodec, opts.ValueLog.AutoPolicy
-	if err := applyCompressionGoalOptions(opts); err != nil {
-		return err
-	}
-	if envMode {
-		opts.ValueLog.Compression = savedMode
-		if savedMode == ValueLogCompressionOff {
-			opts.ValueLog.CompressionGoal = CompressionGoalAuto
+	if envMode || envCodec || envPolicy {
+		opts.ValueLog.CompressionGoal = CompressionGoalAuto
+		if envMode && opts.ValueLog.Compression == ValueLogCompressionOff {
 			opts.ValueLog.Generational.HotBlockCodecMinLZ = false
 		}
+		return nil
 	}
-	if envCodec {
-		opts.ValueLog.BlockCodec = savedCodec
-	}
-	if envPolicy {
-		opts.ValueLog.AutoPolicy = savedPolicy
-	}
-	return nil
+	return applyCompressionGoalOptions(opts)
 }
 
 func applyCompressionGoalOptions(opts *Options) error {

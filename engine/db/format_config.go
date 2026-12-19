@@ -749,6 +749,52 @@ func commandWALFormatNeedsActivation(opts Options) (bool, error) {
 	return !requiresCommandWAL, nil
 }
 
+func recoverFormatConfigForIgnoreFormat(opts Options, loadErr error) (FormatConfig, error) {
+	if gateErr := ValidateDurabilityProfileGate(opts.Dir, opts.ResolvedProfile); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	if gateErr := ValidateFormatRequiredFeatureGate(opts.Dir); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	if _, gateErr := validateFreelistTopologyGateV2(opts.Dir); gateErr != nil {
+		return FormatConfig{}, gateErr
+	}
+	persistedProfile, hasProfile, profileErr := LoadPersistedDurabilityProfile(opts.Dir)
+	if profileErr != nil {
+		return FormatConfig{}, profileErr
+	}
+	persistedStoreID, _, storeIDErr := LoadPersistedStoreID(opts.Dir)
+	if storeIDErr != nil {
+		return FormatConfig{}, storeIDErr
+	}
+	raw, readErr := os.ReadFile(formatConfigPath(opts.Dir))
+	if readErr != nil {
+		return FormatConfig{}, readErr
+	}
+	var gate struct {
+		RequiredFeatures           []string `json:"required_features"`
+		RelaxedStandaloneWALStream *bool    `json:"relaxed_standalone_wal_stream"`
+	}
+	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil &&
+		(bytes.Contains(raw, []byte("required_features")) || bytes.Contains(raw, []byte("relaxed_standalone_wal_stream"))) {
+		return FormatConfig{}, loadErr
+	}
+	cfg := formatConfigFromOptions(opts)
+	if hasProfile && cfg.DurabilityProfile == "" {
+		cfg.DurabilityProfile = persistedProfile
+	}
+	if persistedStoreID != 0 {
+		cfg.StoreID = persistedStoreID
+	}
+	if gate.RelaxedStandaloneWALStream != nil && *gate.RelaxedStandaloneWALStream {
+		cfg.RelaxedStandaloneWALStream = true
+	}
+	for _, feature := range gate.RequiredFeatures {
+		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
+	}
+	return cfg, nil
+}
+
 // saveFreshFreelistFormatConfig runs under the store lock, before creating the
 // first index page. IgnoreFormatConfig may replace malformed ordinary options,
 // but never bypass a required-feature or durability contract.
@@ -772,35 +818,9 @@ func saveFreshFreelistFormatConfig(opts Options, nativeSemanticOwner bool) error
 	if !opts.IgnoreFormatConfig {
 		return err
 	}
-	if gateErr := ValidateDurabilityProfileGate(opts.Dir, opts.ResolvedProfile); gateErr != nil {
-		return gateErr
-	}
-	if gateErr := ValidateFormatRequiredFeatureGate(opts.Dir); gateErr != nil {
-		return gateErr
-	}
-	if _, gateErr := validateFreelistTopologyGateV2(opts.Dir); gateErr != nil {
-		return gateErr
-	}
-	persistedStoreID, _, storeIDErr := LoadPersistedStoreID(opts.Dir)
-	if storeIDErr != nil {
-		return storeIDErr
-	}
-	raw, readErr := os.ReadFile(formatConfigPath(opts.Dir))
-	if readErr != nil {
-		return readErr
-	}
-	var gate struct {
-		RequiredFeatures []string `json:"required_features"`
-	}
-	if decodeErr := json.Unmarshal(raw, &gate); decodeErr != nil && bytes.Contains(raw, []byte("required_features")) {
+	cfg, err = recoverFormatConfigForIgnoreFormat(opts, err)
+	if err != nil {
 		return err
-	}
-	cfg = formatConfigFromOptions(opts)
-	if persistedStoreID != 0 {
-		cfg.StoreID = persistedStoreID
-	}
-	for _, feature := range gate.RequiredFeatures {
-		cfg.RequiredFeatures = appendRequiredFormatFeature(cfg.RequiredFeatures, feature)
 	}
 	if cfg.RequiresCommandWALV1() {
 		if activationErr := ValidateCommandWALActivationClean(opts.Dir); activationErr != nil {
@@ -828,11 +848,36 @@ func saveOpenFormatConfigWithStoreID(opts Options, storeID uint64) error {
 		return nil
 	}
 	cfg, err := formatConfigFromOptionsPreservingRequiredFeatures(opts)
+	recovered := false
 	if err != nil {
-		return err
+		if !opts.IgnoreFormatConfig {
+			return err
+		}
+		cfg, err = recoverFormatConfigForIgnoreFormat(opts, err)
+		if err != nil {
+			return err
+		}
+		recovered = true
 	}
 	if storeID != 0 {
+		if cfg.StoreID != 0 && cfg.StoreID != storeID {
+			return fmt.Errorf(
+				"%w: %s store_id=%d cannot be replaced with %d",
+				ErrStoreIdentityMismatch,
+				formatConfigFileName,
+				cfg.StoreID,
+				storeID,
+			)
+		}
 		cfg.StoreID = storeID
+	}
+	if recovered {
+		if cfg.RequiresCommandWALV1() && !opts.CommandWAL {
+			if activationErr := ValidateCommandWALActivationClean(opts.Dir); activationErr != nil {
+				return activationErr
+			}
+		}
+		return writeFormatConfig(opts.Dir, cfg)
 	}
 	if opts.CommandWAL {
 		// By the time saveOpenFormatConfig is called at the end of openWithLock,

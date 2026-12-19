@@ -3,10 +3,16 @@ package kv
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"treedb.dev/engine/db"
+	"treedb.dev/internal/valuelog"
 )
 
 func mustLoadFormatConfigKV(t *testing.T, dir string) db.FormatConfig {
@@ -832,6 +838,204 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 			}
 			if stats.BytesAfter < int64(len(val)) {
 				t.Fatalf("useBackend=%v: expected uncompressed output under env off + GoalStorageDense, stats=%+v rawLen=%d", useBackend, stats, len(val))
+			}
+		}
+	})
+
+	t.Run("r5_env_codec_snappy_beats_caller_storage_dense_goal", func(t *testing.T) {
+		val := bytes.Repeat([]byte("env-codec-snappy-beats-storage-dense-payload-"), 64)
+		for _, useBackend := range []bool{false, true} {
+			dir := t.TempDir()
+			// Seed with ZSTD so ValueLogRewriteOffline must actively rewrite to Snappy.
+			t.Setenv(envVlogBlockCodec, "zstd")
+			seedOpts := OptionsFor(ProfileNoWALFast, dir)
+			seedOpts.ValueLog.Compression = ValueLogCompressionBlock
+			seedOpts.ValueLog.PointerThreshold = 64
+			seedOpts.ValueLog.ForcePointers = true
+			sd, err := Open(seedOpts)
+			if err != nil {
+				t.Fatalf("Open(seed): %v", err)
+			}
+			if err := sd.Set([]byte("k0"), val); err != nil {
+				_ = sd.Close()
+				t.Fatal(err)
+			}
+			if err := sd.Checkpoint(); err != nil {
+				_ = sd.Close()
+				t.Fatal(err)
+			}
+			if err := sd.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv(envVlogBlockCodec, "snappy")
+			opts := OptionsFor(ProfileNoWALFast, dir)
+			opts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			opts.ValueLog.PointerThreshold = 64
+			opts.ValueLog.ForcePointers = true
+			if useBackend {
+				_, closeFn, err := OpenBackend(opts)
+				if err != nil {
+					t.Fatalf("OpenBackend: %v", err)
+				}
+				if err := closeFn(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				d, err := Open(opts)
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			checkOpts := OptionsFor(ProfileNoWALFast, dir)
+			checkOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&checkOpts)
+			if err := applyCompressionGoalOptionsRespectingEnv(&checkOpts, envMode, envCodec, envPolicy, envGoal); err != nil {
+				t.Fatal(err)
+			}
+			if checkOpts.ValueLog.BlockCodec != ValueLogBlockSnappy || checkOpts.ValueLog.CompressionGoal != CompressionGoalAuto {
+				t.Fatalf("useBackend=%v: envCodec=snappy overwritten to (codec=%v goal=%v)", useBackend, checkOpts.ValueLog.BlockCodec, checkOpts.ValueLog.CompressionGoal)
+			}
+
+			rwOpts := OptionsFor(ProfileNoWALFast, dir)
+			rwOpts.ValueLog.Compression = ValueLogCompressionBlock
+			rwOpts.ValueLog.CompressionGoal = CompressionGoalStorageDense
+			if _, err := ValueLogRewriteOffline(rwOpts); err != nil {
+				t.Fatalf("ValueLogRewriteOffline: %v", err)
+			}
+			vlogDir := db.ValueLogDirPath(dir)
+			entries, err := os.ReadDir(vlogDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			totalCompressed, totalSnappy, totalNonSnappy, totalDict := 0, 0, 0, 0
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+					continue
+				}
+				data, readErr := os.ReadFile(filepath.Join(vlogDir, e.Name()))
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				off := 0
+				for off+valuelog.HeaderSize <= len(data) {
+					valLen := int(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+					end := off + valuelog.HeaderSize + valLen
+					if valLen <= 0 || end > len(data) {
+						break
+					}
+					if data[off+5]&1 != 0 {
+						hdr, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+						if decErr != nil {
+							t.Fatalf("DecodeFrame(%s@%d): %v", e.Name(), off, decErr)
+						}
+						if hdr.DictID != 0 {
+							totalDict++
+						}
+						if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
+							totalCompressed++
+							if valuelog.BlockCodec(hdr.Reserved) == valuelog.BlockCodecSnappy {
+								totalSnappy++
+							} else {
+								totalNonSnappy++
+							}
+						}
+					}
+					off = end
+				}
+			}
+			if totalCompressed == 0 || totalDict != 0 || totalNonSnappy != 0 || totalSnappy != totalCompressed {
+				t.Fatalf("useBackend=%v: expected Snappy frames only under env codec snappy + GoalStorageDense: compressed=%d snappy=%d non_snappy=%d dict=%d",
+					useBackend, totalCompressed, totalSnappy, totalNonSnappy, totalDict)
+			}
+		}
+	})
+
+	t.Run("r5_ignore_format_config_recovers_unknown_codec", func(t *testing.T) {
+		for _, useBackend := range []bool{false, true} {
+			dir := t.TempDir()
+			seedOpts := OptionsFor(ProfileNoWALFast, dir)
+			sd, err := Open(seedOpts)
+			if err != nil {
+				t.Fatalf("Open(seed): %v", err)
+			}
+			if err := sd.Close(); err != nil {
+				t.Fatal(err)
+			}
+			origCfg := mustLoadFormatConfigKV(t, dir)
+
+			cfgPath := filepath.Join(dir, "format.json")
+			raw, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&doc); err != nil {
+				t.Fatal(err)
+			}
+			doc["vlog_block_codec"] = "unknown_future_codec"
+			corrupt, err := json.MarshalIndent(doc, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, corrupt, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := db.LoadFormatConfig(dir); err == nil || !strings.Contains(err.Error(), "unsupported vlog_block_codec") {
+				t.Fatalf("expected LoadFormatConfig error for unknown codec, got %v", err)
+			}
+
+			// Conflicting durability profile must still fail closed even with IgnoreFormatConfig.
+			badProfileOpts := OptionsFor(ProfileCommandWALDurable, dir)
+			badProfileOpts.IgnoreFormatConfig = true
+			if useBackend {
+				if _, closeFn, err := OpenBackend(badProfileOpts); err == nil {
+					_ = closeFn()
+					t.Fatalf("useBackend=%v: expected durability profile conflict error", useBackend)
+				}
+			} else {
+				if d, err := Open(badProfileOpts); err == nil {
+					_ = d.Close()
+					t.Fatalf("useBackend=%v: expected durability profile conflict error", useBackend)
+				}
+			}
+
+			// Matching durability profile with IgnoreFormatConfig recovers and preserves identity/profile.
+			recoverOpts := OptionsFor(ProfileNoWALFast, dir)
+			recoverOpts.IgnoreFormatConfig = true
+			recoverOpts.ValueLog.BlockCodec = ValueLogBlockAuto
+			if useBackend {
+				_, closeFn, err := OpenBackend(recoverOpts)
+				if err != nil {
+					t.Fatalf("OpenBackend(IgnoreFormatConfig): %v", err)
+				}
+				if err := closeFn(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				rd, err := Open(recoverOpts)
+				if err != nil {
+					t.Fatalf("Open(IgnoreFormatConfig): %v", err)
+				}
+				if err := rd.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repaired := mustLoadFormatConfigKV(t, dir)
+			if repaired.ValueLogBlockCodec != "auto" {
+				t.Fatalf("useBackend=%v: repaired vlog_block_codec=%q, want auto", useBackend, repaired.ValueLogBlockCodec)
+			}
+			if repaired.DurabilityProfile != origCfg.DurabilityProfile {
+				t.Fatalf("useBackend=%v: repaired durability_profile=%q, want %q", useBackend, repaired.DurabilityProfile, origCfg.DurabilityProfile)
+			}
+			if repaired.StoreID != origCfg.StoreID {
+				t.Fatalf("useBackend=%v: repaired store_id=%d, want %d", useBackend, repaired.StoreID, origCfg.StoreID)
 			}
 		}
 	})

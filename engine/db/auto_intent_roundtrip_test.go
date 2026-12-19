@@ -2,12 +2,14 @@ package db
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
@@ -400,6 +402,174 @@ func TestAutoIntentRoundTrip(t *testing.T) {
 		if totalCompressed == 0 || totalZSTD != 0 || totalMinLZ != 0 || totalDict != 0 {
 			t.Fatalf("expected ZSTD frames converted to Snappy only: compressed=%d zstd=%d minlz=%d dict=%d",
 				totalCompressed, totalZSTD, totalMinLZ, totalDict)
+		}
+	})
+
+	// 11) Explicit Block+Snappy offline rewrite converts dict-backed grouped frames to Snappy.
+	t.Run("offline_rewrite_explicit_block_snappy_converts_dict_frames", func(t *testing.T) {
+		dir := t.TempDir()
+		const dictID = uint64(101)
+		samples := make([][]byte, 32)
+		for i := range samples {
+			samples[i] = append(bytes.Repeat([]byte("offline-dict-snappy-prefix-0123456789-"), 12), []byte(fmt.Sprintf("rec-%04d-val-%06d", i, i*37))...)
+		}
+		dictBytes, err := zstd.BuildDict(zstd.BuildDictOptions{
+			ID:       uint32(dictID),
+			Contents: samples,
+			History:  samples[0],
+			Offsets:  [3]int{1, 4, 8},
+			Level:    zstd.SpeedFastest,
+		})
+		if err != nil || len(dictBytes) == 0 {
+			t.Fatalf("BuildDict: len=%d err=%v", len(dictBytes), err)
+		}
+		dictLookup := func(id uint64) ([]byte, error) {
+			if id == dictID {
+				return dictBytes, nil
+			}
+			return nil, fmt.Errorf("missing dict %d", id)
+		}
+
+		baseOpts := Options{
+			Dir: dir,
+			ValueLog: ValueLogOptions{
+				Compression:      ValueLogCompressionBlock,
+				BlockCodec:       ValueLogBlockZSTD,
+				PointerThreshold: 64,
+				DictLookup:       dictLookup,
+			},
+		}
+		d, err := Open(baseOpts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		segPath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+		fileID, err := valuelog.EncodeFileID(0, 1)
+		if err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		const count = 8
+		keys := make([][]byte, count)
+		vals := make([][]byte, count)
+		recs := make([]valuelog.Record, count)
+		for i := 0; i < count; i++ {
+			keys[i] = []byte(fmt.Sprintf("dict-snappy-k-%04d", i))
+			vals[i] = append(bytes.Repeat([]byte("offline-dict-snappy-prefix-0123456789-"), 24), []byte(fmt.Sprintf("item-%04d", i))...)
+			recs[i] = valuelog.Record{RID: uint64(i + 1), Value: vals[i]}
+		}
+		ptrs, err := w.AppendFrame(dictID, dictBytes, recs)
+		if err != nil {
+			_ = w.Close()
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		if _, _, _, _, preDict, _ := scanSegmentFrameStats(t, segPath); preDict == 0 {
+			_ = d.Close()
+			t.Fatalf("expected dict-backed grouped frame before rewrite, got dict=%d", preDict)
+		}
+		if err := d.valueLogManager.Refresh(); err != nil {
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		b := d.NewBatch()
+		pb := b.(interface {
+			SetPointer(key []byte, ptr page.ValuePtr) error
+		})
+		for i := 0; i < count; i++ {
+			if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+				_ = b.Close()
+				_ = d.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			_ = d.Close()
+			t.Fatal(err)
+		}
+		_ = b.Close()
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		rwOpts := baseOpts
+		rwOpts.ValueLog.CompressionGoal = CompressionGoalAuto
+		rwOpts.ValueLog.Compression = ValueLogCompressionBlock
+		rwOpts.ValueLog.BlockCodec = ValueLogBlockSnappy
+		rwOpts.ValueLog.DictLookup = dictLookup
+		if _, err := ValueLogRewriteOffline(rwOpts); err != nil {
+			t.Fatalf("ValueLogRewriteOffline(Block+Snappy): %v", err)
+		}
+
+		entries, err := os.ReadDir(ValueLogDirPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalCompressed, totalSnappy, totalNonSnappy, totalDict := 0, 0, 0, 0
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+				continue
+			}
+			data, readErr := os.ReadFile(filepath.Join(ValueLogDirPath(dir), e.Name()))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			off := 0
+			for off+valuelog.HeaderSize <= len(data) {
+				valLen := int(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+				end := off + valuelog.HeaderSize + valLen
+				if valLen <= 0 || end > len(data) {
+					break
+				}
+				if data[off+5]&1 != 0 {
+					hdr, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+					if decErr != nil {
+						t.Fatalf("DecodeFrame(%s@%d): %v", e.Name(), off, decErr)
+					}
+					if hdr.DictID != 0 {
+						totalDict++
+					}
+					if hdr.Flags&valuelog.FrameFlagCompressed != 0 {
+						totalCompressed++
+						if valuelog.BlockCodec(hdr.Reserved) == valuelog.BlockCodecSnappy {
+							totalSnappy++
+						} else {
+							totalNonSnappy++
+						}
+					}
+				}
+				off = end
+			}
+		}
+		if totalCompressed == 0 || totalDict != 0 || totalNonSnappy != 0 || totalSnappy != totalCompressed {
+			t.Fatalf("expected dict-backed frames converted to Snappy only: compressed=%d snappy=%d non_snappy=%d dict=%d",
+				totalCompressed, totalSnappy, totalNonSnappy, totalDict)
+		}
+
+		// Verify logical values remain readable without any dict lookup hook after rewrite.
+		rd, err := Open(Options{Dir: dir, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("Open(ReadOnly): %v", err)
+		}
+		defer rd.Close()
+		for i := 0; i < count; i++ {
+			got, err := rd.Get(keys[i])
+			if err != nil {
+				t.Fatalf("Get(%q): %v", keys[i], err)
+			}
+			if !bytes.Equal(got, vals[i]) {
+				t.Fatalf("value mismatch at %d: got len=%d want len=%d", i, len(got), len(vals[i]))
+			}
 		}
 	})
 }

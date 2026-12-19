@@ -60,8 +60,11 @@ func ValueLogRewriteOffline(opts Options) (ValueLogRewriteStats, error) {
 	opts.ValueLogIntent.CallerCodec = explicitCodec
 	opts.ValueLogIntent.CallerPolicy = explicitPolicy
 	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
-	if envMode && opts.ValueLog.Compression == ValueLogCompressionOff && !envGoal {
+	if (envMode || envCodec || envPolicy) && !envGoal {
 		opts.ValueLog.CompressionGoal = CompressionGoalAuto
+		if envMode && opts.ValueLog.Compression == ValueLogCompressionOff {
+			opts.ValueLog.Generational.HotBlockCodecMinLZ = false
+		}
 	}
 	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 		opts.ValueLogIntent.PreservePersisted = true

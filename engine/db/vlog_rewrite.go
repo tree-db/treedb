@@ -5637,7 +5637,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 
 	alloc := &pagerAllocator{p: newPager}
 	ptrMap := make(map[recordKey]recordLoc)
-	allowOfflineValueDict := allowRewriteDictForIntent(offlineIntent)
+	allowOfflineValueDict := allowValueRewriteDictForIntent(offlineIntent)
 	preferredDictGlobal := uint64(0)
 	if allowOfflineValueDict {
 		var dictScanErr error
@@ -8336,13 +8336,13 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 			return page.ValuePtr{}, err
 		}
 		if !ok {
-			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
+			reencoded, ok, err = it.reencodeSingleRecord(ptr, frameHeader, rids, offsets, payload)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
 		if !ok {
-			reencoded, ok, err = it.reencodeSingleRecord(ptr, frameHeader, rids, offsets, payload)
+			reencoded, ok, err = it.reencodeFrameForTargetPolicy(ptr, len(raw)-4, frameHeader, rids, offsets)
 		}
 		if err != nil {
 			return page.ValuePtr{}, err

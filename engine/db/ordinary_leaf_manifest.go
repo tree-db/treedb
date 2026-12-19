@@ -185,7 +185,9 @@ func (db *DB) bindPublicationLeafManifest(resources *rootpublication.StableResou
 		if err != nil {
 			return result, update, err
 		}
-		if missing == 0 {
+		// Refreshing a deleted pack must use the current GC manifest.
+		// Its predecessor can still cover the retired file in both slots.
+		if missing == 0 && !opts.refreshDeletedLeaves {
 			return result, update, nil
 		}
 		db.mu.RLock()

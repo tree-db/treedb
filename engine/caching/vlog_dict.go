@@ -10,6 +10,7 @@ import (
 	"github.com/tree-db/compress/zstd"
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/compression"
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/outerleaf"
 	"treedb.dev/internal/valuelog"
 )
@@ -230,6 +231,22 @@ func (db *DB) valueLogDictMinSavingsRatio() float64 {
 		return 0.05
 	}
 	return 0.02
+}
+
+func (db *DB) valueLogDictMinSavingsRatioForClass(class vlogDictClass) float64 {
+	minSavings := db.valueLogDictMinSavingsRatio()
+	if db == nil {
+		return minSavings
+	}
+	tier := compresspolicy.TierGen0HotValue
+	if class == vlogDictClassOuterLeaf {
+		tier = compresspolicy.TierGen0HotLeaf
+	}
+	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	if _, _, _, policyMin := compresspolicy.PromotionTarget(intent); policyMin > minSavings {
+		minSavings = policyMin
+	}
+	return minSavings
 }
 
 func (db *DB) valueLogDictTrainerIOCost() float64 {
@@ -818,8 +835,34 @@ func (db *DB) CollectValueLogDictSamples(values [][]byte) {
 	}
 }
 
+// isNestedAlreadyEncodedValue reports whether value appears to already carry
+// a compressed outer-leaf TOL2 header or well-known framing magic (ZSTD or
+// Snappy/S2 stream) so dictionary training skips nested encoded payloads.
+func (db *DB) isNestedAlreadyEncodedValue(value []byte) bool {
+	if len(value) == 0 {
+		return false
+	}
+	if db.isOuterLeafValueLogPayload(value) && outerleaf.HasMagic(value) {
+		if len(value) > outerLeafCodecHeaderOffset && value[outerLeafCodecHeaderOffset] != outerLeafCodecNoneID {
+			return true
+		}
+	}
+	if len(value) >= 4 && value[0] == 0x28 && value[1] == 0xB5 && value[2] == 0x2F && value[3] == 0xFD {
+		return true
+	}
+	if len(value) >= 10 &&
+		value[0] == 0xFF && value[1] == 0x06 && value[2] == 0x00 && value[3] == 0x00 &&
+		value[4] == 's' && value[5] == 'N' && value[6] == 'a' && value[7] == 'P' && value[8] == 'p' && value[9] == 'Y' {
+		return true
+	}
+	return false
+}
+
+// Locks held at entry: callers normally hold flushMu/writeMu; valueLogDictTrainerMu
+// is briefly RLocked only inside valueLogDictTrainerForClass and never held
+// across Trainer.Collect (which synchronizes Close via its own sendMu).
 func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, class vlogDictClass) {
-	if db == nil {
+	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
 	tr := db.valueLogDictTrainerForClass(class)
@@ -873,6 +916,9 @@ func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, clas
 			continue
 		}
 		v := records[i].Value
+		if db.isNestedAlreadyEncodedValue(v) {
+			continue
+		}
 		if !outerLeafTraining {
 			if db.valueLogDictIgnoreValueForSignal(v) {
 				continue
@@ -945,8 +991,9 @@ func (db *DB) valueLogDictCollectSampleForLane(l *lane, value []byte) {
 	db.valueLogDictCollectSampleForClass(value, class)
 }
 
+// Locks held at entry: same contract as valueLogDictCollectSamplesForClass.
 func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClass) {
-	if db == nil {
+	if db == nil || db.valueLogDictQuiesced.Load() {
 		return
 	}
 	tr := db.valueLogDictTrainerForClass(class)
@@ -954,6 +1001,9 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 		return
 	}
 	if !db.valueLogDictShouldTrainClass(class) {
+		return
+	}
+	if db.isNestedAlreadyEncodedValue(value) {
 		return
 	}
 	outerLeafTraining := class == vlogDictClassOuterLeaf
@@ -1031,7 +1081,14 @@ func (db *DB) ensureValueLogDictTrainer() {
 		candidateK = filtered
 	}
 	buildTrainer := func(class vlogDictClass) *compression.Trainer {
-		tr := compression.NewTrainer(trainCfg, cfg, false, false)
+		classCfg := trainCfg
+		if classCfg.MinSavingsRatio <= 0 {
+			// Keep trainer admission threshold aligned with compresspolicy.AdmitDictionary
+			// so the trainer never accepts a dict that applyValueLogDictProfileForClass
+			// will immediately reject as below policy margin.
+			classCfg.MinSavingsRatio = db.valueLogDictMinSavingsRatioForClass(class)
+		}
+		tr := compression.NewTrainer(classCfg, cfg, false, false)
 		if tr == nil {
 			return nil
 		}
@@ -1070,6 +1127,11 @@ func (db *DB) ensureValueLogDictTrainer() {
 // profile publication for this DB handle while keeping published dictionaries
 // available for reads and writes. It is a lifecycle boundary for callers that
 // require a live handle with no future asynchronous dictionary mutations.
+//
+// Lock order: valueLogDictQuiesceMu -> flushMu -> writeMu -> valueLogDictTrainerMu
+// (released before Wait), then valueLogDictApplyMu -> valueLogDictTrainerMu.
+// Trainer.Collect synchronizes sampleCh closure via Trainer.sendMu, so quiesce
+// is race-safe even for callers outside writeMu/flushMu.
 func (db *DB) QuiesceValueLogDictTraining() {
 	if db == nil {
 		return
@@ -1377,7 +1439,19 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		return
 	}
 	minSavings := db.valueLogDictMinSavingsRatio()
-	if profile.PayloadRatio >= 1.0-minSavings {
+	if profile.HoldoutRawBytes > 0 && profile.HoldoutBestNoDictBytes > 0 {
+		// Locks held: valueLogDictApplyMu only (valueLogDictTrainerMu released).
+		// Verify holdout admission and candidate competition through the shared
+		// compresspolicy scorer, charging amortized retained dictionary storage
+		// and comparing against the strongest legal non-dict block codec.
+		if !db.admitTrainedValueLogDictProfile(class, profile) {
+			db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
+			if class == vlogDictClassSingleValue {
+				db.valueLogDictLastAppliedDictHash.Store(profile.DictHash)
+			}
+			return
+		}
+	} else if profile.PayloadRatio >= 1.0-minSavings {
 		// Do not publish no-op dictionaries (common for incompressible payloads).
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
 		if class == vlogDictClassSingleValue {
@@ -1521,6 +1595,92 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		}
 	}
 	activatePublished(dictID)
+}
+
+func blockCodecFromHoldoutName(name string) (valuelog.BlockCodec, bool) {
+	switch name {
+	case "minlz":
+		return valuelog.BlockCodecMinLZ, true
+	case "lz4":
+		return valuelog.BlockCodecLZ4, true
+	case "zstd":
+		return valuelog.BlockCodecZSTD, true
+	case "raw":
+		return valuelog.BlockCodecNone, true
+	default:
+		return valuelog.BlockCodecNone, false
+	}
+}
+
+// admitTrainedValueLogDictProfile checks a holdout-evaluated candidate
+// dictionary against compresspolicy.AdmitDictionary and CompeteCandidates.
+// Locks held: valueLogDictApplyMu (no trainer or DB write lock held).
+func (db *DB) admitTrainedValueLogDictProfile(class vlogDictClass, profile *compression.ActiveProfile) bool {
+	if db == nil || profile == nil || profile.HoldoutRawBytes <= 0 || profile.HoldoutBestNoDictBytes <= 0 {
+		return false
+	}
+	tier := compresspolicy.TierGen0HotValue
+	stream := compresspolicy.StreamValueVLog
+	if class == vlogDictClassOuterLeaf {
+		tier = compresspolicy.TierGen0HotLeaf
+		stream = compresspolicy.StreamLeafVLog
+	}
+	intent := db.compressPolicyIntent(tier, db.valueLogBlockCodec)
+	adm := compresspolicy.AdmitDictionary(intent, compresspolicy.DictVerificationObservation{
+		RawBytes:         profile.HoldoutRawBytes,
+		BestNoDictBytes:  profile.HoldoutBestNoDictBytes,
+		DictBytes:        profile.HoldoutDictStoredBytes,
+		DictStorageBytes: profile.HoldoutAmortizedDictBytes,
+		AvgRecordBytes:   profile.AvgSampleBytes,
+		SampleCount:      profile.Samples,
+	})
+	if !adm.Admit {
+		return false
+	}
+	obj := compresspolicy.ObjectiveBalanced
+	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoSize ||
+		normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionDict {
+		obj = compresspolicy.ObjectiveNetBytesCold
+	}
+	samples := uint64(profile.Samples)
+	if samples == 0 {
+		samples = 1
+	}
+	cands := make([]compresspolicy.CandidateObservation, 0, 3)
+	cands = append(cands, compresspolicy.CandidateObservation{
+		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone},
+		RawBytes:           profile.HoldoutRawBytes,
+		StoredPayloadBytes: profile.HoldoutRawBytes,
+		SampleCount:        samples,
+	})
+	if baseCodec, ok := blockCodecFromHoldoutName(profile.HoldoutBestNoDictCodec); ok && baseCodec != valuelog.BlockCodecNone {
+		cands = append(cands, compresspolicy.CandidateObservation{
+			ID:                 compresspolicy.CandidateID{Codec: baseCodec},
+			RawBytes:           profile.HoldoutRawBytes,
+			StoredPayloadBytes: profile.HoldoutBestNoDictBytes,
+			EncodeNs:           profile.HoldoutBestNoDictEncodeNs,
+			DecodeNs:           profile.HoldoutBestNoDictDecodeNs,
+			SampleCount:        samples,
+		})
+	}
+	cands = append(cands, compresspolicy.CandidateObservation{
+		ID:                 compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true},
+		RawBytes:           profile.HoldoutRawBytes,
+		StoredPayloadBytes: profile.HoldoutDictStoredBytes,
+		AmortizedDictBytes: profile.HoldoutAmortizedDictBytes,
+		EncodeNs:           profile.EncodeNsEstimate * int64(samples),
+		TrainProbeNs:       profile.HoldoutBuildNs,
+		DecodeNs:           profile.DecodeNsEstimate * int64(samples),
+		SampleCount:        samples,
+		FrameK:             profile.K,
+		DictAvailable:      true,
+	})
+	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, 0, cands)
+	if err != nil {
+		db.reportValueLogDictPublishError(err)
+		return false
+	}
+	return res.Winner.IsDict
 }
 
 func (db *DB) valueLogDictPaused() bool {

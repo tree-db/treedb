@@ -2,12 +2,32 @@ package kv
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
+	mrand "math/rand"
 	"strconv"
 	"testing"
 	"time"
 )
+
+func makeSharedVocabValueForDictTest(rng *mrand.Rand, vocab [][]byte, i int) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	buf.Write(vocab[rng.Intn(len(vocab))])
+	buf.Write(vocab[rng.Intn(len(vocab))])
+	fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+	return buf.Bytes()
+}
+
+func makeSharedVocabForDictTest(prefix string, count int) [][]byte {
+	vocab := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		vocab[i] = []byte(fmt.Sprintf(
+			`"%s_field_%03d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+			prefix, i, i%16, i%24, i%8, i%5,
+		))
+	}
+	return vocab
+}
 
 func TestOpen_DictAndAutoCompression_RequireSideStoresUnlessTrainingDisabled(t *testing.T) {
 	t.Run("dict_allows_side_stores_disabled", func(t *testing.T) {
@@ -78,15 +98,16 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 		_ = db.Close()
 	})
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats the best legal non-dict block codec
+	// on the disjoint holdout (after charging retained dictionary storage).
+	vocab := makeSharedVocabForDictTest("acct", 128)
+	rng := mrand.New(mrand.NewSource(42))
 
 	writeBatch := func(prefix string, n int) {
 		for i := 0; i < n; i++ {
 			key := []byte(fmt.Sprintf("%s%06d", prefix, i))
-			val := make([]byte, valueSize)
-			copy(val, base)
-			binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
+			val := makeSharedVocabValueForDictTest(rng, vocab, i)
 			if err := db.Set(key, val); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
@@ -94,7 +115,7 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 	}
 
 	// Phase 1: produce enough data for the dict trainer to publish a dictionary.
-	writeBatch("a", 128) // ~2MiB
+	writeBatch("a", 4096) // ~1 MiB
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(phase1): %v", err)
 	}
@@ -128,7 +149,7 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 	}
 	// Phase 2: once the dict exists, write enough bytes to force an exploration
 	// probe where the auto selector should try dict frames at least once.
-	writeBatch("b", 512) // ~8MiB
+	writeBatch("b", 16384) // ~4 MiB
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint(phase2): %v", err)
 	}

@@ -22,6 +22,7 @@ func TestValueLogRewriteOnlineColdSegmentTarget(t *testing.T) {
 		override int64
 		split    bool
 	}{
+		{"sparse", ValueLogGenerationHotWarmCold, compresspolicy.TierColdCompact, target, 0, true},
 		{"cold", ValueLogGenerationHotWarmCold, compresspolicy.TierColdCompact, target, 0, true},
 		{"unset", ValueLogGenerationHotWarmCold, compresspolicy.TierColdCompact, 0, 0, false},
 		{"matchingOverride", ValueLogGenerationHotWarmCold, compresspolicy.TierColdCompact, 0, target, true},
@@ -43,7 +44,7 @@ func TestValueLogRewriteOnlineColdSegmentTarget(t *testing.T) {
 					closeNoErr(t, db)
 				}
 			}()
-			var docs [96][]byte
+			var docs [97][]byte
 			rng := rand.New(rand.NewSource(544))
 			dir := ValueLogDirPath(opts.Dir)
 			if err := os.MkdirAll(dir, 0755); err != nil {
@@ -109,6 +110,59 @@ func TestValueLogRewriteOnlineColdSegmentTarget(t *testing.T) {
 				}
 			}
 
+			if tc.name == "sparse" {
+				// Leave 1, 11 and 4 scattered records across the original
+				// 42/42/13 layout. No segment is wholly dead. Only sealed
+				// files should become rewrite candidates.
+				keep := func(i int) bool {
+					return i == 0 || (i >= 42 && i < 84 && (i-42)%4 == 0) || (i >= 84 && (i-84)%4 == 0)
+				}
+				b = db.NewBatch().(*Batch)
+				for i := range docs {
+					if !keep(i) {
+						if err := b.Delete([]byte{byte(i)}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := b.WriteSync(); err != nil {
+					t.Fatal(err)
+				}
+				closeNoErr(t, b)
+				ctx := context.Background()
+				plan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plan.ValueLogRewritePlan.SegmentsSelected != 2 {
+					t.Fatalf("sparse sealed frames hidden from rewrite: %+v", plan.ValueLogRewritePlan)
+				}
+				if _, err := db.CompactStorage(ctx, CompactStorageOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				after, err := db.CompactStoragePlan(ctx, CompactStorageOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.ValueLogGC.BytesReferenced >= plan.ValueLogGC.BytesReferenced/2 {
+					t.Fatalf("referenced before=%d after=%d", plan.ValueLogGC.BytesReferenced, after.ValueLogGC.BytesReferenced)
+				}
+				closeNoErr(t, db)
+				db, err = Open(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, want := range docs {
+					got, err := db.Get([]byte{byte(i)})
+					if !keep(i) {
+						want = nil
+					}
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("after compact and reopen key %d err=%v", i, err)
+					}
+				}
+				return
+			}
 			// Expire the older part of a compaction batch. The remaining
 			// values must not pin the entire original batch.
 			if tc.split {

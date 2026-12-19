@@ -3178,6 +3178,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
+	var coldValueFrameCap int
 	maxBytes := opts.MaxSegmentBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultValueLogRewriteSegmentBytes
@@ -3188,6 +3189,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if rewriteTier == compresspolicy.TierColdCompact &&
 			db.valueLogGenerationPolicy == ValueLogGenerationHotWarmCold && db.valueLogColdSegmentTarget > 0 {
 			maxBytes = min(maxBytes, db.valueLogColdSegmentTarget)
+			// One live slot retains the whole frame. Give a small cold
+			// segment independent units of reclamation even when values
+			// survive in several parts of the segment. Single large values
+			// still occupy a frame of their own.
+			coldValueFrameCap = max(1, int(maxBytes/16))
 		}
 	}
 	if db.indexPackedValuePtr {
@@ -3200,6 +3206,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, db.valueLogIdentityPins)
+	writer.coldValueFrameCap = coldValueFrameCap
 	writer.cipher = db.frameCipher
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
@@ -6022,6 +6029,7 @@ type rewriteWriter struct {
 	leafBlockZSTDLevel      zstd.EncoderLevel
 	blockBatchMaxKLimit     int
 	blockBatchMaxRawCap     int
+	coldValueFrameCap       int
 	keepIoNsPerByte         float64
 	keepEncodeNsRaw         float64
 	keepSafetyMargin        float64
@@ -7727,7 +7735,14 @@ func (w *rewriteWriter) blockBatchMaxRawBytes() int {
 	return limit
 }
 
-func (w *rewriteWriter) appendBlockValue(rid uint64, value []byte) (page.ValuePtr, error) {
+func (w *rewriteWriter) frameRawLimit(class rewriteTemplateClass, limit int) int {
+	if class == rewriteTemplateClassPointerValue && w.coldValueFrameCap > 0 {
+		return min(limit, w.coldValueFrameCap)
+	}
+	return limit
+}
+
+func (w *rewriteWriter) appendBlockValue(class rewriteTemplateClass, rid uint64, value []byte) (page.ValuePtr, error) {
 	if err := w.flushPendingDictBatch(); err != nil {
 		return page.ValuePtr{}, err
 	}
@@ -7741,7 +7756,7 @@ func (w *rewriteWriter) appendBlockValue(rid uint64, value []byte) (page.ValuePt
 	if maxK > valuelog.MaxFrameK {
 		maxK = valuelog.MaxFrameK
 	}
-	maxRawBytes := w.blockBatchMaxRawBytes()
+	maxRawBytes := w.frameRawLimit(class, w.blockBatchMaxRawBytes())
 	if w.hasPendingBlockBatch() &&
 		(len(w.pendingBlockRecords) >= maxK || w.pendingBlockRaw+len(value) > maxRawBytes) {
 		if err := w.flushPendingBlockBatch(); err != nil {
@@ -7803,7 +7818,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 	dictID, dict, value, _ = w.applyTemplateCompression(class, dictID, dict, value)
 	if dictID == 0 || len(dict) == 0 {
 		if w.blockCompression {
-			return w.appendBlockValue(rid, value)
+			return w.appendBlockValue(class, rid, value)
 		}
 		if err := w.flushPendingDictBatch(); err != nil {
 			return page.ValuePtr{}, err
@@ -7829,6 +7844,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 			return page.ValuePtr{}, err
 		}
 	}
+	maxRawBytes := w.frameRawLimit(class, rewriteBlockBatchZSTDMaxRawBytes)
 	maxK := rewriteDictBatchMaxK
 	if maxK < 1 {
 		maxK = 1
@@ -7837,7 +7853,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 		maxK = valuelog.MaxFrameK
 	}
 	if w.hasPendingDictBatch() &&
-		(len(w.pendingDictRecords) >= maxK || w.pendingDictRaw+len(value) > rewriteBlockBatchZSTDMaxRawBytes) {
+		(len(w.pendingDictRecords) >= maxK || w.pendingDictRaw+len(value) > maxRawBytes) {
 		if err := w.flushPendingDictBatch(); err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -7889,7 +7905,7 @@ func (w *rewriteWriter) appendValueWithDictClass(class rewriteTemplateClass, dic
 		FileID: w.w.FileID(),
 	}
 	w.pendingDictPtrs = append(w.pendingDictPtrs, ptr)
-	if len(w.pendingDictRecords) >= maxK || w.pendingDictRaw >= rewriteBlockBatchZSTDMaxRawBytes {
+	if len(w.pendingDictRecords) >= maxK || w.pendingDictRaw >= maxRawBytes {
 		if err := w.flushPendingDictBatch(); err != nil {
 			return page.ValuePtr{}, err
 		}

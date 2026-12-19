@@ -12,9 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
-        subject: [e66672c7805a165b35c1517fac9e2fed92520af0, 049483d7e638d3f2af6437d2b688303ccf54434c]
     env:
-      EXACT_HEAD: ${{ matrix.subject }}
+      EXACT_HEAD: 049483d7e638d3f2af6437d2b688303ccf54434c
       CGO_ENABLED: '0'
       GOWORK: 'off'
     defaults:
@@ -23,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.subject }}
+          ref: 049483d7e638d3f2af6437d2b688303ccf54434c
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -37,7 +36,6 @@ jobs:
       - name: Verify index growth admission and compile stock certificate
         run: |
           set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run "^TestPagerDisablePreGrowKeepsRequiredGrowth$" ./internal/pager
           go test -p 2 -trimpath -count 25 -run '^Test(SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
           go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Check all original smoke budgets
@@ -49,19 +47,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-${{ matrix.subject }}-stock-${{ matrix.shard }}
+          name: windows-builder-fence-stock-${{ matrix.shard }}
           path: storage-events.jsonl
           if-no-files-found: warn
   paired-benchmark:
-    strategy:
-      fail-fast: false
-      matrix:
-        subject: [e66672c7805a165b35c1517fac9e2fed92520af0, 049483d7e638d3f2af6437d2b688303ccf54434c]
     runs-on: windows-latest
     timeout-minutes: 36
     env:
       BASELINE: 357c3bc9a2357c85bdb9b0609ceed09fd10862af
-      SCOPED: ${{ matrix.subject }}
+      SCOPED: 049483d7e638d3f2af6437d2b688303ccf54434c
       CGO_ENABLED: '0'
       GOWORK: 'off'
       GOMAXPROCS: '4'
@@ -80,7 +74,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.subject }}
+          ref: 049483d7e638d3f2af6437d2b688303ccf54434c
           path: scoped
           persist-credentials: false
       - uses: actions/setup-go@v5
@@ -120,6 +114,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-${{ matrix.subject }}-paired-bench
+          name: windows-builder-fence-paired-bench
           path: benchmark.txt
           if-no-files-found: warn

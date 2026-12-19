@@ -101,6 +101,9 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		opts.ValueLog.AllowOuterLeafZSTD = false
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockLZ4
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
+		opts.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
@@ -112,6 +115,9 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
+		opts.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
@@ -123,6 +129,9 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionDict
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
+		opts.ValueLogIntent.CallerAllowLeafZSTD = true
 		if targetBlockBytes > 0 {
 			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
@@ -132,6 +141,8 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		opts.ValueLog.PointerThreshold = 1
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
 		if targetBlockBytes > 0 {
 			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}
@@ -141,6 +152,8 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 		opts.ValueLog.PointerThreshold = 1
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionDict
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
+		opts.ValueLogIntent.CallerMode = true
+		opts.ValueLogIntent.CallerCodec = true
 		if targetBlockBytes > 0 {
 			opts.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
 		}

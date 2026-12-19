@@ -54,9 +54,29 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 		return nil, nil, err
 	}
 
-	callerAllowOuterLeafZSTD := opts.ValueLog.AllowOuterLeafZSTD
+	callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD := resolveCallerValueLogExplicitness(opts)
+	preEnvOpts := opts
+	envMode, envCodec, envPolicy, envGoal := applyEnvValueLogCompressionOverrides(&opts)
+	explicitMode := envMode || callerMode
+	explicitCodec := envCodec || callerCodec
+	explicitPolicy := envPolicy || callerPolicy
+	explicitAllowLeafZSTD := callerAllowLeafZSTD
+	if envMode || envCodec || envPolicy || envGoal {
+		// Keep environment overrides transient on fresh DB creation: record
+		// pre-env values for format.json while letting explicit* govern runtime.
+		opts.ValueLogIntent = recordNonEnvValueLogFormat(preEnvOpts, callerMode, callerCodec, callerPolicy, callerAllowLeafZSTD)
+	}
+	opts.ValueLogIntent.CallerMode = explicitMode
+	opts.ValueLogIntent.CallerCodec = explicitCodec
+	opts.ValueLogIntent.CallerPolicy = explicitPolicy
+	opts.ValueLogIntent.CallerAllowLeafZSTD = explicitAllowLeafZSTD
+	if explicitMode || explicitCodec || explicitPolicy || explicitAllowLeafZSTD || envGoal || opts.ValueLog.CompressionGoal != CompressionGoalAuto {
+		opts.ValueLogIntent.PreservePersisted = true
+	}
+
 	// Apply persisted storage/runtime knobs so direct maintenance opens agree
-	// with the on-disk format and compression policy used by the DB.
+	// with the on-disk format and compression policy used by the DB while
+	// preserving explicit persisted pins and provenance.
 	if opts.IgnoreFormatConfig {
 		requiresCommandWAL, err := db.CommandWALRequiredFeatureEnabled(dir)
 		if err != nil {
@@ -68,14 +88,11 @@ func OpenBackend(opts Options) (*db.DB, func() error, error) {
 			return nil, nil, err
 		} else if ok {
 			opts.CommandWAL = opts.CommandWAL || cfg.RequiresCommandWALV1()
-			cfg.ApplyToOptions(&opts)
+			cfg.ApplyIndexFormatToOptions(&opts)
+			cfg.ApplyCompressionFormatToOptions(&opts, explicitMode, explicitCodec, explicitPolicy, explicitAllowLeafZSTD)
 		}
 	}
-	applyEnvCompressionGoalOverride(&opts)
-	if opts.ValueLog.CompressionGoal != CompressionGoalAuto && callerAllowOuterLeafZSTD {
-		opts.ValueLog.AllowOuterLeafZSTD = true
-	}
-	if err := applyCompressionGoalOptions(&opts); err != nil {
+	if err := applyCompressionGoalOptionsRespectingEnv(&opts, envMode, envCodec, envPolicy, envGoal); err != nil {
 		return nil, nil, err
 	}
 

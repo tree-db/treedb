@@ -538,8 +538,8 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("LoadFormatConfig(before): ok=%t err=%v", ok, err)
 		}
-		if beforeCfg.ValueLogCompression != "auto" || beforeCfg.ValueLogBlockCodec != "zstd" {
-			t.Fatalf("before format.json=(%q,%q), want (auto,zstd)", beforeCfg.ValueLogCompression, beforeCfg.ValueLogBlockCodec)
+		if beforeCfg.ValueLogCompression != "auto" || beforeCfg.ValueLogBlockCodec != "auto" {
+			t.Fatalf("before format.json=(%q,%q), want (auto,auto)", beforeCfg.ValueLogCompression, beforeCfg.ValueLogBlockCodec)
 		}
 
 		// Reopen with runtime CompressionGoalOff: must NOT overwrite persisted
@@ -561,12 +561,12 @@ func TestCompressionGoal_PublicOptionAndEnvVar(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("LoadFormatConfig(after): ok=%t err=%v", ok, err)
 		}
-		if afterCfg.ValueLogCompression != "auto" || afterCfg.ValueLogBlockCodec != "zstd" {
-			t.Fatalf("after runtime CompressionGoalOff format.json=(%q,%q), want preserved (auto,zstd)",
+		if afterCfg.ValueLogCompression != "auto" || afterCfg.ValueLogBlockCodec != "auto" {
+			t.Fatalf("after runtime CompressionGoalOff format.json=(%q,%q), want preserved (auto,auto)",
 				afterCfg.ValueLogCompression, afterCfg.ValueLogBlockCodec)
 		}
 
-		// Subsequent OpenBackend with CompressionGoalAuto must still see ZSTD.
+		// Subsequent OpenBackend with CompressionGoalAuto must still see Auto.
 		be, closeFn, err := OpenBackend(Options{Dir: dir})
 		if err != nil {
 			t.Fatalf("OpenBackend(auto): %v", err)

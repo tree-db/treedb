@@ -2779,19 +2779,30 @@ func (db *DB) compressionGoalFrameLimits(l *lane) (targetFrameBytes int, maxFram
 // CompressionGoalReadLatency explicitly bounds raw frame size across all lanes
 // (including retained streams) to cap point-read decode latency.
 func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
-	if db == nil || writeMode != vlogWriteBlock {
+	isDict := isVlogWriteDictMode(writeMode)
+	if db == nil || (writeMode != vlogWriteBlock && !isDict) {
 		return 0
 	}
 	if targetBytes, _ := db.compressionGoalFrameLimits(l); targetBytes > 0 {
 		return targetBytes
 	}
+	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
 	if retained || db.valueLogTemplateEnabled ||
-		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoBalanced || db.isLeafLogAppendLane(l) {
+		(policy != vlogAutoBalanced && policy != vlogAutoThroughput) || db.isLeafLogAppendLane(l) {
+		return 0
+	}
+	if isDict {
+		if policy == vlogAutoThroughput || db.valueLogDictPointReadCapActive() {
+			return valuelog.DefaultPointReadMaxDecodedBytes
+		}
 		return 0
 	}
 	mode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if mode != vlogCompressionAuto && mode != vlogCompressionBlock {
 		return 0
+	}
+	if policy == vlogAutoThroughput {
+		return valuelog.DefaultPointReadMaxDecodedBytes
 	}
 	if codec == valuelog.BlockCodecZSTD {
 		return 8 << 10
@@ -2896,7 +2907,30 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 	if goalTargetBytes > 0 && (targetCompressedBytes <= 0 || targetCompressedBytes > goalTargetBytes) {
 		targetCompressedBytes = goalTargetBytes
 	}
-	k := valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	var k int
+	policy := normalizeVlogAutoPolicy(db.valueLogAutoPolicy)
+	balRawLimit := 0
+	if policy == vlogAutoBalanced &&
+		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
+		avgPayloadBytes < largePayloadBlockTargetMinPayloadBytes &&
+		db.valueLogBlockTargetBytes <= valuelog.DefaultPointReadMaxDecodedBytes {
+		balRawLimit = db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false)
+	}
+	if policy == vlogAutoThroughput || balRawLimit > 0 {
+		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+			Records:               records,
+			RawPayloadBytes:       rawPayloadBytes,
+			TargetCompressedBytes: targetCompressedBytes,
+			ObservedRatio:         ratio,
+			Codec:                 codec,
+			PointReadTrace:        true,
+			MaxDecodedBytes:       balRawLimit,
+			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
+		}).K
+	} else {
+		k = valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	}
 	if k < 1 {
 		k = 1
 	}

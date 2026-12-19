@@ -18643,10 +18643,14 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		k := 1
 		if end-i > 1 {
 			if isVlogWriteDictMode(writeMode) && dictID != 0 {
-				k = db.valueLogDictK(dictID)
-				k = db.chooseValueLogDictWriteK(k, end-i, rawBytes)
-				if db.disableJournal {
-					k = valuelog.MaxFrameK
+				baseDictK := db.valueLogDictK(dictID)
+				if db.disableJournal && !(baseDictK == 1 && db.valueLogDictPointReadCapActive()) {
+					k = db.chooseValueLogDictWriteK(valuelog.MaxFrameK, end-i, rawBytes)
+				} else {
+					k = db.chooseValueLogDictWriteK(baseDictK, end-i, rawBytes)
+				}
+				if mode == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize && k > 16 {
+					k = 16
 				}
 			} else if writeMode == vlogWriteBlock {
 				if retainedStorageFirst {
@@ -18687,7 +18691,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 			dict:                 dict,
 			k:                    k,
 			rawLimit:             db.valueLogBlockRawLimit(l, writeMode, blockCodec, retainedStorageFirst || valueLogRecordsLookRetainedJSONLike(records[i:end])),
-			recordBlockK:         !retainedStorageFirst && db.valueLogBlockRawLimit(l, writeMode, blockCodec, false) > 0,
+			recordBlockK:         !retainedStorageFirst && writeMode == vlogWriteBlock && db.valueLogBlockRawLimit(l, writeMode, blockCodec, false) > 0,
 			probe:                probe,
 			rawBytes:             rawBytes,
 			retainedStorageFirst: retainedStorageFirst,
@@ -20265,10 +20269,14 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 	}
 	if dictID != 0 && len(dict) > 0 && db.disableJournal {
 		// When the redo/journal log is disabled (ingest-mode), favor maximum frame
-		// grouping for throughput. This reduces per-record framing overhead and
-		// syscall pressure, and is typically safe for write-heavy workloads where
-		// random point reads are not the dominant cost.
-		k = valuelog.MaxFrameK
+		// grouping for throughput unless an authoritative K=1 downgrade or
+		// point-read geometry budget bounds it.
+		if !(k == 1 && db.valueLogDictPointReadCapActive()) {
+			k = db.chooseValueLogDictWriteK(valuelog.MaxFrameK, len(records), rawPayloadBytes)
+			if mode == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize && k > 16 {
+				k = 16
+			}
+		}
 	}
 	if dictID != 0 && len(dict) > 0 {
 		k = db.clampValueLogDictK(k)
@@ -20336,7 +20344,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		prepareWriteMode = vlogWriteOff
 	}
 	rawLimit := db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, retainedStorageFirstBatch || valueLogRecordsLookRetainedJSONLike(records))
-	recordBlockK := !retainedStorageFirstBatch && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
+	recordBlockK := !retainedStorageFirstBatch && finalWriteMode == vlogWriteBlock && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
 	preparedDictFrames, prepEncodeWallNs, prepareErr := db.prepareAppendFramesWithOptions(
 		l,
 		dictID,

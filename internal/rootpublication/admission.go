@@ -62,12 +62,14 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 			c.mu.Unlock()
 			return nil, err
 		}
-		// At an idle builder boundary, let an early index-growth request
-		// capture its prefix before a new write extends it again. Once
-		// preparation finishes, new builders can overlap the durable I/O.
+		// At an idle builder boundary, let a scheduled publication capture
+		// a growing prefix before a new write extends it again. A durability
+		// waiter can replace the wake reason without removing the growth.
+		// New builders can still overlap the durable I/O after Prepare.
 		growthPreparePending := false
-		if c.wakeReason == WakeSoftIndexGrowth && c.activeBuilders == 0 &&
-			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 {
+		if c.publishNow && c.activeBuilders == 0 &&
+			!c.startupSynchronous && !c.publishing && c.activeDispatch == 0 &&
+			c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8) {
 			_, growthPreparePending = c.publisher.(PublisherPreparer)
 		}
 		// Keep a bounded successor batch available during I/O. The active

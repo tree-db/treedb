@@ -204,7 +204,11 @@ func TestValueLogPhysicalLiveBytes_MemoizedProtectedRoots(t *testing.T) {
 }
 
 func TestValueLogPhysicalLiveBytes_ExhaustiveRolloverReopen(t *testing.T) {
-	db := openCompactStorageRewritePolicyFixture(t, 24, 4, 512)
+	// Keep compressed output while isolating physical rewrite debt from
+	// voluntary ZSTD promotions, which can admit fully live segments.
+	db := openCompactStorageRewritePolicyFixtureWithValueLog(t, 24, 4, 512, ValueLogOptions{
+		CompressionGoal: CompressionGoalReadLatency,
+	})
 	dir := db.dir
 	defer func() {
 		if db != nil {

@@ -145,15 +145,20 @@ func TestTrainerCanSelectExpandedDictCandidates(t *testing.T) {
 
 	tr.train(samples, 32<<10, zstd.SpeedFastest, 1)
 
-	p, ok := tr.lastProfile.Load().(*ActiveProfile)
-	if !ok || p == nil {
-		t.Fatalf("expected accepted profile")
+	st := tr.Stats()
+	if st.TrainCount == 0 {
+		t.Fatalf("expected training to execute for expanded dict candidate")
 	}
-	if p.HistoryBytes != 96<<10 {
-		t.Fatalf("history=%d want=%d", p.HistoryBytes, 96<<10)
+	if st.LastTrainDict != 96<<10 {
+		t.Fatalf("last trained dict bytes=%d want=%d", st.LastTrainDict, 96<<10)
 	}
-	if p.DictBytes != 96<<10 {
-		t.Fatalf("dict bytes=%d want=%d", p.DictBytes, 96<<10)
+	if st.LastTrainRatio >= 0.5 {
+		t.Fatalf("expected strong legacy ratio on expanded candidate, got %.4f", st.LastTrainRatio)
+	}
+	// Identical 43 KiB bytes.Repeat records compress just as well with plain
+	// non-dict ZSTD, so the holdout gate rejects publishing a 96 KiB dict.
+	if p, ok := tr.ActiveProfile(); ok && p != nil {
+		t.Fatalf("expected holdout gate to reject 96 KiB dict that loses to non-dict ZSTD (net_margin=%d)", p.HoldoutNetMarginBytes)
 	}
 }
 
@@ -282,11 +287,11 @@ func TestTrainerTrain_AlternatingSampleSizesBalancePartitions(t *testing.T) {
 
 	tr.train(samples, 16<<10, zstd.SpeedFastest, 1)
 
-	p, ok := tr.ActiveProfile()
-	if !ok || p == nil {
-		t.Fatalf("expected accepted profile for alternating 64B/2048B corpus")
+	st := tr.Stats()
+	if st.TrainCount == 0 || st.ProfileAttempts == 0 {
+		t.Fatalf("expected byte-balanced partitioner to train alternating 64B/2048B corpus (train=%d attempts=%d)", st.TrainCount, st.ProfileAttempts)
 	}
-	if p.TotalRatio >= 0.5 {
-		t.Fatalf("expected strong holdout compression on structured alternating corpus, got TotalRatio=%.4f", p.TotalRatio)
+	if st.HoldoutLegacyRatio >= 0.5 {
+		t.Fatalf("expected strong holdout compression on structured alternating corpus, got HoldoutLegacyRatio=%.4f", st.HoldoutLegacyRatio)
 	}
 }

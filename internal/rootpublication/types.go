@@ -77,6 +77,10 @@ type CandidateSpec struct {
 	IndexBytes      uint64
 	Obligations     []ObligationID
 	ResourceSet     *StableResourceSet
+	// RefillFromDurableSequence permits briefly waiting for an active seal
+	// that could replenish the reusable reserve and avoid growing the index.
+	// A different durable frontier makes this scheduling observation stale.
+	RefillFromDurableSequence uint64
 	// DurableRoot is the exact allocator/root transaction for this visible
 	// candidate. Construction moves it from Builder to Candidate ownership.
 	DurableRoot *DurableRootTransaction
@@ -109,6 +113,7 @@ type PreparedRootCandidate struct {
 	totalPages      uint64
 	dependencyBytes uint64
 	indexBytes      uint64
+	refillFrom      uint64
 	obligations     []ObligationID
 	extensions      extensionSlots
 	// Single-member physical/lineage authority is prepared once against immutable
@@ -182,7 +187,8 @@ func newPreparedRootCandidateWithExtensions(spec CandidateSpec, extensions exten
 	candidate := PreparedRootCandidate{
 		frontier: spec.Frontier, freelistHeadID: spec.FreelistHeadID,
 		totalPages: spec.TotalPages, dependencyBytes: spec.DependencyBytes,
-		indexBytes: spec.IndexBytes, obligations: obligations, extensions: extensions, durableValidated: spec.DurableRoot != nil,
+		indexBytes: spec.IndexBytes, refillFrom: spec.RefillFromDurableSequence,
+		obligations: obligations, extensions: extensions, durableValidated: spec.DurableRoot != nil,
 	}
 	if spec.DurableRoot != nil && spec.DurableRoot.isConstructedPrimaryV6() {
 		return spec.DurableRoot.adoptPrimaryCandidateV6(candidate), nil

@@ -301,6 +301,129 @@ func TestWaiterPreservesPendingIndexGrowthCapturePriority(t *testing.T) {
 	}
 }
 
+func TestIndexRefillHintDoesNotRequestEarlyCapture(t *testing.T) {
+	c := &Coordinator{
+		ctx: t.Context(), changed: make(chan struct{}), wake: make(chan struct{}, 1),
+		clock: NewFakeClock(time.Unix(300, 0)), publisher: &testPreparingPublisher{},
+		softPendingPageGrowth: 16, maxPendingPageGrowth: 48, durableTotalPages: 300,
+		durable: NewFrontier(10, 1, 1, 1, 1), visible: NewFrontier(10, 1, 1, 1, 1),
+	}
+	pending, err := NewPreparedRootCandidate(CandidateSpec{
+		Frontier: NewFrontier(11, 1, 1, 1, 1), TotalPages: 300, RefillFromDurableSequence: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Enqueue(t.Context(), pending); err != nil {
+		t.Fatal(err)
+	}
+	if c.publishNow {
+		t.Fatal("reserve refill requested an early publication")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	token, err := c.AcquireBuilder(ctx)
+	if err != nil {
+		t.Fatalf("AcquireBuilder without an active seal: %v", err)
+	}
+	token.Release()
+}
+
+func TestBuilderWaitsForActiveSealOnlyWhenItCanRefillReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		refillFrom uint64
+		wantWait   bool
+	}{
+		{name: "current reserve", refillFrom: 10, wantWait: true},
+		{name: "stale reserve", refillFrom: 9},
+		{name: "normal overlap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			publishEntered := make(chan struct{})
+			publishRelease := make(chan struct{})
+			publisher := &testPreparingPublisher{
+				prepare: func(context.Context, *PreparedRootCandidate) error { return nil },
+				publish: func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+					if candidate.Frontier().CommitSeq() == 11 {
+						close(publishEntered)
+						select {
+						case <-publishRelease:
+						case <-ctx.Done():
+							return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+						}
+					}
+					return PublishResult{Outcome: PublishSucceeded}
+				},
+			}
+			clock := NewFakeClock(time.Unix(1, 0))
+			c, err := New(Options{
+				Publisher: publisher, Clock: clock, InitialDurableFrontier: NewFrontier(10, 1, 1, 1, 1),
+				InitialDurableTotalPages: 300, SoftPendingPageGrowth: 16, MaxPendingPageGrowth: 48,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stopClean(t, c)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			first, err := NewPreparedRootCandidate(CandidateSpec{
+				Frontier: NewFrontier(11, 1, 1, 1, 1), TotalPages: 300, IndexBytes: SoftPendingBytes,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Enqueue(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-publishEntered:
+			case <-ctx.Done():
+				t.Fatal("stable Publish did not start")
+			}
+			next, err := NewPreparedRootCandidate(CandidateSpec{
+				Frontier: NewFrontier(12, 1, 1, 1, 1), TotalPages: 300, RefillFromDurableSequence: tc.refillFrom,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Enqueue(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+
+			short, cancelShort := context.WithTimeout(ctx, 20*time.Millisecond)
+			token, err := c.AcquireBuilder(short)
+			cancelShort()
+			if token != nil {
+				token.Release()
+			}
+			if tc.wantWait && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("AcquireBuilder during reserve refill = %v, want context deadline", err)
+			}
+			if !tc.wantWait && (err != nil || token == nil) {
+				t.Fatalf("AcquireBuilder during ordinary overlap = (%v, %v), want immediate admission", token, err)
+			}
+
+			clock.Advance(maxPublishDelay)
+			token, err = c.AcquireBuilder(ctx)
+			if err != nil {
+				t.Fatalf("AcquireBuilder with publication still active after the optional deadline: %v", err)
+			}
+			token.Release()
+
+			close(publishRelease)
+			if err := c.WaitThrough(ctx, 11); err != nil {
+				t.Fatal(err)
+			}
+			token, err = c.AcquireBuilder(ctx)
+			if err != nil {
+				t.Fatalf("AcquireBuilder after reserve refill: %v", err)
+			}
+			token.Release()
+		})
+	}
+}
+
 func TestPublisherPrepareBlocksBuildersButStablePublishDoesNot(t *testing.T) {
 	prepareEntered := make(chan struct{})
 	prepareRelease := make(chan struct{})

@@ -450,6 +450,9 @@ func TestPagerDisablePreGrowKeepsRequiredGrowth(t *testing.T) {
 	if got := p.currentCapacityBytes(); got != chunkSize {
 		t.Fatalf("capacity after sliced growth = %d, want %d", got, chunkSize)
 	}
+	if got := p.MappedCapacityPages(); got != pagesPerChunk {
+		t.Fatalf("mapped pages after sliced growth = %d, want %d", got, pagesPerChunk)
+	}
 
 	if _, err := p.Alloc(2); err != nil {
 		t.Fatal(err)
@@ -459,6 +462,9 @@ func TestPagerDisablePreGrowKeepsRequiredGrowth(t *testing.T) {
 	}
 	if got := p.PageCount(); got != pagesPerChunk+1 {
 		t.Fatalf("logical page count = %d, want %d", got, pagesPerChunk+1)
+	}
+	if got := p.MappedCapacityPages(); got != 2*pagesPerChunk {
+		t.Fatalf("mapped pages after crossing a mapping boundary = %d, want %d", got, 2*pagesPerChunk)
 	}
 }
 

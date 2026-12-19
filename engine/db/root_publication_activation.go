@@ -42,6 +42,7 @@ type rootPublicationRuntimeV1 struct {
 	mu sync.Mutex
 
 	coordinator        *rootpublication.Coordinator
+	indexPageReserve   uint64
 	visibleResources   *rootpublication.StableResourceSet
 	visibleMembers     []*rootPublicationVisibleMemberV1
 	metadataCharge     uint64
@@ -345,8 +346,22 @@ func newRootPublicationRuntimeV1(db *DB, idx *indexGen, durable durableRootRunti
 // allocator counts, including authority metadata. Free and retired pages do
 // not increase the size allowance for a new batch.
 func durableIndexLivePagesV1(record rootpublication.DurableRootRecordV1) uint64 {
-	occupied := record.TotalPages - min(record.TotalPages, record.FreelistFreeCount)
-	return occupied - min(occupied, record.FreelistRetiredCount)
+	return indexOccupiedPagesV1(record.TotalPages, record.FreelistFreeCount, record.FreelistRetiredCount)
+}
+
+func indexOccupiedPagesV1(totalPages, freePages, retiredPages uint64) uint64 {
+	occupied := totalPages - min(totalPages, freePages)
+	return occupied - min(occupied, retiredPages)
+}
+
+func ordinaryIndexRefillPressureV1(mappedPages, livePages uint64) bool {
+	// Continue overlapping writes through ordinary working-set growth.
+	// A seal can help once the index carries both substantial absolute
+	// slack and several times the current occupied footprint.
+	const minSurplusPages = 64
+	const minExtentMultiple = 3
+	return livePages != 0 && mappedPages/minExtentMultiple >= livePages &&
+		mappedPages-livePages >= minSurplusPages
 }
 
 func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootRuntimeV1, visible page.MetaPageBody, startup bool) (*rootPublicationRuntimeV1, error) {
@@ -384,6 +399,7 @@ func newRootPublicationRuntimeModeV1(db *DB, idx *indexGen, durable durableRootR
 		db: db, idx: idx, lineage: rootPublicationLineageIDV1(db, idx, durable),
 		visibleResources: baseResources, metadataCharge: metadataCharge, metadata: metadata,
 		generationBorrowed: true,
+		indexPageReserve:   softPendingPageGrowth,
 	}
 	runtime.disposalFailure.payload = runtime
 	idx.retainWrapperBorrow()
@@ -838,6 +854,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	}()
 
 	var prepared *freelist.PreparedCOWCandidateV1
+	var reuseCapability freelist.ReuseCapability
 	liveGeneration := runtime.idx.allocator.COWGenerationV1()
 	if liveGeneration == nil {
 		return nil, false, errors.New("missing actual DATA generation")
@@ -855,6 +872,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		if err != nil {
 			return nil, false, err
 		}
+		reuseCapability = capability
 		if liveGeneration == nil || liveGeneration.GenerationID() == ^uint64(0) {
 			return nil, false, errors.New("missing live COW generation for visible root")
 		}
@@ -910,6 +928,18 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	}
 	if generation == nil {
 		return nil, false, errors.New("visible root COW candidate has no generation")
+	}
+	var refillFrom uint64
+	if runtime.indexPageReserve != 0 && !runtime.db.preferAppendAlloc && prepared != nil &&
+		ordinaryIndexRefillPressureV1(runtime.idx.pager.MappedCapacityPages(),
+			indexOccupiedPagesV1(generation.HighWater(), generation.FreeCount(), generation.RetiredCount())) {
+		// This hint can defer a builder briefly during an in-flight seal.
+		// Allocation still uses the actual reader and recovery slot fences.
+		durableSequence := runtime.db.durableRoot.record.CommitSeq
+		reserve := max(runtime.indexPageReserve, profile.AllocatedPages+uint64(prepared.Candidate().PageCount()))
+		if generation.CanRefillAfterRecoveryAdvance(reuseCapability, durableSequence, reserve) {
+			refillFrom = durableSequence
+		}
 	}
 	if indexBytes == 0 && prepared != nil {
 		pageCount := uint64(prepared.Candidate().PageCount())
@@ -1136,13 +1166,14 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	preparedOwned = false
 	visibleResourcesOwned = false
 	candidate, err := rootpublication.NewPreparedRootCandidate(rootpublication.CandidateSpec{
-		Frontier:        rootPublicationFrontierV1(next),
-		FreelistHeadID:  0,
-		TotalPages:      generation.HighWater(),
-		DependencyBytes: dependencyBytes,
-		IndexBytes:      indexBytes,
-		ResourceSet:     resources,
-		DurableRoot:     transaction,
+		Frontier:                  rootPublicationFrontierV1(next),
+		FreelistHeadID:            0,
+		TotalPages:                generation.HighWater(),
+		DependencyBytes:           dependencyBytes,
+		IndexBytes:                indexBytes,
+		RefillFromDurableSequence: refillFrom,
+		ResourceSet:               resources,
+		DurableRoot:               transaction,
 	})
 	if err != nil {
 		if abortErr := transaction.Abort(); abortErr != nil {

@@ -924,6 +924,17 @@ func (p *Pager) PageCount() uint64 {
 	return p.numPages.Load()
 }
 
+// MappedCapacityPages reports the complete pages in the current mapping,
+// including pages above the logical high-water mark.
+func (p *Pager) MappedCapacityPages() uint64 {
+	chunks := p.atomicChunks.Load()
+	if chunks == nil || len(chunks.data) == 0 {
+		return 0
+	}
+	last := len(chunks.data) - 1
+	return uint64(last)*uint64(p.chunkSize/page.PageSize) + uint64(len(chunks.data[last])/page.PageSize)
+}
+
 // Close closes the pager and unmaps memory.
 func (p *Pager) Close() error {
 	p.ClearInternalRouteCache()

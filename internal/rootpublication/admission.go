@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // ErrBuilderLease rejects atomic handoff with a foreign, released, or
@@ -75,28 +76,54 @@ func (c *Coordinator) AcquireBuilder(ctx context.Context) (*BuilderToken, error)
 		// Keep a bounded successor batch available during I/O. The active
 		// seal already owns part of the pending growth. Hold new builders
 		// only when the uncaptured tail also exceeds its own allowance.
-		awaitGrowthSeal := false
-		if active := c.activeAttempt.candidate; active != nil &&
-			c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
-			pages := c.pending[len(c.pending)-1].candidate.totalPages
-			awaitGrowthSeal = pages > active.totalPages &&
-				pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+		var awaitGrowthSeal bool
+		var refillWait time.Duration
+		if active := c.activeAttempt.candidate; active != nil {
+			if c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2) {
+				pages := c.pending[len(c.pending)-1].candidate.totalPages
+				awaitGrowthSeal = pages > active.totalPages &&
+					pages-active.totalPages > max(c.softPendingPageGrowth, c.durableLivePages/8)
+			}
+			// Give an active seal time to advance the reuse fence when
+			// the oversized index has a shortage of eligible free pages.
+			// Expiring this optional delay leaves hard admission in force.
+			if len(c.pending) != 0 {
+				refillFrom := c.pending[len(c.pending)-1].candidate.refillFrom
+				if refillFrom != 0 && refillFrom == c.durable.commitSeq {
+					refillWait = c.activeAttempt.started.Add(maxPublishDelay).Sub(c.clock.Now())
+				}
+			}
 		}
-		if !c.preparing && !growthPreparePending && !awaitGrowthSeal {
+		if !c.preparing && !growthPreparePending && !awaitGrowthSeal && refillWait <= 0 {
 			c.activeBuilders++
 			lease := &builderLease{coordinator: c, refs: 1}
 			c.mu.Unlock()
 			return &BuilderToken{handle: &builderHandle{lease: lease}}, nil
 		}
 		changed := c.changed
+		var timer Timer
+		var refillTimeout <-chan time.Time
+		if !c.preparing && !growthPreparePending && !awaitGrowthSeal && refillWait > 0 {
+			timer = c.clock.NewTimer(refillWait)
+			refillTimeout = timer.C()
+		}
 		c.mu.Unlock()
+
+		var waitErr error
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			waitErr = ctx.Err()
 		case <-c.ctx.Done():
 			// Recheck terminal state so Stop consistently reports ErrClosed and
 			// poison retains its recovery error.
 		case <-changed:
+		case <-refillTimeout:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if waitErr != nil {
+			return nil, waitErr
 		}
 	}
 }

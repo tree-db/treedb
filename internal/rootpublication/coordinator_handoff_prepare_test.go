@@ -188,6 +188,12 @@ func TestEnqueueBuiltAppendsBeforeFinalLeaseReleaseAndHardAdmissionWait(t *testi
 		t.Fatalf("hard-admission wait: %v", err)
 	}
 	published := waitForCall(t, calls)
+	// Admission can resume as soon as the pending prefix detaches. The
+	// publisher sends its candidate before returning, and group statistics
+	// become visible only when terminal cleanup advances the durable frontier.
+	if err := coordinator.WaitThrough(t.Context(), 2); err != nil {
+		t.Fatalf("wait for publication completion: %v", err)
+	}
 	if published.Frontier().CommitSeq() != 2 || coordinator.Stats().LastGroupSize != 2 {
 		t.Fatalf("publisher captured before built candidate: frontier=%d stats=%+v", published.Frontier().CommitSeq(), coordinator.Stats())
 	}

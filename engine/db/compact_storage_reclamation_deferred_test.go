@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
@@ -122,4 +123,45 @@ func TestCompactStorageDefersContendedValueLogGC(t *testing.T) {
 		return
 	}
 	t.Fatal("missing value-log-gc phase")
+}
+
+func TestCompactStorageLeafGCSettleKeepsPriorDeletions(t *testing.T) {
+	ctx := context.Background()
+	database, leafLog := openLeafPackRebaseTestDB(t, t.TempDir(), false)
+	defer closeLeafGenerationPackPublicationTestDB(t, database, leafLog)
+
+	writeLeafGenerationKeys(t, database, "key", 64, 'a')
+	first, _ := currentLeafSegmentOrFatal(t, leafLog)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatal(err)
+	}
+	writeLeafGenerationKeys(t, database, "key", 64, 'b')
+	second, _ := currentLeafSegmentOrFatal(t, leafLog)
+	prior, err := database.LeafGenerationGC(ctx, LeafGenerationGCOptions{ConvergeFallback: true})
+	if err != nil || prior.GenerationsDeleted != 1 || prior.FilesDeleted != 1 {
+		t.Fatalf("initial LeafGenerationGC = %+v, %v, want one generation and file deleted", prior, err)
+	}
+
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatal(err)
+	}
+	writeLeafGenerationKeys(t, database, "key", 64, 'c')
+	if err := database.refreshDurableRootFallback(); err != nil {
+		t.Fatal(err)
+	}
+	stats := CompactStorageStats{LeafGenerationGC: prior}
+	var remainingPackPasses int
+	var packPlan compactStorageLeafPackPlanState
+	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+	if err := database.settleCompactStorageGCWithOwner(ctx, opts, &stats, true, nil, nil, &remainingPackPasses, nil, &packPlan, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{first, second} {
+		if err := waitForPathRemoval(path, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := stats.LeafGenerationGC; got.GenerationsDeleted != 2 || got.FilesDeleted != 2 || got.BytesDeleted <= prior.BytesDeleted {
+		t.Fatalf("settled LeafGenerationGC = %+v, want both passes' deletions (initial %+v)", got, prior)
+	}
 }

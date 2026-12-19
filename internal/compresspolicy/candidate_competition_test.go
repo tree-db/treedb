@@ -471,3 +471,182 @@ func BenchmarkAutoCandidateCompetition(b *testing.B) {
 		}
 	})
 }
+
+func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
+	goals := []CompressionGoal{GoalAuto, GoalBalanced, GoalWriteSpeed, GoalReadLatency, GoalStorageDense, GoalOff}
+	tiers := []struct {
+		tier   LifecycleTier
+		stream StreamClass
+	}{
+		{TierGen0HotValue, StreamValueVLog},
+		{TierGen0HotLeaf, StreamLeafVLog},
+		{TierGen0CommandWAL, StreamWAL},
+		{TierGen0ColumnL0, StreamColumn},
+		{TierGen1WarmRewrite, StreamValueVLog},
+		{TierGen1ColumnL1, StreamColumn},
+		{TierColdCompact, StreamValueVLog},
+	}
+	modes := []struct {
+		has  bool
+		mode CompressionMode
+	}{
+		{false, ModeDefault},
+		{true, ModeDefault},
+		{true, ModeOff},
+		{true, ModeBlock},
+		{true, ModeDict},
+		{true, ModeAuto},
+	}
+	codecs := []struct {
+		has   bool
+		codec valuelog.BlockCodec
+	}{
+		{false, valuelog.BlockCodecNone},
+		{true, valuelog.BlockCodecSnappy},
+		{true, valuelog.BlockCodecLZ4},
+		{true, valuelog.BlockCodecMinLZ},
+		{true, valuelog.BlockCodecZSTD},
+		{true, valuelog.BlockCodecZSTDByteSplit4},
+	}
+	candCodecs := []valuelog.BlockCodec{
+		valuelog.BlockCodecNone,
+		valuelog.BlockCodecSnappy,
+		valuelog.BlockCodecLZ4,
+		valuelog.BlockCodecMinLZ,
+		valuelog.BlockCodecZSTD,
+		valuelog.BlockCodecZSTDByteSplit4,
+	}
+	bools := []bool{false, true}
+
+	streamSupportsCodec := func(stream StreamClass, codec valuelog.BlockCodec, dur DurabilitySensitivity) bool {
+		switch stream {
+		case StreamWAL:
+			return codec == valuelog.BlockCodecMinLZ || (codec == valuelog.BlockCodecZSTD && dur == DurabilityStrictFsync)
+		case StreamColumn:
+			return codec == valuelog.BlockCodecMinLZ || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecZSTDByteSplit4
+		default:
+			return codec != valuelog.BlockCodecNone
+		}
+	}
+
+	var checks int
+	for _, goal := range goals {
+		for _, ts := range tiers {
+			for _, m := range modes {
+				for _, c := range codecs {
+					for _, allowLeafZSTD := range bools {
+						for _, disableLeafMinLZ := range bools {
+							for _, hotValMinLZ := range bools {
+								for _, disableGen := range bools {
+									intent := Intent{
+										Goal:       goal,
+										Tier:       ts.tier,
+										Durability: DurabilityStrictFsync,
+										Override: ExplicitOverride{
+											HasMode:             m.has,
+											Mode:                m.mode,
+											HasBlockCodec:       c.has,
+											BlockCodec:          c.codec,
+											AllowOuterLeafZSTD:  allowLeafZSTD,
+											DisableLeafHotMinLZ: disableLeafMinLZ,
+											HotValueLogMinLZ:    hotValMinLZ,
+											DisableGenerational: disableGen,
+										},
+									}
+									dec := Resolve(intent, StreamObservation{})
+
+									// Invariant 1: Resolve's own codec is always legal when stream-legal.
+									if dec.Enabled && streamSupportsCodec(ts.stream, dec.Codec, intent.Durability) {
+										checks++
+										if reason := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: dec.Codec}, 16, true); reason != CandidateExcludeNone {
+											t.Fatalf("Resolve self-consistency failed: intent=%+v stream=%s dec.Codec=%v reason=%s",
+												intent, ts.stream, dec.Codec, reason)
+										}
+									}
+
+									// Invariant 2: dict legality parity with AllowsDict + ModeBlock + hot-leaf guard.
+									if ts.stream == StreamValueVLog || ts.stream == StreamLeafVLog {
+										checks++
+										wantDict := AllowsDict(intent) &&
+											!(goal == GoalAuto && m.has && m.mode == ModeBlock) &&
+											!(ts.stream == StreamLeafVLog && isGen0Tier(ts.tier) && !allowLeafZSTD && goal != GoalStorageDense)
+										gotDict := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 16, true) == CandidateExcludeNone
+										if gotDict != wantDict {
+											t.Fatalf("dict parity mismatch: intent=%+v stream=%s got=%v want=%v (AllowsDict=%v)",
+												intent, ts.stream, gotDict, wantDict, AllowsDict(intent))
+										}
+									}
+
+									// Invariant 3: Gen0CandidateAllowed parity for non-ModeBlock / non-ModeDict / non-explicit-override cases.
+									// Note: on StreamLeafVLog under GoalWriteSpeed/GoalReadLatency, IsCandidateLegalForStream
+									// intentionally narrows non-ZSTD candidates strictly to hotLeafFastCodec (matching
+									// resolveSemanticGoal), whereas Gen0CandidateAllowed also admits Snappy/LZ4.
+									if (ts.stream == StreamValueVLog || ts.stream == StreamLeafVLog) &&
+										isGen0Tier(ts.tier) &&
+										!(m.has && (m.mode == ModeBlock || m.mode == ModeDict)) &&
+										!(goal == GoalAuto && c.has && isExplicitAutoBlockCodec(c.codec) && !IsZSTDCodec(c.codec)) {
+										for _, cc := range candCodecs {
+											if cc == valuelog.BlockCodecNone {
+												continue
+											}
+											if ts.stream == StreamLeafVLog && (goal == GoalWriteSpeed || goal == GoalReadLatency) && !IsZSTDCodec(cc) && cc != hotLeafFastCodec(intent.Override) {
+												continue
+											}
+											// Preserve Resolve self-consistency for legacy GoalAuto hot-leaf
+											// overrides where policy_test.go pins dec.Codec explicitly (e.g.
+											// gen0_leaf_auto_balanced_snappy_upgrades_to_zstd).
+											if ts.stream == StreamLeafVLog && goal == GoalAuto && hasLegacyOverride(intent.Override) && dec.Enabled && cc == dec.Codec {
+												continue
+											}
+											checks++
+											want := Gen0CandidateAllowed(intent, Gen0CandidateStats{Codec: cc})
+											got := IsCandidateLegalForStream(intent, ts.stream, CandidateID{Codec: cc}, 16, true) == CandidateExcludeNone
+											if got != want {
+												t.Fatalf("Gen0CandidateAllowed parity mismatch: intent=%+v stream=%s codec=%v got=%v want=%v",
+													intent, ts.stream, cc, got, want)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	t.Logf("verified %d exhaustive legality parity checks", checks)
+
+	// Explicit regression checks for the two Codex P2 cases.
+	t.Run("storage_dense_hot_leaf_allows_dict", func(t *testing.T) {
+		intent := Intent{
+			Goal:     GoalStorageDense,
+			Tier:     TierGen0HotLeaf,
+			Override: ExplicitOverride{AllowOuterLeafZSTD: false},
+		}
+		if reason := IsCandidateLegalForStream(intent, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, 4096, true); reason != CandidateExcludeNone {
+			t.Fatalf("expected GoalStorageDense hot leaf to allow dict, got %s", reason)
+		}
+	})
+	t.Run("hot_leaf_mode_block_preserves_explicit_fast_codec_pin", func(t *testing.T) {
+		for _, pin := range []valuelog.BlockCodec{valuelog.BlockCodecLZ4, valuelog.BlockCodecSnappy} {
+			intent := Intent{
+				Goal: GoalAuto,
+				Tier: TierGen0HotLeaf,
+				Override: ExplicitOverride{
+					HasMode:            true,
+					Mode:               ModeBlock,
+					HasBlockCodec:      true,
+					BlockCodec:         pin,
+					AllowOuterLeafZSTD: false,
+				},
+			}
+			if reason := IsCandidateLegalForStream(intent, StreamLeafVLog, CandidateID{Codec: pin}, 4096, false); reason != CandidateExcludeNone {
+				t.Fatalf("expected explicit hot-leaf ModeBlock pin %v to remain legal, got %s", pin, reason)
+			}
+			if reason := IsCandidateLegalForStream(intent, StreamLeafVLog, CandidateID{Codec: valuelog.BlockCodecMinLZ}, 4096, false); reason == CandidateExcludeNone {
+				t.Fatalf("expected non-pinned MinLZ to be excluded when hot-leaf ModeBlock is pinned to %v", pin)
+			}
+		}
+	})
+}

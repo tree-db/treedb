@@ -319,6 +319,25 @@ func hotLeafFastCodec(ov ExplicitOverride) valuelog.BlockCodec {
 	return valuelog.BlockCodecMinLZ
 }
 
+func hotValueMinLZDowngradeActive(intent Intent) bool {
+	ov := intent.Override
+	if intent.Tier != TierGen0HotValue || intent.Goal != GoalAuto {
+		return false
+	}
+	if !ov.HotValueLogMinLZ || ov.DisableGenerational || !ov.HasBlockCodec || ov.BlockCodec != valuelog.BlockCodecZSTD {
+		return false
+	}
+	mode := ModeDefault
+	if ov.HasMode {
+		mode = ov.Mode
+	}
+	autoPolicy := AutoPolicyBalanced
+	if ov.HasAutoPolicy {
+		autoPolicy = ov.AutoPolicy
+	}
+	return mode == ModeBlock || ((mode == ModeDefault || mode == ModeAuto) && autoPolicy != AutoPolicySize)
+}
+
 func fallbackLegacyBlockCodec(codec valuelog.BlockCodec) valuelog.BlockCodec {
 	switch codec {
 	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4, valuelog.BlockCodecMinLZ:
@@ -553,13 +572,11 @@ func resolveLegacyOverride(intent Intent, obs StreamObservation) Decision {
 		default:
 			dec.Codec = fallbackLegacyBlockCodec(configured)
 		}
-		if ov.HotValueLogMinLZ && !ov.DisableGenerational && configured == valuelog.BlockCodecZSTD {
-			if mode == ModeBlock || ((mode == ModeDefault || mode == ModeAuto) && autoPolicy != AutoPolicySize) {
-				dec.Codec = valuelog.BlockCodecMinLZ
-				dec.ShouldUpgradeAtGen1 = true
-				dec.UpgradeCodec = valuelog.BlockCodecZSTD
-				dec.UpgradeZSTDLevel = ZSTDLevelDefault
-			}
+		if hotValueMinLZDowngradeActive(intent) {
+			dec.Codec = valuelog.BlockCodecMinLZ
+			dec.ShouldUpgradeAtGen1 = true
+			dec.UpgradeCodec = valuelog.BlockCodecZSTD
+			dec.UpgradeZSTDLevel = ZSTDLevelDefault
 		}
 
 	case TierGen0CommandWAL, TierGen0ColumnL0:

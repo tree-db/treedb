@@ -451,11 +451,14 @@ func isDictWireCodecLegal(codec valuelog.BlockCodec) bool {
 
 // IsCandidateLegalForStream filters candidate identity against stream class,
 // explicit intent, dictionary legality, and alignment before scoring.
+// Policy legality delegates to Resolve / AllowsDict so it cannot drift from
+// resolveLegacyOverride, resolveSemanticGoal, or Gen0CandidateAllowed.
 func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID, rawBytes int64, dictAvailable bool) CandidateExclusionReason {
 	if id.IsRaw() {
 		return CandidateExcludeNone
 	}
-	if intent.Goal == GoalOff || (intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeOff) {
+	dec := Resolve(intent, StreamObservation{})
+	if !dec.Enabled {
 		return CandidateExcludePolicyDisallows
 	}
 	if id.IsDict {
@@ -471,7 +474,7 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 		if !AllowsDict(intent) {
 			return CandidateExcludePolicyDisallows
 		}
-		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD {
+		if stream == StreamLeafVLog && isGen0Tier(intent.Tier) && !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
 			return CandidateExcludePolicyDisallows
 		}
 		if !dictAvailable {
@@ -501,20 +504,30 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 		if id.Codec != valuelog.BlockCodecMinLZ && id.Codec != valuelog.BlockCodecZSTD && id.Codec != valuelog.BlockCodecZSTDByteSplit4 {
 			return CandidateExcludeStreamIllegal
 		}
-	case StreamLeafVLog:
-		if isGen0Tier(intent.Tier) {
-			fastLeaf := hotLeafFastCodec(intent.Override)
-			if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
-				if id.Codec != fastLeaf {
-					return CandidateExcludePolicyDisallows
-				}
-			} else if id.Codec != fastLeaf && !IsZSTDCodec(id.Codec) {
-				return CandidateExcludePolicyDisallows
-			}
-		}
 	}
 
-	// Explicit goal restrictions.
+	// Explicit GoalAuto + ModeBlock + concrete BlockCodec pin: delegate
+	// directly to resolveLegacyOverride's resolved codec (which preserves
+	// explicit fast-codec pins such as LZ4/Snappy on hot leaves and applies
+	// AllowOuterLeafZSTD=false / HotValueLogMinLZ downgrades to ZSTD pins).
+	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock {
+		if hotValueMinLZDowngradeActive(intent) {
+			if id.Codec != valuelog.BlockCodecMinLZ {
+				return CandidateExcludePolicyDisallows
+			}
+			return CandidateExcludeNone
+		}
+		if IsZSTDCodec(dec.Codec) {
+			if !IsZSTDCodec(id.Codec) {
+				return CandidateExcludePolicyDisallows
+			}
+		} else if id.Codec != dec.Codec {
+			return CandidateExcludePolicyDisallows
+		}
+		return CandidateExcludeNone
+	}
+
+	// Explicit goal restrictions (matching resolveSemanticGoal and Gen0CandidateAllowed).
 	switch intent.Goal {
 	case GoalReadLatency:
 		if IsZSTDCodec(id.Codec) {
@@ -530,28 +543,25 @@ func IsCandidateLegalForStream(intent Intent, stream StreamClass, id CandidateID
 			}
 		}
 	}
-	// Explicit ModeBlock + concrete BlockCodec pin (when GoalAuto).
-	if intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeBlock && intent.Override.HasBlockCodec {
-		pinned := intent.Override.BlockCodec
-		if intent.Tier == TierGen0HotLeaf && !intent.Override.AllowOuterLeafZSTD && IsZSTDCodec(pinned) {
-			pinned = hotLeafFastCodec(intent.Override)
-		}
-		if intent.Tier == TierGen0HotValue &&
-			intent.Override.HotValueLogMinLZ &&
-			!intent.Override.DisableGenerational &&
-			IsZSTDCodec(pinned) {
-			if id.Codec != valuelog.BlockCodecMinLZ {
+
+	if stream == StreamLeafVLog && isGen0Tier(intent.Tier) {
+		fastLeaf := hotLeafFastCodec(intent.Override)
+		explicitLegacy := intent.Goal == GoalAuto && hasLegacyOverride(intent.Override) &&
+			((intent.Override.HasBlockCodec && isExplicitAutoBlockCodec(intent.Override.BlockCodec) && !IsZSTDCodec(intent.Override.BlockCodec) && id.Codec == intent.Override.BlockCodec) ||
+				id.Codec == dec.Codec)
+		if !explicitLegacy {
+			if !intent.Override.AllowOuterLeafZSTD && intent.Goal != GoalStorageDense {
+				if id.Codec != fastLeaf {
+					return CandidateExcludePolicyDisallows
+				}
+			} else if id.Codec != fastLeaf && !IsZSTDCodec(id.Codec) {
 				return CandidateExcludePolicyDisallows
 			}
-			return CandidateExcludeNone
 		}
-		if IsZSTDCodec(pinned) {
-			if !IsZSTDCodec(id.Codec) {
-				return CandidateExcludePolicyDisallows
-			}
-		} else if id.Codec != pinned {
-			return CandidateExcludePolicyDisallows
-		}
+	}
+
+	if hotValueMinLZDowngradeActive(intent) && IsZSTDCodec(id.Codec) {
+		return CandidateExcludePolicyDisallows
 	}
 	return CandidateExcludeNone
 }

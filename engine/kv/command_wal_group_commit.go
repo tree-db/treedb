@@ -1173,7 +1173,8 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	// physical I/O never starts another full collection delay.
 	if !immediate {
 		if waitingPeer {
-			peerWaitBegan := time.Now()
+			// The timer is already armed. Charge from the same instant as
+			// the sliding cap, including any scheduling gap before select.
 		peerWaitLoop:
 			for {
 				select {
@@ -1232,7 +1233,7 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 					break peerWaitLoop
 				}
 			}
-			group.peerWaitNsTotal.Add(uint64(time.Since(peerWaitBegan).Nanoseconds()))
+			group.peerWaitNsTotal.Add(uint64(time.Since(waitStart).Nanoseconds()))
 		} else {
 			arrivalWaitBegan := time.Now()
 			select {

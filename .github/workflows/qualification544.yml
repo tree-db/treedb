@@ -1,4 +1,4 @@
-name: Linux short-suite comparison
+name: Windows peer wait comparison
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -6,16 +6,14 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
-        source: [ca7aa0e1341b3b3c051e9a4f792aaed231af97fc]
+        source: [ca7aa0e1341b3b3c051e9a4f792aaed231af97fc, 04354fc6d2c8f10374eb8f9848916ac196458fdb]
     env:
       GOWORK: 'off'
-      CGO_ENABLED: '0'
-      GOMAXPROCS: '2'
       SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
@@ -27,21 +25,16 @@ jobs:
         with:
           go-version: '1.26.0'
           cache: false
-      - name: Run unfiltered issue 544 command
+      - name: Exercise original guards on Windows
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          {
-            git rev-parse HEAD
-            go version
-            go env CGO_ENABLED GOWORK
-            echo "GOMAXPROCS=$GOMAXPROCS"
-            time go test -trimpath -count=1 -short -p 2 -timeout=25m ./...
-          } 2>&1 | tee "$RUNNER_TEMP/short.log"
+          go version
+          go test -trimpath -json -count=40 -timeout=15m -run '^TestPublicCommandWALGroupCommitEWMAAdaptiveWindow$/^FastNVMEEWMAStillCoalescesCOWPeersAndCapsStall$' ./engine/kv | tee "$RUNNER_TEMP/peer.jsonl"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: short-${{ matrix.source }}
-          path: ${{ runner.temp }}/short.log
+          name: peer-${{ matrix.source }}
+          path: ${{ runner.temp }}/peer.jsonl
           if-no-files-found: error

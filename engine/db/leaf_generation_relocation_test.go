@@ -129,15 +129,21 @@ func TestOrdinaryLeafRelocationReservesSystemLeavesBeforeSelection(t *testing.T)
 func TestOrdinaryLeafRelocationKeepsPinnedSource(t *testing.T) {
 	ctx := context.Background()
 	db, plan, source := prepareOrdinaryRelocationTest(t, t.TempDir())
+	advanceLeafGenerationPackDurableRootHorizon(t, db, "allow eligible COW pages to be reused")
 	old := db.AcquireSnapshot()
 	t.Cleanup(func() {
 		if old != nil {
 			closeNoErr(t, old)
 		}
 	})
+	before := old.idx.allocator.Counters()
 	stats, err := db.relocateOrdinaryLeafGenerations(ctx, plan, LeafGenerationPackSelectOptions{Force: true}, LeafGenerationMaintenanceLimits{}, true)
 	if err != nil || !stats.Ran || stats.Pack.LeafPagesCopied != plan.Candidates[0].LivePages {
 		t.Fatalf("relocation copied %d of %d leaves: %v", stats.Pack.LeafPagesCopied, plan.Candidates[0].LivePages, err)
+	}
+	after := old.idx.allocator.Counters()
+	if after.ReuseAllocPages <= before.ReuseAllocPages {
+		t.Fatalf("relocation did not reuse eligible index pages: before=%+v after=%+v", before, after)
 	}
 	verifyOrdinaryRelocationTestValues(t, db)
 

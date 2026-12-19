@@ -297,14 +297,14 @@ func (db *DB) publishOrdinaryLeafRelocation(ctx context.Context, snap *Snapshot,
 		return post, err
 	}
 
-	// Reuse the ordinary COW page allocator. Unaccepted build pages can
-	// return only through the allocator's generation-retirement path.
-	alloc := newLeafGenerationPackPublishAllocator(snap.idx, basis.commitSeq)
+	// Reuse eligible COW pages just like the ordinary SYSTEM writer.
+	// Abandoned build pages return through generation retirement.
+	alloc := newAllocTracker(snap.idx.allocator)
 	rewrite.alloc = alloc
 	handedOff := false
 	defer func() {
 		if !handedOff || (!post.accepted && !retryCandidateRetained && finalizeCommitErrorAllowsCreatedSegmentCleanup(retErr)) {
-			retErr = errors.Join(retErr, alloc.Rollback())
+			retErr = errors.Join(retErr, snap.idx.allocator.RetireCOWV1(alloc.Pages(), basis.commitSeq))
 		}
 	}()
 	rootRelocations := make(map[uint64]uint64, len(descriptors))

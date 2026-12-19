@@ -808,6 +808,8 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
+// Locks held: acquires maintenanceMu for non-DryRun runs (released on return);
+// CompactStorageQuick keeps CodecUpgradeToZSTD=false and bounded copy limits.
 func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {
 	if db == nil {
 		return stats, fmt.Errorf("missing db")

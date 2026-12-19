@@ -38,7 +38,7 @@ func cowPointCopyoutFixture(t *testing.T) (*DB, []byte, page.ValuePtr, valuelog.
 		t.Fatal(err)
 	}
 	db, err := Open(dir, backend, Options{DisableWAL: true, AllowUnsafe: true, MemtableMode: "cow_ordered", FlushThreshold: 1 << 30,
-		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: 0})
+		ValueLogPointerThreshold: 1, ValueLogCompression: uint8(vlogCompressionBlock), ValueLogBlockCodec: uint8(backenddb.ValueLogBlockSnappy)})
 	if err != nil {
 		_ = backend.Close()
 		t.Fatal(err)

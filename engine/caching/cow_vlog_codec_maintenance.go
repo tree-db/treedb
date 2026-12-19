@@ -58,7 +58,11 @@ type vlogCodecUpgradeState struct {
 	bytesReclaimed                atomic.Uint64
 	gcSegmentsDeleted             atomic.Uint64
 	backoffStreakAtom             atomic.Uint64
+	lastRequestedIntent           atomic.Value // string
+	lastEffectiveIntent           atomic.Value // string
+	lastWinnerCodec               atomic.Value // string
 	lastSkipReason                atomic.Value // string
+	lastHoldoffActive             atomic.Bool
 
 	leafCodecConvergedMu        sync.Mutex
 	leafCodecConvergedCommitSeq uint64
@@ -163,6 +167,25 @@ func (db *DB) observeVlogCodecUpgradeSkip(reason string) {
 		return
 	}
 	db.vlogCodecUpgrade.lastSkipReason.Store(reason)
+}
+
+func (db *DB) recordVlogCodecUpgradeDecisionCounters(c compresspolicy.BoundedDecisionCounters) {
+	if db == nil {
+		return
+	}
+	if c.RequestedIntent != "" {
+		db.vlogCodecUpgrade.lastRequestedIntent.Store(c.RequestedIntent)
+	}
+	if c.EffectiveIntent != "" {
+		db.vlogCodecUpgrade.lastEffectiveIntent.Store(c.EffectiveIntent)
+	}
+	if c.WinnerCodec != "" {
+		db.vlogCodecUpgrade.lastWinnerCodec.Store(c.WinnerCodec)
+	}
+	if c.SkipReason != "" {
+		db.vlogCodecUpgrade.lastSkipReason.Store(c.SkipReason)
+	}
+	db.vlogCodecUpgrade.lastHoldoffActive.Store(c.HoldoffActive)
 }
 
 func (db *DB) recordVlogCodecUpgradeBackoff(now time.Time, commitSeq uint64, reason string) {
@@ -738,9 +761,23 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 		if ctx.Err() == nil && !db.closing.Load() {
 			if plan.CodecUpgradeSkippedPareto > 0 {
 				db.vlogCodecUpgrade.segmentsSkippedPareto.Add(uint64(plan.CodecUpgradeSkippedPareto))
+				db.recordVlogCodecUpgradeDecisionCounters(compresspolicy.BoundedDecisionCounters{
+					RequestedIntent: db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec).Goal.String(),
+					EffectiveIntent: "value_vlog:balanced",
+					WinnerCodec:     "minlz",
+					SkipReason:      "pareto_optimal",
+					HoldoffActive:   false,
+				})
 			}
 			if plan.CodecUpgradeSkippedIncompressible > 0 {
 				db.vlogCodecUpgrade.segmentsSkippedIncompressible.Add(uint64(plan.CodecUpgradeSkippedIncompressible))
+				db.recordVlogCodecUpgradeDecisionCounters(compresspolicy.BoundedDecisionCounters{
+					RequestedIntent: db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec).Goal.String(),
+					EffectiveIntent: "value_vlog:balanced",
+					WinnerCodec:     "raw",
+					SkipReason:      "incompressible",
+					HoldoffActive:   true,
+				})
 			}
 			if sealSkippedUnflushed {
 				db.observeVlogCodecUpgradeSkip("unflushed_writes")
@@ -864,8 +901,13 @@ func (db *DB) runPrivateCOWValueLogCodecUpgradeSlice() (attempted bool, retErr e
 			ReserveRIDs:                          db.ReserveValueLogRIDs,
 		}
 
+		// Locks held: flushMu (via TryLock) and maintenanceOwnerGID set to this
+		// goroutine; vlogCodecUpgrade.mu is never held across backend calls.
 		var localRWErr error
 		stats, localRWErr = rewriter.ValueLogRewriteOnlineForPrivateCOW(db.cow.txnOwner, ctx, rwOpts)
+		if stats.CompressionCounters.RequestedIntent != "" || stats.CompressionCounters.WinnerCodec != "" {
+			db.recordVlogCodecUpgradeDecisionCounters(stats.CompressionCounters)
+		}
 		if stats.SourceSegmentsUnreferenced > 0 {
 			_ = db.ReconcileRetiredValueLogReader()
 			_ = refresher.RefreshValueLogSet()
@@ -1156,4 +1198,32 @@ func (db *DB) appendVlogCodecUpgradeStats(stats map[string]string) {
 	stats["treedb.cache.vlog_generation.codec_upgrade.gc_segments_deleted"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.gcSegmentsDeleted.Load())
 	stats["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"] = atomicValueString(&db.vlogCodecUpgrade.lastSkipReason)
 	stats["treedb.cache.vlog_generation.codec_upgrade.backoff_streak"] = fmt.Sprintf("%d", db.vlogCodecUpgrade.backoffStreakAtom.Load())
+
+	// Shared 5-key bounded decision counters (#658/#666/#670). Populate
+	// deterministic defaults when unset so observability never omits keys.
+	reqIntent := atomicValueString(&db.vlogCodecUpgrade.lastRequestedIntent)
+	if reqIntent == "" {
+		reqIntent = db.compressPolicyIntent(compresspolicy.TierGen1WarmRewrite, db.valueLogBlockCodec).Goal.String()
+	}
+	effIntent := atomicValueString(&db.vlogCodecUpgrade.lastEffectiveIntent)
+	if effIntent == "" {
+		effIntent = "value_vlog:balanced"
+	}
+	winnerCodec := atomicValueString(&db.vlogCodecUpgrade.lastWinnerCodec)
+	if winnerCodec == "" {
+		winnerCodec = "raw"
+	}
+	skipReason := atomicValueString(&db.vlogCodecUpgrade.lastSkipReason)
+	if skipReason == "" {
+		if !db.privateCOWValueLogCodecUpgradeEnabled() {
+			skipReason = "disabled"
+		} else {
+			skipReason = "none"
+		}
+	}
+	stats["treedb.cache.vlog_generation.codec_upgrade.requested_intent"] = reqIntent
+	stats["treedb.cache.vlog_generation.codec_upgrade.effective_intent"] = effIntent
+	stats["treedb.cache.vlog_generation.codec_upgrade.winner_codec"] = winnerCodec
+	stats["treedb.cache.vlog_generation.codec_upgrade.skip_reason"] = skipReason
+	stats["treedb.cache.vlog_generation.codec_upgrade.holdoff_active"] = strconv.FormatBool(db.vlogCodecUpgrade.lastHoldoffActive.Load())
 }

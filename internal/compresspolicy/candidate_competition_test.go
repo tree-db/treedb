@@ -1120,4 +1120,80 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 			t.Fatalf("NetRatio=%f want %f", frameRes.NetRatio, wantRatio)
 		}
 	})
+
+	t.Run("mode_dict_prefers_available_dict_and_rejects_oversized_single_frame", func(t *testing.T) {
+		// 1) Explicit GoalAuto + ModeDict must prefer an eligible dictionary
+		//    candidate even when a non-dict candidate is smaller.
+		dictIntent := Intent{
+			Goal:       GoalAuto,
+			Tier:       TierGen1WarmRewrite,
+			Durability: DurabilityStrictFsync,
+			Override: ExplicitOverride{
+				HasMode: true,
+				Mode:    ModeDict,
+			},
+		}
+		dictRes, err := CompeteCandidates(dictIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 2000, IsIncumbent: true, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3500, DictAvailable: true, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dictRes.Winner.IsDict || dictRes.Winner.Codec != valuelog.BlockCodecZSTD {
+			t.Fatalf("expected available ZSTD-dict to win under ModeDict over smaller non-dict MinLZ, got %+v", dictRes)
+		}
+		// Fallback to block/raw when no dictionary is available.
+		fallbackRes, err := CompeteCandidates(dictIntent, StreamValueVLog, ObjectiveNetBytesCold, CompetitionLimits{}, 0, []CandidateObservation{
+			{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 2000, SampleCount: 4},
+			{ID: CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}, RawBytes: 10000, StoredPayloadBytes: 3500, DictAvailable: false, SampleCount: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fallbackRes.Winner.IsDict || fallbackRes.Winner.Codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected fallback to MinLZ when no dict is available under ModeDict, got %+v", fallbackRes)
+		}
+
+		// 2) Value-log single-frame observations exceeding limits.MaxRecordSize
+		//    (65 MiB) are rejected, while multi-frame aggregates stay allowed.
+		const sixtyFiveMiB = 65 * 1024 * 1024
+		coldIntent := Intent{Goal: GoalStorageDense, Tier: TierColdCompact, Durability: DurabilityStrictFsync}
+		for _, stream := range []StreamClass{StreamValueVLog, StreamLeafVLog} {
+			lim := normalizeCompetitionLimits(coldIntent, ObjectiveNetBytesCold, CompetitionLimits{})
+			singleReason := validateCandidateObservationIntrinsic(coldIntent, stream, ObjectiveNetBytesCold, CandidateObservation{
+				ID:                 CandidateID{Codec: valuelog.BlockCodecZSTD},
+				RawBytes:           sixtyFiveMiB,
+				StoredPayloadBytes: 1024,
+				SampleCount:        1,
+				FrameK:             4,
+			}, lim)
+			if singleReason != CandidateExcludeIncomparable {
+				t.Fatalf("stream=%s: expected 65 MiB single-frame obs rejected as incomparable, got %s", stream, singleReason)
+			}
+			singleNetReason := validateCandidateObservationIntrinsic(coldIntent, stream, ObjectiveNetBytesCold, CandidateObservation{
+				ID:                 CandidateID{Codec: valuelog.BlockCodecZSTD},
+				RawBytes:           1024,
+				HeaderBytes:        1024,
+				StoredPayloadBytes: sixtyFiveMiB,
+				SampleCount:        1,
+				FrameK:             4,
+			}, lim)
+			if singleNetReason != CandidateExcludeIncomparable {
+				t.Fatalf("stream=%s: expected 65 MiB single-frame net stored obs rejected as incomparable, got %s", stream, singleNetReason)
+			}
+			aggReason := validateCandidateObservationIntrinsic(coldIntent, stream, ObjectiveNetBytesCold, CandidateObservation{
+				ID:                 CandidateID{Codec: valuelog.BlockCodecZSTD},
+				RawBytes:           sixtyFiveMiB,
+				StoredPayloadBytes: 1024,
+				SampleCount:        8,
+				FrameK:             4,
+			}, lim)
+			if aggReason != CandidateExcludeNone {
+				t.Fatalf("stream=%s: expected 65 MiB multi-frame aggregate allowed, got %s", stream, aggReason)
+			}
+		}
+	})
 }

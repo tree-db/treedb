@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"treedb.dev/internal/limits"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -734,6 +735,11 @@ func validateCandidateObservationIntrinsic(
 	if obs.FrameK < 0 || ((stream == StreamValueVLog || stream == StreamLeafVLog) && obs.FrameK > valuelog.MaxFrameK) {
 		return CandidateExcludeIncomparable
 	}
+	if (stream == StreamValueVLog || stream == StreamLeafVLog) && limits.MaxRecordSize > 0 && obs.SampleCount == 1 && obs.FrameK > 0 {
+		if obs.RawBytes > limits.MaxRecordSize || obs.NetStoredBytes() > limits.MaxRecordSize {
+			return CandidateExcludeIncomparable
+		}
+	}
 	if obs.ID.IsRaw() {
 		if obs.StoredPayloadBytes < obs.RawBytes {
 			return CandidateExcludeIncomparable
@@ -967,16 +973,18 @@ func CompeteCandidates(
 	}
 
 	// Pass 1: filter eligibility and find baseline throughput + incumbent.
+	preferDictMode := intent.Goal == GoalAuto && intent.Override.HasMode && intent.Override.Mode == ModeDict
 	var (
-		eligibleCount  int
-		excludedCount  int
-		incumbentIdx   = -1
-		incumbentNet   int64
-		incumbentRatio = 1.0
-		fastestTP      float64
-		maxCompSamples uint64
-		compEligible   int
-		bestCompRatio  = math.Inf(1)
+		eligibleCount   int
+		excludedCount   int
+		incumbentIdx    = -1
+		incumbentNet    int64
+		incumbentRatio  = 1.0
+		fastestTP       float64
+		maxCompSamples  uint64
+		compEligible    int
+		bestCompRatio   = math.Inf(1)
+		hasEligibleDict bool
 	)
 	for i := range cands {
 		obs := cands[i]
@@ -1003,6 +1011,9 @@ func CompeteCandidates(
 		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
 			continue
 		}
+		if preferDictMode && obs.ID.IsDict {
+			hasEligibleDict = true
+		}
 		if obs.IsIncumbent && incumbentIdx < 0 {
 			incumbentIdx = i
 			incumbentNet = net
@@ -1014,6 +1025,10 @@ func CompeteCandidates(
 				fastestTP = tp
 			}
 		}
+	}
+	preferDictOnly := preferDictMode && hasEligibleDict
+	if preferDictOnly && incumbentIdx >= 0 && !cands[incumbentIdx].ID.IsDict {
+		incumbentIdx = -1
 	}
 
 	// No valid probes at all: fall back safely to raw with explicit reason.
@@ -1101,6 +1116,9 @@ func CompeteCandidates(
 		if validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim) != CandidateExcludeNone {
 			continue
 		}
+		if preferDictOnly && !obs.ID.IsDict {
+			continue
+		}
 		s, net, ratio := scoreOf(obs)
 		if !obs.ID.IsRaw() && ratio > 1.0-effLim.MinCompressibilitySave+promotionRatioEpsilon {
 			if i == incumbentIdx {
@@ -1138,6 +1156,9 @@ func CompeteCandidates(
 		for i := range cands {
 			obs := cands[i]
 			if validateCandidateObservation(intent, stream, effObj, baselineRaw, obs, effLim) != CandidateExcludeNone {
+				continue
+			}
+			if preferDictOnly && !obs.ID.IsDict {
 				continue
 			}
 			s, net, ratio := scoreOf(obs)

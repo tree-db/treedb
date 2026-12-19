@@ -1166,6 +1166,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogAutoPolicy:                         uint8(opts.ValueLog.AutoPolicy),
 		ValueLogGenerationPolicy:                   uint8(opts.ValueLog.Generational.Policy),
 		ValueLogGenerationHotBlockCodecMinLZ:       opts.ValueLog.Generational.HotBlockCodecMinLZ,
+		ValueLogGenerationHotLeafBlockCodecMinLZ:   opts.ValueLog.Generational.HotLeafBlockCodecMinLZ,
 		ValueLogGenerationLeafSegmentTargetBytes:   opts.ValueLog.Generational.LeafSegmentTargetBytes,
 		ValueLogGenerationHotSegmentTargetBytes:    opts.ValueLog.Generational.HotSegmentTargetBytes,
 		ValueLogGenerationWarmSegmentTargetBytes:   opts.ValueLog.Generational.WarmSegmentTargetBytes,
@@ -1365,6 +1366,7 @@ const (
 	envVlogBlockCodec       = "TREEDB_VLOG_BLOCK_CODEC"        // snappy|lz4|zstd|minlz
 	envVlogBlockTargetBytes = "TREEDB_VLOG_BLOCK_TARGET_BYTES" // int (compressed target bytes)
 	envVlogHotMinLZ         = "TREEDB_VLOG_HOT_MINLZ"          // bool
+	envLeafVlogHotMinLZ     = "TREEDB_LEAF_VLOG_HOT_MINLZ"     // bool
 
 	// Value-log dictionary compression knobs (cached mode).
 	//
@@ -1496,6 +1498,9 @@ func applyEnvMaintenanceOverridesReturningFlags(opts *Options) (appliedMode, app
 	}
 	if enabled, ok := envBoolSet(envVlogHotMinLZ); ok {
 		opts.ValueLog.Generational.HotBlockCodecMinLZ = enabled
+	}
+	if enabled, ok := envBoolOverride(envLeafVlogHotMinLZ); ok {
+		opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = enabled
 	}
 
 	if enabled, ok := envBoolSet(envVlogDictEnable); ok {
@@ -1844,6 +1849,30 @@ func envBoolSet(name string) (bool, bool) {
 		return false, false
 	}
 	return parsed, true
+}
+
+// envBoolOverride parses an explicit bool override (1/true/t/yes/y/on vs
+// 0/false/f/no/n/off or non-zero int). Unlike envBoolSet, unset or blank values
+// return (false, false) so Options remains the sole source of truth.
+func envBoolOverride(name string) (bool, bool) {
+	val, ok := os.LookupEnv(name)
+	if !ok {
+		return false, false
+	}
+	val = strings.TrimSpace(strings.ToLower(val))
+	if val == "" {
+		return false, false
+	}
+	switch val {
+	case "1", "true", "t", "yes", "y", "on":
+		return true, true
+	case "0", "false", "f", "no", "n", "off":
+		return false, true
+	}
+	if n, err := strconv.Atoi(val); err == nil {
+		return n != 0, true
+	}
+	return false, false
 }
 
 func envString(name string) (string, bool) {

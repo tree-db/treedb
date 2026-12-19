@@ -1303,6 +1303,23 @@ func IsStableDeleteQuarantineName(name string) bool {
 	return ok
 }
 
+// IsStableDeleteQuarantineOpenConflict reports Windows directory-open errors
+// that can occur while retirement holds or deletes an immediate quarantine
+// directory in parent.
+func IsStableDeleteQuarantineOpenConflict(parent string, err error) bool {
+	const (
+		windowsAccessDenied     = syscall.Errno(5)
+		windowsSharingViolation = syscall.Errno(32)
+	)
+	if runtime.GOOS != "windows" || (!errors.Is(err, windowsSharingViolation) && !errors.Is(err, windowsAccessDenied)) {
+		return false
+	}
+	var pathErr *os.PathError
+	return errors.As(err, &pathErr) && pathErr.Op == "open" &&
+		filepath.Dir(pathErr.Path) == filepath.Clean(parent) &&
+		IsStableDeleteQuarantineName(filepath.Base(pathErr.Path))
+}
+
 func stableDeleteQuarantinePaths(path string, identity rootpublication.StableIdentity) (string, string, error) {
 	base := filepath.Base(path)
 	if path == "" || base == "." || base == string(filepath.Separator) || identity.Platform == "" || identity.ObjectID == [16]byte{} {

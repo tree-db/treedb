@@ -341,13 +341,18 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 				time.Sleep(2 * time.Millisecond)
 			}
 
-			stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{
+			// Writers can advance the commit sequence during either advisory
+			// debt scan. Use the pinned snapshot while they run and require
+			// an exact audit after they drain, before any follow-up GC.
+			opts := CompactStorageOptions{
+				AllowStaleAuditSnapshot:         true,
 				Mode:                            CompactStorageFull,
 				LeafPackMinExpectedReclaimBytes: 1,
 				LeafPackMinReclaimPerCopyPPM:    1,
 				LeafPackMaxGenerationsPerPass:   4,
 				LeafPackMaxPasses:               2,
-			})
+			}
+			stats, err := d.CompactStorage(context.Background(), opts)
 			close(stop)
 			wg.Wait()
 
@@ -358,6 +363,11 @@ func TestLeafGenerationPack_ConvergesUnderContinuousWrites(t *testing.T) {
 			if err != nil {
 				closeLeafGenerationPackPublicationTestDB(t, d, leafLog)
 				t.Fatalf("CompactStorage under continuous writes failed: %v (phases=%+v)", err, stats.Phases)
+			}
+			opts.AllowStaleAuditSnapshot = false
+			if _, err := d.CompactStoragePlan(context.Background(), opts); err != nil {
+				closeLeafGenerationPackPublicationTestDB(t, d, leafLog)
+				t.Fatalf("strict post-pack audit: %v", err)
 			}
 			if totalConcurrentCommits.Load() < 10 {
 				closeLeafGenerationPackPublicationTestDB(t, d, leafLog)

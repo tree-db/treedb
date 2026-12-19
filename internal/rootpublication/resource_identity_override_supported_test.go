@@ -146,6 +146,19 @@ func TestStableIdentityOverrideReusedCapturedID(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	// A retained parent uses a deliberately path-independent diagnostic
+	// name. Its child must have the same identity even on the first lookup.
+	parent, err := OpenStableParentForRetention(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	child, err := OpenStableChildFile(parent, filepath.Base(paths[2]), os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	assertStableIdentityForFile(t, child, native[0])
 	registry := NewIdentityPinRegistry()
 	defer registry.Close()
 	for i, path := range paths {

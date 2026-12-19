@@ -5,12 +5,43 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 type stableIdentityOverride struct {
 	identity StableIdentity
 	owner    uint64
-	imageDir string // only for recycled captured IDs
+	recycled *recycledIdentity
+}
+
+type recycledIdentity struct {
+	imageDir string
+	bound    atomic.Bool
+}
+
+// matches binds a recycled physical ID on first use inside the image. The
+// original object may still be live outside it. Retained-parent handles can
+// have synthetic diagnostic names, so verify the open object itself. Once
+// bound, the mapping follows the handle even across renames and unlinks.
+func (r *recycledIdentity) matches(file *os.File) bool {
+	if r.bound.Load() {
+		return true
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	// Only a collision with a captured ID requires an image scan.
+	_ = filepath.WalkDir(r.imageDir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil {
+			if candidate, err := d.Info(); err == nil && os.SameFile(info, candidate) {
+				r.bound.Store(true)
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return r.bound.Load()
 }
 
 var stableIdentityOverrides struct {
@@ -40,19 +71,11 @@ func testingStableIdentityOverride(native StableIdentity, file *os.File) (Stable
 	if len(stableIdentityOverrides.byNative) == 0 {
 		return StableIdentity{}, false
 	}
-	if entry, ok := stableIdentityOverrides.byNative[native]; ok {
-		// The original captured object may still exist outside the
-		// image. Only redirect recycled IDs inside the reopened image.
-		// Explicit captured bindings remain purely handle-based.
-		if entry.imageDir != "" {
-			rel, err := filepath.Rel(entry.imageDir, file.Name())
-			if err != nil || !filepath.IsLocal(rel) {
-				return StableIdentity{}, false
-			}
-		}
-		return entry.identity, true
+	entry, ok := stableIdentityOverrides.byNative[native]
+	if !ok || (entry.recycled != nil && !entry.recycled.matches(file)) {
+		return StableIdentity{}, false
 	}
-	return StableIdentity{}, false
+	return entry.identity, true
 }
 
 // InstallStableIdentityOverridesForTesting installs a scoped physical-identity
@@ -126,7 +149,7 @@ func InstallStableIdentityOverridesForTesting(imageDir string, overrides map[str
 			}
 			displaced = previous
 		}
-		rebased[captured] = stableIdentityOverride{identity: displaced, imageDir: imageDir}
+		rebased[captured] = stableIdentityOverride{identity: displaced, recycled: &recycledIdentity{imageDir: imageDir}}
 	}
 
 	stableIdentityOverrides.Lock()

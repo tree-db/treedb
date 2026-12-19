@@ -133,6 +133,10 @@ type ValueLogRewriteStats struct {
 	// itself leaves this zero when active/protected segment safety prevents
 	// immediate deletion.
 	SourceSegmentsReclaimed int
+	// CompressionCounters records the 5 shared bounded decision keys
+	// (requested_intent, effective_intent, winner_codec, skip_reason,
+	// holdoff_active) from #658/#670 for this rewrite pass.
+	CompressionCounters compresspolicy.BoundedDecisionCounters `json:"compression_counters,omitempty"`
 	// SourceBytesReclaimed is the number of unreferenced source bytes deleted by
 	// a caller-managed reclaim path after rewrite.
 	SourceBytesReclaimed int64
@@ -3169,6 +3173,60 @@ func (db *DB) ValueLogRewriteOnline(ctx context.Context, opts ValueLogRewriteOnl
 	return db.valueLogRewriteOnline(ctx, opts, true)
 }
 
+func zstdPolicyLevelFromEncoder(lvl zstd.EncoderLevel) compresspolicy.ZSTDLevelHint {
+	switch lvl {
+	case zstd.SpeedBetterCompression, zstd.SpeedBestCompression:
+		return compresspolicy.ZSTDLevelBetter
+	case zstd.SpeedDefault:
+		return compresspolicy.ZSTDLevelDefault
+	default:
+		return compresspolicy.ZSTDLevelFastest
+	}
+}
+
+func buildOnlineRewriteCounters(
+	intent compresspolicy.Intent,
+	dec compresspolicy.Decision,
+	promo compresspolicy.PromotionDecision,
+	probed bool,
+	blockEnabled bool,
+	blockCodec valuelog.BlockCodec,
+	zstdLevel compresspolicy.ZSTDLevelHint,
+	skipOverride string,
+) compresspolicy.BoundedDecisionCounters {
+	effIntent := "value_vlog:balanced"
+	switch {
+	case intent.Goal == compresspolicy.GoalStorageDense || intent.Tier == compresspolicy.TierColdCompact:
+		effIntent = "value_vlog:net_bytes_cold"
+	case intent.Goal == compresspolicy.GoalWriteSpeed || intent.Goal == compresspolicy.GoalReadLatency:
+		effIntent = "value_vlog:throughput_hot"
+	}
+	winner := "raw"
+	if dec.Enabled && blockEnabled && blockCodec != valuelog.BlockCodecNone {
+		winner = compresspolicy.CandidateID{Codec: blockCodec, ZSTDLevel: zstdLevel}.Name()
+	}
+	skip := skipOverride
+	if skip == "" {
+		switch {
+		case !dec.Enabled:
+			skip = "policy_disabled"
+		case !probed:
+			skip = "unprobed_default"
+		case promo.SkipReason != compresspolicy.PromotionSkipNone:
+			skip = promo.SkipReason.String()
+		default:
+			skip = "none"
+		}
+	}
+	return compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: intent.Goal.String(),
+		EffectiveIntent: effIntent,
+		WinnerCodec:     winner,
+		SkipReason:      skip,
+		HoldoffActive:   promo.Incompressible,
+	}
+}
+
 // ValueLogRewriteOnlineForPrivateCOW runs only the maintained equivalent pointer
 // rewrite under the cache's original maintenance fence. The owner is borrowed;
 // it grants no authority to application callbacks or other physical publishers.
@@ -3409,6 +3467,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	if restrictSource && sourceSegmentCount == 0 {
 		// No source segments selected: this rewrite pass is a no-op.
+		nopTier := effectiveRewriteTier(opts.compressionTier)
+		nopIntent := db.compressPolicyIntent(nopTier)
+		nopDec := compresspolicy.Resolve(nopIntent, compresspolicy.StreamObservation{})
+		skip := "no_source_segments"
+		if !nopDec.Enabled {
+			skip = "policy_disabled"
+		}
+		stats.CompressionCounters = buildOnlineRewriteCounters(nopIntent, nopDec, compresspolicy.PromotionDecision{}, false, false, valuelog.BlockCodecNone, compresspolicy.ZSTDLevelFastest, skip)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
 		stats.BytesAfter = stats.BytesBefore
@@ -3586,7 +3652,28 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	writer.leafBlockCodec = db.leafPageBlockCodecForTier(rewriteTier)
 	writer.blockZSTDLevel = baseBlockZSTDLevel
 	writer.leafBlockZSTDLevel = baseBlockZSTDLevel
+	// Locks held: maintenanceMu only; db.mu and writeMu are not held during
+	// rewrite promotion probing or counter recording.
 	applyPromotionDecisionToRewriteWriter(writer, rewriteDec, sourcePromo, sourcePromoProbed, false)
+	skipOverride := ""
+	if !rewriteDec.Enabled {
+		skipOverride = "policy_disabled"
+	} else if len(sourcePromoByFile) > 1 {
+		var firstAction compresspolicy.PromotionAction
+		firstSet := false
+		for _, dec := range sourcePromoByFile {
+			if !firstSet {
+				firstAction = dec.Action
+				firstSet = true
+				continue
+			}
+			if dec.Action != firstAction {
+				skipOverride = "heterogeneous_sources"
+				break
+			}
+		}
+	}
+	stats.CompressionCounters = buildOnlineRewriteCounters(rewriteIntent, rewriteDec, sourcePromo, sourcePromoProbed, writer.blockCompression, writer.blockCodec, zstdPolicyLevelFromEncoder(writer.blockZSTDLevel), skipOverride)
 	if db.valueLogCompressionGoal == CompressionGoalReadLatency {
 		writer.blockBatchMaxKLimit = rewriteDec.MaxFrameK
 		writer.blockBatchMaxRawCap = rewriteDec.TargetFrameBytes

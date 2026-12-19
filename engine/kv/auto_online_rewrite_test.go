@@ -1,0 +1,84 @@
+package kv
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"testing"
+)
+
+func TestAutoOnlineMaintenanceParity_PublicKV(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1,
+			CompressionGoal:  CompressionGoalAuto,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	want := make(map[string][]byte, 64)
+	for i := 0; i < 64; i++ {
+		k := fmt.Sprintf("pk-%04d", i)
+		v := bytes.Repeat([]byte(fmt.Sprintf(`{"k":"%s","v":"public-kv-online-auto-rewrite"},`, k)), 48)[:2048]
+		want[k] = v
+		if err := db.Set([]byte(k), v); err != nil {
+			_ = db.Close()
+			t.Fatalf("Set(%s): %v", k, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	rwStats, err := db.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		BatchSize:      32,
+		MaxCopiedBytes: 1 << 20,
+	})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if rwStats.CompressionCounters.RequestedIntent == "" || rwStats.CompressionCounters.EffectiveIntent == "" || rwStats.CompressionCounters.WinnerCodec == "" || rwStats.CompressionCounters.SkipReason == "" {
+		_ = db.Close()
+		t.Fatalf("expected all 5 bounded counter keys from public kv.ValueLogRewriteOnline, got %+v", rwStats.CompressionCounters)
+	}
+	stats := db.Stats()
+	for _, key := range []string{
+		"treedb.cache.vlog_generation.codec_upgrade.requested_intent",
+		"treedb.cache.vlog_generation.codec_upgrade.effective_intent",
+		"treedb.cache.vlog_generation.codec_upgrade.winner_codec",
+		"treedb.cache.vlog_generation.codec_upgrade.skip_reason",
+		"treedb.cache.vlog_generation.codec_upgrade.holdoff_active",
+	} {
+		if v, ok := stats[key]; !ok || v == "" {
+			_ = db.Close()
+			t.Fatalf("missing bounded counter key %q in kv.DB.Stats() (got %q, ok=%v)", key, v, ok)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1,
+			CompressionGoal:  CompressionGoalAuto,
+		},
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for k, wantV := range want {
+		got, err := reopened.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, wantV) {
+			t.Fatalf("reopen Get(%s) mismatch: err=%v", k, err)
+		}
+	}
+}

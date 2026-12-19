@@ -3922,6 +3922,16 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 		db.commitMu.Lock()
 		holdStart := time.Now()
 		wait := holdStart.Sub(lockStart)
+		// A predecessor can release commitMu and writeMu before installing
+		// its visible roots. Drain it after excluding vacuum cutover so the
+		// existing rebase checks see the installed system root and sequence.
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
+		if err = db.publicationPoisonedError(); err != nil {
+			db.commitMu.Unlock()
+			releasePublishPrepare()
+			return 0, nil, false, err
+		}
 		db.mu.RLock()
 		curUserRoot := db.meta.UserRootPageID
 		curSystemRoot := db.meta.SystemRootPageID
@@ -4079,14 +4089,12 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 			return 0, nil, err
 		}
 	}
-	if commandWALIntent != nil || preflight != nil {
-		// Drain the preceding installation before taking the preflight basis,
-		// as in the serialized iterator route.
-		db.durablePublishMu.Lock()
-		db.durablePublishMu.Unlock()
-		if err = db.publicationPoisonedError(); err != nil {
-			return 0, nil, err
-		}
+	// Fallback from the optimistic batch path also needs the installed
+	// basis when there is no caller-supplied preflight.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
+	if err = db.publicationPoisonedError(); err != nil {
+		return 0, nil, err
 	}
 	idxGen := db.idx.Load()
 	if idxGen == nil {

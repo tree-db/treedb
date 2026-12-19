@@ -35,3 +35,13 @@ func (db *DB) SetOrderedRootStaleBuildHooksForTest(hooks OrderedRootStaleBuildHo
 func CreateSavedPrimaryFormatV5ForTest(t *testing.T, dir string, opts Options) {
 	createSavedPrimaryFormatV5(t, dir, false, opts)
 }
+
+// OrderedRootCommitBusyForTest observes a successor at the commit gate
+// while the predecessor is parked after releasing root serialization.
+func (db *DB) OrderedRootCommitBusyForTest() bool {
+	if !db.commitMu.TryLock() {
+		return true
+	}
+	db.commitMu.Unlock()
+	return false
+}

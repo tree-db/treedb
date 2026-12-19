@@ -99,12 +99,20 @@ type columnAssetGCPlannedSegment struct {
 	childIdentity  rootpublication.StableIdentity
 }
 
+// Bound open descriptors during large GC passes, as in leaf revision GC.
+const columnAssetDeleteBatchSize = 16
+
+type columnAssetPendingDelete struct {
+	lease *rootpublication.IdentityDeleteLease
+	file  *os.File
+}
+
 type columnAssetStableSegmentDeleter struct {
 	segmentDir     string
 	parent         *os.File
 	registry       *rootpublication.IdentityPinRegistry
 	parentIdentity rootpublication.StableIdentity
-	leases         []*rootpublication.IdentityDeleteLease
+	pending        []columnAssetPendingDelete
 	removed        bool
 }
 
@@ -140,7 +148,11 @@ func (deleter *columnAssetStableSegmentDeleter) delete(planned columnAssetGCPlan
 	if err != nil {
 		return false, err
 	}
-	defer resource.Close()
+	defer func() {
+		if resource != nil {
+			_ = resource.Close()
+		}
+	}()
 	identity, err := rootpublication.StableIdentityFromFile(resource)
 	if err != nil {
 		return false, err
@@ -195,13 +207,15 @@ func (deleter *columnAssetStableSegmentDeleter) delete(planned columnAssetGCPlan
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if err := deleter.registry.ForgetStableNamespaceLink(deleter.parent, resource, name); err != nil {
-		return false, err
-	}
+	// After unlink, closing the last handle lets a new manifest reuse the
+	// inode while the registry still sees an admitted deletion. Transfer
+	// both owners to the batch, including on a namespace bookkeeping error.
 	abort = false
-	deleter.leases = append(deleter.leases, lease)
+	deleter.pending = append(deleter.pending, columnAssetPendingDelete{lease: lease, file: resource})
 	deleter.removed = true
-	return true, nil
+	forgetErr := deleter.registry.ForgetStableNamespaceLink(deleter.parent, resource, name)
+	resource = nil
+	return true, forgetErr
 }
 
 func (deleter *columnAssetStableSegmentDeleter) finish(cause error) error {
@@ -213,6 +227,16 @@ func (deleter *columnAssetStableSegmentDeleter) finishWithStatus(cause error) (e
 	if deleter == nil {
 		return cause, false
 	}
+	batchErr := deleter.finishBatch()
+	var closeErr error
+	if deleter.parent != nil {
+		closeErr = deleter.parent.Close()
+		deleter.parent = nil
+	}
+	return errors.Join(cause, batchErr, closeErr), batchErr != nil || closeErr != nil
+}
+
+func (deleter *columnAssetStableSegmentDeleter) finishBatch() error {
 	var syncErr error
 	if deleter.removed {
 		_, syncHook, _ := columnAssetStableDeleteHooks()
@@ -222,16 +246,16 @@ func (deleter *columnAssetStableSegmentDeleter) finishWithStatus(cause error) (e
 			syncErr = deleter.parent.Sync()
 		}
 	}
-	for _, lease := range deleter.leases {
-		lease.Commit()
+	for _, pending := range deleter.pending {
+		pending.lease.Commit()
+		if err := pending.file.Close(); err != nil {
+			syncErr = errors.Join(syncErr, err)
+		}
 	}
-	deleter.leases = nil
-	var closeErr error
-	if deleter.parent != nil {
-		closeErr = deleter.parent.Close()
-		deleter.parent = nil
-	}
-	return errors.Join(cause, syncErr, closeErr), syncErr != nil || closeErr != nil
+	clear(deleter.pending)
+	deleter.pending = deleter.pending[:0]
+	deleter.removed = false
+	return syncErr
 }
 
 func deleteColumnAssetSegmentWithStableLease(segmentDir string, fileID uint32, registry *rootpublication.IdentityPinRegistry) (bool, error) {
@@ -702,6 +726,12 @@ func (c *Collection) columnAssetGCWithMeta(ctx context.Context, opts ColumnAsset
 		stats.BytesDeleted = addColumnAssetReachabilityBytes(stats.BytesDeleted, entry.ReclaimableBytes)
 		stats.SegmentsRetained--
 		stats.BytesRetained = subColumnAssetReachabilityBytesFloor(stats.BytesRetained, entry.ReclaimableBytes)
+		if len(deleter.pending) == columnAssetDeleteBatchSize {
+			if err := deleter.finishBatch(); err != nil {
+				nonRetryableErr = true
+				return stats, meta, deleter.finish(err)
+			}
+		}
 	}
 	if err := deleter.finish(nil); err != nil {
 		nonRetryableErr = true

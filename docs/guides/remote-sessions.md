@@ -102,3 +102,25 @@ finish before cancellation is reported.
 exports, including clean command-WAL snapshots. Check `NeedsRewrite` for the
 input layout. When consolidation is required, reject a verification-only
 result with that flag set. Never fall back after a required rewrite fails.
+
+## Binding several outputs to one snapshot
+
+Inside the preparation callback use
+`objstore.CaptureSnapshotInventory(ctx, dir)` to record relative file names,
+lengths and SHA-256 digests. Keep sole ownership of that directory. Check
+destination file limits with `inventory.CheckLimits(maxFiles, maxFileBytes)`.
+Count generated archives, sidecars and retained generations separately
+against provider quotas.
+
+After preparation succeeds, pass the same inventory by pointer in
+`StaticOptions.Inventory` to `ExportStaticWithOptions` or in
+`PublishOptions.Inventory` to `StageSnapshot` with a nil database handle.
+The static exporter opens a shared reader, so call it after the exclusive
+callback returns. Use an unpublished output directory when delivering more
+than one format. Check every artifact before promoting it. Immutable objects
+staged before an error may remain unreferenced. Apply the destination's
+retention and reader protection rules before reclaiming them.
+
+The inventory is local to the publisher. Existing readers use the same
+versioned manifest. Omitting the inventory preserves live checkpoint,
+incremental and hybrid behavior.

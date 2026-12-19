@@ -581,6 +581,20 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		}
 	}
 
+	// CompactStorage can publish replacement parts without changing any rows.
+	// On filesystems that retain the old parts, recovery can legitimately
+	// select the previous root and return every expected row. Advance both
+	// durable meta slots without changing the collection so that both roots
+	// depend on the compacted parts before testing damage to those parts.
+	for i := byte(1); i <= 2; i++ {
+		if err := db.SetSync([]byte("tca-truncation-root-fence"), []byte{i}); err != nil {
+			t.Fatalf("publish compacted manifest in recovery slot %d: %v", i, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint compacted manifest: %v", err)
+	}
+
 	assetRootDir := db.ColumnAssetRootDir()
 
 	// Cleanly close source DB before cloning.

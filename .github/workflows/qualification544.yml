@@ -1,4 +1,4 @@
-name: Windows storage certificate with integrated index and cold value rewrites
+name: Windows storage certificate with mapped growth and active-seal waits
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -12,8 +12,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2]
+        arm: [mapped-growth, await-refill]
+        include:
+          - arm: mapped-growth
+            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
+          - arm: await-refill
+            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
     env:
-      EXACT_HEAD: 27af28290ec54d30eb18f3eb293ed555371efc79
+      EXACT_HEAD: ${{ matrix.sha }}
       CGO_ENABLED: '0'
       GOWORK: 'off'
     defaults:
@@ -22,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
+          ref: ${{ matrix.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -36,7 +42,7 @@ jobs:
       - name: Verify index growth admission and compile stock certificate
         run: |
           set -euo pipefail
-          go test -p 2 -trimpath -count 25 -run '^Test(WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
+          go test -p 2 -trimpath -count 25 -run '^Test(BuilderWaitsForActiveSealOnlyWhenItCanRefillReserve|WaiterPreservesPendingIndexGrowthCapturePriority|SoftPendingIndexGrowth|PendingIndexGrowth)' ./internal/rootpublication
           go test -p 2 -trimpath -count=3 -run '^Test(RelaxedLeafLogDefaultIndexChunk|ValueLogRewriteOnlineColdSegmentTarget)$' ./engine/db
           go test -p 2 -trimpath -c -o storage-test.exe ./internal/compactioncert
       - name: Check all original smoke budgets
@@ -48,15 +54,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-index-cold-stock-${{ matrix.shard }}
+          name: mapped-stock-${{ matrix.arm }}-${{ matrix.shard }}
           path: storage-events.jsonl
           if-no-files-found: warn
   paired-benchmark:
     runs-on: windows-latest
     timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [mapped-growth, await-refill]
+        include:
+          - arm: mapped-growth
+            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
+          - arm: await-refill
+            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
     env:
-      BASELINE: 9a4da42677d673970b27db3bf1c7cc1c932f22ad
-      SCOPED: 27af28290ec54d30eb18f3eb293ed555371efc79
+      BASELINE: 27af28290ec54d30eb18f3eb293ed555371efc79
+      SCOPED: ${{ matrix.sha }}
       CGO_ENABLED: '0'
       GOWORK: 'off'
       GOMAXPROCS: '4'
@@ -70,12 +85,12 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 9a4da42677d673970b27db3bf1c7cc1c932f22ad
+          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
+          ref: ${{ matrix.sha }}
           path: scoped
           persist-credentials: false
       - uses: actions/setup-go@v5
@@ -115,7 +130,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-index-cold-paired-bench
+          name: mapped-paired-bench-${{ matrix.arm }}
           path: benchmark.txt
           if-no-files-found: warn
   concurrent-load:
@@ -125,8 +140,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
+        arm: [mapped-growth, await-refill]
+        include:
+          - arm: mapped-growth
+            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
+          - arm: await-refill
+            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
     env:
-      EXACT_HEAD: 27af28290ec54d30eb18f3eb293ed555371efc79
+      EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
     defaults:
       run:
@@ -135,7 +156,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
+          ref: ${{ matrix.sha }}
           path: subject
           persist-credentials: false
       - uses: actions/setup-go@v5
@@ -167,7 +188,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-index-cold-loaded-${{ matrix.shard }}
+          name: mapped-loaded-${{ matrix.arm }}-${{ matrix.shard }}
           path: |
             subject/storage-events.jsonl
             subject/*-load.txt
@@ -179,8 +200,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
+        arm: [mapped-growth, await-refill]
+        include:
+          - arm: mapped-growth
+            sha: 17c4540b796fe88c36f913f968680896c7ac8e37
+          - arm: await-refill
+            sha: 0c17004c1217be863c4e536e16dbeb8d50ac11fa
     env:
-      EXACT_HEAD: 27af28290ec54d30eb18f3eb293ed555371efc79
+      EXACT_HEAD: ${{ matrix.sha }}
       GOWORK: 'off'
     defaults:
       run:
@@ -189,7 +216,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 27af28290ec54d30eb18f3eb293ed555371efc79
+          ref: ${{ matrix.sha }}
           path: subject
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -213,19 +240,21 @@ jobs:
           python ../harness/.github/qualification544/loaded_footprint_probe.py
           python ../harness/.github/qualification544/value_occupancy_probe.py
           python ../harness/.github/qualification544/close_stage_probe.py
+          python ../harness/.github/qualification544/close_cache_stage_probe.py
+          python ../harness/.github/qualification544/maintenance_cadence_probe.py
           go test -trimpath -c -o footprint-storage-test.exe ./internal/compactioncert
-      - name: Attribute file and Close stages under equivalent concurrent work
-        timeout-minutes: 20
+      - name: Attribute file, background maintenance and Close stages under equivalent concurrent work
+        timeout-minutes: 36
         run: |
           set -euo pipefail
-          (cd collections && ../collection-test.exe -test.timeout=30m > ../footprint-collection-load.txt 2>&1) &
-          (cd engine/kv && ../../kv-test.exe -test.timeout=30m > ../../footprint-kv-load.txt 2>&1) &
+          (cd collections && ../collection-test.exe -test.timeout=60m > ../footprint-collection-load.txt 2>&1) &
+          (cd engine/kv && ../../kv-test.exe -test.timeout=60m > ../../footprint-kv-load.txt 2>&1) &
           cd internal/compactioncert
-          go tool test2json -p treedb.dev/internal/compactioncert -t ../../footprint-storage-test.exe -test.v=test2json -test.count=10 -test.timeout=18m -test.run '^TestRunSmokeFullScenario$' | tee ../../footprint-storage-events.jsonl
+          go tool test2json -p treedb.dev/internal/compactioncert -t ../../footprint-storage-test.exe -test.v=test2json -test.count=10 -test.timeout=30m -test.run '^TestRunSmokeFullScenario$' | tee ../../footprint-storage-events.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-index-cold-attributed-${{ matrix.shard }}
+          name: mapped-attributed-${{ matrix.arm }}-${{ matrix.shard }}
           path: |
             subject/footprint-storage-events.jsonl
             subject/footprint-*-load.txt

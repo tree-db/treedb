@@ -1660,7 +1660,7 @@ func (ctrl *BackgroundColumnCompactionController) run() {
 		if ctrl.ctx.Err() != nil {
 			return
 		}
-		ctrl.runCycle()
+		ctrl.runCycle(time.Now())
 	}
 }
 
@@ -1668,13 +1668,12 @@ func isBackgroundCompactionBenignCancelErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
 }
 
-func (ctrl *BackgroundColumnCompactionController) runCycle() {
+func (ctrl *BackgroundColumnCompactionController) runCycle(now time.Time) {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
 		return
 	}
 
-	now := time.Now()
 	writeActive := ctrl.IsWriteActive(now)
 
 	summary, err := c.countUncompactedL0Generations(

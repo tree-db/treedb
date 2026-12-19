@@ -3928,12 +3928,21 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
 		if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
 			compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
-			defer releaseRawKVDirectPayloadBuf(compScratch)
-			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadWithPolicyTo(
+			// A single oversized batch must not permanently raise the memory
+			// floor of an embedded database. Keep reuse across nearby writes
+			// but allow GC to reclaim both the scratch class and the encoder.
+			retain := db.commandWALSegmentTargetBytes <= 0 || int64(len(appendPayload)) <= db.commandWALSegmentTargetBytes
+			if retain {
+				defer releaseRawKVDirectPayloadBuf(compScratch)
+			} else if idx, _, ok := rawKVDirectPayloadPoolClass(scratchCap); ok {
+				overflow := compScratch
+				defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
+			}
+			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadWithRetention(
 				compScratch,
 				appendPayload,
 				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
-				dbDurabilityToPolicy(db.durability),
+				dbDurabilityToPolicy(db.durability), retain,
 			); compressed {
 				appendPayload = compPayload
 				appendPayloadCRC = 0

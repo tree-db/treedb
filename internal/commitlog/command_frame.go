@@ -2980,20 +2980,27 @@ func TrimRawKVBatchCompressPools() {
 }
 
 func tryEncodeMinLZBlock(dst, src []byte, level int) []byte {
+	return tryEncodeMinLZBlockRetained(dst, src, level, true)
+}
+
+func tryEncodeMinLZBlockRetained(dst, src []byte, level int, retain bool) []byte {
+	var pool *minlzBlockEncoderPool
 	switch level {
 	case minlz.LevelFastestSIMD:
-		enc := rawKVBatchMinLZSIMDPool.get()
-		comp := enc.TryEncode(dst, src)
-		rawKVBatchMinLZSIMDPool.put(enc)
-		return comp
+		pool = rawKVBatchMinLZSIMDPool
 	case minlz.LevelFastest:
-		enc := rawKVBatchMinLZFastestPool.get()
-		comp := enc.TryEncode(dst, src)
-		rawKVBatchMinLZFastestPool.put(enc)
-		return comp
+		pool = rawKVBatchMinLZFastestPool
 	default:
 		return minlz.TryEncode(dst, src, level)
 	}
+	enc := pool.get()
+	comp := enc.TryEncode(dst, src)
+	if retain {
+		pool.put(enc)
+	} else {
+		pool.overflow.Put(enc)
+	}
+	return comp
 }
 
 func rawKVBatchPayloadProbeRatio(scratch, raw []byte) float64 {
@@ -3054,6 +3061,12 @@ func CompressRawKVBatchPayloadTo(dst, raw []byte) (out []byte, compressed bool) 
 // Under GoalOff or incompressible probes it returns (raw, false) without running
 // full-payload compression.
 func CompressRawKVBatchPayloadWithPolicyTo(dst, raw []byte, goal compresspolicy.CompressionGoal, durability compresspolicy.DurabilitySensitivity) (out []byte, compressed bool) {
+	return CompressRawKVBatchPayloadWithRetention(dst, raw, goal, durability, true)
+}
+
+// CompressRawKVBatchPayloadWithRetention uses the same encoding policy but
+// lets oversized appends keep encoder scratch only until garbage collection.
+func CompressRawKVBatchPayloadWithRetention(dst, raw []byte, goal compresspolicy.CompressionGoal, durability compresspolicy.DurabilitySensitivity, retain bool) (out []byte, compressed bool) {
 	if len(raw) < rawKVBatchCompressMinBytes || len(raw) > rawKVBatchCompressMaxBytes {
 		return raw, false
 	}
@@ -3096,7 +3109,7 @@ func CompressRawKVBatchPayloadWithPolicyTo(dst, raw []byte, goal compresspolicy.
 			buf = make([]byte, needed)
 		}
 		compDst := buf[rawKVBatchCompressedHeaderSize:needed]
-		comp := tryEncodeMinLZBlock(compDst, raw, commitLogMinLZEncodeLevel(len(raw)))
+		comp := tryEncodeMinLZBlockRetained(compDst, raw, commitLogMinLZEncodeLevel(len(raw)), retain)
 		if len(comp) == 0 {
 			return raw, false
 		}

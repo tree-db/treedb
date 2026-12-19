@@ -2,6 +2,7 @@ package storagefuzz_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,9 +21,11 @@ import (
 
 	treedb "treedb.dev"
 	treedbdb "treedb.dev/engine/db"
+	"treedb.dev/engine/kv"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/crc"
+	"treedb.dev/internal/leafrefscan"
 	"treedb.dev/internal/powerlossoracle"
 	"treedb.dev/internal/storagefuzz"
 	"treedb.dev/internal/valuelog"
@@ -142,9 +145,10 @@ const (
 )
 
 type truncTargetFile struct {
-	relPath string
-	class   truncFileClass
-	size    int64
+	liveLeaves map[int64]bool
+	relPath    string
+	class      truncFileClass
+	size       int64
 }
 
 type truncMutationPlan struct {
@@ -498,7 +502,22 @@ func buildMutationsForTarget(t testing.TB, rootDir string, target truncTargetFil
 		if len(recs) == 0 {
 			t.Fatalf("could not parse any value_vlog record in %s (len=%d)", target.relPath, n)
 		}
+		if target.liveLeaves != nil {
+			reachable := recs[:0]
+			for _, r := range recs {
+				if target.liveLeaves[r.recStart] {
+					reachable = append(reachable, r)
+				}
+			}
+			if len(reachable) != len(target.liveLeaves) {
+				t.Fatalf("%s: found %d of %d referenced leaf records", target.relPath, len(reachable), len(target.liveLeaves))
+			}
+			recs = reachable
+		}
 		rec := selectPreferredVLogRecord(recs, wantCompressed, wantEncrypted)
+		if target.liveLeaves != nil && wantEncrypted && rec.frameFlags&valuelog.FrameFlagEncrypted == 0 {
+			t.Fatalf("%s: expected encrypted referenced leaf", target.relPath)
+		}
 		payloadStart := rec.recStart + valuelog.HeaderSize
 		if rec.isGrouped && rec.valLen > valuelog.FrameHeaderSize {
 			payloadStart += valuelog.FrameHeaderSize
@@ -1180,6 +1199,49 @@ func buildTruncFixture(t testing.TB, sc truncScenario, stress bool) truncFixture
 	}
 }
 
+// A closed leaf segment can contain records from earlier checkpoints. Only
+// leaves reachable from the current user root are read by the baseline scan.
+func liveTruncLeafRecords(t *testing.T, sc truncScenario, fx truncFixture, target truncTargetFile) map[int64]bool {
+	t.Helper()
+	id, ok := valuelog.ParseSegmentFileID(target.relPath)
+	if !ok {
+		t.Fatalf("unknown leaf segment %s", target.relPath)
+	}
+	dir, release := materializeTruncClone(t, fx.closedModel, "leaf_refs")
+	defer release()
+	opts := sc.buildOptions(dir, fx.ring)
+	opts.ReadOnly = true
+	backend, closeDB, err := kv.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := closeDB(); err != nil {
+			t.Error(err)
+		}
+	}()
+	snap := backend.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("missing leaf snapshot")
+	}
+	defer snap.Close()
+	live := make(map[int64]bool)
+	err = leafrefscan.Walk(context.Background(), snap.State().RootPageID, snap.Pager().Get, nil, func(ptr page.LeafLogPtr) error {
+		if ptr.ValueLogFileID() == page.ValueLogFileID(id) {
+			// Record pointers start just after the four-byte outer checksum.
+			live[int64(ptr.Offset)-4] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) == 0 {
+		t.Fatalf("no reachable leaves in %s", target.relPath)
+	}
+	return live
+}
+
 func runTruncScenarioMatrix(t *testing.T, sc truncScenario, stress bool) {
 	t.Helper()
 	registerEncryptionGoLeakCheck(t)
@@ -1341,6 +1403,9 @@ func runTruncScenarioMatrix(t *testing.T, sc truncScenario, stress bool) {
 	hasInnerIntegrity := sc.encrypted
 	var vlogPlans []truncMutationPlan
 	for i := 0; i < vlogLimit; i++ {
+		if strings.Contains(filepath.ToSlash(vlogTargets[i].relPath), "leaf_vlog/") {
+			vlogTargets[i].liveLeaves = liveTruncLeafRecords(t, sc, fx, vlogTargets[i])
+		}
 		vlogPlans = append(vlogPlans, buildMutationsForTarget(t, fx.closedDir, vlogTargets[i], wantCompressed, sc.encrypted, hasInnerIntegrity)...)
 	}
 	_, vlogFailed := runPlans("vlog", fx.closedModel, vlogPlans, fx.metaSlotOracle)

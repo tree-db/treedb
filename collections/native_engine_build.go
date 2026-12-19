@@ -61,7 +61,7 @@ type nativeEngineBuild struct {
 	catalogBuilt         nativeBuiltDomain
 	workerDeltas         []*batch.Batch
 	workerDeltaEntries   int
-	workerDeltasCharge   uint64
+	workerDeltasCharge   uint64 // Only scratch in excess of the typed workspace.
 	singleHandoffPromise uint64
 	allocation           nativeBuildAllocation
 	collections          int
@@ -188,10 +188,11 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		return nil, memtable.ErrCOWCapacity
 	}
 	bytes, floor = bytes+keys, floor+keys
-	typedBytes, typedFloor, typedCollections, _, err := nativeTypedBuildCapacityForCompaction(captured, basis, target)
+	typed, err := nativeTypedBuildInventoryForCompaction(captured, basis, target)
 	if err != nil {
 		return nil, err
 	}
+	typedBytes, typedFloor, typedCollections := typed.charge, typed.floor, typed.collections
 	if typedBytes > ^uint64(0)-bytes {
 		return nil, memtable.ErrCOWCapacity
 	}
@@ -239,7 +240,13 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 	for {
 		workerDeltasCharge = 0
 		if perWorkerEntries > nativeBuildBatchEntries {
-			if c, ok := nativeWorkerDeltasCharge(workerCount, perWorkerEntries); ok && c <= ^uint64(0)-bytes && c <= ^uint64(0)-floor {
+			// Typed preparation finishes before we allocate worker batches.
+			// They are closed after the domain workers join and before the
+			// typed codec starts. Only the larger peak must coexist with
+			// retained outputs and concurrent leaf writer growth.
+			c, ok := nativeWorkerDeltasCharge(workerCount, perWorkerEntries)
+			c -= min(c, typed.workspace)
+			if ok && c <= ^uint64(0)-bytes && c <= ^uint64(0)-floor {
 				workerDeltasCharge = c
 			} else {
 				perWorkerEntries = 0
@@ -272,22 +279,12 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			return nil, backenddb.NativeSemanticBuildRetryableRefusal{Cause: err}
 		}
 	}
-	var workerDeltas []*batch.Batch
-	if perWorkerEntries > nativeBuildBatchEntries {
-		workerDeltas = make([]*batch.Batch, workerCount)
-		for i := range workerDeltas {
-			workerDeltas[i] = batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), perWorkerEntries)
-		}
-	}
 	refund := new(cowbtree.OwnedMapRefund)
 	refund.Init(lease)
 	b := &nativeEngineBuild{
 		domains:              make([]*nativeDomainBuild, 0, domains),
 		built:                make([]nativeBuiltDomain, 0, domains),
 		collections:          collections,
-		workerDeltas:         workerDeltas,
-		workerDeltaEntries:   perWorkerEntries,
-		workerDeltasCharge:   workerDeltasCharge,
 		singleHandoffPromise: promise / 2,
 		allocation:           nativeBuildAllocation{NativeSemanticAllocator: captured.maintenance, parent: lease, floor: floor},
 		refund:               refund,
@@ -388,6 +385,14 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		err = b.prepareTypedForCompaction(captured, typedCollections, basis, capture, group, operation)
 		if err != nil {
 			return b, err
+		}
+	}
+	if b.failure == nil && perWorkerEntries > nativeBuildBatchEntries {
+		b.workerDeltas = make([]*batch.Batch, workerCount)
+		b.workerDeltaEntries = perWorkerEntries
+		b.workerDeltasCharge = workerDeltasCharge
+		for i := range b.workerDeltas {
+			b.workerDeltas[i] = batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), perWorkerEntries)
 		}
 	}
 	return b, b.failure

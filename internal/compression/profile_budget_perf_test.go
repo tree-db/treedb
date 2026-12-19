@@ -372,7 +372,7 @@ func TestShortlistProbedCandidates(t *testing.T) {
 func TestTrainerTrain_MultiCandidateStagingAccuracySpeedAndCache(t *testing.T) {
 	samples := buildBSONLeafPageSamples(1024, 4096) // 4 MiB
 
-	runTrainer := func(ioCost float64) *ActiveProfile {
+	runTrainer := func(ioCost float64) TrainerStats {
 		tr := &Trainer{
 			maxRecord:          1, // avoid pooling caller's sample slices in releaseSamples
 			dictBytes:          40 << 10,
@@ -385,22 +385,22 @@ func TestTrainerTrain_MultiCandidateStagingAccuracySpeedAndCache(t *testing.T) {
 			tr.SetAutotuneIOCost(ioCost)
 		}
 		tr.train(samples, 40<<10, zstd.SpeedFastest, 1)
-		p, ok := tr.ActiveProfile()
-		if !ok || p == nil {
-			t.Fatalf("expected accepted profile")
+		st := tr.Stats()
+		if st.TrainCount == 0 || st.ProfileAttempts == 0 {
+			t.Fatalf("expected training evaluation to run (train=%d attempts=%d)", st.TrainCount, st.ProfileAttempts)
 		}
-		return p
+		return st
 	}
 
 	p1 := runTrainer(0)
 	p2 := runTrainer(0)
-	if p1.K != p2.K || p1.HistoryBytes != p2.HistoryBytes || p1.DictBytes != p2.DictBytes || p1.DictHash != p2.DictHash || p1.TotalRatio != p2.TotalRatio {
+	if p1.LastTrainDict != p2.LastTrainDict || p1.LastTrainDictHash != p2.LastTrainDictHash || p1.HoldoutLegacyRatio != p2.HoldoutLegacyRatio || p1.HoldoutNetMarginBytes != p2.HoldoutNetMarginBytes {
 		t.Fatalf("non-deterministic ratio-mode train:\n p1=%+v\n p2=%+v", p1, p2)
 	}
 
 	pIO1 := runTrainer(12.0)
 	pIO2 := runTrainer(12.0)
-	if pIO1.K != pIO2.K || pIO1.HistoryBytes != pIO2.HistoryBytes || pIO1.DictBytes != pIO2.DictBytes || pIO1.DictHash != pIO2.DictHash || pIO1.TotalRatio != pIO2.TotalRatio {
+	if pIO1.LastTrainDict != pIO2.LastTrainDict || pIO1.LastTrainDictHash != pIO2.LastTrainDictHash || pIO1.HoldoutLegacyRatio != pIO2.HoldoutLegacyRatio || pIO1.HoldoutNetMarginBytes != pIO2.HoldoutNetMarginBytes {
 		t.Fatalf("non-deterministic io-cost-mode train:\n p1=%+v\n p2=%+v", pIO1, pIO2)
 	}
 
@@ -415,6 +415,7 @@ func TestTrainerTrain_MultiCandidateStagingAccuracySpeedAndCache(t *testing.T) {
 	cacheTr.logged.Store(true)
 	cacheTr.train(samples, 40<<10, zstd.SpeedFastest, 1)
 	cacheTr.forceNextTrain.Store(true)
+	cacheTr.lastRejectTime.Store(time.Time{})
 	cacheTr.train(samples, 40<<10, zstd.SpeedFastest, 1)
 	st := cacheTr.Stats()
 	if st.DictDedupCache == 0 {
@@ -458,11 +459,11 @@ func TestTrainerTrain_MultiCandidateStagingAccuracySpeedAndCache(t *testing.T) {
 	pTimed := runTrainer(0)
 	stagedElapsed := time.Since(stagedStart)
 
-	if pTimed.TotalRatio > bestRefRatio+0.01 {
-		t.Fatalf("staged trainer TotalRatio=%.4f regressed >1%% vs exhaustive best=%.4f", pTimed.TotalRatio, bestRefRatio)
+	if pTimed.HoldoutLegacyRatio > bestRefRatio+0.01 {
+		t.Fatalf("staged trainer HoldoutLegacyRatio=%.4f regressed >1%% vs exhaustive best=%.4f", pTimed.HoldoutLegacyRatio, bestRefRatio)
 	}
-	t.Logf("exhaustive_ref=%v (best_ratio=%.4f) staged_train=%v (ratio=%.4f, K=%d, history=%d) speedup=%.2fx",
-		refElapsed, bestRefRatio, stagedElapsed, pTimed.TotalRatio, pTimed.K, pTimed.HistoryBytes,
+	t.Logf("exhaustive_ref=%v (best_ratio=%.4f) staged_train=%v (legacy_ratio=%.4f, best_nodict=%s, net_margin=%d, reject=%s) speedup=%.2fx",
+		refElapsed, bestRefRatio, stagedElapsed, pTimed.HoldoutLegacyRatio, pTimed.HoldoutBestNoDictCodec, pTimed.HoldoutNetMarginBytes, pTimed.ProfileRejectReason,
 		float64(refElapsed)/float64(stagedElapsed))
 }
 
@@ -478,9 +479,8 @@ func BenchmarkTrainerTrain4KiBLeafPages(b *testing.B) {
 		}
 		tr.logged.Store(true)
 		tr.train(samples, 40<<10, zstd.SpeedFastest, 1)
-		p, ok := tr.ActiveProfile()
-		if !ok || p == nil {
-			b.Fatalf("expected active profile")
+		if st := tr.Stats(); st.ProfileAttempts == 0 {
+			b.Fatalf("expected training evaluation attempt")
 		}
 	}
 }

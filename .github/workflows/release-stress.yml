@@ -1,0 +1,133 @@
+name: Release Stress Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Release evidence request JSON. Leave blank for standalone validation.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  GOTOOLCHAIN: local
+  GOWORK: "off"
+
+jobs:
+  race:
+    name: race-${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run full race shard
+        timeout-minutes: 145
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 .github/release/c/qualification.py race-shard --shard "$SHARD" --out "$RUNNER_TEMP/race-shard"
+      - name: Upload race shard evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: release-race-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/race-shard/
+          if-no-files-found: error
+
+  release-race:
+    name: release-race
+    needs: race
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-race-shard-*
+          path: ${{ runner.temp }}/race-shards
+      - name: Verify full race coverage
+        run: |
+          python3 .github/release/c/qualification.py release-race \
+            --shards-dir "$RUNNER_TEMP/race-shards" --out "$RUNNER_TEMP/outcome"
+      - name: Bind evidence to release request
+        if: inputs.request != ''
+        env:
+          QUALIFICATION_REQUEST: ${{ inputs.request }}
+        run: |
+          printf '%s\n' "$QUALIFICATION_REQUEST" > "$RUNNER_TEMP/request.json"
+          python3 .github/release/a/contract.py receipt --request "$RUNNER_TEMP/request.json" --slot release-race \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')" --artifact "$RUNNER_TEMP/outcome/evidence.json" \
+            --out "$RUNNER_TEMP/outcome/receipt.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: release-race
+          path: ${{ runner.temp }}/outcome/
+          if-no-files-found: error
+
+  suites:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [release-storage-stress, release-mvcc]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check evidence parser
+        run: python3 -m unittest discover -s .github/release/c -p 'test_*.py'
+      - name: Run required qualification suite
+        timeout-minutes: 43
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: python3 .github/release/c/qualification.py "$SUITE" --out "$RUNNER_TEMP/diagnostics"
+      - name: Upload qualification diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: ${{ matrix.suite }}-diagnostics
+          path: ${{ runner.temp }}/diagnostics/
+          if-no-files-found: warn
+      - name: Prepare evidence artifact
+        env:
+          QUALIFICATION_REQUEST: ${{ inputs.request }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome"
+          cp "$RUNNER_TEMP/diagnostics/evidence.json" "$RUNNER_TEMP/outcome/"
+          if [[ -n "$QUALIFICATION_REQUEST" ]]; then
+            printf '%s\n' "$QUALIFICATION_REQUEST" > "$RUNNER_TEMP/request.json"
+            python3 .github/release/a/contract.py receipt --request "$RUNNER_TEMP/request.json" --slot "$SUITE" \
+              --tree-sha "$(git rev-parse 'HEAD^{tree}')" --artifact "$RUNNER_TEMP/outcome/evidence.json" \
+              --out "$RUNNER_TEMP/outcome/receipt.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: ${{ matrix.suite }}
+          path: ${{ runner.temp }}/outcome/
+          if-no-files-found: error

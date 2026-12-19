@@ -30,9 +30,17 @@ func (db *DB) canRelocateOrdinaryLeaves(opts CompactStorageOptions) bool {
 // the exact count before any log append.
 const ordinaryLeafRelocationMaxLeaves = leafGenerationPackMaxFencedRebaseLeaves
 
-func ordinaryLeafRelocationPlan(plan LeafGenerationPlan) LeafGenerationPlan {
+// A descriptor update can rewrite its SYSTEM leaf and split it. Reserve
+// both pages before selecting sources for the exact pinned catalog.
+func ordinaryLeafRelocationCopyLimit(outerSystemLeaves bool, descriptors int) int {
+	if !outerSystemLeaves {
+		return ordinaryLeafRelocationMaxLeaves
+	}
+	return ordinaryLeafRelocationMaxLeaves - 2*min(descriptors, ordinaryLeafRelocationMaxLeaves/2)
+}
+
+func ordinaryLeafRelocationPlan(plan LeafGenerationPlan, pagesRemaining int) LeafGenerationPlan {
 	ids := make([]uint64, 0, len(plan.Candidates))
-	pagesRemaining := ordinaryLeafRelocationMaxLeaves
 	for _, candidate := range plan.Candidates {
 		if candidate.LivePages <= 0 || candidate.LivePages > pagesRemaining || candidate.BytesDead <= 0 {
 			continue
@@ -96,61 +104,69 @@ func (a *ordinaryLeafRelocationAppender) AppendLeafPages(leaves [][]byte) (_ []p
 	return ptrs, nil
 }
 
-func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, selected LeafGenerationPackSelection, limits LeafGenerationMaintenanceLimits, lockMaintenance bool) (stats LeafGenerationPackStats, retErr error) {
+func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, plan LeafGenerationPlan, selectOpts LeafGenerationPackSelectOptions, limits LeafGenerationMaintenanceLimits, lockMaintenance bool) (run LeafGenerationPackRunOnceStats, retErr error) {
+	run.Plan = plan
+	var stats LeafGenerationPackStats
 	if lockMaintenance {
 		if err := db.lockMaintenanceContext(ctx); err != nil {
-			return stats, err
+			return run, err
 		}
 		defer db.maintenanceMu.Unlock()
 	}
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
-		return stats, err
+		return run, err
 	}
 	if err := db.admitLeafGenerationMaintenance(ctx, limits); err != nil {
-		return stats, err
+		return run, err
 	}
 	db.teardownMu.RLock()
 	defer db.teardownMu.RUnlock()
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.state == nil || snap.idx == nil {
 		closeRewriteSnapshot(&retErr, snap)
-		return stats, errors.Join(ErrClosed, retErr)
+		return run, errors.Join(ErrClosed, retErr)
 	}
 	defer closeRewriteSnapshot(&retErr, snap)
 	if snap.idx.primary != nil {
-		return stats, rootpublication.ErrNamespacePersistenceUnsupported
+		return run, rootpublication.ErrNamespacePersistenceUnsupported
 	}
 	if err := limits.admitSnapshot(ctx, snap); err != nil {
-		return stats, err
+		return run, err
 	}
 	view := snap.state.LeafGenerations
 	if view == nil {
-		return stats, errLeafGenerationPackPublishConflict
+		return run, errLeafGenerationPackPublishConflict
 	}
+	idx := snap.idx
+	descriptors, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, idx.pager, &snap.reader, snap.state.SystemRootPageID)
+	if err != nil {
+		return run, err
+	}
+	copyLimit := ordinaryLeafRelocationCopyLimit(db.systemRootUsesOuterLeaves(), len(descriptors))
+	selectOpts.allowZeroDeadConsolidation = false
+	selectOpts.allowCodecUpgradeRepack = false
+	selected, err := SelectLeafGenerationPackCandidatesWithContext(ctx, ordinaryLeafRelocationPlan(plan, copyLimit), selectOpts)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return run, err
+		}
+		run.SkipReason = "selection:" + err.Error()
+		return run, nil
+	}
+	run.Selection = selected
 	sources := make(map[uint32]struct{})
 	for _, candidate := range selected.Generations {
 		gen, ok := view.Generations[candidate.GenerationID]
 		if !ok || gen.State != leafGenerationStateSealed || !equalLeafGenerationPackFileIDs(gen.FileIDs, candidate.FileIDs) {
-			return stats, errLeafGenerationPackPublishConflict
+			return run, errLeafGenerationPackPublishConflict
 		}
 		for _, rawID := range gen.FileIDs {
 			sources[page.ValueLogFileID(rawID)] = struct{}{}
 			stats.SourceFileIDs = append(stats.SourceFileIDs, rawID)
 		}
 	}
-	idx := snap.idx
 	basis := captureLeafGenerationPackCopyBasis(snap, sources, 0, false)
-	descriptors, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, idx.pager, &snap.reader, basis.systemRootPageID)
-	if err != nil {
-		return stats, err
-	}
 	rootIDs := []uint64{basis.rootPageID, basis.systemRootPageID}
-	copyLimit := ordinaryLeafRelocationMaxLeaves
-	if db.systemRootUsesOuterLeaves() {
-		// Reserve room for the SYSTEM zipper to rewrite the descriptor
-		// leaves, including a split at each changed descriptor key.
-		copyLimit -= 2 * min(len(descriptors), copyLimit/2)
-	}
 	for _, descriptor := range descriptors {
 		rootIDs = append(rootIDs, descriptor.rootID)
 	}
@@ -163,14 +179,15 @@ func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, selected Leaf
 	var pointers []page.LeafLogPtr
 	for _, root := range rootIDs {
 		if err := rewrite.collectLeafRefsToRewrite(root, &pointers, seen, visited); err != nil {
-			return stats, err
+			return run, err
 		}
 		if len(pointers) > copyLimit {
-			return stats, errLeafGenerationPackPublishConflict
+			return run, errLeafGenerationPackPublishConflict
 		}
 	}
 	if len(pointers) == 0 {
-		return stats, nil
+		run.SkipReason = "no selected leaves reachable from the current roots"
+		return run, nil
 	}
 	post, err := db.publishOrdinaryLeafRelocation(ctx, snap, basis, rewrite, descriptors, rootIDs, pointers)
 	if err == nil {
@@ -180,7 +197,7 @@ func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, selected Leaf
 		db.clearLeafGenerationReachabilityCaches()
 	}
 	if err != nil {
-		return stats, err
+		return run, err
 	}
 	stats.GenerationsRequested = len(selected.GenerationIDs)
 	stats.GenerationsMatched = len(selected.GenerationIDs)
@@ -197,7 +214,9 @@ func (db *DB) relocateOrdinaryLeafGenerations(ctx context.Context, selected Leaf
 	stats.BytesCopied = int64(len(pointers)) * page.PageSize
 	stats.InternalPagesVisited = rewrite.internalVisited
 	stats.CopyAttempts = 1
-	return stats, nil
+	run.Ran = true
+	run.Pack = stats
+	return run, nil
 }
 
 func (db *DB) publishOrdinaryLeafRelocation(ctx context.Context, snap *Snapshot, basis leafGenerationPackCopyBasis, rewrite *leafRefRewriteCtx, descriptors []vacuumCollectionRootDescriptor, rootIDs []uint64, pointers []page.LeafLogPtr) (post finalizeCommitPost, retErr error) {

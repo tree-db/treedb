@@ -2488,9 +2488,11 @@ func (db *DB) compactStorageLeafGenerationPackOrRelocate(ctx context.Context, op
 	}
 	selectOpts := leafGenerationPackFromPlanSelectOptions(opts)
 	if relocate {
-		plan = ordinaryLeafRelocationPlan(plan)
-		selectOpts.allowZeroDeadConsolidation = false
-		selectOpts.allowCodecUpgradeRepack = false
+		run, err := db.relocateOrdinaryLeafGenerations(ctx, plan, selectOpts, opts.MaintenanceLimits, lockMaintenance)
+		if run.Ran || err != nil {
+			carry.invalidate()
+		}
+		return run, err
 	}
 	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, selectOpts)
 	if err != nil {
@@ -2501,19 +2503,6 @@ func (db *DB) compactStorageLeafGenerationPackOrRelocate(ctx context.Context, op
 		return stats, nil
 	}
 	stats.Selection = selection
-	if relocate {
-		packStats, err := db.relocateOrdinaryLeafGenerations(ctx, selection, opts.MaintenanceLimits, lockMaintenance)
-		carry.invalidate()
-		if err != nil {
-			return stats, err
-		}
-		stats.Ran = packStats.LeafPagesCopied > 0
-		stats.Pack = packStats
-		if !stats.Ran {
-			stats.SkipReason = "no selected leaves reachable from the current roots"
-		}
-		return stats, nil
-	}
 	var carryResult leafGenerationPackCarryResult
 	packOpts := leafGenerationPackFromPlanPackOptions(opts, selection.GenerationIDs)
 	packOpts.privateCOWOwner = owner

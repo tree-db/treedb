@@ -39,7 +39,7 @@ func ordinaryRelocationTestOptions(dir string) Options {
 	}
 }
 
-func prepareOrdinaryRelocationTest(t *testing.T, dir string) (*DB, LeafGenerationPackSelection, string) {
+func prepareOrdinaryRelocationTest(t *testing.T, dir string) (*DB, LeafGenerationPlan, string) {
 	t.Helper()
 	db, err := Open(ordinaryRelocationTestOptions(dir))
 	if err != nil {
@@ -85,15 +85,11 @@ func prepareOrdinaryRelocationTest(t *testing.T, dir string) (*DB, LeafGeneratio
 		t.Fatal(err)
 	}
 	gen := findLeafGenerationByFileID(t, loadLeafGenerationManifestOrFatal(t, dir), page.ValueLogSegmentID(fileID))
-	plan = shrinkLeafGenerationPackSelectedPlan(ordinaryLeafRelocationPlan(plan), []uint64{gen.GenerationID})
-	selection, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{Force: true})
-	if err != nil {
-		t.Fatal(err)
+	plan = shrinkLeafGenerationPackSelectedPlan(plan, []uint64{gen.GenerationID})
+	if len(plan.Candidates) != 1 || plan.ExpectedReclaimBytes <= 0 || plan.Candidates[0].LivePages <= 0 {
+		t.Fatalf("expected one mixed source: %+v", plan)
 	}
-	if len(selection.GenerationIDs) != 1 || selection.BytesLive <= 0 || selection.BytesDead <= 0 {
-		t.Fatalf("expected one mixed source: %+v", selection)
-	}
-	return db, selection, source
+	return db, plan, source
 }
 
 func verifyOrdinaryRelocationTestValues(t *testing.T, db *DB) {
@@ -111,18 +107,37 @@ func verifyOrdinaryRelocationTestValues(t *testing.T, db *DB) {
 	}
 }
 
+func TestOrdinaryLeafRelocationReservesSystemLeavesBeforeSelection(t *testing.T) {
+	limit := ordinaryLeafRelocationCopyLimit(true, 2)
+	if want := ordinaryLeafRelocationMaxLeaves - 4; limit != want {
+		t.Fatalf("copy limit %d, want %d", limit, want)
+	}
+	plan := LeafGenerationPlan{Admission: leafGenerationPlanAdmissionEligible}
+	for _, candidate := range []LeafGenerationPlanGeneration{
+		{GenerationID: 1, LivePages: limit + 1, BytesTotal: 80, BytesLive: 40, BytesDead: 40, BytesToCopy: 40},
+		{GenerationID: 2, LivePages: limit, BytesTotal: 80, BytesLive: 40, BytesDead: 40, BytesToCopy: 40},
+	} {
+		plan.Candidates = append(plan.Candidates, candidate)
+	}
+	bounded := ordinaryLeafRelocationPlan(plan, limit)
+	selected, err := SelectLeafGenerationPackCandidates(bounded, LeafGenerationPackSelectOptions{Force: true})
+	if err != nil || len(selected.GenerationIDs) != 1 || selected.GenerationIDs[0] != 2 || selected.LivePages != limit {
+		t.Fatalf("selected %+v, error %v", selected, err)
+	}
+}
+
 func TestOrdinaryLeafRelocationKeepsPinnedSource(t *testing.T) {
 	ctx := context.Background()
-	db, selection, source := prepareOrdinaryRelocationTest(t, t.TempDir())
+	db, plan, source := prepareOrdinaryRelocationTest(t, t.TempDir())
 	old := db.AcquireSnapshot()
 	t.Cleanup(func() {
 		if old != nil {
 			closeNoErr(t, old)
 		}
 	})
-	stats, err := db.relocateOrdinaryLeafGenerations(ctx, selection, LeafGenerationMaintenanceLimits{}, true)
-	if err != nil || stats.LeafPagesCopied != selection.LivePages {
-		t.Fatalf("relocation copied %d of %d leaves: %v", stats.LeafPagesCopied, selection.LivePages, err)
+	stats, err := db.relocateOrdinaryLeafGenerations(ctx, plan, LeafGenerationPackSelectOptions{Force: true}, LeafGenerationMaintenanceLimits{}, true)
+	if err != nil || !stats.Ran || stats.Pack.LeafPagesCopied != plan.Candidates[0].LivePages {
+		t.Fatalf("relocation copied %d of %d leaves: %v", stats.Pack.LeafPagesCopied, plan.Candidates[0].LivePages, err)
 	}
 	verifyOrdinaryRelocationTestValues(t, db)
 
@@ -159,7 +174,7 @@ func TestOrdinaryLeafRelocationCrashCuts(t *testing.T) {
 		CommitSeq uint64
 	}
 	if dir := os.Getenv(dirEnv); dir != "" {
-		db, selection, source := prepareOrdinaryRelocationTest(t, dir)
+		db, plan, source := prepareOrdinaryRelocationTest(t, dir)
 		record, err := json.Marshal(fixture{Source: source, CommitSeq: db.State().CommitSeq})
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +190,7 @@ func TestOrdinaryLeafRelocationCrashCuts(t *testing.T) {
 			return nil
 		})
 		defer restore()
-		_, err = db.relocateOrdinaryLeafGenerations(context.Background(), selection, LeafGenerationMaintenanceLimits{}, true)
+		_, err = db.relocateOrdinaryLeafGenerations(context.Background(), plan, LeafGenerationPackSelectOptions{Force: true}, LeafGenerationMaintenanceLimits{}, true)
 		t.Fatalf("relocation returned without reaching %s: %v", cut, err)
 	}
 

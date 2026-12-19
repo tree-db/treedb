@@ -436,7 +436,7 @@ type compactStorageFencedValueLogRefEvent struct {
 // database. It is safe for read-only opens.
 func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	opts.DryRun = true
-	return db.compactStorage(ctx, opts)
+	return db.compactStorageWithOwner(ctx, opts, nil, true)
 }
 
 // CompactStorage runs the recommended full storage compaction sequence:
@@ -445,7 +445,7 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 // final audit.
 func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	opts.DryRun = false
-	stats, err := db.compactStorageWithOwner(ctx, opts, nil)
+	stats, err := db.compactStorageWithOwner(ctx, opts, nil, false)
 	if err != nil {
 		return stats, err
 	}
@@ -518,21 +518,7 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 	}
 	if stats != nil {
 		if leafGCReclaimed {
-			final, err := db.CompactStoragePlan(ctx, opts)
-			if err != nil {
-				return err
-			}
-			addCompactStorageAuditStats(&stats.Audit, final.Audit)
-			stats.After = final.After
-			stats.RemainingDebt = final.RemainingDebt
-			if stats.ValueLogGC.SegmentsPending > stats.RemainingDebt.ValueLogGCSegments {
-				stats.RemainingDebt.ValueLogGCSegments = stats.ValueLogGC.SegmentsPending
-			}
-			if stats.ValueLogGC.BytesPending > stats.RemainingDebt.ValueLogGCBytes {
-				stats.RemainingDebt.ValueLogGCBytes = stats.ValueLogGC.BytesPending
-			}
-			stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, stats.RemainingDebt)
-			return nil
+			return db.RefreshCompactStorageReport(ctx, opts, stats)
 		}
 		after, err := db.compactStorageUsage()
 		if err != nil {
@@ -540,6 +526,35 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 		}
 		stats.After = after
 	}
+	return nil
+}
+
+// RefreshCompactStorageReport audits the state after post-compaction cleanup.
+// Applied phase outcomes and work counters still describe the original run.
+func (db *DB) RefreshCompactStorageReport(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
+	// Applied reports need a full debt audit. Preserve the caller's snapshot
+	// staleness policy without opting into the metadata-only planning shortcut.
+	opts.DryRun = true
+	final, err := db.compactStorageWithOwner(ctx, opts, nil, false)
+	if err != nil {
+		return err
+	}
+	addCompactStorageAuditStats(&stats.Audit, final.Audit)
+	stats.After = final.After
+	stats.ValueLogRewritePlan = final.ValueLogRewritePlan
+	stats.LeafGenerationPlan = final.LeafGenerationPlan
+	stats.RemainingDebt = final.RemainingDebt
+	// Pending zombies are outside the live set used by the fresh plan.
+	// GC samples pending files before its post-GC cleanup runs.
+	if stats.ValueLogGC.SegmentsPending > 0 && db.valueLogManager != nil {
+		if segments, _, _, _, _, _ := db.valueLogManager.ZombieStats(); segments == 0 {
+			stats.ValueLogGC.SegmentsPending = 0
+			stats.ValueLogGC.BytesPending = 0
+		}
+	}
+	stats.RemainingDebt.ValueLogGCSegments = max(stats.RemainingDebt.ValueLogGCSegments, stats.ValueLogGC.SegmentsPending)
+	stats.RemainingDebt.ValueLogGCBytes = max(stats.RemainingDebt.ValueLogGCBytes, stats.ValueLogGC.BytesPending)
+	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(normalizeCompactStorageOptions(opts), stats.RemainingDebt)
 	return nil
 }
 
@@ -696,7 +711,7 @@ func (db *DB) CompactStorageForPrivateCOW(owner *transactionowner.Owner, ctx con
 	}
 	defer db.endSemanticBackendOperation(tracked)
 	opts.DryRun = false
-	return db.compactStorageWithOwner(ctx, opts, owner)
+	return db.compactStorageWithOwner(ctx, opts, owner, false)
 }
 
 // LeafGenerationSealedDebt reports the current count and best-effort byte
@@ -785,21 +800,10 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	}); err != nil {
 		return err
 	}
-	final, err := db.CompactStoragePlan(ctx, opts)
-	if err != nil {
-		return err
-	}
-	addCompactStorageAuditStats(&stats.Audit, final.Audit)
-	stats.After, stats.RemainingDebt = final.After, final.RemainingDebt
-	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = final.FullyCompacted, final.PolicyFullyCompacted, final.ByteMinimized
-	return nil
+	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
-func (db *DB) compactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
-	return db.compactStorageWithOwner(ctx, opts, nil)
-}
-
-func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner) (stats CompactStorageStats, err error) {
+func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {
 	if db == nil {
 		return stats, fmt.Errorf("missing db")
 	}
@@ -859,7 +863,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	stats.Before = before
 
-	if opts.DryRun {
+	if allowMetadataFastPlan {
 		if fastStats, used, err := db.tryCompactStorageMetadataFastPlan(ctx, opts, before, owner); err != nil {
 			return stats, err
 		} else if used {

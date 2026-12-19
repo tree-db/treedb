@@ -211,7 +211,7 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 
 	_, newStatErr := os.Stat(newPath)
 	newCreated := os.IsNotExist(newStatErr)
-	replacementChunkSize := vacuumReplacementChunkSize(opts.ChunkSize, d.idx.Load())
+	replacementChunkSize := vacuumReplacementChunkSize(d.chunkSize, d.idx.Load())
 	if err := replacement.openOfflineReplacementPagerV1(opts.Dir, replacementChunkSize); err != nil {
 		return err
 	}

@@ -399,6 +399,14 @@ func resolveColumnarCompetitionObjective(intent Intent) CompetitionObjective {
 	}
 }
 
+// ColumnarEffectiveIntentLabel returns the canonical objective-based
+// EffectiveIntent counter label for StreamColumn under intent (matching
+// CompeteColumnarCandidates / CompeteCandidates).
+func ColumnarEffectiveIntentLabel(intent Intent) string {
+	effObj := resolveCompetitionObjective(intent, resolveColumnarCompetitionObjective(intent))
+	return effectiveIntentLabel(StreamColumn, effObj)
+}
+
 // CompeteColumnarCandidates evaluates legal StreamColumn candidates using the
 // shared #658 CompeteCandidates engine with zero heap allocations.
 //

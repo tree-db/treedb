@@ -369,23 +369,6 @@ func resolveAutoCodecIntent(opts AutoCodecOptions) (compresspolicy.Intent, error
 	}
 }
 
-func columnarEffectiveIntentLabel(dataClass compresspolicy.ColumnarDataClass) string {
-	switch dataClass {
-	case compresspolicy.ColumnarClassInteger:
-		return "column:integer"
-	case compresspolicy.ColumnarClassString:
-		return "column:string"
-	case compresspolicy.ColumnarClassLargeDictionary:
-		return "column:large_dictionary"
-	case compresspolicy.ColumnarClassVector:
-		return "column:vector"
-	case compresspolicy.ColumnarClassNoisy:
-		return "column:noisy"
-	default:
-		return "column:regular"
-	}
-}
-
 func autoCodecResultToDecision(intent compresspolicy.Intent, dataClass compresspolicy.ColumnarDataClass, eligible int, actual Compression, fallback string) AutoCodecDecision {
 	codecName := "raw"
 	switch actual {
@@ -405,7 +388,7 @@ func autoCodecResultToDecision(intent compresspolicy.Intent, dataClass compressp
 		FallbackReason:  fallback,
 		Counters: compresspolicy.BoundedDecisionCounters{
 			RequestedIntent: intent.Goal.String(),
-			EffectiveIntent: columnarEffectiveIntentLabel(dataClass),
+			EffectiveIntent: compresspolicy.ColumnarEffectiveIntentLabel(intent),
 			WinnerCodec:     codecName,
 			SkipReason:      skip,
 		},
@@ -453,7 +436,12 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 
 	lim := compresspolicy.CompetitionLimits{
 		MinCompressibilitySave: spec.MinSavingsRatio,
-		MaxReadAmpFactor:       compresspolicy.DefaultMaxColdReadAmpFactor,
+	}
+	if opts.ZSTDExtraSavingsRatio > 0 {
+		// An explicit caller ZSTDExtraSavingsRatio opts into controlling the
+		// MinLZ-vs-ZSTD margin directly, including on large logical string
+		// dictionaries where default balanced/hot limits enforce 4.0 read-amp.
+		lim.MaxReadAmpFactor = compresspolicy.DefaultMaxColdReadAmpFactor
 	}
 
 	// Try MinLZ first when the block fits within minlz.MaxBlockSize.
@@ -501,7 +489,7 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 				if cErr != nil {
 					return CompressionNone, nil, AutoCodecDecision{}, cErr
 				}
-				if minlzMeetsMinSavings && columnarCandidateToCompression(res.Winner) == CompressionMinLZ {
+				if columnarCandidateToCompression(res.Winner) == CompressionMinLZ {
 					return CompressionMinLZ, minlzOut, summary, nil
 				}
 				if summary.FallbackReason == "" {
@@ -535,46 +523,53 @@ func encodeAutoBlockWithClassAndDecision(dst, raw []byte, opts AutoCodecOptions,
 			putZstdEncoderForLevel(spec.ZSTDLevel, zstdEnc)
 
 			zstdLen := len(zstdOut)
-			zstdMeetsMinSavings := autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio)
-			minlzRatio := float64(minlzLen) / float64(len(raw))
-			zstdRatio := float64(zstdLen) / float64(len(raw))
-			zstdBeatsMinLZ := zstdLen < minlzLen && !compresspolicy.ShouldPreferMinLZOverZSTD(spec.ZSTDMinExtraSave, minlzRatio, zstdRatio)
-
-			// Route final selection through the shared #658 CompeteColumnarCandidates
-			// engine using deterministic, zero-alloc observations.
+			zstdProbeFailed := false
+			if opts.ZSTDExtraSavingsRatio > 0 && minlzMeetsMinSavings {
+				minlzRatio := float64(minlzLen) / float64(len(raw))
+				zstdRatio := float64(zstdLen) / float64(len(raw))
+				zstdProbeFailed = zstdLen >= minlzLen || compresspolicy.ShouldPreferMinLZOverZSTD(spec.ZSTDMinExtraSave, minlzRatio, zstdRatio)
+			}
+			// Route final selection directly through the shared #658
+			// CompeteColumnarCandidates engine without legacy ProbeFailed
+			// suppression (only explicit caller ZSTDExtraSavingsRatio overrides
+			// constrain ZSTD) so the actual encoded output matches CompetitionResult.Winner.
 			cands := [3]compresspolicy.CandidateObservation{
 				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(len(raw)), EncodeNs: int64(len(raw)), SampleCount: 1},
 				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(minlzLen), EncodeNs: int64(minlzLen), SampleCount: 1},
-				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: spec.ZSTDLevel}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(zstdLen), EncodeNs: int64(zstdLen) * 2, SampleCount: 1, ProbeFailed: minlzMeetsMinSavings && !zstdBeatsMinLZ},
+				{ID: compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: spec.ZSTDLevel}, RawBytes: int64(len(raw)), StoredPayloadBytes: int64(zstdLen), EncodeNs: int64(zstdLen) * 2, SampleCount: 1, ProbeFailed: zstdProbeFailed},
 			}
-			_, summary, cErr := compresspolicy.CompeteColumnarCandidates(intent, len(raw), dataClass, 0, lim, cands[:])
+			res, summary, cErr := compresspolicy.CompeteColumnarCandidates(intent, len(raw), dataClass, 0, lim, cands[:])
 			if cErr != nil {
 				putAutoCodecScratch(scratch)
 				return CompressionNone, nil, AutoCodecDecision{}, cErr
 			}
-			if zstdMeetsMinSavings && (!minlzMeetsMinSavings || zstdBeatsMinLZ) {
+			winner := columnarCandidateToCompression(res.Winner)
+			if opts.ZSTDExtraSavingsRatio > 0 && autoCodecMeetsSavings(zstdLen, len(raw), spec.MinSavingsRatio) && (!minlzMeetsMinSavings || !zstdProbeFailed) {
+				winner = CompressionZSTD
+				summary.FallbackReason = ""
+				summary.Counters.SkipReason = "none"
+			}
+			switch winner {
+			case CompressionZSTD:
 				out := append(minlzBuf[:0], zstdOut...)
 				putAutoCodecScratch(scratch)
 				summary.ActualCodec = "zstd"
 				summary.Counters.WinnerCodec = "zstd"
 				return CompressionZSTD, out, summary, nil
-			}
-			putAutoCodecScratch(scratch)
-
-			if minlzMeetsMinSavings {
-				if !zstdBeatsMinLZ && summary.FallbackReason == "" {
-					summary.FallbackReason = "zstd_below_extra_save_margin"
-				}
+			case CompressionMinLZ:
+				putAutoCodecScratch(scratch)
 				summary.ActualCodec = "minlz"
 				summary.Counters.WinnerCodec = "minlz"
 				return CompressionMinLZ, minlzOut, summary, nil
+			default:
+				putAutoCodecScratch(scratch)
+				summary.ActualCodec = "raw"
+				summary.Counters.WinnerCodec = "raw"
+				if summary.FallbackReason == "" {
+					summary.FallbackReason = "below_min_savings"
+				}
+				return CompressionNone, append(minlzBuf[:0], raw...), summary, nil
 			}
-			summary.ActualCodec = "raw"
-			summary.Counters.WinnerCodec = "raw"
-			if summary.FallbackReason == "" {
-				summary.FallbackReason = "below_min_savings"
-			}
-			return CompressionNone, append(minlzBuf[:0], raw...), summary, nil
 		}
 	}
 

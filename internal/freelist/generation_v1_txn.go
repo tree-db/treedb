@@ -87,6 +87,56 @@ func (g *FreelistGenerationV1) RetiredCount() uint64 {
 	}
 	return g.root.retiredCount
 }
+
+// CanRefillAfterRecoveryAdvance is a scheduling observation over this
+// immutable generation. The allocator still needs the real post-publication
+// recovery and reader fences before it can promote or allocate any page.
+func (g *FreelistGenerationV1) CanRefillAfterRecoveryAdvance(current ReuseCapability, nextOldest, reserve uint64) bool {
+	if g == nil || g.root == nil || reserve <= g.root.freeCount {
+		return false
+	}
+	want := reserve - g.root.freeCount
+	if want > g.root.retiredCount {
+		return false
+	}
+	next := current
+	next.oldestRecoverableCommitSeq = nextOldest
+	lower, upper := capabilityThreshold(current), capabilityThreshold(next)
+	if upper <= lower {
+		return false
+	}
+	// The scheduling hint may miss fragmented debt on a large index. Bound
+	// the scan so a best-effort observation cannot delay hot mutations.
+	chunks := 8
+	return countRetirementsInWindow(g.root, lower, upper, want, &chunks) == want
+}
+
+func countRetirementsInWindow(n *stateNode, lower, upper, limit uint64, chunks *int) uint64 {
+	if n == nil || n.minRetiredSeq == 0 || n.minRetiredSeq >= upper || *chunks == 0 {
+		return 0
+	}
+	var found uint64
+	if n.chunk != nil {
+		(*chunks)--
+		for _, seq := range n.chunk.retired {
+			if seq != 0 && seq >= lower && seq < upper {
+				found++
+				if found == limit {
+					break
+				}
+			}
+		}
+		return found
+	}
+	for _, child := range n.child {
+		found += countRetirementsInWindow(child, lower, upper, limit-found, chunks)
+		if found == limit || *chunks == 0 {
+			break
+		}
+	}
+	return found
+}
+
 func (g *FreelistGenerationV1) GenerationRef() GenerationRefV1 {
 	if g == nil {
 		return GenerationRefV1{}

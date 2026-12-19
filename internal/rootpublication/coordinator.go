@@ -402,7 +402,7 @@ func (c *Coordinator) enqueueLocked(candidate *PreparedRootCandidate, supersede 
 	hard := c.hardAdmissionLocked()
 	if c.pendingBytes >= SoftPendingBytes {
 		c.requestPublishLocked(WakeSoftBytes)
-	} else if !c.publishNow && c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8) {
+	} else if !c.publishNow && c.softIndexPressureLocked() {
 		c.requestPublishLocked(WakeSoftIndexGrowth)
 	}
 	if hard {
@@ -562,6 +562,15 @@ func (c *Coordinator) hardAdmissionLocked() bool {
 		return true
 	}
 	return c.hasPendingPageGrowthLocked(c.maxPendingPageGrowth, c.durableLivePages/2)
+}
+
+func (c *Coordinator) softIndexPressureLocked() bool {
+	if c.softPendingPageGrowth == 0 || len(c.pending) == 0 {
+		return false
+	}
+	refillFrom := c.pending[len(c.pending)-1].candidate.refillFrom
+	return (refillFrom != 0 && refillFrom == c.durable.commitSeq) ||
+		c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8)
 }
 
 func (c *Coordinator) hasPendingPageGrowthLocked(floor, scaledLimit uint64) bool {
@@ -1277,7 +1286,7 @@ func (c *Coordinator) recomputePublishRequestLocked(resetWindow bool) {
 		c.requestPublishLocked(WakeSoftBytes)
 	case hasLiveDrain(c.drains):
 		c.requestPublishLocked(WakeDrain)
-	case c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8):
+	case c.softIndexPressureLocked():
 		c.requestPublishLocked(WakeSoftIndexGrowth)
 	case !c.publishing:
 		c.installTimerLocked()
@@ -1301,7 +1310,7 @@ func (c *Coordinator) recomputeRetryPublishRequestLocked(attempt PublishAttempt)
 		c.requestPublishLocked(WakeWaiter)
 	case len(remaining) != 0 && c.pendingBytes >= SoftPendingBytes:
 		c.requestPublishLocked(WakeSoftBytes)
-	case len(remaining) != 0 && c.hasPendingPageGrowthLocked(c.softPendingPageGrowth, c.durableLivePages/8):
+	case len(remaining) != 0 && c.softIndexPressureLocked():
 		c.requestPublishLocked(WakeSoftIndexGrowth)
 	case hasUncapturedDrain(c.drains, attempt.drains):
 		c.requestPublishLocked(WakeDrain)

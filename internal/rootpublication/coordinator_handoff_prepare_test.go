@@ -301,6 +301,53 @@ func TestWaiterPreservesPendingIndexGrowthCapturePriority(t *testing.T) {
 	}
 }
 
+func TestReuseReserveRequestsCaptureBeforeGrowth(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		refillFrom, softFloor uint64
+		wantCapture           bool
+	}{
+		{name: "scheduled refill", refillFrom: 10, softFloor: 16, wantCapture: true},
+		{name: "stale refill", refillFrom: 9, softFloor: 16},
+		{name: "soft policy disabled", refillFrom: 10},
+		{name: "normal overlap", softFloor: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			durable := NewFrontier(10, 1, 1, 1, 1)
+			c := &Coordinator{
+				ctx: t.Context(), changed: make(chan struct{}), wake: make(chan struct{}, 1),
+				clock: NewFakeClock(time.Unix(300, 0)), publisher: &testPreparingPublisher{},
+				softPendingPageGrowth: tc.softFloor, maxPendingPageGrowth: 48,
+				visible: durable, durable: durable, durableTotalPages: 300,
+			}
+			pending, err := NewPreparedRootCandidate(CandidateSpec{
+				Frontier: NewFrontier(11, 1, 1, 1, 1), TotalPages: 300, RefillFromDurableSequence: tc.refillFrom,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Enqueue(t.Context(), pending); err != nil {
+				t.Fatal(err)
+			}
+			if c.hardAdmissionLocked() || c.publishNow != tc.wantCapture {
+				t.Fatalf("hard admission=%t, publication requested=%t, want soft capture=%t", c.hardAdmissionLocked(), c.publishNow, tc.wantCapture)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			token, err := c.AcquireBuilder(ctx)
+			if token != nil {
+				token.Release()
+			}
+			if tc.wantCapture && (!errors.Is(err, context.DeadlineExceeded) || token != nil) {
+				t.Fatalf("AcquireBuilder = (%v, %v), want to await prefix capture", token, err)
+			}
+			if !tc.wantCapture && (err != nil || token == nil) {
+				t.Fatalf("AcquireBuilder = (%v, %v), want immediate admission", token, err)
+			}
+		})
+	}
+}
+
 func TestPublisherPrepareBlocksBuildersButStablePublishDoesNot(t *testing.T) {
 	prepareEntered := make(chan struct{})
 	prepareRelease := make(chan struct{})

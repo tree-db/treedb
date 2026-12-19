@@ -170,6 +170,7 @@ const (
 	ValueLogAutoBalanced                                   = kv.ValueLogAutoBalanced
 	ValueLogAutoSize                                       = kv.ValueLogAutoSize
 	ValueLogAutoThroughput                                 = kv.ValueLogAutoThroughput
+	ValueLogBlockAuto                                      = kv.ValueLogBlockAuto
 	ValueLogBlockLZ4                                       = kv.ValueLogBlockLZ4
 	ValueLogBlockMinLZ                                     = kv.ValueLogBlockMinLZ
 	ValueLogBlockSnappy                                    = kv.ValueLogBlockSnappy

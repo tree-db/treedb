@@ -11,7 +11,6 @@ import (
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/transactionowner"
-	"treedb.dev/internal/valuelog"
 )
 
 func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *testing.T) {
@@ -41,7 +40,7 @@ func TestCOWGroupedValueCursor_W10_DetachedCOWBudgetComplianceAndZeroLeak(t *tes
 		FlushThreshold:           1 << 30,
 		ValueLogPointerThreshold: 64,
 		ValueLogCompression:      uint8(vlogCompressionBlock),
-		ValueLogBlockCodec:       uint8(valuelog.BlockCodecMinLZ),
+		ValueLogBlockCodec:       uint8(backenddb.ValueLogBlockMinLZ),
 	})
 	if err != nil {
 		_ = backend.Close()

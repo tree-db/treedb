@@ -1464,39 +1464,60 @@ func (db *DB) validateDirectSystemOpReferencesLocked(baseSystemRoot uint64, ops 
 	return nil
 }
 
-// validateStagedSystemOpReferencesLocked verifies that any dict/current* or
-// template/fp/* activation queued in ops refers to a definition either created
-// in ops, already queued in stagedSystemOps, or currently present in
-// SystemRootPageID. Callers must hold db.systemMetaPublishMu.RLock().
+// validateStagedSystemOpReferencesLocked verifies that any dict/current*,
+// dict/hash/*, or template/fp/* activation queued in ops refers to a definition
+// either created in ops, already queued in stagedSystemOps (and not deleted),
+// or currently present in SystemRootPageID. Callers must hold
+// db.systemMetaPublishMu.RLock().
 func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
-	var definedDicts map[uint64]struct{}
-	var definedTpls map[uint64]struct{}
+	var dictState map[uint64]bool
+	var tplState map[uint64]bool
 	var refDicts []uint64
 	var refTpls []uint64
+	setState := func(m *map[uint64]bool, id uint64, defined bool) {
+		if *m == nil {
+			*m = make(map[uint64]bool, 4)
+		}
+		(*m)[id] = defined
+	}
+	applyDefOp := func(op SystemKVOp) {
+		switch {
+		case bytes.HasPrefix(op.Key, systemDictBytesPrefix):
+			if id, ok := parseSystemDictBytesKey(op.Key); ok {
+				setState(&dictState, id, !op.Delete)
+			}
+		case bytes.HasPrefix(op.Key, systemTemplateDefPrefix):
+			if id, ok := parseSystemTemplateDefKey(op.Key); ok {
+				setState(&tplState, id, !op.Delete)
+			}
+		}
+	}
+	db.stagedSystemOpsMu.Lock()
+	for _, inFlight := range db.stagedSystemOpsInFlight {
+		for _, batch := range inFlight.batches {
+			for _, op := range batch.ops {
+				applyDefOp(op)
+			}
+		}
+	}
+	for _, batch := range db.stagedSystemOps {
+		for _, op := range batch.ops {
+			applyDefOp(op)
+		}
+	}
+	db.stagedSystemOpsMu.Unlock()
+
 	for _, op := range ops {
+		applyDefOp(op)
 		if op.Delete {
 			continue
 		}
 		switch {
-		case bytes.HasPrefix(op.Key, systemDictBytesPrefix):
-			if id, ok := parseSystemDictBytesKey(op.Key); ok {
-				if definedDicts == nil {
-					definedDicts = make(map[uint64]struct{}, 2)
-				}
-				definedDicts[id] = struct{}{}
-			}
 		case bytes.Equal(op.Key, systemDictCurrentKey) || bytes.HasPrefix(op.Key, systemDictCurrentPrefix) || bytes.HasPrefix(op.Key, systemDictHashPrefix):
 			if !op.IsPointer && len(op.Value) == 8 {
 				if id := binary.BigEndian.Uint64(op.Value); id != 0 {
 					refDicts = append(refDicts, id)
 				}
-			}
-		case bytes.HasPrefix(op.Key, systemTemplateDefPrefix):
-			if id, ok := parseSystemTemplateDefKey(op.Key); ok {
-				if definedTpls == nil {
-					definedTpls = make(map[uint64]struct{}, 2)
-				}
-				definedTpls[id] = struct{}{}
 			}
 		case bytes.HasPrefix(op.Key, systemTemplateFPPrefix):
 			if !op.IsPointer && len(op.Value) > 0 {
@@ -1515,13 +1536,12 @@ func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
 	if len(refDicts) == 0 && len(refTpls) == 0 {
 		return nil
 	}
-	stagedDicts, stagedTpls := db.snapshotStagedSystemMetadataIDs()
 	for _, id := range refDicts {
-		if _, ok := definedDicts[id]; ok {
-			continue
-		}
-		if _, ok := stagedDicts[id]; ok {
-			continue
+		if defined, ok := dictState[id]; ok {
+			if defined {
+				continue
+			}
+			return fmt.Errorf("treedb: cannot stage reference to deleted dict %d: %w", id, valuelog.ErrMissingDict)
 		}
 		raw, err := db.GetSystem(SystemDictBytesKey(id))
 		if err != nil {
@@ -1532,11 +1552,11 @@ func (db *DB) validateStagedSystemOpReferencesLocked(ops []SystemKVOp) error {
 		}
 	}
 	for _, id := range refTpls {
-		if _, ok := definedTpls[id]; ok {
-			continue
-		}
-		if _, ok := stagedTpls[id]; ok {
-			continue
+		if defined, ok := tplState[id]; ok {
+			if defined {
+				continue
+			}
+			return fmt.Errorf("treedb: cannot stage reference to deleted template %d: %w", id, templ.ErrMissingTemplate)
 		}
 		raw, err := db.GetSystem(SystemTemplateDefKey(id))
 		if err != nil {
@@ -1979,6 +1999,10 @@ func (db *DB) preparePiggybackedSystemOpsLocked(baseSystemRoot, baseSeq uint64, 
 	if len(sortedOps) == 0 {
 		db.completeStagedSystemOpBatches(drained, token, baseSeq, sync)
 		return nil, nil
+	}
+	if err := db.validateDirectSystemOpReferencesLocked(baseSystemRoot, sortedOps); err != nil {
+		db.requeueStagedSystemOpBatches(drained, token)
+		return nil, err
 	}
 	if sync && hasPointer {
 		if err := db.syncSystemValueLogWriterIfOpen(); err != nil {

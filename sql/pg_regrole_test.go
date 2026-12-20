@@ -235,6 +235,7 @@ func TestPGRegRoleErrors(t *testing.T) {
 		`CREATE TABLE t_def_bad_bool (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(true))`,
 		`CREATE TABLE t_def_bad_len (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(length('abc')))`,
 		`CREATE TABLE t_def_bad_abs (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(abs(1)))`,
+		`CREATE TABLE t_def_bad_abs_rand (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(abs(random())))`,
 		`CREATE TABLE t_def_bad_cast (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(123)::bigint)`,
 	} {
 		if _, err := db.Exec(bad); err == nil {
@@ -604,6 +605,42 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	}
 }
 
+func TestPGRegRoleReopenDistinctOIDs(t *testing.T) {
+	dir := t.TempDir()
+	db1, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	if _, err := db1.Exec(`CREATE ROLE alice_reopen`); err != nil {
+		_ = db1.Close()
+		t.Fatalf("CREATE ROLE alice_reopen: %v", err)
+	}
+	var aliceOID stdsql.NullInt64
+	if err := db1.QueryRow(`SELECT to_regrole('alice_reopen')`).Scan(&aliceOID); err != nil || !aliceOID.Valid || aliceOID.Int64 <= 0 {
+		_ = db1.Close()
+		t.Fatalf("alice_reopen OID = (%+v, %v), want positive OID", aliceOID, err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	db2, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer db2.Close()
+	if _, err := db2.Exec(`CREATE ROLE bob_reopen`); err != nil {
+		t.Fatalf("CREATE ROLE bob_reopen: %v", err)
+	}
+	var bobOID stdsql.NullInt64
+	if err := db2.QueryRow(`SELECT to_regrole('bob_reopen')`).Scan(&bobOID); err != nil || !bobOID.Valid || bobOID.Int64 <= 0 {
+		t.Fatalf("bob_reopen OID = (%+v, %v), want positive OID", bobOID, err)
+	}
+	if aliceOID.Int64 == bobOID.Int64 {
+		t.Fatalf("expected distinct OIDs across reopen for alice_reopen and bob_reopen, both got %d", aliceOID.Int64)
+	}
+}
+
 func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {
 	db := openPGCatalogFuncsTestDB(t)
 
@@ -622,7 +659,7 @@ func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE p_regrole_lo PARTITION OF p_regrole FOR VALUES FROM (0) TO (1000)`); err != nil {
 		t.Fatalf("CREATE TABLE p_regrole_lo: %v", err)
 	}
-	if _, err := db.Exec(`CREATE TABLE p_regrole_hi PARTITION OF p_regrole FOR VALUES FROM (1000) TO (100000)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE p_regrole_hi PARTITION OF p_regrole FOR VALUES FROM (1000) TO (2147483647)`); err != nil {
 		t.Fatalf("CREATE TABLE p_regrole_hi: %v", err)
 	}
 	if _, err := db.Exec(`INSERT INTO p_regrole (id, v) VALUES (0, 'zero'), ($1, 'alice')`, aliceOID.Int64); err != nil {

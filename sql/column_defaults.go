@@ -598,7 +598,7 @@ func toRegRoleArgIsTextOrNull(args []Expr) bool {
 			return v.IsNullOrMissing() || v.Kind == query.KindString
 		}
 	}
-	return true
+	return false
 }
 
 func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,9 +361,31 @@ func (r *roleInfo) apply(o *RoleOptions) {
 // TODO(#6851): persist roles with other catalog metadata and expose them via
 // pg_roles / pg_user once those catalog views exist.
 type roleRegistry struct {
-	mu      sync.Mutex
-	nextOID uint32
-	roles   map[string]*roleInfo
+	mu    sync.Mutex
+	roles map[string]*roleInfo
+}
+
+func (r *roleRegistry) allocateOIDLocked(name string) uint32 {
+	const minUserRoleOID uint32 = 16384
+	const oidSpan uint32 = 0x7fff0000
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	cand := minUserRoleOID + (h.Sum32() % oidSpan)
+	inUse := func(oid uint32) bool {
+		for _, existing := range r.roles {
+			if existing.oid == oid {
+				return true
+			}
+		}
+		return false
+	}
+	for inUse(cand) {
+		cand++
+		if cand >= minUserRoleOID+oidSpan {
+			cand = minUserRoleOID
+		}
+	}
+	return cand
 }
 
 func reservedRoleName(name string) error {
@@ -407,11 +430,7 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		if _, ok := r.roles[name]; ok {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
 		}
-		if r.nextOID < 16384 {
-			r.nextOID = 16384
-		}
-		info := &roleInfo{oid: r.nextOID, name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
-		r.nextOID++
+		info := &roleInfo{oid: r.allocateOIDLocked(name), name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
 		info.apply(&s.Options)
 		r.roles[name] = info
 	case RoleAlter:

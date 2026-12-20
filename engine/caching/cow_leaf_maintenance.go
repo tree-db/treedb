@@ -107,9 +107,9 @@ func (db *DB) privateCOWLeafPackTimeoutShift() int {
 	return shift
 }
 
-func (db *DB) recordPrivateCOWLeafPackDebtTimeout() {
+func (db *DB) recordPrivateCOWLeafPackDebtTimeout() (alreadyAtFloor bool) {
 	if db == nil {
-		return
+		return false
 	}
 	key := weak.Make(db)
 	v, loaded := privateCOWLeafPackBackoffs.Load(key)
@@ -127,10 +127,10 @@ func (db *DB) recordPrivateCOWLeafPackDebtTimeout() {
 	for {
 		cur := st.timeoutShift.Load()
 		if cur >= privateCOWLeafPackMaxTimeoutShift {
-			return
+			return true
 		}
 		if st.timeoutShift.CompareAndSwap(cur, cur+1) {
-			return
+			return false
 		}
 	}
 }
@@ -619,10 +619,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 	// A failed accepted handoff must not be retried at every scheduler tick.
 	db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 	packDebtDeadline := false
+	stampDebtTimeoutCompletion := false
 	defer func() {
-		if packDebtDeadline {
+		if stampDebtTimeoutCompletion {
 			// Measure the debt-timeout retry delay from slice completion (not
-			// start) so a full 5s timeout does not immediately expire its 3s
+			// start) so a full 5s timeout does not already expire its retry
 			// interval and retry back-to-back.
 			db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 		}
@@ -758,9 +759,16 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				!errors.Is(packErr, backenddb.ErrLeafGenerationMaintenanceLimit) &&
 				errors.Is(packErr, context.DeadlineExceeded) &&
 				db.privateCOWLeafPackInDebtMode()
+			alreadyAtFloor := false
 			if debtDeadline {
-				db.recordPrivateCOWLeafPackDebtTimeout()
-			} else {
+				alreadyAtFloor = db.recordPrivateCOWLeafPackDebtTimeout()
+			}
+			// Keep fast 3s debt cadence while actively shrinking toward the
+			// minimum batch size. Once already at floor and another deadline
+			// expires (e.g. planning itself exceeds 5s), fall back to the
+			// slower 30s cadence until a slice succeeds or debt clears.
+			fastDebtRetry := debtDeadline && !alreadyAtFloor
+			if !fastDebtRetry {
 				db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 			}
 			db.vlogGenerationLeafPackSkips.Add(1)
@@ -772,7 +780,8 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			// whole-generation LeafGenerationGC with a fresh bounded context so
 			// already-100%-dead sealed generations are reclaimed immediately.
 			packTimedOut = true
-			packDebtDeadline = debtDeadline
+			packDebtDeadline = fastDebtRetry
+			stampDebtTimeoutCompletion = debtDeadline
 			packErr = nil
 		} else {
 			return true, stats.Ran, packErr

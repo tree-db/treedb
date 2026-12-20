@@ -60,6 +60,8 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 		packErr      error
 		wantInGens   int
 		wantInCopy   int64
+		wantInterval time.Duration
+		wantErrored  bool
 		wantNextGens int
 		wantNextCopy int64
 	}{
@@ -68,6 +70,8 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 			packErr:      context.DeadlineExceeded,
 			wantInGens:   6,
 			wantInCopy:   64 << 20,
+			wantInterval: privateCOWLeafPackDebtInterval,
+			wantErrored:  false,
 			wantNextGens: 3,
 			wantNextCopy: 32 << 20,
 		},
@@ -76,6 +80,8 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 			packErr:      fmt.Errorf("pack slice: %w", context.DeadlineExceeded),
 			wantInGens:   3,
 			wantInCopy:   32 << 20,
+			wantInterval: privateCOWLeafPackDebtInterval,
+			wantErrored:  false,
 			wantNextGens: 1,
 			wantNextCopy: 16 << 20,
 		},
@@ -84,14 +90,18 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 			packErr:      context.DeadlineExceeded,
 			wantInGens:   1,
 			wantInCopy:   16 << 20,
+			wantInterval: privateCOWLeafPackDebtInterval,
+			wantErrored:  false,
 			wantNextGens: 1,
 			wantNextCopy: 8 << 20,
 		},
 		{
-			name:         "timeout_4_clamps_at_floor_1_8MiB",
+			name:         "timeout_4_already_at_floor_backs_off_30s",
 			packErr:      context.DeadlineExceeded,
 			wantInGens:   1,
 			wantInCopy:   8 << 20,
+			wantInterval: privateCOWLeafPackInterval,
+			wantErrored:  true,
 			wantNextGens: 1,
 			wantNextCopy: 8 << 20,
 		},
@@ -111,12 +121,12 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 				t.Fatalf("slice opts=(%d,%d) want (%d,%d)",
 					backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy, tc.wantInGens, tc.wantInCopy)
 			}
-			if cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
-				t.Fatal("debt-mode DeadlineExceeded must not mark LastAttemptErrored")
+			if got := cache.vlogGenerationLeafPackLastAttemptErrored.Load(); got != tc.wantErrored {
+				t.Fatalf("LastAttemptErrored=%v want %v", got, tc.wantErrored)
 			}
 			gotInterval, gotGens, gotCopy := cache.privateCOWLeafPackPolicy()
-			if gotInterval != privateCOWLeafPackDebtInterval {
-				t.Fatalf("debt-mode DeadlineExceeded backed off interval=%v want %v", gotInterval, privateCOWLeafPackDebtInterval)
+			if gotInterval != tc.wantInterval {
+				t.Fatalf("interval=%v want %v", gotInterval, tc.wantInterval)
 			}
 			if gotGens != tc.wantNextGens || gotCopy != tc.wantNextCopy {
 				t.Fatalf("next policy=(%d,%d) want (%d,%d)", gotGens, gotCopy, tc.wantNextGens, tc.wantNextCopy)
@@ -124,12 +134,12 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 		})
 	}
 
-	// Admission skip overwriting lastSkipReason must keep both the 3s debt
-	// cadence and the shrunk floor limits.
+	// Admission skip overwriting lastSkipReason must keep both the 30s floor
+	// timeout backoff and the shrunk floor limits.
 	cache.observeVlogGenerationLeafPackAdmissionSkip("write_burst")
-	if gotInterval, gotGens, gotCopy := cache.privateCOWLeafPackPolicy(); gotInterval != privateCOWLeafPackDebtInterval || gotGens != 1 || gotCopy != 8<<20 {
+	if gotInterval, gotGens, gotCopy := cache.privateCOWLeafPackPolicy(); gotInterval != privateCOWLeafPackInterval || gotGens != 1 || gotCopy != 8<<20 {
 		t.Fatalf("after write_burst skip policy=(%v,%d,%d) want (%v,1,%d)",
-			gotInterval, gotGens, gotCopy, privateCOWLeafPackDebtInterval, 8<<20)
+			gotInterval, gotGens, gotCopy, privateCOWLeafPackInterval, 8<<20)
 	}
 
 	// A quiet codec-upgrade slice must not re-inflate maxCopyBytes above the
@@ -848,5 +858,62 @@ func TestPrivateCOWLeafPackPreservesDrainPendingAcrossReadActiveCodecUpgradeSkip
 	}
 	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
 		t.Fatalf("quiet no_candidates did not clear backoff: (shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
+	}
+}
+
+func TestPrivateCOWLeafPackFloorTimeoutBacksOffToSlowCadence(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	// Fallback GC succeeds and even reports deleted generations while planning
+	// keeps timing out past the minimum batch size.
+	backend.gcDeleted = 2
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-10 * time.Second).UnixNano())
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+
+	// Timeouts 1..3 shrink 64 -> 32 -> 16 -> 8 MiB while staying on the fast 3s debt cadence.
+	for i := 1; i <= privateCOWLeafPackMaxTimeoutShift; i++ {
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+			t.Fatalf("shrink timeout %d: attempted=%v err=%v", i, attempted, err)
+		}
+		if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval {
+			t.Fatalf("shrink timeout %d backed off early: interval=%v want %v", i, interval, privateCOWLeafPackDebtInterval)
+		}
+	}
+
+	// Timeout 4 occurs already at the floor (1 gen, 8 MiB): even with successful
+	// fallback GC deleting generations, cadence must fall back to 30s and measure
+	// the retry delay from completion.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("floor timeout: attempted=%v err=%v", attempted, err)
+	}
+	if !cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		t.Fatal("repeated floor timeout did not mark LastAttemptErrored")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 1 || maxCopy != 8<<20 {
+		t.Fatalf("floor timeout policy=(%v,%d,%d) want (%v,1,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackInterval, 8<<20)
+	}
+	if age := time.Since(time.Unix(0, cache.vlogGenerationPrivateCOWPackLastAttemptNS.Load())); age >= privateCOWLeafPackDebtInterval {
+		t.Fatalf("floor timeout did not refresh lastAttempt to completion time: age=%v", age)
+	}
+
+	// A subsequent successful slice clears error backoff and restores 3s / full debt limits.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{Ran: true}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("recovery slice: attempted=%v err=%v", attempted, err)
+	}
+	if cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		t.Fatal("recovery slice left LastAttemptErrored=true")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != privateCOWLeafPackDebtGenerationsBatch || maxCopy != privateCOWLeafPackDebtCopyBytes {
+		t.Fatalf("post-recovery policy=(%v,%d,%d) want (%v,%d,%d)",
+			interval, maxGens, maxCopy,
+			privateCOWLeafPackDebtInterval, privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
 	}
 }

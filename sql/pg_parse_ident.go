@@ -407,6 +407,17 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLoo
 			if hasProvenIncompatibleArrayElem(x, lookupCol) {
 				return true
 			}
+		case *UnaryExpr:
+			return true
+		case *CaseExpr:
+			for _, w := range x.Whens {
+				if hasProvenIncompatibleScalarOrElem(w.Result, lookupCol) {
+					return true
+				}
+			}
+			if hasProvenIncompatibleScalarOrElem(x.Else, lookupCol) {
+				return true
+			}
 		case *BinaryExpr:
 			if x.Op != query.OpConcat {
 				switch x.Op {
@@ -422,6 +433,44 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLoo
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func hasProvenIncompatibleScalarOrElem(e Expr, lookupCol textCoalesceColLookup) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return lookupCol != nil && lookupCol(x) == textCoalesceColIncompatible
+	case *LiteralExpr:
+		return !x.Val.IsNullOrMissing() && x.Val.Kind != query.KindString && !x.AsPGArray
+	case *CastExpr:
+		return !isCompatibleTextScalarCastTarget(x.TargetType) && !isCompatibleTextArrayCastTarget(x.TargetType)
+	case *ArrayExpr:
+		return hasProvenIncompatibleArrayElem(x, lookupCol)
+	case *UnaryExpr:
+		return true
+	case *CaseExpr:
+		for _, w := range x.Whens {
+			if hasProvenIncompatibleScalarOrElem(w.Result, lookupCol) {
+				return true
+			}
+		}
+		return hasProvenIncompatibleScalarOrElem(x.Else, lookupCol)
+	case *BinaryExpr:
+		if x.Op != query.OpConcat {
+			switch x.Op {
+			case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow,
+				query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight,
+				query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+				query.OpAnd, query.OpOr:
+				return true
+			}
+		}
+	default:
+		return exprIsNonTextScalarFuncForCoalesce(e)
 	}
 	return false
 }
@@ -481,9 +530,15 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if hasProvenIncompatibleArrayElem(x, lookupCol) {
 			return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
 		}
-		if _, err := validateArrayExprShape(x); err != nil {
+		_, hasDynamic, err := validateArrayExprShape(x, lookupCol)
+		if err != nil {
 			return err
 		}
+		if hasDynamic && target != nil && *target != nil {
+			*target = query.CallCustom("VALIDATE_TEXT_ARRAY_SHAPE", evalValidateTextArrayShape, *target)
+		}
+	case *UnaryExpr:
+		return schemaErr("42804", "%s types text[] and unary expression cannot be matched", ctxName)
 	case *SubscriptExpr:
 		if exprIsTextArrayForCoalesce(x.Target, lookupCol) {
 			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
@@ -555,45 +610,76 @@ func checkNonArrayScalarBranch(branch Expr, ctxName string, lookupCol textCoales
 	return coerceTextArrayArg(branch, &dummyExpr, ctxName, lookupCol)
 }
 
-func validateArrayExprShape(arr *ArrayExpr) ([]int, error) {
+func evalValidateTextArrayShape(vals []query.Value) (query.Value, error) {
+	if len(vals) != 1 || vals[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if vals[0].Kind == query.KindArray {
+		if _, err := validateSQLPGArrayShape(vals[0].Elems); err != nil {
+			return query.Value{}, err
+		}
+	}
+	return vals[0], nil
+}
+
+func validateArrayExprShape(arr *ArrayExpr, lookupCol textCoalesceColLookup) ([]int, bool, error) {
 	if arr == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	dims := []int{len(arr.Elements)}
 	if len(arr.Elements) == 0 {
-		return dims, nil
+		return dims, false, nil
 	}
 	var firstSub []int
 	sawSub := false
+	hasDynamic := false
 	for i, elem := range arr.Elements {
 		sub, isSub := elem.(*ArrayExpr)
 		if !isSub {
-			if sawSub {
-				return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+			if exprIsTextArrayForCoalesce(elem, lookupCol) {
+				hasDynamic = true
+				continue
+			}
+			if _, isLit := elem.(*LiteralExpr); !isLit {
+				hasDynamic = true
+				continue
+			}
+			if !hasDynamic && sawSub {
+				return nil, false, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
 			}
 			continue
 		}
-		subDims, err := validateArrayExprShape(sub)
+		subDims, subDynamic, err := validateArrayExprShape(sub, lookupCol)
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if subDynamic {
+			hasDynamic = true
+			continue
+		}
+		if hasDynamic {
+			continue
 		}
 		if i > 0 && !sawSub {
-			return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+			return nil, false, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
 		}
 		if !sawSub {
 			firstSub = subDims
 			sawSub = true
 		} else if !slices.Equal(subDims, firstSub) {
-			return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+			return nil, false, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
 		}
+	}
+	if hasDynamic {
+		return nil, true, nil
 	}
 	if sawSub {
 		dims = append(dims, firstSub...)
 	}
 	if len(dims) > 6 {
-		return nil, schemaErr("54000", "number of array dimensions (%d) exceeds the maximum allowed (6)", len(dims))
+		return nil, false, schemaErr("54000", "number of array dimensions (%d) exceeds the maximum allowed (6)", len(dims))
 	}
-	return dims, nil
+	return dims, false, nil
 }
 
 func coerceCaseTextArrayBranches(n *CaseExpr, args []*query.Expr, lookupCol textCoalesceColLookup) error {

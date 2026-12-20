@@ -54,6 +54,9 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (COALESCE('{fallback}', ARRAY[LOWER('x')]))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE('{a}', ARRAY[(parse_ident('x'))[1]]))[1]`, OIDText, `a`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[CASE WHEN true THEN 'a' ELSE 'b' END])`, OIDTextArray, `{a}`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY[concat('a', 'b')])`, OIDTextArray, `{ab}`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY[NULLIF('x', 'y')])`, OIDTextArray, `{x}`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('x'), ARRAY['y']])`, OIDTextArray, `{{x},{y}}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['fallback'])`, OIDTextArray, `{fallback}`},
@@ -308,6 +311,18 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), ARRAY[ARRAY['a'], ARRAY['b', 'c']]))[1][1]`)
 	if res.err == nil || res.err.Code != "2202E" {
 		t.Fatalf("COALESCE ragged ArrayExpr fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
+	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), ARRAY[parse_ident('x'), parse_ident('y.z')]))[1][1]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("COALESCE ragged dynamic ArrayExpr fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
+	res = c.simpleQuery(`SELECT CASE WHEN false THEN parse_ident('x') ELSE NOT true END`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("CASE incompatible unary NOT true: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[CASE WHEN true THEN 1 ELSE 2 END])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible ARRAY[CASE int]: got %v, want SQLSTATE 42804", res.err)
 	}
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), NULLIF(1, 2))`)
 	if res.err == nil || res.err.Code != "42804" {

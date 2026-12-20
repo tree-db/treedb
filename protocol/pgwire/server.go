@@ -4549,8 +4549,13 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.FuncExpr:
 		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
 		switch upper {
-		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING":
+		case "CONCAT", "CONCAT_WS", "LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
+			"SUBSTR", "SUBSTRING", "REPLACE", "QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP", "REPEAT", "REVERSE", "MD5", "FORMAT",
+			"GETDATABASEENCODING", "ARRAY_TO_STRING":
 			return true
+		case "NULLIF":
+			return len(x.Args) > 0 && isProvenTextScalarElem(x.Args[0], scope)
 		case "MIN", "MAX":
 			return len(x.Args) > 0 && isProvenTextScalarElem(x.Args[0], scope)
 		case "COALESCE":

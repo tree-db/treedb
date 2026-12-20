@@ -257,7 +257,7 @@ func exprIsTextArrayForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	case *IdentExpr:
 		return lookupCol != nil && lookupCol(n) == textCoalesceColTextArray
 	case *LiteralExpr:
-		if n.Val.Kind == query.KindArray {
+		if n.AsPGArray && n.Val.Kind == query.KindArray {
 			return queryArrayIsTextOnly(n.Val.Elems)
 		}
 		return false
@@ -400,9 +400,13 @@ func isCompatibleTextScalarCastTarget(targetType string) bool {
 	return false
 }
 
-func hasProvenIncompatibleArrayElem(arr *ArrayExpr) bool {
+func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLookup) bool {
 	for _, elem := range arr.Elements {
 		switch x := elem.(type) {
+		case *IdentExpr:
+			if lookupCol != nil && lookupCol(x) == textCoalesceColIncompatible {
+				return true
+			}
 		case *LiteralExpr:
 			if !x.Val.IsNullOrMissing() && x.Val.Kind != query.KindString && !x.AsPGArray {
 				return true
@@ -412,10 +416,29 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr) bool {
 				return true
 			}
 		case *ArrayExpr:
-			if hasProvenIncompatibleArrayElem(x) {
+			if hasProvenIncompatibleArrayElem(x, lookupCol) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func exprIsNonTextScalarFuncForCoalesce(e Expr) bool {
+	fn, ok := e.(*FuncExpr)
+	if !ok || fn == nil {
+		return false
+	}
+	upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(fn.Name)), "PG_CATALOG.")
+	switch upper {
+	case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH",
+		"STRPOS", "ASCII", "ABS", "ROUND", "FLOOR", "CEIL", "CEILING",
+		"SQRT", "POW", "POWER", "SIGN", "MOD", "TRUNC", "EXP", "LN", "LOG", "RANDOM",
+		"COUNT", "SUM", "AVG", "ARRAY_LENGTH", "CARDINALITY",
+		"NOW", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
+		"EXTRACT", "DATE_PART", "BOOL_AND", "BOOL_OR",
+		"PG_MY_TEMP_SCHEMA", "PG_IS_OTHER_TEMP_SCHEMA", "TO_REGROLE":
+		return true
 	}
 	return false
 }
@@ -448,7 +471,7 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 			return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, x.TargetType)
 		}
 	case *ArrayExpr:
-		if hasProvenIncompatibleArrayElem(x) {
+		if hasProvenIncompatibleArrayElem(x, lookupCol) {
 			return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
 		}
 	case *ParamExpr:
@@ -456,6 +479,9 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 	default:
 		if exprIsTextScalarForCoalesce(a, lookupCol) {
 			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
+		}
+		if exprIsNonTextScalarFuncForCoalesce(a) {
+			return schemaErr("42804", "%s types text[] and scalar function cannot be matched", ctxName)
 		}
 		if bin, ok := a.(*BinaryExpr); ok {
 			switch bin.Op {

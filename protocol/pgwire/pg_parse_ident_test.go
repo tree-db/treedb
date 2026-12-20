@@ -43,6 +43,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
 		{`SELECT COALESCE((SELECT ARRAY['a']::text[]), '{}'::text[])`, OIDText, `["a"]`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
+		{`SELECT NULLIF(ARRAY['a'], parse_ident('b'))`, OIDTextArray, `{a}`},
 		{`SELECT NULLIF('{a}', parse_ident('b'))`, OIDTextArray, `{a}`},
 		{`SELECT NULLIF(parse_ident('a'), '{b}')`, OIDTextArray, `{a}`},
 		{`SELECT COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}')`, OIDTextArray, `{fallback}`},
@@ -234,6 +235,21 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("COALESCE incompatible LOWER(): got %v, want SQLSTATE 42804", res.err)
 	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), LENGTH('abc'))`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible LENGTH(): got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT CASE WHEN false THEN parse_ident('a') ELSE LENGTH('abc') END`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("CASE incompatible LENGTH(): got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE((SELECT '{"x":["a"]}'::jsonb -> 'x'), '[]'::jsonb)`)
+	if res.err != nil {
+		t.Fatalf("COALESCE JSONB array scalar subquery: unexpected err: %v", res.err)
+	}
+	if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `["a"]` {
+		t.Fatalf("COALESCE JSONB array scalar subquery = %q, want [\"a\"]", res.rows)
+	}
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 1 + 2)`)
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("COALESCE incompatible int binary expr: got %v, want SQLSTATE 42804", res.err)
@@ -288,6 +304,8 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	for _, q := range []string{
 		`SELECT COALESCE(parse_ident(NULL), n) FROM tr_pi_bad`,
 		`SELECT COALESCE(parse_ident(NULL), flag) FROM tr_pi_bad`,
+		`SELECT COALESCE(parse_ident(NULL), ARRAY[n]) FROM tr_pi_bad`,
+		`SELECT COALESCE(parse_ident(NULL), ARRAY[flag]) FROM tr_pi_bad`,
 		`SELECT CASE WHEN false THEN parse_ident('a') ELSE n END FROM tr_pi_bad`,
 		`SELECT CASE WHEN false THEN parse_ident('a') ELSE flag END FROM tr_pi_bad`,
 	} {

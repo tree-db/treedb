@@ -4391,11 +4391,17 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDTextArray
 		case "NULLIF":
 			if len(x.Args) > 0 {
+				if isStringArrayExpr(x.Args[0], scope) {
+					return OIDTextArray
+				}
 				oid := inferExprOID(x.Args[0], scope)
 				if oid == OIDTextArray || oid == OIDVarcharArray {
 					return oid
 				}
 				if len(x.Args) >= 2 && isUntypedTextArrayCandidate(x.Args[0]) {
+					if isStringArrayExpr(x.Args[1], scope) {
+						return OIDTextArray
+					}
 					if oid2 := inferExprOID(x.Args[1], scope); oid2 == OIDTextArray || oid2 == OIDVarcharArray {
 						return OIDTextArray
 					}

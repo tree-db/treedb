@@ -192,6 +192,7 @@ type tableLockEntry struct {
 	refs            int
 	stagedCreates   int
 	pendingSeqReset bool
+	seqResetDone    chan struct{}
 }
 
 var (
@@ -209,23 +210,38 @@ func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) 
 	}
 	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
-	entry := sqlTableLocks[key]
-	if entry == nil {
-		entry = &tableLockEntry{}
-		sqlTableLocks[key] = entry
+	for {
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			entry = &tableLockEntry{}
+			sqlTableLocks[key] = entry
+		}
+		if ch := entry.seqResetDone; ch != nil {
+			entry.refs++
+			sqlTableLockMu.Unlock()
+			<-ch
+			sqlTableLockMu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			continue
+		}
+		entry.refs++
+		entry.stagedCreates++
+		// Keep entry.pendingSeqReset intact so if this transaction rolls back
+		// or drops the table before committing, the deferred reset still drains
+		// once stagedCreates returns to 0 and no committed table exists.
+		sqlTableLockMu.Unlock()
+		return
 	}
-	entry.refs++
-	entry.stagedCreates++
-	// Cancel any deferred reset queued by an earlier aborted creator so it
-	// cannot wipe sequence allocations made by this newer staged table.
-	entry.pendingSeqReset = false
-	sqlTableLockMu.Unlock()
 }
 
 func releaseStagedCreateRefs(mgr *collections.CollectionManager, refs map[string]struct{}) {
 	if mgr == nil || len(refs) == 0 {
 		return
 	}
+	var needsReset []string
 	sqlTableLockMu.Lock()
 	for table := range refs {
 		if table == "" || isReservedInternalCollection(table) {
@@ -239,12 +255,19 @@ func releaseStagedCreateRefs(mgr *collections.CollectionManager, refs map[string
 		if entry.stagedCreates > 0 {
 			entry.stagedCreates--
 		}
+		if entry.stagedCreates == 0 && entry.pendingSeqReset {
+			entry.pendingSeqReset = false
+			needsReset = append(needsReset, table)
+		}
 		entry.refs--
 		if entry.refs == 0 {
 			delete(sqlTableLocks, key)
 		}
 	}
 	sqlTableLockMu.Unlock()
+	for _, table := range needsReset {
+		tryResetOrDeferAbortedTableSequence(mgr, table)
+	}
 }
 
 func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bool, mgr *collections.CollectionManager, table string) {
@@ -253,9 +276,6 @@ func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bo
 		if entry.pendingSeqReset && entry.stagedCreates == 0 && entry.mu.tryUpgradeLastReader() {
 			exclusive = true
 		} else {
-			if entry.stagedCreates > 0 {
-				entry.pendingSeqReset = false
-			}
 			entry.mu.runlock()
 			entry.refs--
 			if entry.refs == 0 {
@@ -266,10 +286,10 @@ func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bo
 		}
 	}
 	for entry.pendingSeqReset {
-		entry.pendingSeqReset = false
 		if entry.stagedCreates > 0 {
 			break
 		}
+		entry.pendingSeqReset = false
 		sqlTableLockMu.Unlock()
 		resetAbortedTableSequenceLocked(mgr, table)
 		sqlTableLockMu.Lock()
@@ -284,11 +304,11 @@ func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bo
 
 // tryResetOrDeferAbortedTableSequence performs resetAbortedTableSequenceLocked
 // immediately if the table write lock is uncontested and no other live
-// transaction has staged CREATE TABLE for this name. Otherwise it attaches the
-// reset to the active tableLockEntry so the current lock holder (or last
-// concurrent reader) drains it under the exclusive write lock before unlocking.
-// This avoids blocking canceled COMMITs, avoids leaking background goroutines,
-// and ensures zero retained DB pointers once the lock entry's refcount hits 0.
+// transaction has staged CREATE TABLE for this name. Otherwise it retains
+// pendingSeqReset on the active tableLockEntry so the current lock holder (or
+// last staged creator) drains it once safe. This avoids blocking canceled
+// COMMITs, avoids leaking background goroutines, and ensures zero retained DB
+// pointers once the lock entry's refcount hits 0.
 func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, table string) {
 	if mgr == nil || table == "" || isReservedInternalCollection(table) {
 		return
@@ -301,7 +321,7 @@ func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, tab
 		sqlTableLocks[key] = entry
 	}
 	if entry.stagedCreates > 0 {
-		entry.pendingSeqReset = false
+		entry.pendingSeqReset = true
 		if entry.refs == 0 {
 			delete(sqlTableLocks, key)
 		}

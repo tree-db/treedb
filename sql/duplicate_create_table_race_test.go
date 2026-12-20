@@ -1285,3 +1285,88 @@ func TestDuplicateCreateTableAtomicStagedCheckAndReset(t *testing.T) {
 		t.Fatalf("got count=%d min=%d max=%d, want 2 rows with distinct consecutive IDs", cnt, minID, maxID)
 	}
 }
+
+func TestDuplicateCreateTableCreateThenDropRetainsPendingReset(t *testing.T) {
+	for _, commitTxB := range []bool{false, true} {
+		name := "txB_rollback"
+		if commitTxB {
+			name = "txB_commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			mgr, cleanup := dupTblOpenNativeManager(t)
+			defer cleanup()
+			ctx := context.Background()
+
+			tbl := "create_drop_seq_" + name
+			key := makeTableLockKey(mgr, tbl)
+
+			// txA stages CREATE TABLE + INSERT (allocates id=1).
+			cA := &sqlConn{connector: NewConnector(mgr)}
+			if _, err := cA.ExecContext(ctx, `BEGIN`, nil); err != nil {
+				t.Fatalf("cA BEGIN: %v", err)
+			}
+			if _, err := cA.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+				_ = cA.abortActiveTx()
+				t.Fatalf("cA CREATE TABLE: %v", err)
+			}
+			if _, err := cA.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+				_ = cA.abortActiveTx()
+				t.Fatalf("cA INSERT: %v", err)
+			}
+
+			// txB stages CREATE TABLE followed by DROP TABLE for the same name.
+			cB := &sqlConn{connector: NewConnector(mgr)}
+			if _, err := cB.ExecContext(ctx, `BEGIN`, nil); err != nil {
+				_ = cA.abortActiveTx()
+				t.Fatalf("cB BEGIN: %v", err)
+			}
+			if _, err := cB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+				_ = cA.abortActiveTx()
+				_ = cB.abortActiveTx()
+				t.Fatalf("cB CREATE TABLE: %v", err)
+			}
+			if _, err := cB.ExecContext(ctx, `DROP TABLE `+tbl, nil); err != nil {
+				_ = cA.abortActiveTx()
+				_ = cB.abortActiveTx()
+				t.Fatalf("cB DROP TABLE: %v", err)
+			}
+
+			// txA rolls back while txB still holds stagedCreates; pendingSeqReset must be retained.
+			if _, err := cA.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+				_ = cB.abortActiveTx()
+				t.Fatalf("cA ROLLBACK: %v", err)
+			}
+
+			if commitTxB {
+				if err := cB.commitActiveTx(ctx, cB.activeTx); err != nil {
+					t.Fatalf("cB commitActiveTx: %v", err)
+				}
+			} else {
+				if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+					t.Fatalf("cB ROLLBACK: %v", err)
+				}
+			}
+
+			// Recreate table and verify first generated SERIAL ID is 1 (not 2).
+			db := OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+				t.Fatalf("recreate %s: %v", tbl, err)
+			}
+			var gotID int64
+			if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('fresh') RETURNING id`).Scan(&gotID); err != nil {
+				t.Fatalf("insert recreated %s: %v", tbl, err)
+			}
+			if gotID != 1 {
+				t.Fatalf("first generated id after %s = %d, want 1", name, gotID)
+			}
+
+			sqlTableLockMu.Lock()
+			_, leaked := sqlTableLocks[key]
+			sqlTableLockMu.Unlock()
+			if leaked {
+				t.Fatalf("table lock entry for key %+v leaked", key)
+			}
+		})
+	}
+}

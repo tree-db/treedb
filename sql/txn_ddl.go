@@ -134,10 +134,16 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 var testAfterAbortedSeqExistsCheck func(table string)
 
 // resetAbortedTableSequenceLocked checks tableExists under the caller-held
-// table write lock, then checks stagedCreates == 0 and resets serial sequences
-// atomically under sqlTableLockMu so a concurrent transactional CREATE TABLE
-// cannot register a staged ref and allocate a SERIAL ID between check and reset.
-// Lock order: sqlTableLockMu -> serialSeqMu (serialSeqMu is strictly a leaf lock).
+// table write lock, then coordinates with acquireTableStagedCreate via
+// tableLockEntry.seqResetDone so:
+//   - If another transaction holds a stagedCreates ref, pendingSeqReset is
+//     retained so cleanup runs once that ref drains (if the table still does
+//     not exist, e.g., after rollback or CREATE followed by DROP).
+//   - resetTableSerialSequences runs outside sqlTableLockMu so storage I/O
+//     never blocks unrelated table locks.
+//   - acquireTableStagedCreate waits on seqResetDone until an in-flight reset
+//     finishes, preventing any new staged table from allocating an ID that the
+//     reset would wipe.
 func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
 	if mgr == nil || name == "" || isReservedInternalCollection(name) {
 		return
@@ -149,14 +155,47 @@ func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name st
 		testAfterAbortedSeqExistsCheck(name)
 	}
 	key := makeTableLockKey(mgr, name)
-	sqlTableLockMu.Lock()
-	entry := sqlTableLocks[key]
-	if entry != nil && entry.stagedCreates > 0 {
+	for {
+		sqlTableLockMu.Lock()
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			entry = &tableLockEntry{}
+			sqlTableLocks[key] = entry
+		}
+		if entry.stagedCreates > 0 {
+			entry.pendingSeqReset = true
+			sqlTableLockMu.Unlock()
+			return
+		}
+		if ch := entry.seqResetDone; ch != nil {
+			entry.refs++
+			sqlTableLockMu.Unlock()
+			<-ch
+			sqlTableLockMu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			sqlTableLockMu.Unlock()
+			continue
+		}
+		ch := make(chan struct{})
+		entry.seqResetDone = ch
+		entry.refs++
+		sqlTableLockMu.Unlock()
+
+		resetTableSerialSequences(mgr, name)
+
+		sqlTableLockMu.Lock()
+		entry.seqResetDone = nil
+		close(ch)
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
 		sqlTableLockMu.Unlock()
 		return
 	}
-	resetTableSerialSequences(mgr, name)
-	sqlTableLockMu.Unlock()
 }
 
 func cleanupAbortedTableNamesWithContext(ctx context.Context, mgr *collections.CollectionManager, tableSet map[string]struct{}) {

@@ -1412,6 +1412,9 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
 		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type integer", s)}
+			}
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return v, nil
@@ -1422,6 +1425,9 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type bigint", s)}
+			}
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
 		}
 		return v, nil

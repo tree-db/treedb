@@ -392,12 +392,28 @@ func TestPGWire_ConstrainedDMLPreservesOuterXactLock(t *testing.T) {
 		t.Fatal("constrained INSERT released outer xact lock 1301 before final statement finished")
 	}
 
-	// Verify 1301 is still held after the INSERT has already committed its row.
-	if res := cB.simpleQuery(`SELECT COUNT(*) FROM adv_chk`); res.err == nil && len(res.rows) == 1 && string(res.rows[0][0]) == "1" {
-		if probe := cB.simpleQuery(`SELECT pg_try_advisory_lock(1301)`); probe.err != nil || len(probe.rows) != 1 || string(probe.rows[0][0]) != "f" {
+	// Wait until the INSERT has committed its row, then verify 1301 is still held.
+	insertDeadline := time.Now().Add(3 * time.Second)
+	inserted := false
+	for time.Now().Before(insertDeadline) {
+		res := cB.simpleQuery(`SELECT COUNT(*) FROM adv_chk`)
+		if res.err != nil {
 			_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
-			t.Fatalf("1301 became free after constrained INSERT committed: %+v", probe)
+			t.Fatalf("client B COUNT adv_chk: %s: %v", res.err.Code, res.err)
 		}
+		if len(res.rows) == 1 && string(res.rows[0][0]) == "1" {
+			inserted = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !inserted {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
+		t.Fatal("constrained INSERT row did not become visible before lock-retention check")
+	}
+	if probe := cB.simpleQuery(`SELECT pg_try_advisory_lock(1301)`); probe.err != nil || len(probe.rows) != 1 || string(probe.rows[0][0]) != "f" {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
+		t.Fatalf("1301 became free after constrained INSERT committed: %+v", probe)
 	}
 
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
@@ -862,6 +878,101 @@ done2:
 		t.Fatalf("2-arg binary bool = %x, want 01", cell)
 	}
 	_ = c.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGWire_AdvisoryLockInsertValueParamOIDInference(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE adv_exec (ok BOOLEAN)`); res.err != nil {
+		t.Fatalf("CREATE TABLE adv_exec: %s: %v", res.err.Code, res.err)
+	}
+
+	parseParamOIDs := func(payload []byte) []uint32 {
+		n := int(binary.BigEndian.Uint16(payload[:2]))
+		out := make([]uint32, n)
+		for i := range n {
+			out[i] = binary.BigEndian.Uint32(payload[2+i*4 : 6+i*4])
+		}
+		return out
+	}
+
+	c.writeParse("", `INSERT INTO adv_exec(ok) VALUES (pg_try_advisory_lock($1))`, nil)
+	c.writeDescribe('S', "")
+	b8 := make([]byte, 8)
+	binary.BigEndian.PutUint64(b8, 2509)
+	c.writeBind("", "", []int16{1}, [][]byte{b8}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	var paramOIDs []uint32
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respError:
+			t.Fatalf("INSERT advisory binary param unexpected error: %+v", parseErrorPayload(payload))
+		case respParamDescription:
+			paramOIDs = parseParamOIDs(payload)
+		case respReadyForQuery:
+			goto done
+		}
+	}
+done:
+	if len(paramOIDs) != 1 || paramOIDs[0] != OIDInt8 {
+		t.Fatalf("INSERT advisory paramOIDs = %v, want [%d]", paramOIDs, OIDInt8)
+	}
+	res := c.simpleQuery(`SELECT ok FROM adv_exec`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("adv_exec rows = %+v, err = %v; want [[t]]", res.rows, res.err)
+	}
+	_ = c.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGWire_AdvisoryLockTextRangeErrorSQLState22003(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	cases := []struct {
+		name  string
+		query string
+		args  [][]byte
+		want  string
+	}{
+		{name: "int4_overflow", query: `SELECT pg_try_advisory_lock($1, $2)`, args: [][]byte{[]byte("2147483648"), []byte("1")}, want: "22003"},
+		{name: "int4_syntax", query: `SELECT pg_try_advisory_lock($1, $2)`, args: [][]byte{[]byte("notanint"), []byte("1")}, want: "22P02"},
+		{name: "int8_overflow", query: `SELECT pg_try_advisory_lock($1)`, args: [][]byte{[]byte("9223372036854775808")}, want: "22003"},
+		{name: "int8_syntax", query: `SELECT pg_try_advisory_lock($1)`, args: [][]byte{[]byte("notabigint")}, want: "22P02"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fmts := make([]int16, len(tc.args))
+			c.writeParse("", tc.query, nil)
+			c.writeBind("", "", fmts, tc.args, nil)
+			c.writeExecute("", 0)
+			c.writeSync()
+			var gotCode string
+			for {
+				typ, payload, err := c.readMsg()
+				if err != nil {
+					t.Fatalf("readMsg: %v", err)
+				}
+				if typ == respError {
+					gotCode = parseErrorPayload(payload).Code
+				}
+				if typ == respReadyForQuery {
+					break
+				}
+			}
+			if gotCode != tc.want {
+				t.Fatalf("%s: SQLSTATE = %q, want %q", tc.name, gotCode, tc.want)
+			}
+		})
+	}
 }
 
 func TestPGWire_BeginPreservesExecutedQueryForAdvScope(t *testing.T) {

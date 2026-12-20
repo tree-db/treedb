@@ -4460,6 +4460,11 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 			}
 		}
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		for _, row := range s.Rows {
+			for _, expr := range row {
+				collectExprParamOIDs(expr, scope, oids)
+			}
+		}
 		collectReturningParamOIDs(s.Returning, scope, oids)
 	}
 	return oids, nil

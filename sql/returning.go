@@ -1256,7 +1256,7 @@ func preflightUpdateReturningBudget(
 			return err
 		}
 	}
-	pre, err := loadReturningMemTableByIDs(ctx, col, mgr, tableName, ids, qOpts, preflightBudget)
+	pre, err := loadReturningMemTableByIDs(withAdvisoryPreflightNoop(ctx), col, mgr, tableName, ids, qOpts, preflightBudget)
 	if err != nil {
 		return err
 	}

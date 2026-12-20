@@ -216,6 +216,7 @@ func (t *sqlTx) Commit() error {
 	if t.conn != nil {
 		if t.conn.txAbortedByDeadlock {
 			t.conn.txAbortedByDeadlock = false
+			t.conn.txManagedByDriver = false
 			return schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 		}
 		return t.conn.commitActiveTx(context.Background(), tx)
@@ -245,6 +246,7 @@ func (t *sqlTx) Rollback() error {
 		}
 		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
+		t.conn.txManagedByDriver = false
 	}
 	defer releaseTxDDLUnlock(unlock)
 	return tx.Abort()
@@ -933,6 +935,9 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 }
 
 func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -980,6 +985,9 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 
 	switch kind {
 	case sqlTxnControlBegin:
+		if c.txAbortedByDeadlock {
+			return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

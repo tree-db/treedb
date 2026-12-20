@@ -1184,20 +1184,44 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	projRows := make([][]query.Value, len(src.rows))
-	for rIdx, row := range src.rows {
-		outRow := make([]query.Value, len(projExprs))
-		for cIdx, ce := range projExprs {
-			v, err := ce.eval(row)
-			if err != nil {
+	// Parse and validate OFFSET / LIMIT before evaluating row projections so
+	// LIMIT 0 short-circuits volatile projection expressions (e.g. advisory locks).
+	offset := 0
+	if stmt.Offset != nil {
+		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
+		}
+		offset = int(v.I64)
+	}
+	hasLimit := false
+	limit := 0
+	if stmt.Limit != nil {
+		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
+		}
+		hasLimit = true
+		limit = int(v.I64)
+	}
+
+	var projRows [][]query.Value
+	if !(hasLimit && limit == 0) {
+		projRows = make([][]query.Value, len(src.rows))
+		for rIdx, row := range src.rows {
+			outRow := make([]query.Value, len(projExprs))
+			for cIdx, ce := range projExprs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return nil, err
+				}
+				outRow[cIdx] = v
+			}
+			if err := ec.budget.addValues(outRow); err != nil {
 				return nil, err
 			}
-			outRow[cIdx] = v
+			projRows[rIdx] = outRow
 		}
-		if err := ec.budget.addValues(outRow); err != nil {
-			return nil, err
-		}
-		projRows[rIdx] = outRow
 	}
 
 	// Evaluate ORDER BY keys and sort projRows.
@@ -1313,14 +1337,6 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	// 10. OFFSET / LIMIT.
-	offset := 0
-	if stmt.Offset != nil {
-		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
-		}
-		offset = int(v.I64)
-	}
 	if offset > 0 {
 		if offset >= len(projRows) {
 			projRows = nil
@@ -1328,15 +1344,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			projRows = projRows[offset:]
 		}
 	}
-	if stmt.Limit != nil {
-		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
-		}
-		lim := int(v.I64)
-		if lim < len(projRows) {
-			projRows = projRows[:lim]
-		}
+	if hasLimit && limit < len(projRows) {
+		projRows = projRows[:limit]
 	}
 
 	if err := ec.budget.checkResultRows(projRows); err != nil {

@@ -984,6 +984,7 @@ func (c *sqlConn) Close() error {
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTx()
+	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
@@ -1010,6 +1011,7 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTx()
+	c.txManagedByDriver = false
 	c.releaseAllAdvisoryLocks(false)
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
@@ -1062,6 +1064,9 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
 	if showKind, ok := matchSQLSessionShow(queryStr); ok {
 		return c.querySessionShow(ctx, showKind, args)
 	}
@@ -1079,6 +1084,20 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	parts, err := splitSQLStatements(queryStr)
 	if err != nil {
 		return nil, err
+	}
+	if c.txAbortedByDeadlock {
+		if len(parts) <= 1 {
+			if kind, ok := matchSQLTxnControl(queryStr); ok {
+				return c.execSQLTxnControl(ctx, kind, args)
+			}
+			if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
+				if err != nil {
+					return nil, err
+				}
+				return c.execSQLSavepointControl(ctx, kind, spName, args)
+			}
+		}
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
 	if len(parts) > 1 {
 		if c.activeTx != nil || c.inReadOnlyTx {

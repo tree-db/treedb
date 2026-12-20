@@ -3,8 +3,12 @@ package sql
 import (
 	"context"
 	stdsql "database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -1993,8 +1997,38 @@ func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
 	advLockQueryVoid(t, ctx, cB, `SELECT pg_advisory_unlock_all()`)
 }
 
+func waitForAdvisoryLockWaiter(t *testing.T, connector *Connector, key int64, two bool, timeout time.Duration) {
+	t.Helper()
+	want := advisoryLockKey{key: key, two: two}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		tbl := acquireConnectorAdvisoryTable(connector)
+		if tbl != nil {
+			tbl.mu.Lock()
+			for _, w := range tbl.waiting {
+				if w.key == want {
+					tbl.mu.Unlock()
+					return
+				}
+			}
+			tbl.mu.Unlock()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for advisory lock waiter on key %d (two=%v)", key, two)
+}
+
+func acquireConnectorAdvisoryTable(connector *Connector) *advisoryLockTable {
+	if connector == nil {
+		return nil
+	}
+	connector.advisoryMu.Lock()
+	defer connector.advisoryMu.Unlock()
+	return connector.advisoryLocks
+}
+
 func TestPGAdvisoryLock_DatabaseSQLDeadlockAbortsVictim(t *testing.T) {
-	_, db, cleanup := advLockOpenDB(t)
+	connector, db, cleanup := advLockOpenDB(t)
 	defer cleanup()
 
 	ctx := context.Background()
@@ -2033,7 +2067,7 @@ func TestPGAdvisoryLock_DatabaseSQLDeadlockAbortsVictim(t *testing.T) {
 		var v stdsql.NullString
 		aDone <- txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3102)`).Scan(&v)
 	}()
-	time.Sleep(40 * time.Millisecond)
+	waitForAdvisoryLockWaiter(t, connector, 3102, false, 3*time.Second)
 
 	// txB hits deadlock (40P01) which must abort txB and release 3102 immediately.
 	err = txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3101)`).Scan(&voidVal)
@@ -2107,4 +2141,330 @@ func TestPGAdvisoryLock_VoidResultVsNull(t *testing.T) {
 			t.Fatalf("%s returned false, want true (STRICT NULL propagation)", q)
 		}
 	}
+}
+
+func advLockTriggerDeadlockVictim(t *testing.T, ctx context.Context, cA, cB *stdsql.Conn, k1, k2 int64) (*stdsql.Tx, *stdsql.Tx) {
+	t.Helper()
+	txA, err := cA.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txB, err := cB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var voidVal stdsql.NullString
+	if err := txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock($1)`, k1).Scan(&voidVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock($1)`, k2).Scan(&voidVal); err != nil {
+		t.Fatal(err)
+	}
+	aDone := make(chan error, 1)
+	go func() {
+		var v stdsql.NullString
+		aDone <- txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock($1)`, k2).Scan(&v)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	err = txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock($1)`, k1).Scan(&voidVal)
+	var se *SQLStateError
+	if !errors.As(err, &se) || se.SQLState() != "40P01" {
+		t.Fatalf("expected SQLSTATE 40P01 for victim txB, got %v", err)
+	}
+	select {
+	case aErr := <-aDone:
+		if aErr != nil {
+			t.Fatalf("surviving txA failed: %v", aErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("surviving txA stayed blocked after victim deadlock")
+	}
+	return txA, txB
+}
+
+func TestPGAdvisoryLock_DeadlockVictimRejectsSQLRollbackAndAutocommit(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	txA, txB := advLockTriggerDeadlockVictim(t, ctx, cA, cB, 3301, 3302)
+	defer func() { _ = txA.Rollback() }()
+	defer func() { _ = txB.Rollback() }()
+
+	// Driver-managed tx handle must reject SQL ROLLBACK without clearing deadlock state.
+	if _, err := txB.ExecContext(ctx, `ROLLBACK`); !errors.Is(err, ErrTransactionsUnsupported) {
+		t.Fatalf("expected ErrTransactionsUnsupported for SQL ROLLBACK on deadlocked driver tx, got %v", err)
+	}
+
+	// Subsequent DDL on the same victim handle must fail with 25P02, not autocommit.
+	var se *SQLStateError
+	_, err = txB.ExecContext(ctx, `CREATE TABLE deadlock_victim_tbl (id INT PRIMARY KEY)`)
+	if !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 for CREATE TABLE on victim txB, got %v", err)
+	}
+
+	if err := txB.Rollback(); err != nil {
+		t.Fatalf("victim txB.Rollback() failed: %v", err)
+	}
+	if err := txA.Commit(); err != nil {
+		t.Fatalf("txA.Commit() failed: %v", err)
+	}
+
+	// Table must not exist after rollback.
+	if _, err := db.ExecContext(ctx, `INSERT INTO deadlock_victim_tbl (id) VALUES (1)`); err == nil {
+		t.Fatal("deadlock_victim_tbl should not exist after victim txB rolled back")
+	}
+}
+
+func TestPGAdvisoryLock_DeadlockVictimRejectsCopyFrom(t *testing.T) {
+	dataDir := t.TempDir()
+	ndjsonPath := filepath.Join(dataDir, "rows.ndjson")
+	if err := os.WriteFile(ndjsonPath, []byte(`{"id":1,"name":"bad"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_copy_victim (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	txA, txB := advLockTriggerDeadlockVictim(t, ctx, cA, cB, 3401, 3402)
+	defer func() { _ = txA.Rollback() }()
+	defer func() { _ = txB.Rollback() }()
+
+	var se *SQLStateError
+	_, err = txB.ExecContext(ctx, fmt.Sprintf(`COPY adv_copy_victim FROM '%s' (FORMAT ndjson)`, ndjsonPath))
+	if !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 for COPY FROM on victim txB, got %v", err)
+	}
+
+	if err := txB.Rollback(); err != nil {
+		t.Fatalf("victim txB.Rollback() failed: %v", err)
+	}
+	if err := txA.Commit(); err != nil {
+		t.Fatalf("txA.Commit() failed: %v", err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM adv_copy_victim`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 rows in adv_copy_victim after rejected COPY FROM, got %d", count)
+	}
+}
+
+func TestPGAdvisoryLock_LimitZeroSkipsVolatileAdvisoryCalls(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	// 1. SELECT pg_try_advisory_lock(7) LIMIT 0 returns 0 rows (with column metadata)
+	// and does NOT acquire lock 7.
+	rows, err := cA.QueryContext(ctx, `SELECT pg_try_advisory_lock(7) AS ok LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 try_lock query failed: %v", err)
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		_ = rows.Close()
+		t.Fatal(err)
+	}
+	if len(cols) != 1 || cols[0] != "ok" {
+		_ = rows.Close()
+		t.Fatalf("LIMIT 0 cols=%v, want [ok]", cols)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		t.Fatal("expected 0 rows from LIMIT 0 query")
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+
+	if advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(7)`) {
+		t.Fatal("pg_advisory_unlock(7) returned true after LIMIT 0 query; lock 7 must not have been acquired")
+	}
+
+	// 2. Contended blocking SELECT pg_advisory_lock(8) LIMIT 0 returns 0 rows immediately without blocking.
+	if !advLockQueryBool(t, ctx, cA, `SELECT pg_try_advisory_lock(8)`) {
+		t.Fatal("cA failed to acquire lock 8")
+	}
+	defer advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(8)`)
+
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows2, err := cB.QueryContext(qCtx, `SELECT pg_advisory_lock(8) LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 blocking advisory lock failed or blocked: %v", err)
+	}
+	cols2, err := rows2.Columns()
+	if err != nil {
+		_ = rows2.Close()
+		t.Fatal(err)
+	}
+	if len(cols2) != 1 {
+		_ = rows2.Close()
+		t.Fatalf("LIMIT 0 blocking lock cols=%v, want 1 column", cols2)
+	}
+	if rows2.Next() {
+		_ = rows2.Close()
+		t.Fatal("expected 0 rows from contended LIMIT 0 blocking lock query")
+	}
+	if err := rows2.Err(); err != nil {
+		_ = rows2.Close()
+		t.Fatal(err)
+	}
+	rows2.Close()
+}
+
+func TestPGAdvisoryLock_ReturningUpdateEvaluatesOnce(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if _, err := c.ExecContext(ctx, `CREATE TABLE adv_ret_upd (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO adv_ret_upd (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Point-update RETURNING pg_advisory_unlock(42) unlocks once and returns true.
+	if !advLockQueryBool(t, ctx, c, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("failed to acquire lock 42")
+	}
+	if got := advLockQueryBool(t, ctx, c, `UPDATE adv_ret_upd SET v = 11 WHERE id = 1 RETURNING pg_advisory_unlock(42)`); !got {
+		t.Fatal("point-update RETURNING pg_advisory_unlock(42) returned false; likely evaluated twice during preflight")
+	}
+	if advLockQueryBool(t, ctx, c, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("expected lock 42 to have no remaining holds")
+	}
+
+	// 2. Point-update RETURNING pg_try_advisory_lock(43) acquires exactly ONE hold.
+	if got := advLockQueryBool(t, ctx, c, `UPDATE adv_ret_upd SET v = 12 WHERE id = 1 RETURNING pg_try_advisory_lock(43)`); !got {
+		t.Fatal("point-update RETURNING pg_try_advisory_lock(43) returned false")
+	}
+	if !advLockQueryBool(t, ctx, c, `SELECT pg_advisory_unlock(43)`) {
+		t.Fatal("first unlock of 43 returned false")
+	}
+	if advLockQueryBool(t, ctx, c, `SELECT pg_advisory_unlock(43)`) {
+		t.Fatal("second unlock of 43 returned true; RETURNING likely evaluated twice during preflight")
+	}
+
+	// 3. Scanned-update RETURNING pg_advisory_unlock(44) unlocks once and returns true.
+	if !advLockQueryBool(t, ctx, c, `SELECT pg_try_advisory_lock(44)`) {
+		t.Fatal("failed to acquire lock 44")
+	}
+	if got := advLockQueryBool(t, ctx, c, `UPDATE adv_ret_upd SET v = 13 WHERE v = 12 RETURNING pg_advisory_unlock(44)`); !got {
+		t.Fatal("scanned-update RETURNING pg_advisory_unlock(44) returned false; likely evaluated twice during preflight")
+	}
+
+	// 4. Failed UPDATE (PK conflict) must NOT unlock 45 during preflight.
+	if !advLockQueryBool(t, ctx, c, `SELECT pg_try_advisory_lock(45)`) {
+		t.Fatal("failed to acquire lock 45")
+	}
+	defer advLockQueryBool(t, ctx, c, `SELECT pg_advisory_unlock(45)`)
+	if _, err := c.ExecContext(ctx, `UPDATE adv_ret_upd SET id = 2 WHERE id = 1 RETURNING pg_advisory_unlock(45)`); err == nil {
+		t.Fatal("expected PK conflict error on UPDATE id = 2")
+	}
+	// If preflight unlocked 45, the defer would fail? Let's explicitly check with a second conn.
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(45)`) {
+		_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(45)`)
+		t.Fatal("failed UPDATE unlocked advisory lock 45 during preflight")
+	}
+}
+
+func TestPGAdvisoryLock_DeadlockVictimRejectsBeginMVCCAndSQLBegin(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	txA, txB := advLockTriggerDeadlockVictim(t, ctx, cA, cB, 3501, 3502)
+	defer func() { _ = txA.Rollback() }()
+	defer func() { _ = txB.Rollback() }()
+
+	var se *SQLStateError
+	// Driver-managed tx handle must reject SQL BEGIN with ErrTransactionsUnsupported.
+	if _, err := txB.ExecContext(ctx, `BEGIN`); !errors.Is(err, ErrTransactionsUnsupported) {
+		t.Fatalf("expected ErrTransactionsUnsupported for SQL BEGIN on victim driver txB, got %v", err)
+	}
+
+	// Non-driver-managed connection with txAbortedByDeadlock must reject both
+	// SQL BEGIN and beginMVCC with 25P02.
+	rawConn, err := connector.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	sc := rawConn.(*sqlConn)
+	sc.txAbortedByDeadlock = true
+	if _, err := sc.execSQLTxnControl(ctx, sqlTxnControlBegin, nil); !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 for SQL BEGIN on deadlock-aborted conn, got %v", err)
+	}
+	if _, err := sc.beginMVCC(ctx, driver.TxOptions{}); !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 for beginMVCC on deadlock-aborted conn, got %v", err)
+	}
+	sc.txAbortedByDeadlock = false
 }

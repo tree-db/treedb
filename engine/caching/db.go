@@ -25739,6 +25739,16 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {
+							// Disjoint non-empty plan: replace the obsolete staged
+							// ledger with a fresh observation timestamp so confirmation
+							// advances to the new group instead of looping forever.
+							if len(plan.SelectedSegments) > 0 {
+								if err := db.setVlogGenerationRewriteLedgerWithStage(plan.SelectedSegments, true, now.UnixNano()); err != nil {
+									db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+									db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: restage disjoint generational rewrite ledger: %w", err))
+									return
+								}
+							}
 							reason = vlogGenerationReasonStaleRatio
 						}
 					} else {

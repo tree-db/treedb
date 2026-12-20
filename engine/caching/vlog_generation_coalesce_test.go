@@ -264,6 +264,7 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	lastSegCtxHasDL bool
 	lastSegOpts     backenddb.ValueLogRewriteOnlineOptions
 	segPlan         backenddb.ValueLogRewritePlan
+	segPlanFn       func() backenddb.ValueLogRewritePlan
 	rewriteCalls    int
 	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
 }
@@ -285,6 +286,9 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.C
 	b.segmentCalls++
 	b.lastSegOpts = opts
 	_, b.lastSegCtxHasDL = ctx.Deadline()
+	if b.segPlanFn != nil {
+		return b.segPlanFn(), nil
+	}
 	return b.segPlan, nil
 }
 
@@ -697,5 +701,113 @@ func TestVlogGenerationRewrite_OrdinaryStaleSegmentFallbackConfirmsAndExecutes(t
 	}
 	if stub.rewriteCalls != 1 || len(stub.lastRewrite.SourceFileIDs) != 1 || stub.lastRewrite.SourceFileIDs[0] != staleID {
 		t.Fatalf("expected ordinary stale segment %d executed on confirm pass, calls=%d ids=%v", staleID, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+}
+
+func TestVlogGenerationRewrite_DisjointCoalesceGroupRestagesAndConfirms(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	big1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	big2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	small1, err := valuelog.EncodeFileID(253, 3)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 3): %v", err)
+	}
+	small2, err := valuelog.EncodeFileID(253, 4)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 4): %v", err)
+	}
+
+	bigPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{big1, big2},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 2 << 20,
+		SelectedBytesLive:  2 << 20,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: big1, BytesTotal: 1 << 20, BytesLive: 1 << 20, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: big2, BytesTotal: 1 << 20, BytesLive: 1 << 20, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	smallPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{small1, small2},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: small1, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: small2, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	call := 0
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlanFn: func() backenddb.ValueLogRewritePlan {
+			call++
+			if call == 1 {
+				return bigPlan
+			}
+			return smallPlan
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: stages the two 1 MiB peers.
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if ledger, _ := db.currentVlogGenerationRewriteLedger(); len(ledger) != 2 || ledger[0].FileID != big1 || ledger[1].FileID != big2 {
+		t.Fatalf("pass 1 expected big pair staged, got=%+v", ledger)
+	}
+
+	// Pass 2 (confirm): returns disjoint 100 KiB pair -> must restage it (not leave big pair stuck).
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("pass 2 expected restage without rewriting disjoint pair, got=%d calls", stub.rewriteCalls)
+	}
+	if ledger, _ := db.currentVlogGenerationRewriteLedger(); len(ledger) != 2 || ledger[0].FileID != small1 || ledger[1].FileID != small2 {
+		t.Fatalf("pass 2 expected staged ledger replaced with small pair [%d %d], got=%+v", small1, small2, ledger)
+	}
+
+	// Pass 3 (confirm): confirms and executes the replacement 100 KiB pair.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("pass 3 expected replacement pair executed, got=%d calls", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != small1 || got[1] != small2 {
+		t.Fatalf("pass 3 expected [%d %d] rewritten, got=%v", small1, small2, got)
 	}
 }

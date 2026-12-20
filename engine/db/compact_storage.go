@@ -257,11 +257,16 @@ type CompactStorageOptions struct {
 	// from one caller snapshot when both lists come from the same source.
 	LeafGenerationProtectedRootIDPairFunc func() (rootIDs []uint64, systemRootIDs []uint64)
 	LeafPackMaxPasses                     int
-	LeafPackMaxGenerationsPerPass         int
-	LeafPackMaxBytesToCopyPerPass         int64
-	LeafPackMinExpectedReclaimBytes       int64
-	LeafPackMinExpectedReclaimRatioPPM    int
-	LeafPackMinReclaimPerCopyPPM          int
+	// LeafPackMaxGenerationsPerPass caps the number of sealed leaf generations
+	// selected per pack pass when > 0. CompactStorageFull defaults to 0
+	// (bounded by LeafPackMaxBytesToCopyPerPass); CompactStorageQuick defaults
+	// to 8. Callers running bounded incremental multi-pass catch-up should set
+	// an explicit positive value.
+	LeafPackMaxGenerationsPerPass      int
+	LeafPackMaxBytesToCopyPerPass      int64
+	LeafPackMinExpectedReclaimBytes    int64
+	LeafPackMinExpectedReclaimRatioPPM int
+	LeafPackMinReclaimPerCopyPPM       int
 	// LeafPackForce bypasses leaf-pack admission thresholds. It is enabled by
 	// CompactStorageExhaustive so benchmark/VACUUM-equivalent compaction can
 	// drain low-yield physical debt instead of stopping at production policy
@@ -1230,6 +1235,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			}
 			break
 		}
+		if compactStorageLeafPackMadeNoProgress(pack) {
+			if len(stats.Phases) > 0 {
+				stats.Phases[len(stats.Phases)-1].Skipped = true
+				stats.Phases[len(stats.Phases)-1].SkipReason = "no_progress"
+			}
+			break
+		}
 		compactStorageRememberLeafPackCreatedFileIDs(compactLeafPackCreatedFileIDs, pack)
 		if err := db.refreshCompactStorageLeafPageLog(compactLeafLog); err != nil {
 			return stats, err
@@ -2131,6 +2143,13 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						stats.Phases[len(stats.Phases)-1].Skipped = true
 						stats.Phases[len(stats.Phases)-1].SkipReason = pack.SkipReason
 					}
+					*leafPackPassesRemaining = 0
+				} else if compactStorageLeafPackMadeNoProgress(pack) {
+					if len(stats.Phases) > 0 {
+						stats.Phases[len(stats.Phases)-1].Skipped = true
+						stats.Phases[len(stats.Phases)-1].SkipReason = "no_progress"
+					}
+					*leafPackPassesRemaining = 0
 				} else {
 					compactStorageRememberLeafPackCreatedFileIDs(ignoredLeafPackRawFileIDs, pack)
 					if err := db.refreshCompactStorageLeafPageLog(compactLeafLog); err != nil {
@@ -2638,6 +2657,13 @@ func compactStorageLeafGenerationFilesIgnored(gen LeafGenerationPlanGeneration, 
 		}
 	}
 	return true
+}
+
+func compactStorageLeafPackMadeNoProgress(pack LeafGenerationPackRunOnceStats) bool {
+	return pack.Pack.GenerationsMatched == 0 &&
+		len(pack.Pack.CreatedFileIDs) == 0 &&
+		pack.Pack.LeafPagesCopied == 0 &&
+		pack.Pack.BytesCopied == 0
 }
 
 func compactStorageRememberLeafPackCreatedFileIDs(ignoredRawFileIDs map[uint32]struct{}, pack LeafGenerationPackRunOnceStats) {

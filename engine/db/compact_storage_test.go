@@ -4702,3 +4702,88 @@ func TestLeafGenerationPlan_CanceledContextInterruptsFastCodecScanWithoutCaching
 		t.Fatal("expected healthy retry to latch CachedSealedHasFastBlockCodec()=(true, true)")
 	}
 }
+
+func TestCompactStorageLeafPackMadeNoProgress(t *testing.T) {
+	if !compactStorageLeafPackMadeNoProgress(LeafGenerationPackRunOnceStats{Ran: true}) {
+		t.Fatal("expected zeroed pack stats to report no progress")
+	}
+	cases := []struct {
+		name  string
+		stats LeafGenerationPackRunOnceStats
+	}{
+		{
+			name:  "matched_generation",
+			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{GenerationsMatched: 1}},
+		},
+		{
+			name:  "created_file",
+			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{CreatedFileIDs: []uint32{7}}},
+		},
+		{
+			name:  "copied_pages",
+			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{LeafPagesCopied: 1}},
+		},
+		{
+			name:  "copied_bytes",
+			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{BytesCopied: 64}},
+		},
+	}
+	for _, tc := range cases {
+		if compactStorageLeafPackMadeNoProgress(tc.stats) {
+			t.Fatalf("%s: expected progress=true", tc.name)
+		}
+	}
+}
+
+func TestCompactStorageSettleStopsRetryingLeafPackAfterSkip(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	d, leafLog, _ := openLeafGenerationPackTestDB(t)
+
+	writeLeafGenerationKeys(t, d, "left", 2048, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf left: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, d, "left", 0, 1024, 'b')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf current: %v", err)
+	}
+	writeLeafGenerationKeys(t, d, "anchor", 16, 'c')
+	d.SetLeafPageLog(nil)
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	// Force MaxBytesToCopyPerPass=1 so compactStorageLeafPackDebtFromPlan falls
+	// back to reporting candidate debt on the oversize selection error while
+	// packRunOnce skips with !pack.Ran. Settle must stop after 1 attempt instead
+	// of re-auditing and retrying across all 4 settle passes.
+	opts := normalizeCompactStorageOptions(CompactStorageOptions{
+		Mode:                          CompactStorageFull,
+		LeafPackMaxPasses:             4,
+		LeafPackMaxGenerationsPerPass: 1,
+		LeafPackMaxBytesToCopyPerPass: 1,
+		LeafPackMinReclaimPerCopyPPM:  1,
+	})
+	var stats CompactStorageStats
+	remaining := opts.LeafPackMaxPasses
+	var carry compactStorageLeafPackPlanState
+	auditSession := &compactStorageAuditSession{}
+	defer auditSession.close()
+	ignored := make(map[uint32]struct{})
+
+	if err := d.settleCompactStorageGCWithOwner(context.Background(), opts, &stats, true, nil, ignored, &remaining, auditSession, &carry, nil); err != nil {
+		t.Fatalf("settleCompactStorageGCWithOwner: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("leafPackPassesRemaining=%d want 0 after skipped settle pack", remaining)
+	}
+	if got := len(stats.LeafGenerationPacks); got != 1 {
+		t.Fatalf("settle leaf pack attempts=%d want 1, phases=%+v", got, stats.Phases)
+	}
+	if stats.LeafGenerationPacks[0].Ran {
+		t.Fatalf("expected settle leaf pack to skip oversize candidate, got %+v", stats.LeafGenerationPacks[0])
+	}
+	if compactStoragePhaseSeen(stats.Phases, "settle-leaf-generation-pack-2") {
+		t.Fatalf("settle retried leaf pack after skip: phases=%+v", stats.Phases)
+	}
+}

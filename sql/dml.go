@@ -266,6 +266,7 @@ func execUpdateCore(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (int64, UpdateStats, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	var stats UpdateStats
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {

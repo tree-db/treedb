@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -272,6 +273,17 @@ func columnDefaultIsVolatile(e Expr) bool {
 
 func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 	switch n := e.(type) {
+	case *LiteralExpr:
+		switch n.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return collections.RowColInt64, true
+		case query.KindFloat64:
+			return collections.RowColFloat64, true
+		case query.KindString:
+			return collections.RowColString, true
+		case query.KindBool:
+			return collections.RowColBool, true
+		}
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
@@ -300,15 +312,29 @@ func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 	case *UnaryExpr:
 		return inferVolatileDefaultRowType(n.Child)
 	case *BinaryExpr:
-		lt, lok := inferVolatileDefaultRowType(n.Left)
-		rt, rok := inferVolatileDefaultRowType(n.Right)
-		if lok && rok {
-			if lt == collections.RowColFloat64 || rt == collections.RowColFloat64 {
-				return collections.RowColFloat64, true
+		switch n.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
+			query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch:
+			return collections.RowColBool, true
+		case query.OpConcat:
+			return collections.RowColString, true
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow:
+			lt, lok := inferVolatileDefaultRowType(n.Left)
+			rt, rok := inferVolatileDefaultRowType(n.Right)
+			if lok && rok {
+				if lt == collections.RowColFloat64 || rt == collections.RowColFloat64 {
+					return collections.RowColFloat64, true
+				}
+				if lt == collections.RowColInt64 && rt == collections.RowColInt64 {
+					return collections.RowColInt64, true
+				}
 			}
-			if lt == collections.RowColInt64 && rt == collections.RowColInt64 {
-				return collections.RowColInt64, true
-			}
+			return "", false
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			return collections.RowColInt64, true
 		}
 	}
 	return "", false
@@ -374,7 +400,11 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
 	if columnDefaultIsVolatile(expr) {
-		if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, col.Type) {
+		inferred, ok := inferVolatileDefaultRowType(expr)
+		if !ok {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetType)
+		}
+		if !volatileDefaultTypeCompatible(inferred, col.Type) {
 			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with new type %s (use DROP DEFAULT first)", col.Name, inferred, targetType)
 		}
 		if targetUT != nil {
@@ -398,6 +428,42 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	return nil
 }
 
+func parseTemporalDeclaredPrecision(declared string) (prec int, hasPrec bool) {
+	declared = strings.ToUpper(strings.TrimSpace(declared))
+	_, rest, ok := strings.Cut(declared, "(")
+	if !ok {
+		return 6, false
+	}
+	numStr, _, ok := strings.Cut(rest, ")")
+	if !ok {
+		return 6, false
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil || p < 0 {
+		return 6, false
+	}
+	if p > 6 {
+		p = 6
+	}
+	return p, true
+}
+
+func formatColumnDefaultTimestamp(t time.Time, sc collections.RowColumnDef) string {
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "DATE" {
+		return t.Format("2006-01-02")
+	}
+	withTZ := columnDefaultNowWithTZ(sc)
+	if prec, hasPrec := parseTemporalDeclaredPrecision(declared); hasPrec && prec < 6 {
+		unit := time.Microsecond
+		for i := 0; i < 6-prec; i++ {
+			unit *= 10
+		}
+		t = t.Round(unit)
+	}
+	return query.FormatPGTimestampW7(t, withTZ)
+}
+
 func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowColumnDef, e Expr) (Expr, error) {
 	if e == nil {
 		return nil, nil
@@ -407,7 +473,7 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, columnDefaultNowWithTZ(sc)))}, nil
+		return &LiteralExpr{Val: query.StringValue(formatColumnDefaultTimestamp(t, sc))}, nil
 	}
 	if isCurrentDateExpr(e) {
 		t, err := columnDefaultTimestampTime(ctx)
@@ -635,7 +701,7 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 		if err != nil {
 			return collections.RowValue{}, err
 		}
-		return collections.RowString(query.FormatPGTimestampW7(t, columnDefaultNowWithTZ(sc))), nil
+		return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
 	}
 	if isCurrentDateExpr(expr) {
 		t, err := columnDefaultTimestampTime(ctx)

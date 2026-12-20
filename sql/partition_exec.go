@@ -1094,6 +1094,28 @@ func preflightPartitionedUpdateNoMove(
 	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
 		return nil
 	}
+	if parentSchema != nil && len(partMeta.Spec.Columns) > 0 {
+		pkSet := make(map[string]struct{}, len(partMeta.Spec.Columns))
+		for _, pk := range partMeta.Spec.Columns {
+			pkSet[pk] = struct{}{}
+		}
+		for _, a := range stmt.Assignments {
+			if _, isPK := pkSet[a.Column]; !isPK || !isDefaultKeywordExpr(a.Value) {
+				continue
+			}
+			sc, ok := rowSchemaColumnByName(parentSchema, a.Column)
+			if !ok || sc.DefaultExpr == "" {
+				continue
+			}
+			expr, pErr := parseColumnDefaultExprCached(sc.DefaultExpr)
+			if pErr != nil {
+				return pErr
+			}
+			if columnDefaultIsVolatile(expr) {
+				return fmt.Errorf("%w: UPDATE of partition key column %q to volatile DEFAULT is not supported", ErrUnsupportedSQL, a.Column)
+			}
+		}
+	}
 	budget := newMemBudget(qOpts)
 	for _, child := range children {
 		if err := ctx.Err(); err != nil {
@@ -1300,6 +1322,7 @@ func execPartitionedUpdate(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (int64, UpdateStats, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	var stats UpdateStats
 	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
 	if err != nil {
@@ -1336,6 +1359,7 @@ func execPartitionedUpdateReturning(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (driver.Rows, UpdateStats, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	var stats UpdateStats
 	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
 	if err != nil {
@@ -1367,6 +1391,7 @@ func execPartitionedUpdateInTx(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int64, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
 	if err != nil {
 		return 0, err

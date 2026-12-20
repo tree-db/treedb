@@ -1821,6 +1821,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err

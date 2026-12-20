@@ -5473,7 +5473,7 @@ func (p *parser) parseSQLColumnTypeWithDeclaration(declaredType *string) (string
 		return arrayType(dimCount), 0, nil
 	}
 
-	if declaredType != nil && (charLength > 0 || (upper == "TIMESTAMP" && typeModifiers != "")) {
+	if declaredType != nil && (charLength > 0 || ((upper == "TIMESTAMP" || upper == "TIMESTAMPTZ") && typeModifiers != "")) {
 		*declaredType = upper + typeModifiers
 	}
 	return upper, vecDims, nil

@@ -1040,3 +1040,208 @@ func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
 		t.Fatalf("partitioned UPDATE SET DEFAULT got %v, want permutation of [11 12]", got)
 	}
 }
+
+func TestColumnDefaultsVolatileBinaryOperatorsAndAlterFailClosed(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('bool_seq_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_bool_ops (
+		id INT PRIMARY KEY,
+		rand_cmp BOOLEAN NOT NULL DEFAULT (random() < random()),
+		seq_cmp BOOLEAN NOT NULL DEFAULT (nextval('bool_seq_s') > nextval('bool_seq_s')),
+		seq_plus INT NOT NULL DEFAULT (nextval('bool_seq_s') + 1)
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_bool_ops: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_bool_ops (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT vol_bool_ops: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_bool_ops SET rand_cmp = DEFAULT, seq_cmp = DEFAULT, seq_plus = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE vol_bool_ops SET DEFAULT: %v", err)
+	}
+	var randCmp, seqCmp bool
+	var seqPlus int64
+	if err := conn.QueryRowContext(ctx, `SELECT rand_cmp, seq_cmp, seq_plus FROM vol_bool_ops WHERE id = 1`).Scan(&randCmp, &seqCmp, &seqPlus); err != nil {
+		t.Fatalf("SELECT vol_bool_ops: %v", err)
+	}
+	if seqCmp {
+		t.Fatalf("expected nextval() > nextval() to be false, got true")
+	}
+	if seqPlus <= 1 {
+		t.Fatalf("expected seq_plus > 1, got %d", seqPlus)
+	}
+
+	// ALTER TYPE on nextval('s') + 1 -> TEXT must fail closed.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE vol_bool_ops ALTER COLUMN seq_plus TYPE TEXT`); err == nil {
+		t.Fatal("expected ALTER TYPE INT -> TEXT on (nextval + 1) default to fail closed")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsPartitionKeyVolatileDefaultUpdateRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('pk_vol_s', 8)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_p (id INT NOT NULL DEFAULT nextval('pk_vol_s'), v INT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_c1 PARTITION OF pk_vol_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_c2 PARTITION OF pk_vol_p FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pk_vol_p (id, v) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err == nil {
+		t.Fatal("expected UPDATE of partition key to volatile DEFAULT to fail closed")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	var v int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM pk_vol_p WHERE id = 1`).Scan(&v); err != nil || v != 100 {
+		t.Fatalf("row should remain unchanged at id=1 v=100, got v=%d err=%v", v, err)
+	}
+}
+
+func TestColumnDefaultsSharedStatementClockOnUpdateAndPartitions(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('clk_seq_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_upd (id INT PRIMARY KEY, stamp TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text || '#' || nextval('clk_seq_s')::text))`); err != nil {
+		t.Fatalf("CREATE TABLE clk_upd: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO clk_upd (id, stamp) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT clk_upd: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE clk_upd SET stamp = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE clk_upd: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT stamp FROM clk_upd ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT clk_upd: %v", err)
+	}
+	defer rows.Close()
+	var tsPart string
+	seqs := map[string]bool{}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		tp, sp, ok := strings.Cut(s, "#")
+		if !ok {
+			t.Fatalf("unexpected stamp format %q", s)
+		}
+		if tsPart == "" {
+			tsPart = tp
+		} else if tp != tsPart {
+			t.Fatalf("expected shared statement timestamp across rows, got %q vs %q", tsPart, tp)
+		}
+		seqs[sp] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seqs) != 3 {
+		t.Fatalf("expected 3 distinct sequence suffixes, got %v", seqs)
+	}
+
+	// Partitioned UPDATE shares one NOW() across child partitions.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part (id INT NOT NULL, ts TIMESTAMPTZ NOT NULL DEFAULT NOW()) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part_1 PARTITION OF clk_part FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part_1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part_2 PARTITION OF clk_part FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part_2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO clk_part (id, ts) VALUES (1, '2020-01-01 00:00:00+00'), (11, '2020-01-01 00:00:00+00')`); err != nil {
+		t.Fatalf("INSERT clk_part: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE clk_part SET ts = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE clk_part: %v", err)
+	}
+	var ts1, ts2 string
+	if err := conn.QueryRowContext(ctx, `SELECT ts FROM clk_part WHERE id = 1`).Scan(&ts1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT ts FROM clk_part WHERE id = 11`).Scan(&ts2); err != nil {
+		t.Fatal(err)
+	}
+	if ts1 != ts2 {
+		t.Fatalf("expected identical statement timestamp across partitions, got %q vs %q", ts1, ts2)
+	}
+}
+
+func TestColumnDefaultsTemporalDeclaredDateAndPrecision(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE temp_prec (
+		id INT PRIMARY KEY,
+		d_from_ts DATE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		ts0 TIMESTAMP(0) NOT NULL DEFAULT NOW(),
+		tstz0 TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE temp_prec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO temp_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT temp_prec: %v", err)
+	}
+	var dFromTS, ts0, tstz0 string
+	if err := db.QueryRowContext(ctx, `SELECT d_from_ts, ts0, tstz0 FROM temp_prec WHERE id = 1`).Scan(&dFromTS, &ts0, &tstz0); err != nil {
+		t.Fatalf("SELECT temp_prec: %v", err)
+	}
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	if !dateRe.MatchString(dFromTS) {
+		t.Fatalf("DATE DEFAULT CURRENT_TIMESTAMP = %q, want YYYY-MM-DD", dFromTS)
+	}
+	ts0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
+	if !ts0Re.MatchString(ts0) {
+		t.Fatalf("TIMESTAMP(0) DEFAULT NOW() = %q, want YYYY-MM-DD HH:MM:SS (no fractional seconds)", ts0)
+	}
+	tstz0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(:\d{2})?$`)
+	if !tstz0Re.MatchString(tstz0) {
+		t.Fatalf("TIMESTAMPTZ(0) DEFAULT NOW() = %q, want YYYY-MM-DD HH:MM:SS±TZ (no fractional seconds)", tstz0)
+	}
+}

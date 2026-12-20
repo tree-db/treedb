@@ -257,6 +257,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
+		c.releaseAllXactAdvisoryLocks()
 		c.restoreLocalSearchPath()
 	}
 }

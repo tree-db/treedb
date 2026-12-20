@@ -1,0 +1,524 @@
+package sql
+
+import (
+	"context"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+
+	"treedb.dev/query"
+)
+
+// advisoryLockKey uniquely identifies a PostgreSQL advisory lock.
+// Single-argument (bigint) locks and two-argument (int4, int4) locks occupy
+// distinct namespaces, matching PostgreSQL's objsubid = 1 vs objsubid = 2.
+type advisoryLockKey struct {
+	key int64
+	two bool
+}
+
+type advisoryHoldKey struct {
+	lock   advisoryLockKey
+	shared bool
+}
+
+type advisoryLockEntry struct {
+	exclOwner *sqlConn
+	exclCount int
+	sharedCnt map[*sqlConn]int
+	sharedTot int
+	waiters   []chan struct{}
+}
+
+// advisoryLockTable coordinates PostgreSQL advisory locks across all
+// connections created by a single Connector.
+//
+// Lock ordering invariant:
+//
+//	owner.advisoryMu -> t.mu
+//	owner.advisoryMu -> connector.advisoryMu
+//
+// Both t.mu and connector.advisoryMu are leaf locks; neither ever acquires
+// another mutex while held. Holding owner.advisoryMu across both the table
+// mutation and per-connection hold tracking eliminates any race window
+// between acquire and concurrent Close(), ResetSession(), unlockOne(), or
+// clearActiveTx().
+type advisoryLockTable struct {
+	mu      sync.Mutex
+	entries map[advisoryLockKey]*advisoryLockEntry
+}
+
+func newAdvisoryLockTable() *advisoryLockTable {
+	return &advisoryLockTable{entries: make(map[advisoryLockKey]*advisoryLockEntry)}
+}
+
+func (t *advisoryLockTable) getOrCreateLocked(k advisoryLockKey) *advisoryLockEntry {
+	e, ok := t.entries[k]
+	if !ok {
+		e = &advisoryLockEntry{}
+		t.entries[k] = e
+	}
+	return e
+}
+
+func (t *advisoryLockTable) notifyWaitersLocked(e *advisoryLockEntry) {
+	for _, ch := range e.waiters {
+		close(ch)
+	}
+	e.waiters = nil
+}
+
+func (t *advisoryLockTable) removeWaiterLocked(e *advisoryLockEntry, ch chan struct{}) {
+	for i, w := range e.waiters {
+		if w == ch {
+			last := len(e.waiters) - 1
+			e.waiters[i] = e.waiters[last]
+			e.waiters[last] = nil
+			e.waiters = e.waiters[:last]
+			return
+		}
+	}
+}
+
+func (t *advisoryLockTable) cleanupIfEmptyLocked(k advisoryLockKey, e *advisoryLockEntry) {
+	if e.exclCount == 0 && e.sharedTot == 0 && len(e.waiters) == 0 && t.entries[k] == e {
+		delete(t.entries, k)
+	}
+}
+
+func (t *advisoryLockTable) canAcquireLocked(e *advisoryLockEntry, owner *sqlConn, shared bool) bool {
+	if shared {
+		return e.exclCount == 0 || e.exclOwner == owner
+	}
+	if e.exclCount > 0 && e.exclOwner != owner {
+		return false
+	}
+	if e.sharedTot > 0 {
+		// Re-entrant upgrade is permitted only if this session is the sole shared holder.
+		ownShared := 0
+		if e.sharedCnt != nil {
+			ownShared = e.sharedCnt[owner]
+		}
+		if e.sharedTot != ownShared {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *advisoryLockTable) recordAcquireLocked(e *advisoryLockEntry, owner *sqlConn, shared bool) {
+	if shared {
+		if e.sharedCnt == nil {
+			e.sharedCnt = make(map[*sqlConn]int)
+		}
+		e.sharedCnt[owner]++
+		e.sharedTot++
+		return
+	}
+	e.exclOwner = owner
+	e.exclCount++
+}
+
+func (t *advisoryLockTable) releaseCountLocked(owner *sqlConn, k advisoryLockKey, shared bool, count int) {
+	if count <= 0 {
+		return
+	}
+	e, ok := t.entries[k]
+	if !ok {
+		return
+	}
+	dropped := false
+	if shared {
+		if e.sharedCnt != nil {
+			cur := e.sharedCnt[owner]
+			drop := min(cur, count)
+			if drop > 0 {
+				e.sharedTot -= drop
+				if cur-drop == 0 {
+					delete(e.sharedCnt, owner)
+				} else {
+					e.sharedCnt[owner] = cur - drop
+				}
+				dropped = true
+			}
+		}
+	} else if e.exclOwner == owner {
+		drop := min(e.exclCount, count)
+		if drop > 0 {
+			e.exclCount -= drop
+			if e.exclCount == 0 {
+				e.exclOwner = nil
+			}
+			dropped = true
+		}
+	}
+	if dropped {
+		t.notifyWaitersLocked(e)
+	}
+	t.cleanupIfEmptyLocked(k, e)
+}
+
+func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, xact, autocommit bool) (bool, error) {
+	owner.advisoryMu.Lock()
+	if owner.advClosed {
+		owner.advisoryMu.Unlock()
+		return false, fmt.Errorf("%w: connection is closed", driver.ErrBadConn)
+	}
+	t.mu.Lock()
+	e := t.getOrCreateLocked(k)
+	if !t.canAcquireLocked(e, owner, shared) {
+		t.cleanupIfEmptyLocked(k, e)
+		t.mu.Unlock()
+		owner.advisoryMu.Unlock()
+		return false, nil
+	}
+	if !autocommit {
+		t.recordAcquireLocked(e, owner, shared)
+		owner.trackAdvisoryLockLocked(k, shared, xact)
+	} else {
+		// Autocommit xact lock is released before returning; no net hold change.
+		t.cleanupIfEmptyLocked(k, e)
+	}
+	t.mu.Unlock()
+	owner.advisoryMu.Unlock()
+	return true, nil
+}
+
+func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisoryLockKey, shared, xact, autocommit bool) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		owner.advisoryMu.Lock()
+		if owner.advClosed {
+			owner.advisoryMu.Unlock()
+			return fmt.Errorf("%w: connection is closed", driver.ErrBadConn)
+		}
+		t.mu.Lock()
+		e := t.getOrCreateLocked(k)
+		if t.canAcquireLocked(e, owner, shared) {
+			if !autocommit {
+				t.recordAcquireLocked(e, owner, shared)
+				owner.trackAdvisoryLockLocked(k, shared, xact)
+			} else {
+				// Autocommit xact lock is released before returning; no net hold change.
+				t.cleanupIfEmptyLocked(k, e)
+			}
+			t.mu.Unlock()
+			owner.advisoryMu.Unlock()
+			return nil
+		}
+		waitCh := make(chan struct{})
+		e.waiters = append(e.waiters, waitCh)
+		t.mu.Unlock()
+		owner.advisoryMu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			t.mu.Lock()
+			t.removeWaiterLocked(e, waitCh)
+			t.cleanupIfEmptyLocked(k, e)
+			t.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+}
+
+func (t *advisoryLockTable) unlockOne(owner *sqlConn, k advisoryLockKey, shared bool) bool {
+	owner.advisoryMu.Lock()
+	if !owner.untrackAdvisoryLockLocked(k, shared, false) {
+		owner.advisoryMu.Unlock()
+		return false
+	}
+	t.mu.Lock()
+	t.releaseCountLocked(owner, k, shared, 1)
+	t.mu.Unlock()
+	owner.advisoryMu.Unlock()
+	return true
+}
+
+func (c *sqlConn) advisoryLockTable() *advisoryLockTable {
+	if c == nil || c.connector == nil {
+		return nil
+	}
+	c.connector.advisoryMu.Lock()
+	if c.connector.advisoryLocks == nil {
+		c.connector.advisoryLocks = newAdvisoryLockTable()
+	}
+	t := c.connector.advisoryLocks
+	c.connector.advisoryMu.Unlock()
+	return t
+}
+
+func (c *sqlConn) existingAdvisoryLockTable() *advisoryLockTable {
+	if c == nil || c.connector == nil {
+		return nil
+	}
+	c.connector.advisoryMu.Lock()
+	t := c.connector.advisoryLocks
+	c.connector.advisoryMu.Unlock()
+	return t
+}
+
+func (c *sqlConn) trackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool) {
+	hk := advisoryHoldKey{lock: k, shared: shared}
+	if xact {
+		if c.xactAdvLocks == nil {
+			c.xactAdvLocks = make(map[advisoryHoldKey]int)
+		}
+		c.xactAdvLocks[hk]++
+		return
+	}
+	if c.sessAdvLocks == nil {
+		c.sessAdvLocks = make(map[advisoryHoldKey]int)
+	}
+	c.sessAdvLocks[hk]++
+}
+
+func (c *sqlConn) untrackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool) bool {
+	hk := advisoryHoldKey{lock: k, shared: shared}
+	m := c.sessAdvLocks
+	if xact {
+		m = c.xactAdvLocks
+	}
+	n := m[hk]
+	if n <= 0 {
+		return false
+	}
+	if n == 1 {
+		delete(m, hk)
+	} else {
+		m[hk] = n - 1
+	}
+	return true
+}
+
+func (c *sqlConn) releaseAllSessionAdvisoryLocks() {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	held := c.sessAdvLocks
+	c.sessAdvLocks = nil
+	if len(held) > 0 {
+		if t := c.existingAdvisoryLockTable(); t != nil {
+			t.mu.Lock()
+			for hk, count := range held {
+				t.releaseCountLocked(c, hk.lock, hk.shared, count)
+			}
+			t.mu.Unlock()
+		}
+	}
+	c.advisoryMu.Unlock()
+}
+
+func (c *sqlConn) releaseAllXactAdvisoryLocks() {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	held := c.xactAdvLocks
+	c.xactAdvLocks = nil
+	if len(held) > 0 {
+		if t := c.existingAdvisoryLockTable(); t != nil {
+			t.mu.Lock()
+			for hk, count := range held {
+				t.releaseCountLocked(c, hk.lock, hk.shared, count)
+			}
+			t.mu.Unlock()
+		}
+	}
+	c.advisoryMu.Unlock()
+}
+
+func (c *sqlConn) releaseAllAdvisoryLocks(markClosed bool) {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	if markClosed {
+		c.advClosed = true
+	}
+	sess := c.sessAdvLocks
+	xact := c.xactAdvLocks
+	c.sessAdvLocks = nil
+	c.xactAdvLocks = nil
+	if len(sess) > 0 || len(xact) > 0 {
+		if t := c.existingAdvisoryLockTable(); t != nil {
+			t.mu.Lock()
+			for hk, count := range sess {
+				t.releaseCountLocked(c, hk.lock, hk.shared, count)
+			}
+			for hk, count := range xact {
+				t.releaseCountLocked(c, hk.lock, hk.shared, count)
+			}
+			t.mu.Unlock()
+		}
+	}
+	c.advisoryMu.Unlock()
+}
+
+func parseAdvisoryArgInt64(v query.Value, typeName string) (int64, error) {
+	switch v.Kind {
+	case query.KindInt64:
+		return v.I64, nil
+	case query.KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return 0, schemaErr("22003", "value %d is out of range for type %s", v.U64, typeName)
+		}
+		return int64(v.U64), nil
+	case query.KindString:
+		s := strings.TrimSpace(v.AsString())
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			var numErr *strconv.NumError
+			if errors.As(err, &numErr) && errors.Is(numErr.Err, strconv.ErrRange) {
+				return 0, schemaErr("22003", "value %q is out of range for type %s", v.AsString(), typeName)
+			}
+			return 0, schemaErr("22P02", "invalid input syntax for type %s: %q", typeName, v.AsString())
+		}
+		return n, nil
+	default:
+		return 0, schemaErr("22P02", "invalid input syntax for type %s: got %s", typeName, v.Kind)
+	}
+}
+
+func parseAdvisoryArgInt32(v query.Value) (int32, error) {
+	n, err := parseAdvisoryArgInt64(v, "integer")
+	if err != nil {
+		return 0, err
+	}
+	if n < math.MinInt32 || n > math.MaxInt32 {
+		return 0, schemaErr("22003", "value %d is out of range for type integer", n)
+	}
+	return int32(n), nil
+}
+
+func parseAdvisoryLockKey(args []query.Value) (advisoryLockKey, bool, error) {
+	switch len(args) {
+	case 1:
+		if args[0].IsNullOrMissing() {
+			return advisoryLockKey{}, false, nil
+		}
+		k, err := parseAdvisoryArgInt64(args[0], "bigint")
+		if err != nil {
+			return advisoryLockKey{}, false, err
+		}
+		return advisoryLockKey{key: k, two: false}, true, nil
+	case 2:
+		if args[0].IsNullOrMissing() || args[1].IsNullOrMissing() {
+			return advisoryLockKey{}, false, nil
+		}
+		k1, err := parseAdvisoryArgInt32(args[0])
+		if err != nil {
+			return advisoryLockKey{}, false, err
+		}
+		k2, err := parseAdvisoryArgInt32(args[1])
+		if err != nil {
+			return advisoryLockKey{}, false, err
+		}
+		combined := (int64(uint32(k1)) << 32) | int64(uint32(k2))
+		return advisoryLockKey{key: combined, two: true}, true, nil
+	default:
+		return advisoryLockKey{}, false, fmt.Errorf("%w: advisory lock requires 1 or 2 arguments", ErrSyntax)
+	}
+}
+
+func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Context) (*query.Expr, bool, error) {
+	var (
+		shared bool
+		tryOp  bool
+		unlock bool
+		xact   bool
+	)
+	switch upper {
+	case "PG_ADVISORY_LOCK":
+	case "PG_ADVISORY_LOCK_SHARED":
+		shared = true
+	case "PG_TRY_ADVISORY_LOCK":
+		tryOp = true
+	case "PG_TRY_ADVISORY_LOCK_SHARED":
+		shared, tryOp = true, true
+	case "PG_ADVISORY_UNLOCK":
+		unlock = true
+	case "PG_ADVISORY_UNLOCK_SHARED":
+		shared, unlock = true, true
+	case "PG_ADVISORY_UNLOCK_ALL":
+		if len(args) != 0 {
+			return nil, true, fmt.Errorf("%w: PG_ADVISORY_UNLOCK_ALL takes no arguments", ErrSyntax)
+		}
+		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
+			if c := catalogConn(ctx); c != nil {
+				c.releaseAllSessionAdvisoryLocks()
+			}
+			return query.NullValue(), nil
+		}), true, nil
+	case "PG_ADVISORY_XACT_LOCK":
+		xact = true
+	case "PG_ADVISORY_XACT_LOCK_SHARED":
+		shared, xact = true, true
+	case "PG_TRY_ADVISORY_XACT_LOCK":
+		tryOp, xact = true, true
+	case "PG_TRY_ADVISORY_XACT_LOCK_SHARED":
+		shared, tryOp, xact = true, true, true
+	default:
+		return nil, false, nil
+	}
+
+	if len(args) < 1 || len(args) > 2 {
+		return nil, true, fmt.Errorf("%w: %s requires 1 or 2 arguments", ErrSyntax, upper)
+	}
+
+	return query.CallCustom(upper, func(evalArgs []query.Value) (query.Value, error) {
+		k, ok, err := parseAdvisoryLockKey(evalArgs)
+		if err != nil {
+			return query.Value{}, err
+		}
+		if !ok {
+			return query.NullValue(), nil
+		}
+		c := catalogConn(ctx)
+		if c == nil {
+			// Standalone evaluation without a connection handle (e.g., DDL validation).
+			if unlock {
+				return query.BoolValue(false), nil
+			}
+			if tryOp {
+				return query.BoolValue(true), nil
+			}
+			return query.NullValue(), nil
+		}
+		t := c.advisoryLockTable()
+		if t == nil {
+			if unlock {
+				return query.BoolValue(false), nil
+			}
+			if tryOp {
+				return query.BoolValue(true), nil
+			}
+			return query.NullValue(), nil
+		}
+		if unlock {
+			return query.BoolValue(t.unlockOne(c, k, shared)), nil
+		}
+		// Match PostgreSQL semantics: xact locks acquired outside an explicit
+		// transaction are released at the end of the statement (no-op hold).
+		autocommit := xact && c.activeTx == nil
+		if tryOp {
+			acquired, err := t.tryLock(c, k, shared, xact, autocommit)
+			if err != nil {
+				return query.Value{}, err
+			}
+			return query.BoolValue(acquired), nil
+		}
+		if err := t.lock(ctx, c, k, shared, xact, autocommit); err != nil {
+			return query.Value{}, err
+		}
+		return query.NullValue(), nil
+	}, args...), true, nil
+}

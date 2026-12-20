@@ -1,0 +1,808 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"math"
+	"sync"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+	"treedb.dev/collections"
+)
+
+func advLockOpenDB(t testing.TB) (*Connector, *stdsql.DB, func()) {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.ValueLog.PointerThreshold = 128
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	connector := NewConnector(mgr)
+	db := stdsql.OpenDB(connector)
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	cleanup := func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = closeBackend()
+	}
+	return connector, db, cleanup
+}
+
+func advLockQueryBool(t *testing.T, ctx context.Context, conn *stdsql.Conn, q string, args ...any) bool {
+	t.Helper()
+	var got bool
+	if err := conn.QueryRowContext(ctx, q, args...).Scan(&got); err != nil {
+		t.Fatalf("%s: unexpected error: %v", q, err)
+	}
+	return got
+}
+
+func advLockQueryNull(t *testing.T, ctx context.Context, conn *stdsql.Conn, q string, args ...any) {
+	t.Helper()
+	var got stdsql.NullBool
+	if err := conn.QueryRowContext(ctx, q, args...).Scan(&got); err != nil {
+		t.Fatalf("%s: unexpected error: %v", q, err)
+	}
+	if got.Valid {
+		t.Fatalf("%s: expected NULL, got %v", q, got.Bool)
+	}
+}
+
+func advLockQuerySQLState(t *testing.T, ctx context.Context, conn *stdsql.Conn, wantCode, q string, args ...any) {
+	t.Helper()
+	var dummy any
+	err := conn.QueryRowContext(ctx, q, args...).Scan(&dummy)
+	if err == nil {
+		t.Fatalf("%s: expected SQLSTATE %s, got nil", q, wantCode)
+	}
+	var se *SQLStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("%s: expected *SQLStateError(%s), got %T: %v", q, wantCode, err, err)
+	}
+	if se.SQLState() != wantCode {
+		t.Fatalf("%s: SQLSTATE = %q, want %q (msg=%q)", q, se.SQLState(), wantCode, se.Message)
+	}
+}
+
+func TestPGAdvisoryLock_SessionBasicAndNamespaces(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// 1-arg lock via pg_advisory_lock and pg_catalog prefix.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock($1)`, int64(42))
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, int64(42)) {
+		t.Fatal("c2 unexpectedly acquired 1-arg lock 42 held by c1")
+	}
+
+	// Distinct 2-arg namespace (0, 42) must not conflict with 1-arg (42).
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1, $2)`, int32(0), int32(42)) {
+		t.Fatal("c2 failed to acquire 2-arg lock (0, 42) in separate namespace")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(0, 42)`) {
+		t.Fatal("c1 unexpectedly acquired 2-arg lock (0, 42) held by c2")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_catalog.pg_advisory_unlock(0, 42)`) {
+		t.Fatal("c2 failed to unlock 2-arg lock (0, 42)")
+	}
+
+	// Boundary values for int64 and (int32, int32).
+	for _, k := range []int64{math.MinInt64, math.MaxInt64, -1} {
+		advLockQueryNull(t, ctx, c1, `SELECT pg_catalog.pg_advisory_lock($1)`, k)
+		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, k) {
+			t.Fatalf("c2 acquired boundary 1-arg lock %d", k)
+		}
+		if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock($1)`, k) {
+			t.Fatalf("c1 failed to unlock boundary 1-arg lock %d", k)
+		}
+	}
+	for _, pair := range [][2]int64{
+		{math.MinInt32, math.MaxInt32},
+		{math.MaxInt32, math.MinInt32},
+		{-1, -1},
+	} {
+		advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock($1, $2)`, pair[0], pair[1])
+		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1, $2)`, pair[0], pair[1]) {
+			t.Fatalf("c2 acquired boundary 2-arg lock %v", pair)
+		}
+		if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock($1, $2)`, pair[0], pair[1]) {
+			t.Fatalf("c1 failed to unlock boundary 2-arg lock %v", pair)
+		}
+	}
+
+	// Re-entrancy: c1 holds 42 twice, must unlock twice.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("c2 unlocked c1's lock")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("first unlock by c1 failed")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("c2 acquired lock 42 while c1 still held re-entrant count 1")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("second unlock by c1 failed")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("third unlock by c1 should return false")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("c2 should acquire lock 42 after both unlocks")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("c2 unlock failed")
+	}
+}
+
+func TestPGAdvisoryLock_Int4OverflowAndNull(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	// 2-arg out of int4 range must fail with SQLSTATE 22003 (never truncate).
+	overflowCases := []string{
+		`SELECT pg_advisory_lock(2147483648, 0)`,
+		`SELECT pg_advisory_lock(0, 2147483648)`,
+		`SELECT pg_advisory_lock(-2147483649, 0)`,
+		`SELECT pg_advisory_lock(0, -2147483649)`,
+		`SELECT pg_try_advisory_lock(2147483648, 1)`,
+		`SELECT pg_advisory_unlock(1, -2147483649)`,
+		`SELECT pg_advisory_xact_lock(2147483648, 0)`,
+		`SELECT pg_advisory_lock('2147483648', 0)`,
+		`SELECT pg_advisory_lock('99999999999999999999')`,
+	}
+	for _, q := range overflowCases {
+		advLockQuerySQLState(t, ctx, c1, "22003", q)
+	}
+	advLockQuerySQLState(t, ctx, c1, "22P02", `SELECT pg_advisory_lock('not-an-int')`)
+
+	// STRICT NULL semantics: any NULL argument returns NULL without locking/unlocking.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_try_advisory_lock(NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock(NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(NULL, 1)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(1, NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_try_advisory_lock(NULL, NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock(1, NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(NULL, 2147483648)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_xact_lock(NULL)`)
+	advLockQueryNull(t, ctx, c1, `SELECT pg_try_advisory_xact_lock_shared(1, NULL)`)
+
+	// Wrong arg counts.
+	for _, q := range []string{
+		`SELECT pg_advisory_lock()`,
+		`SELECT pg_advisory_lock(1, 2, 3)`,
+		`SELECT pg_advisory_unlock_all(1)`,
+	} {
+		var dummy any
+		if err := c1.QueryRowContext(ctx, q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected syntax error for wrong arg count, got nil", q)
+		}
+	}
+
+	if connector.advisoryLocks != nil && len(connector.advisoryLocks.entries) != 0 {
+		t.Fatalf("expected empty lock table, got %d entries", len(connector.advisoryLocks.entries))
+	}
+}
+
+func TestPGAdvisoryLock_SharedAndExclusive(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Both sessions can hold shared locks simultaneously.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(7)`)
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock_shared(7)`) {
+		t.Fatal("c2 failed to acquire shared lock 7 alongside c1")
+	}
+
+	// Exclusive upgrade fails while another session also holds shared.
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(7)`) {
+		t.Fatal("c1 unexpectedly upgraded to exclusive while c2 held shared")
+	}
+
+	// Once c2 unlocks shared, c1 (sole shared holder) can upgrade to exclusive.
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock_shared(7)`) {
+		t.Fatal("c2 failed to unlock shared lock 7")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(7)`) {
+		t.Fatal("c1 failed to upgrade to exclusive as sole shared holder")
+	}
+
+	// Exclusive holder cannot be bypassed by shared try-lock on another session.
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock_shared(7)`) {
+		t.Fatal("c2 acquired shared lock while c1 held exclusive")
+	}
+
+	// Re-entrant shared hold by exclusive owner is allowed and tracked separately.
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock_shared(7)`) {
+		t.Fatal("c1 failed re-entrant shared lock while holding exclusive")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock_shared(7)`) {
+		t.Fatal("c1 first shared unlock failed")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock_shared(7)`) {
+		t.Fatal("c1 second shared unlock failed")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock_shared(7)`) {
+		t.Fatal("c1 third shared unlock should return false")
+	}
+	// Exclusive hold must still be active.
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock_shared(7)`) {
+		t.Fatal("c2 acquired shared lock while c1 still held exclusive")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(7)`) {
+		t.Fatal("c1 exclusive unlock failed")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(7)`) {
+		t.Fatal("c2 should acquire exclusive lock 7 after c1 unlocked")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(7)`) {
+		t.Fatal("c2 exclusive unlock failed")
+	}
+
+	connector.advisoryMu.Lock()
+	tbl := connector.advisoryLocks
+	connector.advisoryMu.Unlock()
+	tbl.mu.Lock()
+	n := len(tbl.entries)
+	tbl.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected empty lock table, got %d entries", n)
+	}
+}
+
+func TestPGAdvisoryLock_BlockingAndContextCancelWaiterCleanup(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(100)`)
+
+	// Cancel many waiters while c1 still holds the lock; none may leak in e.waiters.
+	for range 10 {
+		waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		var dummy stdsql.NullBool
+		err := c2.QueryRowContext(waitCtx, `SELECT pg_advisory_lock(100)`).Scan(&dummy)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+	}
+
+	connector.advisoryMu.Lock()
+	tbl := connector.advisoryLocks
+	connector.advisoryMu.Unlock()
+	tbl.mu.Lock()
+	e := tbl.entries[advisoryLockKey{key: 100, two: false}]
+	waiterCount := 0
+	if e != nil {
+		waiterCount = len(e.waiters)
+	}
+	tbl.mu.Unlock()
+	if waiterCount != 0 {
+		t.Fatalf("cancelled waiters leaked: len(e.waiters) = %d, want 0", waiterCount)
+	}
+
+	// Blocking waiter wakes promptly when c1 unlocks.
+	done := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		done <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(100)`).Scan(&dummy)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("c2 returned early before unlock: %v", err)
+	default:
+	}
+
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(100)`) {
+		t.Fatal("c1 unlock failed")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("blocked waiter returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked waiter did not wake after unlock")
+	}
+
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(100)`) {
+		t.Fatal("c2 unlock failed")
+	}
+
+	tbl.mu.Lock()
+	n := len(tbl.entries)
+	tbl.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected empty lock table after release, got %d", n)
+	}
+}
+
+func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// pg_advisory_unlock_all releases all session locks, NOT xact locks.
+	tx, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var nullBool stdsql.NullBool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock(11)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock_shared(12, 34)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(13)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_unlock_all()`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if nullBool.Valid {
+		t.Fatalf("pg_advisory_unlock_all expected NULL, got %v", nullBool.Bool)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(11)`) {
+		t.Fatal("c2 failed to acquire 11 after unlock_all")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(12, 34)`) {
+		t.Fatal("c2 failed to acquire (12, 34) after unlock_all")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(13)`) {
+		t.Fatal("pg_advisory_unlock_all must NOT release xact lock 13")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(13)`) {
+		t.Fatal("c2 failed to acquire 13 after tx rollback")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Closing c1 releases its session locks automatically (Raw + Close path).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(21)`)
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(21)`) {
+		t.Fatal("c2 acquired 21 while c1 still held it")
+	}
+	// Trigger ResetSession explicitly on c1's underlying *sqlConn.
+	if err := c1.Raw(func(driverConn any) error {
+		return driverConn.(*sqlConn).ResetSession(ctx)
+	}); err != nil {
+		t.Fatalf("ResetSession: %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(21)`) {
+		t.Fatal("c2 failed to acquire 21 after ResetSession")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Direct sqlConn.Close releases session locks.
+	rawConn, err := connector.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := rawConn.(*sqlConn)
+	tbl := sc.advisoryLockTable()
+	ok, err := tbl.tryLock(sc, advisoryLockKey{key: 22}, false, false, false)
+	if err != nil || !ok {
+		t.Fatalf("raw conn tryLock(22) failed: ok=%v err=%v", ok, err)
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(22)`) {
+		t.Fatal("c2 acquired 22 while raw conn still held it")
+	}
+	if err := sc.Close(); err != nil {
+		t.Fatalf("raw conn Close: %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(22)`) {
+		t.Fatal("c2 failed to acquire 22 after raw conn Close")
+	}
+	_ = c1.Close()
+}
+
+func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Autocommit xact locks release before returning.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_xact_lock(55)`)
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_xact_lock(55)`) {
+		t.Fatal("autocommit pg_try_advisory_xact_lock(55) failed")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_xact_lock_shared(55)`)
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_xact_lock_shared(55)`) {
+		t.Fatal("autocommit pg_try_advisory_xact_lock_shared(55) failed")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(55)`) {
+		t.Fatal("c2 failed to acquire 55 after c1 autocommit xact locks")
+	}
+	// While c2 holds 55, c1's autocommit try_xact returns false and blocking xact waits then releases.
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_xact_lock(55)`) {
+		t.Fatal("c1 autocommit try_xact unexpectedly succeeded while c2 held 55")
+	}
+	done := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		done <- c1.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(55)`).Scan(&dummy)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(55)`) {
+		t.Fatal("c2 unlock 55 failed")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("c1 blocking autocommit xact lock failed: %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(55)`) {
+		t.Fatal("c2 failed to re-acquire 55 after c1 blocking autocommit xact lock returned")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(55)`) {
+		t.Fatal("c2 second unlock 55 failed")
+	}
+
+	// Explicit tx: xact lock vs session unlock separation + savepoint non-release + commit.
+	tx, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var nullBool stdsql.NullBool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(66)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	var unlocked bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_unlock(66)`).Scan(&unlocked); err != nil {
+		t.Fatal(err)
+	}
+	if unlocked {
+		t.Fatal("pg_advisory_unlock must NOT unlock xact holds")
+	}
+	// Mixed session + xact hold on 66: pg_advisory_unlock drops only the session hold.
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock(66)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_unlock(66)`).Scan(&unlocked); err != nil {
+		t.Fatal(err)
+	}
+	if !unlocked {
+		t.Fatal("pg_advisory_unlock should unlock the session hold on 66")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(66)`) {
+		t.Fatal("c2 acquired 66 while xact hold still active")
+	}
+
+	// ROLLBACK TO SAVEPOINT must NOT release advisory locks acquired before or after savepoint.
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(67)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock(68)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []int64{66, 67, 68} {
+		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, k) {
+			t.Fatalf("ROLLBACK TO SAVEPOINT released lock %d", k)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// Commit releases xact locks (66, 67) but preserves session lock (68).
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(66)`) {
+		t.Fatal("c2 failed to acquire 66 after commit")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(67)`) {
+		t.Fatal("c2 failed to acquire 67 after commit")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(68)`) {
+		t.Fatal("commit unexpectedly released session lock 68")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Rollback releases xact locks while preserving session locks.
+	tx2, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx2.Rollback() }()
+	if err := tx2.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(70)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx2.QueryRowContext(ctx, `SELECT pg_advisory_lock(71)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(70)`) {
+		t.Fatal("c2 failed to acquire 70 after rollback")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(71)`) {
+		t.Fatal("rollback unexpectedly released session lock 71")
+	}
+}
+
+func TestPGAdvisoryLock_TableBackedQuery(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_items (id BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_items (id) VALUES (1), (2), (3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_tx_items WITH (document_format = 'json')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_tx_items (_id, id) VALUES ('a1', 1), ('a2', 2), ('a3', 3)`); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	queryAll := func(conn *stdsql.Conn, q string) []bool {
+		rows, err := conn.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		defer rows.Close()
+		var out []bool
+		for rows.Next() {
+			var id int64
+			var ok bool
+			if err := rows.Scan(&id, &ok); err != nil {
+				t.Fatalf("%s scan: %v", q, err)
+			}
+			out = append(out, ok)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s rows err: %v", q, err)
+		}
+		return out
+	}
+
+	got1 := queryAll(c1, `SELECT id, pg_try_advisory_lock(id) FROM adv_items ORDER BY id`)
+	if len(got1) != 3 || !got1[0] || !got1[1] || !got1[2] {
+		t.Fatalf("c1 table-backed try_lock = %v, want [true true true]", got1)
+	}
+	got2 := queryAll(c2, `SELECT id, pg_try_advisory_lock(id) FROM adv_items ORDER BY id`)
+	if len(got2) != 3 || got2[0] || got2[1] || got2[2] {
+		t.Fatalf("c2 table-backed try_lock = %v, want [false false false]", got2)
+	}
+	unlocked := queryAll(c1, `SELECT id, pg_advisory_unlock(id) FROM adv_items ORDER BY id`)
+	if len(unlocked) != 3 || !unlocked[0] || !unlocked[1] || !unlocked[2] {
+		t.Fatalf("c1 table-backed unlock = %v, want [true true true]", unlocked)
+	}
+
+	// Table-backed xact lock inside an explicit transaction.
+	tx, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id, pg_try_advisory_xact_lock(id) FROM adv_tx_items ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for rows.Next() {
+		var id int64
+		var ok bool
+		if err := rows.Scan(&id, &ok); err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatalf("tx table-backed xact lock id=%d returned false", id)
+		}
+		count++
+	}
+	rows.Close()
+	if count != 3 {
+		t.Fatalf("expected 3 rows, got %d", count)
+	}
+	got2 = queryAll(c2, `SELECT id, pg_try_advisory_lock(id) FROM adv_items ORDER BY id`)
+	if len(got2) != 3 || got2[0] || got2[1] || got2[2] {
+		t.Fatalf("c2 during tx = %v, want [false false false]", got2)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	got2 = queryAll(c2, `SELECT id, pg_try_advisory_lock(id) FROM adv_items ORDER BY id`)
+	if len(got2) != 3 || !got2[0] || !got2[1] || !got2[2] {
+		t.Fatalf("c2 after commit = %v, want [true true true]", got2)
+	}
+}
+
+func TestPGAdvisoryLock_ConcurrentAcquireVsCloseResetUnlockRace(t *testing.T) {
+	connector := &Connector{}
+	conns := make([]*sqlConn, 4)
+	for i := range conns {
+		conns[i] = &sqlConn{connector: connector}
+	}
+	tbl := conns[0].advisoryLockTable()
+	keys := []advisoryLockKey{
+		{key: 1, two: false},
+		{key: 2, two: false},
+		{key: 1, two: true},
+	}
+
+	// Phase 1: concurrent tryLock / lock / unlockOne / ResetSession releases.
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Add(1)
+		go func(id int, sc *sqlConn) {
+			defer wg.Done()
+			for iter := range 150 {
+				k := keys[(iter+id)%len(keys)]
+				shared := iter%2 == 0
+				xact := iter%3 == 0
+				switch iter % 5 {
+				case 0:
+					_, _ = tbl.tryLock(sc, k, shared, xact, false)
+				case 1:
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+					_ = tbl.lock(ctx, sc, k, shared, xact, false)
+					cancel()
+				case 2:
+					tbl.unlockOne(sc, k, shared)
+				case 3:
+					sc.releaseAllXactAdvisoryLocks()
+				case 4:
+					sc.releaseAllSessionAdvisoryLocks()
+				}
+			}
+		}(i, c)
+	}
+	// Extra goroutines racing ResetSession-equivalent cleanup and unlockOne against acquires.
+	for _, c := range conns {
+		wg.Add(1)
+		go func(sc *sqlConn) {
+			defer wg.Done()
+			for iter := range 150 {
+				sc.releaseAllAdvisoryLocks(false)
+				tbl.unlockOne(sc, keys[iter%len(keys)], iter%2 == 0)
+			}
+		}(c)
+	}
+	wg.Wait()
+
+	for _, c := range conns {
+		c.releaseAllAdvisoryLocks(false)
+	}
+	tbl.mu.Lock()
+	if len(tbl.entries) != 0 {
+		t.Fatalf("phase 1 leaked %d lock entries", len(tbl.entries))
+	}
+	tbl.mu.Unlock()
+
+	// Phase 2: concurrent acquires racing with Close (markClosed = true).
+	for i, c := range conns {
+		wg.Add(2)
+		go func(id int, sc *sqlConn) {
+			defer wg.Done()
+			for iter := range 80 {
+				k := keys[(iter+id)%len(keys)]
+				_, err := tbl.tryLock(sc, k, iter%2 == 0, false, false)
+				if err != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				if err := tbl.lock(ctx, sc, k, iter%2 == 1, false, false); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					cancel()
+					return
+				}
+				cancel()
+			}
+		}(i, c)
+		go func(sc *sqlConn) {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			sc.releaseAllAdvisoryLocks(true)
+		}(c)
+	}
+	wg.Wait()
+
+	tbl.mu.Lock()
+	if len(tbl.entries) != 0 {
+		t.Fatalf("phase 2 leaked %d lock entries after Close", len(tbl.entries))
+	}
+	tbl.mu.Unlock()
+	for i, c := range conns {
+		c.advisoryMu.Lock()
+		if len(c.sessAdvLocks) != 0 || len(c.xactAdvLocks) != 0 || !c.advClosed {
+			t.Fatalf("conn %d invalid post-close state: sess=%d xact=%d closed=%v", i, len(c.sessAdvLocks), len(c.xactAdvLocks), c.advClosed)
+		}
+		c.advisoryMu.Unlock()
+	}
+}

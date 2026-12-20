@@ -96,6 +96,9 @@ type Connector struct {
 	qrGenMisses        atomic.Int64
 
 	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
+
+	advisoryMu    sync.Mutex
+	advisoryLocks *advisoryLockTable
 }
 
 const maxVectorOrdinalFilterCacheEntries = 64
@@ -812,6 +815,10 @@ type sqlConn struct {
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
+	advisoryMu                sync.Mutex
+	advClosed                 bool
+	sessAdvLocks              map[advisoryHoldKey]int
+	xactAdvLocks              map[advisoryHoldKey]int
 	seqSess                   *seqSession
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
@@ -968,6 +975,7 @@ func (c *sqlConn) Close() error {
 	c.txHasLocalSearchPath = false
 	c.prepared = nil
 	abortErr := c.abortActiveTx()
+	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
 	}
@@ -991,6 +999,7 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
 	abortErr := c.abortActiveTx()
+	c.releaseAllAdvisoryLocks(false)
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
 	}

@@ -2226,6 +2226,45 @@ func TestPrepareReadOnly_CountTouchedOldEntriesRejectsShadowedMalformedPrimaryBa
 	if _, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{CountTouchedOldEntries: true}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
 		t.Fatalf("PrepareReadOnlyPlan(CountTouchedOldEntries) err=%v want ErrReadOnlyPrepareProfileLimit", err)
 	}
+
+	// Restrictive profile limits must also reject shadowed keys over a healthy
+	// multi-level base before descending past depth/page budget.
+	healthyChild := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))}})
+	healthyBase := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(healthyChild)}})
+	healthyDir, err := z.RebasePrimaryRoot(healthyBase, 1, []node.PrimaryDirectoryEntry{
+		{Key: []byte("m"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.PrepareReadOnlyPlan(healthyDir, ops, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+		MaxTouchedPages:        1,
+		MaxTouchedDepth:        1,
+	}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("expected ErrReadOnlyPrepareProfileLimit for restrictive budget on shadowed key, got %v", err)
+	}
+
+	// Full directory union overflow must return ErrReadOnlyPrepareProfileLimit
+	// before admission because applyPrimaryDirectory will materialize existing entries.
+	fullEntries := make([]node.PrimaryDirectoryEntry, node.PrimaryDirectoryMaxEntries)
+	for i := range fullEntries {
+		fullEntries[i] = node.PrimaryDirectoryEntry{
+			Key:       []byte(fmt.Sprintf("d%03d", i)),
+			Revision:  1,
+			Kind:      node.PrimaryAbsence,
+			ClassSlot: uint16(i),
+		}
+	}
+	fullDir, err := z.RebasePrimaryRoot(healthyBase, 1, fullEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.PrepareReadOnlyPlan(fullDir, []batch.Entry{{Type: batch.OpPut, Key: []byte("z"), Value: []byte("v"), Revision: 2}}, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+	}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("expected ErrReadOnlyPrepareProfileLimit for full directory union overflow, got %v", err)
+	}
 }
 
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {

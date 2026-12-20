@@ -1361,10 +1361,20 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			result.TouchedOldInternalChildren += uint64(directory.Count())
 			if len(ranges) == 0 && primaryEntriesFitKeys(ops) {
+				var dirEntriesBuf [node.PrimaryDirectoryMaxEntries]node.PrimaryDirectoryEntry
+				dirEntries := dirEntriesBuf[:directory.Count()]
+				for i := range dirEntries {
+					dirEntries[i], _ = directory.Entry(i)
+				}
+				if !primaryEntriesFitUnion(dirEntries, ops) {
+					return fmt.Errorf("%w: primary directory union overflow requires materialization", ErrReadOnlyPrepareProfileLimit)
+				}
 				// Match applyPrimaryDirectory's malformed-base preflight across
 				// directory hits and inline absences so shadowed keys over a
 				// malformed or ambiguous base cannot bypass pre-WAL admission.
-				baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKey(base.Ref, baseNode, ops, &result.Metrics, scratch)
+				// Enforce the caller's page/depth/entry budget on every visited
+				// internal page during preflight.
+				baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKeyWithProfile(base.Ref, baseNode, ops, &result.Metrics, scratch, result, depth+1)
 				if pathErr != nil {
 					return pathErr
 				}

@@ -4830,6 +4830,9 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
+	case *tdbsql.SubscriptExpr:
+		collectExprParamOIDs(x.Target, scope, out)
+		collectExprParamOIDs(x.Index, scope, out)
 	case *tdbsql.CastExpr:
 		targetUpper := strings.ToUpper(strings.TrimSpace(x.TargetType))
 		if targetUpper == "OID" || targetUpper == "PG_CATALOG.OID" {

@@ -80,4 +80,34 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+
+	c.writeParse("pi_sub", `SELECT (pg_catalog.parse_ident($1))[1]::pg_catalog.name`, nil)
+	c.writeDescribe('S', "pi_sub")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	wantSubOIDs := []uint32{OIDText}
+	if err != nil || typ != respParamDescription || len(payload) != 2+4*len(wantSubOIDs) || int(binary.BigEndian.Uint16(payload)) != len(wantSubOIDs) {
+		t.Fatalf("subscript parameter description = %q %v %v", typ, payload, err)
+	}
+	if gotOID := binary.BigEndian.Uint32(payload[2:]); gotOID != OIDText {
+		t.Fatalf("subscript parameter OID = %d, want %d", gotOID, OIDText)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_sub", []int16{1}, [][]byte{[]byte("public.Notes")}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("subscript binary bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "public" {
+		t.Fatalf("subscript binary bind returned %q, want %q", row, "public")
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
 }

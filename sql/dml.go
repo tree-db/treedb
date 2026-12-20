@@ -696,7 +696,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 					return nil, err
 				}
 				if columnDefaultIsVolatile(expr) {
-					if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, rowCol.Type) {
+					if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, *rowCol) {
 						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, rowCol.Type)
 					}
 					defCopy := *rowCol

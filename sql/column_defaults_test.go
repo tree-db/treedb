@@ -1556,3 +1556,82 @@ func TestColumnDefaultsPartitionedUpdateParentSchemaWins(t *testing.T) {
 		t.Fatalf("child volatile default ran despite parent default: currval=%d, want 99", cur)
 	}
 }
+
+func TestColumnDefaultsNestedTemporalJSONBVolatileAndDivPow(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Nested temporal expressions allowed when root result matches column type.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE nested_temp (id INT PRIMARY KEY, eq_date BOOLEAN NOT NULL DEFAULT (CURRENT_DATE = CURRENT_DATE), eq_now BOOLEAN NOT NULL DEFAULT (NOW() = NOW()))`); err != nil {
+		t.Fatalf("CREATE TABLE nested_temp: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO nested_temp (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT nested_temp: %v", err)
+	}
+	var eqDate, eqNow bool
+	if err := conn.QueryRowContext(ctx, `SELECT eq_date, eq_now FROM nested_temp WHERE id = 1`).Scan(&eqDate, &eqNow); err != nil {
+		t.Fatalf("SELECT nested_temp: %v", err)
+	}
+	if !eqDate || !eqNow {
+		t.Fatalf("nested temporal defaults got (%v, %v), want (true, true)", eqDate, eqNow)
+	}
+	// Standalone incompatible temporal default remains rejected.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE bad_int_now (id INT PRIMARY KEY, x INT DEFAULT NOW())`); err == nil {
+		t.Fatal("expected INT DEFAULT NOW() to remain rejected")
+	}
+
+	// 2. JSONB volatile default works on both INSERT and UPDATE SET DEFAULT.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('jsonb_seq_s', 30)`).Scan(&sv); err != nil {
+		t.Fatalf("setval jsonb_seq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE jsonb_vol (id INT PRIMARY KEY, j JSONB NOT NULL DEFAULT nextval('jsonb_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE jsonb_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO jsonb_vol (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT jsonb_vol: %v", err)
+	}
+	var gotJ string
+	if err := conn.QueryRowContext(ctx, `SELECT j FROM jsonb_vol WHERE id = 1`).Scan(&gotJ); err != nil {
+		t.Fatalf("SELECT jsonb_vol insert: %v", err)
+	}
+	if gotJ != "31" {
+		t.Fatalf("INSERT jsonb_vol got %q, want %q", gotJ, "31")
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE jsonb_vol SET j = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE jsonb_vol SET DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT j FROM jsonb_vol WHERE id = 1`).Scan(&gotJ); err != nil {
+		t.Fatalf("SELECT jsonb_vol update: %v", err)
+	}
+	if gotJ != "32" {
+		t.Fatalf("UPDATE jsonb_vol got %q, want %q", gotJ, "32")
+	}
+
+	// 3. OpDiv and OpPow infer RowColFloat64; ALTER TYPE to BIGINT rejects without advancing sequence.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('div_seq_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval div_seq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE div_vol (id INT PRIMARY KEY, d DOUBLE PRECISION DEFAULT (nextval('div_seq_s') / 2))`); err != nil {
+		t.Fatalf("CREATE TABLE div_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE div_vol ALTER COLUMN d TYPE BIGINT`); err == nil {
+		t.Fatal("expected ALTER TYPE DOUBLE PRECISION -> BIGINT on (nextval / 2) to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('div_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval div_seq_s: %v", err)
+	}
+	if cur != 50 {
+		t.Fatalf("failed ALTER TYPE BIGINT advanced sequence: currval=%d, want 50", cur)
+	}
+}

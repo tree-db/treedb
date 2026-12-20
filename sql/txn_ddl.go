@@ -1256,6 +1256,9 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if c.activeTx == tx {
+		defer c.releaseAllXactAdvisoryLocks()
+	}
 	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
 		if c.connector != nil {
 			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
@@ -1272,6 +1275,9 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
+	if c.beforeCommitTestHook != nil {
+		c.beforeCommitTestHook()
+	}
 
 	if !tx.HasStagedDDL() && len(ddlOps) == 0 {
 		defer releaseTxDDLUnlock(unlockRead)

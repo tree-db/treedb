@@ -794,6 +794,7 @@ type sqlSavepoint struct {
 	searchPath              []string
 	searchPathSet           bool
 	hasLocalSearchPath      bool
+	xactAdvLocks            map[advisoryHoldKey]int
 }
 
 type sqlConn struct {
@@ -817,8 +818,10 @@ type sqlConn struct {
 	tempTables                map[string]uint64
 	advisoryMu                sync.Mutex
 	advClosed                 bool
+	advAutoXactDepth          int
 	sessAdvLocks              map[advisoryHoldKey]int
 	xactAdvLocks              map[advisoryHoldKey]int
+	beforeCommitTestHook      func()
 	seqSess                   *seqSession
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
@@ -974,6 +977,7 @@ func (c *sqlConn) Close() error {
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
 	c.prepared = nil
+	c.advAutoXactDepth = 0
 	abortErr := c.abortActiveTx()
 	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
@@ -998,6 +1002,7 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.aggMetaMode = aggMetaAuto
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
+	c.advAutoXactDepth = 0
 	abortErr := c.abortActiveTx()
 	c.releaseAllAdvisoryLocks(false)
 	if err := c.dropTempTables(ctx); err != nil {
@@ -1210,6 +1215,15 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.activeTx == nil && c.advAutoXactDepth == 0 {
+		c.advAutoXactDepth++
+		defer func() {
+			c.advAutoXactDepth--
+			if c.activeTx == nil {
+				c.releaseAllXactAdvisoryLocks()
+			}
+		}()
 	}
 	if isPreparedCommandStmt(stmt) {
 		return c.queryPreparedCommand(ctx, stmt, args)
@@ -1501,6 +1515,15 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if c.activeTx == nil && c.advAutoXactDepth == 0 {
+		c.advAutoXactDepth++
+		defer func() {
+			c.advAutoXactDepth--
+			if c.activeTx == nil {
+				c.releaseAllXactAdvisoryLocks()
+			}
+		}()
+	}
 	if isPreparedCommandStmt(stmt) {
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}

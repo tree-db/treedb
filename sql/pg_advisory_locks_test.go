@@ -447,7 +447,7 @@ func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
 	}
 	sc := rawConn.(*sqlConn)
 	tbl := sc.advisoryLockTable()
-	ok, err := tbl.tryLock(sc, advisoryLockKey{key: 22}, false, false, false)
+	ok, err := tbl.tryLock(sc, advisoryLockKey{key: 22}, false, false)
 	if err != nil || !ok {
 		t.Fatalf("raw conn tryLock(22) failed: ok=%v err=%v", ok, err)
 	}
@@ -545,8 +545,13 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 		t.Fatal("c2 acquired 66 while xact hold still active")
 	}
 
-	// ROLLBACK TO SAVEPOINT must NOT release advisory locks acquired before or after savepoint.
+	// ROLLBACK TO SAVEPOINT releases xact locks acquired after the savepoint
+	// (matching PostgreSQL), decrements re-entrant xact holds back to the
+	// savepoint snapshot, and preserves pre-savepoint xact holds and all session locks.
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(66)`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(67)`).Scan(&nullBool); err != nil {
@@ -555,23 +560,47 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock(68)`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(69)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp2`); err != nil {
+		t.Fatal(err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(69)`) {
+		t.Fatal("ROLLBACK TO SAVEPOINT sp2 did not release post-savepoint xact lock 69")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(69)`) {
+		t.Fatal("c2 unlock 69 failed")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(67)`) {
+		t.Fatal("ROLLBACK TO SAVEPOINT sp2 unexpectedly released sp1 xact lock 67")
+	}
 	if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []int64{66, 67, 68} {
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(67)`) {
+		t.Fatal("ROLLBACK TO SAVEPOINT sp1 did not release post-savepoint xact lock 67")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(67)`) {
+		t.Fatal("c2 unlock 67 failed")
+	}
+	for _, k := range []int64{66, 68} {
 		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, k) {
-			t.Fatalf("ROLLBACK TO SAVEPOINT released lock %d", k)
+			t.Fatalf("ROLLBACK TO SAVEPOINT sp1 unexpectedly released lock %d", k)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	// Commit releases xact locks (66, 67) but preserves session lock (68).
+	// Commit releases pre-savepoint xact lock (66) while preserving session lock (68).
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(66)`) {
 		t.Fatal("c2 failed to acquire 66 after commit")
 	}
-	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(67)`) {
-		t.Fatal("c2 failed to acquire 67 after commit")
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(66)`) {
+		t.Fatal("c2 unlock 66 failed")
 	}
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(68)`) {
 		t.Fatal("commit unexpectedly released session lock 68")
@@ -729,10 +758,10 @@ func TestPGAdvisoryLock_ConcurrentAcquireVsCloseResetUnlockRace(t *testing.T) {
 				xact := iter%3 == 0
 				switch iter % 5 {
 				case 0:
-					_, _ = tbl.tryLock(sc, k, shared, xact, false)
+					_, _ = tbl.tryLock(sc, k, shared, xact)
 				case 1:
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
-					_ = tbl.lock(ctx, sc, k, shared, xact, false)
+					_ = tbl.lock(ctx, sc, k, shared, xact)
 					cancel()
 				case 2:
 					tbl.unlockOne(sc, k, shared)
@@ -773,12 +802,12 @@ func TestPGAdvisoryLock_ConcurrentAcquireVsCloseResetUnlockRace(t *testing.T) {
 			defer wg.Done()
 			for iter := range 80 {
 				k := keys[(iter+id)%len(keys)]
-				_, err := tbl.tryLock(sc, k, iter%2 == 0, false, false)
+				_, err := tbl.tryLock(sc, k, iter%2 == 0, false)
 				if err != nil {
 					return
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-				if err := tbl.lock(ctx, sc, k, iter%2 == 1, false, false); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				if err := tbl.lock(ctx, sc, k, iter%2 == 1, false); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 					cancel()
 					return
 				}
@@ -805,4 +834,243 @@ func TestPGAdvisoryLock_ConcurrentAcquireVsCloseResetUnlockRace(t *testing.T) {
 		}
 		c.advisoryMu.Unlock()
 	}
+}
+
+func TestPGAdvisoryLock_XactLockHeldUntilCommitCompletes(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Pause commit right after clearActiveTx(tx) and before tx.Commit(ctx).
+	inCommit := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	if err := c1.Raw(func(driverConn any) error {
+		driverConn.(*sqlConn).beforeCommitTestHook = func() {
+			close(inCommit)
+			<-releaseCommit
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = c1.Raw(func(driverConn any) error {
+			driverConn.(*sqlConn).beforeCommitTestHook = nil
+			return nil
+		})
+	}()
+
+	tx, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var nullBool stdsql.NullBool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(801)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+
+	commitDone := make(chan error, 1)
+	go func() {
+		commitDone <- tx.Commit()
+	}()
+
+	select {
+	case <-inCommit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("commit did not reach beforeCommitTestHook")
+	}
+
+	// While c1 is paused inside commit (after clearActiveTx), c2 MUST NOT acquire 801.
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(801)`) {
+		close(releaseCommit)
+		t.Fatal("c2 acquired xact lock 801 before commit completed")
+	}
+	waiterDone := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		waiterDone <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(801)`).Scan(&dummy)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-waiterDone:
+		close(releaseCommit)
+		t.Fatalf("c2 waiter unblocked before commit completed: %v", err)
+	default:
+	}
+
+	// Allow commit to complete; c2 must then wake and acquire 801.
+	close(releaseCommit)
+	if err := <-commitDone; err != nil {
+		t.Fatalf("tx.Commit failed: %v", err)
+	}
+	select {
+	case err := <-waiterDone:
+		if err != nil {
+			t.Fatalf("c2 waiter failed after commit: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("c2 waiter did not wake after commit completed")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(801)`) {
+		t.Fatal("c2 unlock 801 failed")
+	}
+
+	// Verify abort/failure path during commit also holds lock until abort completes.
+	inCommit2 := make(chan struct{})
+	releaseCommit2 := make(chan struct{})
+	if err := c1.Raw(func(driverConn any) error {
+		driverConn.(*sqlConn).beforeCommitTestHook = func() {
+			close(inCommit2)
+			<-releaseCommit2
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := c1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx2.Rollback() }()
+	if err := tx2.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(802)`).Scan(&nullBool); err != nil {
+		t.Fatal(err)
+	}
+	commit2Done := make(chan error, 1)
+	go func() {
+		// Use raw sqlConn.commitActiveTx with a pre-cancelled ctx after hook runs.
+		commit2Done <- c1.Raw(func(driverConn any) error {
+			sc := driverConn.(*sqlConn)
+			cctx, cancel := context.WithCancel(ctx)
+			sc.beforeCommitTestHook = func() {
+				cancel()
+				close(inCommit2)
+				<-releaseCommit2
+			}
+			return sc.commitActiveTx(cctx, sc.activeTx)
+		})
+	}()
+	select {
+	case <-inCommit2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("commit2 did not reach beforeCommitTestHook")
+	}
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(802)`) {
+		close(releaseCommit2)
+		t.Fatal("c2 acquired xact lock 802 before failing commit aborted")
+	}
+	close(releaseCommit2)
+	if err := <-commit2Done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from failing commit, got %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(802)`) {
+		t.Fatal("c2 failed to acquire 802 after failing commit finished")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// c2 holds key 902 so c1's single autocommit statement blocks after acquiring xact lock 901.
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(902)`)
+	stmtCtx, cancelStmt := context.WithCancel(ctx)
+	defer cancelStmt()
+
+	stmtDone := make(chan error, 1)
+	go func() {
+		var a, b stdsql.NullBool
+		stmtDone <- c1.QueryRowContext(stmtCtx, `SELECT pg_advisory_xact_lock(901), pg_advisory_lock(902)`).Scan(&a, &b)
+	}()
+
+	// Wait until c1 has executed column 1 and acquired xact lock 901.
+	deadline := time.Now().Add(3 * time.Second)
+	held := false
+	for time.Now().Before(deadline) {
+		if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(901)`) {
+			held = true
+			break
+		}
+		if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(901)`) {
+			t.Fatal("c2 failed to unlock temporary 901 probe")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !held {
+		cancelStmt()
+		_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(902)`)
+		t.Fatal("c1 autocommit statement did not hold xact lock 901 while blocked on key 902")
+	}
+
+	// Unlock 902 so c1 finishes; key 901 must be released immediately after statement completion.
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(902)`) {
+		t.Fatal("c2 unlock 902 failed")
+	}
+	if err := <-stmtDone; err != nil {
+		t.Fatalf("c1 autocommit statement failed: %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(901)`) {
+		t.Fatal("c2 failed to acquire 901 after c1 autocommit statement completed")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Verify cancellation path also releases autocommit xact lock 903.
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(904)`)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cancelDone := make(chan error, 1)
+	go func() {
+		var a, b stdsql.NullBool
+		cancelDone <- c1.QueryRowContext(cancelCtx, `SELECT pg_advisory_xact_lock(903), pg_advisory_lock(904)`).Scan(&a, &b)
+	}()
+	deadline = time.Now().Add(3 * time.Second)
+	held = false
+	for time.Now().Before(deadline) {
+		if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(903)`) {
+			held = true
+			break
+		}
+		if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(903)`) {
+			t.Fatal("c2 failed to unlock temporary 903 probe")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !held {
+		cancel()
+		_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(904)`)
+		t.Fatal("c1 autocommit statement did not hold xact lock 903 before cancel")
+	}
+	cancel()
+	if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(903)`) {
+		t.Fatal("c2 failed to acquire 903 after c1 autocommit statement was cancelled")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }

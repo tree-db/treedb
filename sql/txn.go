@@ -232,6 +232,9 @@ func (t *sqlTx) Rollback() error {
 	t.tx = nil
 	var unlock func()
 	if t.conn != nil {
+		if t.conn.activeTx == tx {
+			defer t.conn.releaseAllXactAdvisoryLocks()
+		}
 		if t.conn.connector != nil {
 			cleanupRolledBackSerialSequences(t.conn.connector.mgr, tx)
 		}
@@ -257,12 +260,12 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
-		c.releaseAllXactAdvisoryLocks()
 		c.restoreLocalSearchPath()
 	}
 }
 
 func (c *sqlConn) abortActiveTx() error {
+	defer c.releaseAllXactAdvisoryLocks()
 	unlock := c.detachTxDDLUnlock()
 	defer releaseTxDDLUnlock(unlock)
 	tx := c.activeTx
@@ -464,6 +467,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			searchPath:              append([]string(nil), c.searchPath...),
 			searchPathSet:           c.searchPathSet,
 			hasLocalSearchPath:      c.txHasLocalSearchPath,
+			xactAdvLocks:            c.snapshotXactAdvisoryLocks(),
 		})
 		return driver.RowsAffected(0), nil
 
@@ -487,6 +491,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.searchPath = append([]string(nil), c.savepoints[i].searchPath...)
 				c.searchPathSet = c.savepoints[i].searchPathSet
 				c.txHasLocalSearchPath = c.savepoints[i].hasLocalSearchPath
+				c.rollbackXactAdvisoryLocksTo(c.savepoints[i].xactAdvLocks)
 				c.savepoints = c.savepoints[:i+1]
 				break
 			}
@@ -1000,6 +1005,7 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
 		}
 		unlock := c.detachTxDDLUnlock()
+		defer c.releaseAllXactAdvisoryLocks()
 		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {

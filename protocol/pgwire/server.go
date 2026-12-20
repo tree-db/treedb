@@ -786,6 +786,22 @@ func (c *connHandler) promotePortalsForRelease(targetDepth int) {
 	}
 }
 
+type sessionAdvisoryLockReleaser interface {
+	ReleaseSessionAdvisoryLocks()
+}
+
+func (c *connHandler) releaseSessionAdvisoryLocks() {
+	if c.sqlConn == nil {
+		return
+	}
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(sessionAdvisoryLockReleaser); ok {
+			r.ReleaseSessionAdvisoryLocks()
+		}
+		return nil
+	})
+}
+
 func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
 	c.closeAllPortals()
@@ -804,6 +820,7 @@ func (c *connHandler) cleanup() {
 	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
 	if c.sqlConn != nil {
+		c.releaseSessionAdvisoryLocks()
 		_ = c.sqlConn.Close()
 		c.sqlConn = nil
 	}

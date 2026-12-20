@@ -162,7 +162,7 @@ func (t *advisoryLockTable) releaseCountLocked(owner *sqlConn, k advisoryLockKey
 	t.cleanupIfEmptyLocked(k, e)
 }
 
-func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, xact, autocommit bool) (bool, error) {
+func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, xact bool) (bool, error) {
 	owner.advisoryMu.Lock()
 	if owner.advClosed {
 		owner.advisoryMu.Unlock()
@@ -176,19 +176,14 @@ func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, x
 		owner.advisoryMu.Unlock()
 		return false, nil
 	}
-	if !autocommit {
-		t.recordAcquireLocked(e, owner, shared)
-		owner.trackAdvisoryLockLocked(k, shared, xact)
-	} else {
-		// Autocommit xact lock is released before returning; no net hold change.
-		t.cleanupIfEmptyLocked(k, e)
-	}
+	t.recordAcquireLocked(e, owner, shared)
+	owner.trackAdvisoryLockLocked(k, shared, xact)
 	t.mu.Unlock()
 	owner.advisoryMu.Unlock()
 	return true, nil
 }
 
-func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisoryLockKey, shared, xact, autocommit bool) error {
+func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisoryLockKey, shared, xact bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -201,13 +196,8 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		t.mu.Lock()
 		e := t.getOrCreateLocked(k)
 		if t.canAcquireLocked(e, owner, shared) {
-			if !autocommit {
-				t.recordAcquireLocked(e, owner, shared)
-				owner.trackAdvisoryLockLocked(k, shared, xact)
-			} else {
-				// Autocommit xact lock is released before returning; no net hold change.
-				t.cleanupIfEmptyLocked(k, e)
-			}
+			t.recordAcquireLocked(e, owner, shared)
+			owner.trackAdvisoryLockLocked(k, shared, xact)
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
 			return nil
@@ -296,6 +286,72 @@ func (c *sqlConn) untrackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool
 		m[hk] = n - 1
 	}
 	return true
+}
+
+// ReleaseSessionAdvisoryLocks releases all session-level advisory locks held
+// by this connection. Wire servers call this before returning a pooled
+// *database/sql.Conn on client disconnect so waiting clients unblock
+// immediately rather than waiting for ResetSession on pool reuse.
+func (c *sqlConn) ReleaseSessionAdvisoryLocks() {
+	c.releaseAllSessionAdvisoryLocks()
+}
+
+func (c *sqlConn) snapshotXactAdvisoryLocks() map[advisoryHoldKey]int {
+	if c == nil {
+		return nil
+	}
+	c.advisoryMu.Lock()
+	defer c.advisoryMu.Unlock()
+	if len(c.xactAdvLocks) == 0 {
+		return nil
+	}
+	snap := make(map[advisoryHoldKey]int, len(c.xactAdvLocks))
+	for k, v := range c.xactAdvLocks {
+		snap[k] = v
+	}
+	return snap
+}
+
+// rollbackXactAdvisoryLocksTo releases transaction-level advisory lock holds
+// acquired after snapshot while preserving pre-savepoint holds and all
+// session-level advisory locks.
+func (c *sqlConn) rollbackXactAdvisoryLocksTo(snapshot map[advisoryHoldKey]int) {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	if len(c.xactAdvLocks) == 0 {
+		c.advisoryMu.Unlock()
+		return
+	}
+	var toRelease map[advisoryHoldKey]int
+	for hk, cur := range c.xactAdvLocks {
+		base := 0
+		if snapshot != nil {
+			base = snapshot[hk]
+		}
+		if cur > base {
+			if toRelease == nil {
+				toRelease = make(map[advisoryHoldKey]int)
+			}
+			toRelease[hk] = cur - base
+			if base == 0 {
+				delete(c.xactAdvLocks, hk)
+			} else {
+				c.xactAdvLocks[hk] = base
+			}
+		}
+	}
+	if len(toRelease) > 0 {
+		if t := c.existingAdvisoryLockTable(); t != nil {
+			t.mu.Lock()
+			for hk, count := range toRelease {
+				t.releaseCountLocked(c, hk.lock, hk.shared, count)
+			}
+			t.mu.Unlock()
+		}
+	}
+	c.advisoryMu.Unlock()
 }
 
 func (c *sqlConn) releaseAllSessionAdvisoryLocks() {
@@ -506,17 +562,18 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 		if unlock {
 			return query.BoolValue(t.unlockOne(c, k, shared)), nil
 		}
-		// Match PostgreSQL semantics: xact locks acquired outside an explicit
-		// transaction are released at the end of the statement (no-op hold).
-		autocommit := xact && c.activeTx == nil
+		// Track both explicit-tx and autocommit xact locks in xactAdvLocks.
+		// Autocommit holds are released by the enclosing statement's defer in
+		// execQueryAST / execDMLAST; explicit-tx holds are released after
+		// commit/abort finishes (or on ROLLBACK TO SAVEPOINT for post-savepoint holds).
 		if tryOp {
-			acquired, err := t.tryLock(c, k, shared, xact, autocommit)
+			acquired, err := t.tryLock(c, k, shared, xact)
 			if err != nil {
 				return query.Value{}, err
 			}
 			return query.BoolValue(acquired), nil
 		}
-		if err := t.lock(ctx, c, k, shared, xact, autocommit); err != nil {
+		if err := t.lock(ctx, c, k, shared, xact); err != nil {
 			return query.Value{}, err
 		}
 		return query.NullValue(), nil

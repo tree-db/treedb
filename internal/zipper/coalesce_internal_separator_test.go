@@ -1766,6 +1766,122 @@ func TestPrepareReadOnly_PrimaryDirectoryCachesMalformedNormalization(t *testing
 	}
 }
 
+func TestPrepareReadOnly_PrimaryDirectoryRepairsMalformedDescendant(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	a, err := primaryarena.Open(filepath.Join(dir, "index.db.primary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.SetMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AttachPrimaryBankPager(a.Pager()); err != nil {
+		t.Fatal(err)
+	}
+	z.SetPrimaryArena(a)
+
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	// Reserve page 0 so baseRoot != 0.
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	// Healthy internal root pointing to a malformed internal descendant.
+	malformedChild := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+	})
+	baseRoot := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(malformedChild)},
+	})
+
+	dirEntries := []node.PrimaryDirectoryEntry{
+		{Key: []byte("c"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	}
+	dirRoot, err := z.RebasePrimaryRoot(baseRoot, 1, dirEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.SetOps([]batch.Entry{{Type: batch.OpPut, Key: []byte("z"), Value: []byte("2"), Revision: 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := z.ApplyWithOptions(dirRoot, wb, ApplyOptions{SpanNativeApply: true})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions failed: %v", err)
+	}
+	resImg, err := p.Get(res.RootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := node.DecodePrimaryDirectory(resImg)
+	if err != nil {
+		t.Fatalf("DecodePrimaryDirectory: %v", err)
+	}
+	if base, _ := d.Base(); base.Ref.Page == baseRoot {
+		t.Fatalf("expected malformed-descendant base %d to be repaired and replaced", baseRoot)
+	}
+	tr := tree.New(p, nil, res.RootID)
+	for _, kv := range [][2]string{{"a", "1"}, {"z", "2"}} {
+		if got, err := tr.Get([]byte(kv[0])); err != nil || string(got) != kv[1] {
+			t.Fatalf("Get(%q)=(%q, %v) want (%q, nil)", kv[0], got, err, kv[1])
+		}
+	}
+	if _, err := tr.Get([]byte("c")); err == nil {
+		t.Fatalf("Get(c) unexpectedly succeeded")
+	}
+}
+
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {
 	dir := t.TempDir()
 	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)

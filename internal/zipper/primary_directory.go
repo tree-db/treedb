@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"sort"
 	"treedb.dev/internal/retainedalloc"
 	"unsafe"
@@ -331,6 +332,88 @@ func (z *Zipper) ConsolidatePrimaryDirectory(rootID uint64, maxCells int) (uint6
 	return root, retired, metrics, nil
 }
 
+// primaryBasePathHasEmptyInternalKey checks every internal page along the
+// routing paths for ops in the primary base tree without reading leaves. It
+// guards against cycles via an ancestor set and never allocates when the base
+// root is a leaf.
+func (z *Zipper) primaryBasePathHasEmptyInternalKey(baseRef page.ChildRef, baseNode node.Node, ops []batch.Entry, metrics *adaptive.Metrics, scratch *mergeScratch) (bool, error) {
+	if baseNode.Type() != page.PageTypeInternal {
+		return false, nil
+	}
+	malformed, err := baseNode.HasEmptyNonFirstInternalKey()
+	if err != nil || malformed {
+		return malformed, err
+	}
+	if len(ops) == 0 {
+		return false, nil
+	}
+	seenHealthy := make(map[uint64]struct{})
+	seenHealthy[baseRef.Page] = struct{}{}
+	for _, op := range ops {
+		cur := baseNode
+		curScratch := []byte(nil)
+		curScratchRef := false
+		curDepth := make(map[uint64]struct{})
+		if baseRef.Kind == page.ChildRefPage {
+			curDepth[baseRef.Page] = struct{}{}
+		}
+		for cur.Type() == page.PageTypeInternal {
+			idx, _ := cur.SearchInternal(op.Key)
+			_, childRef, entryErr := cur.GetInternalEntryRefView(idx)
+			if curScratchRef {
+				releaseLeafPageScratch(scratch, curScratch)
+				curScratchRef = false
+				curScratch = nil
+			}
+			if entryErr != nil {
+				return false, entryErr
+			}
+			if childRef.Kind != page.ChildRefPage {
+				break
+			}
+			if _, cyc := curDepth[childRef.Page]; cyc {
+				return false, fmt.Errorf("%w: cycle in primary base internal pages", ErrSpanNativeReducerValidation)
+			}
+			_, alreadyChecked := seenHealthy[childRef.Page]
+			nextNode, _, nextScratch, nextScratchRef, loadSource, loadErr := z.loadNodeRef(childRef, scratch)
+			if loadErr != nil {
+				return false, loadErr
+			}
+			recordZipperNodeLoad(metrics, childRef, nextNode, loadSource)
+			if nextNode.Type() != page.PageTypeInternal {
+				if nextScratchRef {
+					releaseLeafPageScratch(scratch, nextScratch)
+				}
+				break
+			}
+			if !alreadyChecked {
+				malformed, err = nextNode.HasEmptyNonFirstInternalKey()
+				if err != nil {
+					if nextScratchRef {
+						releaseLeafPageScratch(scratch, nextScratch)
+					}
+					return false, err
+				}
+				if malformed {
+					if nextScratchRef {
+						releaseLeafPageScratch(scratch, nextScratch)
+					}
+					return true, nil
+				}
+				seenHealthy[childRef.Page] = struct{}{}
+			}
+			curDepth[childRef.Page] = struct{}{}
+			cur = nextNode
+			curScratch = nextScratch
+			curScratchRef = nextScratchRef
+		}
+		if curScratchRef {
+			releaseLeafPageScratch(scratch, curScratch)
+		}
+	}
+	return false, nil
+}
+
 func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges []batch.DeleteRange, cfg applyRunConfig) (root uint64, retired []uint64, metrics adaptive.Metrics, err error) {
 	// Ordinary admission charges its own allocator-retirement progress. It never
 	// sees the independent queues retained by native Accepted owners.
@@ -407,7 +490,7 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 	if err != nil {
 		return 0, nil, metrics, err
 	}
-	baseMalformed, err := baseNode.HasEmptyNonFirstInternalKey()
+	baseMalformed, err := z.primaryBasePathHasEmptyInternalKey(base.Ref, baseNode, ops, &metrics, scratch)
 	if err != nil {
 		return 0, nil, metrics, err
 	}

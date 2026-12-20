@@ -4800,6 +4800,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 
 	stopScanning := false
+	budgetSkippedRecord := false
 	var seenGroupedSourceFrames map[groupedRecordKey]struct{}
 	if maxCopiedBytes > 0 {
 		seenGroupedSourceFrames = make(map[groupedRecordKey]struct{})
@@ -4857,6 +4858,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 						}
 						sourceBytes = int64(recordLen)
 						if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+							budgetSkippedRecord = true
 							stopScanning = true
 							break
 						}
@@ -4869,6 +4871,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 					}
 					sourceBytes = int64(recordLen)
 					if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+						budgetSkippedRecord = true
 						stopScanning = true
 						break
 					}
@@ -4888,7 +4891,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 					return err
 				}
 			}
-			if maxCopiedBytes > 0 && selectedSourceBytes >= maxCopiedBytes {
+			if maxCopiedBytes > 0 && selectedSourceBytes >= maxCopiedBytes && !deferPublishForSegmentReduction {
 				stopScanning = true
 				break
 			}
@@ -4920,7 +4923,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		if err := scanRoot(root); err != nil {
 			if deferPublishForSegmentReduction {
-				cleanupUnpublishedRewriteWriter(writer)
+				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 			}
 			closeRewriteSnapshot(&err, snap)
@@ -4930,14 +4933,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	closeRewriteSnapshot(&err, snap)
 	if err != nil {
 		if deferPublishForSegmentReduction {
-			cleanupUnpublishedRewriteWriter(writer)
+			err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 		}
 		return stats, err
 	}
 	if deferPublishForSegmentReduction {
 		if canceledErr != nil {
-			cleanupUnpublishedRewriteWriter(writer)
+			canceledErr = joinOriginalWriterCleanup(canceledErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -4949,18 +4952,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
 		if snapErr != nil {
-			cleanupUnpublishedRewriteWriter(writer)
+			snapErr = joinOriginalWriterCleanup(snapErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			return stats, snapErr
 		}
-		if stopScanning || (len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount) {
-			// Coalescing either stopped early due to MaxCopiedBytes before
-			// draining all source segments (which would leave sources
+		if budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount) {
+			// Coalescing either skipped an eligible record because copying it
+			// would exceed MaxCopiedBytes (which would leave sources
 			// referenced and increase segment count) or failed to reduce
 			// physical segment count (e.g. compressed segments whose decoded
 			// payload exceeded target/2). Abort without publishing or mutating
 			// pointers so repeated passes do not churn.
-			cleanupUnpublishedRewriteWriter(writer)
+			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -4968,17 +4971,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			stats.SourceBytesProcessed = 0
 			stats.SegmentsAfter = stats.SegmentsBefore
 			stats.BytesAfter = stats.BytesBefore
-			return stats, nil
+			return stats, cleanupErr
 		}
 		if opts.SyncEachBatch {
 			if err := writer.Sync(); err != nil {
-				cleanupUnpublishedRewriteWriter(writer)
+				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
 		} else {
 			if err := writer.Flush(); err != nil {
-				cleanupUnpublishedRewriteWriter(writer)
+				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
@@ -9578,17 +9581,47 @@ func (w *rewriteWriter) createdFileIDs() ([]uint32, error) {
 	return w.createdIDs[:len(w.createdIDs):len(w.createdIDs)], nil
 }
 
-func cleanupUnpublishedRewriteWriter(w *rewriteWriter) {
+func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 	if w == nil {
-		return
+		return nil
 	}
-	created, _ := w.createdSegmentsSnapshot()
-	_ = w.Close()
+	created := append([]rewriteCreatedSegment(nil), w.createdSegments...)
+	w.pendingBlockRecords = w.pendingBlockRecords[:0]
+	w.pendingBlockPtrs = w.pendingBlockPtrs[:0]
+	w.pendingBlockDst = w.pendingBlockDst[:0]
+	w.pendingBlockArena = w.pendingBlockArena[:0]
+	w.pendingBlockRaw = 0
+	w.pendingDictRecords = w.pendingDictRecords[:0]
+	w.pendingDictPtrs = w.pendingDictPtrs[:0]
+	w.pendingDictDst = w.pendingDictDst[:0]
+	w.pendingDictArena = w.pendingDictArena[:0]
+	w.pendingDictRaw = 0
+	w.leafBatchRecords = w.leafBatchRecords[:0]
+	w.leafBatchValuePtrs = w.leafBatchValuePtrs[:0]
+	var cleanupErr error
+	if w.w != nil {
+		cleanupErr = joinOriginalWriterCleanup(cleanupErr, w.w.Close())
+		w.w = nil
+	}
+	if w.leafW != nil {
+		cleanupErr = joinOriginalWriterCleanup(cleanupErr, w.leafW.Close())
+		w.leafW = nil
+	}
+	w.closeTemplateCompression()
 	for _, seg := range created {
-		if seg.path != "" {
-			_ = os.Remove(seg.path)
+		if seg.path == "" {
+			continue
+		}
+		if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
+			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}
+	if w.currentPath != "" {
+		if err := os.Remove(w.currentPath); err != nil && !os.IsNotExist(err) {
+			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
+		}
+	}
+	return cleanupErr
 }
 
 func (w *rewriteWriter) createdSegmentsSnapshot() ([]rewriteCreatedSegment, error) {

@@ -1570,3 +1570,113 @@ func TestValueLogRewriteOnline_CoalesceMaxCopiedBytesEarlyStopAbortsPartialRewri
 		t.Fatalf("expected no partial output segment created (3 files), got=%d", len(entries))
 	}
 }
+
+func TestValueLogRewriteOnline_CoalesceMaxCopiedBytesExactFitPublishes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	var exactBytes int64
+	vals := make(map[string][]byte, 3)
+	for seq := uint32(1); seq <= 3; seq++ {
+		val := bytes.Repeat([]byte{byte(0x70 + seq)}, 4096)
+		key := fmt.Sprintf("exact-%d", seq)
+		vals[key] = val
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(8_100_000+seq*100), 1, func(int) []byte { return val })
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", seq, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+		if seq <= 2 {
+			if err := d.RefreshValueLogSet(); err != nil {
+				t.Fatalf("RefreshValueLogSet(%d): %v", seq, err)
+			}
+			recLen, err := d.valueLogRecordLengthForRewrite(ptrs[0])
+			if err != nil {
+				t.Fatalf("valueLogRecordLengthForRewrite(%d): %v", seq, err)
+			}
+			exactBytes += int64(recLen)
+		}
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		MaxCopiedBytes:               exactBytes,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(exact fit): %v", err)
+	}
+	if stats.RecordsCopied != 2 {
+		t.Fatalf("expected exact-fit MaxCopiedBytes=%d to publish both records, got RecordsCopied=%d", exactBytes, stats.RecordsCopied)
+	}
+	for k, want := range vals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
+	}
+}
+
+func TestCleanupUnpublishedRewriteWriter_DiscardsPendingWithoutFlushing(t *testing.T) {
+	dir := t.TempDir()
+	w := newRewriteWriter(dir, defaultRewriteLaneID, 0, 1<<20, nil)
+	w.blockCompression = true
+	w.blockCodec = valuelog.BlockCodecSnappy
+	if _, err := w.appendValue(1, bytes.Repeat([]byte("u"), 4096)); err != nil {
+		t.Fatalf("appendValue: %v", err)
+	}
+	if len(w.pendingBlockRecords) == 0 {
+		t.Fatalf("expected pending block record buffered before cleanup")
+	}
+	if len(w.createdSegments) != 1 {
+		t.Fatalf("expected 1 recorded created segment, got=%d", len(w.createdSegments))
+	}
+	segPath := w.createdSegments[0].path
+	if _, err := os.Stat(segPath); err != nil {
+		t.Fatalf("expected recorded segment %s to exist before cleanup: %v", segPath, err)
+	}
+	if err := cleanupUnpublishedRewriteWriter(w); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriter: %v", err)
+	}
+	if w.w != nil {
+		t.Fatalf("expected underlying writer closed and cleared")
+	}
+	if len(w.pendingBlockRecords) != 0 {
+		t.Fatalf("expected pending block records discarded without flushing")
+	}
+	if _, err := os.Stat(segPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unpublished segment %s removed, stat err=%v", segPath, err)
+	}
+
+	// Verify remove errors are preserved instead of swallowed.
+	nonEmptyDir := filepath.Join(dir, "stuck-dir")
+	if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "child"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write child: %v", err)
+	}
+	wErr := &rewriteWriter{
+		createdSegments: []rewriteCreatedSegment{{path: nonEmptyDir}},
+	}
+	if err := cleanupUnpublishedRewriteWriter(wErr); err == nil {
+		t.Fatalf("expected cleanupUnpublishedRewriteWriter to preserve remove error for non-empty dir")
+	}
+}

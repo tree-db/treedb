@@ -489,7 +489,76 @@ func (db *DB) valueLogDictIgnoreValueForSignal(value []byte) bool {
 	return false
 }
 
+func (db *DB) allDictSelectorLanesSnapshot() []*lane {
+	if db == nil {
+		return nil
+	}
+	lanes := db.allValueLogWriterLanesSnapshot()
+	if db.leafLog.vlogCompressionSelector != nil {
+		lanes = append(lanes, &db.leafLog)
+	}
+	// Read the published atomic view rather than locking leafLogAppendMu so we
+	// never invert the leafLogAppendMu -> dictCurrentSyncMu lock order.
+	if view := db.leafLogAppendLanesView.Load(); view != nil {
+		for _, l := range *view {
+			if l != nil && l != &db.leafLog && l.vlogCompressionSelector != nil {
+				lanes = append(lanes, l)
+			}
+		}
+	}
+	return lanes
+}
+
+func (db *DB) publishDictGenerationToSelectorsWithEpoch(class vlogDictClass, dictID, epoch uint64) {
+	if db == nil {
+		return
+	}
+	for _, l := range db.allDictSelectorLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.setPublishedDictGenerationForClassWithEpoch(class, dictID, epoch)
+		}
+	}
+}
+
+func (db *DB) cachedDictIDsAndEpochsByClass() ([vlogDictClassCount]uint64, [vlogDictClassCount]uint64) {
+	var ids, epochs [vlogDictClassCount]uint64
+	if db == nil {
+		return ids, epochs
+	}
+	for i := 0; i < vlogDictClassCount; i++ {
+		ids[i] = db.dictCurrentCachedByClass[i].Load()
+		epochs[i] = db.dictCurrentEpochByClass[i].Load()
+	}
+	return ids, epochs
+}
+
+func (db *DB) syncPublishedDictGenerationsToSelectorsWithEpochs(ids, epochs [vlogDictClassCount]uint64) {
+	if db == nil {
+		return
+	}
+	for _, l := range db.allDictSelectorLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.syncPublishedDictGenerationsWithEpochs(ids, epochs)
+		}
+	}
+}
+
+func (db *DB) syncDictGenerationForClassToSelectorsWithEpoch(class vlogDictClass, dictID, epoch uint64) {
+	if db == nil {
+		return
+	}
+	for _, l := range db.allDictSelectorLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.syncDictGenerationForClassIfChangedWithEpoch(class, dictID, epoch)
+		}
+	}
+}
+
 func (db *DB) seedVlogCompressionSelectorsDictRatio(payloadRatio, totalRatio float64) {
+	db.seedVlogCompressionSelectorsDictRatioForDict(0, payloadRatio, totalRatio)
+}
+
+func (db *DB) seedVlogCompressionSelectorsDictRatioForDict(dictID uint64, payloadRatio, totalRatio float64) {
 	if db == nil {
 		return
 	}
@@ -513,9 +582,9 @@ func (db *DB) seedVlogCompressionSelectorsDictRatio(payloadRatio, totalRatio flo
 	if seedRatio >= 0.98 {
 		return
 	}
-	for i := range db.lanes {
-		if s := db.lanes[i].vlogCompressionSelector; s != nil {
-			s.seedDictCandidate(seedRatio)
+	for _, l := range db.allDictSelectorLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.seedDictCandidateForDict(dictID, seedRatio)
 		}
 	}
 }
@@ -1427,7 +1496,8 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	selectedK := db.clampValueLogDictK(candidate.K)
 	prevHash := db.valueLogDictLastAppliedDictHashByClass[class].Load()
 	if prevHash == profile.DictHash {
-		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		dictID := db.valueLogDictLastAppliedDictIDByClass[class].Load()
+		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
 		// Dict bytes unchanged; allow updating K (including downgrading to K=1)
 		// for the current dict whenever it differs from current/staged K.
 		curK := int(db.valueLogDictCurrentKByClass[class].Load())
@@ -1555,19 +1625,33 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// Seed compression selectors and K cache before exposing the new
 		// dictID via dictCurrentCached / last_applied_dict_id so callers that
 		// immediately write after observing publication see the seeded dict.
-		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		// Serialize epoch advance, selector update, and cached ID update under
+		// dictCurrentSyncMu so a delayed currentDictIDForClass refresh cannot
+		// roll back a newer published generation.
+		selectorClass := class
+		if classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
+			selectorClass = vlogDictClassSingleValue
+		}
 		db.valueLogDictKMu.Lock()
 		if db.valueLogDictKCache == nil {
 			db.valueLogDictKCache = make(map[uint64]int)
 		}
 		db.valueLogDictKCache[dictID] = selectedK
 		db.valueLogDictKMu.Unlock()
+		db.dictCurrentSyncMu.Lock()
+		epoch := db.dictCurrentEpochByClass[selectorClass].Add(1)
+		if classIdx != int(selectorClass) {
+			db.dictCurrentEpochByClass[classIdx].Add(1)
+		}
+		db.publishDictGenerationToSelectorsWithEpoch(selectorClass, dictID, epoch)
+		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
 		db.dictCurrentCachedByClass[classIdx].Store(dictID)
 		db.dictCurrentOpsByClass[classIdx].Store(0)
 		if class == vlogDictClassSingleValue || classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
 			db.dictCurrentCached.Store(dictID)
 			db.dictCurrentOps.Store(0)
 		}
+		db.dictCurrentSyncMu.Unlock()
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
 		db.valueLogDictLastRejectedDictHashByClass[class].Store(0)
 		db.valueLogDictLastAppliedDictIDByClass[class].Store(dictID)

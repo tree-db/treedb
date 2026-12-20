@@ -345,6 +345,573 @@ type vlogCompressionSelector struct {
 	holdEnters        uint64
 	holdExits         uint64
 	bypassBytes       uint64
+
+	// Shared #658/#661 decision cache and #652/#670 5-key bounded counters.
+	compCache             compresspolicy.CompetitionCache
+	dictGeneration        uint64
+	dictGenerationAuthor  bool
+	activeDictEntries     [vlogDictClassCount]dictClassMetricsEntry
+	dictClassEpochs       [vlogDictClassCount]uint64
+	lastCounters          compresspolicy.BoundedDecisionCounters
+	lastGeometry          valuelog.FrameGeometryDecision
+	lastGeometryCodec     valuelog.BlockCodec
+	lastGeometryUnitBytes int
+}
+
+type dictClassMetricsEntry struct {
+	id      uint64
+	metrics [2]vlogCandidateMetrics
+	seeded  [2]bool
+}
+
+func dictCandidateSlot(c vlogAutoCandidate) (int, bool) {
+	switch c {
+	case vlogAutoCandidateDict:
+		return 0, true
+	case vlogAutoCandidateDictLZ4:
+		return 1, true
+	default:
+		return -1, false
+	}
+}
+
+func selectorStreamClass(intent compresspolicy.Intent) compresspolicy.StreamClass {
+	if intent.Tier == compresspolicy.TierGen0HotLeaf {
+		return compresspolicy.StreamLeafVLog
+	}
+	return compresspolicy.StreamValueVLog
+}
+
+func selectorWinnerCodecLabel(mode vlogCompressionWriteMode, codec valuelog.BlockCodec) string {
+	if mode == vlogWriteOff {
+		return "raw"
+	}
+	if isVlogWriteDictMode(mode) {
+		if codec == valuelog.BlockCodecLZ4 {
+			return "dict_lz4"
+		}
+		return "dict_zstd"
+	}
+	switch codec {
+	case valuelog.BlockCodecSnappy:
+		return "snappy"
+	case valuelog.BlockCodecLZ4:
+		return "lz4"
+	case valuelog.BlockCodecMinLZ:
+		return "minlz"
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return "zstd_bytesplit4"
+	case valuelog.BlockCodecZSTD:
+		return "zstd"
+	default:
+		return "raw"
+	}
+}
+
+func selectorEffectiveIntentLabel(stream compresspolicy.StreamClass, policy vlogAutoPolicy) string {
+	if stream == compresspolicy.StreamLeafVLog {
+		switch normalizeVlogAutoPolicy(uint8(policy)) {
+		case vlogAutoThroughput:
+			return "leaf_vlog:throughput_hot"
+		case vlogAutoSize:
+			return "leaf_vlog:net_bytes_cold"
+		default:
+			return "leaf_vlog:balanced"
+		}
+	}
+	switch normalizeVlogAutoPolicy(uint8(policy)) {
+	case vlogAutoThroughput:
+		return "value_vlog:throughput_hot"
+	case vlogAutoSize:
+		return "value_vlog:net_bytes_cold"
+	default:
+		return "value_vlog:balanced"
+	}
+}
+
+func (s *vlogCompressionSelector) findActiveDictEntryLocked(dictID uint64) int {
+	if dictID == 0 {
+		return -1
+	}
+	for i := range s.activeDictEntries {
+		if s.activeDictEntries[i].id == dictID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *vlogCompressionSelector) saveActiveDictMetricsLocked() {
+	if !s.dictGenerationAuthor || s.dictGeneration == 0 {
+		return
+	}
+	for i := range s.activeDictEntries {
+		if s.activeDictEntries[i].id != s.dictGeneration {
+			continue
+		}
+		s.activeDictEntries[i].metrics[0] = s.metrics[vlogAutoCandidateDict]
+		s.activeDictEntries[i].metrics[1] = s.metrics[vlogAutoCandidateDictLZ4]
+		s.activeDictEntries[i].seeded[0] = s.seededCandidates[vlogAutoCandidateDict]
+		s.activeDictEntries[i].seeded[1] = s.seededCandidates[vlogAutoCandidateDictLZ4]
+	}
+}
+
+func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {
+	prevGen := s.dictGeneration
+	e := s.activeDictEntries[idx]
+	s.metrics[vlogAutoCandidateDict] = e.metrics[0]
+	s.metrics[vlogAutoCandidateDictLZ4] = e.metrics[1]
+	s.seededCandidates[vlogAutoCandidateDict] = e.seeded[0]
+	s.seededCandidates[vlogAutoCandidateDictLZ4] = e.seeded[1]
+	s.dictGeneration = e.id
+	s.compCache = compresspolicy.CompetitionCache{}
+	if prevGen != 0 && prevGen != e.id && isDictCandidate(s.currentCandidate) {
+		// Do not transfer the previous dictionary's incumbency or dwell window
+		// onto a different active dictionary generation.
+		s.resetDictIncumbentLocked()
+	}
+}
+
+func (s *vlogCompressionSelector) clearDictViewLocked() {
+	s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{}
+	s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
+	s.seededCandidates[vlogAutoCandidateDict] = false
+	s.seededCandidates[vlogAutoCandidateDictLZ4] = false
+	s.compCache = compresspolicy.CompetitionCache{}
+}
+
+func (s *vlogCompressionSelector) resetDictIncumbentLocked() {
+	if !isDictCandidate(s.currentCandidate) {
+		return
+	}
+	seedCand := blockCandidateFromCodec(s.seedCodec)
+	if s.candidateAllowedLocked(seedCand) {
+		s.currentCandidate = seedCand
+	} else {
+		s.currentCandidate = vlogAutoCandidateOff
+	}
+	// Make the replacement incumbent immediately eligible for switching so a
+	// rotation does not stall behind a fresh dwell window on an unmeasured seed.
+	s.modeBytes = s.dwellBytes
+}
+
+func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
+	if s.dictGeneration == gen {
+		return
+	}
+	prev := s.dictGeneration
+	s.dictGeneration = gen
+	s.compCache = compresspolicy.CompetitionCache{}
+	if prev != 0 && gen != 0 {
+		// Transitioning between two nonzero dictionary IDs invalidates the
+		// previous dictionary's measured/seeded metrics and incumbent dwell state
+		// so the new dictionary cannot inherit the old dictionary's preference.
+		s.clearDictViewLocked()
+		s.resetDictIncumbentLocked()
+	}
+}
+
+func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogDictClass, gen uint64) {
+	s.setPublishedDictGenerationForClassWithEpoch(class, gen, 0)
+}
+
+func (s *vlogCompressionSelector) setPublishedDictGenerationForClassWithEpoch(class vlogDictClass, gen, epoch uint64) {
+	if s == nil {
+		return
+	}
+	classIdx := int(class)
+	if classIdx < 0 || classIdx >= vlogDictClassCount {
+		classIdx = int(vlogDictClassSingleValue)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != 0 {
+		if epoch < s.dictClassEpochs[classIdx] {
+			return
+		}
+		s.dictClassEpochs[classIdx] = epoch
+	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevClass := s.activeDictEntries[classIdx].id
+	if gen == 0 {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+		if prevClass != 0 && s.dictGeneration == prevClass && s.findActiveDictEntryLocked(prevClass) < 0 {
+			s.dictGeneration = 0
+			s.clearDictViewLocked()
+			s.resetDictIncumbentLocked()
+		}
+		return
+	}
+	if prevClass == gen {
+		if s.dictGeneration != gen {
+			s.loadActiveDictMetricsLocked(classIdx)
+		}
+		return
+	}
+	// New dict published for this class: invalidate only this class's slot.
+	// If another active class is currently viewed, keep its view, metrics,
+	// incumbent, and dwell intact (subsequent seeding populates this slot).
+	s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+	if prevClass != 0 && s.dictGeneration == prevClass && s.findActiveDictEntryLocked(prevClass) < 0 {
+		s.resetDictIncumbentLocked()
+		s.dictGeneration = gen
+		s.clearDictViewLocked()
+		return
+	}
+	if s.dictGeneration != 0 && s.findActiveDictEntryLocked(s.dictGeneration) >= 0 {
+		return
+	}
+	s.dictGeneration = gen
+	s.clearDictViewLocked()
+}
+
+func (s *vlogCompressionSelector) syncPublishedDictGenerations(ids [vlogDictClassCount]uint64) {
+	s.syncPublishedDictGenerationsWithEpochs(ids, [vlogDictClassCount]uint64{})
+}
+
+func (s *vlogCompressionSelector) syncPublishedDictGenerationsWithEpochs(ids, epochs [vlogDictClassCount]uint64) {
+	if s == nil {
+		return
+	}
+	anyNonzero := false
+	for _, id := range ids {
+		if id != 0 {
+			anyNonzero = true
+			break
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !anyNonzero && !s.dictGenerationAuthor {
+		return
+	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevCurrent := s.dictGeneration
+	currentSlotUpdated := false
+	for classIdx, gen := range ids {
+		epoch := epochs[classIdx]
+		if epoch != 0 {
+			if epoch < s.dictClassEpochs[classIdx] {
+				continue
+			}
+			s.dictClassEpochs[classIdx] = epoch
+		}
+		prevClass := s.activeDictEntries[classIdx].id
+		if prevClass == gen {
+			continue
+		}
+		if prevClass != 0 && prevCurrent == prevClass {
+			currentSlotUpdated = true
+		}
+		if gen == 0 {
+			s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+		} else {
+			s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+		}
+	}
+	if prevCurrent != 0 {
+		if idx := s.findActiveDictEntryLocked(prevCurrent); idx >= 0 {
+			if currentSlotUpdated {
+				s.loadActiveDictMetricsLocked(idx)
+			}
+			return
+		}
+		s.resetDictIncumbentLocked()
+	}
+	for idx := range s.activeDictEntries {
+		if s.activeDictEntries[idx].id != 0 {
+			s.loadActiveDictMetricsLocked(idx)
+			return
+		}
+	}
+	s.dictGeneration = 0
+	s.clearDictViewLocked()
+}
+
+func (s *vlogCompressionSelector) syncDictGenerationForClassIfChanged(class vlogDictClass, gen uint64) {
+	s.syncDictGenerationForClassIfChangedWithEpoch(class, gen, 0)
+}
+
+func (s *vlogCompressionSelector) syncDictGenerationForClassIfChangedWithEpoch(class vlogDictClass, gen, epoch uint64) {
+	if s == nil {
+		return
+	}
+	classIdx := int(class)
+	if classIdx < 0 || classIdx >= vlogDictClassCount {
+		classIdx = int(vlogDictClassSingleValue)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != 0 {
+		if epoch < s.dictClassEpochs[classIdx] {
+			return
+		}
+		s.dictClassEpochs[classIdx] = epoch
+	}
+	if gen == 0 && !s.dictGenerationAuthor {
+		return
+	}
+	if s.dictGenerationAuthor && s.activeDictEntries[classIdx].id == gen {
+		return
+	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevClass := s.activeDictEntries[classIdx].id
+	if gen == 0 {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+	} else {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+	}
+	if prevClass != 0 && s.dictGeneration == prevClass {
+		if idx := s.findActiveDictEntryLocked(prevClass); idx >= 0 {
+			s.loadActiveDictMetricsLocked(idx)
+			return
+		}
+		s.resetDictIncumbentLocked()
+		for idx := range s.activeDictEntries {
+			if s.activeDictEntries[idx].id != 0 {
+				s.loadActiveDictMetricsLocked(idx)
+				return
+			}
+		}
+		s.dictGeneration = 0
+		s.clearDictViewLocked()
+		return
+	}
+	if s.dictGeneration == 0 && gen != 0 {
+		s.loadActiveDictMetricsLocked(classIdx)
+	}
+}
+
+func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.setDictGenerationLocked(gen)
+	s.mu.Unlock()
+}
+
+func (s *vlogCompressionSelector) setFrameGeometry(geom valuelog.FrameGeometryDecision, codec valuelog.BlockCodec, unitBytes int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastGeometry = geom
+	s.lastGeometryCodec = codec
+	s.lastGeometryUnitBytes = unitBytes
+	s.mu.Unlock()
+}
+
+func (s *vlogCompressionSelector) decisionCounters() compresspolicy.BoundedDecisionCounters {
+	if s == nil {
+		return compresspolicy.BoundedDecisionCounters{}
+	}
+	s.mu.Lock()
+	c := s.lastCounters
+	s.mu.Unlock()
+	return c
+}
+
+func (s *vlogCompressionSelector) frameGeometry() valuelog.FrameGeometryDecision {
+	if s == nil {
+		return valuelog.FrameGeometryDecision{}
+	}
+	s.mu.Lock()
+	g := s.lastGeometry
+	s.mu.Unlock()
+	return g
+}
+
+func (s *vlogCompressionSelector) frameGeometryWithCodec() (valuelog.FrameGeometryDecision, valuelog.BlockCodec) {
+	g, c, _ := s.frameGeometrySnapshot()
+	return g, c
+}
+
+func (s *vlogCompressionSelector) frameGeometrySnapshot() (valuelog.FrameGeometryDecision, valuelog.BlockCodec, int) {
+	if s == nil {
+		return valuelog.FrameGeometryDecision{}, valuelog.BlockCodecNone, 0
+	}
+	s.mu.Lock()
+	g, c, u := s.lastGeometry, s.lastGeometryCodec, s.lastGeometryUnitBytes
+	s.mu.Unlock()
+	return g, c, u
+}
+
+func (s *vlogCompressionSelector) recordDecisionLocked(mode vlogCompressionWriteMode, codec valuelog.BlockCodec, skipReason string, holdoff bool) {
+	intent := s.effectiveIntent()
+	stream := selectorStreamClass(intent)
+	if skipReason == "" {
+		skipReason = "none"
+	}
+	s.lastCounters = compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: intent.Goal.String(),
+		EffectiveIntent: selectorEffectiveIntentLabel(stream, s.policy),
+		WinnerCodec:     selectorWinnerCodecLabel(mode, codec),
+		SkipReason:      skipReason,
+		HoldoffActive:   holdoff,
+	}
+}
+
+// computeSelectorGeometry evaluates the #661 frame-grouping budget for the
+// current request's raw/unit payload size, codec, and observed ratio (0 allocs).
+func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unitPayloadBytes, targetBytes int, ratio float64, codec valuelog.BlockCodec) valuelog.FrameGeometryDecision {
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = rawPayloadBytes
+	}
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = 16 << 10
+	}
+	// Derive records/raw size so avgPayloadBytes equals unitPayloadBytes
+	// without overflowing int.
+	records := valuelog.MaxFrameK
+	geomRaw := unitPayloadBytes * records
+	if unitPayloadBytes > (1<<30)/records {
+		records = 1
+		geomRaw = unitPayloadBytes
+	}
+	return valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               records,
+		RawPayloadBytes:       geomRaw,
+		TargetCompressedBytes: targetBytes,
+		ObservedRatio:         ratio,
+		Codec:                 codec,
+		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
+		MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+	})
+}
+
+// competeGen0Locked evaluates measured non-seeded candidates through the shared
+// #658 CompeteCandidates engine and #661 ChooseFrameGeometry budget, binding
+// the bounded 8-slot CompetitionCache via BuildCompetitionCacheKeyWithEpoch +
+// CompetitionDecisionEpoch (capturing intent, stream, objective, dict
+// generation, target bytes, incompressible streak, dictionary availability, and
+// every candidate observation) and recomputing geometry per request (0 allocs).
+func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (compresspolicy.CompetitionResult, valuelog.FrameGeometryDecision, bool) {
+	intent := s.effectiveIntent()
+	stream := selectorStreamClass(intent)
+	if intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeDict {
+		// Aggressive dictionary mode explicitly enables the selector to adapt
+		// between dictionary and block codecs; do not activate CompeteCandidates'
+		// preferDictOnly filter or explicitAutoPin exclusion of dict codecs.
+		// resolveVlogWriteMode enforces the fallback block codec independently.
+		intent.Override.Mode = compresspolicy.ModeAuto
+		intent.Override.HasBlockCodec = false
+		intent.Override.BlockCodec = 0
+	}
+	obj := compresspolicy.ObjectiveAuto
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = rawPayloadBytes
+	}
+	targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
+
+	sel, _ := s.selectGen0Locked(dictAvailable, int(s.incompressibleStreak))
+	cands := s.availableCandidates(dictAvailable)
+	var obsBuf [vlogAutoCandidateCount]compresspolicy.CandidateObservation
+	n := 0
+	const refRaw int64 = 16 << 10
+	excludeDominatedZSTD := sel.ZSTDDominatedByMinLZ &&
+		compresspolicy.IsCandidateLegalForStream(
+			intent,
+			stream,
+			compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
+			refRaw,
+			dictAvailable,
+		) == compresspolicy.CandidateExcludeNone
+	for _, c := range cands {
+		if !s.candidateAllowedLocked(c) || s.seededCandidates[c] {
+			continue
+		}
+		m := s.metrics[c]
+		if m.samples == 0 {
+			continue
+		}
+		ratio := normalizeMetricRatio(m.ratio)
+		tp := normalizeMetricThroughput(m.throughput)
+		encodeNs := int64(float64(refRaw) / tp)
+		if encodeNs < 1 {
+			encodeNs = 1
+		}
+		id := candidateIDFromVlogAuto(c)
+		obsBuf[n] = compresspolicy.CandidateObservation{
+			ID:                 id,
+			RawBytes:           refRaw,
+			StoredPayloadBytes: int64(float64(refRaw) * ratio),
+			EncodeNs:           encodeNs,
+			SampleCount:        m.samples,
+			DictAvailable:      dictAvailable,
+			ProbeFailed:        excludeDominatedZSTD && c == vlogAutoCandidateBlockZSTD,
+			IsIncumbent:        c == s.currentCandidate,
+		}
+		n++
+	}
+	if n == 0 {
+		return compresspolicy.CompetitionResult{}, valuelog.FrameGeometryDecision{}, false
+	}
+
+	epoch := compresspolicy.CompetitionDecisionEpoch(int(s.incompressibleStreak), obsBuf[:n])
+	key := compresspolicy.BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK, compresspolicy.CompetitionLimits{}, epoch)
+	if cached, ok := s.compCache.Lookup(key); ok {
+		geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, cached.NetRatio, cached.Winner.Codec)
+		return cached, geom, true
+	}
+
+	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, int(s.incompressibleStreak), obsBuf[:n])
+	if err != nil {
+		return compresspolicy.CompetitionResult{}, valuelog.FrameGeometryDecision{}, false
+	}
+	geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, res.NetRatio, res.Winner.Codec)
+	s.compCache.Store(key, res)
+	return res, geom, true
+}
+
+func vlogAutoCandidateFromID(id compresspolicy.CandidateID) vlogAutoCandidate {
+	if id.IsRaw() {
+		return vlogAutoCandidateOff
+	}
+	if id.IsDict {
+		if id.Codec == valuelog.BlockCodecLZ4 {
+			return vlogAutoCandidateDictLZ4
+		}
+		return vlogAutoCandidateDict
+	}
+	switch id.Codec {
+	case valuelog.BlockCodecLZ4:
+		return vlogAutoCandidateBlockLZ4
+	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+		return vlogAutoCandidateBlockZSTD
+	case valuelog.BlockCodecMinLZ:
+		return vlogAutoCandidateBlockMinLZ
+	default:
+		return vlogAutoCandidateBlockSnappy
+	}
+}
+
+func candidateIDFromVlogAuto(c vlogAutoCandidate) compresspolicy.CandidateID {
+	switch c {
+	case vlogAutoCandidateOff:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecNone}
+	case vlogAutoCandidateDict:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, IsDict: true}
+	case vlogAutoCandidateDictLZ4:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4, IsDict: true}
+	case vlogAutoCandidateBlockLZ4:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecLZ4}
+	case vlogAutoCandidateBlockZSTD:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: compresspolicy.ZSTDLevelDefault}
+	case vlogAutoCandidateBlockMinLZ:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ}
+	default:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecSnappy}
+	}
 }
 
 func (s *vlogCompressionSelector) effectiveIntent() compresspolicy.Intent {
@@ -376,6 +943,7 @@ func (s *vlogCompressionSelector) setIntent(intent compresspolicy.Intent) {
 	defer s.mu.Unlock()
 	s.intent = intent
 	s.intentSet = true
+	s.compCache = compresspolicy.CompetitionCache{}
 	if !s.holdExplicit || !s.probeExplicit {
 		holdBytes, probeBytes := compresspolicy.Gen0IncompressibleHoldCadence(intent)
 		if !s.holdExplicit && holdBytes > 0 {
@@ -526,7 +1094,20 @@ func (s *vlogCompressionSelector) totalBlockSamples() uint64 {
 	return total
 }
 
+// tryLargePayloadFastPath returns a cached block-mode decision for large
+// payloads when incompressible hold is active or the current block candidate
+// remains the measured Gen 0 winner.
+//
+// Paths that may bypass competition:
+//   - explicit GoalOff / ModeOff or pinned ModeBlock overrides
+//   - active incompressible holdoff windows (re-probed once hold/probe expires)
+//   - forceValueLogPointers large-value stable block path
+//   - throughputAutoBlockMinPayloadBytes steady-state block writes
 func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *lane, configured valuelog.BlockCodec, autoPolicy vlogAutoPolicy) (mode vlogCompressionWriteMode, codec valuelog.BlockCodec, handled bool, inHold bool) {
+	return s.tryLargePayloadFastPathForUnit(rawBytes, int(rawBytes), l, configured, autoPolicy)
+}
+
+func (s *vlogCompressionSelector) tryLargePayloadFastPathForUnit(rawBytes uint64, unitPayloadBytes int, l *lane, configured valuelog.BlockCodec, autoPolicy vlogAutoPolicy) (mode vlogCompressionWriteMode, codec valuelog.BlockCodec, handled bool, inHold bool) {
 	if s == nil {
 		return vlogWriteBlock, configured, false, false
 	}
@@ -540,13 +1121,16 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *la
 			}
 			s.bypassBytes += rawBytes
 			s.inHoldAtomic.Store(true)
+			s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
 			return vlogWriteOff, s.seedCodec, true, true
 		}
 		// Hold expired or probe due: fall through to choose() to emit recovery probe.
+		s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "recovery_probe_due", true)
 		return vlogWriteOff, s.seedCodec, false, true
 	}
 	if s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak {
 		s.inHoldAtomic.Store(true)
+		s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
 		return vlogWriteOff, s.seedCodec, false, true
 	}
 	if s.incompressibleStreak > 0 {
@@ -557,6 +1141,31 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *la
 		curMetric := s.metrics[cur]
 		if curMetric.samples >= largePayloadBlockCodecMinSamples &&
 			normalizeMetricRatio(curMetric.ratio) < compresspolicy.Gen0IncompressibleRatioThreshold {
+			// Never let the fast path return a stale currentCandidate when a
+			// different eligible measured candidate (including Off) has won
+			// shared Gen 0 competition.
+			if res, geom, ok := s.competeGen0Locked(false, int(rawBytes), unitPayloadBytes); ok {
+				if res.BypassToOff || vlogAutoCandidateFromID(res.Winner) != cur {
+					return vlogWriteOff, s.seedCodec, false, false
+				}
+				if s.exploreBytes > 0 {
+					if s.exploreRemaining <= rawBytes {
+						return vlogWriteOff, s.seedCodec, false, false
+					}
+					s.exploreRemaining -= rawBytes
+				}
+				s.modeBytes += rawBytes
+				_, curCodec := candidateWriteMode(cur, s.seedCodec)
+				s.lastGeometry = geom
+				s.lastGeometryCodec = curCodec
+				s.lastGeometryUnitBytes = unitPayloadBytes
+				s.lastCounters = res.Counters
+				return vlogWriteBlock, curCodec, true, false
+			}
+			sel, candBuf := s.selectGen0Locked(false, int(s.incompressibleStreak))
+			if sel.BypassToOff || sel.SelectedIndex < 0 || candBuf[sel.SelectedIndex] != cur {
+				return vlogWriteOff, s.seedCodec, false, false
+			}
 			if s.exploreBytes > 0 {
 				if s.exploreRemaining <= rawBytes {
 					return vlogWriteOff, s.seedCodec, false, false
@@ -564,9 +1173,8 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *la
 				s.exploreRemaining -= rawBytes
 			}
 			s.modeBytes += rawBytes
-			// Preserve the durability-aware Gen 0 Pareto winner directly; never
-			// overwrite it with ratio-only lane history.
 			_, curCodec := candidateWriteMode(cur, s.seedCodec)
+			s.recordDecisionLocked(vlogWriteBlock, curCodec, "none", false)
 			return vlogWriteBlock, curCodec, true, false
 		}
 	}
@@ -588,6 +1196,10 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *la
 }
 
 func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
+	s.seedDictCandidateForDict(0, ratio)
+}
+
+func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio float64) {
 	if s == nil {
 		return
 	}
@@ -598,43 +1210,75 @@ func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dictGenerationAuthor && dictID != 0 {
+		idx := s.findActiveDictEntryLocked(dictID)
+		if idx < 0 {
+			// Ignore stale dict seed hints for superseded generations.
+			return
+		}
+		if s.dictGeneration != dictID {
+			e := &s.activeDictEntries[idx]
+			applySeed := func(slot int, r float64) {
+				m := e.metrics[slot]
+				if m.samples > 0 && !e.seeded[slot] {
+					// Preserve real measurements; never re-mark a measured dict as seeded.
+					return
+				}
+				if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
+					m.ratio = r
+				}
+				if m.throughput <= 0 {
+					m.throughput = 1.0
+				}
+				if m.samples == 0 {
+					m.samples = 1
+				}
+				e.metrics[slot] = m
+				e.seeded[slot] = true
+			}
+			applySeed(0, ratio)
+			if !s.disableDictLZ4 {
+				lz4Ratio := normalizeMetricRatio(ratio * 1.12)
+				if lz4Ratio > 0.97 {
+					lz4Ratio = 0.97
+				}
+				applySeed(1, lz4Ratio)
+			}
+			return
+		}
+	}
 
-	m := s.metrics[vlogAutoCandidateDict]
-	if m.samples == 0 || ratio < normalizeMetricRatio(m.ratio) {
-		m.ratio = ratio
+	applyActiveSeed := func(cand vlogAutoCandidate, r float64) {
+		m := s.metrics[cand]
+		if m.samples > 0 && !s.seededCandidates[cand] {
+			// Preserve real measurements; never re-mark a measured dict as seeded.
+			return
+		}
+		if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
+			m.ratio = r
+		}
+		// Keep throughput neutral to avoid biasing policy decisions toward "size at
+		// all costs" in throughput mode.
+		if m.throughput <= 0 {
+			m.throughput = 1.0
+		}
+		if m.samples == 0 {
+			m.samples = 1
+		}
+		s.metrics[cand] = m
+		s.seededCandidates[cand] = true
 	}
-	// Keep throughput neutral to avoid biasing policy decisions toward "size at
-	// all costs" in throughput mode.
-	if m.throughput <= 0 {
-		m.throughput = 1.0
+	applyActiveSeed(vlogAutoCandidateDict, ratio)
+	if !s.disableDictLZ4 {
+		// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
+		// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
+		lz4Ratio := normalizeMetricRatio(ratio * 1.12)
+		if lz4Ratio > 0.97 {
+			lz4Ratio = 0.97
+		}
+		applyActiveSeed(vlogAutoCandidateDictLZ4, lz4Ratio)
 	}
-	if m.samples == 0 {
-		m.samples = 1
-	}
-	s.metrics[vlogAutoCandidateDict] = m
-	s.seededCandidates[vlogAutoCandidateDict] = true
-
-	if s.disableDictLZ4 {
-		return
-	}
-	// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
-	// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
-	lz4Ratio := normalizeMetricRatio(ratio * 1.12)
-	if lz4Ratio > 0.97 {
-		lz4Ratio = 0.97
-	}
-	ml := s.metrics[vlogAutoCandidateDictLZ4]
-	if ml.samples == 0 || lz4Ratio < normalizeMetricRatio(ml.ratio) {
-		ml.ratio = lz4Ratio
-	}
-	if ml.throughput <= 0 {
-		ml.throughput = 1.0
-	}
-	if ml.samples == 0 {
-		ml.samples = 1
-	}
-	s.metrics[vlogAutoCandidateDictLZ4] = ml
-	s.seededCandidates[vlogAutoCandidateDictLZ4] = true
+	s.saveActiveDictMetricsLocked()
 }
 
 func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandidate, unitPayloadBytes int) vlogAutoCandidate {
@@ -1491,6 +2135,10 @@ func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandi
 }
 
 func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes uint64, dictAvailable bool) vlogAutoCandidate {
+	return s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, false)
+}
+
+func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate, rawBytes uint64, dictAvailable, trustCompetition bool) vlogAutoCandidate {
 	current := s.currentCandidate
 	if s.disableDictLZ4 && current == vlogAutoCandidateDictLZ4 {
 		if dictAvailable {
@@ -1511,7 +2159,7 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 	if isDictCandidate(current) && !dictAvailable {
 		current = blockCandidateFromCodec(s.seedCodec)
 		s.currentCandidate = current
-		s.modeBytes = 0
+		s.modeBytes = s.dwellBytes
 	}
 	if isDictCandidate(target) && !dictAvailable {
 		target = blockCandidateFromCodec(s.seedCodec)
@@ -1532,6 +2180,14 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 	if s.modeBytes < s.dwellBytes && s.modeBytes+rawBytes < s.dwellBytes {
 		s.modeBytes += rawBytes
 		return current
+	}
+	if trustCompetition {
+		// Honor the stream-legal winner returned by shared competition before
+		// applying the legacy MinLZ-vs-ZSTD Pareto checks.
+		s.switches[current][target]++
+		s.currentCandidate = target
+		s.modeBytes = rawBytes
+		return target
 	}
 	// Honor the MinLZ-vs-ZSTD Pareto gate symmetrically in switch decisions:
 	// - When ZSTD is current and is now dominated by MinLZ under the Pareto gate,
@@ -1627,6 +2283,10 @@ func newVlogCompressionSelector(policy vlogAutoPolicy, holdBytes, probeBytes uin
 }
 
 func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (vlogCompressionWriteMode, valuelog.BlockCodec, bool) {
+	return s.chooseWithDictID(dictAvailable, 0, rawPayloadBytes, unitPayloadBytes)
+}
+
+func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID uint64, rawPayloadBytes, unitPayloadBytes int) (vlogCompressionWriteMode, valuelog.BlockCodec, bool) {
 	if s == nil {
 		if dictAvailable {
 			return vlogWriteDict, valuelog.BlockCodecSnappy, false
@@ -1638,8 +2298,41 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	staleAuthorDict := false
+	if dictID != 0 {
+		if s.dictGenerationAuthor {
+			if s.dictGeneration != dictID {
+				if idx := s.findActiveDictEntryLocked(dictID); idx >= 0 {
+					s.saveActiveDictMetricsLocked()
+					s.loadActiveDictMetricsLocked(idx)
+				} else {
+					// Unknown/superseded authoritative dictID: do not reuse the
+					// currently viewed dictionary's metrics or mutate incumbent
+					// state for this delayed request.
+					staleAuthorDict = true
+					dictAvailable = false
+				}
+			}
+		} else {
+			s.setDictGenerationLocked(dictID)
+		}
+	}
 	if rawPayloadBytes <= 0 {
 		return vlogWriteOff, s.seedCodec, false
+	}
+	if staleAuthorDict {
+		if s.holdRemaining > 0 {
+			s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
+			return vlogWriteOff, s.seedCodec, false
+		}
+		target := s.preferredCandidate(false)
+		target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
+		if !s.candidateAllowedLocked(target) {
+			target = vlogAutoCandidateOff
+		}
+		mode, codec := candidateWriteMode(target, s.seedCodec)
+		s.recordDecisionLocked(mode, codec, "stale_dict_fallback", false)
+		return mode, codec, false
 	}
 	rawBytes := uint64(rawPayloadBytes)
 
@@ -1648,6 +2341,7 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			s.holdRemaining -= rawBytes
 			if s.probeBytes == 0 {
 				s.bypassBytes += rawBytes
+				s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
 				return vlogWriteOff, s.seedCodec, false
 			}
 			if s.probeRemaining <= rawBytes {
@@ -1668,10 +2362,12 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 				candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
 				s.probeAttempts++
 				mode, codec := candidateWriteMode(candidate, s.seedCodec)
+				s.recordDecisionLocked(mode, codec, "incompressible_probe", true)
 				return mode, codec, true
 			}
 			s.probeRemaining -= rawBytes
 			s.bypassBytes += rawBytes
+			s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
 			return vlogWriteOff, s.seedCodec, false
 		}
 		// Hold expired: emit a recovery probe immediately so incompressible
@@ -1689,6 +2385,7 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			if candidate != vlogAutoCandidateOff {
 				s.probeAttempts++
 				mode, codec := candidateWriteMode(candidate, s.seedCodec)
+				s.recordDecisionLocked(mode, codec, "recovery_probe", false)
 				return mode, codec, true
 			}
 		}
@@ -1724,6 +2421,7 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 					if candidate != s.currentCandidate {
 						s.probeAttempts++
 						mode, codec := candidateWriteMode(candidate, s.seedCodec)
+						s.recordDecisionLocked(mode, codec, "exploration_probe", false)
 						return mode, codec, true
 					}
 				}
@@ -1742,13 +2440,49 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			s.modeBytes += rawBytes
 		}
 		mode, codec := candidateWriteMode(dictCand, s.seedCodec)
+		s.recordDecisionLocked(mode, codec, "large_payload_dict", false)
 		return mode, codec, false
 	}
 
-	target := s.preferredCandidate(dictAvailable)
+	var target vlogAutoCandidate
+	compRes, compGeom, hasComp := s.competeGen0Locked(dictAvailable, rawPayloadBytes, unitPayloadBytes)
+	if hasComp {
+		target = vlogAutoCandidateFromID(compRes.Winner)
+	} else {
+		target = s.preferredCandidate(dictAvailable)
+	}
+	origTarget := target
 	target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
-	chosen := s.maybeSwitch(target, rawBytes, dictAvailable)
+	chosen := s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, hasComp && target == origTarget)
 	mode, codec := candidateWriteMode(chosen, s.seedCodec)
+	if hasComp && chosen == origTarget {
+		s.lastGeometry = compGeom
+		s.lastGeometryCodec = codec
+		s.lastGeometryUnitBytes = unitPayloadBytes
+		s.lastCounters = compRes.Counters
+	} else {
+		if hasComp {
+			intent := s.effectiveIntent()
+			targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
+			chosenRatio := normalizeMetricRatio(s.metrics[chosen].ratio)
+			if chosen == vlogAutoCandidateOff {
+				chosenRatio = 1.0
+			}
+			s.lastGeometry = computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, chosenRatio, codec)
+			s.lastGeometryCodec = codec
+			s.lastGeometryUnitBytes = unitPayloadBytes
+		}
+		holdoff := s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
+		skipReason := "none"
+		if holdoff {
+			skipReason = "incompressible_holdoff"
+		} else if chosen == vlogAutoCandidateOff {
+			skipReason = "no_beneficial_candidate"
+		} else if hasComp && origTarget != target && chosen == target {
+			skipReason = "large_payload_normalized"
+		}
+		s.recordDecisionLocked(mode, codec, skipReason, holdoff)
+	}
 	return mode, codec, false
 }
 
@@ -1797,6 +2531,10 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 }
 
 func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, rawPayloadBytes, storedPayloadBytes int, wallNs int64, probe bool) {
+	s.observeWithDictID(mode, blockCodec, 0, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
+}
+
+func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, dictID uint64, rawPayloadBytes, storedPayloadBytes int, wallNs int64, probe bool) {
 	if s == nil || rawPayloadBytes <= 0 {
 		return
 	}
@@ -1814,6 +2552,43 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if isVlogWriteDictMode(mode) && dictID != 0 {
+		if s.dictGenerationAuthor {
+			idx := s.findActiveDictEntryLocked(dictID)
+			if idx < 0 {
+				// Discard delayed observation from a superseded or retired
+				// dictionary generation (even when dictGeneration == 0).
+				return
+			}
+			if dictID != s.dictGeneration {
+				// Update the concurrently active class slot without disturbing
+				// the currently viewed class's metrics or incumbent state.
+				if slot, ok := dictCandidateSlot(candidate); ok {
+					e := &s.activeDictEntries[idx]
+					m := e.metrics[slot]
+					oldSamples := m.samples
+					ratioEWMA, ratioSamples := ewmaMetric(m.ratio, oldSamples, ratio)
+					throughputEWMA, throughputSamples := ewmaMetric(m.throughput, oldSamples, throughput)
+					m.ratio = ratioEWMA
+					m.throughput = throughputEWMA
+					if ratioSamples >= throughputSamples {
+						m.samples = ratioSamples
+					} else {
+						m.samples = throughputSamples
+					}
+					e.metrics[slot] = m
+					e.seeded[slot] = false
+					s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
+					s.framesByCandidate[candidate]++
+				}
+				return
+			}
+		} else if s.dictGeneration != 0 && dictID != s.dictGeneration {
+			// Discard delayed observation from a superseded dictionary generation so
+			// it cannot repopulate the active dictionary's cleared metrics.
+			return
+		}
+	}
 
 	m := s.metrics[candidate]
 	oldSamples := m.samples
@@ -1828,6 +2603,9 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 	}
 	s.metrics[candidate] = m
 	s.seededCandidates[candidate] = false
+	if isDictCandidate(candidate) {
+		s.saveActiveDictMetricsLocked()
+	}
 	s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
 	s.framesByCandidate[candidate]++
 
@@ -1837,6 +2615,9 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 			// recovery probe so compression resumes immediately.
 			m.ratio = ratio
 			s.metrics[candidate] = m
+			if isDictCandidate(candidate) {
+				s.saveActiveDictMetricsLocked()
+			}
 		}
 		updated := s.metric(candidate)
 		if updated.ratio < compresspolicy.Gen0IncompressibleRatioThreshold && s.candidateLikelyBeneficial(candidate) {
@@ -2465,7 +3246,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
 		if db.vlogSelectorEnabled(mode) && l != nil && l.vlogCompressionSelector != nil {
-			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(true, rawPayloadBytes, unitPayloadBytes)
+			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(true, dictID, rawPayloadBytes, unitPayloadBytes)
 			if chosenMode == vlogWriteOff {
 				// In dict mode prefer block fallback over raw/off to preserve
 				// compression ratio when dict loses.
@@ -2492,7 +3273,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			if l == nil || l.vlogCompressionSelector == nil {
 				return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, autoPolicy), false
 			}
-			fastMode, fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPath(uint64(rawPayloadBytes), l, db.valueLogBlockCodec, autoPolicy)
+			fastMode, fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPathForUnit(uint64(rawPayloadBytes), unitPayloadBytes, l, db.valueLogBlockCodec, autoPolicy)
 			if handled {
 				return fastMode, fastCodec, false
 			}
@@ -2501,7 +3282,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 				return chosenMode, chosenCodec, probe
 			}
 		} else if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
-			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(dictID != 0, rawPayloadBytes, unitPayloadBytes)
+			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
 			if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
 				return vlogWriteDict, db.valueLogBlockCodec, probe
 			}
@@ -2519,7 +3300,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			}
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
-		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(dictID != 0, rawPayloadBytes, unitPayloadBytes)
+		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
 		if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
 			return vlogWriteDict, db.valueLogBlockCodec, probe
 		}
@@ -2631,6 +3412,10 @@ func valueLogPayloadLooksRetainedJSONLike(value []byte) bool {
 }
 
 func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes int, probe bool, wallNs int64) {
+	db.observeVlogWriteModeWithDictID(l, mode, blockCodec, 0, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes, probe, wallNs)
+}
+
+func (db *DB) observeVlogWriteModeWithDictID(l *lane, mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, dictID uint64, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes int, probe bool, wallNs int64) {
 	if db == nil || l == nil {
 		return
 	}
@@ -2675,7 +3460,7 @@ func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, block
 	if mode == vlogWriteOff && !probe && l.vlogCompressionSelector.shouldSkipBypassOffObserve() {
 		return
 	}
-	l.vlogCompressionSelector.observe(mode, blockCodec, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
+	l.vlogCompressionSelector.observeWithDictID(mode, blockCodec, dictID, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
 }
 
 func (db *DB) isLiveLeafLogLane(l *lane) bool {
@@ -2926,8 +3711,9 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		db.valueLogBlockTargetBytes <= valuelog.DefaultPointReadMaxDecodedBytes {
 		balRawLimit = db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false)
 	}
+	var geom valuelog.FrameGeometryDecision
 	if policy == vlogAutoThroughput || balRawLimit > 0 {
-		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		geom = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 			Records:               records,
 			RawPayloadBytes:       rawPayloadBytes,
 			TargetCompressedBytes: targetCompressedBytes,
@@ -2937,9 +3723,25 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			MaxDecodedBytes:       balRawLimit,
 			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
 			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
-		}).K
+		})
+		k = geom.K
 	} else {
 		k = valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	}
+	if l != nil && l.vlogCompressionSelector != nil &&
+		normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto &&
+		policy != vlogAutoSize &&
+		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
+		!db.isLiveLeafLogLane(l) {
+		if stableFastPath {
+			if geom.K > 0 {
+				l.vlogCompressionSelector.setFrameGeometry(geom, codec, avgPayloadBytes)
+			}
+		} else if selGeom, selGeomCodec, selGeomUnit := l.vlogCompressionSelector.frameGeometrySnapshot(); selGeom.K > 0 && selGeomCodec == codec && selGeomUnit == avgPayloadBytes && selGeom.K < k {
+			k = selGeom.K
+		} else if geom.K > 0 {
+			l.vlogCompressionSelector.setFrameGeometry(geom, codec, avgPayloadBytes)
+		}
 	}
 	if k < 1 {
 		k = 1

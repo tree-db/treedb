@@ -3949,6 +3949,10 @@ func (db *DB) newValueLogCompressionSelectorForTier(tier compresspolicy.Lifecycl
 	)
 	sel.disableDictLZ4 = db.cow != nil
 	sel.setIntent(intent)
+	db.dictCurrentSyncMu.Lock()
+	ids, epochs := db.cachedDictIDsAndEpochsByClass()
+	sel.syncPublishedDictGenerationsWithEpochs(ids, epochs)
+	db.dictCurrentSyncMu.Unlock()
 	return sel
 }
 
@@ -4025,6 +4029,14 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 		}
 		db.leafLogAppendLanes[workerIndex] = l
 		db.publishLeafLogAppendLanesLocked()
+		if l.vlogCompressionSelector != nil {
+			// Re-sync after publishing into leafLogAppendLanesView so a rotation
+			// racing between selector creation and view publication cannot be missed.
+			db.dictCurrentSyncMu.Lock()
+			ids, epochs := db.cachedDictIDsAndEpochsByClass()
+			l.vlogCompressionSelector.syncPublishedDictGenerationsWithEpochs(ids, epochs)
+			db.dictCurrentSyncMu.Unlock()
+		}
 	}
 	db.leafLogAppendMu.Unlock()
 	return l
@@ -5075,18 +5087,16 @@ func (db *DB) SetDictStore(store DictStore) {
 		return
 	}
 	db.dictStore = store
-	db.dictCurrentCached.Store(0)
-	db.dictCurrentOps.Store(0)
-	for class := 0; class < vlogDictClassCount; class++ {
-		db.dictCurrentCachedByClass[class].Store(0)
-		db.dictCurrentOpsByClass[class].Store(0)
-	}
+	var (
+		restoredIDs [vlogDictClassCount]uint64
+		globalID    uint64
+	)
 	if store != nil {
 		globalCurrent := uint64(0)
 		if dictID, err := store.GetCurrent(context.Background()); err == nil {
-			db.dictCurrentCached.Store(dictID)
-			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(dictID)
 			globalCurrent = dictID
+			globalID = dictID
+			restoredIDs[vlogDictClassSingleValue] = dictID
 		}
 		if db.dictClassMode() == vlogDictClassModeSplitOuterLeaf {
 			byClass, hasClassReader := store.(dictStoreCurrentByClass)
@@ -5104,15 +5114,26 @@ func (db *DB) SetDictStore(store DictStore) {
 					if dictID == 0 {
 						continue
 					}
-					db.dictCurrentCachedByClass[class].Store(dictID)
+					restoredIDs[class] = dictID
 					if clampedClass == vlogDictClassSingleValue {
-						db.dictCurrentCached.Store(dictID)
+						globalID = dictID
 						globalCurrent = dictID
 					}
 				}
 			}
 		}
 	}
+	db.dictCurrentSyncMu.Lock()
+	db.dictCurrentCached.Store(globalID)
+	db.dictCurrentOps.Store(0)
+	var epochs [vlogDictClassCount]uint64
+	for class := 0; class < vlogDictClassCount; class++ {
+		db.dictCurrentCachedByClass[class].Store(restoredIDs[class])
+		db.dictCurrentOpsByClass[class].Store(0)
+		epochs[class] = db.dictCurrentEpochByClass[class].Add(1)
+	}
+	db.syncPublishedDictGenerationsToSelectorsWithEpochs(restoredIDs, epochs)
+	db.dictCurrentSyncMu.Unlock()
 	db.valueLogDictBytesMu.Lock()
 	db.valueLogDictBytesID = 0
 	db.valueLogDictBytes = nil
@@ -5257,26 +5278,66 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 				// awaiting durability sync in SystemRootPageID.
 				return db.dictCurrentCachedByClass[classIdx].Load(), nil
 			}
+			epochBefore := db.dictCurrentEpochByClass[classIdx].Load()
+			globalEpochBefore := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load()
 			dictID, err := byClass.GetCurrentForClass(ctx, vlogDictClassSuffix(clampedClass))
 			if err != nil {
 				// Fall back to cached value on transient errors (best-effort).
 				return db.dictCurrentCachedByClass[classIdx].Load(), nil
 			}
+			var (
+				hasGlobalRefresh   bool
+				globalDictID       uint64
+				usedGlobalFallback bool
+			)
 			if dictID == 0 {
 				// Class marker can legitimately be unset; refresh legacy global current.
-				globalDictID, globalErr := db.dictStore.GetCurrent(ctx)
+				var globalErr error
+				globalDictID, globalErr = db.dictStore.GetCurrent(ctx)
 				if globalErr != nil {
-					dictID = db.dictCurrentCached.Load()
+					usedGlobalFallback = true
 				} else {
 					dictID = globalDictID
-					db.dictCurrentCached.Store(globalDictID)
-					db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(globalDictID)
+					hasGlobalRefresh = true
 				}
 			}
+			db.dictCurrentSyncMu.Lock()
+			if usedGlobalFallback {
+				dictID = db.dictCurrentCached.Load()
+			}
+			if hasGlobalRefresh {
+				if db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load() == globalEpochBefore {
+					globalEpoch := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+					db.dictCurrentCached.Store(globalDictID)
+					db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(globalDictID)
+					db.syncDictGenerationForClassToSelectorsWithEpoch(vlogDictClassSingleValue, globalDictID, globalEpoch)
+					if clampedClass == vlogDictClassSingleValue {
+						db.dictCurrentSyncMu.Unlock()
+						return globalDictID, nil
+					}
+				} else if clampedClass != vlogDictClassSingleValue {
+					// Global epoch advanced while outer_leaf fell back to global:
+					// use the latest cached global ID instead of stale globalDictID.
+					dictID = db.dictCurrentCached.Load()
+				} else {
+					latest := db.dictCurrentCachedByClass[classIdx].Load()
+					db.dictCurrentSyncMu.Unlock()
+					return latest, nil
+				}
+			}
+			if db.dictCurrentEpochByClass[classIdx].Load() != epochBefore {
+				// A newer publish/store/refresh raced ahead; do not roll back.
+				latest := db.dictCurrentCachedByClass[classIdx].Load()
+				db.dictCurrentSyncMu.Unlock()
+				return latest, nil
+			}
+			nextEpoch := db.dictCurrentEpochByClass[classIdx].Add(1)
 			db.dictCurrentCachedByClass[classIdx].Store(dictID)
 			if clampedClass == vlogDictClassSingleValue {
 				db.dictCurrentCached.Store(dictID)
 			}
+			db.syncDictGenerationForClassToSelectorsWithEpoch(clampedClass, dictID, nextEpoch)
+			db.dictCurrentSyncMu.Unlock()
 			return dictID, nil
 		}
 	}
@@ -5290,14 +5351,30 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 		// durability sync in SystemRootPageID.
 		return db.dictCurrentCached.Load(), nil
 	}
+	globalEpochBefore := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load()
+	classEpochBefore := db.dictCurrentEpochByClass[classIdx].Load()
 	dictID, err := db.dictStore.GetCurrent(ctx)
 	if err != nil {
 		// Fall back to cached value on transient errors (best-effort).
 		return db.dictCurrentCached.Load(), nil
 	}
+	db.dictCurrentSyncMu.Lock()
+	if db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load() != globalEpochBefore ||
+		(clampedClass != vlogDictClassSingleValue && db.dictCurrentEpochByClass[classIdx].Load() != classEpochBefore) {
+		latest := db.dictCurrentCached.Load()
+		db.dictCurrentSyncMu.Unlock()
+		return latest, nil
+	}
+	globalEpoch := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
 	db.dictCurrentCached.Store(dictID)
-	db.dictCurrentCachedByClass[classIdx].Store(dictID)
 	db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(dictID)
+	db.syncDictGenerationForClassToSelectorsWithEpoch(vlogDictClassSingleValue, dictID, globalEpoch)
+	if clampedClass != vlogDictClassSingleValue {
+		classEpoch := db.dictCurrentEpochByClass[classIdx].Add(1)
+		db.dictCurrentCachedByClass[classIdx].Store(dictID)
+		db.syncDictGenerationForClassToSelectorsWithEpoch(clampedClass, dictID, classEpoch)
+	}
+	db.dictCurrentSyncMu.Unlock()
 	return dictID, nil
 }
 
@@ -10573,6 +10650,8 @@ type DB struct {
 	dictCurrentOps           atomic.Uint64
 	dictCurrentCachedByClass [vlogDictClassCount]atomic.Uint64
 	dictCurrentOpsByClass    [vlogDictClassCount]atomic.Uint64
+	dictCurrentEpochByClass  [vlogDictClassCount]atomic.Uint64
+	dictCurrentSyncMu        sync.Mutex
 
 	// Config
 	dir                                               string
@@ -19286,7 +19365,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForRecords(segment)
 				recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, rawForSelector, storedForSelector)
 			}
-			db.observeVlogWriteMode(l, plan.writeMode, codec, rawForSelector, unitForSelector, storedForSelector, plan.probe, plan.wallNs)
+			db.observeVlogWriteModeWithDictID(l, plan.writeMode, codec, plan.dictID, rawForSelector, unitForSelector, storedForSelector, plan.probe, plan.wallNs)
 		}
 	}
 
@@ -20988,7 +21067,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForRecords(records)
 		recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, rawForSelector, storedForSelector)
 	}
-	db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, rawForSelector, unitForSelector, storedForSelector, probeCompression, selectorWallNs)
+	db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, rawForSelector, unitForSelector, storedForSelector, probeCompression, selectorWallNs)
 
 	if bytesWrittenLive > 0 {
 		l.vlogLiveBytes.Add(bytesWrittenLive)
@@ -21436,7 +21515,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 				outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForValue(value)
 				recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, len(value), storedForSelector)
 			}
-			db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
+			db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
 			return ptr, retainPath, nil
 		}
 
@@ -21738,7 +21817,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 		outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForValue(value)
 		recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, len(value), storedForSelector)
 	}
-	db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
+	db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
 	if totalBytes > 0 {
 		l.vlogLiveBytes.Add(totalBytes)
 	}

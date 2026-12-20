@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"slices"
 	"testing"
+
+	"treedb.dev/query"
 )
 
 func TestPGWire_ParseIdentTextArray(t *testing.T) {
@@ -21,6 +23,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT parse_ident('public."My""Table"')`, OIDTextArray, `{public,"My\"Table"}`},
 		{"SELECT parse_ident('public.\"a\fb\"')", OIDTextArray, "{public,\"a\fb\"}"},
 		{"SELECT parse_ident('public.\"a\vb\"')", OIDTextArray, "{public,\"a\vb\"}"},
+		{`SELECT COALESCE(parse_ident('public.Notes'), parse_ident('fallback'))`, OIDTextArray, `{public,notes}`},
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 	}
 	for _, tc := range cases {
@@ -110,4 +113,31 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+}
+
+func TestPGWire_TextArrayNullElements(t *testing.T) {
+	qv := query.ArrayValue([]query.Value{
+		query.NullValue(),
+		query.StringValue(""),
+		query.StringValue("NULL"),
+		query.StringValue("a"),
+		query.StringValue("x\fy"),
+		query.StringValue("x\vy"),
+	})
+	gotQV, err := appendEncodedQueryValueText(nil, qv, OIDTextArray)
+	if err != nil {
+		t.Fatalf("appendEncodedQueryValueText: %v", err)
+	}
+	const want = "{NULL,\"\",\"NULL\",a,\"x\fy\",\"x\vy\"}"
+	if string(gotQV) != want {
+		t.Fatalf("appendEncodedQueryValueText = %q, want %q", string(gotQV), want)
+	}
+
+	gotJSON, err := appendEncodedText(nil, []byte(`[null,"","NULL","a","x\u000cy","x\u000by"]`), OIDTextArray)
+	if err != nil {
+		t.Fatalf("appendEncodedText: %v", err)
+	}
+	if string(gotJSON) != want {
+		t.Fatalf("appendEncodedText = %q, want %q", string(gotJSON), want)
+	}
 }

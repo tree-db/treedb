@@ -501,6 +501,8 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 		return exprProducesPGArray(n.Else, isIdentArray)
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
+		case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
+			return true
 		case "COALESCE":
 			for _, arg := range n.Args {
 				if exprProducesPGArray(arg, isIdentArray) {

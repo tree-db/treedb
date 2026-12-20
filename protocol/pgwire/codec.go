@@ -853,12 +853,23 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 		}
 		return append(dst, v.Bytes...), nil
 	case query.KindArray:
-		if oid == OIDNameArray || oid == OIDTextArray {
+		if oid == OIDNameArray {
 			elems := make([]string, len(v.Elems))
 			for i, e := range v.Elems {
 				elems[i] = e.AsString()
 			}
 			return appendPGArrayText(dst, elems), nil
+		}
+		if oid == OIDTextArray {
+			elems := make([]*string, len(v.Elems))
+			for i, e := range v.Elems {
+				if e.IsNullOrMissing() {
+					continue
+				}
+				s := e.AsString()
+				elems[i] = &s
+			}
+			return appendPGNullableArrayText(dst, elems), nil
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
@@ -1084,9 +1095,14 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 }
 
 func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
-	if oid == OIDNameArray || oid == OIDTextArray {
+	if oid == OIDNameArray {
 		if elems, ok := decodeStringArrayValue(v); ok {
 			return appendPGArrayText(dst, elems), nil
+		}
+	}
+	if oid == OIDTextArray {
+		if elems, ok := decodeNullableStringArrayValue(v); ok {
+			return appendPGNullableArrayText(dst, elems), nil
 		}
 	}
 	switch x := v.(type) {
@@ -1157,6 +1173,59 @@ func pgArrayElemNeedsQuotes(s string) bool {
 		}
 	}
 	return false
+}
+
+func decodeNullableStringArrayValue(v any) ([]*string, bool) {
+	switch x := v.(type) {
+	case []*string:
+		return x, true
+	case []string:
+		out := make([]*string, len(x))
+		for i := range x {
+			s := x[i]
+			out[i] = &s
+		}
+		return out, true
+	case []byte:
+		var elems []*string
+		if err := json.Unmarshal(x, &elems); err == nil {
+			return elems, true
+		}
+	case string:
+		var elems []*string
+		if err := json.Unmarshal([]byte(x), &elems); err == nil {
+			return elems, true
+		}
+	}
+	return nil, false
+}
+
+func appendPGNullableArrayText(dst []byte, elems []*string) []byte {
+	dst = append(dst, '{')
+	for i, e := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if e == nil {
+			dst = append(dst, "NULL"...)
+			continue
+		}
+		s := *e
+		if pgArrayElemNeedsQuotes(s) {
+			dst = append(dst, '"')
+			for j := 0; j < len(s); j++ {
+				if s[j] == '"' || s[j] == '\\' {
+					dst = append(dst, '\\')
+				}
+				dst = append(dst, s[j])
+			}
+			dst = append(dst, '"')
+		} else {
+			dst = append(dst, s...)
+		}
+	}
+	dst = append(dst, '}')
+	return dst
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

@@ -4344,6 +4344,19 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDNameArray
 		case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
 			return OIDTextArray
+		case "COALESCE":
+			var out uint32
+			for _, arg := range x.Args {
+				if isNullLiteralExpr(arg) {
+					continue
+				}
+				oid := inferExprOID(arg, scope)
+				if oid != OIDTextArray {
+					return 0
+				}
+				out = oid
+			}
+			return out
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND", "RANDOM":

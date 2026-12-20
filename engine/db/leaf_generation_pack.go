@@ -50,7 +50,9 @@ func leafPackDictCodec(packIntent compresspolicy.Intent, blockCodec valuelog.Blo
 	if packIntent.Goal != compresspolicy.GoalAuto ||
 		(packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeDict) ||
 		!packIntent.Override.HasBlockCodec ||
-		packIntent.Override.BlockCodec == valuelog.BlockCodecNone {
+		packIntent.Override.BlockCodec == valuelog.BlockCodecNone ||
+		compresspolicy.IsZSTDCodec(packIntent.Override.BlockCodec) ||
+		compresspolicy.IsZSTDCodec(blockCodec) {
 		return valuelog.BlockCodecZSTD
 	}
 	return blockCodec

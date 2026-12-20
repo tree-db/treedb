@@ -462,6 +462,31 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		if pinnedMinLZProf.allowDict {
 			t.Fatalf("explicit GoalAuto+ModeAuto+MinLZ pin must reject dict on PromotionKeepMinLZ, got %+v", pinnedMinLZProf)
 		}
+
+		// Explicit ZSTDByteSplit4 pin in GoalAuto+ModeAuto must resolve the
+		// actual outer-leaf dictionary encoder to plain ZSTD and remain allowed.
+		bs4Intent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode:       true,
+				Mode:          compresspolicy.ModeAuto,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecZSTDByteSplit4,
+			},
+		}
+		bs4Dec := compresspolicy.Resolve(bs4Intent, compresspolicy.StreamObservation{})
+		bs4Prof := baseLeafPackEncodingProfile(bs4Intent, bs4Dec, valuelog.BlockCodecZSTDByteSplit4)
+		if !bs4Prof.allowDict {
+			t.Fatalf("expected GoalAuto+ModeAuto+ZSTDByteSplit4 to allow outer-leaf ZSTD dict, got %+v", bs4Prof)
+		}
+		bs4KeptProf, _ := resolveLeafPackEncodingProfileForIntent(bs4Intent, bs4Prof, compresspolicy.PromotionDecision{
+			Action:      compresspolicy.PromotionKeepMinLZ,
+			TargetCodec: valuelog.BlockCodecMinLZ,
+		}, true)
+		if !bs4KeptProf.allowDict {
+			t.Fatalf("expected GoalAuto+ModeAuto+ZSTDByteSplit4 to keep allowDict=true on PromotionKeepMinLZ, got %+v", bs4KeptProf)
+		}
 	})
 
 	t.Run("mode_dict_with_lz4_fallback_uses_outer_leaf_dict", func(t *testing.T) {

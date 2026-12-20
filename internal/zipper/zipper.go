@@ -5314,25 +5314,15 @@ func (z *Zipper) internalLeafKeyBounds(ref page.ChildRef, metrics *adaptive.Metr
 // before ops or delete ranges are partitioned. Ambiguous non-leaf or
 // out-of-order boundaries fail closed with an error.
 func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, high []byte, metrics *adaptive.Metrics, scratch *mergeScratch) ([]normalizedInternalEntry, []page.ChildRef, error) {
-	count := oldNode.Count()
-	if count <= 1 {
-		return nil, nil, nil
-	}
-	foundMalformed := false
-	for i := uint16(1); i < count; i++ {
-		k, _, err := oldNode.GetInternalEntryRefView(i)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(k) == 0 {
-			foundMalformed = true
-			break
-		}
+	foundMalformed, err := oldNode.HasEmptyNonFirstInternalKey()
+	if err != nil {
+		return nil, nil, err
 	}
 	if !foundMalformed {
 		return nil, nil, nil
 	}
 
+	count := oldNode.Count()
 	raw := make([]normalizedInternalEntry, int(count))
 	seen := make(map[page.ChildRef]struct{}, int(count))
 	for i := uint16(0); i < count; i++ {
@@ -5357,6 +5347,31 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		}
 	}
 
+	type cachedLeafBounds struct {
+		loaded     bool
+		minKey     []byte
+		maxKey     []byte
+		hasEntries bool
+	}
+	boundsCache := make([]cachedLeafBounds, len(raw))
+	loadBounds := func(idx int) (cachedLeafBounds, error) {
+		if boundsCache[idx].loaded {
+			return boundsCache[idx], nil
+		}
+		minKey, maxKey, hasEntries, err := z.internalLeafKeyBounds(raw[idx].child, metrics, scratch)
+		if err != nil {
+			return cachedLeafBounds{}, err
+		}
+		b := cachedLeafBounds{
+			loaded:     true,
+			minKey:     minKey,
+			maxKey:     maxKey,
+			hasEntries: hasEntries,
+		}
+		boundsCache[idx] = b
+		return b, nil
+	}
+
 	out := make([]normalizedInternalEntry, 0, len(raw))
 	var dropped []page.ChildRef
 	checkUpperBounds := func(maxKey []byte, idx int) error {
@@ -5375,22 +5390,21 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		return nil
 	}
 	checkPrevBounds := func(prev normalizedInternalEntry, idx int) (prevMax []byte, hasPrevMax bool, err error) {
-		prevMin, prevMax, hasPrevMax, err := z.internalLeafKeyBounds(prev.child, metrics, scratch)
+		b, err := loadBounds(int(prev.sourceIndex))
 		if err != nil {
 			return nil, false, err
 		}
-		if !hasPrevMax {
+		if !b.hasEntries {
 			return nil, false, nil
 		}
-		if len(low) > 0 && bytes.Compare(prevMin, low) < 0 {
+		if len(low) > 0 && bytes.Compare(b.minKey, low) < 0 {
 			return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, idx)
 		}
-		if len(prev.key) > 0 && bytes.Compare(prevMin, prev.key) < 0 {
+		if len(prev.key) > 0 && bytes.Compare(b.minKey, prev.key) < 0 {
 			return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes lower bound", ErrSpanNativeReducerValidation, idx)
 		}
-		return prevMax, true, nil
+		return b.maxKey, true, nil
 	}
-	prevDroppedOrRepaired := false
 	for i, e := range raw {
 		if i == 0 {
 			if len(e.key) > 0 {
@@ -5415,24 +5429,6 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if len(prev.key) > 0 && bytes.Compare(e.key, prev.key) <= 0 {
 				return nil, nil, fmt.Errorf("%w: non-monotonic internal separator at child %d", ErrSpanNativeReducerValidation, i)
 			}
-			if prevDroppedOrRepaired {
-				eMin, eMax, hasE, boundsErr := z.internalLeafKeyBounds(e.child, metrics, scratch)
-				if boundsErr != nil {
-					return nil, nil, boundsErr
-				}
-				if hasE {
-					if len(low) > 0 && bytes.Compare(eMin, low) < 0 {
-						return nil, nil, fmt.Errorf("%w: successor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, i)
-					}
-					if bytes.Compare(eMin, e.key) < 0 {
-						return nil, nil, fmt.Errorf("%w: successor leaf min key at child %d precedes separator", ErrSpanNativeReducerValidation, i)
-					}
-					if err := checkUpperBounds(eMax, i); err != nil {
-						return nil, nil, err
-					}
-				}
-				prevDroppedOrRepaired = false
-			}
 			if len(low) > 0 && bytes.Equal(e.key, low) {
 				_, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 				if maxErr != nil {
@@ -5448,7 +5444,6 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 						sourceIndex: e.sourceIndex,
 						repaired:    true,
 					}
-					prevDroppedOrRepaired = true
 					continue
 				}
 				return nil, nil, fmt.Errorf("%w: internal separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
@@ -5458,23 +5453,11 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		}
 
 		// Malformed non-first entry with an empty separator key.
-		n, _, leafScratch, leafScratchRef, loadSource, loadErr := z.loadNodeRef(e.child, scratch)
+		eb, loadErr := loadBounds(i)
 		if loadErr != nil {
 			return nil, nil, loadErr
 		}
-		recordZipperNodeLoad(metrics, e.child, n, loadSource)
-		nType := n.Type()
-		nCount := n.Count()
-		if nType != page.PageTypeLeaf && nType != 0 {
-			if leafScratchRef {
-				releaseLeafPageScratch(scratch, leafScratch)
-			}
-			return nil, nil, fmt.Errorf("%w: ambiguous empty separator on non-leaf child %d", ErrSpanNativeReducerValidation, i)
-		}
-		if nCount == 0 {
-			if leafScratchRef {
-				releaseLeafPageScratch(scratch, leafScratch)
-			}
+		if !eb.hasEntries {
 			// Validate that the retained predecessor is also a leaf and stays
 			// within its lower and upper bounds before dropping an empty child.
 			prevMax, hasPrevMax, maxErr := checkPrevBounds(prev, i)
@@ -5487,31 +5470,9 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 				}
 			}
 			dropped = append(dropped, e.child)
-			prevDroppedOrRepaired = true
 			continue
 		}
-		firstKeyView, _, keyErr := n.GetLeafKeyFlagsView(0)
-		if keyErr != nil {
-			if leafScratchRef {
-				releaseLeafPageScratch(scratch, leafScratch)
-			}
-			return nil, nil, keyErr
-		}
-		firstKey := append([]byte(nil), firstKeyView...)
-		lastKey := firstKey
-		if nCount > 1 {
-			lastKeyView, _, lastErr := n.GetLeafKeyFlagsView(nCount - 1)
-			if lastErr != nil {
-				if leafScratchRef {
-					releaseLeafPageScratch(scratch, leafScratch)
-				}
-				return nil, nil, lastErr
-			}
-			lastKey = append([]byte(nil), lastKeyView...)
-		}
-		if leafScratchRef {
-			releaseLeafPageScratch(scratch, leafScratch)
-		}
+		firstKey := append([]byte(nil), eb.minKey...)
 		if len(firstKey) == 0 {
 			return nil, nil, fmt.Errorf("%w: empty leaf min key for empty separator at child %d", ErrSpanNativeReducerValidation, i)
 		}
@@ -5528,7 +5489,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		if hasPrevMax && bytes.Compare(firstKey, prevMax) <= 0 {
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d overlaps previous child", ErrSpanNativeReducerValidation, i)
 		}
-		if err := checkUpperBounds(lastKey, i); err != nil {
+		if err := checkUpperBounds(eb.maxKey, i); err != nil {
 			return nil, nil, err
 		}
 		if len(low) > 0 && bytes.Equal(firstKey, low) {
@@ -5542,7 +5503,6 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 					sourceIndex: e.sourceIndex,
 					repaired:    true,
 				}
-				prevDroppedOrRepaired = true
 				continue
 			}
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
@@ -5550,7 +5510,31 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		e.key = firstKey
 		e.repaired = true
 		out = append(out, e)
-		prevDroppedOrRepaired = true
+	}
+
+	// Verify every retained child of the malformed node is a leaf strictly
+	// contained within its normalized [effLow, effHigh) fences so no promoted
+	// or adjacent explicit entry can leave overlapping ranges or duplicate keys.
+	for j := range out {
+		e := out[j]
+		b, boundsErr := loadBounds(int(e.sourceIndex))
+		if boundsErr != nil {
+			return nil, nil, boundsErr
+		}
+		if !b.hasEntries {
+			continue
+		}
+		effLow := tightestLowerBound(low, e.key)
+		if len(effLow) > 0 && bytes.Compare(b.minKey, effLow) < 0 {
+			return nil, nil, fmt.Errorf("%w: child %d min key precedes lower bound", ErrSpanNativeReducerValidation, e.sourceIndex)
+		}
+		effHigh := high
+		if j+1 < len(out) && (effHigh == nil || bytes.Compare(out[j+1].key, effHigh) < 0) {
+			effHigh = out[j+1].key
+		}
+		if effHigh != nil && bytes.Compare(b.maxKey, effHigh) >= 0 {
+			return nil, nil, fmt.Errorf("%w: child %d max key exceeds upper bound", ErrSpanNativeReducerValidation, e.sourceIndex)
+		}
 	}
 	return out, dropped, nil
 }

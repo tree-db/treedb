@@ -1117,6 +1117,36 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("equal-lower-fence-promotion-before-malformed-separator", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		// Under lower bound "m", explicit child "m" holds {"m","z"} which
+		// exceeds next separator "t", followed by a trailing empty malformed child.
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+			{key: []byte("m"), child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "old"}}))},
+			{key: []byte("t"), child: page.PageChildRef(buildLeaf([][2]string{{"t", "3"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("z"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation for unchecked promoted child, got %v", err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation for unchecked promoted child, got %v", err)
+		}
+	})
+
 	t.Run("ancestor-upper-fence-tighter-than-explicit-sibling", func(t *testing.T) {
 		_, _, z, buildLeaf, buildInternal := setup(t)
 		leftSub := buildInternal([]internalEntry{

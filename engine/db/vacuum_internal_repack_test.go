@@ -4432,6 +4432,15 @@ func (a *splitRetryTraceAlloc) Free(id uint64) error {
 	return a.vacuumCollectionAllocator.Free(id)
 }
 
+func (a *splitRetryTraceAlloc) FreeMany(ids []uint64) error {
+	for _, id := range ids {
+		if err := a.Free(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func TestVacuumAcquireSubtreeSplitRootCompactChildRetries(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -4976,5 +4985,116 @@ func TestVacuumClonePagerTreeSplitRootCompactChildRetries(t *testing.T) {
 				t.Fatalf("leaked pages after release: live=%v alloc=%v freed=%v", trace.live, trace.ids, trace.freed)
 			}
 		})
+	}
+}
+
+func TestVacuumRecordingAllocatorSplitRootRetryNoDuplicateFrees(t *testing.T) {
+	// Exercise the prepared-SYSTEM cloning path: vacuumClonePagerTreeWithLeafRefs
+	// allocating through vacuumRecordingAllocator over a base freelist when a
+	// split-root retry frees and reallocates pages, then discarding recorded.pages
+	// via freeVacuumRetired.
+	const gap = 128
+	newPager := func(name string, withGap bool) *pager.Pager {
+		path := filepath.Join(t.TempDir(), name)
+		if withGap {
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(path, int64((gap/4096+1)*4096)*page.PageSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, err := pager.Open(path, 16<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !withGap {
+			if _, err := p.Alloc(2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+
+	src := newPager("src", false)
+	sep := bytes.Repeat([]byte("k"), 4059)
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+	buildPage := func(keys [][]byte, refs ...page.ChildRef) uint64 {
+		id, err := src.Alloc(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf, err := src.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(id)
+		for j, k := range keys {
+			if err := b.AddInternalChildRef(k, refs[j]); err != nil {
+				t.Fatalf("AddInternalChildRef(%d, len=%d): %v", j, len(k), err)
+			}
+		}
+		b.Finish()
+		return id
+	}
+	left := buildPage([][]byte{nil}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096}))
+	right := buildPage([][]byte{sep}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192}))
+	root := buildPage([][]byte{nil, sep}, page.PageChildRef(left), page.PageChildRef(right))
+
+	dst := newPager("dst", true)
+	base := freelist.New(dst, 0)
+	base.SetPreferAppend(false)
+	base.SetFreelistRegion(0, 0)
+	for _, id := range []uint64{2, 31, 30, 20, 20 + gap, 10, 10 + gap} {
+		if err := base.Free(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trace := newSplitRetryTraceAlloc(base)
+	recorded := newVacuumRecordingAllocator(trace)
+
+	destID, err := vacuumClonePagerTreeWithLeafRefs(src, root, recorded, dst, false)
+	if err != nil || destID == 0 {
+		t.Fatalf("vacuumClonePagerTreeWithLeafRefs: dest=%d err=%v (alloc=%v freed=%v recorded=%v)",
+			destID, err, trace.ids, trace.freed, recorded.pages)
+	}
+
+	// Verify recorded.pages has unique IDs matching the exact live set.
+	seenRecorded := make(map[uint64]struct{}, len(recorded.pages))
+	for _, id := range recorded.pages {
+		if _, dup := seenRecorded[id]; dup {
+			t.Fatalf("duplicate page %d in recorded.pages=%v", id, recorded.pages)
+		}
+		seenRecorded[id] = struct{}{}
+	}
+	if len(seenRecorded) != len(trace.live) {
+		t.Fatalf("recorded.pages=%v (unique=%d) != live=%v (len=%d)",
+			recorded.pages, len(seenRecorded), trace.live, len(trace.live))
+	}
+	for id := range trace.live {
+		if _, ok := seenRecorded[id]; !ok {
+			t.Fatalf("live page %d missing from recorded.pages=%v", id, recorded.pages)
+		}
+	}
+
+	// Discard recorded.pages via freeVacuumRetired on the underlying allocator
+	// (as cutover abort paths pass systemAlloc, systemPages.pages);
+	// splitRetryTraceAlloc.Free fails immediately on any duplicate/unknown free.
+	if err := freeVacuumRetired(trace, recorded.pages); err != nil {
+		t.Fatalf("freeVacuumRetired(trace, recorded.pages): %v (alloc=%v freed=%v)", err, trace.ids, trace.freed)
+	}
+	if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
+		t.Fatalf("leaked or duplicate frees after discard: live=%v alloc=%v freed=%v",
+			trace.live, trace.ids, trace.freed)
 	}
 }

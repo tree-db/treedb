@@ -121,7 +121,18 @@ func (a *vacuumRecordingAllocator) Free(id uint64) error {
 	if a == nil || a.base == nil {
 		return errors.New("vacuum: missing recording allocator")
 	}
-	return a.base.Free(id)
+	if err := a.base.Free(id); err != nil {
+		return err
+	}
+	for i := len(a.pages) - 1; i >= 0; i-- {
+		if a.pages[i] == id {
+			last := len(a.pages) - 1
+			a.pages[i] = a.pages[last]
+			a.pages = a.pages[:last]
+			break
+		}
+	}
+	return nil
 }
 
 func (a *vacuumRecordingAllocator) Alloc(hint uint64) (uint64, error) {

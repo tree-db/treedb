@@ -58,6 +58,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT CASE WHEN false THEN ARRAY[concat('a', 'b')] ELSE '{fallback}' END`, OIDTextArray, `{fallback}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[NULLIF('x', 'y')])`, OIDTextArray, `{x}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('x'), ARRAY['y']])`, OIDTextArray, `{{x},{y}}`},
+		{`WITH t AS (SELECT parse_ident(NULL) AS a) SELECT (COALESCE(a, '{fallback}'))[1] FROM t`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['fallback'])`, OIDTextArray, `{fallback}`},
@@ -325,6 +326,18 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res.err == nil || res.err.Code != "22P02" {
 		t.Fatalf("CASE ARRAY[concat()] malformed scalar fallback: got %v, want SQLSTATE 22P02", res.err)
 	}
+	res = c.simpleQuery(`SELECT CASE WHEN false THEN ARRAY['a'::char] ELSE 'fallback' END`)
+	if res.err == nil || res.err.Code != "22P02" {
+		t.Fatalf("CASE ARRAY['a'::char] malformed scalar fallback: got %v, want SQLSTATE 22P02", res.err)
+	}
+	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), '{{a},{b,c}}'::text[]))[1][1]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("COALESCE ragged text[] cast fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 1 IN (1))`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible IN bool expr: got %v, want SQLSTATE 42804", res.err)
+	}
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[CASE WHEN true THEN 1 ELSE 2 END])`)
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("COALESCE incompatible ARRAY[CASE int]: got %v, want SQLSTATE 42804", res.err)
@@ -506,6 +519,40 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+
+	for _, tc := range []struct {
+		name string
+		oid  uint32
+	}{
+		{"case_explicit_text_arr", OIDTextArray},
+		{"case_explicit_varchar_arr", OIDVarcharArray},
+	} {
+		c.writeParse(tc.name, `SELECT CASE WHEN true THEN $1 ELSE $2 END`, []uint32{tc.oid, tc.oid})
+		c.writeDescribe('S', tc.name)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s RowDescription = %q %v %v", tc.name, typ, payload, err)
+		}
+		if len(payload) < 2 || binary.BigEndian.Uint16(payload) != 1 {
+			t.Fatalf("%s RowDescription field count invalid: %v", tc.name, payload)
+		}
+		pos := 2
+		for pos < len(payload) && payload[pos] != 0 {
+			pos++
+		}
+		pos++ // null terminator
+		pos += 6
+		if pos+4 > len(payload) {
+			t.Fatalf("%s RowDescription truncated: %v", tc.name, payload)
+		}
+		if gotOID := binary.BigEndian.Uint32(payload[pos : pos+4]); gotOID != tc.oid {
+			t.Fatalf("%s RowDescription OID = %d, want %d", tc.name, gotOID, tc.oid)
+		}
+		expectMsg(t, c, respReadyForQuery)
+	}
 }
 
 func TestPGWire_TextArrayNullElements(t *testing.T) {

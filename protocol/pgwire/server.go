@@ -4321,9 +4321,11 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			if isNullLiteralExpr(branch) {
 				return true
 			}
-			if hasTextArray && isUntypedTextArrayCandidate(branch) {
-				sawUntyped = true
-				return true
+			if hasTextArray && isUntypedTextArrayCandidate(branch) && (oid == 0 || oid == OIDText) {
+				if _, isParam := branch.(*tdbsql.ParamExpr); !isParam || oid == 0 {
+					sawUntyped = true
+					return true
+				}
 			}
 			if oid == 0 {
 				return false
@@ -4516,14 +4518,7 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.IdentExpr:
 		return inferExprOID(x, scope) == OIDText
 	case *tdbsql.CastExpr:
-		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.TargetType)), "PG_CATALOG.")
-		if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
-			norm = strings.TrimSpace(norm[:idx])
-		}
-		switch norm {
-		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
-			return true
-		}
+		return tdbsql.IsTextScalarCastTarget(x.TargetType)
 	case *tdbsql.BinaryExpr:
 		return x.Op == query.OpConcat
 	case *tdbsql.SubscriptExpr:

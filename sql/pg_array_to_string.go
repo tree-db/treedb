@@ -384,6 +384,11 @@ func arrayToStringProjectedType(expr Expr) string {
 			return "TEXT"
 		}
 		return typ
+	case *FuncExpr:
+		upper := strings.ToUpper(strings.TrimSpace(x.Name))
+		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
+			return "TEXT[]"
+		}
 	case *LiteralExpr:
 		if x.Val.Kind == query.KindString {
 			return "TEXT"

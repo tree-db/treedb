@@ -172,14 +172,14 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	case *LiteralExpr:
 		return n.Val.Kind == query.KindString
 	case *CastExpr:
+		if IsTextScalarCastTarget(n.TargetType) {
+			return true
+		}
 		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(n.TargetType)), "PG_CATALOG.")
 		if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
 			norm = strings.TrimSpace(norm[:idx])
 		}
-		switch norm {
-		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "JSONPATH":
-			return true
-		}
+		return norm == "JSONPATH"
 	case *BinaryExpr:
 		return n.Op == query.OpConcat
 	case *SubscriptExpr:
@@ -230,6 +230,20 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 			}
 			return hasText
 		}
+	}
+	return false
+}
+
+// IsTextScalarCastTarget reports whether targetType (with optional PG_CATALOG.
+// prefix and length modifier) names a text-family scalar cast target.
+func IsTextScalarCastTarget(targetType string) bool {
+	norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(targetType)), "PG_CATALOG.")
+	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+		norm = strings.TrimSpace(norm[:idx])
+	}
+	switch norm {
+	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
+		return true
 	}
 	return false
 }
@@ -427,7 +441,7 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLoo
 			if hasProvenIncompatibleArrayElem(x, lookupCol) {
 				return true
 			}
-		case *UnaryExpr:
+		case *UnaryExpr, *InExpr, *BetweenExpr, *LikeExpr:
 			return true
 		case *CaseExpr:
 			for _, w := range x.Whens {
@@ -470,7 +484,7 @@ func hasProvenIncompatibleScalarOrElem(e Expr, lookupCol textCoalesceColLookup) 
 		return !isCompatibleTextScalarCastTarget(x.TargetType) && !isCompatibleTextArrayCastTarget(x.TargetType)
 	case *ArrayExpr:
 		return hasProvenIncompatibleArrayElem(x, lookupCol)
-	case *UnaryExpr:
+	case *UnaryExpr, *InExpr, *BetweenExpr, *LikeExpr:
 		return true
 	case *CaseExpr:
 		for _, w := range x.Whens {
@@ -546,6 +560,11 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if !isCompatibleTextArrayCastTarget(x.TargetType) {
 			return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, x.TargetType)
 		}
+		if target != nil && *target != nil && (*target).Kind == query.ExprLiteral && (*target).Lit.Kind == query.KindArray {
+			if _, err := validateSQLPGArrayShape((*target).Lit.Elems); err != nil {
+				return err
+			}
+		}
 	case *ArrayExpr:
 		if hasProvenIncompatibleArrayElem(x, lookupCol) {
 			return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
@@ -557,8 +576,8 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if hasDynamic && target != nil && *target != nil {
 			*target = query.CallCustom("VALIDATE_TEXT_ARRAY_SHAPE", evalValidateTextArrayShape, *target)
 		}
-	case *UnaryExpr:
-		return schemaErr("42804", "%s types text[] and unary expression cannot be matched", ctxName)
+	case *UnaryExpr, *InExpr, *BetweenExpr, *LikeExpr:
+		return schemaErr("42804", "%s types text[] and boolean/unary expression cannot be matched", ctxName)
 	case *SubscriptExpr:
 		if exprIsTextArrayForCoalesce(x.Target, lookupCol) {
 			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)

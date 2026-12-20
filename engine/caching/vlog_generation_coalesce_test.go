@@ -1694,3 +1694,202 @@ func TestVlogGenerationRewrite_ThreePeerNonReducingRetriesAlternativePair(t *tes
 		t.Fatalf("pass 2 expected overlapping viable pair [%d %d], got=%v", idA, idC, got)
 	}
 }
+
+func TestVlogGenerationRewrite_MixedSwapCapDropsCoalesceAndReclaimsStale(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	staleID, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	coalesceID, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{staleID, coalesceID},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  150 << 10,
+			SelectedBytesStale: 50 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: staleID, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50, CoalescePeer: true},
+				{FileID: coalesceID, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: mixed group hits swap cap; CoalesceOnly peer must be dropped
+	// while the ordinary stale segment stays queued.
+	stub.rewriteErr = backenddb.ErrDeferredRewriteSwapCapExceeded
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("pass 1 expected 1 rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	if !stub.lastRewrite.RequireMultipleContributingSources {
+		t.Fatalf("pass 1 expected RequireMultipleContributingSources=true on mixed selection")
+	}
+	ledger, _ := db.currentVlogGenerationRewriteLedger()
+	if len(ledger) != 1 || ledger[0].FileID != staleID || ledger[0].CoalesceOnly {
+		t.Fatalf("pass 1 expected only stale segment [%d] retained, got=%+v", staleID, ledger)
+	}
+	if penalties, _ := db.currentVlogGenerationRewritePenalties(); len(penalties) != 0 {
+		t.Fatalf("pass 1 expected stale segment unpenalized, got=%+v", penalties)
+	}
+
+	// Pass 2: stale segment executes alone without CoalesceOnly addition.
+	stub.rewriteErr = nil
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 2 {
+		t.Fatalf("pass 2 expected stale-only retry, got=%d calls", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 1 || got[0] != staleID {
+		t.Fatalf("pass 2 expected stale segment [%d] only, got=%v", staleID, got)
+	}
+	if stub.lastRewrite.RequireMultipleContributingSources {
+		t.Fatalf("pass 2 expected RequireMultipleContributingSources=false on stale-only retry")
+	}
+
+	// Joined cleanup error must still propagate instead of being swallowed.
+	cleanupErr := errors.New("mixed cleanup failed")
+	dir2 := t.TempDir()
+	backend2, err := backenddb.Open(backenddb.Options{Dir: dir2, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend2: %v", err)
+	}
+	stub2 := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:         backend2,
+		rewriteErr: errors.Join(backenddb.ErrDeferredRewriteSwapCapExceeded, cleanupErr),
+		segPlan:    stub.segPlan,
+	}
+	db2, cleanup2 := openRewriteCoalesceTestDB(t, dir2, stub2)
+	t.Cleanup(cleanup2)
+	db2.valueLogGenerationWarmTarget = 4 << 20
+	db2.valueLogRewriteTriggerBytes = 1
+	db2.valueLogGenerationHotTarget = 0
+	db2.valueLogRewriteTriggerRatioPPM = 0
+	db2.valueLogRewriteBudgetBytes = 64 << 20
+	db2.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+	var reportedErr error
+	db2.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		resultErr:      &reportedErr,
+	})
+	if !errors.Is(reportedErr, cleanupErr) {
+		t.Fatalf("expected joined cleanup error propagated for mixed swap-cap, got=%v", reportedErr)
+	}
+}
+
+func TestVlogGenerationRewrite_MixedNonReducingAbortDropsCoalesceAndRetainsStale(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	staleID, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	coalesceID, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{staleID, coalesceID},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  150 << 10,
+			SelectedBytesStale: 50 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: staleID, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50, CoalescePeer: true},
+				{FileID: coalesceID, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: mixed group aborts before publication (e.g. CoalesceOnly peer
+	// unreferenced); stale peer must be retained without penalty and without
+	// being consumed.
+	stub.rewriteAborted = true
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("pass 1 expected 1 rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	ledger, _ := db.currentVlogGenerationRewriteLedger()
+	if len(ledger) != 1 || ledger[0].FileID != staleID || ledger[0].CoalesceOnly {
+		t.Fatalf("pass 1 expected only stale segment [%d] retained, got=%+v", staleID, ledger)
+	}
+	if penalties, _ := db.currentVlogGenerationRewritePenalties(); len(penalties) != 0 {
+		t.Fatalf("pass 1 expected stale segment unpenalized, got=%+v", penalties)
+	}
+
+	// Pass 2: stale segment executes alone and is reclaimed without CoalesceOnly.
+	stub.rewriteAborted = false
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 2 {
+		t.Fatalf("pass 2 expected stale-only retry, got=%d calls", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 1 || got[0] != staleID {
+		t.Fatalf("pass 2 expected stale segment [%d] only, got=%v", staleID, got)
+	}
+}

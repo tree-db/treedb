@@ -26523,9 +26523,39 @@ planned:
 				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 				return nil
 			}
+			handleMixedCoalesceAbort := func(label string) error {
+				currentLedger, ledgerErr := db.currentVlogGenerationRewriteLedger()
+				if ledgerErr != nil {
+					return fmt.Errorf("load generational rewrite ledger after %s: %w", label, ledgerErr)
+				}
+				baseLedger := currentLedger
+				if len(baseLedger) == 0 {
+					baseLedger = rewriteLedgerEligible
+				}
+				remaining, dropped := dropVlogGenerationCoalesceOnlyLedger(baseLedger)
+				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dropped_coalesce=%d remaining_stale=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), dropped, len(remaining), float64(rewriteDur.Microseconds())/1000)
+				if err := db.setVlogGenerationRewriteLedger(remaining); err != nil {
+					return fmt.Errorf("persist stale-only generational rewrite ledger after %s: %w", label, err)
+				}
+				if dropped > 0 {
+					db.observeVlogGenerationRewriteQueuePrune(dropped)
+				}
+				if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+						return fmt.Errorf("clear generational rewrite stage after %s: %w", label, clearErr)
+					}
+				}
+				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+				return nil
+			}
 			if err != nil {
-				if rewriteOpts.RequireSegmentCountReduction && err == backenddb.ErrDeferredRewriteSwapCapExceeded {
-					return handleRejectedCoalesce("coalesce_swap_cap_exceeded")
+				if err == backenddb.ErrDeferredRewriteSwapCapExceeded {
+					if rewriteOpts.RequireSegmentCountReduction {
+						return handleRejectedCoalesce("coalesce_swap_cap_exceeded")
+					}
+					if rewriteOpts.RequireMultipleContributingSources {
+						return handleMixedCoalesceAbort("mixed_coalesce_swap_cap_exceeded")
+					}
 				}
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
@@ -26545,8 +26575,13 @@ planned:
 				}
 				return fmt.Errorf("generational rewrite: %w", err)
 			}
-			if rewriteOpts.RequireSegmentCountReduction && stats.SegmentCountReductionAborted {
-				return handleRejectedCoalesce("coalesce_non_reducing")
+			if stats.SegmentCountReductionAborted {
+				if rewriteOpts.RequireSegmentCountReduction {
+					return handleRejectedCoalesce("coalesce_non_reducing")
+				}
+				if rewriteOpts.RequireMultipleContributingSources {
+					return handleMixedCoalesceAbort("mixed_coalesce_aborted")
+				}
 			}
 			db.observeVlogGenerationRewriteExecDuration(rewriteDur)
 			db.debugVlogMaintf(

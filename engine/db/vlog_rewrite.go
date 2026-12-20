@@ -4628,19 +4628,21 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.BytesAfter = stats.BytesBefore
 		return stats, nil
 	}
-	if !restrictSource && opts.RequireSegmentCountReduction {
+	if !restrictSource && (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) {
 		// Derive unrestricted local rewrite segment count from the eligible
 		// local segments in oldValueIDs (remote segments are already excluded
 		// when !AllowRemoteRehydration).
 		sourceSegmentCount = len(oldValueIDs)
 	}
-	if opts.RequireSegmentCountReduction && sourceSegmentCount < 2 {
-		// Segment-count reduction requires at least two surviving sources; do
-		// not rewrite a lone segment when a peer is missing or invalid.
+	if (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && sourceSegmentCount < 2 {
+		// Segment-count reduction and multi-contributor coalescing require at
+		// least two surviving sources; do not rewrite a lone segment when a
+		// peer is missing or invalid.
 		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
 		stats.BytesAfter = stats.BytesBefore
+		stats.SegmentCountReductionAborted = true
 		return stats, nil
 	}
 	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && sourceSegmentCount >= 2

@@ -2547,3 +2547,51 @@ func TestValueLogRewriteOnline_MixedCoalesceSkipsWhenStalePeerHasNoLiveSwaps(t *
 		t.Fatalf("Get(mixed-live) mismatch")
 	}
 }
+
+func TestValueLogRewriteOnline_MixedCoalesceSkipsMissingStalePeer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	liveVal := bytes.Repeat([]byte("M"), 2048)
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 16_100_000, 1, func(int) []byte { return liveVal })
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("mixed-missing"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Only CoalesceOnly segment 1 survives; stale peer 99 is physically absent.
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	missingStaleID := mustRewriteLaneFileID(t, defaultRewriteLaneID, 99)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                      []uint32{id1, missingStaleID},
+		RequireMultipleContributingSources: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true when stale peer file is missing")
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when only CoalesceOnly segment survives, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected lone CoalesceOnly segment untouched (1 file), got=%d", len(entries))
+	}
+}

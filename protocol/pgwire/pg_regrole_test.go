@@ -68,3 +68,59 @@ func TestPGRegRoleExtendedProtocolBinaryOIDBind(t *testing.T) {
 		}
 	}
 }
+
+func TestPGRegRoleSumOIDCastWidensToInt8(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	for _, stmt := range []string{
+		`CREATE TABLE t_oid_sum (id INT, v BIGINT)`,
+		`INSERT INTO t_oid_sum (id, v) VALUES (1, 3000000000), (2, 3000000000)`,
+	} {
+		r := c.simpleQuery(stmt)
+		if r.err != nil {
+			t.Fatalf("setup %q err: %v", stmt, r.err)
+		}
+	}
+
+	const q = `SELECT SUM(v::oid) FROM t_oid_sum`
+	c.parseStmt(t, "s_sum_oid", q, nil)
+	descPayload := append(append([]byte{'S'}, "s_sum_oid"...), 0)
+	if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+		t.Fatalf("write Describe: %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("write Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	var gotCols []colDesc
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respRowDescription:
+			gotCols = parseRowDescription(payload)
+		case respReadyForQuery:
+			goto described
+		case respError:
+			t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+		}
+	}
+described:
+	if len(gotCols) != 1 || gotCols[0].OID != OIDInt8 {
+		t.Fatalf("Describe(%q) cols = %+v, want OIDInt8(%d)", q, gotCols, OIDInt8)
+	}
+	r := c.execExtended(t, "s_sum_oid", nil, nil, []int16{FormatBinary}, 0)
+	if r.err != nil {
+		t.Fatalf("execExtended(%q) err: %v", q, r.err)
+	}
+	want := binary.BigEndian.AppendUint64(nil, 6000000000)
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], want) {
+		t.Fatalf("rows = %x, want %x (6000000000)", r.rows, want)
+	}
+}

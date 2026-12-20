@@ -4408,6 +4408,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBytea
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
+		case "TEXT[]", "PG_CATALOG.TEXT[]", "TEXT ARRAY", "VARCHAR[]", "CHARACTER VARYING[]":
+			return OIDTextArray
 		}
 		return 0
 	default:

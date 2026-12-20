@@ -704,6 +704,19 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	m.scavengeLocked(maxAge, maxCount, maxBytes, true)
 }
 
+func countUnpinnedGhostsLocked(ghosts []ghostIndex) (int, uint64) {
+	count := 0
+	var bytes uint64
+	for i := range ghosts {
+		if !ghostUnpinned(ghosts[i].gen) {
+			continue
+		}
+		count++
+		bytes = saturatingAddUint64(bytes, ghosts[i].mappedBytes)
+	}
+	return count, bytes
+}
+
 func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, maxBytes uint64, allowWait bool) {
 	m.mu.Lock()
 	if len(m.ghosts) == 0 {
@@ -735,8 +748,6 @@ func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, m
 	m.mu.Lock()
 	original := m.ghosts
 	kept, boundary := 0, len(original)
-	unpinnedCount := 0
-	var unpinnedBytes uint64
 	for kept < boundary {
 		ghost := original[kept]
 		if !ghostUnpinned(ghost.gen) {
@@ -748,10 +759,9 @@ func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, m
 			original[kept], original[boundary] = original[boundary], original[kept]
 			continue
 		}
-		unpinnedCount++
-		unpinnedBytes = saturatingAddUint64(unpinnedBytes, ghost.mappedBytes)
 		kept++
 	}
+	unpinnedCount, unpinnedBytes := countUnpinnedGhostsLocked(original[:boundary])
 	for (maxCount >= 0 && unpinnedCount > maxCount) || (maxBytes > 0 && unpinnedBytes > maxBytes) {
 		oldestIdx := -1
 		var oldest ghostIndex
@@ -768,21 +778,9 @@ func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, m
 		if oldestIdx < 0 {
 			break
 		}
-		unpinnedCount--
-		if unpinnedBytes == math.MaxUint64 {
-			unpinnedBytes = 0
-			for i := 0; i < boundary; i++ {
-				if i != oldestIdx && ghostUnpinned(original[i].gen) {
-					unpinnedBytes = saturatingAddUint64(unpinnedBytes, original[i].mappedBytes)
-				}
-			}
-		} else if oldest.mappedBytes >= unpinnedBytes {
-			unpinnedBytes = 0
-		} else {
-			unpinnedBytes -= oldest.mappedBytes
-		}
 		boundary--
 		original[oldestIdx], original[boundary] = original[boundary], original[oldestIdx]
+		unpinnedCount, unpinnedBytes = countUnpinnedGhostsLocked(original[:boundary])
 	}
 	m.ghosts = original[:boundary]
 	m.mu.Unlock()

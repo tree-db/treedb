@@ -372,6 +372,48 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 			t.Fatalf("expected ModeDict with unset BlockCodec (Snappy fallback) to allow ZSTD outer-leaf dict (prof=%+v)", dictUnsetProf)
 		}
 
+		// GoalAuto+ModeBlock with unset/inherited BlockCodec falls back to
+		// Snappy at the policy layer (e.g. ProfileNoWALFast+ModeBlock+LZ4
+		// matching the profile seed), so it must still allow outer-leaf ZSTD
+		// dict reuse. Explicit ModeBlock+Snappy / ModeBlock+MinLZ pins stay
+		// rejected.
+		blockUnsetIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierGen1WarmRewrite,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode: true,
+				Mode:    compresspolicy.ModeBlock,
+			},
+		}
+		blockUnsetDec := compresspolicy.Resolve(blockUnsetIntent, compresspolicy.StreamObservation{})
+		blockUnsetProf := baseLeafPackEncodingProfile(blockUnsetIntent, blockUnsetDec, blockUnsetDec.Codec)
+		if !blockUnsetProf.allowDict {
+			t.Fatalf("expected ModeBlock with unset/inherited BlockCodec (fallback=%v) to allow ZSTD outer-leaf dict (prof=%+v)", blockUnsetDec.Codec, blockUnsetProf)
+		}
+		for _, tc := range []struct {
+			name  string
+			codec valuelog.BlockCodec
+		}{
+			{name: "explicit_snappy", codec: valuelog.BlockCodecSnappy},
+			{name: "explicit_minlz", codec: valuelog.BlockCodecMinLZ},
+		} {
+			pinIntent := compresspolicy.Intent{
+				Goal: compresspolicy.GoalAuto,
+				Tier: compresspolicy.TierGen1WarmRewrite,
+				Override: compresspolicy.ExplicitOverride{
+					HasMode:       true,
+					Mode:          compresspolicy.ModeBlock,
+					HasBlockCodec: true,
+					BlockCodec:    tc.codec,
+				},
+			}
+			pinDec := compresspolicy.Resolve(pinIntent, compresspolicy.StreamObservation{})
+			pinProf := baseLeafPackEncodingProfile(pinIntent, pinDec, pinDec.Codec)
+			if pinProf.allowDict {
+				t.Fatalf("%s: expected explicit ModeBlock+%v to reject outer-leaf ZSTD dict (prof=%+v)", tc.name, tc.codec, pinProf)
+			}
+		}
+
 		// Explicit LZ4 Auto pin must NOT enable the ZSTD outer-leaf dict encoder
 		// (would emit ZSTD dict frames while reporting WinnerCodec=lz4).
 		lz4AutoIntent := compresspolicy.Intent{

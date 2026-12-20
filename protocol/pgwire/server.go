@@ -4438,7 +4438,7 @@ func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 		if isNullLiteralExpr(elem) {
 			continue
 		}
-		if inferExprOID(elem, scope) == OIDText {
+		if oid := inferExprOID(elem, scope); oid == OIDText || oid == OIDTextArray {
 			continue
 		}
 		if isStringArrayExpr(elem, scope) {

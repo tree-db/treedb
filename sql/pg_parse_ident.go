@@ -149,3 +149,51 @@ func asciiToLower(b byte) byte {
 	}
 	return b
 }
+
+func isParseIdentFuncExpr(e Expr) bool {
+	fn, ok := e.(*FuncExpr)
+	if !ok {
+		return false
+	}
+	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
+	return upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
+}
+
+// coerceCoalesceParseIdentLiterals converts untyped string literal fallbacks
+// (e.g. '{fallback}') inside COALESCE(parse_ident(...), '{fallback}') to native
+// text[] query.Values when every non-null fallback is a valid text[] literal, so
+// subscripting (COALESCE(parse_ident(NULL), '{fallback}'))[1] works cleanly.
+func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) {
+	if fn == nil || !strings.EqualFold(fn.Name, "COALESCE") || len(fn.Args) != len(args) {
+		return
+	}
+	hasParseIdent := false
+	for _, a := range fn.Args {
+		if isParseIdentFuncExpr(a) {
+			hasParseIdent = true
+			break
+		}
+	}
+	if !hasParseIdent {
+		return
+	}
+	type pending struct {
+		idx int
+		val query.Value
+	}
+	var updates []pending
+	for i, a := range fn.Args {
+		lit, ok := a.(*LiteralExpr)
+		if !ok || lit.Val.Kind != query.KindString {
+			continue
+		}
+		parsed, err := query.EvalCastValue(lit.Val, "TEXT[]", nil)
+		if err != nil {
+			return
+		}
+		updates = append(updates, pending{idx: i, val: parsed})
+	}
+	for _, u := range updates {
+		args[u.idx] = query.Lit(u.val)
+	}
+}

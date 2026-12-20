@@ -6542,6 +6542,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx); ok {
 			return qe, err
 		}
+		coerceCoalesceParseIdentLiterals(n, args)
 		return query.Call(n.Name, args...), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported expression %T", ErrUnsupportedSQL, e)

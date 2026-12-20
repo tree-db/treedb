@@ -1,4 +1,4 @@
-name: Windows WAL recovery and coarse clock comparison
+name: Linux short-suite comparison
 on:
   push:
     branches: [codex/index-growth544-builder-fence-native]
@@ -6,14 +6,16 @@ permissions:
   contents: read
 jobs:
   compare:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
-        source: [f4083c087cbde889ee35509e15132beac8593a3d]
+        source: [d149a4db43469d21b00e662d98cfc1176dade132]
     env:
       GOWORK: 'off'
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
       SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@v4
@@ -25,32 +27,21 @@ jobs:
         with:
           go-version: '1.26.0'
           cache: false
-      - name: Check both revisions on the same worker
+      - name: Run unfiltered issue 544 command
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          go version
-          go env CGO_ENABLED
-          go test -trimpath -count=3 -v -timeout=15m -run '^(TestPublicCommandWALRouteUnwind|TestAutoDictionaryHoldout_ComparableNoDictDecodeCost)$' ./engine/kv ./internal/compression | tee "$RUNNER_TEMP/candidate.log"
-      - uses: actions/checkout@v4
-        if: always()
-        with:
-          repository: tree-db/treedb
-          ref: c73a1822bae97a8d06e1f7eee45e5198ad672d9b
-          persist-credentials: false
-      - name: Compare previous candidate
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = c73a1822bae97a8d06e1f7eee45e5198ad672d9b
-          go test -trimpath -count=3 -v -timeout=15m -run '^(TestPublicCommandWALRouteUnwind|TestAutoDictionaryHoldout_ComparableNoDictDecodeCost)$' ./engine/kv ./internal/compression | tee "$RUNNER_TEMP/control.log"
+          {
+            git rev-parse HEAD
+            go version
+            go env CGO_ENABLED GOWORK
+            echo "GOMAXPROCS=$GOMAXPROCS"
+            time go test -trimpath -count=1 -short -p 2 -timeout=25m ./...
+          } 2>&1 | tee "$RUNNER_TEMP/short.log"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: route
-          path: |
-            ${{ runner.temp }}/candidate.log
-            ${{ runner.temp }}/control.log
+          name: short-${{ matrix.source }}
+          path: ${{ runner.temp }}/short.log
           if-no-files-found: error

@@ -445,14 +445,15 @@ func (s *vlogCompressionSelector) saveActiveDictMetricsLocked() {
 	if !s.dictGenerationAuthor || s.dictGeneration == 0 {
 		return
 	}
-	idx := s.findActiveDictEntryLocked(s.dictGeneration)
-	if idx < 0 {
-		return
+	for i := range s.activeDictEntries {
+		if s.activeDictEntries[i].id != s.dictGeneration {
+			continue
+		}
+		s.activeDictEntries[i].metrics[0] = s.metrics[vlogAutoCandidateDict]
+		s.activeDictEntries[i].metrics[1] = s.metrics[vlogAutoCandidateDictLZ4]
+		s.activeDictEntries[i].seeded[0] = s.seededCandidates[vlogAutoCandidateDict]
+		s.activeDictEntries[i].seeded[1] = s.seededCandidates[vlogAutoCandidateDictLZ4]
 	}
-	s.activeDictEntries[idx].metrics[0] = s.metrics[vlogAutoCandidateDict]
-	s.activeDictEntries[idx].metrics[1] = s.metrics[vlogAutoCandidateDictLZ4]
-	s.activeDictEntries[idx].seeded[0] = s.seededCandidates[vlogAutoCandidateDict]
-	s.activeDictEntries[idx].seeded[1] = s.seededCandidates[vlogAutoCandidateDictLZ4]
 }
 
 func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {

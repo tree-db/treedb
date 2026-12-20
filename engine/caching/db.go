@@ -4029,6 +4029,14 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 		}
 		db.leafLogAppendLanes[workerIndex] = l
 		db.publishLeafLogAppendLanesLocked()
+		if l.vlogCompressionSelector != nil {
+			// Re-sync after publishing into leafLogAppendLanesView so a rotation
+			// racing between selector creation and view publication cannot be missed.
+			db.dictCurrentSyncMu.Lock()
+			ids, epochs := db.cachedDictIDsAndEpochsByClass()
+			l.vlogCompressionSelector.syncPublishedDictGenerationsWithEpochs(ids, epochs)
+			db.dictCurrentSyncMu.Unlock()
+		}
 	}
 	db.leafLogAppendMu.Unlock()
 	return l

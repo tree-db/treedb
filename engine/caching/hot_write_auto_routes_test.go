@@ -1045,6 +1045,107 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("303 inherited 101's dwell window: got (%v, %v), want (block, minlz)", m303, c303)
 		}
 	})
+
+	t.Run("leaf_log_worker_selector_receives_dict_rotation", func(t *testing.T) {
+		closeCh := make(chan struct{})
+		defer close(closeCh)
+		store := &classReadWriteDictStoreForClassPublishTest{
+			legacyDictStoreForClassPublishTest: &legacyDictStoreForClassPublishTest{currentID: 101},
+			classCurrent: map[string]uint64{
+				vlogDictClassSuffix(vlogDictClassSingleValue): 101,
+				vlogDictClassSuffix(vlogDictClassOuterLeaf):   202,
+			},
+		}
+		db := &DB{
+			valueLogDictClassMode:      uint8(vlogDictClassModeSplitOuterLeaf),
+			indexOuterLeavesInValueLog: true,
+			closeCh:                    closeCh,
+		}
+		db.leafLog.vlogCompressionSelector = newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		db.SetDictStore(store)
+
+		// Create a leaf-log append worker lane after SetDictStore (mirrors production).
+		workerLane := db.leafLogAppendLaneForWorkerIndex(1)
+		if workerLane == nil || workerLane.vlogCompressionSelector == nil {
+			t.Fatalf("expected leaf-log worker lane with selector")
+		}
+		workerSel := workerLane.vlogCompressionSelector
+		workerSel.mu.Lock()
+		workerSel.exploreBytes = 0
+		workerSel.dwellBytes = 0
+		workerSel.mu.Unlock()
+
+		// Rotate outer_leaf 202 -> 303 via authoritative publish helper.
+		db.dictCurrentSyncMu.Lock()
+		ep := db.dictCurrentEpochByClass[vlogDictClassOuterLeaf].Add(1)
+		db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassOuterLeaf, 303, ep)
+		db.dictCurrentCachedByClass[vlogDictClassOuterLeaf].Store(303)
+		db.dictCurrentSyncMu.Unlock()
+
+		for _, tc := range []struct {
+			name string
+			sel  *vlogCompressionSelector
+		}{
+			{name: "leafLog", sel: db.leafLog.vlogCompressionSelector},
+			{name: "workerLane", sel: workerSel},
+		} {
+			tc.sel.mu.Lock()
+			tc.sel.exploreBytes = 0
+			tc.sel.dwellBytes = 0
+			gotOuter := tc.sel.activeDictEntries[vlogDictClassOuterLeaf].id
+			tc.sel.mu.Unlock()
+			if gotOuter != 303 {
+				t.Fatalf("%s did not receive outer_leaf rotation: got %d, want 303", tc.name, gotOuter)
+			}
+			_, _, _ = tc.sel.chooseWithDictID(true, 303, 4<<10, 4<<10)
+			if cnt := tc.sel.decisionCounters(); cnt.SkipReason == "stale_dict_fallback" {
+				t.Fatalf("%s unexpectedly entered stale_dict_fallback for rotated dict 303: %+v", tc.name, cnt)
+			}
+		}
+	})
+
+	t.Run("shared_global_fallback_dict_preserves_metrics_when_one_class_rotates", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		store := &classReadWriteDictStoreForClassPublishTest{
+			legacyDictStoreForClassPublishTest: &legacyDictStoreForClassPublishTest{currentID: 101},
+			classCurrent: map[string]uint64{
+				vlogDictClassSuffix(vlogDictClassSingleValue): 101,
+				vlogDictClassSuffix(vlogDictClassOuterLeaf):   0, // falls back to global 101
+			},
+		}
+		db := &DB{
+			valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
+			lanes:                 []lane{{vlogCompressionSelector: sel}},
+		}
+		db.SetDictStore(store)
+
+		// Record measured metrics for shared dictID=101.
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 2000, false)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 2000, false)
+		sel.mu.Lock()
+		before := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if before.samples != 2 || before.ratio > 0.30 {
+			t.Fatalf("unexpected initial metrics for shared dictID=101: %+v", before)
+		}
+
+		// Rotate only single_value (101 -> 202); outer_leaf still holds 101 and
+		// must retain all measured metrics/samples for 101.
+		ep := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+		sel.syncDictGenerationForClassIfChangedWithEpoch(vlogDictClassSingleValue, 202, ep)
+		sel.mu.Lock()
+		after := sel.metrics[vlogAutoCandidateDict]
+		gen := sel.dictGeneration
+		sel.mu.Unlock()
+		if gen != 101 {
+			t.Fatalf("expected surviving outer_leaf dictID=101 to remain active, got %d", gen)
+		}
+		if after.samples != before.samples || after.ratio != before.ratio || after.throughput != before.throughput {
+			t.Fatalf("shared dictID=101 metrics lost after single_value rotation: got %+v, want %+v", after, before)
+		}
+	})
 }
 
 type blockingRefreshDictStore struct {

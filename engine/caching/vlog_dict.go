@@ -489,11 +489,31 @@ func (db *DB) valueLogDictIgnoreValueForSignal(value []byte) bool {
 	return false
 }
 
+func (db *DB) allDictSelectorLanesSnapshot() []*lane {
+	if db == nil {
+		return nil
+	}
+	lanes := db.allValueLogWriterLanesSnapshot()
+	if db.leafLog.vlogCompressionSelector != nil {
+		lanes = append(lanes, &db.leafLog)
+	}
+	// Read the published atomic view rather than locking leafLogAppendMu so we
+	// never invert the leafLogAppendMu -> dictCurrentSyncMu lock order.
+	if view := db.leafLogAppendLanesView.Load(); view != nil {
+		for _, l := range *view {
+			if l != nil && l != &db.leafLog && l.vlogCompressionSelector != nil {
+				lanes = append(lanes, l)
+			}
+		}
+	}
+	return lanes
+}
+
 func (db *DB) publishDictGenerationToSelectorsWithEpoch(class vlogDictClass, dictID, epoch uint64) {
 	if db == nil {
 		return
 	}
-	for _, l := range db.allValueLogWriterLanesSnapshot() {
+	for _, l := range db.allDictSelectorLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
 			l.vlogCompressionSelector.setPublishedDictGenerationForClassWithEpoch(class, dictID, epoch)
 		}
@@ -516,7 +536,7 @@ func (db *DB) syncPublishedDictGenerationsToSelectorsWithEpochs(ids, epochs [vlo
 	if db == nil {
 		return
 	}
-	for _, l := range db.allValueLogWriterLanesSnapshot() {
+	for _, l := range db.allDictSelectorLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
 			l.vlogCompressionSelector.syncPublishedDictGenerationsWithEpochs(ids, epochs)
 		}
@@ -527,7 +547,7 @@ func (db *DB) syncDictGenerationForClassToSelectorsWithEpoch(class vlogDictClass
 	if db == nil {
 		return
 	}
-	for _, l := range db.allValueLogWriterLanesSnapshot() {
+	for _, l := range db.allDictSelectorLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
 			l.vlogCompressionSelector.syncDictGenerationForClassIfChangedWithEpoch(class, dictID, epoch)
 		}
@@ -562,9 +582,9 @@ func (db *DB) seedVlogCompressionSelectorsDictRatioForDict(dictID uint64, payloa
 	if seedRatio >= 0.98 {
 		return
 	}
-	for i := range db.lanes {
-		if s := db.lanes[i].vlogCompressionSelector; s != nil {
-			s.seedDictCandidateForDict(dictID, seedRatio)
+	for _, l := range db.allDictSelectorLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.seedDictCandidateForDict(dictID, seedRatio)
 		}
 	}
 }

@@ -3650,6 +3650,91 @@ func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
 	return half
 }
 
+// HasSmallRewriteLaneCoalesceCandidates performs a cheap in-memory inventory
+// check (no reachability scan) for at least two sealed, local, non-protected,
+// small rewrite-lane (253) segments eligible for coalescing under opts.
+func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOptions) bool {
+	if db == nil || db.valueLogManager == nil {
+		return false
+	}
+	if isRewriteLaneReserved(defaultRewriteLaneID, db.valueLogManager.ReservedRewriteLanes()) {
+		return false
+	}
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(db.effectiveValueLogRewriteMaxSegmentBytes(opts))
+	if smallCoalesceMaxBytes <= 0 {
+		return false
+	}
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		return false
+	}
+	defer func() { _ = db.valueLogManager.Release(set) }()
+	files := db.valueOnlyValueLogFiles(set.Files)
+	if len(files) < 2 {
+		return false
+	}
+	active := currentValueLogIDs(&valuelog.Set{Files: files})
+	protectedIDs := make(map[uint32]struct{})
+	if len(opts.ProtectedPaths) > 0 {
+		protectedPaths := make(map[string]struct{}, len(opts.ProtectedPaths))
+		for _, path := range opts.ProtectedPaths {
+			if path != "" {
+				protectedPaths[path] = struct{}{}
+			}
+		}
+		for id, f := range files {
+			if f == nil || f.Path == "" {
+				continue
+			}
+			if _, ok := protectedPaths[f.Path]; ok {
+				protectedIDs[id] = struct{}{}
+			}
+		}
+		if !opts.RotateActiveSegments {
+			if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
+				for id := range recent {
+					if opts.AllowRemoteRehydration {
+						if rf := files[id]; rf != nil && rf.IsRemote() {
+							continue
+						}
+					}
+					protectedIDs[id] = struct{}{}
+				}
+			}
+		}
+	}
+	now := time.Now()
+	eligible := 0
+	for id, f := range files {
+		if f == nil || f.IsRemote() {
+			continue
+		}
+		if _, ok := active[id]; ok {
+			continue
+		}
+		if _, ok := protectedIDs[id]; ok {
+			continue
+		}
+		if lane, _ := valuelog.DecodeFileID(id); lane != defaultRewriteLaneID {
+			continue
+		}
+		size := fileSize(f)
+		if size <= 0 || size > smallCoalesceMaxBytes {
+			continue
+		}
+		if opts.MinSegmentAge > 0 && f.Path != "" {
+			if info, err := os.Stat(f.Path); err == nil && now.Sub(info.ModTime()) < opts.MinSegmentAge {
+				continue
+			}
+		}
+		eligible++
+		if eligible >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) effectiveValueLogRewriteMaxSegmentBytes(opts ValueLogRewriteOnlineOptions) int64 {
 	maxBytes := opts.MaxSegmentBytes
 	if maxBytes <= 0 {

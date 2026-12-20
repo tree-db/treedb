@@ -12,6 +12,7 @@ import (
 	"time"
 
 	backenddb "treedb.dev/engine/db"
+	"treedb.dev/engine/page"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -2350,5 +2351,199 @@ func TestVlogGenerationRewrite_ContinuousProducerWorkDoesNotStarveCoalescing(t *
 		if !bytes.Equal(got, want) {
 			t.Fatalf("Get(%s) value mismatch", k)
 		}
+	}
+}
+
+type followUpCoalesceSpyBackend struct {
+	*backenddb.DB
+	planCalls    int
+	lastPlanOpts backenddb.ValueLogRewriteOnlineOptions
+	execCalls    int
+	lastExecOpts backenddb.ValueLogRewriteOnlineOptions
+}
+
+func (s *followUpCoalesceSpyBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+	s.planCalls++
+	s.lastPlanOpts = opts
+	return s.DB.ValueLogRewritePlan(ctx, opts)
+}
+
+func (s *followUpCoalesceSpyBackend) ValueLogRewriteOnline(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	s.execCalls++
+	s.lastExecOpts = opts
+	return s.DB.ValueLogRewriteOnline(ctx, opts)
+}
+
+func writeFollowUpTestSegment(t *testing.T, dir string, lane, seq uint32, rid uint64, val []byte) (string, uint32, page.ValuePtr) {
+	t.Helper()
+	vlogDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	fileID, err := valuelog.EncodeFileID(lane, seq)
+	if err != nil {
+		t.Fatalf("EncodeFileID(%d, %d): %v", lane, seq, err)
+	}
+	segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter(%d, %d): %v", lane, seq, err)
+	}
+	ptr, err := w.Append(0, nil, rid, val)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("Append(%d, %d): %v", lane, seq, err)
+	}
+	if err := w.Sync(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Sync(%d, %d): %v", lane, seq, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close(%d, %d): %v", lane, seq, err)
+	}
+	return segPath, fileID, ptr
+}
+
+func TestVlogGenerationRewrite_FollowUpCoalesceSkipsScanWithoutTwoCandidates(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	spy := &followUpCoalesceSpyBackend{DB: backend}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Only 1 sealed small lane-253 segment (+ 1 active) -> must skip plan scan.
+	_, _, p1 := writeFollowUpTestSegment(t, dir, 253, 1, 1001, bytes.Repeat([]byte{0x21}, 4096))
+	_, _, p2 := writeFollowUpTestSegment(t, dir, 253, 2, 1002, bytes.Repeat([]byte{0x22}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	if err := b.SetPointer([]byte("f1"), p1); err != nil {
+		t.Fatalf("SetPointer f1: %v", err)
+	}
+	if err := b.SetPointer([]byte("f2"), p2); err != nil {
+		t.Fatalf("SetPointer f2: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, 64<<20, 0, nil)
+	if spy.planCalls != 0 || spy.execCalls != 0 {
+		t.Fatalf("expected 0 plan/exec calls with only 1 sealed lane-253 segment, got plan=%d exec=%d", spy.planCalls, spy.execCalls)
+	}
+
+	// Add a 3rd lane-253 segment so 2 sealed peers exist -> precheck passes.
+	_, _, p3 := writeFollowUpTestSegment(t, dir, 253, 3, 1003, bytes.Repeat([]byte{0x23}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(2): %v", err)
+	}
+	b = backend.NewBatch().(*backenddb.Batch)
+	if err := b.SetPointer([]byte("f3"), p3); err != nil {
+		t.Fatalf("SetPointer f3: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write(2): %v", err)
+	}
+	_ = b.Close()
+
+	db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, 64<<20, 0, nil)
+	if spy.planCalls != 1 {
+		t.Fatalf("expected 1 plan call once 2 sealed lane-253 peers exist, got=%d", spy.planCalls)
+	}
+}
+
+func TestVlogGenerationRewrite_FollowUpCoalesceProtectsQueuedCachedPaths(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	spy := &followUpCoalesceSpyBackend{DB: backend}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Two eligible sealed lane-253 peers + active seq 3, plus an unrelated
+	// sealed lane-0 segment protected by cached writer retention.
+	_, id1, p1 := writeFollowUpTestSegment(t, dir, 253, 1, 2001, bytes.Repeat([]byte{0x31}, 4096))
+	_, id2, p2 := writeFollowUpTestSegment(t, dir, 253, 2, 2002, bytes.Repeat([]byte{0x32}, 4096))
+	_, _, p3 := writeFollowUpTestSegment(t, dir, 253, 3, 2003, bytes.Repeat([]byte{0x33}, 4096))
+	protectedPath, protectedID, pProt := writeFollowUpTestSegment(t, dir, 0, 10, 2010, bytes.Repeat([]byte{0x44}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	for k, p := range map[string]page.ValuePtr{"p1": p1, "p2": p2, "p3": p3, "prot": pProt} {
+		if err := b.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", k, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	db.valueLogMu.Lock()
+	db.valueLogRetain[protectedPath] = struct{}{}
+	db.valueLogMu.Unlock()
+
+	containsPath := func(paths []string, target string) bool {
+		for _, p := range paths {
+			if filepath.Clean(p) == filepath.Clean(target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Verify inventory precheck honors ProtectedPaths: with only [id1, id2]
+	// sealed, protecting id1 leaves < 2 eligible peers.
+	lane253ProtPath := filepath.Join(dir, "value_vlog", "value-l253-000001.log")
+	db.valueLogMu.Lock()
+	db.valueLogRetain[lane253ProtPath] = struct{}{}
+	db.valueLogMu.Unlock()
+	if backend.HasSmallRewriteLaneCoalesceCandidates(backenddb.ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes: db.valueLogGenerationWarmTarget,
+		ProtectedPaths:  db.valueLogProtectedPaths(),
+	}) {
+		t.Fatalf("expected HasSmallRewriteLaneCoalesceCandidates=false when one of two sealed lane-253 peers is protected")
+	}
+	db.valueLogMu.Lock()
+	delete(db.valueLogRetain, lane253ProtPath)
+	db.valueLogMu.Unlock()
+
+	// Pass 1 stages [id1, id2]; pass 2 confirms and executes [id1, id2].
+	db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, 64<<20, 0, nil)
+	db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, 64<<20, 0, nil)
+	if spy.planCalls != 2 || spy.execCalls != 1 {
+		t.Fatalf("expected 2 plan calls and 1 exec call, got plan=%d exec=%d", spy.planCalls, spy.execCalls)
+	}
+	if !containsPath(spy.lastPlanOpts.ProtectedPaths, protectedPath) {
+		t.Fatalf("expected follow-up plan ProtectedPaths to contain %s, got=%v", protectedPath, spy.lastPlanOpts.ProtectedPaths)
+	}
+	if !containsPath(spy.lastExecOpts.ProtectedPaths, protectedPath) {
+		t.Fatalf("expected follow-up exec ProtectedPaths to contain %s, got=%v", protectedPath, spy.lastExecOpts.ProtectedPaths)
+	}
+	for _, id := range spy.lastExecOpts.SourceFileIDs {
+		if id == protectedID {
+			t.Fatalf("protected segment %d must not be included in follow-up SourceFileIDs %v", protectedID, spy.lastExecOpts.SourceFileIDs)
+		}
+	}
+	if len(spy.lastExecOpts.SourceFileIDs) != 2 || spy.lastExecOpts.SourceFileIDs[0] != id1 || spy.lastExecOpts.SourceFileIDs[1] != id2 {
+		t.Fatalf("expected follow-up exec SourceFileIDs=[%d %d], got=%v", id1, id2, spy.lastExecOpts.SourceFileIDs)
 	}
 }

@@ -23292,6 +23292,10 @@ func (db *DB) vlogGenerationConsumeRewriteBudgetBytes(n int64, sourceIdx int) {
 	}
 }
 
+type backendValueLogCoalesceCandidateChecker interface {
+	HasSmallRewriteLaneCoalesceCandidates(opts backenddb.ValueLogRewriteOnlineOptions) bool
+}
+
 func (db *DB) runVlogGenerationFollowUpCoalesce(
 	planner backendValueLogRewritePlanner,
 	rewriter backendValueLogRewriter,
@@ -23320,31 +23324,45 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		return
 	}
 
-	planCtx, planCancel := db.vlogGenerationRewritePlanContext(30*time.Second, opts)
-	if planCtx.Err() != nil {
-		planCancel()
-		return
-	}
-	followPlan, planErr := planner.ValueLogRewritePlan(planCtx, backenddb.ValueLogRewriteOnlineOptions{
-		MaxSegmentBytes:               db.valueLogGenerationWarmTarget,
-		MaxSourceSegments:             0,
-		MaxSourceBytes:                remainingBudget,
-		MaxCopiedBytes:                remainingBudget,
-		MinSegmentStaleBytes:          math.MaxInt64,
-		MinSegmentAge:                 db.valueLogRewriteMinSegmentAge,
-		AllowSmallRewriteLaneCoalesce: true,
-		AllowRemoteRehydration:        false,
-	})
-	planCancel()
-	if planErr != nil {
-		return
-	}
-	now := time.Now()
 	clearPending := func() {
 		db.vlogGenerationCoalesceRejectedMu.Lock()
 		db.vlogGenerationFollowUpCoalescePending = nil
 		db.vlogGenerationCoalesceRejectedMu.Unlock()
 	}
+
+	protectedPaths := db.valueLogProtectedPaths()
+	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
+	followPlanOpts := backenddb.ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+		MaxSourceSegments:                    0,
+		MaxSourceBytes:                       remainingBudget,
+		MaxCopiedBytes:                       remainingBudget,
+		MinSegmentStaleBytes:                 math.MaxInt64,
+		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+		AllowSmallRewriteLaneCoalesce:        true,
+		AllowRemoteRehydration:               false,
+		ProtectedPaths:                       protectedPaths,
+		LeafGenerationProtectedRootIDs:       protectedRootIDs,
+		LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+	}
+	if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
+		if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
+			clearPending()
+			return
+		}
+	}
+
+	planCtx, planCancel := db.vlogGenerationRewritePlanContext(30*time.Second, opts)
+	if planCtx.Err() != nil {
+		planCancel()
+		return
+	}
+	followPlan, planErr := planner.ValueLogRewritePlan(planCtx, followPlanOpts)
+	planCancel()
+	if planErr != nil {
+		return
+	}
+	now := time.Now()
 	if len(followPlan.SelectedSegments) < 2 {
 		clearPending()
 		return
@@ -23399,12 +23417,19 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 
 	execCtx, execCancel := db.vlogGenerationMaintenanceContext(vlogGenerationRewriteBoundedExecTimeout, opts)
 	followStats, execErr := rewriter.ValueLogRewriteOnline(execCtx, backenddb.ValueLogRewriteOnlineOptions{
-		SourceFileIDs:                confirmed,
-		MaxSegmentBytes:              db.valueLogGenerationWarmTarget,
-		MaxCopiedBytes:               remainingBudget,
-		MinSegmentAge:                db.valueLogRewriteMinSegmentAge,
-		RequireSegmentCountReduction: true,
-		AllowRemoteRehydration:       false,
+		BatchSize:                            db.valueLogRewriteBatchSize(),
+		SyncEachBatch:                        false,
+		SourceFileIDs:                        confirmed,
+		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+		MaxCopiedBytes:                       remainingBudget,
+		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+		LocalityPolicy:                       backenddb.ValueLogRewriteLocalityGrouped,
+		RequireSegmentCountReduction:         true,
+		AllowRemoteRehydration:               false,
+		ProtectedPaths:                       protectedPaths,
+		LeafGenerationProtectedRootIDs:       protectedRootIDs,
+		LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+		ReserveRIDs:                          db.ReserveValueLogRIDs,
 	})
 	execCancel()
 	if execErr == backenddb.ErrDeferredRewriteSwapCapExceeded || (execErr == nil && followStats.SegmentCountReductionAborted) {

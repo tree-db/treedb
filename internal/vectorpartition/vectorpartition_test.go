@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -823,11 +824,15 @@ func TestExternalBackendStartedCancellationCleansPrivateTemp(t *testing.T) {
 	t.Setenv("TMPDIR", root)
 	t.Setenv("TREE_DB_START_MARKER", marker)
 	request, input := externalBackendRequest(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	timeout := 5 * time.Second
+	if runtime.GOOS == "windows" {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; sleep 1"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
+		_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; sleep 30"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
 		done <- err
 	}()
 	if err := waitForExternalBackendStartMarkerV1(ctx, marker, done); err != nil {
@@ -840,9 +845,13 @@ func TestExternalBackendStartedCancellationCleansPrivateTemp(t *testing.T) {
 	}
 	cancel()
 	var err error
+	waitLimit := time.Second
+	if runtime.GOOS == "windows" {
+		waitLimit = 5 * time.Second
+	}
 	select {
 	case err = <-done:
-	case <-time.After(time.Second):
+	case <-time.After(waitLimit):
 		t.Fatal("started backend did not return after cancellation")
 	}
 	if err == nil {
@@ -888,17 +897,24 @@ func TestExternalBackendDeadlineKillsPipeHoldingDescendant(t *testing.T) {
 	t.Setenv("TMPDIR", root)
 	t.Setenv("TREE_DB_START_MARKER", marker)
 	request, input := externalBackendRequest(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	deadline := 75 * time.Millisecond
+	maxElapsed := 750 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		// Windows Git-Bash sh.exe cold start can exceed 75ms on loaded CI.
+		deadline = 10 * time.Second
+		maxElapsed = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	started := time.Now()
-	_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; (sleep 5) & wait"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
+	_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; (sleep 30) & wait"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
 	if err == nil {
 		t.Fatal("pipe-holding descendant accepted")
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("deadline test backend did not start: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 750*time.Millisecond {
+	if elapsed := time.Since(started); elapsed > maxElapsed {
 		t.Fatalf("deadline return too slow: %s", elapsed)
 	}
 	entries, readErr := os.ReadDir(root)
@@ -917,18 +933,25 @@ func TestExternalBackendRootExitStillCleansPipeHoldingDescendant(t *testing.T) {
 	// The shell exits successfully immediately, leaving sleep with the command's
 	// inherited stderr pipe. CommandContext does not invoke Cancel in this case;
 	// post-Wait process-group cleanup must do so.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	deadline := time.Second
+	maxElapsed := 750 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		// Windows Git-Bash sh.exe cold start can exceed 750ms on loaded CI.
+		deadline = 30 * time.Second
+		maxElapsed = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	request, input := externalBackendRequest(t)
 	started := time.Now()
-	_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; (sleep 5) & exit 0"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
+	_, err := RunExternalJSONForRequestWithLimits(ctx, []string{"sh", "-c", ": > \"$TREE_DB_START_MARKER\"; printf '{' > \"$1\"; (sleep 30) & exit 0"}, input, ExternalJSONLimits{MaxInput: len(input), MaxOutput: 1024}, request)
 	if err == nil {
 		t.Fatal("root-exited pipe-holding descendant accepted")
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("root-exit test backend did not start: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 750*time.Millisecond {
+	if elapsed := time.Since(started); elapsed > maxElapsed {
 		t.Fatalf("root-exited descendant return too slow: %s", elapsed)
 	}
 	entries, readErr := os.ReadDir(root)

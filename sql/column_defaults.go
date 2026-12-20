@@ -495,8 +495,19 @@ func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 	return inferred.rowType, true
 }
 
+func isTemporalLogicalType(declared string) bool {
+	switch declared {
+	case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+		return true
+	}
+	return false
+}
+
 func volatileDefaultExprCompatible(inferred volatileDefaultType, target collections.RowColumnDef) bool {
-	if inferred.declaredType == "UUID" && (isTemporalDeclaredType(target) || (target.Type == collections.RowColJSON && target.ArrayElementType == "")) {
+	if isTemporalDeclaredType(target) {
+		return isTemporalLogicalType(inferred.declaredType)
+	}
+	if inferred.declaredType == "UUID" && target.Type == collections.RowColJSON && target.ArrayElementType == "" {
 		return false
 	}
 	return volatileDefaultTypeCompatible(inferred.rowType, target)
@@ -808,6 +819,31 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 		if err != nil {
 			return nil, err
 		}
+		if castCol, ok := temporalCastColumnDef(n.TargetType, sc.Name); ok && !columnDefaultIsVolatile(inner) {
+			if lit, isLit := inner.(*LiteralExpr); isLit && lit.Val.Kind == query.KindString {
+				rv, err := coerceColumnDefaultTemporalRowValue(ctx, castCol, collections.RowString(string(lit.Val.Bytes)), defaultExprPreservesLiteralWallClock(n.Expr))
+				if err != nil {
+					return nil, err
+				}
+				return &LiteralExpr{Val: query.StringValue(rv.String)}, nil
+			}
+			if columnDefaultUsesStatementClock(n.Expr) {
+				v, err := evalDMLExprContext(ctx, inner, nil, nil)
+				if err != nil {
+					return nil, err
+				}
+				if v.IsNullOrMissing() {
+					return &LiteralExpr{Val: query.NullValue()}, nil
+				}
+				if v.Kind == query.KindString {
+					rv, err := coerceColumnDefaultTemporalRowValue(ctx, castCol, collections.RowString(string(v.Bytes)), defaultExprPreservesLiteralWallClock(n.Expr))
+					if err != nil {
+						return nil, err
+					}
+					return &LiteralExpr{Val: query.StringValue(rv.String)}, nil
+				}
+			}
+		}
 		if inner == n.Expr {
 			return n, nil
 		}
@@ -888,6 +924,34 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 	default:
 		return e, nil
 	}
+}
+
+func temporalCastColumnDef(targetType, colName string) (collections.RowColumnDef, bool) {
+	t := strings.ToUpper(strings.TrimSpace(targetType))
+	base, rest, hasParen := strings.Cut(t, "(")
+	base = strings.TrimSpace(base)
+	precSuffix := ""
+	if hasParen {
+		if numStr, _, ok := strings.Cut(rest, ")"); ok {
+			precSuffix = "(" + strings.TrimSpace(numStr) + ")"
+		}
+	}
+	var declared string
+	switch base {
+	case "DATE":
+		declared = "DATE"
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+		declared = "TIMESTAMP" + precSuffix
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		declared = "TIMESTAMPTZ" + precSuffix
+	default:
+		return collections.RowColumnDef{}, false
+	}
+	return collections.RowColumnDef{
+		Name:         colName,
+		Type:         collections.RowColString,
+		DeclaredType: declared,
+	}, true
 }
 
 func isTemporalDeclaredType(sc collections.RowColumnDef) bool {

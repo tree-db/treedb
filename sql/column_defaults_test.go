@@ -2776,3 +2776,132 @@ func TestColumnDefaultsVolatileTypeInferenceRejectsIncompatible(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnDefaultsNullDefaultIDBeforeGeneratedCol(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_def_id (_id TEXT DEFAULT NULL, tag TEXT GENERATED ALWAYS AS ('id:' || _id) STORED, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE g_def_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (_id, v) VALUES (DEFAULT, 2)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (_id, v) VALUES (NULL, 3)`); err == nil {
+		t.Fatalf("expected INSERT explicit NULL _id to fail")
+	}
+
+	for _, v := range []int{1, 2} {
+		var id, tag string
+		if err := db.QueryRowContext(ctx, `SELECT _id, tag FROM g_def_id WHERE v = $1`, v).Scan(&id, &tag); err != nil {
+			t.Fatalf("SELECT v=%d: %v", v, err)
+		}
+		if id == "" {
+			t.Fatalf("v=%d: expected non-empty generated _id", v)
+		}
+		if want := "id:" + id; tag != want {
+			t.Fatalf("v=%d: expected generated tag %q, got %q", v, want, tag)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_def_vals (_id TEXT DEFAULT NULL, tag TEXT GENERATED ALWAYS AS ('id:' || _id) STORED) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE g_def_vals: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_vals DEFAULT VALUES`); err != nil {
+		t.Fatalf("INSERT DEFAULT VALUES: %v", err)
+	}
+	var id, tag string
+	if err := db.QueryRowContext(ctx, `SELECT _id, tag FROM g_def_vals`).Scan(&id, &tag); err != nil {
+		t.Fatalf("SELECT g_def_vals: %v", err)
+	}
+	if id == "" {
+		t.Fatalf("DEFAULT VALUES: expected non-empty generated _id")
+	}
+	if want := "id:" + id; tag != want {
+		t.Fatalf("DEFAULT VALUES: expected generated tag %q, got %q", want, tag)
+	}
+}
+
+func TestColumnDefaultsNestedTemporalCasts(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE def_nested_temporal (
+		id INT PRIMARY KEY,
+		ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP::date,
+		txt TEXT DEFAULT NOW()::date::text,
+		ts_lit TIMESTAMP DEFAULT '2026-01-02 23:30:00+02'::date::timestamp
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE def_nested_temporal: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO def_nested_temporal (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var ts, txt, tsLit string
+	if err := db.QueryRowContext(ctx, `SELECT ts, txt, ts_lit FROM def_nested_temporal WHERE id = 1`).Scan(&ts, &txt, &tsLit); err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	if len(txt) != 10 {
+		t.Fatalf("expected YYYY-MM-DD for NOW()::date::text, got %q", txt)
+	}
+	if wantTS := txt + " 00:00:00"; ts != wantTS {
+		t.Fatalf("expected midnight timestamp %q for CURRENT_TIMESTAMP::date, got %q", wantTS, ts)
+	}
+	if tsLit != "2026-01-02 00:00:00" {
+		t.Fatalf("expected '2026-01-02 00:00:00' for literal::date::timestamp, got %q", tsLit)
+	}
+}
+
+func TestColumnDefaultsVolatileTextRejectedOnTemporalColumns(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	createCases := []struct {
+		name string
+		ddl  string
+	}{
+		{"version_date", `CREATE TABLE bad_vt_1 (id INT PRIMARY KEY, d DATE DEFAULT version())`},
+		{"version_timestamp", `CREATE TABLE bad_vt_2 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT version())`},
+		{"version_timestamptz", `CREATE TABLE bad_vt_3 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT version())`},
+		{"current_database_date", `CREATE TABLE bad_vt_4 (id INT PRIMARY KEY, d DATE DEFAULT current_database())`},
+		{"current_database_timestamp", `CREATE TABLE bad_vt_5 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT current_database())`},
+		{"current_database_timestamptz", `CREATE TABLE bad_vt_6 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT current_database())`},
+		{"uuid_text_date", `CREATE TABLE bad_vt_7 (id INT PRIMARY KEY, d DATE DEFAULT gen_random_uuid()::text)`},
+		{"uuid_text_timestamp", `CREATE TABLE bad_vt_8 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT gen_random_uuid()::text)`},
+		{"uuid_text_timestamptz", `CREATE TABLE bad_vt_9 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT gen_random_uuid()::text)`},
+	}
+	for _, tc := range createCases {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
+	}
+
+	alterCases := []struct {
+		name       string
+		table      string
+		defExpr    string
+		targetType string
+	}{
+		{"version_to_date", "alt_vt_1", "version()", "DATE"},
+		{"current_database_to_timestamp", "alt_vt_2", "current_database()", "TIMESTAMP"},
+		{"uuid_text_to_timestamptz", "alt_vt_3", "gen_random_uuid()::text", "TIMESTAMPTZ"},
+	}
+	for _, tc := range alterCases {
+		t.Run("alter_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, "CREATE TABLE "+tc.table+" (id INT PRIMARY KEY, c TEXT DEFAULT "+tc.defExpr+") ENGINE = row"); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+tc.table+" ALTER COLUMN c TYPE "+tc.targetType); err == nil {
+				t.Fatalf("expected ALTER COLUMN TYPE %s on %s default to fail", tc.targetType, tc.defExpr)
+			}
+		})
+	}
+}

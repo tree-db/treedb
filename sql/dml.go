@@ -3256,9 +3256,11 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if hasDeclaredIDCol && pkSchemaIdx < 0 && !assigned[idSchemaIdx] && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
+		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
+		if hasDeclaredIDCol && pkSchemaIdx < 0 && !explicitIDExpr && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
 			genID := nextAutoRowID()
 			cells[idSchemaIdx] = collections.RowString(string(genID))
+			assigned[idSchemaIdx] = false
 			explicitID = genID
 		}
 		if rowSchemaHasGeneratedCols(schema) {
@@ -3278,7 +3280,6 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
 		if hasDeclaredIDCol && (explicitIDExpr || (assigned[idSchemaIdx] && !cells[idSchemaIdx].IsNull)) {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {

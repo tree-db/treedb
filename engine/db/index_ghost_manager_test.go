@@ -950,6 +950,183 @@ func TestIndexGhostManager_CloseOversizedRetiredSnapshotInWithStableResourceFile
 	t.Fatal("expected background scavenger to close oversized retired generation promptly after WithStableResourceFile returned")
 }
 
+func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	snapA := d.AcquireSnapshot()
+	genA := snapA.idx
+
+	if err := d.Set([]byte("key"), []byte("v2")); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	snapB := d.AcquireSnapshot()
+	genB := snapB.idx
+
+	if err := d.Set([]byte("key"), []byte("v3")); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		// Hold genA's pager read lock, close snapA (waking the scavenger which
+		// blocks on genA's write lock while holding retirementMu), then close
+		// snapB (whose addAsync must route to deferred under m.mu without
+		// blocking on retirementMu).
+		done <- genA.pager.WithStableResourceFile(func(*os.File) error {
+			if err := snapA.Close(); err != nil {
+				return err
+			}
+			time.Sleep(50 * time.Millisecond)
+			return snapB.Close()
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WithStableResourceFile dual close failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock closing two oversized retired snapshots inside WithStableResourceFile")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d.ghostManager.mu.Lock()
+		deferredLen := len(d.ghostManager.deferred)
+		d.ghostManager.mu.Unlock()
+		if indexGenCloseCompleted(genA) && deferredLen == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !indexGenCloseCompleted(genA) {
+		t.Fatal("expected oversized genA closed promptly after WithStableResourceFile returned")
+	}
+	d.ghostManager.mu.Lock()
+	deferredLen := len(d.ghostManager.deferred)
+	genBQueued := false
+	for _, ghost := range d.ghostManager.ghosts {
+		if ghost.gen == genB {
+			genBQueued = true
+		}
+	}
+	d.ghostManager.mu.Unlock()
+	if deferredLen != 0 {
+		t.Fatalf("expected deferred inbox drained, got len=%d", deferredLen)
+	}
+	if !indexGenCloseCompleted(genB) && !genBQueued {
+		t.Fatal("expected genB either closed or flushed into ghosts")
+	}
+	lease, err := d.AcquireStableResourceCaptureLease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if err := d.DrainRetiredIndexGenerations(lease); err != nil {
+		t.Fatal(err)
+	}
+	if !indexGenCloseCompleted(genB) {
+		t.Fatal("expected genB closed after explicit DrainRetiredIndexGenerations")
+	}
+}
+
+func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	stop := make(chan struct{})
+	readersDone := make(chan struct{})
+	go func() {
+		defer close(readersDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if d.Pager() == nil || d.Zipper() == nil {
+					t.Errorf("unexpected nil Pager/Zipper from live DB")
+					return
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		if err := d.Set([]byte("k"), []byte(fmt.Sprintf("v-%d", i))); err != nil {
+			close(stop)
+			<-readersDone
+			t.Fatal(err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			close(stop)
+			<-readersDone
+			t.Fatal(err)
+		}
+		if err := d.VacuumIndexOnline(context.Background()); err != nil {
+			close(stop)
+			<-readersDone
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	<-readersDone
+}
+
 func BenchmarkIndexGhostManager_ScavengeDeferredBacklog(b *testing.B) {
 	const backlog = 2048
 	for i := 0; i < b.N; i++ {

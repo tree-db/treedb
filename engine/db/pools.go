@@ -518,8 +518,11 @@ type indexGhostManager struct {
 	metadata       *retainedalloc.Owner
 	metadataCharge uint64
 	ghostCharge    uint64
+	deferredCharge uint64
 	mu             sync.Mutex
+	disposing      bool
 	ghosts         []ghostIndex
+	deferred       []*indexGen
 	nextSeq        uint64
 	scavengeCh     chan struct{}
 	stopCh         chan struct{}
@@ -623,10 +626,6 @@ func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, er
 	return m.addWithDrain(gen, true)
 }
 
-func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
-	return m.addWithDrain(gen, false)
-}
-
 func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
 	if gen == nil {
 		return
@@ -663,43 +662,18 @@ func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
 	}
 }
 
-func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
-	growthQuiesced := false
-	if allowWait {
-		m.mu.Lock()
-		stopped := m.stopped
-		ownerDB := m.db
-		m.mu.Unlock()
-		if !stopped {
-			// Quiesce background pre-growth on exclusively retired pagers before
-			// caching mappedBytes so pending growth cannot push a retained ghost
-			// past defaultIndexGhostMaxBytes after enqueue.
-			quiesceRetiredGenerationGrowth(ownerDB, gen)
-			growthQuiesced = true
-		}
-	}
-	m.retirementMu.Lock()
-	m.mu.Lock()
-	if m.stopped {
-		m.mu.Unlock()
-		m.retirementMu.Unlock()
-		return gen.closeWithCompletionV6()
-	}
+func (m *indexGhostManager) appendGhostLocked(gen *indexGen, mappedBytes uint64, growthQuiesced bool) error {
 	if len(m.ghosts) == cap(m.ghosts) {
 		capacity := cap(m.ghosts) * 2
 		if capacity < 4 {
 			capacity = 4
 		}
 		if capacity < cap(m.ghosts) || uint64(capacity) > ^uint64(0)/uint64(unsafe.Sizeof(ghostIndex{})) {
-			m.mu.Unlock()
-			m.retirementMu.Unlock()
-			return nil, 0, retainedalloc.ErrCapacity
+			return retainedalloc.ErrCapacity
 		}
 		charge := retainedalloc.AllocationCharge(uint64(capacity) * uint64(unsafe.Sizeof(ghostIndex{})))
 		if err := m.metadata.AddPending(charge); err != nil {
-			m.mu.Unlock()
-			m.retirementMu.Unlock()
-			return nil, 0, err
+			return err
 		}
 		old, oldCharge := m.ghosts, m.ghostCharge
 		next := make([]ghostIndex, len(old), capacity)
@@ -709,34 +683,133 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 		old = nil
 		m.metadata.RemovePending(oldCharge)
 	}
-	var mappedBytes uint64
-	if allowWait {
-		mappedBytes = ghostIndexMappedBytes(gen)
-	}
 	m.nextSeq++
-	now := time.Now()
 	m.ghosts = append(m.ghosts, ghostIndex{
 		gen:            gen,
-		retiredAt:      now,
+		retiredAt:      time.Now(),
 		mappedBytes:    mappedBytes,
 		seq:            m.nextSeq,
 		growthQuiesced: growthQuiesced,
 	})
-	needsScavenge := !growthQuiesced || m.needsScavengeLocked(now, defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	return nil
+}
+
+func (m *indexGhostManager) appendDeferredLocked(gen *indexGen) error {
+	if len(m.deferred) == cap(m.deferred) {
+		capacity := cap(m.deferred) * 2
+		if capacity < 4 {
+			capacity = 4
+		}
+		if capacity < cap(m.deferred) || uint64(capacity) > ^uint64(0)/uint64(unsafe.Sizeof((*indexGen)(nil))) {
+			return retainedalloc.ErrCapacity
+		}
+		charge := retainedalloc.AllocationCharge(uint64(capacity) * uint64(unsafe.Sizeof((*indexGen)(nil))))
+		if err := m.metadata.AddPending(charge); err != nil {
+			return err
+		}
+		old, oldCharge := m.deferred, m.deferredCharge
+		next := make([]*indexGen, len(old), capacity)
+		copy(next, old)
+		m.deferred, m.deferredCharge = next, charge
+		clear(old[:cap(old)])
+		old = nil
+		m.metadata.RemovePending(oldCharge)
+	}
+	m.deferred = append(m.deferred, gen)
+	return nil
+}
+
+func (m *indexGhostManager) flushDeferredLocked() {
+	if len(m.deferred) == 0 {
+		return
+	}
+	i := 0
+	for ; i < len(m.deferred); i++ {
+		if err := m.appendGhostLocked(m.deferred[i], 0, false); err != nil {
+			break
+		}
+		m.deferred[i] = nil
+	}
+	if i == len(m.deferred) {
+		old, oldCharge := m.deferred, m.deferredCharge
+		clear(old[:cap(old)])
+		m.deferred, m.deferredCharge = nil, 0
+		m.metadata.RemovePending(oldCharge)
+		return
+	}
+	if i > 0 {
+		remaining := copy(m.deferred, m.deferred[i:])
+		clear(m.deferred[remaining:])
+		m.deferred = m.deferred[:remaining]
+	}
+}
+
+func (m *indexGhostManager) signalScavengeLocked() {
+	if ch := m.scavengeCh; ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
+	// Never acquire retirementMu or touch pager/acquisition locks on addAsync:
+	// Snapshot.Close may run inside WithStableResourceFile (holding pager
+	// RLock) or an AcquireSnapshotWithAllocationAdmission callback while a
+	// background scavenger holds retirementMu waiting on that same lock.
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return gen.closeWithCompletionV6()
+	}
+	var err error
+	if m.disposing {
+		err = m.appendDeferredLocked(gen)
+	} else {
+		err = m.appendGhostLocked(gen, 0, false)
+	}
+	if err == nil {
+		m.signalScavengeLocked()
+	}
 	m.mu.Unlock()
-	// Release retirementMu before any acquisition drain so a callback inside an
-	// active AcquireSnapshotWithAllocationAdmission phase can always enqueue
-	// via addAsync even while another goroutine is blocked waiting to drain.
+	return nil, 0, err
+}
+
+func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
+	if !allowWait {
+		return m.addAsync(gen)
+	}
+	m.mu.Lock()
+	stopped := m.stopped
+	ownerDB := m.db
+	m.mu.Unlock()
+	if !stopped {
+		// Quiesce background pre-growth on exclusively retired pagers before
+		// caching mappedBytes so pending growth cannot push a retained ghost
+		// past defaultIndexGhostMaxBytes after enqueue.
+		quiesceRetiredGenerationGrowth(ownerDB, gen)
+	}
+	m.retirementMu.Lock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return gen.closeWithCompletionV6()
+	}
+	m.flushDeferredLocked()
+	if err := m.appendGhostLocked(gen, ghostIndexMappedBytes(gen), !stopped); err != nil {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return nil, 0, err
+	}
+	needsScavenge := m.needsScavengeLocked(time.Now(), defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	m.mu.Unlock()
+	// Release retirementMu before any acquisition drain so synchronous drains
+	// never block callbacks holding active acquisition phases.
 	m.retirementMu.Unlock()
 	if needsScavenge {
-		if allowWait {
-			m.scavengeWithCaps(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
-		} else {
-			// Never quiesce pre-growth or dispose pagers synchronously on addAsync:
-			// Snapshot.Close may run inside WithStableResourceFile (holding pager
-			// RLock) or an AcquireSnapshotWithAllocationAdmission callback.
-			m.signalScavenge()
-		}
+		m.scavengeWithCaps(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 	}
 	return nil, 0, nil
 }
@@ -817,13 +890,22 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	// are covered by the drain above.
 	m.retirementMu.Lock()
 	m.mu.Lock()
-	if m.stopped || len(m.ghosts) == 0 {
+	if m.stopped {
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
 		return
 	}
+	m.flushDeferredLocked()
+	if len(m.ghosts) == 0 {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	// Mark disposing while holding retirementMu so addAsync routes new entries
+	// into m.deferred using only m.mu, never blocking on pager close/quiesce.
+	m.disposing = true
 	// Quiesce any entries enqueued via addAsync before reading their final
-	// mappedBytes. Holding retirementMu prevents concurrent removal/close.
+	// mappedBytes. Holding retirementMu with disposing=true prevents mutation.
 	var hasUnquiesced bool
 	for i := range m.ghosts {
 		if m.ghosts[i].seq <= drainCutoffSeq && !m.ghosts[i].growthQuiesced && ghostUnpinned(m.ghosts[i].gen) {
@@ -923,7 +1005,6 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 		}
 	}
 	m.ghosts = original[:boundary]
-	stillNeedsScavenge := m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	m.mu.Unlock()
 	for i := boundary; i < len(original); i++ {
 		metadata, charge := m.closeOriginalGeneration(original[i].gen)
@@ -932,10 +1013,15 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 			metadata.RemovePending(charge)
 		}
 	}
-	m.retirementMu.Unlock()
+	m.mu.Lock()
+	m.disposing = false
+	m.flushDeferredLocked()
+	stillNeedsScavenge := len(m.deferred) > 0 || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	if stillNeedsScavenge {
-		m.signalScavenge()
+		m.signalScavengeLocked()
 	}
+	m.mu.Unlock()
+	m.retirementMu.Unlock()
 }
 
 func (m *indexGhostManager) stopWithCompletionV6() (*retainedalloc.Owner, uint64) {
@@ -954,8 +1040,11 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.retirementMu.Lock()
 	m.mu.Lock()
 	m.stopped = true
+	m.disposing = false
 	original := m.ghosts
 	m.ghosts = nil
+	deferred := m.deferred
+	m.deferred = nil
 	m.mu.Unlock()
 	for i := range original {
 		metadata, charge := m.closeOriginalGeneration(original[i].gen)
@@ -964,11 +1053,24 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 			metadata.RemovePending(charge)
 		}
 	}
-	clear(original[:cap(original)])
-	original = nil
+	for i := range deferred {
+		metadata, charge := m.closeOriginalGeneration(deferred[i])
+		deferred[i] = nil
+		if charge != 0 {
+			metadata.RemovePending(charge)
+		}
+	}
+	if original != nil {
+		clear(original[:cap(original)])
+		original = nil
+	}
+	if deferred != nil {
+		clear(deferred[:cap(deferred)])
+		deferred = nil
+	}
 	m.mu.Lock()
-	owner, charge := m.metadata, m.ghostCharge+m.metadataCharge
-	m.metadata, m.ghostCharge, m.metadataCharge = nil, 0, 0
+	owner, charge := m.metadata, m.ghostCharge+m.deferredCharge+m.metadataCharge
+	m.metadata, m.ghostCharge, m.deferredCharge, m.metadataCharge = nil, 0, 0, 0
 	m.scavengeCh, m.stopCh, m.doneCh = nil, nil, nil
 	m.db = nil
 	m.mu.Unlock()

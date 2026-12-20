@@ -6650,18 +6650,24 @@ func (s *Snapshot) GetEntryExact(key []byte) (node.LeafEntry, error) {
 
 // Getters
 func (db *DB) Pager() *pager.Pager {
+	db.idxMu.Lock()
 	idx := db.idx.Load()
-	if idx == nil {
-		return nil
+	var p *pager.Pager
+	if idx != nil {
+		p = idx.pager
 	}
-	return idx.pager
+	db.idxMu.Unlock()
+	return p
 }
 func (db *DB) Zipper() *zipper.Zipper {
+	db.idxMu.Lock()
 	idx := db.idx.Load()
-	if idx == nil {
-		return nil
+	var z *zipper.Zipper
+	if idx != nil {
+		z = idx.zipper
 	}
-	return idx.zipper
+	db.idxMu.Unlock()
+	return z
 }
 
 // SetPostValueLogGCHook registers an optional callback invoked after every

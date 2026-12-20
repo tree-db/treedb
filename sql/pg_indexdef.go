@@ -25,19 +25,23 @@ type resolvedPGIndexCol struct {
 }
 
 type resolvedPGIndexDef struct {
-	kind          pgIndexKind
-	schema        string
-	table         string
-	name          string
-	unique        bool
-	cols          []resolvedPGIndexCol
-	partialFilter *collections.IndexPartialFilter
-	btreeOptions  []string
-	textOptions   []string
-	vectorOptions []string
+	kind                pgIndexKind
+	schema              string
+	table               string
+	name                string
+	unique              bool
+	cols                []resolvedPGIndexCol
+	partialFilter       *collections.IndexPartialFilter
+	hasNonDefaultWeight bool
+	btreeOptions        []string
+	textOptions         []string
+	vectorOptions       []string
 }
 
 func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
+	if d.kind == pgIndexKindText && d.hasNonDefaultWeight {
+		return "", schemaErr("0A000", "pg_get_indexdef does not support text index with non-default field weights")
+	}
 	var b strings.Builder
 	b.WriteString("CREATE ")
 	switch d.kind {
@@ -333,16 +337,21 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 			}
 			for _, idx := range meta.TextIndexes {
 				idxCols := make([]resolvedPGIndexCol, 0, len(idx.Fields))
+				hasNonDefaultWeight := false
 				for _, f := range idx.Fields {
 					idxCols = append(idxCols, resolvedPGIndexCol{name: f.Field})
+					if f.Weight != 0 && f.Weight != 1 {
+						hasNonDefaultWeight = true
+					}
 				}
 				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
-					kind:        pgIndexKindText,
-					schema:      schema,
-					table:       relName,
-					name:        idx.Name,
-					cols:        idxCols,
-					textOptions: buildTextIndexOptions(idx),
+					kind:                pgIndexKindText,
+					schema:              schema,
+					table:               relName,
+					name:                idx.Name,
+					cols:                idxCols,
+					hasNonDefaultWeight: hasNonDefaultWeight,
+					textOptions:         buildTextIndexOptions(idx),
 				}
 			}
 			for _, idx := range meta.VectorIndexes {

@@ -467,3 +467,87 @@ func TestPGIndexDef_PartialExistsFailsClosed(t *testing.T) {
 		t.Fatalf("col 1 got %q, want %q", got, "payload")
 	}
 }
+
+func TestPGIndexDef_WeightedTextIndexFailsClosed(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	t.Cleanup(cleanup)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "articles",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("articles")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+		Name: "idx_articles_weighted",
+		Fields: []collections.TextIndexField{
+			{Field: "title", Weight: 2.5},
+			{Field: "body", Weight: 1.0},
+		},
+		Analyzer: collections.TextAnalyzerSimple,
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	t.Cleanup(func() { _ = db.Close() })
+
+	var oid int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_articles_weighted' AND relkind = 'i'`).Scan(&oid); err != nil {
+		t.Fatalf("lookup oid: %v", err)
+	}
+	var got string
+	err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+	if err == nil || !strings.Contains(err.Error(), "weights") {
+		t.Fatalf("expected unsupported weights error, got (%q, %v)", got, err)
+	}
+	if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+		t.Fatalf("col 1: %v", err)
+	}
+	if got != "title" {
+		t.Fatalf("col 1 got %q, want %q", got, "title")
+	}
+}
+
+func TestPGIndexDef_RoundTripCreateIndex(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE rt_items (id BIGINT PRIMARY KEY, category TEXT, price BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_rt_cat_price ON rt_items (category ASC, price DESC)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+
+	var oid int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_rt_cat_price' AND relkind = 'i'`).Scan(&oid); err != nil {
+		t.Fatalf("lookup oid: %v", err)
+	}
+	var ddl string
+	if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+		t.Fatalf("pg_get_indexdef: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_rt_cat_price`); err != nil {
+		t.Fatalf("DROP INDEX: %v", err)
+	}
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatalf("re-exec returned DDL %q: %v", ddl, err)
+	}
+	var oid2 int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_rt_cat_price' AND relkind = 'i'`).Scan(&oid2); err != nil {
+		t.Fatalf("lookup recreated oid: %v", err)
+	}
+	var ddl2 string
+	if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid2).Scan(&ddl2); err != nil {
+		t.Fatalf("pg_get_indexdef after round-trip: %v", err)
+	}
+	if ddl2 != ddl {
+		t.Fatalf("round-trip mismatch:\ngot:  %q\nwant: %q", ddl2, ddl)
+	}
+}

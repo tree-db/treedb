@@ -5645,6 +5645,17 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 	}
 	stmt.Table = tblName
 
+	if stmt.Kind == IndexKindBTree && p.isIdentWord("USING") {
+		p.advance()
+		method, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(method, "btree") {
+			return nil, fmt.Errorf("%w: unsupported index method %q", ErrUnsupportedSQL, method)
+		}
+	}
+
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}

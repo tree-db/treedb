@@ -1440,6 +1440,13 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				key = []byte{}
 			}
 			keyNonEmpty := len(key) != 0
+			if i > 0 && !keyNonEmpty {
+				// Pre-fix coalesceInternalChildren could leave an empty
+				// separator on a non-first internal child. Fall back to
+				// recursive apply so span-native does not stitch against a
+				// shifted child range and mergeInternal can repair it.
+				result.ExactLeafSpans = false
+			}
 			firstOpBeforeKey := false
 			if keyNonEmpty && opIdx < len(ops) && bytes.Compare(ops[opIdx].Key, key) < 0 {
 				firstOpBeforeKey = true

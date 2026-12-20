@@ -626,3 +626,90 @@ func TestDuplicateCreateTableCommitCancelCleansSequenceOnRecreate(t *testing.T) 
 		}
 	})
 }
+
+func TestDuplicateCreateTableDeferredFKCancelReleasesBarrierPromptly(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE def_fk_parent (id BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE parent: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE def_fk_child (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES def_fk_parent(id) DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+		t.Fatalf("CREATE child: %v", err)
+	}
+
+	ctx := context.Background()
+	c := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO def_fk_child (id, pid) VALUES (1, 999)`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("INSERT child: %v", err)
+	}
+
+	const tbl = "def_fk_cancel_tbl"
+	if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("CREATE staged table: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("INSERT staged table: %v", err)
+	}
+
+	unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+	if err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("acquireTableWriteLock: %v", err)
+	}
+	tblUnlocked := false
+	defer func() {
+		if !tblUnlocked {
+			unlockTbl()
+		}
+	}()
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	commitErr := make(chan error, 1)
+	go func() {
+		commitErr <- c.commitActiveTx(canceledCtx, c.activeTx)
+	}()
+
+	select {
+	case err := <-commitErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("commitActiveTx err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("canceled commitActiveTx blocked during deferred FK cleanup")
+	}
+
+	// Shared DDL barrier must already be released while destination lock is still held.
+	barrierCtx, barrierCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer barrierCancel()
+	unlockBarrier, err := acquireTableWriteLock(barrierCtx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		t.Fatalf("shared DDL barrier was still held after canceled deferred FK COMMIT: %v", err)
+	}
+	unlockBarrier()
+
+	unlockTbl()
+	tblUnlocked = true
+
+	if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("recreate %s: %v", tbl, err)
+	}
+	var gotID int64
+	if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+		t.Fatalf("insert recreated %s: %v", tbl, err)
+	}
+	if gotID != 1 {
+		t.Fatalf("first generated id after canceled deferred FK COMMIT = %d, want 1", gotID)
+	}
+}

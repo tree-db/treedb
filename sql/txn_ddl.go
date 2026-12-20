@@ -1305,12 +1305,12 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 		ctx = context.Background()
 	}
 	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
-		if c.connector != nil {
-			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
-		}
 		unlockRead := c.detachTxDDLUnlock()
 		c.clearActiveTx(tx)
-		defer releaseTxDDLUnlock(unlockRead)
+		releaseTxDDLUnlock(unlockRead)
+		if c.connector != nil {
+			cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
+		}
 		_ = tx.Abort()
 		return err
 	}

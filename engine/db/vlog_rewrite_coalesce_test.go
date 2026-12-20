@@ -785,7 +785,7 @@ func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t
 		}
 	})
 
-	t.Run("ExplicitStaleBytesFloorSkipsCoalescing", func(t *testing.T) {
+	t.Run("ExplicitStalePolicyOverridesSkipCoalescing", func(t *testing.T) {
 		dir := t.TempDir()
 		d, err := Open(Options{Dir: dir})
 		if err != nil {
@@ -808,18 +808,47 @@ func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t
 			f2: 100 << 10,
 			f3: 100 << 10,
 		}
-		planOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{
-			Mode:                                CompactStorageQuick,
-			ValueLogRewriteMinSegmentStaleBytes: 1 << 20,
-		}), nil)
-		planOpts.compressionTier = compresspolicy.TierColdCompact
-
-		plan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, planOpts, set, liveByID)
-		if err != nil {
-			t.Fatalf("compactStorageRewritePlanFromAuditWithActive(explicit stale floor): %v", err)
+		cases := []struct {
+			name string
+			opts CompactStorageOptions
+		}{
+			{
+				name: "Explicit1MiBStaleBytes",
+				opts: CompactStorageOptions{
+					Mode:                                CompactStorageQuick,
+					ValueLogRewriteMinSegmentStaleBytes: 1 << 20,
+				},
+			},
+			{
+				name: "Explicit1ByteStaleBytes",
+				opts: CompactStorageOptions{
+					Mode:                                CompactStorageQuick,
+					ValueLogRewriteMinSegmentStaleBytes: 1,
+				},
+			},
+			{
+				name: "ExplicitStaleRatioOnly",
+				opts: CompactStorageOptions{
+					Mode:                                CompactStorageQuick,
+					ValueLogRewriteMinSegmentStaleRatio: 0.50,
+				},
+			},
 		}
-		if plan.SegmentsSelected != 0 {
-			t.Fatalf("expected explicit 1 MiB stale-byte floor to skip fully-live lane-253 coalescing, got=%v", plan.SourceFileIDs)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				planOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(tc.opts), nil)
+				planOpts.compressionTier = compresspolicy.TierColdCompact
+				if !planOpts.skipCoalesce {
+					t.Fatalf("expected skipCoalesce=true for explicit override %+v", tc.opts)
+				}
+				plan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, planOpts, set, liveByID)
+				if err != nil {
+					t.Fatalf("compactStorageRewritePlanFromAuditWithActive(%s): %v", tc.name, err)
+				}
+				if plan.SegmentsSelected != 0 {
+					t.Fatalf("expected explicit stale override (%s) to skip fully-live lane-253 coalescing, got=%v", tc.name, plan.SourceFileIDs)
+				}
+			})
 		}
 	})
 }

@@ -26268,6 +26268,11 @@ planned:
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					return nil
 				}
+				if rewriteMaxSegments < 2 && len(plannedLedgerForExec) >= 2 && isVlogGenerationCoalesceOnlyLedger(plannedLedgerForExec) {
+					if minPairBytes, ok := vlogGenerationCoalescePairMinBudget(plannedLedgerForExec); ok && (!db.vlogGenerationRewriteBudgetEnabled() || budgetTokens >= minPairBytes) {
+						rewriteMaxSegments = 2
+					}
+				}
 				if len(rewritePlan.SelectedSegments) > 0 {
 					if reason == vlogGenerationReasonStaleRatio && len(plannedLedgerForExec) == 0 {
 						db.debugVlogMaintf(

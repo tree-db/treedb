@@ -1202,6 +1202,30 @@ func isVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSe
 	return sawAny
 }
 
+// vlogGenerationCoalescePairMinBudget returns the live-byte budget required to
+// execute the two smallest CoalesceOnly peers in ledger together.
+func vlogGenerationCoalescePairMinBudget(ledger []backenddb.ValueLogRewritePlanSegment) (int64, bool) {
+	if len(ledger) < 2 {
+		return 0, false
+	}
+	lives := make([]int64, 0, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID == 0 || !seg.CoalesceOnly {
+			continue
+		}
+		live := seg.BytesLive
+		if live < 0 {
+			live = 0
+		}
+		lives = append(lives, live)
+	}
+	if len(lives) < 2 {
+		return 0, false
+	}
+	sort.Slice(lives, func(i, j int) bool { return lives[i] < lives[j] })
+	return lives[0] + lives[1], true
+}
+
 // vlogGenerationConfirmedSegmentsRunnable reports whether a confirmed subset
 // can execute without leaving a lone CoalesceOnly segment: either any
 // non-CoalesceOnly segment is confirmed, or at least two CoalesceOnly peers

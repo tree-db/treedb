@@ -349,6 +349,9 @@ type ValueLogRewriteOnlineOptions struct {
 	// coalesceTargetSegmentBytes carries the effective target segment size
 	// (including cold-tier caps) into small rewrite-lane coalescing.
 	coalesceTargetSegmentBytes int64
+	// skipCoalesce disables zero-stale small rewrite-lane coalescing when a
+	// caller configured an explicit non-exhaustive stale admission policy.
+	skipCoalesce bool
 }
 
 type precomputedValueLogRewriteAudit struct {
@@ -3596,10 +3599,6 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
 	explicitSources := len(opts.SourceFileIDs) > 0
 	explicitChunks := len(opts.SourceChunks) > 0
-	// Respect explicit conjunctive stale-byte floors (e.g. CompactStorageQuick
-	// with ValueLogRewriteMinSegmentStaleBytes > 1 and no CapRatio) instead of
-	// bypassing them with zero-stale coalescing.
-	explicitStaleBytesFloor := minStaleBytes > 1 && minStaleBytesCapRatio <= 0
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
 	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
@@ -3745,7 +3744,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 			}
 		}
-		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && !explicitStaleBytesFloor && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
+		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && !opts.skipCoalesce && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
 			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
 				coalescePool = append(coalescePool, rewriteCoalesceCandidate{
 					fileID:    id,

@@ -1192,7 +1192,7 @@ func (db *DB) reclaimFailedReplayFrameSegments(guard replayFrameSegmentGuard, in
 	}
 	var errs []error
 	for _, seg := range created {
-		if seg.fileID == 0 || seg.path == "" || seg.identity == (rootpublication.StableIdentity{}) {
+		if seg.fileID == 0 || seg.path == "" || !seg.exclusivelyCreated || seg.identity == (rootpublication.StableIdentity{}) {
 			continue
 		}
 		file, err := os.Open(seg.path)
@@ -1262,7 +1262,7 @@ func (a *replayInlineAppender) recordFrameCreatedSegmentsLocked() {
 		return
 	}
 	for _, seg := range a.writer.createdSegments {
-		if seg.fileID == 0 || seg.path == "" {
+		if seg.fileID == 0 || seg.path == "" || !seg.exclusivelyCreated {
 			continue
 		}
 		duplicate := false

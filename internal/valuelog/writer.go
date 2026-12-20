@@ -120,6 +120,7 @@ type Writer struct {
 	creationUnsupported     bool
 	creationUncertified     bool
 	exactAppendCreation     bool
+	exclusivelyCreated      bool
 	pendingStableSuccessor  *pendingValueLogSuccessor
 	stableResourcePins      *rootpublication.IdentityPinRegistry
 	stableResourceIdentity  rootpublication.StableIdentity
@@ -1001,6 +1002,7 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 			return nil, err
 		}
 		f, err = createExactAppendSegment(w.stableParent, path)
+		created = err == nil
 	} else if preopened != nil {
 		f = preopened
 		created = false
@@ -1008,6 +1010,7 @@ func newFileWriterWithPreopenedAndDirSync(path string, preopened *os.File, fileI
 		f, created, err = openLogFile(path)
 	}
 	w.f = f
+	w.exclusivelyCreated = created && err == nil
 	if err != nil {
 		return nil, err
 	}
@@ -1363,6 +1366,13 @@ func (w *Writer) Flush() error {
 
 // RotateTo flushes and closes the current file, then opens (or creates) the
 // provided path and reuses the writer's buffers for future appends.
+// ExclusivelyCreated reports whether the writer's active segment file was
+// created exclusively by this writer (O_CREATE|O_EXCL) rather than opening a
+// pre-existing path for append.
+func (w *Writer) ExclusivelyCreated() bool {
+	return w != nil && w.exclusivelyCreated
+}
+
 func (w *Writer) RotateTo(path string, fileID uint32) error {
 	return w.RotateToWithSync(path, fileID, true)
 }
@@ -1436,6 +1446,7 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 		pending.parent, err = stableio.DuplicateFile(w.stableParent, dir)
 		if err == nil {
 			f, err = createExactAppendSegment(pending.parent, path)
+			created = err == nil
 		}
 	} else {
 		f, created, err = openLogFile(path)
@@ -1480,6 +1491,7 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 	// before replacing the writer's discovery aliases.
 	w.failedPredecessor = writerPredecessor{file: w.f, parent: w.stableParent, proof: w.creationProof, custody: w.creationProofCustody, identity: w.stableResourceIdentity, observed: w.stableResourceObserved, fileCharge: w.fileMetadataCharge, parentCharge: w.parentMetadataCharge}
 	w.f, w.stableParent, w.creationProof = f, pending.parent, pending.creationProof
+	w.exclusivelyCreated = created
 	w.parentCloseAttempted = false
 	w.creationProofCustody = nil
 	w.creationUnsupported, w.creationUncertified = unsupported, uncertified

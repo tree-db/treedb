@@ -436,3 +436,78 @@ func TestCommandWALFailedReplaySkipsPinnedSegment(t *testing.T) {
 		t.Fatalf("pinned segment %q was deleted; remaining=%v", seg, sortedMapKeys(leafFiles))
 	}
 }
+
+func TestCommandWALFailedReplayPreservesPreexistingOccupiedOutputPath(t *testing.T) {
+	dir := t.TempDir()
+	enableCommandWALFormat(t, dir)
+	openOpts := Options{
+		Dir:                        dir,
+		CommandWAL:                 true,
+		Durability:                 DurabilityDurable,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	}
+	db, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open bootstrap: %v", err)
+	}
+	baseLSN := db.State().AppliedCommandLSN
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close bootstrap: %v", err)
+	}
+
+	preexistingValuePath := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+	preexistingLeafPath := filepath.Join(LeafLogDirPath(dir), "value-l255-000001.log")
+	valuePrefix := []byte("preexisting-value-segment-bytes-")
+	leafPrefix := []byte("preexisting-leaf-segment-bytes-")
+	sentinel := errors.New("failed after opening preexisting occupied paths")
+
+	installTestReplayReclaimHandler(t, commitlog.CommandKindCollectionRebuildVectorIndex, func(d *DB, env commitlog.CommandEnvelope) error {
+		// Occupy both output paths after recovery enumerated segments but before
+		// the replay writer creates/opens them, triggering EEXIST append fallback.
+		if err := os.MkdirAll(filepath.Dir(preexistingValuePath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(preexistingValuePath, valuePrefix, 0o600); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(preexistingLeafPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(preexistingLeafPath, leafPrefix, 0o600); err != nil {
+			return err
+		}
+		if _, err := d.AppendValueLogValues([][]byte{[]byte(strings.Repeat("V", 256))}); err != nil {
+			return err
+		}
+		if _, err := d.leafPageLog.AppendLeafPage(bytes.Repeat([]byte("L"), page.PageSize)); err != nil {
+			return err
+		}
+		return sentinel
+	})
+
+	appendCollectionRebuildCommandWALReplayFrame(t, dir, 100, baseLSN+1, commitlog.CommandKindCollectionRebuildVectorIndex)
+
+	reopened, err := Open(openOpts)
+	if reopened != nil {
+		_ = reopened.Close()
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Open error=%v, want %v", err, sentinel)
+	}
+
+	gotValue, err := os.ReadFile(preexistingValuePath)
+	if err != nil {
+		t.Fatalf("preexisting value segment was deleted or unreadable: %v", err)
+	}
+	if !bytes.HasPrefix(gotValue, valuePrefix) {
+		t.Fatalf("preexisting value segment prefix changed: got=%q want prefix=%q", gotValue[:min(len(gotValue), len(valuePrefix))], valuePrefix)
+	}
+	gotLeaf, err := os.ReadFile(preexistingLeafPath)
+	if err != nil {
+		t.Fatalf("preexisting leaf segment was deleted or unreadable: %v", err)
+	}
+	if !bytes.HasPrefix(gotLeaf, leafPrefix) {
+		t.Fatalf("preexisting leaf segment prefix changed: got=%q want prefix=%q", gotLeaf[:min(len(gotLeaf), len(leafPrefix))], leafPrefix)
+	}
+}

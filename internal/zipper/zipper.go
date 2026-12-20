@@ -2061,15 +2061,21 @@ const (
 	leafPageCacheAdoptOwned
 )
 
+var (
+	errMalformedEmptyInternalKeyLocal = errors.New("zipper: malformed empty non-first internal key (local rebuild)")
+	errMalformedEmptyInternalKeyRetry = errors.New("zipper: malformed empty non-first internal key (retry apply)")
+)
+
 type applyRunConfig struct {
-	materializedBase     bool
-	maxParallelWorkers   int
-	workerPool           *ApplyWorkerPool
-	leafPagePersister    leafPagePersistSink
-	rawLeaves            *rawLeafEvidence
-	oldPointerRefs       *PointerRefCounts
-	oldEntriesRemoved    *uint64
-	unchangedPrimaryBase *unchangedPrimaryBaseEvidence
+	materializedBase            bool
+	maxParallelWorkers          int
+	workerPool                  *ApplyWorkerPool
+	leafPagePersister           leafPagePersistSink
+	rawLeaves                   *rawLeafEvidence
+	oldPointerRefs              *PointerRefCounts
+	oldEntriesRemoved           *uint64
+	unchangedPrimaryBase        *unchangedPrimaryBaseEvidence
+	eagerMalformedInternalCheck bool
 }
 
 // Apply applies the batch to the tree rooted at rootID.
@@ -2129,8 +2135,22 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 		defer z.endLeafRefCache()
 	}
 
-	var retired []uint64
-	newRootRef, splits, err := z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, cfg)
+	var (
+		newRootRef page.ChildRef
+		splits     []Split
+		retired    []uint64
+	)
+	if cfg.rawLeaves != nil || cfg.oldPointerRefs != nil || cfg.oldEntriesRemoved != nil {
+		newRootRef, splits, retired, metrics, err = z.runWriteRecursiveTracked(rootID, ops, ranges, maintenance, budget, metrics, scratch, cfg)
+	} else {
+		newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, cfg)
+		if errors.Is(err, errMalformedEmptyInternalKeyRetry) && !cfg.eagerMalformedInternalCheck {
+			retired = nil
+			metrics = adaptive.Metrics{ZipperApplyOps: len(ops) + len(ranges)}
+			cfg.eagerMalformedInternalCheck = true
+			newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, cfg)
+		}
+	}
 	if err != nil {
 		return 0, nil, metrics, err
 	}
@@ -2265,6 +2285,57 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 		return 0, nil, metrics, err
 	}
 	return finalRootID, retired, metrics, nil
+}
+
+func (z *Zipper) runWriteRecursiveTracked(rootID uint64, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics adaptive.Metrics, scratch *mergeScratch, cfg applyRunConfig) (page.ChildRef, []Split, []uint64, adaptive.Metrics, error) {
+	var (
+		localRaw        rawLeafEvidence
+		localOldPtrs    PointerRefCounts
+		localOldEntries uint64
+	)
+	attemptCfg := cfg
+	if cfg.rawLeaves != nil {
+		localRaw.pager = cfg.rawLeaves.pager
+		attemptCfg.rawLeaves = &localRaw
+	}
+	if cfg.oldPointerRefs != nil {
+		attemptCfg.oldPointerRefs = &localOldPtrs
+	}
+	if cfg.oldEntriesRemoved != nil {
+		attemptCfg.oldEntriesRemoved = &localOldEntries
+	}
+	var retired []uint64
+	newRootRef, splits, err := z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, attemptCfg)
+	if errors.Is(err, errMalformedEmptyInternalKeyRetry) && !attemptCfg.eagerMalformedInternalCheck {
+		retired = nil
+		metrics = adaptive.Metrics{ZipperApplyOps: len(ops) + len(ranges)}
+		if cfg.rawLeaves != nil {
+			localRaw = rawLeafEvidence{pager: cfg.rawLeaves.pager}
+		}
+		if cfg.oldPointerRefs != nil {
+			localOldPtrs = PointerRefCounts{}
+		}
+		if cfg.oldEntriesRemoved != nil {
+			localOldEntries = 0
+		}
+		attemptCfg.eagerMalformedInternalCheck = true
+		newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, attemptCfg)
+	}
+	if err != nil {
+		return page.ChildRef{}, nil, nil, metrics, err
+	}
+	if cfg.rawLeaves != nil {
+		if mergeErr := cfg.rawLeaves.merge(&localRaw); mergeErr != nil {
+			return page.ChildRef{}, nil, nil, metrics, mergeErr
+		}
+	}
+	if cfg.oldPointerRefs != nil {
+		cfg.oldPointerRefs.merge(&localOldPtrs)
+	}
+	if cfg.oldEntriesRemoved != nil {
+		*cfg.oldEntriesRemoved += localOldEntries
+	}
+	return newRootRef, splits, retired, metrics, nil
 }
 
 func (z *Zipper) loadNode(id uint64, scratchCtx *mergeScratch) (node.Node, bool, []byte, bool, zipperNodeLoadSource, error) {
@@ -2837,10 +2908,18 @@ func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []b
 		builder.SetPageID(newPageID)
 		builder.SetInternalFenceBoundsBorrowed(low, high)
 		nr, splits, err := z.mergeInternal(&oldNode, builder, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, cfg)
+		var n *node.Node
+		if errors.Is(err, errMalformedEmptyInternalKeyLocal) && !cfg.eagerMalformedInternalCheck {
+			nr, splits, n, err = z.mergeInternalLocalRebuild(&oldNode, newData, newPageID, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, cfg)
+		} else if err == nil {
+			n = builder.Finish()
+		}
 		if err != nil {
+			if errors.Is(err, errMalformedEmptyInternalKeyRetry) {
+				return page.ChildRef{}, nil, err
+			}
 			return page.ChildRef{}, nil, fmt.Errorf("zipper: merge internal ref=%+v new_page=%d count=%d ops=%d low_len=%d high_len=%d: %w", ref, newPageID, oldNode.Count(), len(ops), len(low), len(high), err)
 		}
-		n := builder.Finish()
 		metrics.IndexWriteBytes += page.PageSize
 		recordZipperInternalPageWrite(metrics)
 
@@ -3446,147 +3525,15 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 	// Repair any legacy empty non-first internal separator keys (produced by
 	// pre-fix coalesceInternalChildren) before partitioning ops or delete
 	// ranges so writes can never be routed into the wrong child or dropped.
-	if count > 1 {
+	// On the normal healthy path, empty non-first keys are detected inline
+	// during the existing entry scan without an eager O(N) pre-pass.
+	if cfg.eagerMalformedInternalCheck && count > 1 {
 		normalizedEntries, droppedEmpty, normErr := z.normalizeMalformedInternalChildren(oldNode, low, high, metrics, scratch)
 		if normErr != nil {
 			return page.ChildRef{}, nil, normErr
 		}
 		if normalizedEntries != nil {
-			for _, ref := range droppedEmpty {
-				if cfg.rawLeaves != nil {
-					if remErr := cfg.rawLeaves.remove(ref); remErr != nil {
-						return page.ChildRef{}, nil, remErr
-					}
-				}
-				if ref.Kind == page.ChildRefPage && retired != nil {
-					*retired = append(*retired, ref.Page)
-				}
-			}
-			if !maintenance {
-				firstEntry := true
-				for i := range normalizedEntries {
-					e := normalizedEntries[i]
-					var endKey []byte
-					if i+1 < len(normalizedEntries) {
-						endKey = normalizedEntries[i+1].key
-					}
-					childHigh := high
-					if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
-						childHigh = endKey
-					}
-					startOpIdx := opIdx
-					for opIdx < len(ops) {
-						if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
-							opIdx++
-							continue
-						}
-						break
-					}
-					childOps := ops[startOpIdx:opIdx]
-					childLowKey := childLowKeyForOps(e.key, childOps)
-					childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
-					recurseLow := tightestLowerBound(low, childLowKey)
-					if len(childOps) == 0 && len(childRanges) == 0 {
-						if e.repaired {
-							if err := appendInternal(e.key, e.child, firstEntry); err != nil {
-								return page.ChildRef{}, nil, err
-							}
-						} else {
-							if err := appendExistingInternal(e.sourceIndex, e.key, e.child, firstEntry); err != nil {
-								return page.ChildRef{}, nil, err
-							}
-						}
-						firstEntry = false
-						continue
-					}
-					newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
-					if writeErr != nil {
-						return page.ChildRef{}, nil, writeErr
-					}
-					if err := appendInternal(childLowKey, newChildRef, firstEntry); err != nil {
-						return page.ChildRef{}, nil, err
-					}
-					firstEntry = false
-					for _, s := range childSplits {
-						if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
-							return page.ChildRef{}, nil, err
-						}
-						firstEntry = false
-					}
-				}
-				if target != builder {
-					target.FinishNoNode()
-					metrics.IndexWriteBytes += page.PageSize
-					recordZipperInternalPageWrite(metrics)
-				}
-				return page.PageChildRef(builder.PageID()), splits, nil
-			}
-			// Maintenance mode: apply against normalized boundaries, then run
-			// normal leaf/internal coalescing.
-			entries := getInternalEntrySlice(len(normalizedEntries))
-			defer func() { putInternalEntrySlice(entries) }()
-			for i := range normalizedEntries {
-				e := normalizedEntries[i]
-				var endKey []byte
-				if i+1 < len(normalizedEntries) {
-					endKey = normalizedEntries[i+1].key
-				}
-				childHigh := high
-				if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
-					childHigh = endKey
-				}
-				startOpIdx := opIdx
-				for opIdx < len(ops) {
-					if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
-						opIdx++
-						continue
-					}
-					break
-				}
-				childOps := ops[startOpIdx:opIdx]
-				childLowKey := childLowKeyForOps(e.key, childOps)
-				childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
-				recurseLow := tightestLowerBound(low, childLowKey)
-				if len(childOps) == 0 && len(childRanges) == 0 {
-					entries = append(entries, internalEntry{key: e.key, child: e.child})
-					continue
-				}
-				newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
-				if writeErr != nil {
-					return page.ChildRef{}, nil, writeErr
-				}
-				entries = append(entries, internalEntry{key: childLowKey, child: newChildRef})
-				for _, s := range childSplits {
-					entries = append(entries, internalEntry{key: s.Key, child: s.Ref})
-				}
-			}
-			coalesced := entries
-			var extraRetired []uint64
-			coalesced, extraRetired, err = z.coalesceLeafChildren(entries, budget, metrics, scratch, cfg.rawLeaves)
-			if err != nil {
-				return page.ChildRef{}, nil, err
-			}
-			if retired != nil && len(extraRetired) > 0 {
-				*retired = append(*retired, extraRetired...)
-			}
-			coalesced, extraRetired, err = z.coalesceInternalChildren(coalesced, budget, metrics)
-			if err != nil {
-				return page.ChildRef{}, nil, err
-			}
-			if retired != nil && len(extraRetired) > 0 {
-				*retired = append(*retired, extraRetired...)
-			}
-			for i := range coalesced {
-				if err := appendInternal(coalesced[i].key, coalesced[i].child, i == 0); err != nil {
-					return page.ChildRef{}, nil, err
-				}
-			}
-			if target != builder {
-				target.FinishNoNode()
-				metrics.IndexWriteBytes += page.PageSize
-				recordZipperInternalPageWrite(metrics)
-			}
-			return page.PageChildRef(builder.PageID()), splits, nil
+			return z.applyNormalizedInternal(oldNode, builder, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, cfg, normalizedEntries, droppedEmpty)
 		}
 	}
 
@@ -3647,6 +3594,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				curKey = []byte{}
 			}
 		}
+		anyChildMutated := false
 		for i := uint16(0); i < count; i++ {
 			lowKey := cloneKey(curKey)
 
@@ -3662,6 +3610,15 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				}
 				if nextKey == nil {
 					nextKey = []byte{}
+				}
+				if len(nextKey) == 0 && !cfg.eagerMalformedInternalCheck {
+					if !anyChildMutated && target == builder && len(splits) == 0 {
+						return page.ChildRef{}, nil, errMalformedEmptyInternalKeyLocal
+					}
+					if leafBatcher != nil {
+						leafBatcher.resetStaged()
+					}
+					return page.ChildRef{}, nil, errMalformedEmptyInternalKeyRetry
 				}
 				endKey = nextKey
 			}
@@ -3697,6 +3654,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					firstEntry = false
 				}
 			} else if canBatchOuterLeaves && curChild.Kind == page.ChildRefLeafLog {
+				anyChildMutated = true
 				if leafBatcher == nil {
 					leafBatcher = acquireSerialLeafBatcher()
 				}
@@ -3723,6 +3681,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					})
 				}
 			} else {
+				anyChildMutated = true
 				if err := flushStaged(); err != nil {
 					return page.ChildRef{}, nil, err
 				}
@@ -3769,6 +3728,13 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		}
 		if key == nil {
 			key = []byte{}
+		}
+		if i > 0 && len(key) == 0 && !cfg.eagerMalformedInternalCheck {
+			normalizedEntries, droppedEmpty, normErr := z.normalizeKnownMalformedInternalChildren(oldNode, low, high, metrics, scratch)
+			if normErr != nil {
+				return page.ChildRef{}, nil, normErr
+			}
+			return z.applyNormalizedInternal(oldNode, builder, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, cfg, normalizedEntries, droppedEmpty)
 		}
 		keyCopy := cloneKey(key)
 		children = append(children, childWork{
@@ -5306,6 +5272,221 @@ func (z *Zipper) internalLeafKeyBounds(ref page.ChildRef, metrics *adaptive.Metr
 	}
 }
 
+func (z *Zipper) mergeInternalLocalRebuild(oldNode *node.Node, newData []byte, newPageID uint64, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, retired *[]uint64, low, high []byte, scratch *mergeScratch, cfg applyRunConfig) (page.ChildRef, []Split, *node.Node, error) {
+	builder := z.newPooledBuilderForType(newData, page.PageTypeInternal, ops)
+	defer releasePooledBuilder(builder)
+	builder.SetPageID(newPageID)
+	builder.SetInternalFenceBoundsBorrowed(low, high)
+	localCfg := cfg
+	localCfg.eagerMalformedInternalCheck = true
+	nr, splits, err := z.mergeInternal(oldNode, builder, ops, ranges, maintenance, budget, metrics, retired, low, high, scratch, localCfg)
+	if err != nil {
+		return page.ChildRef{}, nil, nil, err
+	}
+	return nr, splits, builder.Finish(), nil
+}
+
+func (z *Zipper) applyNormalizedInternal(oldNode *node.Node, builder *node.Builder, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, retired *[]uint64, low, high []byte, scratch *mergeScratch, cfg applyRunConfig, normalizedEntries []normalizedInternalEntry, droppedEmpty []page.ChildRef) (page.ChildRef, []Split, error) {
+	childLowKeyForOps := func(lowKey []byte, childOps []batch.Entry) []byte {
+		if len(lowKey) == 0 || len(childOps) == 0 {
+			return lowKey
+		}
+		if bytes.Compare(childOps[0].Key, lowKey) < 0 {
+			return childOps[0].Key
+		}
+		return lowKey
+	}
+	target := builder
+	defer func() {
+		if target != nil && target != builder {
+			releasePooledBuilder(target)
+		}
+	}()
+	var splits []Split
+	appendInternalMaybeCopied := func(sourceIndex uint16, key []byte, childRef page.ChildRef, first bool, copySourceLeafLog bool) error {
+		pageCount := z.pager.PageCount()
+		if childRef.Kind == page.ChildRefPage && childRef.Page >= pageCount {
+			return fmt.Errorf("zipper: detected OOB child ID %d (page_count=%d)", childRef.Page, pageCount)
+		}
+		if first && key == nil {
+			key = []byte{}
+		}
+		entrySize := 2 + 8 + len(key)
+		if childRef.Kind == page.ChildRefLeafLog {
+			entrySize = 2 + page.LogRecordRefSize + len(key)
+		} else if z.indexInternalBaseDelta {
+			entrySize = 2 + 4 + len(key)
+		}
+		var err error
+		if z.internalSoftFull(target, entrySize) {
+			err = node.ErrNodeFull
+		} else if copySourceLeafLog && childRef.Kind == page.ChildRefLeafLog && oldNode.InternalLeafLogRefsEnabled() && !oldNode.InternalPrefixCompressedEnabled() && !z.indexInternalPrefixCompression {
+			err = target.AddInternalLeafLogChildFromNode(oldNode, sourceIndex)
+			if err == nil {
+				recordZipperInternalChildRef(metrics, childRef)
+				recordZipperInternalLeafLogRefCopy(metrics)
+			}
+		} else {
+			err = target.AddInternalChildRef(key, childRef)
+			if err == nil {
+				recordZipperInternalChildRef(metrics, childRef)
+			}
+		}
+		if err == node.ErrNodeFull {
+			target, err = z.createNewSplitInternal(target, builder, &splits, key, childRef, metrics, scratch)
+			if err != nil {
+				return err
+			}
+			return nil
+		}
+		return err
+	}
+	appendInternal := func(key []byte, childRef page.ChildRef, first bool) error {
+		return appendInternalMaybeCopied(0, key, childRef, first, false)
+	}
+	appendExistingInternal := func(sourceIndex uint16, key []byte, childRef page.ChildRef, first bool) error {
+		return appendInternalMaybeCopied(sourceIndex, key, childRef, first, true)
+	}
+
+	for _, ref := range droppedEmpty {
+		if cfg.rawLeaves != nil {
+			if remErr := cfg.rawLeaves.remove(ref); remErr != nil {
+				return page.ChildRef{}, nil, remErr
+			}
+		}
+		if ref.Kind == page.ChildRefPage && retired != nil {
+			*retired = append(*retired, ref.Page)
+		}
+	}
+	opIdx := 0
+	if !maintenance {
+		firstEntry := true
+		for i := range normalizedEntries {
+			e := normalizedEntries[i]
+			var endKey []byte
+			if i+1 < len(normalizedEntries) {
+				endKey = normalizedEntries[i+1].key
+			}
+			childHigh := high
+			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
+				childHigh = endKey
+			}
+			startOpIdx := opIdx
+			for opIdx < len(ops) {
+				if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
+					opIdx++
+					continue
+				}
+				break
+			}
+			childOps := ops[startOpIdx:opIdx]
+			childLowKey := childLowKeyForOps(e.key, childOps)
+			childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
+			recurseLow := tightestLowerBound(low, childLowKey)
+			if len(childOps) == 0 && len(childRanges) == 0 {
+				if e.repaired {
+					if err := appendInternal(e.key, e.child, firstEntry); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+				} else {
+					if err := appendExistingInternal(e.sourceIndex, e.key, e.child, firstEntry); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+				}
+				firstEntry = false
+				continue
+			}
+			newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
+			if writeErr != nil {
+				return page.ChildRef{}, nil, writeErr
+			}
+			if err := appendInternal(childLowKey, newChildRef, firstEntry); err != nil {
+				return page.ChildRef{}, nil, err
+			}
+			firstEntry = false
+			for _, s := range childSplits {
+				if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
+					return page.ChildRef{}, nil, err
+				}
+				firstEntry = false
+			}
+		}
+		if target != builder {
+			target.FinishNoNode()
+			metrics.IndexWriteBytes += page.PageSize
+			recordZipperInternalPageWrite(metrics)
+		}
+		return page.PageChildRef(builder.PageID()), splits, nil
+	}
+	// Maintenance mode: apply against normalized boundaries, then run
+	// normal leaf/internal coalescing.
+	entries := getInternalEntrySlice(len(normalizedEntries))
+	defer func() { putInternalEntrySlice(entries) }()
+	for i := range normalizedEntries {
+		e := normalizedEntries[i]
+		var endKey []byte
+		if i+1 < len(normalizedEntries) {
+			endKey = normalizedEntries[i+1].key
+		}
+		childHigh := high
+		if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
+			childHigh = endKey
+		}
+		startOpIdx := opIdx
+		for opIdx < len(ops) {
+			if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
+				opIdx++
+				continue
+			}
+			break
+		}
+		childOps := ops[startOpIdx:opIdx]
+		childLowKey := childLowKeyForOps(e.key, childOps)
+		childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
+		recurseLow := tightestLowerBound(low, childLowKey)
+		if len(childOps) == 0 && len(childRanges) == 0 {
+			entries = append(entries, internalEntry{key: e.key, child: e.child})
+			continue
+		}
+		newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
+		if writeErr != nil {
+			return page.ChildRef{}, nil, writeErr
+		}
+		entries = append(entries, internalEntry{key: childLowKey, child: newChildRef})
+		for _, s := range childSplits {
+			entries = append(entries, internalEntry{key: s.Key, child: s.Ref})
+		}
+	}
+	coalesced := entries
+	var extraRetired []uint64
+	var err error
+	coalesced, extraRetired, err = z.coalesceLeafChildren(entries, budget, metrics, scratch, cfg.rawLeaves)
+	if err != nil {
+		return page.ChildRef{}, nil, err
+	}
+	if retired != nil && len(extraRetired) > 0 {
+		*retired = append(*retired, extraRetired...)
+	}
+	coalesced, extraRetired, err = z.coalesceInternalChildren(coalesced, budget, metrics)
+	if err != nil {
+		return page.ChildRef{}, nil, err
+	}
+	if retired != nil && len(extraRetired) > 0 {
+		*retired = append(*retired, extraRetired...)
+	}
+	for i := range coalesced {
+		if err := appendInternal(coalesced[i].key, coalesced[i].child, i == 0); err != nil {
+			return page.ChildRef{}, nil, err
+		}
+	}
+	if target != builder {
+		target.FinishNoNode()
+		metrics.IndexWriteBytes += page.PageSize
+		recordZipperInternalPageWrite(metrics)
+	}
+	return page.PageChildRef(builder.PageID()), splits, nil
+}
+
 // normalizeMalformedInternalChildren checks oldNode for legacy pre-fix
 // coalesceInternalChildren entries where a non-first child carries an empty
 // separator key. When none exist it returns (nil, nil, nil) with no extra
@@ -5321,7 +5502,10 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 	if !foundMalformed {
 		return nil, nil, nil
 	}
+	return z.normalizeKnownMalformedInternalChildren(oldNode, low, high, metrics, scratch)
+}
 
+func (z *Zipper) normalizeKnownMalformedInternalChildren(oldNode *node.Node, low, high []byte, metrics *adaptive.Metrics, scratch *mergeScratch) ([]normalizedInternalEntry, []page.ChildRef, error) {
 	count := oldNode.Count()
 	raw := make([]normalizedInternalEntry, int(count))
 	seen := make(map[page.ChildRef]struct{}, int(count))

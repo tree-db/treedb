@@ -13,6 +13,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
@@ -2309,6 +2310,30 @@ func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T
 	if autoErrStats.RecordsCopied != 0 {
 		t.Fatalf("expected 0 RecordsCopied on automatic cap abort, got=%d", autoErrStats.RecordsCopied)
 	}
+	if !autoErrStats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true on automatic cap abort")
+	}
+
+	// Clean (no injected remove error) uncached automatic swap-cap abort
+	// suppresses the sentinel while reporting SegmentCountReductionAborted=true.
+	d.rewriteCoalesceSkipMu.Lock()
+	d.rewriteCoalesceSkipGroups = nil
+	d.rewriteCoalesceSkipMu.Unlock()
+	cleanAbortStats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+	})
+	if err != nil {
+		t.Fatalf("expected clean automatic coalesce cap abort nil err, got=%v", err)
+	}
+	if !cleanAbortStats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true on clean automatic swap-cap abort")
+	}
+	if cleanAbortStats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on clean automatic swap-cap abort, got=%d", cleanAbortStats.RecordsCopied)
+	}
 
 	// Automatic CoalesceOnly selection returns clean no-op and caches the
 	// skipped group so subsequent passes do not retry indefinitely.
@@ -3610,6 +3635,15 @@ func TestValueLogRewriteOnline_ZeroThresholdsMixedSwapCapRetriesWithoutCoalescin
 	// coalescing. Mixed group (seq 1 stale + seq 2 live = 3 live swaps)
 	// exceeds deferredRewriteSwapMaxCount = 2, so the retry must set
 	// disableSmallRewriteLaneCoalesce=true instead of re-entering coalescing.
+	// Unrelated fully-live lane-0 producer segment (+ active lane-0 marker):
+	// stale-only retry must NOT fall through to an unrestricted full-DB rewrite.
+	liveProdVal := bytes.Repeat([]byte("U"), 4096)
+	ptrs0 := appendPointersInNewSegment(t, dir, 0, 1, 30_000_000, 1, func(int) []byte {
+		return liveProdVal
+	})
+	_ = appendPointersInNewSegment(t, dir, 0, 2, 30_050_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("Z"), 4096)
+	})
 	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 30_100_000, 2, func(i int) []byte {
 		if i == 0 {
 			return bytes.Repeat([]byte("S"), 4096)
@@ -3624,6 +3658,9 @@ func TestValueLogRewriteOnline_ZeroThresholdsMixedSwapCapRetriesWithoutCoalescin
 	})
 
 	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("z-prod"), ptrs0[0]); err != nil {
+		t.Fatalf("SetPointer(prod): %v", err)
+	}
 	if err := b.SetPointer([]byte("z-s1"), ptrs1[0]); err != nil {
 		t.Fatalf("SetPointer(s1): %v", err)
 	}
@@ -3645,14 +3682,41 @@ func TestValueLogRewriteOnline_ZeroThresholdsMixedSwapCapRetriesWithoutCoalescin
 	deferredRewriteSwapMaxCount = 2
 	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
 
+	id0 := mustRewriteLaneFileID(t, 0, 1)
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
 	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
-		MaxSegmentBytes: 1 << 20,
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxSegmentBytes:               1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("expected stale-only retry without coalescing under zero thresholds, got err=%v", err)
 	}
 	if stats.SegmentCountReductionAborted {
 		t.Fatalf("expected retry to complete cleanly without abort flag")
+	}
+	unref := make(map[uint32]struct{}, len(stats.SourceFileIDsUnreferenced))
+	for _, id := range stats.SourceFileIDsUnreferenced {
+		unref[id] = struct{}{}
+	}
+	if _, ok := unref[id0]; ok {
+		t.Fatalf("expected unrelated fully-live producer %d untouched on stale-only retry, got unref=%v", id0, stats.SourceFileIDsUnreferenced)
+	}
+	if _, ok := unref[id2]; ok {
+		t.Fatalf("expected fully-live coalesce peer %d untouched on stale-only retry, got unref=%v", id2, stats.SourceFileIDsUnreferenced)
+	}
+	if _, ok := unref[id1]; !ok {
+		t.Fatalf("expected stale segment %d reclaimed on stale-only retry, got unref=%v", id1, stats.SourceFileIDsUnreferenced)
+	}
+	// Verify unrelated fully-live producer key still points directly to id0.
+	snap := d.AcquireSnapshot()
+	if snap == nil || snap.State() == nil {
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	entry, err := snap.GetEntryAtRoot(snap.State().RootPageID, []byte("z-prod"))
+	_ = snap.Close()
+	if err != nil || entry.Flags&node.FlagPointer == 0 || entry.ValuePtr.FileID != id0 {
+		t.Fatalf("expected z-prod pointer preserved on %d, got flags=%#x fileID=%d err=%v", id0, entry.Flags, entry.ValuePtr.FileID, err)
 	}
 }
 

@@ -4494,6 +4494,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		staleOnlyOpts := opts
 		staleOnlyOpts.AllowSmallRewriteLaneCoalesce = false
 		staleOnlyOpts.disableSmallRewriteLaneCoalesce = true
+		if staleOnlyOpts.MinSegmentStaleBytes <= 0 && staleOnlyOpts.MinSegmentStaleRatio <= 0 {
+			staleOnlyOpts.MinSegmentStaleBytes = 1
+		}
 		staleOnlyOpts.precomputedAudit = nil
 		staleOnlyOpts.runFollowUpCoalesce = nil
 		staleOnlyOpts.firstPassSelectedLiveBytes = nil
@@ -5617,6 +5620,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						}
 					}
 					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
+						stats.SegmentCountReductionAborted = true
 						var closeErr error
 						closeRewriteSnapshot(&closeErr, snap)
 						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)

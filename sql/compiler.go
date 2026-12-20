@@ -1577,7 +1577,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
 		}
-		coerceCoalesceParseIdentLiterals(fn, args)
+		if err := coerceCoalesceParseIdentLiterals(fn, args); err != nil {
+			return nil, err
+		}
 		return query.Call(fn.Name, args...), nil
 	}
 }

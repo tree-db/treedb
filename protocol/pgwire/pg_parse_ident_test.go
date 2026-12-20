@@ -31,9 +31,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('public.notes'), '{fallback}')`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT (COALESCE(parse_ident(NULL), '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
-		{`SELECT COALESCE(parse_ident(NULL), 'fallback')`, OIDText, `fallback`},
-		{`SELECT COALESCE(parse_ident(NULL), '{a,}')`, OIDText, `{a,}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['fallback'])`, OIDTextArray, `{fallback}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[LOWER('Fallback')])`, OIDTextArray, `{fallback}`},
@@ -147,6 +146,14 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), '{{{{{{{1}}}}}}}')`)
 	if res.err == nil || res.err.Code != "54000" {
 		t.Fatalf("COALESCE 7D fallback: got %v, want SQLSTATE 54000", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 'fallback')`)
+	if res.err == nil || res.err.Code != "22P02" {
+		t.Fatalf("COALESCE malformed scalar fallback: got %v, want SQLSTATE 22P02", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), '{a,}')`)
+	if res.err == nil || res.err.Code != "22P02" {
+		t.Fatalf("COALESCE malformed array literal fallback: got %v, want SQLSTATE 22P02", res.err)
 	}
 }
 

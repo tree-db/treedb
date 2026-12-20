@@ -150,38 +150,85 @@ func asciiToLower(b byte) byte {
 	return b
 }
 
-func isParseIdentFuncExpr(e Expr) bool {
-	fn, ok := e.(*FuncExpr)
-	if !ok {
+func exprIsTextArrayForCoalesce(e Expr) bool {
+	if e == nil {
 		return false
 	}
-	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
-	return upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.AsPGArray
+	case *CastExpr:
+		norm := strings.ToUpper(strings.TrimSpace(n.TargetType))
+		hadArray := false
+		for {
+			trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
+			if trimmed == norm {
+				break
+			}
+			hadArray = true
+			norm = trimmed
+		}
+		if strings.HasSuffix(norm, " ARRAY") {
+			hadArray = true
+			norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
+		}
+		if !hadArray {
+			return false
+		}
+		norm = strings.TrimPrefix(norm, "PG_CATALOG.")
+		if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+			norm = strings.TrimSpace(norm[:idx])
+		}
+		return norm == "TEXT" || norm == "VARCHAR" || norm == "CHARACTER VARYING"
+	case *ArrayExpr:
+		if len(n.Elements) == 0 {
+			return false
+		}
+		for _, elem := range n.Elements {
+			if lit, ok := elem.(*LiteralExpr); ok && (lit.Val.IsNullOrMissing() || lit.Val.Kind == query.KindString) {
+				continue
+			}
+			if exprIsTextArrayForCoalesce(elem) {
+				continue
+			}
+			return false
+		}
+		return true
+	case *FuncExpr:
+		upper := strings.ToUpper(strings.TrimSpace(n.Name))
+		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
+			return true
+		}
+		if upper == "COALESCE" {
+			for _, arg := range n.Args {
+				if exprIsTextArrayForCoalesce(arg) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // coerceCoalesceParseIdentLiterals converts untyped string literal fallbacks
-// (e.g. '{fallback}') inside COALESCE(parse_ident(...), '{fallback}') to native
-// text[] query.Values when every non-null fallback is a valid text[] literal, so
-// subscripting (COALESCE(parse_ident(NULL), '{fallback}'))[1] works cleanly.
-func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) {
+// (e.g. '{fallback}') inside COALESCE expressions with text[] arguments
+// (including nested COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))
+// into native text[] query.Values, returning SQLSTATE 22P02 if a literal is
+// malformed.
+func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 	if fn == nil || !strings.EqualFold(fn.Name, "COALESCE") || len(fn.Args) != len(args) {
-		return
+		return nil
 	}
-	hasParseIdent := false
+	hasTextArray := false
 	for _, a := range fn.Args {
-		if isParseIdentFuncExpr(a) {
-			hasParseIdent = true
+		if exprIsTextArrayForCoalesce(a) {
+			hasTextArray = true
 			break
 		}
 	}
-	if !hasParseIdent {
-		return
+	if !hasTextArray {
+		return nil
 	}
-	type pending struct {
-		idx int
-		val query.Value
-	}
-	var updates []pending
 	for i, a := range fn.Args {
 		lit, ok := a.(*LiteralExpr)
 		if !ok || lit.Val.Kind != query.KindString {
@@ -189,11 +236,9 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) {
 		}
 		parsed, err := query.EvalCastValue(lit.Val, "TEXT[]", nil)
 		if err != nil {
-			return
+			return err
 		}
-		updates = append(updates, pending{idx: i, val: parsed})
+		args[i] = query.Lit(parsed)
 	}
-	for _, u := range updates {
-		args[u.idx] = query.Lit(u.val)
-	}
+	return nil
 }

@@ -3925,7 +3925,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			staleEligible = false
 		}
 		codecUpgrade := false
-		if opts.CodecUpgradeToZSTD && targetIsZSTD && !f.IsRemote() && liveBytes > 0 {
+		if !opts.coalesceOnlyPass && opts.CodecUpgradeToZSTD && targetIsZSTD && !f.IsRemote() && liveBytes > 0 {
 			hasMinLZ, scanErr := valueLogFileHasMinLZFramesWithSize(ctx, f, size)
 			if scanErr != nil {
 				if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
@@ -4420,6 +4420,14 @@ func mergeUniqueUint32s(a, b []uint32) []uint32 {
 }
 
 func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRewriteStats) {
+	if src.SegmentCountReductionAborted {
+		dst.SegmentCountReductionAborted = true
+	}
+	dst.SourceSegmentsRetainedRecoverableRootStale += src.SourceSegmentsRetainedRecoverableRootStale
+	dst.SourceBytesRetainedRecoverableRootStale += src.SourceBytesRetainedRecoverableRootStale
+	if src.LeafGenerationCleanupRetainedRecoverableRootStale {
+		dst.LeafGenerationCleanupRetainedRecoverableRootStale = true
+	}
 	if src.SourceSegmentsRequested == 0 && src.RecordsCopied == 0 {
 		return
 	}
@@ -4483,6 +4491,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	stats2, err2 := db.valueLogRewriteOnlineOnceWithOwner(ctx, followUp, lockMaintenance, owner)
 	if err2 != nil {
+		if stats2.SegmentCountReductionAborted {
+			stats.SegmentCountReductionAborted = true
+		}
+		stats.SourceSegmentsRetainedRecoverableRootStale += stats2.SourceSegmentsRetainedRecoverableRootStale
+		stats.SourceBytesRetainedRecoverableRootStale += stats2.SourceBytesRetainedRecoverableRootStale
+		if stats2.LeafGenerationCleanupRetainedRecoverableRootStale {
+			stats.LeafGenerationCleanupRetainedRecoverableRootStale = true
+		}
 		if len(stats2.SourceFileIDsUnreferenced) > 0 || len(stats2.SourceFileIDsStillReferenced) > 0 {
 			stats.SourceFileIDsUnreferenced = mergeUniqueUint32s(stats.SourceFileIDsUnreferenced, stats2.SourceFileIDsUnreferenced)
 			stats.SourceFileIDsStillReferenced = mergeUniqueUint32s(stats.SourceFileIDsStillReferenced, stats2.SourceFileIDsStillReferenced)

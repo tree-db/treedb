@@ -862,7 +862,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			return appendPGArrayText(dst, elems), nil
 		}
 		if oid == OIDTextArray {
-			return appendPGQueryValueArrayText(dst, v.Elems), nil
+			return appendPGQueryValueArrayText(dst, v.Elems)
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
@@ -1095,7 +1095,7 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	}
 	if oid == OIDTextArray {
 		if elems, ok := decodeAnyArrayValue(v); ok {
-			return appendPGAnyArrayText(dst, elems), nil
+			return appendPGAnyArrayText(dst, elems)
 		}
 	}
 	switch x := v.(type) {
@@ -1182,7 +1182,10 @@ func appendPGTextArrayElem(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
-func appendPGQueryValueArrayText(dst []byte, elems []query.Value) []byte {
+func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error) {
+	if err := validatePGQueryValueArrayRect(elems); err != nil {
+		return dst, err
+	}
 	dst = append(dst, '{')
 	for i, e := range elems {
 		if i > 0 {
@@ -1192,7 +1195,11 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) []byte {
 		case query.KindMissing, query.KindNull:
 			dst = append(dst, "NULL"...)
 		case query.KindArray:
-			dst = appendPGQueryValueArrayText(dst, e.Elems)
+			var err error
+			dst, err = appendPGQueryValueArrayText(dst, e.Elems)
+			if err != nil {
+				return dst, err
+			}
 		case query.KindBool:
 			if e.Bool {
 				dst = append(dst, "true"...)
@@ -1217,7 +1224,34 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) []byte {
 			}
 		}
 	}
-	return append(dst, '}')
+	return append(dst, '}'), nil
+}
+
+func validatePGQueryValueArrayRect(elems []query.Value) error {
+	var hasArray, hasScalar bool
+	subLen := -1
+	for _, e := range elems {
+		if e.Kind == query.KindArray {
+			hasArray = true
+			if subLen < 0 {
+				subLen = len(e.Elems)
+			} else if len(e.Elems) != subLen {
+				return &PGError{
+					Code:    "2202E",
+					Message: "multidimensional arrays must have array expressions with matching dimensions",
+				}
+			}
+		} else {
+			hasScalar = true
+		}
+		if hasArray && hasScalar {
+			return &PGError{
+				Code:    "2202E",
+				Message: "multidimensional arrays must have array expressions with matching dimensions",
+			}
+		}
+	}
+	return nil
 }
 
 func decodeAnyArrayValue(v any) ([]any, bool) {
@@ -1255,7 +1289,10 @@ func decodeAnyArrayValue(v any) ([]any, bool) {
 	return nil, false
 }
 
-func appendPGAnyArrayText(dst []byte, elems []any) []byte {
+func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
+	if err := validatePGAnyArrayRect(elems); err != nil {
+		return dst, err
+	}
 	dst = append(dst, '{')
 	for i, e := range elems {
 		if i > 0 {
@@ -1265,7 +1302,11 @@ func appendPGAnyArrayText(dst []byte, elems []any) []byte {
 		case nil:
 			dst = append(dst, "NULL"...)
 		case []any:
-			dst = appendPGAnyArrayText(dst, x)
+			var err error
+			dst, err = appendPGAnyArrayText(dst, x)
+			if err != nil {
+				return dst, err
+			}
 		case string:
 			dst = appendPGTextArrayElem(dst, x)
 		case json.Number:
@@ -1280,7 +1321,34 @@ func appendPGAnyArrayText(dst []byte, elems []any) []byte {
 			dst = appendPGTextArrayElem(dst, fmt.Sprint(x))
 		}
 	}
-	return append(dst, '}')
+	return append(dst, '}'), nil
+}
+
+func validatePGAnyArrayRect(elems []any) error {
+	var hasArray, hasScalar bool
+	subLen := -1
+	for _, e := range elems {
+		if sub, ok := e.([]any); ok {
+			hasArray = true
+			if subLen < 0 {
+				subLen = len(sub)
+			} else if len(sub) != subLen {
+				return &PGError{
+					Code:    "2202E",
+					Message: "multidimensional arrays must have array expressions with matching dimensions",
+				}
+			}
+		} else {
+			hasScalar = true
+		}
+		if hasArray && hasScalar {
+			return &PGError{
+				Code:    "2202E",
+				Message: "multidimensional arrays must have array expressions with matching dimensions",
+			}
+		}
+	}
+	return nil
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

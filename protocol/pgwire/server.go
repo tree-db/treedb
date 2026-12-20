@@ -4351,6 +4351,10 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					continue
 				}
 				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
+					s := strings.TrimSpace(lit.Val.AsString())
+					if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+						return 0
+					}
 					continue
 				}
 				oid := inferExprOID(arg, scope)
@@ -4411,13 +4415,41 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBytea
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
-		case "TEXT[]", "PG_CATALOG.TEXT[]", "TEXT ARRAY", "VARCHAR[]", "CHARACTER VARYING[]":
-			return OIDTextArray
+		default:
+			if isPGTextArrayCastType(x.TargetType) {
+				return OIDTextArray
+			}
 		}
 		return 0
 	default:
 		return 0
 	}
+}
+
+func isPGTextArrayCastType(targetType string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(targetType))
+	hadArray := false
+	for {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
+		if trimmed == norm {
+			break
+		}
+		hadArray = true
+		norm = trimmed
+	}
+	if strings.HasSuffix(norm, " ARRAY") {
+		hadArray = true
+		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
+	}
+	if !hadArray {
+		return false
+	}
+	norm = strings.TrimPrefix(norm, "PG_CATALOG.")
+	switch norm {
+	case "TEXT", "VARCHAR", "CHARACTER VARYING":
+		return true
+	}
+	return false
 }
 
 func isNullLiteralExpr(e tdbsql.Expr) bool {

@@ -28,7 +28,9 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('public.Notes'), '{}'::text[])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident('public.Notes'), '{}')`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), '{}')`, OIDTextArray, `{}`},
+		{`SELECT COALESCE(parse_ident(NULL), 'fallback')`, OIDText, `fallback`},
 		{`SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[]`, OIDTextArray, `{{1,2},{3,4}}`},
+		{`SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[][]`, OIDTextArray, `{{1,2},{3,4}}`},
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 	}
 	for _, tc := range cases {
@@ -118,6 +120,10 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+	res := c.simpleQuery(`SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]::text[]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("ragged text[]: got %v, want SQLSTATE 2202E", res.err)
+	}
 }
 
 func TestPGWire_TextArrayNullElements(t *testing.T) {
@@ -147,10 +153,10 @@ func TestPGWire_TextArrayNullElements(t *testing.T) {
 	}
 
 	nestedQV := query.ArrayValue([]query.Value{
-		query.ArrayValue([]query.Value{query.Int64Value(1), query.Int64Value(2)}),
+		query.ArrayValue([]query.Value{query.Int64Value(1), query.Int64Value(2), query.Int64Value(3), query.Int64Value(4)}),
 		query.ArrayValue([]query.Value{query.NullValue(), query.StringValue(""), query.StringValue("NULL"), query.StringValue("x\fy")}),
 	})
-	const wantNested = "{{1,2},{NULL,\"\",\"NULL\",\"x\fy\"}}"
+	const wantNested = "{{1,2,3,4},{NULL,\"\",\"NULL\",\"x\fy\"}}"
 	gotNestedQV, err := appendEncodedQueryValueText(nil, nestedQV, OIDTextArray)
 	if err != nil {
 		t.Fatalf("nested appendEncodedQueryValueText: %v", err)
@@ -158,11 +164,25 @@ func TestPGWire_TextArrayNullElements(t *testing.T) {
 	if string(gotNestedQV) != wantNested {
 		t.Fatalf("nested appendEncodedQueryValueText = %q, want %q", string(gotNestedQV), wantNested)
 	}
-	gotNestedJSON, err := appendEncodedText(nil, []byte(`[[1,2],[null,"","NULL","x\u000cy"]]`), OIDTextArray)
+	gotNestedJSON, err := appendEncodedText(nil, []byte(`[[1,2,3,4],[null,"","NULL","x\u000cy"]]`), OIDTextArray)
 	if err != nil {
 		t.Fatalf("nested appendEncodedText: %v", err)
 	}
 	if string(gotNestedJSON) != wantNested {
 		t.Fatalf("nested appendEncodedText = %q, want %q", string(gotNestedJSON), wantNested)
+	}
+
+	raggedQV := query.ArrayValue([]query.Value{
+		query.ArrayValue([]query.Value{query.Int64Value(1), query.Int64Value(2)}),
+		query.ArrayValue([]query.Value{query.Int64Value(3)}),
+	})
+	if _, err := appendEncodedQueryValueText(nil, raggedQV, OIDTextArray); err == nil {
+		t.Fatalf("expected error for ragged query.Value array")
+	}
+	if _, err := appendEncodedText(nil, []byte(`[[1,2],[3]]`), OIDTextArray); err == nil {
+		t.Fatalf("expected error for ragged JSON array")
+	}
+	if _, err := appendEncodedText(nil, []byte(`[[1,2],"scalar"]`), OIDTextArray); err == nil {
+		t.Fatalf("expected error for mixed sub-array and scalar JSON array")
 	}
 }

@@ -4884,22 +4884,6 @@ func mergeValueLogRewriteFollowUpStatsWithSizes(dst *ValueLogRewriteStats, src V
 			delete(stillRefSet, id)
 		}
 	}
-	if hasIDLists {
-		dst.SourceFileIDsStillReferenced = dst.SourceFileIDsStillReferenced[:0]
-		for id := range stillRefSet {
-			dst.SourceFileIDsStillReferenced = append(dst.SourceFileIDsStillReferenced, id)
-		}
-		sort.Slice(dst.SourceFileIDsStillReferenced, func(i, j int) bool {
-			return dst.SourceFileIDsStillReferenced[i] < dst.SourceFileIDsStillReferenced[j]
-		})
-		dst.SourceFileIDsUnreferenced = dst.SourceFileIDsUnreferenced[:0]
-		for id := range unrefSet {
-			dst.SourceFileIDsUnreferenced = append(dst.SourceFileIDsUnreferenced, id)
-		}
-		sort.Slice(dst.SourceFileIDsUnreferenced, func(i, j int) bool {
-			return dst.SourceFileIDsUnreferenced[i] < dst.SourceFileIDsUnreferenced[j]
-		})
-	}
 	if len(dstSizes) > 0 || len(srcSizes) > 0 {
 		allSizes := make(map[uint32]int64, len(dstSizes)+len(srcSizes))
 		for id, sz := range dstSizes {
@@ -4920,6 +4904,31 @@ func mergeValueLogRewriteFollowUpStatsWithSizes(dst *ValueLogRewriteStats, src V
 			}
 			allSizes[id] = sz
 		}
+		// Any requested source ID not reported as unreferenced (for example,
+		// sources from an aborted follow-up pass that returned before scanning
+		// post-publish references) remains referenced.
+		for id := range allSizes {
+			if _, isUnref := unrefSet[id]; !isUnref {
+				stillRefSet[id] = struct{}{}
+				hasIDLists = true
+			}
+		}
+		if hasIDLists {
+			dst.SourceFileIDsStillReferenced = dst.SourceFileIDsStillReferenced[:0]
+			for id := range stillRefSet {
+				dst.SourceFileIDsStillReferenced = append(dst.SourceFileIDsStillReferenced, id)
+			}
+			sort.Slice(dst.SourceFileIDsStillReferenced, func(i, j int) bool {
+				return dst.SourceFileIDsStillReferenced[i] < dst.SourceFileIDsStillReferenced[j]
+			})
+			dst.SourceFileIDsUnreferenced = dst.SourceFileIDsUnreferenced[:0]
+			for id := range unrefSet {
+				dst.SourceFileIDsUnreferenced = append(dst.SourceFileIDsUnreferenced, id)
+			}
+			sort.Slice(dst.SourceFileIDsUnreferenced, func(i, j int) bool {
+				return dst.SourceFileIDsUnreferenced[i] < dst.SourceFileIDsUnreferenced[j]
+			})
+		}
 		var reqBytes, stillRefBytes, unrefBytes int64
 		for _, sz := range allSizes {
 			reqBytes += sz
@@ -4939,6 +4948,20 @@ func mergeValueLogRewriteFollowUpStatsWithSizes(dst *ValueLogRewriteStats, src V
 		return
 	}
 	if hasIDLists {
+		dst.SourceFileIDsStillReferenced = dst.SourceFileIDsStillReferenced[:0]
+		for id := range stillRefSet {
+			dst.SourceFileIDsStillReferenced = append(dst.SourceFileIDsStillReferenced, id)
+		}
+		sort.Slice(dst.SourceFileIDsStillReferenced, func(i, j int) bool {
+			return dst.SourceFileIDsStillReferenced[i] < dst.SourceFileIDsStillReferenced[j]
+		})
+		dst.SourceFileIDsUnreferenced = dst.SourceFileIDsUnreferenced[:0]
+		for id := range unrefSet {
+			dst.SourceFileIDsUnreferenced = append(dst.SourceFileIDsUnreferenced, id)
+		}
+		sort.Slice(dst.SourceFileIDsUnreferenced, func(i, j int) bool {
+			return dst.SourceFileIDsUnreferenced[i] < dst.SourceFileIDsUnreferenced[j]
+		})
 		dst.SourceSegmentsStillReferenced = len(stillRefSet)
 		dst.SourceSegmentsUnreferenced = len(unrefSet)
 		dst.SourceSegmentsRequested = len(stillRefSet) + len(unrefSet)

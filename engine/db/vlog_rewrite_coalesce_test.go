@@ -5131,6 +5131,43 @@ func TestMergeValueLogRewriteFollowUpStats_ClearsPartialSourceBytes(t *testing.T
 	if dstOv.SourceSegmentsUnreferenced != 3 || dstOv.SourceBytesUnreferenced != 6000 {
 		t.Fatalf("expected 3 unreferenced segments / 6000 bytes, got=%d / %d", dstOv.SourceSegmentsUnreferenced, dstOv.SourceBytesUnreferenced)
 	}
+
+	// Aborted follow-up pass: producer idA was reclaimed, while follow-up
+	// [idB, idC] aborted before populating reference-status lists. Merging
+	// must report 3 requested = 1 unreferenced [idA] + 2 still-referenced [idB, idC].
+	dstAbort := ValueLogRewriteStats{
+		RecordsCopied:              1,
+		SourceSegmentsRequested:    1,
+		SourceSegmentsUnreferenced: 1,
+		SourceBytesRequested:       1000,
+		SourceBytesUnreferenced:    1000,
+		SourceFileIDsUnreferenced:  []uint32{idA},
+	}
+	srcAbort := ValueLogRewriteStats{
+		SegmentCountReductionAborted: true,
+		SourceSegmentsRequested:      2,
+		SourceBytesRequested:         5000,
+	}
+	mergeValueLogRewriteFollowUpStatsWithSizes(
+		&dstAbort,
+		srcAbort,
+		map[uint32]int64{idA: 1000},
+		map[uint32]int64{idB: 2000, idC: 3000},
+	)
+	if !dstAbort.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true")
+	}
+	if dstAbort.SourceSegmentsRequested != 3 || dstAbort.SourceBytesRequested != 6000 {
+		t.Fatalf("expected 3 requested / 6000 bytes, got=%d / %d", dstAbort.SourceSegmentsRequested, dstAbort.SourceBytesRequested)
+	}
+	if dstAbort.SourceSegmentsUnreferenced != 1 || dstAbort.SourceBytesUnreferenced != 1000 ||
+		len(dstAbort.SourceFileIDsUnreferenced) != 1 || dstAbort.SourceFileIDsUnreferenced[0] != idA {
+		t.Fatalf("expected 1 unreferenced [%d] / 1000 bytes, got=%d %v / %d", idA, dstAbort.SourceSegmentsUnreferenced, dstAbort.SourceFileIDsUnreferenced, dstAbort.SourceBytesUnreferenced)
+	}
+	if dstAbort.SourceSegmentsStillReferenced != 2 || dstAbort.SourceBytesStillReferenced != 5000 ||
+		len(dstAbort.SourceFileIDsStillReferenced) != 2 || dstAbort.SourceFileIDsStillReferenced[0] != idB || dstAbort.SourceFileIDsStillReferenced[1] != idC {
+		t.Fatalf("expected 2 still-referenced [%d %d] / 5000 bytes, got=%d %v / %d", idB, idC, dstAbort.SourceSegmentsStillReferenced, dstAbort.SourceFileIDsStillReferenced, dstAbort.SourceBytesStillReferenced)
+	}
 }
 
 func TestValueLogRewriteOnline_DeferredCoalesceBatchMetadataCountsTowardByteCap(t *testing.T) {

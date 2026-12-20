@@ -3759,3 +3759,83 @@ func TestVlogGenerationRewrite_FailedStageConfirmationSuppressesGenericRewrite(t
 	runCase("chunk_confirmation_error", true)
 	runCase("segment_confirmation_error", false)
 }
+
+type coalesceGCErrorBackend struct {
+	*chunkEmptyThenSegmentCoalesceBackend
+	gcErr error
+}
+
+func (b *coalesceGCErrorBackend) ValueLogGC(_ context.Context, _ backenddb.ValueLogGCOptions) (backenddb.ValueLogGCStats, error) {
+	return backenddb.ValueLogGCStats{}, b.gcErr
+}
+
+func TestVlogGenerationRewrite_ChargesCompletedWorkOnPostRewriteGCError(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	inner := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:              backend,
+		rewriteStatsSet: true,
+		rewriteStats: backenddb.ValueLogRewriteStats{
+			RecordsCopied:             2,
+			SourceBytesProcessed:      2048,
+			DiscardedValueBytesCopied: 1024,
+			SourceSegmentsRequested:   2,
+			SourceFileIDsUnreferenced: []uint32{idA, idB},
+		},
+	}
+	stub := &coalesceGCErrorBackend{
+		chunkEmptyThenSegmentCoalesceBackend: inner,
+		gcErr:                                errors.New("synthetic post-rewrite gc error"),
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	defer cleanup()
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	pair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(pair); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	consumedBefore := db.vlogGenerationRewriteBudgetConsumed.Load()
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if inner.rewriteCalls != 1 {
+		t.Fatalf("expected 1 rewrite call, got=%d", inner.rewriteCalls)
+	}
+	if got := db.vlogGenerationRewriteBudgetConsumed.Load() - consumedBefore; got != 3072 {
+		t.Fatalf("expected completed+discarded bytes (3072) charged despite ValueLogGC error, got=%d", got)
+	}
+}

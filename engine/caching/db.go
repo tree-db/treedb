@@ -26988,6 +26988,7 @@ planned:
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
 			attemptedCharged := false
+			normalBudgetCharged := false
 			chargeAttemptedCopyWork := func() {
 				if attemptedCharged {
 					return
@@ -27006,6 +27007,14 @@ planned:
 				attemptedCharged = true
 				db.vlogGenerationConsumeRewriteBudgetBytes(stats.DiscardedValueBytesCopied, activeSourceIdx)
 			}
+			// Guarantee completed or discarded copy work is charged even if
+			// post-rewrite queue persistence, stage clearing, or ValueLogGC
+			// returns early before the normal completion accounting path.
+			defer func() {
+				if !normalBudgetCharged {
+					chargeAttemptedCopyWork()
+				}
+			}()
 			handleRejectedCoalesce := func(label string) error {
 				chargeDiscardedCopyWork()
 				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
@@ -27635,6 +27644,7 @@ planned:
 			if stats.ValueBytesCopied > 0 {
 				db.vlogGenerationRewriteValueBytesCopied.Add(uint64(stats.ValueBytesCopied))
 			}
+			normalBudgetCharged = true
 			if consumed > 0 {
 				db.vlogGenerationConsumeRewriteBudgetBytes(consumed, activeSourceIdx)
 			}

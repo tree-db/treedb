@@ -211,10 +211,16 @@ jobs:
               internal/pager/*|\
               internal/tree/*|\
               internal/freelist/*|\
+              internal/crc/*|\
+              internal/node/*|\
+              internal/primaryarena/*|\
               internal/powerlossoracle/*|\
+              internal/powerlosscert/*|\
+              internal/powerlossreopen/*|\
               internal/cmd/power_loss_certify/*|\
               internal/commitlog/*|\
               internal/durabilitycut/*|\
+              engine/page/*|\
               engine/db/command_wal*|\
               engine/db/*capsule*|\
               engine/db/*pin*|\
@@ -222,6 +228,7 @@ jobs:
               engine/db/format_config.go|\
               engine/db/db.go|\
               engine/kv/*maintain*|\
+              engine/kv/testdata/power_loss_*|\
               readonly/readonly.go|\
               go.mod|\
               go.sum|\

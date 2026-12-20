@@ -1518,6 +1518,10 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 					childLowFromSeparator = true
 				}
 			}
+			if len(low) > 0 && (len(childLow) == 0 || bytes.Compare(childLow, low) < 0) {
+				childLow = low
+				childLowFromSeparator = false
+			}
 			childHigh := high
 			childHighFromSeparator := false
 			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
@@ -1636,6 +1640,7 @@ func (z *Zipper) prepareReadOnlyNormalizedInternal(normalized []normalizedIntern
 				childLow = key
 			}
 		}
+		childLow = tightestLowerBound(low, childLow)
 		childHigh := high
 		if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 			childHigh = endKey

@@ -3485,10 +3485,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					childOps := ops[startOpIdx:opIdx]
 					childLowKey := childLowKeyForOps(e.key, childOps)
 					childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
-					recurseLow := childLowKey
-					if i == 0 && len(e.key) == 0 && len(low) > 0 {
-						recurseLow = low
-					}
+					recurseLow := tightestLowerBound(low, childLowKey)
 					if len(childOps) == 0 && len(childRanges) == 0 {
 						if e.repaired {
 							if err := appendInternal(e.key, e.child, firstEntry); err != nil {
@@ -3549,10 +3546,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				childOps := ops[startOpIdx:opIdx]
 				childLowKey := childLowKeyForOps(e.key, childOps)
 				childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
-				recurseLow := childLowKey
-				if i == 0 && len(e.key) == 0 && len(low) > 0 {
-					recurseLow = low
-				}
+				recurseLow := tightestLowerBound(low, childLowKey)
 				if len(childOps) == 0 && len(childRanges) == 0 {
 					entries = append(entries, internalEntry{key: e.key, child: e.child})
 					continue
@@ -3713,10 +3707,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				}
 				childCfg := cfg
 				childCfg.leafPagePersister = leafBatcher
-				recurseLow := childLowKey
-				if i == 0 && len(lowKey) == 0 && len(low) > 0 {
-					recurseLow = low
-				}
+				recurseLow := tightestLowerBound(low, childLowKey)
 				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
 				if writeErr != nil {
 					return page.ChildRef{}, nil, writeErr
@@ -3735,10 +3726,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				if err := flushStaged(); err != nil {
 					return page.ChildRef{}, nil, err
 				}
-				recurseLow := childLowKey
-				if i == 0 && len(lowKey) == 0 && len(low) > 0 {
-					recurseLow = low
-				}
+				recurseLow := tightestLowerBound(low, childLowKey)
 				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
 				if writeErr != nil {
 					return page.ChildRef{}, nil, writeErr
@@ -3813,9 +3801,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		if len(children[i].ops) > 0 {
 			children[i].low = childLowKeyForOps(children[i].low, children[i].ops)
 			children[i].key = children[i].low
-			if i == 0 && len(children[i].low) == 0 && len(low) > 0 {
-				children[i].low = low
-			}
+			children[i].low = tightestLowerBound(low, children[i].low)
 		}
 	}
 
@@ -5271,6 +5257,14 @@ type normalizedInternalEntry struct {
 	child       page.ChildRef
 	sourceIndex uint16
 	repaired    bool
+}
+
+// tightestLowerBound returns the tighter (maximum) of inheritedLow and childLow.
+func tightestLowerBound(inheritedLow, childLow []byte) []byte {
+	if len(inheritedLow) > 0 && (len(childLow) == 0 || bytes.Compare(childLow, inheritedLow) < 0) {
+		return inheritedLow
+	}
+	return childLow
 }
 
 // internalLeafKeyBounds returns cloned copies of the minimum and maximum keys

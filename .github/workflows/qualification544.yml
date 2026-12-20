@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [7b910c0d85ca6448d9676758c71f561e40449d81]
+        source: [006a42748bfd6c3cb563291fea1a0a6c0ba03e3b]
     env:
       GOWORK: 'off'
       SOURCE: ${{ matrix.source }}

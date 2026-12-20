@@ -4676,7 +4676,11 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.FuncExpr:
 		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
-			return inferParamExprOID(x.Args[0], scope)
+			if inner := inferParamExprOID(x.Args[0], scope); inner == OIDOID {
+				return OIDInt8
+			} else {
+				return inner
+			}
 		}
 		return inferExprOID(x, scope)
 	default:

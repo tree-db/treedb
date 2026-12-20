@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	treedb "treedb.dev"
@@ -37,28 +38,51 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("empty_mode_resolves_compresspolicy_semantic_intent", func(t *testing.T) {
-		// Strict durability (default DurabilityDurable) -> GoalBalanced -> Block+ZSTD.
+	t.Run("empty_mode_preserves_auto_intent_and_honors_prepopulated_goal", func(t *testing.T) {
+		// Strict durability with inherited Auto preserves Auto intent without
+		// injecting a hidden concrete codec or dict-training ban.
 		var durableOpts backenddb.Options
 		durableOpts.ValueLog.ForcePointers = true
 		durableOpts.ValueLog.AllowOuterLeafZSTD = true
 		if err := ConfigureRowStoreStorage(&durableOpts, "", 0); err != nil {
 			t.Fatalf("ConfigureRowStoreStorage(empty, durable): %v", err)
 		}
-		if durableOpts.ValueLog.ForcePointers || durableOpts.ValueLog.AllowOuterLeafZSTD {
-			t.Fatalf("expected ForcePointers=false and AllowOuterLeafZSTD=false, got %+v", durableOpts.ValueLog)
+		if durableOpts.ValueLog.ForcePointers || durableOpts.ValueLog.PointerThreshold != 0 {
+			t.Fatalf("durable empty mode must clear ForcePointers and PointerThreshold, got %+v", durableOpts.ValueLog)
 		}
-		if durableOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || durableOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockZSTD {
-			t.Fatalf("durable empty mode got compression=%v codec=%v, want (Block,ZSTD)", durableOpts.ValueLog.Compression, durableOpts.ValueLog.BlockCodec)
+		if durableOpts.ValueLog.Compression != backenddb.ValueLogCompressionAuto || durableOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockAuto {
+			t.Fatalf("durable empty mode got compression=%v codec=%v, want (Auto,Auto)", durableOpts.ValueLog.Compression, durableOpts.ValueLog.BlockCodec)
+		}
+		if durableOpts.ValueLog.DictTrain.TrainBytes < 0 {
+			t.Fatalf("durable empty mode injected hidden dict ban: %d", durableOpts.ValueLog.DictTrain.TrainBytes)
 		}
 
-		// NoFsync durability -> GoalBalanced -> Block+MinLZ.
+		// Switching from microblock-zstd to empty mode matches explicit "auto".
+		var emptyAfterMicro backenddb.Options
+		if err := ConfigureRowStoreStorage(&emptyAfterMicro, RowStoreCompressionMicroblockZSTD, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(microblock-zstd): %v", err)
+		}
+		autoAfterMicro := emptyAfterMicro
+		if err := ConfigureRowStoreStorage(&emptyAfterMicro, "", 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(empty after microblock): %v", err)
+		}
+		if err := ConfigureRowStoreStorage(&autoAfterMicro, RowStoreCompressionGoalAuto, 0); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(auto after microblock): %v", err)
+		}
+		if emptyAfterMicro.ValueLog.ForcePointers || emptyAfterMicro.ValueLog.PointerThreshold != 0 {
+			t.Fatalf("empty mode after microblock left ForcePointers/PointerThreshold set: %+v", emptyAfterMicro.ValueLog)
+		}
+		if !reflect.DeepEqual(emptyAfterMicro, autoAfterMicro) {
+			t.Fatalf("empty mode after microblock diverged from explicit auto:\nempty=%+v\nauto =%+v", emptyAfterMicro.ValueLog, autoAfterMicro.ValueLog)
+		}
+
+		// NoFsync durability with inherited Auto also preserves Auto intent.
 		noFsyncOpts := backenddb.Options{Durability: backenddb.DurabilityWALOffRelaxed}
 		if err := ConfigureRowStoreStorage(&noFsyncOpts, "", 0); err != nil {
 			t.Fatalf("ConfigureRowStoreStorage(empty, nofsync): %v", err)
 		}
-		if noFsyncOpts.ValueLog.Compression != backenddb.ValueLogCompressionBlock || noFsyncOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockMinLZ {
-			t.Fatalf("nofsync empty mode got compression=%v codec=%v, want (Block,MinLZ)", noFsyncOpts.ValueLog.Compression, noFsyncOpts.ValueLog.BlockCodec)
+		if noFsyncOpts.ValueLog.Compression != backenddb.ValueLogCompressionAuto || noFsyncOpts.ValueLog.BlockCodec != backenddb.ValueLogBlockAuto {
+			t.Fatalf("nofsync empty mode got compression=%v codec=%v, want (Auto,Auto)", noFsyncOpts.ValueLog.Compression, noFsyncOpts.ValueLog.BlockCodec)
 		}
 
 		// Pre-populated ValueLog.CompressionGoal honored on empty mode.

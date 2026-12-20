@@ -109,6 +109,29 @@ func (a *leafGenerationPackPublishAllocator) Pages() []uint64 {
 	return append([]uint64(nil), a.pages...)
 }
 
+func (a *leafGenerationPackPublishAllocator) RetirePages(ids []uint64) error {
+	if a == nil || len(ids) == 0 {
+		return nil
+	}
+	if a.allocator == nil || a.retireCommitSeq == 0 {
+		return errors.New("leaf generation pack: cannot retire unpublished pages")
+	}
+	if err := a.allocator.RetireCOWV1(ids, a.retireCommitSeq); err != nil {
+		return fmt.Errorf("leaf generation pack: retire unpublished pages: %w", err)
+	}
+	for _, id := range ids {
+		for i := len(a.pages) - 1; i >= 0; i-- {
+			if a.pages[i] == id {
+				last := len(a.pages) - 1
+				a.pages[i] = a.pages[last]
+				a.pages = a.pages[:last]
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func (a *leafGenerationPackPublishAllocator) Rollback() error {
 	if a == nil {
 		return nil
@@ -241,15 +264,16 @@ type leafRefRewriteCtx struct {
 	fencedRebaseLeavesRemaining int
 	fencedLeafAppended          bool
 
-	retired         []uint64
-	copied          int
-	copiedBytes     int64
-	internalVisited int
-	subtreesPruned  int
-	maxCopiedBytes  int64
-	leafFrameK      int
-	leafFrames      int
-	maxLeafFrameK   int
+	retired           []uint64
+	copied            int
+	copiedBytes       int64
+	internalVisited   int
+	subtreesPruned    int
+	maxCopiedBytes    int64
+	leafFrameK        int
+	autoRawSinglePage bool
+	leafFrames        int
+	maxLeafFrameK     int
 
 	sourceScan                  *leafGenerationScanContext
 	sourceGenerationByFile      map[uint32]uint64
@@ -271,6 +295,8 @@ func (c *leafRefRewriteCtx) hasPerSourceLeafProfiles() bool {
 	return c != nil && len(c.sourceLeafProfileByFile) > 0
 }
 
+// Locks held: none; sourceLeafProfileByFile is immutable for the lifetime of
+// one leaf-generation pack copy attempt.
 func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingProfile {
 	if c == nil {
 		return leafPackEncodingProfile{}
@@ -350,6 +376,9 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 		k = 1
 	}
 	if !c.hasPerSourceLeafProfiles() {
+		if c.autoRawSinglePage && !c.defaultLeafProfile.blockCompression {
+			k = 1
+		}
 		numFrames := (len(ptrs) + k - 1) / k
 		ranges := make([]leafPackFrameRange, 0, numFrames)
 		for start := 0; start < len(ptrs); start += k {
@@ -374,6 +403,23 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 			windowEnd = len(ptrs)
 		}
 		firstProf := c.leafProfileForFile(ptrs[start].ValueLogFileID())
+		if c.autoRawSinglePage && !firstProf.blockCompression {
+			ranges = append(ranges, leafPackFrameRange{
+				start:   start,
+				end:     start + 1,
+				profile: firstProf,
+			})
+			start++
+			continue
+		}
+		if c.autoRawSinglePage {
+			for i := start + 1; i < windowEnd; i++ {
+				if !c.leafProfileForFile(ptrs[i].ValueLogFileID()).blockCompression {
+					windowEnd = i
+					break
+				}
+			}
+		}
 		runEnd := c.contiguousProfileRunEnd(ptrs, start, firstProf, windowEnd)
 		if runEnd == windowEnd {
 			ranges = append(ranges, leafPackFrameRange{
@@ -484,6 +530,7 @@ type leafRefRewriteRunStats struct {
 	sourceLiveMovedByGeneration            map[uint64]leafGenerationLiveTotals
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
+	autoRawSinglePage                      bool
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -877,12 +924,18 @@ func (c *leafRefRewriteCtx) appendLeafPages(leafPages [][]byte) ([]page.LeafLogP
 	return c.appendLeafPagesWithDictControl(leafPages, false)
 }
 
+// Locks held: maintenanceMu held by caller; db.writeMu is NOT held during the
+// copy stage. Guards against attaching a dictionary encoder when block
+// compression is disabled and raw-page dictionary mode is inactive.
 func (c *leafRefRewriteCtx) appendLeafPagesWithDictControl(leafPages [][]byte, disableLeafDict bool) ([]page.LeafLogPtr, error) {
 	if c == nil || c.writer == nil || c.ridAlloc == nil {
 		return nil, errors.New("vlog-rewrite: missing leaf-ref rewrite appender state")
 	}
 	if len(leafPages) == 0 {
 		return nil, nil
+	}
+	if !disableLeafDict && c.writer.leafDictID != 0 && !c.writer.leafBlockCompression && !c.writer.leafDictUseRawPages {
+		disableLeafDict = true
 	}
 	if c.ctx != nil {
 		if err := c.ctx.Err(); err != nil {
@@ -1908,6 +1961,176 @@ func buildSplitInternalPages(
 
 var errSplitInternalRootNonConverging = errors.New("internal rewrite: split root failed to converge")
 
+type splitInternalLevelBuildFunc func(
+	entries []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) ([]internalRewriteEntry, error)
+
+func buildSplitInternalLevel(
+	entries []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) ([]internalRewriteEntry, error) {
+	levelEntries := make([]internalRewriteEntry, len(entries))
+	copy(levelEntries, entries)
+	levelEntries[0].key = nil
+	return buildSplitInternalPages(levelEntries, opts, allocHint, allocPage, writePage, 0, nil)
+}
+
+func internalUvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func internalCompactPageRefBytes(entries []internalRewriteEntry) (int, bool) {
+	if len(entries) == 0 {
+		return 0, false
+	}
+	var baseID uint64
+	for i, e := range entries {
+		if e.ref.Kind != page.ChildRefPage {
+			return 0, false
+		}
+		if i == 0 || e.ref.Page < baseID {
+			baseID = e.ref.Page
+		}
+	}
+	// Matches internalPrefixRestartInterval and child-ref delta encoding in
+	// internal/node/internal_prefix.go.
+	const restartInterval = 16
+	total := 0
+	var prevID uint64
+	for i, e := range entries {
+		if i%restartInterval == 0 {
+			total += internalUvarintLen(e.ref.Page - baseID)
+		} else {
+			diff := int64(e.ref.Page) - int64(prevID)
+			zz := uint64((diff << 1) ^ (diff >> 63))
+			total += internalUvarintLen(zz)
+		}
+		prevID = e.ref.Page
+	}
+	return total, true
+}
+
+func freeOptionalAllocatedPages(alloc interface{ Alloc(uint64) (uint64, error) }, ids []uint64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if retirer, ok := alloc.(interface{ RetirePages([]uint64) error }); ok {
+		return retirer.RetirePages(ids)
+	}
+	freer, ok := alloc.(interface{ Free(uint64) error })
+	if !ok {
+		return nil
+	}
+	var errs []error
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if err := freer.Free(id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func wrapSplitInternalLevels(
+	buildLevel splitInternalLevelBuildFunc,
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) (uint64, error) {
+	return wrapSplitInternalLevelsWithBridge(buildLevel, pages, opts, allocHint, allocPage, writePage, false)
+}
+
+func wrapSplitInternalLevelsWithBridge(
+	buildLevel splitInternalLevelBuildFunc,
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+	allowOneCompactBridge bool,
+) (uint64, error) {
+	if len(pages) == 0 {
+		return 0, errors.New("internal rewrite: empty split root")
+	}
+	bridgeAvailable := allowOneCompactBridge
+	current := pages
+	for len(current) > 1 {
+		next, err := buildLevel(current, opts, allocHint, allocPage, writePage)
+		if err != nil {
+			return 0, err
+		}
+		if len(next) >= len(current) {
+			if bridgeAvailable && len(next) == len(current) {
+				beforeBytes, okBefore := internalCompactPageRefBytes(current)
+				afterBytes, okAfter := internalCompactPageRefBytes(next)
+				if okBefore && okAfter && afterBytes < beforeBytes {
+					bridgeAvailable = false
+					current = next
+					continue
+				}
+			}
+			return 0, errSplitInternalRootNonConverging
+		}
+		current = next
+	}
+	return current[0].ref.Page, nil
+}
+
+// wrapSplitInternalLevelWithRetry reduces split root pages to a single root
+// using buildLevel while keeping wrapSplitInternalLevels' convergence guard.
+// On errSplitInternalRootNonConverging or node.ErrNodeFull for prefix or
+// base-delta encodings, it resets the failed attempt and retries with plain
+// BuilderOptions{}. If plain fallback also fails for a prefix+compact root
+// (e.g. a 4,059-byte separator with descending child IDs spaced >= 128 apart),
+// it retries compact wrapping while allowing at most one equal-page-count
+// bridge level at whichever level stalls, continuing only when that bridge
+// strictly shrinks the compact child-ref encoding width.
+func wrapSplitInternalLevelWithRetry(
+	buildLevel splitInternalLevelBuildFunc,
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+	resetAttempt func() error,
+) (uint64, error) {
+	newRoot, wrapErr := wrapSplitInternalLevels(buildLevel, pages, opts, allocHint, allocPage, writePage)
+	if wrapErr == nil || (!errors.Is(wrapErr, errSplitInternalRootNonConverging) && !errors.Is(wrapErr, node.ErrNodeFull)) || (!opts.InternalPrefixCompression && !opts.InternalBaseDelta) {
+		return newRoot, wrapErr
+	}
+	if resetAttempt != nil {
+		if resetErr := resetAttempt(); resetErr != nil {
+			return 0, errors.Join(wrapErr, resetErr)
+		}
+	}
+	newRoot, wrapErr = wrapSplitInternalLevels(buildLevel, pages, node.BuilderOptions{}, allocHint, allocPage, writePage)
+	if wrapErr == nil || (!errors.Is(wrapErr, errSplitInternalRootNonConverging) && !errors.Is(wrapErr, node.ErrNodeFull)) || !opts.InternalPrefixCompression || !opts.InternalCompactChildRefs {
+		return newRoot, wrapErr
+	}
+	if resetAttempt != nil {
+		if resetErr := resetAttempt(); resetErr != nil {
+			return 0, errors.Join(wrapErr, resetErr)
+		}
+	}
+	return wrapSplitInternalLevelsWithBridge(buildLevel, pages, opts, allocHint, allocPage, writePage, true)
+}
+
 // wrapSplitInternalRoot reduces multiple split root pages into a single root page
 // by building parent internal levels until only one page remains.
 func wrapSplitInternalRoot(
@@ -1917,24 +2140,7 @@ func wrapSplitInternalRoot(
 	allocPage func(hint uint64) (uint64, []byte, error),
 	writePage func(id uint64, data []byte) error,
 ) (uint64, error) {
-	if len(pages) == 0 {
-		return 0, errors.New("internal rewrite: empty split root")
-	}
-	current := pages
-	for len(current) > 1 {
-		levelEntries := make([]internalRewriteEntry, len(current))
-		copy(levelEntries, current)
-		levelEntries[0].key = nil
-		next, err := buildSplitInternalPages(levelEntries, opts, allocHint, allocPage, writePage, 0, nil)
-		if err != nil {
-			return 0, err
-		}
-		if len(next) >= len(current) {
-			return 0, errSplitInternalRootNonConverging
-		}
-		current = next
-	}
-	return current[0].ref.Page, nil
+	return wrapSplitInternalLevels(buildSplitInternalLevel, pages, opts, allocHint, allocPage, writePage)
 }
 
 func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
@@ -1948,6 +2154,7 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 	if c.alloc == nil {
 		return id, false, errors.New("vlog-rewrite: missing allocator")
 	}
+	var allocIDs []uint64
 	allocPage := func(hint uint64) (uint64, []byte, error) {
 		pid, err := c.alloc.Alloc(hint)
 		if err != nil {
@@ -1955,13 +2162,19 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 		}
 		buf, err := c.pager.GetForWrite(pid)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, errors.Join(err, freeOptionalAllocatedPages(c.alloc, []uint64{pid}))
 		}
+		allocIDs = append(allocIDs, pid)
 		return pid, buf, nil
 	}
-	newRoot, err := wrapSplitInternalRoot(pages, rootOpts, id, allocPage, nil)
+	resetAttempt := func() error {
+		err := freeOptionalAllocatedPages(c.alloc, allocIDs)
+		allocIDs = nil
+		return err
+	}
+	newRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, id, allocPage, nil, resetAttempt)
 	if err != nil {
-		return id, false, err
+		return id, false, errors.Join(err, resetAttempt())
 	}
 	return newRoot, true, nil
 }
@@ -2580,6 +2793,7 @@ func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *le
 	if len(pages) == 1 {
 		return pages[0].ref.Page, nil
 	}
+	var allocIDs []uint64
 	allocPage := func(hint uint64) (uint64, []byte, error) {
 		pid, err := alloc.Alloc(hint)
 		if err != nil {
@@ -2587,13 +2801,19 @@ func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *le
 		}
 		buf, err := alloc.pager.GetForWrite(pid)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, errors.Join(err, freeOptionalAllocatedPages(alloc, []uint64{pid}))
 		}
+		allocIDs = append(allocIDs, pid)
 		return pid, buf, nil
 	}
-	newRoot, err := wrapSplitInternalRoot(pages, rootOpts, id, allocPage, nil)
+	resetAttempt := func() error {
+		err := alloc.RetirePages(allocIDs)
+		allocIDs = nil
+		return err
+	}
+	newRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, id, allocPage, nil, resetAttempt)
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(err, resetAttempt())
 	}
 	remap[id] = newRoot
 	return newRoot, nil
@@ -2940,9 +3160,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		maxCopiedBytes:       maxCopiedBytes,
 		leafFrameK:           leafFrameK,
 	}
-	if runStats != nil && len(runStats.sourceLeafProfileByFile) > 0 {
-		leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
-		leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+	if runStats != nil {
+		if len(runStats.sourceLeafProfileByFile) > 0 {
+			leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		} else if runStats.autoRawSinglePage {
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		}
+		leafCtx.autoRawSinglePage = runStats.autoRawSinglePage
 	}
 	if runStats != nil && runStats.trackSourceLiveMoved {
 		leafCtx.sourceScan = &leafGenerationScanContext{

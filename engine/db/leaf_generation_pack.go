@@ -29,14 +29,122 @@ type leafPackEncodingProfile struct {
 	codec            valuelog.BlockCodec
 	zstdLevel        compresspolicy.ZSTDLevelHint
 	allowDict        bool
+	forbidZSTD       bool
+}
+
+func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
+	return compresspolicy.IsCandidateLegalForStream(
+		packIntent,
+		compresspolicy.StreamLeafVLog,
+		compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD},
+		page.PageSize,
+		false,
+	) != compresspolicy.CandidateExcludeNone
+}
+
+func leafPackDictCodec(packIntent compresspolicy.Intent, blockCodec valuelog.BlockCodec) valuelog.BlockCodec {
+	// Resolve the outer-leaf ZSTD dictionary encoder independently of the
+	// non-dict fallback block codec (e.g. unset->Snappy, ModeDict+LZ4, or
+	// PromotionKeepMinLZ under unpinned Auto/Balanced/StorageDense), while
+	// still honoring explicit non-ModeDict GoalAuto block codec pins.
+	if packIntent.Goal != compresspolicy.GoalAuto ||
+		(packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeDict) ||
+		!packIntent.Override.HasBlockCodec ||
+		packIntent.Override.BlockCodec == valuelog.BlockCodecNone ||
+		compresspolicy.IsZSTDCodec(packIntent.Override.BlockCodec) ||
+		compresspolicy.IsZSTDCodec(blockCodec) {
+		return valuelog.BlockCodecZSTD
+	}
+	return blockCodec
+}
+
+func leafPackDictCandidateLegal(packIntent compresspolicy.Intent, codec valuelog.BlockCodec, level compresspolicy.ZSTDLevelHint) bool {
+	if !allowRewriteDictForIntent(packIntent) {
+		return false
+	}
+	if packIntent.Tier == compresspolicy.TierGen0HotLeaf && !packIntent.Override.AllowOuterLeafZSTD && packIntent.Goal != compresspolicy.GoalStorageDense {
+		return false
+	}
+	// Preserve legacy GoalAuto+ModeBlock outer-leaf dict reuse expected by
+	// existing leaf-pack tests (e.g. ValueLogCompressionBlock+LZ4) while still
+	// rejecting codecs without on-disk dictionary formats. For all Auto and
+	// semantic intents, enforce full IsCandidateLegalForStream(IsDict: true)
+	// AND require the actual outer-leaf dict encoder codec (ZSTD) so an
+	// explicit LZ4 Auto pin cannot emit ZSTD dict frames labeled as lz4.
+	if packIntent.Goal == compresspolicy.GoalAuto && packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeBlock {
+		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecLZ4
+	}
+	dictCodec := leafPackDictCodec(packIntent, codec)
+	if dictCodec != valuelog.BlockCodecZSTD {
+		return false
+	}
+	return compresspolicy.IsCandidateLegalForStream(
+		packIntent,
+		compresspolicy.StreamLeafVLog,
+		compresspolicy.CandidateID{Codec: dictCodec, ZSTDLevel: level, IsDict: true},
+		page.PageSize,
+		true,
+	) == compresspolicy.CandidateExcludeNone
 }
 
 func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, leafCodec valuelog.BlockCodec) leafPackEncodingProfile {
+	if !packDec.Enabled || packIntent.Goal == compresspolicy.GoalOff {
+		return leafPackEncodingProfile{
+			blockCompression: false,
+			codec:            valuelog.BlockCodecNone,
+			zstdLevel:        compresspolicy.ZSTDLevelFastest,
+			allowDict:        false,
+			forbidZSTD:       true,
+		}
+	}
+	forbidZSTD := leafPackIntentForbidsZSTD(packIntent)
+	// Match allowRewriteDictForIntent (vlog_rewrite.go): reuse pre-admitted
+	// outer_leaf dictionaries whenever AllowsDict permits them (excluding
+	// GoalOff/GoalReadLatency/GoalWriteSpeed/ModeOff and non-opt-in hot leaves
+	// outside GoalStorageDense).
+	dictLegal := allowRewriteDictForIntent(packIntent) &&
+		!(packIntent.Tier == compresspolicy.TierGen0HotLeaf && !packIntent.Override.AllowOuterLeafZSTD && packIntent.Goal != compresspolicy.GoalStorageDense)
+	codec := leafCodec
+	blockEnabled := packDec.Enabled
+	if compresspolicy.IsCandidateLegalForStream(
+		packIntent,
+		compresspolicy.StreamLeafVLog,
+		compresspolicy.CandidateID{Codec: codec},
+		page.PageSize,
+		dictLegal,
+	) != compresspolicy.CandidateExcludeNone {
+		switch {
+		case packDec.Codec != valuelog.BlockCodecNone && compresspolicy.IsCandidateLegalForStream(
+			packIntent,
+			compresspolicy.StreamLeafVLog,
+			compresspolicy.CandidateID{Codec: packDec.Codec},
+			page.PageSize,
+			dictLegal,
+		) == compresspolicy.CandidateExcludeNone:
+			codec = packDec.Codec
+		case compresspolicy.IsCandidateLegalForStream(
+			packIntent,
+			compresspolicy.StreamLeafVLog,
+			compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
+			page.PageSize,
+			dictLegal,
+		) == compresspolicy.CandidateExcludeNone:
+			codec = valuelog.BlockCodecMinLZ
+		default:
+			codec = valuelog.BlockCodecNone
+			blockEnabled = false
+			dictLegal = false
+		}
+	}
+	if dictLegal && blockEnabled {
+		dictLegal = leafPackDictCandidateLegal(packIntent, codec, packDec.ZSTDLevel)
+	}
 	base := leafPackEncodingProfile{
-		blockCompression: packDec.Enabled,
-		codec:            leafCodec,
+		blockCompression: blockEnabled,
+		codec:            codec,
 		zstdLevel:        packDec.ZSTDLevel,
-		allowDict:        allowRewriteDictForIntent(packIntent) && packDec.Enabled,
+		allowDict:        dictLegal && blockEnabled,
+		forbidZSTD:       forbidZSTD,
 	}
 	// Align GoalAuto/legacy ZSTD base level with PromotionTarget so an
 	// already-ZSTD or unprobed generation matches a PromotionUpgrade generation
@@ -58,11 +166,15 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 	}
 	switch promo.Action {
 	case compresspolicy.PromotionUpgrade:
+		if base.forbidZSTD && compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+			return base
+		}
 		return leafPackEncodingProfile{
 			blockCompression: true,
 			codec:            promo.TargetCodec,
 			zstdLevel:        promo.TargetZSTDLevel,
 			allowDict:        base.allowDict,
+			forbidZSTD:       base.forbidZSTD,
 		}
 	case compresspolicy.PromotionKeepMinLZ:
 		return leafPackEncodingProfile{
@@ -72,7 +184,8 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 			// Keep base.allowDict: KeepMinLZ only rejects no-dict ZSTD vs MinLZ;
 			// an admitted (or legacy pinned) outer_leaf dictionary is already
 			// holdout-checked against BestNoDictBytes = min(MinLZ, ZSTD).
-			allowDict: base.allowDict,
+			allowDict:  base.allowDict,
+			forbidZSTD: base.forbidZSTD,
 		}
 	case compresspolicy.PromotionEmitRaw:
 		return leafPackEncodingProfile{
@@ -80,10 +193,13 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 			codec:            valuelog.BlockCodecNone,
 			zstdLevel:        compresspolicy.ZSTDLevelFastest,
 			allowDict:        false,
+			forbidZSTD:       base.forbidZSTD,
 		}
 	case compresspolicy.PromotionKeepCurrent:
 		out := base
-		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal && compresspolicy.IsZSTDCodec(promo.TargetCodec) {
+		if promo.SkipReason == compresspolicy.PromotionSkipAlreadyOptimal &&
+			compresspolicy.IsZSTDCodec(promo.TargetCodec) &&
+			!base.forbidZSTD {
 			out.blockCompression = true
 			out.codec = promo.TargetCodec
 			if promo.TargetZSTDLevel > out.zstdLevel {
@@ -94,6 +210,219 @@ func resolveLeafPackEncodingProfile(base leafPackEncodingProfile, promo compress
 	default:
 		return base
 	}
+}
+
+func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, base leafPackEncodingProfile, promo compresspolicy.PromotionDecision, probed bool) (leafPackEncodingProfile, compresspolicy.BoundedDecisionCounters) {
+	prof := resolveLeafPackEncodingProfile(base, promo, probed)
+	skipReason := "none"
+	if !probed {
+		skipReason = "unprobed_default"
+	} else if promo.SkipReason != compresspolicy.PromotionSkipNone {
+		skipReason = promo.SkipReason.String()
+	}
+	if prof.blockCompression &&
+		compresspolicy.IsCandidateLegalForStream(
+			packIntent,
+			compresspolicy.StreamLeafVLog,
+			compresspolicy.CandidateID{Codec: prof.codec},
+			page.PageSize,
+			prof.allowDict,
+		) != compresspolicy.CandidateExcludeNone {
+		prof = base
+		skipReason = "policy_disallows"
+	}
+	if !prof.blockCompression || !compresspolicy.AllowsDict(packIntent) {
+		prof.allowDict = false
+	} else if prof.allowDict && !leafPackDictCandidateLegal(packIntent, prof.codec, prof.zstdLevel) {
+		prof.allowDict = false
+	}
+	winnerCodec := "raw"
+	if prof.blockCompression {
+		winnerCodec = compresspolicy.CandidateID{Codec: prof.codec, ZSTDLevel: prof.zstdLevel}.Name()
+	}
+	if !prof.blockCompression && skipReason == "none" {
+		skipReason = "emit_raw"
+	}
+	effIntent := compresspolicy.ResolveEffectiveIntentLabel(packIntent, compresspolicy.StreamLeafVLog, compresspolicy.ObjectiveAuto)
+	counters := compresspolicy.BoundedDecisionCounters{
+		RequestedIntent: packIntent.Goal.String(),
+		EffectiveIntent: effIntent,
+		WinnerCodec:     winnerCodec,
+		SkipReason:      skipReason,
+		HoldoffActive:   promo.Incompressible,
+	}
+	return prof, counters
+}
+
+func aggregateLeafPackCounters(
+	packIntent compresspolicy.Intent,
+	baseLeafProfile leafPackEncodingProfile,
+	rawSourceIDs []uint32,
+	perFilePromo map[uint32]compresspolicy.PromotionDecision,
+	fallbackCounters compresspolicy.BoundedDecisionCounters,
+) (defaultProf leafPackEncodingProfile, sourceProfiles map[uint32]leafPackEncodingProfile, distinctCount int, counters compresspolicy.BoundedDecisionCounters, anyAllowsDict bool) {
+	defaultProf = baseLeafProfile
+	counters = fallbackCounters
+	anyAllowsDict = baseLeafProfile.allowDict && baseLeafProfile.blockCompression
+	if len(perFilePromo) == 0 {
+		return defaultProf, nil, 1, counters, anyAllowsDict
+	}
+	distinctProfiles := make(map[leafPackEncodingProfile]struct{}, 4)
+	profiles := make(map[uint32]leafPackEncodingProfile, len(rawSourceIDs))
+	var firstProfile leafPackEncodingProfile
+	firstSet := false
+	heterogeneous := false
+	anyHoldoff := false
+	anyAllowsDict = false
+	for _, rawID := range rawSourceIDs {
+		vFileID := page.ValueLogFileID(rawID)
+		promo, ok := perFilePromo[vFileID]
+		prof, fileCounters := resolveLeafPackEncodingProfileForIntent(packIntent, baseLeafProfile, promo, ok)
+		profiles[vFileID] = prof
+		distinctProfiles[prof] = struct{}{}
+		if prof.allowDict && prof.blockCompression {
+			anyAllowsDict = true
+		}
+		if fileCounters.HoldoffActive {
+			anyHoldoff = true
+		}
+		if !firstSet {
+			firstProfile = prof
+			counters = fileCounters
+			firstSet = true
+		} else if prof != firstProfile {
+			heterogeneous = true
+		}
+	}
+	counters.HoldoffActive = anyHoldoff
+	if heterogeneous {
+		sourceProfiles = profiles
+		// Preserve baseLeafProfile as the fallback default for unprobed
+		// files and systemZipper updates so an EmitRaw/KeepMinLZ source
+		// never overrides unrelated fallback writes.
+		defaultProf = baseLeafProfile
+		counters.WinnerCodec = "mixed"
+		counters.SkipReason = "heterogeneous_sources"
+	} else if firstSet {
+		defaultProf = firstProfile
+	}
+	distinctCount = len(distinctProfiles)
+	if distinctCount == 0 {
+		distinctCount = 1
+	}
+	return defaultProf, sourceProfiles, distinctCount, counters, anyAllowsDict
+}
+
+func leafPackSourceLivePages(selectedPlan LeafGenerationPlan) int {
+	total := 0
+	for _, g := range selectedPlan.Candidates {
+		if g.LivePages > 0 {
+			total += g.LivePages
+		}
+	}
+	if total <= 0 {
+		for _, g := range selectedPlan.Generations {
+			if g.LivePages > 0 {
+				total += g.LivePages
+			}
+		}
+	}
+	if total <= 0 && selectedPlan.CandidateLivePages > 0 {
+		total = selectedPlan.CandidateLivePages
+	}
+	return total
+}
+
+func leafPackActualWinnerName(prof leafPackEncodingProfile, hasLeafDict bool) string {
+	if !prof.blockCompression {
+		return "raw"
+	}
+	if hasLeafDict && prof.allowDict {
+		return compresspolicy.CandidateID{
+			Codec:     valuelog.BlockCodecZSTD,
+			ZSTDLevel: prof.zstdLevel,
+			IsDict:    true,
+		}.Name()
+	}
+	return compresspolicy.CandidateID{
+		Codec:     prof.codec,
+		ZSTDLevel: prof.zstdLevel,
+	}.Name()
+}
+
+func reconcileLeafPackWinnerCounters(
+	rawSourceIDs []uint32,
+	sourceProfiles map[uint32]leafPackEncodingProfile,
+	defaultProf leafPackEncodingProfile,
+	hasLeafDict bool,
+	counters compresspolicy.BoundedDecisionCounters,
+) compresspolicy.BoundedDecisionCounters {
+	if len(sourceProfiles) == 0 || len(rawSourceIDs) == 0 {
+		counters.WinnerCodec = leafPackActualWinnerName(defaultProf, hasLeafDict)
+		return counters
+	}
+	var first string
+	for i, rawID := range rawSourceIDs {
+		vFileID := page.ValueLogFileID(rawID)
+		prof, ok := sourceProfiles[vFileID]
+		if !ok {
+			prof = defaultProf
+		}
+		name := leafPackActualWinnerName(prof, hasLeafDict)
+		if i == 0 {
+			first = name
+		} else if name != first {
+			counters.WinnerCodec = "mixed"
+			return counters
+		}
+	}
+	counters.WinnerCodec = first
+	return counters
+}
+
+func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, requestedK int, defaultProf leafPackEncodingProfile, livePages int, sourceBytesLive int64) int {
+	if requestedK > 0 {
+		k := normalizeLeafGenerationPackLeafFrameK(requestedK)
+		if packIntent.Goal == compresspolicy.GoalReadLatency && packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
+			k = packDec.MaxFrameK
+		}
+		return k
+	}
+	if !defaultProf.blockCompression || defaultProf.codec == valuelog.BlockCodecNone {
+		return 1
+	}
+	records := livePages
+	if records <= 0 {
+		records = int(sourceBytesLive / int64(page.PageSize))
+	}
+	if records <= 0 {
+		return normalizeLeafGenerationPackLeafFrameK(0)
+	}
+	rawBytes := records * page.PageSize
+	ratio := 0.65
+	if defaultProf.codec == valuelog.BlockCodecMinLZ {
+		ratio = 0.72
+	}
+	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               records,
+		RawPayloadBytes:       rawBytes,
+		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(packDec.TargetFrameBytes),
+		ObservedRatio:         ratio,
+		Codec:                 defaultProf.codec,
+		PointReadTrace:        packIntent.Goal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead,
+		IncumbentK:            leafGenerationPackDefaultLeafFrameK,
+	})
+	k := geom.K
+	if k <= 0 {
+		k = leafGenerationPackDefaultLeafFrameK
+	}
+	if k > valuelog.MaxFrameK {
+		k = valuelog.MaxFrameK
+	}
+	if packDec.MaxFrameK > 0 && (packIntent.Goal == compresspolicy.GoalReadLatency || packIntent.Access == compresspolicy.AccessPointRead) && k > packDec.MaxFrameK {
+		k = packDec.MaxFrameK
+	}
+	return k
 }
 
 func leafGenerationPackDirectIntentName(segName string) string {
@@ -303,6 +632,9 @@ type LeafGenerationPackStats struct {
 	BytesCopied                     int64
 	LeafFramesWritten               int
 	MaxLeafFrameK                   int
+	LeafFrameKChosen                int
+	LeafProfileClasses              int
+	CompressionCounters             compresspolicy.BoundedDecisionCounters
 	InternalPagesVisited            int
 	SubtreesPruned                  int
 	CreatedFileIDs                  []uint32
@@ -534,6 +866,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		return stats, err
 	}
 
+	// Locks held: maintenanceMu only (db.mu and db.writeMu are not held during
+	// per-file promotion evaluation or candidate scoring).
 	packTier := effectiveRewriteTier(opts.compressionTier)
 	packIntent := db.compressPolicyIntent(packTier)
 	packDec := compresspolicy.Resolve(packIntent, compresspolicy.StreamObservation{})
@@ -543,40 +877,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	if promoErr != nil {
 		return stats, promoErr
 	}
-	defaultLeafProfile := resolveLeafPackEncodingProfile(baseLeafProfile, packPromo, packPromoProbed)
-	var sourceLeafProfiles map[uint32]leafPackEncodingProfile
-	anyProfileAllowsDict := defaultLeafProfile.allowDict && defaultLeafProfile.blockCompression
-	if len(perFilePromo) > 0 {
-		profiles := make(map[uint32]leafPackEncodingProfile, len(rawSourceIDs))
-		var firstProfile leafPackEncodingProfile
-		firstSet := false
-		heterogeneous := false
-		anyProfileAllowsDict = false
-		for _, rawID := range rawSourceIDs {
-			vFileID := page.ValueLogFileID(rawID)
-			promo, ok := perFilePromo[vFileID]
-			prof := resolveLeafPackEncodingProfile(baseLeafProfile, promo, ok)
-			profiles[vFileID] = prof
-			if prof.allowDict && prof.blockCompression {
-				anyProfileAllowsDict = true
-			}
-			if !firstSet {
-				firstProfile = prof
-				firstSet = true
-			} else if prof != firstProfile {
-				heterogeneous = true
-			}
-		}
-		if heterogeneous {
-			sourceLeafProfiles = profiles
-			// Preserve baseLeafProfile as the fallback default for unprobed
-			// files and systemZipper updates so an EmitRaw/KeepMinLZ source
-			// never overrides unrelated fallback writes.
-			defaultLeafProfile = baseLeafProfile
-		} else if firstSet {
-			defaultLeafProfile = firstProfile
-		}
-	}
+	defaultLeafProfile, packCounters := resolveLeafPackEncodingProfileForIntent(packIntent, baseLeafProfile, packPromo, packPromoProbed)
+	defaultLeafProfile, sourceLeafProfiles, distinctCount, packCounters, anyProfileAllowsDict := aggregateLeafPackCounters(packIntent, baseLeafProfile, rawSourceIDs, perFilePromo, packCounters)
+	stats.LeafProfileClasses = distinctCount
 	blockCompression := defaultLeafProfile.blockCompression
 	leafBlockCodec := defaultLeafProfile.codec
 	blockZSTDLevel := zstdEncoderLevelFromPolicy(defaultLeafProfile.zstdLevel)
@@ -584,7 +887,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool
-	if anyProfileAllowsDict {
+	if anyProfileAllowsDict && compresspolicy.AllowsDict(packIntent) {
 		var preSeq uint64
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq
@@ -601,6 +904,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			}
 		}
 	}
+	hasLeafDict := leafDictID != 0 && len(leafDictBytes) > 0
+	stats.CompressionCounters = reconcileLeafPackWinnerCounters(rawSourceIDs, sourceLeafProfiles, defaultLeafProfile, hasLeafDict, packCounters)
 
 	sourceValueIDs := make(map[uint32]struct{}, len(rawSourceIDs))
 	for _, rawID := range rawSourceIDs {
@@ -677,11 +982,10 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			protectedSystemRootIDs:  opts.ProtectedSystemRootIDs,
 			sourceLeafProfileByFile: sourceLeafProfiles,
 			defaultLeafProfile:      defaultLeafProfile,
+			autoRawSinglePage:       opts.LeafFrameK <= 0,
 		}
-		leafFrameK := normalizeLeafGenerationPackLeafFrameK(opts.LeafFrameK)
-		if db.valueLogCompressionGoal == CompressionGoalReadLatency && packDec.MaxFrameK > 0 && leafFrameK > packDec.MaxFrameK {
-			leafFrameK = packDec.MaxFrameK
-		}
+		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, leafPackSourceLivePages(selectedPlan), stats.SourceBytesLive)
+		stats.LeafFrameKChosen = leafFrameK
 		rewriteStarted := time.Now()
 		copied, copiedBytes, rewriteErr := db.rewriteLeafRefsOnline(ctx, writer, ridAlloc, sourceValueIDs, nil, 0, 0, false, 0, opts.Sync, leafFrameK, attempt, &rewriteStats)
 		rewriteStats.ApplyStages.SetupTimeNanos += rewriteStarted.Sub(attemptStarted).Nanoseconds()
@@ -733,6 +1037,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		stats.SubtreesPruned = rewriteStats.SubtreesPruned
 		stats.LeafFramesWritten = rewriteStats.LeafFramesWritten
 		stats.MaxLeafFrameK = rewriteStats.MaxLeafFrameK
+		if actual := writer.emittedLeafWinnerCodec(defaultLeafProfile.zstdLevel); actual != "" {
+			stats.CompressionCounters.WinnerCodec = actual
+		}
 		if copied > 0 {
 			createdIDs, err := writer.createdFileIDs()
 			if err != nil {
@@ -847,7 +1154,11 @@ func selectedLeafGenerationPackPlan(selection LeafGenerationPackSelection) LeafG
 }
 
 func normalizeLeafGenerationPackOptions(opts LeafGenerationPackOptions) LeafGenerationPackOptions {
-	opts.LeafFrameK = normalizeLeafGenerationPackLeafFrameK(opts.LeafFrameK)
+	// Preserve nonpositive LeafFrameK as the automatic-geometry sentinel until
+	// chooseLeafPackFrameK runs with the resolved profile and live byte count.
+	if opts.LeafFrameK > valuelog.MaxFrameK {
+		opts.LeafFrameK = valuelog.MaxFrameK
+	}
 	if opts.Force {
 		return opts
 	}
@@ -855,6 +1166,13 @@ func normalizeLeafGenerationPackOptions(opts LeafGenerationPackOptions) LeafGene
 		opts.MinReclaimPerByteCopiedPPM = leafGenerationPackDefaultMinReclaimPerByteCopiedPPM
 	}
 	return opts
+}
+
+func clampPositiveLeafGenerationPackLeafFrameK(k int) int {
+	if k > valuelog.MaxFrameK {
+		return valuelog.MaxFrameK
+	}
+	return k
 }
 
 func normalizeLeafGenerationPackLeafFrameK(k int) int {

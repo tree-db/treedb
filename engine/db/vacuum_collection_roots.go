@@ -121,7 +121,18 @@ func (a *vacuumRecordingAllocator) Free(id uint64) error {
 	if a == nil || a.base == nil {
 		return errors.New("vacuum: missing recording allocator")
 	}
-	return a.base.Free(id)
+	if err := a.base.Free(id); err != nil {
+		return err
+	}
+	for i := len(a.pages) - 1; i >= 0; i-- {
+		if a.pages[i] == id {
+			last := len(a.pages) - 1
+			a.pages[i] = a.pages[last]
+			a.pages = a.pages[:last]
+			break
+		}
+	}
+	return nil
 }
 
 func (a *vacuumRecordingAllocator) Alloc(hint uint64) (uint64, error) {
@@ -950,25 +961,19 @@ func (s *vacuumSharedCollectionRoots) acquireSubtree(
 		written = append(written, vacuumWrittenInternalPage{pid: pid, children: children})
 		return nil
 	}
-	newRoot, wrapErr := wrapSplitInternalRoot(pages, rootOpts, sourceRootID, allocPage, writePage)
-	if wrapErr != nil && (errors.Is(wrapErr, errSplitInternalRootNonConverging) || errors.Is(wrapErr, node.ErrNodeFull)) && (rootOpts.InternalPrefixCompression || rootOpts.InternalBaseDelta) {
-		if freeErr := s.freePages(allocIDs); freeErr != nil {
-			var childIDs []uint64
-			for _, p := range pages {
-				childIDs = append(childIDs, p.ref.Page)
-			}
-			return 0, 0, true, errors.Join(wrapErr, freeErr, s.releaseRoots(childIDs))
-		}
+	resetAttempt := func() error {
+		err := s.freePages(allocIDs)
 		allocIDs = nil
 		written = nil
-		newRoot, wrapErr = wrapSplitInternalRoot(pages, node.BuilderOptions{}, sourceRootID, allocPage, writePage)
+		return err
 	}
+	newRoot, wrapErr := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, sourceRootID, allocPage, writePage, resetAttempt)
 	if wrapErr != nil {
 		var childIDs []uint64
 		for _, p := range pages {
 			childIDs = append(childIDs, p.ref.Page)
 		}
-		return 0, 0, true, errors.Join(wrapErr, s.freePages(allocIDs), s.releaseRoots(childIDs))
+		return 0, 0, true, errors.Join(wrapErr, resetAttempt(), s.releaseRoots(childIDs))
 	}
 	for _, wp := range written {
 		s.dagByDest[wp.pid] = &vacuumSharedPageNode{

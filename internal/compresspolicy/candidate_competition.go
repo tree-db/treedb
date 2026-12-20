@@ -520,6 +520,13 @@ func resolveCompetitionObjective(intent Intent, obj CompetitionObjective) Compet
 	return ObjectiveBalanced
 }
 
+// ResolveEffectiveIntentLabel resolves the canonical objective-based
+// EffectiveIntent counter label for stream under intent using the shared
+// resolveCompetitionObjective policy.
+func ResolveEffectiveIntentLabel(intent Intent, stream StreamClass, obj CompetitionObjective) string {
+	return effectiveIntentLabel(stream, resolveCompetitionObjective(intent, obj))
+}
+
 // isDictWireCodecLegal reports whether codec supports dictionary compression on
 // disk in internal/valuelog. Only legacy ZSTD (0/BlockCodecZSTD) and LZ4 (2) are legal.
 func isDictWireCodecLegal(codec valuelog.BlockCodec) bool {
@@ -1105,6 +1112,17 @@ func CompeteCandidates(
 			wT, wS = 0.85, 0.15
 		} else {
 			wT, wS = gen0ScoreWeights(intent)
+			// When a caller explicitly selects ObjectiveBalanced (e.g.
+			// GoalWriteSpeed promoted to balanced at L1), never fall below
+			// ObjectiveThroughputHot's size-to-throughput ratio (0.15/0.85),
+			// while staying no denser than GoalBalanced across all durabilities.
+			if effObj == ObjectiveBalanced && wS*0.85 < wT*0.15 {
+				if intent.Durability == DurabilityNoFsync {
+					wT, wS = 0.80, 0.20
+				} else {
+					wT, wS = 0.75, 0.25
+				}
+			}
 		}
 		normRatio := normalizeGen0Ratio(ratio)
 		return wT*relTP + wS*(1.0/normRatio), net, ratio

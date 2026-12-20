@@ -91,6 +91,15 @@ func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compr
 			dictLegal = false
 		}
 	}
+	if dictLegal && blockEnabled {
+		dictLegal = compresspolicy.IsCandidateLegalForStream(
+			packIntent,
+			compresspolicy.StreamLeafVLog,
+			compresspolicy.CandidateID{Codec: codec, IsDict: true},
+			page.PageSize,
+			true,
+		) == compresspolicy.CandidateExcludeNone
+	}
 	base := leafPackEncodingProfile{
 		blockCompression: blockEnabled,
 		codec:            codec,
@@ -185,6 +194,14 @@ func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, b
 	}
 	if !prof.blockCompression || !compresspolicy.AllowsDict(packIntent) {
 		prof.allowDict = false
+	} else if prof.allowDict && compresspolicy.IsCandidateLegalForStream(
+		packIntent,
+		compresspolicy.StreamLeafVLog,
+		compresspolicy.CandidateID{Codec: prof.codec, ZSTDLevel: prof.zstdLevel, IsDict: true},
+		page.PageSize,
+		true,
+	) != compresspolicy.CandidateExcludeNone {
+		prof.allowDict = false
 	}
 	obj := compresspolicy.ObjectiveBalanced
 	switch {
@@ -276,7 +293,27 @@ func aggregateLeafPackCounters(
 	return defaultProf, sourceProfiles, distinctCount, counters, anyAllowsDict
 }
 
-func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, requestedK int, defaultProf leafPackEncodingProfile, sourceBytesLive int64) int {
+func leafPackSourceLivePages(selectedPlan LeafGenerationPlan) int {
+	total := 0
+	for _, g := range selectedPlan.Candidates {
+		if g.LivePages > 0 {
+			total += g.LivePages
+		}
+	}
+	if total <= 0 {
+		for _, g := range selectedPlan.Generations {
+			if g.LivePages > 0 {
+				total += g.LivePages
+			}
+		}
+	}
+	if total <= 0 && selectedPlan.CandidateLivePages > 0 {
+		total = selectedPlan.CandidateLivePages
+	}
+	return total
+}
+
+func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, requestedK int, defaultProf leafPackEncodingProfile, livePages int, sourceBytesLive int64) int {
 	if requestedK > 0 {
 		k := normalizeLeafGenerationPackLeafFrameK(requestedK)
 		if packIntent.Goal == compresspolicy.GoalReadLatency && packDec.MaxFrameK > 0 && k > packDec.MaxFrameK {
@@ -287,7 +324,10 @@ func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspoli
 	if !defaultProf.blockCompression || defaultProf.codec == valuelog.BlockCodecNone {
 		return 1
 	}
-	records := int(sourceBytesLive / int64(page.PageSize))
+	records := livePages
+	if records <= 0 {
+		records = int(sourceBytesLive / int64(page.PageSize))
+	}
 	if records <= 0 {
 		return normalizeLeafGenerationPackLeafFrameK(0)
 	}
@@ -875,7 +915,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			sourceLeafProfileByFile: sourceLeafProfiles,
 			defaultLeafProfile:      defaultLeafProfile,
 		}
-		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, stats.SourceBytesLive)
+		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, leafPackSourceLivePages(selectedPlan), stats.SourceBytesLive)
 		stats.LeafFrameKChosen = leafFrameK
 		rewriteStarted := time.Now()
 		copied, copiedBytes, rewriteErr := db.rewriteLeafRefsOnline(ctx, writer, ridAlloc, sourceValueIDs, nil, 0, 0, false, 0, opts.Sync, leafFrameK, attempt, &rewriteStats)

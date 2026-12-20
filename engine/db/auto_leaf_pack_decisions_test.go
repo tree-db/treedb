@@ -270,18 +270,18 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		intent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}
 		dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
 		rawProf := leafPackEncodingProfile{blockCompression: false, codec: valuelog.BlockCodecNone}
-		if k := chooseLeafPackFrameK(intent, dec, 0, rawProf, 16*page.PageSize); k != 1 {
+		if k := chooseLeafPackFrameK(intent, dec, 0, rawProf, 16, 16*page.PageSize); k != 1 {
 			t.Fatalf("raw automatic LeafFrameK = %d, want 1", k)
 		}
 		compProf := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecZSTD}
-		autoK := chooseLeafPackFrameK(intent, dec, 0, compProf, 8*page.PageSize)
+		autoK := chooseLeafPackFrameK(intent, dec, 0, compProf, 8, 8*page.PageSize)
 		if autoK == leafGenerationPackDefaultLeafFrameK || autoK < 1 || autoK > 8 {
 			t.Fatalf("small compressed automatic LeafFrameK = %d, want adapted <= 8 (!= %d)", autoK, leafGenerationPackDefaultLeafFrameK)
 		}
-		if negK := chooseLeafPackFrameK(intent, dec, -5, compProf, 8*page.PageSize); negK != autoK {
+		if negK := chooseLeafPackFrameK(intent, dec, -5, compProf, 8, 8*page.PageSize); negK != autoK {
 			t.Fatalf("negative sentinel LeafFrameK = %d, want %d", negK, autoK)
 		}
-		if expK := chooseLeafPackFrameK(intent, dec, 12, compProf, 8*page.PageSize); expK != 12 {
+		if expK := chooseLeafPackFrameK(intent, dec, 12, compProf, 8, 8*page.PageSize); expK != 12 {
 			t.Fatalf("explicit LeafFrameK override = %d, want 12", expK)
 		}
 	})
@@ -321,6 +321,61 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 					t.Fatalf("HoldoffActive=false, want true (OR across sources)")
 				}
 			})
+		}
+	})
+
+	t.Run("dict_legality_checks_actual_codec_with_is_dict", func(t *testing.T) {
+		minlzIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode:       true,
+				Mode:          compresspolicy.ModeAuto,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecMinLZ,
+			},
+		}
+		minlzDec := compresspolicy.Resolve(minlzIntent, compresspolicy.StreamObservation{})
+		prof := baseLeafPackEncodingProfile(minlzIntent, minlzDec, valuelog.BlockCodecMinLZ)
+		if prof.codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected MinLZ codec, got %v", prof.codec)
+		}
+		if prof.allowDict {
+			t.Fatalf("MinLZ outer-leaf pack must not enable ZSTD dict (prof=%+v)", prof)
+		}
+		resProf, resCounters := resolveLeafPackEncodingProfileForIntent(minlzIntent, prof, compresspolicy.PromotionDecision{
+			Action:      compresspolicy.PromotionKeepMinLZ,
+			TargetCodec: valuelog.BlockCodecMinLZ,
+		}, true)
+		if resProf.allowDict {
+			t.Fatalf("resolveLeafPackEncodingProfileForIntent allowed dict for MinLZ (prof=%+v counters=%+v)", resProf, resCounters)
+		}
+		if resCounters.WinnerCodec != "minlz" {
+			t.Fatalf("expected WinnerCodec=minlz, got %+v", resCounters)
+		}
+	})
+
+	t.Run("geometry_uses_summed_live_pages_not_compressed_bytes", func(t *testing.T) {
+		plan := LeafGenerationPlan{
+			Candidates: []LeafGenerationPlanGeneration{
+				{GenerationID: 1, LivePages: 12},
+				{GenerationID: 2, LivePages: 20},
+			},
+			CandidateBytesLive: 6 * page.PageSize, // simulates 5.3x compressed live bytes
+		}
+		livePages := leafPackSourceLivePages(plan)
+		if livePages != 32 {
+			t.Fatalf("leafPackSourceLivePages = %d, want 32", livePages)
+		}
+		intent := compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierColdCompact}
+		dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+		compProf := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecZSTD}
+		// 32 live pages (128 KiB raw) must pick a larger K than the compressed
+		// 6-page estimate (24 KiB raw).
+		kFromPages := chooseLeafPackFrameK(intent, dec, 0, compProf, livePages, plan.CandidateBytesLive)
+		kFromBytes := chooseLeafPackFrameK(intent, dec, 0, compProf, 0, plan.CandidateBytesLive)
+		if kFromPages <= kFromBytes {
+			t.Fatalf("expected K from 32 live pages (%d) > K from compressed bytes (%d)", kFromPages, kFromBytes)
 		}
 	})
 }

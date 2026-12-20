@@ -41,6 +41,7 @@ const (
 	OIDInt2             uint32 = 21
 	OIDInt4             uint32 = 23
 	OIDText             uint32 = 25
+	OIDOID              uint32 = 26
 	OIDJSON             uint32 = 114
 	OIDJSONArray        uint32 = 199
 	OIDFloat4           uint32 = 700
@@ -266,7 +267,7 @@ func oidTypeSize(oid uint32) int16 {
 		return 1
 	case OIDInt2:
 		return 2
-	case OIDInt4, OIDFloat4, OIDVoid:
+	case OIDInt4, OIDOID, OIDFloat4, OIDVoid:
 		return 4
 	case OIDInt8, OIDFloat8:
 		return 8
@@ -1023,6 +1024,8 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		switch oid {
 		case OIDInt4:
 			return binary.BigEndian.AppendUint32(dst, uint32(int32(x))), nil
+		case OIDOID:
+			return binary.BigEndian.AppendUint32(dst, uint32(x)), nil
 		case OIDInt2:
 			return binary.BigEndian.AppendUint16(dst, uint16(int16(x))), nil
 		case OIDFloat8:

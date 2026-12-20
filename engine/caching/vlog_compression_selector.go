@@ -513,21 +513,6 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogD
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.dictGenerationAuthor && s.dictGeneration != 0 && s.dictGeneration != gen && classIdx != int(vlogDictClassSingleValue) {
-		// Preserve an already-active non-authoritative single-value dict when
-		// the first authoritative publish happens for outer_leaf.
-		s.activeDictEntries[vlogDictClassSingleValue] = dictClassMetricsEntry{
-			id: s.dictGeneration,
-			metrics: [2]vlogCandidateMetrics{
-				s.metrics[vlogAutoCandidateDict],
-				s.metrics[vlogAutoCandidateDictLZ4],
-			},
-			seeded: [2]bool{
-				s.seededCandidates[vlogAutoCandidateDict],
-				s.seededCandidates[vlogAutoCandidateDictLZ4],
-			},
-		}
-	}
 	if s.dictGenerationAuthor {
 		s.saveActiveDictMetricsLocked()
 	}
@@ -535,7 +520,7 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogD
 	prevClass := s.activeDictEntries[classIdx].id
 	if gen == 0 {
 		s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
-		if prevClass != 0 && s.dictGeneration == prevClass {
+		if prevClass != 0 && s.dictGeneration == prevClass && s.findActiveDictEntryLocked(prevClass) < 0 {
 			s.dictGeneration = 0
 			s.clearDictViewLocked()
 			s.resetDictIncumbentLocked()
@@ -552,11 +537,113 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogD
 	// switch the view to the newly published generation so subsequent seeding
 	// applies directly to it without wiping a concurrently active class.
 	s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
-	if prevClass != 0 && s.dictGeneration == prevClass {
+	if prevClass != 0 && s.dictGeneration == prevClass && s.findActiveDictEntryLocked(prevClass) < 0 {
 		s.resetDictIncumbentLocked()
 	}
 	s.dictGeneration = gen
 	s.clearDictViewLocked()
+}
+
+func (s *vlogCompressionSelector) syncPublishedDictGenerations(ids [vlogDictClassCount]uint64) {
+	if s == nil {
+		return
+	}
+	anyNonzero := false
+	for _, id := range ids {
+		if id != 0 {
+			anyNonzero = true
+			break
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !anyNonzero && !s.dictGenerationAuthor {
+		return
+	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevCurrent := s.dictGeneration
+	currentSlotUpdated := false
+	for classIdx, gen := range ids {
+		prevClass := s.activeDictEntries[classIdx].id
+		if prevClass == gen {
+			continue
+		}
+		if prevClass != 0 && prevCurrent == prevClass {
+			currentSlotUpdated = true
+		}
+		if gen == 0 {
+			s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+		} else {
+			s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+		}
+	}
+	if prevCurrent != 0 {
+		if idx := s.findActiveDictEntryLocked(prevCurrent); idx >= 0 {
+			if currentSlotUpdated {
+				s.loadActiveDictMetricsLocked(idx)
+			}
+			return
+		}
+		s.resetDictIncumbentLocked()
+	}
+	for idx := range s.activeDictEntries {
+		if s.activeDictEntries[idx].id != 0 {
+			s.loadActiveDictMetricsLocked(idx)
+			return
+		}
+	}
+	s.dictGeneration = 0
+	s.clearDictViewLocked()
+}
+
+func (s *vlogCompressionSelector) syncDictGenerationForClassIfChanged(class vlogDictClass, gen uint64) {
+	if s == nil {
+		return
+	}
+	classIdx := int(class)
+	if classIdx < 0 || classIdx >= vlogDictClassCount {
+		classIdx = int(vlogDictClassSingleValue)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen == 0 && !s.dictGenerationAuthor {
+		return
+	}
+	if s.dictGenerationAuthor && s.activeDictEntries[classIdx].id == gen {
+		return
+	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevClass := s.activeDictEntries[classIdx].id
+	if gen == 0 {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+	} else {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+	}
+	if prevClass != 0 && s.dictGeneration == prevClass {
+		if idx := s.findActiveDictEntryLocked(prevClass); idx >= 0 {
+			s.loadActiveDictMetricsLocked(idx)
+			return
+		}
+		s.resetDictIncumbentLocked()
+		for idx := range s.activeDictEntries {
+			if s.activeDictEntries[idx].id != 0 {
+				s.loadActiveDictMetricsLocked(idx)
+				return
+			}
+		}
+		s.dictGeneration = 0
+		s.clearDictViewLocked()
+		return
+	}
+	if s.dictGeneration == 0 && gen != 0 {
+		s.loadActiveDictMetricsLocked(classIdx)
+	}
 }
 
 func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
@@ -2165,12 +2252,19 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	staleAuthorDict := false
 	if dictID != 0 {
 		if s.dictGenerationAuthor {
 			if s.dictGeneration != dictID {
 				if idx := s.findActiveDictEntryLocked(dictID); idx >= 0 {
 					s.saveActiveDictMetricsLocked()
 					s.loadActiveDictMetricsLocked(idx)
+				} else {
+					// Unknown/superseded authoritative dictID: do not reuse the
+					// currently viewed dictionary's metrics or mutate incumbent
+					// state for this delayed request.
+					staleAuthorDict = true
+					dictAvailable = false
 				}
 			}
 		} else {
@@ -2179,6 +2273,20 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	}
 	if rawPayloadBytes <= 0 {
 		return vlogWriteOff, s.seedCodec, false
+	}
+	if staleAuthorDict {
+		if s.holdRemaining > 0 {
+			s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
+			return vlogWriteOff, s.seedCodec, false
+		}
+		target := s.preferredCandidate(false)
+		target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
+		if !s.candidateAllowedLocked(target) {
+			target = vlogAutoCandidateOff
+		}
+		mode, codec := candidateWriteMode(target, s.seedCodec)
+		s.recordDecisionLocked(mode, codec, "stale_dict_fallback", false)
+		return mode, codec, false
 	}
 	rawBytes := uint64(rawPayloadBytes)
 

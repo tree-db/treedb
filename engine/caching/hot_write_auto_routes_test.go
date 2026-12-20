@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"context"
 	"testing"
 
 	"treedb.dev/internal/compresspolicy"
@@ -582,15 +583,31 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
 
 		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 202)
-		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 2<<10, 4000, false)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 400, 2000, false)
+		sel.observeWithDictID(vlogWriteBlock, valuelog.BlockCodecMinLZ, 0, 4<<10, 2048, 4000, false)
+		sel.mu.Lock()
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.mu.Unlock()
 
 		// Delayed write carrying stale captured dictID=101 must neither roll
-		// back dictGeneration nor clear dictID=202 measurements.
-		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		// back dictGeneration, clear dictID=202 measurements, nor reuse 202's
+		// winning dictionary metrics; it must pick an eligible non-dict fallback.
+		staleMode, staleCodec, _ := sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		if isVlogWriteDictMode(staleMode) {
+			t.Fatalf("stale chooseWithDictID(101) reused active dictID=202 metrics: got (%v, %v)", staleMode, staleCodec)
+		}
+		if staleMode != vlogWriteBlock || staleCodec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("stale chooseWithDictID(101) expected non-dict MinLZ fallback, got (%v, %v)", staleMode, staleCodec)
+		}
 		sel.mu.Lock()
 		if sel.dictGeneration != 202 {
 			sel.mu.Unlock()
 			t.Fatalf("stale chooseWithDictID rolled back dictGeneration to %d, want 202", sel.dictGeneration)
+		}
+		if sel.currentCandidate != vlogAutoCandidateDict {
+			cur := sel.currentCandidate
+			sel.mu.Unlock()
+			t.Fatalf("stale chooseWithDictID mutated active incumbent: got %v, want %v", cur, vlogAutoCandidateDict)
 		}
 		if sel.metrics[vlogAutoCandidateDict].samples != 1 {
 			samples := sel.metrics[vlogAutoCandidateDict].samples
@@ -689,6 +706,75 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel.mu.Unlock()
 		if m101AfterRotate.samples != 1 || m101AfterRotate.ratio > 0.30 {
 			t.Fatalf("rotating outer_leaf wiped single_value=101 metrics: %+v", m101AfterRotate)
+		}
+	})
+
+	t.Run("reopen_set_dict_store_preserves_non_rotated_class_after_single_class_rotation", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		db := &DB{
+			valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
+			lanes:                 []lane{{vlogCompressionSelector: sel}},
+		}
+		store := &classReadWriteDictStoreForClassPublishTest{
+			legacyDictStoreForClassPublishTest: &legacyDictStoreForClassPublishTest{currentID: 101},
+			classCurrent: map[string]uint64{
+				vlogDictClassSuffix(vlogDictClassSingleValue): 101,
+				vlogDictClassSuffix(vlogDictClassOuterLeaf):   202,
+			},
+		}
+
+		// Reopen restores both authoritative class IDs into the selector.
+		db.SetDictStore(store)
+		sel.mu.Lock()
+		if !sel.dictGenerationAuthor {
+			sel.mu.Unlock()
+			t.Fatalf("expected SetDictStore to register authoritative dict generations")
+		}
+		if sel.activeDictEntries[vlogDictClassSingleValue].id != 101 || sel.activeDictEntries[vlogDictClassOuterLeaf].id != 202 {
+			entries := sel.activeDictEntries
+			sel.mu.Unlock()
+			t.Fatalf("unexpected activeDictEntries after SetDictStore: %+v", entries)
+		}
+		sel.mu.Unlock()
+
+		// Alternate between both restored classes and measure distinct ratios.
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
+		_, _, _ = sel.chooseWithDictID(true, 202, 4<<10, 4<<10)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 3<<10, 4000, false)
+
+		// Rotate only outer_leaf (202 -> 303); single_value=101 must remain
+		// authoritative and keep accepting observations.
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 303)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.mu.Lock()
+		m101 := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if m101.samples != 2 || m101.ratio > 0.30 {
+			t.Fatalf("single_value=101 observation discarded or wiped after outer_leaf rotation: %+v", m101)
+		}
+
+		// A currentDictIDForClass refresh updating outer_leaf (303 -> 404) must
+		// also keep single_value=101 active with its accumulated metrics.
+		store.classCurrent[vlogDictClassSuffix(vlogDictClassOuterLeaf)] = 404
+		db.dictCurrentOpsByClass[vlogDictClassOuterLeaf].Store((1 << 16) - 1)
+		gotID, err := db.currentDictIDForClass(context.Background(), vlogDictClassOuterLeaf)
+		if err != nil || gotID != 404 {
+			t.Fatalf("currentDictIDForClass(outer_leaf) = (%d, %v), want (404, nil)", gotID, err)
+		}
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
+		sel.mu.Lock()
+		m101AfterRefresh := sel.metrics[vlogAutoCandidateDict]
+		outerID := sel.activeDictEntries[vlogDictClassOuterLeaf].id
+		sel.mu.Unlock()
+		if outerID != 404 {
+			t.Fatalf("expected outer_leaf slot synced to 404, got %d", outerID)
+		}
+		if m101AfterRefresh.samples != 3 || m101AfterRefresh.ratio > 0.30 {
+			t.Fatalf("single_value=101 lost after outer_leaf refresh: %+v", m101AfterRefresh)
 		}
 	})
 }

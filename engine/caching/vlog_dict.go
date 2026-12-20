@@ -493,9 +493,43 @@ func (db *DB) publishDictGenerationToSelectors(class vlogDictClass, dictID uint6
 	if db == nil {
 		return
 	}
-	for i := range db.lanes {
-		if s := db.lanes[i].vlogCompressionSelector; s != nil {
-			s.setPublishedDictGenerationForClass(class, dictID)
+	for _, l := range db.allValueLogWriterLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.setPublishedDictGenerationForClass(class, dictID)
+		}
+	}
+}
+
+func (db *DB) cachedDictIDsByClass() [vlogDictClassCount]uint64 {
+	var ids [vlogDictClassCount]uint64
+	if db == nil {
+		return ids
+	}
+	for i := 0; i < vlogDictClassCount; i++ {
+		ids[i] = db.dictCurrentCachedByClass[i].Load()
+	}
+	return ids
+}
+
+func (db *DB) syncPublishedDictGenerationsToSelectors() {
+	if db == nil {
+		return
+	}
+	ids := db.cachedDictIDsByClass()
+	for _, l := range db.allValueLogWriterLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.syncPublishedDictGenerations(ids)
+		}
+	}
+}
+
+func (db *DB) syncDictGenerationForClassToSelectors(class vlogDictClass, dictID uint64) {
+	if db == nil {
+		return
+	}
+	for _, l := range db.allValueLogWriterLanesSnapshot() {
+		if l != nil && l.vlogCompressionSelector != nil {
+			l.vlogCompressionSelector.syncDictGenerationForClassIfChanged(class, dictID)
 		}
 	}
 }

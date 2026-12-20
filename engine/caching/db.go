@@ -3949,6 +3949,7 @@ func (db *DB) newValueLogCompressionSelectorForTier(tier compresspolicy.Lifecycl
 	)
 	sel.disableDictLZ4 = db.cow != nil
 	sel.setIntent(intent)
+	sel.syncPublishedDictGenerations(db.cachedDictIDsByClass())
 	return sel
 }
 
@@ -5113,6 +5114,7 @@ func (db *DB) SetDictStore(store DictStore) {
 			}
 		}
 	}
+	db.syncPublishedDictGenerationsToSelectors()
 	db.valueLogDictBytesMu.Lock()
 	db.valueLogDictBytesID = 0
 	db.valueLogDictBytes = nil
@@ -5271,12 +5273,16 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 					dictID = globalDictID
 					db.dictCurrentCached.Store(globalDictID)
 					db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(globalDictID)
+					if clampedClass != vlogDictClassSingleValue {
+						db.syncDictGenerationForClassToSelectors(vlogDictClassSingleValue, globalDictID)
+					}
 				}
 			}
 			db.dictCurrentCachedByClass[classIdx].Store(dictID)
 			if clampedClass == vlogDictClassSingleValue {
 				db.dictCurrentCached.Store(dictID)
 			}
+			db.syncDictGenerationForClassToSelectors(clampedClass, dictID)
 			return dictID, nil
 		}
 	}
@@ -5298,6 +5304,10 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 	db.dictCurrentCached.Store(dictID)
 	db.dictCurrentCachedByClass[classIdx].Store(dictID)
 	db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(dictID)
+	db.syncDictGenerationForClassToSelectors(vlogDictClassSingleValue, dictID)
+	if clampedClass != vlogDictClassSingleValue {
+		db.syncDictGenerationForClassToSelectors(clampedClass, dictID)
+	}
 	return dictID, nil
 }
 

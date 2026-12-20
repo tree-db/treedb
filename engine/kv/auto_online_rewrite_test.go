@@ -82,3 +82,65 @@ func TestAutoOnlineMaintenanceParity_PublicKV(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoOnlineRewrite_ExplicitBlockCodecPinHonored(t *testing.T) {
+	dir := t.TempDir()
+	// First write a MinLZ-compressed source segment whose ZSTD savings are
+	// deliberately tiny (repetitive pattern that MinLZ already compresses well)
+	// so EvaluateSegmentPromotion would return PromotionKeepMinLZ without the
+	// explicit block-codec pin guard.
+	db1, err := Open(Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1,
+			Compression:      ValueLogCompressionBlock,
+			BlockCodec:       ValueLogBlockMinLZ,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open(minlz): %v", err)
+	}
+	payload := bytes.Repeat([]byte("A"), 4096)
+	for i := 0; i < 64; i++ {
+		if err := db1.Set([]byte(fmt.Sprintf("pin-%04d", i)), payload); err != nil {
+			_ = db1.Close()
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := db1.Checkpoint(); err != nil {
+		_ = db1.Close()
+		t.Fatalf("Checkpoint(minlz): %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close(minlz): %v", err)
+	}
+
+	// Reopen with an explicit Block+ZSTD pin and run online rewrite.
+	db2, err := Open(Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: ValueLogOptions{
+			PointerThreshold: 1,
+			Compression:      ValueLogCompressionBlock,
+			BlockCodec:       ValueLogBlockZSTD,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open(zstd): %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	rwStats, err := db2.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		BatchSize:      32,
+		MaxCopiedBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if rwStats.RecordsCopied == 0 {
+		t.Fatalf("expected online rewrite to copy records, got %+v", rwStats)
+	}
+	if got := rwStats.CompressionCounters.WinnerCodec; got != "zstd_default" && got != "zstd" && got != "zstd_fastest" && got != "zstd_better" {
+		t.Fatalf("expected explicit Block+ZSTD pin to be honored on online rewrite, got counters=%+v", rwStats.CompressionCounters)
+	}
+}

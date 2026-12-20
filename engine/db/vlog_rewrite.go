@@ -3745,7 +3745,8 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		sort.Slice(probeSourceIDs, func(i, j int) bool { return probeSourceIDs[i] < probeSourceIDs[j] })
 	}
-	if len(probeSourceIDs) > 0 {
+	explicitBlockPin := intentHasExplicitBlockCodecPin(rewriteIntent)
+	if len(probeSourceIDs) > 0 && !explicitBlockPin {
 		var promoErr error
 		sourcePromoByFile, sourcePromo, sourcePromoProbed, promoErr = evaluateValueLogFilesPromotionPerFile(ctx, files, probeSourceIDs, rewriteIntent)
 		if promoErr != nil {
@@ -9124,8 +9125,12 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 	return false
 }
 
+func intentHasExplicitBlockCodecPin(intent compresspolicy.Intent) bool {
+	return intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeBlock && intent.Override.HasBlockCodec
+}
+
 func (it *rewriteIterator) hasExplicitBlockCodecPin() bool {
-	return it != nil && it.intent.Override.HasMode && it.intent.Override.Mode == compresspolicy.ModeBlock && it.intent.Override.HasBlockCodec
+	return it != nil && intentHasExplicitBlockCodecPin(it.intent)
 }
 
 func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw bool, err error) {

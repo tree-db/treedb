@@ -3516,6 +3516,11 @@ func (c *connHandler) nonTextRowColMap(name string) map[string]bool {
 	return out
 }
 
+func isNonTextDeclaredArrayIdent(e tdbsql.Expr, scope *selectSchemaScope) bool {
+	id, ok := e.(*tdbsql.IdentExpr)
+	return ok && scope != nil && scope.isNonTextDeclaredIdent(id)
+}
+
 func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {
 	if s == nil || id == nil || len(id.Parts) == 0 {
 		return false
@@ -4346,7 +4351,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			}
 			oid := inferExprOID(w.Result, scope)
 			branchOIDs[i] = oid
-			if oid == OIDTextArray || oid == OIDVarcharArray {
+			if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(w.Result, scope) {
 				hasTextArray = true
 			}
 		}
@@ -4359,7 +4364,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				} else {
 					oid := inferExprOID(x.Else, scope)
 					branchOIDs[idx] = oid
-					if oid == OIDTextArray || oid == OIDVarcharArray {
+					if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Else, scope) {
 						hasTextArray = true
 					}
 				}
@@ -4449,14 +4454,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					return OIDTextArray
 				}
 				oid := inferExprOID(x.Args[0], scope)
-				if oid == OIDTextArray || oid == OIDVarcharArray {
+				if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Args[0], scope) {
 					return oid
 				}
 				if len(x.Args) >= 2 && isUntypedTextArrayCandidate(x.Args[0]) {
 					if isStringArrayExpr(x.Args[1], scope) {
 						return OIDTextArray
 					}
-					if oid2 := inferExprOID(x.Args[1], scope); oid2 == OIDTextArray || oid2 == OIDVarcharArray {
+					if oid2 := inferExprOID(x.Args[1], scope); (oid2 == OIDTextArray || oid2 == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Args[1], scope) {
 						return OIDTextArray
 					}
 				}
@@ -4483,7 +4488,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					continue
 				}
 				oid := inferExprOID(arg, scope)
-				if oid != OIDTextArray && oid != OIDVarcharArray {
+				if (oid != OIDTextArray && oid != OIDVarcharArray) || isNonTextDeclaredArrayIdent(arg, scope) {
 					return 0
 				}
 				if out == 0 {

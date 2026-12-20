@@ -1010,6 +1010,28 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	case OIDJSONB:
 		dst = append(dst, 1) // jsonb binary format version 1
 		return appendEncodedText(dst, v, oid)
+	case OIDOID:
+		var x int64
+		switch n := v.(type) {
+		case int64:
+			x = n
+		case int:
+			x = int64(n)
+		case int32:
+			x = int64(n)
+		default:
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type oid: %T", v),
+			}
+		}
+		if x < 0 || x > math.MaxUint32 {
+			return dst, &PGError{
+				Code:    "22003",
+				Message: fmt.Sprintf("oid out of range: %d", x),
+			}
+		}
+		return binary.BigEndian.AppendUint32(dst, uint32(x)), nil
 	case OIDNameArray:
 		if elems, ok := decodeStringArrayValue(v); ok {
 			return appendPGNameArrayBinary(dst, elems), nil
@@ -1024,8 +1046,6 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		switch oid {
 		case OIDInt4:
 			return binary.BigEndian.AppendUint32(dst, uint32(int32(x))), nil
-		case OIDOID:
-			return binary.BigEndian.AppendUint32(dst, uint32(x)), nil
 		case OIDInt2:
 			return binary.BigEndian.AppendUint16(dst, uint16(int16(x))), nil
 		case OIDFloat8:

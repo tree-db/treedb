@@ -1,7 +1,10 @@
 package sql
 
 import (
+	"errors"
 	"math"
+	"strconv"
+	"strings"
 
 	"treedb.dev/query"
 )
@@ -26,12 +29,29 @@ func evalPGIsOtherTempSchema(args []query.Value) (query.Value, error) {
 	if args[0].IsNullOrMissing() {
 		return query.NullValue(), nil
 	}
-	oid, err := pgCatalogArgAsInt64(args[0], "oid")
-	if err != nil {
-		return query.Value{}, err
-	}
-	if oid < 0 || oid > math.MaxUint32 {
-		return query.Value{}, schemaErr("22003", "oid out of range: %d", oid)
+	switch args[0].Kind {
+	case query.KindInt64:
+		if args[0].I64 < 0 || args[0].I64 > math.MaxUint32 {
+			return query.Value{}, schemaErr("22003", "oid out of range: %d", args[0].I64)
+		}
+	case query.KindUint64:
+		if args[0].U64 > math.MaxUint32 {
+			return query.Value{}, schemaErr("22003", "oid out of range: %d", args[0].U64)
+		}
+	case query.KindString:
+		s := strings.TrimSpace(args[0].AsString())
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return query.Value{}, schemaErr("22003", "oid out of range: %q", args[0].AsString())
+			}
+			return query.Value{}, schemaErr("22P02", "invalid input syntax for type oid: %q", args[0].AsString())
+		}
+		if n < 0 || n > math.MaxUint32 {
+			return query.Value{}, schemaErr("22003", "oid out of range: %d", n)
+		}
+	default:
+		return query.Value{}, schemaErr("22P02", "invalid input syntax for type oid: got %s", args[0].Kind)
 	}
 	return query.BoolValue(false), nil
 }

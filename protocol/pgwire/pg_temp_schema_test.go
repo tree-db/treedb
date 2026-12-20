@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -44,6 +45,26 @@ func TestPGTempSchemaOIDInferenceAndEncoding(t *testing.T) {
 		if len(gotBin) != 4 || !bytes.Equal(gotBin, wantBin) {
 			t.Fatalf("appendEncodedBinary(%d, OIDOID) = %x (len %d), want %x (len 4)", v, gotBin, len(gotBin), wantBin)
 		}
+	}
+
+	// Unary negation must not preserve OIDOID (result is signed int8).
+	negOID := &tdbsql.UnaryExpr{Op: query.OpNeg, Child: &tdbsql.FuncExpr{Name: "pg_my_temp_schema"}}
+	if got := inferExprOID(negOID, nil); got != OIDInt8 {
+		t.Fatalf("inferExprOID(-pg_my_temp_schema()) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+
+	// Binary OID encoding must reject out-of-range ints (22003) and non-integer values (22P02).
+	for _, bad := range []int64{-1, 4294967296} {
+		_, err := appendEncodedBinary(nil, bad, OIDOID)
+		pgErr, ok := err.(*PGError)
+		if !ok || pgErr.Code != "22003" {
+			t.Fatalf("appendEncodedBinary(%d, OIDOID) err = %v, want PGError 22003", bad, err)
+		}
+	}
+	if _, err := appendEncodedBinary(nil, float64(1.5), OIDOID); err == nil {
+		t.Fatalf("appendEncodedBinary(1.5, OIDOID): expected error")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("appendEncodedBinary(1.5, OIDOID) err = %v, want PGError %s", err, SQLStateInvalidTextRepr)
 	}
 
 	gotText, err := appendEncodedText(nil, int64(0), OIDOID)
@@ -132,6 +153,58 @@ func TestPGTempSchemaTextOIDInputBinaryOutput(t *testing.T) {
 		wantBin := binary.BigEndian.AppendUint32(nil, tc.want)
 		if len(r.rows) != 1 || len(r.rows[0]) != 1 || len(r.rows[0][0]) != 4 || !bytes.Equal(r.rows[0][0], wantBin) {
 			t.Fatalf("SELECT $1 (text oid=%s, binary out) rows=%x, want %x (len 4)", tc.text, r.rows, wantBin)
+		}
+	}
+}
+
+func TestPGTempSchemaDescribeInferredParamOID(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	for _, q := range []string{
+		`SELECT pg_is_other_temp_schema($1)`,
+		`SELECT pg_catalog.pg_is_other_temp_schema($1)`,
+	} {
+		c.parseStmt(t, "s_inf_oid", q, nil)
+		descPayload := append(append([]byte{'S'}, "s_inf_oid"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var gotParamOIDs []uint32
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respParamDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				gotParamOIDs = make([]uint32, n)
+				for i := 0; i < n; i++ {
+					gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+				}
+			case respReadyForQuery:
+				goto done
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+			}
+		}
+	done:
+		if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDOID {
+			t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", q, gotParamOIDs, OIDOID)
+		}
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], 3000000000)
+		r := c.execExtended(t, "s_inf_oid", []int16{FormatBinary}, [][]byte{buf[:]}, []int16{FormatBinary}, 0)
+		if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{0}) {
+			t.Fatalf("execExtended(%q, bin 3000000000) = (rows=%v, err=%v), want ([[0]], nil)", q, r.rows, r.err)
 		}
 	}
 }

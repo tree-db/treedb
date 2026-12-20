@@ -43,6 +43,9 @@ func TestPGTempSchemaFuncs(t *testing.T) {
 
 		err = db.QueryRow(`SELECT pg_catalog.pg_my_temp_schema(1)`).Scan(&got)
 		assertTempSchemaSQLState(t, err, "42883")
+
+		err = db.QueryRow(`SELECT pg_my_temp_schema(*)`).Scan(&got)
+		assertTempSchemaSQLState(t, err, "42883")
 	})
 
 	t.Run("pg_is_other_temp_schema", func(t *testing.T) {
@@ -79,9 +82,11 @@ func TestPGTempSchemaFuncs(t *testing.T) {
 			t.Fatalf("pg_catalog.pg_is_other_temp_schema(NULL) = (%+v, %v), want (NULL, nil)", got, err)
 		}
 
-		if err := db.QueryRow(`SELECT pg_is_other_temp_schema('not_an_oid')`).Scan(&got); err == nil {
-			t.Fatalf("expected error for invalid non-numeric oid string")
-		}
+		err = db.QueryRow(`SELECT pg_is_other_temp_schema('not_an_oid')`).Scan(&got)
+		assertTempSchemaSQLState(t, err, "22P02")
+
+		err = db.QueryRow(`SELECT pg_is_other_temp_schema('999999999999999999999999')`).Scan(&got)
+		assertTempSchemaSQLState(t, err, "22003")
 
 		err = db.QueryRow(`SELECT pg_is_other_temp_schema()`).Scan(&got)
 		assertTempSchemaSQLState(t, err, "42883")

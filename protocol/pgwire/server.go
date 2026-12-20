@@ -4257,6 +4257,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				if isIntOID(inner) {
 					return OIDText
 				}
+				if inner == OIDOID {
+					return OIDInt8
+				}
 				return inner
 			}
 			return 0
@@ -4760,14 +4763,18 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(item, scope, out)
 		}
 	case *tdbsql.FuncExpr:
-		advOID := advisoryLockParamOID(strings.ToUpper(x.Name), len(x.Args))
+		upper := strings.ToUpper(x.Name)
+		paramOID := advisoryLockParamOID(upper, len(x.Args))
+		if paramOID == 0 && len(x.Args) == 1 && (upper == "PG_IS_OTHER_TEMP_SCHEMA" || upper == "PG_CATALOG.PG_IS_OTHER_TEMP_SCHEMA") {
+			paramOID = OIDOID
+		}
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
 			}
-			if advOID != 0 {
+			if paramOID != 0 {
 				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
-					out[pe.Index] = advOID
+					out[pe.Index] = paramOID
 				}
 			}
 			collectExprParamOIDs(arg, scope, out)

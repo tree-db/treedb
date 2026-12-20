@@ -172,11 +172,75 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - name: Detect Lean or oracle-coupled changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_REF" ]; then
+            echo "run_lean=true" >> "$GITHUB_OUTPUT"
+            echo "reason=event-${EVENT_NAME}" >> "$GITHUB_OUTPUT"
+            echo "Running full lean-proofs (event: ${EVENT_NAME})."
+            exit 0
+          fi
+          if ! git rev-parse --verify "origin/${BASE_REF}^{commit}" >/dev/null 2>&1; then
+            if ! git fetch --no-tags origin "${BASE_REF}"; then
+              echo "run_lean=true" >> "$GITHUB_OUTPUT"
+              echo "reason=base-fetch-failed" >> "$GITHUB_OUTPUT"
+              echo "Failed to fetch origin/${BASE_REF}; running full lean-proofs."
+              exit 0
+            fi
+          fi
+          if ! CHANGED="$(git diff --name-only --no-renames "origin/${BASE_REF}...HEAD")"; then
+            echo "run_lean=true" >> "$GITHUB_OUTPUT"
+            echo "reason=git-diff-failed" >> "$GITHUB_OUTPUT"
+            echo "Failed to diff against origin/${BASE_REF}; running full lean-proofs."
+            exit 0
+          fi
+          run_lean=false
+          matched=""
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              internal/proofs/*|\
+              internal/rootpublication/*|\
+              internal/pager/*|\
+              internal/tree/*|\
+              internal/freelist/*|\
+              internal/powerlossoracle/*|\
+              internal/cmd/power_loss_certify/*|\
+              engine/db/command_wal*|\
+              engine/db/*capsule*|\
+              engine/db/*pin*|\
+              engine/kv/*maintain*|\
+              go.mod|\
+              go.sum|\
+              .github/workflows/ci.yml)
+                run_lean=true
+                matched="$path"
+                break
+                ;;
+            esac
+          done <<< "$CHANGED"
+          echo "run_lean=${run_lean}" >> "$GITHUB_OUTPUT"
+          if [ "$run_lean" = "true" ]; then
+            echo "reason=matched:${matched}" >> "$GITHUB_OUTPUT"
+            echo "Running full lean-proofs (matched changed file: ${matched})."
+          else
+            echo "reason=no-coupled-changes" >> "$GITHUB_OUTPUT"
+            echo "Skipping lean-proofs: no Lean or oracle-coupled files changed."
+          fi
       - uses: actions/setup-go@v5
+        if: steps.changes.outputs.run_lean == 'true'
         with:
           go-version: "1.26.0"
           cache: false
       - name: Cache Go modules
+        if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
@@ -184,6 +248,7 @@ jobs:
           restore-keys: |
             gomod-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
       - name: Restore Go build cache
+        if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
@@ -191,15 +256,18 @@ jobs:
           restore-keys: |
             gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-
       - name: Cache elan toolchain
+        if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.elan/toolchains
           key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain') }}
       - name: Install elan
+        if: steps.changes.outputs.run_lean == 'true'
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Cache Lake build artifacts
+        if: steps.changes.outputs.run_lean == 'true'
         uses: actions/cache@v4
         with:
           path: internal/proofs/.lake/build
@@ -207,8 +275,10 @@ jobs:
           restore-keys: |
             lake-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/proofs/lean-toolchain', 'internal/proofs/lakefile.toml') }}-
       - name: Verify Lean 4 Proofs
+        if: steps.changes.outputs.run_lean == 'true'
         run: ./internal/proofs/verify.sh
       - name: Verify Live Lean Differential Suites, Contracts & 14-Mutant Gate (-race)
+        if: steps.changes.outputs.run_lean == 'true'
         env:
           TREEDB_REQUIRE_LEAN_ORACLE: "1"
         run: |
@@ -226,11 +296,21 @@ jobs:
           CGO_ENABLED=0 go run -trimpath ./internal/cmd/power_loss_certify -continuous -subset all -keep-evidence -out "$PL_EVIDENCE"
           TREEDB_POWERLOSS_EVIDENCE_ROOT="$PL_EVIDENCE" go test -trimpath -race -count=1 -v ./internal/powerlossoracle -run '^(TestLeanCrashOracleScenarioParity|TestPowerLossContinuousWitnessesMatchLeanCrashOracle|TestLeanCrashOracleMutationControls)$'
       - name: Save Go build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.changes.outputs.run_lean == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/go-build
           key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+      - name: Skip Lean proofs (no coupled files changed)
+        if: steps.changes.outputs.run_lean != 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          echo "Skipped lean-proofs: no Lean or oracle-coupled files changed."
+          {
+            echo "### lean-proofs skipped"
+            echo "No Lean or oracle-coupled files changed against \`origin/${BASE_REF}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   storage-maintenance-and-budgets:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false

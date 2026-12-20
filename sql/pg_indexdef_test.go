@@ -4,7 +4,7 @@ import (
 	stdsql "database/sql"
 	"testing"
 
-	_ "treedb.dev/sql"
+	tdbsql "treedb.dev/sql"
 )
 
 func TestPGIndexDef_CatalogAndArgs(t *testing.T) {
@@ -205,4 +205,111 @@ func TestPGIndexDef_QuotesIdentifiers(t *testing.T) {
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
+}
+
+func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	stmts := []string{
+		`CREATE TABLE products (id BIGINT PRIMARY KEY, email TEXT, active BOOLEAN, category TEXT, price BIGINT, body TEXT)`,
+		`CREATE UNIQUE INDEX idx_products_active_email ON products (email) WHERE active = true`,
+		`CREATE INDEX idx_products_cat_price ON products (category ASC, price DESC)`,
+		`CREATE TEXT INDEX idx_products_body ON products (body) WITH (analyzer = 'simple')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	lookupIndexOID := func(name string) int64 {
+		t.Helper()
+		var oid int64
+		err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = $1 AND relkind = 'i'`, name).Scan(&oid)
+		if err != nil {
+			t.Fatalf("lookup index oid for %q: %v", name, err)
+		}
+		return oid
+	}
+
+	t.Run("partial_unique_index", func(t *testing.T) {
+		oid := lookupIndexOID("idx_products_active_email")
+		var got string
+		if err := db.QueryRow(`SELECT pg_catalog.pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE UNIQUE INDEX idx_products_active_email ON public.products USING btree (email) WHERE active = true`
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("descending_composite_index", func(t *testing.T) {
+		oid := lookupIndexOID("idx_products_cat_price")
+		var got string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX idx_products_cat_price ON public.products USING btree (category, price DESC)`
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 2, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 2: %v", err)
+		}
+		if got != "price" {
+			t.Fatalf("col 2 got %q, want %q", got, "price")
+		}
+	})
+
+	t.Run("text_index", func(t *testing.T) {
+		oid := lookupIndexOID("idx_products_body")
+		var got string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE TEXT INDEX idx_products_body ON public.products (body) WITH (analyzer = 'simple')`
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "body" {
+			t.Fatalf("col 1 got %q, want %q", got, "body")
+		}
+	})
+
+	t.Run("vector_index", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		vecDB := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = vecDB.Close() })
+
+		if _, err := vecDB.Exec(`CREATE TABLE vecs ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE vecs: %v", err)
+		}
+		if _, err := vecDB.Exec(`CREATE VECTOR INDEX idx_products_emb ON vecs (emb) WITH (dimensions = 4, metric = 'cosine')`); err != nil {
+			t.Fatalf("CREATE VECTOR INDEX: %v", err)
+		}
+
+		var oid int64
+		if err := vecDB.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_products_emb' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup vector index oid: %v", err)
+		}
+		var got string
+		if err := vecDB.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE VECTOR INDEX idx_products_emb ON public.vecs (emb) WITH (dimensions = 4, metric = 'cosine')`
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := vecDB.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "emb" {
+			t.Fatalf("col 1 got %q, want %q", got, "emb")
+		}
+	})
 }

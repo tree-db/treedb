@@ -404,4 +404,45 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	if !reflect.DeepEqual(vlogOnlyStream.valueLogReferencedSegmentsByRoot, memoRes.valueLogReferencedSegmentsByRoot) {
 		t.Fatalf("vlog-only segmentsByRoot mismatch: stream=%+v memo=%+v", vlogOnlyStream.valueLogReferencedSegmentsByRoot, memoRes.valueLogReferencedSegmentsByRoot)
 	}
+
+	// Verify leaf-file-only scan (no value-log or leaf-total multiplicity needed)
+	// skips shared internal subtrees across overlapping base roots (c00/c03) as
+	// well as extra protected roots, matching memo file IDs and bounding PagesVisited.
+	leafFilesStream, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafFileIDs,
+		ProtectedRootIDs:         protectedRoots,
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("streamDirect leaf-files-only multi-root protected scan: %v", err)
+	}
+	leafFilesMemo, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafFileIDs,
+		ProtectedRootIDs:         protectedRoots,
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+		disableStreamDirect:      true,
+	})
+	if err != nil {
+		t.Fatalf("memo leaf-files-only multi-root protected scan: %v", err)
+	}
+	if leafFilesStream.rootUsesAllOuterLeafRefs == nil || leafFilesStream.counters.MemoHits == 0 {
+		t.Fatalf("expected streamDirect + MemoHits>0 for leaf-files-only scan, got rootUsesAll=%v memoHits=%d",
+			leafFilesStream.rootUsesAllOuterLeafRefs != nil, leafFilesStream.counters.MemoHits)
+	}
+	if !reflect.DeepEqual(leafFilesStream.leafFileIDs, memoRes.leafFileIDs) {
+		t.Fatalf("leaf-files-only IDs mismatch: stream=%+v want=%+v", leafFilesStream.leafFileIDs, memoRes.leafFileIDs)
+	}
+	if leafFilesStream.counters.PagesVisited != leafFilesMemo.counters.PagesVisited {
+		t.Fatalf("leaf-files-only scan revisited shared internal pages: stream PagesVisited=%d memo=%d (MemoHits=%d)",
+			leafFilesStream.counters.PagesVisited, leafFilesMemo.counters.PagesVisited, leafFilesStream.counters.MemoHits)
+	}
+	if leafFilesStream.counters.PagesVisited >= vlogOnlyStream.counters.PagesVisited {
+		t.Fatalf("expected leaf-files-only scan to visit fewer pages than value-log scan on overlapping base roots: leafFiles=%d vlogOnly=%d",
+			leafFilesStream.counters.PagesVisited, vlogOnlyStream.counters.PagesVisited)
+	}
+	if _, ok := leafFilesStream.rootUsesAllOuterLeafRefs[overlapColRootID]; ok {
+		t.Fatalf("overlapping base root c03=%d that skipped shared pages must not record rootUsesAllOuterLeafRefs", overlapColRootID)
+	}
 }

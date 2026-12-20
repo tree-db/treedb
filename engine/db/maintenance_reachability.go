@@ -349,6 +349,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var isExtraProtectedRoot bool
 	var activeRootHasLeafRef bool
 	var activeRootHasNonLeafRef bool
+	var activeRootSkippedShared bool
 	useMemo := !streamDirect && (collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles))
 	var memo map[uint64]memoEntry
 	var leafMemo map[uint64]leafGenerationSubtreeStats
@@ -512,9 +513,10 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
 		if visitedPages != nil {
-			if isExtraProtectedRoot {
+			if isExtraProtectedRoot || (!collectValueLog && !collectLeafTotals) {
 				if _, seen := visitedPages[pageID]; seen {
 					result.counters.MemoHits++
+					activeRootSkippedShared = true
 					return nil, nil
 				}
 			}
@@ -1354,6 +1356,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 		activeRootHasLeafRef = false
 		activeRootHasNonLeafRef = false
+		activeRootSkippedShared = false
 		recordLeafFiles := collectLeafFiles && (!opts.ExcludePrimaryLeafFileIDs || (root.rootID != snap.state.RootPageID && root.rootID != snap.state.SystemRootPageID))
 		stats, err := walk(root.rootID, 0, valueLogProjection, recordLeafFiles)
 		if err != nil {
@@ -1373,7 +1376,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if valueLogProjection {
 			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
 		}
-		if streamDirect && (!sharedSubtrees || i < baseRootCount) {
+		if streamDirect && (!sharedSubtrees || i < baseRootCount) && !activeRootSkippedShared {
 			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
 	}

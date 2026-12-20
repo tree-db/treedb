@@ -23981,6 +23981,9 @@ func filterVlogGenerationRewritePlanByPenalty(plan backenddb.ValueLogRewritePlan
 	}
 	plan.SelectedSegments = filteredSegments
 	plan.SegmentsSelected = len(filteredSegments)
+	if len(filteredSegments) > 0 && !vlogGenerationConfirmedSegmentsRunnable(filteredSegments) {
+		return filterVlogGenerationRewritePlanToSegments(plan, nil), nil
+	}
 	return plan, readmitted
 }
 
@@ -25756,6 +25759,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						}
 						confirmed := stableVlogGenerationRewriteLedgerSegments(stagedLedger, plan.SelectedSegments)
 						if vlogGenerationConfirmedSegmentsRunnable(confirmed) {
+							plan = filterVlogGenerationRewritePlanToSegments(plan, confirmed)
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {

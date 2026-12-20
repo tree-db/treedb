@@ -1245,8 +1245,54 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
 			t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation for explicit intermediate separator below ancestor lower bound, got %v", err)
 		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{OmitKeys: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected PrepareReadOnly(OmitKeys) ErrSpanNativeReducerValidation for explicit intermediate separator below ancestor lower bound, got %v", err)
+		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{
+			OmitKeys:         true,
+			DiscardLeafSpans: true,
+			LeafSpanCallback: func(ReadOnlyLeafSpan) {},
+		}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected streamed PrepareReadOnly(OmitKeys) ErrSpanNativeReducerValidation for explicit intermediate separator below ancestor lower bound, got %v", err)
+		}
 		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
 			t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation for explicit intermediate separator below ancestor lower bound, got %v", err)
+		}
+	})
+
+	t.Run("explicit-compressed-intermediate-separator-below-ancestor-lower-bound", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		z.SetIndexInternalPrefixCompression(true, true)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		// Compressed multi-child intermediate page: GetInternalEntryRefView(1)
+		// for sibling "zz" can overwrite the scratch-backed key "b" for child 0.
+		malformed := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"b", "old"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+		})
+		midSub := buildInternal([]internalEntry{
+			{key: []byte("b"), child: page.PageChildRef(malformed)},
+			{key: []byte("zz"), child: page.PageChildRef(buildLeaf([][2]string{{"zz", "3"}}))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(midSub)},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation for compressed intermediate separator below ancestor lower bound, got %v", err)
+		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{OmitKeys: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected PrepareReadOnly(OmitKeys) ErrSpanNativeReducerValidation for compressed intermediate separator below ancestor lower bound, got %v", err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation for compressed intermediate separator below ancestor lower bound, got %v", err)
 		}
 	})
 }

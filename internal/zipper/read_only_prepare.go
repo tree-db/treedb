@@ -1518,10 +1518,6 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 					childLowFromSeparator = true
 				}
 			}
-			if len(low) > 0 && (len(childLow) == 0 || bytes.Compare(childLow, low) < 0) {
-				childLow = low
-				childLowFromSeparator = false
-			}
 			childHigh := high
 			childHighFromSeparator := false
 			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
@@ -1529,23 +1525,40 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				childHighFromSeparator = true
 			}
 
+			savedSplitArena := -1
+			if result.OmitKeys && scratch != nil {
+				savedSplitArena = len(scratch.splitKeyArena)
+			}
 			rangeStart, rangeEnd := 0, 0
 			if len(ranges) > 0 {
-				childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result)
+				childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
 				if err != nil {
+					if savedSplitArena >= 0 {
+						scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+					}
 					return err
 				}
 				rangeStart, rangeEnd = deleteRangeIndexSpan(ranges, childLow, childHigh)
 			}
 			if len(childOps) == 0 && rangeStart == rangeEnd {
+				if savedSplitArena >= 0 {
+					scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+				}
 				continue
 			}
 
-			childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result)
+			childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
 			if err != nil {
+				if savedSplitArena >= 0 {
+					scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+				}
 				return err
 			}
-			if err := z.prepareReadOnlyRecursive(childRef, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint); err != nil {
+			err = z.prepareReadOnlyRecursive(childRef, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint)
+			if savedSplitArena >= 0 {
+				scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1555,13 +1568,26 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 	}
 }
 
-func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16, childLow, childHigh []byte, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys bool, result *ReadOnlyPrepareResult) ([]byte, []byte, bool, bool, error) {
+func cloneReadOnlyTraversalBound(src []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch) []byte {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []byte{}
+	}
+	if result != nil && !result.OmitKeys {
+		return result.cloneKey(src)
+	}
+	return scratch.cloneSplitKey(src)
+}
+
+func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16, inheritedLow, childLow, childHigh []byte, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys bool, result *ReadOnlyPrepareResult, scratch *mergeScratch) ([]byte, []byte, bool, bool, error) {
 	if childLowFromSeparator {
 		if baseDeltaInternalKeys {
 			if childHighFromSeparator {
 				// Base-delta internal keys can share node scratch; keep the
 				// already-decoded high separator stable before refetching low.
-				childHigh = result.cloneKey(childHigh)
+				childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
 				childHighFromSeparator = false
 			}
 			key, _, err := oldNode.GetInternalEntryRefView(childIndex)
@@ -1573,13 +1599,14 @@ func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16,
 			}
 			childLow = key
 		}
-		childLow = result.cloneKey(childLow)
+		childLow = cloneReadOnlyTraversalBound(childLow, result, scratch)
 		childLowFromSeparator = false
 	}
 	if childHighFromSeparator {
-		childHigh = result.cloneKey(childHigh)
+		childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
 		childHighFromSeparator = false
 	}
+	childLow = tightestLowerBound(inheritedLow, childLow)
 	return childLow, childHigh, childLowFromSeparator, childHighFromSeparator, nil
 }
 

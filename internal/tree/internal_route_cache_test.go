@@ -1538,3 +1538,197 @@ func TestInternalRouteSwizzleHashEvictionAndPageReuseRace(t *testing.T) {
 		runtime.KeepAlive(rootRoute)
 	})
 }
+
+func TestInternalRouteCacheRejectsEmptyNonFirstAndNonMonotonicSeparators811(t *testing.T) {
+	// Reproduces tree-db/treedb#811: on a legacy pre-#781 internal page where
+	// index 21 carries an empty separator key (key=""), caching the page in
+	// internalRoutes caused searchKeyPrefixBounds's monotonic prefix counter to
+	// count both index 0 and index 21 as < 0x02000000, returning child 1 instead
+	// of child 0 and failing lookups for the text-v2 format record {0x02, 0x00}.
+	buildRawInternal := func(t *testing.T, pageID uint64, opts node.BuilderOptions, seps [][]byte, children []uint64) *node.Node {
+		t.Helper()
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(pageID)
+		for i := range seps {
+			if err := b.AddInternalChild(seps[i], children[i]); err != nil {
+				t.Fatalf("AddInternalChild(%d): %v", i, err)
+			}
+		}
+		return b.Finish()
+	}
+
+	makePosKey := func(ord uint64, term string) []byte {
+		k := make([]byte, 0, 10+1+len(term))
+		k = append(k, 0x02, 0x22)
+		k = append(k, 0, 0, 0, 0, 0, 0, byte(ord>>8), byte(ord))
+		k = append(k, byte(len(term)))
+		k = append(k, term...)
+		return k
+	}
+
+	t.Run("rejects_malformed_with_zero_allocs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts node.BuilderOptions
+		}{
+			{name: "plain", opts: node.BuilderOptions{}},
+			{name: "prefix_compact", opts: node.BuilderOptions{InternalPrefixCompression: true, InternalCompactChildRefs: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				emptyNonFirst := buildRawInternal(t, 50, tc.opts,
+					[][]byte{{}, makePosKey(0x2e33, "comp"), {}, makePosKey(0xf23b, "s")},
+					[]uint64{10, 11, 12, 13},
+				)
+				if allocs := testing.AllocsPerRun(200, func() {
+					if buildInternalRouteEntry(50, emptyNonFirst) != nil {
+						t.Fatal("expected nil route for empty non-first separator")
+					}
+				}); allocs != 0 {
+					t.Fatalf("empty non-first allocs=%v, want 0", allocs)
+				}
+
+				nonMonotonic := buildRawInternal(t, 51, tc.opts,
+					[][]byte{{}, makePosKey(0x4000, "z"), makePosKey(0x3000, "a")},
+					[]uint64{10, 11, 12},
+				)
+				if allocs := testing.AllocsPerRun(200, func() {
+					if buildInternalRouteEntry(51, nonMonotonic) != nil {
+						t.Fatal("expected nil route for non-monotonic separator")
+					}
+				}); allocs != 0 {
+					t.Fatalf("non-monotonic allocs=%v, want 0", allocs)
+				}
+
+				duplicate := buildRawInternal(t, 52, tc.opts,
+					[][]byte{{}, makePosKey(0x4000, "a"), makePosKey(0x4000, "a")},
+					[]uint64{10, 11, 12},
+				)
+				if buildInternalRouteEntry(52, duplicate) != nil {
+					t.Fatal("expected nil route for duplicate separator")
+				}
+
+				// Wide (>512 B) non-monotonic keys exercise the pass-2 suffixData guard.
+				wideA := append([]byte{0x02, 0x22}, bytes.Repeat([]byte("a"), 600)...)
+				wideB := append([]byte{0x02, 0x22}, bytes.Repeat([]byte("b"), 600)...)
+				wideOutOfOrder := buildRawInternal(t, 53, tc.opts,
+					[][]byte{{}, wideB, wideA},
+					[]uint64{10, 11, 12},
+				)
+				if buildInternalRouteEntry(53, wideOutOfOrder) != nil {
+					t.Fatal("expected nil route for >512B non-monotonic separator")
+				}
+
+				// Healthy page with empty entry 0 remains cacheable.
+				healthy := buildRawInternal(t, 54, tc.opts,
+					[][]byte{{}, makePosKey(0x2e33, "comp"), makePosKey(0x52f2, "s")},
+					[]uint64{10, 11, 12},
+				)
+				if buildInternalRouteEntry(54, healthy) == nil {
+					t.Fatal("expected healthy page with empty entry 0 to remain cacheable")
+				}
+			})
+		}
+	})
+
+	t.Run("text_v2_format_key_readable_through_corrupt_p117_shape", func(t *testing.T) {
+		p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 256*1024)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		const count = 24
+		children := make([]uint64, count)
+		seps := make([][]byte, count)
+		formatKey := []byte{0x02, 0x00}
+		formatVal := []byte("positions-format-v1")
+
+		for i := 0; i < count; i++ {
+			leafID, err := p.Alloc(1)
+			if err != nil {
+				t.Fatalf("Alloc leaf %d: %v", i, err)
+			}
+			children[i] = leafID
+			data, err := p.GetForWrite(leafID)
+			if err != nil {
+				t.Fatalf("GetForWrite leaf %d: %v", i, err)
+			}
+			lb := node.NewBuilder(data, page.PageTypeLeaf)
+			lb.SetPageID(leafID)
+			if i == 0 {
+				if err := lb.AddLeafEntry(formatKey, formatVal, node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry format: %v", err)
+				}
+				if err := lb.AddLeafEntry(makePosKey(0x0010, "a"), []byte("p0"), node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry pos0: %v", err)
+				}
+				seps[i] = []byte{}
+			} else if i == 21 {
+				// Pre-#781 empty non-first separator key at index 21 of 24.
+				if err := lb.AddLeafEntry(makePosKey(0x8eee, "t"), []byte("p21"), node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry pos21: %v", err)
+				}
+				seps[i] = []byte{}
+			} else {
+				ord := uint64(0x2e00 + i*0x0200)
+				if i >= 22 {
+					ord = uint64(0xf200 + (i-22)*0x0200)
+				}
+				k := makePosKey(ord, "term")
+				if err := lb.AddLeafEntry(k, []byte("pv"), node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry pos %d: %v", i, err)
+				}
+				seps[i] = k
+			}
+			lb.FinishNoNode()
+		}
+
+		rootID, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc root: %v", err)
+		}
+		rootData, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatalf("GetForWrite root: %v", err)
+		}
+		rb := node.NewBuilderWithOptions(rootData, page.PageTypeInternal, node.BuilderOptions{
+			InternalPrefixCompression: true,
+			InternalCompactChildRefs:  true,
+		})
+		rb.SetPageID(rootID)
+		for i := 0; i < count; i++ {
+			if err := rb.AddInternalChild(seps[i], children[i]); err != nil {
+				t.Fatalf("AddInternalChild(%d): %v", i, err)
+			}
+		}
+		rb.FinishNoNode()
+
+		tr := New(p, nil, rootID)
+		for iter := 0; iter < 8; iter++ {
+			got, err := tr.GetAppend(formatKey, nil)
+			if err != nil || !bytes.Equal(got, formatVal) {
+				t.Fatalf("iter=%d GetAppend(formatKey) = %q, %v; want %q, nil", iter, got, err, formatVal)
+			}
+			if p.GetInternalRoute(rootID) != nil {
+				t.Fatalf("iter=%d malformed root %d was unexpectedly cached in internalRoutes", iter, rootID)
+			}
+
+			it := tr.Iterator(formatKey, nil)
+			valid := it.Valid()
+			var gotK, gotV []byte
+			if valid {
+				gotK = append([]byte(nil), it.UnsafeKey()...)
+				gotV = append([]byte(nil), it.UnsafeValue()...)
+			}
+			itErr := it.Error()
+			_ = it.Close()
+			if !valid || itErr != nil || !bytes.Equal(gotK, formatKey) || !bytes.Equal(gotV, formatVal) {
+				t.Fatalf("iter=%d Seek(formatKey) valid=%v err=%v key=%x val=%q", iter, valid, itErr, gotK, gotV)
+			}
+			if p.GetInternalRoute(rootID) != nil {
+				t.Fatalf("iter=%d malformed root %d was unexpectedly cached by Iterator.Seek", iter, rootID)
+			}
+		}
+	})
+}

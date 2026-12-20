@@ -28,6 +28,7 @@ type nativeIndexMutation struct {
 	domains                     []nativeJSONDomainChange
 	catalog                     []memtable.COWMutation
 	pendingText                 *nativePendingTextBackfill
+	addOnly                     bool
 	custody                     *nativeMutationCustody
 	admit                       func(uint64) error
 }
@@ -79,7 +80,10 @@ func (p *nativeIndexMutation) PrepareNativePublication(latest backenddb.NativeSe
 			copy(p.catalog[i].Value, counter[:])
 		}
 	}
-	next, err := prepareNativeIndexMutation(base, old, meta, p.domains, p.catalog, p.interpretation, p.pendingText)
+	if p.addOnly && !nativeIndexLogicalMetaEqual(*old.schema.meta, p.before) {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
+	}
+	next, err := prepareNativeIndexMutation(base, old, meta, p.domains, p.catalog, p.interpretation, p.pendingText, p.addOnly)
 	if err == nil {
 		c, _ := next.collections.Get(p.incarnation)
 		(nativeCollectionLifetime{}).Retain(c)
@@ -155,9 +159,9 @@ func nativeIndexRemovedDomain(name string, after []IndexDefinition) bool {
 }
 
 // Preserve the latest primary/templates and their original physical resources.
-// Creation replaces schema-derived domains from the complete opening cut. Pure
+// Single additions retain both maps and install only the new root. Pure
 // removal retains unchanged roots, source boundaries and interpretations.
-func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollectionState, meta CollectionMeta, changes []nativeJSONDomainChange, effects []memtable.COWMutation, interpretation uint64, pendingText *nativePendingTextBackfill) (next *nativeEngineVersion, resultErr error) {
+func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollectionState, meta CollectionMeta, changes []nativeJSONDomainChange, effects []memtable.COWMutation, interpretation uint64, pendingText *nativePendingTextBackfill, addOnly bool) (next *nativeEngineVersion, resultErr error) {
 	scratch, err := newNativeEnginePreparation(base, 1, len(changes), base.allocator)
 	if err != nil {
 		return nil, err
@@ -188,7 +192,7 @@ func prepareNativeIndexMutation(base *nativeEngineVersion, old *nativeCollection
 	}
 	old.domains.Scan(func(name string, _ *nativeDomainState) bool {
 		_, _, text := nativeTextDomain(name)
-		if (nativeIndexDomain(name) && !scalarSame && (!pureDrop || nativeIndexRemovedDomain(name, meta.Indexes))) || nativeVectorDomainRemoved(name, meta) || (text && !nativeTextDomainDeclared(meta, name)) {
+		if (nativeIndexDomain(name) && !addOnly && !scalarSame && (!pureDrop || nativeIndexRemovedDomain(name, meta.Indexes))) || nativeVectorDomainRemoved(name, meta) || (text && !nativeTextDomainDeclared(meta, name)) {
 			err = p.domainBuilder.Delete(name)
 			if err == nil {
 				err = p.pendingDomainBuilder.Delete(name)
@@ -394,6 +398,24 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		if err != nil {
 			return nil, err
 		}
+		// Persisted index-state combines all keys for a row. Only project
+		// independent scalar roots. Normalization sorts names, so u10
+		// can precede u2. The maps are keyed by name, not runtime ordinal.
+		build := meta
+		addOnly := false
+		if create != nil && len(meta.Indexes) == len(read.meta.Indexes)+1 &&
+			!persistIndexStateForDocumentFormat(meta.Options.DocumentFormat) &&
+			len(meta.TextIndexes) == 0 && len(meta.VectorIndexes) == 0 &&
+			!meta.Options.AllowArrayValuesInIndex &&
+			nativeIndexSubsetRemoval(meta.Indexes, read.meta.Indexes) {
+			for i, index := range meta.Indexes {
+				if index.Name == create.Name && !index.MultiKey {
+					build.Indexes = meta.Indexes[i : i+1 : i+1]
+					addOnly = true
+					break
+				}
+			}
+		}
 		var rows nativeJSONRows
 		var domains []nativeJSONDomainChange
 		var catalog []memtable.COWMutation
@@ -451,7 +473,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			}
 			var scratchPeak uint64
 			scratch := func(doc []byte) error {
-				n, e := nativeJSONIndexedPlanCharge(meta, [][]byte{cursor}, [][]byte{doc})
+				n, e := nativeJSONIndexedPlanCharge(build, [][]byte{cursor}, [][]byte{doc})
 				if e != nil {
 					return e
 				}
@@ -479,7 +501,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 				}
 				resolver = read.templateResolver(admit)
 			}
-			plan, _, _, err = nativeJSONFinalRowsResolved(name, meta, &rows, admit, scratch, updateBatchModeAny, resolver)
+			plan, _, _, err = nativeJSONFinalRowsResolved(name, build, &rows, admit, scratch, updateBatchModeAny, resolver)
 			if err != nil {
 				return nil, err
 			}
@@ -491,10 +513,10 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			if err != nil {
 				return nil, err
 			}
-			if err = admitNativeInsertArray(len(meta.Indexes)+1, uint64(unsafe.Sizeof(nativeJSONDomainChange{})), admit); err != nil {
+			if err = admitNativeInsertArray(len(build.Indexes)+1, uint64(unsafe.Sizeof(nativeJSONDomainChange{})), admit); err != nil {
 				return nil, err
 			}
-			complete := make([]nativeJSONDomainChange, 0, len(meta.Indexes)+1)
+			complete := make([]nativeJSONDomainChange, 0, len(build.Indexes)+1)
 			for _, domain := range domains {
 				if nativeIndexDomain(domain.name) {
 					complete = append(complete, domain)
@@ -502,7 +524,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 			}
 			domains = complete
 			// Missing/empty index roots must also replace their old physical domain.
-			for _, index := range meta.Indexes {
+			for _, index := range build.Indexes {
 				if err = admit(uint64(len("index/") + len(index.Name))); err != nil {
 					return nil, err
 				}
@@ -552,7 +574,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		if err != nil {
 			return nil, err
 		}
-		catalog, err = nativeIndexCatalogEffects(read.meta, meta, after, read.collection.incarnation, base.nextIncarnation, admit)
+		catalog, err = nativeIndexCatalogEffects(read.meta, meta, after, read.collection.incarnation, base.nextIncarnation, admit, addOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -573,7 +595,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 		if err != nil {
 			return nil, err
 		}
-		logical = &nativeIndexMutation{name: name, incarnation: read.collection.incarnation, interpretation: read.capture.LogicalSequence() + 1, bootstrap: base, before: read.meta, meta: meta, domains: domains, catalog: catalog, pendingText: pendingText, custody: custody, admit: admit}
+		logical = &nativeIndexMutation{name: name, incarnation: read.collection.incarnation, interpretation: read.capture.LogicalSequence() + 1, bootstrap: base, addOnly: addOnly, before: read.meta, meta: meta, domains: domains, catalog: catalog, pendingText: pendingText, custody: custody, admit: admit}
 		changed := []txnhistory.Effect{{Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace}, Kind: txnhistory.PointEffect, Key: []byte(name)}}
 		var dependencies []txnhistory.Dependency
 		if pendingText != nil {
@@ -621,7 +643,7 @@ func (m *NativeJSONManager) mutateIndexFamiliesLocked(owner *Collection, name st
 	}()
 }
 
-func nativeIndexCatalogEffects(before, after CollectionMeta, encoded []byte, incarnation, next uint64, admit func(uint64) error) ([]memtable.COWMutation, error) {
+func nativeIndexCatalogEffects(before, after CollectionMeta, encoded []byte, incarnation, next uint64, admit func(uint64) error, addOnly bool) ([]memtable.COWMutation, error) {
 	identity, err := nativeCatalogIdentityRecord(incarnation, false)
 	if err != nil {
 		return nil, err
@@ -656,7 +678,7 @@ func nativeIndexCatalogEffects(before, after CollectionMeta, encoded []byte, inc
 	}
 	pureDrop := nativeIndexSubsetRemoval(before.Indexes, after.Indexes)
 	for _, index := range before.Indexes {
-		if reflect.DeepEqual(before.Indexes, after.Indexes) {
+		if addOnly || reflect.DeepEqual(before.Indexes, after.Indexes) {
 			continue
 		}
 		if pureDrop && !nativeIndexRemovedDomain("index/"+index.Name, after.Indexes) {
@@ -666,7 +688,7 @@ func nativeIndexCatalogEffects(before, after CollectionMeta, encoded []byte, inc
 			return nil, err
 		}
 	}
-	if !reflect.DeepEqual(before.Indexes, after.Indexes) && (!pureDrop || len(after.Indexes) == 0) {
+	if !addOnly && !reflect.DeepEqual(before.Indexes, after.Indexes) && (!pureDrop || len(after.Indexes) == 0) {
 		if err = add(systemCollectionRootKey(collectionIndexStateRootName(before.Name)), nil, node.FlagTombstone); err != nil {
 			return nil, err
 		}

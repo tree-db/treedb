@@ -305,7 +305,7 @@ func replayNativeIndexMutation(db *backenddb.DB, env commitlog.CommandEnvelope) 
 			addedTextDefs = append(addedTextDefs, def)
 		}
 	}
-	effects, err := nativeIndexCatalogEffects(before, after, metadata, p.Incarnation, counter, noAdmission)
+	effects, err := nativeIndexCatalogEffects(before, after, metadata, p.Incarnation, counter, noAdmission, false)
 	if err != nil {
 		return err
 	}

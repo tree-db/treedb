@@ -1525,7 +1525,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			childLow := low
 			childLowFromSeparator := false
 			if keyNonEmpty {
-				if len(childOps) > 0 && firstOpBeforeKey {
+				if len(childOps) > 0 && firstOpBeforeKey && !result.primaryRouting {
 					childLow = childOps[0].Key
 				} else {
 					childLow = key
@@ -1675,7 +1675,7 @@ func (z *Zipper) prepareReadOnlyNormalizedInternal(normalized []normalizedIntern
 
 		childLow := low
 		if keyNonEmpty {
-			if len(childOps) > 0 && firstOpBeforeKey {
+			if len(childOps) > 0 && firstOpBeforeKey && !result.primaryRouting {
 				childLow = childOps[0].Key
 			} else {
 				childLow = key

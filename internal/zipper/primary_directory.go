@@ -333,83 +333,69 @@ func (z *Zipper) ConsolidatePrimaryDirectory(rootID uint64, maxCells int) (uint6
 }
 
 // primaryBasePathHasEmptyInternalKey checks every internal page along the
-// routing paths for ops in the primary base tree without reading leaves. It
-// guards against cycles via an ancestor set and never allocates when the base
-// root is a leaf.
+// routing paths for sorted ops in the primary base tree without reading
+// leaves. Operations targeting the same child are grouped so shared internal
+// pages are loaded at most once. It guards against cycles via an ancestor set
+// and never allocates when the base root is a leaf.
 func (z *Zipper) primaryBasePathHasEmptyInternalKey(baseRef page.ChildRef, baseNode node.Node, ops []batch.Entry, metrics *adaptive.Metrics, scratch *mergeScratch) (bool, error) {
 	if baseNode.Type() != page.PageTypeInternal {
 		return false, nil
 	}
 	malformed, err := baseNode.HasEmptyNonFirstInternalKey()
-	if err != nil || malformed {
+	if err != nil || malformed || len(ops) == 0 {
 		return malformed, err
 	}
-	if len(ops) == 0 {
+	seenHealthy := map[uint64]struct{}{baseRef.Page: {}}
+	curDepth := make(map[uint64]struct{})
+	return z.primaryBaseSubtreeHasEmptyInternalKey(baseRef, baseNode, ops, seenHealthy, curDepth, metrics, scratch)
+}
+
+func (z *Zipper) primaryBaseSubtreeHasEmptyInternalKey(ref page.ChildRef, n node.Node, ops []batch.Entry, seenHealthy, curDepth map[uint64]struct{}, metrics *adaptive.Metrics, scratch *mergeScratch) (bool, error) {
+	if n.Type() != page.PageTypeInternal || len(ops) == 0 {
 		return false, nil
 	}
-	seenHealthy := make(map[uint64]struct{})
-	seenHealthy[baseRef.Page] = struct{}{}
-	for _, op := range ops {
-		cur := baseNode
-		curScratch := []byte(nil)
-		curScratchRef := false
-		curDepth := make(map[uint64]struct{})
-		if baseRef.Kind == page.ChildRefPage {
-			curDepth[baseRef.Page] = struct{}{}
+	if ref.Kind == page.ChildRefPage {
+		if _, ok := seenHealthy[ref.Page]; !ok {
+			malformed, err := n.HasEmptyNonFirstInternalKey()
+			if err != nil || malformed {
+				return malformed, err
+			}
+			seenHealthy[ref.Page] = struct{}{}
 		}
-		for cur.Type() == page.PageTypeInternal {
-			idx, _ := cur.SearchInternal(op.Key)
-			_, childRef, entryErr := cur.GetInternalEntryRefView(idx)
-			if curScratchRef {
-				releaseLeafPageScratch(scratch, curScratch)
-				curScratchRef = false
-				curScratch = nil
-			}
-			if entryErr != nil {
-				return false, entryErr
-			}
-			if childRef.Kind != page.ChildRefPage {
+		curDepth[ref.Page] = struct{}{}
+		defer delete(curDepth, ref.Page)
+	}
+	for opIdx := 0; opIdx < len(ops); {
+		idx, _ := n.SearchInternal(ops[opIdx].Key)
+		end := opIdx + 1
+		for end < len(ops) {
+			if nextIdx, _ := n.SearchInternal(ops[end].Key); nextIdx != idx {
 				break
 			}
+			end++
+		}
+		_, childRef, entryErr := n.GetInternalEntryRefView(idx)
+		if entryErr != nil {
+			return false, entryErr
+		}
+		if childRef.Kind == page.ChildRefPage {
 			if _, cyc := curDepth[childRef.Page]; cyc {
 				return false, fmt.Errorf("%w: cycle in primary base internal pages", ErrSpanNativeReducerValidation)
 			}
-			_, alreadyChecked := seenHealthy[childRef.Page]
-			nextNode, _, nextScratch, nextScratchRef, loadSource, loadErr := z.loadNodeRef(childRef, scratch)
+			childNode, _, childScratch, childScratchRef, loadSource, loadErr := z.loadNodeRef(childRef, scratch)
 			if loadErr != nil {
 				return false, loadErr
 			}
-			recordZipperNodeLoad(metrics, childRef, nextNode, loadSource)
-			if nextNode.Type() != page.PageTypeInternal {
-				if nextScratchRef {
-					releaseLeafPageScratch(scratch, nextScratch)
-				}
-				break
+			recordZipperNodeLoad(metrics, childRef, childNode, loadSource)
+			malformed, subErr := z.primaryBaseSubtreeHasEmptyInternalKey(childRef, childNode, ops[opIdx:end], seenHealthy, curDepth, metrics, scratch)
+			if childScratchRef {
+				releaseLeafPageScratch(scratch, childScratch)
 			}
-			if !alreadyChecked {
-				malformed, err = nextNode.HasEmptyNonFirstInternalKey()
-				if err != nil {
-					if nextScratchRef {
-						releaseLeafPageScratch(scratch, nextScratch)
-					}
-					return false, err
-				}
-				if malformed {
-					if nextScratchRef {
-						releaseLeafPageScratch(scratch, nextScratch)
-					}
-					return true, nil
-				}
-				seenHealthy[childRef.Page] = struct{}{}
+			if subErr != nil || malformed {
+				return malformed, subErr
 			}
-			curDepth[childRef.Page] = struct{}{}
-			cur = nextNode
-			curScratch = nextScratch
-			curScratchRef = nextScratchRef
 		}
-		if curScratchRef {
-			releaseLeafPageScratch(scratch, curScratch)
-		}
+		opIdx = end
 	}
 	return false, nil
 }
@@ -490,16 +476,21 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 	if err != nil {
 		return 0, nil, metrics, err
 	}
-	baseMalformed, err := z.primaryBasePathHasEmptyInternalKey(base.Ref, baseNode, ops, &metrics, scratch)
-	if err != nil {
-		return 0, nil, metrics, err
-	}
 	unchangedBase := true
 	// Large ordinary batches/ranges, keys exceeding directory capacity, and
 	// legacy malformed bases use the genuine materialized-base path so reads
-	// never remain routed against broken separators. All consolidation and COW
-	// work remains in returned metrics and in the same allocator/retirement packet.
-	if len(ranges) > 0 || baseMalformed || !primaryEntriesFitUnion(entries, ops) {
+	// never remain routed against broken separators. Skip the malformed-base
+	// preflight when ranges or directory capacity already force materialization.
+	forceMaterialize := len(ranges) > 0 || !primaryEntriesFitUnion(entries, ops)
+	baseMalformed := false
+	if !forceMaterialize {
+		baseMalformed, err = z.primaryBasePathHasEmptyInternalKey(base.Ref, baseNode, ops, &metrics, scratch)
+		if err != nil {
+			return 0, nil, metrics, err
+		}
+		forceMaterialize = baseMalformed
+	}
+	if forceMaterialize {
 		unchangedBase = false
 		var reclaimed []uint64
 		base, baseSeq, reclaimed, err = z.primaryMaterialize(base, baseSeq, entries, len(entries), cfg, &metrics, scratch)

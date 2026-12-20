@@ -1024,3 +1024,99 @@ func TestPGIndexDef_StoragePolicyFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestPGIndexDef_PublicPrefixAndMultiNeIdempotentRoundTrip(t *testing.T) {
+	t.Run("public_prefixed_collection_quotes_single_ident", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		for _, name := range []string{"items", "public.items"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: name,
+				Options: collections.CollectionOptions{
+					Engine:         collections.EngineDocument,
+					DocumentFormat: collections.DocumentFormatJSON,
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", name, err)
+			}
+		}
+		col, err := mgr.OpenCollection("public.items")
+		if err != nil {
+			t.Fatalf("OpenCollection(public.items): %v", err)
+		}
+		if _, err := col.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_pub_items_sku",
+			Field:     "sku",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "sku", Direction: collections.IndexDirectionAscending},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_pub_items_sku' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var ddl string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX idx_pub_items_sku ON "public.items" USING btree (sku)`
+		if ddl != want {
+			t.Fatalf("got %q, want %q", ddl, want)
+		}
+		if _, err := db.Exec(`DROP INDEX idx_pub_items_sku`); err != nil {
+			t.Fatalf("DROP INDEX: %v", err)
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+		plainCol, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection(items): %v", err)
+		}
+		if len(plainCol.Meta().Indexes) != 0 {
+			t.Fatalf("expected index on public.items, got plain items indexes=%+v", plainCol.Meta().Indexes)
+		}
+		pubCol, err := mgr.OpenCollection("public.items")
+		if err != nil {
+			t.Fatalf("OpenCollection(public.items) after replay: %v", err)
+		}
+		if len(pubCol.Meta().Indexes) != 1 || pubCol.Meta().Indexes[0].Name != "idx_pub_items_sku" {
+			t.Fatalf("expected recreated index on public.items, got %+v", pubCol.Meta().Indexes)
+		}
+	})
+
+	t.Run("multi_ne_round_trip_stable_across_two_cycles", func(t *testing.T) {
+		db := openPGCatalogFuncsTestDB(t)
+		if _, err := db.Exec(`CREATE TABLE jobs (id BIGINT PRIMARY KEY, status TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX idx_jobs_active ON jobs (status) WHERE status <> 'void' AND status <> 'cancelled'`); err != nil {
+			t.Fatalf("CREATE INDEX: %v", err)
+		}
+		want := `CREATE INDEX idx_jobs_active ON public.jobs USING btree (status) WHERE status <> 'void' AND status <> 'cancelled'`
+		for cycle := 1; cycle <= 2; cycle++ {
+			var oid int64
+			if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_jobs_active' AND relkind = 'i'`).Scan(&oid); err != nil {
+				t.Fatalf("cycle %d lookup oid: %v", cycle, err)
+			}
+			var ddl string
+			if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+				t.Fatalf("cycle %d pg_get_indexdef: %v", cycle, err)
+			}
+			if ddl != want {
+				t.Fatalf("cycle %d got %q, want %q", cycle, ddl, want)
+			}
+			if _, err := db.Exec(`DROP INDEX idx_jobs_active`); err != nil {
+				t.Fatalf("cycle %d DROP INDEX: %v", cycle, err)
+			}
+			if _, err := db.Exec(ddl); err != nil {
+				t.Fatalf("cycle %d re-exec %q: %v", cycle, ddl, err)
+			}
+		}
+	})
+}

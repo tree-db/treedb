@@ -62,8 +62,10 @@ func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
 	}
 	b.WriteString(formatPGIndexIdent(d.name))
 	b.WriteString(" ON ")
-	b.WriteString(formatPGIndexIdent(d.schema))
-	b.WriteByte('.')
+	if d.schema != "" {
+		b.WriteString(formatPGIndexIdent(d.schema))
+		b.WriteByte('.')
+	}
 	b.WriteString(formatPGIndexIdent(d.table))
 	if d.kind == pgIndexKindBtree {
 		b.WriteString(" USING btree (")
@@ -185,7 +187,6 @@ func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter, tableName st
 		if cond.Op == collections.IndexPartialOpIsNull && notNullToConsume[cond.Field] {
 			if b, ok := cond.Value.(bool); ok && !b {
 				consumed[i] = true
-				notNullToConsume[cond.Field] = false
 			}
 		}
 	}
@@ -386,6 +387,10 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 		m := make(map[int64]resolvedPGIndexDef)
 		for _, meta := range cols {
 			schema, relName := splitCatalogRelationName(meta.Name)
+			if strings.HasPrefix(strings.ToLower(meta.Name), "public.") {
+				schema = ""
+				relName = meta.Name
+			}
 			if meta.Options.RowSchema != nil {
 				for _, sc := range meta.Options.RowSchema.Columns {
 					if sc.PrimaryKey {

@@ -17,6 +17,7 @@ import (
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/primaryarena"
 	"treedb.dev/internal/tree"
+	"treedb.dev/internal/valuelog"
 )
 
 const (
@@ -326,6 +327,23 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 	var pointerScratch []byte
 	var copiedBytes int64
 	var copiedRootIDs int
+	iterReader := reader
+	if iterReader != nil {
+		if _, hasSession := iterReader.(interface {
+			NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession
+		}); !hasSession {
+			iterReader = newValueReader(iterReader)
+		}
+	}
+	// Defer allocating the descriptor ReadAheadWindow (and optional
+	// snapshotFrame) until the first pointer-backed descriptor passes budget
+	// checks, so inline-only scans allocate neither.
+	var descWin *valuelog.ReadAheadWindow
+	defer func() {
+		if descWin != nil {
+			descWin.Reset()
+		}
+	}()
 	descriptorPrefixes := []struct {
 		prefix    []byte
 		end       []byte
@@ -335,7 +353,7 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 		{prefix: vacuumCollectionRootDescriptorPrefixBytes, end: vacuumCollectionRootDescriptorPrefixEnd()},
 	}
 	for _, descriptorPrefix := range descriptorPrefixes {
-		it := tree.New(p, reader, systemRootID).IteratorWithOptions(descriptorPrefix.prefix, descriptorPrefix.end, tree.IteratorOptions{
+		it := tree.New(p, iterReader, systemRootID).IteratorWithOptions(descriptorPrefix.prefix, descriptorPrefix.end, tree.IteratorOptions{
 			Mode: tree.IteratorModePointerProjection,
 		})
 		for it.Valid() {
@@ -358,8 +376,13 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 				copiedBytes += int64(len(key) + len(val))
 				copiedRootIDs += len(val) / 8
 			}
+			if flags&node.FlagPointer != 0 && descWin == nil {
+				if _, ok := reader.(unsafeToWindowReader); ok {
+					descWin = newDescriptorReadAheadWindow(reader)
+				}
+			}
 			var err error
-			val, pointerScratch, err = vacuumCollectionRootDescriptorValue(reader, key, val, ptr, flags, pointerScratch)
+			val, pointerScratch, err = vacuumCollectionRootDescriptorValue(reader, key, val, ptr, flags, pointerScratch, descWin)
 			if err != nil {
 				_ = it.Close()
 				return nil, err
@@ -2310,12 +2333,43 @@ func decodeCollectionRootDescriptorRootIDs(key, val []byte, allowList bool) ([]u
 	return out, nil
 }
 
-func vacuumCollectionRootDescriptorValue(reader tree.ValueLogReader, key []byte, val []byte, ptr page.ValuePtr, flags byte, scratch []byte) ([]byte, []byte, error) {
+func newDescriptorReadAheadWindow(reader tree.ValueLogReader) *valuelog.ReadAheadWindow {
+	win := &valuelog.ReadAheadWindow{}
+	switch r := reader.(type) {
+	case snapshotLogs:
+		win.EnableSnapshotFrameReuse()
+	case valueReader:
+		if _, ok := r.vlogs.(snapshotLogs); ok {
+			win.EnableSnapshotFrameReuse()
+		}
+	case *valueReader:
+		if r != nil {
+			if _, ok := r.vlogs.(snapshotLogs); ok {
+				win.EnableSnapshotFrameReuse()
+			}
+		}
+	}
+	return win
+}
+
+func vacuumCollectionRootDescriptorValue(reader tree.ValueLogReader, key []byte, val []byte, ptr page.ValuePtr, flags byte, scratch []byte, win *valuelog.ReadAheadWindow) ([]byte, []byte, error) {
 	if flags&node.FlagPointer == 0 {
 		return val, scratch, nil
 	}
 	if reader == nil {
 		return nil, scratch, fmt.Errorf("vacuum: collection root descriptor %q is pointer-backed without value reader", string(key))
+	}
+	if win != nil {
+		if winReader, ok := reader.(unsafeToWindowReader); ok {
+			resolved, usedDst, err := winReader.ReadUnsafeToWithWindow(ptr, scratch[:0], win)
+			if err != nil {
+				return nil, scratch, fmt.Errorf("vacuum: read pointer-backed collection root descriptor %q: %w", string(key), err)
+			}
+			if usedDst {
+				scratch = resolved
+			}
+			return resolved, scratch, nil
+		}
 	}
 	if toReader, ok := reader.(vacuumUnsafeToReader); ok {
 		resolved, usedDst, err := toReader.ReadUnsafeTo(ptr, scratch[:0])

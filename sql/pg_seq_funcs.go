@@ -292,7 +292,8 @@ func exprNeedsSession(includeCatalog bool, e Expr) bool {
 		switch upper {
 		case "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
 			return true
-		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF":
+		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF",
+			"PG_GET_INDEXDEF", "PG_CATALOG.PG_GET_INDEXDEF":
 			if includeCatalog {
 				return true
 			}

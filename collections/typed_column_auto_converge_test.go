@@ -524,7 +524,10 @@ func TestTypedColumnAutoConverge_AutoConsolidateRollupsAndReopenParity(t *testin
 
 		col := tieredCompactCreateCollection(t, mgr, "ac3_rollup_gate", tieredCompactTypedStorageConfig(nil))
 
-		const quiesce = 200 * time.Millisecond
+		// Use a generous idle-quiesce delay so slow InsertBatch fsyncs on loaded
+		// Windows CI cannot accidentally trip idle consolidation before the 4th
+		// part tests the active-write AutoConsolidateRollupMinParts=4 gate.
+		const quiesce = 5 * time.Second
 		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
 			L0CompactThresholdParts:       20, // keep compaction off to isolate rollup gate
 			TargetMergedPartRows:          500,
@@ -542,6 +545,7 @@ func TestTypedColumnAutoConverge_AutoConsolidateRollupsAndReopenParity(t *testin
 
 		// Insert 3 parts (< AutoConsolidateRollupMinParts=4) while active.
 		for b := 0; b < 3; b++ {
+			ctrl.NotifyWrite()
 			ids, docs := tieredCompactMakeBatch(b*20+1, 20)
 			if _, err := col.InsertBatch(ids, docs); err != nil {
 				t.Fatalf("InsertBatch(%d): %v", b, err)

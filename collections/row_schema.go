@@ -45,6 +45,7 @@ type RowColumnDef struct {
 	AutoIncrement    bool   `json:"auto_increment,omitempty"`
 	ArrayElementType string `json:"array_element_type,omitempty"`
 	GeneratedExpr    string `json:"generated_expr,omitempty"`
+	DefaultExpr      string `json:"default_expr,omitempty"`
 }
 
 // RowCheckConstraint declares a durable SQL CHECK (<expr>) constraint on a RowSchema.
@@ -365,6 +366,17 @@ func ValidateRowSchema(schema *RowSchema) error {
 			}
 			if col.AutoIncrement {
 				return fmt.Errorf("collections: row_schema column %q cannot be both auto_increment and generated", col.Name)
+			}
+		}
+		if col.DefaultExpr != "" {
+			if strings.TrimSpace(col.DefaultExpr) == "" {
+				return fmt.Errorf("collections: row_schema column %q default expression cannot be empty", col.Name)
+			}
+			if col.AutoIncrement {
+				return fmt.Errorf("collections: row_schema column %q cannot be both auto_increment and have default_expr", col.Name)
+			}
+			if col.GeneratedExpr != "" {
+				return fmt.Errorf("collections: row_schema column %q cannot be both generated and have default_expr", col.Name)
 			}
 		}
 	}

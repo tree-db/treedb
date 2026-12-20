@@ -2968,7 +2968,7 @@ func prepareInsertRowSchema(
 		return nil, nil, err
 	}
 	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && sc.GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, sc.Name) {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && sc.GeneratedExpr == "" && sc.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, sc.Name) {
 			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
 		}
 	}
@@ -2976,6 +2976,8 @@ func prepareInsertRowSchema(
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
+	defaultCtx := ctx
+	defaultStmtTimeInit := false
 	var statementTimestamp string
 	for ri, row := range stmt.Rows {
 		if len(row) > len(cols) {
@@ -2983,7 +2985,7 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && schema.Columns[si].GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && schema.Columns[si].GeneratedExpr == "" && schema.Columns[si].DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
@@ -3018,6 +3020,9 @@ func prepareInsertRowSchema(
 			}
 			if isDefaultKeywordExpr(expr) {
 				if sc.AutoIncrement {
+					continue
+				}
+				if sc.DefaultExpr != "" {
 					continue
 				}
 				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
@@ -3084,7 +3089,31 @@ func prepareInsertRowSchema(
 				}
 				assigned[si] = true
 			} else if !assigned[si] && sc.GeneratedExpr == "" {
-				if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
+				if sc.DefaultExpr != "" {
+					if !defaultStmtTimeInit {
+						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+						defaultStmtTimeInit = true
+					}
+					rv, err := evalColumnDefaultRowValue(defaultCtx, sc, mgr)
+					if err != nil {
+						return nil, nil, err
+					}
+					if ut, isEnum := enumCols[sc.Name]; isEnum {
+						if ut.Kind == UserTypeDomain {
+							rv, err = coerceRowValueForDomain(ut, sc, rv)
+							if err != nil {
+								return nil, nil, err
+							}
+						} else if err := validateRowValueForEnum(ut, rv); err != nil {
+							return nil, nil, err
+						}
+					}
+					if rv.IsNull && !sc.Nullable {
+						return nil, nil, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+					}
+					cells[si] = rv
+					assigned[si] = true
+				} else if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
 					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
 					if err != nil {
 						return nil, nil, err

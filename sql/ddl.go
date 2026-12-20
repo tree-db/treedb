@@ -1005,6 +1005,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					ArrayElementType: mappedCols[i].arrayElemType,
 
 					GeneratedExpr: col.GeneratedExpr,
+					DefaultExpr:   col.DefaultExpr,
 				}
 			}
 			return &collections.RowSchema{
@@ -1344,9 +1345,22 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if col.GeneratedExpr != "" && cfg.RowSchema == nil {
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 			}
+			if col.DefaultExpr != "" && cfg.RowSchema == nil {
+				return fmt.Errorf("treedb/sql: DEFAULT expression on column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 		}
 		if err := validateGeneratedColumnDefs(stmt.Name, stmt.Columns); err != nil {
 			return err
+		}
+		if cfg.RowSchema != nil {
+			for i, col := range stmt.Columns {
+				if col.DefaultExpr == "" {
+					continue
+				}
+				if err := validateColumnDefaultExpr(cfg.RowSchema.Columns[i], col.DefaultAST); err != nil {
+					return err
+				}
+			}
 		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err

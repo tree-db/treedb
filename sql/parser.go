@@ -4834,9 +4834,68 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			col.Checks = append(col.Checks, cc)
 			continue
 		}
+		if p.isIdentWord("DEFAULT") {
+			if constraintName != "" {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("unexpected DEFAULT after CONSTRAINT %q at offset %d", constraintName, p.cur.Pos),
+				}
+			}
+			if col.DefaultExpr != "" {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("multiple default values specified for column %q", name),
+				}
+			}
+			if col.AutoIncrement {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("column %q cannot be both SERIAL and have a DEFAULT clause", name),
+				}
+			}
+			if col.GeneratedExpr != "" {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("column %q cannot specify both DEFAULT and GENERATED", name),
+				}
+			}
+			p.advance() // consume DEFAULT
+			startPos := p.cur.Pos
+			prevMaxParam := p.maxParamIdx
+			expr, err := p.parseExpr()
+			if err != nil {
+				return ColumnDef{}, err
+			}
+			if p.maxParamIdx > prevMaxParam {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("cannot use parameter references in DEFAULT expression for column %q", name),
+				}
+			}
+			endPos := len(p.lex.src)
+			if p.cur.Kind != TokEOF {
+				endPos = p.cur.Pos
+			}
+			exprSQL := strings.TrimSpace(p.lex.src[startPos:endPos])
+			if exprSQL == "" {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("DEFAULT expression for column %q cannot be empty", name),
+				}
+			}
+			col.DefaultExpr = exprSQL
+			col.DefaultAST = expr
+			continue
+		}
 		if p.isIdentWord("GENERATED") {
 			if constraintName != "" {
 				return ColumnDef{}, fmt.Errorf("%w: unexpected GENERATED after CONSTRAINT %q at offset %d", ErrSyntax, constraintName, p.cur.Pos)
+			}
+			if col.DefaultExpr != "" {
+				return ColumnDef{}, &SQLStateError{
+					Code:    sqlStateSyntaxError,
+					Message: fmt.Sprintf("column %q cannot specify both DEFAULT and GENERATED", name),
+				}
 			}
 			if err := p.parseGeneratedColumnClause(&col); err != nil {
 				return ColumnDef{}, err

@@ -4662,7 +4662,11 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.UnaryExpr:
 		switch x.Op {
 		case query.OpNeg:
-			return inferParamExprOID(x.Child, scope)
+			if inner := inferParamExprOID(x.Child, scope); inner == OIDOID {
+				return OIDInt8
+			} else {
+				return inner
+			}
 		case query.OpBitNot:
 			return OIDInt8
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull:

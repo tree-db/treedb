@@ -288,3 +288,50 @@ described:
 		t.Fatalf("execExtended(%q, 3000000000) rows = %x, want %x (6000000000)", q, r.rows, wantBin)
 	}
 }
+
+func TestPGTempSchemaNegatedParamOIDWidensToInt8(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	const q = `SELECT -pg_my_temp_schema() > $1`
+	c.parseStmt(t, "s_neg_oid", q, nil)
+	descPayload := append(append([]byte{'S'}, "s_neg_oid"...), 0)
+	if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+		t.Fatalf("write Describe: %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("write Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	var gotParamOIDs []uint32
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respParamDescription:
+			n := int(binary.BigEndian.Uint16(payload[:2]))
+			gotParamOIDs = make([]uint32, n)
+			for i := 0; i < n; i++ {
+				gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+			}
+		case respReadyForQuery:
+			goto described
+		case respError:
+			t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+		}
+	}
+described:
+	if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDInt8 {
+		t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", q, gotParamOIDs, OIDInt8)
+	}
+
+	r := c.execExtended(t, "s_neg_oid", []int16{FormatText}, [][]byte{[]byte("-1")}, []int16{FormatBinary}, 0)
+	if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{1}) {
+		t.Fatalf("execExtended(%q, '-1') = (rows=%v, err=%v), want ([[1]], nil)", q, r.rows, r.err)
+	}
+}

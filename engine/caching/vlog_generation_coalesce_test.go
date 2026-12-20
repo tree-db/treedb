@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/valuelog"
@@ -256,17 +257,23 @@ func TestVlogGenerationRewriteLedgerChunk_SkewedCoalesceRespectsResumeBudget(t *
 
 type chunkEmptyThenSegmentCoalesceBackend struct {
 	*backenddb.DB
-	chunkCalls   int
-	segmentCalls int
-	lastSegOpts  backenddb.ValueLogRewriteOnlineOptions
-	segPlan      backenddb.ValueLogRewritePlan
-	rewriteCalls int
-	lastRewrite  backenddb.ValueLogRewriteOnlineOptions
+	chunkCalls     int
+	chunkAgeBlocks bool
+	segmentCalls   int
+	lastSegOpts    backenddb.ValueLogRewriteOnlineOptions
+	segPlan        backenddb.ValueLogRewritePlan
+	rewriteCalls   int
+	lastRewrite    backenddb.ValueLogRewriteOnlineOptions
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, _ backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
 	b.chunkCalls++
-	return backenddb.ValueLogRewriteChunkPlan{ChunkBytes: chunkBytes}, nil
+	plan := backenddb.ValueLogRewriteChunkPlan{ChunkBytes: chunkBytes}
+	if b.chunkAgeBlocks {
+		plan.AgeBlockedChunks = 1
+		plan.AgeBlockedMinRemainingAge = time.Minute
+	}
+	return plan, nil
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
@@ -437,5 +444,155 @@ func TestVlogGenerationRewrite_DeferredCoalesceOnlyQueueDoesNotBlockFreshStaleDe
 	}
 	if stub.rewriteCalls != 1 || len(stub.lastRewrite.SourceFileIDs) != 1 || stub.lastRewrite.SourceFileIDs[0] != staleID {
 		t.Fatalf("expected stale segment %d rewritten on fresh pass, calls=%d ids=%v", staleID, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+}
+
+func TestMixedStaleAndCoalescePeerPreservedAcrossFilterAndBatching(t *testing.T) {
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	staleA := backenddb.ValueLogRewritePlanSegment{
+		FileID:       idA,
+		BytesTotal:   100 << 10,
+		BytesLive:    50 << 10,
+		BytesStale:   50 << 10,
+		StaleRatio:   0.50,
+		CoalescePeer: true,
+	}
+	liveB := backenddb.ValueLogRewritePlanSegment{
+		FileID:       idB,
+		BytesTotal:   100 << 10,
+		BytesLive:    100 << 10,
+		CoalesceOnly: true,
+		CoalescePeer: true,
+	}
+	unrelated := backenddb.ValueLogRewritePlanSegment{
+		FileID:     7,
+		BytesTotal: 100 << 10,
+		BytesLive:  40 << 10,
+		BytesStale: 60 << 10,
+		StaleRatio: 0.60,
+	}
+
+	// Save/load round-trip preserves both CoalescePeer and CoalesceOnly.
+	path := filepath.Join(t.TempDir(), "vlog_generation_state.json")
+	if err := saveValueLogGenerationRewriteState(path, []uint32{idA, idB}, []backenddb.ValueLogRewritePlanSegment{staleA, liveB}, nil, 0, nil, nil, false, 0); err != nil {
+		t.Fatalf("saveValueLogGenerationRewriteState: %v", err)
+	}
+	_, reloaded, _, _, _, _, _, _, err := loadValueLogGenerationRewriteState(path)
+	if err != nil {
+		t.Fatalf("loadValueLogGenerationRewriteState: %v", err)
+	}
+	if len(reloaded) != 2 || !reloaded[0].CoalescePeer || reloaded[0].CoalesceOnly || !reloaded[1].CoalescePeer || !reloaded[1].CoalesceOnly {
+		t.Fatalf("unexpected reloaded mixed metadata: %+v", reloaded)
+	}
+
+	// Quality filter retains both A (stale peer) and B (fully-live CoalesceOnly peer).
+	filtered := filterVlogGenerationRewriteLedgerByQuality(reloaded, 0.40, 1)
+	if got := vlogGenerationRewriteLedgerIDs(filtered); len(got) != 2 || got[0] != idA || got[1] != idB {
+		t.Fatalf("expected mixed pair [%d %d] retained, got=%v", idA, idB, got)
+	}
+
+	// Chunker executes both together with capacity for 2, or A alone with cap=1.
+	got2 := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(filtered, nil, nil, 2, 0, 500<<10)
+	if len(got2) != 2 || got2[0] != idA || got2[1] != idB {
+		t.Fatalf("expected mixed pair [%d %d] admitted together, got=%v", idA, idB, got2)
+	}
+	got1 := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(filtered, nil, nil, 1, 0, 500<<10)
+	if len(got1) != 1 || got1[0] != idA {
+		t.Fatalf("expected maxSegments=1 to run stale A only [%d], got=%v", idA, got1)
+	}
+
+	// If stale peer A fails the quality filter, lone B must be dropped too.
+	filteredFail := filterVlogGenerationRewriteLedgerByQuality([]backenddb.ValueLogRewritePlanSegment{staleA, liveB}, 0.80, 1)
+	if len(filteredFail) != 0 {
+		t.Fatalf("expected lone B dropped when peer A fails quality filter, got=%+v", filteredFail)
+	}
+
+	// Unrelated stale segment (CoalescePeer=false) must NOT satisfy B's peer requirement.
+	filteredUnrel := filterVlogGenerationRewriteLedgerByQuality([]backenddb.ValueLogRewritePlanSegment{unrelated, liveB}, 0.40, 1)
+	if got := vlogGenerationRewriteLedgerIDs(filteredUnrel); len(got) != 1 || got[0] != unrelated.FileID {
+		t.Fatalf("expected unrelated stale segment only [%d], got=%v", unrelated.FileID, got)
+	}
+	gotUnrel := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget([]backenddb.ValueLogRewritePlanSegment{unrelated, liveB}, nil, nil, 2, 0, 500<<10)
+	if len(gotUnrel) != 1 || gotUnrel[0] != unrelated.FileID {
+		t.Fatalf("expected chunker not to pair unrelated stale segment with B, got=%v", gotUnrel)
+	}
+}
+
+func TestVlogGenerationRewrite_AgeBlockedChunkPlanStillChecksMatureCoalescePeers(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	id1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	id2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:             backend,
+		chunkAgeBlocks: true,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{id1, id2},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  200 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: id1, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: id2, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 1 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteMinSegmentAge = time.Minute
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: chunk plan is empty with AgeBlockedChunks=1, but segment fallback
+	// must still discover and stage the two mature coalescing peers.
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.chunkCalls != 1 || stub.segmentCalls != 1 {
+		t.Fatalf("expected both chunk and segment planner called on pass 1, chunk=%d seg=%d", stub.chunkCalls, stub.segmentCalls)
+	}
+	ledger, _ := db.currentVlogGenerationRewriteLedger()
+	if len(ledger) != 2 {
+		t.Fatalf("expected mature coalescing pair staged despite unrelated young chunk, got=%+v", ledger)
+	}
+
+	// Pass 2 (confirm): chunk plan is still empty+age-blocked, but confirm must
+	// still fall back and execute both mature coalescing peers together.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("expected mature coalescing pair executed on confirm pass despite young chunk, got=%d calls", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != id1 || got[1] != id2 {
+		t.Fatalf("expected both peers [%d %d] rewritten, got=%v", id1, id2, got)
 	}
 }

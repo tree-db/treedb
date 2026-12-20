@@ -24089,13 +24089,32 @@ func filterVlogGenerationRewriteLedgerByQuality(segments []backenddb.ValueLogRew
 	if minStaleRatio <= 0 && minStaleBytes <= 0 {
 		return append([]backenddb.ValueLogRewritePlanSegment(nil), segments...)
 	}
-	coalesceCount := 0
+	admittedPeers := 0
+	coalesceOnlyCount := 0
 	for _, seg := range segments {
-		if seg.FileID != 0 && seg.CoalesceOnly {
-			coalesceCount++
+		if seg.FileID == 0 {
+			continue
 		}
+		if seg.CoalesceOnly {
+			coalesceOnlyCount++
+			continue
+		}
+		if !seg.CoalescePeer {
+			continue
+		}
+		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
+			continue
+		}
+		ratio := seg.StaleRatio
+		if ratio <= 0 && seg.BytesTotal > 0 {
+			ratio = float64(seg.BytesStale) / float64(seg.BytesTotal)
+		}
+		if minStaleRatio > 0 && ratio < minStaleRatio {
+			continue
+		}
+		admittedPeers++
 	}
-	keepCoalesce := coalesceCount >= 2
+	keepCoalesce := coalesceOnlyCount > 0 && admittedPeers+coalesceOnlyCount >= 2
 	filtered := make([]backenddb.ValueLogRewritePlanSegment, 0, len(segments))
 	for _, seg := range segments {
 		if seg.FileID == 0 {
@@ -25497,6 +25516,8 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		}
 		planStart := time.Now()
 		runSegmentPlan := !hasChunkPlanner
+		chunkPlanAgeBlocked := false
+		var ageBlockedChunkPlan backenddb.ValueLogRewriteChunkPlan
 		if hasChunkPlanner {
 			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
 			cancel()
@@ -25588,6 +25609,16 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
 				}
+			} else if hasPlanner && (!stagePending || hasVlogGenerationCoalesceOnlySegment(rewriteLedger)) {
+				// Chunk planning skips fully-live chunks (and marks young chunks
+				// age-blocked before checking stale eligibility), so check the
+				// segment planner for mature rewrite-lane coalescing peers before
+				// deferring for age, including when confirming a staged CoalesceOnly ledger.
+				if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
+					chunkPlanAgeBlocked = true
+					ageBlockedChunkPlan = chunkPlan
+				}
+				runSegmentPlan = true
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
@@ -25604,12 +25635,6 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					chunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
 					planOpts.MinSegmentAge.Milliseconds(),
 				)
-			} else if hasPlanner && (!stagePending || hasVlogGenerationCoalesceOnlySegment(rewriteLedger)) {
-				// Chunk planning skips fully-live chunks and does not surface
-				// small sealed rewrite-lane coalescing pairs. Fall back to the
-				// segment planner using the same planOpts (including warm target),
-				// including when confirming a staged CoalesceOnly segment ledger.
-				runSegmentPlan = true
 			} else {
 				if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
@@ -25720,6 +25745,22 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					plan.AgeBlockedSegments,
 					plan.AgeBlockedBytesStale,
 					plan.AgeBlockedMinRemainingAge.Milliseconds(),
+					planOpts.MinSegmentAge.Milliseconds(),
+				)
+			} else if chunkPlanAgeBlocked {
+				if stagePending {
+					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after age-blocked confirmation: %w", err))
+						return
+					}
+				}
+				db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(ageBlockedChunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
+				db.debugVlogMaintf(
+					"rewrite_chunk_plan stale_ratio_trigger age_blocked chunks=%d stale_bytes=%d retry_after_ms=%d min_age_ms=%d",
+					ageBlockedChunkPlan.AgeBlockedChunks,
+					ageBlockedChunkPlan.AgeBlockedBytesStale,
+					ageBlockedChunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
 					planOpts.MinSegmentAge.Milliseconds(),
 				)
 			} else {

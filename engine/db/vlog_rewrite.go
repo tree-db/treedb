@@ -202,9 +202,14 @@ type ValueLogRewritePlanSegment struct {
 	CodecUpgradeEligible bool
 	// CoalesceOnly reports that this segment was selected solely to coalesce
 	// small sealed rewrite-lane segments together. Callers slicing a plan into
-	// smaller execution batches must keep at least two CoalesceOnly peers
+	// smaller execution batches must keep at least two coalescing peers
 	// together or defer them so a single segment is never rewritten alone.
 	CoalesceOnly bool
+	// CoalescePeer reports that this segment is a member of the selected
+	// coalescing group (including an already-selected small rewrite-lane stale
+	// segment paired with a CoalesceOnly peer). Unrelated stale segments leave
+	// this false so they cannot satisfy a CoalesceOnly peer requirement.
+	CoalescePeer bool
 }
 
 type ValueLogRewritePlan struct {
@@ -577,6 +582,7 @@ type rewriteSourceSelectionStats struct {
 	ageBlockedMinRemainingAge         time.Duration
 	codecUpgradeIDs                   map[uint32]struct{}
 	coalesceOnlyIDs                   map[uint32]struct{}
+	coalescePeerIDs                   map[uint32]struct{}
 	codecUpgradeSkippedPareto         int
 	codecUpgradeSkippedIncompressible int
 }
@@ -2937,6 +2943,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 				staleRatio = float64(stale) / float64(size)
 			}
 			_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
+			_, coalescePeer := selectionStats.coalescePeerIDs[id]
 			plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
 				FileID:               id,
 				BytesTotal:           size,
@@ -2945,6 +2952,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 				StaleRatio:           staleRatio,
 				CodecUpgradeEligible: codecUpgradeEligible,
 				CoalesceOnly:         coalesceOnly,
+				CoalescePeer:         coalescePeer,
 			})
 		}
 	}
@@ -3811,15 +3819,30 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		}
 	}
 	if len(coalescePool) >= rewriteCoalesceMinCount {
-		for _, id := range selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes) {
-			if _, alreadySelected := selected[id]; alreadySelected {
-				continue
+		if additions := selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes); len(additions) > 0 {
+			for _, id := range additions {
+				if _, alreadySelected := selected[id]; alreadySelected {
+					continue
+				}
+				selected[id] = struct{}{}
+				if stats.coalesceOnlyIDs == nil {
+					stats.coalesceOnlyIDs = make(map[uint32]struct{})
+				}
+				stats.coalesceOnlyIDs[id] = struct{}{}
 			}
-			selected[id] = struct{}{}
-			if stats.coalesceOnlyIDs == nil {
-				stats.coalesceOnlyIDs = make(map[uint32]struct{})
+			// Mark every selected member of the coalescing pool (including
+			// already-selected small stale peers) as CoalescePeer so cached
+			// filtering and batching keep mixed stale+coalesce pairs together
+			// without allowing unrelated stale segments to qualify.
+			for _, c := range coalescePool {
+				if _, ok := selected[c.fileID]; !ok {
+					continue
+				}
+				if stats.coalescePeerIDs == nil {
+					stats.coalescePeerIDs = make(map[uint32]struct{})
+				}
+				stats.coalescePeerIDs[c.fileID] = struct{}{}
 			}
-			stats.coalesceOnlyIDs[id] = struct{}{}
 		}
 	}
 	return selected, stats, nil

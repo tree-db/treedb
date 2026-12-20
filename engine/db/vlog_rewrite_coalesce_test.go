@@ -284,9 +284,21 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			f1: 50 << 10,  // 50% stale -> staleEligible
 			f2: 100 << 10, // 0% stale -> coalesce peer
 		}
-		sel := selectRewriteSourceSegments(sparseOpts, files, map[uint32]struct{}{}, live)
+		sel, selStats := selectRewriteSourceSegmentsWithStats(sparseOpts, files, map[uint32]struct{}{}, live)
 		if len(sel) != 2 {
 			t.Fatalf("expected stale small lane-253 segment to coalesce with 0%%-stale peer, got=%v", sel)
+		}
+		if _, ok := selStats.coalesceOnlyIDs[f1]; ok {
+			t.Fatalf("stale peer f1 must not be marked CoalesceOnly: %v", selStats.coalesceOnlyIDs)
+		}
+		if _, ok := selStats.coalesceOnlyIDs[f2]; !ok {
+			t.Fatalf("fully-live peer f2 must be marked CoalesceOnly: %v", selStats.coalesceOnlyIDs)
+		}
+		if _, ok := selStats.coalescePeerIDs[f1]; !ok {
+			t.Fatalf("stale peer f1 must be marked CoalescePeer: %v", selStats.coalescePeerIDs)
+		}
+		if _, ok := selStats.coalescePeerIDs[f2]; !ok {
+			t.Fatalf("fully-live peer f2 must be marked CoalescePeer: %v", selStats.coalescePeerIDs)
 		}
 	})
 }

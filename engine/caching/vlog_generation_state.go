@@ -38,6 +38,7 @@ type valueLogGenerationRewriteDebtLedgerEntry struct {
 	BytesStale   int64   `json:"bytes_stale,omitempty"`
 	StaleRatio   float64 `json:"stale_ratio,omitempty"`
 	CoalesceOnly bool    `json:"coalesce_only,omitempty"`
+	CoalescePeer bool    `json:"coalesce_peer,omitempty"`
 }
 
 type valueLogGenerationRewriteDebtChunkEntry struct {
@@ -305,6 +306,7 @@ func loadValueLogGenerationRewriteState(path string) ([]uint32, []backenddb.Valu
 				BytesStale:   e.BytesStale,
 				StaleRatio:   e.StaleRatio,
 				CoalesceOnly: e.CoalesceOnly,
+				CoalescePeer: e.CoalescePeer,
 			})
 		}
 	}
@@ -413,6 +415,7 @@ func saveValueLogGenerationRewriteState(path string, ids []uint32, ledger []back
 				BytesStale:   seg.BytesStale,
 				StaleRatio:   seg.StaleRatio,
 				CoalesceOnly: seg.CoalesceOnly,
+				CoalescePeer: seg.CoalescePeer,
 			})
 		}
 	}
@@ -1110,6 +1113,7 @@ func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backe
 	var coalesceCandidates []backenddb.ValueLogRewritePlanSegment
 	remaining := budgetLiveBytes
 	var nonCoalesceLiveUsed int64
+	admittedCoalescePeers := 0
 	// Admit non-coalesce candidates first so real stale reclamation is never
 	// starved, preserving existing partial-copy behavior when budgetLiveBytes=0.
 	for _, seg := range candidates {
@@ -1131,12 +1135,15 @@ func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backe
 			continue
 		}
 		ids = append(ids, seg.FileID)
+		if seg.CoalescePeer {
+			admittedCoalescePeers++
+		}
 		nonCoalesceLiveUsed += live
 		if budgetLiveBytes > 0 && remaining > 0 {
 			remaining -= live
 		}
 	}
-	if len(coalesceCandidates) >= 2 && len(ids) < maxSegments {
+	if len(coalesceCandidates) > 0 && admittedCoalescePeers+len(coalesceCandidates) >= 2 && len(ids) < maxSegments {
 		coalesceCapEnabled := coalesceBudgetBytes > 0 || budgetLiveBytes > 0
 		coalesceRemaining := remaining
 		if coalesceBudgetBytes > 0 {
@@ -1166,7 +1173,7 @@ func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backe
 					coalesceRemaining -= live
 				}
 			}
-			if len(coalesceIDs) >= 2 {
+			if len(coalesceIDs) > 0 && admittedCoalescePeers+len(coalesceIDs) >= 2 {
 				ids = append(ids, coalesceIDs...)
 			}
 		}

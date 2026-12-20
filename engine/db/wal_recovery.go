@@ -483,6 +483,7 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 		if err != nil {
 			return nil, nil, err
 		}
+		inlineAppender.enableFrameCreatedTracking()
 		if pendingMaterializedRIDHighWater >= inlineAppender.nextRID {
 			if pendingMaterializedRIDHighWater == ^uint64(0) {
 				_ = inlineAppender.close()
@@ -520,13 +521,18 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 		if frame.env.LSN != applied+1 {
 			return fmt.Errorf("%w: current=%d next=%d", ErrCommandWALAppliedLSNNonContig, applied, frame.env.LSN)
 		}
+		frameGuard := captureReplayFrameSegmentGuard(db, inlineAppender)
 		if err := applyCommandWALFrame(db, frame.env, ridMap, inlineAppender, ensureReplayRIDMap, ensureReplayLogSupport); err != nil {
-			return fmt.Errorf(
+			replayErr := fmt.Errorf(
 				"treedb: replay command WAL frame lsn=%d kind=%d: %w",
 				frame.env.LSN,
 				frame.env.Kind,
 				err,
 			)
+			if cleanupErr := db.reclaimFailedReplayFrameSegments(frameGuard, &inlineAppender, restoreValueLogAppender, restoreLeafPageLog); cleanupErr != nil {
+				return errors.Join(replayErr, cleanupErr)
+			}
+			return replayErr
 		}
 		applied = frame.env.LSN
 		if target := db.testCommandWALRecoveryFailAfterLSN.Load(); target != 0 && frame.env.LSN == target {
@@ -1105,11 +1111,188 @@ func commitFenceSatisfied(records []commitlog.Record, ridMap map[uint64]page.Val
 }
 
 type replayInlineAppender struct {
-	mu      sync.Mutex
-	db      *DB
-	writer  *rewriteWriter
-	nextRID uint64
-	dirty   bool
+	mu                   sync.Mutex
+	db                   *DB
+	writer               *rewriteWriter
+	nextRID              uint64
+	dirty                bool
+	trackFrameCreated    bool
+	frameCreatedSegments []rewriteCreatedSegment
+}
+
+type replayFrameSegmentGuard struct {
+	commitSeq                  uint64
+	userRoot                   uint64
+	systemRoot                 uint64
+	appliedCommandLSN          uint64
+	leafGenerationStateVersion uint64
+	leafGenerationManifest     *leafGenerationManifest
+}
+
+func captureReplayFrameSegmentGuard(db *DB, inlineAppender *replayInlineAppender) replayFrameSegmentGuard {
+	if inlineAppender != nil {
+		inlineAppender.beginFrame()
+	}
+	if db == nil {
+		return replayFrameSegmentGuard{}
+	}
+	db.mu.RLock()
+	guard := replayFrameSegmentGuard{
+		commitSeq:                  db.meta.CommitSeq,
+		userRoot:                   db.meta.UserRootPageID,
+		systemRoot:                 db.meta.SystemRootPageID,
+		appliedCommandLSN:          db.meta.AppliedCommandLSN,
+		leafGenerationStateVersion: db.leafGenerationStateVersion,
+		leafGenerationManifest:     db.leafGenerationManifest,
+	}
+	db.mu.RUnlock()
+	return guard
+}
+
+func (db *DB) replayFrameStateUnchangedForReclaim(guard replayFrameSegmentGuard) bool {
+	if db == nil || db.publicationPoisoned.Load() {
+		return false
+	}
+	db.mu.RLock()
+	unchanged := db.meta.CommitSeq == guard.commitSeq &&
+		db.meta.UserRootPageID == guard.userRoot &&
+		db.meta.SystemRootPageID == guard.systemRoot &&
+		db.meta.AppliedCommandLSN == guard.appliedCommandLSN &&
+		db.leafGenerationStateVersion == guard.leafGenerationStateVersion &&
+		db.leafGenerationManifest == guard.leafGenerationManifest
+	db.mu.RUnlock()
+	return unchanged
+}
+
+// reclaimFailedReplayFrameSegments removes newly created value-log / leaf-log
+// segments produced during a single failed command-WAL replay frame when no
+// durable or visible root/manifest state advanced and publication is not
+// poisoned. Segments created by earlier committed frames or pre-existing on
+// disk are never tracked for the failed frame and remain untouched.
+func (db *DB) reclaimFailedReplayFrameSegments(guard replayFrameSegmentGuard, inlineAppender **replayInlineAppender, restoreValueLogAppender func(), restoreLeafPageLog func()) error {
+	if db == nil || inlineAppender == nil || *inlineAppender == nil {
+		return nil
+	}
+	if !db.replayFrameStateUnchangedForReclaim(guard) {
+		return nil
+	}
+	created := (*inlineAppender).takeFrameCreatedSegments()
+	if len(created) == 0 {
+		return nil
+	}
+	if closeErr := (*inlineAppender).close(); closeErr != nil {
+		return fmt.Errorf("close replay appender before reclaiming unpublished segments: %w", closeErr)
+	}
+	*inlineAppender = nil
+	if restoreValueLogAppender != nil {
+		restoreValueLogAppender()
+	}
+	if restoreLeafPageLog != nil {
+		restoreLeafPageLog()
+	}
+	var errs []error
+	for _, seg := range created {
+		if seg.fileID == 0 || seg.path == "" || seg.identity == (rootpublication.StableIdentity{}) {
+			continue
+		}
+		file, err := os.Open(seg.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				db.dropPendingLeafGenerationWritableFileID(seg.fileID)
+				continue
+			}
+			errs = append(errs, fmt.Errorf("verify unpublished replay segment %d before removal: %w", seg.fileID, err))
+			continue
+		}
+		identity, identityErr := rootpublication.StableIdentityFromFile(file)
+		closeErr := file.Close()
+		if identityErr != nil || closeErr != nil {
+			errs = append(errs, fmt.Errorf("inspect unpublished replay segment %d before removal: %w", seg.fileID, errors.Join(identityErr, closeErr)))
+			continue
+		}
+		if !rootpublication.SamePhysicalIdentity(identity, seg.identity) {
+			errs = append(errs, fmt.Errorf("%w: unpublished replay segment %d path was rebound", rootpublication.ErrResourceConflict, seg.fileID))
+			continue
+		}
+		if db.valueLogManager != nil {
+			if !db.valueLogManager.HasSegment(seg.fileID) {
+				if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
+					errs = append(errs, fmt.Errorf("register unpublished replay segment %d for removal: %w", seg.fileID, err))
+					continue
+				}
+			}
+			if err := db.valueLogManager.RemoveSegmentExpectedIdentity(seg.fileID, seg.identity); err != nil {
+				errs = append(errs, fmt.Errorf("remove unpublished replay segment %d: %w", seg.fileID, err))
+				continue
+			}
+			db.dropPendingLeafGenerationWritableFileID(seg.fileID)
+			continue
+		}
+		if _, err := removePersistentFile(filepath.Dir(seg.path), seg.path, valueLogResourceForPath(seg.path)); err != nil {
+			errs = append(errs, fmt.Errorf("remove unpublished replay segment %d: %w", seg.fileID, err))
+			continue
+		}
+		db.dropPendingLeafGenerationWritableFileID(seg.fileID)
+	}
+	return errors.Join(errs...)
+}
+
+func (a *replayInlineAppender) enableFrameCreatedTracking() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.trackFrameCreated = true
+	a.mu.Unlock()
+}
+
+func (a *replayInlineAppender) beginFrame() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.trackFrameCreated = true
+	clear(a.frameCreatedSegments)
+	a.frameCreatedSegments = a.frameCreatedSegments[:0]
+	a.mu.Unlock()
+}
+
+func (a *replayInlineAppender) recordFrameCreatedSegmentsLocked() {
+	if a == nil || !a.trackFrameCreated || a.writer == nil || len(a.writer.createdSegments) == 0 {
+		return
+	}
+	for _, seg := range a.writer.createdSegments {
+		if seg.fileID == 0 || seg.path == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range a.frameCreatedSegments {
+			if existing.fileID == seg.fileID && existing.path == seg.path && rootpublication.SamePhysicalIdentity(existing.identity, seg.identity) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			a.frameCreatedSegments = append(a.frameCreatedSegments, seg)
+		}
+	}
+}
+
+func (a *replayInlineAppender) takeFrameCreatedSegments() []rewriteCreatedSegment {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordFrameCreatedSegmentsLocked()
+	if len(a.frameCreatedSegments) == 0 {
+		return nil
+	}
+	out := make([]rewriteCreatedSegment, len(a.frameCreatedSegments))
+	copy(out, a.frameCreatedSegments)
+	clear(a.frameCreatedSegments)
+	a.frameCreatedSegments = a.frameCreatedSegments[:0]
+	return out
 }
 
 var _ ValueLogRecordReader = (*replayInlineAppender)(nil)
@@ -1319,6 +1502,7 @@ func (a *replayInlineAppender) appendLocked(value []byte) (page.ValuePtr, error)
 	if a == nil || a.writer == nil {
 		return page.ValuePtr{}, fmt.Errorf("commitlog: replay value-log appender unavailable")
 	}
+	defer a.recordFrameCreatedSegmentsLocked()
 	rid, err := a.reserveAppendRIDsLocked(1)
 	if err != nil {
 		return page.ValuePtr{}, err
@@ -1346,6 +1530,7 @@ func (a *replayInlineAppender) appendExactRID(rid uint64, value []byte) (page.Va
 	if a.writer == nil {
 		return page.ValuePtr{}, fmt.Errorf("commitlog: replay value-log appender unavailable")
 	}
+	defer a.recordFrameCreatedSegmentsLocked()
 	if rid >= a.nextRID && rid == ^uint64(0) {
 		return page.ValuePtr{}, fmt.Errorf("value-log rid space exhausted")
 	}
@@ -1376,6 +1561,7 @@ func (a *replayInlineAppender) AppendValues(values [][]byte) ([]page.ValuePtr, e
 	if a.writer == nil {
 		return nil, fmt.Errorf("commitlog: replay value-log appender unavailable")
 	}
+	defer a.recordFrameCreatedSegmentsLocked()
 	startRID, err := a.reserveAppendRIDsLocked(len(values))
 	if err != nil {
 		return nil, err
@@ -1444,6 +1630,7 @@ func (a *replayInlineAppender) AppendLeafPage(leafPage []byte) (page.LeafLogPtr,
 	if a == nil || a.writer == nil {
 		return page.LeafLogPtr{}, fmt.Errorf("commitlog: replay value-log appender unavailable")
 	}
+	defer a.recordFrameCreatedSegmentsLocked()
 	rid, err := a.reserveAppendRIDsLocked(1)
 	if err != nil {
 		return page.LeafLogPtr{}, err
@@ -1485,6 +1672,7 @@ func (a *replayInlineAppender) retireRegisteredCreationMetadataLocked(fileID uin
 	if w == nil || len(w.createdSegments) == 0 {
 		return
 	}
+	a.recordFrameCreatedSegmentsLocked()
 	identity, ok := a.db.valueLogManager.StableSegmentIdentity(fileID)
 	if !ok {
 		return

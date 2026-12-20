@@ -1385,7 +1385,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	if pErr != nil {
 		return 0, nil, pErr
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
@@ -1529,7 +1529,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		}
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
 			for _, rv := range rowValues {
-				if err := validateCheckConstraintsOnRowValues(effectiveStmt.Table, meta.Options.RowSchema, rv); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, effectiveStmt.Table, meta.Options.RowSchema, rv); err != nil {
 					return nil, err
 				}
 			}
@@ -1845,12 +1845,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 				if err != nil {
 					return nil, err
 				}
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
 					return nil, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
 					return nil, err
 				}
 				newTuples[i] = ot
@@ -2185,7 +2185,7 @@ func execInsertInTx(
 		}
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
 			for _, rv := range rowValues {
-				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rv); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rv); err != nil {
 					return 0, err
 				}
 			}
@@ -2574,12 +2574,12 @@ func execUpdateInTx(
 				if err != nil {
 					return 0, err
 				}
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
 					return 0, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
 					return 0, err
 				}
 				newTuples[i] = ot
@@ -3076,7 +3076,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if selIsPart && sel.Locking != nil && sel.Locking.Mode != RowLockNone {
 		return nil, fmt.Errorf("%w: SELECT ... FOR UPDATE/SHARE on partitioned table %q is not supported", ErrUnsupportedSQL, sel.From.Name)
 	}
-	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || selectNeedsSession(sel) || selectHasSessionDomainCast(SessionParamLookupFromContext(ctx), sel) || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
@@ -3513,7 +3513,7 @@ func executeSelectInTx(
 	}
 	// DML predicates use this executor directly. Only provide catalog
 	// access when evaluation can occur outside the transaction scan lock.
-	sessionEval := selectNeedsSession(sel)
+	sessionEval := selectNeedsSession(sel) || selectHasSessionDomainCast(sc.sessionLookup, sel)
 	if sessionEval {
 		sc.catalogCtx = ctx
 	}

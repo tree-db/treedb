@@ -217,7 +217,7 @@ func matchIdentColumn(e Expr, colName, tableName, tableAlias string) bool {
 }
 
 func evalConstPartitionDatum(e Expr, params []ParamValue, colName string, colType collections.RowColumnType) (PartitionBoundDatum, bool) {
-	if e == nil {
+	if e == nil || exprNeedsSession(true, e) {
 		return PartitionBoundDatum{}, false
 	}
 	// Only evaluate pure constant expressions (no column references / subqueries).
@@ -1385,7 +1385,7 @@ func rewritePartitionedUpdateDefaults(
 			continue
 		}
 		if ut := parentUserTypes[sc.Name]; ut != nil {
-			if err := validateRowValueForEnum(ut, rv); err != nil {
+			if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 				return nil, err
 			}
 		}

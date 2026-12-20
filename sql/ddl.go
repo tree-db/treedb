@@ -22,11 +22,12 @@ import (
 
 const (
 	reservedViewsCollection     = "_treedb_sql_views"
+	reservedRoleOIDsCollection  = "_treedb_sql_role_oids"
 	reservedSequencesCollection = "_treedb_sql_sequences"
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
+	return name == reservedViewsCollection || name == reservedRoleOIDsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -5044,7 +5045,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					return sErr
 				}
 				if docNonEmpty {
-					dv, dErr := evalDomainDefaultQueryValueAndValidate(colUT, mgr)
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
 					if dErr != nil {
 						return dErr
 					}
@@ -5133,7 +5134,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
 	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], mgr)
+		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
 		if dErr != nil {
 			return dErr
 		}
@@ -5197,7 +5198,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				}
 				if isUserType {
 					var vErr error
-					gv, vErr = validateGeneratedColUserType(colUT, newCols[len(oldCols)], gv)
+					gv, vErr = validateGeneratedColUserTypeContext(ctx, colUT, newCols[len(oldCols)], gv)
 					if vErr != nil {
 						return vErr
 					}
@@ -6250,11 +6251,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if ut, ok := targetEnumByCol[c.def.Name]; ok {
 				if ut.Kind == UserTypeDomain {
 					var dErr error
-					rv, dErr = coerceRowValueForDomain(ut, c.def, rv)
+					rv, dErr = coerceRowValueForDomainContext(ctx, ut, c.def, rv)
 					if dErr != nil {
 						return dErr
 					}
-				} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return err
 				}
 			}
@@ -6270,7 +6271,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if len(checksToValidate) > 0 {
 		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: checksToValidate}
 		for _, rv := range newRows {
-			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
+			if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, checkSchema, rv); err != nil {
 				return err
 			}
 		}

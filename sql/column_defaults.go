@@ -73,6 +73,9 @@ func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionM
 		if targetType == "" {
 			targetType = string(col.Type)
 		}
+		if err := validateToRegRoleArgsInDefault(expr); err != nil {
+			return err
+		}
 		inferred, ok := inferVolatileDefaultType(expr)
 		if !ok {
 			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against %s", col.Name, targetType)
@@ -391,15 +394,56 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
-			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID":
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
+			"LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		case "TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+			if !toRegRoleArgIsTextOrNull(n.Args) {
+				return volatileDefaultType{}, false
+			}
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "RANDOM":
 			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
 			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
 		case "CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
-			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY":
+			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY",
+			"LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
+			"SUBSTR", "SUBSTRING", "REPLACE", "CONCAT", "CONCAT_WS",
+			"QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP",
+			"REPEAT", "REVERSE", "MD5", "FORMAT":
 			return volatileDefaultType{rowType: collections.RowColString}, true
+		case "NULLIF":
+			if len(n.Args) == 2 {
+				return inferVolatileDefaultType(n.Args[0])
+			}
+		case "COALESCE":
+			var out volatileDefaultType
+			have := false
+			for _, a := range n.Args {
+				if lit, ok := a.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+					continue
+				}
+				at, ok := inferVolatileDefaultType(a)
+				if !ok {
+					return volatileDefaultType{}, false
+				}
+				if !have {
+					out = at
+					have = true
+				} else if out.rowType != at.rowType {
+					if (out.rowType == collections.RowColInt64 && at.rowType == collections.RowColFloat64) ||
+						(out.rowType == collections.RowColFloat64 && at.rowType == collections.RowColInt64) {
+						out = volatileDefaultType{rowType: collections.RowColFloat64}
+					} else {
+						return volatileDefaultType{}, false
+					}
+				}
+			}
+			if have {
+				return out, true
+			}
 		}
 	case *CastExpr:
 		base, _ := splitCastTargetTypeModifier(n.TargetType)
@@ -414,7 +458,7 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMPTZ"}, true
 		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
 			return volatileDefaultType{rowType: collections.RowColString}, true
-		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
+		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8", "OID":
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
 			return volatileDefaultType{rowType: collections.RowColFloat64}, true
@@ -497,6 +541,99 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 		return out, haveType
 	}
 	return volatileDefaultType{}, false
+}
+
+func validateToRegRoleArgsInDefault(e Expr) error {
+	switch n := e.(type) {
+	case nil:
+		return nil
+	case *FuncExpr:
+		upper := strings.ToUpper(n.Name)
+		if upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE" {
+			if !toRegRoleArgIsTextOrNull(n.Args) {
+				return fmt.Errorf("%w: to_regrole(text) requires a single text or NULL argument", ErrSyntax)
+			}
+		}
+		for _, a := range n.Args {
+			if err := validateToRegRoleArgsInDefault(a); err != nil {
+				return err
+			}
+		}
+	case *CastExpr:
+		return validateToRegRoleArgsInDefault(n.Expr)
+	case *UnaryExpr:
+		return validateToRegRoleArgsInDefault(n.Child)
+	case *BinaryExpr:
+		if err := validateToRegRoleArgsInDefault(n.Left); err != nil {
+			return err
+		}
+		return validateToRegRoleArgsInDefault(n.Right)
+	case *CaseExpr:
+		if err := validateToRegRoleArgsInDefault(n.Operand); err != nil {
+			return err
+		}
+		for _, w := range n.Whens {
+			if err := validateToRegRoleArgsInDefault(w.Cond); err != nil {
+				return err
+			}
+			if err := validateToRegRoleArgsInDefault(w.Result); err != nil {
+				return err
+			}
+		}
+		return validateToRegRoleArgsInDefault(n.Else)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if err := validateToRegRoleArgsInDefault(el); err != nil {
+				return err
+			}
+		}
+	case *SubscriptExpr:
+		if err := validateToRegRoleArgsInDefault(n.Target); err != nil {
+			return err
+		}
+		return validateToRegRoleArgsInDefault(n.Index)
+	case *InExpr:
+		if err := validateToRegRoleArgsInDefault(n.Child); err != nil {
+			return err
+		}
+		for _, item := range n.List {
+			if err := validateToRegRoleArgsInDefault(item); err != nil {
+				return err
+			}
+		}
+	case *BetweenExpr:
+		if err := validateToRegRoleArgsInDefault(n.Child); err != nil {
+			return err
+		}
+		if err := validateToRegRoleArgsInDefault(n.Low); err != nil {
+			return err
+		}
+		return validateToRegRoleArgsInDefault(n.High)
+	case *LikeExpr:
+		if err := validateToRegRoleArgsInDefault(n.Child); err != nil {
+			return err
+		}
+		return validateToRegRoleArgsInDefault(n.Pattern)
+	}
+	return nil
+}
+
+func toRegRoleArgIsTextOrNull(args []Expr) bool {
+	if len(args) != 1 || args[0] == nil {
+		return false
+	}
+	if lit, ok := args[0].(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+		return true
+	}
+	if t, ok := inferVolatileDefaultType(args[0]); ok {
+		return t.rowType == collections.RowColString
+	}
+	if !columnDefaultIsVolatile(args[0]) && !exprNeedsSession(true, args[0]) {
+		if v, err := evalDMLExpr(args[0], nil); err == nil {
+			return v.IsNullOrMissing() || v.Kind == query.KindString
+		}
+	}
+	return false
 }
 
 func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
@@ -633,10 +770,10 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	}
 	if targetUT != nil {
 		if targetUT.Kind == UserTypeDomain {
-			if _, err := coerceRowValueForDomain(targetUT, col, rv); err != nil {
+			if _, err := coerceRowValueForDomainContext(ctx, targetUT, col, rv); err != nil {
 				return fmt.Errorf("treedb/sql: default for column %q is incompatible with new domain %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
 			}
-		} else if err := validateRowValueForEnum(targetUT, rv); err != nil {
+		} else if err := validateRowValueForEnumContext(ctx, targetUT, rv); err != nil {
 			return fmt.Errorf("treedb/sql: default for column %q is incompatible with new enum %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
 		}
 	}

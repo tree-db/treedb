@@ -370,18 +370,28 @@ func parseDomainCheckExprCached(exprSQL string) (Expr, error) {
 }
 
 func domainCheckMemTable() *memTable {
+	return domainCheckMemTableContext(context.Background())
+}
+
+func domainCheckMemTableContext(ctx context.Context) *memTable {
 	return &memTable{
-		columns:  []string{"value"},
-		colIndex: map[string]int{"value": 0, "VALUE": 0},
+		columns:       []string{"value"},
+		colIndex:      map[string]int{"value": 0, "VALUE": 0},
+		catalogCtx:    ctx,
+		sessionLookup: SessionParamLookupFromContext(ctx),
 	}
 }
 
 func evalDomainCheckExpr(exprSQL string, v query.Value) (query.Value, error) {
+	return evalDomainCheckExprContext(context.Background(), exprSQL, v)
+}
+
+func evalDomainCheckExprContext(ctx context.Context, exprSQL string, v query.Value) (query.Value, error) {
 	expr, err := parseDomainCheckExprCached(exprSQL)
 	if err != nil {
 		return query.Value{}, err
 	}
-	ce, err := compileMemExpr(expr, domainCheckMemTable(), nil)
+	ce, err := compileMemExpr(expr, domainCheckMemTableContext(ctx), nil)
 	if err != nil {
 		return query.Value{}, err
 	}
@@ -474,7 +484,7 @@ func ExecCreateDomain(ctx context.Context, mgr *collections.CollectionManager, s
 
 	if stmt.DefaultExpr != "" {
 		if stmt.DefaultAST != nil {
-			if _, err := evalDMLExprWithMgr(stmt.DefaultAST, nil, mgr); err != nil {
+			if _, err := evalDMLExprContext(ctx, stmt.DefaultAST, nil, mgr); err != nil {
 				return err
 			}
 		}
@@ -605,6 +615,10 @@ func resolveDomainParentsInCollection(col *collections.Collection, ut *persisted
 }
 
 func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
+	return evalDomainCastValueContext(context.Background(), v, ut, lookupParent, depth)
+}
+
+func evalDomainCastValueContext(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
 	if depth >= maxDomainChainDepth {
 		return query.Value{}, fmt.Errorf("treedb/sql: domain %q recursion depth exceeded", ut.Name)
 	}
@@ -619,7 +633,7 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 	}
 	if parent != nil {
 		var err error
-		v, err = evalUserTypeCastValueRec(v, parent, lookupParent, depth+1)
+		v, err = evalUserTypeCastValueRecContext(ctx, v, parent, lookupParent, depth+1)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -649,7 +663,7 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 
 	// 3. Enforce domain CHECK constraints using SQL 3VL (SQLSTATE 23514).
 	for _, chk := range ut.DomainChecks {
-		res, err := evalDomainCheckExpr(chk.ExprSQL, v)
+		res, err := evalDomainCheckExprContext(ctx, chk.ExprSQL, v)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -668,8 +682,12 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 }
 
 func evalUserTypeCastValueRec(v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
+	return evalUserTypeCastValueRecContext(context.Background(), v, ut, lookupParent, depth)
+}
+
+func evalUserTypeCastValueRecContext(ctx context.Context, v query.Value, ut *persistedUserType, lookupParent func(string) (*persistedUserType, bool), depth int) (query.Value, error) {
 	if ut.Kind == UserTypeDomain {
-		return evalDomainCastValue(v, ut, lookupParent, depth)
+		return evalDomainCastValueContext(ctx, v, ut, lookupParent, depth)
 	}
 	if v.IsNullOrMissing() {
 		return query.NullValue(), nil
@@ -710,11 +728,19 @@ func domainStorageColumnDef(ut *persistedUserType) collections.RowColumnDef {
 }
 
 func validateRowValueForDomain(ut *persistedUserType, rv collections.RowValue) error {
-	_, err := coerceRowValueForDomain(ut, domainStorageColumnDef(ut), rv)
+	return validateRowValueForDomainContext(context.Background(), ut, rv)
+}
+
+func validateRowValueForDomainContext(ctx context.Context, ut *persistedUserType, rv collections.RowValue) error {
+	_, err := coerceRowValueForDomainContext(ctx, ut, domainStorageColumnDef(ut), rv)
 	return err
 }
 
 func coerceRowValueForDomain(ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
+	return coerceRowValueForDomainContext(context.Background(), ut, sc, rv)
+}
+
+func coerceRowValueForDomainContext(ctx context.Context, ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
 	if ut == nil || ut.Kind != UserTypeDomain {
 		return rv, nil
 	}
@@ -724,7 +750,7 @@ func coerceRowValueForDomain(ut *persistedUserType, sc collections.RowColumnDef,
 	} else {
 		qv = rowValueToQueryValue(sc, rv)
 	}
-	coerced, err := evalDomainCastValue(qv, ut, nil, 0)
+	coerced, err := evalDomainCastValueContext(ctx, qv, ut, nil, 0)
 	if err != nil {
 		return collections.RowValue{}, err
 	}
@@ -840,7 +866,7 @@ func validateDomainIncOpsOnRows(ctx context.Context, mgr *collections.Collection
 	for _, row := range res.Rows {
 		for i, ck := range checks {
 			nextVal := applyIncToQueryValue(row.Values[i], ck.op)
-			if _, err := evalUserTypeCastValue(nextVal, ck.ut); err != nil {
+			if _, err := evalUserTypeCastValueContext(ctx, nextVal, ck.ut); err != nil {
 				return err
 			}
 		}
@@ -849,6 +875,10 @@ func validateDomainIncOpsOnRows(ctx context.Context, mgr *collections.Collection
 }
 
 func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {
+	return evalDomainDefaultQueryValueAndValidateContext(context.Background(), ut, mgr)
+}
+
+func evalDomainDefaultQueryValueAndValidateContext(ctx context.Context, ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {
 	defSQL := effectiveDomainDefaultExpr(ut)
 	var v query.Value
 	if defSQL == "" {
@@ -858,19 +888,23 @@ func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collecti
 		if err != nil {
 			return query.Value{}, err
 		}
-		v, err = evalDMLExprWithMgr(expr, nil, mgr)
+		v, err = evalDMLExprContext(ctx, expr, nil, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
 	}
-	return evalDomainCastValue(v, ut, nil, 0)
+	return evalDomainCastValueContext(ctx, v, ut, nil, 0)
 }
 
 func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	return evalDomainDefaultAndValidateContext(context.Background(), ut, sc, mgr)
+}
+
+func evalDomainDefaultAndValidateContext(ctx context.Context, ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	defSQL := effectiveDomainDefaultExpr(ut)
 	if defSQL == "" {
 		rv := collections.RowNull()
-		if err := validateRowValueForDomain(ut, rv); err != nil {
+		if err := validateRowValueForDomainContext(ctx, ut, rv); err != nil {
 			return collections.RowValue{}, err
 		}
 		return rv, nil
@@ -879,11 +913,11 @@ func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColum
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	rv, err := evalExprToRowValueWithMgr(expr, nil, sc, mgr)
+	rv, err := evalExprToRowValueContext(ctx, expr, nil, sc, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	rv, err = coerceRowValueForDomain(ut, sc, rv)
+	rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
 	if err != nil {
 		return collections.RowValue{}, err
 	}
@@ -891,6 +925,10 @@ func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColum
 }
 
 func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {
+	return coerceJSONDocUserTypeValueContext(context.Background(), ut, val, present, mgr)
+}
+
+func coerceJSONDocUserTypeValueContext(ctx context.Context, ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {
 	if ut == nil {
 		return val, false, nil
 	}
@@ -906,7 +944,7 @@ func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mg
 	}
 	if ut.Kind == UserTypeDomain {
 		if !present {
-			v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+			v, err := evalDomainDefaultQueryValueAndValidateContext(ctx, ut, mgr)
 			if err != nil {
 				return nil, false, err
 			}
@@ -921,7 +959,7 @@ func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mg
 		} else {
 			qv = goAnyToQueryValue(val)
 		}
-		coerced, err := evalDomainCastValue(qv, ut, nil, 0)
+		coerced, err := evalDomainCastValueContext(ctx, qv, ut, nil, 0)
 		if err != nil {
 			return nil, false, err
 		}

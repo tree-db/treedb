@@ -603,7 +603,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
 			if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == a.Column {
-				dv, err := evalDMLExpr(bin.Right, params)
+				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
 				}
@@ -1824,7 +1824,7 @@ func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *c
 		if err != nil {
 			return query.Value{}, err
 		}
-		return evalSQLCastExprValueWithMgr(n.Expr, v, n.TargetType, mgr)
+		return evalSQLCastExprValueWithMgrContext(ctx, n.Expr, v, n.TargetType, mgr)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
@@ -2619,7 +2619,7 @@ func prepareInsertDocsWithMgr(
 					modified := false
 					for colName, ut := range enumCols {
 						val, present := parsed[colName]
-						coerced, changed, err := coerceJSONDocUserTypeValue(ut, val, present, mgr)
+						coerced, changed, err := coerceJSONDocUserTypeValueContext(ctx, ut, val, present, mgr)
 						if err != nil {
 							return nil, nil, err
 						}
@@ -2661,7 +2661,7 @@ func prepareInsertDocsWithMgr(
 					return nil, nil, err
 				}
 				if ut, isEnum := enumCols[colName]; isEnum {
-					if v, err = evalUserTypeCastValue(v, ut); err != nil {
+					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
 						return nil, nil, err
 					}
 				}
@@ -2672,7 +2672,7 @@ func prepareInsertDocsWithMgr(
 				if ut.Kind != UserTypeDomain || providedCols[colName] {
 					continue
 				}
-				v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+				v, err := evalDomainDefaultQueryValueAndValidateContext(ctx, ut, mgr)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -3112,11 +3112,11 @@ func prepareInsertRowSchema(
 		}
 		if ut, isEnum := enumCols[sc.Name]; isEnum {
 			if ut.Kind == UserTypeDomain {
-				rv, err = coerceRowValueForDomain(ut, sc, rv)
+				rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
 				if err != nil {
 					return collections.RowValue{}, err
 				}
-			} else if err := validateRowValueForEnum(ut, rv); err != nil {
+			} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 				return collections.RowValue{}, err
 			}
 		}
@@ -3143,7 +3143,7 @@ func prepareInsertRowSchema(
 		}
 		var explicitID []byte
 		if idColIdx >= 0 && idColIdx < len(row) && !hasDeclaredIDCol {
-			iv, err := evalDMLExpr(row[idColIdx], params)
+			iv, err := evalDMLExprContext(ctx, row[idColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -3203,11 +3203,11 @@ func prepareInsertRowSchema(
 			}
 			if ut, isEnum := enumCols[sc.Name]; isEnum {
 				if ut.Kind == UserTypeDomain {
-					rv, err = coerceRowValueForDomain(ut, sc, rv)
+					rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
 					if err != nil {
 						return nil, nil, err
 					}
-				} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -3250,7 +3250,7 @@ func prepareInsertRowSchema(
 					cells[si] = rv
 					assigned[si] = true
 				} else if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
-					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
+					rv, err := evalDomainDefaultAndValidateContext(ctx, ut, sc, mgr)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -3275,7 +3275,7 @@ func prepareInsertRowSchema(
 					continue
 				}
 				if ut, isUT := enumCols[sc.Name]; isUT {
-					rv, err := validateGeneratedColUserType(ut, sc, cells[si])
+					rv, err := validateGeneratedColUserTypeContext(ctx, ut, sc, cells[si])
 					if err != nil {
 						return nil, nil, err
 					}

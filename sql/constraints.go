@@ -562,6 +562,10 @@ func extractSchemaTupleFromTxDoc(
 // against tuple using SQL three-valued logic: TRUE and NULL pass; FALSE fails
 // with ErrCheckViolation (SQLSTATE 23514).
 func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSchema, tuple []query.Value) error {
+	return validateCheckConstraintsOnTupleContext(context.Background(), tableName, schema, tuple)
+}
+
+func validateCheckConstraintsOnTupleContext(ctx context.Context, tableName string, schema *collections.RowSchema, tuple []query.Value) error {
 	if schema == nil || len(schema.CheckConstraints) == 0 {
 		return nil
 	}
@@ -575,8 +579,10 @@ func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSc
 		colIndex[strings.ToLower(tableName+"."+c.Name)] = i
 	}
 	tbl := &memTable{
-		columns:  colNames,
-		colIndex: colIndex,
+		columns:       colNames,
+		colIndex:      colIndex,
+		catalogCtx:    ctx,
+		sessionLookup: SessionParamLookupFromContext(ctx),
 	}
 
 	for _, cc := range schema.CheckConstraints {
@@ -606,11 +612,47 @@ func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSc
 	return nil
 }
 
+func validateFKChildDomainsOnTuple(ctx context.Context, mgr *collections.CollectionManager, childTable string, childSchema *collections.RowSchema, cols []string, tuple []query.Value) error {
+	if mgr == nil || childSchema == nil || len(cols) == 0 {
+		return nil
+	}
+	userTypes, err := loadTableEnumColumnsCtx(ctx, mgr, childTable)
+	if err != nil || len(userTypes) == 0 {
+		return err
+	}
+	for _, colName := range cols {
+		ut, ok := userTypes[colName]
+		if !ok || ut.Kind != UserTypeDomain {
+			continue
+		}
+		for ci, sc := range childSchema.Columns {
+			if sc.Name != colName {
+				continue
+			}
+			rv, err := queryValueToRowValueForCol(tuple[ci], sc)
+			if err != nil {
+				return err
+			}
+			coerced, err := coerceRowValueForDomainContext(ctx, ut, sc, rv)
+			if err != nil {
+				return err
+			}
+			tuple[ci] = rowValueToQueryValue(sc, coerced)
+			break
+		}
+	}
+	return nil
+}
+
 func validateCheckConstraintsOnRowValues(tableName string, schema *collections.RowSchema, row []collections.RowValue) error {
+	return validateCheckConstraintsOnRowValuesContext(context.Background(), tableName, schema, row)
+}
+
+func validateCheckConstraintsOnRowValuesContext(ctx context.Context, tableName string, schema *collections.RowSchema, row []collections.RowValue) error {
 	if schema == nil || len(schema.CheckConstraints) == 0 {
 		return nil
 	}
-	return validateCheckConstraintsOnTuple(tableName, schema, rowValuesToQueryTuple(schema, row))
+	return validateCheckConstraintsOnTupleContext(ctx, tableName, schema, rowValuesToQueryTuple(schema, row))
 }
 
 func queryValuesEqualSQL(a, b query.Value) bool {
@@ -1103,10 +1145,13 @@ func (c *sqlConn) enforceParentDeleteFKsInTx(
 						}
 					}
 				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
+				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err
 				}
-				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
 				if err := c.replaceRowTupleInTx(tx, ref.childTable, childSchema, childFmt, m.id, newTuple); err != nil {
@@ -1258,10 +1303,13 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 						}
 					}
 				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
+				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err
 				}
-				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
 				if err := c.replaceRowTupleInTx(tx, ref.childTable, childSchema, childFmt, m.id, newTuple); err != nil {
@@ -1299,10 +1347,13 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 						}
 					}
 				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
+				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err
 				}
-				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
 				if err := c.replaceRowTupleInTx(tx, ref.childTable, childSchema, childFmt, m.id, newTuple); err != nil {

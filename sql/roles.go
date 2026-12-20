@@ -3,10 +3,14 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+
+	"treedb.dev/collections"
 )
 
 // PostgreSQL SQLSTATE codes used by role DDL errors.
@@ -320,6 +324,7 @@ func (p *parser) parseRoleOptions(stmt *RoleStmt, create bool) error {
 // roleInfo is a stored role definition. Attributes are recorded only;
 // TreeDB does not enforce authentication or privileges.
 type roleInfo struct {
+	oid                                             uint32
 	name                                            string
 	superuser, createDB, createRole, inherit, login bool
 	replication, bypassRLS                          bool
@@ -358,9 +363,103 @@ func (r *roleInfo) apply(o *RoleOptions) {
 // roleRegistry is the connector-scoped role catalog.
 // TODO(#6851): persist roles with other catalog metadata and expose them via
 // pg_roles / pg_user once those catalog views exist.
+const (
+	minUserRoleOID uint32 = 16384
+	roleNextOIDKey        = "next_oid"
+)
+
+type roleNextOIDDoc struct {
+	NextOID uint32 `json:"next_oid"`
+}
+
 type roleRegistry struct {
-	mu    sync.Mutex
-	roles map[string]*roleInfo
+	mu      sync.Mutex
+	nextOID uint32
+	roles   map[string]*roleInfo
+}
+
+func openOrCreateRoleOIDsCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
+	col, err := mgr.OpenCollection(reservedRoleOIDsCollection)
+	if err == nil {
+		return col, nil
+	}
+	if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+	meta := collections.CollectionMeta{
+		Name: reservedRoleOIDsCollection,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}
+	if _, _, err := mgr.CreateCollectionWithStatus(meta); err != nil {
+		return nil, err
+	}
+	return mgr.OpenCollection(reservedRoleOIDsCollection)
+}
+
+func (r *roleRegistry) allocateOIDLocked(mgr *collections.CollectionManager) (uint32, error) {
+	next := r.nextOID
+	if next < minUserRoleOID {
+		next = minUserRoleOID
+	}
+	if mgr == nil {
+		r.nextOID = next + 1
+		return next, nil
+	}
+	col, err := openOrCreateRoleOIDsCollection(mgr)
+	if err != nil {
+		return 0, err
+	}
+	id := []byte(roleNextOIDKey)
+	for attempts := 0; attempts < 64; attempts++ {
+		var alloc uint32
+		var newNext uint32
+		found, _, uErr := col.Update(id, func(current []byte) ([]byte, bool, error) {
+			var doc roleNextOIDDoc
+			if err := json.Unmarshal(current, &doc); err != nil {
+				return nil, false, err
+			}
+			cur := next
+			if doc.NextOID > cur {
+				cur = doc.NextOID
+			}
+			if cur+1 <= cur {
+				return nil, false, fmt.Errorf("treedb/sql: role OID space exhausted")
+			}
+			alloc = cur
+			newNext = cur + 1
+			encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
+			if err != nil {
+				return nil, false, err
+			}
+			return encoded, true, nil
+		})
+		if uErr != nil {
+			return 0, uErr
+		}
+		if found {
+			r.nextOID = newNext
+			return alloc, nil
+		}
+		// Seed initial document; if a concurrent connector wins the Insert, retry Update.
+		alloc = next
+		newNext = alloc + 1
+		if newNext <= alloc {
+			return 0, fmt.Errorf("treedb/sql: role OID space exhausted")
+		}
+		encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
+		if err != nil {
+			return 0, err
+		}
+		if _, insErr := col.Insert(id, encoded); insErr == nil {
+			r.nextOID = newNext
+			return alloc, nil
+		} else if !errors.Is(insErr, collections.ErrDocumentExists) && !strings.Contains(insErr.Error(), "already exists") {
+			return 0, insErr
+		}
+	}
+	return 0, fmt.Errorf("treedb/sql: failed to allocate role OID after concurrent retries")
 }
 
 func reservedRoleName(name string) error {
@@ -374,7 +473,24 @@ func reservedRoleName(name string) error {
 	return nil
 }
 
+func (r *roleRegistry) lookupOID(name string) (uint32, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.roles == nil {
+		return 0, false
+	}
+	info, ok := r.roles[name]
+	if !ok {
+		return 0, false
+	}
+	return info.oid, true
+}
+
 func (r *roleRegistry) exec(s *RoleStmt) error {
+	return r.execWithMgr(nil, s)
+}
+
+func (r *roleRegistry) execWithMgr(mgr *collections.CollectionManager, s *RoleStmt) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.roles == nil {
@@ -386,10 +502,17 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		if err := reservedRoleName(name); err != nil {
 			return err
 		}
+		if name == pgDefaultRoleName {
+			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
+		}
 		if _, ok := r.roles[name]; ok {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
 		}
-		info := &roleInfo{name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
+		oid, err := r.allocateOIDLocked(mgr)
+		if err != nil {
+			return err
+		}
+		info := &roleInfo{oid: oid, name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
 		info.apply(&s.Options)
 		r.roles[name] = info
 	case RoleAlter:
@@ -404,6 +527,9 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		info, ok := r.roles[name]
 		if !ok {
 			return roleErr(sqlStateUndefinedObject, "role %q does not exist", name)
+		}
+		if s.NewName == pgDefaultRoleName {
+			return roleErr(sqlStateDuplicateObject, "role %q already exists", s.NewName)
 		}
 		if _, exists := r.roles[s.NewName]; exists {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", s.NewName)
@@ -445,7 +571,7 @@ func (c *sqlConn) execRoleStmt(_ context.Context, s *RoleStmt, args []driver.Nam
 		// ROLLBACK silently keep the change.
 		return nil, fmt.Errorf("%w: %s inside a transaction block is not supported", ErrUnsupportedSQL, s.CommandTag())
 	}
-	if err := c.connector.roles.exec(s); err != nil {
+	if err := c.connector.roles.execWithMgr(c.connector.mgr, s); err != nil {
 		return nil, err
 	}
 	return driver.RowsAffected(0), nil

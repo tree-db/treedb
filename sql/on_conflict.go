@@ -1038,7 +1038,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		if !hasConflict {
 			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
 			if meta.Options.RowSchema != nil && i < len(rowValues) {
-				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rowValues[i]); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rowValues[i]); err != nil {
 					rollbackStmt()
 					return 0, target, nil, err
 				}
@@ -1094,6 +1094,8 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 
 		evalTbl, evalRow := buildOnConflictEvalTable(stmt.Table, existingFields, proposedFields)
+		evalTbl.catalogCtx = ctx
+		evalTbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		if stmt.OnConflict.Where != nil {
 			normWhere := normalizeOnConflictExpr(stmt.OnConflict.Where, stmt.Table)
 			ce, cErr := compileMemExpr(normWhere, evalTbl, params)
@@ -1219,7 +1221,7 @@ func execInsertOnConflictInTxWithTargetInner(
 					return 0, target, nil, rErr
 				}
 				if ut, isEnum := enumCols[colDef.Name]; isEnum {
-					if vErr := validateRowValueForEnum(ut, rv); vErr != nil {
+					if vErr := validateRowValueForEnumContext(ctx, ut, rv); vErr != nil {
 						rollbackStmt()
 						return 0, target, nil, vErr
 					}
@@ -1247,7 +1249,7 @@ func execInsertOnConflictInTxWithTargetInner(
 						continue
 					}
 					if ut, isUT := enumCols[colDef.Name]; isUT {
-						rv, vErr := validateGeneratedColUserType(ut, colDef, updatedRow[cIdx])
+						rv, vErr := validateGeneratedColUserTypeContext(ctx, ut, colDef, updatedRow[cIdx])
 						if vErr != nil {
 							rollbackStmt()
 							return 0, target, nil, vErr
@@ -1267,7 +1269,7 @@ func execInsertOnConflictInTxWithTargetInner(
 					}
 				}
 			}
-			if err := validateCheckConstraintsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
+			if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, schema, updatedRow); err != nil {
 				rollbackStmt()
 				return 0, target, nil, err
 			}

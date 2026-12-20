@@ -105,6 +105,14 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		}
 		return query.CallCustom(upper, evalToRegType, args...), true, nil
 
+	case "TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+		if len(args) != 1 {
+			return nil, true, schemaErr("42883", "to_regrole(text) requires 1 argument")
+		}
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
+			return evalToRegRole(ctx, v)
+		}, args...), true, nil
+
 	case "CURRENT_SETTING":
 		if len(args) < 1 || len(args) > 2 {
 			return nil, true, fmt.Errorf("%w: CURRENT_SETTING requires 1 or 2 arguments", ErrSyntax)

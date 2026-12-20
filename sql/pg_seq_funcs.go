@@ -293,7 +293,8 @@ func exprNeedsSession(includeCatalog bool, e Expr) bool {
 		case "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
 			return true
 		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF",
-			"PG_GET_INDEXDEF", "PG_CATALOG.PG_GET_INDEXDEF":
+			"PG_GET_INDEXDEF", "PG_CATALOG.PG_GET_INDEXDEF",
+			"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
 			if includeCatalog {
 				return true
 			}
@@ -361,6 +362,112 @@ func selectNeedsSession(sel *SelectStmt) bool {
 	}
 	for _, o := range sel.OrderBy {
 		if exprNeedsSession(true, o.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func domainHasSessionCheck(ut *persistedUserType, lookup func(string) (*persistedUserType, bool), depth int) bool {
+	if ut == nil || ut.Kind != UserTypeDomain || depth >= maxDomainChainDepth {
+		return false
+	}
+	for _, chk := range ut.DomainChecks {
+		if expr, err := parseDomainCheckExprCached(chk.ExprSQL); err == nil && exprNeedsSession(true, expr) {
+			return true
+		}
+	}
+	parent := ut.resolvedParent
+	if parent == nil && lookup != nil {
+		parent, _ = lookup(ut.BaseType)
+	}
+	return domainHasSessionCheck(parent, lookup, depth+1)
+}
+
+func exprHasSessionDomainCast(lookup func(string) (string, bool), e Expr) bool {
+	if lookup == nil || e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *CastExpr:
+		if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+			if ut, ok := lookupUserTypeFromSession(lookup, n.TargetType); ok && domainHasSessionCheck(ut, func(name string) (*persistedUserType, bool) {
+				return lookupUserTypeFromSession(lookup, name)
+			}, 0) {
+				return true
+			}
+		}
+		return exprHasSessionDomainCast(lookup, n.Expr)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprHasSessionDomainCast(lookup, a) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return exprHasSessionDomainCast(lookup, n.Left) || exprHasSessionDomainCast(lookup, n.Right)
+	case *UnaryExpr:
+		return exprHasSessionDomainCast(lookup, n.Child)
+	case *BetweenExpr:
+		return exprHasSessionDomainCast(lookup, n.Child) || exprHasSessionDomainCast(lookup, n.Low) || exprHasSessionDomainCast(lookup, n.High)
+	case *InExpr:
+		if exprHasSessionDomainCast(lookup, n.Child) {
+			return true
+		}
+		for _, a := range n.List {
+			if exprHasSessionDomainCast(lookup, a) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprHasSessionDomainCast(lookup, n.Child) || exprHasSessionDomainCast(lookup, n.Pattern)
+	case *JSONPathExpr:
+		return exprHasSessionDomainCast(lookup, n.Target)
+	case *ArrayExpr:
+		for _, a := range n.Elements {
+			if exprHasSessionDomainCast(lookup, a) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasSessionDomainCast(lookup, n.Target) || exprHasSessionDomainCast(lookup, n.Index)
+	case *CaseExpr:
+		if exprHasSessionDomainCast(lookup, n.Operand) || exprHasSessionDomainCast(lookup, n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasSessionDomainCast(lookup, w.Cond) || exprHasSessionDomainCast(lookup, w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func selectHasSessionDomainCast(lookup func(string) (string, bool), sel *SelectStmt) bool {
+	if lookup == nil || sel == nil {
+		return false
+	}
+	for _, it := range sel.Select {
+		if exprHasSessionDomainCast(lookup, it.Expr) {
+			return true
+		}
+	}
+	if exprHasSessionDomainCast(lookup, sel.Where) || exprHasSessionDomainCast(lookup, sel.Having) {
+		return true
+	}
+	for _, g := range sel.GroupBy {
+		if exprHasSessionDomainCast(lookup, g) {
+			return true
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprHasSessionDomainCast(lookup, o.Expr) {
 			return true
 		}
 	}

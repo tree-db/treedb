@@ -42,6 +42,13 @@ func tryExecBulkVectorInsert(
 	if n < 2 || n > collections.DefaultTypedBulkInsertBatchSize || docColIdx >= 0 || meta.Options.Engine != collections.EngineVector || format != collections.DocumentFormatJSON || col.RLSEnabled() {
 		return 0, false, nil
 	}
+	for _, row := range stmt.Rows {
+		for _, expr := range row {
+			if exprCallsSeqFunc(expr) {
+				return 0, false, nil
+			}
+		}
+	}
 
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 || layout.RetainedPayload != collections.ColumnRetainedPayloadNonColumn {
@@ -136,7 +143,7 @@ func tryExecBulkVectorInsert(
 		var retainedIDVal query.Value
 		hasRetainedIDVal := false
 		if retainedIDColIdx >= 0 {
-			v, err := evalDMLExprWithMgr(row[retainedIDColIdx], params, mgr)
+			v, err := evalDMLExprContext(ctx, row[retainedIDColIdx], params, mgr)
 			if err != nil {
 				return 0, true, err
 			}
@@ -145,7 +152,7 @@ func tryExecBulkVectorInsert(
 		}
 
 		if idColIdx >= 0 {
-			iv, err := evalDMLExprWithMgr(row[idColIdx], params, mgr)
+			iv, err := evalDMLExprContext(ctx, row[idColIdx], params, mgr)
 			if err != nil {
 				return 0, true, err
 			}
@@ -170,7 +177,7 @@ func tryExecBulkVectorInsert(
 		for fi, f := range fields {
 			expr := row[f.stmtColIdx]
 			if f.isString {
-				v, err := evalDMLExprWithMgr(expr, params, mgr)
+				v, err := evalDMLExprContext(ctx, expr, params, mgr)
 				if err != nil {
 					return 0, true, err
 				}
@@ -186,7 +193,7 @@ func tryExecBulkVectorInsert(
 			}
 
 			dst := typedCols[fi].Float32VectorsFlat[ri*f.vectorDims : (ri+1)*f.vectorDims]
-			if err := extractFloat32VectorInto(dst, expr, params, mgr, f.name); err != nil {
+			if err := extractFloat32VectorInto(ctx, dst, expr, params, mgr, f.name); err != nil {
 				return 0, true, err
 			}
 		}
@@ -217,7 +224,7 @@ func tryExecBulkVectorInsert(
 						v = retainedIDVal
 					} else {
 						var evalErr error
-						v, evalErr = evalDMLExprWithMgr(row[ci], params, mgr)
+						v, evalErr = evalDMLExprContext(ctx, row[ci], params, mgr)
 						if evalErr != nil {
 							return 0, true, evalErr
 						}
@@ -358,7 +365,7 @@ func planBulkVectorFields(meta collections.CollectionMeta, layout collections.Ty
 	return fields, true
 }
 
-func extractFloat32VectorInto(dst []float32, expr Expr, params []ParamValue, mgr *collections.CollectionManager, colName string) error {
+func extractFloat32VectorInto(ctx context.Context, dst []float32, expr Expr, params []ParamValue, mgr *collections.CollectionManager, colName string) error {
 	// Zero-boxing hot path for bound []float32 parameters.
 	if pe, ok := expr.(*ParamExpr); ok {
 		if pe.Index < 0 || pe.Index >= len(params) {
@@ -383,7 +390,7 @@ func extractFloat32VectorInto(dst []float32, expr Expr, params []ParamValue, mgr
 			return fmt.Errorf("treedb/sql: vector column %q dimension mismatch: got %d want %d", colName, len(ae.Elements), len(dst))
 		}
 		for i, elem := range ae.Elements {
-			v, err := evalDMLExprWithMgr(elem, params, mgr)
+			v, err := evalDMLExprContext(ctx, elem, params, mgr)
 			if err != nil {
 				return err
 			}
@@ -396,7 +403,7 @@ func extractFloat32VectorInto(dst []float32, expr Expr, params []ParamValue, mgr
 		return nil
 	}
 
-	v, err := evalDMLExprWithMgr(expr, params, mgr)
+	v, err := evalDMLExprContext(ctx, expr, params, mgr)
 	if err != nil {
 		return err
 	}

@@ -354,15 +354,16 @@ type DB struct {
 	// is being synced drops writeMu, waits for this channel, then retries
 	// admission. That lets the cutover perform dependency/index/meta sync with no
 	// DB write lock held without exposing an old-generation mutation window.
-	vacuumCutoverGateMu    sync.Mutex
-	vacuumCutoverDone      chan struct{}
-	vacuum                 vacuumRecorder
-	systemRootPublishEpoch atomic.Uint64
-	vacuumOnlineAttemptID  atomic.Uint64
-	vacuumOnlineLast       atomic.Pointer[VacuumOnlineStats]
-	vacuumOnlinePhase      atomic.Value // string
-	lastVacuumedRoot       atomic.Pointer[vacuumRootStamp]
-	vacuumNoopSkips        atomic.Uint64
+	vacuumCutoverGateMu            sync.Mutex
+	vacuumCutoverDone              chan struct{}
+	vacuum                         vacuumRecorder
+	systemRootPublishEpoch         atomic.Uint64
+	vacuumOnlineAttemptID          atomic.Uint64
+	vacuumOnlineLast               atomic.Pointer[VacuumOnlineStats]
+	vacuumOnlinePhase              atomic.Value // string
+	lastVacuumedRoot               atomic.Pointer[vacuumRootStamp]
+	lastBelowThresholdVacuumedRoot atomic.Pointer[vacuumRootStamp]
+	vacuumNoopSkips                atomic.Uint64
 	// Package-private deterministic hooks for online-vacuum concurrency tests.
 	vacuumCollectionClonePageHook       func(vacuumCollectionClonePhase, uint64)
 	vacuumSystemTreePageHook            func(uint64)

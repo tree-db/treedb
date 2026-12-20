@@ -417,6 +417,11 @@ func (r *vacuumRecorder) DrainApplyPlan() (map[string]batch.Entry, []batch.Delet
 // generation until readers drain; disk space is reclaimed once the old mmap is
 // closed. A newly initialized index still at its initial publication on this
 // open needs no replacement and returns success with WorkCompleted false.
+//
+// Callers that want an O(1) freelist/chunk-slack skip gate on dense post-write
+// indexes should use VacuumIndexOnlineIfNeeded. Background index vacuum runs
+// IndexVacuumTriggerReportContext first to detect span debt and therefore
+// continues calling VacuumIndexOnlineWithStats unconditionally.
 func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 	return db.vacuumIndexOnline(ctx, true)
 }
@@ -441,6 +446,32 @@ func (db *DB) VacuumIndexOnlineWithStats(ctx context.Context) (VacuumOnlineStats
 func (db *DB) VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx context.Context, afterMaintenanceLock func() (func(), error)) (VacuumOnlineStats, error) {
 	var stats VacuumOnlineStats
 	err := db.vacuumIndexOnlineProductionV1WithHook(ctx, true, afterMaintenanceLock, &stats)
+	return stats, err
+}
+
+// VacuumIndexOnlineIfNeeded runs an online index vacuum only when the index has
+// meaningful O(1)-detectable reclaimable freelist debt (>= 64 pages / 256 KiB
+// and >= 25% of total pages) or chunk/file slack (>= 1.25x expected allocated
+// chunks). Dense post-write indexes skip with WorkCompleted=false and
+// Phase="below-threshold", increment treedb.vacuum.noop_skips, and record a
+// separate below-threshold skip stamp so repeated VacuumIndexOnlineIfNeeded
+// calls hit the fast "noop" path without suppressing subsequent unconditional
+// VacuumIndexOnline / VacuumIndexOnlineWithStats rebuilds. Callers that
+// require unconditional replacement (including legacy internal-node upgrades,
+// sparse-node coalescing, or span-debt triggers from IndexVacuumTriggerReport)
+// must use VacuumIndexOnline or VacuumIndexOnlineWithStats.
+func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats, error) {
+	var stats VacuumOnlineStats
+	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, nil, &stats)
+	return stats, err
+}
+
+// VacuumIndexOnlineIfNeededWithPostMaintenanceHook matches
+// VacuumIndexOnlineIfNeeded while preserving the maintenanceMu -> command-WAL
+// admission lock order shared with CompactStorage.
+func (db *DB) VacuumIndexOnlineIfNeededWithPostMaintenanceHook(ctx context.Context, afterMaintenanceLock func() (func(), error)) (VacuumOnlineStats, error) {
+	var stats VacuumOnlineStats
+	err := db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, true, false, true, afterMaintenanceLock, &stats)
 	return stats, err
 }
 
@@ -515,7 +546,30 @@ func (db *DB) matchesLastVacuumedRootStamp(state *DBState) bool {
 	if db == nil {
 		return false
 	}
-	last := db.lastVacuumedRoot.Load()
+	return matchesVacuumRootStamp(&db.lastVacuumedRoot, state)
+}
+
+func (db *DB) recordBelowThresholdVacuumedRootStamp(state *DBState) {
+	if db == nil {
+		return
+	}
+	stamp, ok := vacuumRootStampForState(state)
+	if !ok {
+		return
+	}
+	copied := stamp
+	db.lastBelowThresholdVacuumedRoot.Store(&copied)
+}
+
+func (db *DB) matchesLastBelowThresholdVacuumedRootStamp(state *DBState) bool {
+	if db == nil {
+		return false
+	}
+	return matchesVacuumRootStamp(&db.lastBelowThresholdVacuumedRoot, state)
+}
+
+func matchesVacuumRootStamp(slot *atomic.Pointer[vacuumRootStamp], state *DBState) bool {
+	last := slot.Load()
 	if last == nil {
 		return false
 	}
@@ -559,6 +613,10 @@ func drainVacuumPublicationOutsideWriteMu(ctx context.Context, coordinator *root
 }
 
 func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context, lockMaintenance bool, force bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
+	return db.vacuumIndexOnlineProductionV1WithHookAndOptions(ctx, lockMaintenance, force, false, afterMaintenanceLock, result)
+}
+
+func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Context, lockMaintenance bool, force bool, skipBelowThreshold bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -568,7 +626,8 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 	if runtime.GOOS == "windows" {
 		return ErrVacuumUnsupported
 	}
-	if !force && db.matchesLastVacuumedRootStamp(db.state.Load()) {
+	curState := db.state.Load()
+	if !force && (db.matchesLastVacuumedRootStamp(curState) || (skipBelowThreshold && db.matchesLastBelowThresholdVacuumedRootStamp(curState))) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -642,10 +701,135 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 	}
 	seed.RecoverableSetCaptures = 1
 	seed.RecoverableRoots = uint64(len(roots.Roots()))
+	if !force && skipBelowThreshold {
+		if skipped, skipErr := db.trySkipUnforcedVacuum(ctx, roots, &seed, attemptStarted, result); skipped {
+			rebuildStarted = true
+			return skipErr
+		}
+	}
 	rebuildStarted = true
 	db.vacuumOnlinePhase.Store("rebuild")
 	seed.Phase = "rebuild"
 	return db.vacuumIndexOnlineRebuildV1(ctx, false, nil, roots, &seed, attemptStarted, result)
+}
+
+// shouldSkipUnforcedVacuum reports whether an unforced online vacuum can skip
+// a full index.db rewrite because both reclaimable freelist pages and chunk /
+// file slack are below the shared compaction thresholds.
+func (db *DB) shouldSkipUnforcedVacuum(gen *indexGen, indexPath string) bool {
+	if db == nil || gen == nil || gen.pager == nil {
+		return false
+	}
+	totalPages := gen.pager.PageCount()
+	var reclaimablePages uint64
+	if gen.allocator != nil {
+		fs := gen.allocator.Counters()
+		reclaimablePages = fs.ReclaimablePages()
+		if cowGen := gen.allocator.COWGenerationV1(); cowGen != nil {
+			if hw := cowGen.HighWater(); hw > totalPages {
+				totalPages = hw
+			}
+		}
+	}
+	if totalPages == 0 {
+		return false
+	}
+	// Require both the minimum page/byte floor (64 pages = 256 KiB) and ratio
+	// floor (25%) for freelist debt, matching CompactStorage and background
+	// index vacuum thresholds.
+	if reclaimablePages >= compactStorageIndexFreelistReclaimablePages &&
+		compactStorageRatioAtLeastPPM(reclaimablePages, totalPages, compactStorageIndexFreelistReclaimablePPM) {
+		return false
+	}
+	info, err := os.Stat(indexPath)
+	if err != nil {
+		// Fail open so real filesystem errors surface through the normal rebuild path.
+		return false
+	}
+	replacementChunk := vacuumReplacementChunkSize(db.chunkSize, gen)
+	if replacementChunk > 0 && info.Size() > replacementChunk {
+		estLiveUpper := totalPages
+		if reclaimablePages < estLiveUpper {
+			estLiveUpper -= reclaimablePages
+		}
+		slotCopies := db.compactStorageExpectedVacuumSlotCopies()
+		if slotCopies == 0 {
+			slotCopies = 1
+		}
+		if estLiveUpper <= (^uint64(0)-compactStorageIndexWholeFileMetaOverheadPages)/slotCopies {
+			estPages := slotCopies*estLiveUpper + compactStorageIndexWholeFileMetaOverheadPages
+			if estPages < 2 {
+				estPages = 2
+			}
+			targetBytes := pager.ExpectedAllocatedSize(estPages, replacementChunk)
+			targetChunks := (uint64(targetBytes) + uint64(replacementChunk) - 1) / uint64(replacementChunk)
+			if targetChunks == 0 {
+				targetChunks = 1
+			}
+			currentChunks := uint64(info.Size()) / uint64(replacementChunk)
+			slackEligible := currentChunks > targetChunks+1 &&
+				compactStorageRatioAtLeastPPM(currentChunks, targetChunks, compactStorageIndexWholeFileSlackRatioPPM)
+			if slackEligible && db.chunkSize <= replacementChunk {
+				allocatedBytes := pager.ExpectedAllocatedSize(totalPages, replacementChunk)
+				allocatedChunks := (uint64(allocatedBytes) + uint64(replacementChunk) - 1) / uint64(replacementChunk)
+				slackEligible = currentChunks > allocatedChunks+1
+			}
+			if slackEligible {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (db *DB) trySkipUnforcedVacuum(ctx context.Context, roots *RecoverableRootSet, seed *VacuumOnlineStats, attemptStarted time.Time, result *VacuumOnlineStats) (bool, error) {
+	if db.readOnly || db.dir == "" || db.vacuumInProgress.Load() || db.stableIndexCaptures.Load() != 1 {
+		return false, nil
+	}
+	if db.pristineVacuumIndex(roots) {
+		return false, nil
+	}
+	// Preserve the two-slot replacement contract error on recovered single-slot DBs.
+	if roots == nil || roots.durable.slotCommit[0] == 0 || roots.durable.slotCommit[1] == 0 {
+		return false, nil
+	}
+	curState := db.state.Load()
+	gen := db.idx.Load()
+	indexPath := filepath.Join(db.dir, indexFileName)
+	if !db.shouldSkipUnforcedVacuum(gen, indexPath) {
+		return false, nil
+	}
+	if err := db.CheckStorageMaintenanceReady(); err != nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, nil
+	}
+	releaseErr := roots.ReleaseWithError()
+	if releaseErr != nil {
+		seed.TotalDuration = time.Since(attemptStarted)
+		seed.Canceled = errors.Is(releaseErr, context.Canceled)
+		published := *seed
+		db.publishVacuumOnlineStats(published)
+		if result != nil {
+			*result = published
+		}
+		return true, releaseErr
+	}
+	if curState != nil && db.idx.Load() == gen {
+		db.recordBelowThresholdVacuumedRootStamp(curState)
+	}
+	db.vacuumNoopSkips.Add(1)
+	seed.Phase = "below-threshold"
+	seed.TotalDuration = time.Since(attemptStarted)
+	seed.WorkCompleted = false
+	db.vacuumOnlinePhase.Store(seed.Phase)
+	published := *seed
+	db.publishVacuumOnlineStats(published)
+	if result != nil {
+		*result = published
+	}
+	return true, nil
 }
 
 // vacuumIndexOnlineLegacyV1 retains the pre-root-publication rebuild algorithm

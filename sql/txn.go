@@ -261,12 +261,16 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 }
 
 func (c *sqlConn) abortActiveTx() error {
+	return c.abortActiveTxWithContext(context.Background())
+}
+
+func (c *sqlConn) abortActiveTxWithContext(ctx context.Context) error {
 	unlock := c.detachTxDDLUnlock()
 	tx := c.activeTx
 	c.clearActiveTx(tx)
 	releaseTxDDLUnlock(unlock)
 	if tx != nil && c.connector != nil {
-		cleanupRolledBackSerialSequences(c.connector.mgr, tx)
+		cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
 	}
 	if tx == nil {
 		return nil

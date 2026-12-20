@@ -789,3 +789,141 @@ func TestDuplicateCreateTableRollbackCancelReleasesBarrierPromptly(t *testing.T)
 		t.Fatalf("first generated id after canceled SQL ROLLBACK = %d, want 1", gotID)
 	}
 }
+
+func TestDuplicateCreateTableBatchAndResetSessionCancelReleaseBarrier(t *testing.T) {
+	t.Run("batch_error_with_timeout", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		const tbl = "batch_cancel_tbl"
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+		tblUnlocked := false
+		defer func() {
+			if !tblUnlocked {
+				unlockTbl()
+			}
+		}()
+
+		c := &sqlConn{connector: NewConnector(mgr)}
+		batchCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+
+		batchDone := make(chan error, 1)
+		go func() {
+			_, err := c.ExecContext(batchCtx,
+				`BEGIN; CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT); INSERT INTO `+tbl+` (name) VALUES ('a'); INSERT INTO missing_tbl_759 (id) VALUES (1)`,
+				nil,
+			)
+			batchDone <- err
+		}()
+
+		select {
+		case err := <-batchDone:
+			if err == nil {
+				t.Fatalf("expected batch error, got nil")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("multi-statement ExecContext rollback blocked while destination lock was held")
+		}
+
+		barrierCtx, barrierCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer barrierCancel()
+		unlockBarrier, err := acquireTableWriteLock(barrierCtx, mgr, txDDLBarrierLockKey)
+		if err != nil {
+			t.Fatalf("shared DDL barrier still held after failed batch rollback: %v", err)
+		}
+		unlockBarrier()
+
+		unlockTbl()
+		tblUnlocked = true
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("recreate %s: %v", tbl, err)
+		}
+		var gotID int64
+		if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+			t.Fatalf("insert recreated %s: %v", tbl, err)
+		}
+		if gotID != 1 {
+			t.Fatalf("first generated id after canceled batch rollback = %d, want 1", gotID)
+		}
+	})
+
+	t.Run("reset_session_canceled", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		c := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c.ExecContext(ctx, `BEGIN`, nil); err != nil {
+			t.Fatalf("BEGIN: %v", err)
+		}
+		const tbl = "reset_cancel_tbl"
+		if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+		tblUnlocked := false
+		defer func() {
+			if !tblUnlocked {
+				unlockTbl()
+			}
+		}()
+
+		resetCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		resetDone := make(chan error, 1)
+		go func() {
+			resetDone <- c.ResetSession(resetCtx)
+		}()
+
+		select {
+		case err := <-resetDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ResetSession err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("canceled ResetSession blocked while destination lock was held")
+		}
+
+		barrierCtx, barrierCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer barrierCancel()
+		unlockBarrier, err := acquireTableWriteLock(barrierCtx, mgr, txDDLBarrierLockKey)
+		if err != nil {
+			t.Fatalf("shared DDL barrier still held after canceled ResetSession: %v", err)
+		}
+		unlockBarrier()
+
+		unlockTbl()
+		tblUnlocked = true
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("recreate %s: %v", tbl, err)
+		}
+		var gotID int64
+		if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+			t.Fatalf("insert recreated %s: %v", tbl, err)
+		}
+		if gotID != 1 {
+			t.Fatalf("first generated id after canceled ResetSession = %d, want 1", gotID)
+		}
+	})
+}

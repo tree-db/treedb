@@ -112,6 +112,66 @@ func TestPGRegRoleLifecycleAndQuoting(t *testing.T) {
 	}
 }
 
+func TestPGRegRoleUniqueOIDAndRename(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	for _, name := range []string{"role_359298", "role_360416"} {
+		if _, err := db.Exec(`CREATE ROLE ` + name); err != nil {
+			t.Fatalf("CREATE ROLE %s: %v", name, err)
+		}
+	}
+	var oidA, oidB stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('role_359298')`).Scan(&oidA); err != nil || !oidA.Valid || oidA.Int64 <= 0 {
+		t.Fatalf("to_regrole('role_359298') = (%+v, %v), want positive OID", oidA, err)
+	}
+	if err := db.QueryRow(`SELECT to_regrole('role_360416')`).Scan(&oidB); err != nil || !oidB.Valid || oidB.Int64 <= 0 {
+		t.Fatalf("to_regrole('role_360416') = (%+v, %v), want positive OID", oidB, err)
+	}
+	if oidA.Int64 == oidB.Int64 {
+		t.Fatalf("expected distinct OIDs for role_359298 and role_360416, both got %d", oidA.Int64)
+	}
+
+	if _, err := db.Exec(`CREATE ROLE old_r`); err != nil {
+		t.Fatalf("CREATE ROLE old_r: %v", err)
+	}
+	var oldOID, renamedOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('old_r')`).Scan(&oldOID); err != nil || !oldOID.Valid || oldOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('old_r') = (%+v, %v), want positive OID", oldOID, err)
+	}
+	if _, err := db.Exec(`ALTER ROLE old_r RENAME TO new_r`); err != nil {
+		t.Fatalf("ALTER ROLE old_r RENAME TO new_r: %v", err)
+	}
+	var goneOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('old_r')`).Scan(&goneOID); err != nil || goneOID.Valid {
+		t.Fatalf("old_r after rename = (%+v, %v), want (NULL, nil)", goneOID, err)
+	}
+	if err := db.QueryRow(`SELECT to_regrole('new_r')`).Scan(&renamedOID); err != nil || !renamedOID.Valid || renamedOID.Int64 != oldOID.Int64 {
+		t.Fatalf("new_r after rename = (%+v, %v), want (%d, nil)", renamedOID, err, oldOID.Int64)
+	}
+}
+
+func TestPGRegRoleUnquotedValidation(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	for _, name := range []string{`"a b"`, `"a.b"`} {
+		if _, err := db.Exec(`CREATE ROLE ` + name); err != nil {
+			t.Fatalf("CREATE ROLE %s: %v", name, err)
+		}
+	}
+
+	var oid stdsql.NullInt64
+	for _, bad := range []string{`a b`, `a.b`} {
+		if err := db.QueryRow(`SELECT to_regrole($1)`, bad).Scan(&oid); err != nil || oid.Valid {
+			t.Fatalf("unquoted to_regrole(%q) = (%+v, %v), want (NULL, nil)", bad, oid, err)
+		}
+	}
+	for _, good := range []string{`"a b"`, `"a.b"`} {
+		if err := db.QueryRow(`SELECT to_regrole($1)`, good).Scan(&oid); err != nil || !oid.Valid || oid.Int64 <= 0 {
+			t.Fatalf("quoted to_regrole(%q) = (%+v, %v), want positive OID", good, oid, err)
+		}
+	}
+}
+
 func TestPGRegRoleErrors(t *testing.T) {
 	db := openPGCatalogFuncsTestDB(t)
 

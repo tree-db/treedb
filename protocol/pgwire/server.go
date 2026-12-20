@@ -4638,7 +4638,7 @@ func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 		if isProvenTextScalarElem(elem, scope) {
 			continue
 		}
-		if oid := inferExprOID(elem, scope); oid == OIDTextArray {
+		if oid := inferExprOID(elem, scope); oid == OIDTextArray && !isNonTextDeclaredArrayIdent(elem, scope) {
 			continue
 		}
 		if isStringArrayExpr(elem, scope) {

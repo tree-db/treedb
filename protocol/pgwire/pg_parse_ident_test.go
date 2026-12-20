@@ -379,6 +379,11 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
 		t.Fatalf("CASE DATE[] fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
 	}
+	if res := c.simpleQuery(`SELECT CASE WHEN false THEN ARRAY[a] ELSE 'fallback' END FROM t_date_arr2`); res.err != nil {
+		t.Fatalf("CASE ARRAY[DATE[]] fallback: unexpected err: %v", res.err)
+	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("CASE ARRAY[DATE[]] fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
+	}
 	res = c.simpleQuery(`SELECT COALESCE((SELECT '{"x":["a"]}'::jsonb -> 'x'), '[]'::jsonb)`)
 	if res.err != nil {
 		t.Fatalf("COALESCE JSONB array scalar subquery: unexpected err: %v", res.err)

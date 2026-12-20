@@ -289,8 +289,9 @@ func (*UpdateStmt) stmtNode() {}
 
 // Assignment is one col = expr pair in an UPDATE SET clause.
 type Assignment struct {
-	Column string
-	Value  Expr
+	Column              string
+	Value               Expr
+	deferredNullDefault bool
 }
 
 // DeleteStmt represents DELETE FROM table [[AS] alias] [USING ...] [WHERE expr] [RETURNING ...].

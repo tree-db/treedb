@@ -530,19 +530,20 @@ const (
 )
 
 type compiledUpdateOp struct {
-	Path       string
-	Kind       updateOpKind
-	Val        query.Value
-	Vec        []float32
-	IsVec      bool
-	DeltaI64   int64
-	DeltaU64   uint64
-	DeltaNeg   bool
-	DeltaF64   float64
-	IsFloat    bool
-	IsUint     bool
-	RowCol     *collections.RowColumnDef
-	DefaultCol *collections.RowColumnDef
+	Path            string
+	Kind            updateOpKind
+	Val             query.Value
+	Vec             []float32
+	IsVec           bool
+	DeltaI64        int64
+	DeltaU64        uint64
+	DeltaNeg        bool
+	DeltaF64        float64
+	IsFloat         bool
+	IsUint          bool
+	RowCol          *collections.RowColumnDef
+	DefaultCol      *collections.RowColumnDef
+	DefaultVolatile bool
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
@@ -686,6 +687,10 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			} else {
 				op.Val = params[pe.Index].Val
 			}
+		} else if a.deferredNullDefault && rowCol != nil && !rowCol.Nullable {
+			defCopy := *rowCol
+			defCopy.DefaultExpr = "NULL"
+			op.DefaultCol = &defCopy
 		} else if isDefaultKeywordExpr(a.Value) {
 			if rowCol != nil && rowCol.DefaultExpr != "" {
 				expr, err := parseColumnDefaultExprCached(rowCol.DefaultExpr)
@@ -701,6 +706,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 					}
 					defCopy := *rowCol
 					op.DefaultCol = &defCopy
+					op.DefaultVolatile = true
 				} else {
 					if !defaultStmtTimeInit {
 						defaultCtx = ensureColumnDefaultStatementCtx(ctx)

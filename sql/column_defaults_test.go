@@ -2086,3 +2086,90 @@ func TestColumnDefaultsCurrentDatabaseAndVolatileTypeCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnDefaultsPartitionedAndReturningNullDefaultAndAtthasdef(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Partitioned UPDATE on NOT NULL DEFAULT NULL: zero-match succeeds, matching fails NOT NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nn_null (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_nn_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nn_null_p1 PARTITION OF part_nn_null FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_nn_null_p1: %v", err)
+	}
+	res, err := db.ExecContext(ctx, `UPDATE part_nn_null SET n = DEFAULT WHERE id = 3`)
+	if err != nil {
+		t.Fatalf("zero-match partitioned UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nn_null (id, n) VALUES (3, 11)`); err != nil {
+		t.Fatalf("INSERT part_nn_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_nn_null SET n = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected matching partitioned UPDATE on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 2. UPDATE ... RETURNING on NOT NULL DEFAULT NULL: zero-match succeeds, matching fails NOT NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nn_ret (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE nn_ret: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `UPDATE nn_ret SET n = DEFAULT WHERE id = 3 RETURNING n`)
+	if err != nil {
+		t.Fatalf("zero-match UPDATE ... RETURNING on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("expected 0 returned rows")
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nn_ret (id, n) VALUES (3, 22)`); err != nil {
+		t.Fatalf("INSERT nn_ret: %v", err)
+	}
+	if _, err := db.QueryContext(ctx, `UPDATE nn_ret SET n = DEFAULT WHERE id = 3 RETURNING n`); err == nil {
+		t.Fatal("expected matching UPDATE ... RETURNING on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 3. pg_attribute.atthasdef matches information_schema.columns.column_default across CREATE and DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE attr_def_chk (id INT PRIMARY KEY, v INT DEFAULT 7, plain INT)`); err != nil {
+		t.Fatalf("CREATE TABLE attr_def_chk: %v", err)
+	}
+	var hasDefV, hasDefPlain bool
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'v'`).Scan(&hasDefV); err != nil {
+		t.Fatalf("query atthasdef v: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'plain'`).Scan(&hasDefPlain); err != nil {
+		t.Fatalf("query atthasdef plain: %v", err)
+	}
+	if !hasDefV || hasDefPlain {
+		t.Fatalf("unexpected atthasdef before DROP DEFAULT: v=%v plain=%v", hasDefV, hasDefPlain)
+	}
+	var colDef stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'attr_def_chk' AND column_name = 'v'`).Scan(&colDef); err != nil {
+		t.Fatalf("query column_default v: %v", err)
+	}
+	if !colDef.Valid || colDef.String != "7" {
+		t.Fatalf("unexpected column_default before DROP DEFAULT: %+v", colDef)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE attr_def_chk ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("DROP DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'v'`).Scan(&hasDefV); err != nil {
+		t.Fatalf("query atthasdef v after DROP DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'attr_def_chk' AND column_name = 'v'`).Scan(&colDef); err != nil {
+		t.Fatalf("query column_default v after DROP DEFAULT: %v", err)
+	}
+	if hasDefV || colDef.Valid {
+		t.Fatalf("expected atthasdef=false and column_default=NULL after DROP DEFAULT, got atthasdef=%v column_default=%+v", hasDefV, colDef)
+	}
+}

@@ -1826,7 +1826,7 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
-	if hasDeferredDefaultOps(ops) {
+	if hasVolatileDefaultOps(ops) {
 		return nil, stats, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
 	}
 

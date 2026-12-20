@@ -156,4 +156,27 @@ func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
 	if got1, got2 := readDTS("1"), readDTS("2"); got1 != dts1 || got2 != dts1 {
 		t.Fatalf("stored defaulted timestamps = %q and %q, RETURNING = %q", got1, got2, dts1)
 	}
+
+	// Defaulted CURRENT_TIMESTAMP column on prepared UPDATE ... SET updated_at = DEFAULT ... RETURNING updated_at
+	// must also share the implicit transaction timestamp across executions before Sync.
+	exec(`CREATE TABLE pgbench_default_upd_ts (id int primary key, updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`)
+	exec(`INSERT INTO pgbench_default_upd_ts (id, updated_at) VALUES (1, '2020-01-01 00:00:00'), (2, '2020-01-01 00:00:00')`)
+	client.writeParse("default_upd_ts_return", `UPDATE pgbench_default_upd_ts SET updated_at = DEFAULT WHERE id = $1 RETURNING updated_at`, nil)
+	client.writeBind("duts_first", "default_upd_ts_return", nil, [][]byte{[]byte("1")}, nil)
+	client.writeExecute("duts_first", 0)
+	if err := client.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	client.writeBind("duts_second", "default_upd_ts_return", nil, [][]byte{[]byte("2")}, nil)
+	client.writeExecute("duts_second", 0)
+	client.writeSync()
+	dutsRes := client.readUntilReady(t)
+	if dutsRes.err != nil || len(dutsRes.rows) != 2 || len(dutsRes.rows[0]) != 1 || len(dutsRes.rows[1]) != 1 {
+		t.Fatalf("extended defaulted UPDATE RETURNING result: %+v", dutsRes)
+	}
+	duts1, duts2 := string(dutsRes.rows[0][0]), string(dutsRes.rows[1][0])
+	if duts1 == "" || duts1 != duts2 || duts1 == "2020-01-01 00:00:00" {
+		t.Fatalf("defaulted UPDATE CURRENT_TIMESTAMP changed within implicit tx: %q -> %q", duts1, duts2)
+	}
 }

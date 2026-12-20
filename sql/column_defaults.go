@@ -436,6 +436,15 @@ func hasDeferredDefaultOps(ops []compiledUpdateOp) bool {
 	return false
 }
 
+func hasVolatileDefaultOps(ops []compiledUpdateOp) bool {
+	for i := range ops {
+		if ops[i].DefaultCol != nil && ops[i].DefaultVolatile {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultRowValueToUpdateQueryValue(col collections.RowColumnDef, rv collections.RowValue) query.Value {
 	if col.Type == collections.RowColJSON && col.ArrayElementType == "" && !rv.IsNull {
 		if len(rv.Bytes) > 0 {
@@ -962,6 +971,33 @@ func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
 			if idx < len(row) && isDefaultKeywordExpr(row[idx]) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// HasUpdateTemporalDefault reports whether stmt is an UPDATE that assigns
+// DEFAULT to any column whose DEFAULT uses the statement clock (NOW,
+// CURRENT_TIMESTAMP, CURRENT_DATE).
+func HasUpdateTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
+	if schema == nil {
+		return false
+	}
+	upd, ok := stmt.(*UpdateStmt)
+	if !ok {
+		return false
+	}
+	for _, a := range upd.Assignments {
+		if !isDefaultKeywordExpr(a.Value) {
+			continue
+		}
+		sc, ok := rowSchemaColumnByName(schema, a.Column)
+		if !ok || sc.DefaultExpr == "" || sc.GeneratedExpr != "" {
+			continue
+		}
+		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		if err == nil && columnDefaultUsesStatementClock(expr) {
+			return true
 		}
 	}
 	return false

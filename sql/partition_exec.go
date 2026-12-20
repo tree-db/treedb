@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
@@ -1364,9 +1365,17 @@ func rewritePartitionedUpdateDefaults(
 		if columnDefaultIsVolatile(expr) {
 			return nil, fmt.Errorf("%w: partitioned UPDATE with volatile column DEFAULT on %q is not supported yet (see #766)", ErrUnsupportedSQL, a.Column)
 		}
-		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
+		valCol := sc
+		valCol.Nullable = true
+		rv, err := evalColumnDefaultRowValue(ctx, valCol, mgr)
 		if err != nil {
 			return nil, err
+		}
+		isJSONNull := sc.Type == collections.RowColJSON && sc.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+		if (rv.IsNull || isJSONNull) && !sc.Nullable {
+			cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
+			cp.Assignments[i].deferredNullDefault = true
+			continue
 		}
 		cp.Assignments[i].Value = &LiteralExpr{Val: defaultRowValueToUpdateQueryValue(sc, rv)}
 	}

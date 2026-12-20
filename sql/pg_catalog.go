@@ -1353,7 +1353,7 @@ func buildPGAttributeTable(ec *extendedExecCtx) (*memTable, error) {
 				query.Int64Value(cc.typlen),
 				query.Int64Value(int64(i + 1)),
 				query.BoolValue(cc.notNull),
-				query.BoolValue(false),
+				query.BoolValue(cc.defaultExpr != ""),
 				query.BoolValue(false),
 			})
 		}
@@ -1373,7 +1373,7 @@ func buildPGAttributeTable(ec *extendedExecCtx) (*memTable, error) {
 				query.Int64Value(cc.typlen),
 				query.Int64Value(int64(i + 1)),
 				query.BoolValue(cc.notNull),
-				query.BoolValue(false),
+				query.BoolValue(cc.defaultExpr != ""),
 				query.BoolValue(false),
 			})
 		}

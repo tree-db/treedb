@@ -166,16 +166,20 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 			Compression:      ValueLogCompressionDict,
 			AutoPolicy:       ValueLogAutoSize,
 			DictTrain: TrainConfig{
-				TrainBytes:     64 << 10,
-				DictBytes:      8 << 10,
-				MinRecords:     8,
-				MaxRecordBytes: 16 << 10,
-				SampleStride:   1,
-				DedupWindow:    16,
+				TrainBytes:          64 << 10,
+				DictBytes:           8 << 10,
+				MinRecords:          8,
+				MaxRecordBytes:      16 << 10,
+				SampleStride:        1,
+				DedupWindow:         16,
+				ExpectedUsefulBytes: 8 << 20,
 			},
 			// Keep this test deterministic: publish the first accepted dictionary
 			// profile without autotune dwell/gain gating.
-			CompressionAutotune: valuelog.AutotuneOptions{Mode: valuelog.AutotuneOff},
+			CompressionAutotune: valuelog.AutotuneOptions{
+				Mode:       valuelog.AutotuneOff,
+				CandidateK: []int{1, 2, 4, 8},
+			},
 			// Disable adaptive pause defaults so trainer publication can be observed
 			// reliably under race/slow CI hosts.
 			DictAdaptiveRatio: -1,
@@ -210,15 +214,35 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 	}
 	rng := mrand.New(mrand.NewSource(7))
 
-	for i := 0; i < 4096; i++ {
-		key := []byte(fmt.Sprintf("k%06d", i))
-		val := makeSharedVocabValueForDictTest(rng, vocab, i)
-		if err := db.Set(key, val); err != nil {
-			t.Fatalf("Set: %v", err)
+	published := func() bool {
+		if stats := db.Stats(); stats != nil {
+			if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+				return true
+			}
 		}
+		return false
 	}
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint: %v", err)
+	const totalRows = 4096
+	const chunkRows = 512
+	for base := 0; base < totalRows; base += chunkRows {
+		for i := base; i < base+chunkRows && i < totalRows; i++ {
+			key := []byte(fmt.Sprintf("k%06d", i))
+			val := makeSharedVocabValueForDictTest(rng, vocab, i)
+			if err := db.Set(key, val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		select {
+		case err := <-bgErrCh:
+			t.Fatalf("background error: %v", err)
+		default:
+		}
+		if published() {
+			return
+		}
 	}
 
 	deadline := time.Now().Add(10 * time.Second)
@@ -228,8 +252,7 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 			t.Fatalf("background error: %v", err)
 		default:
 		}
-		stats := db.Stats()
-		if stats != nil && stats["treedb.cache.vlog_dict.last_applied_dict_id"] != "0" {
+		if published() {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

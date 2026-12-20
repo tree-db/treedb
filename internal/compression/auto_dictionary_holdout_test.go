@@ -7,6 +7,7 @@ import (
 	"fmt"
 	mrand "math/rand"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
@@ -883,6 +884,32 @@ func TestAutoDictionaryHoldout_ComparableNoDictDecodeCost(t *testing.T) {
 		if p.DecodeNsEstimate <= 0 {
 			t.Fatalf("expected nonzero DecodeNsEstimate, got %d", p.DecodeNsEstimate)
 		}
+	})
+
+	t.Run("same_clock_tick", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			for _, override := range []float64{0, 1e-12} {
+				p := ChooseKForDictOptions(dict, samples[64:], ChooseKOptions{
+					CandidateK:         []int{1},
+					DecodeNsPerRawByte: override,
+				})
+				if p == nil || p.HoldoutBestNoDictCodec == "" || p.HoldoutBestNoDictCodec == "raw" {
+					t.Fatal("expected dictionary profile with compressed no-dict baseline")
+				}
+				want := int64(1)
+				if override > 0 {
+					want = 0 // Sub-nanosecond overrides still truncate.
+				}
+				if p.DecodeNsEstimate != want || p.HoldoutBestNoDictDecodeNs != want {
+					t.Fatalf("override=%g: dictionary=%d no-dict=%d want %d each",
+						override, p.DecodeNsEstimate, p.HoldoutBestNoDictDecodeNs, want)
+				}
+			}
+			if elapsed := time.Since(start); elapsed != 0 {
+				t.Fatalf("expected frozen clock, elapsed=%v", elapsed)
+			}
+		})
 	})
 
 	t.Run("explicit_override_applies_k_amplification", func(t *testing.T) {

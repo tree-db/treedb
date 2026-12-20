@@ -871,25 +871,19 @@ func (s *vacuumSharedCollectionRoots) cowPatchInternalTree(
 		written = append(written, vacuumWrittenInternalPage{pid: pid, children: children})
 		return nil
 	}
-	newRoot, wrapErr := wrapSplitPatchedInternalRoot(rootPages, opts, rootID, allocPage, writePage)
-	if wrapErr != nil && (errors.Is(wrapErr, errSplitInternalRootNonConverging) || errors.Is(wrapErr, node.ErrNodeFull)) && (opts.InternalPrefixCompression || opts.InternalBaseDelta) {
-		if freeErr := s.freePages(allocIDs); freeErr != nil {
-			var childIDs []uint64
-			for _, p := range rootPages {
-				childIDs = append(childIDs, p.ref.Page)
-			}
-			return 0, 0, errors.Join(wrapErr, freeErr, s.releaseRoots(childIDs))
-		}
+	resetAttempt := func() error {
+		err := s.freePages(allocIDs)
 		allocIDs = nil
 		written = nil
-		newRoot, wrapErr = wrapSplitPatchedInternalRoot(rootPages, node.BuilderOptions{}, rootID, allocPage, writePage)
+		return err
 	}
+	newRoot, wrapErr := wrapSplitInternalLevelWithRetry(buildSplitPatchedInternalLevel, rootPages, opts, rootID, allocPage, writePage, resetAttempt)
 	if wrapErr != nil {
 		var childIDs []uint64
 		for _, p := range rootPages {
 			childIDs = append(childIDs, p.ref.Page)
 		}
-		return 0, 0, errors.Join(wrapErr, s.freePages(allocIDs), s.releaseRoots(childIDs))
+		return 0, 0, errors.Join(wrapErr, resetAttempt(), s.releaseRoots(childIDs))
 	}
 	for _, wp := range written {
 		s.dagByDest[wp.pid] = &vacuumSharedPageNode{
@@ -995,6 +989,16 @@ func buildSplitPatchedInternalPages(
 	return out, nil
 }
 
+func buildSplitPatchedInternalLevel(
+	entries []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) ([]internalRewriteEntry, error) {
+	return buildSplitPatchedInternalPages(entries, opts, allocHint, allocPage, writePage, true)
+}
+
 func wrapSplitPatchedInternalRoot(
 	pages []internalRewriteEntry,
 	opts node.BuilderOptions,
@@ -1002,21 +1006,7 @@ func wrapSplitPatchedInternalRoot(
 	allocPage func(hint uint64) (uint64, []byte, error),
 	writePage func(id uint64, data []byte) error,
 ) (uint64, error) {
-	if len(pages) == 0 {
-		return 0, errors.New("internal rewrite: empty split root")
-	}
-	current := pages
-	for len(current) > 1 {
-		next, err := buildSplitPatchedInternalPages(current, opts, allocHint, allocPage, writePage, true)
-		if err != nil {
-			return 0, err
-		}
-		if len(next) >= len(current) {
-			return 0, errSplitInternalRootNonConverging
-		}
-		current = next
-	}
-	return current[0].ref.Page, nil
+	return wrapSplitInternalLevels(buildSplitPatchedInternalLevel, pages, opts, allocHint, allocPage, writePage)
 }
 
 func (s *vacuumSharedCollectionRoots) writePatchedInternalPages(

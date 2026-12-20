@@ -244,7 +244,7 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 		PayloadRatio:              best.payloadRatio,
 		TotalRatio:                best.totalRatio,
 		SingleSampleRatio:         baseline.payloadRatio,
-		DecodeNsEstimate:          int64(nsPerByte * float64(best.K) * holdoutAvgRaw),
+		DecodeNsEstimate:          projectDecodeNs(nsPerByte, best.K, holdoutAvgRaw, opts.DecodeNsPerRawByte <= 0),
 		EncodeNsEstimate:          encodeNsEstimate,
 		AvgSampleBytes:            int(holdoutAvgRaw),
 		Samples:                   evalSamplesCount,
@@ -419,7 +419,7 @@ func evaluateBestNoDictHoldout(samples [][]byte, k int, encodeNsPerRawByte, deco
 		if nsPerByte > 0 {
 			// Match the dictionary candidate's random-access decode model:
 			// reading a record from a K-record frame decodes the entire frame.
-			best.DecodeNs = int64(nsPerByte * float64(k) * float64(rawTotal))
+			best.DecodeNs = projectDecodeNs(nsPerByte, k, float64(rawTotal), decodeNsPerRawByte <= 0)
 		}
 	}
 	return best
@@ -563,10 +563,23 @@ func noDictDecodeCostEstimate(codec string, samples [][]byte, k int, concatScrat
 	if decodedRaw == 0 {
 		return 0
 	}
-	if elapsed <= 0 {
-		return 1.0 / float64(decodedRaw)
+	return measuredDecodeNsPerByte(elapsed, decodedRaw)
+}
+
+// A bounded decode pass can finish within one clock tick. Charge at least
+// one nanosecond for the whole pass, not for each byte.
+func measuredDecodeNsPerByte(elapsedNs int64, decodedRaw int) float64 {
+	return float64(max(1, elapsedNs)) / float64(decodedRaw)
+}
+
+func projectDecodeNs(nsPerByte float64, k int, rawBytes float64, measured bool) int64 {
+	ns := int64(nsPerByte * float64(k) * rawBytes)
+	// The per-record projection can truncate to zero even with a positive
+	// pass duration. Preserve exact truncation for deterministic overrides.
+	if measured && ns == 0 && nsPerByte > 0 && k > 0 && rawBytes > 0 {
+		return 1
 	}
-	return float64(elapsed) / float64(decodedRaw)
+	return ns
 }
 
 func gcdInt(a, b int) int {
@@ -943,7 +956,7 @@ func decodeCostEstimate(dict []byte, samples [][]byte, encodeWS *zstd.DictEncode
 	if totalRaw == 0 {
 		return 1.0
 	}
-	return float64(elapsed.Nanoseconds()) / float64(totalRaw)
+	return measuredDecodeNsPerByte(elapsed.Nanoseconds(), totalRaw)
 }
 
 func evenlySampleRecords(samples [][]byte, limit int) [][]byte {

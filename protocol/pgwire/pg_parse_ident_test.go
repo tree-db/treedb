@@ -1,6 +1,10 @@
 package pgwire
 
-import "testing"
+import (
+	"encoding/binary"
+	"slices"
+	"testing"
+)
 
 func TestPGWire_ParseIdentTextArray(t *testing.T) {
 	env := startTestServer(t, Config{DefaultEngine: "row"})
@@ -36,4 +40,44 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 	if res.err == nil || res.err.Code != "22P02" {
 		t.Fatalf("invalid_bool: got %v, want SQLSTATE 22P02", res.err)
 	}
+}
+
+func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	c.writeParse("pi", `SELECT parse_ident($1, $2)`, nil)
+	c.writeDescribe('S', "pi")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	wantOIDs := []uint32{OIDText, OIDBool}
+	if err != nil || typ != respParamDescription || len(payload) != 2+4*len(wantOIDs) || int(binary.BigEndian.Uint16(payload)) != len(wantOIDs) {
+		t.Fatalf("parameter description = %q %v %v", typ, payload, err)
+	}
+	var gotOIDs []uint32
+	for i := range wantOIDs {
+		gotOIDs = append(gotOIDs, binary.BigEndian.Uint32(payload[2+4*i:]))
+	}
+	if !slices.Equal(gotOIDs, wantOIDs) {
+		t.Fatalf("parameter OIDs = %v, want %v", gotOIDs, wantOIDs)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi", []int16{1, 1}, [][]byte{[]byte("public.Notes"), {1}}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("binary bind result = %q %v %v", typ, payload, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != `{public,notes}` {
+		t.Fatalf("binary bind returned %q, want %q", row, `{public,notes}`)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
 }

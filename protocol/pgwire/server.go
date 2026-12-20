@@ -4809,9 +4809,19 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		} else if paramOID == 0 && len(x.Args) == 1 && (upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE") {
 			paramOID = OIDText
 		}
+		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
+			}
+			if isParseIdent {
+				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					if i == 0 {
+						out[pe.Index] = OIDText
+					} else if i == 1 {
+						out[pe.Index] = OIDBool
+					}
+				}
 			}
 			if paramOID != 0 {
 				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {

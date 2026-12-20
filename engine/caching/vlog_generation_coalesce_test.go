@@ -3339,3 +3339,149 @@ func TestVlogGenerationRewrite_SkipCacheHitAndCompressedAbortTokenAccounting(t *
 		t.Fatalf("expected [A, B] recorded in caching coalesce rejected set")
 	}
 }
+
+func TestVlogGenerationRewrite_ReopenWithHigherMinSegmentAgeDefersPersistedCoalesceOnly(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	vlogDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	writeAgeSeg := func(seq uint32, age time.Duration) {
+		fileID, err := valuelog.EncodeFileID(253, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(253, %d): %v", seq, err)
+		}
+		segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l253-%06d.log", seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		mt := time.Now().Add(-age)
+		if err := os.Chtimes(segPath, mt, mt); err != nil {
+			t.Fatalf("Chtimes(%d): %v", seq, err)
+		}
+	}
+
+	openBackend := func(t *testing.T) *backenddb.DB {
+		t.Helper()
+		b, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		return b
+	}
+	openWithMinAge := func(t *testing.T, minAge time.Duration, stub BackendDB) *DB {
+		t.Helper()
+		db, err := Open(dir, stub, Options{
+			AllowUnsafe:                      true,
+			DisableWAL:                       true,
+			JournalLanes:                     1,
+			ValueLogGenerationPolicy:         uint8(backenddb.ValueLogGenerationHotWarmCold),
+			ValueLogRewriteTriggerTotalBytes: 1,
+			ValueLogRewriteBudgetBytesPerSec: 1024,
+			ValueLogRewriteMinSegmentAge:     minAge,
+			ForceValueLogPointers:            true,
+		})
+		if err != nil {
+			t.Fatalf("Open(minAge=%v): %v", minAge, err)
+		}
+		db.testSkipVlogCheckpointKick = true
+		db.valueLogGenerationWarmTarget = 4 << 20
+		db.valueLogRewriteTriggerBytes = 0
+		db.valueLogGenerationHotTarget = 0
+		db.valueLogRewriteTriggerRatioPPM = 300_000
+		db.valueLogRewriteBudgetBytes = 64 << 20
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+		return db
+	}
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	// Case 1: persist a pure CoalesceOnly pair when minAge=1s, reopen with
+	// minAge=60s (idB is only 5s old) -> 0 rewrite calls and ledger cleared.
+	// Create the segment files after opening db2 so they are not included in
+	// db2.valueLogProtectedPaths() and this test exercises the age guard.
+	coalescePair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	db1 := openWithMinAge(t, time.Second, openBackend(t))
+	if err := db1.setVlogGenerationRewriteLedger(coalescePair); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+	stub1 := &chunkEmptyThenSegmentCoalesceBackend{DB: openBackend(t)}
+	db2 := openWithMinAge(t, time.Minute, stub1)
+	writeAgeSeg(1, 2*time.Minute)
+	writeAgeSeg(2, 5*time.Second)
+	db2.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub1.rewriteCalls != 0 {
+		t.Fatalf("expected 0 rewrite calls when persisted CoalesceOnly peer is younger than MinSegmentAge, got=%d (ids=%v)",
+			stub1.rewriteCalls, stub1.lastRewrite.SourceFileIDs)
+	}
+	if remaining, err := db2.currentVlogGenerationRewriteLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("expected blocked too-young CoalesceOnly ledger cleared after reopen, got=%+v", remaining)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close db2: %v", err)
+	}
+
+	// Case 2: mixed ledger [stale idA, young CoalesceOnly idB] reopened with
+	// minAge=60s -> drops too-young idB while still reclaiming stale idA.
+	_ = os.Remove(filepath.Join(vlogDir, "value-l253-000001.log"))
+	_ = os.Remove(filepath.Join(vlogDir, "value-l253-000002.log"))
+	mixedPair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	db3 := openWithMinAge(t, time.Second, openBackend(t))
+	if err := db3.setVlogGenerationRewriteLedger(mixedPair); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger(mixed): %v", err)
+	}
+	if err := db3.Close(); err != nil {
+		t.Fatalf("close db3: %v", err)
+	}
+	stub2 := &chunkEmptyThenSegmentCoalesceBackend{DB: openBackend(t)}
+	db4 := openWithMinAge(t, time.Minute, stub2)
+	defer func() { _ = db4.Close() }()
+	writeAgeSeg(1, 2*time.Minute)
+	writeAgeSeg(2, 5*time.Second)
+	db4.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub2.rewriteCalls != 1 || len(stub2.lastRewrite.SourceFileIDs) != 1 || stub2.lastRewrite.SourceFileIDs[0] != idA {
+		t.Fatalf("expected stale segment [%d] reclaimed without too-young CoalesceOnly peer [%d], got calls=%d ids=%v",
+			idA, idB, stub2.rewriteCalls, stub2.lastRewrite.SourceFileIDs)
+	}
+}

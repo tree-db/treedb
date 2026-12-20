@@ -4721,3 +4721,108 @@ func TestValueLogRewriteOnline_FollowUpCoalesceSkipsLiveEstimateWithoutTwoEligib
 		t.Fatalf("expected only 1 live-byte estimation (follow-up skipped with <2 eligible small lane-253 peers), got=%d", liveEstimateCalls)
 	}
 }
+
+func TestMergeValueLogRewriteFollowUpStats_ClearsPartialSourceBytes(t *testing.T) {
+	// Pass 1 copied records without tracking SourceBytesProcessed (e.g.
+	// MaxCopiedBytes == 0); follow-up tracked SourceBytesProcessed. Merge must
+	// clear SourceBytesProcessed to 0 rather than returning a partial sum.
+	dst := ValueLogRewriteStats{
+		RecordsCopied:           4,
+		ValueRecordsCopied:      4,
+		ValueBytesCopied:        4096,
+		SourceSegmentsRequested: 1,
+		SourceBytesProcessed:    0,
+	}
+	src := ValueLogRewriteStats{
+		RecordsCopied:           2,
+		ValueRecordsCopied:      2,
+		ValueBytesCopied:        2048,
+		SourceSegmentsRequested: 2,
+		SourceBytesProcessed:    2100,
+	}
+	mergeValueLogRewriteFollowUpStats(&dst, src)
+	if dst.RecordsCopied != 6 || dst.ValueBytesCopied != 6144 {
+		t.Fatalf("unexpected merged totals: %+v", dst)
+	}
+	if dst.SourceBytesProcessed != 0 {
+		t.Fatalf("expected partial SourceBytesProcessed cleared to 0, got=%d", dst.SourceBytesProcessed)
+	}
+
+	// Symmetric case: pass 1 tracked, pass 2 untracked.
+	dst2 := ValueLogRewriteStats{
+		RecordsCopied:        3,
+		SourceBytesProcessed: 3000,
+	}
+	src2 := ValueLogRewriteStats{
+		RecordsCopied:        1,
+		SourceBytesProcessed: 0,
+	}
+	mergeValueLogRewriteFollowUpStats(&dst2, src2)
+	if dst2.SourceBytesProcessed != 0 {
+		t.Fatalf("expected symmetric partial SourceBytesProcessed cleared to 0, got=%d", dst2.SourceBytesProcessed)
+	}
+
+	// When both passes track source bytes, sums are preserved.
+	dst3 := ValueLogRewriteStats{
+		RecordsCopied:        3,
+		SourceBytesProcessed: 3000,
+	}
+	src3 := ValueLogRewriteStats{
+		RecordsCopied:        2,
+		SourceBytesProcessed: 2100,
+	}
+	mergeValueLogRewriteFollowUpStats(&dst3, src3)
+	if dst3.SourceBytesProcessed != 5100 {
+		t.Fatalf("expected tracked SourceBytesProcessed sum=5100, got=%d", dst3.SourceBytesProcessed)
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceBatchMetadataCountsTowardByteCap(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const recsPerSeg = 8
+	for seq := uint32(1); seq <= 2; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(81_100_000+seq*100), recsPerSeg, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x50 + seq*10 + uint32(i))}, 256)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			if err := b.SetPointer([]byte(fmt.Sprintf("bm-%d-%02d", seq, i)), p); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	const totalSwaps = recsPerSeg * 2
+	// Size cap fits all swap structs + one 16 KiB key arena plus 64 bytes slack,
+	// so it only triggers ErrDeferredRewriteSwapCapExceeded because retained
+	// pendingCoalesceBatches descriptor metadata is charged at BatchSize=1.
+	prevMaxBytes := deferredRewriteSwapMaxBytes
+	deferredRewriteSwapMaxBytes = int64(16<<10) + totalSwaps*deferredRewriteSwapStructSize + 64
+	defer func() { deferredRewriteSwapMaxBytes = prevMaxBytes }()
+
+	_, err = d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded with BatchSize=1 near swap+arena cap, got=%v", err)
+	}
+}

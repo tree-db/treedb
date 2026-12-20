@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/batch"
@@ -4656,6 +4657,8 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 		dst.SegmentsAfter = src.SegmentsAfter
 		dst.BytesAfter = src.BytesAfter
 	}
+	dstHasUntrackedCopies := dst.RecordsCopied > 0 && dst.SourceBytesProcessed == 0
+	srcHasUntrackedCopies := src.RecordsCopied > 0 && src.SourceBytesProcessed == 0
 	dst.RecordsCopied += src.RecordsCopied
 	dst.ValueRecordsCopied += src.ValueRecordsCopied
 	dst.ValueBytesCopied += src.ValueBytesCopied
@@ -4665,7 +4668,11 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 	dst.SourceBytesRequested += src.SourceBytesRequested
 	dst.SourceBytesStillReferenced += src.SourceBytesStillReferenced
 	dst.SourceBytesUnreferenced += src.SourceBytesUnreferenced
-	dst.SourceBytesProcessed += src.SourceBytesProcessed
+	if dstHasUntrackedCopies || srcHasUntrackedCopies {
+		dst.SourceBytesProcessed = 0
+	} else {
+		dst.SourceBytesProcessed += src.SourceBytesProcessed
+	}
 	dst.SourceFileIDsStillReferenced = mergeUniqueUint32s(dst.SourceFileIDsStillReferenced, src.SourceFileIDsStillReferenced)
 	dst.SourceFileIDsUnreferenced = mergeUniqueUint32s(dst.SourceFileIDsUnreferenced, src.SourceFileIDsUnreferenced)
 }
@@ -5176,6 +5183,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		collectionState *collectionRewriteRootState
 		swaps           []rewriteSwap
 	}
+	const deferredBatchMetaSize = int64(unsafe.Sizeof(pendingRewriteSwapBatch{}))
 	var (
 		pendingCoalesceBatches   []pendingRewriteSwapBatch
 		pendingCoalesceSwapCount int
@@ -5629,7 +5637,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if deferPublishForSegmentReduction {
 			batchCount := len(swaps)
 			totalCount := pendingCoalesceSwapCount + batchCount
-			totalBytes := int64(totalCount)*deferredRewriteSwapStructSize + deferredAllArenasCap + int64(cap(candidateKeyArena))
+			nextBatchCount := int64(len(pendingCoalesceBatches) + 1)
+			if batchCap := int64(cap(pendingCoalesceBatches)); batchCap > nextBatchCount {
+				nextBatchCount = batchCap
+			}
+			totalBytes := int64(totalCount)*deferredRewriteSwapStructSize + nextBatchCount*deferredBatchMetaSize + deferredAllArenasCap + int64(cap(candidateKeyArena))
 			if totalCount > deferredRewriteSwapMaxCount || totalBytes > deferredRewriteSwapMaxBytes {
 				return ErrDeferredRewriteSwapCapExceeded
 			}
@@ -5755,7 +5767,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			if deferPublishForSegmentReduction {
 				keyLen := int64(len(unsafeKey))
 				nextCount := pendingCoalesceSwapCount + len(candidates) + 1
-				nextStructBytes := int64(nextCount) * deferredRewriteSwapStructSize
+				nextBatchCount := int64(len(pendingCoalesceBatches) + 1)
+				if batchCap := int64(cap(pendingCoalesceBatches)); batchCap > nextBatchCount {
+					nextBatchCount = batchCap
+				}
+				nextStructBytes := int64(nextCount)*deferredRewriteSwapStructSize + nextBatchCount*deferredBatchMetaSize
 				nextKeyBytes := deferredAllArenasCap + int64(len(candidateKeyArena)) + keyLen
 				if nextCount > deferredRewriteSwapMaxCount || nextStructBytes+nextKeyBytes > deferredRewriteSwapMaxBytes {
 					return ErrDeferredRewriteSwapCapExceeded

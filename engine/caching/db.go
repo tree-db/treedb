@@ -23602,6 +23602,69 @@ func filterReservedLaneVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewr
 	return cleaned
 }
 
+func (db *DB) filterTooYoungVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32, minAge time.Duration, now time.Time) []uint32 {
+	if db == nil || len(ids) == 0 || len(ledger) == 0 || minAge <= 0 {
+		return ids
+	}
+	byID := make(map[uint32]backenddb.ValueLogRewritePlanSegment, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID != 0 {
+			byID[seg.FileID] = seg
+		}
+	}
+	var set *valuelog.Set
+	if db.valueLogReader != nil {
+		set = db.valueLogReader.CurrentSetNoRefresh()
+		if set != nil {
+			defer func() { _ = db.valueLogReader.Release(set) }()
+		}
+	}
+	out := make([]uint32, 0, len(ids))
+	dropped := false
+	for _, id := range ids {
+		seg, ok := byID[id]
+		if ok && seg.CoalesceOnly {
+			segPath := ""
+			if set != nil {
+				if f := set.Files[id]; f != nil && f.Path != "" {
+					segPath = f.Path
+				}
+			}
+			if segPath == "" && db.valueLogDir != "" {
+				lane, seq := valuelog.DecodeFileID(id)
+				segPath = filepath.Join(db.valueLogDir, fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+			}
+			if segPath != "" {
+				if info, err := os.Stat(segPath); err == nil && now.Sub(info.ModTime()) < minAge {
+					dropped = true
+					continue
+				}
+			}
+		}
+		out = append(out, id)
+	}
+	if !dropped {
+		return ids
+	}
+	coalescePeers := 0
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			coalescePeers++
+		}
+	}
+	if coalescePeers >= 2 {
+		return out
+	}
+	cleaned := make([]uint32, 0, len(out))
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			continue
+		}
+		cleaned = append(cleaned, id)
+	}
+	return cleaned
+}
+
 func sumVlogRewritePlanBytes(segments []backenddb.ValueLogRewritePlanSegment, ids []uint32) (total, live, stale int64, ok bool) {
 	if len(segments) == 0 || len(ids) == 0 {
 		return 0, 0, 0, false
@@ -26759,6 +26822,9 @@ planned:
 						if db.valueLogReader != nil {
 							processedRewriteIDs = filterReservedLaneVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogReader.ReservedRewriteLanes())
 						}
+						if db.valueLogRewriteMinSegmentAge > 0 {
+							processedRewriteIDs = db.filterTooYoungVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogRewriteMinSegmentAge, now)
+						}
 						filteredOutByGuard := len(beforeFilterIDs) > 0 && len(processedRewriteIDs) == 0
 						if len(processedRewriteIDs) == 0 {
 							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
@@ -26838,9 +26904,11 @@ planned:
 				rewriteOpts.SourceFileIDs = processedRewriteIDs
 				if vlogGenerationIDsAreCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireSegmentCountReduction = true
+					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
 				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireMultipleContributingSources = true
 					rewriteOpts.RequiredContributingPeerIDs = vlogGenerationCoalescePeerIDs(ledger, processedRewriteIDs)
+					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
 				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {
 					rewriteOpts.MaxCopiedBytes = budgetTokens

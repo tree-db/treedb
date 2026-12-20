@@ -137,22 +137,22 @@ func (db *DB) resetPrivateCOWLeafPackDebtTimeout() {
 	}
 }
 
-func (db *DB) stepDownPrivateCOWLeafPackDebtTimeout() {
+func (db *DB) stepDownPrivateCOWLeafPackDebtTimeout() bool {
 	if db == nil {
-		return
+		return false
 	}
 	v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db))
 	if !ok {
-		return
+		return false
 	}
 	st := v.(*privateCOWLeafPackBackoffState)
 	for {
 		cur := st.timeoutShift.Load()
 		if cur <= 0 {
-			return
+			return false
 		}
 		if st.timeoutShift.CompareAndSwap(cur, cur-1) {
-			return
+			return true
 		}
 	}
 }
@@ -784,12 +784,15 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.vlogGenerationLeafPackSkips.Add(1)
 				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
 			}
+			steppedDown := false
 			if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
-				db.stepDownPrivateCOWLeafPackDebtTimeout()
+				steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()
 			} else if skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations" {
 				db.resetPrivateCOWLeafPackDebtTimeout()
 			}
-			db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
+			if !steppedDown {
+				db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
+			}
 		}
 	} else {
 		if !packTimedOut {

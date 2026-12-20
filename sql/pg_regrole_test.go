@@ -3,6 +3,7 @@ package sql_test
 import (
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 	"testing"
 
 	tdbsql "treedb.dev/sql"
@@ -535,5 +536,44 @@ func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT v FROM t_upd_delta WHERE id = 1`).Scan(&updV); err != nil || !updV.Valid || updV.Int64 != 100 {
 		t.Fatalf("after UPDATE -, v = (%+v, %v), want (100, nil)", updV, err)
+	}
+
+	// 5. Explicit undeclared _id in row-schema table without declared _id or PK.
+	if _, err := db.Exec(`CREATE TABLE t_undeclared_id (v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE t_undeclared_id: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_undeclared_id (_id, v) VALUES (to_regrole('alice_r7'), 1)`); err != nil {
+		t.Fatalf("INSERT t_undeclared_id: %v", err)
+	}
+	var gotRowV stdsql.NullInt64
+	if err := db.QueryRow(`SELECT v FROM t_undeclared_id WHERE _id = $1`, fmt.Sprintf("%d", aliceOID.Int64)).Scan(&gotRowV); err != nil || !gotRowV.Valid || gotRowV.Int64 != 1 {
+		t.Fatalf("SELECT t_undeclared_id by _id=%d got (%+v, %v), want (1, nil)", aliceOID.Int64, gotRowV, err)
+	}
+
+	// 6. Single-row vs bulk vector INSERT with id = to_regrole(...).
+	vdb, vclose := openAlterNonWALDB(t, t.TempDir())
+	defer vclose()
+	if _, err := vdb.Exec(`CREATE ROLE alice_v2`); err != nil {
+		t.Fatalf("CREATE ROLE alice_v2: %v", err)
+	}
+	var v2OID stdsql.NullInt64
+	if err := vdb.QueryRow(`SELECT to_regrole('alice_v2')`).Scan(&v2OID); err != nil || !v2OID.Valid || v2OID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_v2') = (%+v, %v), want positive OID", v2OID, err)
+	}
+	if _, err := vdb.Exec(`CREATE TABLE t_vec_cmp ENGINE = vector WITH (vector_field = 'emb', vector_dim = 2, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE TABLE t_vec_cmp: %v", err)
+	}
+	if _, err := vdb.Exec(`INSERT INTO t_vec_cmp (_id, id, emb) VALUES ('s1', to_regrole('alice_v2'), ?)`, []float32{1, 0}); err != nil {
+		t.Fatalf("single-row vector INSERT: %v", err)
+	}
+	if _, err := vdb.Exec(`INSERT INTO t_vec_cmp (_id, id, emb) VALUES ('b1', to_regrole('alice_v2'), ?), ('b2', to_regrole('alice_v2'), ?)`, []float32{0, 1}, []float32{1, 1}); err != nil {
+		t.Fatalf("bulk vector INSERT: %v", err)
+	}
+	var sID, bID stdsql.NullInt64
+	if err := vdb.QueryRow(`SELECT id FROM t_vec_cmp WHERE _id = 's1'`).Scan(&sID); err != nil || !sID.Valid || sID.Int64 != v2OID.Int64 {
+		t.Fatalf("single-row vector id = (%+v, %v), want (%d, nil)", sID, err, v2OID.Int64)
+	}
+	if err := vdb.QueryRow(`SELECT id FROM t_vec_cmp WHERE _id = 'b1'`).Scan(&bID); err != nil || !bID.Valid || bID.Int64 != sID.Int64 {
+		t.Fatalf("bulk vector id = (%+v, %v), want (%d, nil)", bID, err, sID.Int64)
 	}
 }

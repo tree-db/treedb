@@ -3143,7 +3143,7 @@ func prepareInsertRowSchema(
 		}
 		var explicitID []byte
 		if idColIdx >= 0 && idColIdx < len(row) && !hasDeclaredIDCol {
-			iv, err := evalDMLExpr(row[idColIdx], params)
+			iv, err := evalDMLExprContext(ctx, row[idColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}

@@ -483,7 +483,7 @@ func ExecCreateDomain(ctx context.Context, mgr *collections.CollectionManager, s
 
 	if stmt.DefaultExpr != "" {
 		if stmt.DefaultAST != nil {
-			if _, err := evalDMLExprWithMgr(stmt.DefaultAST, nil, mgr); err != nil {
+			if _, err := evalDMLExprContext(ctx, stmt.DefaultAST, nil, mgr); err != nil {
 				return err
 			}
 		}

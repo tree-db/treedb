@@ -4351,13 +4351,12 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					continue
 				}
 				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
-					s := strings.TrimSpace(lit.Val.AsString())
-					if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+					if strings.TrimSpace(lit.Val.AsString()) != "{}" {
 						return 0
 					}
 					continue
 				}
-				if isStringArrayExpr(arg) {
+				if isStringArrayExpr(arg, scope) {
 					out = OIDTextArray
 					continue
 				}
@@ -4430,27 +4429,24 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
-func isStringArrayExpr(e tdbsql.Expr) bool {
+func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	arr, ok := e.(*tdbsql.ArrayExpr)
 	if !ok || len(arr.Elements) == 0 {
 		return false
 	}
-	hasString := false
 	for _, elem := range arr.Elements {
 		if isNullLiteralExpr(elem) {
 			continue
 		}
-		if lit, ok := elem.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
-			hasString = true
+		if inferExprOID(elem, scope) == OIDText {
 			continue
 		}
-		if isStringArrayExpr(elem) {
-			hasString = true
+		if isStringArrayExpr(elem, scope) {
 			continue
 		}
 		return false
 	}
-	return hasString
+	return true
 }
 
 func pgTextOrVarcharArrayCastOID(targetType string) uint32 {

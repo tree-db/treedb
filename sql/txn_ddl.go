@@ -983,7 +983,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		if cp.def.DefaultExpr == "" || !typeChangedCols[cp.def.Name] {
 			continue
 		}
-		if err := validateAlterColumnDefault(ctx, cp.def, c.connector.mgr); err != nil {
+		if err := validateAlterColumnDefault(ctx, cp.def, c.connector.mgr, nil); err != nil {
 			return nil, err
 		}
 	}

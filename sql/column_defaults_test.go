@@ -706,3 +706,145 @@ func TestColumnDefaultsJSONPathRejected(t *testing.T) {
 		t.Fatalf("expected error mentioning DEFAULT, got: %v", err)
 	}
 }
+
+func TestColumnDefaultsUpdateSetDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE upd_defs (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7, tag TEXT DEFAULT 'general')`); err != nil {
+		t.Fatalf("CREATE TABLE upd_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO upd_defs (id, n, tag) VALUES (1, 99, 'custom')`); err != nil {
+		t.Fatalf("INSERT upd_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE upd_defs SET n = DEFAULT, tag = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE SET DEFAULT: %v", err)
+	}
+	var n int64
+	var tag string
+	if err := db.QueryRowContext(ctx, `SELECT n, tag FROM upd_defs WHERE id = 1`).Scan(&n, &tag); err != nil {
+		t.Fatalf("SELECT upd_defs: %v", err)
+	}
+	if n != 7 || tag != "general" {
+		t.Fatalf("UPDATE SET DEFAULT got n=%d tag=%q, want 7, 'general'", n, tag)
+	}
+}
+
+func TestColumnDefaultsDeclaredIDDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_omit (_id TEXT DEFAULT 'fixed', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_omit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_omit (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id: %v", err)
+	}
+	var id string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_omit WHERE v = 1`).Scan(&id); err != nil {
+		t.Fatalf("SELECT _id: %v", err)
+	}
+	if id != "fixed" {
+		t.Fatalf("omitted _id default = %q, want 'fixed'", id)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_omit (v) VALUES (2)`); err == nil {
+		t.Fatal("expected duplicate-key error on second omitted _id default insert")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_expl (_id TEXT DEFAULT 'fixed', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_expl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_expl (_id, v) VALUES (DEFAULT, 1)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_expl (_id, v) VALUES (DEFAULT, 2)`); err == nil {
+		t.Fatal("expected duplicate-key error on second explicit DEFAULT _id insert")
+	}
+}
+
+func TestColumnDefaultsSequenceNextval(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var initVal int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('coldef_seq', 9)`).Scan(&initVal); err != nil {
+		t.Fatalf("setval coldef_seq: %v", err)
+	}
+	if initVal != 9 {
+		t.Fatalf("setval = %d, want 9", initVal)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE seq_def_tbl (id INT PRIMARY KEY DEFAULT nextval('coldef_seq'), name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE seq_def_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO seq_def_tbl (name) VALUES ('a')`); err != nil {
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO seq_def_tbl (name) VALUES ('b')`); err != nil {
+		t.Fatalf("INSERT b: %v", err)
+	}
+	var idA, idB int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM seq_def_tbl WHERE name = 'a'`).Scan(&idA); err != nil {
+		t.Fatalf("SELECT a: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM seq_def_tbl WHERE name = 'b'`).Scan(&idB); err != nil {
+		t.Fatalf("SELECT b: %v", err)
+	}
+	if idA != 10 || idB != 11 {
+		t.Fatalf("nextval defaults got (%d, %d), want (10, 11)", idA, idB)
+	}
+}
+
+func TestColumnDefaultsAlterTypeToEnumDomainValidatesDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TYPE coldef_status AS ENUM ('valid')`); err != nil {
+		t.Fatalf("CREATE TYPE: %v", err)
+	}
+
+	// Empty table: TEXT DEFAULT 'invalid' -> coldef_status must fail.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_enum_empty (id INT PRIMARY KEY, s TEXT DEFAULT 'invalid')`); err != nil {
+		t.Fatalf("CREATE TABLE alter_enum_empty: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_enum_empty ALTER COLUMN s TYPE coldef_status`); err == nil {
+		t.Fatal("expected ALTER TYPE to enum with invalid default on empty table to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+
+	// Non-empty table whose existing rows are valid, while the default is invalid.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_enum_rows (id INT PRIMARY KEY, s TEXT DEFAULT 'invalid')`); err != nil {
+		t.Fatalf("CREATE TABLE alter_enum_rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_enum_rows (id, s) VALUES (1, 'valid')`); err != nil {
+		t.Fatalf("INSERT alter_enum_rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_enum_rows ALTER COLUMN s TYPE coldef_status`); err == nil {
+		t.Fatal("expected ALTER TYPE to enum with invalid default on valid-rows table to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+
+	// Domain CHECK constraint validation on ALTER COLUMN TYPE.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN coldef_pos2 AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_dom_bad (id INT PRIMARY KEY, n INT DEFAULT -5)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_dom_bad: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_dom_bad ALTER COLUMN n TYPE coldef_pos2`); err == nil {
+		t.Fatal("expected ALTER TYPE to domain with invalid default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint for domain, got: %v", err)
+	}
+}

@@ -5977,7 +5977,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		if c.def.DefaultExpr == "" || !typeChangedCols[c.def.Name] {
 			continue
 		}
-		if err := validateAlterColumnDefault(ctx, c.def, mgr); err != nil {
+		if err := validateAlterColumnDefault(ctx, c.def, mgr, targetEnumByCol[c.def.Name]); err != nil {
 			return err
 		}
 	}

@@ -202,7 +202,7 @@ func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
 	return true
 }
 
-func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager) error {
+func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager, targetUT *persistedUserType) error {
 	targetType := rowDeclaredSQLType(col)
 	if targetType == "" {
 		targetType = string(col.Type)
@@ -210,8 +210,18 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	if err := validateColumnDefaultExpr(col, nil); err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
-	if _, err := evalColumnDefaultRowValue(ctx, col, mgr); err != nil {
+	rv, err := evalColumnDefaultRowValue(ctx, col, mgr)
+	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if targetUT != nil {
+		if targetUT.Kind == UserTypeDomain {
+			if _, err := coerceRowValueForDomain(targetUT, col, rv); err != nil {
+				return fmt.Errorf("treedb/sql: default for column %q is incompatible with new domain %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
+			}
+		} else if err := validateRowValueForEnum(targetUT, rv); err != nil {
+			return fmt.Errorf("treedb/sql: default for column %q is incompatible with new enum %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
+		}
 	}
 	return nil
 }

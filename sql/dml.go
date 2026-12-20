@@ -549,6 +549,8 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 
 func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
+	defaultCtx := ctx
+	defaultStmtTimeInit := false
 	for _, a := range assignments {
 		if a.Column == "_id" {
 			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
@@ -683,7 +685,19 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 				op.Val = params[pe.Index].Val
 			}
 		} else if isDefaultKeywordExpr(a.Value) {
-			op.Val = query.NullValue()
+			if rowCol != nil && rowCol.DefaultExpr != "" {
+				if !defaultStmtTimeInit {
+					defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+					defaultStmtTimeInit = true
+				}
+				rv, err := evalColumnDefaultRowValue(defaultCtx, *rowCol, mgr)
+				if err != nil {
+					return nil, err
+				}
+				op.Val = rowValueToQueryValue(*rowCol, rv)
+			} else {
+				op.Val = query.NullValue()
+			}
 		} else {
 			v, err := evalDMLExprContext(ctx, a.Value, params, mgr)
 			if err != nil {
@@ -1731,7 +1745,10 @@ func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *c
 		if exprHasIdentOrSubquery(e) {
 			return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 		}
-		ce, err := compileMemExpr(e, &memTable{catalogCtx: ctx}, params)
+		ce, err := compileMemExpr(e, &memTable{
+			catalogCtx:    ctx,
+			sessionLookup: SessionParamLookupFromContext(ctx),
+		}, params)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -3145,7 +3162,7 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {
+		if hasDeclaredIDCol && ((idColIdx >= 0 && idColIdx < len(row)) || (assigned[idSchemaIdx] && !cells[idSchemaIdx].IsNull)) {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {
 				return nil, nil, err

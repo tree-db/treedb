@@ -35,6 +35,9 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') END, '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
+		{`SELECT COALESCE((SELECT ARRAY['a']::text[]), '{}'::text[])`, OIDText, `["a"]`},
+		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
+		{`SELECT COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT ARRAY['{}'::text[], '{}'::text[]]::text[]`, OIDTextArray, `{}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['{}'::text[], '{}'::text[]])`, OIDTextArray, `{}`},
 		{`SELECT (COALESCE('{fallback}', ARRAY[LOWER('x')]))[1]`, OIDText, `fallback`},
@@ -206,6 +209,37 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1, 2])`)
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("COALESCE incompatible int array: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 123::int)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible int cast: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 'abc'::text)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible text cast: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1]::int[])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible int[] cast: got %v, want SQLSTATE 42804", res.err)
+	}
+
+	if res := c.simpleQuery(`CREATE TABLE tr_pi (id INT PRIMARY KEY, name TEXT)`); res.err != nil {
+		t.Fatalf("CREATE TABLE tr_pi: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO tr_pi VALUES (1, 'hello')`); res.err != nil {
+		t.Fatalf("INSERT tr_pi: %v", res.err)
+	}
+	for _, q := range []string{
+		`SELECT COALESCE(parse_ident(NULL), ARRAY[name]) FROM tr_pi`,
+		`SELECT COALESCE(ARRAY['x'], ARRAY[name]) FROM tr_pi`,
+	} {
+		res := c.simpleQuery(q)
+		if res.err != nil {
+			t.Fatalf("%s: unexpected err: %v", q, res.err)
+		}
+		if len(res.rows) != 1 || len(res.rows[0]) != 1 {
+			t.Fatalf("%s: unexpected rows %q", q, res.rows)
+		}
 	}
 
 	c.writeParse("pi_coalesce_param", `SELECT (COALESCE(parse_ident(NULL), $1))[1]`, nil)

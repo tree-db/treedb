@@ -301,11 +301,72 @@ func evalCoerceTextArrayParam(vals []query.Value) (query.Value, error) {
 	return query.Value{}, schemaErr("42804", "COALESCE types text[] and %s cannot be matched", vals[0].Kind)
 }
 
+func isCompatibleTextArrayCastTarget(targetType string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(targetType))
+	hadArray := false
+	for {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
+		if trimmed == norm {
+			break
+		}
+		hadArray = true
+		norm = trimmed
+	}
+	if strings.HasSuffix(norm, " ARRAY") {
+		hadArray = true
+		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
+	}
+	if !hadArray {
+		return false
+	}
+	norm = strings.TrimPrefix(norm, "PG_CATALOG.")
+	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+		norm = strings.TrimSpace(norm[:idx])
+	}
+	switch norm {
+	case "TEXT", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
+		return true
+	}
+	return false
+}
+
+func isCompatibleTextScalarCastTarget(targetType string) bool {
+	norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(targetType)), "PG_CATALOG.")
+	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+		norm = strings.TrimSpace(norm[:idx])
+	}
+	switch norm {
+	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR", "JSONPATH":
+		return true
+	}
+	return false
+}
+
+func hasProvenIncompatibleArrayElem(arr *ArrayExpr) bool {
+	for _, elem := range arr.Elements {
+		switch x := elem.(type) {
+		case *LiteralExpr:
+			if !x.Val.IsNullOrMissing() && x.Val.Kind != query.KindString && !x.AsPGArray {
+				return true
+			}
+		case *CastExpr:
+			if !isCompatibleTextScalarCastTarget(x.TargetType) && !isCompatibleTextArrayCastTarget(x.TargetType) {
+				return true
+			}
+		case *ArrayExpr:
+			if hasProvenIncompatibleArrayElem(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // coerceCoalesceParseIdentLiterals converts untyped string literal fallbacks
 // (e.g. '{fallback}') and string-valued parameter fallbacks inside COALESCE
 // expressions with text[] arguments (including nested COALESCE, CASE, and
 // NULLIF) into native text[] query.Values. Malformed literals fail with
-// SQLSTATE 22P02 and incompatible typed arguments fail with SQLSTATE 42804.
+// SQLSTATE 22P02 and proven incompatible typed arguments fail with SQLSTATE 42804.
 func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 	if fn == nil || !strings.EqualFold(fn.Name, "COALESCE") || len(fn.Args) != len(args) {
 		return nil
@@ -323,7 +384,7 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 	for i, a := range fn.Args {
 		switch x := a.(type) {
 		case *LiteralExpr:
-			if x.Val.IsNullOrMissing() {
+			if x.Val.IsNullOrMissing() || x.Val.Kind == query.KindArray || x.AsPGArray {
 				continue
 			}
 			if x.Val.Kind != query.KindString {
@@ -334,8 +395,12 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 				return err
 			}
 			args[i] = query.Lit(parsed)
+		case *CastExpr:
+			if !isCompatibleTextArrayCastTarget(x.TargetType) {
+				return schemaErr("42804", "COALESCE types text[] and %s cannot be matched", x.TargetType)
+			}
 		case *ArrayExpr:
-			if !exprIsTextArrayForCoalesce(x) {
+			if hasProvenIncompatibleArrayElem(x) {
 				return schemaErr("42804", "COALESCE types text[] and non-text array cannot be matched")
 			}
 		case *ParamExpr:

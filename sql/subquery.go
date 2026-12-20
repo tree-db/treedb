@@ -914,6 +914,63 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	src.catalogCtx = ec.ctx
 	src.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
+	// Parse and validate OFFSET / LIMIT before evaluating WHERE, subqueries,
+	// aggregates, windows, or projections so LIMIT 0 short-circuits all
+	// row/expression side effects (e.g. advisory locks).
+	offset := 0
+	if stmt.Offset != nil {
+		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
+		}
+		offset = int(v.I64)
+	}
+	hasLimit := false
+	limit := 0
+	if stmt.Limit != nil {
+		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
+		}
+		hasLimit = true
+		limit = int(v.I64)
+	}
+
+	if hasLimit && limit == 0 {
+		selectList := stmt.Select
+		var qualStarLabels map[int]string
+		if qualStar {
+			selectList, qualStarLabels, err = expandQualifiedStars(stmt.Select, starSpans, src, outer)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var outCols []string
+		for i, item := range selectList {
+			if item.Star {
+				for colIdx, colName := range src.columns {
+					if src.isHidden(colIdx) {
+						continue
+					}
+					outCols = append(outCols, colName)
+				}
+				continue
+			}
+			colName := item.Alias
+			if colName == "" {
+				if lbl, ok := qualStarLabels[i]; ok {
+					colName = lbl
+				} else {
+					colName = src.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
+				}
+			}
+			outCols = append(outCols, colName)
+		}
+		res := newMemTable(outCols)
+		res.databaseName = src.databaseName
+		return res, nil
+	}
+
 	// 4. Resolve subqueries in WHERE and filter rows.
 	if stmt.Where != nil {
 		resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
@@ -1184,25 +1241,21 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	// Parse and validate OFFSET / LIMIT before evaluating row projections so
-	// LIMIT 0 short-circuits volatile projection expressions (e.g. advisory locks).
-	offset := 0
-	if stmt.Offset != nil {
-		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
+	// For ungrouped, unordered, non-DISTINCT, non-window queries with a positive
+	// LIMIT, slice source rows before projecting so volatile expressions (e.g.
+	// advisory locks) are never evaluated for rows excluded by LIMIT.
+	preSlicedLimit := false
+	if hasLimit && !stmt.Distinct && len(orderBy) == 0 && !hasAgg && len(groupBy) == 0 && having == nil && len(winPlan.exprs) == 0 {
+		preSlicedLimit = true
+		if offset >= len(src.rows) {
+			src.rows = nil
+		} else {
+			end := offset + limit
+			if end > len(src.rows) {
+				end = len(src.rows)
+			}
+			src.rows = src.rows[offset:end]
 		}
-		offset = int(v.I64)
-	}
-	hasLimit := false
-	limit := 0
-	if stmt.Limit != nil {
-		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
-		}
-		hasLimit = true
-		limit = int(v.I64)
 	}
 
 	var projRows [][]query.Value
@@ -1222,6 +1275,10 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			}
 			projRows[rIdx] = outRow
 		}
+	}
+	if preSlicedLimit {
+		offset = 0
+		hasLimit = false
 	}
 
 	// Evaluate ORDER BY keys and sort projRows.

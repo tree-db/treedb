@@ -2355,6 +2355,46 @@ func TestPGAdvisoryLock_LimitZeroSkipsVolatileAdvisoryCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows2.Close()
+
+	// 3. Scalar subquery with contended blocking lock under LIMIT 0 returns 0 rows without blocking.
+	rows3, err := cB.QueryContext(qCtx, `SELECT (SELECT pg_advisory_lock(8)) LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 scalar subquery blocking advisory lock failed or blocked: %v", err)
+	}
+	if rows3.Next() {
+		_ = rows3.Close()
+		t.Fatal("expected 0 rows from LIMIT 0 scalar subquery query")
+	}
+	_ = rows3.Close()
+
+	// 4. WHERE predicate advisory lock under LIMIT 0 acquires no locks.
+	rows4, err := cA.QueryContext(ctx, `SELECT i FROM generate_series(1,2) AS g(i) WHERE pg_try_advisory_lock(i+40) LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 WHERE advisory lock failed: %v", err)
+	}
+	if rows4.Next() {
+		_ = rows4.Close()
+		t.Fatal("expected 0 rows from LIMIT 0 WHERE query")
+	}
+	_ = rows4.Close()
+	if advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(41)`) || advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("LIMIT 0 WHERE acquired advisory lock 41 or 42")
+	}
+
+	// 5. Positive LIMIT slices rows before projecting volatile advisory calls.
+	var got31 bool
+	if err := cA.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(i+30) FROM generate_series(1,2) AS g(i) LIMIT 1`).Scan(&got31); err != nil {
+		t.Fatalf("LIMIT 1 advisory lock failed: %v", err)
+	}
+	if !got31 {
+		t.Fatal("expected LIMIT 1 query to acquire lock 31")
+	}
+	if !advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(31)`) {
+		t.Fatal("expected lock 31 to be held after LIMIT 1 query")
+	}
+	if advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(32)`) {
+		t.Fatal("LIMIT 1 query acquired excluded row lock 32")
+	}
 }
 
 func TestPGAdvisoryLock_ReturningUpdateEvaluatesOnce(t *testing.T) {

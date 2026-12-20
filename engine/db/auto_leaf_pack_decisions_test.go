@@ -353,6 +353,40 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		if resCounters.WinnerCodec != "minlz" {
 			t.Fatalf("expected WinnerCodec=minlz, got %+v", resCounters)
 		}
+
+		// ModeDict with unset BlockCodec falls back to Snappy for block mode,
+		// but must resolve dict candidate legality independently to ZSTD.
+		dictUnsetIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode: true,
+				Mode:    compresspolicy.ModeDict,
+			},
+		}
+		dictUnsetDec := compresspolicy.Resolve(dictUnsetIntent, compresspolicy.StreamObservation{})
+		dictUnsetProf := baseLeafPackEncodingProfile(dictUnsetIntent, dictUnsetDec, valuelog.BlockCodecSnappy)
+		if !dictUnsetProf.allowDict {
+			t.Fatalf("expected ModeDict with unset BlockCodec (Snappy fallback) to allow ZSTD outer-leaf dict (prof=%+v)", dictUnsetProf)
+		}
+
+		// Explicit LZ4 Auto pin must NOT enable the ZSTD outer-leaf dict encoder
+		// (would emit ZSTD dict frames while reporting WinnerCodec=lz4).
+		lz4AutoIntent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode:       true,
+				Mode:          compresspolicy.ModeAuto,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecLZ4,
+			},
+		}
+		lz4AutoDec := compresspolicy.Resolve(lz4AutoIntent, compresspolicy.StreamObservation{})
+		lz4AutoProf := baseLeafPackEncodingProfile(lz4AutoIntent, lz4AutoDec, valuelog.BlockCodecLZ4)
+		if lz4AutoProf.allowDict {
+			t.Fatalf("explicit GoalAuto+ModeAuto+LZ4 must not enable ZSTD outer-leaf dict encoder (prof=%+v)", lz4AutoProf)
+		}
 	})
 
 	t.Run("geometry_uses_summed_live_pages_not_compressed_bytes", func(t *testing.T) {

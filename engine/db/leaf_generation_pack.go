@@ -42,6 +42,19 @@ func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
 	) != compresspolicy.CandidateExcludeNone
 }
 
+func leafPackDictCodec(packIntent compresspolicy.Intent, blockCodec valuelog.BlockCodec) valuelog.BlockCodec {
+	// Explicit ModeDict with unset BlockCodec resolves the fallback block
+	// codec to Snappy, which has no dictionary format. Resolve the dictionary
+	// candidate codec independently to ZSTD (the outer-leaf dict encoder).
+	if packIntent.Goal == compresspolicy.GoalAuto &&
+		packIntent.Override.HasMode &&
+		packIntent.Override.Mode == compresspolicy.ModeDict &&
+		!packIntent.Override.HasBlockCodec {
+		return valuelog.BlockCodecZSTD
+	}
+	return blockCodec
+}
+
 func leafPackDictCandidateLegal(packIntent compresspolicy.Intent, codec valuelog.BlockCodec, level compresspolicy.ZSTDLevelHint) bool {
 	if !allowRewriteDictForIntent(packIntent) {
 		return false
@@ -52,14 +65,20 @@ func leafPackDictCandidateLegal(packIntent compresspolicy.Intent, codec valuelog
 	// Preserve legacy GoalAuto+ModeBlock outer-leaf dict reuse expected by
 	// existing leaf-pack tests (e.g. ValueLogCompressionBlock+LZ4) while still
 	// rejecting codecs without on-disk dictionary formats. For all Auto and
-	// semantic intents, enforce full IsCandidateLegalForStream(IsDict: true).
+	// semantic intents, enforce full IsCandidateLegalForStream(IsDict: true)
+	// AND require the actual outer-leaf dict encoder codec (ZSTD) so an
+	// explicit LZ4 Auto pin cannot emit ZSTD dict frames labeled as lz4.
 	if packIntent.Goal == compresspolicy.GoalAuto && packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeBlock {
 		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecLZ4
+	}
+	dictCodec := leafPackDictCodec(packIntent, codec)
+	if dictCodec != valuelog.BlockCodecZSTD {
+		return false
 	}
 	return compresspolicy.IsCandidateLegalForStream(
 		packIntent,
 		compresspolicy.StreamLeafVLog,
-		compresspolicy.CandidateID{Codec: codec, ZSTDLevel: level, IsDict: true},
+		compresspolicy.CandidateID{Codec: dictCodec, ZSTDLevel: level, IsDict: true},
 		page.PageSize,
 		true,
 	) == compresspolicy.CandidateExcludeNone

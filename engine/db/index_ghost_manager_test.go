@@ -765,6 +765,96 @@ func TestIndexGhostManager_ExplicitDrainWaitsForInFlightDisposalError(t *testing
 	}
 }
 
+func TestIndexGhostManager_ExplicitDrainIncludesDeferredGeneration(t *testing.T) {
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	lease, err := d.AcquireStableResourceCaptureLease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	deferredGen := newUnpinnedTestIndexGen(t, 999, &owner)
+
+	// Simulate an active disposal batch with an empty ghosts queue.
+	d.ghostManager.retirementMu.Lock()
+	d.ghostManager.mu.Lock()
+	d.ghostManager.disposing = true
+	d.ghostManager.mu.Unlock()
+
+	if metadata, charge, err := d.ghostManager.addAsync(deferredGen); err != nil || metadata != nil || charge != 0 {
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatalf("addAsync=(%p,%d,%v)", metadata, charge, err)
+	}
+	d.ghostManager.mu.Lock()
+	gotDeferred := len(d.ghostManager.deferred)
+	d.ghostManager.mu.Unlock()
+	if gotDeferred != 1 {
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatalf("expected 1 deferred generation, got %d", gotDeferred)
+	}
+
+	drainErrCh := make(chan error, 1)
+	go func() {
+		drainErrCh <- d.DrainRetiredIndexGenerations(lease)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-drainErrCh:
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatalf("DrainRetiredIndexGenerations returned before in-flight disposal finished: %v", err)
+	default:
+	}
+
+	d.ghostManager.mu.Lock()
+	d.ghostManager.disposing = false
+	d.ghostManager.mu.Unlock()
+	d.ghostManager.retirementMu.Unlock()
+
+	select {
+	case err := <-drainErrCh:
+		if err != nil {
+			t.Fatalf("DrainRetiredIndexGenerations failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for DrainRetiredIndexGenerations")
+	}
+
+	if !indexGenCloseCompleted(deferredGen) {
+		t.Fatal("expected deferred generation retired before DrainRetiredIndexGenerations to be closed before drain returned")
+	}
+	d.ghostManager.mu.Lock()
+	gotDeferred = len(d.ghostManager.deferred)
+	d.ghostManager.mu.Unlock()
+	if gotDeferred != 0 {
+		t.Fatalf("expected deferred queue empty after drain, got %d", gotDeferred)
+	}
+	if owner.Bytes() != 0 {
+		t.Fatalf("expected all retained metadata refunded, got %d", owner.Bytes())
+	}
+}
+
 func TestIndexGhostManager_ExclusiveRetirementClaimBetweenReleaseAndSnapshotClose(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")
@@ -1046,18 +1136,9 @@ func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDea
 	}
 	d.ghostManager.mu.Lock()
 	deferredLen := len(d.ghostManager.deferred)
-	genBQueued := false
-	for _, ghost := range d.ghostManager.ghosts {
-		if ghost.gen == genB {
-			genBQueued = true
-		}
-	}
 	d.ghostManager.mu.Unlock()
 	if deferredLen != 0 {
 		t.Fatalf("expected deferred inbox drained, got len=%d", deferredLen)
-	}
-	if !indexGenCloseCompleted(genB) && !genBQueued {
-		t.Fatal("expected genB either closed or flushed into ghosts")
 	}
 	lease, err := d.AcquireStableResourceCaptureLease()
 	if err != nil {

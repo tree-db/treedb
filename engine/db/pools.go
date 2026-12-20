@@ -851,29 +851,49 @@ func ghostIsNewer(a, b ghostIndex) bool {
 
 func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
 	explicitDrain := maxAge <= 0
-	m.mu.Lock()
-	if m.stopped || len(m.ghosts) == 0 {
-		m.mu.Unlock()
-		if explicitDrain {
-			// Wait for any in-flight disposal batch holding retirementMu so
-			// DrainRetiredIndexGenerations observes its completion and errors.
-			m.retirementMu.Lock()
+	var (
+		now            time.Time
+		ownerDB        *DB
+		drainCutoffSeq uint64
+	)
+	if explicitDrain {
+		// Wait for any in-flight disposal batch and flush deferred entries
+		// BEFORE capturing drainCutoffSeq so DrainRetiredIndexGenerations
+		// observes both in-flight errors and previously deferred generations.
+		// Release retirementMu before draining snapshot acquisitions.
+		m.retirementMu.Lock()
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
 			m.retirementMu.Unlock()
+			return
 		}
-		return
-	}
-	now := time.Now()
-	if !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
-		m.mu.Unlock()
-		if explicitDrain {
-			m.retirementMu.Lock()
+		m.flushDeferredLocked()
+		now = time.Now()
+		if len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
+			m.mu.Unlock()
 			m.retirementMu.Unlock()
+			return
 		}
-		return
+		ownerDB = m.db
+		drainCutoffSeq = m.nextSeq
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+	} else {
+		m.mu.Lock()
+		if m.stopped || len(m.ghosts) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		now = time.Now()
+		if !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
+			m.mu.Unlock()
+			return
+		}
+		ownerDB = m.db
+		drainCutoffSeq = m.nextSeq
+		m.mu.Unlock()
 	}
-	ownerDB := m.db
-	drainCutoffSeq := m.nextSeq
-	m.mu.Unlock()
 
 	// Drain in-flight lock-free snapshot acquisitions WITHOUT holding
 	// retirementMu or mu, and BEFORE partitioning. An admission callback

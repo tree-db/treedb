@@ -1585,3 +1585,63 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 		t.Fatalf("expected empty lock table, got entries=%d waiting=%d", entries, waiting)
 	}
 }
+
+func TestPGAdvisoryLock_VolatileInSQLFuncAndGeneratedCol(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// STRICT SQL function must NOT silently evaluate pg_try_advisory_lock twice.
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION strict_id(x boolean) RETURNS boolean AS $$ SELECT x $$ LANGUAGE SQL STRICT`); err != nil {
+		t.Fatalf("CREATE FUNCTION strict_id: %v", err)
+	}
+	var got bool
+	if err := c1.QueryRowContext(ctx, `SELECT strict_id(pg_try_advisory_lock(2001))`).Scan(&got); err == nil {
+		// If ever supported with single evaluation, verify only 1 hold was acquired.
+		if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2001)`) {
+			t.Fatal("c1 failed single unlock after strict_id")
+		}
+		if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2001)`) {
+			t.Fatal("strict_id duplicated pg_try_advisory_lock(2001) hold")
+		}
+		advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	} else if !errors.Is(err, ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for repeated volatile arg in strict_id, got %v", err)
+	}
+	// Verify no leaked hold remains from the rejected call.
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2001)`) {
+		t.Fatal("rejected strict_id call leaked lock 2001")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Non-strict single-reference SQL function acquires exactly 1 hold.
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION adv_id(x boolean) RETURNS boolean AS $$ SELECT x $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION adv_id: %v", err)
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT adv_id(pg_try_advisory_lock(2002))`) {
+		t.Fatal("adv_id(pg_try_advisory_lock(2002)) returned false")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2002)`) {
+		t.Fatal("c1 single unlock 2002 failed")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2002)`) {
+		t.Fatal("adv_id acquired more than 1 hold on 2002")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	// Generated columns must reject volatile advisory lock functions.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_gen_bad (id BIGINT, lk BOOLEAN GENERATED ALWAYS AS (pg_try_advisory_lock(id)) STORED)`); err == nil {
+		t.Fatal("expected generated column using pg_try_advisory_lock to be rejected as volatile")
+	}
+}

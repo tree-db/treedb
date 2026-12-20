@@ -1513,7 +1513,11 @@ func countFuncBodyParamRefs(body Expr, funcName string, byName map[string]int, n
 }
 
 func isVolatileBuiltinName(name string) bool {
-	switch strings.ToUpper(name) {
+	upper := strings.ToUpper(name)
+	if isPGAdvisoryLockFuncName(upper) {
+		return true
+	}
+	switch upper {
 	case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
 		"RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
 		"CLOCK_TIMESTAMP", "TIMEOFDAY", "PG_SLEEP":

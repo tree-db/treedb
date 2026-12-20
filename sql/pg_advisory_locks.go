@@ -765,6 +765,28 @@ func parseAdvisoryLockKey(args []query.Value) (advisoryLockKey, bool, error) {
 	}
 }
 
+// isPGAdvisoryLockFuncName reports whether upper (optionally PG_CATALOG.-qualified)
+// names one of the PostgreSQL advisory lock functions.
+func isPGAdvisoryLockFuncName(upper string) bool {
+	upper = strings.TrimPrefix(upper, "PG_CATALOG.")
+	switch upper {
+	case "PG_ADVISORY_LOCK",
+		"PG_ADVISORY_LOCK_SHARED",
+		"PG_TRY_ADVISORY_LOCK",
+		"PG_TRY_ADVISORY_LOCK_SHARED",
+		"PG_ADVISORY_UNLOCK",
+		"PG_ADVISORY_UNLOCK_SHARED",
+		"PG_ADVISORY_UNLOCK_ALL",
+		"PG_ADVISORY_XACT_LOCK",
+		"PG_ADVISORY_XACT_LOCK_SHARED",
+		"PG_TRY_ADVISORY_XACT_LOCK",
+		"PG_TRY_ADVISORY_XACT_LOCK_SHARED":
+		return true
+	default:
+		return false
+	}
+}
+
 func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Context) (*query.Expr, bool, error) {
 	var (
 		shared bool

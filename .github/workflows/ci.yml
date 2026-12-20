@@ -173,7 +173,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
       - name: Detect Lean or oracle-coupled changes
         id: changes
         env:
@@ -213,10 +213,16 @@ jobs:
               internal/freelist/*|\
               internal/powerlossoracle/*|\
               internal/cmd/power_loss_certify/*|\
+              internal/commitlog/*|\
+              internal/durabilitycut/*|\
               engine/db/command_wal*|\
               engine/db/*capsule*|\
               engine/db/*pin*|\
+              engine/db/durable_root_recovery*.go|\
+              engine/db/format_config.go|\
+              engine/db/db.go|\
               engine/kv/*maintain*|\
+              readonly/readonly.go|\
               go.mod|\
               go.sum|\
               .github/workflows/ci.yml)

@@ -141,6 +141,11 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 		if err := db.Checkpoint(); err != nil {
 			t.Fatalf("Checkpoint(phase1/%d): %v", base, err)
 		}
+		select {
+		case err := <-bgErrCh:
+			t.Fatalf("background error: %v", err)
+		default:
+		}
 		if checkPublished() {
 			published = true
 			break

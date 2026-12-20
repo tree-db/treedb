@@ -38,6 +38,7 @@ type kvConfig struct {
 	memtableShards     int
 	maxQueuedMemtables int
 	dictTrain          treedb.TrainConfig
+	dictCandidateK     []int
 	autoPolicy         treedb.ValueLogAutoPolicy
 	disableAutotune    bool
 	dictAdaptiveRatio  float64
@@ -95,6 +96,9 @@ func (c kvConfig) buildOptions(dir string) treedb.Options {
 	}
 	if c.disableAutotune {
 		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: valuelog.AutotuneOff}
+	}
+	if len(c.dictCandidateK) > 0 {
+		opts.ValueLog.CompressionAutotune.CandidateK = c.dictCandidateK
 	}
 	if c.dictAdaptiveRatio != 0 {
 		opts.ValueLog.DictAdaptiveRatio = c.dictAdaptiveRatio
@@ -1014,13 +1018,15 @@ func TestStorageKVSmoke(t *testing.T) {
 					forcePointers:    true,
 					flushThreshold:   64 << 10,
 					dictTrain: treedb.TrainConfig{
-						TrainBytes:     64 << 10,
-						DictBytes:      8 << 10,
-						MinRecords:     8,
-						MaxRecordBytes: 16 << 10,
-						SampleStride:   1,
-						DedupWindow:    16,
+						TrainBytes:          64 << 10,
+						DictBytes:           8 << 10,
+						MinRecords:          8,
+						MaxRecordBytes:      16 << 10,
+						SampleStride:        1,
+						DedupWindow:         16,
+						ExpectedUsefulBytes: 8 << 20,
 					},
+					dictCandidateK:    []int{1, 2, 4, 8},
 					disableAutotune:   true,
 					autoPolicy:        treedb.ValueLogAutoSize,
 					dictAdaptiveRatio: -1,

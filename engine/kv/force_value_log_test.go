@@ -235,6 +235,11 @@ func TestForceValueLogPointers_DictTrainingPublishesDictionary(t *testing.T) {
 		if err := db.Checkpoint(); err != nil {
 			t.Fatalf("Checkpoint: %v", err)
 		}
+		select {
+		case err := <-bgErrCh:
+			t.Fatalf("background error: %v", err)
+		default:
+		}
 		if published() {
 			return
 		}

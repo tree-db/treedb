@@ -106,15 +106,19 @@ func (s truncScenario) buildOptions(dir string, ring treedb.EncryptionKeyRing) t
 	}
 	if s.codec.compression == treedb.ValueLogCompressionDict {
 		opts.ValueLog.AutoPolicy = treedb.ValueLogAutoSize
-		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: treedb.AutotuneOff}
+		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{
+			Mode:       treedb.AutotuneOff,
+			CandidateK: []int{1, 2, 4, 8},
+		}
 		opts.ValueLog.DictAdaptiveRatio = -1
 		opts.ValueLog.DictTrain = treedb.TrainConfig{
-			TrainBytes:     64 << 10,
-			DictBytes:      4 << 10,
-			MinRecords:     8,
-			MaxRecordBytes: 4 << 10,
-			SampleStride:   1,
-			DedupWindow:    16,
+			TrainBytes:          64 << 10,
+			DictBytes:           4 << 10,
+			MinRecords:          8,
+			MaxRecordBytes:      4 << 10,
+			SampleStride:        1,
+			DedupWindow:         16,
+			ExpectedUsefulBytes: 8 << 20,
 		}
 	}
 	opts.IndexOuterLeavesInValueLog = true
@@ -1045,8 +1049,12 @@ func buildTruncFixture(t testing.TB, sc truncScenario, stress bool) truncFixture
 		}
 		const maxDictBatches = 16
 		const rowsPerBatch = 256
+		type kvPair struct {
+			k, v []byte
+		}
 		for b := 0; b < maxDictBatches; b++ {
 			dictBatch := db.NewBatch()
+			pairs := make([]kvPair, 0, rowsPerBatch)
 			for j := 0; j < rowsPerBatch; j++ {
 				i := b*rowsPerBatch + j
 				k := []byte(fmt.Sprintf("trunc/dict/%04d", i))
@@ -1061,13 +1069,21 @@ func buildTruncFixture(t testing.TB, sc truncScenario, stress bool) truncFixture
 					_ = dictBatch.Close()
 					t.Fatalf("%s: p1 dict batch.Set(%q): %v", sc.name, k, err)
 				}
-				recordSetAll(k, val)
+				pairs = append(pairs, kvPair{k: k, v: val})
 			}
 			if err := dictBatch.WriteSync(); err != nil {
 				_ = dictBatch.Close()
 				t.Fatalf("%s: p1 dict batch.WriteSync: %v", sc.name, err)
 			}
 			_ = dictBatch.Close()
+			applyBatch := func(m *storagefuzz.Model) {
+				for _, kv := range pairs {
+					m.Set(kv.k, kv.v)
+				}
+			}
+			walOracle.RecordWrite("DictSeedBatch", false, applyBatch)
+			closedOracle.RecordWrite("DictSeedBatch", false, applyBatch)
+			metaSlotOracle.RecordWrite("DictSeedBatch", false, applyBatch)
 			if dictPublished() {
 				break
 			}

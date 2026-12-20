@@ -51,6 +51,7 @@ const (
 	OIDInt2Array        uint32 = 1005
 	OIDInt4Array        uint32 = 1007
 	OIDTextArray        uint32 = 1009
+	OIDVoid             uint32 = 2278
 	OIDBPCharArray      uint32 = 1014
 	OIDVarcharArray     uint32 = 1015
 	OIDInt8Array        uint32 = 1016
@@ -265,7 +266,7 @@ func oidTypeSize(oid uint32) int16 {
 		return 1
 	case OIDInt2:
 		return 2
-	case OIDInt4, OIDFloat4:
+	case OIDInt4, OIDFloat4, OIDVoid:
 		return 4
 	case OIDInt8, OIDFloat8:
 		return 8
@@ -681,6 +682,10 @@ func (wc *wireConn) writeDataRow(vals []any, cols []colDesc) error {
 			oid = cols[i].OID
 			format = cols[i].Format
 		}
+		if oid == OIDVoid {
+			b = binary.BigEndian.AppendUint32(b, 0)
+			continue
+		}
 		lenPos := len(b)
 		b = append(b, 0, 0, 0, 0)
 		startPos := len(b)
@@ -725,6 +730,10 @@ func appendQueryValueDataRowFramed(b []byte, vals []query.Value, cols []colDesc)
 		if i < len(cols) {
 			oid = cols[i].OID
 			format = cols[i].Format
+		}
+		if oid == OIDVoid {
+			b = binary.BigEndian.AppendUint32(b, 0)
+			continue
 		}
 		// The binary integer path otherwise boxes each value into any.
 		// Write the known length and network byte order directly, using
@@ -1403,6 +1412,9 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
 		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type integer", s)}
+			}
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return v, nil
@@ -1413,6 +1425,9 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type bigint", s)}
+			}
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
 		}
 		return v, nil

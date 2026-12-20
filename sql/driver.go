@@ -96,6 +96,9 @@ type Connector struct {
 	qrGenMisses        atomic.Int64
 
 	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
+
+	advisoryMu    sync.Mutex
+	advisoryLocks *advisoryLockTable
 }
 
 const maxVectorOrdinalFilterCacheEntries = 64
@@ -403,6 +406,7 @@ func (c *Connector) Driver() driver.Driver {
 // Borrowed CollectionManagers created via NewConnector/OpenDB are never closed.
 func (c *Connector) Close() error {
 	c.closeCollectionCache()
+	c.clearAdvisoryLockTableCache()
 	if !c.owned {
 		return nil
 	}
@@ -792,6 +796,7 @@ type sqlSavepoint struct {
 	searchPath              []string
 	searchPathSet           bool
 	hasLocalSearchPath      bool
+	xactAdvLocks            map[advisoryHoldKey]int
 }
 
 type sqlConn struct {
@@ -814,6 +819,15 @@ type sqlConn struct {
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
+	advisoryMu                sync.Mutex
+	advClosed                 bool
+	advTable                  *advisoryLockTable
+	advTableShared            bool
+	advAutoXactDepth          int
+	txAbortedByDeadlock       bool
+	sessAdvLocks              map[advisoryHoldKey]int
+	xactAdvLocks              map[advisoryHoldKey]int
+	beforeCommitTestHook      func()
 	seqSess                   *seqSession
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
@@ -969,7 +983,11 @@ func (c *sqlConn) Close() error {
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
 	c.prepared = nil
+	c.advAutoXactDepth = 0
+	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTx()
+	c.txManagedByDriver = false
+	c.releaseAllAdvisoryLocks(true)
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
 	}
@@ -992,7 +1010,11 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.aggMetaMode = aggMetaAuto
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
+	c.advAutoXactDepth = 0
+	c.txAbortedByDeadlock = false
 	abortErr := c.abortActiveTxWithContext(ctx)
+	c.txManagedByDriver = false
+	c.releaseAllAdvisoryLocks(false)
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
 	}
@@ -1044,6 +1066,9 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
 	if showKind, ok := matchSQLSessionShow(queryStr); ok {
 		return c.querySessionShow(ctx, showKind, args)
 	}
@@ -1061,6 +1086,20 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	parts, err := splitSQLStatements(queryStr)
 	if err != nil {
 		return nil, err
+	}
+	if c.txAbortedByDeadlock {
+		if len(parts) <= 1 {
+			if kind, ok := matchSQLTxnControl(queryStr); ok {
+				return c.execSQLTxnControl(ctx, kind, args)
+			}
+			if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
+				if err != nil {
+					return nil, err
+				}
+				return c.execSQLSavepointControl(ctx, kind, spName, args)
+			}
+		}
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
 	if len(parts) > 1 {
 		if c.activeTx != nil || c.inReadOnlyTx {
@@ -1203,6 +1242,18 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
+	if c.activeTx == nil && c.advAutoXactDepth == 0 {
+		c.advAutoXactDepth++
+		defer func() {
+			c.advAutoXactDepth--
+			if c.activeTx == nil {
+				c.releaseAllXactAdvisoryLocks()
+			}
+		}()
 	}
 	if isPreparedCommandStmt(stmt) {
 		return c.queryPreparedCommand(ctx, stmt, args)
@@ -1494,6 +1545,18 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
+	if c.activeTx == nil && c.advAutoXactDepth == 0 {
+		c.advAutoXactDepth++
+		defer func() {
+			c.advAutoXactDepth--
+			if c.activeTx == nil {
+				c.releaseAllXactAdvisoryLocks()
+			}
+		}()
+	}
 	if isPreparedCommandStmt(stmt) {
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}

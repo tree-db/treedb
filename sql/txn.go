@@ -214,6 +214,11 @@ func (t *sqlTx) Commit() error {
 	tx := t.tx
 	t.tx = nil
 	if t.conn != nil {
+		if t.conn.txAbortedByDeadlock {
+			t.conn.txAbortedByDeadlock = false
+			t.conn.txManagedByDriver = false
+			return schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		return t.conn.commitActiveTx(context.Background(), tx)
 	}
 	if err := tx.Commit(context.Background()); err != nil {
@@ -231,6 +236,10 @@ func (t *sqlTx) Rollback() error {
 	tx := t.tx
 	t.tx = nil
 	if t.conn != nil {
+		t.conn.txAbortedByDeadlock = false
+		if t.conn.activeTx == tx && !(t.conn.txManagedByDriver && t.conn.advAutoXactDepth > 0) {
+			defer t.conn.releaseAllXactAdvisoryLocks()
+		}
 		var mgr *collections.CollectionManager
 		if t.conn.connector != nil {
 			mgr = t.conn.connector.mgr
@@ -238,6 +247,7 @@ func (t *sqlTx) Rollback() error {
 		stagedRefs := t.conn.detachTxStagedCreateRefs(tx)
 		unlock := t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
+		t.conn.txManagedByDriver = false
 		releaseTxDDLUnlock(unlock)
 		releaseStagedCreateRefs(mgr, stagedRefs)
 		if mgr != nil {
@@ -331,6 +341,9 @@ func (c *sqlConn) abortActiveTx() error {
 }
 
 func (c *sqlConn) abortActiveTxWithContext(ctx context.Context) error {
+	if !(c.inAutocommitConstraintTx && c.advAutoXactDepth > 0) {
+		defer c.releaseAllXactAdvisoryLocks()
+	}
 	tx := c.activeTx
 	stagedRefs := c.detachTxStagedCreateRefs(tx)
 	unlock := c.detachTxDDLUnlock()
@@ -506,6 +519,9 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 	if len(args) != 0 {
 		return nil, fmt.Errorf("%w: savepoint control statement takes no arguments, got %d", ErrSyntax, len(args))
 	}
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
 	if c.activeTx == nil {
 		switch kind {
 		case sqlTxnControlSavepoint:
@@ -537,6 +553,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			searchPath:              append([]string(nil), c.searchPath...),
 			searchPathSet:           c.searchPathSet,
 			hasLocalSearchPath:      c.txHasLocalSearchPath,
+			xactAdvLocks:            c.snapshotXactAdvisoryLocks(),
 		})
 		return driver.RowsAffected(0), nil
 
@@ -586,6 +603,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.searchPath = append([]string(nil), c.savepoints[i].searchPath...)
 				c.searchPathSet = c.savepoints[i].searchPathSet
 				c.txHasLocalSearchPath = c.savepoints[i].hasLocalSearchPath
+				c.rollbackXactAdvisoryLocksTo(c.savepoints[i].xactAdvLocks)
 				break
 			}
 		}
@@ -1032,6 +1050,9 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 }
 
 func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1079,6 +1100,9 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 
 	switch kind {
 	case sqlTxnControlBegin:
+		if c.txAbortedByDeadlock {
+			return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1097,6 +1121,10 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		return driver.RowsAffected(0), nil
 
 	case sqlTxnControlCommit:
+		if c.txAbortedByDeadlock {
+			c.txAbortedByDeadlock = false
+			return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		if c.activeTx == nil {
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
@@ -1106,12 +1134,17 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		return driver.RowsAffected(0), nil
 
 	case sqlTxnControlRollback:
+		if c.txAbortedByDeadlock {
+			c.txAbortedByDeadlock = false
+			return driver.RowsAffected(0), nil
+		}
 		if c.activeTx == nil {
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
 		stagedRefs := c.detachTxStagedCreateRefs(tx)
 		unlock := c.detachTxDDLUnlock()
+		defer c.releaseAllXactAdvisoryLocks()
 		c.clearActiveTx(tx)
 		releaseTxDDLUnlock(unlock)
 		if c.connector != nil {
@@ -1465,6 +1498,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	if len(effectiveStmt.Rows) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, effectiveStmt.Table, dbName)
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, effectiveStmt.Returning, params, budget)
 	}
 
@@ -1481,6 +1515,7 @@ func (c *sqlConn) execInsertReturningInTx(
 			return nil, err
 		}
 		src.sessionLookup = SessionParamLookupFromContext(ctx)
+		src.catalogCtx = ctx
 		rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1551,6 +1586,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
 	if err != nil {
 		return nil, err

@@ -1487,13 +1487,12 @@ func (c *sqlConn) execAutocommitInConstraintTx(ctx context.Context, fn func() (d
 	}
 	c.activeTx = tx
 	c.inAutocommitConstraintTx = true
+	defer func() { c.inAutocommitConstraintTx = false }()
 	res, err := fn()
 	if err != nil {
-		c.inAutocommitConstraintTx = false
 		_ = c.abortActiveTx()
 		return nil, err
 	}
-	c.inAutocommitConstraintTx = false
 	if commitErr := c.commitActiveTx(ctx, tx); commitErr != nil {
 		return nil, commitErr
 	}
@@ -1507,13 +1506,12 @@ func (c *sqlConn) execAutocommitQueryInConstraintTx(ctx context.Context, fn func
 	}
 	c.activeTx = tx
 	c.inAutocommitConstraintTx = true
+	defer func() { c.inAutocommitConstraintTx = false }()
 	rows, err := fn()
 	if err != nil {
-		c.inAutocommitConstraintTx = false
 		_ = c.abortActiveTx()
 		return nil, err
 	}
-	c.inAutocommitConstraintTx = false
 	if commitErr := c.commitActiveTx(ctx, tx); commitErr != nil {
 		if rows != nil {
 			_ = rows.Close()

@@ -641,6 +641,10 @@ func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
 }
 
 func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	return ec.evalSelectWithMode(stmt, outer, false)
+}
+
+func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScope, zeroRow bool) (*memTable, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -654,6 +658,29 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		return ec.evalValuesSource(stmt, outer)
 	}
 
+	// Parse and validate OFFSET / LIMIT before materializing CTEs, derived
+	// FROM/JOIN sources, WHERE, aggregates, windows, or projections so
+	// LIMIT 0 short-circuits all row/expression side effects (e.g. advisory locks).
+	offset := 0
+	if stmt.Offset != nil {
+		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
+		}
+		offset = int(v.I64)
+	}
+	hasLimit := false
+	limit := 0
+	if stmt.Limit != nil {
+		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
+		}
+		hasLimit = true
+		limit = int(v.I64)
+	}
+	zeroRowMode := zeroRow || (hasLimit && limit == 0)
+
 	// 1. Materialize CTEs sequentially in definition order.
 	var prevCTEs map[string]*memTable
 	if len(stmt.With) > 0 {
@@ -664,7 +691,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		defer func() { ec.ctes = prevCTEs }()
 
 		for _, cte := range stmt.With {
-			mat, err := ec.evalSelect(cte.Query, outer)
+			mat, err := ec.evalSelectWithMode(cte.Query, outer, zeroRowMode)
 			if err != nil {
 				return nil, err
 			}
@@ -688,7 +715,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// Skip the native fast path for SELECT * over a RowSchema collection so
 	// derived/subquery tables materialize every declared schema column rather
 	// than collapsing to (_id, _doc).
-	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil && (stmt.Join == nil || stmt.Join.Subquery == nil) {
+	if !zeroRowMode && ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil && (stmt.Join == nil || stmt.Join.Subquery == nil) {
 		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
 			hasStar := false
 			for _, item := range stmt.Select {
@@ -743,16 +770,21 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	if stmt.From.Name == "" && stmt.From.Subquery == nil && stmt.From.TableFunc == nil {
-		// Literal SELECT without FROM: 1 empty row.
+		// Literal SELECT without FROM: 1 empty row (or 0 rows in zero-row mode).
 		src = newMemTable(nil)
-		src.rows = [][]query.Value{{}}
+		if !zeroRowMode {
+			src.rows = [][]query.Value{{}}
+		}
 	} else if stmt.From.TableFunc != nil {
 		src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
 		if err != nil {
 			return nil, err
 		}
+		if zeroRowMode {
+			src.rows = nil
+		}
 	} else if stmt.From.Subquery != nil {
-		subTbl, err := ec.evalSelect(stmt.From.Subquery, outer)
+		subTbl, err := ec.evalSelectWithMode(stmt.From.Subquery, outer, zeroRowMode)
 		if err != nil {
 			return nil, err
 		}
@@ -764,6 +796,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			}
 		}
 		src = subTbl.cloneWithAlias(stmt.From.Alias, "")
+		if zeroRowMode {
+			src.rows = nil
+		}
 	} else {
 		var pruneWhere Expr
 		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
@@ -772,6 +807,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		src, err = ec.loadTableSourceWithWhere(stmt.From.Name, stmt.From.Alias, pruneWhere)
 		if err != nil {
 			return nil, err
+		}
+		if zeroRowMode {
+			src.rows = nil
 		}
 	}
 
@@ -826,8 +864,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			if jErr != nil {
 				return jErr
 			}
+			if zeroRowMode {
+				rightTbl.rows = nil
+			}
 		} else if j.Subquery != nil {
-			subTbl, sErr := ec.evalSelect(j.Subquery, outer)
+			subTbl, sErr := ec.evalSelectWithMode(j.Subquery, outer, zeroRowMode)
 			if sErr != nil {
 				return sErr
 			}
@@ -839,10 +880,16 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				}
 			}
 			rightTbl = subTbl.cloneWithAlias(rightAlias, "")
+			if zeroRowMode {
+				rightTbl.rows = nil
+			}
 		} else {
 			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
 			if jErr != nil {
 				return jErr
+			}
+			if zeroRowMode {
+				rightTbl.rows = nil
 			}
 		}
 		rightStart := len(src.columns)
@@ -916,25 +963,35 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 
 	// 4. Resolve subqueries in WHERE and filter rows.
 	if stmt.Where != nil {
-		resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
-		if err != nil {
-			return nil, err
-		}
-		ce, err := compileMemExpr(resolvedWhere, src, ec.params)
-		if err != nil {
-			return nil, err
-		}
-		filtered := make([][]query.Value, 0, len(src.rows))
-		for _, row := range src.rows {
-			ok, err := ce.evalBool(row)
+		if zeroRowMode {
+			if exprHasSubquery(stmt.Where) {
+				if err := ec.validateSubqueriesZeroRow(stmt.Where, curScope); err != nil {
+					return nil, err
+				}
+			} else if _, err := compileMemExpr(stmt.Where, src, ec.params); err != nil {
+				return nil, err
+			}
+		} else {
+			resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
 			if err != nil {
 				return nil, err
 			}
-			if ok {
-				filtered = append(filtered, row)
+			ce, err := compileMemExpr(resolvedWhere, src, ec.params)
+			if err != nil {
+				return nil, err
 			}
+			filtered := make([][]query.Value, 0, len(src.rows))
+			for _, row := range src.rows {
+				ok, err := ce.evalBool(row)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					filtered = append(filtered, row)
+				}
+			}
+			src.rows = filtered
 		}
-		src.rows = filtered
 	}
 
 	// 5. Resolve subqueries in SELECT, GROUP BY, HAVING, ORDER BY.
@@ -950,11 +1007,17 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	for i, item := range selectList {
 		selItems[i] = item
 		if !item.Star && item.Expr != nil {
-			re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
-			if err != nil {
-				return nil, err
+			if zeroRowMode {
+				if err := ec.validateSubqueriesZeroRow(item.Expr, curScope); err != nil {
+					return nil, err
+				}
+			} else {
+				re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
+				if err != nil {
+					return nil, err
+				}
+				selItems[i].Expr = re
 			}
-			selItems[i].Expr = re
 		}
 	}
 	groupBy := make([]Expr, len(stmt.GroupBy))
@@ -963,17 +1026,31 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			groupByPositional[i] = true
 		}
-		re, err := ec.resolveSubqueriesInExpr(ge, curScope, src)
-		if err != nil {
-			return nil, err
+		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(ge, curScope); err != nil {
+				return nil, err
+			}
+			groupBy[i] = ge
+		} else {
+			re, err := ec.resolveSubqueriesInExpr(ge, curScope, src)
+			if err != nil {
+				return nil, err
+			}
+			groupBy[i] = re
 		}
-		groupBy[i] = re
 	}
 	var having Expr
 	if stmt.Having != nil {
-		having, err = ec.resolveSubqueriesInExpr(stmt.Having, curScope, src)
-		if err != nil {
-			return nil, err
+		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(stmt.Having, curScope); err != nil {
+				return nil, err
+			}
+			having = stmt.Having
+		} else {
+			having, err = ec.resolveSubqueriesInExpr(stmt.Having, curScope, src)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	orderBy := make([]OrderByItem, len(stmt.OrderBy))
@@ -983,11 +1060,17 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			orderByPositional[i] = true
 		}
-		re, err := ec.resolveSubqueriesInExpr(ob.Expr, curScope, src)
-		if err != nil {
-			return nil, err
+		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(ob.Expr, curScope); err != nil {
+				return nil, err
+			}
+		} else {
+			re, err := ec.resolveSubqueriesInExpr(ob.Expr, curScope, src)
+			if err != nil {
+				return nil, err
+			}
+			orderBy[i].Expr = re
 		}
-		orderBy[i].Expr = re
 	}
 
 	// 6. GROUP BY & Aggregates & HAVING.
@@ -1084,6 +1167,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if err != nil {
 			return nil, err
 		}
+		if zeroRowMode {
+			src.rows = nil
+		}
 	}
 
 	// 7. Window functions stage (evaluated after GROUP BY / HAVING, before SELECT projection).
@@ -1119,6 +1205,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// while also keeping access to pre-projection columns if ORDER BY references a non-projected column!
 	var outCols []string
 	var projExprs []*compiledMemExpr
+	var outItemExprs []Expr
 	var outAsPGArrayCols []bool
 	var outAsJSONBCols, outPopulateCols []bool
 	var outScalarTypes []string
@@ -1135,6 +1222,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				outCols = append(outCols, colName)
 				cIdx := colIdx
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
+				outItemExprs = append(outItemExprs, nil)
 				if src.isPGArray(cIdx) {
 					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
 				}
@@ -1154,6 +1242,16 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if colName == "" {
 			colName = src.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
 		}
+		if zeroRowMode && exprHasSubquery(item.Expr) {
+			outIdx := len(outCols)
+			outCols = append(outCols, colName)
+			projExprs = append(projExprs, nil)
+			outItemExprs = append(outItemExprs, item.Expr)
+			if item.Alias != "" {
+				aliasToOutIdx[item.Alias] = outIdx
+			}
+			continue
+		}
 		ce, err := compileMemExpr(item.Expr, src, ec.params)
 		if err != nil {
 			return nil, err
@@ -1161,6 +1259,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		outItemExprs = append(outItemExprs, item.Expr)
 		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
@@ -1184,29 +1283,30 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	projRows := make([][]query.Value, len(src.rows))
-	for rIdx, row := range src.rows {
-		outRow := make([]query.Value, len(projExprs))
-		for cIdx, ce := range projExprs {
-			v, err := ce.eval(row)
-			if err != nil {
-				return nil, err
+	if zeroRowMode {
+		for _, ob := range stmt.OrderBy {
+			if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(outCols)) {
+					return nil, fmt.Errorf("%w: ORDER BY position %d out of range (1..%d)", ErrSyntax, lit.Val.I64, len(outCols))
+				}
 			}
-			outRow[cIdx] = v
 		}
-		if err := ec.budget.addValues(outRow); err != nil {
-			return nil, err
-		}
-		projRows[rIdx] = outRow
+		res := newMemTable(outCols)
+		res.databaseName = src.databaseName
+		res.asPGArrayCols = outAsPGArrayCols
+		res.asJSONBCols = outAsJSONBCols
+		res.populateCols = outPopulateCols
+		res.scalarTypes = outScalarTypes
+		return res, nil
 	}
 
-	// Evaluate ORDER BY keys and sort projRows.
-	if len(orderBy) > 0 && len(projRows) > 1 {
-		type orderKeyEval struct {
-			fromProj bool
-			projIdx  int
-			srcExpr  *compiledMemExpr
-		}
+	// Helper type for ORDER BY key evaluation.
+	type orderKeyEval struct {
+		fromProj bool
+		projIdx  int
+		srcExpr  *compiledMemExpr
+	}
+	buildOrderKeyEvals := func() ([]orderKeyEval, error) {
 		evals := make([]orderKeyEval, len(orderBy))
 		for i, ob := range orderBy {
 			if i < len(orderByPositional) && orderByPositional[i] {
@@ -1229,6 +1329,166 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				return nil, err
 			}
 			evals[i] = orderKeyEval{srcExpr: ce}
+		}
+		return evals, nil
+	}
+
+	// For ungrouped, non-DISTINCT, non-window queries with a positive LIMIT,
+	// apply LIMIT (and ORDER BY when no sort key references an advisory-lock
+	// expression or alias) before projecting so volatile advisory lock
+	// projections are never evaluated for rows excluded by ORDER BY / LIMIT.
+	preSlicedLimit := false
+	preSortedOrder := false
+	var preSortedOrderKeys [][]query.Value
+	var projKeyIdx []int
+	if hasLimit && !stmt.Distinct && !hasAgg && len(groupBy) == 0 && having == nil && len(winPlan.exprs) == 0 {
+		if len(orderBy) == 0 {
+			preSlicedLimit = true
+			if offset >= len(src.rows) {
+				src.rows = nil
+			} else {
+				rem := len(src.rows) - offset
+				if limit > rem {
+					limit = rem
+				}
+				src.rows = src.rows[offset : offset+limit]
+			}
+		} else if len(src.rows) > 1 {
+			evals, err := buildOrderKeyEvals()
+			if err != nil {
+				return nil, err
+			}
+			canDeferProj := true
+			for i, ev := range evals {
+				if ev.fromProj {
+					if outItemExprs[ev.projIdx] != nil && exprHasAdvisoryLockFunc(outItemExprs[ev.projIdx]) {
+						canDeferProj = false
+						break
+					}
+				} else if exprHasAdvisoryLockFunc(orderBy[i].Expr) {
+					canDeferProj = false
+					break
+				}
+			}
+			if canDeferProj {
+				projKeyIdx = make([]int, len(projExprs))
+				for i := range projKeyIdx {
+					projKeyIdx[i] = -1
+				}
+				for k, ev := range evals {
+					if ev.fromProj && projKeyIdx[ev.projIdx] == -1 {
+						projKeyIdx[ev.projIdx] = k
+					}
+				}
+				valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+				perRowKeyBase := int64(24) + int64(len(evals))*valSlotBytes
+				if err := ec.budget.addBytes(int64(len(src.rows)) * (24 + perRowKeyBase)); err != nil {
+					return nil, err
+				}
+				orderKeys := make([][]query.Value, len(src.rows))
+				for rIdx, row := range src.rows {
+					keys := make([]query.Value, len(evals))
+					var extraBytes int64
+					for k, ev := range evals {
+						var v query.Value
+						var eErr error
+						if ev.fromProj {
+							if firstK := projKeyIdx[ev.projIdx]; firstK >= 0 && firstK < k {
+								v = keys[firstK]
+							} else {
+								v, eErr = projExprs[ev.projIdx].eval(row)
+							}
+						} else {
+							v, eErr = ev.srcExpr.eval(row)
+						}
+						if eErr != nil {
+							return nil, eErr
+						}
+						keys[k] = v
+						if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
+							extraBytes += b
+						}
+					}
+					if extraBytes > 0 {
+						if err := ec.budget.addBytes(extraBytes); err != nil {
+							return nil, err
+						}
+					}
+					orderKeys[rIdx] = keys
+				}
+				perm := make([]int, len(src.rows))
+				for i := range perm {
+					perm[i] = i
+				}
+				sort.SliceStable(perm, func(i, j int) bool {
+					ki := orderKeys[perm[i]]
+					kj := orderKeys[perm[j]]
+					for k, ob := range orderBy {
+						nullsLast := ob.NullsLast
+						if !ob.HasNullsOrder {
+							nullsLast = !ob.Desc
+						}
+						cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast)
+						if cmp != 0 {
+							return cmp < 0
+						}
+					}
+					return false
+				})
+				if offset >= len(perm) {
+					perm = nil
+				} else {
+					rem := len(perm) - offset
+					if limit > rem {
+						limit = rem
+					}
+					perm = perm[offset : offset+limit]
+				}
+				orderedSrc := make([][]query.Value, len(perm))
+				preSortedOrderKeys = make([][]query.Value, len(perm))
+				for i, p := range perm {
+					orderedSrc[i] = src.rows[p]
+					preSortedOrderKeys[i] = orderKeys[p]
+				}
+				src.rows = orderedSrc
+				preSlicedLimit = true
+				preSortedOrder = true
+			}
+		}
+	}
+
+	var projRows [][]query.Value
+	if !(hasLimit && limit == 0) {
+		projRows = make([][]query.Value, len(src.rows))
+		for rIdx, row := range src.rows {
+			outRow := make([]query.Value, len(projExprs))
+			for cIdx, ce := range projExprs {
+				if preSortedOrder && cIdx < len(projKeyIdx) && projKeyIdx[cIdx] >= 0 {
+					outRow[cIdx] = preSortedOrderKeys[rIdx][projKeyIdx[cIdx]]
+					continue
+				}
+				v, err := ce.eval(row)
+				if err != nil {
+					return nil, err
+				}
+				outRow[cIdx] = v
+			}
+			if err := ec.budget.addValues(outRow); err != nil {
+				return nil, err
+			}
+			projRows[rIdx] = outRow
+		}
+	}
+	if preSlicedLimit {
+		offset = 0
+		hasLimit = false
+	}
+
+	// Evaluate ORDER BY keys and sort projRows.
+	if !preSortedOrder && len(orderBy) > 0 && len(projRows) > 1 {
+		evals, err := buildOrderKeyEvals()
+		if err != nil {
+			return nil, err
 		}
 
 		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
@@ -1313,14 +1573,6 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	// 10. OFFSET / LIMIT.
-	offset := 0
-	if stmt.Offset != nil {
-		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
-		}
-		offset = int(v.I64)
-	}
 	if offset > 0 {
 		if offset >= len(projRows) {
 			projRows = nil
@@ -1328,15 +1580,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			projRows = projRows[offset:]
 		}
 	}
-	if stmt.Limit != nil {
-		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
-		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
-			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
-		}
-		lim := int(v.I64)
-		if lim < len(projRows) {
-			projRows = projRows[:lim]
-		}
+	if hasLimit && limit < len(projRows) {
+		projRows = projRows[:limit]
 	}
 
 	if err := ec.budget.checkResultRows(projRows); err != nil {
@@ -3488,6 +3733,36 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 		cols[sub.Unnest.Alias] = true
 	}
 	return innerAliases, cols, nil
+}
+
+func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {
+	if e == nil {
+		return nil
+	}
+	var firstErr error
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if firstErr != nil {
+			return cur, false, false, nil
+		}
+		switch s := cur.(type) {
+		case *SubqueryExpr:
+			if s.Query != nil {
+				if _, err := ec.evalSelectWithMode(s.Query, outer, true); err != nil {
+					firstErr = err
+				}
+			}
+			return cur, false, false, nil
+		case *ExistsExpr:
+			if s.Query != nil {
+				if _, err := ec.evalSelectWithMode(s.Query, outer, true); err != nil {
+					firstErr = err
+				}
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return firstErr
 }
 
 func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, outerTbl *memTable) (Expr, error) {

@@ -1414,6 +1414,9 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if c.activeTx == tx && !(c.inAutocommitConstraintTx && c.advAutoXactDepth > 0) {
+		defer c.releaseAllXactAdvisoryLocks()
+	}
 	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
 		stagedRefs := c.detachTxStagedCreateRefs(tx)
 		unlockRead := c.detachTxDDLUnlock()
@@ -1433,6 +1436,9 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
+	if c.beforeCommitTestHook != nil {
+		c.beforeCommitTestHook()
+	}
 
 	if !tx.HasStagedDDL() && len(ddlOps) == 0 {
 		if c.connector != nil {

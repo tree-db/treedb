@@ -285,7 +285,11 @@ func exprNeedsSession(includeCatalog bool, e Expr) bool {
 	case nil:
 		return false
 	case *FuncExpr:
-		switch strings.ToUpper(n.Name) {
+		upper := strings.ToUpper(n.Name)
+		if includeCatalog && isPGAdvisoryLockFuncName(upper) {
+			return true
+		}
+		switch upper {
 		case "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
 			return true
 		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF":

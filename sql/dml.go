@@ -98,6 +98,7 @@ func execInsertWithQueryOpts(
 			return 0, err
 		}
 		defer unlock()
+		ctx = withTableLockHeld(ctx)
 		if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 			return 0, pErr
 		} else if isPart {
@@ -272,6 +273,7 @@ func execUpdateCore(
 		return 0, stats, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return 0, stats, pErr
 	} else if isPart {
@@ -439,6 +441,7 @@ func execDeleteCore(
 		return 0, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return 0, pErr
 	} else if isPart {
@@ -3838,6 +3841,7 @@ func evalMultiDMLJoin(
 		rootAliases:   outRoots,
 		databaseName:  DatabaseNameFromContext(ctx),
 		sessionLookup: SessionParamLookupFromContext(ctx),
+		catalogCtx:    ctx,
 	}
 
 	curScope := &outerScope{

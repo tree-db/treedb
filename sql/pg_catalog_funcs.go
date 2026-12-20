@@ -100,6 +100,9 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		return query.CallCustom(upper, fn, args...), true, nil
 
 	default:
+		if qe, ok, err := lowerPGAdvisoryLockFunc(upper, args, ctx); ok {
+			return qe, true, err
+		}
 		return lowerPGSeqFunc(upper, args, sessionLookup)
 	}
 }

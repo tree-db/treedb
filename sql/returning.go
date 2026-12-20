@@ -238,6 +238,7 @@ func attachFromColsForReturning(
 		rootAliases:   outRoots,
 		databaseName:  targetTbl.databaseName,
 		sessionLookup: targetTbl.sessionLookup,
+		catalogCtx:    targetTbl.catalogCtx,
 		rows:          outRows,
 	}
 }
@@ -401,6 +402,7 @@ func loadReturningMemTableByIDs(
 	if len(ids) == 0 {
 		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		return tbl, nil
 	}
 
@@ -447,6 +449,7 @@ func loadReturningMemTableByIDs(
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		registerReturningTableAliases(tbl, tableName)
 
 		opts := qOpts
@@ -644,6 +647,7 @@ func loadReturningMemTableByIDs(
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+	tbl.catalogCtx = ctx
 	tbl.hidden = make([]bool, len(cols))
 	for i, c := range cols {
 		if c != "_id" && c != "_doc" {
@@ -684,6 +688,11 @@ func projectReturningMemTable(
 	params []ParamValue,
 	budget *memBudget,
 ) (driver.Rows, error) {
+	for _, it := range items {
+		if exprHasBlockingAdvisoryLock(it.Expr) {
+			return nil, schemaErr("0A000", "blocking advisory locks are not supported in RETURNING")
+		}
+	}
 	if err := validateReturningItems(items); err != nil {
 		return nil, err
 	}
@@ -779,6 +788,7 @@ func buildReturningMemTableFromStoredDocs(
 	if len(ids) == 0 {
 		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		return tbl, nil
 	}
 	tbl, err := buildReturningMemTableFromDocs(ctx, col, meta, tableName, ids, storedDocs, docFmt, dbName, budget)
@@ -786,6 +796,7 @@ func buildReturningMemTableFromStoredDocs(
 		return nil, err
 	}
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+	tbl.catalogCtx = ctx
 	return tbl, nil
 }
 
@@ -1225,30 +1236,41 @@ func returningQueryValueToJSONAny(v query.Value) any {
 	}
 }
 
+func returningHasAdvisoryLockFunc(items []SelectItem) bool {
+	for _, it := range items {
+		if exprHasAdvisoryLockFunc(it.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
 func preflightUpdateReturningBudget(
 	ctx context.Context,
 	col *collections.Collection,
 	mgr *collections.CollectionManager,
 	tableName string,
+	alias string,
 	ids [][]byte,
 	ops []compiledUpdateOp,
 	items []SelectItem,
 	params []ParamValue,
 	qOpts query.QueryOptions,
-) error {
+) (driver.Rows, error) {
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	preflightBudget := newMemBudget(qOpts)
 	for _, id := range ids {
 		if err := preflightBudget.addBytes(int64(len(id)) + 24); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	pre, err := loadReturningMemTableByIDs(ctx, col, mgr, tableName, ids, qOpts, preflightBudget)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	registerReturningTableAlias(pre, alias)
 	// Stage slots for any newly introduced document fields (top-level or nested
 	// root) before applying update ops and compiling the preflight projection.
 	addedCols := 0
@@ -1304,7 +1326,7 @@ func preflightUpdateReturningBudget(
 		}
 		if genSchema != nil {
 			if err := recomputeGeneratedColsOnMemRow(ctx, mgr, tableName, genSchema, pre, row); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
@@ -1356,8 +1378,14 @@ func preflightUpdateReturningBudget(
 			}
 		}
 	}
-	_, err = projectReturningMemTable(pre, items, params, preflightBudget)
-	return err
+	rows, err := projectReturningMemTable(pre, items, params, preflightBudget)
+	if err != nil {
+		return nil, err
+	}
+	if returningHasAdvisoryLockFunc(items) {
+		return rows, nil
+	}
+	return nil, nil
 }
 
 func execInsertReturning(
@@ -1398,6 +1426,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, pErr
 	} else if isPart {
@@ -1449,6 +1478,7 @@ func execInsertReturning(
 	if len(effectiveStmt.Rows) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 
@@ -1465,6 +1495,7 @@ func execInsertReturning(
 			return nil, err
 		}
 		src.sessionLookup = SessionParamLookupFromContext(ctx)
+		src.catalogCtx = ctx
 		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1510,6 +1541,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
@@ -1726,6 +1758,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, stats, pErr
 	} else if isPart {
@@ -1822,13 +1855,17 @@ func execUpdateReturning(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
-		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
+		preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, [][]byte{pointID}, ops, stmt.Returning, params, qOpts)
+		if err != nil {
 			return nil, stats, err
 		}
 		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, pointID, ops)
 		stats.add(st)
 		if err != nil {
 			return nil, stats, err
+		}
+		if preRows != nil {
+			return preRows, stats, nil
 		}
 		var retIDs [][]byte
 		if affected > 0 {
@@ -1847,7 +1884,8 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
-	if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, ids, ops, stmt.Returning, params, qOpts); err != nil {
+	preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, ids, ops, stmt.Returning, params, qOpts)
+	if err != nil {
 		return nil, stats, err
 	}
 	var allMatched [][]byte
@@ -1871,6 +1909,9 @@ func execUpdateReturning(
 			}
 			allMatched = append(allMatched, id)
 		}
+	}
+	if preRows != nil {
+		return preRows, stats, nil
 	}
 
 	src, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, allMatched, qOpts, budget)
@@ -1907,6 +1948,7 @@ func execDeleteReturning(
 		return nil, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, pErr
 	} else if isPart {
@@ -2003,6 +2045,7 @@ func execDeleteReturning(
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 		registerReturningTableAlias(emptyTbl, stmt.Alias)
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 

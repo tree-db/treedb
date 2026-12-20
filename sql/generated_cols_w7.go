@@ -58,6 +58,9 @@ func errGeneratedExprNotImmutable(fn string) error {
 }
 
 func isVolatileGeneratedFuncName(upper string) bool {
+	if isPGAdvisoryLockFuncName(upper) {
+		return true
+	}
 	switch upper {
 	case "RANDOM", "SETSEED", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
 		"NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",

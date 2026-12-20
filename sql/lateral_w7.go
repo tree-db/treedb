@@ -792,6 +792,9 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 		scalarTypes:   joinColumnMetadata(left.scalarTypes, right.scalarTypes, nLeft, nRight),
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
+		databaseName:  left.databaseName,
+		sessionLookup: left.sessionLookup,
+		catalogCtx:    left.catalogCtx,
 	}
 }
 
@@ -939,6 +942,7 @@ func (ec *extendedExecCtx) execLateralJoin(
 	joined := buildLateralJoinedSchema(left, leftAlias, leftTable, firstRight, rightAlias, j.Table)
 	joined.databaseName = DatabaseNameFromContext(ec.ctx)
 	joined.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	joined.catalogCtx = ec.ctx
 
 	var cond *compiledMemExpr
 	if !j.IsCross {

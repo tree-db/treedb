@@ -159,6 +159,7 @@ func (ec *extendedExecCtx) evalGenerateSeriesW7(tf *TableFunc, alias string, col
 		tbl := newMemTable(cols)
 		tbl.databaseName = DatabaseNameFromContext(ec.ctx)
 		tbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+		tbl.catalogCtx = ec.ctx
 		tbl.rows = rows
 		return tbl.cloneWithAlias(tableAlias, "")
 	}
@@ -166,6 +167,7 @@ func (ec *extendedExecCtx) evalGenerateSeriesW7(tf *TableFunc, alias string, col
 	emptyTbl := newMemTable(nil)
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	emptyTbl.catalogCtx = ec.ctx
 	args := make([]query.Value, len(tf.Args))
 	hasNull := false
 	for i, argExpr := range tf.Args {

@@ -403,7 +403,10 @@ func (s *Server) serveConn(nc net.Conn) {
 		h.session["application_name"] = app
 	}
 	h.dbName = h.databaseName()
-	h.dbCtx = tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam)
+	h.dbCtx = tdbsql.WithAdvisoryDisconnectCheck(
+		tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam),
+		func() bool { return connDisconnected(h.nc) },
+	)
 
 	s.mu.Lock()
 	if s.closed {
@@ -615,12 +618,14 @@ type connHandler struct {
 	txOpts            *stdsql.TxOptions
 	implicitTx        *stdsql.Tx
 	implicitIsolation stdsql.IsolationLevel
+	implicitAdvExit   func()
 	isolation         isolationSettings
 	pid               int32
 	secret            int32
 
 	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
 	txHasExecutedQuery  bool
+	txAbortedByDeadlock bool
 	skipUntilSync       bool
 	discardTrailingCopy bool
 
@@ -786,6 +791,86 @@ func (c *connHandler) promotePortalsForRelease(targetDepth int) {
 	}
 }
 
+type sessionAdvisoryLockReleaser interface {
+	ReleaseSessionAdvisoryLocks()
+}
+
+type xactAdvisoryLockReleaser interface {
+	ReleaseXactAdvisoryLocks()
+	RollbackXactAdvisoryLocksToTopSavepoint()
+	HasXactAdvisoryLocks() bool
+}
+
+func (c *connHandler) hasXactAdvisoryLocks() bool {
+	if c.sqlConn == nil {
+		return false
+	}
+	has := false
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
+			has = r.HasXactAdvisoryLocks()
+		}
+		return nil
+	})
+	return has
+}
+
+func (c *connHandler) releaseXactLocksOnError(isDeadlock bool) {
+	if c.sqlConn == nil {
+		return
+	}
+	hasSavepoint := len(c.savepointNames) > 0 && !isDeadlock
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
+			if hasSavepoint {
+				r.RollbackXactAdvisoryLocksToTopSavepoint()
+			} else {
+				r.ReleaseXactAdvisoryLocks()
+			}
+		}
+		return nil
+	})
+}
+
+type implicitXactScoper interface {
+	EnterImplicitXact() func()
+}
+
+func (c *connHandler) ensureImplicitAdvScope() {
+	if c.tx != nil || c.implicitAdvExit != nil || c.sqlConn == nil {
+		return
+	}
+	var exit func()
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if s, ok := driverConn.(implicitXactScoper); ok {
+			exit = s.EnterImplicitXact()
+		}
+		return nil
+	})
+	c.implicitAdvExit = exit
+}
+
+func (c *connHandler) releaseImplicitAdvScope() {
+	if c.implicitAdvExit == nil {
+		return
+	}
+	exit := c.implicitAdvExit
+	c.implicitAdvExit = nil
+	exit()
+}
+
+func (c *connHandler) releaseSessionAdvisoryLocks() {
+	if c.sqlConn == nil {
+		return
+	}
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(sessionAdvisoryLockReleaser); ok {
+			r.ReleaseSessionAdvisoryLocks()
+		}
+		return nil
+	})
+}
+
 func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
 	c.closeAllPortals()
@@ -801,9 +886,12 @@ func (c *connHandler) cleanup() {
 	}
 	c.txOpts = nil
 	c.txHasExecutedQuery = false
+	c.txAbortedByDeadlock = false
 	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
+	c.releaseImplicitAdvScope()
 	if c.sqlConn != nil {
+		c.releaseSessionAdvisoryLocks()
 		_ = c.sqlConn.Close()
 		c.sqlConn = nil
 	}
@@ -953,11 +1041,15 @@ func (c *connHandler) failExtended(err error) error {
 		c.closeAllPortals()
 	}
 	c.rollbackImplicitTx()
+	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		if pgErr.Code == "40P01" {
+			c.txAbortedByDeadlock = true
+		}
+		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
 	c.skipUntilSync = true
-	pgErr := MapError(err)
 	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
 		return werr
 	}
@@ -965,14 +1057,18 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
-	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+	if c.tx == nil && (c.implicitTx != nil || c.implicitAdvExit != nil || len(c.isolation.changes) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
 	}
+	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		if pgErr.Code == "40P01" {
+			c.txAbortedByDeadlock = true
+		}
+		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
-	pgErr := MapError(err)
 	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
 		return werr
 	}
@@ -1043,6 +1139,8 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	if c.txState == 'E' {
 		return ErrInFailedTxn, nil
 	}
+
+	c.ensureImplicitAdvScope()
 
 	// COPY ... FROM STDIN / COPY ... FROM '<path_or_glob>'
 	if isCopyStatement(stmt) {
@@ -1553,6 +1651,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.writeCommandComplete(ps.tag)
 		}
+		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
 		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
 		// goroutine registration, and driver.Value/Rows.Scan boxing.
@@ -1673,6 +1772,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.writeCommandComplete(ps.tag)
 		}
+		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))
 		if err != nil {
 			return c.failExtended(err)
@@ -1873,6 +1973,7 @@ func (c *connHandler) ensureImplicitTx() error {
 }
 
 func (c *connHandler) commitImplicitTx() error {
+	defer c.releaseImplicitAdvScope()
 	if c.implicitTx == nil {
 		if c.tx == nil && len(c.isolation.changes) > 0 {
 			c.finishIsolation(true)
@@ -1887,6 +1988,7 @@ func (c *connHandler) commitImplicitTx() error {
 }
 
 func (c *connHandler) rollbackImplicitTx() {
+	defer c.releaseImplicitAdvScope()
 	if c.tx == nil {
 		c.finishIsolation(false)
 	}
@@ -2275,6 +2377,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			txOpts.Isolation = c.implicitIsolation
 			c.tx = c.implicitTx
 			c.implicitTx = nil
+			c.releaseImplicitAdvScope()
 			c.txOpts = cloneTxOptions(txOpts)
 			c.txHasExecutedQuery = true
 			c.localSessionUndo = nil
@@ -2293,9 +2396,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
+		hadXactAdv := c.hasXactAdvisoryLocks()
 		c.tx = tx
+		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
-		c.txHasExecutedQuery = false
+		c.txHasExecutedQuery = hadXactAdv
 		c.localSessionUndo = nil
 		c.txState = 'T'
 		return true, c.wc.writeCommandComplete("BEGIN")
@@ -2321,6 +2426,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		if c.txState == 'E' {
+			c.txAbortedByDeadlock = false
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
 				_ = c.tx.Rollback()
@@ -2389,6 +2495,12 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 						Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
 					}
 				}
+				if c.txAbortedByDeadlock {
+					return true, &PGError{
+						Code:    "25P02",
+						Message: "current transaction is aborted due to deadlock, commands ignored until end of transaction block",
+					}
+				}
 				if _, err := c.tx.ExecContext(ctx, s); err != nil {
 					return true, err
 				}
@@ -2428,6 +2540,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.restoreLocalSessionAll()
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
+		c.txAbortedByDeadlock = false
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil
@@ -2734,6 +2847,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			}
 		}
 		if all {
+			c.releaseSessionAdvisoryLocks()
 			c.stageIsolationDefault(stdsql.LevelReadCommitted, false)
 		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
@@ -4187,9 +4301,21 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"PG_TRY_ADVISORY_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_LOCK",
+			"PG_TRY_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_TRY_ADVISORY_LOCK_SHARED",
+			"PG_TRY_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_XACT_LOCK",
+			"PG_TRY_ADVISORY_XACT_LOCK_SHARED", "PG_CATALOG.PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+			"PG_ADVISORY_UNLOCK", "PG_CATALOG.PG_ADVISORY_UNLOCK",
+			"PG_ADVISORY_UNLOCK_SHARED", "PG_CATALOG.PG_ADVISORY_UNLOCK_SHARED",
 			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ",
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
+		case "PG_ADVISORY_LOCK", "PG_CATALOG.PG_ADVISORY_LOCK",
+			"PG_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_ADVISORY_LOCK_SHARED",
+			"PG_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_ADVISORY_XACT_LOCK",
+			"PG_ADVISORY_XACT_LOCK_SHARED", "PG_CATALOG.PG_ADVISORY_XACT_LOCK_SHARED",
+			"PG_ADVISORY_UNLOCK_ALL", "PG_CATALOG.PG_ADVISORY_UNLOCK_ALL":
+			return OIDVoid
 		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING",
 			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
 			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
@@ -4334,6 +4460,11 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 			}
 		}
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		for _, row := range s.Rows {
+			for _, expr := range row {
+				collectExprParamOIDs(expr, scope, oids)
+			}
+		}
 		collectReturningParamOIDs(s.Returning, scope, oids)
 	}
 	return oids, nil
@@ -4615,9 +4746,15 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(item, scope, out)
 		}
 	case *tdbsql.FuncExpr:
+		advOID := advisoryLockParamOID(strings.ToUpper(x.Name), len(x.Args))
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
+			}
+			if advOID != 0 {
+				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					out[pe.Index] = advOID
+				}
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
@@ -4631,6 +4768,29 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Else, scope, out)
 	}
+}
+
+func advisoryLockParamOID(upper string, argCount int) uint32 {
+	upper = strings.TrimPrefix(upper, "PG_CATALOG.")
+	switch upper {
+	case "PG_ADVISORY_LOCK",
+		"PG_ADVISORY_LOCK_SHARED",
+		"PG_TRY_ADVISORY_LOCK",
+		"PG_TRY_ADVISORY_LOCK_SHARED",
+		"PG_ADVISORY_UNLOCK",
+		"PG_ADVISORY_UNLOCK_SHARED",
+		"PG_ADVISORY_XACT_LOCK",
+		"PG_ADVISORY_XACT_LOCK_SHARED",
+		"PG_TRY_ADVISORY_XACT_LOCK",
+		"PG_TRY_ADVISORY_XACT_LOCK_SHARED":
+		switch argCount {
+		case 1:
+			return OIDInt8
+		case 2:
+			return OIDInt4
+		}
+	}
+	return 0
 }
 
 func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {

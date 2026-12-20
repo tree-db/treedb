@@ -649,6 +649,7 @@ func (ec *extendedExecCtx) evalJSONTable(tf *TableFunc, alias string, colAliases
 	emptyTbl := newMemTable(nil)
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	emptyTbl.catalogCtx = ec.ctx
 
 	evalColFree := func(expr Expr) (query.Value, error) {
 		resolved, err := ec.resolveSubqueriesInExpr(expr, outer, emptyTbl)
@@ -733,6 +734,7 @@ func (ec *extendedExecCtx) evalJSONTable(tf *TableFunc, alias string, colAliases
 	tbl := newMemTable(cols)
 	tbl.databaseName = emptyTbl.databaseName
 	tbl.sessionLookup = emptyTbl.sessionLookup
+	tbl.catalogCtx = emptyTbl.catalogCtx
 	tbl.rows = rows
 	if alias == "" {
 		alias = "json_table"

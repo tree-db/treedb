@@ -2046,6 +2046,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 	if ordinaryLeafRelocation {
 		leafWorkPhase = "leaf-generation-relocation"
 	}
+	allowLeafPack := true
 	for pass := 0; pass < maxSettlePasses; pass++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2057,7 +2058,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 			return err
 		}
 		addCompactStorageAuditStats(&stats.Audit, audit.Audit)
-		leafPackDebtActionable := debt.LeafPackGenerations > 0 && *leafPackPassesRemaining > 0
+		leafPackDebtActionable := allowLeafPack && debt.LeafPackGenerations > 0 && *leafPackPassesRemaining > 0
 		if debt.ValueLogGCSegments == 0 && !leafPackDebtActionable && debt.LeafGCGenerations == 0 && len(fencedIDs) == 0 {
 			return nil
 		}
@@ -2143,13 +2144,13 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						stats.Phases[len(stats.Phases)-1].Skipped = true
 						stats.Phases[len(stats.Phases)-1].SkipReason = pack.SkipReason
 					}
-					*leafPackPassesRemaining = 0
+					allowLeafPack = false
 				} else if compactStorageLeafPackMadeNoProgress(pack) {
 					if len(stats.Phases) > 0 {
 						stats.Phases[len(stats.Phases)-1].Skipped = true
 						stats.Phases[len(stats.Phases)-1].SkipReason = "no_progress"
 					}
-					*leafPackPassesRemaining = 0
+					allowLeafPack = false
 				} else {
 					compactStorageRememberLeafPackCreatedFileIDs(ignoredLeafPackRawFileIDs, pack)
 					if err := db.refreshCompactStorageLeafPageLog(compactLeafLog); err != nil {

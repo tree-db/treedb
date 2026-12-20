@@ -4780,8 +4780,8 @@ func TestCompactStorageSettleStopsRetryingLeafPackAfterSkip(t *testing.T) {
 	if err := d.settleCompactStorageGCWithOwner(context.Background(), opts, &stats, true, nil, ignored, &remaining, auditSession, &carry, nil); err != nil {
 		t.Fatalf("settleCompactStorageGCWithOwner: %v", err)
 	}
-	if remaining != 0 {
-		t.Fatalf("leafPackPassesRemaining=%d want 0 after skipped settle pack", remaining)
+	if got, want := remaining, opts.LeafPackMaxPasses-1; got != want {
+		t.Fatalf("leafPackPassesRemaining=%d want %d (single attempt consumed, budget preserved for subsequent settle)", got, want)
 	}
 	if got := len(stats.LeafGenerationPacks); got != 1 {
 		t.Fatalf("settle leaf pack attempts=%d want 1, phases=%+v", got, stats.Phases)
@@ -4792,4 +4792,20 @@ func TestCompactStorageSettleStopsRetryingLeafPackAfterSkip(t *testing.T) {
 	if compactStoragePhaseSeen(stats.Phases, "settle-leaf-generation-pack-2") {
 		t.Fatalf("settle retried leaf pack after skip: phases=%+v", stats.Phases)
 	}
+
+	t.Run("preserves_budget_for_subsequent_settle", func(t *testing.T) {
+		nextOpts := opts
+		nextOpts.LeafPackMaxBytesToCopyPerPass = 1 << 30
+		var nextStats CompactStorageStats
+		carry.invalidate()
+		if err := d.settleCompactStorageGCWithOwner(context.Background(), nextOpts, &nextStats, true, nil, ignored, &remaining, auditSession, &carry, nil); err != nil {
+			t.Fatalf("subsequent settleCompactStorageGCWithOwner: %v", err)
+		}
+		if len(nextStats.LeafGenerationPacks) == 0 || !nextStats.LeafGenerationPacks[0].Ran {
+			t.Fatalf("expected subsequent settle call to pack newly actionable debt using preserved budget, packs=%+v phases=%+v", nextStats.LeafGenerationPacks, nextStats.Phases)
+		}
+		if remaining >= opts.LeafPackMaxPasses-1 {
+			t.Fatalf("expected subsequent settle call to decrement preserved budget, remaining=%d", remaining)
+		}
+	})
 }

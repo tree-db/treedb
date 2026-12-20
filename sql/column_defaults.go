@@ -1027,6 +1027,9 @@ func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
 			continue
 		}
 		if len(ins.Columns) == 0 {
+			if ins.Select != nil {
+				return true
+			}
 			for _, row := range ins.Rows {
 				if i >= len(row) || isDefaultKeywordExpr(row[i]) {
 					return true

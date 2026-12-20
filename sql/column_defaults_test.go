@@ -2491,3 +2491,83 @@ func TestColumnDefaultsAlterNotNullDefaultNullTypeChange(t *testing.T) {
 		t.Fatalf("INSERT valid double into b_tx: %v", err)
 	}
 }
+
+func TestColumnDefaultsPartitionUserTypeDefaults(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Enum user-type bindings must propagate to PARTITION OF children and be
+	// validated on direct child INSERT and parent UPDATE SET col = DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE part_mood AS ENUM ('ok', 'bad')`); err != nil {
+		t.Fatalf("CREATE TYPE part_mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_enum_p (id INT PRIMARY KEY, m part_mood DEFAULT 'other') PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_enum_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_enum_c1 PARTITION OF part_enum_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE part_enum_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_p (id) VALUES (1)`); err == nil {
+		t.Fatal("expected parent INSERT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on parent INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_c1 (id) VALUES (2)`); err == nil {
+		t.Fatal("expected direct child INSERT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on direct child INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_c1 (id, m) VALUES (3, 'ok')`); err != nil {
+		t.Fatalf("INSERT valid enum into child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_enum_p SET m = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected parent UPDATE SET m = DEFAULT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on parent UPDATE SET DEFAULT, got: %v", err)
+	}
+	var gotMood string
+	if err := db.QueryRowContext(ctx, `SELECT m FROM part_enum_p WHERE id = 3`).Scan(&gotMood); err != nil {
+		t.Fatalf("SELECT part_enum_p: %v", err)
+	}
+	if gotMood != "ok" {
+		t.Fatalf("expected m='ok' after failed UPDATE, got %q", gotMood)
+	}
+
+	// Domain user-type bindings must propagate to PARTITION OF children and be
+	// validated on direct child INSERT and parent UPDATE SET col = DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN part_pos_int AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN part_pos_int: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dom_p (id INT PRIMARY KEY, d part_pos_int DEFAULT -1) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dom_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dom_c1 PARTITION OF part_dom_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dom_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_p (id) VALUES (1)`); err == nil {
+		t.Fatal("expected parent INSERT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on parent INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_c1 (id) VALUES (2)`); err == nil {
+		t.Fatal("expected direct child INSERT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on direct child INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_c1 (id, d) VALUES (3, 5)`); err != nil {
+		t.Fatalf("INSERT valid domain into child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_dom_p SET d = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected parent UPDATE SET d = DEFAULT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on parent UPDATE SET DEFAULT, got: %v", err)
+	}
+	var gotDom int
+	if err := db.QueryRowContext(ctx, `SELECT d FROM part_dom_p WHERE id = 3`).Scan(&gotDom); err != nil {
+		t.Fatalf("SELECT part_dom_p: %v", err)
+	}
+	if gotDom != 5 {
+		t.Fatalf("expected d=5 after failed UPDATE, got %d", gotDom)
+	}
+}

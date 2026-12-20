@@ -157,6 +157,31 @@ func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
 		t.Fatalf("stored defaulted timestamps = %q and %q, RETURNING = %q", got1, got2, dts1)
 	}
 
+	// Positional INSERT ... SELECT ... RETURNING with omitted trailing
+	// CURRENT_TIMESTAMP default must also share the implicit tx timestamp
+	// across executions before Sync.
+	client.writeParse("default_ts_select_return", `INSERT INTO pgbench_default_ts SELECT $1::int RETURNING created_at`, nil)
+	client.writeBind("dtss_first", "default_ts_select_return", nil, [][]byte{[]byte("3")}, nil)
+	client.writeExecute("dtss_first", 0)
+	if err := client.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	client.writeBind("dtss_second", "default_ts_select_return", nil, [][]byte{[]byte("4")}, nil)
+	client.writeExecute("dtss_second", 0)
+	client.writeSync()
+	dtssRes := client.readUntilReady(t)
+	if dtssRes.err != nil || len(dtssRes.rows) != 2 || len(dtssRes.rows[0]) != 1 || len(dtssRes.rows[1]) != 1 {
+		t.Fatalf("extended positional INSERT SELECT RETURNING result: %+v", dtssRes)
+	}
+	dtss1, dtss2 := string(dtssRes.rows[0][0]), string(dtssRes.rows[1][0])
+	if dtss1 == "" || dtss1 != dtss2 {
+		t.Fatalf("positional INSERT SELECT CURRENT_TIMESTAMP changed within implicit tx: %q -> %q", dtss1, dtss2)
+	}
+	if got3, got4 := readDTS("3"), readDTS("4"); got3 != dtss1 || got4 != dtss1 {
+		t.Fatalf("stored positional INSERT SELECT timestamps = %q and %q, RETURNING = %q", got3, got4, dtss1)
+	}
+
 	// Defaulted CURRENT_TIMESTAMP column on prepared UPDATE ... SET updated_at = DEFAULT ... RETURNING updated_at
 	// must also share the implicit transaction timestamp across executions before Sync.
 	exec(`CREATE TABLE pgbench_default_upd_ts (id int primary key, updated_at timestamp DEFAULT CURRENT_TIMESTAMP)`)

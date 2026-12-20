@@ -1341,6 +1341,10 @@ func rewritePartitionedUpdateDefaults(
 	if !hasDefault {
 		return stmt, nil
 	}
+	parentUserTypes, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+	if err != nil {
+		return nil, err
+	}
 	cp := *stmt
 	cp.Assignments = append([]Assignment(nil), stmt.Assignments...)
 	for i, a := range cp.Assignments {
@@ -1376,6 +1380,11 @@ func rewritePartitionedUpdateDefaults(
 			cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
 			cp.Assignments[i].deferredNullDefault = true
 			continue
+		}
+		if ut := parentUserTypes[sc.Name]; ut != nil {
+			if err := validateRowValueForEnum(ut, rv); err != nil {
+				return nil, err
+			}
 		}
 		cp.Assignments[i].Value = &LiteralExpr{Val: defaultRowValueToUpdateQueryValue(sc, rv)}
 	}

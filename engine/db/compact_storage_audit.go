@@ -1025,7 +1025,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 	plan.SegmentsTotal = len(files)
 	selectionFileSizes := make(map[uint32]int64, len(files))
 	for id, f := range files {
-		sz := precomputedAuditFileSize(id, f)
+		sz := fileSize(f)
 		selectionFileSizes[id] = sz
 		plan.BytesTotal += sz
 	}
@@ -1045,7 +1045,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 		active = currentValueLogIDs(&valuelog.Set{Files: files})
 		activeValid = true
 		var err error
-		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), selectionFileSizes)
 		if err != nil {
 			return plan, nil, nil, false, err
 		}
@@ -1093,7 +1093,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 		if f == nil {
 			continue
 		}
-		size := fileSize(f)
+		size := selectionFileSizes[id]
 		if size <= 0 {
 			continue
 		}
@@ -1133,6 +1133,10 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 }
 
 func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuelog.Set, referenced map[uint32]struct{}, protected []string) (ValueLogGCStats, error) {
+	return db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, referenced, protected, nil)
+}
+
+func (db *DB) compactStorageValueLogGCFromAuditWithSizes(ctx context.Context, set *valuelog.Set, referenced map[uint32]struct{}, protected []string, knownSizes map[uint32]int64) (ValueLogGCStats, error) {
 	var stats ValueLogGCStats
 	if set == nil {
 		return stats, nil
@@ -1166,7 +1170,12 @@ func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuel
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		size := fileSize(f)
+		var size int64
+		if sz, ok := knownSizes[id]; ok {
+			size = sz
+		} else {
+			size = fileSize(f)
+		}
 		stats.SegmentsTotal++
 		stats.BytesTotal += size
 		switch {

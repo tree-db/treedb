@@ -232,7 +232,13 @@ func TestCompactStoragePrecomputedRewrite_MatchingTokenSkipsRootAndReferencedAft
 
 func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Open(Options{Dir: dir})
+	db, err := Open(Options{
+		Dir: dir,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionBlock,
+			BlockCodec:  ValueLogBlockZSTD,
+		},
+	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -270,7 +276,7 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.
 
 	const wantFiles = uint64(numSealed + 1)
 	var statCalls atomic.Uint64
-	unregStat := registerPrecomputedAuditFileSizeHook(func(uint32) { statCalls.Add(1) })
+	unregStat := registerFileSizeHook(func(uint32) { statCalls.Add(1) })
 	t.Cleanup(unregStat)
 
 	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
@@ -283,18 +289,30 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.
 	if !ok {
 		t.Fatal("StateToken unavailable")
 	}
-	// Capture sizes once per file.
+	// Audit planning + capture must stat each local value-log file at most once
+	// across ALL fileSize calls (including selection and selected accounting).
 	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
 	if precomputed == nil || len(precomputed.sourceFileIDs) != numSealed {
 		t.Fatalf("expected %d source segments, got %+v", numSealed, precomputed)
 	}
 	if got := statCalls.Load(); got != wantFiles {
-		t.Fatalf("capture fileSize calls=%d want %d (once per file)", got, wantFiles)
+		t.Fatalf("audit+capture fileSize calls=%d want %d (once per file)", got, wantFiles)
 	}
 
 	// Warm-cache rewrite validation + BytesBefore + sourceSegmentBytes +
-	// snapshot root-hint check must stat each value-log file at most once.
+	// snapshot root-hint check must stat each value-log file at most once
+	// (captured before post-commit GC/retirement).
 	statCalls.Store(0)
+	var (
+		preScanStats atomic.Uint64
+		enteredScan  atomic.Bool
+	)
+	unregRoot := registerValueLogRewriteScanRootHook(func(uint64) {
+		if enteredScan.CompareAndSwap(false, true) {
+			preScanStats.Store(statCalls.Load())
+		}
+	})
+	t.Cleanup(unregRoot)
 	var liveScans atomic.Uint64
 	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
 	t.Cleanup(unregLive)
@@ -307,8 +325,11 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.
 	if err != nil {
 		t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
 	}
-	if got := statCalls.Load(); got != wantFiles {
-		t.Fatalf("warm-cache rewrite fileSize calls=%d want %d (once per file, not multiplied)", got, wantFiles)
+	if !enteredScan.Load() {
+		t.Fatal("expected rewrite to scan user root")
+	}
+	if got := preScanStats.Load(); got != wantFiles {
+		t.Fatalf("warm-cache rewrite pre-scan fileSize calls=%d want %d (once per file, not multiplied)", got, wantFiles)
 	}
 	if liveScans.Load() != 0 {
 		t.Fatalf("live-estimate scans=%d want 0", liveScans.Load())
@@ -329,6 +350,10 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheSkipsLeafLogStats(t *testing.
 		IndexColumnarLeaves:        true,
 		IndexPackedValuePtr:        true,
 		LeafPageReadCacheEntries:   -1,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionBlock,
+			BlockCodec:  ValueLogBlockZSTD,
+		},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -389,7 +414,7 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheSkipsLeafLogStats(t *testing.
 	}
 
 	var valueStats, leafStats atomic.Uint64
-	unregStat := registerPrecomputedAuditFileSizeHook(func(id uint32) {
+	unregStat := registerFileSizeHook(func(id uint32) {
 		lane, _ := valuelog.DecodeFileID(id)
 		if lane == rewriteLeafLogLaneID {
 			leafStats.Add(1)
@@ -401,27 +426,56 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheSkipsLeafLogStats(t *testing.
 
 	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
 	session := &compactStorageAuditSession{}
-	var auditStats CompactStorageStats
-	if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
-		t.Fatalf("populateCompactStorageAudit: %v", err)
+	in, raw, _, _, err := db.compactStorageSharedAuditWithStalePolicy(context.Background(), opts, session, opts.AllowStaleAuditSnapshot)
+	if err != nil {
+		t.Fatalf("compactStorageSharedAuditWithStalePolicy: %v", err)
 	}
+	defer in.close()
+	coldIntent := db.compressPolicyIntent(compresspolicy.TierColdCompact)
+	rewritePlanOpts := compactStorageRewritePlanOptions(opts, in.protectedPaths)
+	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
+	rewritePlanOpts.promotionIntent = &coldIntent
+	rewritePlan, selectionActiveIDs, selectionFileSizes, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
+		context.Background(),
+		rewritePlanOpts,
+		in.snap.state.ValueLogSet,
+		raw.valueLogLiveBytesBySegment,
+	)
+	if err != nil {
+		t.Fatalf("compactStorageRewritePlanFromAuditWithActive: %v", err)
+	}
+	session.selectionActiveIDs = selectionActiveIDs
+	session.selectionFileSizes = selectionFileSizes
+	session.selectionActiveIDsValid = selectionActiveIDsValid
 	token, ok := db.StateToken()
 	if !ok {
 		t.Fatal("StateToken unavailable")
 	}
-	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, rewritePlan, token)
 	if precomputed == nil || len(precomputed.sourceFileIDs) != numSealed {
 		t.Fatalf("expected %d source segments, got %+v", numSealed, precomputed)
 	}
 	if got := leafStats.Load(); got != 0 {
-		t.Fatalf("capture leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
+		t.Fatalf("audit+capture leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
 	}
 	if got := valueStats.Load(); got != valueFiles {
-		t.Fatalf("capture value-log fileSize calls=%d want %d", got, valueFiles)
+		t.Fatalf("audit+capture value-log fileSize calls=%d want %d (once per file)", got, valueFiles)
 	}
 
 	valueStats.Store(0)
 	leafStats.Store(0)
+	var (
+		preScanValueStats atomic.Uint64
+		preScanLeafStats  atomic.Uint64
+		enteredScan       atomic.Bool
+	)
+	unregRoot := registerValueLogRewriteScanRootHook(func(uint64) {
+		if enteredScan.CompareAndSwap(false, true) {
+			preScanValueStats.Store(valueStats.Load())
+			preScanLeafStats.Store(leafStats.Load())
+		}
+	})
+	t.Cleanup(unregRoot)
 	var liveScans atomic.Uint64
 	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
 	t.Cleanup(unregLive)
@@ -434,11 +488,14 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheSkipsLeafLogStats(t *testing.
 	if err != nil {
 		t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
 	}
-	if got := leafStats.Load(); got != 0 {
-		t.Fatalf("rewrite leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
+	if !enteredScan.Load() {
+		t.Fatal("expected rewrite to scan root")
 	}
-	if got := valueStats.Load(); got != valueFiles {
-		t.Fatalf("rewrite value-log fileSize calls=%d want %d", got, valueFiles)
+	if got := preScanLeafStats.Load(); got != 0 {
+		t.Fatalf("rewrite pre-scan leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
+	}
+	if got := preScanValueStats.Load(); got != valueFiles {
+		t.Fatalf("rewrite pre-scan value-log fileSize calls=%d want %d (once per file)", got, valueFiles)
 	}
 	if liveScans.Load() != 0 {
 		t.Fatalf("live-estimate scans=%d want 0", liveScans.Load())

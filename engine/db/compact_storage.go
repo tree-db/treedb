@@ -2627,7 +2627,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	debt.ValueLogCodecUpgradeSegments = rewritePlan.CodecUpgradeSegments
 	debt.ValueLogCodecUpgradeBytes = rewritePlan.CodecUpgradeBytes
 
-	valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, raw.valueLogReferencedSegments, protectedPaths)
+	valueGC, err := db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, raw.valueLogReferencedSegments, protectedPaths, selectionFileSizes)
 	if err != nil {
 		return debt, err
 	}

@@ -328,33 +328,6 @@ type precomputedValueLogRewriteAudit struct {
 	rootUsesAllOuterLeafRefs map[uint64]bool
 }
 
-var precomputedAuditFileSizeHook struct {
-	mu sync.Mutex
-	fn func(id uint32)
-}
-
-func registerPrecomputedAuditFileSizeHook(hook func(id uint32)) func() {
-	precomputedAuditFileSizeHook.mu.Lock()
-	prev := precomputedAuditFileSizeHook.fn
-	precomputedAuditFileSizeHook.fn = hook
-	precomputedAuditFileSizeHook.mu.Unlock()
-	return func() {
-		precomputedAuditFileSizeHook.mu.Lock()
-		precomputedAuditFileSizeHook.fn = prev
-		precomputedAuditFileSizeHook.mu.Unlock()
-	}
-}
-
-func precomputedAuditFileSize(id uint32, f *valuelog.File) int64 {
-	precomputedAuditFileSizeHook.mu.Lock()
-	hook := precomputedAuditFileSizeHook.fn
-	precomputedAuditFileSizeHook.mu.Unlock()
-	if hook != nil {
-		hook(id)
-	}
-	return fileSize(f)
-}
-
 func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorageAuditSession, plan ValueLogRewritePlan, expectedToken StateToken) *precomputedValueLogRewriteAudit {
 	if db == nil || auditSession == nil || !auditSession.valid || !auditSession.selectionActiveIDsValid {
 		return nil
@@ -457,7 +430,7 @@ func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles m
 		if known, hasKnown := knownSizes[id]; hasKnown {
 			size = known
 		} else {
-			size = precomputedAuditFileSize(id, cur)
+			size = fileSize(cur)
 		}
 		if size != expectedSize {
 			return false
@@ -945,6 +918,10 @@ func (db *DB) valueLogRewriteTargetCodecIsZSTDForTier(tier compresspolicy.Lifecy
 }
 
 func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, error) {
+	return valueLogFileHasMinLZFramesWithSize(ctx, f, -1)
+}
+
+func valueLogFileHasMinLZFramesWithSize(ctx context.Context, f *valuelog.File, knownSize int64) (bool, error) {
 	if f == nil || f.IsRemote() {
 		return false, nil
 	}
@@ -961,7 +938,10 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 	if r == nil {
 		return false, nil
 	}
-	size := fileSize(f)
+	size := knownSize
+	if size < 0 {
+		size = fileSize(f)
+	}
 	has, complete, err := valuelog.ReaderAtHasBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecMinLZ)
 	if err != nil {
 		return false, err
@@ -3326,6 +3306,10 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 }
 
 func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool) (map[uint32]struct{}, rewriteSourceSelectionStats, error) {
+	return selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, targetIsZSTD, nil)
+}
+
+func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool, knownSizes map[uint32]int64) (map[uint32]struct{}, rewriteSourceSelectionStats, error) {
 	var stats rewriteSourceSelectionStats
 
 	minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
@@ -3410,7 +3394,12 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 				continue
 			}
 		}
-		size := fileSize(f)
+		var size int64
+		if sz, ok := knownSizes[id]; ok {
+			size = sz
+		} else {
+			size = fileSize(f)
+		}
 		if size <= 0 {
 			continue
 		}
@@ -3496,7 +3485,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 		}
 		codecUpgrade := false
 		if opts.CodecUpgradeToZSTD && targetIsZSTD && !f.IsRemote() && liveBytes > 0 {
-			hasMinLZ, scanErr := valueLogFileHasMinLZFrames(ctx, f)
+			hasMinLZ, scanErr := valueLogFileHasMinLZFramesWithSize(ctx, f, size)
 			if scanErr != nil {
 				if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
 					return nil, stats, scanErr
@@ -3894,7 +3883,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.SegmentsBefore++
 		var sz int64
 		if beforeFileSizes != nil {
-			sz = precomputedAuditFileSize(id, files[id])
+			sz = fileSize(files[id])
 			beforeFileSizes[id] = sz
 		} else {
 			sz = fileSize(files[id])
@@ -3984,7 +3973,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			intent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 			opts.promotionIntent = &intent
 		}
-		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
+		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
 			releaseSet()
 			return stats, err

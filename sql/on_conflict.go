@@ -1121,12 +1121,18 @@ func execInsertOnConflictInTxWithTargetInner(
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
 		for aIdx, assign := range stmt.OnConflict.Assignments {
 			if meta.Options.RowSchema != nil {
-				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok && sc.GeneratedExpr != "" {
-					if isDefaultKeywordExpr(assign.Value) {
-						continue
+				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok {
+					if sc.GeneratedExpr != "" {
+						if isDefaultKeywordExpr(assign.Value) {
+							continue
+						}
+						rollbackStmt()
+						return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
 					}
-					rollbackStmt()
-					return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
+					if sc.DefaultExpr != "" && isDefaultKeywordExpr(assign.Value) {
+						rollbackStmt()
+						return 0, target, nil, fmt.Errorf("%w: DEFAULT in ON CONFLICT DO UPDATE is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
+					}
 				}
 			}
 			normVal := normalizeOnConflictExpr(assign.Value, stmt.Table)

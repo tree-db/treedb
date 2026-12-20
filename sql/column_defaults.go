@@ -77,6 +77,11 @@ func validateColumnDefaultExprAST(col collections.RowColumnDef, e Expr) error {
 		}
 		return validateColumnDefaultExprAST(col, n.Right)
 	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNeg, query.OpNot, query.OpBitNot:
+		default:
+			return fmt.Errorf("%w: unsupported unary operator in DEFAULT clause for column %q (see #766)", ErrUnsupportedSQL, col.Name)
+		}
 		return validateColumnDefaultExprAST(col, n.Child)
 	case *InExpr:
 		if err := validateColumnDefaultExprAST(col, n.Child); err != nil {
@@ -205,11 +210,10 @@ func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
 
 func isVolatileDefaultFuncName(upper string) bool {
 	switch upper {
-	case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL", "RANDOM":
-		return true
-	default:
+	case "NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE":
 		return false
 	}
+	return isVolatileGeneratedFuncName(upper)
 }
 
 func columnDefaultIsVolatile(e Expr) bool {
@@ -290,6 +294,8 @@ func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 			return collections.RowColInt64, true
 		case "RANDOM":
 			return collections.RowColFloat64, true
+		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
+			return collections.RowColString, true
 		}
 	case *CastExpr:
 		t := strings.ToUpper(strings.TrimSpace(n.TargetType))

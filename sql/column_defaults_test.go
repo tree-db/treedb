@@ -1017,27 +1017,17 @@ func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_tbl (id, n) VALUES (1, 1), (11, 2)`); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err != nil {
-		t.Fatalf("partitioned UPDATE SET DEFAULT: %v", err)
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err == nil {
+		t.Fatal("expected partitioned UPDATE with volatile DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
 	}
-	rows, err := conn.QueryContext(ctx, `SELECT n FROM part_upd_tbl ORDER BY id`)
-	if err != nil {
-		t.Fatalf("SELECT: %v", err)
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
 	}
-	defer rows.Close()
-	var got []int64
-	for rows.Next() {
-		var n int64
-		if err := rows.Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, n)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 || got[0] == got[1] || (got[0] != 11 && got[0] != 12) || (got[1] != 11 && got[1] != 12) {
-		t.Fatalf("partitioned UPDATE SET DEFAULT got %v, want permutation of [11 12]", got)
+	if cur != 10 {
+		t.Fatalf("rejected partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
 	}
 }
 
@@ -1243,5 +1233,103 @@ func TestColumnDefaultsTemporalDeclaredDateAndPrecision(t *testing.T) {
 	tstz0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(:\d{2})?$`)
 	if !tstz0Re.MatchString(tstz0) {
 		t.Fatalf("TIMESTAMPTZ(0) DEFAULT NOW() = %q, want YYYY-MM-DD HH:MM:SS±TZ (no fractional seconds)", tstz0)
+	}
+}
+
+func TestColumnDefaultsUUIDPerRowUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_upd (id INT PRIMARY KEY, token TEXT NOT NULL DEFAULT gen_random_uuid())`); err != nil {
+		t.Fatalf("CREATE TABLE uuid_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uuid_upd (id) VALUES (1), (2), (3)`); err != nil {
+		t.Fatalf("INSERT uuid_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE uuid_upd SET token = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE uuid_upd SET DEFAULT: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT token FROM uuid_upd ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var tok string
+		if err := rows.Scan(&tok); err != nil {
+			t.Fatal(err)
+		}
+		if tok == "" {
+			t.Fatal("empty UUID default")
+		}
+		if seen[tok] {
+			t.Fatalf("duplicate UUID %q assigned across rows by UPDATE SET DEFAULT", tok)
+		}
+		seen[tok] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 distinct UUIDs, got %d", len(seen))
+	}
+}
+
+func TestColumnDefaultsUpdateFromAndOnConflictRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err == nil {
+		t.Fatal("expected UPDATE ... FROM SET col = DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("UPDATE FROM expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err == nil {
+		t.Fatal("expected ON CONFLICT DO UPDATE SET col = DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("ON CONFLICT expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+}
+
+func TestColumnDefaultsUnaryNullPredicateRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"is_null", `CREATE TABLE unary_is_null (b BOOLEAN DEFAULT (NULL IS NULL))`},
+		{"is_not_null", `CREATE TABLE unary_is_not_null (b BOOLEAN DEFAULT (NULL IS NOT NULL))`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.ddl)
+			}
+			if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+			}
+			if !strings.Contains(err.Error(), "DEFAULT") || !strings.Contains(err.Error(), "#766") {
+				t.Fatalf("expected DEFAULT and #766 in error, got: %v", err)
+			}
+		})
 	}
 }

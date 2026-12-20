@@ -4059,6 +4059,9 @@ func evalMultiUpdateOps(
 					}
 					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
+				if sc.DefaultExpr != "" && isDefaultKeywordExpr(a.Value) {
+					return nil, fmt.Errorf("%w: DEFAULT in UPDATE FROM is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
+				}
 				scCopy := sc
 				rowCols[i] = &scCopy
 			}

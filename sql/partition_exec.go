@@ -1091,16 +1091,9 @@ func preflightPartitionedUpdateNoMove(
 			parentSchema = pc.Meta().Options.RowSchema
 		}
 	}
-	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
-		return nil
-	}
-	if parentSchema != nil && len(partMeta.Spec.Columns) > 0 {
-		pkSet := make(map[string]struct{}, len(partMeta.Spec.Columns))
-		for _, pk := range partMeta.Spec.Columns {
-			pkSet[pk] = struct{}{}
-		}
+	if parentSchema != nil {
 		for _, a := range stmt.Assignments {
-			if _, isPK := pkSet[a.Column]; !isPK || !isDefaultKeywordExpr(a.Value) {
+			if !isDefaultKeywordExpr(a.Value) {
 				continue
 			}
 			sc, ok := rowSchemaColumnByName(parentSchema, a.Column)
@@ -1112,9 +1105,12 @@ func preflightPartitionedUpdateNoMove(
 				return pErr
 			}
 			if columnDefaultIsVolatile(expr) {
-				return fmt.Errorf("%w: UPDATE of partition key column %q to volatile DEFAULT is not supported", ErrUnsupportedSQL, a.Column)
+				return fmt.Errorf("%w: partitioned UPDATE with volatile column DEFAULT on %q is not supported yet (see #766)", ErrUnsupportedSQL, a.Column)
 			}
 		}
+	}
+	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
+		return nil
 	}
 	budget := newMemBudget(qOpts)
 	for _, child := range children {

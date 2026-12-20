@@ -94,7 +94,9 @@ func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 			_ = db.Close()
 			t.Fatalf("Stats: nil")
 		}
-		dictFrames, _ = strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
+		dictZSTDFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
+		dictLZ4Frames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict_lz4"], 10, 64)
+		dictFrames = dictZSTDFrames + dictLZ4Frames
 		if dictFrames > 0 {
 			break
 		}
@@ -106,8 +108,9 @@ func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 	}
 	if dictFrames == 0 {
 		_ = db.Close()
-		t.Fatalf("expected at least one dict frame, got frames.dict=%q last_applied_dict_id=%q",
+		t.Fatalf("expected at least one dict frame, got frames.dict=%q frames.dict_lz4=%q last_applied_dict_id=%q",
 			stats["treedb.cache.vlog_auto.frames.dict"],
+			stats["treedb.cache.vlog_auto.frames.dict_lz4"],
 			stats["treedb.cache.vlog_dict.last_applied_dict_id"],
 		)
 	}

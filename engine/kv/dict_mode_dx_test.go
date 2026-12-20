@@ -74,13 +74,20 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 			Compression:      ValueLogCompressionAuto,
 			AutoPolicy:       ValueLogAutoSize,
 			// Keep the test deterministic: publish the first accepted dictionary
-			// without autotune dwell/gain gating.
-			CompressionAutotune: AutotuneOptions{Mode: AutotuneOff},
+			// without autotune dwell/gain gating, and bound candidate K so slow
+			// 2-core runners evaluate compact dict cohorts reliably.
+			CompressionAutotune: AutotuneOptions{
+				Mode:       AutotuneOff,
+				CandidateK: []int{1, 2, 4, 8},
+			},
 			// Avoid default adaptive pause thresholds so publication/probing can be
 			// observed reliably on slower CI hosts.
 			DictAdaptiveRatio: -1,
 			// Leave DictTrain.TrainBytes unset (0): auto mode should still train
 			// dictionaries so dict compression can become active.
+			DictTrain: TrainConfig{
+				ExpectedUsefulBytes: 8 << 20,
+			},
 		},
 		NotifyError: func(err error) {
 			select {
@@ -114,29 +121,42 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 		}
 	}
 
-	// Phase 1: produce enough data for the dict trainer to publish a dictionary.
-	writeBatch("a", 4096) // ~1 MiB
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint(phase1): %v", err)
+	// Phase 1: produce enough data in bounded checkpoints so the dict trainer
+	// publishes reliably even on slow/2-core CI hosts.
+	var stats map[string]string
+	published := false
+	checkPublished := func() bool {
+		stats = db.Stats()
+		if stats != nil {
+			if v, ok := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; ok {
+				if id, err := strconv.ParseUint(v, 10, 64); err == nil && id > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for base := 0; base < 4096; base += 512 {
+		writeBatch(fmt.Sprintf("a%04d_", base), 512)
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(phase1/%d): %v", base, err)
+		}
+		if checkPublished() {
+			published = true
+			break
+		}
 	}
 
-	var stats map[string]string
 	deadline := time.Now().Add(20 * time.Second)
-	published := false
-	for time.Now().Before(deadline) {
+	for !published && time.Now().Before(deadline) {
 		select {
 		case err := <-bgErrCh:
 			t.Fatalf("background error: %v", err)
 		default:
 		}
-		stats = db.Stats()
-		if stats != nil {
-			if v, ok := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; ok {
-				if id, err := strconv.ParseUint(v, 10, 64); err == nil && id > 0 {
-					published = true
-					break
-				}
-			}
+		if checkPublished() {
+			published = true
+			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

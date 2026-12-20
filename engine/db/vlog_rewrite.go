@@ -200,6 +200,11 @@ type ValueLogRewritePlanSegment struct {
 	BytesStale           int64
 	StaleRatio           float64
 	CodecUpgradeEligible bool
+	// CoalesceOnly reports that this segment was selected solely to coalesce
+	// small sealed rewrite-lane segments together. Callers slicing a plan into
+	// smaller execution batches must keep at least two CoalesceOnly peers
+	// together or defer them so a single segment is never rewritten alone.
+	CoalesceOnly bool
 }
 
 type ValueLogRewritePlan struct {
@@ -571,6 +576,7 @@ type rewriteSourceSelectionStats struct {
 	ageBlockedBytesStale              int64
 	ageBlockedMinRemainingAge         time.Duration
 	codecUpgradeIDs                   map[uint32]struct{}
+	coalesceOnlyIDs                   map[uint32]struct{}
 	codecUpgradeSkippedPareto         int
 	codecUpgradeSkippedIncompressible int
 }
@@ -2930,6 +2936,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 			if size > 0 && stale > 0 {
 				staleRatio = float64(stale) / float64(size)
 			}
+			_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
 			plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
 				FileID:               id,
 				BytesTotal:           size,
@@ -2937,6 +2944,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 				BytesStale:           stale,
 				StaleRatio:           staleRatio,
 				CodecUpgradeEligible: codecUpgradeEligible,
+				CoalesceOnly:         coalesceOnly,
 			})
 		}
 	}
@@ -3783,7 +3791,14 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	}
 	if len(coalescePool) >= rewriteCoalesceMinCount {
 		for _, id := range selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes) {
+			if _, alreadySelected := selected[id]; alreadySelected {
+				continue
+			}
 			selected[id] = struct{}{}
+			if stats.coalesceOnlyIDs == nil {
+				stats.coalesceOnlyIDs = make(map[uint32]struct{})
+			}
+			stats.coalesceOnlyIDs[id] = struct{}{}
 		}
 	}
 	return selected, stats, nil

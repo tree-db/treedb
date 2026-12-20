@@ -1124,6 +1124,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 		if size > 0 && stale > 0 {
 			staleRatio = float64(stale) / float64(size)
 		}
+		_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
 		plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
 			FileID:               id,
 			BytesTotal:           size,
@@ -1131,6 +1132,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 			BytesStale:           stale,
 			StaleRatio:           staleRatio,
 			CodecUpgradeEligible: codecUpgradeEligible,
+			CoalesceOnly:         coalesceOnly,
 		})
 	}
 	return plan, active, selectionFileSizes, activeValid, nil

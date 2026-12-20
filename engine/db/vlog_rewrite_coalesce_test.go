@@ -428,6 +428,11 @@ func TestValueLogRewriteOnline_LegacySmallLane253SegmentsCoalesceAndStopWithoutC
 	if plan.CodecUpgradeSegments != 0 {
 		t.Fatalf("plan.CodecUpgradeSegments=%d want 0", plan.CodecUpgradeSegments)
 	}
+	for _, seg := range plan.SelectedSegments {
+		if !seg.CoalesceOnly {
+			t.Fatalf("expected plan segment %d marked CoalesceOnly=true: %+v", seg.FileID, seg)
+		}
+	}
 
 	// First rewrite pass coalesces all 6 non-active segments into 1 new segment (7 -> 2 after GC).
 	stats1, err := d.ValueLogRewriteOnline(ctx, opts)

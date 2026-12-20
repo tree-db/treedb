@@ -1100,8 +1100,15 @@ func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewr
 	}
 
 	ids := make([]uint32, 0, maxSegments)
+	coalesceIDs := make([]uint32, 0, 2)
 	remaining := budgetLiveBytes
+	// Admit non-coalesce candidates first so real stale reclamation is never
+	// starved, then admit CoalesceOnly peers only when at least two fit within
+	// the remaining segment and byte budgets.
 	for _, seg := range candidates {
+		if seg.CoalesceOnly {
+			continue
+		}
 		if len(ids) >= maxSegments {
 			break
 		}
@@ -1119,6 +1126,28 @@ func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewr
 		if budgetLiveBytes > 0 && remaining > 0 {
 			remaining -= live
 		}
+	}
+	for _, seg := range candidates {
+		if !seg.CoalesceOnly {
+			continue
+		}
+		if len(ids)+len(coalesceIDs) >= maxSegments {
+			break
+		}
+		live := seg.BytesLive
+		if live <= 0 {
+			live = 0
+		}
+		if budgetLiveBytes > 0 && live > remaining {
+			continue
+		}
+		coalesceIDs = append(coalesceIDs, seg.FileID)
+		if budgetLiveBytes > 0 {
+			remaining -= live
+		}
+	}
+	if len(coalesceIDs) >= 2 {
+		ids = append(ids, coalesceIDs...)
 	}
 	return ids
 }

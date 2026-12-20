@@ -726,7 +726,7 @@ func TestPrepareReadOnly_CountTouchedOldEntriesRejectsMalformedEmptyNonFirstKey(
 }
 
 func TestPrepareReadOnlyAndApply_RejectsOverlappingRepairedLeafMaxKey(t *testing.T) {
-	for _, tc := range []string{"sibling", "ancestor"} {
+	for _, tc := range []string{"sibling", "ancestor", "lower-fence"} {
 		t.Run(tc, func(t *testing.T) {
 			dir := t.TempDir()
 			p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
@@ -778,14 +778,16 @@ func TestPrepareReadOnlyAndApply_RejectsOverlappingRepairedLeafMaxKey(t *testing
 			}
 
 			var rootID uint64
-			if tc == "sibling" {
+			writeKey := []byte("b")
+			switch tc {
+			case "sibling":
 				// Repaired child[1] has min="m" (< "t") but max="z" (>= "t").
 				rootID = buildInternal([]internalEntry{
 					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
 					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "3"}}))},
 					{key: []byte("t"), child: page.PageChildRef(buildLeaf([][2]string{{"t", "4"}}))},
 				})
-			} else {
+			case "ancestor":
 				// Subtree under root[0] has inherited upper fence "t"; child[1] has min="m", max="z" (>= "t").
 				leftSub := buildInternal([]internalEntry{
 					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
@@ -798,15 +800,30 @@ func TestPrepareReadOnlyAndApply_RejectsOverlappingRepairedLeafMaxKey(t *testing
 					{key: []byte{}, child: page.PageChildRef(leftSub)},
 					{key: []byte("t"), child: page.PageChildRef(rightSub)},
 				})
+			case "lower-fence":
+				// Subtree under root[1] has inherited lower fence "m", an empty
+				// first leaf, and a malformed second leaf containing "b" (< "m").
+				leftSub := buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+				})
+				rightSub := buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"b", "2"}}))},
+				})
+				rootID = buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(leftSub)},
+					{key: []byte("m"), child: page.PageChildRef(rightSub)},
+				})
+				writeKey = []byte("z")
 			}
 
 			wb := batch.New(nil, 1024)
 			defer wb.Close()
-			if err := wb.Set([]byte("b"), []byte("new")); err != nil {
+			if err := wb.Set(writeKey, []byte("new")); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); err == nil {
-				t.Fatalf("expected error for overlapping repaired leaf max key (%s boundary)", tc)
+				t.Fatalf("expected error for invalid repaired leaf bounds (%s)", tc)
 			}
 		})
 	}

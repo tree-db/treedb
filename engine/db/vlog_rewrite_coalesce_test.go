@@ -4397,6 +4397,26 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 	if got := selectRewriteCoalesceAdditions(resetPool, map[uint32]struct{}{}, 0, 0, 0, 8176, 1<<20); len(got) != 2 || got[0] != id2 || got[1] != id3 {
 		t.Fatalf("expected balanced pair [%d %d] after peer-ratio reset, got=%v", id2, id3, got)
 	}
+
+	// Tiny outlier at index 0 must NOT poison RMQ feasibility checks for
+	// later suffixes [start+1, r] (preventing quadratic rescans in the
+	// peer-ratio-guarded pass where outlier cannot pair with large peers).
+	outlierPool := make([]rewriteCoalesceCandidate, bigN+1)
+	outlierPool[0] = rewriteCoalesceCandidate{
+		fileID:    mustRewriteLaneFileID(t, defaultRewriteLaneID, 1),
+		liveBytes: 1_000,
+		copyBytes: 996,
+	}
+	for i := 0; i < bigN; i++ {
+		outlierPool[i+1] = rewriteCoalesceCandidate{
+			fileID:    mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+2)),
+			liveBytes: 1_000_000,
+			copyBytes: int64(999_000 - i),
+		}
+	}
+	if got := pickRewriteCoalesceGroup(outlierPool, 0, 0, 0, 0, 0, 1_100_000, -1, 4<<20, false); len(got) != 0 {
+		t.Fatalf("expected nil with tiny outlier + 2000 large decreasing peers under 1.1MB copy budget (guarded pass), got=%v", got)
+	}
 }
 
 func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {
@@ -5613,5 +5633,97 @@ func TestValueLogRewriteOnline_DeferredCoalesceRevalidatesCollectionRootEpoch(t 
 		if err := d.applyRewriteSwapBatchToCollectionRootWithOwner(staleEpochState, nil, false, nil); err != nil {
 			t.Fatalf("expected clean no-op on systemEpoch mismatch, got=%v", err)
 		}
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceStrictFirstRecordCopyBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, grouped := range []bool{false, true} {
+		name := "ungrouped"
+		if grouped {
+			name = "grouped"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, err := Open(Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+
+			vlogDir := filepath.Join(dir, "value_vlog")
+			if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+				t.Fatalf("mkdir value_vlog: %v", err)
+			}
+			writeSeg := func(seq uint32, rid uint64, val []byte) (uint32, page.ValuePtr) {
+				fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+				segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+				w, err := valuelog.NewWriter(segPath, fileID)
+				if err != nil {
+					t.Fatalf("NewWriter(%d): %v", seq, err)
+				}
+				var ptr page.ValuePtr
+				if grouped {
+					ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+					if err != nil {
+						_ = w.Close()
+						t.Fatalf("AppendFrame(%d): %v", seq, err)
+					}
+					ptr = ptrs[0]
+				} else {
+					ptr, err = w.Append(0, nil, rid, val)
+					if err != nil {
+						_ = w.Close()
+						t.Fatalf("Append(%d): %v", seq, err)
+					}
+				}
+				if err := w.Sync(); err != nil {
+					_ = w.Close()
+					t.Fatalf("Sync(%d): %v", seq, err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("Close(%d): %v", seq, err)
+				}
+				registerTestValueLogProducer(t, dir, segPath, fileID)
+				return fileID, ptr
+			}
+			id1, p1 := writeSeg(1, 95_100_001, bytes.Repeat([]byte("G"), 4096))
+			id2, p2 := writeSeg(2, 95_200_001, bytes.Repeat([]byte("H"), 4096))
+			b := d.NewBatch().(*Batch)
+			if err := b.SetPointer([]byte("sf-1"), p1); err != nil {
+				t.Fatalf("SetPointer 1: %v", err)
+			}
+			if err := b.SetPointer([]byte("sf-2"), p2); err != nil {
+				t.Fatalf("SetPointer 2: %v", err)
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			closeNoErr(t, b)
+			if err := d.RefreshValueLogSet(); err != nil {
+				t.Fatalf("RefreshValueLogSet: %v", err)
+			}
+
+			const maxCopied = int64(1024)
+			stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+				SourceFileIDs:                []uint32{id1, id2},
+				MaxSegmentBytes:              1 << 20,
+				MaxCopiedBytes:               maxCopied,
+				RequireSegmentCountReduction: true,
+			})
+			if err != nil {
+				t.Fatalf("ValueLogRewriteOnline: %v", err)
+			}
+			if !stats.SegmentCountReductionAborted {
+				t.Fatalf("expected SegmentCountReductionAborted=true when first record exceeds MaxCopiedBytes, got=%+v", stats)
+			}
+			if stats.RecordsCopied != 0 {
+				t.Fatalf("expected 0 RecordsCopied, got=%+v", stats)
+			}
+			if stats.DiscardedValueBytesCopied+stats.SourceBytesProcessed > maxCopied {
+				t.Fatalf("expected Discarded+Processed <= %d, got discarded=%d processed=%d",
+					maxCopied, stats.DiscardedValueBytesCopied, stats.SourceBytesProcessed)
+			}
+		})
 	}
 }

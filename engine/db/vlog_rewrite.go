@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -3948,31 +3949,38 @@ func pickRewriteCoalesceGroup(
 	if maxLiveForGroup <= 0 {
 		return nil
 	}
-	// Precompute prefix 1st and 2nd smallest copyBytes in O(n) (unselected is
-	// sorted ascending by liveBytes) so each candidate checks whether ANY
-	// distinct peer fits both maxLiveForGroup and maxCopiedBytes in O(log n),
-	// avoiding quadratic rescans even when copy and source budgets conflict.
-	prefMin1 := make([]int64, n)
-	prefMin1Idx := make([]int, n)
-	prefMin2 := make([]int64, n)
-	prefMin1[0] = unselected[0].copyBytes
-	prefMin1Idx[0] = 0
-	prefMin2[0] = math.MaxInt64
-	for i := 1; i < n; i++ {
-		c := unselected[i].copyBytes
-		if c < prefMin1[i-1] {
-			prefMin1[i] = c
-			prefMin1Idx[i] = i
-			prefMin2[i] = prefMin1[i-1]
-		} else {
-			prefMin1[i] = prefMin1[i-1]
-			prefMin1Idx[i] = prefMin1Idx[i-1]
-			if c < prefMin2[i-1] {
-				prefMin2[i] = c
+	// Build an O(n log n) sparse table over copyBytes so each candidate checks
+	// the exact interval [start+1, r] (excluding earlier outliers) in O(1)
+	// against both maxLiveForGroup and maxCopiedBytes.
+	levels := bits.Len(uint(n))
+	rmq := make([][]int64, levels)
+	rmq[0] = make([]int64, n)
+	for i := 0; i < n; i++ {
+		rmq[0][i] = unselected[i].copyBytes
+	}
+	for k := 1; k < levels; k++ {
+		step := 1 << (k - 1)
+		width := n - (1 << k) + 1
+		row := make([]int64, width)
+		prev := rmq[k-1]
+		for i := 0; i < width; i++ {
+			a, b := prev[i], prev[i+step]
+			if b < a {
+				row[i] = b
 			} else {
-				prefMin2[i] = prefMin2[i-1]
+				row[i] = a
 			}
 		}
+		rmq[k] = row
+	}
+	queryMinCopy := func(lo, hi int) int64 {
+		k := bits.Len(uint(hi-lo+1)) - 1
+		a := rmq[k][lo]
+		b := rmq[k][hi-(1<<k)+1]
+		if b < a {
+			return b
+		}
+		return a
 	}
 	hasTried := false
 	var minTriedCopyBytes int64
@@ -3991,10 +3999,7 @@ func pickRewriteCoalesceGroup(
 		if r <= start {
 			continue
 		}
-		bestPeerCopy := prefMin1[r]
-		if prefMin1Idx[r] == start {
-			bestPeerCopy = prefMin2[r]
-		}
+		bestPeerCopy := queryMinCopy(start+1, r)
 		copyBytes := unselected[start].copyBytes
 		if copyBytes > maxCopiedBytes || bestPeerCopy > maxCopiedBytes-copyBytes {
 			continue
@@ -6133,7 +6138,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							return err
 						}
 						sourceBytes = int64(recordLen)
-						if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+						if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || deferPublishForSegmentReduction || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 							budgetSkippedRecord = true
 							stopScanning = true
 							break
@@ -6146,7 +6151,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						return err
 					}
 					sourceBytes = int64(recordLen)
-					if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+					if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || deferPublishForSegmentReduction || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 						budgetSkippedRecord = true
 						stopScanning = true
 						break

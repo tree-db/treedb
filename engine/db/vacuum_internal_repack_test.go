@@ -5283,3 +5283,269 @@ func TestOrdinaryLeafRelocationAllocTrackerSplitRootRetryRetiresFailedWrapperPag
 		})
 	}
 }
+
+func TestVacuumCowPatchInternalTreeStalledBridgeConverges(t *testing.T) {
+	// Exercise a real 3 -> 2 -> 2 -> 1 transition through cowPatchInternalTree:
+	// start with a valid height-2 compact tree whose left height-1 child (2)
+	// is filled with distinct small keys and whose right child (4) holds a
+	// 4,059-byte separator. Inserting one more key into child 2 splits it into
+	// two height-1 pages [40, 41] separated by a short key, so patchNode emits
+	// 3 rootPages [40, 41, 4]. Level 1 packs (40,41)->148 and (4)->20 (3 -> 2).
+	// Level 2 stalls at 2 -> 2 with adjacent IDs [30, 31], shrinking compact
+	// child-ref width from 4 to 2 bytes, so the single in-loop bridge lets
+	// level 3 wrap into a single compact root (50).
+	const gap = 128
+	path := filepath.Join(t.TempDir(), "dst.db")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 4096*page.PageSize); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := pager.Open(path, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+
+	opts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+
+	// Fill page 2 with distinct small keys until full so one insert splits it
+	// into two height-1 pages separated by a short key.
+	var baseLeaves []internalRewriteEntry
+	buf2 := make([]byte, page.PageSize)
+	b2 := node.NewBuilderWithOptions(buf2, page.PageTypeInternal, opts)
+	b2.SetPageID(2)
+	for i := 0; ; i++ {
+		var k []byte
+		if i > 0 {
+			k = []byte(fmt.Sprintf("a-%04d", i))
+		}
+		ref := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: uint64(i+1) * 4096})
+		if err := b2.AddInternalChildRef(k, ref); errors.Is(err, node.ErrNodeFull) {
+			break
+		} else if err != nil {
+			t.Fatalf("fill page 2 (%d): %v", i, err)
+		}
+		baseLeaves = append(baseLeaves, internalRewriteEntry{key: k, ref: ref})
+	}
+	b2.Finish()
+	if err := dst.Write(2, buf2); err != nil {
+		t.Fatalf("dst.Write(2): %v", err)
+	}
+	if len(baseLeaves) < 4 {
+		t.Fatalf("expected >=4 leaves in packed page 2, got %d", len(baseLeaves))
+	}
+
+	// Page 4 holds the 4,059-byte separator; height-2 root 5 points to [2, 4]
+	// (adjacent IDs fit 4,096B compact!).
+	sep := bytes.Repeat([]byte("k"), 4059)
+	sepLeaf := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 1 << 20})
+	writePage := func(id uint64, keys [][]byte, refs ...page.ChildRef) {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		b.SetPageID(id)
+		for i, k := range keys {
+			if err := b.AddInternalChildRef(k, refs[i]); err != nil {
+				t.Fatalf("AddInternalChildRef(%d, len=%d): %v", i, len(k), err)
+			}
+		}
+		b.Finish()
+		if err := dst.Write(id, buf); err != nil {
+			t.Fatalf("dst.Write(%d): %v", id, err)
+		}
+	}
+	writePage(4, [][]byte{sep}, sepLeaf)
+	writePage(5, [][]byte{nil, sep}, page.PageChildRef(2), page.PageChildRef(4))
+
+	base := freelist.New(dst, 0)
+	base.SetPreferAppend(false)
+	base.SetFreelistRegion(0, 0)
+	// LIFO pop order (from right to left):
+	// - patchNode writes split height-1 pages 40 and 41 -> rootPages = [40, 41, 4] (3 pages)
+	// - Attempt 1 (compact): level 1 packs (40,41)->148, (4)->20; level 2 stalls (148)->30, (20)->31 -> frees
+	// - Attempt 2 (plain): level 1 packs (40,41)->31, (4)->30; level 2 overflows (4099 > 4096) -> frees
+	// - Attempt 3 (compact + 1 bridge): level 1 packs -> [148, 20], level 2 bridges -> [30, 31], level 3 -> 50
+	for _, id := range []uint64{50, 31, 30, 20, 20 + gap, 41, 40} {
+		if err := base.Free(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trace := newSplitRetryTraceAlloc(base)
+	for _, id := range []uint64{2, 4, 5} {
+		trace.ids = append(trace.ids, id)
+		trace.live[id] = 1
+	}
+	shared := newVacuumSharedCollectionRoots(trace, nil, bulk.BuildOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	})
+	shared.dagByDest[2] = &vacuumSharedPageNode{destPageID: 2, refCount: 1}
+	shared.dagByDest[4] = &vacuumSharedPageNode{destPageID: 4, refCount: 1}
+	shared.dagByDest[5] = &vacuumSharedPageNode{destPageID: 5, children: []uint64{2, 4}, refCount: 1}
+
+	extraKey := []byte(fmt.Sprintf("a-%04d", len(baseLeaves)))
+	extraLeaf := page.LeafLogChildRef(page.LeafLogPtr{FileID: 2, Offset: 4096})
+	ops := []vacuumLeafRefDeltaOp{{key: extraKey, childRef: extraLeaf}}
+
+	newRoot, newly, err := shared.cowPatchInternalTree(dst, 5, ops, opts)
+	t.Logf("newRoot=%d newly=%d alloc=%v freed=%v err=%v", newRoot, newly, trace.ids, trace.freed, err)
+	if err != nil || newRoot == 0 {
+		t.Fatalf("cowPatchInternalTree stalled bridge: root=%d newly=%d err=%v (alloc=%v freed=%v)",
+			newRoot, newly, err, trace.ids, trace.freed)
+	}
+
+	// Verify checksums, separator ordering, and exact leaf references.
+	var leaves []internalRewriteEntry
+	seen := make(map[uint64]struct{})
+	var walk func(pid uint64, inherited []byte)
+	walk = func(pid uint64, inherited []byte) {
+		if _, dup := seen[pid]; dup {
+			t.Fatalf("unexpected shared/cyclic page %d", pid)
+		}
+		seen[pid] = struct{}{}
+		buf, gerr := dst.Get(pid)
+		if gerr != nil {
+			t.Fatalf("dst.Get(%d): %v", pid, gerr)
+		}
+		n := node.NewNode(buf)
+		if !n.VerifyChecksum() {
+			t.Fatalf("page %d checksum verification failed", pid)
+		}
+		var prev []byte
+		for j := uint16(0); j < n.Count(); j++ {
+			k, ref, eerr := n.GetInternalEntryRefView(j)
+			if eerr != nil {
+				t.Fatalf("GetInternalEntryRefView(%d, %d): %v", pid, j, eerr)
+			}
+			if j > 0 && bytes.Compare(prev, k) >= 0 {
+				t.Fatalf("page %d keys out of order at %d", pid, j)
+			}
+			prev = append(prev[:0], k...)
+			effKey := append([]byte(nil), k...)
+			if j == 0 && len(inherited) > 0 && len(effKey) == 0 {
+				effKey = append([]byte(nil), inherited...)
+			}
+			if ref.Kind == page.ChildRefPage {
+				walk(ref.Page, effKey)
+			} else {
+				leaves = append(leaves, internalRewriteEntry{key: effKey, ref: ref})
+			}
+		}
+	}
+	walk(newRoot, nil)
+
+	wantLeaves := append(append([]internalRewriteEntry(nil), baseLeaves...),
+		internalRewriteEntry{key: extraKey, ref: extraLeaf},
+		internalRewriteEntry{key: sep, ref: sepLeaf},
+	)
+	if len(leaves) != len(wantLeaves) {
+		t.Fatalf("leaf count=%d want %d", len(leaves), len(wantLeaves))
+	}
+	for i, want := range wantLeaves {
+		if leaves[i].ref != want.ref || !bytes.Equal(leaves[i].key, want.key) {
+			t.Fatalf("leaf[%d] mismatch: got (len=%d, %+v) want (len=%d, %+v)",
+				i, len(leaves[i].key), leaves[i].ref, len(want.key), want.ref)
+		}
+	}
+
+	// Release both old root (5) and new root (newRoot) — every allocated page
+	// must be freed cleanly with zero leaks and zero DAG entries left.
+	if _, err := shared.releaseDest(newRoot); err != nil {
+		t.Fatalf("releaseDest(newRoot): %v", err)
+	}
+	if _, err := shared.releaseDest(5); err != nil {
+		t.Fatalf("releaseDest(5): %v", err)
+	}
+	if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
+		t.Fatalf("leaked pages after release: live=%v alloc=%v freed=%v", trace.live, trace.ids, trace.freed)
+	}
+	if len(shared.dagByDest) != 0 || len(shared.dagBySource) != 0 {
+		t.Fatalf("leaked DAG entries after release: byDest=%d bySource=%d", len(shared.dagByDest), len(shared.dagBySource))
+	}
+
+	// Also assert the literal 3 -> 2 -> 2 -> 1 wrapSplitInternalLevelWithRetry
+	// transition directly (since patchNode's writePatchedInternalPages already
+	// packs [40, 41, 4] -> [148, 20] before calling the wrapper).
+	t.Run("wrap-3-to-2-to-2-to-1", func(t *testing.T) {
+		p2Path := filepath.Join(t.TempDir(), "wrap.db")
+		if err := os.WriteFile(p2Path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(p2Path, 4096*page.PageSize); err != nil {
+			t.Fatal(err)
+		}
+		p2, err := pager.Open(p2Path, 16<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p2.Close() }()
+		fl := freelist.New(p2, 0)
+		fl.SetPreferAppend(false)
+		fl.SetFreelistRegion(0, 0)
+		// Attempt 1 (compact): level 1 (3->2) pops 148, 20; level 2 (2->2) pops 30, 31 -> frees 148,20,30,31
+		// Attempt 2 (plain): level 1 (3->2) pops 31, 30; level 2 overflows -> frees 31,30,20,148
+		// Attempt 3 (compact + 1 bridge): level 1 pops 148,20 (3->2); level 2 pops 30,31 (2->2, bridge consumed); level 3 pops 50 (2->1)
+		for _, id := range []uint64{50, 31, 30, 20, 20 + gap} {
+			if err := fl.Free(id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tr := newSplitRetryTraceAlloc(fl)
+		var allocIDs []uint64
+		var levelSizes []int
+		wrappedBuild := func(entries []internalRewriteEntry, o node.BuilderOptions, hint uint64, ap func(uint64) (uint64, []byte, error), wp func(uint64, []byte) error) ([]internalRewriteEntry, error) {
+			next, berr := buildSplitPatchedInternalLevel(entries, o, hint, ap, wp)
+			if berr == nil {
+				levelSizes = append(levelSizes, len(next))
+			}
+			return next, berr
+		}
+		ap := func(hint uint64) (uint64, []byte, error) {
+			pid, aerr := tr.Alloc(hint)
+			if aerr != nil {
+				return 0, nil, aerr
+			}
+			allocIDs = append(allocIDs, pid)
+			return pid, make([]byte, page.PageSize), nil
+		}
+		wp := func(pid uint64, data []byte) error { return p2.Write(pid, data) }
+		reset := func() error {
+			for _, pid := range allocIDs {
+				if ferr := tr.Free(pid); ferr != nil {
+					return ferr
+				}
+			}
+			allocIDs = nil
+			return nil
+		}
+		three := []internalRewriteEntry{
+			{key: nil, ref: page.PageChildRef(40)},
+			{key: []byte("a"), ref: page.PageChildRef(41)},
+			{key: sep, ref: page.PageChildRef(4)},
+		}
+		root, werr := wrapSplitInternalLevelWithRetry(wrappedBuild, three, opts, 5, ap, wp, reset)
+		t.Logf("root=%d levelSizes=%v alloc=%v freed=%v err=%v", root, levelSizes, tr.ids, tr.freed, werr)
+		if werr != nil || root != 50 {
+			t.Fatalf("expected root=50 err=nil, got root=%d err=%v (levels=%v alloc=%v freed=%v)", root, werr, levelSizes, tr.ids, tr.freed)
+		}
+		// Final compact attempt must record 3 -> 2 -> 2 -> 1.
+		tail := levelSizes[len(levelSizes)-3:]
+		if len(levelSizes) < 3 || tail[0] != 2 || tail[1] != 2 || tail[2] != 1 {
+			t.Fatalf("expected final attempt transitions [2 2 1], got levelSizes=%v", levelSizes)
+		}
+		if len(tr.live) != 5 {
+			t.Fatalf("expected 5 live pages [148 20 30 31 50], got %v", tr.live)
+		}
+		if err := reset(); err != nil {
+			t.Fatalf("cleanup reset: %v", err)
+		}
+		if len(tr.live) != 0 || len(tr.freed) != len(tr.ids) {
+			t.Fatalf("leaked pages: live=%v alloc=%v freed=%v", tr.live, tr.ids, tr.freed)
+		}
+	})
+}

@@ -2023,9 +2023,22 @@ func wrapSplitInternalLevels(
 	allocPage func(hint uint64) (uint64, []byte, error),
 	writePage func(id uint64, data []byte) error,
 ) (uint64, error) {
+	return wrapSplitInternalLevelsWithBridge(buildLevel, pages, opts, allocHint, allocPage, writePage, false)
+}
+
+func wrapSplitInternalLevelsWithBridge(
+	buildLevel splitInternalLevelBuildFunc,
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+	allowOneCompactBridge bool,
+) (uint64, error) {
 	if len(pages) == 0 {
 		return 0, errors.New("internal rewrite: empty split root")
 	}
+	bridgeAvailable := allowOneCompactBridge
 	current := pages
 	for len(current) > 1 {
 		next, err := buildLevel(current, opts, allocHint, allocPage, writePage)
@@ -2033,6 +2046,15 @@ func wrapSplitInternalLevels(
 			return 0, err
 		}
 		if len(next) >= len(current) {
+			if bridgeAvailable && len(next) == len(current) {
+				beforeBytes, okBefore := internalCompactPageRefBytes(current)
+				afterBytes, okAfter := internalCompactPageRefBytes(next)
+				if okBefore && okAfter && afterBytes < beforeBytes {
+					bridgeAvailable = false
+					current = next
+					continue
+				}
+			}
 			return 0, errSplitInternalRootNonConverging
 		}
 		current = next
@@ -2046,8 +2068,9 @@ func wrapSplitInternalLevels(
 // base-delta encodings, it resets the failed attempt and retries with plain
 // BuilderOptions{}. If plain fallback also fails for a prefix+compact root
 // (e.g. a 4,059-byte separator with descending child IDs spaced >= 128 apart),
-// it tries at most one compact bridge level and continues only when the bridge
-// reduces page count or strictly shrinks compact child-ref encoding width.
+// it retries compact wrapping while allowing at most one equal-page-count
+// bridge level at whichever level stalls, continuing only when that bridge
+// strictly shrinks the compact child-ref encoding width.
 func wrapSplitInternalLevelWithRetry(
 	buildLevel splitInternalLevelBuildFunc,
 	pages []internalRewriteEntry,
@@ -2075,19 +2098,7 @@ func wrapSplitInternalLevelWithRetry(
 			return 0, errors.Join(wrapErr, resetErr)
 		}
 	}
-	bridged, bridgeErr := buildLevel(pages, opts, allocHint, allocPage, writePage)
-	if bridgeErr != nil {
-		return 0, bridgeErr
-	}
-	if len(bridged) == 1 {
-		return bridged[0].ref.Page, nil
-	}
-	beforeBytes, okBefore := internalCompactPageRefBytes(pages)
-	afterBytes, okAfter := internalCompactPageRefBytes(bridged)
-	if len(bridged) < len(pages) || (okBefore && okAfter && afterBytes < beforeBytes) {
-		return wrapSplitInternalLevels(buildLevel, bridged, opts, allocHint, allocPage, writePage)
-	}
-	return 0, errSplitInternalRootNonConverging
+	return wrapSplitInternalLevelsWithBridge(buildLevel, pages, opts, allocHint, allocPage, writePage, true)
 }
 
 // wrapSplitInternalRoot reduces multiple split root pages into a single root page

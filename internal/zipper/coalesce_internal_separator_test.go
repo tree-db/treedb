@@ -1056,31 +1056,61 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 	})
 
 	t.Run("cyclic-mixed-depth-predecessor-rejected", func(t *testing.T) {
-		_, _, z, buildLeaf, buildInternal := setup(t)
-		// Self-referencing internal page at child[0], leaf at child[1] with empty key.
-		cycID := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(0)}})
-		pData, err := z.pager.GetForWrite(cycID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cb := z.newBuilderForType(pData, page.PageTypeInternal, nil)
-		cb.SetPageID(cycID)
-		if err := cb.AddInternalChildRef([]byte{}, page.PageChildRef(cycID)); err != nil {
-			t.Fatal(err)
-		}
-		cb.FinishNoNode()
+		for _, emptySecond := range []bool{false, true} {
+			name := fmt.Sprintf("emptySecond=%v", emptySecond)
+			t.Run(name, func(t *testing.T) {
+				_, _, z, buildLeaf, buildInternal := setup(t)
+				// Self-referencing internal page at child[0], leaf at child[1] with empty key.
+				cycID := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(0)}})
+				pData, err := z.pager.GetForWrite(cycID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cb := z.newBuilderForType(pData, page.PageTypeInternal, nil)
+				cb.SetPageID(cycID)
+				if err := cb.AddInternalChildRef([]byte{}, page.PageChildRef(cycID)); err != nil {
+					t.Fatal(err)
+				}
+				cb.FinishNoNode()
 
+				var secondLeaf uint64
+				if emptySecond {
+					secondLeaf = buildLeaf(nil)
+				} else {
+					secondLeaf = buildLeaf([][2]string{{"m", "1"}})
+				}
+				rootID := buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(cycID)},
+					{key: []byte{}, child: page.PageChildRef(secondLeaf)},
+				})
+				wb := batch.New(nil, 1024)
+				defer wb.Close()
+				if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+					t.Fatalf("expected ErrSpanNativeReducerValidation for mixed-depth cyclic predecessor (%s), got %v", name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("duplicate-empty-child-ref-rejected", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		dupEmpty := buildLeaf(nil)
+		otherLeaf := buildLeaf([][2]string{{"t", "1"}})
 		rootID := buildInternal([]internalEntry{
-			{key: []byte{}, child: page.PageChildRef(cycID)},
-			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "1"}}))},
+			{key: []byte{}, child: page.PageChildRef(dupEmpty)},
+			{key: []byte{}, child: page.PageChildRef(dupEmpty)},
+			{key: []byte("t"), child: page.PageChildRef(otherLeaf)},
 		})
 		wb := batch.New(nil, 1024)
 		defer wb.Close()
-		if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+		if err := wb.Set([]byte("u"), []byte("2")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
-			t.Fatalf("expected ErrSpanNativeReducerValidation for mixed-depth cyclic predecessor, got %v", err)
+			t.Fatalf("expected ErrSpanNativeReducerValidation for duplicate child ref, got %v", err)
 		}
 	})
 }

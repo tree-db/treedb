@@ -5331,11 +5331,16 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 	}
 
 	raw := make([]normalizedInternalEntry, int(count))
+	seen := make(map[page.ChildRef]struct{}, int(count))
 	for i := uint16(0); i < count; i++ {
 		k, childRef, err := oldNode.GetInternalEntryRefView(i)
 		if err != nil {
 			return nil, nil, err
 		}
+		if _, dup := seen[childRef]; dup {
+			return nil, nil, fmt.Errorf("%w: duplicate child ref in malformed internal node at child %d", ErrSpanNativeReducerValidation, i)
+		}
+		seen[childRef] = struct{}{}
 		var keyCopy []byte
 		if len(k) == 0 {
 			keyCopy = []byte{}
@@ -5388,6 +5393,11 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		if nCount == 0 {
 			if leafScratchRef {
 				releaseLeafPageScratch(scratch, leafScratch)
+			}
+			// Validate that the retained predecessor is also a leaf before
+			// dropping an empty malformed child, avoiding mixed-depth cycles.
+			if _, _, maxErr := z.internalLeafMaxKey(prev.child, metrics, scratch); maxErr != nil {
+				return nil, nil, maxErr
 			}
 			dropped = append(dropped, e.child)
 			continue

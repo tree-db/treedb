@@ -46,14 +46,25 @@ func advLockQueryBool(t *testing.T, ctx context.Context, conn *stdsql.Conn, q st
 	return got
 }
 
+func advLockQueryVoid(t *testing.T, ctx context.Context, conn *stdsql.Conn, q string, args ...any) {
+	t.Helper()
+	var got stdsql.NullString
+	if err := conn.QueryRowContext(ctx, q, args...).Scan(&got); err != nil {
+		t.Fatalf("%s: unexpected error: %v", q, err)
+	}
+	if !got.Valid || got.String != "" {
+		t.Fatalf("%s: expected non-null empty void, got %#v", q, got)
+	}
+}
+
 func advLockQueryNull(t *testing.T, ctx context.Context, conn *stdsql.Conn, q string, args ...any) {
 	t.Helper()
-	var got stdsql.NullBool
+	var got stdsql.NullString
 	if err := conn.QueryRowContext(ctx, q, args...).Scan(&got); err != nil {
 		t.Fatalf("%s: unexpected error: %v", q, err)
 	}
 	if got.Valid {
-		t.Fatalf("%s: expected NULL, got %v", q, got.Bool)
+		t.Fatalf("%s: expected NULL, got %v", q, got.String)
 	}
 }
 
@@ -90,7 +101,7 @@ func TestPGAdvisoryLock_SessionBasicAndNamespaces(t *testing.T) {
 	defer c2.Close()
 
 	// 1-arg lock via pg_advisory_lock and pg_catalog prefix.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock($1)`, int64(42))
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock($1)`, int64(42))
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, int64(42)) {
 		t.Fatal("c2 unexpectedly acquired 1-arg lock 42 held by c1")
 	}
@@ -108,7 +119,7 @@ func TestPGAdvisoryLock_SessionBasicAndNamespaces(t *testing.T) {
 
 	// Boundary values for int64 and (int32, int32).
 	for _, k := range []int64{math.MinInt64, math.MaxInt64, -1} {
-		advLockQueryNull(t, ctx, c1, `SELECT pg_catalog.pg_advisory_lock($1)`, k)
+		advLockQueryVoid(t, ctx, c1, `SELECT pg_catalog.pg_advisory_lock($1)`, k)
 		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1)`, k) {
 			t.Fatalf("c2 acquired boundary 1-arg lock %d", k)
 		}
@@ -121,7 +132,7 @@ func TestPGAdvisoryLock_SessionBasicAndNamespaces(t *testing.T) {
 		{math.MaxInt32, math.MinInt32},
 		{-1, -1},
 	} {
-		advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock($1, $2)`, pair[0], pair[1])
+		advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock($1, $2)`, pair[0], pair[1])
 		if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock($1, $2)`, pair[0], pair[1]) {
 			t.Fatalf("c2 acquired boundary 2-arg lock %v", pair)
 		}
@@ -131,7 +142,7 @@ func TestPGAdvisoryLock_SessionBasicAndNamespaces(t *testing.T) {
 	}
 
 	// Re-entrancy: c1 holds 42 twice, must unlock twice.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(42)`) {
 		t.Fatal("c2 unlocked c1's lock")
 	}
@@ -229,7 +240,7 @@ func TestPGAdvisoryLock_SharedAndExclusive(t *testing.T) {
 	defer c2.Close()
 
 	// Both sessions can hold shared locks simultaneously.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(7)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock_shared(7)`)
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock_shared(7)`) {
 		t.Fatal("c2 failed to acquire shared lock 7 alongside c1")
 	}
@@ -306,12 +317,12 @@ func TestPGAdvisoryLock_BlockingAndContextCancelWaiterCleanup(t *testing.T) {
 	}
 	defer c2.Close()
 
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(100)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(100)`)
 
 	// Cancel many waiters while c1 still holds the lock; none may leak in e.waiters.
 	for range 10 {
 		waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		err := c2.QueryRowContext(waitCtx, `SELECT pg_advisory_lock(100)`).Scan(&dummy)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -336,7 +347,7 @@ func TestPGAdvisoryLock_BlockingAndContextCancelWaiterCleanup(t *testing.T) {
 	// Blocking waiter wakes promptly when c1 unlocks.
 	done := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		done <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(100)`).Scan(&dummy)
 	}()
 
@@ -392,7 +403,7 @@ func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var nullBool stdsql.NullBool
+	var nullBool stdsql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_lock(11)`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
@@ -405,8 +416,8 @@ func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_unlock_all()`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
-	if nullBool.Valid {
-		t.Fatalf("pg_advisory_unlock_all expected NULL, got %v", nullBool.Bool)
+	if !nullBool.Valid || nullBool.String != "" {
+		t.Fatalf("pg_advisory_unlock_all expected non-null empty void, got %#v", nullBool)
 	}
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(11)`) {
 		t.Fatal("c2 failed to acquire 11 after unlock_all")
@@ -423,10 +434,10 @@ func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(13)`) {
 		t.Fatal("c2 failed to acquire 13 after tx rollback")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Closing c1 releases its session locks automatically (Raw + Close path).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(21)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(21)`)
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(21)`) {
 		t.Fatal("c2 acquired 21 while c1 still held it")
 	}
@@ -439,7 +450,7 @@ func TestPGAdvisoryLock_UnlockAllAndConnCloseAndResetSession(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(21)`) {
 		t.Fatal("c2 failed to acquire 21 after ResetSession")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Direct sqlConn.Close releases session locks.
 	rawConn, err := connector.Connect(ctx)
@@ -481,11 +492,11 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 	defer c2.Close()
 
 	// Autocommit xact locks release before returning.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_xact_lock(55)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_xact_lock(55)`)
 	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_xact_lock(55)`) {
 		t.Fatal("autocommit pg_try_advisory_xact_lock(55) failed")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_xact_lock_shared(55)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_xact_lock_shared(55)`)
 	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_xact_lock_shared(55)`) {
 		t.Fatal("autocommit pg_try_advisory_xact_lock_shared(55) failed")
 	}
@@ -498,7 +509,7 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		done <- c1.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(55)`).Scan(&dummy)
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -521,7 +532,7 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var nullBool stdsql.NullBool
+	var nullBool stdsql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(66)`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
@@ -606,8 +617,8 @@ func TestPGAdvisoryLock_XactCommitRollbackSavepointAndAutocommit(t *testing.T) {
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(68)`) {
 		t.Fatal("commit unexpectedly released session lock 68")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Rollback releases xact locks while preserving session locks.
 	tx2, err := c1.BeginTx(ctx, nil)
@@ -877,7 +888,7 @@ func TestPGAdvisoryLock_XactLockHeldUntilCommitCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var nullBool stdsql.NullBool
+	var nullBool stdsql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(801)`).Scan(&nullBool); err != nil {
 		t.Fatal(err)
 	}
@@ -900,7 +911,7 @@ func TestPGAdvisoryLock_XactLockHeldUntilCommitCompletes(t *testing.T) {
 	}
 	waiterDone := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		waiterDone <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(801)`).Scan(&dummy)
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -978,7 +989,7 @@ func TestPGAdvisoryLock_XactLockHeldUntilCommitCompletes(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(802)`) {
 		t.Fatal("c2 failed to acquire 802 after failing commit finished")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
@@ -998,13 +1009,13 @@ func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
 	defer c2.Close()
 
 	// c2 holds key 902 so c1's single autocommit statement blocks after acquiring xact lock 901.
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(902)`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock(902)`)
 	stmtCtx, cancelStmt := context.WithCancel(ctx)
 	defer cancelStmt()
 
 	stmtDone := make(chan error, 1)
 	go func() {
-		var a, b stdsql.NullBool
+		var a, b stdsql.NullString
 		stmtDone <- c1.QueryRowContext(stmtCtx, `SELECT pg_advisory_xact_lock(901), pg_advisory_lock(902)`).Scan(&a, &b)
 	}()
 
@@ -1037,16 +1048,16 @@ func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(901)`) {
 		t.Fatal("c2 failed to acquire 901 after c1 autocommit statement completed")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Verify cancellation path also releases autocommit xact lock 903.
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(904)`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock(904)`)
 	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cancelDone := make(chan error, 1)
 	go func() {
-		var a, b stdsql.NullBool
+		var a, b stdsql.NullString
 		cancelDone <- c1.QueryRowContext(cancelCtx, `SELECT pg_advisory_xact_lock(903), pg_advisory_lock(904)`).Scan(&a, &b)
 	}()
 	deadline = time.Now().Add(3 * time.Second)
@@ -1073,7 +1084,7 @@ func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(903)`) {
 		t.Fatal("c2 failed to acquire 903 after c1 autocommit statement was cancelled")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_InsertReturningAndFailClosed(t *testing.T) {
@@ -1100,7 +1111,7 @@ func TestPGAdvisoryLock_InsertReturningAndFailClosed(t *testing.T) {
 	defer c2.Close()
 
 	// c1 holds key 1001. c2's INSERT ... RETURNING pg_try_advisory_lock(1001) must return false (NOT silently true).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(1001)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(1001)`)
 	var got bool
 	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_ret (id) VALUES (1) RETURNING pg_try_advisory_lock(1001)`).Scan(&got); err != nil {
 		t.Fatalf("INSERT RETURNING try_lock (conflict): %v", err)
@@ -1135,7 +1146,7 @@ func TestPGAdvisoryLock_InsertReturningAndFailClosed(t *testing.T) {
 	if got {
 		t.Fatal("c2 tx INSERT RETURNING pg_try_advisory_lock(1001) returned true while c1 held key 1001")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
 
 	// Direct evaluation without a connection context must fail closed with SQLSTATE 0A000.
 	litArg := []*query.Expr{query.Lit(query.Int64Value(1))}
@@ -1184,12 +1195,12 @@ func TestPGAdvisoryLock_DeadlockDetection(t *testing.T) {
 	defer c2.Close()
 
 	// Case 1: Shared -> exclusive upgrade deadlock on the same key (1101).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(1101)`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock_shared(1101)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock_shared(1101)`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock_shared(1101)`)
 
 	c1Done := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		c1Done <- c1.QueryRowContext(ctx, `SELECT pg_advisory_lock(1101)`).Scan(&dummy)
 	}()
 
@@ -1223,15 +1234,15 @@ func TestPGAdvisoryLock_DeadlockDetection(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("c1 upgrade did not unblock after c2 unlock")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
 
 	// Case 2: Opposite-order exclusive deadlock (1102 <-> 1103).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(1102)`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(1103)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(1102)`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock(1103)`)
 
 	c1Done2 := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		c1Done2 <- c1.QueryRowContext(ctx, `SELECT pg_advisory_lock(1103)`).Scan(&dummy)
 	}()
 
@@ -1259,7 +1270,7 @@ func TestPGAdvisoryLock_DeadlockDetection(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("c1 lock 1103 did not unblock after c2 unlock")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
 
 	tbl.mu.Lock()
 	entries, waiting := len(tbl.entries), len(tbl.waiting)
@@ -1299,7 +1310,7 @@ func TestPGAdvisoryLock_SharedAcrossConnectors(t *testing.T) {
 	}
 	defer c2.Close()
 
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
 	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
 		t.Fatal("db2 unexpectedly acquired lock 42 held by db1 on same CollectionManager")
 	}
@@ -1356,7 +1367,7 @@ func TestPGAdvisoryLock_PartitionedInsertReturning(t *testing.T) {
 	}
 	defer c2.Close()
 
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2101)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(2101)`)
 	var got bool
 	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_part (id) VALUES (1) RETURNING pg_try_advisory_lock(2101)`).Scan(&got); err != nil {
 		t.Fatalf("partitioned INSERT RETURNING try_lock (conflict): %v", err)
@@ -1373,8 +1384,8 @@ func TestPGAdvisoryLock_PartitionedInsertReturning(t *testing.T) {
 	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2102)`) {
 		t.Fatal("c1 acquired 2102 despite c2 acquiring it via partitioned INSERT RETURNING")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {
@@ -1399,10 +1410,10 @@ func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {
 	defer c3.Close()
 
 	// c1 holds shared lock 1401; c2 queues for exclusive lock 1401.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(1401)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock_shared(1401)`)
 	c2Done := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		c2Done <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(1401)`).Scan(&dummy)
 	}()
 
@@ -1438,7 +1449,7 @@ func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {
 	// Blocking new reader c3 must wait behind c2.
 	c3Done := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		c3Done <- c3.QueryRowContext(ctx, `SELECT pg_advisory_lock_shared(1401)`).Scan(&dummy)
 	}()
 	time.Sleep(30 * time.Millisecond)
@@ -1520,7 +1531,7 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 	connector.advisoryMu.Unlock()
 
 	// Case 1: Cancelling the last queued exclusive waiter wakes waiting shared readers immediately.
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock_shared(1801)`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_lock_shared(1801)`)
 	if tbl == nil {
 		connector.advisoryMu.Lock()
 		tbl = connector.advisoryLocks
@@ -1530,7 +1541,7 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 	bCtx, cancelB := context.WithCancel(ctx)
 	bDone := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		bDone <- cB.QueryRowContext(bCtx, `SELECT pg_advisory_lock(1801)`).Scan(&dummy)
 	}()
 
@@ -1551,7 +1562,7 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 
 	cDone := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		cDone <- cC.QueryRowContext(ctx, `SELECT pg_advisory_lock_shared(1801)`).Scan(&dummy)
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -1575,19 +1586,19 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 	case <-time.After(3 * time.Second):
 		t.Fatal("cC shared stayed blocked after last exclusive waiter cB cancelled")
 	}
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
 
 	// Case 2: 3-session writer-preference deadlock:
 	// A holds shared(X), B waits exclusive(X), C holds exclusive(Y) and waits shared(X) behind B,
 	// A requests exclusive(Y) -> must detect deadlock (40P01) immediately.
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock_shared(1802)`)
-	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_lock(1803)`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_lock_shared(1802)`)
+	advLockQueryVoid(t, ctx, cC, `SELECT pg_advisory_lock(1803)`)
 
 	bCtx2, cancelB2 := context.WithCancel(ctx)
 	bDone2 := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		bDone2 <- cB.QueryRowContext(bCtx2, `SELECT pg_advisory_lock(1802)`).Scan(&dummy)
 	}()
 	deadline = time.Now().Add(3 * time.Second)
@@ -1608,7 +1619,7 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 	cCtx2, cancelC2 := context.WithCancel(ctx)
 	cDone2 := make(chan error, 1)
 	go func() {
-		var dummy stdsql.NullBool
+		var dummy stdsql.NullString
 		cDone2 <- cC.QueryRowContext(cCtx2, `SELECT pg_advisory_lock_shared(1802)`).Scan(&dummy)
 	}()
 	deadline = time.Now().Add(3 * time.Second)
@@ -1628,8 +1639,8 @@ func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *t
 	cancelC2()
 	<-bDone2
 	<-cDone2
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
 
 	tbl.mu.Lock()
 	entries, waiting := len(tbl.entries), len(tbl.waiting)
@@ -1668,7 +1679,7 @@ func TestPGAdvisoryLock_VolatileInSQLFuncAndGeneratedCol(t *testing.T) {
 		if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2001)`) {
 			t.Fatal("strict_id duplicated pg_try_advisory_lock(2001) hold")
 		}
-		advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+		advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 	} else if !errors.Is(err, ErrUnsupportedSQL) {
 		t.Fatalf("expected ErrUnsupportedSQL for repeated volatile arg in strict_id, got %v", err)
 	}
@@ -1676,7 +1687,7 @@ func TestPGAdvisoryLock_VolatileInSQLFuncAndGeneratedCol(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2001)`) {
 		t.Fatal("rejected strict_id call leaked lock 2001")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Non-strict single-reference SQL function acquires exactly 1 hold.
 	if _, err := db.ExecContext(ctx, `CREATE FUNCTION adv_id(x boolean) RETURNS boolean AS $$ SELECT x $$ LANGUAGE SQL`); err != nil {
@@ -1691,7 +1702,7 @@ func TestPGAdvisoryLock_VolatileInSQLFuncAndGeneratedCol(t *testing.T) {
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(2002)`) {
 		t.Fatal("adv_id acquired more than 1 hold on 2002")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 
 	// Generated columns must reject volatile advisory lock functions.
 	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_gen_bad (id BIGINT, lk BOOLEAN GENERATED ALWAYS AS (pg_try_advisory_lock(id)) STORED)`); err == nil {
@@ -1729,7 +1740,7 @@ func TestPGAdvisoryLock_UpdateFromPropagatesCatalogCtx(t *testing.T) {
 	defer c2.Close()
 
 	// While c1 holds 2301, UPDATE ... FROM must observe conflict and store false.
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2301)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(2301)`)
 	if _, err := c2.ExecContext(ctx, `UPDATE adv_uf SET ok = pg_try_advisory_lock(2301) FROM adv_src WHERE adv_uf.id = adv_src.id`); err != nil {
 		t.Fatalf("UPDATE FROM conflict: %v", err)
 	}
@@ -1757,7 +1768,7 @@ func TestPGAdvisoryLock_UpdateFromPropagatesCatalogCtx(t *testing.T) {
 	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2301)`) {
 		t.Fatal("c1 acquired 2301 despite c2 locking it via UPDATE FROM")
 	}
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_ConcurrentFirstLookupVsClose(t *testing.T) {
@@ -1817,7 +1828,7 @@ func TestPGAdvisoryLock_TableFuncArgs(t *testing.T) {
 	defer c2.Close()
 
 	// Conflicting lock inside table-function arg must return false (not 0A000 or true).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2601)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(2601)`)
 	if advLockQueryBool(t, ctx, c2, `SELECT * FROM unnest(ARRAY[pg_try_advisory_lock(2601)])`) {
 		t.Fatal("unnest(ARRAY[pg_try_advisory_lock(2601)]) returned true while c1 held 2601")
 	}
@@ -1829,8 +1840,8 @@ func TestPGAdvisoryLock_TableFuncArgs(t *testing.T) {
 	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2602)`) {
 		t.Fatal("c1 acquired 2602 despite c2 locking it via unnest arg")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
@@ -1853,7 +1864,7 @@ func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
 	}
 	defer cB.Close()
 
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock(2801)`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_lock(2801)`)
 
 	// Blocking advisory lock inside RETURNING (direct or wrapped) and inside
 	// DML VALUES is rejected immediately with 0A000 so it cannot deadlock
@@ -1873,7 +1884,7 @@ func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
 	if !advLockQueryBool(t, ctx, cA, `INSERT INTO adv_mix (id) VALUES (3) RETURNING pg_try_advisory_lock(2801)`) {
 		t.Fatal("cA re-entrant try_lock in RETURNING returned false")
 	}
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_LateralJoinOnCondition(t *testing.T) {
@@ -1900,7 +1911,7 @@ func TestPGAdvisoryLock_LateralJoinOnCondition(t *testing.T) {
 	defer c2.Close()
 
 	// c1 holds 2951 so only row 2952 matches JOIN LATERAL ... ON pg_try_advisory_lock(t.id).
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2951)`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_lock(2951)`)
 	rows, err := c2.QueryContext(ctx, `SELECT t.id FROM adv_lat t JOIN LATERAL (SELECT t.id AS id) s ON pg_try_advisory_lock(t.id) ORDER BY t.id`)
 	if err != nil {
 		t.Fatalf("JOIN LATERAL ON pg_try_advisory_lock: %v", err)
@@ -1921,8 +1932,8 @@ func TestPGAdvisoryLock_LateralJoinOnCondition(t *testing.T) {
 	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2952)`) {
 		t.Fatal("c1 acquired 2952 despite c2 locking it in JOIN LATERAL ON")
 	}
-	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
@@ -1946,7 +1957,7 @@ func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
 	defer cB.Close()
 
 	// Session A holds advisory lock 1.
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock(1)`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_lock(1)`)
 
 	// Session B starts a tx and performs DML, acquiring txDDLUnlock.
 	txB, err := cB.BeginTx(ctx, nil)
@@ -1960,7 +1971,7 @@ func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
 
 	// Contended blocking advisory wait while holding txDDLUnlock MUST fail
 	// immediately with SQLSTATE 0A000 instead of deadlocking with ALTER TABLE.
-	var dummy stdsql.NullBool
+	var dummy stdsql.NullString
 	err = txB.QueryRowContext(ctx, `SELECT pg_advisory_lock(1)`).Scan(&dummy)
 	var se *SQLStateError
 	if !errors.As(err, &se) || se.SQLState() != "0A000" {
@@ -1978,6 +1989,122 @@ func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
 	if _, err := cA.ExecContext(ctx, `ALTER TABLE adv_ddl ADD COLUMN extra TEXT`); err != nil {
 		t.Fatalf("cA ALTER TABLE failed: %v", err)
 	}
-	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
-	advLockQueryNull(t, ctx, cB, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryVoid(t, ctx, cB, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_DatabaseSQLDeadlockAbortsVictim(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	txA, err := cA.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = txA.Rollback() }()
+	txB, err := cB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = txB.Rollback() }()
+
+	var voidVal stdsql.NullString
+	if err := txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3101)`).Scan(&voidVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3102)`).Scan(&voidVal); err != nil {
+		t.Fatal(err)
+	}
+
+	aDone := make(chan error, 1)
+	go func() {
+		var v stdsql.NullString
+		aDone <- txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3102)`).Scan(&v)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// txB hits deadlock (40P01) which must abort txB and release 3102 immediately.
+	err = txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(3101)`).Scan(&voidVal)
+	var se *SQLStateError
+	if !errors.As(err, &se) || se.SQLState() != "40P01" {
+		t.Fatalf("expected SQLSTATE 40P01 for victim txB, got %v", err)
+	}
+
+	// Survivor txA must progress immediately WITHOUT victim calling Rollback() or Close().
+	select {
+	case aErr := <-aDone:
+		if aErr != nil {
+			t.Fatalf("surviving txA failed after victim deadlock: %v", aErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("surviving txA stayed blocked after victim txB received 40P01")
+	}
+
+	// Subsequent statement on victim txB must fail with 25P02.
+	var one int
+	err = txB.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
+	if !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 on victim txB after deadlock, got %v", err)
+	}
+
+	// Victim txB.Commit() must FAIL (never return nil).
+	err = txB.Commit()
+	if !errors.As(err, &se) || se.SQLState() != "25P02" {
+		t.Fatalf("expected SQLSTATE 25P02 from victim txB.Commit(), got %v", err)
+	}
+
+	// Survivor txA commits cleanly.
+	if err := txA.Commit(); err != nil {
+		t.Fatalf("surviving txA.Commit() failed: %v", err)
+	}
+}
+
+func TestPGAdvisoryLock_VoidResultVsNull(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Successful void calls MUST NOT be SQL NULL.
+	for _, q := range []string{
+		`SELECT pg_advisory_lock(3201) IS NULL`,
+		`SELECT pg_advisory_lock_shared(3201) IS NULL`,
+		`SELECT pg_advisory_xact_lock(3201) IS NULL`,
+		`SELECT pg_advisory_xact_lock_shared(3201) IS NULL`,
+		`SELECT pg_advisory_unlock_all() IS NULL`,
+	} {
+		if advLockQueryBool(t, ctx, c, q) {
+			t.Fatalf("%s returned true, want false (void is not SQL NULL)", q)
+		}
+	}
+
+	// STRICT NULL propagation MUST still return SQL NULL.
+	for _, q := range []string{
+		`SELECT pg_advisory_lock(NULL) IS NULL`,
+		`SELECT pg_advisory_lock(NULL, 1) IS NULL`,
+		`SELECT pg_advisory_lock(1, NULL) IS NULL`,
+		`SELECT pg_advisory_xact_lock(1, NULL) IS NULL`,
+		`SELECT pg_advisory_lock_shared(NULL) IS NULL`,
+	} {
+		if !advLockQueryBool(t, ctx, c, q) {
+			t.Fatalf("%s returned false, want true (STRICT NULL propagation)", q)
+		}
+	}
 }

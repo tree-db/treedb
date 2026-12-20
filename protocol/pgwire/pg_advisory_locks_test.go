@@ -956,3 +956,76 @@ func TestPGWire_ExtendedInsertSelectFallbackSingleHold(t *testing.T) {
 	}
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGWire_AdvisoryLockVoidOIDAndEmptyPayload(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	parseDataRowLengths := func(payload []byte) []int32 {
+		n := int(binary.BigEndian.Uint16(payload[:2]))
+		off := 2
+		lens := make([]int32, n)
+		for i := range n {
+			l := int32(binary.BigEndian.Uint32(payload[off : off+4]))
+			off += 4
+			lens[i] = l
+			if l > 0 {
+				off += int(l)
+			}
+		}
+		return lens
+	}
+
+	q := `SELECT pg_advisory_lock(3301), pg_catalog.pg_advisory_lock_shared(3301), pg_advisory_xact_lock(3301), pg_advisory_xact_lock_shared(3301), pg_advisory_unlock_all(), pg_advisory_lock(NULL)`
+	for _, fmtCode := range []int16{FormatText, FormatBinary} {
+		c.writeParse("", q, nil)
+		c.writeBind("", "", nil, nil, []int16{fmtCode})
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		var (
+			colOIDs []uint32
+			rowLens []int32
+		)
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("fmt=%d readMsg: %v", fmtCode, err)
+			}
+			switch typ {
+			case respError:
+				t.Fatalf("fmt=%d unexpected error: %+v", fmtCode, parseErrorPayload(payload))
+			case respRowDescription:
+				for _, cd := range parseRowDescription(payload) {
+					colOIDs = append(colOIDs, cd.OID)
+				}
+			case respDataRow:
+				rowLens = parseDataRowLengths(payload)
+			case respReadyForQuery:
+				goto done
+			}
+		}
+	done:
+		if len(colOIDs) != 6 {
+			t.Fatalf("fmt=%d colOIDs len = %d, want 6 (%v)", fmtCode, len(colOIDs), colOIDs)
+		}
+		for i, oid := range colOIDs {
+			if oid != OIDVoid {
+				t.Fatalf("fmt=%d col %d OID = %d, want OIDVoid (%d)", fmtCode, i, oid, OIDVoid)
+			}
+		}
+		if len(rowLens) != 6 {
+			t.Fatalf("fmt=%d rowLens len = %d, want 6", fmtCode, len(rowLens))
+		}
+		for i := range 5 {
+			if rowLens[i] != 0 {
+				t.Fatalf("fmt=%d col %d void wire length = %d, want 0", fmtCode, i, rowLens[i])
+			}
+		}
+		if rowLens[5] != -1 {
+			t.Fatalf("fmt=%d col 5 NULL arg wire length = %d, want -1 (SQL NULL)", fmtCode, rowLens[5])
+		}
+	}
+}

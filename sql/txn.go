@@ -214,6 +214,10 @@ func (t *sqlTx) Commit() error {
 	tx := t.tx
 	t.tx = nil
 	if t.conn != nil {
+		if t.conn.txAbortedByDeadlock {
+			t.conn.txAbortedByDeadlock = false
+			return schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		return t.conn.commitActiveTx(context.Background(), tx)
 	}
 	if err := tx.Commit(context.Background()); err != nil {
@@ -232,6 +236,7 @@ func (t *sqlTx) Rollback() error {
 	t.tx = nil
 	var unlock func()
 	if t.conn != nil {
+		t.conn.txAbortedByDeadlock = false
 		if t.conn.activeTx == tx && !(t.conn.txManagedByDriver && t.conn.advAutoXactDepth > 0) {
 			defer t.conn.releaseAllXactAdvisoryLocks()
 		}
@@ -438,6 +443,9 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 	}
 	if len(args) != 0 {
 		return nil, fmt.Errorf("%w: savepoint control statement takes no arguments, got %d", ErrSyntax, len(args))
+	}
+	if c.txAbortedByDeadlock {
+		return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
 	}
 	if c.activeTx == nil {
 		switch kind {
@@ -990,6 +998,10 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		return driver.RowsAffected(0), nil
 
 	case sqlTxnControlCommit:
+		if c.txAbortedByDeadlock {
+			c.txAbortedByDeadlock = false
+			return nil, schemaErr("25P02", "current transaction is aborted due to deadlock, commands ignored until end of transaction block")
+		}
 		if c.activeTx == nil {
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
@@ -999,6 +1011,10 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		return driver.RowsAffected(0), nil
 
 	case sqlTxnControlRollback:
+		if c.txAbortedByDeadlock {
+			c.txAbortedByDeadlock = false
+			return driver.RowsAffected(0), nil
+		}
 		if c.activeTx == nil {
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}

@@ -428,6 +428,9 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			t.cleanupIfEmptyLocked(k, e)
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
+			if owner.activeTx != nil && owner.advAutoXactDepth == 0 {
+				owner.markTxAbortedByDeadlock()
+			}
 			return schemaErr("40P01", "deadlock detected")
 		}
 		if t.waiting == nil {
@@ -599,6 +602,14 @@ func tableLockHeldFromContext(ctx context.Context) bool {
 // by this connection while preserving session-level advisory locks.
 func (c *sqlConn) ReleaseXactAdvisoryLocks() {
 	c.releaseAllXactAdvisoryLocks()
+}
+
+// markTxAbortedByDeadlock aborts the victim's active explicit transaction,
+// releasing all transaction-level advisory locks and rejecting subsequent
+// statements, savepoint rollbacks, and Commit() with SQLSTATE 25P02.
+func (c *sqlConn) markTxAbortedByDeadlock() {
+	_ = c.abortActiveTx()
+	c.txAbortedByDeadlock = true
 }
 
 // HasXactAdvisoryLocks reports whether this connection currently holds any
@@ -923,7 +934,7 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 				return query.Value{}, schemaErr("0A000", "advisory locks require an active connection")
 			}
 			c.releaseAllSessionAdvisoryLocks()
-			return query.NullValue(), nil
+			return query.StringValue(""), nil
 		}), true, nil
 	case "PG_ADVISORY_XACT_LOCK":
 		xact = true
@@ -977,6 +988,6 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 		if err := t.lock(ctx, c, k, shared, xact); err != nil {
 			return query.Value{}, err
 		}
-		return query.NullValue(), nil
+		return query.StringValue(""), nil
 	}, args...), true, nil
 }

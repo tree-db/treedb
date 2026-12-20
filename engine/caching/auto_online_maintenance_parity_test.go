@@ -89,6 +89,49 @@ func TestAutoOnlineMaintenanceParity(t *testing.T) {
 				t.Fatalf("missing bounded decision counter key %q in appendVlogCodecUpgradeStats (got %q, ok=%v)", k, v, ok)
 			}
 		}
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.effective_intent"]; got != "value_vlog:net_bytes_cold" {
+			t.Fatalf("expected GoalAuto warm rewrite effective_intent=value_vlog:net_bytes_cold, got %q", got)
+		}
+
+		// Record a bounded incompressible decision, then trigger convergence,
+		// backoff reset, and an arbitrary error string: legacy last_skip_reason
+		// updates, while the bounded 5-key decision snapshot stays intact.
+		db.recordVlogCodecUpgradeDecisionCounters(compresspolicy.BoundedDecisionCounters{
+			RequestedIntent: "auto",
+			EffectiveIntent: "value_vlog:net_bytes_cold",
+			WinnerCodec:     "raw",
+			SkipReason:      "incompressible",
+			HoldoffActive:   true,
+		})
+		db.latchVlogCodecUpgradeConverged(db.vlogCodecUpgrade.lastAttemptAt, 10)
+		stats = make(map[string]string)
+		db.appendVlogCodecUpgradeStats(stats)
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"]; got != "converged" {
+			t.Fatalf("expected legacy last_skip_reason=converged, got %q", got)
+		}
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.skip_reason"]; got != "incompressible" {
+			t.Fatalf("convergence overwrote bounded skip_reason: got %q want incompressible", got)
+		}
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.holdoff_active"]; got != "true" {
+			t.Fatalf("convergence cleared holdoff_active: got %q want true", got)
+		}
+
+		db.resetVlogCodecUpgradeBackoff(db.vlogCodecUpgrade.lastAttemptAt, 11)
+		stats = make(map[string]string)
+		db.appendVlogCodecUpgradeStats(stats)
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.skip_reason"]; got != "incompressible" {
+			t.Fatalf("backoff reset overwrote bounded skip_reason: got %q want incompressible", got)
+		}
+
+		db.observeVlogCodecUpgradeSkip("variable_error: disk path=/tmp/xyz errno=5")
+		stats = make(map[string]string)
+		db.appendVlogCodecUpgradeStats(stats)
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.last_skip_reason"]; got != "variable_error: disk path=/tmp/xyz errno=5" {
+			t.Fatalf("expected legacy last_skip_reason to preserve error text, got %q", got)
+		}
+		if got := stats["treedb.cache.vlog_generation.codec_upgrade.skip_reason"]; got != "incompressible" {
+			t.Fatalf("variable error text leaked into bounded skip_reason: got %q want incompressible", got)
+		}
 	})
 
 	t.Run("quick_compact_does_not_trigger_unbudgeted_codec_upgrade_and_online_matches_offline_after_reopen", func(t *testing.T) {

@@ -42,9 +42,9 @@ func TestAutoOnlineMaintenanceParity_PublicKV(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("ValueLogRewriteOnline: %v", err)
 	}
-	if rwStats.CompressionCounters.RequestedIntent == "" || rwStats.CompressionCounters.EffectiveIntent == "" || rwStats.CompressionCounters.WinnerCodec == "" || rwStats.CompressionCounters.SkipReason == "" {
+	if rwStats.CompressionCounters.RequestedIntent == "" || rwStats.CompressionCounters.EffectiveIntent != "value_vlog:net_bytes_cold" || rwStats.CompressionCounters.WinnerCodec == "" || rwStats.CompressionCounters.SkipReason == "" {
 		_ = db.Close()
-		t.Fatalf("expected all 5 bounded counter keys from public kv.ValueLogRewriteOnline, got %+v", rwStats.CompressionCounters)
+		t.Fatalf("expected GoalAuto warm rewrite effective_intent=value_vlog:net_bytes_cold and bounded counters from public kv.ValueLogRewriteOnline, got %+v", rwStats.CompressionCounters)
 	}
 	stats := db.Stats()
 	for _, key := range []string{
@@ -142,5 +142,56 @@ func TestAutoOnlineRewrite_ExplicitBlockCodecPinHonored(t *testing.T) {
 	}
 	if got := rwStats.CompressionCounters.WinnerCodec; got != "zstd_default" && got != "zstd" && got != "zstd_fastest" && got != "zstd_better" {
 		t.Fatalf("expected explicit Block+ZSTD pin to be honored on online rewrite, got counters=%+v", rwStats.CompressionCounters)
+	}
+}
+
+func TestAutoOnlineRewrite_NoSourceCountersAndGoalEffectiveIntents(t *testing.T) {
+	cases := []struct {
+		name string
+		goal CompressionGoal
+		want string
+	}{
+		{name: "auto_warm", goal: CompressionGoalAuto, want: "value_vlog:net_bytes_cold"},
+		{name: "write_speed_warm", goal: CompressionGoalWriteSpeed, want: "value_vlog:balanced"},
+		{name: "read_latency", goal: CompressionGoalReadLatency, want: "value_vlog:throughput_hot"},
+		{name: "storage_dense", goal: CompressionGoalStorageDense, want: "value_vlog:net_bytes_cold"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := Open(Options{
+				Dir:            dir,
+				FlushThreshold: 1 << 20,
+				ValueLog: ValueLogOptions{
+					PointerThreshold: 1,
+					CompressionGoal:  tc.goal,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			// Fresh DB has no value-log segments: must still return populated
+			// bounded counters with skip_reason=no_source_segments and exact
+			// effective_intent matching rewriteCompetitionObjective.
+			rwStats, err := db.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+				BatchSize:      16,
+				MaxCopiedBytes: 1 << 20,
+			})
+			if err != nil {
+				t.Fatalf("ValueLogRewriteOnline(empty): %v", err)
+			}
+			c := rwStats.CompressionCounters
+			if c.SkipReason != "no_source_segments" {
+				t.Fatalf("expected skip_reason=no_source_segments on empty set, got %+v", c)
+			}
+			if c.EffectiveIntent != tc.want {
+				t.Fatalf("goal=%v effective_intent=%q want %q (counters=%+v)", tc.goal, c.EffectiveIntent, tc.want, c)
+			}
+			if c.RequestedIntent == "" || c.WinnerCodec == "" {
+				t.Fatalf("expected all bounded counter fields populated on empty set, got %+v", c)
+			}
+		})
 	}
 }

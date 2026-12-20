@@ -3390,10 +3390,10 @@ func buildOnlineRewriteCounters(
 	skipOverride string,
 ) compresspolicy.BoundedDecisionCounters {
 	effIntent := "value_vlog:balanced"
-	switch {
-	case intent.Goal == compresspolicy.GoalStorageDense || intent.Tier == compresspolicy.TierColdCompact:
+	switch rewriteCompetitionObjective(intent) {
+	case compresspolicy.ObjectiveNetBytesCold:
 		effIntent = "value_vlog:net_bytes_cold"
-	case intent.Goal == compresspolicy.GoalWriteSpeed || intent.Goal == compresspolicy.GoalReadLatency:
+	case compresspolicy.ObjectiveThroughputHot:
 		effIntent = "value_vlog:throughput_hot"
 	}
 	winner := "raw"
@@ -3448,6 +3448,17 @@ func (db *DB) ValueLogRewriteOnlineForPrivateCOW(owner *transactionowner.Owner, 
 
 func (db *DB) valueLogRewriteOnline(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool) (ValueLogRewriteStats, error) {
 	return db.valueLogRewriteOnlineWithOwner(ctx, opts, lockMaintenance, nil)
+}
+
+func (db *DB) populateNoSourceOnlineRewriteCounters(opts ValueLogRewriteOnlineOptions, stats *ValueLogRewriteStats) {
+	nopTier := effectiveRewriteTier(opts.compressionTier)
+	nopIntent := db.compressPolicyIntent(nopTier)
+	nopDec := compresspolicy.Resolve(nopIntent, compresspolicy.StreamObservation{})
+	skip := "no_source_segments"
+	if !nopDec.Enabled {
+		skip = "policy_disabled"
+	}
+	stats.CompressionCounters = buildOnlineRewriteCounters(nopIntent, nopDec, compresspolicy.PromotionDecision{}, false, false, valuelog.BlockCodecNone, compresspolicy.ZSTDLevelFastest, skip)
 }
 
 func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
@@ -3529,6 +3540,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		set = db.valueLogManager.CurrentSetNoRefresh()
 	}
 	if set == nil || len(set.Files) == 0 {
+		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		return stats, nil
 	}
@@ -3555,6 +3567,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		files = localFiles
 	}
 	if len(files) == 0 {
+		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		return stats, nil
 	}
@@ -3662,14 +3675,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	if restrictSource && sourceSegmentCount == 0 {
 		// No source segments selected: this rewrite pass is a no-op.
-		nopTier := effectiveRewriteTier(opts.compressionTier)
-		nopIntent := db.compressPolicyIntent(nopTier)
-		nopDec := compresspolicy.Resolve(nopIntent, compresspolicy.StreamObservation{})
-		skip := "no_source_segments"
-		if !nopDec.Enabled {
-			skip = "policy_disabled"
-		}
-		stats.CompressionCounters = buildOnlineRewriteCounters(nopIntent, nopDec, compresspolicy.PromotionDecision{}, false, false, valuelog.BlockCodecNone, compresspolicy.ZSTDLevelFastest, skip)
+		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
 		stats.BytesAfter = stats.BytesBefore

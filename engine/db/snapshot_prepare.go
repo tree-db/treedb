@@ -12,6 +12,7 @@ import (
 
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
@@ -264,6 +265,7 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 		recordHeader [valuelog.HeaderSize]byte
 		frameHeader  [valuelog.FrameHeaderSize]byte
 		totalRawBuf  [4]byte
+		crcBuf       [32 << 10]byte
 		off          int64
 	)
 	for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
@@ -279,6 +281,29 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
 		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
 			return false, fmt.Errorf("%w: out-of-bounds record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
+		}
+		// Verify record CRC32C before trusting bodyLen to skip ahead.
+		wantCRC := binary.LittleEndian.Uint32(recordHeader[0:4])
+		sum := crc.Update(0, recordHeader[4:])
+		bodyOff := off + int64(valuelog.HeaderSize)
+		rem := bodyLen
+		for rem > 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			n := len(crcBuf)
+			if rem < int64(n) {
+				n = int(rem)
+			}
+			if _, err := f.ReadAt(crcBuf[:n], bodyOff); err != nil {
+				return false, err
+			}
+			sum = crc.Update(sum, crcBuf[:n])
+			bodyOff += int64(n)
+			rem -= int64(n)
+		}
+		if sum != wantCRC {
+			return false, fmt.Errorf("%w: record crc mismatch in %s at offset %d", valuelog.ErrCorrupt, filepath.Base(path), off)
 		}
 		next := off + int64(valuelog.HeaderSize) + bodyLen
 		if recordHeader[5]&recordFlagGrouped == 0 {

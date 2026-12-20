@@ -449,6 +449,15 @@ func TestPrepareSnapshot_InvalidRecordBeforeOversizedFrame(t *testing.T) {
 				return hdr
 			},
 		},
+		{
+			name: "in_bounds_body_len_spanning_live_frame",
+			header: func(origLen int) [valuelog.HeaderSize]byte {
+				var hdr [valuelog.HeaderSize]byte
+				hdr[4] = valuelog.Version
+				binary.LittleEndian.PutUint32(hdr[16:20], uint32(origLen))
+				return hdr
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

@@ -1612,6 +1612,12 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		if classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
 			selectorClass = vlogDictClassSingleValue
 		}
+		db.valueLogDictKMu.Lock()
+		if db.valueLogDictKCache == nil {
+			db.valueLogDictKCache = make(map[uint64]int)
+		}
+		db.valueLogDictKCache[dictID] = selectedK
+		db.valueLogDictKMu.Unlock()
 		db.dictCurrentSyncMu.Lock()
 		epoch := db.dictCurrentEpochByClass[selectorClass].Add(1)
 		if classIdx != int(selectorClass) {
@@ -1626,12 +1632,6 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			db.dictCurrentOps.Store(0)
 		}
 		db.dictCurrentSyncMu.Unlock()
-		db.valueLogDictKMu.Lock()
-		if db.valueLogDictKCache == nil {
-			db.valueLogDictKCache = make(map[uint64]int)
-		}
-		db.valueLogDictKCache[dictID] = selectedK
-		db.valueLogDictKMu.Unlock()
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
 		db.valueLogDictLastRejectedDictHashByClass[class].Store(0)
 		db.valueLogDictLastAppliedDictIDByClass[class].Store(dictID)

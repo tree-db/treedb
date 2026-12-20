@@ -5278,29 +5278,43 @@ func (db *DB) currentDictIDForClass(ctx context.Context, class vlogDictClass) (u
 				return db.dictCurrentCachedByClass[classIdx].Load(), nil
 			}
 			var (
-				hasGlobalRefresh bool
-				globalDictID     uint64
+				hasGlobalRefresh   bool
+				globalDictID       uint64
+				usedGlobalFallback bool
 			)
 			if dictID == 0 {
 				// Class marker can legitimately be unset; refresh legacy global current.
 				var globalErr error
 				globalDictID, globalErr = db.dictStore.GetCurrent(ctx)
 				if globalErr != nil {
-					dictID = db.dictCurrentCached.Load()
+					usedGlobalFallback = true
 				} else {
 					dictID = globalDictID
 					hasGlobalRefresh = true
 				}
 			}
 			db.dictCurrentSyncMu.Lock()
-			if hasGlobalRefresh && db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load() == globalEpochBefore {
-				globalEpoch := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
-				db.dictCurrentCached.Store(globalDictID)
-				db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(globalDictID)
-				db.syncDictGenerationForClassToSelectorsWithEpoch(vlogDictClassSingleValue, globalDictID, globalEpoch)
-				if clampedClass == vlogDictClassSingleValue {
+			if usedGlobalFallback {
+				dictID = db.dictCurrentCached.Load()
+			}
+			if hasGlobalRefresh {
+				if db.dictCurrentEpochByClass[vlogDictClassSingleValue].Load() == globalEpochBefore {
+					globalEpoch := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+					db.dictCurrentCached.Store(globalDictID)
+					db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(globalDictID)
+					db.syncDictGenerationForClassToSelectorsWithEpoch(vlogDictClassSingleValue, globalDictID, globalEpoch)
+					if clampedClass == vlogDictClassSingleValue {
+						db.dictCurrentSyncMu.Unlock()
+						return globalDictID, nil
+					}
+				} else if clampedClass != vlogDictClassSingleValue {
+					// Global epoch advanced while outer_leaf fell back to global:
+					// use the latest cached global ID instead of stale globalDictID.
+					dictID = db.dictCurrentCached.Load()
+				} else {
+					latest := db.dictCurrentCachedByClass[classIdx].Load()
 					db.dictCurrentSyncMu.Unlock()
-					return globalDictID, nil
+					return latest, nil
 				}
 			}
 			if db.dictCurrentEpochByClass[classIdx].Load() != epochBefore {

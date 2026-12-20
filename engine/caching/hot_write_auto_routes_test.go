@@ -686,18 +686,27 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 
 		// Rotating outer_leaf 202 -> 303 invalidates only outer_leaf and must
-		// preserve single_value=101 metrics and incumbent.
+		// preserve single_value=101 view, metrics, and incumbent.
 		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 303)
 		sel.mu.Lock()
+		if sel.dictGeneration != 101 {
+			gen := sel.dictGeneration
+			sel.mu.Unlock()
+			t.Fatalf("rotating outer_leaf switched active view away from 101 to %d", gen)
+		}
 		if sel.currentCandidate != vlogAutoCandidateDict {
 			cur := sel.currentCandidate
 			sel.mu.Unlock()
 			t.Fatalf("rotating outer_leaf invalidated single_value=101 incumbent: %v", cur)
 		}
-		m303 := sel.metrics[vlogAutoCandidateDict]
+		m303 := sel.activeDictEntries[vlogDictClassOuterLeaf].metrics[0]
+		m101View := sel.metrics[vlogAutoCandidateDict]
 		sel.mu.Unlock()
 		if m303.samples != 0 {
 			t.Fatalf("expected fresh metrics for new outer_leaf dictID=303, got %+v", m303)
+		}
+		if m101View.samples != 1 || m101View.ratio > 0.30 {
+			t.Fatalf("rotating outer_leaf altered active single_value=101 view metrics: %+v", m101View)
 		}
 
 		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
@@ -846,6 +855,69 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 
 		t.Run("split_class_refresh", func(t *testing.T) { runCase(t, true) })
 		t.Run("global_refresh", func(t *testing.T) { runCase(t, false) })
+		t.Run("outer_leaf_global_fallback", func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			store := &blockingRefreshDictStore{
+				entered:    entered,
+				release:    release,
+				retID:      101,
+				retClassID: 0, // force global fallback on outer_leaf
+				useClassID: true,
+			}
+			sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+			sel.exploreBytes = 0
+			sel.dwellBytes = 0
+			db := &DB{
+				valueLogDictClassMode: uint8(vlogDictClassModeSplitOuterLeaf),
+				dictStore:             store,
+				lanes:                 []lane{{vlogCompressionSelector: sel}},
+			}
+			db.dictCurrentCached.Store(101)
+			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(101)
+			db.dictCurrentCachedByClass[vlogDictClassOuterLeaf].Store(101)
+			db.dictCurrentOpsByClass[vlogDictClassOuterLeaf].Store((1 << 16) - 1)
+			ep1 := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+			db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassSingleValue, 101, ep1)
+			epLeaf := db.dictCurrentEpochByClass[vlogDictClassOuterLeaf].Add(1)
+			db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassOuterLeaf, 101, epLeaf)
+
+			done := make(chan uint64, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				id, err := db.currentDictIDForClass(context.Background(), vlogDictClassOuterLeaf)
+				done <- id
+				errCh <- err
+			}()
+
+			<-entered
+			// Interleave a newer global/single_value publish (101 -> 202) while
+			// outer_leaf's global fallback read is in flight.
+			db.dictCurrentSyncMu.Lock()
+			ep2 := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+			db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassSingleValue, 202, ep2)
+			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(202)
+			db.dictCurrentCached.Store(202)
+			db.dictCurrentSyncMu.Unlock()
+
+			close(release)
+			gotID := <-done
+			if err := <-errCh; err != nil {
+				t.Fatalf("currentDictIDForClass(outer_leaf) failed: %v", err)
+			}
+			if gotID != 202 {
+				t.Fatalf("outer_leaf global fallback returned stale %d, want 202", gotID)
+			}
+			if cached := db.dictCurrentCachedByClass[vlogDictClassOuterLeaf].Load(); cached != 202 {
+				t.Fatalf("outer_leaf cache rolled back to stale %d, want 202", cached)
+			}
+			sel.mu.Lock()
+			outerSlot := sel.activeDictEntries[vlogDictClassOuterLeaf].id
+			sel.mu.Unlock()
+			if outerSlot != 202 {
+				t.Fatalf("outer_leaf selector slot got stale %d, want 202", outerSlot)
+			}
+		})
 	})
 
 	t.Run("switch_active_dict_view_does_not_transfer_dwell", func(t *testing.T) {
@@ -928,12 +1000,59 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("retired dictID=101 observation mutated incompressibleStreak: %d -> %d", streakBefore, sel.incompressibleStreak)
 		}
 	})
+
+	t.Run("rotate_non_viewed_class_keeps_incumbent_and_does_not_transfer_dwell", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = defaultVlogModeDwellBytes
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 800, 2000, false)  // strong dict winner
+		sel.observeWithDictID(vlogWriteBlock, valuelog.BlockCodecMinLZ, 0, 4<<10, 2048, 4000, false) // measured block fallback
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 202)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 3900, 8000, false)
+
+		// Establish active view and dict incumbency on single_value=101 with zero dwell.
+		sel.mu.Lock()
+		sel.modeBytes = sel.dwellBytes
+		sel.mu.Unlock()
+		m1, _, _ := sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		if !isVlogWriteDictMode(m1) {
+			t.Fatalf("expected dict winner on 101, got %v", m1)
+		}
+		sel.mu.Lock()
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.modeBytes = 0
+		sel.mu.Unlock()
+
+		// Rotating outer_leaf 202 -> 303 while 101 is viewed must keep 101's
+		// view, incumbent, and dwell untouched, and seed 303 in its own slot.
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 303)
+		sel.seedDictCandidateForDict(303, 0.95)
+		sel.mu.Lock()
+		if sel.dictGeneration != 101 || sel.currentCandidate != vlogAutoCandidateDict || sel.modeBytes != 0 {
+			gen, cur, mb := sel.dictGeneration, sel.currentCandidate, sel.modeBytes
+			sel.mu.Unlock()
+			t.Fatalf("rotating non-viewed outer_leaf disturbed 101 state: gen=%d cur=%v modeBytes=%d", gen, cur, mb)
+		}
+		sel.mu.Unlock()
+
+		// Subsequent write for 303 must NOT inherit 101's dict dwell window;
+		// it immediately selects measured MinLZ over the weak 303 dict.
+		m303, c303, _ := sel.chooseWithDictID(true, 303, 4<<10, 4<<10)
+		if m303 != vlogWriteBlock || c303 != valuelog.BlockCodecMinLZ {
+			t.Fatalf("303 inherited 101's dwell window: got (%v, %v), want (block, minlz)", m303, c303)
+		}
+	})
 }
 
 type blockingRefreshDictStore struct {
-	entered chan struct{}
-	release chan struct{}
-	retID   uint64
+	entered    chan struct{}
+	release    chan struct{}
+	retID      uint64
+	retClassID uint64
+	useClassID bool
 }
 
 func (s *blockingRefreshDictStore) GetCurrent(context.Context) (uint64, error) {
@@ -955,6 +1074,9 @@ func (s *blockingRefreshDictStore) SetCurrent(context.Context, uint64) error {
 }
 
 func (s *blockingRefreshDictStore) GetCurrentForClass(context.Context, string) (uint64, error) {
+	if s.useClassID {
+		return s.retClassID, nil
+	}
 	close(s.entered)
 	<-s.release
 	return s.retID, nil

@@ -550,12 +550,18 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClassWithEpoch(cl
 		}
 		return
 	}
-	// New dict published for this class: invalidate only this class's slot and
-	// switch the view to the newly published generation so subsequent seeding
-	// applies directly to it without wiping a concurrently active class.
+	// New dict published for this class: invalidate only this class's slot.
+	// If another active class is currently viewed, keep its view, metrics,
+	// incumbent, and dwell intact (subsequent seeding populates this slot).
 	s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
 	if prevClass != 0 && s.dictGeneration == prevClass && s.findActiveDictEntryLocked(prevClass) < 0 {
 		s.resetDictIncumbentLocked()
+		s.dictGeneration = gen
+		s.clearDictViewLocked()
+		return
+	}
+	if s.dictGeneration != 0 && s.findActiveDictEntryLocked(s.dictGeneration) >= 0 {
+		return
 	}
 	s.dictGeneration = gen
 	s.clearDictViewLocked()

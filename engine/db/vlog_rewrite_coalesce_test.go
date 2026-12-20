@@ -11,6 +11,7 @@ import (
 	"slices"
 	"testing"
 	"time"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
@@ -4985,5 +4986,129 @@ func TestValueLogRewriteOnline_DeferredCoalesceBatchMetadataCountsTowardByteCap(
 	})
 	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
 		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded with BatchSize=1 near swap+arena cap, got=%v", err)
+	}
+
+	// Capacity-boundary test: 9 batches cross cap=8->9. With byte cap sized
+	// for exactly 9 batch descriptors (not 16 from doubling), a 9-record
+	// rewrite must succeed via clamped growth while a 10-record rewrite fails.
+	var batchMeta struct {
+		root            maintenanceRoot
+		collectionState *collectionRewriteRootState
+		swaps           []rewriteSwap
+	}
+	batchMetaSize := int64(unsafe.Sizeof(batchMeta))
+	runBoundary := func(t *testing.T, recs int, wantCapErr bool) {
+		t.Helper()
+		bdir := t.TempDir()
+		bd, err := Open(Options{Dir: bdir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = bd.Close() }()
+		first := recs / 2
+		second := recs - first
+		for seq, n := range []int{first, second} {
+			ptrs := appendPointersInNewSegment(t, bdir, defaultRewriteLaneID, uint32(seq+1), uint64(82_100_000+seq*100), n, func(i int) []byte {
+				return bytes.Repeat([]byte{byte(0x30 + seq*10 + i)}, 128)
+			})
+			wb := bd.NewBatch().(*Batch)
+			for i, p := range ptrs {
+				if err := wb.SetPointer([]byte(fmt.Sprintf("bc-%d-%02d", seq+1, i)), p); err != nil {
+					t.Fatalf("SetPointer: %v", err)
+				}
+			}
+			if err := wb.Write(); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			closeNoErr(t, wb)
+		}
+		if err := bd.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		bid1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+		bid2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+		prevCap := deferredRewriteSwapMaxBytes
+		deferredRewriteSwapMaxBytes = int64(16<<10) + 9*deferredRewriteSwapStructSize + 9*batchMetaSize
+		defer func() { deferredRewriteSwapMaxBytes = prevCap }()
+
+		_, rerr := bd.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+			BatchSize:                    1,
+			SourceFileIDs:                []uint32{bid1, bid2},
+			MaxSegmentBytes:              1 << 20,
+			RequireSegmentCountReduction: true,
+		})
+		if wantCapErr {
+			if !errors.Is(rerr, ErrDeferredRewriteSwapCapExceeded) {
+				t.Fatalf("recs=%d expected ErrDeferredRewriteSwapCapExceeded, got=%v", recs, rerr)
+			}
+		} else if rerr != nil {
+			t.Fatalf("recs=%d expected clamped cap=8->9 growth to succeed, got=%v", recs, rerr)
+		}
+	}
+	t.Run("BoundaryFits9WithoutDoublingTo16", func(t *testing.T) {
+		runBoundary(t, 9, false)
+	})
+	t.Run("BoundaryRejects10", func(t *testing.T) {
+		runBoundary(t, 10, true)
+	})
+}
+
+func TestValueLogRewriteOnline_MixedSwapCapRetryPropagatesCancellation(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 83_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("S"), 4096)
+		}
+		return bytes.Repeat([]byte("D"), 4096)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 83_200_000, 2, func(int) []byte {
+		return bytes.Repeat([]byte("L"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 83_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 4096)
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("mc-s1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer s1: %v", err)
+	}
+	if err := b.SetPointer([]byte("mc-l2-0"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer l2-0: %v", err)
+	}
+	if err := b.SetPointer([]byte("mc-l2-1"), ptrs2[1]); err != nil {
+		t.Fatalf("SetPointer l2-1: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	prevMaxCount := deferredRewriteSwapMaxCount
+	deferredRewriteSwapMaxCount = 2
+	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unreg := registerValueLogRewriteBeforeStaleOnlyRetryHook(cancel)
+	defer unreg()
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                     1,
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxSegmentBytes:               1 << 20,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when canceled before stale-only retry, got err=%v stats=%+v", err, stats)
+	}
+	if stats.DiscardedValueBytesCopied <= 0 {
+		t.Fatalf("expected DiscardedValueBytesCopied preserved on canceled retry, got=%+v", stats)
 	}
 }

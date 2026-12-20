@@ -3383,6 +3383,32 @@ var valueLogRewriteDeferredBatchHook struct {
 	fn func(batchIndex int)
 }
 
+var valueLogRewriteBeforeStaleOnlyRetryHook struct {
+	mu sync.Mutex
+	fn func()
+}
+
+func registerValueLogRewriteBeforeStaleOnlyRetryHook(hook func()) func() {
+	valueLogRewriteBeforeStaleOnlyRetryHook.mu.Lock()
+	prev := valueLogRewriteBeforeStaleOnlyRetryHook.fn
+	valueLogRewriteBeforeStaleOnlyRetryHook.fn = hook
+	valueLogRewriteBeforeStaleOnlyRetryHook.mu.Unlock()
+	return func() {
+		valueLogRewriteBeforeStaleOnlyRetryHook.mu.Lock()
+		valueLogRewriteBeforeStaleOnlyRetryHook.fn = prev
+		valueLogRewriteBeforeStaleOnlyRetryHook.mu.Unlock()
+	}
+}
+
+func runValueLogRewriteBeforeStaleOnlyRetryHook() {
+	valueLogRewriteBeforeStaleOnlyRetryHook.mu.Lock()
+	fn := valueLogRewriteBeforeStaleOnlyRetryHook.fn
+	valueLogRewriteBeforeStaleOnlyRetryHook.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func registerValueLogRewriteDeferredBatchHook(hook func(batchIndex int)) func() {
 	valueLogRewriteDeferredBatchHook.mu.Lock()
 	prev := valueLogRewriteDeferredBatchHook.fn
@@ -4760,7 +4786,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if err != nil {
 		return stats, err
 	}
-	if retryStaleOnlyWithoutCoalesce && allowFollowUp && (ctx == nil || ctx.Err() == nil) {
+	if retryStaleOnlyWithoutCoalesce && allowFollowUp {
+		runValueLogRewriteBeforeStaleOnlyRetryHook()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+		}
 		discarded := stats.DiscardedValueBytesCopied
 		staleOnlyOpts := opts
 		if staleOnlyOpts.MaxCopiedBytes > 0 {
@@ -5742,15 +5774,35 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if deferPublishForSegmentReduction {
 			batchCount := len(swaps)
 			totalCount := pendingCoalesceSwapCount + batchCount
-			nextBatchCount := int64(len(pendingCoalesceBatches) + 1)
-			if batchCap := int64(cap(pendingCoalesceBatches)); batchCap > nextBatchCount {
-				nextBatchCount = batchCap
+			baseBytes := int64(totalCount)*deferredRewriteSwapStructSize + deferredAllArenasCap + int64(cap(candidateKeyArena))
+			if totalCount > deferredRewriteSwapMaxCount || baseBytes > deferredRewriteSwapMaxBytes {
+				return ErrDeferredRewriteSwapCapExceeded
 			}
-			totalBytes := int64(totalCount)*deferredRewriteSwapStructSize + nextBatchCount*deferredBatchMetaSize + deferredAllArenasCap + int64(cap(candidateKeyArena))
-			if totalCount > deferredRewriteSwapMaxCount || totalBytes > deferredRewriteSwapMaxBytes {
+			curLen := len(pendingCoalesceBatches)
+			curCap := cap(pendingCoalesceBatches)
+			nextCap := curCap
+			if curLen == curCap {
+				maxBatches := int((deferredRewriteSwapMaxBytes - baseBytes) / deferredBatchMetaSize)
+				if maxBatches < curLen+1 {
+					return ErrDeferredRewriteSwapCapExceeded
+				}
+				nextCap = curLen * 2
+				if nextCap < 1 {
+					nextCap = 1
+				}
+				if nextCap > maxBatches {
+					nextCap = maxBatches
+				}
+			}
+			if int64(nextCap)*deferredBatchMetaSize > deferredRewriteSwapMaxBytes-baseBytes {
 				return ErrDeferredRewriteSwapCapExceeded
 			}
 			pendingCoalesceSwapCount = totalCount
+			if curLen == curCap {
+				grown := make([]pendingRewriteSwapBatch, curLen, nextCap)
+				copy(grown, pendingCoalesceBatches)
+				pendingCoalesceBatches = grown
+			}
 			pendingCoalesceBatches = append(pendingCoalesceBatches, pendingRewriteSwapBatch{
 				root:            root,
 				collectionState: collectionState,

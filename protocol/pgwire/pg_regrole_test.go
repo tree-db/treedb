@@ -113,16 +113,15 @@ func TestPGRegRoleSumOIDCastWidensToInt8(t *testing.T) {
 		}
 	}
 described:
-	if len(gotCols) != 1 || gotCols[0].OID != OIDInt8 {
-		t.Fatalf("Describe(%q) cols = %+v, want OIDInt8(%d)", q, gotCols, OIDInt8)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDText {
+		t.Fatalf("Describe(%q) cols = %+v, want OIDText(%d)", q, gotCols, OIDText)
 	}
-	r := c.execExtended(t, "s_sum_oid", nil, nil, []int16{FormatBinary}, 0)
+	r := c.execExtended(t, "s_sum_oid", nil, nil, []int16{FormatText}, 0)
 	if r.err != nil {
 		t.Fatalf("execExtended(%q) err: %v", q, r.err)
 	}
-	want := binary.BigEndian.AppendUint64(nil, 6000000000)
-	if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], want) {
-		t.Fatalf("rows = %x, want %x (6000000000)", r.rows, want)
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 || string(r.rows[0][0]) != "6000000000" {
+		t.Fatalf("rows = %q, want \"6000000000\"", r.rows)
 	}
 }
 

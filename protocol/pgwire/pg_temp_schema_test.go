@@ -115,22 +115,41 @@ func TestPGTempSchemaBinaryOIDBind(t *testing.T) {
 }
 
 func TestPGTempSchemaTextOIDInputBinaryOutput(t *testing.T) {
-	// Text OID decoding must parse unsigned 32-bit values (including > math.MaxInt32)
-	// in both decodeParamText and decodeParamValueText, and reject out-of-range / invalid text.
+	// Text OID decoding must match SQL evalPGIsOtherTempSchema semantics in both
+	// decodeParamText and decodeParamValueText (including +sign, uint32 range, and SQLSTATE).
 	if got, err := decodeParamText([]byte("3000000000"), OIDOID); err != nil || got != int64(3000000000) {
 		t.Fatalf("decodeParamText(3000000000, OIDOID) = (%v, %v), want (3000000000, nil)", got, err)
 	}
-	if _, err := decodeParamText([]byte("4294967296"), OIDOID); err == nil {
-		t.Fatalf("decodeParamText(4294967296, OIDOID): expected range error")
+	if got, err := decodeParamText([]byte("+2200"), OIDOID); err != nil || got != int64(2200) {
+		t.Fatalf("decodeParamText(+2200, OIDOID) = (%v, %v), want (2200, nil)", got, err)
 	}
-	if _, err := decodeParamText([]byte("-1"), OIDOID); err == nil {
-		t.Fatalf("decodeParamText(-1, OIDOID): expected invalid syntax error")
+	if got, err := decodeParamText([]byte("4294967295"), OIDOID); err != nil || got != int64(4294967295) {
+		t.Fatalf("decodeParamText(4294967295, OIDOID) = (%v, %v), want (4294967295, nil)", got, err)
+	}
+	for _, tc := range []struct {
+		in   string
+		code string
+	}{
+		{in: "4294967296", code: "22003"},
+		{in: "-1", code: "22003"},
+		{in: "not_an_oid", code: SQLStateInvalidTextRepr},
+	} {
+		if _, err := decodeParamText([]byte(tc.in), OIDOID); err == nil {
+			t.Fatalf("decodeParamText(%q, OIDOID): expected %s error", tc.in, tc.code)
+		} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != tc.code {
+			t.Fatalf("decodeParamText(%q, OIDOID) err = %v, want PGError %s", tc.in, err, tc.code)
+		}
+		if _, _, err := decodeParamValueText([]byte(tc.in), OIDOID, nil); err == nil {
+			t.Fatalf("decodeParamValueText(%q, OIDOID): expected %s error", tc.in, tc.code)
+		} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != tc.code {
+			t.Fatalf("decodeParamValueText(%q, OIDOID) err = %v, want PGError %s", tc.in, err, tc.code)
+		}
+	}
+	if pv, _, err := decodeParamValueText([]byte("+2200"), OIDOID, nil); err != nil || pv.Val.I64 != int64(2200) {
+		t.Fatalf("decodeParamValueText(+2200, OIDOID) = (%+v, %v), want (2200, nil)", pv.Val, err)
 	}
 	if pv, _, err := decodeParamValueText([]byte("3000000000"), OIDOID, nil); err != nil || pv.Val.I64 != int64(3000000000) {
 		t.Fatalf("decodeParamValueText(3000000000, OIDOID) = (%+v, %v), want (3000000000, nil)", pv.Val, err)
-	}
-	if _, _, err := decodeParamValueText([]byte("4294967296"), OIDOID, nil); err == nil {
-		t.Fatalf("decodeParamValueText(4294967296, OIDOID): expected range error")
 	}
 
 	env := startTestServer(t, Config{})

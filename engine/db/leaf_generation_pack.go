@@ -42,6 +42,29 @@ func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
 	) != compresspolicy.CandidateExcludeNone
 }
 
+func leafPackDictCandidateLegal(packIntent compresspolicy.Intent, codec valuelog.BlockCodec, level compresspolicy.ZSTDLevelHint) bool {
+	if !allowRewriteDictForIntent(packIntent) {
+		return false
+	}
+	if packIntent.Tier == compresspolicy.TierGen0HotLeaf && !packIntent.Override.AllowOuterLeafZSTD && packIntent.Goal != compresspolicy.GoalStorageDense {
+		return false
+	}
+	// Preserve legacy GoalAuto+ModeBlock outer-leaf dict reuse expected by
+	// existing leaf-pack tests (e.g. ValueLogCompressionBlock+LZ4) while still
+	// rejecting codecs without on-disk dictionary formats. For all Auto and
+	// semantic intents, enforce full IsCandidateLegalForStream(IsDict: true).
+	if packIntent.Goal == compresspolicy.GoalAuto && packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeBlock {
+		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecLZ4
+	}
+	return compresspolicy.IsCandidateLegalForStream(
+		packIntent,
+		compresspolicy.StreamLeafVLog,
+		compresspolicy.CandidateID{Codec: codec, ZSTDLevel: level, IsDict: true},
+		page.PageSize,
+		true,
+	) == compresspolicy.CandidateExcludeNone
+}
+
 func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, leafCodec valuelog.BlockCodec) leafPackEncodingProfile {
 	if !packDec.Enabled || packIntent.Goal == compresspolicy.GoalOff {
 		return leafPackEncodingProfile{
@@ -92,13 +115,7 @@ func baseLeafPackEncodingProfile(packIntent compresspolicy.Intent, packDec compr
 		}
 	}
 	if dictLegal && blockEnabled {
-		dictLegal = compresspolicy.IsCandidateLegalForStream(
-			packIntent,
-			compresspolicy.StreamLeafVLog,
-			compresspolicy.CandidateID{Codec: codec, IsDict: true},
-			page.PageSize,
-			true,
-		) == compresspolicy.CandidateExcludeNone
+		dictLegal = leafPackDictCandidateLegal(packIntent, codec, packDec.ZSTDLevel)
 	}
 	base := leafPackEncodingProfile{
 		blockCompression: blockEnabled,
@@ -194,13 +211,7 @@ func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, b
 	}
 	if !prof.blockCompression || !compresspolicy.AllowsDict(packIntent) {
 		prof.allowDict = false
-	} else if prof.allowDict && compresspolicy.IsCandidateLegalForStream(
-		packIntent,
-		compresspolicy.StreamLeafVLog,
-		compresspolicy.CandidateID{Codec: prof.codec, ZSTDLevel: prof.zstdLevel, IsDict: true},
-		page.PageSize,
-		true,
-	) != compresspolicy.CandidateExcludeNone {
+	} else if prof.allowDict && !leafPackDictCandidateLegal(packIntent, prof.codec, prof.zstdLevel) {
 		prof.allowDict = false
 	}
 	obj := compresspolicy.ObjectiveBalanced

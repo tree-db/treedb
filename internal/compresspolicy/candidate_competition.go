@@ -1105,6 +1105,17 @@ func CompeteCandidates(
 			wT, wS = 0.85, 0.15
 		} else {
 			wT, wS = gen0ScoreWeights(intent)
+			// When a caller explicitly selects ObjectiveBalanced (e.g.
+			// GoalWriteSpeed promoted to balanced at L1), never fall below
+			// ObjectiveThroughputHot's size-to-throughput ratio (0.15/0.85),
+			// while staying no denser than GoalBalanced across all durabilities.
+			if effObj == ObjectiveBalanced && wS*0.85 < wT*0.15 {
+				if intent.Durability == DurabilityNoFsync {
+					wT, wS = 0.80, 0.20
+				} else {
+					wT, wS = 0.75, 0.25
+				}
+			}
 		}
 		normRatio := normalizeGen0Ratio(ratio)
 		return wT*relTP + wS*(1.0/normRatio), net, ratio

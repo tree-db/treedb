@@ -3,11 +3,14 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"hash/fnv"
 	"strconv"
 	"strings"
 	"sync"
+
+	"treedb.dev/collections"
 )
 
 // PostgreSQL SQLSTATE codes used by role DDL errors.
@@ -360,31 +363,89 @@ func (r *roleInfo) apply(o *RoleOptions) {
 // roleRegistry is the connector-scoped role catalog.
 // TODO(#6851): persist roles with other catalog metadata and expose them via
 // pg_roles / pg_user once those catalog views exist.
-type roleRegistry struct {
-	mu       sync.Mutex
-	roles    map[string]*roleInfo
-	usedOIDs map[uint32]struct{}
+const (
+	minUserRoleOID uint32 = 16384
+	roleNextOIDKey        = "next_oid"
+)
+
+type roleNextOIDDoc struct {
+	NextOID uint32 `json:"next_oid"`
 }
 
-func (r *roleRegistry) allocateOIDLocked(name string) uint32 {
-	const minUserRoleOID uint32 = 16384
-	const oidSpan uint32 = 0x7fff0000
-	if r.usedOIDs == nil {
-		r.usedOIDs = make(map[uint32]struct{})
+type roleRegistry struct {
+	mu      sync.Mutex
+	nextOID uint32
+	roles   map[string]*roleInfo
+}
+
+func openOrCreateRoleOIDsCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
+	col, err := mgr.OpenCollection(reservedRoleOIDsCollection)
+	if err == nil {
+		return col, nil
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	cand := minUserRoleOID + (h.Sum32() % oidSpan)
-	for {
-		if _, used := r.usedOIDs[cand]; !used {
-			r.usedOIDs[cand] = struct{}{}
-			return cand
+	if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+	meta := collections.CollectionMeta{
+		Name: reservedRoleOIDsCollection,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}
+	if _, _, err := mgr.CreateCollectionWithStatus(meta); err != nil {
+		return nil, err
+	}
+	return mgr.OpenCollection(reservedRoleOIDsCollection)
+}
+
+func (r *roleRegistry) allocateOIDLocked(mgr *collections.CollectionManager) (uint32, error) {
+	next := r.nextOID
+	if next < minUserRoleOID {
+		next = minUserRoleOID
+	}
+	if mgr == nil {
+		r.nextOID = next + 1
+		return next, nil
+	}
+	col, err := openOrCreateRoleOIDsCollection(mgr)
+	if err != nil {
+		return 0, err
+	}
+	id := []byte(roleNextOIDKey)
+	raw, err := col.Get(id)
+	if err != nil {
+		return 0, err
+	}
+	existed := len(raw) > 0
+	if existed {
+		var doc roleNextOIDDoc
+		if uErr := json.Unmarshal(raw, &doc); uErr != nil {
+			return 0, uErr
 		}
-		cand++
-		if cand >= minUserRoleOID+oidSpan {
-			cand = minUserRoleOID
+		if doc.NextOID > next {
+			next = doc.NextOID
 		}
 	}
+	alloc := next
+	newNext := alloc + 1
+	if newNext <= alloc {
+		return 0, fmt.Errorf("treedb/sql: role OID space exhausted")
+	}
+	encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
+	if err != nil {
+		return 0, err
+	}
+	if existed {
+		if _, err := col.Replace(id, encoded); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := col.Insert(id, encoded); err != nil {
+			return 0, err
+		}
+	}
+	r.nextOID = newNext
+	return alloc, nil
 }
 
 func reservedRoleName(name string) error {
@@ -412,6 +473,10 @@ func (r *roleRegistry) lookupOID(name string) (uint32, bool) {
 }
 
 func (r *roleRegistry) exec(s *RoleStmt) error {
+	return r.execWithMgr(nil, s)
+}
+
+func (r *roleRegistry) execWithMgr(mgr *collections.CollectionManager, s *RoleStmt) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.roles == nil {
@@ -429,7 +494,11 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		if _, ok := r.roles[name]; ok {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
 		}
-		info := &roleInfo{oid: r.allocateOIDLocked(name), name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
+		oid, err := r.allocateOIDLocked(mgr)
+		if err != nil {
+			return err
+		}
+		info := &roleInfo{oid: oid, name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
 		info.apply(&s.Options)
 		r.roles[name] = info
 	case RoleAlter:
@@ -488,7 +557,7 @@ func (c *sqlConn) execRoleStmt(_ context.Context, s *RoleStmt, args []driver.Nam
 		// ROLLBACK silently keep the change.
 		return nil, fmt.Errorf("%w: %s inside a transaction block is not supported", ErrUnsupportedSQL, s.CommandTag())
 	}
-	if err := c.connector.roles.exec(s); err != nil {
+	if err := c.connector.roles.execWithMgr(c.connector.mgr, s); err != nil {
 		return nil, err
 	}
 	return driver.RowsAffected(0), nil

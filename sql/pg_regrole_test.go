@@ -261,6 +261,16 @@ func TestPGRegRoleErrors(t *testing.T) {
 	if err := db.QueryRow(`SELECT r1, r2 FROM t_def_text_funcs WHERE id = 1`).Scan(&r1, &r2); err != nil || !r1.Valid || r1.Int64 != 10 || !r2.Valid || r2.Int64 != 10 {
 		t.Fatalf("t_def_text_funcs = (%+v, %+v, %v), want (10, 10, nil)", r1, r2, err)
 	}
+	if _, err := db.Exec(`CREATE TABLE t_def_coalesce_role (id INT PRIMARY KEY, r OID DEFAULT to_regrole(coalesce(current_user, 'postgres')))`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(coalesce(current_user, 'postgres')): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_coalesce_role (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_coalesce_role: %v", err)
+	}
+	var rCoal stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r FROM t_def_coalesce_role WHERE id = 1`).Scan(&rCoal); err != nil || !rCoal.Valid || rCoal.Int64 != 10 {
+		t.Fatalf("t_def_coalesce_role.r = (%+v, %v), want (10, nil)", rCoal, err)
+	}
 	if _, err := db.Exec(`CREATE ROLE alice_def_oid`); err != nil {
 		t.Fatalf("CREATE ROLE alice_def_oid: %v", err)
 	}
@@ -678,6 +688,40 @@ func TestPGRegRoleReopenDistinctOIDs(t *testing.T) {
 	}
 	if oidRecreate.Int64 == oidFirst.Int64 || oidRecreate.Int64 == oidSecond.Int64 {
 		t.Fatalf("recreated role_359298 OID %d must differ from previous %d and colliding %d", oidRecreate.Int64, oidFirst.Int64, oidSecond.Int64)
+	}
+
+	// Colliding role names across close + reopen must still get distinct persisted monotonic OIDs.
+	dirReopen := t.TempDir()
+	rdb1, err := stdsql.Open("treedb", dirReopen)
+	if err != nil {
+		t.Fatalf("open rdb1: %v", err)
+	}
+	if _, err := rdb1.Exec(`CREATE ROLE role_359298`); err != nil {
+		_ = rdb1.Close()
+		t.Fatalf("rdb1 CREATE ROLE role_359298: %v", err)
+	}
+	var rFirst stdsql.NullInt64
+	if err := rdb1.QueryRow(`SELECT to_regrole('role_359298')`).Scan(&rFirst); err != nil || !rFirst.Valid || rFirst.Int64 <= 0 {
+		_ = rdb1.Close()
+		t.Fatalf("rdb1 role_359298 OID = (%+v, %v), want positive OID", rFirst, err)
+	}
+	if err := rdb1.Close(); err != nil {
+		t.Fatalf("close rdb1: %v", err)
+	}
+	rdb2, err := stdsql.Open("treedb", dirReopen)
+	if err != nil {
+		t.Fatalf("open rdb2: %v", err)
+	}
+	defer rdb2.Close()
+	if _, err := rdb2.Exec(`CREATE ROLE role_360416`); err != nil {
+		t.Fatalf("rdb2 CREATE ROLE role_360416: %v", err)
+	}
+	var rSecond stdsql.NullInt64
+	if err := rdb2.QueryRow(`SELECT to_regrole('role_360416')`).Scan(&rSecond); err != nil || !rSecond.Valid || rSecond.Int64 <= 0 {
+		t.Fatalf("rdb2 role_360416 OID = (%+v, %v), want positive OID", rSecond, err)
+	}
+	if rFirst.Int64 == rSecond.Int64 {
+		t.Fatalf("expected distinct OIDs across reopen for role_359298 and role_360416, both got %d", rFirst.Int64)
 	}
 }
 

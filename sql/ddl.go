@@ -22,11 +22,12 @@ import (
 
 const (
 	reservedViewsCollection     = "_treedb_sql_views"
+	reservedRoleOIDsCollection  = "_treedb_sql_role_oids"
 	reservedSequencesCollection = "_treedb_sql_sequences"
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
+	return name == reservedViewsCollection || name == reservedRoleOIDsCollection || name == reservedMatViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
 }
 
 var alterTempSeq atomic.Uint64

@@ -414,6 +414,36 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP",
 			"REPEAT", "REVERSE", "MD5", "FORMAT":
 			return volatileDefaultType{rowType: collections.RowColString}, true
+		case "NULLIF":
+			if len(n.Args) == 2 {
+				return inferVolatileDefaultType(n.Args[0])
+			}
+		case "COALESCE":
+			var out volatileDefaultType
+			have := false
+			for _, a := range n.Args {
+				if lit, ok := a.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+					continue
+				}
+				at, ok := inferVolatileDefaultType(a)
+				if !ok {
+					return volatileDefaultType{}, false
+				}
+				if !have {
+					out = at
+					have = true
+				} else if out.rowType != at.rowType {
+					if (out.rowType == collections.RowColInt64 && at.rowType == collections.RowColFloat64) ||
+						(out.rowType == collections.RowColFloat64 && at.rowType == collections.RowColInt64) {
+						out = volatileDefaultType{rowType: collections.RowColFloat64}
+					} else {
+						return volatileDefaultType{}, false
+					}
+				}
+			}
+			if have {
+				return out, true
+			}
 		}
 	case *CastExpr:
 		base, _ := splitCastTargetTypeModifier(n.TargetType)

@@ -3838,6 +3838,7 @@ func evalMultiDMLJoin(
 		rootAliases:   outRoots,
 		databaseName:  DatabaseNameFromContext(ctx),
 		sessionLookup: SessionParamLookupFromContext(ctx),
+		catalogCtx:    ctx,
 	}
 
 	curScope := &outerScope{

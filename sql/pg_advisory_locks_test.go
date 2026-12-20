@@ -1698,3 +1698,104 @@ func TestPGAdvisoryLock_VolatileInSQLFuncAndGeneratedCol(t *testing.T) {
 		t.Fatal("expected generated column using pg_try_advisory_lock to be rejected as volatile")
 	}
 }
+
+func TestPGAdvisoryLock_UpdateFromPropagatesCatalogCtx(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_uf (id BIGINT, ok BOOLEAN)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_src (id BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_uf (id, ok) VALUES (1, false)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_src (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// While c1 holds 2301, UPDATE ... FROM must observe conflict and store false.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2301)`)
+	if _, err := c2.ExecContext(ctx, `UPDATE adv_uf SET ok = pg_try_advisory_lock(2301) FROM adv_src WHERE adv_uf.id = adv_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM conflict: %v", err)
+	}
+	var okVal bool
+	if err := c2.QueryRowContext(ctx, `SELECT ok FROM adv_uf WHERE id = 1`).Scan(&okVal); err != nil {
+		t.Fatal(err)
+	}
+	if okVal {
+		t.Fatal("UPDATE FROM set ok=true while c1 held key 2301")
+	}
+
+	// Once c1 unlocks, UPDATE ... FROM acquires 2301 on c2 and stores true.
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2301)`) {
+		t.Fatal("c1 unlock 2301 failed")
+	}
+	if _, err := c2.ExecContext(ctx, `UPDATE adv_uf SET ok = pg_try_advisory_lock(2301) FROM adv_src WHERE adv_uf.id = adv_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM free: %v", err)
+	}
+	if err := c2.QueryRowContext(ctx, `SELECT ok FROM adv_uf WHERE id = 1`).Scan(&okVal); err != nil {
+		t.Fatal(err)
+	}
+	if !okVal {
+		t.Fatal("UPDATE FROM set ok=false when key 2301 was free")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2301)`) {
+		t.Fatal("c1 acquired 2301 despite c2 locking it via UPDATE FROM")
+	}
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_ConcurrentFirstLookupVsClose(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.ValueLog.PointerThreshold = 128
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() {
+		_ = mgr.Close()
+		_ = closeBackend()
+	}()
+	connector := NewConnector(mgr)
+
+	for range 64 {
+		sc := &sqlConn{connector: connector}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = sc.advisoryLockTable()
+		}()
+		go func() {
+			defer wg.Done()
+			sc.releaseAllAdvisoryLocks(true)
+		}()
+		wg.Wait()
+		sc.releaseAllAdvisoryLocks(true)
+	}
+
+	sharedAdvisoryMu.Lock()
+	_, stillPresent := sharedAdvisoryTables[mgr.BackendIdentity()]
+	sharedAdvisoryMu.Unlock()
+	if stillPresent {
+		t.Fatal("sharedAdvisoryTables leaked entry after concurrent first-lookup vs Close")
+	}
+}

@@ -506,6 +506,13 @@ func (c *sqlConn) advisoryLockTable() *advisoryLockTable {
 		c.connector.advisoryMu.Unlock()
 	}
 	c.advisoryMu.Lock()
+	if c.advClosed {
+		c.advisoryMu.Unlock()
+		if shared {
+			releaseSharedAdvisoryTableRef(t)
+		}
+		return nil
+	}
 	if c.advTable == nil {
 		c.advTable = t
 		c.advTableShared = shared

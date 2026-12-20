@@ -1757,6 +1757,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.writeCommandComplete(ps.tag)
 		}
+		c.ensureImplicitAdvScope()
 		startedImplicit, err := c.ensureImplicitDMLTx(c.sqlPreparedTarget(ps.ast))
 		if err != nil {
 			return c.failExtended(err)
@@ -4718,9 +4719,15 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(item, scope, out)
 		}
 	case *tdbsql.FuncExpr:
+		advOID := advisoryLockParamOID(strings.ToUpper(x.Name), len(x.Args))
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
+			}
+			if advOID != 0 {
+				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					out[pe.Index] = advOID
+				}
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
@@ -4734,6 +4741,29 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Else, scope, out)
 	}
+}
+
+func advisoryLockParamOID(upper string, argCount int) uint32 {
+	upper = strings.TrimPrefix(upper, "PG_CATALOG.")
+	switch upper {
+	case "PG_ADVISORY_LOCK",
+		"PG_ADVISORY_LOCK_SHARED",
+		"PG_TRY_ADVISORY_LOCK",
+		"PG_TRY_ADVISORY_LOCK_SHARED",
+		"PG_ADVISORY_UNLOCK",
+		"PG_ADVISORY_UNLOCK_SHARED",
+		"PG_ADVISORY_XACT_LOCK",
+		"PG_ADVISORY_XACT_LOCK_SHARED",
+		"PG_TRY_ADVISORY_XACT_LOCK",
+		"PG_TRY_ADVISORY_XACT_LOCK_SHARED":
+		switch argCount {
+		case 1:
+			return OIDInt8
+		case 2:
+			return OIDInt4
+		}
+	}
+	return 0
 }
 
 func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {

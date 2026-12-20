@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 )
@@ -723,4 +724,142 @@ func TestPGWire_StorageFallbackPreservesOuterXactLock(t *testing.T) {
 		t.Fatalf("cB could not acquire 2201 after Sync: %+v", res)
 	}
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGWire_StmtKindExecHoldsXactLockUntilSync(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	if res := cA.simpleQuery(`CREATE TABLE adv_exec (ok BOOLEAN)`); res.err != nil {
+		t.Fatalf("CREATE TABLE adv_exec: %s: %v", res.err.Code, res.err)
+	}
+
+	// Execute INSERT (stmtKindExec) calling pg_try_advisory_xact_lock(2401) without Sync.
+	cA.writeParse("", `INSERT INTO adv_exec (ok) VALUES (pg_try_advisory_xact_lock(2401))`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	if err := cA.writeMsg(msgFlush, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cA.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		typ, payload, err := cA.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		if typ == respError {
+			t.Fatalf("unexpected error: %+v", parseErrorPayload(payload))
+		}
+		if typ == respCommandComplete {
+			break
+		}
+	}
+
+	// Before Sync, 2401 MUST stay held.
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2401)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "f" {
+		t.Fatalf("cB acquired 2401 before Sync after stmtKindExec INSERT: %+v", res)
+	}
+
+	// After Sync, 2401 is released.
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err != nil {
+		t.Fatalf("cA Sync: %s: %v", res.err.Code, res.err)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2401)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("cB could not acquire 2401 after Sync: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGWire_AdvisoryLockParamOIDInferenceAndBinaryBind(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	parseParamOIDs := func(payload []byte) []uint32 {
+		n := int(binary.BigEndian.Uint16(payload[:2]))
+		out := make([]uint32, n)
+		for i := range n {
+			out[i] = binary.BigEndian.Uint32(payload[2+i*4 : 6+i*4])
+		}
+		return out
+	}
+
+	// 1-arg without client-supplied param OIDs -> inferred OIDInt8 (20).
+	c.writeParse("", `SELECT pg_try_advisory_lock($1)`, nil)
+	c.writeDescribe('S', "")
+	b8 := make([]byte, 8)
+	binary.BigEndian.PutUint64(b8, 2501)
+	c.writeBind("", "", []int16{1}, [][]byte{b8}, []int16{1})
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	var paramOIDs []uint32
+	var cell []byte
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("1-arg readMsg: %v", err)
+		}
+		switch typ {
+		case respError:
+			t.Fatalf("1-arg unexpected error: %+v", parseErrorPayload(payload))
+		case respParamDescription:
+			paramOIDs = parseParamOIDs(payload)
+		case respDataRow:
+			cell = parseDataRow(payload)[0]
+		case respReadyForQuery:
+			goto done1
+		}
+	}
+done1:
+	if len(paramOIDs) != 1 || paramOIDs[0] != OIDInt8 {
+		t.Fatalf("1-arg paramOIDs = %v, want [%d]", paramOIDs, OIDInt8)
+	}
+	if len(cell) != 1 || cell[0] != 0x01 {
+		t.Fatalf("1-arg binary bool = %x, want 01", cell)
+	}
+
+	// 2-arg pg_catalog.-qualified without client-supplied param OIDs -> [OIDInt4, OIDInt4].
+	c.writeParse("", `SELECT pg_catalog.pg_try_advisory_lock($1, $2)`, nil)
+	c.writeDescribe('S', "")
+	p1 := make([]byte, 4)
+	p2 := make([]byte, 4)
+	binary.BigEndian.PutUint32(p1, 7)
+	binary.BigEndian.PutUint32(p2, 9)
+	c.writeBind("", "", []int16{1, 1}, [][]byte{p1, p2}, []int16{1})
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	paramOIDs = nil
+	cell = nil
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("2-arg readMsg: %v", err)
+		}
+		switch typ {
+		case respError:
+			t.Fatalf("2-arg unexpected error: %+v", parseErrorPayload(payload))
+		case respParamDescription:
+			paramOIDs = parseParamOIDs(payload)
+		case respDataRow:
+			cell = parseDataRow(payload)[0]
+		case respReadyForQuery:
+			goto done2
+		}
+	}
+done2:
+	if len(paramOIDs) != 2 || paramOIDs[0] != OIDInt4 || paramOIDs[1] != OIDInt4 {
+		t.Fatalf("2-arg paramOIDs = %v, want [%d %d]", paramOIDs, OIDInt4, OIDInt4)
+	}
+	if len(cell) != 1 || cell[0] != 0x01 {
+		t.Fatalf("2-arg binary bool = %x, want 01", cell)
+	}
+	_ = c.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }

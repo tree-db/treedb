@@ -117,12 +117,22 @@ func TestDarwinStableIdentityUsesPersistentVolumeUUID(t *testing.T) {
 		t.Fatalf("duplicated FD identity mismatch: %+v vs %+v", idDup, idA)
 	}
 
-	// Cross-check against real APFS ATTR_VOL_UUID reported by diskutil when available.
+	// Independently check whether the test directory lives on an APFS volume with
+	// a persistent VolumeUUID reported by diskutil before allowing a skip. This
+	// ensures a regression making darwinVolumeUUIDFromFD always return ok=false
+	// fails loudly instead of silently skipping.
+	var fsStat unix.Statfs_t
+	isAPFS := unix.Fstatfs(int(fA.Fd()), &fsStat) == nil && cString(fsStat.Fstypename[:]) == "apfs"
+	diskutilUUID, hasDiskutilUUID := readDiskutilVolumeUUID(dir)
+
 	volUUID, ok, err := darwinVolumeUUIDFromFD(int(fA.Fd()))
 	if err != nil {
 		t.Fatalf("darwinVolumeUUIDFromFD: %v", err)
 	}
 	if !ok {
+		if isAPFS || hasDiskutilUUID {
+			t.Fatalf("darwinVolumeUUIDFromFD returned ok=false on APFS=%v diskutilUUID=%q", isAPFS, diskutilUUID)
+		}
 		t.Skip("filesystem does not expose ATTR_VOL_UUID")
 	}
 	wantVolID := darwinStableVolumeIDFromUUID(volUUID)
@@ -132,24 +142,46 @@ func TestDarwinStableIdentityUsesPersistentVolumeUUID(t *testing.T) {
 	if idA.VolumeID == uint64(statA.Dev) {
 		t.Fatalf("VolumeID unexpectedly equals raw st_dev (%#x)", uint64(statA.Dev))
 	}
-
-	if out, err := exec.Command("diskutil", "info", "-plist", dir).Output(); err == nil {
-		plist := string(out)
-		const marker = "<key>VolumeUUID</key>"
-		if idx := strings.Index(plist, marker); idx >= 0 {
-			rest := plist[idx+len(marker):]
-			if sIdx := strings.Index(rest, "<string>"); sIdx >= 0 {
-				rest = rest[sIdx+len("<string>"):]
-				if eIdx := strings.Index(rest, "</string>"); eIdx >= 0 {
-					gotUUID := strings.ToUpper(strings.TrimSpace(rest[:eIdx]))
-					gotFormatted := formatUUIDUpper(volUUID)
-					if gotUUID != gotFormatted {
-						t.Fatalf("fgetattrlist UUID %q != diskutil VolumeUUID %q", gotFormatted, gotUUID)
-					}
-				}
-			}
+	if hasDiskutilUUID {
+		gotFormatted := formatUUIDUpper(volUUID)
+		if diskutilUUID != gotFormatted {
+			t.Fatalf("fgetattrlist UUID %q != diskutil VolumeUUID %q", gotFormatted, diskutilUUID)
 		}
 	}
+}
+
+func cString(raw []byte) string {
+	for i, b := range raw {
+		if b == 0 {
+			return string(raw[:i])
+		}
+	}
+	return string(raw)
+}
+
+func readDiskutilVolumeUUID(dir string) (string, bool) {
+	out, err := exec.Command("diskutil", "info", "-plist", dir).Output()
+	if err != nil {
+		return "", false
+	}
+	plist := string(out)
+	const marker = "<key>VolumeUUID</key>"
+	idx := strings.Index(plist, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := plist[idx+len(marker):]
+	sIdx := strings.Index(rest, "<string>")
+	if sIdx < 0 {
+		return "", false
+	}
+	rest = rest[sIdx+len("<string>"):]
+	eIdx := strings.Index(rest, "</string>")
+	if eIdx < 0 {
+		return "", false
+	}
+	got := strings.ToUpper(strings.TrimSpace(rest[:eIdx]))
+	return got, got != ""
 }
 
 func formatUUIDUpper(u [16]byte) string {

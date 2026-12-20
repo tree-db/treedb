@@ -13,6 +13,54 @@ import (
 	"treedb.dev/internal/pager"
 )
 
+func collectLeafEntriesForTest(t *testing.T, p *pager.Pager, rootID uint64) [][2]string {
+	t.Helper()
+	var out [][2]string
+	var walk func(uint64)
+	walk = func(id uint64) {
+		data, err := p.Get(id)
+		if err != nil {
+			t.Fatalf("pager.Get(%d): %v", id, err)
+		}
+		n := node.NewNode(data)
+		switch n.Type() {
+		case page.PageTypeLeaf, 0:
+			for i := uint16(0); i < n.Count(); i++ {
+				k, v, _, flags, _, err := n.GetLeafEntryViewWithRevision(i)
+				if err != nil {
+					t.Fatalf("GetLeafEntryViewWithRevision(%d): %v", i, err)
+				}
+				if flags&node.FlagTombstone != 0 {
+					continue
+				}
+				out = append(out, [2]string{string(k), string(v)})
+			}
+		case page.PageTypeInternal:
+			var prev []byte
+			for i := uint16(0); i < n.Count(); i++ {
+				k, cr, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					t.Fatalf("GetInternalEntryRefView(%d): %v", i, err)
+				}
+				if i > 0 && (len(k) == 0 || bytes.Compare(k, prev) <= 0) {
+					t.Fatalf("internal page=%d[%d/%d] out of order: prev=%q key=%q", id, i, n.Count(), prev, k)
+				}
+				prev = append([]byte(nil), k...)
+				walk(cr.Page)
+			}
+		default:
+			t.Fatalf("unexpected page type %d on page %d", n.Type(), id)
+		}
+	}
+	walk(rootID)
+	for i := 1; i < len(out); i++ {
+		if out[i][0] <= out[i-1][0] {
+			t.Fatalf("scan out of order at %d: %q <= %q", i, out[i][0], out[i-1][0])
+		}
+	}
+	return out
+}
+
 func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnMerge(t *testing.T) {
 	for _, prefixCompact := range []bool{false, true} {
 		name := fmt.Sprintf("prefixCompact=%v", prefixCompact)
@@ -54,8 +102,6 @@ func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnMerge(t *testin
 				{key: []byte{}, child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 100})},
 				{key: []byte("k10"), child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 200})},
 			})
-			// Non-leftmost right sibling legitimately stores an empty key on entry 0,
-			// relying on its parent separator ("k20").
 			rightID := buildInternal([]internalEntry{
 				{key: []byte{}, child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 2, Offset: 300})},
 			})
@@ -97,6 +143,101 @@ func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnMerge(t *testin
 	}
 }
 
+func TestCoalesceInternalChildren_MixedEncodingPreservesSourcePages(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	plainZ := New(p, alloc)
+	prefixZ := New(p, alloc)
+	prefixZ.SetIndexInternalPrefixCompression(true, true)
+
+	buildWith := func(zz *Zipper, entries []internalEntry) (uint64, []byte) {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := zz.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		raw, err := p.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, append([]byte(nil), raw...)
+	}
+
+	// Left is uncompressed (borrowed mmap slice from GetInternalEntryRefView);
+	// right is prefix-compressed/compact (scratch-backed keys) with a longer
+	// key than left's final key.
+	leftID, leftOrig := buildWith(plainZ, []internalEntry{
+		{key: []byte{}, child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 100})},
+		{key: []byte("k1"), child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 200})},
+	})
+	rightID, rightOrig := buildWith(prefixZ, []internalEntry{
+		{key: []byte{}, child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 2, Offset: 300})},
+		{key: []byte("k9-very-long-separator-key-to-trigger-overwrite"), child: page.LeafLogChildRef(page.LeafLogPtr{FileID: 2, Offset: 400})},
+	})
+
+	got, _, err := prefixZ.coalesceInternalChildren([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(leftID)},
+		{key: []byte("k5-right-parent-key"), child: page.PageChildRef(rightID)},
+	}, nil, &adaptive.Metrics{})
+	if err != nil {
+		t.Fatalf("coalesceInternalChildren: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(got)=%d want 1", len(got))
+	}
+
+	leftAfter, err := p.Get(leftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(leftAfter, leftOrig) {
+		t.Fatalf("left uncompressed source page was mutated during mixed-encoding merge")
+	}
+	rightAfter, err := p.Get(rightID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rightAfter, rightOrig) {
+		t.Fatalf("right prefix-compressed source page was mutated during mixed-encoding merge")
+	}
+
+	mergedData, err := p.Get(got[0].child.Page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := node.NewNode(mergedData)
+	wantKeys := [][]byte{{}, []byte("k1"), []byte("k5-right-parent-key"), []byte("k9-very-long-separator-key-to-trigger-overwrite")}
+	if int(merged.Count()) != len(wantKeys) {
+		t.Fatalf("merged.Count()=%d want %d", merged.Count(), len(wantKeys))
+	}
+	for i, want := range wantKeys {
+		k, _, err := merged.GetInternalEntryRefView(uint16(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(k, want) {
+			t.Fatalf("merged[%d].key=%q want %q", i, k, want)
+		}
+	}
+}
+
 func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnRebalance(t *testing.T) {
 	dir := t.TempDir()
 	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
@@ -134,8 +275,6 @@ func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnRebalance(t *te
 		return buf
 	}
 
-	// Size left and right so each is >50% (actually force left+right > pageCap
-	// while right is underfull <35%).
 	leftEntries := []internalEntry{
 		{key: []byte{}, child: page.PageChildRef(10)},
 		{key: makeKey("b", 1200), child: page.PageChildRef(11)},
@@ -167,8 +306,6 @@ func TestCoalesceInternalChildren_PreservesRightParentSeparatorOnRebalance(t *te
 		t.Fatalf("got[1].key len=%d prefix=%q want 'd...'", len(got[1].key), got[1].key[:1])
 	}
 
-	// Verify both rebalanced nodes have strictly increasing non-empty keys for i > 0
-	// and that right's parent separator ("m...") was materialized.
 	foundRightParent := false
 	for side, e := range got {
 		data, err := p.Get(e.child.Page)
@@ -280,73 +417,72 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyNonFirstInternalKey(t *testin
 		return id
 	}
 
-	leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
-	leaf1 := buildLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
-	leaf2Empty := buildLeaf(nil)
+	buildCorruptRoot := func() uint64 {
+		leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+		leaf1 := buildLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
+		leaf2Empty := buildLeaf(nil)
+		rootID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(rootID)
+		for _, e := range []internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leaf0)},
+			{key: []byte("b1"), child: page.PageChildRef(leaf1)},
+			{key: []byte{}, child: page.PageChildRef(leaf2Empty)},
+		} {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return rootID
+	}
 
-	// Construct the exact pre-fix p536 corruption: non-first child[2] is an
-	// empty leaf with an empty separator key following non-empty child[1].
-	rootID, err := alloc.Alloc(0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := p.GetForWrite(rootID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
-	b.SetPageID(rootID)
-	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf0)); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.AddInternalChildRef([]byte("b1"), page.PageChildRef(leaf1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf2Empty)); err != nil {
-		t.Fatal(err)
-	}
-	b.FinishNoNode()
-
-	// Insert keys strictly greater than leaf1 (mirroring lsn=30639) with
-	// SpanNativeApply enabled.
+	// Case 1: Delete b2 and insert b15 (between b1 and b2) plus m1, m2.
+	// Pre-partition normalization must drop leaf2Empty BEFORE routing writes so
+	// deleting b2 hits leaf1 and b15 does not create overlapping leaf ranges.
+	rootID := buildCorruptRoot()
 	wb := batch.New(nil, 1024)
 	defer wb.Close()
-	if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+	if err := wb.Set([]byte("b15"), []byte("vb15")); err != nil {
 		t.Fatal(err)
 	}
-	if err := wb.Set([]byte("m2"), []byte("vm2")); err != nil {
+	if err := wb.Delete([]byte("b2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
 		t.Fatal(err)
 	}
 
 	res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true})
 	if err != nil {
-		t.Fatalf("ApplyWithOptions failed on legacy empty non-first key: %v", err)
+		t.Fatalf("ApplyWithOptions failed: %v", err)
 	}
 	if res.SpanNativeUsed {
 		t.Fatalf("expected span-native fallback on corrupted non-first empty key")
 	}
 
-	// Verify the rewritten internal node is strictly ordered with non-empty child[2].key.
-	newRootData, err := p.Get(res.RootID)
-	if err != nil {
-		t.Fatal(err)
+	got := collectLeafEntriesForTest(t, p, res.RootID)
+	want := [][2]string{{"a1", "v1"}, {"a2", "v2"}, {"b1", "vb1"}, {"b15", "vb15"}, {"m1", "vm1"}}
+	if len(got) != len(want) {
+		t.Fatalf("scan=%v want %v", got, want)
 	}
-	newRoot := node.NewNode(newRootData)
-	if newRoot.Count() != 3 {
-		t.Fatalf("newRoot.Count()=%d want 3", newRoot.Count())
-	}
-	k2, _, err := newRoot.GetInternalEntryRefView(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(k2, []byte("m1")) {
-		t.Fatalf("repaired newRoot[2].key=%q want %q", k2, "m1")
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scan[%d]=%v want %v (full=%v)", i, got[i], want[i], got)
+		}
 	}
 
-	// Subsequent span-native apply on the healed root must succeed using span-native.
+	// Follow-up span-native apply on healed root must succeed using span-native.
 	wb2 := batch.New(nil, 1024)
 	defer wb2.Close()
-	if err := wb2.Set([]byte("m3"), []byte("vm3")); err != nil {
+	if err := wb2.Set([]byte("m2"), []byte("vm2")); err != nil {
 		t.Fatal(err)
 	}
 	res2, err := z.ApplyWithOptions(res.RootID, wb2, ApplyOptions{SpanNativeApply: true})
@@ -355,5 +491,172 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyNonFirstInternalKey(t *testin
 	}
 	if !res2.SpanNativeUsed {
 		t.Fatalf("expected follow-up apply on repaired root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
+	}
+}
+
+func TestPrepareReadOnlyAndApply_RepairsEmptyLeftEdgePair(t *testing.T) {
+	for _, populateSecond := range []bool{false, true} {
+		name := fmt.Sprintf("populateSecond=%v", populateSecond)
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			alloc := &MockAllocator{p: p}
+			z := New(p, alloc)
+			z.SetIndexInternalPrefixCompression(true, true)
+
+			buildLeaf := func(kvs [][2]string) uint64 {
+				id, err := alloc.Alloc(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := p.GetForWrite(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := z.newLeafBuilder(data, nil)
+				b.SetPageID(id)
+				for _, kv := range kvs {
+					if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				b.FinishNoNode()
+				return id
+			}
+
+			leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+			var leaf1 uint64
+			if populateSecond {
+				leaf1 = buildLeaf([][2]string{{"m1", "vm1"}})
+			} else {
+				leaf1 = buildLeaf(nil)
+			}
+
+			rootID, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := p.GetForWrite(rootID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+			b.SetPageID(rootID)
+			if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf0)); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf1)); err != nil {
+				t.Fatal(err)
+			}
+			b.FinishNoNode()
+
+			wb := batch.New(nil, 1024)
+			defer wb.Close()
+			if err := wb.Set([]byte("z1"), []byte("vz1")); err != nil {
+				t.Fatal(err)
+			}
+			res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true})
+			if err != nil {
+				t.Fatalf("ApplyWithOptions failed: %v", err)
+			}
+			got := collectLeafEntriesForTest(t, p, res.RootID)
+			var want [][2]string
+			if populateSecond {
+				want = [][2]string{{"a1", "v1"}, {"a2", "v2"}, {"m1", "vm1"}, {"z1", "vz1"}}
+			} else {
+				want = [][2]string{{"a1", "v1"}, {"a2", "v2"}, {"z1", "vz1"}}
+			}
+			if len(got) != len(want) {
+				t.Fatalf("scan=%v want %v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("scan[%d]=%v want %v", i, got[i], want[i])
+				}
+			}
+
+			wb2 := batch.New(nil, 1024)
+			defer wb2.Close()
+			if err := wb2.Set([]byte("z2"), []byte("vz2")); err != nil {
+				t.Fatal(err)
+			}
+			res2, err := z.ApplyWithOptions(res.RootID, wb2, ApplyOptions{SpanNativeApply: true})
+			if err != nil {
+				t.Fatalf("follow-up ApplyWithOptions failed: %v", err)
+			}
+			if !res2.SpanNativeUsed {
+				t.Fatalf("expected follow-up apply on repaired root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
+			}
+		})
+	}
+}
+
+func TestPrepareReadOnlyAndApply_RejectsAmbiguousEmptyNonFirstInternalKey(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+	buildLeaf := func(k, v string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		if err := b.AddLeafEntry([]byte(k), []byte(v), node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatal(err)
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	sub0 := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf("a", "1"))}})
+	sub1 := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf("z", "2"))}})
+	rootID := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(sub0)},
+		{key: []byte{}, child: page.PageChildRef(sub1)},
+	})
+
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.Set([]byte("m"), []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); err == nil {
+		t.Fatalf("expected error on ambiguous empty separator on non-leaf child")
 	}
 }

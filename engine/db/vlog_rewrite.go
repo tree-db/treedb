@@ -3713,11 +3713,10 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if err != nil {
 			return stats, err
 		}
+		reserved := rewriteReservedLanes(db.valueLogManager, db.indexOuterLeavesInValueLog)
+		lane, startSeq = chooseRewriteLane(segments, reserved...)
 		if db.indexOuterLeavesInValueLog {
-			lane, startSeq = chooseRewriteLane(segments, rewriteLeafLogLaneID)
 			leafStartSeq = maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
-		} else {
-			lane, startSeq = chooseRewriteLane(segments)
 		}
 	}
 	if db.valueLogManager != nil {
@@ -3767,6 +3766,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, db.valueLogIdentityPins)
+	writer.laneOverflow = newRewriteLaneOverflowFunc(db.dir, db.valueLogManager, db.indexOuterLeavesInValueLog)
 	writer.coldValueFrameCap = coldValueFrameCap
 	writer.cipher = db.frameCipher
 	if db.indexOuterLeavesInValueLog {
@@ -5994,12 +5994,8 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 	}
 	rewriteUsesLeafLog := opts.IndexOuterLeavesInValueLog
 
-	var lane, startSeq uint32
-	if rewriteUsesLeafLog {
-		lane, startSeq = chooseRewriteLane(segments, rewriteLeafLogLaneID)
-	} else {
-		lane, startSeq = chooseRewriteLane(segments)
-	}
+	reserved := rewriteReservedLanes(d.valueLogManager, rewriteUsesLeafLog)
+	lane, startSeq := chooseRewriteLane(segments, reserved...)
 	nextRID, err := rewriteRIDStartScanner(segments)
 	if err != nil {
 		return stats, err
@@ -6020,6 +6016,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 	}
 	layout := resolveStorageLayout(opts.Dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, d.valueLogIdentityPins)
+	writer.laneOverflow = newRewriteLaneOverflowFunc(opts.Dir, d.valueLogManager, rewriteUsesLeafLog)
 	writer.cipher = d.frameCipher
 	writerCleanupAttempted := false
 	defer func() {
@@ -6577,6 +6574,8 @@ type rewriteWriter struct {
 	leafLane         uint32
 	leafSeq          uint32
 	leafSeqAllocator LeafPageLogSequenceReserver
+	laneOverflow     func(exhausted map[uint32]struct{}) (lane uint32, startSeq uint32, ok bool, err error)
+	exhaustedLanes   map[uint32]struct{}
 	nextRID          uint64
 	ridAlloc         *rewriteRIDAllocator
 	// currentPath/currentFileID cache the active writer segment identity so
@@ -7737,12 +7736,44 @@ func (w *rewriteWriter) rotate() error {
 			return err
 		}
 	}
+	nextLane := w.lane
 	nextSeq := w.seq + 1
-	fileID, err := valuelog.EncodeFileID(w.lane, nextSeq)
-	if err != nil {
-		return err
+	var fileID uint32
+	var err error
+	for {
+		if nextSeq == 0 {
+			err = valuelog.ErrSegmentIDRange
+		} else {
+			fileID, err = valuelog.EncodeFileID(nextLane, nextSeq)
+		}
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, valuelog.ErrSegmentIDRange) || w.laneOverflow == nil {
+			return err
+		}
+		if w.exhaustedLanes == nil {
+			w.exhaustedLanes = make(map[uint32]struct{}, 2)
+		}
+		w.exhaustedLanes[nextLane] = struct{}{}
+		candLane, candStartSeq, ok, overflowErr := w.laneOverflow(w.exhaustedLanes)
+		if overflowErr != nil {
+			return overflowErr
+		}
+		if !ok {
+			return err
+		}
+		if _, alreadyExhausted := w.exhaustedLanes[candLane]; alreadyExhausted {
+			return err
+		}
+		if candStartSeq == ^uint32(0) {
+			w.exhaustedLanes[candLane] = struct{}{}
+			continue
+		}
+		nextLane = candLane
+		nextSeq = candStartSeq + 1
 	}
-	path := filepath.Join(w.walDir, fmt.Sprintf("value-l%d-%06d.log", w.lane, nextSeq))
+	path := filepath.Join(w.walDir, fmt.Sprintf("value-l%d-%06d.log", nextLane, nextSeq))
 	if w.w == nil {
 		writer, err := valuelog.NewWriterWithMetadata(path, fileID, w.stableResourcePins.MetadataOwner())
 		if err != nil {
@@ -7753,6 +7784,7 @@ func (w *rewriteWriter) rotate() error {
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		writer.SetCipher(w.cipher)
 		w.w = writer
+		w.lane = nextLane
 		w.seq = nextSeq
 		if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
 			cleanupErr := w.w.Close()
@@ -7771,6 +7803,7 @@ func (w *rewriteWriter) rotate() error {
 	w.w.SetBlockCompression(w.blockCodec, w.blockCompression)
 	w.w.SetBlockZSTDLevel(w.blockZSTDLevel)
 	w.w.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
+	w.lane = nextLane
 	w.seq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
 		return err
@@ -9674,14 +9707,57 @@ func readRawRecord(r io.ReaderAt, ptr page.ValuePtr) ([]byte, error) {
 	return buf, nil
 }
 
+func rewriteReservedLanes(mgr *valuelog.Manager, reserveLeaf bool) []uint32 {
+	var reserved []uint32
+	if mgr != nil {
+		reserved = mgr.ReservedRewriteLanes()
+	}
+	if reserveLeaf {
+		reserved = append(reserved, rewriteLeafLogLaneID)
+	}
+	return reserved
+}
+
+func newRewriteLaneOverflowFunc(dir string, mgr *valuelog.Manager, reserveLeaf bool) func(exhausted map[uint32]struct{}) (uint32, uint32, bool, error) {
+	return func(exhausted map[uint32]struct{}) (uint32, uint32, bool, error) {
+		segs, scanErr := rewriteWALSegmentsLister(dir)
+		if scanErr != nil {
+			return 0, 0, false, scanErr
+		}
+		reserved := rewriteReservedLanes(mgr, reserveLeaf)
+		for l := range exhausted {
+			reserved = append(reserved, l)
+		}
+		nextLane, nextStartSeq := chooseRewriteLane(segs, reserved...)
+		if _, skip := exhausted[nextLane]; skip {
+			return 0, 0, false, nil
+		}
+		for _, r := range reserved {
+			if r == nextLane {
+				return 0, 0, false, nil
+			}
+		}
+		if mgr != nil {
+			if remoteMax := mgr.RemoteMaxSeqByLane(); len(remoteMax) > 0 {
+				if rSeq := remoteMax[nextLane]; rSeq > nextStartSeq {
+					nextStartSeq = rSeq
+				}
+			}
+		}
+		return nextLane, nextStartSeq, true, nil
+	}
+}
+
 func chooseRewriteLane(segments []logSegment, reserved ...uint32) (uint32, uint32) {
-	used := make(map[uint32]struct{})
 	maxSeq := make(map[uint32]uint32)
-	reservedSet := make(map[uint32]struct{}, len(reserved)+1)
+	reservedSet := make(map[uint32]struct{}, len(reserved)+2)
 	// The outer-leaf lane is a format-level namespace reservation even when the
 	// current DB has outer-leaf logging disabled. Reusing it for ordinary values
 	// makes a ValuePtr's physical namespace ambiguous during bounded recovery.
 	reservedSet[rewriteLeafLogLaneID] = struct{}{}
+	// The system value-log lane (254) stores raw dictID=0/templateID=0 records
+	// only and is skipped by SystemMetadataGC and RID-watermark caching.
+	reservedSet[SystemValueLogLaneID] = struct{}{}
 	for _, lane := range reserved {
 		reservedSet[lane] = struct{}{}
 	}
@@ -9690,17 +9766,21 @@ func chooseRewriteLane(segments []logSegment, reserved ...uint32) (uint32, uint3
 			continue
 		}
 		lane, _ := valuelog.DecodeFileID(seg.fileID)
-		used[lane] = struct{}{}
+		if seg.seq > uint64(^uint32(0)) {
+			maxSeq[lane] = ^uint32(0)
+			continue
+		}
 		if uint32(seg.seq) > maxSeq[lane] {
 			maxSeq[lane] = uint32(seg.seq)
 		}
 	}
+	const maxRewriteSegSeq = (1 << 23) - 1
 	for lane := uint32(255); lane > 0; lane-- {
 		if _, skip := reservedSet[lane]; skip {
 			continue
 		}
-		if _, ok := used[lane]; !ok {
-			return lane, 0
+		if maxSeq[lane] < maxRewriteSegSeq {
+			return lane, maxSeq[lane]
 		}
 	}
 	return 0, maxSeq[0]

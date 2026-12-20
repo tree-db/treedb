@@ -84,6 +84,7 @@ func TestIndexGhostManager_BoundsUnpinnedBytes(t *testing.T) {
 
 	now := time.Now()
 	m.mu.Lock()
+	m.nextSeq = 3
 	m.ghosts = []ghostIndex{
 		{gen: g1, retiredAt: now, mappedBytes: 5 << 20, seq: 1},
 		{gen: g2, retiredAt: now, mappedBytes: 5 << 20, seq: 2},
@@ -103,6 +104,7 @@ func TestIndexGhostManager_BoundsUnpinnedBytes(t *testing.T) {
 	// Oversized single unpinned generation must be evicted immediately even with count cap 1.
 	g4 := newUnpinnedTestIndexGen(t, 4, &owner)
 	m.mu.Lock()
+	m.nextSeq = 4
 	m.ghosts = append(m.ghosts, ghostIndex{gen: g4, retiredAt: time.Now(), mappedBytes: defaultIndexGhostMaxBytes + 4096, seq: 4})
 	m.mu.Unlock()
 	m.scavengeWithCaps(5*time.Second, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
@@ -437,5 +439,118 @@ func TestIndexGhostManager_ByteCapUsesPagerMappingCapacity(t *testing.T) {
 	db.closeGhostManagerCompletionV6(true)
 	if owner.Bytes() != 0 {
 		t.Fatalf("retained bytes after teardown=%d, want 0", owner.Bytes())
+	}
+}
+
+func TestIndexGhostManager_ConcurrentScavengeAndAdmissionCallbackNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	retiredSnap := d.AcquireSnapshot()
+	if retiredSnap == nil {
+		t.Fatal("expected snapshot")
+	}
+	retiredGen := retiredSnap.idx
+
+	// Rotate twice so retiredGen is retired while pinned, and an unpinned gen2
+	// sits in ghostManager.
+	var expiredGen *indexGen
+	for _, v := range []string{"v2", "v3"} {
+		prev := d.idx.Load()
+		if err := d.Set([]byte("key"), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.VacuumIndexOnline(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if v == "v3" {
+			expiredGen = prev
+		}
+	}
+
+	// Mark expiredGen past maxAge so scavenge must drain snapshot acquisitions.
+	d.ghostManager.mu.Lock()
+	for i := range d.ghostManager.ghosts {
+		if d.ghostManager.ghosts[i].gen == expiredGen {
+			d.ghostManager.ghosts[i].retiredAt = time.Now().Add(-10 * time.Second)
+		}
+	}
+	d.ghostManager.mu.Unlock()
+
+	scavengeDone := make(chan struct{})
+	callbackDone := make(chan error, 1)
+	newSnapCh := make(chan *Snapshot, 1)
+	go func() {
+		s, acquireErr := d.AcquireSnapshotWithAllocationAdmission(func(SnapshotAllocationSizes) error {
+			// Start blocking scavenge while this acquisition phase is active.
+			go func() {
+				defer close(scavengeDone)
+				d.ghostManager.scavenge(defaultIndexGhostMaxAge)
+			}()
+			time.Sleep(25 * time.Millisecond)
+			select {
+			case <-scavengeDone:
+				return fmt.Errorf("scavenge returned before active admission callback finished")
+			default:
+			}
+			// Must acquire retirementMu and enqueue retiredGen without deadlocking
+			// against the scavenger blocked in drainSnapshotAcquiresForRetirement.
+			err := retiredSnap.Close()
+			callbackDone <- err
+			return err
+		})
+		if acquireErr != nil {
+			callbackDone <- acquireErr
+		}
+		newSnapCh <- s
+	}()
+
+	select {
+	case err := <-callbackDone:
+		if err != nil {
+			t.Fatalf("admission callback failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock between concurrent scavenge and closing retired snapshot in admission callback")
+	}
+	select {
+	case newSnap := <-newSnapCh:
+		if newSnap != nil {
+			defer newSnap.Close()
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AcquireSnapshotWithAllocationAdmission")
+	}
+	select {
+	case <-scavengeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for concurrent scavenge to finish")
+	}
+
+	if !expiredGen.closeCompleted {
+		t.Fatal("expected expired generation covered by drain to be closed")
+	}
+	if retiredGen.refs.Load() != 0 {
+		t.Fatalf("expected retired generation refs=0, got %d", retiredGen.refs.Load())
 	}
 }

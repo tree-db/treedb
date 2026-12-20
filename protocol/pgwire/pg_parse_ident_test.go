@@ -52,6 +52,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT ARRAY['{}'::text[], '{}'::text[]]::text[]`, OIDTextArray, `{}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['{}'::text[], '{}'::text[]])`, OIDTextArray, `{}`},
 		{`SELECT (COALESCE('{fallback}', ARRAY[LOWER('x')]))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE('{a}', ARRAY[(parse_ident('x'))[1]]))[1]`, OIDText, `a`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY[CASE WHEN true THEN 'a' ELSE 'b' END])`, OIDTextArray, `{a}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['fallback'])`, OIDTextArray, `{fallback}`},
@@ -302,6 +304,29 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), '{{a},{b,c}}'))[1]`)
 	if res.err == nil || res.err.Code != "2202E" {
 		t.Fatalf("COALESCE ragged literal fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
+	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), ARRAY[ARRAY['a'], ARRAY['b', 'c']]))[1][1]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("COALESCE ragged ArrayExpr fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), NULLIF(1, 2))`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible NULLIF(1,2): got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), CASE WHEN true THEN 'oops' END)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible CASE text: got %v, want SQLSTATE 42804", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE t_date_arr2 (id INT PRIMARY KEY, a DATE[])`); res.err != nil {
+		t.Fatalf("CREATE TABLE t_date_arr2: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO t_date_arr2 VALUES (1, '{2026-01-01}')`); res.err != nil {
+		t.Fatalf("INSERT t_date_arr2: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE((SELECT a FROM t_date_arr2), '{}'::date[])`); res.err != nil {
+		t.Fatalf("COALESCE DATE[] scalar subquery: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `{2026-01-01}` {
+		t.Fatalf("COALESCE DATE[] scalar subquery = %q, want {2026-01-01}", res.rows)
 	}
 	res = c.simpleQuery(`SELECT COALESCE((SELECT '{"x":["a"]}'::jsonb -> 'x'), '[]'::jsonb)`)
 	if res.err != nil {

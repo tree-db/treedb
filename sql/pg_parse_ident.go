@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"treedb.dev/query"
@@ -181,6 +182,8 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 		}
 	case *BinaryExpr:
 		return n.Op == query.OpConcat
+	case *SubscriptExpr:
+		return exprIsTextArrayForCoalesce(n.Target, lookupCol)
 	case *CaseExpr:
 		hasText := false
 		for _, w := range n.Whens {
@@ -225,27 +228,6 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	return false
 }
 
-func queryArrayIsTextOnly(elems []query.Value) bool {
-	hasString := false
-	for _, e := range elems {
-		if e.IsNullOrMissing() {
-			continue
-		}
-		if e.Kind == query.KindArray {
-			if !queryArrayIsTextOnly(e.Elems) {
-				return false
-			}
-			hasString = true
-			continue
-		}
-		if e.Kind != query.KindString {
-			return false
-		}
-		hasString = true
-	}
-	return hasString
-}
-
 func exprIsTextArrayForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	if e == nil {
 		return false
@@ -254,9 +236,9 @@ func exprIsTextArrayForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	case *IdentExpr:
 		return lookupCol != nil && lookupCol(n) == textCoalesceColTextArray
 	case *LiteralExpr:
-		if n.AsPGArray && n.Val.Kind == query.KindArray {
-			return queryArrayIsTextOnly(n.Val.Elems)
-		}
+		// A bare LiteralExpr with AsPGArray only records array provenance, not
+		// element type (e.g., DATE[] vs TEXT[] scalar subqueries), so it cannot
+		// prove text[].
 		return false
 	case *CastExpr:
 		norm := strings.ToUpper(strings.TrimSpace(n.TargetType))
@@ -499,34 +481,39 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if hasProvenIncompatibleArrayElem(x, lookupCol) {
 			return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
 		}
+		if _, err := validateArrayExprShape(x); err != nil {
+			return err
+		}
 	case *SubscriptExpr:
 		if exprIsTextArrayForCoalesce(x.Target, lookupCol) {
 			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
 		}
 	case *CaseExpr:
 		if !exprIsTextArrayForCoalesce(x, lookupCol) {
-			checkBranch := func(branch Expr) error {
-				if branch == nil {
-					return nil
-				}
-				if lit, ok := branch.(*LiteralExpr); ok {
-					if lit.Val.IsNullOrMissing() || lit.Val.Kind == query.KindString || lit.AsPGArray {
-						return nil
-					}
-					return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, lit.Val.Kind)
-				}
-				dummy := query.NullValue()
-				dummyExpr := query.Lit(dummy)
-				return coerceTextArrayArg(branch, &dummyExpr, ctxName, lookupCol)
-			}
 			for _, w := range x.Whens {
-				if err := checkBranch(w.Result); err != nil {
+				if err := checkNonArrayScalarBranch(w.Result, ctxName, lookupCol); err != nil {
 					return err
 				}
 			}
-			if err := checkBranch(x.Else); err != nil {
+			if err := checkNonArrayScalarBranch(x.Else, ctxName, lookupCol); err != nil {
 				return err
 			}
+		}
+	case *FuncExpr:
+		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
+		if (upper == "NULLIF" || upper == "COALESCE") && !exprIsTextArrayForCoalesce(x, lookupCol) {
+			for _, arg := range x.Args {
+				if err := checkNonArrayScalarBranch(arg, ctxName, lookupCol); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if exprIsTextScalarForCoalesce(a, lookupCol) {
+			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
+		}
+		if exprIsNonTextScalarFuncForCoalesce(a) {
+			return schemaErr("42804", "%s types text[] and scalar function cannot be matched", ctxName)
 		}
 	case *ParamExpr:
 		*target = query.CallCustom("COALESCE_TEXT_ARRAY_PARAM", evalCoerceTextArrayParam, *target)
@@ -548,6 +535,65 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		}
 	}
 	return nil
+}
+
+func checkNonArrayScalarBranch(branch Expr, ctxName string, lookupCol textCoalesceColLookup) error {
+	if branch == nil {
+		return nil
+	}
+	if lit, ok := branch.(*LiteralExpr); ok {
+		if lit.Val.IsNullOrMissing() || lit.AsPGArray {
+			return nil
+		}
+		if lit.Val.Kind == query.KindString {
+			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
+		}
+		return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, lit.Val.Kind)
+	}
+	dummy := query.NullValue()
+	dummyExpr := query.Lit(dummy)
+	return coerceTextArrayArg(branch, &dummyExpr, ctxName, lookupCol)
+}
+
+func validateArrayExprShape(arr *ArrayExpr) ([]int, error) {
+	if arr == nil {
+		return nil, nil
+	}
+	dims := []int{len(arr.Elements)}
+	if len(arr.Elements) == 0 {
+		return dims, nil
+	}
+	var firstSub []int
+	sawSub := false
+	for i, elem := range arr.Elements {
+		sub, isSub := elem.(*ArrayExpr)
+		if !isSub {
+			if sawSub {
+				return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+			}
+			continue
+		}
+		subDims, err := validateArrayExprShape(sub)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 && !sawSub {
+			return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+		}
+		if !sawSub {
+			firstSub = subDims
+			sawSub = true
+		} else if !slices.Equal(subDims, firstSub) {
+			return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+		}
+	}
+	if sawSub {
+		dims = append(dims, firstSub...)
+	}
+	if len(dims) > 6 {
+		return nil, schemaErr("54000", "number of array dimensions (%d) exceeds the maximum allowed (6)", len(dims))
+	}
+	return dims, nil
 }
 
 func coerceCaseTextArrayBranches(n *CaseExpr, args []*query.Expr, lookupCol textCoalesceColLookup) error {

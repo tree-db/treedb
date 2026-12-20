@@ -4528,6 +4528,24 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 		return x.Op == query.OpConcat
 	case *tdbsql.SubscriptExpr:
 		return inferExprOID(x.Target, scope) == OIDTextArray
+	case *tdbsql.CaseExpr:
+		hasText := false
+		for _, w := range x.Whens {
+			if isNullLiteralExpr(w.Result) {
+				continue
+			}
+			if !isProvenTextScalarElem(w.Result, scope) {
+				return false
+			}
+			hasText = true
+		}
+		if x.Else != nil && !isNullLiteralExpr(x.Else) {
+			if !isProvenTextScalarElem(x.Else, scope) {
+				return false
+			}
+			hasText = true
+		}
+		return hasText
 	case *tdbsql.FuncExpr:
 		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
 		switch upper {

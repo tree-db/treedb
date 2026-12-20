@@ -3,6 +3,7 @@ package sql_test
 import (
 	stdsql "database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	tdbsql "treedb.dev/sql"
@@ -131,5 +132,28 @@ func TestPGParseIdent_InvalidParamErrors22023(t *testing.T) {
 		if stateErr.Code != "22023" {
 			t.Fatalf("%s: SQLSTATE = %q, want 22023 (err: %v)", q, stateErr.Code, err)
 		}
+	}
+}
+
+func TestPGParseIdent_MaxPartsLimit54000(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	parts := make([]string, 1025)
+	for i := range parts {
+		parts[i] = "a"
+	}
+	tooMany := strings.Join(parts, ".")
+
+	var ns stdsql.NullString
+	err := db.QueryRow(`SELECT parse_ident($1)`, tooMany).Scan(&ns)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 54000 error for 1025 components, got nil")
+	}
+	var stateErr *tdbsql.SQLStateError
+	if !errors.As(err, &stateErr) {
+		t.Fatalf("expected *SQLStateError(54000), got %T: %v", err, err)
+	}
+	if stateErr.Code != "54000" {
+		t.Fatalf("SQLSTATE = %q, want 54000 (err: %v)", stateErr.Code, err)
 	}
 }

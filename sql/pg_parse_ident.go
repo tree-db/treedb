@@ -40,6 +40,8 @@ func evalParseIdent(args []query.Value) (query.Value, error) {
 	return query.ArrayValue(elems), nil
 }
 
+const maxParseIdentParts = 1024
+
 // parsePGIdentString splits a PostgreSQL qualified identifier string into its
 // constituent identifier names, matching PostgreSQL's parse_ident(text, bool)
 // semantics:
@@ -102,6 +104,9 @@ func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 			ident = b.String()
 		}
 
+		if len(parts) >= maxParseIdentParts {
+			return nil, schemaErr("54000", "parse_ident exceeded maximum component count (%d)", maxParseIdentParts)
+		}
 		parts = append(parts, ident)
 
 		for i < n && isPGIdentSpace(input[i]) {

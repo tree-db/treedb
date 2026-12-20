@@ -1152,7 +1152,7 @@ func pgArrayElemNeedsQuotes(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '{', '}', ',', '"', '\\', ' ', '\t', '\n', '\r':
+		case '{', '}', ',', '"', '\\', ' ', '\t', '\n', '\r', '\v', '\f':
 			return true
 		}
 	}

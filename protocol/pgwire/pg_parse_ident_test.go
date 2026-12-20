@@ -15,6 +15,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT parse_ident('public.Notes')`, OIDTextArray, `{public,notes}`},
 		{`SELECT pg_catalog.parse_ident('public.Notes')`, OIDTextArray, `{public,notes}`},
 		{`SELECT parse_ident('public."My""Table"')`, OIDTextArray, `{public,"My\"Table"}`},
+		{"SELECT parse_ident('public.\"a\fb\"')", OIDTextArray, "{public,\"a\fb\"}"},
+		{"SELECT parse_ident('public.\"a\vb\"')", OIDTextArray, "{public,\"a\vb\"}"},
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 	}
 	for _, tc := range cases {

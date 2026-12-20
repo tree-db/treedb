@@ -155,6 +155,7 @@ func (db *DB) recordPrivateCOWLeafPackDebtTimeout() (alreadyAtFloor bool) {
 	if st == nil {
 		return false
 	}
+	st.codecUpgradeDeferred.Store(false)
 	if st.singleGenCap.Load() {
 		return true
 	}
@@ -864,10 +865,9 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			preserveCodecUpgradeDrain := (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
 				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
 				hasSealedDebt && sealedGenerations > 0
-			if adaptiveDebtBackoff && allowCodecUpgrade {
-				db.setPrivateCOWLeafPackCodecUpgradeDeferred(false)
-			}
-			if preserveCodecUpgradeDrain {
+			if adaptiveDebtBackoff {
+				db.setPrivateCOWLeafPackCodecUpgradeDeferred(preserveCodecUpgradeDrain)
+			} else if preserveCodecUpgradeDrain {
 				db.setPrivateCOWLeafPackCodecUpgradeDeferred(true)
 			}
 			if adaptiveDebtBackoff {

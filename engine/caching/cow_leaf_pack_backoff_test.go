@@ -1252,3 +1252,56 @@ func TestPrivateCOWLeafPackBacksOffRepeatedReadActiveNoCandidatesThenResumesQuie
 		t.Fatal("expected codecUpgradeDeferred cleared once reads are quiet")
 	}
 }
+
+func TestPrivateCOWLeafPackDebtTimeoutClearsCodecUpgradeDeferral(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 128 << 20
+	backend.debtGenerations = 2
+	backend.debtBytes = 50 << 20
+	cache.vlogCodecUpgrade.leafPackDrainPending.Store(true)
+	cache.lastForegroundWriteUnixNano.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+
+	// Slice 1: read-active ZSTD no_candidates pass sets codecUpgradeDeferred=true -> 30s.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("read-active no_candidates slice: attempted=%v err=%v", attempted, err)
+	}
+	if !cache.privateCOWLeafPackCodecUpgradeDeferred() {
+		t.Fatal("expected codecUpgradeDeferred=true after read-active no_candidates")
+	}
+	if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
+		t.Fatalf("read-active deferred interval=%v want %v", interval, privateCOWLeafPackInterval)
+	}
+
+	// Slice 2: ordinary reclaimable debt arrives while reads remain active; a
+	// non-codec debt-mode pack times out -> must clear codecUpgradeDeferred and
+	// schedule fast 3s retry with reduced limits (3 gens, 32 MiB).
+	backend.debtGenerations = privateCOWLeafPackDebtGenerations
+	backend.debtBytes = privateCOWLeafPackDebtBytes
+	cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("non-codec debt timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false while reads remain active")
+	}
+	if cache.privateCOWLeafPackCodecUpgradeDeferred() {
+		t.Fatal("non-codec debt timeout left codecUpgradeDeferred=true")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != 3 || maxCopy != 32<<20 {
+		t.Fatalf("after non-codec debt timeout policy=(%v,%d,%d) want (%v,3,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
+	}
+}

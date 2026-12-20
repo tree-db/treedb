@@ -109,17 +109,49 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("cached competeGen0Locked allocated %.1f allocs/op, want 0", allocs)
 		}
 
-		// Dictionary generation change invalidates cache cleanly.
+		// Dictionary generation change clears cache cleanly and recomputes.
 		sel.setDictGeneration(2)
 		sel.mu.Lock()
-		if !sel.cacheDirty {
-			sel.mu.Unlock()
-			t.Fatal("expected setDictGeneration to mark cacheDirty=true")
-		}
-		_, _, ok2 := sel.competeGen0Locked(false, 16<<10, 16<<10)
+		res2, geom2, ok2 := sel.competeGen0Locked(false, 16<<10, 16<<10)
 		sel.mu.Unlock()
-		if !ok2 {
-			t.Fatal("expected recomputation after dict generation invalidation")
+		if !ok2 || geom2.K < 1 || res2.Counters.WinnerCodec != res1.Counters.WinnerCodec {
+			t.Fatalf("expected recomputation after dict generation invalidation: ok=%t res=%+v geom=%+v", ok2, res2, geom2)
+		}
+
+		// Alternating dictAvailable=true vs dictAvailable=false must never reuse
+		// a dictionary winner when dictionary is unavailable.
+		sel.observe(vlogWriteDict, valuelog.BlockCodecZSTD, 16<<10, 2<<10, 12000, false)
+		sel.mu.Lock()
+		resDict, _, okDict := sel.competeGen0Locked(true, 16<<10, 16<<10)
+		resNoDict, _, okNoDict := sel.competeGen0Locked(false, 16<<10, 16<<10)
+		resDictAgain, _, okDictAgain := sel.competeGen0Locked(true, 16<<10, 16<<10)
+		sel.mu.Unlock()
+		if !okDict || !okNoDict || !okDictAgain {
+			t.Fatalf("expected all alternating dict lookups ok: %t %t %t", okDict, okNoDict, okDictAgain)
+		}
+		if !resDict.Winner.IsDict || !resDictAgain.Winner.IsDict {
+			t.Fatalf("expected dict winner when dictAvailable=true, got %+v / %+v", resDict.Winner, resDictAgain.Winner)
+		}
+		if resNoDict.Winner.IsDict {
+			t.Fatalf("dictAvailable=false reused dict winner: %+v", resNoDict.Winner)
+		}
+
+		// Alternating unit payload sizes must recompute matching geometry per request.
+		sel.mu.Lock()
+		_, geomSmall, okSmall := sel.competeGen0Locked(false, 512, 512)
+		_, geomLarge, okLarge := sel.competeGen0Locked(false, 64<<10, 64<<10)
+		sel.mu.Unlock()
+		if !okSmall || !okLarge || geomSmall.K <= geomLarge.K {
+			t.Fatalf("expected smaller unit payload to allow larger K: small=%+v large=%+v (ok=%t,%t)", geomSmall, geomLarge, okSmall, okLarge)
+		}
+
+		// Observation updates invalidate prior entries even across alternating keys.
+		sel.observe(vlogWriteBlock, valuelog.BlockCodecMinLZ, 16<<10, 1<<10, 2000, false)
+		sel.mu.Lock()
+		resAfterObs, _, okAfterObs := sel.competeGen0Locked(false, 512, 512)
+		sel.mu.Unlock()
+		if !okAfterObs || resAfterObs.Winner.Codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected updated MinLZ winner after observation, got ok=%t res=%+v", okAfterObs, resAfterObs)
 		}
 
 		// Optional dict absence falls back cleanly to block mode.
@@ -128,6 +160,61 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 		if got := fallbackAutoVlogWriteMode(vlogCompressionDict, vlogWriteDict, true); got != vlogWriteBlock {
 			t.Fatalf("fallbackAutoVlogWriteMode(dict, allowFallback)=%v want block", got)
+		}
+	})
+
+	t.Run("measured_off_winner_outside_holdoff_falls_through", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		sel.currentCandidate = vlogAutoCandidateBlockZSTD
+		// Slow codec with ratio 0.94 (< 0.96 incompressible threshold) loses to Off.
+		sel.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.94, throughput: 0.05, samples: 8}
+		sel.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 2.0, samples: 8}
+
+		mode, codec, handled, inHold := sel.tryLargePayloadFastPath(64<<10, nil, valuelog.BlockCodecZSTD, vlogAutoBalanced)
+		if handled || inHold {
+			t.Fatalf("measured Off winner outside holdoff must fall through to choose(), got handled=%t inHold=%t mode=%v codec=%v", handled, inHold, mode, codec)
+		}
+		cm, _, _ := sel.choose(false, 64<<10, 64<<10)
+		if cm != vlogWriteOff {
+			t.Fatalf("choose() expected Off winner for slow 0.94 ratio codec, got mode=%v", cm)
+		}
+	})
+
+	t.Run("production_resolve_vlog_write_mode_and_geometry", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		sel.currentCandidate = vlogAutoCandidateBlockZSTD
+		sel.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.15, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.35, throughput: 1.80, samples: 8}
+
+		db := &DB{
+			valueLogCompressionMode:  uint8(vlogCompressionAuto),
+			valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+			valueLogBlockCodec:       valuelog.BlockCodecZSTD,
+			valueLogBlockTargetBytes: 4096,
+		}
+		l := &lane{vlogCompressionSelector: sel}
+
+		// Production resolveVlogWriteMode routes through shared competition -> MinLZ.
+		const pointUnitBytes = 512
+		mode, codec, probe := db.resolveVlogWriteMode(l, 0, pointUnitBytes, pointUnitBytes, false)
+		if probe || mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("resolveVlogWriteMode got (%v, %v, probe=%t), want (block, minlz, false)", mode, codec, probe)
+		}
+		if cnt := sel.decisionCounters(); cnt.WinnerCodec != "minlz" || cnt.EffectiveIntent == "" {
+			t.Fatalf("expected decision counters populated by production route, got %+v", cnt)
+		}
+		geom, geomCodec := sel.frameGeometryWithCodec()
+		if geom.K < 1 || geomCodec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected frame geometry updated for winning MinLZ codec, got geom=%+v codec=%v", geom, geomCodec)
+		}
+		// Production chooseValueLogBlockWriteK honors selector geometry bound for point-read payloads.
+		gotK := db.chooseValueLogBlockWriteK(l, valuelog.MaxFrameK, valuelog.MaxFrameK*pointUnitBytes, valuelog.BlockCodecMinLZ)
+		if gotK > geom.K {
+			t.Fatalf("chooseValueLogBlockWriteK=%d exceeded selector geometry bound %d", gotK, geom.K)
 		}
 	})
 }

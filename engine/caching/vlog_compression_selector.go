@@ -347,11 +347,11 @@ type vlogCompressionSelector struct {
 	bypassBytes       uint64
 
 	// Shared #658/#661 decision cache and #652/#670 5-key bounded counters.
-	compCache      compresspolicy.CompetitionCache
-	cacheDirty     bool
-	dictGeneration uint64
-	lastCounters   compresspolicy.BoundedDecisionCounters
-	lastGeometry   valuelog.FrameGeometryDecision
+	compCache         compresspolicy.CompetitionCache
+	dictGeneration    uint64
+	lastCounters      compresspolicy.BoundedDecisionCounters
+	lastGeometry      valuelog.FrameGeometryDecision
+	lastGeometryCodec valuelog.BlockCodec
 }
 
 func selectorStreamClass(intent compresspolicy.Intent) compresspolicy.StreamClass {
@@ -415,8 +415,18 @@ func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
 	s.mu.Lock()
 	if s.dictGeneration != gen {
 		s.dictGeneration = gen
-		s.cacheDirty = true
+		s.compCache = compresspolicy.CompetitionCache{}
 	}
+	s.mu.Unlock()
+}
+
+func (s *vlogCompressionSelector) setFrameGeometry(geom valuelog.FrameGeometryDecision, codec valuelog.BlockCodec) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastGeometry = geom
+	s.lastGeometryCodec = codec
 	s.mu.Unlock()
 }
 
@@ -440,6 +450,16 @@ func (s *vlogCompressionSelector) frameGeometry() valuelog.FrameGeometryDecision
 	return g
 }
 
+func (s *vlogCompressionSelector) frameGeometryWithCodec() (valuelog.FrameGeometryDecision, valuelog.BlockCodec) {
+	if s == nil {
+		return valuelog.FrameGeometryDecision{}, valuelog.BlockCodecNone
+	}
+	s.mu.Lock()
+	g, c := s.lastGeometry, s.lastGeometryCodec
+	s.mu.Unlock()
+	return g, c
+}
+
 func (s *vlogCompressionSelector) recordDecisionLocked(mode vlogCompressionWriteMode, codec valuelog.BlockCodec, skipReason string, holdoff bool) {
 	intent := s.effectiveIntent()
 	stream := selectorStreamClass(intent)
@@ -455,10 +475,40 @@ func (s *vlogCompressionSelector) recordDecisionLocked(mode vlogCompressionWrite
 	}
 }
 
+// computeSelectorGeometry evaluates the #661 frame-grouping budget for the
+// current request's raw/unit payload size, codec, and observed ratio (0 allocs).
+func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unitPayloadBytes, targetBytes int, ratio float64, codec valuelog.BlockCodec) valuelog.FrameGeometryDecision {
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = rawPayloadBytes
+	}
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = 16 << 10
+	}
+	// Derive records/raw size so avgPayloadBytes equals unitPayloadBytes
+	// without overflowing int.
+	records := valuelog.MaxFrameK
+	geomRaw := unitPayloadBytes * records
+	if unitPayloadBytes > (1<<30)/records {
+		records = 1
+		geomRaw = unitPayloadBytes
+	}
+	return valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               records,
+		RawPayloadBytes:       geomRaw,
+		TargetCompressedBytes: targetBytes,
+		ObservedRatio:         ratio,
+		Codec:                 codec,
+		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
+		MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
+	})
+}
+
 // competeGen0Locked evaluates measured non-seeded candidates through the shared
-// #658 CompeteCandidates engine and #661 ChooseFrameGeometry budget, reusing the
-// bounded 8-slot CompetitionCache when no observation/intent/dict change occurred
-// (0 allocs/op on cached decisions).
+// #658 CompeteCandidates engine and #661 ChooseFrameGeometry budget, binding
+// the bounded 8-slot CompetitionCache via BuildCompetitionCacheKeyWithEpoch +
+// CompetitionDecisionEpoch (capturing intent, stream, objective, dict
+// generation, target bytes, incompressible streak, dictionary availability, and
+// every candidate observation) and recomputing geometry per request (0 allocs).
 func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (compresspolicy.CompetitionResult, valuelog.FrameGeometryDecision, bool) {
 	intent := s.effectiveIntent()
 	stream := selectorStreamClass(intent)
@@ -469,15 +519,12 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	case vlogAutoSize:
 		obj = compresspolicy.ObjectiveNetBytesCold
 	}
-	targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
-	key := compresspolicy.BuildCompetitionCacheKey(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK)
-	if !s.cacheDirty {
-		if cached, ok := s.compCache.Lookup(key); ok {
-			s.lastCounters = cached.Counters
-			return cached, s.lastGeometry, true
-		}
+	if unitPayloadBytes <= 0 {
+		unitPayloadBytes = rawPayloadBytes
 	}
+	targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
 
+	sel, _ := s.selectGen0Locked(dictAvailable, int(s.incompressibleStreak))
 	cands := s.availableCandidates(dictAvailable)
 	var obsBuf [vlogAutoCandidateCount]compresspolicy.CandidateObservation
 	n := 0
@@ -504,6 +551,7 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 			EncodeNs:           encodeNs,
 			SampleCount:        m.samples,
 			DictAvailable:      dictAvailable,
+			ProbeFailed:        sel.ZSTDDominatedByMinLZ && c == vlogAutoCandidateBlockZSTD,
 			IsIncumbent:        c == s.currentCandidate,
 		}
 		n++
@@ -511,26 +559,49 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	if n == 0 {
 		return compresspolicy.CompetitionResult{}, valuelog.FrameGeometryDecision{}, false
 	}
+
+	epoch := compresspolicy.CompetitionDecisionEpoch(int(s.incompressibleStreak), obsBuf[:n])
+	key := compresspolicy.BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK, compresspolicy.CompetitionLimits{}, epoch)
+	if cached, ok := s.compCache.Lookup(key); ok {
+		geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, cached.NetRatio, cached.Winner.Codec)
+		s.lastCounters = cached.Counters
+		s.lastGeometry = geom
+		s.lastGeometryCodec = cached.Winner.Codec
+		return cached, geom, true
+	}
+
 	res, err := compresspolicy.CompeteCandidates(intent, stream, obj, compresspolicy.CompetitionLimits{}, int(s.incompressibleStreak), obsBuf[:n])
 	if err != nil {
 		return compresspolicy.CompetitionResult{}, valuelog.FrameGeometryDecision{}, false
 	}
-	if rawPayloadBytes <= 0 {
-		rawPayloadBytes = int(refRaw)
-	}
-	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-		Records:               valuelog.MaxFrameK,
-		RawPayloadBytes:       rawPayloadBytes,
-		TargetCompressedBytes: targetBytes,
-		ObservedRatio:         res.NetRatio,
-		Codec:                 res.Winner.Codec,
-		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
-	})
+	geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, res.NetRatio, res.Winner.Codec)
 	s.compCache.Store(key, res)
-	s.cacheDirty = false
 	s.lastCounters = res.Counters
 	s.lastGeometry = geom
+	s.lastGeometryCodec = res.Winner.Codec
 	return res, geom, true
+}
+
+func vlogAutoCandidateFromID(id compresspolicy.CandidateID) vlogAutoCandidate {
+	if id.IsRaw() {
+		return vlogAutoCandidateOff
+	}
+	if id.IsDict {
+		if id.Codec == valuelog.BlockCodecLZ4 {
+			return vlogAutoCandidateDictLZ4
+		}
+		return vlogAutoCandidateDict
+	}
+	switch id.Codec {
+	case valuelog.BlockCodecLZ4:
+		return vlogAutoCandidateBlockLZ4
+	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
+		return vlogAutoCandidateBlockZSTD
+	case valuelog.BlockCodecMinLZ:
+		return vlogAutoCandidateBlockMinLZ
+	default:
+		return vlogAutoCandidateBlockSnappy
+	}
 }
 
 func candidateIDFromVlogAuto(c vlogAutoCandidate) compresspolicy.CandidateID {
@@ -581,6 +652,7 @@ func (s *vlogCompressionSelector) setIntent(intent compresspolicy.Intent) {
 	defer s.mu.Unlock()
 	s.intent = intent
 	s.intentSet = true
+	s.compCache = compresspolicy.CompetitionCache{}
 	if !s.holdExplicit || !s.probeExplicit {
 		holdBytes, probeBytes := compresspolicy.Gen0IncompressibleHoldCadence(intent)
 		if !s.holdExplicit && holdBytes > 0 {
@@ -741,6 +813,10 @@ func (s *vlogCompressionSelector) totalBlockSamples() uint64 {
 //   - forceValueLogPointers large-value stable block path
 //   - throughputAutoBlockMinPayloadBytes steady-state block writes
 func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *lane, configured valuelog.BlockCodec, autoPolicy vlogAutoPolicy) (mode vlogCompressionWriteMode, codec valuelog.BlockCodec, handled bool, inHold bool) {
+	return s.tryLargePayloadFastPathForUnit(rawBytes, int(rawBytes), l, configured, autoPolicy)
+}
+
+func (s *vlogCompressionSelector) tryLargePayloadFastPathForUnit(rawBytes uint64, unitPayloadBytes int, l *lane, configured valuelog.BlockCodec, autoPolicy vlogAutoPolicy) (mode vlogCompressionWriteMode, codec valuelog.BlockCodec, handled bool, inHold bool) {
 	if s == nil {
 		return vlogWriteBlock, configured, false, false
 	}
@@ -775,9 +851,27 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPath(rawBytes uint64, l *la
 		if curMetric.samples >= largePayloadBlockCodecMinSamples &&
 			normalizeMetricRatio(curMetric.ratio) < compresspolicy.Gen0IncompressibleRatioThreshold {
 			// Never let the fast path return a stale currentCandidate when a
-			// different eligible measured candidate has won Gen 0 selection.
+			// different eligible measured candidate (including Off) has won
+			// shared Gen 0 competition.
+			if res, geom, ok := s.competeGen0Locked(false, int(rawBytes), unitPayloadBytes); ok {
+				if res.BypassToOff || vlogAutoCandidateFromID(res.Winner) != cur {
+					return vlogWriteOff, s.seedCodec, false, false
+				}
+				if s.exploreBytes > 0 {
+					if s.exploreRemaining <= rawBytes {
+						return vlogWriteOff, s.seedCodec, false, false
+					}
+					s.exploreRemaining -= rawBytes
+				}
+				s.modeBytes += rawBytes
+				_, curCodec := candidateWriteMode(cur, s.seedCodec)
+				s.lastGeometry = geom
+				s.lastGeometryCodec = curCodec
+				s.lastCounters = res.Counters
+				return vlogWriteBlock, curCodec, true, false
+			}
 			sel, candBuf := s.selectGen0Locked(false, int(s.incompressibleStreak))
-			if sel.BypassToOff || (sel.SelectedIndex >= 0 && candBuf[sel.SelectedIndex] != cur) {
+			if sel.BypassToOff || sel.SelectedIndex < 0 || candBuf[sel.SelectedIndex] != cur {
 				return vlogWriteOff, s.seedCodec, false, false
 			}
 			if s.exploreBytes > 0 {
@@ -1959,18 +2053,40 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 		return mode, codec, false
 	}
 
-	target := s.preferredCandidate(dictAvailable)
+	var target vlogAutoCandidate
+	compRes, compGeom, hasComp := s.competeGen0Locked(dictAvailable, rawPayloadBytes, unitPayloadBytes)
+	if hasComp {
+		target = vlogAutoCandidateFromID(compRes.Winner)
+	} else {
+		target = s.preferredCandidate(dictAvailable)
+	}
 	target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
 	chosen := s.maybeSwitch(target, rawBytes, dictAvailable)
 	mode, codec := candidateWriteMode(chosen, s.seedCodec)
-	holdoff := s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
-	skipReason := "none"
-	if holdoff {
-		skipReason = "incompressible_holdoff"
-	} else if chosen == vlogAutoCandidateOff {
-		skipReason = "no_beneficial_candidate"
+	if hasComp && chosen == target {
+		s.lastGeometry = compGeom
+		s.lastGeometryCodec = codec
+		s.lastCounters = compRes.Counters
+	} else {
+		if hasComp {
+			intent := s.effectiveIntent()
+			targetBytes := valuelog.NormalizeBlockTargetCompressedBytes(unitPayloadBytes)
+			chosenRatio := normalizeMetricRatio(s.metrics[chosen].ratio)
+			if chosen == vlogAutoCandidateOff {
+				chosenRatio = 1.0
+			}
+			s.lastGeometry = computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, chosenRatio, codec)
+			s.lastGeometryCodec = codec
+		}
+		holdoff := s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
+		skipReason := "none"
+		if holdoff {
+			skipReason = "incompressible_holdoff"
+		} else if chosen == vlogAutoCandidateOff {
+			skipReason = "no_beneficial_candidate"
+		}
+		s.recordDecisionLocked(mode, codec, skipReason, holdoff)
 	}
-	s.recordDecisionLocked(mode, codec, skipReason, holdoff)
 	return mode, codec, false
 }
 
@@ -2050,7 +2166,6 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 	}
 	s.metrics[candidate] = m
 	s.seededCandidates[candidate] = false
-	s.cacheDirty = true
 	s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
 	s.framesByCandidate[candidate]++
 
@@ -2715,7 +2830,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			if l == nil || l.vlogCompressionSelector == nil {
 				return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, autoPolicy), false
 			}
-			fastMode, fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPath(uint64(rawPayloadBytes), l, db.valueLogBlockCodec, autoPolicy)
+			fastMode, fastCodec, handled, inHold := l.vlogCompressionSelector.tryLargePayloadFastPathForUnit(uint64(rawPayloadBytes), unitPayloadBytes, l, db.valueLogBlockCodec, autoPolicy)
 			if handled {
 				return fastMode, fastCodec, false
 			}
@@ -3149,8 +3264,9 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		db.valueLogBlockTargetBytes <= valuelog.DefaultPointReadMaxDecodedBytes {
 		balRawLimit = db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false)
 	}
+	var geom valuelog.FrameGeometryDecision
 	if policy == vlogAutoThroughput || balRawLimit > 0 {
-		k = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		geom = valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
 			Records:               records,
 			RawPayloadBytes:       rawPayloadBytes,
 			TargetCompressedBytes: targetCompressedBytes,
@@ -3160,9 +3276,21 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 			MaxDecodedBytes:       balRawLimit,
 			MaxReadAmpFactor:      valuelog.DefaultPointReadMaxReadAmpFactor,
 			MaxScratchBytes:       db.defaultFrameGeometryMaxScratchBytes(),
-		}).K
+		})
+		k = geom.K
 	} else {
 		k = valuelog.ChooseBlockGroupK(records, rawPayloadBytes, targetCompressedBytes, ratio)
+	}
+	if l != nil && l.vlogCompressionSelector != nil &&
+		normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto &&
+		policy != vlogAutoSize &&
+		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
+		!db.isLiveLeafLogLane(l) {
+		if selGeom, selGeomCodec := l.vlogCompressionSelector.frameGeometryWithCodec(); selGeom.K > 0 && selGeomCodec == codec && selGeom.K < k {
+			k = selGeom.K
+		} else if geom.K > 0 {
+			l.vlogCompressionSelector.setFrameGeometry(geom, codec)
+		}
 	}
 	if k < 1 {
 		k = 1

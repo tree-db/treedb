@@ -301,7 +301,7 @@ func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
 		if err := vecDB.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
 			t.Fatalf("pg_get_indexdef: %v", err)
 		}
-		want := `CREATE VECTOR INDEX idx_products_emb ON public.vecs (emb) WITH (dimensions = 4, metric = 'cosine')`
+		want := `CREATE VECTOR INDEX idx_products_emb ON public.vecs (emb) WITH (dimensions = 4, metric = 'cosine', strategy = 'column_graph', m = 16, ef_construction = 128, ef_search = 64)`
 		if got != want {
 			t.Fatalf("got %q, want %q", got, want)
 		}
@@ -310,6 +310,66 @@ func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
 		}
 		if got != "emb" {
 			t.Fatalf("col 1 got %q, want %q", got, "emb")
+		}
+	})
+
+	t.Run("non_default_index_options", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		optDB := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = optDB.Close() })
+
+		ddl := []string{
+			`CREATE TABLE docs ENGINE = document WITH (document_format = 'json')`,
+			`CREATE UNIQUE INDEX idx_docs_tags ON docs (tags) WITH (multi_key = true, value_type = 'string')`,
+			`CREATE INDEX idx_docs_sparse ON docs (opt_field) WITH (sparse = true)`,
+			`CREATE INDEX idx_docs_ttl ON docs (expires_at) WITH (expire_after_seconds = 3600, value_type = 'int64')`,
+			`CREATE TEXT INDEX idx_docs_fts ON docs (body) WITH (analyzer = 'code', store_positions = true, store_offsets = true, max_token_bytes = 64)`,
+			`CREATE VECTOR INDEX idx_docs_vec ON docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph')`,
+		}
+		for _, stmt := range ddl {
+			if _, err := optDB.Exec(stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+
+		cases := []struct {
+			name string
+			want string
+		}{
+			{
+				name: "idx_docs_tags",
+				want: `CREATE UNIQUE INDEX idx_docs_tags ON public.docs USING btree (tags) WITH (value_type = 'string', multi_key = true)`,
+			},
+			{
+				name: "idx_docs_sparse",
+				want: `CREATE INDEX idx_docs_sparse ON public.docs USING btree (opt_field) WITH (sparse = true)`,
+			},
+			{
+				name: "idx_docs_ttl",
+				want: `CREATE INDEX idx_docs_ttl ON public.docs USING btree (expires_at) WITH (value_type = 'int64', expire_after_seconds = 3600)`,
+			},
+			{
+				name: "idx_docs_fts",
+				want: `CREATE TEXT INDEX idx_docs_fts ON public.docs (body) WITH (analyzer = 'code', store_positions = true, store_offsets = true, max_token_bytes = 64)`,
+			},
+			{
+				name: "idx_docs_vec",
+				want: `CREATE VECTOR INDEX idx_docs_vec ON public.docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph', m = 16, ef_construction = 128, ef_search = 64)`,
+			},
+		}
+		for _, tc := range cases {
+			var oid int64
+			if err := optDB.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = $1 AND relkind = 'i'`, tc.name).Scan(&oid); err != nil {
+				t.Fatalf("lookup %s oid: %v", tc.name, err)
+			}
+			var got string
+			if err := optDB.QueryRow(`SELECT pg_catalog.pg_get_indexdef($1, 0, false)`, oid).Scan(&got); err != nil {
+				t.Fatalf("pg_get_indexdef(%s): %v", tc.name, err)
+			}
+			if got != tc.want {
+				t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+			}
 		}
 	})
 }

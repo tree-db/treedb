@@ -73,9 +73,7 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if len(args) != 1 && len(args) != 3 {
 			return nil, true, fmt.Errorf("%w: PG_GET_INDEXDEF requires 1 or 3 arguments", ErrSyntax)
 		}
-		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
-			return evalPGGetIndexDef(ctx, v)
-		}, args...), true, nil
+		return query.CallCustom(upper, newPGGetIndexDefFunc(ctx), args...), true, nil
 
 	case "PG_GET_EXPR":
 		if len(args) < 2 || len(args) > 3 {

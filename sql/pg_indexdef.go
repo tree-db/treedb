@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -31,9 +32,9 @@ type resolvedPGIndexDef struct {
 	unique        bool
 	cols          []resolvedPGIndexCol
 	partialFilter *collections.IndexPartialFilter
-	textAnalyzer  string
-	vectorDims    int
-	vectorMetric  string
+	btreeOptions  []string
+	textOptions   []string
+	vectorOptions []string
 }
 
 func (d resolvedPGIndexDef) formatCreateDDL() string {
@@ -70,30 +71,24 @@ func (d resolvedPGIndexDef) formatCreateDDL() string {
 		}
 	}
 	b.WriteByte(')')
+	var opts []string
 	switch d.kind {
 	case pgIndexKindBtree:
+		opts = d.btreeOptions
+	case pgIndexKindText:
+		opts = d.textOptions
+	case pgIndexKindVector:
+		opts = d.vectorOptions
+	}
+	if len(opts) > 0 {
+		b.WriteString(" WITH (")
+		b.WriteString(strings.Join(opts, ", "))
+		b.WriteByte(')')
+	}
+	if d.kind == pgIndexKindBtree {
 		if where := formatPGIndexPartialFilter(d.partialFilter); where != "" {
 			b.WriteString(" WHERE ")
 			b.WriteString(where)
-		}
-	case pgIndexKindText:
-		if d.textAnalyzer != "" {
-			b.WriteString(" WITH (analyzer = ")
-			b.WriteString(formatPGSQLStringLiteral(d.textAnalyzer))
-			b.WriteByte(')')
-		}
-	case pgIndexKindVector:
-		var opts []string
-		if d.vectorDims > 0 {
-			opts = append(opts, "dimensions = "+strconv.Itoa(d.vectorDims))
-		}
-		if d.vectorMetric != "" {
-			opts = append(opts, "metric = "+formatPGSQLStringLiteral(d.vectorMetric))
-		}
-		if len(opts) > 0 {
-			b.WriteString(" WITH (")
-			b.WriteString(strings.Join(opts, ", "))
-			b.WriteByte(')')
 		}
 	}
 	return b.String()
@@ -184,7 +179,198 @@ func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter) string {
 	return strings.Join(parts, " AND ")
 }
 
+func defaultBtreeIndexValueType(meta collections.CollectionMeta, cols []resolvedPGIndexCol) collections.IndexValueType {
+	if len(cols) == 1 && !cols[0].desc && meta.Options.RowSchema != nil {
+		for _, rc := range meta.Options.RowSchema.Columns {
+			if rc.Name == cols[0].name {
+				switch rc.Type {
+				case collections.RowColInt64:
+					return collections.IndexValueInt64
+				case collections.RowColFloat64:
+					return collections.IndexValueDouble
+				case collections.RowColBool:
+					return collections.IndexValueBool
+				case collections.RowColString:
+					return collections.IndexValueString
+				}
+				break
+			}
+		}
+	}
+	return collections.IndexValueBSONOrderedV2
+}
+
+func buildBtreeIndexOptions(meta collections.CollectionMeta, idx collections.IndexDefinition, cols []resolvedPGIndexCol) []string {
+	var opts []string
+	if idx.ValueType != "" && idx.ValueType != defaultBtreeIndexValueType(meta, cols) {
+		opts = append(opts, "value_type = "+formatPGSQLStringLiteral(string(idx.ValueType)))
+	}
+	if idx.MultiKey {
+		opts = append(opts, "multi_key = true")
+	}
+	if idx.Sparse {
+		opts = append(opts, "sparse = true")
+	}
+	if idx.ExpireAfterSeconds != nil {
+		opts = append(opts, "expire_after_seconds = "+strconv.FormatInt(*idx.ExpireAfterSeconds, 10))
+	}
+	return opts
+}
+
+func buildTextIndexOptions(idx collections.TextIndexDefinition) []string {
+	var opts []string
+	if idx.Analyzer != "" {
+		opts = append(opts, "analyzer = "+formatPGSQLStringLiteral(string(idx.Analyzer)))
+	}
+	if idx.StorePositions {
+		opts = append(opts, "store_positions = true")
+	}
+	if idx.StoreOffsets {
+		opts = append(opts, "store_offsets = true")
+	}
+	if idx.AnalyzerOptions != nil && idx.AnalyzerOptions.MaxTokenBytes > 0 {
+		opts = append(opts, "max_token_bytes = "+strconv.Itoa(idx.AnalyzerOptions.MaxTokenBytes))
+	}
+	if idx.Version != "" && idx.Version != "v2" {
+		opts = append(opts, "version = "+formatPGSQLStringLiteral(string(idx.Version)))
+	}
+	return opts
+}
+
+func buildVectorIndexOptions(idx collections.VectorIndexDefinition) []string {
+	var opts []string
+	if idx.Dimensions > 0 {
+		opts = append(opts, "dimensions = "+strconv.Itoa(idx.Dimensions))
+	}
+	if metric := idx.Metric.String(); metric != "" {
+		opts = append(opts, "metric = "+formatPGSQLStringLiteral(metric))
+	}
+	if idx.Strategy != "" {
+		opts = append(opts, "strategy = "+formatPGSQLStringLiteral(string(idx.Strategy)))
+	}
+	if idx.M > 0 {
+		opts = append(opts, "m = "+strconv.Itoa(idx.M))
+	}
+	if idx.EfConstruction > 0 {
+		opts = append(opts, "ef_construction = "+strconv.Itoa(idx.EfConstruction))
+	}
+	if idx.EfSearch > 0 {
+		opts = append(opts, "ef_search = "+strconv.Itoa(idx.EfSearch))
+	}
+	if idx.OnlineDeltaMaxVectors > 0 {
+		opts = append(opts, "online_delta_max_vectors = "+strconv.Itoa(idx.OnlineDeltaMaxVectors))
+	}
+	return opts
+}
+
+type pgIndexDefCache struct {
+	once  sync.Once
+	index map[int64]resolvedPGIndexDef
+	err   error
+}
+
+func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGIndexDef, error) {
+	cache.once.Do(func() {
+		c := catalogConn(ctx)
+		if c == nil || c.connector == nil || c.connector.mgr == nil {
+			cache.err = schemaErr("0A000", "pg_get_indexdef needs a live catalog")
+			return
+		}
+		cols, views, err := listCatalogUserCollections(ctx, c.connector.mgr)
+		if err != nil {
+			cache.err = err
+			return
+		}
+		oids := buildCatalogOIDAllocator(cols, views)
+		m := make(map[int64]resolvedPGIndexDef)
+		for _, meta := range cols {
+			schema, relName := splitCatalogRelationName(meta.Name)
+			if meta.Options.RowSchema != nil {
+				for _, sc := range meta.Options.RowSchema.Columns {
+					if sc.PrimaryKey {
+						m[oids.get("pkey", meta.Name)] = resolvedPGIndexDef{
+							kind:   pgIndexKindBtree,
+							schema: schema,
+							table:  relName,
+							name:   relName + "_pkey",
+							unique: true,
+							cols:   []resolvedPGIndexCol{{name: sc.Name}},
+						}
+						break
+					}
+				}
+			}
+			for _, idx := range meta.Indexes {
+				var idxCols []resolvedPGIndexCol
+				if len(idx.Components) > 0 {
+					idxCols = make([]resolvedPGIndexCol, 0, len(idx.Components))
+					for _, comp := range idx.Components {
+						idxCols = append(idxCols, resolvedPGIndexCol{
+							name: comp.Field,
+							desc: comp.Direction == collections.IndexDirectionDescending,
+						})
+					}
+				} else if idx.Field != "" {
+					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
+				}
+				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+					kind:          pgIndexKindBtree,
+					schema:        schema,
+					table:         relName,
+					name:          idx.Name,
+					unique:        idx.Unique,
+					cols:          idxCols,
+					partialFilter: idx.PartialFilter,
+					btreeOptions:  buildBtreeIndexOptions(meta, idx, idxCols),
+				}
+			}
+			for _, idx := range meta.TextIndexes {
+				idxCols := make([]resolvedPGIndexCol, 0, len(idx.Fields))
+				for _, f := range idx.Fields {
+					idxCols = append(idxCols, resolvedPGIndexCol{name: f.Field})
+				}
+				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+					kind:        pgIndexKindText,
+					schema:      schema,
+					table:       relName,
+					name:        idx.Name,
+					cols:        idxCols,
+					textOptions: buildTextIndexOptions(idx),
+				}
+			}
+			for _, idx := range meta.VectorIndexes {
+				var idxCols []resolvedPGIndexCol
+				if idx.Field != "" {
+					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
+				}
+				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+					kind:          pgIndexKindVector,
+					schema:        schema,
+					table:         relName,
+					name:          idx.Name,
+					cols:          idxCols,
+					vectorOptions: buildVectorIndexOptions(idx),
+				}
+			}
+		}
+		cache.index = m
+	})
+	return cache.index, cache.err
+}
+
+func newPGGetIndexDefFunc(ctx context.Context) func([]query.Value) (query.Value, error) {
+	var cache pgIndexDefCache
+	return func(args []query.Value) (query.Value, error) {
+		return evalPGGetIndexDefCached(ctx, &cache, args)
+	}
+}
+
 func evalPGGetIndexDef(ctx context.Context, args []query.Value) (query.Value, error) {
+	var cache pgIndexDefCache
+	return evalPGGetIndexDefCached(ctx, &cache, args)
+}
+
+func evalPGGetIndexDefCached(ctx context.Context, cache *pgIndexDefCache, args []query.Value) (query.Value, error) {
 	if len(args) != 1 && len(args) != 3 {
 		return query.Value{}, fmt.Errorf("%w: PG_GET_INDEXDEF requires 1 or 3 arguments", ErrSyntax)
 	}
@@ -207,111 +393,12 @@ func evalPGGetIndexDef(ctx context.Context, args []query.Value) (query.Value, er
 			return query.Value{}, err
 		}
 	}
-	c := catalogConn(ctx)
-	if c == nil || c.connector == nil || c.connector.mgr == nil {
-		return query.Value{}, schemaErr("0A000", "pg_get_indexdef needs a live catalog")
-	}
-	cols, views, err := listCatalogUserCollections(ctx, c.connector.mgr)
+	defs, err := cache.load(ctx)
 	if err != nil {
 		return query.Value{}, err
 	}
-	oids := buildCatalogOIDAllocator(cols, views)
-
-	var found *resolvedPGIndexDef
-	for _, meta := range cols {
-		schema, relName := splitCatalogRelationName(meta.Name)
-		if meta.Options.RowSchema != nil {
-			for _, sc := range meta.Options.RowSchema.Columns {
-				if sc.PrimaryKey {
-					if oids.get("pkey", meta.Name) == indexOID {
-						found = &resolvedPGIndexDef{
-							kind:   pgIndexKindBtree,
-							schema: schema,
-							table:  relName,
-							name:   relName + "_pkey",
-							unique: true,
-							cols:   []resolvedPGIndexCol{{name: sc.Name}},
-						}
-					}
-					break
-				}
-			}
-			if found != nil {
-				break
-			}
-		}
-		for _, idx := range meta.Indexes {
-			if oids.get("index", meta.Name+"."+idx.Name) == indexOID {
-				var idxCols []resolvedPGIndexCol
-				if len(idx.Components) > 0 {
-					idxCols = make([]resolvedPGIndexCol, 0, len(idx.Components))
-					for _, comp := range idx.Components {
-						idxCols = append(idxCols, resolvedPGIndexCol{
-							name: comp.Field,
-							desc: comp.Direction == collections.IndexDirectionDescending,
-						})
-					}
-				} else if idx.Field != "" {
-					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
-				}
-				found = &resolvedPGIndexDef{
-					kind:          pgIndexKindBtree,
-					schema:        schema,
-					table:         relName,
-					name:          idx.Name,
-					unique:        idx.Unique,
-					cols:          idxCols,
-					partialFilter: idx.PartialFilter,
-				}
-				break
-			}
-		}
-		if found != nil {
-			break
-		}
-		for _, idx := range meta.TextIndexes {
-			if oids.get("index", meta.Name+"."+idx.Name) == indexOID {
-				idxCols := make([]resolvedPGIndexCol, 0, len(idx.Fields))
-				for _, f := range idx.Fields {
-					idxCols = append(idxCols, resolvedPGIndexCol{name: f.Field})
-				}
-				found = &resolvedPGIndexDef{
-					kind:         pgIndexKindText,
-					schema:       schema,
-					table:        relName,
-					name:         idx.Name,
-					cols:         idxCols,
-					textAnalyzer: string(idx.Analyzer),
-				}
-				break
-			}
-		}
-		if found != nil {
-			break
-		}
-		for _, idx := range meta.VectorIndexes {
-			if oids.get("index", meta.Name+"."+idx.Name) == indexOID {
-				var idxCols []resolvedPGIndexCol
-				if idx.Field != "" {
-					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
-				}
-				found = &resolvedPGIndexDef{
-					kind:         pgIndexKindVector,
-					schema:       schema,
-					table:        relName,
-					name:         idx.Name,
-					cols:         idxCols,
-					vectorDims:   idx.Dimensions,
-					vectorMetric: idx.Metric.String(),
-				}
-				break
-			}
-		}
-		if found != nil {
-			break
-		}
-	}
-	if found == nil {
+	found, ok := defs[indexOID]
+	if !ok {
 		return query.NullValue(), nil
 	}
 	if colNo == 0 {

@@ -206,9 +206,15 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 		return hasText
 	case *FuncExpr:
 		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(n.Name)), "PG_CATALOG.")
-		switch upper {
-		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING":
+		if IsProvenTextScalarFunc(upper) {
 			return true
+		}
+		switch upper {
+		case "NULLIF":
+			if len(n.Args) >= 2 && isUntypedTextArrayCandidateSQL(n.Args[0]) && exprIsTextArrayForCoalesce(n.Args[1], lookupCol) {
+				return false
+			}
+			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0], lookupCol)
 		case "MIN", "MAX":
 			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0], lookupCol)
 		case "COALESCE":
@@ -224,6 +230,20 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 			}
 			return hasText
 		}
+	}
+	return false
+}
+
+// IsProvenTextScalarFunc reports whether name (with optional PG_CATALOG. prefix)
+// is a built-in SQL function guaranteed to return a text scalar.
+func IsProvenTextScalarFunc(name string) bool {
+	upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(name)), "PG_CATALOG.")
+	switch upper {
+	case "CONCAT", "CONCAT_WS", "LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
+		"SUBSTR", "SUBSTRING", "REPLACE", "QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+		"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP", "REPEAT", "REVERSE", "MD5", "FORMAT",
+		"GETDATABASEENCODING", "ARRAY_TO_STRING":
+		return true
 	}
 	return false
 }

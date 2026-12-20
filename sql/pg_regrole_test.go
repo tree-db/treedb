@@ -5,6 +5,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	tdbsql "treedb.dev/sql"
@@ -722,6 +723,57 @@ func TestPGRegRoleReopenDistinctOIDs(t *testing.T) {
 	}
 	if rFirst.Int64 == rSecond.Int64 {
 		t.Fatalf("expected distinct OIDs across reopen for role_359298 and role_360416, both got %d", rFirst.Int64)
+	}
+}
+
+func TestPGRegRoleConcurrentConnectorsDistinctOIDs(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db1 := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db1.Close()
+	db2 := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db2.Close()
+
+	const perConn = 16
+	oids := make(chan int64, perConn*2)
+	errs := make(chan error, perConn*2)
+	var wg sync.WaitGroup
+	run := func(db *stdsql.DB, prefix string) {
+		defer wg.Done()
+		for i := 0; i < perConn; i++ {
+			name := fmt.Sprintf("%s_%d", prefix, i)
+			if _, err := db.Exec(`CREATE ROLE ` + name); err != nil {
+				errs <- fmt.Errorf("CREATE ROLE %s: %w", name, err)
+				return
+			}
+			var oid stdsql.NullInt64
+			if err := db.QueryRow(`SELECT to_regrole($1)`, name).Scan(&oid); err != nil || !oid.Valid || oid.Int64 <= 0 {
+				errs <- fmt.Errorf("to_regrole(%s) = (%+v, %v)", name, oid, err)
+				return
+			}
+			oids <- oid.Int64
+		}
+	}
+	wg.Add(2)
+	go run(db1, "c1_role")
+	go run(db2, "c2_role")
+	wg.Wait()
+	close(oids)
+	close(errs)
+
+	for err := range errs {
+		t.Fatal(err)
+	}
+	seen := make(map[int64]bool, perConn*2)
+	for oid := range oids {
+		if seen[oid] {
+			t.Fatalf("duplicate role OID %d allocated across concurrent connectors", oid)
+		}
+		seen[oid] = true
+	}
+	if len(seen) != perConn*2 {
+		t.Fatalf("got %d distinct OIDs, want %d", len(seen), perConn*2)
 	}
 }
 

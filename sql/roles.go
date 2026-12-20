@@ -412,40 +412,54 @@ func (r *roleRegistry) allocateOIDLocked(mgr *collections.CollectionManager) (ui
 		return 0, err
 	}
 	id := []byte(roleNextOIDKey)
-	raw, err := col.Get(id)
-	if err != nil {
-		return 0, err
-	}
-	existed := len(raw) > 0
-	if existed {
-		var doc roleNextOIDDoc
-		if uErr := json.Unmarshal(raw, &doc); uErr != nil {
+	for attempts := 0; attempts < 64; attempts++ {
+		var alloc uint32
+		var newNext uint32
+		found, _, uErr := col.Update(id, func(current []byte) ([]byte, bool, error) {
+			var doc roleNextOIDDoc
+			if err := json.Unmarshal(current, &doc); err != nil {
+				return nil, false, err
+			}
+			cur := next
+			if doc.NextOID > cur {
+				cur = doc.NextOID
+			}
+			if cur+1 <= cur {
+				return nil, false, fmt.Errorf("treedb/sql: role OID space exhausted")
+			}
+			alloc = cur
+			newNext = cur + 1
+			encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
+			if err != nil {
+				return nil, false, err
+			}
+			return encoded, true, nil
+		})
+		if uErr != nil {
 			return 0, uErr
 		}
-		if doc.NextOID > next {
-			next = doc.NextOID
+		if found {
+			r.nextOID = newNext
+			return alloc, nil
 		}
-	}
-	alloc := next
-	newNext := alloc + 1
-	if newNext <= alloc {
-		return 0, fmt.Errorf("treedb/sql: role OID space exhausted")
-	}
-	encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
-	if err != nil {
-		return 0, err
-	}
-	if existed {
-		if _, err := col.Replace(id, encoded); err != nil {
+		// Seed initial document; if a concurrent connector wins the Insert, retry Update.
+		alloc = next
+		newNext = alloc + 1
+		if newNext <= alloc {
+			return 0, fmt.Errorf("treedb/sql: role OID space exhausted")
+		}
+		encoded, err := json.Marshal(roleNextOIDDoc{NextOID: newNext})
+		if err != nil {
 			return 0, err
 		}
-	} else {
-		if _, err := col.Insert(id, encoded); err != nil {
-			return 0, err
+		if _, insErr := col.Insert(id, encoded); insErr == nil {
+			r.nextOID = newNext
+			return alloc, nil
+		} else if !errors.Is(insErr, collections.ErrDocumentExists) && !strings.Contains(insErr.Error(), "already exists") {
+			return 0, insErr
 		}
 	}
-	r.nextOID = newNext
-	return alloc, nil
+	return 0, fmt.Errorf("treedb/sql: failed to allocate role OID after concurrent retries")
 }
 
 func reservedRoleName(name string) error {

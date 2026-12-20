@@ -303,3 +303,160 @@ func TestDuplicateCreateTableCommitCancelReleasesBarrierPromptly(t *testing.T) {
 		t.Fatalf("nextSerialValue after canceled COMMIT = %d, want 4", nextID)
 	}
 }
+
+func TestDuplicateCreateTableRollbackAfterDropSerialColumn(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE r762 (id BIGINT PRIMARY KEY, n SERIAL)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE r762: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO r762 (id) VALUES (1)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT r762: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE r762 DROP COLUMN n`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER TABLE DROP COLUMN n: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE r762 (id BIGINT PRIMARY KEY, n SERIAL)`); err != nil {
+		t.Fatalf("recreate r762: %v", err)
+	}
+	var gotN int64
+	if err := db.QueryRow(`INSERT INTO r762 (id) VALUES (1) RETURNING n`).Scan(&gotN); err != nil {
+		t.Fatalf("insert recreated r762: %v", err)
+	}
+	if gotN != 1 {
+		t.Fatalf("first generated n after rollback of dropped SERIAL column = %d, want 1", gotN)
+	}
+}
+
+func TestDuplicateCreateTableCommitCancelCleansSequenceOnRecreate(t *testing.T) {
+	t.Run("uncontested_precanceled_commit", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		c := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		const tbl = "cancel_uncontested"
+		if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		err := c.commitActiveTx(canceledCtx, c.activeTx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("commitActiveTx err = %v, want context.Canceled", err)
+		}
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("recreate %s: %v", tbl, err)
+		}
+		var gotID int64
+		if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+			t.Fatalf("insert recreated %s: %v", tbl, err)
+		}
+		if gotID != 1 {
+			t.Fatalf("first generated id after uncontested canceled COMMIT = %d, want 1", gotID)
+		}
+	})
+
+	t.Run("contested_commit_timeout_then_recreate", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		c := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		const tbl = "cancel_contested"
+		if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+		tblUnlocked := false
+		defer func() {
+			if !tblUnlocked {
+				unlockTbl()
+			}
+		}()
+
+		commitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		commitErr := make(chan error, 1)
+		go func() {
+			commitErr <- c.commitActiveTx(commitCtx, c.activeTx)
+		}()
+
+		select {
+		case err := <-commitErr:
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				t.Fatalf("commitActiveTx err = %v, want context cancellation", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("canceled commitActiveTx blocked while destination table lock was held")
+		}
+
+		// Exclusive DDL barrier must already be released while destination lock is still held.
+		barrierCtx, barrierCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer barrierCancel()
+		unlockBarrier, err := acquireTableWriteLock(barrierCtx, mgr, txDDLBarrierLockKey)
+		if err != nil {
+			t.Fatalf("exclusive DDL barrier still held after canceled COMMIT: %v", err)
+		}
+		unlockBarrier()
+
+		// Release competing lock without creating the table, then recreate it via SQL.
+		unlockTbl()
+		tblUnlocked = true
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("recreate %s: %v", tbl, err)
+		}
+		var gotID int64
+		if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+			t.Fatalf("insert recreated %s: %v", tbl, err)
+		}
+		if gotID != 1 {
+			t.Fatalf("first generated id after contested canceled COMMIT = %d, want 1", gotID)
+		}
+	})
+}

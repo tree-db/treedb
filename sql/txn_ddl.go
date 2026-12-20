@@ -131,18 +131,6 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
-func metaHasSerialColumn(meta collections.CollectionMeta) bool {
-	if meta.Options.RowSchema == nil {
-		return false
-	}
-	for _, col := range meta.Options.RowSchema.Columns {
-		if col.AutoIncrement {
-			return true
-		}
-	}
-	return false
-}
-
 func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
 	if isReservedInternalCollection(name) {
 		return
@@ -151,6 +139,7 @@ func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name st
 		return
 	}
 	resetTableSerialSequences(mgr, name)
+	clearPendingAbortedTableSequenceReset(mgr, name)
 }
 
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
@@ -175,7 +164,7 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 	staged := tx.StagedDDLCollections()
 	names := make([]string, 0, len(staged))
 	for _, st := range staged {
-		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) && metaHasSerialColumn(st.Meta) {
+		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) {
 			names = append(names, st.Name)
 		}
 	}
@@ -188,8 +177,23 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 			resetAbortedTableSequenceLocked(mgr, name)
 			continue
 		}
+		if ctx.Err() != nil {
+			if unlock, ok := tryAcquireTableWriteLock(mgr, name); ok {
+				resetAbortedTableSequenceLocked(mgr, name)
+				unlock()
+				continue
+			}
+			markPendingAbortedTableSequenceReset(mgr, name)
+			continue
+		}
 		unlock, err := acquireTableWriteLock(ctx, mgr, name)
 		if err != nil {
+			if unlockNow, ok := tryAcquireTableWriteLock(mgr, name); ok {
+				resetAbortedTableSequenceLocked(mgr, name)
+				unlockNow()
+				continue
+			}
+			markPendingAbortedTableSequenceReset(mgr, name)
 			continue
 		}
 		resetAbortedTableSequenceLocked(mgr, name)
@@ -1481,7 +1485,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			undoFns[i]()
 		}
 		for _, st := range stagedList {
-			if st.StagedCreated && !st.ExistedInSnap && metaHasSerialColumn(st.Meta) {
+			if st.StagedCreated && !st.ExistedInSnap {
 				resetAbortedTableSequenceLocked(mgr, st.Name)
 			}
 		}

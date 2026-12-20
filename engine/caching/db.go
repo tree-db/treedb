@@ -11347,6 +11347,11 @@ type DB struct {
 	vlogGenerationRewriteLedgerByFileID                          map[uint32]backenddb.ValueLogRewritePlanSegment
 	vlogGenerationRewriteHistory                                 map[uint32]valueLogGenerationRewriteHistory
 	vlogGenerationRewritePenalties                               map[uint32]valueLogGenerationRewritePenalty
+	vlogGenerationCoalesceRejectedMu                             sync.Mutex
+	vlogGenerationCoalesceRejected                               map[string]time.Time
+	vlogGenerationFollowUpCoalescePending                        []uint32
+	vlogGenerationFollowUpCoalesceRuns                           atomic.Uint64
+	vlogGenerationFollowUpCoalesceUnreferenced                   atomic.Uint64
 	vlogGenerationRewriteStagePending                            bool
 	vlogGenerationRewriteStageObservedUnixNano                   int64
 	vlogGenerationRewriteQueueLoaded                             bool
@@ -23287,6 +23292,380 @@ func (db *DB) vlogGenerationConsumeRewriteBudgetBytes(n int64, sourceIdx int) {
 	}
 }
 
+type backendValueLogCoalesceCandidateChecker interface {
+	HasSmallRewriteLaneCoalesceCandidates(opts backenddb.ValueLogRewriteOnlineOptions) bool
+}
+
+func vlogRewriteStatsAttemptedCopyBytes(stats backenddb.ValueLogRewriteStats) int64 {
+	completed := stats.SourceBytesProcessed
+	if completed <= 0 && stats.ValueBytesCopied > 0 {
+		completed = stats.ValueBytesCopied
+	}
+	return completed + stats.DiscardedValueBytesCopied
+}
+
+func (db *DB) runVlogGenerationFollowUpCoalesce(
+	planner backendValueLogRewritePlanner,
+	rewriter backendValueLogRewriter,
+	opts vlogGenerationMaintenanceOptions,
+	activeSourceIdx int,
+	budgetTokens int64,
+	consumed int64,
+	rewritePenalties map[uint32]valueLogGenerationRewritePenalty,
+) error {
+	if db == nil || planner == nil || rewriter == nil {
+		return nil
+	}
+	remainingBudget := int64(0)
+	if budgetTokens > 0 {
+		remainingBudget = budgetTokens - consumed
+		if remainingBudget <= 0 {
+			return nil
+		}
+		if cur := db.vlogGenerationRewriteBudgetTokensBytes.Load(); cur >= 0 && cur < remainingBudget {
+			remainingBudget = cur
+		}
+		if remainingBudget <= 0 {
+			return nil
+		}
+	} else if db.vlogGenerationRewriteBudgetEnabled() {
+		return nil
+	}
+
+	clearPending := func() {
+		db.vlogGenerationCoalesceRejectedMu.Lock()
+		db.vlogGenerationFollowUpCoalescePending = nil
+		db.vlogGenerationCoalesceRejectedMu.Unlock()
+	}
+
+	protectedPaths := db.valueLogProtectedPaths()
+	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
+	followPlanOpts := backenddb.ValueLogRewriteOnlineOptions{
+		BatchSize:                            db.valueLogRewriteBatchSize(),
+		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+		MaxSourceSegments:                    0,
+		MaxSourceBytes:                       remainingBudget,
+		MaxCopiedBytes:                       remainingBudget,
+		MinSegmentStaleBytes:                 math.MaxInt64,
+		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+		AllowSmallRewriteLaneCoalesce:        true,
+		AllowRemoteRehydration:               false,
+		ProtectedPaths:                       protectedPaths,
+		LeafGenerationProtectedRootIDs:       protectedRootIDs,
+		LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+	}
+	if checker, ok := db.backend.(backendValueLogCoalesceCandidateChecker); ok {
+		if !checker.HasSmallRewriteLaneCoalesceCandidates(followPlanOpts) {
+			clearPending()
+			return nil
+		}
+	}
+
+	planCtx, planCancel := db.vlogGenerationRewritePlanContext(30*time.Second, opts)
+	if planCtx.Err() != nil {
+		planCancel()
+		return nil
+	}
+	followPlan, planErr := planner.ValueLogRewritePlan(planCtx, followPlanOpts)
+	planCancel()
+	if planErr != nil {
+		if isVlogGenerationPlannerCancellationBenign(planErr, opts) {
+			return nil
+		}
+		db.debugVlogMaintf("rewrite_followup_coalesce_plan_err err=%v", planErr)
+		return fmt.Errorf("generational follow-up coalesce plan: %w", planErr)
+	}
+	now := time.Now()
+	if len(followPlan.SelectedSegments) < 2 {
+		clearPending()
+		return nil
+	}
+	followPlan, planErr = db.filterVlogGenerationRewritePlanPenalties(followPlan, now)
+	if planErr != nil {
+		db.debugVlogMaintf("rewrite_followup_coalesce_penalty_err err=%v", planErr)
+		return fmt.Errorf("filter generational follow-up coalesce penalties: %w", planErr)
+	}
+	if len(followPlan.SelectedSegments) < 2 {
+		clearPending()
+		return nil
+	}
+	if !vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, followPlan.SourceFileIDs) {
+		return nil
+	}
+	const maxFollowUpCoalesceSegments = 4
+	followIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(
+		followPlan.SelectedSegments,
+		db.vlogGenerationRewriteHistory,
+		rewritePenalties,
+		maxFollowUpCoalesceSegments,
+		0,
+		remainingBudget,
+		db.snapshotVlogGenerationCoalesceRejected(),
+	)
+	if len(followIDs) < 2 || !vlogGenerationIDsAreCoalesceOnly(followPlan.SelectedSegments, followIDs) {
+		clearPending()
+		return nil
+	}
+
+	// Independently confirm the coalescing peer group across two maintenance
+	// passes before executing, restricting execution strictly to confirmed IDs.
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	pending := db.vlogGenerationFollowUpCoalescePending
+	var confirmed []uint32
+	if len(pending) >= 2 {
+		pendingSet := make(map[uint32]struct{}, len(pending))
+		for _, id := range pending {
+			pendingSet[id] = struct{}{}
+		}
+		for _, id := range followIDs {
+			if _, ok := pendingSet[id]; ok {
+				confirmed = append(confirmed, id)
+			}
+		}
+	}
+	if len(confirmed) < 2 {
+		db.vlogGenerationFollowUpCoalescePending = append([]uint32(nil), followIDs...)
+		db.vlogGenerationCoalesceRejectedMu.Unlock()
+		return nil
+	}
+	db.vlogGenerationFollowUpCoalescePending = nil
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	sort.Slice(confirmed, func(i, j int) bool { return confirmed[i] < confirmed[j] })
+
+	execCtx, execCancel := db.vlogGenerationMaintenanceContext(vlogGenerationRewriteBoundedExecTimeout, opts)
+	followStats, execErr := rewriter.ValueLogRewriteOnline(execCtx, backenddb.ValueLogRewriteOnlineOptions{
+		BatchSize:                            db.valueLogRewriteBatchSize(),
+		SyncEachBatch:                        false,
+		SourceFileIDs:                        confirmed,
+		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+		MaxCopiedBytes:                       remainingBudget,
+		MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+		LocalityPolicy:                       backenddb.ValueLogRewriteLocalityGrouped,
+		RequireSegmentCountReduction:         true,
+		AllowRemoteRehydration:               false,
+		ProtectedPaths:                       protectedPaths,
+		LeafGenerationProtectedRootIDs:       protectedRootIDs,
+		LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+		ReserveRIDs:                          db.ReserveValueLogRIDs,
+	})
+	execCancel()
+	// Charge any completed or discarded copy work in source-byte units
+	// (matching primary maintenance and MaxCopiedBytes), falling back to
+	// ValueBytesCopied when SourceBytesProcessed is unset.
+	if followConsumed := vlogRewriteStatsAttemptedCopyBytes(followStats); followConsumed > 0 {
+		db.vlogGenerationConsumeRewriteBudgetBytes(followConsumed, activeSourceIdx)
+	}
+	if execErr == backenddb.ErrDeferredRewriteSwapCapExceeded || (execErr == nil && followStats.SegmentCountReductionAborted) {
+		db.recordVlogGenerationCoalesceRejected(confirmed)
+		return nil
+	}
+	if execErr != nil {
+		db.debugVlogMaintf("rewrite_followup_coalesce_err err=%v", execErr)
+		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
+	}
+	db.debugVlogMaintf("rewrite_followup_coalesce_done confirmed=%v records=%d unref=%v aborted=%t", confirmed, followStats.RecordsCopied, followStats.SourceFileIDsUnreferenced, followStats.SegmentCountReductionAborted)
+	if followStats.RecordsCopied > 0 {
+		db.vlogGenerationFollowUpCoalesceRuns.Add(1)
+	}
+	if n := len(followStats.SourceFileIDsUnreferenced); n > 0 {
+		db.vlogGenerationFollowUpCoalesceUnreferenced.Add(uint64(n))
+	}
+	if len(followStats.SourceFileIDsUnreferenced) > 0 {
+		if gcer, ok := db.backend.(backendValueLogGCer); ok {
+			gcOpts := db.valueLogGCOptions(false)
+			gcOpts.ObservedSourceFileIDs = append([]uint32(nil), followStats.SourceFileIDsUnreferenced...)
+			gcOpts.ObservedSourceAssumeUnreferenced = true
+			gcCtx, gcCancel := db.vlogGenerationMaintenanceContext(30*time.Second, opts)
+			gcStats, gcErr := gcer.ValueLogGC(gcCtx, gcOpts)
+			gcCancel()
+			if gcErr != nil {
+				db.debugVlogMaintf("rewrite_followup_coalesce_gc_err err=%v", gcErr)
+				return fmt.Errorf("generational follow-up coalesce gc: %w", gcErr)
+			}
+			db.debugVlogMaintf("rewrite_followup_coalesce_gc_done del_segs=%d del_bytes=%d obs=%d obs_ref=%d obs_elig=%d obs_ret=%d obs_act=%d",
+				gcStats.SegmentsDeleted, gcStats.BytesDeleted,
+				gcStats.ObservedSourceSegments, gcStats.ObservedSourceSegmentsReferenced,
+				gcStats.ObservedSourceSegmentsEligible, gcStats.ObservedSourceSegmentsProtectedRetained,
+				gcStats.ObservedSourceSegmentsActive)
+			db.observeVlogGenerationGCStats(gcStats)
+			if gcStats.SegmentsDeleted > 0 {
+				db.vlogGenerationGCSegmentsDeleted.Add(uint64(gcStats.SegmentsDeleted))
+			}
+			if gcStats.BytesDeleted > 0 {
+				db.vlogGenerationGCBytesDeleted.Add(uint64(gcStats.BytesDeleted))
+			}
+		}
+	}
+	return nil
+}
+
+func filterProtectedVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32, protectedPaths []string) []uint32 {
+	if len(ids) == 0 || len(protectedPaths) == 0 || len(ledger) == 0 {
+		return ids
+	}
+	protectedIDs := make(map[uint32]struct{}, len(protectedPaths))
+	for _, p := range protectedPaths {
+		if p == "" {
+			continue
+		}
+		if id, ok := valuelog.ParseSegmentFileID(p); ok && id != 0 {
+			protectedIDs[id] = struct{}{}
+		}
+	}
+	if len(protectedIDs) == 0 {
+		return ids
+	}
+	byID := make(map[uint32]backenddb.ValueLogRewritePlanSegment, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID != 0 {
+			byID[seg.FileID] = seg
+		}
+	}
+	filtered := make([]uint32, 0, len(ids))
+	hasProtectedCoalesce := false
+	for _, id := range ids {
+		seg, ok := byID[id]
+		_, isProtected := protectedIDs[id]
+		if isProtected && ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			hasProtectedCoalesce = true
+			continue
+		}
+		filtered = append(filtered, id)
+	}
+	if !hasProtectedCoalesce {
+		return ids
+	}
+	coalescePeers := 0
+	for _, id := range filtered {
+		if seg, ok := byID[id]; ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			coalescePeers++
+		}
+	}
+	if coalescePeers >= 2 {
+		return filtered
+	}
+	out := make([]uint32, 0, len(filtered))
+	for _, id := range filtered {
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+func filterReservedLaneVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32, reservedLanes []uint32) []uint32 {
+	if len(ids) == 0 || len(reservedLanes) == 0 || len(ledger) == 0 {
+		return ids
+	}
+	reserved := make(map[uint32]struct{}, len(reservedLanes))
+	for _, lane := range reservedLanes {
+		reserved[lane] = struct{}{}
+	}
+	byID := make(map[uint32]backenddb.ValueLogRewritePlanSegment, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID != 0 {
+			byID[seg.FileID] = seg
+		}
+	}
+	out := make([]uint32, 0, len(ids))
+	dropped := false
+	for _, id := range ids {
+		seg, ok := byID[id]
+		if ok && seg.CoalesceOnly {
+			lane, _ := valuelog.DecodeFileID(id)
+			if _, isReserved := reserved[lane]; isReserved {
+				dropped = true
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	if !dropped {
+		return ids
+	}
+	coalescePeers := 0
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			coalescePeers++
+		}
+	}
+	if coalescePeers >= 2 {
+		return out
+	}
+	cleaned := make([]uint32, 0, len(out))
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			continue
+		}
+		cleaned = append(cleaned, id)
+	}
+	return cleaned
+}
+
+func (db *DB) filterTooYoungVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32, minAge time.Duration, now time.Time) []uint32 {
+	if db == nil || len(ids) == 0 || len(ledger) == 0 || minAge <= 0 {
+		return ids
+	}
+	byID := make(map[uint32]backenddb.ValueLogRewritePlanSegment, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID != 0 {
+			byID[seg.FileID] = seg
+		}
+	}
+	var set *valuelog.Set
+	if db.valueLogReader != nil {
+		set = db.valueLogReader.CurrentSetNoRefresh()
+		if set != nil {
+			defer func() { _ = db.valueLogReader.Release(set) }()
+		}
+	}
+	out := make([]uint32, 0, len(ids))
+	dropped := false
+	for _, id := range ids {
+		seg, ok := byID[id]
+		if ok && seg.CoalesceOnly {
+			segPath := ""
+			if set != nil {
+				if f := set.Files[id]; f != nil && f.Path != "" {
+					segPath = f.Path
+				}
+			}
+			if segPath == "" && db.valueLogDir != "" {
+				lane, seq := valuelog.DecodeFileID(id)
+				segPath = filepath.Join(db.valueLogDir, fmt.Sprintf("value-l%d-%06d.log", lane, seq))
+			}
+			if segPath != "" {
+				if info, err := os.Stat(segPath); err == nil && now.Sub(info.ModTime()) < minAge {
+					dropped = true
+					continue
+				}
+			}
+		}
+		out = append(out, id)
+	}
+	if !dropped {
+		return ids
+	}
+	coalescePeers := 0
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			coalescePeers++
+		}
+	}
+	if coalescePeers >= 2 {
+		return out
+	}
+	cleaned := make([]uint32, 0, len(out))
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			continue
+		}
+		cleaned = append(cleaned, id)
+	}
+	return cleaned
+}
+
 func sumVlogRewritePlanBytes(segments []backenddb.ValueLogRewritePlanSegment, ids []uint32) (total, live, stale int64, ok bool) {
 	if len(segments) == 0 || len(ids) == 0 {
 		return 0, 0, 0, false
@@ -23981,6 +24360,9 @@ func filterVlogGenerationRewritePlanByPenalty(plan backenddb.ValueLogRewritePlan
 	}
 	plan.SelectedSegments = filteredSegments
 	plan.SegmentsSelected = len(filteredSegments)
+	if len(filteredSegments) > 0 && !vlogGenerationConfirmedSegmentsRunnable(filteredSegments) {
+		return filterVlogGenerationRewritePlanToSegments(plan, nil), nil
+	}
 	return plan, readmitted
 }
 
@@ -24022,6 +24404,34 @@ func (db *DB) filterVlogGenerationRewriteChunkPlanPenalties(plan backenddb.Value
 		return backenddb.ValueLogRewriteChunkPlan{}, err
 	}
 	return filterVlogGenerationRewriteChunkPlanByPenalty(plan, penalties, now), nil
+}
+
+func filterVlogGenerationRewriteChunkPlanToChunks(plan backenddb.ValueLogRewriteChunkPlan, chunks []backenddb.ValueLogRewritePlanChunk) backenddb.ValueLogRewriteChunkPlan {
+	if len(chunks) == 0 {
+		plan.SourceChunks = nil
+		plan.ChunksSelected = 0
+		plan.SelectedBytesTotal = 0
+		plan.SelectedBytesLive = 0
+		plan.SelectedBytesStale = 0
+		return plan
+	}
+	filtered := make([]backenddb.ValueLogRewritePlanChunk, 0, len(chunks))
+	var total, live, stale int64
+	for _, chunk := range chunks {
+		if chunk.FileID == 0 {
+			continue
+		}
+		filtered = append(filtered, chunk)
+		total += chunk.BytesTotal
+		live += chunk.BytesLive
+		stale += chunk.BytesStale
+	}
+	plan.SourceChunks = filtered
+	plan.ChunksSelected = len(filtered)
+	plan.SelectedBytesTotal = total
+	plan.SelectedBytesLive = live
+	plan.SelectedBytesStale = stale
+	return plan
 }
 
 func filterVlogGenerationRewritePlanToSegments(plan backenddb.ValueLogRewritePlan, segments []backenddb.ValueLogRewritePlanSegment) backenddb.ValueLogRewritePlan {
@@ -24089,9 +24499,41 @@ func filterVlogGenerationRewriteLedgerByQuality(segments []backenddb.ValueLogRew
 	if minStaleRatio <= 0 && minStaleBytes <= 0 {
 		return append([]backenddb.ValueLogRewritePlanSegment(nil), segments...)
 	}
+	admittedPeers := 0
+	coalesceOnlyCount := 0
+	for _, seg := range segments {
+		if seg.FileID == 0 {
+			continue
+		}
+		if seg.CoalesceOnly {
+			coalesceOnlyCount++
+			continue
+		}
+		if !seg.CoalescePeer {
+			continue
+		}
+		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
+			continue
+		}
+		ratio := seg.StaleRatio
+		if ratio <= 0 && seg.BytesTotal > 0 {
+			ratio = float64(seg.BytesStale) / float64(seg.BytesTotal)
+		}
+		if minStaleRatio > 0 && ratio < minStaleRatio {
+			continue
+		}
+		admittedPeers++
+	}
+	keepCoalesce := coalesceOnlyCount > 0 && admittedPeers+coalesceOnlyCount >= 2
 	filtered := make([]backenddb.ValueLogRewritePlanSegment, 0, len(segments))
 	for _, seg := range segments {
 		if seg.FileID == 0 {
+			continue
+		}
+		if seg.CoalesceOnly {
+			if keepCoalesce {
+				filtered = append(filtered, seg)
+			}
 			continue
 		}
 		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
@@ -25474,17 +25916,27 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			}
 			goto planned
 		}
+		protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
-			MaxSourceSegments:    0,
-			MaxSourceBytes:       maxSourceBytes,
-			MinSegmentStaleRatio: minStaleRatio,
-			MinSegmentStaleBytes: 1,
-			MinSegmentAge:        db.valueLogRewriteMinSegmentAge,
+			BatchSize:                            db.valueLogRewriteBatchSize(),
+			MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+			MaxSourceSegments:                    0,
+			MaxSourceBytes:                       maxSourceBytes,
+			MinSegmentStaleRatio:                 minStaleRatio,
+			MinSegmentStaleBytes:                 1,
+			AllowSmallRewriteLaneCoalesce:        true,
+			MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+			ProtectedPaths:                       db.valueLogProtectedPaths(),
+			LeafGenerationProtectedRootIDs:       protectedRootIDs,
+			LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
 		}
 		planStart := time.Now()
+		runSegmentPlan := !hasChunkPlanner
+		chunkPlanAgeBlocked := false
+		var ageBlockedChunkPlan backenddb.ValueLogRewriteChunkPlan
+		var precomputedSegmentPlan *backenddb.ValueLogRewritePlan
 		if hasChunkPlanner {
 			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
-			cancel()
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(
 				"rewrite_chunk_plan stale_ratio_trigger min_ratio=%.6f max_source_bytes=%d chunk_bytes=%d selected=%d/%d selected_bytes_total=%d selected_bytes_live=%d selected_bytes_stale=%d total_bytes=%d live_bytes=%d stale_bytes=%d dur_ms=%.3f err=%v",
@@ -25510,9 +25962,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					shouldRewrite = false
 					haveRewriteChunkPlan = false
-				}
-				if !isVlogGenerationPlannerCancellationBenign(err, opts) {
+				} else {
 					updatePlanTimestamp = true
+					if stagePending {
+						shouldRewrite = false
+						reason = vlogGenerationReasonNone
+						stagePending = false
+						haveRewriteChunkPlan = false
+					}
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: generational rewrite chunk plan: %w", err))
 				}
 			} else if len(chunkPlan.SourceChunks) > 0 {
@@ -25548,9 +26005,19 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 							confirmed = stableVlogGenerationRewriteLedgerChunksWithSegmentFallback(stagedChunks, stagedLedger, chunkPlan.SourceChunks)
 						}
 						if len(confirmed) > 0 {
+							chunkPlan = filterVlogGenerationRewriteChunkPlanToChunks(chunkPlan, confirmed)
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {
+							// Disjoint non-empty chunk plan: replace the obsolete
+							// staged ledger with a fresh observation timestamp and
+							// defer execution to the next confirmation pass.
+							if err := db.setVlogGenerationRewriteChunkLedgerWithStage(chunkPlan.SourceChunks, chunkPlan.ChunkBytes, true, now.UnixNano()); err != nil {
+								db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+								db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: restage disjoint generational rewrite chunk ledger: %w", err))
+								return
+							}
+							shouldRewrite = false
 							reason = vlogGenerationReasonStaleRatio
 						}
 					} else {
@@ -25559,7 +26026,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewriteChunkPlan = chunkPlan
 					haveRewriteChunkPlan = true
-				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after penalty filter: %w", err))
@@ -25572,6 +26039,61 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteQueueEligible = nil
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
+				}
+			} else if chunkPlan.SegmentFallbackPossible && (chunkPlan.SegmentFallbackPlan != nil || hasPlanner) {
+				stagedIsChunkLedger := false
+				if stagePending {
+					if stagedChunks, _, chunkErr := db.currentVlogGenerationRewriteChunkLedger(); chunkErr == nil && len(stagedChunks) > 0 {
+						stagedIsChunkLedger = true
+					}
+				}
+				if !stagePending || !stagedIsChunkLedger {
+					// Chunk planning skips fully-live chunks (and marks young chunks
+					// age-blocked before checking stale eligibility), as well as
+					// segments with one fully-dead and one fully-live chunk. Reuse
+					// SegmentFallbackPlan directly when supplied to avoid a second
+					// full reachability scan, otherwise reuse the caller deadline.
+					if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
+						chunkPlanAgeBlocked = true
+						ageBlockedChunkPlan = chunkPlan
+					}
+					precomputedSegmentPlan = chunkPlan.SegmentFallbackPlan
+					runSegmentPlan = true
+				} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
+					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after age-blocked confirmation: %w", err))
+						return
+					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
+					db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(chunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
+					db.debugVlogMaintf(
+						"rewrite_chunk_plan stale_ratio_trigger age_blocked chunks=%d stale_bytes=%d retry_after_ms=%d min_age_ms=%d",
+						chunkPlan.AgeBlockedChunks,
+						chunkPlan.AgeBlockedBytesStale,
+						chunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
+						planOpts.MinSegmentAge.Milliseconds(),
+					)
+				} else {
+					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after empty confirmation: %w", err))
+						return
+					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
+					db.clearVlogGenerationRewriteAgeBlockedUntil()
+					updatePlanTimestamp = true
 				}
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
@@ -25580,6 +26102,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after age-blocked confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(chunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
 				db.debugVlogMaintf(
@@ -25596,6 +26124,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after empty confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.clearVlogGenerationRewriteAgeBlockedUntil()
 				updatePlanTimestamp = true
@@ -25603,9 +26137,22 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			if updatePlanTimestamp {
 				db.vlogGenerationLastRewritePlanUnixNano.Store(now.UnixNano())
 			}
-		} else {
-			plan, err := planner.ValueLogRewritePlan(ctx, planOpts)
-			cancel()
+			if !runSegmentPlan {
+				cancel()
+			}
+		}
+		if runSegmentPlan && (precomputedSegmentPlan != nil || hasPlanner) {
+			var (
+				plan backenddb.ValueLogRewritePlan
+				err  error
+			)
+			if precomputedSegmentPlan != nil {
+				cancel()
+				plan = *precomputedSegmentPlan
+			} else {
+				plan, err = planner.ValueLogRewritePlan(ctx, planOpts)
+				cancel()
+			}
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(
 				"rewrite_plan stale_ratio_trigger min_ratio=%.6f max_source_bytes=%d selected=%d/%d selected_bytes_total=%d selected_bytes_live=%d selected_bytes_stale=%d total_bytes=%d live_bytes=%d stale_bytes=%d dur_ms=%.3f err=%v",
@@ -25630,9 +26177,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					shouldRewrite = false
 					haveRewritePlan = false
-				}
-				if !isVlogGenerationPlannerCancellationBenign(err, opts) {
+				} else {
 					updatePlanTimestamp = true
+					if stagePending {
+						shouldRewrite = false
+						reason = vlogGenerationReasonNone
+						stagePending = false
+						haveRewritePlan = false
+					}
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: generational rewrite plan: %w", err))
 				}
 			} else if len(plan.SourceFileIDs) > 0 {
@@ -25655,10 +26207,23 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 							return
 						}
 						confirmed := stableVlogGenerationRewriteLedgerSegments(stagedLedger, plan.SelectedSegments)
-						if len(confirmed) > 0 {
+						if vlogGenerationConfirmedSegmentsRunnable(confirmed) {
+							plan = filterVlogGenerationRewritePlanToSegments(plan, confirmed)
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {
+							// Disjoint or non-runnable partial-overlap plan (e.g.
+							// [A, B] followed by [B, C], where only B was confirmed):
+							// replace the staged ledger with a fresh observation
+							// timestamp and defer execution until the next confirm pass.
+							if len(plan.SelectedSegments) > 0 {
+								if err := db.setVlogGenerationRewriteLedgerWithStage(plan.SelectedSegments, true, now.UnixNano()); err != nil {
+									db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+									db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: restage disjoint generational rewrite ledger: %w", err))
+									return
+								}
+								shouldRewrite = false
+							}
 							reason = vlogGenerationReasonStaleRatio
 						}
 					} else {
@@ -25667,7 +26232,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewritePlan = plan
 					haveRewritePlan = true
-				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if stagePending && (!shouldRewrite || vlogGenerationIsStageConfirmSource(opts) || len(rewritePlan.SelectedSegments) == 0) {
 					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after penalty filter: %w", err))
@@ -25680,6 +26245,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteQueueEligible = nil
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 			} else if shouldDeferVlogGenerationRewritePlanForAge(plan, planOpts.MinSegmentAge) {
 				if stagePending {
@@ -25688,6 +26254,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after age-blocked confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(plan.AgeBlockedMinRemainingAge), opts.automatic)
 				db.debugVlogMaintf(
@@ -25697,6 +26271,30 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					plan.AgeBlockedMinRemainingAge.Milliseconds(),
 					planOpts.MinSegmentAge.Milliseconds(),
 				)
+			} else if chunkPlanAgeBlocked {
+				if stagePending {
+					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after age-blocked confirmation: %w", err))
+						return
+					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
+				}
+				db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(ageBlockedChunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
+				db.debugVlogMaintf(
+					"rewrite_chunk_plan stale_ratio_trigger age_blocked chunks=%d stale_bytes=%d retry_after_ms=%d min_age_ms=%d",
+					ageBlockedChunkPlan.AgeBlockedChunks,
+					ageBlockedChunkPlan.AgeBlockedBytesStale,
+					ageBlockedChunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
+					planOpts.MinSegmentAge.Milliseconds(),
+				)
 			} else {
 				if stagePending {
 					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
@@ -25704,6 +26302,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after empty confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.clearVlogGenerationRewriteAgeBlockedUntil()
 				updatePlanTimestamp = true
@@ -25762,12 +26368,19 @@ planned:
 				ctx, cancel := db.vlogGenerationRewritePlanContext(30*time.Second, opts)
 				planStart := time.Now()
 				minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
+				protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 				plan, err := planner.ValueLogRewritePlan(ctx, backenddb.ValueLogRewriteOnlineOptions{
-					MaxSourceSegments:    0,
-					MaxSourceBytes:       maxSourceBytes,
-					MinSegmentStaleRatio: minStaleRatio,
-					MinSegmentStaleBytes: vlogGenerationRewriteMinSegmentStaleBytes,
-					MinSegmentAge:        db.valueLogRewriteMinSegmentAge,
+					BatchSize:                            db.valueLogRewriteBatchSize(),
+					MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
+					MaxSourceSegments:                    0,
+					MaxSourceBytes:                       maxSourceBytes,
+					MinSegmentStaleRatio:                 minStaleRatio,
+					MinSegmentStaleBytes:                 vlogGenerationRewriteMinSegmentStaleBytes,
+					MinSegmentAge:                        db.valueLogRewriteMinSegmentAge,
+					AllowSmallRewriteLaneCoalesce:        true,
+					ProtectedPaths:                       db.valueLogProtectedPaths(),
+					LeafGenerationProtectedRootIDs:       protectedRootIDs,
+					LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
 				})
 				cancel()
 				planDur := time.Since(planStart)
@@ -26106,6 +26719,11 @@ planned:
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					return nil
 				}
+				if rewriteMaxSegments < 2 && len(plannedLedgerForExec) >= 2 && isVlogGenerationCoalesceOnlyLedger(plannedLedgerForExec) {
+					if minPairBytes, ok := vlogGenerationCoalescePairMinBudget(plannedLedgerForExec); ok && (!db.vlogGenerationRewriteBudgetEnabled() || budgetTokens >= minPairBytes) {
+						rewriteMaxSegments = 2
+					}
+				}
 				if len(rewritePlan.SelectedSegments) > 0 {
 					if reason == vlogGenerationReasonStaleRatio && len(plannedLedgerForExec) == 0 {
 						db.debugVlogMaintf(
@@ -26122,11 +26740,23 @@ planned:
 						chunkBudgetTokens = 0
 					}
 					if hadRewriteQueue {
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenalty(plannedLedgerForExec, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, chunkBudgetTokens)
+						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(plannedLedgerForExec, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, chunkBudgetTokens, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 					} else {
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunk(plannedLedgerForExec, rewriteMaxSegments, chunkBudgetTokens)
+						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(plannedLedgerForExec, nil, nil, rewriteMaxSegments, chunkBudgetTokens, chunkBudgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 					}
 					if len(processedRewriteIDs) == 0 {
+						if isVlogGenerationCoalesceOnlyLedger(plannedLedgerForExec) {
+							currentLedger, _ := db.currentVlogGenerationRewriteLedger()
+							remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(currentLedger)
+							if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+								return fmt.Errorf("clear unrunnable generational coalesce-only rewrite ledger: %w", err)
+							}
+							if dropped > 0 {
+								db.observeVlogGenerationRewriteQueuePrune(dropped)
+							}
+							db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+							return nil
+						}
 						if hadRewriteQueue {
 							db.vlogGenerationRewriteQueuedDebtSkipNoChunk.Add(1)
 						}
@@ -26219,8 +26849,63 @@ planned:
 								vlogGenerationRewriteMinSegmentStaleBytes,
 							)
 						}
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenalty(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0)
+						if rewriteMaxSegments < 2 && opts.rewriteDebtDrain && len(rewriteLedgerEligible) >= 2 && isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
+							if minPairBytes, ok := vlogGenerationCoalescePairMinBudget(rewriteLedgerEligible); ok && (!db.vlogGenerationRewriteBudgetEnabled() || budgetTokens >= minPairBytes) {
+								rewriteMaxSegments = 2
+							}
+						}
+						beforeFilterIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
+						processedRewriteIDs = filterProtectedVlogGenerationCoalesceIDs(rewriteLedgerEligible, beforeFilterIDs, rewriteOpts.ProtectedPaths)
+						if db.valueLogReader != nil {
+							processedRewriteIDs = filterReservedLaneVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogReader.ReservedRewriteLanes())
+						}
+						if db.valueLogRewriteMinSegmentAge > 0 {
+							processedRewriteIDs = db.filterTooYoungVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogRewriteMinSegmentAge, now)
+						}
+						filteredOutByGuard := len(beforeFilterIDs) > 0 && len(processedRewriteIDs) == 0
 						if len(processedRewriteIDs) == 0 {
+							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
+								remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(ledger)
+								if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+									return fmt.Errorf("clear unrunnable generational coalesce-only rewrite ledger: %w", err)
+								}
+								if dropped > 0 {
+									db.observeVlogGenerationRewriteQueuePrune(dropped)
+								}
+								db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+								return nil
+							}
+							if filteredOutByGuard {
+								// Persisted mixed/coalescing entries were blocked by current
+								// protected-path or reserved-lane guards. Drop those blocked
+								// entries (and any orphaned CoalesceOnly peers) while retaining
+								// any unrelated runnable stale work so fresh planning proceeds.
+								blockedIDs := make(map[uint32]struct{}, len(beforeFilterIDs))
+								for _, id := range beforeFilterIDs {
+									blockedIDs[id] = struct{}{}
+								}
+								remainingLedger := make([]backenddb.ValueLogRewritePlanSegment, 0, len(ledger))
+								dropped := 0
+								for _, seg := range ledger {
+									if _, blocked := blockedIDs[seg.FileID]; blocked {
+										dropped++
+										continue
+									}
+									remainingLedger = append(remainingLedger, seg)
+								}
+								if isVlogGenerationCoalesceOnlyLedger(remainingLedger) && len(remainingLedger) < 2 {
+									dropped += len(remainingLedger)
+									remainingLedger = nil
+								}
+								if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+									return fmt.Errorf("clear protected/reserved generational rewrite ledger entries: %w", err)
+								}
+								if dropped > 0 {
+									db.observeVlogGenerationRewriteQueuePrune(dropped)
+								}
+								db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+								return nil
+							}
 							if hadRewriteQueue {
 								db.vlogGenerationRewriteQueuedDebtSkipNoChunk.Add(1)
 							}
@@ -26254,6 +26939,15 @@ planned:
 				}
 				processedLedgerTotalBytes, processedLedgerLiveBytes, processedLedgerStaleBytes, processedLedgerOK = sumVlogRewritePlanBytes(ledger, processedRewriteIDs)
 				rewriteOpts.SourceFileIDs = processedRewriteIDs
+				if vlogGenerationIDsAreCoalesceOnly(ledger, processedRewriteIDs) {
+					rewriteOpts.RequireSegmentCountReduction = true
+					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
+				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
+					rewriteOpts.RequireMultipleContributingSources = true
+					rewriteOpts.RequiredContributingPeerIDs = vlogGenerationCoalescePeerIDs(ledger, processedRewriteIDs)
+					rewriteOpts.CoalesceOnlySourceFileIDs = vlogGenerationCoalesceOnlyIDs(ledger, processedRewriteIDs)
+					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
+				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {
 					rewriteOpts.MaxCopiedBytes = budgetTokens
 				}
@@ -26263,6 +26957,7 @@ planned:
 				rewriteOpts.MinSegmentStaleRatio = db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				rewriteOpts.MinSegmentStaleBytes = vlogGenerationRewriteMinSegmentStaleBytes
 				rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
+				rewriteOpts.AllowSmallRewriteLaneCoalesce = true
 			}
 			var ctx context.Context
 			var cancel context.CancelFunc
@@ -26295,7 +26990,93 @@ planned:
 			stats, err := rewriter.ValueLogRewriteOnline(ctx, rewriteOpts)
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
+			attemptedCharged := false
+			normalBudgetCharged := false
+			chargeAttemptedCopyWork := func() {
+				if attemptedCharged {
+					return
+				}
+				attempted := vlogRewriteStatsAttemptedCopyBytes(stats)
+				if attempted <= 0 {
+					return
+				}
+				attemptedCharged = true
+				db.vlogGenerationConsumeRewriteBudgetBytes(attempted, activeSourceIdx)
+			}
+			chargeDiscardedCopyWork := func() {
+				if attemptedCharged || stats.DiscardedValueBytesCopied <= 0 {
+					return
+				}
+				attemptedCharged = true
+				db.vlogGenerationConsumeRewriteBudgetBytes(stats.DiscardedValueBytesCopied, activeSourceIdx)
+			}
+			// Guarantee completed or discarded copy work is charged even if
+			// post-rewrite queue persistence, stage clearing, or ValueLogGC
+			// returns early before the normal completion accounting path.
+			defer func() {
+				if !normalBudgetCharged {
+					chargeAttemptedCopyWork()
+				}
+			}()
+			handleRejectedCoalesce := func(label string) error {
+				chargeDiscardedCopyWork()
+				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
+				db.recordVlogGenerationCoalesceRejected(processedRewriteIDs)
+				checkLedger := rewriteLedgerEligible
+				if len(checkLedger) == 0 {
+					checkLedger, _ = db.currentVlogGenerationRewriteLedger()
+				}
+				remainingAlt := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(checkLedger, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
+				if len(remainingAlt) == 0 {
+					if len(processedRewriteIDs) > 0 {
+						if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
+							return fmt.Errorf("consume generational coalesce rewrite queue after %s: %w", label, consumeErr)
+						}
+					}
+					if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+						if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+							return fmt.Errorf("clear generational rewrite stage after %s: %w", label, clearErr)
+						}
+					}
+				}
+				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+				return nil
+			}
+			handleMixedCoalesceAbort := func(label string) error {
+				chargeDiscardedCopyWork()
+				currentLedger, ledgerErr := db.currentVlogGenerationRewriteLedger()
+				if ledgerErr != nil {
+					return fmt.Errorf("load generational rewrite ledger after %s: %w", label, ledgerErr)
+				}
+				baseLedger := currentLedger
+				if len(baseLedger) == 0 {
+					baseLedger = rewriteLedgerEligible
+				}
+				remaining, dropped := dropVlogGenerationCoalesceOnlyLedger(baseLedger)
+				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dropped_coalesce=%d remaining_stale=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), dropped, len(remaining), float64(rewriteDur.Microseconds())/1000)
+				if err := db.setVlogGenerationRewriteLedger(remaining); err != nil {
+					return fmt.Errorf("persist stale-only generational rewrite ledger after %s: %w", label, err)
+				}
+				if dropped > 0 {
+					db.observeVlogGenerationRewriteQueuePrune(dropped)
+				}
+				if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+						return fmt.Errorf("clear generational rewrite stage after %s: %w", label, clearErr)
+					}
+				}
+				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+				return nil
+			}
 			if err != nil {
+				if err == backenddb.ErrDeferredRewriteSwapCapExceeded {
+					if rewriteOpts.RequireSegmentCountReduction {
+						return handleRejectedCoalesce("coalesce_swap_cap_exceeded")
+					}
+					if rewriteOpts.RequireMultipleContributingSources {
+						return handleMixedCoalesceAbort("mixed_coalesce_swap_cap_exceeded")
+					}
+				}
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if queuedDebt {
@@ -26312,7 +27093,16 @@ planned:
 				} else if errors.Is(err, context.DeadlineExceeded) {
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
 				}
+				chargeAttemptedCopyWork()
 				return fmt.Errorf("generational rewrite: %w", err)
+			}
+			if stats.SegmentCountReductionAborted {
+				if rewriteOpts.RequireSegmentCountReduction {
+					return handleRejectedCoalesce("coalesce_non_reducing")
+				}
+				if rewriteOpts.RequireMultipleContributingSources {
+					return handleMixedCoalesceAbort("mixed_coalesce_aborted")
+				}
 			}
 			db.observeVlogGenerationRewriteExecDuration(rewriteDur)
 			db.debugVlogMaintf(
@@ -26857,8 +27647,19 @@ planned:
 			if stats.ValueBytesCopied > 0 {
 				db.vlogGenerationRewriteValueBytesCopied.Add(uint64(stats.ValueBytesCopied))
 			}
+			normalBudgetCharged = true
 			if consumed > 0 {
 				db.vlogGenerationConsumeRewriteBudgetBytes(consumed, activeSourceIdx)
+			}
+			chargeDiscardedCopyWork()
+			if len(processedRewriteIDs) > 0 &&
+				!rewriteOpts.RequireSegmentCountReduction &&
+				!rewriteOpts.RequireMultipleContributingSources &&
+				hasPlanner &&
+				!envBool(envDisableVlogGenerationRewrite) {
+				if err := db.runVlogGenerationFollowUpCoalesce(planner, rewriter, opts, activeSourceIdx, budgetTokens, consumed, rewritePenalties); err != nil {
+					return err
+				}
 			}
 			db.maybeRunVlogGenerationIndexVacuum(int64(stats.BytesBefore), opts.automatic)
 			return nil

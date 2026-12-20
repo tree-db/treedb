@@ -473,6 +473,10 @@ type DB struct {
 	rewritePlanLiveBytesCache   valueLogRewriteLiveBytesCache
 	rewriteDescriptorAliasCache *collectionDescriptorAliasIndex
 
+	rewriteCoalesceSkipMu         sync.Mutex
+	rewriteCoalesceSkipGroups     map[string]time.Time
+	rewriteCoalesceSaturatedUntil time.Time
+
 	// Stage-5 publish watermark metrics (backend commit publish path).
 	publishWatermarkWaitTotalNs    atomic.Uint64
 	publishWatermarkHoldTotalNs    atomic.Uint64
@@ -919,6 +923,7 @@ type valueLogRewriteLiveBytesCache struct {
 	// may snapshot the map headers under RLock without racing a writer mutating
 	// the same maps.
 	liveByID                 map[uint32]int64
+	liveCopyByID             map[uint32]int64
 	segmentsByRoot           map[uint64]map[uint32]struct{}
 	rootUsesAllOuterLeafRefs map[uint64]bool
 }

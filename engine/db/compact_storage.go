@@ -2329,14 +2329,17 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	ratio := float64(0)
 	staleBytes := int64(1)
 	staleBytesCapRatio := float64(0)
+	allowCoalesce := true
 	if opts.Mode != CompactStorageExhaustive {
 		ratio = compactStoragePolicyValueLogRewriteMinStaleRatio
 		staleBytes = compactStoragePolicyValueLogRewriteMinStaleBytes
 		if opts.ValueLogRewriteMinSegmentStaleRatio > 0 {
 			ratio = opts.ValueLogRewriteMinSegmentStaleRatio
+			allowCoalesce = false
 		}
 		if opts.ValueLogRewriteMinSegmentStaleBytes > 0 {
 			staleBytes = opts.ValueLogRewriteMinSegmentStaleBytes
+			allowCoalesce = false
 		} else {
 			// Keep the 8 MiB default meaningful for normal segments without
 			// permanently excluding a small segment that meets the ratio policy.
@@ -2344,11 +2347,15 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 		}
 	}
 	return ValueLogRewriteOnlineOptions{
-		MinSegmentStaleRatio:         ratio,
-		MinSegmentStaleBytes:         staleBytes,
-		MinSegmentStaleBytesCapRatio: staleBytesCapRatio,
-		ProtectedPaths:               protectedPaths,
-		CodecUpgradeToZSTD:           opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
+		BatchSize:                     opts.ValueLogRewriteBatchSize,
+		MaxSegmentBytes:               opts.ValueLogRewriteMaxSegmentBytes,
+		MaxCopiedBytes:                opts.ValueLogRewriteMaxCopiedBytes,
+		MinSegmentStaleRatio:          ratio,
+		MinSegmentStaleBytes:          staleBytes,
+		MinSegmentStaleBytesCapRatio:  staleBytesCapRatio,
+		ProtectedPaths:                protectedPaths,
+		CodecUpgradeToZSTD:            opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
+		AllowSmallRewriteLaneCoalesce: allowCoalesce,
 	}
 }
 
@@ -2694,6 +2701,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
 	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
 	rewritePlanOpts.promotionIntent = &coldIntent
+	rewritePlanOpts.coalesceCopyBytesByID = raw.valueLogLiveCopyBytesBySegment
 	rewritePlan, selectionActiveIDs, selectionFileSizes, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
 		ctx,
 		rewritePlanOpts,

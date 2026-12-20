@@ -3,10 +3,12 @@ package caching
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -32,11 +34,13 @@ type valueLogGenerationStateFile struct {
 }
 
 type valueLogGenerationRewriteDebtLedgerEntry struct {
-	FileID     string  `json:"file_id,omitempty"`
-	BytesTotal int64   `json:"bytes_total,omitempty"`
-	BytesLive  int64   `json:"bytes_live,omitempty"`
-	BytesStale int64   `json:"bytes_stale,omitempty"`
-	StaleRatio float64 `json:"stale_ratio,omitempty"`
+	FileID       string  `json:"file_id,omitempty"`
+	BytesTotal   int64   `json:"bytes_total,omitempty"`
+	BytesLive    int64   `json:"bytes_live,omitempty"`
+	BytesStale   int64   `json:"bytes_stale,omitempty"`
+	StaleRatio   float64 `json:"stale_ratio,omitempty"`
+	CoalesceOnly bool    `json:"coalesce_only,omitempty"`
+	CoalescePeer bool    `json:"coalesce_peer,omitempty"`
 }
 
 type valueLogGenerationRewriteDebtChunkEntry struct {
@@ -298,11 +302,13 @@ func loadValueLogGenerationRewriteState(path string) ([]uint32, []backenddb.Valu
 				continue
 			}
 			ledger = append(ledger, backenddb.ValueLogRewritePlanSegment{
-				FileID:     uint32(id64),
-				BytesTotal: e.BytesTotal,
-				BytesLive:  e.BytesLive,
-				BytesStale: e.BytesStale,
-				StaleRatio: e.StaleRatio,
+				FileID:       uint32(id64),
+				BytesTotal:   e.BytesTotal,
+				BytesLive:    e.BytesLive,
+				BytesStale:   e.BytesStale,
+				StaleRatio:   e.StaleRatio,
+				CoalesceOnly: e.CoalesceOnly,
+				CoalescePeer: e.CoalescePeer,
 			})
 		}
 	}
@@ -405,11 +411,13 @@ func saveValueLogGenerationRewriteState(path string, ids []uint32, ledger []back
 		raw.RewriteDebtLedger = make([]valueLogGenerationRewriteDebtLedgerEntry, 0, len(ledger))
 		for _, seg := range ledger {
 			raw.RewriteDebtLedger = append(raw.RewriteDebtLedger, valueLogGenerationRewriteDebtLedgerEntry{
-				FileID:     strconv.FormatUint(uint64(seg.FileID), 10),
-				BytesTotal: seg.BytesTotal,
-				BytesLive:  seg.BytesLive,
-				BytesStale: seg.BytesStale,
-				StaleRatio: seg.StaleRatio,
+				FileID:       strconv.FormatUint(uint64(seg.FileID), 10),
+				BytesTotal:   seg.BytesTotal,
+				BytesLive:    seg.BytesLive,
+				BytesStale:   seg.BytesStale,
+				StaleRatio:   seg.StaleRatio,
+				CoalesceOnly: seg.CoalesceOnly,
+				CoalescePeer: seg.CoalescePeer,
 			})
 		}
 	}
@@ -1078,6 +1086,14 @@ func vlogGenerationRewriteQueueChunk(ids []uint32, maxSegments int) []uint32 {
 }
 
 func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewritePlanSegment, history map[uint32]valueLogGenerationRewriteHistory, penalties map[uint32]valueLogGenerationRewritePenalty, maxSegments int, budgetLiveBytes int64) []uint32 {
+	return vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger, history, penalties, maxSegments, budgetLiveBytes, budgetLiveBytes)
+}
+
+func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backenddb.ValueLogRewritePlanSegment, history map[uint32]valueLogGenerationRewriteHistory, penalties map[uint32]valueLogGenerationRewritePenalty, maxSegments int, budgetLiveBytes int64, coalesceBudgetBytes int64) []uint32 {
+	return vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(ledger, history, penalties, maxSegments, budgetLiveBytes, coalesceBudgetBytes, nil)
+}
+
+func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(ledger []backenddb.ValueLogRewritePlanSegment, history map[uint32]valueLogGenerationRewriteHistory, penalties map[uint32]valueLogGenerationRewritePenalty, maxSegments int, budgetLiveBytes int64, coalesceBudgetBytes int64, skipGroups map[string]struct{}) []uint32 {
 	if len(ledger) == 0 || maxSegments <= 0 {
 		return nil
 	}
@@ -1100,8 +1116,17 @@ func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewr
 	}
 
 	ids := make([]uint32, 0, maxSegments)
+	var coalesceCandidates []backenddb.ValueLogRewritePlanSegment
 	remaining := budgetLiveBytes
+	var nonCoalesceLiveUsed int64
+	admittedCoalescePeers := 0
+	// Admit non-coalesce candidates first so real stale reclamation is never
+	// starved, preserving existing partial-copy behavior when budgetLiveBytes=0.
 	for _, seg := range candidates {
+		if seg.CoalesceOnly {
+			coalesceCandidates = append(coalesceCandidates, seg)
+			continue
+		}
 		if len(ids) >= maxSegments {
 			break
 		}
@@ -1116,15 +1141,382 @@ func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewr
 			continue
 		}
 		ids = append(ids, seg.FileID)
+		if seg.CoalescePeer {
+			admittedCoalescePeers++
+		}
+		nonCoalesceLiveUsed += live
 		if budgetLiveBytes > 0 && remaining > 0 {
 			remaining -= live
+		}
+	}
+	if len(coalesceCandidates) > 0 && admittedCoalescePeers+len(coalesceCandidates) >= 2 && len(ids) < maxSegments {
+		coalesceCapEnabled := coalesceBudgetBytes > 0 || budgetLiveBytes > 0
+		coalesceRemaining := remaining
+		if coalesceBudgetBytes > 0 {
+			coalesceRemaining = coalesceBudgetBytes - nonCoalesceLiveUsed
+		}
+		if !coalesceCapEnabled || coalesceRemaining > 0 {
+			// Pick smallest CoalesceOnly peers first so a reduced resume budget
+			// consolidates compatible small peers instead of selecting a single
+			// oversized peer that would be stopped mid-copy by MaxCopiedBytes.
+			sort.SliceStable(coalesceCandidates, func(i, j int) bool {
+				if coalesceCandidates[i].BytesLive != coalesceCandidates[j].BytesLive {
+					return coalesceCandidates[i].BytesLive < coalesceCandidates[j].BytesLive
+				}
+				return coalesceCandidates[i].FileID < coalesceCandidates[j].FileID
+			})
+			coalesceIDs := pickVlogGenerationCoalesceSubset(coalesceCandidates, maxSegments-len(ids), coalesceCapEnabled, coalesceRemaining, admittedCoalescePeers, skipGroups)
+			if len(coalesceIDs) > 0 && admittedCoalescePeers+len(coalesceIDs) >= 2 {
+				ids = append(ids, coalesceIDs...)
+			}
 		}
 	}
 	return ids
 }
 
+const (
+	maxVlogGenerationCoalesceRejected = 64
+	vlogGenerationCoalesceRejectedTTL = 10 * time.Minute
+)
+
+func vlogGenerationCoalescePairKey(ids []uint32) string {
+	if len(ids) < 2 {
+		return ""
+	}
+	sorted := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		if id != 0 {
+			sorted = append(sorted, id)
+		}
+	}
+	if len(sorted) < 2 {
+		return ""
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	var b strings.Builder
+	for i, id := range sorted {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", id)
+	}
+	return b.String()
+}
+
+func (db *DB) snapshotVlogGenerationCoalesceRejected() map[string]struct{} {
+	if db == nil {
+		return nil
+	}
+	now := time.Now()
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	defer db.vlogGenerationCoalesceRejectedMu.Unlock()
+	if len(db.vlogGenerationCoalesceRejected) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(db.vlogGenerationCoalesceRejected))
+	for k, exp := range db.vlogGenerationCoalesceRejected {
+		if !exp.After(now) {
+			delete(db.vlogGenerationCoalesceRejected, k)
+			continue
+		}
+		out[k] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (db *DB) recordVlogGenerationCoalesceRejected(ids []uint32) {
+	if db == nil {
+		return
+	}
+	key := vlogGenerationCoalescePairKey(ids)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	defer db.vlogGenerationCoalesceRejectedMu.Unlock()
+	if db.vlogGenerationCoalesceRejected == nil {
+		db.vlogGenerationCoalesceRejected = make(map[string]time.Time)
+	} else {
+		for k, exp := range db.vlogGenerationCoalesceRejected {
+			if !exp.After(now) {
+				delete(db.vlogGenerationCoalesceRejected, k)
+			}
+		}
+		if len(db.vlogGenerationCoalesceRejected) >= maxVlogGenerationCoalesceRejected {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range db.vlogGenerationCoalesceRejected {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(db.vlogGenerationCoalesceRejected, oldestKey)
+			}
+		}
+	}
+	db.vlogGenerationCoalesceRejected[key] = now.Add(vlogGenerationCoalesceRejectedTTL)
+}
+
+func pickVlogGenerationCoalesceSubset(candidates []backenddb.ValueLogRewritePlanSegment, maxCount int, capEnabled bool, budget int64, admittedPeers int, skipGroups map[string]struct{}) []uint32 {
+	if maxCount <= 0 || len(candidates) == 0 {
+		return nil
+	}
+	greedy := func(pool []backenddb.ValueLogRewritePlanSegment) []uint32 {
+		rem := budget
+		out := make([]uint32, 0, maxCount)
+		for _, seg := range pool {
+			if len(out) >= maxCount {
+				break
+			}
+			live := seg.BytesLive
+			if capEnabled && live > rem {
+				continue
+			}
+			out = append(out, seg.FileID)
+			if capEnabled {
+				rem -= live
+			}
+		}
+		if len(out) == 0 || admittedPeers+len(out) < 2 {
+			return nil
+		}
+		return out
+	}
+	first := greedy(candidates)
+	if len(first) == 0 || len(skipGroups) == 0 {
+		return first
+	}
+	isSkipped := func(ids []uint32) bool {
+		key := vlogGenerationCoalescePairKey(ids)
+		if key == "" {
+			return false
+		}
+		_, skip := skipGroups[key]
+		return skip
+	}
+	if !isSkipped(first) {
+		return first
+	}
+	// Bounded BFS dropping one member at a time from rejected subsets (e.g.
+	// [A, B, C] with cap=2 and [A, B] rejected selects [A, C]).
+	const maxAltAttempts = 16
+	poolKey := func(pool []backenddb.ValueLogRewritePlanSegment) string {
+		ids := make([]uint32, len(pool))
+		for i, seg := range pool {
+			ids[i] = seg.FileID
+		}
+		return vlogGenerationCoalescePairKey(ids)
+	}
+	seen := make(map[string]struct{}, maxAltAttempts)
+	type queueItem struct {
+		pool     []backenddb.ValueLogRewritePlanSegment
+		rejected []uint32
+	}
+	queue := make([]queueItem, 0, maxAltAttempts)
+	enqueue := func(pool []backenddb.ValueLogRewritePlanSegment, rejected []uint32) {
+		// Drop larger/later members first so [A, B, C] with [A, B] rejected
+		// tries [A, C] before [B, C].
+		for i := len(rejected) - 1; i >= 0; i-- {
+			if len(seen) >= maxAltAttempts {
+				return
+			}
+			dropID := rejected[i]
+			next := make([]backenddb.ValueLogRewritePlanSegment, 0, len(pool)-1)
+			for _, seg := range pool {
+				if seg.FileID == dropID {
+					continue
+				}
+				next = append(next, seg)
+			}
+			if admittedPeers+len(next) < 2 || len(next) == 0 {
+				continue
+			}
+			k := poolKey(next)
+			if k == "" {
+				continue
+			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			queue = append(queue, queueItem{pool: next})
+		}
+	}
+	enqueue(candidates, first)
+	for qi := 0; qi < len(queue); qi++ {
+		cand := greedy(queue[qi].pool)
+		if len(cand) == 0 {
+			continue
+		}
+		if !isSkipped(cand) {
+			return cand
+		}
+		enqueue(queue[qi].pool, cand)
+	}
+	return nil
+}
+
 func vlogGenerationRewriteLedgerChunk(ledger []backenddb.ValueLogRewritePlanSegment, maxSegments int, budgetLiveBytes int64) []uint32 {
 	return vlogGenerationRewriteLedgerChunkWithPenalty(ledger, nil, nil, maxSegments, budgetLiveBytes)
+}
+
+func isVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSegment) bool {
+	if len(ledger) == 0 {
+		return false
+	}
+	sawAny := false
+	for _, seg := range ledger {
+		if seg.FileID == 0 {
+			continue
+		}
+		sawAny = true
+		if !seg.CoalesceOnly {
+			return false
+		}
+	}
+	return sawAny
+}
+
+// vlogGenerationIDsIncludeCoalesceOnly reports whether any ID in ids maps to a
+// CoalesceOnly entry in ledger.
+func vlogGenerationIDsIncludeCoalesceOnly(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) bool {
+	if len(ids) == 0 || len(ledger) == 0 {
+		return false
+	}
+	byID := buildVlogGenerationRewriteLedgerByFileID(ledger)
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func vlogGenerationCoalescePeerIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) []uint32 {
+	if len(ids) == 0 || len(ledger) == 0 {
+		return nil
+	}
+	byID := buildVlogGenerationRewriteLedgerByFileID(ledger)
+	var peers []uint32
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if seg, ok := byID[id]; ok && seg.CoalescePeer {
+			peers = append(peers, id)
+		}
+	}
+	return peers
+}
+
+func vlogGenerationCoalesceOnlyIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) []uint32 {
+	if len(ids) == 0 || len(ledger) == 0 {
+		return nil
+	}
+	byID := buildVlogGenerationRewriteLedgerByFileID(ledger)
+	var out []uint32
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// vlogGenerationIDsAreCoalesceOnly reports whether every ID in ids maps to a
+// CoalesceOnly entry in ledger.
+func vlogGenerationIDsAreCoalesceOnly(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) bool {
+	if len(ids) == 0 || len(ledger) == 0 {
+		return false
+	}
+	byID := buildVlogGenerationRewriteLedgerByFileID(ledger)
+	sawAny := false
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		seg, ok := byID[id]
+		if !ok || !seg.CoalesceOnly {
+			return false
+		}
+		sawAny = true
+	}
+	return sawAny
+}
+
+// vlogGenerationCoalescePairMinBudget returns the live-byte budget required to
+// execute the two smallest CoalesceOnly peers in ledger together.
+func vlogGenerationCoalescePairMinBudget(ledger []backenddb.ValueLogRewritePlanSegment) (int64, bool) {
+	if len(ledger) < 2 {
+		return 0, false
+	}
+	lives := make([]int64, 0, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID == 0 || !seg.CoalesceOnly {
+			continue
+		}
+		live := seg.BytesLive
+		if live < 0 {
+			live = 0
+		}
+		lives = append(lives, live)
+	}
+	if len(lives) < 2 {
+		return 0, false
+	}
+	sort.Slice(lives, func(i, j int) bool { return lives[i] < lives[j] })
+	return lives[0] + lives[1], true
+}
+
+// vlogGenerationConfirmedSegmentsRunnable reports whether a confirmed subset
+// can execute without leaving a lone CoalesceOnly segment: either any
+// non-CoalesceOnly segment is confirmed, or at least two CoalesceOnly peers
+// are confirmed together.
+func vlogGenerationConfirmedSegmentsRunnable(confirmed []backenddb.ValueLogRewritePlanSegment) bool {
+	if len(confirmed) == 0 {
+		return false
+	}
+	coalesceOnly := 0
+	for _, seg := range confirmed {
+		if seg.FileID == 0 {
+			continue
+		}
+		if !seg.CoalesceOnly {
+			return true
+		}
+		coalesceOnly++
+	}
+	return coalesceOnly >= 2
+}
+
+func dropVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSegment) ([]backenddb.ValueLogRewritePlanSegment, int) {
+	if len(ledger) == 0 {
+		return nil, 0
+	}
+	out := make([]backenddb.ValueLogRewritePlanSegment, 0, len(ledger))
+	dropped := 0
+	for _, seg := range ledger {
+		if seg.CoalesceOnly {
+			dropped++
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out, dropped
 }
 
 func stableVlogGenerationRewriteLedgerSegments(prev, planned []backenddb.ValueLogRewritePlanSegment) []backenddb.ValueLogRewritePlanSegment {

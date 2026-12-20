@@ -37,6 +37,7 @@ type compactStorageAuditCachedRaw struct {
 	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
 	rootUsesAllOuterLeafRefs         map[uint64]bool
 	valueLogLiveBytesBySegment       map[uint32]int64
+	valueLogLiveCopyBytesBySegment   map[uint32]int64
 	leafGenerationLive               leafGenerationLiveScanStats
 	counters                         compactStorageAuditCounters
 }
@@ -556,6 +557,7 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			valueLogReferencedSegmentsByRoot: result.valueLogReferencedSegmentsByRoot,
 			rootUsesAllOuterLeafRefs:         result.rootUsesAllOuterLeafRefs,
 			valueLogLiveBytesBySegment:       result.valueLogLiveBytesBySegment,
+			valueLogLiveCopyBytesBySegment:   result.valueLogLiveCopyBytesBySegment,
 			leafGenerationLive:               result.leafGenerationLive,
 			counters:                         counters,
 		},
@@ -677,7 +679,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			raw.countRecords.close()
 			if raw.valueLogLiveBytesBySegment != nil && in.snap != nil && in.snap.state != nil {
 				if cacheKey, ok := rewritePlanLiveBytesKeyForState(in.snap.state); ok {
-					db.storeCachedValueLogLiveBytes(cacheKey, raw.valueLogLiveBytesBySegment, raw.valueLogReferencedSegmentsByRoot, raw.rootUsesAllOuterLeafRefs)
+					db.storeCachedValueLogLiveAndCopyBytes(cacheKey, raw.valueLogLiveBytesBySegment, raw.valueLogLiveCopyBytesBySegment, raw.valueLogReferencedSegmentsByRoot, raw.rootUsesAllOuterLeafRefs)
 				}
 			}
 			if session != nil {
@@ -1044,6 +1046,11 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 	} else if hasRewriteSourceSelection(opts) {
 		active = currentValueLogIDs(&valuelog.Set{Files: files})
 		activeValid = true
+		if db.valueLogManager != nil {
+			opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		}
+		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		var err error
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), selectionFileSizes)
 		if err != nil {
@@ -1079,6 +1086,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 	if len(sourceIDs) == 0 {
 		return plan, active, selectionFileSizes, activeValid, nil
 	}
+	plan.skippedCoalesceForUnrelatedStale = selectionStats.skippedCoalesceForUnrelatedStale
 	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
 	for id := range sourceIDs {
 		plan.SourceFileIDs = append(plan.SourceFileIDs, id)
@@ -1120,6 +1128,8 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 		if size > 0 && stale > 0 {
 			staleRatio = float64(stale) / float64(size)
 		}
+		_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
+		_, coalescePeer := selectionStats.coalescePeerIDs[id]
 		plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
 			FileID:               id,
 			BytesTotal:           size,
@@ -1127,6 +1137,8 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 			BytesStale:           stale,
 			StaleRatio:           staleRatio,
 			CodecUpgradeEligible: codecUpgradeEligible,
+			CoalesceOnly:         coalesceOnly,
+			CoalescePeer:         coalescePeer,
 		})
 	}
 	return plan, active, selectionFileSizes, activeValid, nil

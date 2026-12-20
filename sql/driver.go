@@ -784,6 +784,7 @@ type sqlSavepoint struct {
 	stagedTemplateJSON      map[string]map[string][]byte
 	txDDLOpsLen             int
 	txTempTables            map[string]bool
+	txStagedCreateRefs      map[string]struct{}
 	txTypeBindings          map[string]map[string]string
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
@@ -805,6 +806,7 @@ type sqlConn struct {
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
+	txStagedCreateRefs        map[string]struct{}
 	txTypeBindings            map[string]map[string]string
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool
@@ -990,7 +992,7 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.aggMetaMode = aggMetaAuto
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
-	abortErr := c.abortActiveTx()
+	abortErr := c.abortActiveTxWithContext(ctx)
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
 	}
@@ -1119,7 +1121,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		// leaves an orphaned open transaction on the connection.
 		rollbackBatchTx := func() {
 			if c.activeTx != nil || c.inReadOnlyTx {
-				_ = c.abortActiveTx()
+				_ = c.abortActiveTxWithContext(ctx)
 			}
 		}
 		var lastRes driver.Result = driver.RowsAffected(0)

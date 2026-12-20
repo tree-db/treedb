@@ -131,15 +131,170 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
+var testAfterAbortedSeqExistsCheck func(table string)
+
+// resetAbortedTableSequenceLocked checks tableExists under the caller-held
+// table write lock, then coordinates with acquireTableStagedCreate via
+// tableLockEntry.seqResetDone so:
+//   - If another transaction holds a stagedCreates ref, pendingSeqReset is
+//     retained so cleanup runs once that ref drains (if the table still does
+//     not exist, e.g., after rollback or CREATE followed by DROP).
+//   - resetTableSerialSequences runs outside sqlTableLockMu so storage I/O
+//     never blocks unrelated table locks.
+//   - acquireTableStagedCreate waits on seqResetDone until an in-flight reset
+//     finishes, preventing any new staged table from allocating an ID that the
+//     reset would wipe.
+func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
+	if mgr == nil || name == "" || isReservedInternalCollection(name) {
+		return
+	}
+	if exists, err := tableExists(mgr, name); err != nil || exists {
+		return
+	}
+	if testAfterAbortedSeqExistsCheck != nil {
+		testAfterAbortedSeqExistsCheck(name)
+	}
+	key := makeTableLockKey(mgr, name)
+	for {
+		sqlTableLockMu.Lock()
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			entry = &tableLockEntry{}
+			sqlTableLocks[key] = entry
+		}
+		if entry.stagedCreates > 0 {
+			entry.pendingSeqReset = true
+			sqlTableLockMu.Unlock()
+			return
+		}
+		if ch := entry.seqResetDone; ch != nil {
+			entry.refs++
+			sqlTableLockMu.Unlock()
+			<-ch
+			sqlTableLockMu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			sqlTableLockMu.Unlock()
+			continue
+		}
+		ch := make(chan struct{})
+		entry.seqResetDone = ch
+		entry.refs++
+		sqlTableLockMu.Unlock()
+
+		resetTableSerialSequences(mgr, name)
+
+		sqlTableLockMu.Lock()
+		entry.seqResetDone = nil
+		close(ch)
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+		sqlTableLockMu.Unlock()
+		return
+	}
+}
+
+func cleanupAbortedTableNamesWithContext(ctx context.Context, mgr *collections.CollectionManager, tableSet map[string]struct{}) {
+	if mgr == nil || len(tableSet) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	names := make([]string, 0, len(tableSet))
+	for name := range tableSet {
+		if name != "" && !isReservedInternalCollection(name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	cleanupAbortedTableSliceWithLock(ctx, mgr, names, false)
+}
+
+func cleanupAbortedTableSliceWithLock(ctx context.Context, mgr *collections.CollectionManager, names []string, locksHeld bool) {
+	if len(names) == 0 {
+		return
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		if locksHeld {
+			resetAbortedTableSequenceLocked(mgr, name)
+			continue
+		}
+		if ctx.Err() != nil {
+			tryResetOrDeferAbortedTableSequence(mgr, name)
+			continue
+		}
+		unlock, err := acquireTableWriteLock(ctx, mgr, name)
+		if err != nil {
+			tryResetOrDeferAbortedTableSequence(mgr, name)
+			continue
+		}
+		resetAbortedTableSequenceLocked(mgr, name)
+		unlock()
+	}
+}
+
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(context.Background(), mgr, tx, false)
+}
+
+func cleanupRolledBackSerialSequencesWithContext(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(ctx, mgr, tx, false)
+}
+
+func cleanupRolledBackSerialSequencesLocked(mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(context.Background(), mgr, tx, true)
+}
+
+func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, locksHeld bool) {
 	if mgr == nil || tx == nil || !tx.HasStagedDDL() {
 		return
 	}
-	for _, st := range tx.StagedDDLCollections() {
-		if st.StagedCreated && !st.ExistedInSnap {
-			resetTableSerialSequences(mgr, st.Name)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	staged := tx.StagedDDLCollections()
+	names := make([]string, 0, len(staged))
+	for _, st := range staged {
+		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) {
+			names = append(names, st.Name)
 		}
 	}
+	cleanupAbortedTableSliceWithLock(ctx, mgr, names, locksHeld)
+}
+
+var testBeforeStageCreateInTx func(table string)
+
+func (c *sqlConn) stageCreateTableInTx(ctx context.Context, stmt *CreateTableStmt, meta collections.CollectionMeta) (driver.Result, bool, error) {
+	if testBeforeStageCreateInTx != nil {
+		testBeforeStageCreateInTx(stmt.Name)
+	}
+	addedRef, err := c.trackStagedCreateCtx(ctx, stmt.Name)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := c.activeTx.StageCreateCollection(meta); err != nil {
+		if addedRef {
+			if !c.savepointsRetainStagedCreate(stmt.Name) {
+				c.untrackStagedCreate(stmt.Name)
+			}
+		}
+		if errors.Is(err, collections.ErrCollectionAlreadyExists) {
+			if stmt.IfNotExists {
+				return driver.RowsAffected(0), true, nil
+			}
+			return nil, false, schemaErr("42P07", "relation %q already exists", stmt.Name)
+		}
+		return nil, false, err
+	}
+	return nil, false, nil
 }
 
 func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt, params []ParamValue) (driver.Result, error) {
@@ -189,11 +344,11 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		if stmt.IfNotExists {
 			return driver.RowsAffected(0), nil
 		}
-		return nil, fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
-	if err := c.activeTx.StageCreateCollection(meta); err != nil {
-		return nil, err
+	if res, noop, err := c.stageCreateTableInTx(ctx, stmt, meta); err != nil || noop {
+		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
@@ -231,7 +386,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 		if stmt.IfNotExists {
 			return driver.RowsAffected(0), nil
 		}
-		return nil, fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	var (
@@ -283,8 +438,8 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err != nil {
 		return nil, err
 	}
-	if err := c.activeTx.StageCreateCollection(meta); err != nil {
-		return nil, err
+	if res, noop, err := c.stageCreateTableInTx(ctx, stmt, meta); err != nil || noop {
+		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
@@ -353,6 +508,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
+	if !c.savepointsRetainStagedCreate(stmt.Name) {
+		c.untrackStagedCreate(stmt.Name)
+	}
 	if c.txTypeBindings == nil {
 		c.txTypeBindings = make(map[string]map[string]string)
 	}
@@ -1257,23 +1415,29 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 		ctx = context.Background()
 	}
 	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
-		if c.connector != nil {
-			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
-		}
+		stagedRefs := c.detachTxStagedCreateRefs(tx)
 		unlockRead := c.detachTxDDLUnlock()
 		c.clearActiveTx(tx)
-		defer releaseTxDDLUnlock(unlockRead)
+		releaseTxDDLUnlock(unlockRead)
+		if c.connector != nil {
+			releaseStagedCreateRefs(c.connector.mgr, stagedRefs)
+			cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
+		}
 		_ = tx.Abort()
 		return err
 	}
 	ddlOps := c.txDDLOps
 	tempTables := c.txTempTables
+	stagedCreateRefs := c.detachTxStagedCreateRefs(tx)
 	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
 
 	if !tx.HasStagedDDL() && len(ddlOps) == 0 {
+		if c.connector != nil {
+			defer releaseStagedCreateRefs(c.connector.mgr, stagedCreateRefs)
+		}
 		defer releaseTxDDLUnlock(unlockRead)
 		if err := ctx.Err(); err != nil {
 			_ = tx.Abort()
@@ -1289,7 +1453,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, typeBindings, stagedTemplateJSON)
+	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, typeBindings, stagedTemplateJSON)
 }
 
 func (c *sqlConn) commitActiveTxWithDDL(
@@ -1297,28 +1461,49 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	tx *collections.Transaction,
 	ddlOps []txDDLOp,
 	tempTables map[string]bool,
+	stagedCreateRefs map[string]struct{},
 	typeBindings map[string]map[string]string,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) error {
 	mgr := c.connector.mgr
+	releasedStagedRefs := false
+	releaseStagedRefs := func() {
+		if !releasedStagedRefs {
+			releasedStagedRefs = true
+			releaseStagedCreateRefs(mgr, stagedCreateRefs)
+		}
+	}
+	defer releaseStagedRefs()
+
 	if err := ctx.Err(); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
 
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
-	defer unlockBarrier()
+	barrierUnlocked := false
+	releaseBarrier := func() {
+		if !barrierUnlocked {
+			barrierUnlocked = true
+			unlockBarrier()
+		}
+	}
+	defer releaseBarrier()
 
 	stagedList := tx.StagedDDLCollections()
 	releaseNames, err := lockRelationCreates(ctx, mgr, stagedList, ddlOps)
 	if err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseBarrier()
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1327,7 +1512,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// Pre-flight validation before mutating CollectionManager:
 	// 1. Validate MVCC conflicts on non-DDL touched collections.
 	if err := tx.Validate(ctx); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1336,18 +1522,21 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedCreated && !st.ExistedInSnap {
 			exists, eErr := tableExists(mgr, st.Name)
 			if eErr != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return eErr
 			}
 			if exists && st.Name != reservedViewsCollection {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
-				return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
+				return schemaErr("42P07", "relation %q already exists", st.Name)
 			}
 		} else if st.ExistedInSnap {
 			if err := tx.CheckCollectionUnchanged(st.Name); err != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return err
 			}
@@ -1367,7 +1556,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseStagedRefs()
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1385,7 +1575,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		meta, mErr := tx.Meta(op.table)
 		if mErr != nil {
-			cleanupRolledBackSerialSequences(mgr, tx)
+			releaseStagedRefs()
+			cleanupRolledBackSerialSequencesLocked(mgr, tx)
 			_ = tx.Abort()
 			return mErr
 		}
@@ -1398,7 +1589,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				break
 			}
 			if vErr := validateUniqueIndexInTx(ctx, mgr, tx, stagedTemplateJSON, op.table, meta, def); vErr != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return vErr
 			}
@@ -1414,12 +1606,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		token uint64
 	}
 	runUndo := func() {
+		releaseStagedRefs()
 		for i := len(undoFns) - 1; i >= 0; i-- {
 			undoFns[i]()
 		}
 		for _, st := range stagedList {
 			if st.StagedCreated && !st.ExistedInSnap {
-				resetTableSerialSequences(mgr, st.Name)
+				resetAbortedTableSequenceLocked(mgr, st.Name)
 			}
 		}
 		_ = tx.Abort()
@@ -1435,14 +1628,14 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if !st.StagedCreated || st.ExistedInSnap {
 			continue
 		}
-		_, existed, cErr := mgr.CreateCollectionWithStatus(st.Meta)
+		_, existed, cErr := createTableCollectionWithStatus(mgr, st.Meta)
 		if cErr != nil {
 			runUndo()
 			return cErr
 		}
 		if existed && st.Name != reservedViewsCollection {
 			runUndo()
-			return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
+			return schemaErr("42P07", "relation %q already exists", st.Name)
 		}
 		tblName := st.Name
 		// A second transaction can adopt this shared container immediately.

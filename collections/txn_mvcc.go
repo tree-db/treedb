@@ -2936,7 +2936,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 	if tx.collections != nil {
 		if st, ok := tx.collections[meta.Name]; ok {
 			if !st.stagedDropped {
-				return fmt.Errorf("collections: collection %q already exists", meta.Name)
+				return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
 			}
 			st.stagedDropped = false
 			st.stagedCreated = true
@@ -2949,7 +2949,7 @@ func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
 		}
 	}
 	if _, err := tx.manager.OpenCollection(meta.Name); err == nil {
-		return fmt.Errorf("collections: collection %q already exists", meta.Name)
+		return fmt.Errorf("%w: collections: collection %q already exists", ErrCollectionAlreadyExists, meta.Name)
 	} else if !errors.Is(err, ErrCollectionNotFound) {
 		return err
 	}

@@ -190,6 +190,43 @@ func TestPlainLeafFastPath_RoundTripAndCorruption(t *testing.T) {
 						}
 					})
 				}
+				t.Run("tombstone_pointer_combined", func(t *testing.T) {
+					cbuf := make([]byte, page.PageSize)
+					cb := NewBuilderWithOptions(cbuf, page.PageTypeLeaf, v.opts)
+					cb.SetPageID(2)
+					ckey := []byte("combined-k")
+					cptr := page.ValuePtr{Offset: 99, Length: 40, FileID: 5}
+					const wantRev = page.EntryRevision(777)
+					if err := cb.AddLeafEntryWithRevision(ckey, nil, FlagTombstone|FlagPointer, cptr, wantRev); err != nil {
+						t.Fatalf("AddLeafEntryWithRevision: %v", err)
+					}
+					cn := cb.Finish()
+					if _, flags, err := cn.GetLeafKeyFlagsView(0); err != nil || flags != FlagTombstone|FlagPointer {
+						t.Fatalf("GetLeafKeyFlagsView flags=%d err=%v", flags, err)
+					}
+					if val, ptr, flags, err := cn.GetLeafValueView(0); err != nil || val != nil || ptr != (page.ValuePtr{}) || flags != FlagTombstone|FlagPointer {
+						t.Fatalf("GetLeafValueView val=%x ptr=%+v flags=%d err=%v", val, ptr, flags, err)
+					}
+					ek, ev, ep, ef, erev, err := cn.GetLeafEntryViewWithRevision(0)
+					if err != nil || !bytes.Equal(ek, ckey) || ev != nil || ep != (page.ValuePtr{}) || ef != FlagTombstone|FlagPointer || erev != wantRev {
+						t.Fatalf("GetLeafEntryViewWithRevision key=%x val=%x ptr=%+v flags=%d rev=%d err=%v", ek, ev, ep, ef, erev, err)
+					}
+					off, err := cn.getOffset(0)
+					if err != nil {
+						t.Fatalf("getOffset(0): %v", err)
+					}
+					cut := int(off) + 7 + len(ckey) + valPtrSize + page.EntryRevisionSize - 1
+					tn := NewNode(append([]byte(nil), cn.data[:cut]...))
+					if _, _, err := tn.GetLeafKeyFlagsView(0); err != ErrCorruptedNode {
+						t.Fatalf("truncated GetLeafKeyFlagsView err=%v want ErrCorruptedNode", err)
+					}
+					if _, _, _, err := tn.GetLeafValueView(0); err != ErrCorruptedNode {
+						t.Fatalf("truncated GetLeafValueView err=%v want ErrCorruptedNode", err)
+					}
+					if _, _, _, _, _, err := tn.GetLeafEntryViewWithRevision(0); err != ErrCorruptedNode {
+						t.Fatalf("truncated GetLeafEntryViewWithRevision err=%v want ErrCorruptedNode", err)
+					}
+				})
 			}
 		})
 	}

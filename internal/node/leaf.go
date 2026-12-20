@@ -597,10 +597,18 @@ func (n *Node) GetLeafEntryViewWithRevision(index uint16) (key []byte, val []byt
 		revision = page.LegacyEntryRevision
 		if flags&FlagTombstone != 0 {
 			if n.leafEntryRevisions() {
-				if len(n.data)-valueStart < page.EntryRevisionSize {
+				revOff := valueStart
+				if flags&FlagPointer != 0 {
+					if n.leafPackedValuePtr() {
+						revOff += page.PackedValuePtrSize
+					} else {
+						revOff += page.ValuePtrSize
+					}
+				}
+				if revOff > len(n.data) || len(n.data)-revOff < page.EntryRevisionSize {
 					return nil, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, ErrCorruptedNode
 				}
-				revision = page.EntryRevision(binary.LittleEndian.Uint64(n.data[valueStart : valueStart+page.EntryRevisionSize]))
+				revision = page.EntryRevision(binary.LittleEndian.Uint64(n.data[revOff : revOff+page.EntryRevisionSize]))
 			}
 			return key, nil, page.ValuePtr{}, flags, revision, nil
 		}
@@ -777,8 +785,18 @@ func (n *Node) GetLeafValueView(index uint16) (val []byte, valPtr page.ValuePtr,
 		}
 
 		if flags&FlagTombstone != 0 {
-			if n.leafEntryRevisions() && len(n.data)-valueStart < page.EntryRevisionSize {
-				return nil, page.ValuePtr{}, 0, ErrCorruptedNode
+			if n.leafEntryRevisions() {
+				revOff := valueStart
+				if flags&FlagPointer != 0 {
+					if n.leafPackedValuePtr() {
+						revOff += page.PackedValuePtrSize
+					} else {
+						revOff += page.ValuePtrSize
+					}
+				}
+				if revOff > len(n.data) || len(n.data)-revOff < page.EntryRevisionSize {
+					return nil, page.ValuePtr{}, 0, ErrCorruptedNode
+				}
 			}
 			return nil, page.ValuePtr{}, flags, nil
 		}

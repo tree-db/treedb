@@ -257,18 +257,23 @@ func TestVlogGenerationRewriteLedgerChunk_SkewedCoalesceRespectsResumeBudget(t *
 
 type chunkEmptyThenSegmentCoalesceBackend struct {
 	*backenddb.DB
-	chunkCalls     int
-	chunkAgeBlocks bool
-	segmentCalls   int
-	lastSegOpts    backenddb.ValueLogRewriteOnlineOptions
-	segPlan        backenddb.ValueLogRewritePlan
-	rewriteCalls   int
-	lastRewrite    backenddb.ValueLogRewriteOnlineOptions
+	chunkCalls      int
+	chunkAgeBlocks  bool
+	chunkNoFallback bool
+	segmentCalls    int
+	lastSegCtxHasDL bool
+	lastSegOpts     backenddb.ValueLogRewriteOnlineOptions
+	segPlan         backenddb.ValueLogRewritePlan
+	rewriteCalls    int
+	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
 }
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, _ backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
 	b.chunkCalls++
-	plan := backenddb.ValueLogRewriteChunkPlan{ChunkBytes: chunkBytes}
+	plan := backenddb.ValueLogRewriteChunkPlan{
+		ChunkBytes:              chunkBytes,
+		SegmentFallbackPossible: !b.chunkNoFallback,
+	}
 	if b.chunkAgeBlocks {
 		plan.AgeBlockedChunks = 1
 		plan.AgeBlockedMinRemainingAge = time.Minute
@@ -276,9 +281,10 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ contex
 	return plan, nil
 }
 
-func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
 	b.segmentCalls++
 	b.lastSegOpts = opts
+	_, b.lastSegCtxHasDL = ctx.Deadline()
 	return b.segPlan, nil
 }
 
@@ -594,5 +600,102 @@ func TestVlogGenerationRewrite_AgeBlockedChunkPlanStillChecksMatureCoalescePeers
 	}
 	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != id1 || got[1] != id2 {
 		t.Fatalf("expected both peers [%d %d] rewritten, got=%v", id1, id2, got)
+	}
+}
+
+func TestVlogGenerationRewrite_EmptyChunkPlanWithoutFallbackSkipsSegmentPlan(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:              backend,
+		chunkNoFallback: true,
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 1 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.chunkCalls != 1 {
+		t.Fatalf("expected chunk planner called once, got=%d", stub.chunkCalls)
+	}
+	if stub.segmentCalls != 0 {
+		t.Fatalf("expected redundant segment fallback skipped when SegmentFallbackPossible=false, got=%d calls", stub.segmentCalls)
+	}
+}
+
+func TestVlogGenerationRewrite_OrdinaryStaleSegmentFallbackConfirmsAndExecutes(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	staleID := uint32(42)
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{staleID},
+			SegmentsSelected:   1,
+			SelectedBytesTotal: 100 << 10,
+			SelectedBytesLive:  50 << 10,
+			SelectedBytesStale: 50 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: staleID, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50},
+			},
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 1 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: empty chunk plan with SegmentFallbackPossible=true falls back to
+	// segment planner and stages ordinary stale segment (not CoalesceOnly).
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.chunkCalls != 1 || stub.segmentCalls != 1 {
+		t.Fatalf("pass 1 expected chunk=1 seg=1, got chunk=%d seg=%d", stub.chunkCalls, stub.segmentCalls)
+	}
+	if !stub.lastSegCtxHasDL {
+		t.Fatalf("expected fallback segment plan to reuse caller planning context deadline")
+	}
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected pass 1 to stage without rewriting, got=%d calls", stub.rewriteCalls)
+	}
+
+	// Pass 2 (confirm): staged segment ledger (no chunk ledger) must re-run
+	// segment planner fallback, confirm, and execute the ordinary stale segment.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.chunkCalls != 2 || stub.segmentCalls != 2 {
+		t.Fatalf("pass 2 expected chunk=2 seg=2, got chunk=%d seg=%d", stub.chunkCalls, stub.segmentCalls)
+	}
+	if stub.rewriteCalls != 1 || len(stub.lastRewrite.SourceFileIDs) != 1 || stub.lastRewrite.SourceFileIDs[0] != staleID {
+		t.Fatalf("expected ordinary stale segment %d executed on confirm pass, calls=%d ids=%v", staleID, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
 	}
 }

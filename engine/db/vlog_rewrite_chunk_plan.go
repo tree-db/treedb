@@ -52,6 +52,14 @@ type ValueLogRewriteChunkPlan struct {
 	AgeBlockedBytesLive       int64
 	AgeBlockedBytesStale      int64
 	AgeBlockedMinRemainingAge time.Duration
+
+	// SegmentFallbackPossible reports that although no individual chunk met
+	// chunk-level stale thresholds, segment-level planning may still select
+	// work (such as >=2 small sealed rewrite-lane peers eligible for coalescing
+	// or a mature non-active segment whose aggregate stale bytes meet segment
+	// thresholds). Callers can skip a fallback ValueLogRewritePlan scan when
+	// this is false.
+	SegmentFallbackPossible bool
 }
 
 type valueLogChunkKey struct {
@@ -305,6 +313,38 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		plan.SelectedBytesTotal += chunk.BytesTotal
 		plan.SelectedBytesLive += chunk.BytesLive
 		plan.SelectedBytesStale += chunk.BytesStale
+	}
+	if len(selectedChunks) == 0 && liveByChunk != nil {
+		liveByFile := make(map[uint32]int64, len(fileIDs))
+		for _, id := range fileIDs {
+			size := fileSize(files[id])
+			if size <= 0 {
+				continue
+			}
+			for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
+				chunkTotal := chunkBytes
+				if remaining := size - chunkOffset; remaining < chunkTotal {
+					chunkTotal = remaining
+				}
+				live := liveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
+				if live < 0 {
+					live = 0
+				}
+				if live > chunkTotal {
+					live = chunkTotal
+				}
+				liveByFile[id] += live
+			}
+		}
+		segOpts := opts
+		segOpts.CodecUpgradeToZSTD = false
+		segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
+		segIDs, _, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, files, active, liveByFile, false, nil)
+		if segErr != nil {
+			return plan, segErr
+		}
+		plan.SegmentFallbackPossible = len(segIDs) > 0
 	}
 	return plan, nil
 }

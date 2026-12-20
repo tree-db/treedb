@@ -785,3 +785,122 @@ func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t
 		}
 	})
 }
+
+func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
+	ctx := context.Background()
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.30,
+		MinSegmentStaleBytes: 1,
+	}
+
+	t.Run("NoLane253PeersAndNoStaleBytes_False", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		val := bytes.Repeat([]byte("a"), 1024)
+		ptrs := appendPointersInNewSegment(t, dir, 0, 1, 1_100_000, 1, func(int) []byte { return val })
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte("k1"), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer: %v", err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		chunkPlan, err := d.ValueLogRewriteChunkPlan(ctx, opts, 64<<10)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteChunkPlan: %v", err)
+		}
+		if chunkPlan.ChunksSelected != 0 {
+			t.Fatalf("expected 0 chunks selected, got=%d", chunkPlan.ChunksSelected)
+		}
+		if chunkPlan.SegmentFallbackPossible {
+			t.Fatalf("expected SegmentFallbackPossible=false on fully-live insert-only store with no lane-253 peers")
+		}
+	})
+
+	t.Run("TwoSmallSealedLane253Peers_True", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		for seq := uint32(1); seq <= 3; seq++ {
+			val := bytes.Repeat([]byte{byte(0x10 + seq)}, 1024)
+			ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(1_200_000+seq*10), 1, func(int) []byte { return val })
+			b := d.NewBatch().(*Batch)
+			if err := b.SetPointer([]byte(fmt.Sprintf("p-%d", seq)), ptrs[0]); err != nil {
+				t.Fatalf("SetPointer(%d): %v", seq, err)
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write(%d): %v", seq, err)
+			}
+			closeNoErr(t, b)
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		chunkPlan, err := d.ValueLogRewriteChunkPlan(ctx, opts, 64<<10)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteChunkPlan: %v", err)
+		}
+		if chunkPlan.ChunksSelected != 0 {
+			t.Fatalf("expected 0 chunks selected, got=%d", chunkPlan.ChunksSelected)
+		}
+		if !chunkPlan.SegmentFallbackPossible {
+			t.Fatalf("expected SegmentFallbackPossible=true with two small sealed lane-253 peers")
+		}
+	})
+
+	t.Run("OneFullyDeadChunkAndOneFullyLiveChunk_True", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		const recSize = 70 << 10
+		rng := rand.New(rand.NewSource(741))
+		// Segment 1 has two chunks (chunkBytes=64 KiB): record 0 (dead) in chunk 0,
+		// record 1 (live) in chunk 1; segment 2 keeps lane 0 active so segment 1 is sealed.
+		ptrs := appendPointersInNewSegment(t, dir, 0, 1, 1_300_000, 2, func(i int) []byte {
+			buf := make([]byte, recSize)
+			rng.Read(buf)
+			return buf
+		})
+		ptrsActive := appendPointersInNewSegment(t, dir, 0, 2, 1_300_100, 1, func(int) []byte {
+			return bytes.Repeat([]byte("z"), 1024)
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte("live-chunk"), ptrs[1]); err != nil {
+			t.Fatalf("SetPointer(live): %v", err)
+		}
+		if err := b.SetPointer([]byte("active"), ptrsActive[0]); err != nil {
+			t.Fatalf("SetPointer(active): %v", err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		chunkPlan, err := d.ValueLogRewriteChunkPlan(ctx, opts, 64<<10)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteChunkPlan: %v", err)
+		}
+		if !chunkPlan.SegmentFallbackPossible {
+			t.Fatalf("expected SegmentFallbackPossible=true when chunk plan skips dead+live chunks of a stale segment")
+		}
+	})
+}

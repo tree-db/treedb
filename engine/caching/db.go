@@ -25520,7 +25520,6 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		var ageBlockedChunkPlan backenddb.ValueLogRewriteChunkPlan
 		if hasChunkPlanner {
 			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
-			cancel()
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(
 				"rewrite_chunk_plan stale_ratio_trigger min_ratio=%.6f max_source_bytes=%d chunk_bytes=%d selected=%d/%d selected_bytes_total=%d selected_bytes_live=%d selected_bytes_stale=%d total_bytes=%d live_bytes=%d stale_bytes=%d dur_ms=%.3f err=%v",
@@ -25609,16 +25608,47 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
 				}
-			} else if hasPlanner && (!stagePending || hasVlogGenerationCoalesceOnlySegment(rewriteLedger)) {
-				// Chunk planning skips fully-live chunks (and marks young chunks
-				// age-blocked before checking stale eligibility), so check the
-				// segment planner for mature rewrite-lane coalescing peers before
-				// deferring for age, including when confirming a staged CoalesceOnly ledger.
-				if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
-					chunkPlanAgeBlocked = true
-					ageBlockedChunkPlan = chunkPlan
+			} else if hasPlanner && chunkPlan.SegmentFallbackPossible {
+				stagedIsChunkLedger := false
+				if stagePending {
+					if stagedChunks, _, chunkErr := db.currentVlogGenerationRewriteChunkLedger(); chunkErr == nil && len(stagedChunks) > 0 {
+						stagedIsChunkLedger = true
+					}
 				}
-				runSegmentPlan = true
+				if !stagePending || !stagedIsChunkLedger {
+					// Chunk planning skips fully-live chunks (and marks young chunks
+					// age-blocked before checking stale eligibility), as well as
+					// segments with one fully-dead and one fully-live chunk. Reuse
+					// the remaining planning context deadline for the segment plan
+					// fallback before deferring for age.
+					if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
+						chunkPlanAgeBlocked = true
+						ageBlockedChunkPlan = chunkPlan
+					}
+					runSegmentPlan = true
+				} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
+					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after age-blocked confirmation: %w", err))
+						return
+					}
+					db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(chunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
+					db.debugVlogMaintf(
+						"rewrite_chunk_plan stale_ratio_trigger age_blocked chunks=%d stale_bytes=%d retry_after_ms=%d min_age_ms=%d",
+						chunkPlan.AgeBlockedChunks,
+						chunkPlan.AgeBlockedBytesStale,
+						chunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
+						planOpts.MinSegmentAge.Milliseconds(),
+					)
+				} else {
+					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after empty confirmation: %w", err))
+						return
+					}
+					db.clearVlogGenerationRewriteAgeBlockedUntil()
+					updatePlanTimestamp = true
+				}
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
@@ -25649,11 +25679,11 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			if updatePlanTimestamp {
 				db.vlogGenerationLastRewritePlanUnixNano.Store(now.UnixNano())
 			}
+			if !runSegmentPlan {
+				cancel()
+			}
 		}
 		if runSegmentPlan && hasPlanner {
-			if hasChunkPlanner {
-				ctx, cancel = db.vlogGenerationRewritePlanContext(30*time.Second, opts)
-			}
 			plan, err := planner.ValueLogRewritePlan(ctx, planOpts)
 			cancel()
 			planDur := time.Since(planStart)

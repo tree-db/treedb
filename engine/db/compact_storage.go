@@ -2279,7 +2279,7 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		MaxGenerations:             opts.LeafPackMaxGenerationsPerPass,
 		MaxBytesToCopy:             opts.LeafPackMaxBytesToCopyPerPass,
 		ReserveRIDs:                opts.ReserveRIDs,
-		LeafFrameK:                 normalizeLeafGenerationPackLeafFrameK(opts.LeafPackLeafFrameK),
+		LeafFrameK:                 clampPositiveLeafGenerationPackLeafFrameK(opts.LeafPackLeafFrameK),
 		ProtectedRootIDs:           protectedRootIDs,
 		ProtectedSystemRootIDs:     protectedSystemRootIDs,
 	}

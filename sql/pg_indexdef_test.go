@@ -1,0 +1,208 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"testing"
+
+	_ "treedb.dev/sql"
+)
+
+func TestPGIndexDef_CatalogAndArgs(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	stmts := []string{
+		`CREATE TABLE items (id BIGINT PRIMARY KEY, sku TEXT, tenant_id BIGINT, code TEXT)`,
+		`CREATE INDEX idx_items_sku ON items (sku)`,
+		`CREATE UNIQUE INDEX idx_items_tenant_code ON items (tenant_id, code)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	lookupIndexOID := func(name string) int64 {
+		t.Helper()
+		var oid int64
+		err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = $1 AND relkind = 'i'`, name).Scan(&oid)
+		if err != nil {
+			t.Fatalf("lookup index oid for %q: %v", name, err)
+		}
+		return oid
+	}
+
+	pkOID := lookupIndexOID("items_pkey")
+	skuOID := lookupIndexOID("idx_items_sku")
+	compOID := lookupIndexOID("idx_items_tenant_code")
+
+	t.Run("primary_key_index", func(t *testing.T) {
+		var got string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1)`, pkOID).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef(pk): %v", err)
+		}
+		want := "CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_catalog.pg_get_indexdef($1, 0, false)`, pkOID).Scan(&got); err != nil {
+			t.Fatalf("pg_catalog.pg_get_indexdef(pk, 0, false): %v", err)
+		}
+		if got != want {
+			t.Fatalf("qualified got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, pkOID).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef(pk, 1, false): %v", err)
+		}
+		if got != "id" {
+			t.Fatalf("pk col 1 got %q, want %q", got, "id")
+		}
+	})
+
+	t.Run("single_column_secondary_index", func(t *testing.T) {
+		var got string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1)`, skuOID).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef(sku): %v", err)
+		}
+		want := "CREATE INDEX idx_items_sku ON public.items USING btree (sku)"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, true)`, skuOID).Scan(&got); err != nil {
+			t.Fatalf("pg_get_indexdef(sku, 1, true): %v", err)
+		}
+		if got != "sku" {
+			t.Fatalf("sku col 1 got %q, want %q", got, "sku")
+		}
+	})
+
+	t.Run("composite_unique_index_and_column_no", func(t *testing.T) {
+		var got string
+		if err := db.QueryRow(`SELECT pg_catalog.pg_get_indexdef($1, 0, false)`, compOID).Scan(&got); err != nil {
+			t.Fatalf("pg_catalog.pg_get_indexdef(comp, 0, false): %v", err)
+		}
+		want := "CREATE UNIQUE INDEX idx_items_tenant_code ON public.items USING btree (tenant_id, code)"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, compOID).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "tenant_id" {
+			t.Fatalf("col 1 got %q, want %q", got, "tenant_id")
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 2, false)`, compOID).Scan(&got); err != nil {
+			t.Fatalf("col 2: %v", err)
+		}
+		if got != "code" {
+			t.Fatalf("col 2 got %q, want %q", got, "code")
+		}
+		var ns stdsql.NullString
+		for _, colNo := range []int64{-1, 3, 99} {
+			if err := db.QueryRow(`SELECT pg_get_indexdef($1, $2, false)`, compOID, colNo).Scan(&ns); err != nil {
+				t.Fatalf("col %d: %v", colNo, err)
+			}
+			if ns.Valid {
+				t.Fatalf("col %d got %q, want NULL", colNo, ns.String)
+			}
+		}
+	})
+
+	t.Run("join_from_pg_class", func(t *testing.T) {
+		rows, err := db.Query(`
+			SELECT c.relname, pg_catalog.pg_get_indexdef(c.oid, 0, false)
+			FROM pg_catalog.pg_class c
+			WHERE c.relkind = 'i'
+			ORDER BY c.relname
+		`)
+		if err != nil {
+			t.Fatalf("query pg_class: %v", err)
+		}
+		defer rows.Close()
+		defs := map[string]string{}
+		for rows.Next() {
+			var name, def string
+			if err := rows.Scan(&name, &def); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			defs[name] = def
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := map[string]string{
+			"idx_items_sku":         "CREATE INDEX idx_items_sku ON public.items USING btree (sku)",
+			"idx_items_tenant_code": "CREATE UNIQUE INDEX idx_items_tenant_code ON public.items USING btree (tenant_id, code)",
+			"items_pkey":            "CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)",
+		}
+		if len(defs) != len(want) {
+			t.Fatalf("got %v, want %v", defs, want)
+		}
+		for k, w := range want {
+			if defs[k] != w {
+				t.Fatalf("%s: got %q, want %q", k, defs[k], w)
+			}
+		}
+	})
+
+	t.Run("unknown_oid_and_null_args", func(t *testing.T) {
+		var ns stdsql.NullString
+		queries := []string{
+			`SELECT pg_get_indexdef(999999999)`,
+			`SELECT pg_catalog.pg_get_indexdef(999999999, 0, false)`,
+			`SELECT pg_get_indexdef(NULL)`,
+			`SELECT pg_get_indexdef(NULL, 0, false)`,
+			`SELECT pg_get_indexdef(16384, NULL, false)`,
+			`SELECT pg_get_indexdef(16384, 0, NULL)`,
+		}
+		for _, q := range queries {
+			if err := db.QueryRow(q).Scan(&ns); err != nil {
+				t.Fatalf("%s: unexpected err: %v", q, err)
+			}
+			if ns.Valid {
+				t.Fatalf("%s: got %q, want NULL", q, ns.String)
+			}
+		}
+	})
+
+	t.Run("arity_and_type_errors", func(t *testing.T) {
+		badQueries := []string{
+			`SELECT pg_get_indexdef()`,
+			`SELECT pg_get_indexdef(1, 0)`,
+			`SELECT pg_get_indexdef(1, 0, false, 1)`,
+			`SELECT pg_catalog.pg_get_indexdef(1, 0)`,
+			`SELECT pg_get_indexdef('not_an_oid')`,
+			`SELECT pg_get_indexdef(1, 'not_an_int', false)`,
+			`SELECT pg_get_indexdef(1, 0, 'not_a_bool')`,
+		}
+		for _, q := range badQueries {
+			var ns stdsql.NullString
+			if err := db.QueryRow(q).Scan(&ns); err == nil {
+				t.Fatalf("%s: expected error, got (%+v, nil)", q, ns)
+			}
+		}
+	})
+}
+
+func TestPGIndexDef_QuotesIdentifiers(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE "order" (id BIGINT PRIMARY KEY, "MixedCol" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX "idx_Order_Mixed" ON "order" ("MixedCol")`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+
+	var oid int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_Order_Mixed' AND relkind = 'i'`).Scan(&oid); err != nil {
+		t.Fatalf("lookup oid: %v", err)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT pg_get_indexdef($1)`, oid).Scan(&got); err != nil {
+		t.Fatalf("pg_get_indexdef: %v", err)
+	}
+	want := `CREATE INDEX "idx_Order_Mixed" ON public."order" USING btree ("MixedCol")`
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

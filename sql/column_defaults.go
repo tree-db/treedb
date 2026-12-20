@@ -58,6 +58,11 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 	}
 	switch n := e.(type) {
 	case *LiteralExpr:
+		if atRoot && !n.Val.IsNullOrMissing() {
+			if _, err := evalExprToRowValueContext(context.Background(), n, nil, col, nil); err != nil {
+				return fmt.Errorf("treedb/sql: incompatible DEFAULT literal for column %q: %w", col.Name, err)
+			}
+		}
 		return nil
 	case *ParamExpr:
 		return &SQLStateError{

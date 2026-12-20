@@ -4753,6 +4753,68 @@ func isSerialSQLType(typeName string) bool {
 	}
 }
 
+func trimDefaultExprSource(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					b.WriteByte(s[i+1])
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			if ch == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					b.WriteByte(s[i+1])
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(s) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (p *parser) parseColumnDef() (ColumnDef, error) {
 	quoted := p.cur.Kind == TokQuotedIdent
 	name, err := p.expectIdent()
@@ -4879,7 +4941,7 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			if p.cur.Kind != TokEOF {
 				endPos = p.cur.Pos
 			}
-			exprSQL := strings.TrimSpace(p.lex.src[startPos:endPos])
+			exprSQL := trimDefaultExprSource(p.lex.src[startPos:endPos])
 			if exprSQL == "" {
 				return ColumnDef{}, &SQLStateError{
 					Code:    sqlStateSyntaxError,

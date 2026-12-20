@@ -1496,11 +1496,16 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	stmt *UpdateStmt,
 	params []ParamValue,
 ) (driver.Rows, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(c.connector.mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
 	if err != nil {
 		return nil, err
 	}
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return nil, err
+	}
+	stmt, err = rewritePartitionedUpdateDefaults(ctx, c.connector.mgr, parentMeta.Options.RowSchema, stmt)
+	if err != nil {
 		return nil, err
 	}
 	if err := preflightPartitionedUpdateNoMove(ctx, c.connector.mgr, partMeta, colTypes, stmt, params, c.connector.cfg.queryOpts, children, c.activeTx, c.stagedTemplateJSON, c.txTableLoader()); err != nil {

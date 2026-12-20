@@ -1722,3 +1722,74 @@ func TestColumnDefaultsNestedIntrinsicTemporalAndVolatileArity(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnDefaultsLiteralMismatchCommentAndTxReturning(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Incompatible literals rejected at CREATE TABLE time.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"int_bool", `CREATE TABLE bad_lit_bool (id INT PRIMARY KEY, n INT DEFAULT TRUE)`},
+		{"int_str", `CREATE TABLE bad_lit_str (id INT PRIMARY KEY, n INT DEFAULT 'bad')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail at CREATE TABLE time", tc.ddl)
+			} else if !strings.Contains(err.Error(), "DEFAULT") {
+				t.Fatalf("expected DEFAULT-labeled error, got: %v", err)
+			}
+		})
+	}
+
+	// 2. Trailing line comment stripped from persisted DefaultExpr; SHOW CREATE TABLE stays valid.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE comment_def (n INT DEFAULT 1 -- note\n NOT NULL, t TEXT DEFAULT '--keep')"); err != nil {
+		t.Fatalf("CREATE TABLE comment_def: %v", err)
+	}
+	var tbl, showDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE comment_def`).Scan(&tbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE comment_def: %v", err)
+	}
+	if strings.Contains(showDDL, "-- note") {
+		t.Fatalf("SHOW CREATE TABLE leaked line comment: %s", showDDL)
+	}
+	if !strings.Contains(showDDL, "DEFAULT 1") || !strings.Contains(showDDL, "DEFAULT '--keep'") {
+		t.Fatalf("SHOW CREATE TABLE missing expected defaults: %s", showDDL)
+	}
+	replayDDL := strings.Replace(showDDL, "CREATE TABLE comment_def ", "CREATE TABLE comment_def_replay ", 1)
+	if _, err := db.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay SHOW CREATE TABLE %q failed: %v", replayDDL, err)
+	}
+
+	// 3. Transactional partitioned UPDATE ... SET DEFAULT RETURNING uses parent default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE p_tx_ret (id INT NOT NULL, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE p_tx_ret_c (id INT NOT NULL, v INT DEFAULT 8)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE p_tx_ret ATTACH PARTITION p_tx_ret_c FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO p_tx_ret (id, v) VALUES (1, 100)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retV int64
+	if err := tx.QueryRowContext(ctx, `UPDATE p_tx_ret SET v = DEFAULT WHERE id = 1 RETURNING v`).Scan(&retV); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx partitioned UPDATE RETURNING: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if retV != 7 {
+		t.Fatalf("tx partitioned UPDATE RETURNING got %d, want parent default 7", retV)
+	}
+}

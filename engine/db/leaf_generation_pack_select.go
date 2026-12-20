@@ -238,90 +238,550 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 	if maxGenerations <= 0 || maxGenerations > len(plan.Candidates) {
 		maxGenerations = len(plan.Candidates)
 	}
-	frontiers := make([][]leafGenerationPackSelectionState, maxGenerations+1)
-	frontiers[0] = []leafGenerationPackSelectionState{{}}
-	rejectedOversizeActionable := false
-	var rejected leafGenerationPackSelectionThresholdRejections
-	for idx, gen := range plan.Candidates {
+	if maxGenerations == 1 {
+		return selectLeafGenerationPackCandidatesMaxOne(ctx, plan, opts)
+	}
+	if opts.MaxBytesToCopy <= 0 && (opts.Force || (opts.MinExpectedReclaimRatioPPM <= 0 && opts.MinReclaimPerByteCopiedPPM <= 0)) {
+		return selectLeafGenerationPackCandidatesTopK(ctx, plan, opts, maxGenerations)
+	}
+	return selectLeafGenerationPackCandidatesBoundedDP(ctx, plan, opts, maxGenerations)
+}
+
+func selectLeafGenerationPackCandidatesMaxOne(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+	var (
+		bestIdx                    = -1
+		bestDead                   int64
+		bestCopy                   int64
+		rejectedOversizeActionable bool
+		rejected                   leafGenerationPackSelectionThresholdRejections
+	)
+	for idx := range plan.Candidates {
 		if err := ctx.Err(); err != nil {
 			return LeafGenerationPackSelection{}, err
 		}
-		for selected := maxGenerations - 1; selected >= 0; selected-- {
+		gen := &plan.Candidates[idx]
+		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > opts.MaxBytesToCopy {
+			if ok, flags := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts); ok {
+				rejectedOversizeActionable = true
+			} else {
+				rejected.merge(flags)
+			}
+			continue
+		}
+		if ok, flags := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts); !ok {
+			rejected.merge(flags)
+			continue
+		}
+		if bestIdx < 0 || betterLeafGenerationPackSelectionMetrics(gen.BytesDead, gen.BytesToCopy, bestDead, bestCopy) {
+			bestIdx = idx
+			bestDead = gen.BytesDead
+			bestCopy = gen.BytesToCopy
+		}
+	}
+	if bestIdx < 0 {
+		return finalizeLeafGenerationPackBoundedNoBest(plan, opts, 1, rejectedOversizeActionable, rejected)
+	}
+	return finalizeLeafGenerationPackBoundedSelection(plan, opts, 1, []int{bestIdx}, bestDead, bestCopy, rejectedOversizeActionable, rejected)
+}
+
+func selectLeafGenerationPackCandidatesTopK(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int) (LeafGenerationPackSelection, error) {
+	hasPositiveDead := false
+	for idx := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
+		if plan.Candidates[idx].BytesDead > 0 {
+			hasPositiveDead = true
+			break
+		}
+	}
+	var (
+		chosen   []int
+		bestDead int64
+		bestCopy int64
+		rejected leafGenerationPackSelectionThresholdRejections
+	)
+	if hasPositiveDead {
+		cands := plan.Candidates
+		worse := func(aIdx, bIdx int) bool {
+			a := &cands[aIdx]
+			b := &cands[bIdx]
+			if a.BytesDead != b.BytesDead {
+				return a.BytesDead < b.BytesDead
+			}
+			if a.BytesToCopy != b.BytesToCopy {
+				return a.BytesToCopy > b.BytesToCopy
+			}
+			return aIdx > bIdx
+		}
+		top := make([]int, 0, maxGenerations)
+		siftUp := func(i int) {
+			for i > 0 {
+				parent := (i - 1) / 2
+				if !worse(top[i], top[parent]) {
+					break
+				}
+				top[i], top[parent] = top[parent], top[i]
+				i = parent
+			}
+		}
+		siftDown := func(i int) {
+			n := len(top)
+			for {
+				left := 2*i + 1
+				if left >= n {
+					break
+				}
+				worst := left
+				if right := left + 1; right < n && worse(top[right], top[left]) {
+					worst = right
+				}
+				if !worse(top[worst], top[i]) {
+					break
+				}
+				top[i], top[worst] = top[worst], top[i]
+				i = worst
+			}
+		}
+		for idx := range cands {
 			if err := ctx.Err(); err != nil {
 				return LeafGenerationPackSelection{}, err
 			}
-			if len(frontiers[selected]) == 0 {
+			if cands[idx].BytesDead <= 0 {
 				continue
 			}
-			next := append([]leafGenerationPackSelectionState(nil), frontiers[selected+1]...)
-			for _, state := range frontiers[selected] {
-				tentativeCopy := state.bytesToCopy + gen.BytesToCopy
-				if opts.MaxBytesToCopy > 0 && tentativeCopy > opts.MaxBytesToCopy {
-					if ok, flags := leafGenerationPackSelectionThresholdsOK(state.bytesDead+gen.BytesDead, tentativeCopy, opts); ok {
-						rejectedOversizeActionable = true
-					} else {
-						rejected.merge(flags)
+			if len(top) < maxGenerations {
+				top = append(top, idx)
+				siftUp(len(top) - 1)
+			} else if worse(top[0], idx) {
+				top[0] = idx
+				siftDown(0)
+			}
+		}
+		sort.Ints(top)
+		for _, idx := range top {
+			bestDead += cands[idx].BytesDead
+			bestCopy += cands[idx].BytesToCopy
+		}
+		if ok, flags := leafGenerationPackSelectionThresholdsOK(bestDead, bestCopy, opts); ok {
+			chosen = top
+		} else {
+			rejected.merge(flags)
+		}
+	} else {
+		bestIdx := -1
+		for idx := range plan.Candidates {
+			if err := ctx.Err(); err != nil {
+				return LeafGenerationPackSelection{}, err
+			}
+			gen := &plan.Candidates[idx]
+			if bestIdx < 0 || gen.BytesToCopy < bestCopy {
+				bestIdx = idx
+				bestCopy = gen.BytesToCopy
+			}
+		}
+		if bestIdx >= 0 {
+			if ok, flags := leafGenerationPackSelectionThresholdsOK(0, bestCopy, opts); ok {
+				chosen = []int{bestIdx}
+			} else {
+				rejected.merge(flags)
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		return finalizeLeafGenerationPackBoundedNoBest(plan, opts, maxGenerations, false, rejected)
+	}
+	return finalizeLeafGenerationPackBoundedSelection(plan, opts, maxGenerations, chosen, bestDead, bestCopy, false, rejected)
+}
+
+type leafGenerationPackStateNode struct {
+	prev    int32
+	candIdx int32
+}
+
+type leafGenerationPackFrontierEntry struct {
+	node        int32
+	candIdx     int32 // -1 when already materialized in arena; >= 0 for pending extension
+	bytesDead   int64
+	bytesToCopy int64
+}
+
+type leafGenerationPackStateArena struct {
+	nodes       []leafGenerationPackStateNode
+	compactBuf  []leafGenerationPackStateNode
+	keep        []bool
+	remap       []int32
+	cmpBufA     []int32
+	cmpBufB     []int32
+	gcThreshold int
+}
+
+func newLeafGenerationPackStateArena(maxGenerations int) leafGenerationPackStateArena {
+	initCap := maxGenerations * maxLeafPackFrontierStates
+	if initCap > 16384 {
+		initCap = 16384
+	}
+	if initCap < 64 {
+		initCap = 64
+	}
+	gcThreshold := maxGenerations * maxLeafPackFrontierStates * 4
+	if gcThreshold < 16384 {
+		gcThreshold = 16384
+	}
+	return leafGenerationPackStateArena{
+		nodes:       make([]leafGenerationPackStateNode, 0, initCap),
+		gcThreshold: gcThreshold,
+	}
+}
+
+func (a *leafGenerationPackStateArena) appendNode(prev, candIdx int32) int32 {
+	id := int32(len(a.nodes))
+	a.nodes = append(a.nodes, leafGenerationPackStateNode{prev: prev, candIdx: candIdx})
+	return id
+}
+
+func (a *leafGenerationPackStateArena) compareEntries(x, y leafGenerationPackFrontierEntry, depth int) int {
+	if cap(a.cmpBufA) < depth {
+		a.cmpBufA = make([]int32, depth)
+	}
+	if cap(a.cmpBufB) < depth {
+		a.cmpBufB = make([]int32, depth)
+	}
+	bufA := a.cmpBufA[:depth]
+	bufB := a.cmpBufB[:depth]
+
+	id := x.node
+	start := depth - 1
+	if x.candIdx >= 0 {
+		bufA[start] = x.candIdx
+		start--
+	}
+	for p := start; p >= 0; p-- {
+		n := a.nodes[id]
+		bufA[p] = n.candIdx
+		id = n.prev
+	}
+
+	id = y.node
+	start = depth - 1
+	if y.candIdx >= 0 {
+		bufB[start] = y.candIdx
+		start--
+	}
+	for p := start; p >= 0; p-- {
+		n := a.nodes[id]
+		bufB[p] = n.candIdx
+		id = n.prev
+	}
+
+	for p := 0; p < depth; p++ {
+		if bufA[p] < bufB[p] {
+			return -1
+		}
+		if bufA[p] > bufB[p] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func (a *leafGenerationPackStateArena) reconstruct(nodeID int32, depth int) []int {
+	out := make([]int, depth)
+	id := nodeID
+	for p := depth - 1; p >= 0; p-- {
+		n := a.nodes[id]
+		out[p] = int(n.candIdx)
+		id = n.prev
+	}
+	return out
+}
+
+func (a *leafGenerationPackStateArena) maybeCompact(frontiers [][]leafGenerationPackFrontierEntry) {
+	if len(a.nodes) <= a.gcThreshold {
+		return
+	}
+	n := len(a.nodes)
+	if cap(a.keep) < n {
+		a.keep = make([]bool, n)
+	} else {
+		a.keep = a.keep[:n]
+		clear(a.keep)
+	}
+	for s := 1; s < len(frontiers); s++ {
+		for _, e := range frontiers[s] {
+			id := e.node
+			for id >= 0 && !a.keep[id] {
+				a.keep[id] = true
+				id = a.nodes[id].prev
+			}
+		}
+	}
+	if cap(a.remap) < n {
+		a.remap = make([]int32, n)
+	} else {
+		a.remap = a.remap[:n]
+	}
+	a.compactBuf = a.compactBuf[:0]
+	for id := 0; id < n; id++ {
+		if !a.keep[id] {
+			continue
+		}
+		node := a.nodes[id]
+		newPrev := int32(-1)
+		if node.prev >= 0 {
+			newPrev = a.remap[node.prev]
+		}
+		a.remap[id] = int32(len(a.compactBuf))
+		a.compactBuf = append(a.compactBuf, leafGenerationPackStateNode{
+			prev:    newPrev,
+			candIdx: node.candIdx,
+		})
+	}
+	for s := 1; s < len(frontiers); s++ {
+		f := frontiers[s]
+		for k := range f {
+			f[k].node = a.remap[f[k].node]
+		}
+	}
+	a.nodes, a.compactBuf = a.compactBuf, a.nodes[:0]
+	if len(a.nodes)*2 > a.gcThreshold {
+		a.gcThreshold = len(a.nodes) * 2
+	}
+}
+
+func selectLeafGenerationPackCandidatesBoundedDP(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int) (LeafGenerationPackSelection, error) {
+	frontiers := make([][]leafGenerationPackFrontierEntry, maxGenerations+1)
+	frontiers[0] = []leafGenerationPackFrontierEntry{{node: -1, candIdx: -1}}
+	arena := newLeafGenerationPackStateArena(maxGenerations)
+	merged := make([]leafGenerationPackFrontierEntry, 0, maxLeafPackFrontierStates*2)
+	next := make([]leafGenerationPackFrontierEntry, 0, maxLeafPackFrontierStates)
+
+	skipZeroDead := !opts.Force && (opts.MinExpectedReclaimBytes > 0 || opts.MinExpectedReclaimRatioPPM > 0 || opts.MinReclaimPerByteCopiedPPM > 0)
+	rejectedOversizeActionable := false
+	var rejected leafGenerationPackSelectionThresholdRejections
+
+	for idx := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
+		gen := &plan.Candidates[idx]
+		if skipZeroDead && gen.BytesDead <= 0 {
+			_, flags := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts)
+			rejected.merge(flags)
+			continue
+		}
+		maxSelected := idx
+		if maxSelected >= maxGenerations {
+			maxSelected = maxGenerations - 1
+		}
+		for selected := maxSelected; selected >= 0; selected-- {
+			if err := ctx.Err(); err != nil {
+				return LeafGenerationPackSelection{}, err
+			}
+			prev := frontiers[selected]
+			if len(prev) == 0 {
+				continue
+			}
+			fitLen := len(prev)
+			if opts.MaxBytesToCopy > 0 {
+				// prev is sorted ascending by bytesToCopy; find the fitting prefix
+				// and check oversize tails only while rejection flags can still change.
+				for k := range prev {
+					tentativeCopy := prev[k].bytesToCopy + gen.BytesToCopy
+					if tentativeCopy > opts.MaxBytesToCopy {
+						fitLen = k
+						if !rejectedOversizeActionable {
+							for t := k; t < len(prev); t++ {
+								if ok, flags := leafGenerationPackSelectionThresholdsOK(prev[t].bytesDead+gen.BytesDead, prev[t].bytesToCopy+gen.BytesToCopy, opts); ok {
+									rejectedOversizeActionable = true
+									break
+								} else {
+									rejected.merge(flags)
+								}
+							}
+						}
+						break
 					}
-					continue
 				}
-				indices := append(append([]int(nil), state.indices...), idx)
-				next = append(next, leafGenerationPackSelectionState{
-					indices:     indices,
-					bytesDead:   state.bytesDead + gen.BytesDead,
-					bytesToCopy: tentativeCopy,
+			}
+			if fitLen == 0 {
+				continue
+			}
+			cur := frontiers[selected+1]
+			merged = merged[:0]
+			bestDead := int64(-1)
+			depth := selected + 1
+			i, j := 0, 0
+			emit := func(e leafGenerationPackFrontierEntry) {
+				if e.bytesDead <= bestDead {
+					return
+				}
+				merged = append(merged, e)
+				bestDead = e.bytesDead
+			}
+			for i < len(cur) && j < fitLen {
+				a := cur[i]
+				b := leafGenerationPackFrontierEntry{
+					node:        prev[j].node,
+					candIdx:     int32(idx),
+					bytesDead:   prev[j].bytesDead + gen.BytesDead,
+					bytesToCopy: prev[j].bytesToCopy + gen.BytesToCopy,
+				}
+				switch {
+				case a.bytesToCopy < b.bytesToCopy:
+					emit(a)
+					i++
+				case a.bytesToCopy > b.bytesToCopy:
+					emit(b)
+					j++
+				case a.bytesDead > b.bytesDead:
+					emit(a)
+					i++
+				case a.bytesDead < b.bytesDead:
+					emit(b)
+					j++
+				default:
+					if arena.compareEntries(a, b, depth) < 0 {
+						emit(a)
+						i++
+					} else {
+						emit(b)
+						j++
+					}
+				}
+			}
+			for ; i < len(cur); i++ {
+				emit(cur[i])
+			}
+			for ; j < fitLen; j++ {
+				emit(leafGenerationPackFrontierEntry{
+					node:        prev[j].node,
+					candIdx:     int32(idx),
+					bytesDead:   prev[j].bytesDead + gen.BytesDead,
+					bytesToCopy: prev[j].bytesToCopy + gen.BytesToCopy,
 				})
 			}
-			frontiers[selected+1] = pruneLeafGenerationPackSelectionStates(next)
+
+			next = next[:0]
+			if len(merged) <= maxLeafPackFrontierStates {
+				next = append(next, merged...)
+			} else {
+				// Bound frontier memory on adversarial equal-ratio inputs while preserving
+				// both endpoints (minimum copy cost and maximum reclaim) plus evenly
+				// distributed intermediate trade-off points.
+				n := len(merged)
+				if cap(next) < maxLeafPackFrontierStates {
+					next = make([]leafGenerationPackFrontierEntry, maxLeafPackFrontierStates)
+				} else {
+					next = next[:maxLeafPackFrontierStates]
+				}
+				for k := 0; k < maxLeafPackFrontierStates; k++ {
+					srcIdx := k * (n - 1) / (maxLeafPackFrontierStates - 1)
+					next[k] = merged[srcIdx]
+				}
+			}
+			for k := range next {
+				if next[k].candIdx >= 0 {
+					next[k].node = arena.appendNode(next[k].node, next[k].candIdx)
+					next[k].candIdx = -1
+				}
+			}
+			frontiers[selected+1], next = next, cur[:0]
 		}
+		arena.maybeCompact(frontiers)
 	}
 
 	var (
-		bestState leafGenerationPackSelectionState
-		haveBest  bool
+		bestNode     int32 = -1
+		bestSelected int
+		bestDead     int64
+		bestCopy     int64
+		haveBest     bool
 	)
 	for selected := 1; selected <= maxGenerations; selected++ {
-		for _, state := range frontiers[selected] {
-			if ok, flags := leafGenerationPackSelectionThresholdsOK(state.bytesDead, state.bytesToCopy, opts); !ok {
+		for _, e := range frontiers[selected] {
+			if ok, flags := leafGenerationPackSelectionThresholdsOK(e.bytesDead, e.bytesToCopy, opts); !ok {
 				rejected.merge(flags)
 				continue
 			}
-			if !haveBest || betterLeafGenerationPackSelectionState(state, bestState) {
-				bestState = cloneLeafGenerationPackSelectionState(state)
+			if !haveBest || betterLeafGenerationPackSelectionEntry(arena, e, selected, bestNode, bestSelected, bestDead, bestCopy) {
+				bestNode = e.node
+				bestSelected = selected
+				bestDead = e.bytesDead
+				bestCopy = e.bytesToCopy
 				haveBest = true
 			}
 		}
 	}
 	if !haveBest {
-		if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 {
-			var out LeafGenerationPackSelection
-			for _, gen := range plan.Candidates {
-				if !gen.CodecUpgradeEligible {
-					continue
-				}
-				if len(out.GenerationIDs) >= maxGenerations {
-					break
-				}
-				if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
-					rejectedOversizeActionable = true
-					continue
-				}
-				appendLeafGenerationPackSelection(&out, gen)
-			}
-			finalizeOpts := opts
-			if len(out.GenerationIDs) > 0 {
-				finalizeOpts.Force = true
-			}
-			return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
-		}
-		return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
+		return finalizeLeafGenerationPackBoundedNoBest(plan, opts, maxGenerations, rejectedOversizeActionable, rejected)
 	}
-	chosen := append([]int(nil), bestState.indices...)
+	chosen := arena.reconstruct(bestNode, bestSelected)
+	return finalizeLeafGenerationPackBoundedSelection(plan, opts, maxGenerations, chosen, bestDead, bestCopy, rejectedOversizeActionable, rejected)
+}
+
+func betterLeafGenerationPackSelectionMetrics(aDead, aCopy, bDead, bCopy int64) bool {
+	if aDead != bDead {
+		return aDead > bDead
+	}
+	aRatio := ratioPPM(aDead, aCopy)
+	bRatio := ratioPPM(bDead, bCopy)
+	if aRatio != bRatio {
+		return aRatio > bRatio
+	}
+	return aCopy < bCopy
+}
+
+func betterLeafGenerationPackSelectionEntry(arena leafGenerationPackStateArena, a leafGenerationPackFrontierEntry, aLen int, bNode int32, bLen int, bDead, bCopy int64) bool {
+	if a.bytesDead != bDead {
+		return a.bytesDead > bDead
+	}
+	aRatio := ratioPPM(a.bytesDead, a.bytesToCopy)
+	bRatio := ratioPPM(bDead, bCopy)
+	if aRatio != bRatio {
+		return aRatio > bRatio
+	}
+	if a.bytesToCopy != bCopy {
+		return a.bytesToCopy < bCopy
+	}
+	if aLen != bLen {
+		return aLen < bLen
+	}
+	return arena.compareEntries(a, leafGenerationPackFrontierEntry{node: bNode, candIdx: -1}, aLen) < 0
+}
+
+func finalizeLeafGenerationPackBoundedNoBest(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int, rejectedOversizeActionable bool, rejected leafGenerationPackSelectionThresholdRejections) (LeafGenerationPackSelection, error) {
+	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 {
+		var out LeafGenerationPackSelection
+		for _, gen := range plan.Candidates {
+			if !gen.CodecUpgradeEligible {
+				continue
+			}
+			if len(out.GenerationIDs) >= maxGenerations {
+				break
+			}
+			if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > 0 && out.BytesToCopy+gen.BytesToCopy > opts.MaxBytesToCopy {
+				rejectedOversizeActionable = true
+				continue
+			}
+			appendLeafGenerationPackSelection(&out, gen)
+		}
+		finalizeOpts := opts
+		if len(out.GenerationIDs) > 0 {
+			finalizeOpts.Force = true
+		}
+		return finalizeLeafGenerationPackSelection(out, finalizeOpts, rejectedOversizeActionable, rejected)
+	}
+	return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
+}
+
+func finalizeLeafGenerationPackBoundedSelection(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int, chosen []int, bestDead, bestCopy int64, rejectedOversizeActionable bool, rejected leafGenerationPackSelectionThresholdRejections) (LeafGenerationPackSelection, error) {
 	if opts.allowCodecUpgradeRepack && plan.CodecUpgradeCandidates > 0 && len(chosen) < maxGenerations {
 		inChosen := make([]bool, len(plan.Candidates))
 		for _, idx := range chosen {
 			inChosen[idx] = true
 		}
-		curCopy := bestState.bytesToCopy
+		curCopy := bestCopy
 		for idx, gen := range plan.Candidates {
 			if len(chosen) >= maxGenerations {
 				break
@@ -344,8 +804,8 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 		for _, idx := range chosen {
 			inChosen[idx] = true
 		}
-		curDead := bestState.bytesDead
-		curCopy := bestState.bytesToCopy
+		curDead := bestDead
+		curCopy := bestCopy
 		for idx, gen := range plan.Candidates {
 			if len(chosen) >= maxGenerations {
 				break

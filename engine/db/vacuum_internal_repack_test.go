@@ -11,6 +11,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/bulk"
+	"treedb.dev/internal/freelist"
 	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/memtable"
 	"treedb.dev/internal/node"
@@ -4389,5 +4390,591 @@ func TestVacuumFencedEstimateNormalPatchBudgetExhaustionAllowsBoundedFallback(t 
 	}
 	if len(alloc.live) != 0 || alloc.doubleFrees != 0 {
 		t.Fatalf("allocator mismatch: live=%d doubleFrees=%d", len(alloc.live), alloc.doubleFrees)
+	}
+}
+
+type splitRetryTraceAlloc struct {
+	vacuumCollectionAllocator
+	ids   []uint64
+	freed []uint64
+	live  map[uint64]int
+}
+
+func newSplitRetryTraceAlloc(base vacuumCollectionAllocator) *splitRetryTraceAlloc {
+	return &splitRetryTraceAlloc{
+		vacuumCollectionAllocator: base,
+		live:                      make(map[uint64]int),
+	}
+}
+
+func (a *splitRetryTraceAlloc) Alloc(hint uint64) (uint64, error) {
+	id, err := a.vacuumCollectionAllocator.Alloc(hint)
+	if err != nil {
+		return 0, err
+	}
+	a.ids = append(a.ids, id)
+	a.live[id]++
+	if len(a.ids) > 20 {
+		panic(fmt.Sprintf("split root retry loop: allocs=%v freed=%v", a.ids, a.freed))
+	}
+	return id, nil
+}
+
+func (a *splitRetryTraceAlloc) Free(id uint64) error {
+	a.freed = append(a.freed, id)
+	if a.live[id] <= 0 {
+		return fmt.Errorf("double or unknown free of page %d", id)
+	}
+	a.live[id]--
+	if a.live[id] == 0 {
+		delete(a.live, id)
+	}
+	return a.vacuumCollectionAllocator.Free(id)
+}
+
+func TestVacuumAcquireSubtreeSplitRootCompactChildRetries(t *testing.T) {
+	cases := []struct {
+		name           string
+		size           int
+		enc            string
+		gap            int
+		spreadParent   bool
+		freeIDs        []uint64
+		wantErr        error
+		wantRootPrefix bool
+		wantRootComp   bool
+		wantTotal      uint64
+		wantPrefix     uint64
+		wantCompact    uint64
+	}{
+		{
+			name:           "legacy-4054-upgrade",
+			size:           4054,
+			enc:            "legacy",
+			wantRootPrefix: true,
+			wantRootComp:   false,
+			wantTotal:      3,
+			wantPrefix:     3,
+			wantCompact:    0,
+		},
+		{
+			name:           "legacy-4056-upgrade",
+			size:           4056,
+			enc:            "legacy",
+			wantRootPrefix: false,
+			wantRootComp:   false,
+			wantTotal:      3,
+			wantPrefix:     1,
+			wantCompact:    0,
+		},
+		{
+			name:           "prefix-4054-control",
+			size:           4054,
+			enc:            "prefix",
+			wantRootPrefix: true,
+			wantRootComp:   false,
+			wantTotal:      3,
+			wantPrefix:     3,
+			wantCompact:    0,
+		},
+		{
+			name:           "compact-4059-adjacent",
+			size:           4059,
+			enc:            "compact",
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      3,
+			wantPrefix:     3,
+			wantCompact:    3,
+		},
+		{
+			name:           "compact-4059-gap127",
+			size:           4059,
+			enc:            "compact",
+			gap:            127,
+			spreadParent:   true,
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      3,
+			wantPrefix:     3,
+			wantCompact:    3,
+		},
+		{
+			name:           "compact-4059-gap128-adj-split",
+			size:           4059,
+			enc:            "compact",
+			gap:            128,
+			spreadParent:   false,
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      5,
+			wantPrefix:     5,
+			wantCompact:    5,
+		},
+		{
+			name:           "compact-4059-gap128-spread-split",
+			size:           4059,
+			enc:            "compact",
+			gap:            128,
+			spreadParent:   true,
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      7,
+			wantPrefix:     7,
+			wantCompact:    7,
+		},
+		{
+			name:         "compact-4059-gap128-all-spread",
+			size:         4059,
+			enc:          "compact",
+			gap:          128,
+			spreadParent: true,
+			freeIDs:      []uint64{2, 100, 228, 20, 148, 10, 138},
+			wantErr:      errSplitInternalRootNonConverging,
+		},
+		{
+			name:           "compact-4056-gap1048577-adj-split",
+			size:           4056,
+			enc:            "compact",
+			gap:            1048577,
+			spreadParent:   false,
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      5,
+			wantPrefix:     5,
+			wantCompact:    5,
+		},
+		{
+			name:           "compact-4056-gap1048577-spread-split",
+			size:           4056,
+			enc:            "compact",
+			gap:            1048577,
+			spreadParent:   true,
+			wantRootPrefix: false,
+			wantRootComp:   false,
+			wantTotal:      5,
+			wantPrefix:     4,
+			wantCompact:    4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newPager := func(name string, gap int) *pager.Pager {
+				path := filepath.Join(t.TempDir(), name)
+				if gap != 0 {
+					if err := os.WriteFile(path, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Truncate(path, int64((gap/4096+1)*4096)*page.PageSize); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p, err := pager.Open(path, 16<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := p.Close(); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if gap == 0 {
+					if _, err := p.Alloc(2); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return p
+			}
+
+			src := newPager("src", 0)
+			sep := bytes.Repeat([]byte("k"), tc.size)
+			opts := node.BuilderOptions{
+				InternalPrefixCompression: tc.enc != "legacy",
+				InternalCompactChildRefs:  tc.enc == "compact",
+			}
+			buildPage := func(keys [][]byte, refs ...page.ChildRef) uint64 {
+				id, err := src.Alloc(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf, err := src.GetForWrite(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+				b.SetPageID(id)
+				for j, k := range keys {
+					if err := b.AddInternalChildRef(k, refs[j]); err != nil {
+						t.Fatalf("AddInternalChildRef(%d, len=%d): %v", j, len(k), err)
+					}
+				}
+				b.Finish()
+				return id
+			}
+
+			left := buildPage([][]byte{nil}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096}))
+			right := buildPage([][]byte{sep}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192}))
+			root := buildPage([][]byte{nil, sep}, page.PageChildRef(left), page.PageChildRef(right))
+
+			dst := newPager("dst", tc.gap)
+			base := freelist.New(dst, 0)
+			base.SetPreferAppend(false)
+			base.SetFreelistRegion(0, 0)
+			if len(tc.freeIDs) > 0 {
+				for _, id := range tc.freeIDs {
+					if err := base.Free(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else if tc.gap > 0 {
+				g := uint64(tc.gap)
+				third := uint64(21)
+				if tc.spreadParent {
+					third = 20 + g
+				}
+				for _, id := range []uint64{2, 31, 30, 20, third, 10, 10 + g} {
+					if err := base.Free(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			trace := newSplitRetryTraceAlloc(base)
+			buildOpts := bulk.BuildOptions{InternalPrefixCompression: tc.enc == "legacy"}
+			shared := newVacuumSharedCollectionRoots(trace, nil, buildOpts)
+			destID, liveCount, handled, err := shared.acquireSubtree(src, root, dst, buildOpts, nil)
+			t.Logf("dest=%d live=%d handled=%v alloc=%v freed=%v err=%v", destID, liveCount, handled, trace.ids, trace.freed, err)
+
+			if tc.wantErr != nil {
+				if err == nil || !bytes.Contains([]byte(err.Error()), []byte(tc.wantErr.Error())) {
+					t.Fatalf("got err=%v, want %v", err, tc.wantErr)
+				}
+				if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
+					t.Fatalf("leaked pages on error: live=%v alloc=%v freed=%v", trace.live, trace.ids, trace.freed)
+				}
+				if len(shared.dagByDest) != 0 || len(shared.dagBySource) != 0 {
+					t.Fatalf("leaked DAG entries on error: byDest=%d bySource=%d", len(shared.dagByDest), len(shared.dagBySource))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("acquireSubtree: %v", err)
+			}
+			if !handled || destID == 0 {
+				t.Fatalf("acquireSubtree declined: handled=%v destID=%d", handled, destID)
+			}
+
+			var (
+				total   uint64
+				prefix  uint64
+				compact uint64
+				leaves  []internalRewriteEntry
+			)
+			seen := make(map[uint64]struct{})
+			var walk func(pid uint64, inherited []byte)
+			walk = func(pid uint64, inherited []byte) {
+				if _, dup := seen[pid]; dup {
+					t.Fatalf("unexpected shared/cyclic page %d", pid)
+				}
+				seen[pid] = struct{}{}
+				buf, gerr := dst.Get(pid)
+				if gerr != nil {
+					t.Fatalf("dst.Get(%d): %v", pid, gerr)
+				}
+				n := node.NewNode(buf)
+				if !n.VerifyChecksum() {
+					t.Fatalf("page %d checksum verification failed", pid)
+				}
+				if pid == destID {
+					if n.InternalPrefixCompressedEnabled() != tc.wantRootPrefix || n.InternalCompactChildRefsEnabled() != tc.wantRootComp {
+						t.Fatalf("root %d encoding prefix=%v compact=%v, want prefix=%v compact=%v",
+							pid, n.InternalPrefixCompressedEnabled(), n.InternalCompactChildRefsEnabled(),
+							tc.wantRootPrefix, tc.wantRootComp)
+					}
+				}
+				total++
+				if n.InternalPrefixCompressedEnabled() {
+					prefix++
+				}
+				if n.InternalCompactChildRefsEnabled() {
+					compact++
+				}
+				var prev []byte
+				for j := uint16(0); j < n.Count(); j++ {
+					k, ref, eerr := n.GetInternalEntryRefView(j)
+					if eerr != nil {
+						t.Fatalf("GetInternalEntryRefView(%d, %d): %v", pid, j, eerr)
+					}
+					if j > 0 && bytes.Compare(prev, k) >= 0 {
+						t.Fatalf("page %d keys out of order at %d: prev_len=%d cur_len=%d", pid, j, len(prev), len(k))
+					}
+					prev = append(prev[:0], k...)
+					effKey := append([]byte(nil), k...)
+					if j == 0 && len(inherited) > 0 && len(effKey) == 0 {
+						effKey = append([]byte(nil), inherited...)
+					}
+					if ref.Kind == page.ChildRefPage {
+						walk(ref.Page, effKey)
+					} else {
+						leaves = append(leaves, internalRewriteEntry{key: effKey, ref: ref})
+					}
+				}
+			}
+			walk(destID, nil)
+
+			if total != tc.wantTotal || liveCount != tc.wantTotal {
+				t.Fatalf("page counts: reachable=%d returned=%d want=%d", total, liveCount, tc.wantTotal)
+			}
+			if prefix != tc.wantPrefix || compact != tc.wantCompact {
+				t.Fatalf("encoding counts: prefix=%d compact=%d, want prefix=%d compact=%d", prefix, compact, tc.wantPrefix, tc.wantCompact)
+			}
+			if len(leaves) != 2 {
+				t.Fatalf("leaf count=%d want 2", len(leaves))
+			}
+			wantL0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})
+			wantL1 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192})
+			if leaves[0].ref != wantL0 || len(leaves[0].key) != 0 {
+				t.Fatalf("leaf[0]=(len=%d, %+v), want (len=0, %+v)", len(leaves[0].key), leaves[0].ref, wantL0)
+			}
+			if leaves[1].ref != wantL1 || !bytes.Equal(leaves[1].key, sep) {
+				t.Fatalf("leaf[1]=(len=%d, %+v), want (len=%d, %+v)", len(leaves[1].key), leaves[1].ref, len(sep), wantL1)
+			}
+
+			if _, err := shared.releaseDest(destID); err != nil {
+				t.Fatalf("releaseDest(%d): %v", destID, err)
+			}
+			if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
+				t.Fatalf("leaked pages after release: live=%v alloc=%v freed=%v", trace.live, trace.ids, trace.freed)
+			}
+			if len(shared.dagByDest) != 0 || len(shared.dagBySource) != 0 {
+				t.Fatalf("leaked DAG entries after release: byDest=%d bySource=%d", len(shared.dagByDest), len(shared.dagBySource))
+			}
+		})
+	}
+}
+
+func TestVacuumClonePagerTreeSplitRootCompactChildRetries(t *testing.T) {
+	cases := []struct {
+		name           string
+		size           int
+		gap            int
+		freeIDs        []uint64
+		wantErr        error
+		wantRootPrefix bool
+		wantRootComp   bool
+		wantTotal      uint64
+		wantPrefix     uint64
+		wantCompact    uint64
+		wantLiveOnErr  int
+	}{
+		{
+			name:           "compact-4059-gap128-spread-split",
+			size:           4059,
+			gap:            128,
+			wantRootPrefix: true,
+			wantRootComp:   true,
+			wantTotal:      7,
+			wantPrefix:     7,
+			wantCompact:    7,
+		},
+		{
+			name:           "compact-4056-gap1048577-spread-split",
+			size:           4056,
+			gap:            1048577,
+			wantRootPrefix: false,
+			wantRootComp:   false,
+			wantTotal:      5,
+			wantPrefix:     4,
+			wantCompact:    4,
+		},
+		{
+			name:          "compact-4059-gap128-all-spread",
+			size:          4059,
+			gap:           128,
+			freeIDs:       []uint64{2, 100, 228, 20, 148, 10, 138},
+			wantErr:       errSplitInternalRootNonConverging,
+			wantLiveOnErr: 4, // cloneNodeSplit children; all wrap-attempt pages freed
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newPager := func(name string, gap int) *pager.Pager {
+				path := filepath.Join(t.TempDir(), name)
+				if gap != 0 {
+					if err := os.WriteFile(path, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Truncate(path, int64((gap/4096+1)*4096)*page.PageSize); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p, err := pager.Open(path, 16<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := p.Close(); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if gap == 0 {
+					if _, err := p.Alloc(2); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return p
+			}
+
+			src := newPager("src", 0)
+			sep := bytes.Repeat([]byte("k"), tc.size)
+			opts := node.BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			}
+			buildPage := func(keys [][]byte, refs ...page.ChildRef) uint64 {
+				id, err := src.Alloc(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf, err := src.GetForWrite(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+				b.SetPageID(id)
+				for j, k := range keys {
+					if err := b.AddInternalChildRef(k, refs[j]); err != nil {
+						t.Fatalf("AddInternalChildRef(%d, len=%d): %v", j, len(k), err)
+					}
+				}
+				b.Finish()
+				return id
+			}
+			left := buildPage([][]byte{nil}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096}))
+			right := buildPage([][]byte{sep}, page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192}))
+			root := buildPage([][]byte{nil, sep}, page.PageChildRef(left), page.PageChildRef(right))
+
+			dst := newPager("dst", tc.gap)
+			base := freelist.New(dst, 0)
+			base.SetPreferAppend(false)
+			base.SetFreelistRegion(0, 0)
+			if len(tc.freeIDs) > 0 {
+				for _, id := range tc.freeIDs {
+					if err := base.Free(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				g := uint64(tc.gap)
+				for _, id := range []uint64{2, 31, 30, 20, 20 + g, 10, 10 + g} {
+					if err := base.Free(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			trace := newSplitRetryTraceAlloc(base)
+			destID, err := vacuumClonePagerTreeWithLeafRefs(src, root, trace, dst, false)
+			t.Logf("dest=%d alloc=%v freed=%v err=%v", destID, trace.ids, trace.freed, err)
+
+			if tc.wantErr != nil {
+				if err == nil || !bytes.Contains([]byte(err.Error()), []byte(tc.wantErr.Error())) {
+					t.Fatalf("got err=%v, want %v", err, tc.wantErr)
+				}
+				if len(trace.live) != tc.wantLiveOnErr {
+					t.Fatalf("live pages on error=%d (%v), want %d (alloc=%v freed=%v)",
+						len(trace.live), trace.live, tc.wantLiveOnErr, trace.ids, trace.freed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("vacuumClonePagerTreeWithLeafRefs: %v", err)
+			}
+			if destID == 0 {
+				t.Fatalf("vacuumClonePagerTreeWithLeafRefs returned zero root")
+			}
+
+			var (
+				total   uint64
+				prefix  uint64
+				compact uint64
+				leaves  []internalRewriteEntry
+			)
+			seen := make(map[uint64]struct{})
+			var walk func(pid uint64, inherited []byte)
+			walk = func(pid uint64, inherited []byte) {
+				if _, dup := seen[pid]; dup {
+					t.Fatalf("unexpected shared/cyclic page %d", pid)
+				}
+				seen[pid] = struct{}{}
+				buf, gerr := dst.Get(pid)
+				if gerr != nil {
+					t.Fatalf("dst.Get(%d): %v", pid, gerr)
+				}
+				n := node.NewNode(buf)
+				if !n.VerifyChecksum() {
+					t.Fatalf("page %d checksum verification failed", pid)
+				}
+				if pid == destID {
+					if n.InternalPrefixCompressedEnabled() != tc.wantRootPrefix || n.InternalCompactChildRefsEnabled() != tc.wantRootComp {
+						t.Fatalf("root %d encoding prefix=%v compact=%v, want prefix=%v compact=%v",
+							pid, n.InternalPrefixCompressedEnabled(), n.InternalCompactChildRefsEnabled(),
+							tc.wantRootPrefix, tc.wantRootComp)
+					}
+				}
+				total++
+				if n.InternalPrefixCompressedEnabled() {
+					prefix++
+				}
+				if n.InternalCompactChildRefsEnabled() {
+					compact++
+				}
+				var prev []byte
+				for j := uint16(0); j < n.Count(); j++ {
+					k, ref, eerr := n.GetInternalEntryRefView(j)
+					if eerr != nil {
+						t.Fatalf("GetInternalEntryRefView(%d, %d): %v", pid, j, eerr)
+					}
+					if j > 0 && bytes.Compare(prev, k) >= 0 {
+						t.Fatalf("page %d keys out of order at %d: prev_len=%d cur_len=%d", pid, j, len(prev), len(k))
+					}
+					prev = append(prev[:0], k...)
+					effKey := append([]byte(nil), k...)
+					if j == 0 && len(inherited) > 0 && len(effKey) == 0 {
+						effKey = append([]byte(nil), inherited...)
+					}
+					if ref.Kind == page.ChildRefPage {
+						walk(ref.Page, effKey)
+					} else {
+						leaves = append(leaves, internalRewriteEntry{key: effKey, ref: ref})
+					}
+				}
+			}
+			walk(destID, nil)
+
+			if total != tc.wantTotal || uint64(len(trace.live)) != tc.wantTotal {
+				t.Fatalf("page counts: reachable=%d live=%d want=%d (alloc=%v freed=%v)",
+					total, len(trace.live), tc.wantTotal, trace.ids, trace.freed)
+			}
+			if prefix != tc.wantPrefix || compact != tc.wantCompact {
+				t.Fatalf("encoding counts: prefix=%d compact=%d, want prefix=%d compact=%d",
+					prefix, compact, tc.wantPrefix, tc.wantCompact)
+			}
+			wantL0 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 4096})
+			wantL1 := page.LeafLogChildRef(page.LeafLogPtr{FileID: 1, Offset: 8192})
+			if len(leaves) != 2 || leaves[0].ref != wantL0 || len(leaves[0].key) != 0 || leaves[1].ref != wantL1 || !bytes.Equal(leaves[1].key, sep) {
+				t.Fatalf("unexpected leaves: %+v", leaves)
+			}
+			for pid := range seen {
+				if err := trace.Free(pid); err != nil {
+					t.Fatalf("Free(%d): %v", pid, err)
+				}
+			}
+			if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
+				t.Fatalf("leaked pages after release: live=%v alloc=%v freed=%v", trace.live, trace.ids, trace.freed)
+			}
+		})
 	}
 }

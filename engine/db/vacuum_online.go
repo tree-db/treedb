@@ -3834,19 +3834,26 @@ func (c *vacuumCloneCtx) cloneNode(oldID uint64) (uint64, error) {
 	if len(pages) == 1 {
 		return pages[0].ref.Page, nil
 	}
+	var allocIDs []uint64
 	allocPage := func(hint uint64) (uint64, []byte, error) {
 		pid, err := c.alloc.Alloc(hint)
 		if err != nil {
 			return 0, nil, err
 		}
+		allocIDs = append(allocIDs, pid)
 		return pid, make([]byte, page.PageSize), nil
 	}
 	writePage := func(pid uint64, data []byte) error {
 		return c.newPager.Write(pid, data)
 	}
-	newRoot, err := wrapSplitInternalRoot(pages, rootOpts, oldID, allocPage, writePage)
+	resetAttempt := func() error {
+		err := freeOptionalAllocatedPages(c.alloc, allocIDs)
+		allocIDs = nil
+		return err
+	}
+	newRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, oldID, allocPage, writePage, resetAttempt)
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(err, resetAttempt())
 	}
 	c.remap[oldID] = newRoot
 	return newRoot, nil

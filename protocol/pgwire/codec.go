@@ -862,7 +862,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			}
 			return appendPGArrayText(dst, elems), nil
 		}
-		if oid == OIDTextArray {
+		if oid == OIDTextArray || oid == OIDVarcharArray {
 			return appendPGQueryValueArrayText(dst, v.Elems)
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
@@ -1094,7 +1094,7 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 			return appendPGArrayText(dst, elems), nil
 		}
 	}
-	if oid == OIDTextArray {
+	if oid == OIDTextArray || oid == OIDVarcharArray {
 		if elems, ok := decodeAnyArrayValue(v); ok {
 			return appendPGAnyArrayText(dst, elems)
 		}

@@ -4357,6 +4357,10 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					}
 					continue
 				}
+				if isStringArrayExpr(arg) {
+					out = OIDTextArray
+					continue
+				}
 				oid := inferExprOID(arg, scope)
 				if oid != OIDTextArray {
 					return 0
@@ -4416,8 +4420,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
 		default:
-			if isPGTextArrayCastType(x.TargetType) {
-				return OIDTextArray
+			if oid := pgTextOrVarcharArrayCastOID(x.TargetType); oid != 0 {
+				return oid
 			}
 		}
 		return 0
@@ -4426,7 +4430,30 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
-func isPGTextArrayCastType(targetType string) bool {
+func isStringArrayExpr(e tdbsql.Expr) bool {
+	arr, ok := e.(*tdbsql.ArrayExpr)
+	if !ok || len(arr.Elements) == 0 {
+		return false
+	}
+	hasString := false
+	for _, elem := range arr.Elements {
+		if isNullLiteralExpr(elem) {
+			continue
+		}
+		if lit, ok := elem.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
+			hasString = true
+			continue
+		}
+		if isStringArrayExpr(elem) {
+			hasString = true
+			continue
+		}
+		return false
+	}
+	return hasString
+}
+
+func pgTextOrVarcharArrayCastOID(targetType string) uint32 {
 	norm := strings.ToUpper(strings.TrimSpace(targetType))
 	hadArray := false
 	for {
@@ -4442,14 +4469,19 @@ func isPGTextArrayCastType(targetType string) bool {
 		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
 	}
 	if !hadArray {
-		return false
+		return 0
 	}
 	norm = strings.TrimPrefix(norm, "PG_CATALOG.")
-	switch norm {
-	case "TEXT", "VARCHAR", "CHARACTER VARYING":
-		return true
+	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+		norm = strings.TrimSpace(norm[:idx])
 	}
-	return false
+	switch norm {
+	case "TEXT":
+		return OIDTextArray
+	case "VARCHAR", "CHARACTER VARYING":
+		return OIDVarcharArray
+	}
+	return 0
 }
 
 func isNullLiteralExpr(e tdbsql.Expr) bool {

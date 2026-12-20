@@ -1268,3 +1268,175 @@ func TestPGAdvisoryLock_DeadlockDetection(t *testing.T) {
 		t.Fatalf("expected empty lock table after deadlock tests, got entries=%d waiting=%d", entries, waiting)
 	}
 }
+
+func TestPGAdvisoryLock_SharedAcrossConnectors(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.ValueLog.PointerThreshold = 128
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() {
+		_ = mgr.Close()
+		_ = closeBackend()
+	}()
+
+	db1 := stdsql.OpenDB(NewConnector(mgr))
+	db2 := stdsql.OpenDB(NewConnector(mgr))
+	defer db2.Close()
+
+	ctx := context.Background()
+	c1, err := db1.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := db2.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(42)`)
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("db2 unexpectedly acquired lock 42 held by db1 on same CollectionManager")
+	}
+
+	// Closing c1 and db1 releases lock 42 while keeping shared table alive for db2.
+	_ = c1.Close()
+	_ = db1.Close()
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("db2 failed to acquire lock 42 after db1 closed")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(42)`) {
+		t.Fatal("db2 unlock 42 failed")
+	}
+	_ = c2.Close()
+	_ = db2.Close()
+
+	sharedAdvisoryMu.Lock()
+	_, stillPresent := sharedAdvisoryTables[mgr.BackendIdentity()]
+	sharedAdvisoryMu.Unlock()
+	if stillPresent {
+		t.Fatal("sharedAdvisoryTables leaked entry after all connectors closed")
+	}
+}
+
+func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	c3, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+
+	// c1 holds shared lock 1401; c2 queues for exclusive lock 1401.
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(1401)`)
+	c2Done := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		c2Done <- c2.QueryRowContext(ctx, `SELECT pg_advisory_lock(1401)`).Scan(&dummy)
+	}()
+
+	connector.advisoryMu.Lock()
+	tbl := connector.advisoryLocks
+	connector.advisoryMu.Unlock()
+	key := advisoryLockKey{key: 1401}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		e := tbl.entries[key]
+		ew := 0
+		if e != nil {
+			ew = e.exclWaiters
+		}
+		tbl.mu.Unlock()
+		if ew == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// New reader c3 must NOT bypass queued exclusive waiter c2 (try_lock -> false).
+	if advLockQueryBool(t, ctx, c3, `SELECT pg_try_advisory_lock_shared(1401)`) {
+		t.Fatal("c3 new shared try_lock bypassed queued exclusive waiter c2")
+	}
+
+	// Existing shared holder c1 MUST still be allowed re-entrant shared lock.
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock_shared(1401)`) {
+		t.Fatal("c1 re-entrant shared try_lock denied despite already holding shared lock")
+	}
+
+	// Blocking new reader c3 must wait behind c2.
+	c3Done := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		c3Done <- c3.QueryRowContext(ctx, `SELECT pg_advisory_lock_shared(1401)`).Scan(&dummy)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-c3Done:
+		t.Fatalf("c3 blocking shared bypassed queued exclusive waiter c2: %v", err)
+	default:
+	}
+
+	// c1 unlocks both shared holds -> c2 MUST acquire exclusive FIRST while c3 stays blocked.
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock_shared(1401)`) {
+		t.Fatal("c1 first unlock_shared failed")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock_shared(1401)`) {
+		t.Fatal("c1 second unlock_shared failed")
+	}
+	select {
+	case err := <-c2Done:
+		if err != nil {
+			t.Fatalf("c2 exclusive failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("c2 exclusive waiter did not acquire after c1 unlocked")
+	}
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-c3Done:
+		t.Fatalf("c3 shared unblocked while c2 still held exclusive: %v", err)
+	default:
+	}
+
+	// Once c2 unlocks exclusive, c3 acquires shared.
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(1401)`) {
+		t.Fatal("c2 unlock exclusive failed")
+	}
+	select {
+	case err := <-c3Done:
+		if err != nil {
+			t.Fatalf("c3 shared failed after c2 unlock: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("c3 shared waiter did not acquire after c2 unlocked")
+	}
+	if !advLockQueryBool(t, ctx, c3, `SELECT pg_advisory_unlock_shared(1401)`) {
+		t.Fatal("c3 unlock_shared failed")
+	}
+
+	tbl.mu.Lock()
+	entries, waiting := len(tbl.entries), len(tbl.waiting)
+	tbl.mu.Unlock()
+	if entries != 0 || waiting != 0 {
+		t.Fatalf("expected empty lock table, got entries=%d waiting=%d", entries, waiting)
+	}
+}

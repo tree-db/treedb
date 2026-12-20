@@ -794,6 +794,28 @@ type sessionAdvisoryLockReleaser interface {
 	ReleaseSessionAdvisoryLocks()
 }
 
+type xactAdvisoryLockReleaser interface {
+	ReleaseXactAdvisoryLocks()
+	RollbackXactAdvisoryLocksToTopSavepoint()
+}
+
+func (c *connHandler) releaseXactLocksOnError(isDeadlock bool) {
+	if c.sqlConn == nil {
+		return
+	}
+	hasSavepoint := len(c.savepointNames) > 0 && !isDeadlock
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
+			if hasSavepoint {
+				r.RollbackXactAdvisoryLocksToTopSavepoint()
+			} else {
+				r.ReleaseXactAdvisoryLocks()
+			}
+		}
+		return nil
+	})
+}
+
 type implicitXactScoper interface {
 	EnterImplicitXact() func()
 }
@@ -1002,11 +1024,12 @@ func (c *connHandler) failExtended(err error) error {
 		c.closeAllPortals()
 	}
 	c.rollbackImplicitTx()
+	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
 	c.skipUntilSync = true
-	pgErr := MapError(err)
 	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
 		return werr
 	}
@@ -1018,10 +1041,11 @@ func (c *connHandler) failSimple(err error) error {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
 	}
+	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
-	pgErr := MapError(err)
 	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
 		return werr
 	}
@@ -4244,6 +4268,12 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"PG_TRY_ADVISORY_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_LOCK",
+			"PG_TRY_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_TRY_ADVISORY_LOCK_SHARED",
+			"PG_TRY_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_XACT_LOCK",
+			"PG_TRY_ADVISORY_XACT_LOCK_SHARED", "PG_CATALOG.PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+			"PG_ADVISORY_UNLOCK", "PG_CATALOG.PG_ADVISORY_UNLOCK",
+			"PG_ADVISORY_UNLOCK_SHARED", "PG_CATALOG.PG_ADVISORY_UNLOCK_SHARED",
 			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ",
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool

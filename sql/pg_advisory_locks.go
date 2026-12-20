@@ -11,7 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
+)
+
+var (
+	sharedAdvisoryMu     sync.Mutex
+	sharedAdvisoryTables = make(map[any]*advisoryLockTable)
 )
 
 type advisoryDisconnectCtxKey struct{}
@@ -53,11 +59,12 @@ type advisoryHoldKey struct {
 }
 
 type advisoryLockEntry struct {
-	exclOwner *sqlConn
-	exclCount int
-	sharedCnt map[*sqlConn]int
-	sharedTot int
-	waiters   []chan struct{}
+	exclOwner   *sqlConn
+	exclCount   int
+	exclWaiters int
+	sharedCnt   map[*sqlConn]int
+	sharedTot   int
+	waiters     []chan struct{}
 }
 
 type advisoryWait struct {
@@ -88,6 +95,8 @@ type advisoryLockTable struct {
 	mu      sync.Mutex
 	entries map[advisoryLockKey]*advisoryLockEntry
 	waiting map[*sqlConn]advisoryWait
+	dbID    any
+	refs    int
 }
 
 func newAdvisoryLockTable() *advisoryLockTable {
@@ -95,6 +104,44 @@ func newAdvisoryLockTable() *advisoryLockTable {
 		entries: make(map[advisoryLockKey]*advisoryLockEntry),
 		waiting: make(map[*sqlConn]advisoryWait),
 	}
+}
+
+func acquireSharedAdvisoryLockTable(mgr *collections.CollectionManager) (*advisoryLockTable, bool) {
+	if mgr == nil {
+		return newAdvisoryLockTable(), false
+	}
+	id := mgr.BackendIdentity()
+	sharedAdvisoryMu.Lock()
+	t := sharedAdvisoryTables[id]
+	if t == nil {
+		t = newAdvisoryLockTable()
+		t.dbID = id
+		sharedAdvisoryTables[id] = t
+	}
+	t.refs++
+	sharedAdvisoryMu.Unlock()
+	return t, true
+}
+
+func (c *Connector) releaseSharedAdvisoryLockTable() {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	t := c.advisoryLocks
+	shared := c.advisoryShared
+	c.advisoryLocks = nil
+	c.advisoryShared = false
+	c.advisoryMu.Unlock()
+	if !shared || t == nil {
+		return
+	}
+	sharedAdvisoryMu.Lock()
+	t.refs--
+	if t.refs <= 0 && sharedAdvisoryTables[t.dbID] == t {
+		delete(sharedAdvisoryTables, t.dbID)
+	}
+	sharedAdvisoryMu.Unlock()
 }
 
 // wouldDeadlockLocked reports whether having owner wait on (k, shared) would
@@ -173,14 +220,28 @@ func (t *advisoryLockTable) removeWaiterLocked(e *advisoryLockEntry, ch chan str
 }
 
 func (t *advisoryLockTable) cleanupIfEmptyLocked(k advisoryLockKey, e *advisoryLockEntry) {
-	if e.exclCount == 0 && e.sharedTot == 0 && len(e.waiters) == 0 && t.entries[k] == e {
+	if e.exclCount == 0 && e.sharedTot == 0 && e.exclWaiters == 0 && len(e.waiters) == 0 && t.entries[k] == e {
 		delete(t.entries, k)
 	}
 }
 
 func (t *advisoryLockTable) canAcquireLocked(e *advisoryLockEntry, owner *sqlConn, shared bool) bool {
 	if shared {
-		return e.exclCount == 0 || e.exclOwner == owner
+		if e.exclCount > 0 && e.exclOwner != owner {
+			return false
+		}
+		if e.exclWaiters > 0 {
+			// Prevent new shared requests from starving queued exclusive waiters;
+			// allow re-entrant shared acquisitions by existing holders.
+			if e.exclOwner == owner {
+				return true
+			}
+			if e.sharedCnt != nil && e.sharedCnt[owner] > 0 {
+				return true
+			}
+			return false
+		}
+		return true
 	}
 	if e.exclCount > 0 && e.exclOwner != owner {
 		return false
@@ -276,24 +337,48 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		ticker          *time.Ticker
 		tickCh          <-chan time.Time
 		checkDisconnect = AdvisoryDisconnectCheckFromContext(ctx)
+		inExclWait      bool
+		waitEntry       *advisoryLockEntry
 	)
+	clearWaitLocked := func() {
+		delete(t.waiting, owner)
+		if inExclWait && waitEntry != nil {
+			waitEntry.exclWaiters--
+			inExclWait = false
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			t.mu.Lock()
-			delete(t.waiting, owner)
+			if waitEntry != nil {
+				clearWaitLocked()
+				t.cleanupIfEmptyLocked(k, waitEntry)
+			} else {
+				clearWaitLocked()
+			}
 			t.mu.Unlock()
 			return err
 		}
 		if checkDisconnect != nil && checkDisconnect() {
 			t.mu.Lock()
-			delete(t.waiting, owner)
+			if waitEntry != nil {
+				clearWaitLocked()
+				t.cleanupIfEmptyLocked(k, waitEntry)
+			} else {
+				clearWaitLocked()
+			}
 			t.mu.Unlock()
 			return context.Canceled
 		}
 		owner.advisoryMu.Lock()
 		if owner.advClosed {
 			t.mu.Lock()
-			delete(t.waiting, owner)
+			if waitEntry != nil {
+				clearWaitLocked()
+				t.cleanupIfEmptyLocked(k, waitEntry)
+			} else {
+				clearWaitLocked()
+			}
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
 			return fmt.Errorf("%w: connection is closed", driver.ErrBadConn)
@@ -301,7 +386,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		t.mu.Lock()
 		e := t.getOrCreateLocked(k)
 		if t.canAcquireLocked(e, owner, shared) {
-			delete(t.waiting, owner)
+			clearWaitLocked()
 			t.recordAcquireLocked(e, owner, shared)
 			owner.trackAdvisoryLockLocked(k, shared, xact)
 			t.mu.Unlock()
@@ -309,7 +394,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			return nil
 		}
 		if t.wouldDeadlockLocked(owner, k, shared) {
-			delete(t.waiting, owner)
+			clearWaitLocked()
 			t.cleanupIfEmptyLocked(k, e)
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
@@ -319,6 +404,11 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			t.waiting = make(map[*sqlConn]advisoryWait)
 		}
 		t.waiting[owner] = advisoryWait{key: k, shared: shared}
+		if !shared && !inExclWait {
+			e.exclWaiters++
+			waitEntry = e
+			inExclWait = true
+		}
 		waitCh := make(chan struct{})
 		e.waiters = append(e.waiters, waitCh)
 		t.mu.Unlock()
@@ -337,7 +427,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			case <-tickCh:
 				if checkDisconnect() {
 					t.mu.Lock()
-					delete(t.waiting, owner)
+					clearWaitLocked()
 					t.removeWaiterLocked(e, waitCh)
 					t.cleanupIfEmptyLocked(k, e)
 					t.mu.Unlock()
@@ -345,7 +435,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 				}
 			case <-ctx.Done():
 				t.mu.Lock()
-				delete(t.waiting, owner)
+				clearWaitLocked()
 				t.removeWaiterLocked(e, waitCh)
 				t.cleanupIfEmptyLocked(k, e)
 				t.mu.Unlock()
@@ -374,7 +464,7 @@ func (c *sqlConn) advisoryLockTable() *advisoryLockTable {
 	}
 	c.connector.advisoryMu.Lock()
 	if c.connector.advisoryLocks == nil {
-		c.connector.advisoryLocks = newAdvisoryLockTable()
+		c.connector.advisoryLocks, c.connector.advisoryShared = acquireSharedAdvisoryLockTable(c.connector.mgr)
 	}
 	t := c.connector.advisoryLocks
 	c.connector.advisoryMu.Unlock()
@@ -430,6 +520,23 @@ func (c *sqlConn) untrackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool
 // immediately rather than waiting for ResetSession on pool reuse.
 func (c *sqlConn) ReleaseSessionAdvisoryLocks() {
 	c.releaseAllSessionAdvisoryLocks()
+}
+
+// ReleaseXactAdvisoryLocks releases all transaction-level advisory locks held
+// by this connection while preserving session-level advisory locks.
+func (c *sqlConn) ReleaseXactAdvisoryLocks() {
+	c.releaseAllXactAdvisoryLocks()
+}
+
+// RollbackXactAdvisoryLocksToTopSavepoint releases transaction-level advisory
+// locks acquired after the most recent savepoint while preserving pre-savepoint
+// transaction holds and all session-level holds.
+func (c *sqlConn) RollbackXactAdvisoryLocksToTopSavepoint() {
+	if c == nil || len(c.savepoints) == 0 {
+		c.releaseAllXactAdvisoryLocks()
+		return
+	}
+	c.rollbackXactAdvisoryLocksTo(c.savepoints[len(c.savepoints)-1].xactAdvLocks)
 }
 
 // EnterImplicitXact begins an implicit transaction scope for transaction-level

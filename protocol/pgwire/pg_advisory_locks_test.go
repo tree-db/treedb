@@ -414,3 +414,188 @@ func TestPGWire_ConstrainedDMLPreservesOuterXactLock(t *testing.T) {
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGWire_FailedExplicitTxReleasesXactLocks(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	// Case 1: Simple query failure inside explicit tx releases xact lock (1501), preserves session lock (1502).
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1501)`, `SELECT pg_advisory_lock(1502)`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("simple setup %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	if res := cA.simpleQuery(`SELECT pg_advisory_lock('bad')`); res.err == nil {
+		t.Fatal("expected error for invalid lock key")
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1501)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("failed simple tx did not release xact lock 1501: %+v", res)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1502)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "f" {
+		t.Fatalf("failed simple tx unexpectedly released session lock 1502: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+	_ = cA.simpleQuery(`ROLLBACK`)
+	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+
+	// Case 2: Extended query failure inside explicit tx releases xact lock (1503).
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1503)`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("ext setup %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	cA.writeParse("", `SELECT pg_advisory_lock('bad')`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err == nil {
+		t.Fatal("expected extended query error")
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1503)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("failed extended tx did not release xact lock 1503: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+	_ = cA.simpleQuery(`ROLLBACK`)
+
+	// Case 3: Failure after SAVEPOINT releases post-savepoint xact lock (1505), preserves pre-savepoint (1504).
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1504)`, `SAVEPOINT sp1`, `SELECT pg_advisory_xact_lock(1505)`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("sp setup %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	if res := cA.simpleQuery(`SELECT pg_advisory_lock('bad')`); res.err == nil {
+		t.Fatal("expected savepoint error")
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1505)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("post-savepoint xact lock 1505 not released on error: %+v", res)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1504)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "f" {
+		t.Fatalf("pre-savepoint xact lock 1504 unexpectedly released on error: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+	_ = cA.simpleQuery(`ROLLBACK`)
+}
+
+func TestPGWire_ExplicitTxDeadlockVictimUnblocksSurvivor(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1601)`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("cA %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1602)`} {
+		if res := cB.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("cB %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+
+	aDone := make(chan queryResult, 1)
+	go func() {
+		aDone <- cA.simpleQuery(`SELECT pg_advisory_xact_lock(1602)`)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// cB becomes the deadlock victim (40P01) and must release 1602 immediately without ROLLBACK/disconnect.
+	victimRes := cB.simpleQuery(`SELECT pg_advisory_xact_lock(1601)`)
+	if victimRes.err == nil || victimRes.err.Code != "40P01" {
+		t.Fatalf("expected 40P01 deadlock error for cB, got %+v", victimRes)
+	}
+
+	select {
+	case res := <-aDone:
+		if res.err != nil {
+			t.Fatalf("surviving cA failed after deadlock victim aborted: %s: %v", res.err.Code, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("surviving cA stayed blocked after deadlock victim received 40P01")
+	}
+	_ = cA.simpleQuery(`COMMIT`)
+	_ = cB.simpleQuery(`ROLLBACK`)
+}
+
+func TestPGWire_AdvisoryLockBoolOIDAndBinary(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	q := `SELECT pg_try_advisory_lock(1701), pg_catalog.pg_try_advisory_lock_shared(1701), pg_try_advisory_xact_lock(1701), pg_try_advisory_xact_lock_shared(1701), pg_advisory_unlock(1701), pg_advisory_unlock_shared(1701)`
+	c.writeParse("", q, nil)
+	c.writeBind("", "", nil, nil, []int16{1})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	var (
+		colOIDs []uint32
+		rowData [][]byte
+		want    = []byte{1}
+	)
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respError:
+			t.Fatalf("unexpected error: %+v", parseErrorPayload(payload))
+		case respRowDescription:
+			for _, cd := range parseRowDescription(payload) {
+				colOIDs = append(colOIDs, cd.OID)
+			}
+		case respDataRow:
+			rowData = parseDataRow(payload)
+		case respReadyForQuery:
+			goto done
+		}
+	}
+done:
+	if len(colOIDs) != 6 {
+		t.Fatalf("colOIDs len = %d, want 6 (%v)", len(colOIDs), colOIDs)
+	}
+	for i, oid := range colOIDs {
+		if oid != OIDBool {
+			t.Fatalf("col %d OID = %d, want OIDBool (%d)", i, oid, OIDBool)
+		}
+	}
+	if len(rowData) != 6 {
+		t.Fatalf("rowData len = %d, want 6", len(rowData))
+	}
+	for i, cell := range rowData {
+		if len(cell) != 1 || cell[0] != want[0] {
+			t.Fatalf("col %d binary bool = %x, want 01", i, cell)
+		}
+	}
+	// Also verify false binary byte (0x00) for unlocking an unheld key.
+	c.writeParse("", `SELECT pg_advisory_unlock(1701)`, nil)
+	c.writeBind("", "", nil, nil, []int16{1})
+	c.writeExecute("", 0)
+	c.writeSync()
+	var falseCell []byte
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg false: %v", err)
+		}
+		if typ == respError {
+			t.Fatalf("unexpected error false: %+v", parseErrorPayload(payload))
+		}
+		if typ == respDataRow {
+			cells := parseDataRow(payload)
+			falseCell = cells[0]
+		}
+		if typ == respReadyForQuery {
+			break
+		}
+	}
+	if len(falseCell) != 1 || falseCell[0] != 0x00 {
+		t.Fatalf("false binary bool = %x, want 00", falseCell)
+	}
+}

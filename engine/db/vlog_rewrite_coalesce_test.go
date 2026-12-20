@@ -5061,6 +5061,60 @@ func TestMergeValueLogRewriteFollowUpStats_ClearsPartialSourceBytes(t *testing.T
 	if dst3.SourceBytesProcessed != 5100 {
 		t.Fatalf("expected tracked SourceBytesProcessed sum=5100, got=%d", dst3.SourceBytesProcessed)
 	}
+
+	// Overlapping source ID reconciliation: pass 1 left idB still referenced,
+	// and follow-up reclaimed [idB, idC]. Final lists must be disjoint with
+	// follow-up winning for idB, and counts/bytes deduplicated per distinct ID.
+	const (
+		idA = uint32(101)
+		idB = uint32(102)
+		idC = uint32(103)
+	)
+	dstOv := ValueLogRewriteStats{
+		RecordsCopied:                 2,
+		SourceSegmentsRequested:       2,
+		SourceSegmentsStillReferenced: 1,
+		SourceSegmentsUnreferenced:    1,
+		SourceBytesRequested:          3000,
+		SourceBytesStillReferenced:    2000,
+		SourceBytesUnreferenced:       1000,
+		SourceFileIDsStillReferenced:  []uint32{idB},
+		SourceFileIDsUnreferenced:     []uint32{idA},
+	}
+	srcOv := ValueLogRewriteStats{
+		RecordsCopied:                 3,
+		SourceSegmentsRequested:       2,
+		SourceSegmentsStillReferenced: 0,
+		SourceSegmentsUnreferenced:    2,
+		SourceBytesRequested:          5000,
+		SourceBytesStillReferenced:    0,
+		SourceBytesUnreferenced:       5000,
+		SourceFileIDsUnreferenced:     []uint32{idB, idC},
+	}
+	mergeValueLogRewriteFollowUpStatsWithSizes(
+		&dstOv,
+		srcOv,
+		map[uint32]int64{idA: 1000, idB: 2000},
+		map[uint32]int64{idB: 2000, idC: 3000},
+	)
+	if len(dstOv.SourceFileIDsStillReferenced) != 0 {
+		t.Fatalf("expected idB moved out of StillReferenced, got=%v", dstOv.SourceFileIDsStillReferenced)
+	}
+	if len(dstOv.SourceFileIDsUnreferenced) != 3 ||
+		dstOv.SourceFileIDsUnreferenced[0] != idA ||
+		dstOv.SourceFileIDsUnreferenced[1] != idB ||
+		dstOv.SourceFileIDsUnreferenced[2] != idC {
+		t.Fatalf("expected Unreferenced=[%d %d %d], got=%v", idA, idB, idC, dstOv.SourceFileIDsUnreferenced)
+	}
+	if dstOv.SourceSegmentsRequested != 3 || dstOv.SourceBytesRequested != 6000 {
+		t.Fatalf("expected deduplicated requested 3 segments / 6000 bytes, got=%d / %d", dstOv.SourceSegmentsRequested, dstOv.SourceBytesRequested)
+	}
+	if dstOv.SourceSegmentsStillReferenced != 0 || dstOv.SourceBytesStillReferenced != 0 {
+		t.Fatalf("expected 0 still-referenced segments/bytes, got=%d / %d", dstOv.SourceSegmentsStillReferenced, dstOv.SourceBytesStillReferenced)
+	}
+	if dstOv.SourceSegmentsUnreferenced != 3 || dstOv.SourceBytesUnreferenced != 6000 {
+		t.Fatalf("expected 3 unreferenced segments / 6000 bytes, got=%d / %d", dstOv.SourceSegmentsUnreferenced, dstOv.SourceBytesUnreferenced)
+	}
 }
 
 func TestValueLogRewriteOnline_DeferredCoalesceBatchMetadataCountsTowardByteCap(t *testing.T) {

@@ -413,6 +413,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// the first pass so the follow-up coalescing pass charges MaxSourceBytes
 	// against estimated live bytes rather than physical segment sizes.
 	firstPassSelectedLiveBytes *int64
+	// capturedSourceSizes, when non-nil, receives the map of selected source
+	// file IDs to physical file sizes so follow-up stat merging deduplicates
+	// overlapping source IDs and byte totals accurately.
+	capturedSourceSizes *map[uint32]int64
 	// retryStaleOnlyWithoutCoalesce is set to true when an automatically
 	// constructed mixed plan exceeds the deferred swap cap (with clean
 	// unpublished-output teardown and no caller-supplied guards), signaling
@@ -4779,6 +4783,10 @@ func resetUnpublishedRewriteCopyStats(stats *ValueLogRewriteStats) {
 }
 
 func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRewriteStats) {
+	mergeValueLogRewriteFollowUpStatsWithSizes(dst, src, nil, nil)
+}
+
+func mergeValueLogRewriteFollowUpStatsWithSizes(dst *ValueLogRewriteStats, src ValueLogRewriteStats, dstSizes, srcSizes map[uint32]int64) {
 	if src.SegmentCountReductionAborted {
 		dst.SegmentCountReductionAborted = true
 	}
@@ -4800,25 +4808,115 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 	dst.RecordsCopied += src.RecordsCopied
 	dst.ValueRecordsCopied += src.ValueRecordsCopied
 	dst.ValueBytesCopied += src.ValueBytesCopied
-	dst.SourceSegmentsRequested += src.SourceSegmentsRequested
-	dst.SourceSegmentsStillReferenced += src.SourceSegmentsStillReferenced
-	dst.SourceSegmentsUnreferenced += src.SourceSegmentsUnreferenced
-	dst.SourceBytesRequested += src.SourceBytesRequested
-	dst.SourceBytesStillReferenced += src.SourceBytesStillReferenced
-	dst.SourceBytesUnreferenced += src.SourceBytesUnreferenced
 	if dstHasUntrackedCopies || srcHasUntrackedCopies {
 		dst.SourceBytesProcessed = 0
 	} else {
 		dst.SourceBytesProcessed += src.SourceBytesProcessed
 	}
-	dst.SourceFileIDsStillReferenced = mergeUniqueUint32s(dst.SourceFileIDsStillReferenced, src.SourceFileIDsStillReferenced)
-	dst.SourceFileIDsUnreferenced = mergeUniqueUint32s(dst.SourceFileIDsUnreferenced, src.SourceFileIDsUnreferenced)
+
+	hasIDLists := len(dst.SourceFileIDsStillReferenced) > 0 || len(dst.SourceFileIDsUnreferenced) > 0 ||
+		len(src.SourceFileIDsStillReferenced) > 0 || len(src.SourceFileIDsUnreferenced) > 0
+	stillRefSet := make(map[uint32]struct{}, len(dst.SourceFileIDsStillReferenced)+len(src.SourceFileIDsStillReferenced))
+	unrefSet := make(map[uint32]struct{}, len(dst.SourceFileIDsUnreferenced)+len(src.SourceFileIDsUnreferenced))
+	for _, id := range dst.SourceFileIDsStillReferenced {
+		if id != 0 {
+			stillRefSet[id] = struct{}{}
+		}
+	}
+	for _, id := range dst.SourceFileIDsUnreferenced {
+		if id != 0 {
+			unrefSet[id] = struct{}{}
+			delete(stillRefSet, id)
+		}
+	}
+	// The follow-up pass observes the later snapshot, so its reference status
+	// wins for any overlapping source file ID.
+	for _, id := range src.SourceFileIDsStillReferenced {
+		if id != 0 {
+			stillRefSet[id] = struct{}{}
+			delete(unrefSet, id)
+		}
+	}
+	for _, id := range src.SourceFileIDsUnreferenced {
+		if id != 0 {
+			unrefSet[id] = struct{}{}
+			delete(stillRefSet, id)
+		}
+	}
+	if hasIDLists {
+		dst.SourceFileIDsStillReferenced = dst.SourceFileIDsStillReferenced[:0]
+		for id := range stillRefSet {
+			dst.SourceFileIDsStillReferenced = append(dst.SourceFileIDsStillReferenced, id)
+		}
+		sort.Slice(dst.SourceFileIDsStillReferenced, func(i, j int) bool {
+			return dst.SourceFileIDsStillReferenced[i] < dst.SourceFileIDsStillReferenced[j]
+		})
+		dst.SourceFileIDsUnreferenced = dst.SourceFileIDsUnreferenced[:0]
+		for id := range unrefSet {
+			dst.SourceFileIDsUnreferenced = append(dst.SourceFileIDsUnreferenced, id)
+		}
+		sort.Slice(dst.SourceFileIDsUnreferenced, func(i, j int) bool {
+			return dst.SourceFileIDsUnreferenced[i] < dst.SourceFileIDsUnreferenced[j]
+		})
+	}
+	if len(dstSizes) > 0 || len(srcSizes) > 0 {
+		allSizes := make(map[uint32]int64, len(dstSizes)+len(srcSizes))
+		for id, sz := range dstSizes {
+			if id == 0 {
+				continue
+			}
+			if sz < 0 {
+				sz = 0
+			}
+			allSizes[id] = sz
+		}
+		for id, sz := range srcSizes {
+			if id == 0 {
+				continue
+			}
+			if sz < 0 {
+				sz = 0
+			}
+			allSizes[id] = sz
+		}
+		var reqBytes, stillRefBytes, unrefBytes int64
+		for _, sz := range allSizes {
+			reqBytes += sz
+		}
+		for id := range stillRefSet {
+			stillRefBytes += allSizes[id]
+		}
+		for id := range unrefSet {
+			unrefBytes += allSizes[id]
+		}
+		dst.SourceSegmentsRequested = len(allSizes)
+		dst.SourceBytesRequested = reqBytes
+		dst.SourceSegmentsStillReferenced = len(stillRefSet)
+		dst.SourceBytesStillReferenced = stillRefBytes
+		dst.SourceSegmentsUnreferenced = len(unrefSet)
+		dst.SourceBytesUnreferenced = unrefBytes
+		return
+	}
+	if hasIDLists {
+		dst.SourceSegmentsStillReferenced = len(stillRefSet)
+		dst.SourceSegmentsUnreferenced = len(unrefSet)
+		dst.SourceSegmentsRequested = len(stillRefSet) + len(unrefSet)
+	} else {
+		dst.SourceSegmentsRequested += src.SourceSegmentsRequested
+		dst.SourceSegmentsStillReferenced += src.SourceSegmentsStillReferenced
+		dst.SourceSegmentsUnreferenced += src.SourceSegmentsUnreferenced
+	}
+	dst.SourceBytesRequested += src.SourceBytesRequested
+	dst.SourceBytesStillReferenced += src.SourceBytesStillReferenced
+	dst.SourceBytesUnreferenced += src.SourceBytesUnreferenced
 }
 
 func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
 	var runFollowUpCoalesce bool
 	var firstPassSelectedLiveBytes int64
 	var retryStaleOnlyWithoutCoalesce bool
+	var firstPassSourceSizes map[uint32]int64
+	var followUpSourceSizes map[uint32]int64
 	allowFollowUp := !opts.coalesceOnlyPass &&
 		!opts.RequireSegmentCountReduction &&
 		!opts.RequireMultipleContributingSources &&
@@ -4827,6 +4925,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		opts.runFollowUpCoalesce = &runFollowUpCoalesce
 		opts.firstPassSelectedLiveBytes = &firstPassSelectedLiveBytes
 		opts.retryStaleOnlyWithoutCoalesce = &retryStaleOnlyWithoutCoalesce
+		opts.capturedSourceSizes = &firstPassSourceSizes
 	}
 	stats, err = db.valueLogRewriteOnlineOnceWithOwner(ctx, opts, lockMaintenance, owner)
 	if err != nil {
@@ -4872,6 +4971,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	followUp.firstPassSelectedLiveBytes = nil
 	followUp.RotateActiveSegments = false
 	followUp.precomputedAudit = nil
+	followUp.capturedSourceSizes = &followUpSourceSizes
 	if opts.MaxSourceSegments > 0 {
 		rem := opts.MaxSourceSegments - stats.SourceSegmentsRequested
 		if rem < rewriteCoalesceMinCount {
@@ -4897,7 +4997,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	stats2, err2 := db.valueLogRewriteOnlineOnceWithOwner(ctx, followUp, lockMaintenance, owner)
-	mergeValueLogRewriteFollowUpStats(&stats, stats2)
+	mergeValueLogRewriteFollowUpStatsWithSizes(&stats, stats2, firstPassSourceSizes, followUpSourceSizes)
 	if err2 != nil {
 		return stats, err2
 	}
@@ -5273,6 +5373,17 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			stats.SourceBytesRequested = requestedBytes
 		}
+	}
+	if opts.capturedSourceSizes != nil && len(sourceSegmentBytes) > 0 {
+		sizesCopy := make(map[uint32]int64, len(sourceSegmentBytes))
+		for id, size := range sourceSegmentBytes {
+			if size > 0 {
+				sizesCopy[id] = size
+			} else {
+				sizesCopy[id] = 0
+			}
+		}
+		*opts.capturedSourceSizes = sizesCopy
 	}
 	if restrictSource && sourceSegmentCount == 0 {
 		// No source segments selected: this rewrite pass is a no-op.

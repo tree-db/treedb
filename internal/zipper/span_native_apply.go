@@ -2509,6 +2509,17 @@ func (z *Zipper) reduceSpanNativeSplitLevel(currentLevelNodes []Split, metrics *
 	nextLevelSegment := newMergeSplitSegment(scratch)
 	nextLevelNodes := nextLevelSegment.data
 	var currentBuilder *node.Builder
+	defer func() {
+		releasePooledBuilder(currentBuilder)
+	}()
+	var internalOpts node.BuilderOptions
+	if z != nil {
+		internalOpts = node.BuilderOptions{
+			InternalBaseDelta:         z.indexInternalBaseDelta && !z.indexInternalPrefixCompression,
+			InternalPrefixCompression: z.indexInternalPrefixCompression,
+			InternalCompactChildRefs:  z.indexInternalCompactChildRefs,
+		}
+	}
 	var currentStartKey []byte
 
 	for i, child := range currentLevelNodes {
@@ -2525,7 +2536,7 @@ func (z *Zipper) reduceSpanNativeSplitLevel(currentLevelNodes []Split, metrics *
 			if err != nil {
 				return nil, err
 			}
-			currentBuilder = z.newBuilderForType(data, page.PageTypeInternal, nil)
+			currentBuilder = z.newPooledBuilderForType(data, page.PageTypeInternal, nil)
 			currentBuilder.SetPageID(pid)
 			currentStartKey = child.Key
 			currentBuilder.SetInternalFenceBoundsBorrowed(currentStartKey, nil)
@@ -2563,7 +2574,7 @@ func (z *Zipper) reduceSpanNativeSplitLevel(currentLevelNodes []Split, metrics *
 			if getErr != nil {
 				return nil, getErr
 			}
-			currentBuilder = z.newBuilderForType(data, page.PageTypeInternal, nil)
+			currentBuilder.ResetWithOptions(data, page.PageTypeInternal, internalOpts)
 			currentBuilder.SetPageID(pid)
 			currentStartKey = child.Key
 			currentBuilder.SetInternalFenceBoundsBorrowed(currentStartKey, nil)
@@ -2580,6 +2591,7 @@ func (z *Zipper) reduceSpanNativeSplitLevel(currentLevelNodes []Split, metrics *
 			currentBuilder.FinishNoNode()
 			recordZipperInternalPageWrite(metrics)
 			nextLevelNodes = nextLevelSegment.append(Split{Key: currentStartKey, Ref: page.PageChildRef(currentBuilder.PageID())})
+			releasePooledBuilder(currentBuilder)
 			currentBuilder = nil
 		}
 	}

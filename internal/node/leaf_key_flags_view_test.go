@@ -71,3 +71,91 @@ func TestGetLeafKeyFlagsView_RoundTripAcrossLayouts(t *testing.T) {
 		})
 	}
 }
+
+func TestPlainLeafFastPath_RoundTripAndCorruption(t *testing.T) {
+	variants := []struct {
+		name string
+		opts BuilderOptions
+	}{
+		{name: "plain_unpacked", opts: BuilderOptions{}},
+		{name: "plain_packed", opts: BuilderOptions{PackedValuePtr: true}},
+		{name: "plain_unpacked_rev", opts: BuilderOptions{EntryRevisions: true}},
+		{name: "plain_packed_rev", opts: BuilderOptions{PackedValuePtr: true, EntryRevisions: true}},
+	}
+	keys := makeBenchKeys(6, 12)
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			buf := make([]byte, page.PageSize)
+			b := NewBuilderWithOptions(buf, page.PageTypeLeaf, v.opts)
+			b.SetPageID(1)
+			for i := range keys {
+				var value []byte
+				var ptr page.ValuePtr
+				var flags byte
+				switch i % 3 {
+				case 0:
+					flags = FlagInline
+					value = []byte{byte(i), byte(i + 1), byte(i + 2), byte(i + 3)}
+				case 1:
+					flags = FlagPointer
+					ptr = page.ValuePtr{Offset: uint64(i + 1), Length: uint32(16 + i), FileID: 3}
+				default:
+					flags = FlagTombstone
+				}
+				rev := page.LegacyEntryRevision
+				if v.opts.EntryRevisions {
+					rev = page.EntryRevision(100 + i)
+				}
+				if err := b.AddLeafEntryWithRevision(keys[i], value, flags, ptr, rev); err != nil {
+					t.Fatalf("AddLeafEntryWithRevision(%d): %v", i, err)
+				}
+			}
+			n := b.Finish()
+			for i := range keys {
+				gotK, gotFlags, err := n.GetLeafKeyFlagsView(uint16(i))
+				if err != nil {
+					t.Fatalf("GetLeafKeyFlagsView(%d): %v", i, err)
+				}
+				gotVal, gotPtr, gotVFlags, err := n.GetLeafValueView(uint16(i))
+				if err != nil {
+					t.Fatalf("GetLeafValueView(%d): %v", i, err)
+				}
+				ek, ev, ep, ef, erev, err := n.GetLeafEntryViewWithRevision(uint16(i))
+				if err != nil {
+					t.Fatalf("GetLeafEntryViewWithRevision(%d): %v", i, err)
+				}
+				if !bytes.Equal(gotK, keys[i]) || !bytes.Equal(ek, keys[i]) {
+					t.Fatalf("key mismatch idx=%d", i)
+				}
+				if gotFlags != ef || gotVFlags != ef {
+					t.Fatalf("flags mismatch idx=%d: keyFlags=%d valFlags=%d entryFlags=%d", i, gotFlags, gotVFlags, ef)
+				}
+				if !bytes.Equal(gotVal, ev) || gotPtr != ep {
+					t.Fatalf("value/ptr mismatch idx=%d", i)
+				}
+				wantRev := page.LegacyEntryRevision
+				if v.opts.EntryRevisions {
+					wantRev = page.EntryRevision(100 + i)
+				}
+				if erev != wantRev {
+					t.Fatalf("revision mismatch idx=%d got=%d want=%d", i, erev, wantRev)
+				}
+			}
+			// Truncated entry buffer must fail closed on all three paths.
+			off, err := n.getOffset(0)
+			if err != nil {
+				t.Fatalf("getOffset(0): %v", err)
+			}
+			trunc := NewNode(append([]byte(nil), n.data[:int(off)+7]...))
+			if _, _, err := trunc.GetLeafKeyFlagsView(0); err != ErrCorruptedNode {
+				t.Fatalf("truncated GetLeafKeyFlagsView err=%v want ErrCorruptedNode", err)
+			}
+			if _, _, _, err := trunc.GetLeafValueView(0); err != ErrCorruptedNode {
+				t.Fatalf("truncated GetLeafValueView err=%v want ErrCorruptedNode", err)
+			}
+			if _, _, _, _, _, err := trunc.GetLeafEntryViewWithRevision(0); err != ErrCorruptedNode {
+				t.Fatalf("truncated GetLeafEntryViewWithRevision err=%v want ErrCorruptedNode", err)
+			}
+		})
+	}
+}

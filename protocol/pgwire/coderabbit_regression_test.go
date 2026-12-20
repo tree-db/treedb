@@ -423,15 +423,15 @@ func TestPGWire_PortalLifecycleAndExhaustedPortal(t *testing.T) {
 	expectMsg(t, c, respPortalSuspended)
 	expectReady(t, c, 'I')
 
-	// Executing p_impl after Sync outside BEGIN must fail with 42704.
+	// Executing p_impl after Sync outside BEGIN must fail with 34000.
 	c.writeExecute("p_impl", 0)
 	c.writeSync()
 	typ, payload, err := c.readMsg()
 	if err != nil || typ != respError {
 		t.Fatalf("expected ErrorResponse for closed portal after Sync, got typ=%q err=%v", typ, err)
 	}
-	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateUndefinedObject {
-		t.Fatalf("expected 42704 for closed portal, got %+v", pgErr)
+	if pgErr := parseErrorPayload(payload); pgErr.Code != "34000" {
+		t.Fatalf("expected 34000 for closed portal, got %+v", pgErr)
 	}
 	expectReady(t, c, 'I')
 
@@ -451,7 +451,7 @@ func TestPGWire_PortalLifecycleAndExhaustedPortal(t *testing.T) {
 	c.writeExecute("p_tx", 0)
 	c.writeSync()
 	expectMsg(t, c, respDataRow)
-	expectCommandComplete(t, c, "SELECT 2")
+	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'T')
 
 	// COMMIT closes p_tx; prepared statement s_one still exists.
@@ -464,8 +464,8 @@ func TestPGWire_PortalLifecycleAndExhaustedPortal(t *testing.T) {
 	if err != nil || typ != respError {
 		t.Fatalf("expected ErrorResponse for portal after COMMIT, got typ=%q err=%v", typ, err)
 	}
-	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateUndefinedObject {
-		t.Fatalf("expected 42704 for portal after COMMIT, got %+v", pgErr)
+	if pgErr := parseErrorPayload(payload); pgErr.Code != "34000" {
+		t.Fatalf("expected 34000 for portal after COMMIT, got %+v", pgErr)
 	}
 	expectReady(t, c, 'I')
 

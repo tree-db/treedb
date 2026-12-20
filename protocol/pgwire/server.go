@@ -456,6 +456,9 @@ const (
 )
 
 type preparedStmt struct {
+	// Owned by the connection goroutine. One reference per statement map
+	// entry and one per successful Bind, including suspended portals.
+	refs             int
 	name             string
 	rawSQL           string
 	rewrittenSQL     string
@@ -520,6 +523,14 @@ func initStreamSelectMeta(ps *preparedStmt) {
 	ps.isSimpleStreamSelect = true
 }
 
+func (ps *preparedStmt) release() {
+	ps.refs--
+	if ps.refs == 0 && ps.stmt != nil {
+		_ = ps.stmt.Close()
+		ps.stmt = nil
+	}
+}
+
 type portal struct {
 	name             string
 	ps               *preparedStmt
@@ -579,6 +590,15 @@ func (p *portal) materializeArgs() {
 	p.argsMaterialized = true
 }
 
+// Row exhaustion leaves the portal available for Describe and Execute.
+func (p *portal) drop() {
+	p.closeRows()
+	if p.ps != nil {
+		p.ps.release()
+		p.ps = nil
+	}
+}
+
 func (p *portal) closeRows() {
 	if p.rows != nil {
 		_ = p.rows.Close()
@@ -591,6 +611,7 @@ func (p *portal) closeRows() {
 }
 
 const (
+	SQLStateInvalidCursorName    = "34000"
 	SQLStateActiveSQLTransaction = "25001"
 )
 
@@ -729,11 +750,10 @@ func (c *connHandler) cancelActiveQuery() {
 
 func (c *connHandler) closeAllPortals() {
 	for name, p := range c.portals {
-		p.closeRows()
+		p.drop()
 		delete(c.portals, name)
 	}
-	c.unnamedPortal.closeRows()
-	c.unnamedPortal.ps = nil
+	c.unnamedPortal.drop()
 	c.unnamedPortal.rowsSent = 0
 	c.unnamedPortal.completed = false
 	c.unnamedPortal.savepointDepth = 0
@@ -757,13 +777,12 @@ func (c *connHandler) closeAllPortals() {
 func (c *connHandler) closePortalsAfterSavepoint(targetDepth int) {
 	for name, p := range c.portals {
 		if p.savepointDepth > targetDepth {
-			p.closeRows()
+			p.drop()
 			delete(c.portals, name)
 		}
 	}
 	if c.unnamedPortal.ps != nil && c.unnamedPortal.savepointDepth > targetDepth {
-		c.unnamedPortal.closeRows()
-		c.unnamedPortal.ps = nil
+		c.unnamedPortal.drop()
 		c.unnamedPortal.rowsSent = 0
 		c.unnamedPortal.completed = false
 		c.unnamedPortal.savepointDepth = 0
@@ -875,10 +894,7 @@ func (c *connHandler) cleanup() {
 	c.cancelActiveQuery()
 	c.closeAllPortals()
 	for _, ps := range c.stmts {
-		if ps.stmt != nil {
-			_ = ps.stmt.Close()
-			ps.stmt = nil
-		}
+		ps.release()
 	}
 	if c.tx != nil {
 		_ = c.tx.Rollback()
@@ -1349,9 +1365,10 @@ func (c *connHandler) handleParse(payload []byte) error {
 		}
 	}
 
-	if old, exists := c.stmts[stmtName]; exists && old.stmt != nil {
-		_ = old.stmt.Close()
+	if old, exists := c.stmts[stmtName]; exists {
+		old.release()
 	}
+	ps.refs = 1
 	c.stmts[stmtName] = ps
 	return c.wc.writeParseComplete()
 }
@@ -1395,20 +1412,15 @@ func (c *connHandler) handleBind(payload []byte) error {
 	// Reuse unnamedPortal struct & slices for the common unnamed portal case.
 	var p *portal
 	if len(portalNameBytes) == 0 {
-		c.unnamedPortal.closeRows()
+		c.unnamedPortal.drop()
 		p = &c.unnamedPortal
 		p.name = ""
-		p.ps = ps
 		p.rowsSent = 0
 		p.completed = false
 		p.savepointDepth = len(c.savepointNames)
 	} else {
 		portalName := string(portalNameBytes)
-		if old, exists := c.portals[portalName]; exists {
-			old.closeRows()
-		}
-		p = &portal{name: portalName, ps: ps, savepointDepth: len(c.savepointNames)}
-		c.portals[portalName] = p
+		p = &portal{name: portalName, savepointDepth: len(c.savepointNames)}
 	}
 
 	useStreamParams := ps.streamSel != nil
@@ -1524,6 +1536,15 @@ func (c *connHandler) handleBind(payload []byte) error {
 		p.cols = p.cols[:0]
 	}
 
+	// Publish only after decoding succeeds. A failed Bind owns no handle.
+	ps.refs++
+	p.ps = ps
+	if p.name != "" {
+		if old := c.portals[p.name]; old != nil {
+			old.drop()
+		}
+		c.portals[p.name] = p
+	}
 	return c.wc.writeBindComplete()
 }
 
@@ -1554,7 +1575,7 @@ func (c *connHandler) handleDescribe(payload []byte) error {
 	case 'P':
 		p := c.getPortalBytes(nameBytes)
 		if p == nil {
-			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", string(nameBytes))})
+			return c.failExtended(&PGError{Code: SQLStateInvalidCursorName, Message: fmt.Sprintf("portal %q does not exist", string(nameBytes))})
 		}
 		if p.ps.returnsRows && len(p.cols) > 0 {
 			return c.wc.writeRowDescription(p.cols)
@@ -1578,7 +1599,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 
 	p := c.getPortalBytes(portalNameBytes)
 	if p == nil {
-		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", string(portalNameBytes))})
+		return c.failExtended(&PGError{Code: SQLStateInvalidCursorName, Message: fmt.Sprintf("portal %q does not exist", string(portalNameBytes))})
 	}
 	ps := p.ps
 
@@ -1758,7 +1779,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.failExtended(rowErr)
 		}
 		if ps.tagHasCount {
-			return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
+			return c.wc.writeCommandCompleteCount(ps.tag, int64(fetched))
 		}
 		return c.wc.writeCommandComplete(ps.tag)
 
@@ -1815,18 +1836,15 @@ func (c *connHandler) handleClose(payload []byte) error {
 	switch targetType {
 	case 'S':
 		if ps, ok := c.stmts[string(nameBytes)]; ok {
-			if ps.stmt != nil {
-				_ = ps.stmt.Close()
-			}
+			ps.release()
 			delete(c.stmts, string(nameBytes))
 		}
 		return c.wc.writeCloseComplete()
 	case 'P':
 		if len(nameBytes) == 0 {
-			c.unnamedPortal.closeRows()
-			c.unnamedPortal.ps = nil
+			c.unnamedPortal.drop()
 		} else if p, ok := c.portals[string(nameBytes)]; ok {
-			p.closeRows()
+			p.drop()
 			delete(c.portals, string(nameBytes))
 		}
 		return c.wc.writeCloseComplete()
@@ -2841,17 +2859,10 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			return true, &PGError{Code: SQLStateActiveSQLTransaction, Message: "DISCARD ALL cannot run inside a transaction block"}
 		}
 		for name, ps := range c.stmts {
-			if ps.stmt != nil {
-				_ = ps.stmt.Close()
-			}
+			ps.release()
 			delete(c.stmts, name)
 		}
-		for name, p := range c.portals {
-			p.closeRows()
-			delete(c.portals, name)
-		}
-		c.unnamedPortal.closeRows()
-		c.unnamedPortal.ps = nil
+		c.closeAllPortals()
 		if c.srv.mgr != nil && c.sqlConn != nil {
 			if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
 				return true, err
@@ -2866,9 +2877,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 	case "DEALLOCATE":
 		if len(fields) >= 2 && strings.EqualFold(fields[len(fields)-1], "ALL") {
 			for name, ps := range c.stmts {
-				if ps.stmt != nil {
-					_ = ps.stmt.Close()
-				}
+				ps.release()
 				delete(c.stmts, name)
 			}
 			if c.srv.mgr != nil && c.sqlConn != nil {
@@ -2881,9 +2890,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if len(fields) >= 2 {
 			target := unquoteToken(fields[len(fields)-1])
 			if ps, ok := c.stmts[target]; ok {
-				if ps.stmt != nil {
-					_ = ps.stmt.Close()
-				}
+				ps.release()
 				delete(c.stmts, target)
 			} else if c.srv.mgr != nil && c.sqlConn != nil {
 				// Not a protocol statement: target the SQL-level PREPARE registry.

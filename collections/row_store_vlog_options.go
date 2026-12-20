@@ -106,14 +106,12 @@ func ConfigureRowStoreStorageWithGoal(opts *backenddb.Options, goal CompressionG
 // Precedence:
 //  1. Validation runs on a copy before mutating opts; any error leaves *opts
 //     completely unchanged.
-//  2. Empty mode ("") inherits opts.ValueLog.CompressionGoal:
-//     - If CompressionGoalAuto, preserves inherited Auto intent
-//     (ValueLogCompressionAuto / ValueLogBlockAuto) and any explicit caller
-//     Compression, BlockCodec, DictTrain.TrainBytes, or
-//     BlockTargetCompressedBytes without injecting a hidden concrete codec
-//     or dictionary-training ban.
-//     - If an explicit non-Auto goal is pre-populated, delegates to
-//     ConfigureRowStoreStorageWithGoal.
+//  2. Empty mode ("") delegates to ConfigureRowStoreStorageWithGoal using
+//     opts.ValueLog.CompressionGoal so empty mode and explicit goal selection
+//     (including "auto") share identical pointer-placement and inheritance
+//     semantics (clearing ForcePointers and PointerThreshold while preserving
+//     Auto intent, caller Compression/BlockCodec, DictTrain.TrainBytes, and
+//     BlockTargetCompressedBytes).
 //  3. Explicit legacy RowStoreCompressionMode constants preserve their exact
 //     behavior and compatibility aliases.
 //  4. Semantic goal strings ("auto", "balanced", "write_speed", "read_latency",
@@ -129,18 +127,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 	}
 	normalized := RowStoreCompressionMode(strings.ToLower(strings.TrimSpace(string(mode))))
 	if normalized == "" {
-		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
-			return ConfigureRowStoreStorageWithGoal(opts, opts.ValueLog.CompressionGoal, targetBlockBytes)
-		}
-		next := *opts
-		if next.ValueLog.Compression == 0 {
-			next.ValueLog.Compression = backenddb.ValueLogCompressionAuto
-		}
-		if targetBlockBytes > 0 {
-			next.ValueLog.BlockTargetCompressedBytes = targetBlockBytes
-		}
-		*opts = next
-		return nil
+		return ConfigureRowStoreStorageWithGoal(opts, opts.ValueLog.CompressionGoal, targetBlockBytes)
 	}
 
 	next := *opts

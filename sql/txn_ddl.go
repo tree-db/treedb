@@ -189,7 +189,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		if stmt.IfNotExists {
 			return driver.RowsAffected(0), nil
 		}
-		return nil, fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
@@ -231,7 +231,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 		if stmt.IfNotExists {
 			return driver.RowsAffected(0), nil
 		}
-		return nil, fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	var (
@@ -1343,7 +1343,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			if exists && st.Name != reservedViewsCollection {
 				cleanupRolledBackSerialSequences(mgr, tx)
 				_ = tx.Abort()
-				return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
+				return schemaErr("42P07", "relation %q already exists", st.Name)
 			}
 		} else if st.ExistedInSnap {
 			if err := tx.CheckCollectionUnchanged(st.Name); err != nil {
@@ -1442,7 +1442,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		if existed && st.Name != reservedViewsCollection {
 			runUndo()
-			return fmt.Errorf("treedb/sql: table %q already exists", st.Name)
+			return schemaErr("42P07", "relation %q already exists", st.Name)
 		}
 		tblName := st.Name
 		// A second transaction can adopt this shared container immediately.

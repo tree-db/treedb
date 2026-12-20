@@ -621,15 +621,15 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	}
 	opts := meta.Options
 
-	// If IF NOT EXISTS was requested and the table already exists, return no-op.
-	if stmt.IfNotExists {
-		exists, err := tableExists(mgr, stmt.Name)
-		if err != nil {
-			return err
-		}
-		if exists {
+	exists, err := tableExists(mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if stmt.IfNotExists {
 			return nil
 		}
+		return schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
@@ -640,7 +640,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		if stmt.IfNotExists {
 			return nil
 		}
-		return fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	// Fail closed if a typed-column or hybrid table was created on a DB without

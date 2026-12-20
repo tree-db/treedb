@@ -458,3 +458,78 @@ func TestPGTempSchemaCastOIDResultDescription(t *testing.T) {
 		})
 	}
 }
+
+func TestPGTempSchemaBinaryOIDFallback(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	cases := []struct {
+		name     string
+		sql      string
+		wantOID  uint32
+		paramVal []byte
+		wantText string
+	}{
+		{
+			name:     "div_fractional_float8",
+			sql:      `SELECT 10::oid / $1`,
+			wantOID:  OIDFloat8,
+			paramVal: []byte("0.5"),
+			wantText: "20",
+		},
+		{
+			name:     "bitand_int8",
+			sql:      `SELECT 10::oid & $1`,
+			wantOID:  OIDInt8,
+			paramVal: []byte("6"),
+			wantText: "2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c.parseStmt(t, tc.name, tc.sql, nil)
+			descPayload := append(append([]byte{'S'}, tc.name...), 0)
+			if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+				t.Fatalf("write Describe: %v", err)
+			}
+			if err := c.writeMsg(msgSync, nil); err != nil {
+				t.Fatalf("write Sync: %v", err)
+			}
+			if err := c.w.Flush(); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			var gotParamOIDs []uint32
+			for {
+				typ, payload, err := c.readMsg()
+				if err != nil {
+					t.Fatalf("readMsg: %v", err)
+				}
+				switch typ {
+				case respParamDescription:
+					n := int(binary.BigEndian.Uint16(payload[:2]))
+					gotParamOIDs = make([]uint32, n)
+					for i := 0; i < n; i++ {
+						gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+					}
+				case respReadyForQuery:
+					goto described
+				case respError:
+					t.Fatalf("Describe(%q) error: %v", tc.sql, parseErrorPayload(payload))
+				}
+			}
+		described:
+			if len(gotParamOIDs) != 1 || gotParamOIDs[0] != tc.wantOID {
+				t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", tc.sql, gotParamOIDs, tc.wantOID)
+			}
+			r := c.execExtended(t, tc.name, []int16{FormatText}, [][]byte{tc.paramVal}, []int16{FormatText}, 0)
+			if r.err != nil {
+				t.Fatalf("execExtended(%q, %q) err: %v", tc.sql, tc.paramVal, r.err)
+			}
+			if len(r.rows) != 1 || len(r.rows[0]) != 1 || string(r.rows[0][0]) != tc.wantText {
+				t.Fatalf("execExtended(%q, %q) rows = %q, want [[%q]]", tc.sql, tc.paramVal, r.rows, tc.wantText)
+			}
+		})
+	}
+}

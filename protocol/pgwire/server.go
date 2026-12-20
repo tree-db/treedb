@@ -4718,6 +4718,33 @@ func defaultBinaryOperandOID(op query.BinaryOp) uint32 {
 	}
 }
 
+func binaryOIDOperandFallback(op query.BinaryOp) (uint32, bool) {
+	switch op {
+	case query.OpDiv:
+		return OIDFloat8, true
+	case query.OpAdd, query.OpSub, query.OpMul, query.OpMod,
+		query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+		return OIDInt8, true
+	default:
+		return 0, false
+	}
+}
+
+func resolveBinaryParamOID(op query.BinaryOp, fixedOID, otherOID uint32) uint32 {
+	if fixedOID != 0 {
+		return fixedOID
+	}
+	if otherOID != 0 {
+		if otherOID == OIDOID {
+			if fb, noProp := binaryOIDOperandFallback(op); noProp {
+				return fb
+			}
+		}
+		return otherOID
+	}
+	return defaultBinaryOperandOID(op)
+}
+
 func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
 	if e == nil {
 		return
@@ -4726,21 +4753,13 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	case *tdbsql.BinaryExpr:
 		fixedOID := fixedBinaryOperandOID(x.Op)
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if fixedOID != 0 {
-				out[pe.Index] = fixedOID
-			} else if oid := inferParamExprOID(x.Left, scope); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Left, scope)); oid != 0 {
 				out[pe.Index] = oid
-			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
-				out[pe.Index] = def
 			}
 		}
 		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if fixedOID != 0 {
-				out[pe.Index] = fixedOID
-			} else if oid := inferParamExprOID(x.Right, scope); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Right, scope)); oid != 0 {
 				out[pe.Index] = oid
-			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
-				out[pe.Index] = def
 			}
 		}
 		collectExprParamOIDs(x.Left, scope, out)

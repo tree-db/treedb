@@ -1,0 +1,512 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"treedb.dev/internal/valuelog"
+)
+
+func mustRewriteLaneFileID(t *testing.T, lane, seq uint32) uint32 {
+	t.Helper()
+	id, err := valuelog.EncodeFileID(lane, seq)
+	if err != nil {
+		t.Fatalf("EncodeFileID(%d, %d): %v", lane, seq, err)
+	}
+	return id
+}
+
+func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testing.T) {
+	id := func(lane, seq uint32) uint32 { return mustRewriteLaneFileID(t, lane, seq) }
+	mk := func(name string, size int64) *valuelog.File { return rewriteSelectorTestFile(t, name, size) }
+	sparseOpts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.30,
+		MinSegmentStaleBytes: 1,
+	}
+
+	t.Run("SingleSmallLane253DoesNotChurn", func(t *testing.T) {
+		f1 := id(defaultRewriteLaneID, 1)
+		files := map[uint32]*valuelog.File{f1: mk("l253-1.log", 100<<10)}
+		live := map[uint32]int64{f1: 100 << 10}
+		sel := selectRewriteSourceSegments(sparseOpts, files, map[uint32]struct{}{}, live)
+		if len(sel) != 0 {
+			t.Fatalf("expected single small lane-253 segment not to be selected, got=%v", sel)
+		}
+	})
+
+	t.Run("TwoSmallLane253Coalesce", func(t *testing.T) {
+		f1, f2 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2)
+		files := map[uint32]*valuelog.File{
+			f1: mk("l253-1.log", 100<<10),
+			f2: mk("l253-2.log", 100<<10),
+		}
+		live := map[uint32]int64{f1: 100 << 10, f2: 100 << 10}
+		sel, stats := selectRewriteSourceSegmentsWithStats(sparseOpts, files, map[uint32]struct{}{}, live)
+		if len(sel) != 2 {
+			t.Fatalf("expected both small lane-253 segments selected, got=%v", sel)
+		}
+		if _, ok := sel[f1]; !ok {
+			t.Fatalf("missing f1=%d in selected=%v", f1, sel)
+		}
+		if _, ok := sel[f2]; !ok {
+			t.Fatalf("missing f2=%d in selected=%v", f2, sel)
+		}
+		if len(stats.codecUpgradeIDs) != 0 {
+			t.Fatalf("coalesce candidates must not be marked codec-upgrade: %v", stats.codecUpgradeIDs)
+		}
+	})
+
+	t.Run("TenSmallLane253CoalesceInOnePass", func(t *testing.T) {
+		files := make(map[uint32]*valuelog.File, 10)
+		live := make(map[uint32]int64, 10)
+		for seq := uint32(1); seq <= 10; seq++ {
+			fid := id(defaultRewriteLaneID, seq)
+			files[fid] = mk(fmt.Sprintf("l253-%d.log", seq), 100<<10)
+			live[fid] = 100 << 10
+		}
+		sel := selectRewriteSourceSegments(sparseOpts, files, map[uint32]struct{}{}, live)
+		if len(sel) != 10 {
+			t.Fatalf("expected all 10 small lane-253 segments selected, got=%d (%v)", len(sel), sel)
+		}
+	})
+
+	t.Run("ActiveAndProtectedExcluded", func(t *testing.T) {
+		f1, f2, f3 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2), id(defaultRewriteLaneID, 3)
+		p1 := mk("l253-1.log", 100<<10)
+		p2 := mk("l253-2.log", 100<<10)
+		p3 := mk("l253-3.log", 100<<10)
+		files := map[uint32]*valuelog.File{f1: p1, f2: p2, f3: p3}
+		live := map[uint32]int64{f1: 100 << 10, f2: 100 << 10, f3: 100 << 10}
+		opts := sparseOpts
+		opts.ProtectedPaths = []string{p2.Path}
+		sel := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{f3: {}}, live)
+		if len(sel) != 0 {
+			t.Fatalf("expected active/protected segments excluded leaving only 1 eligible (no churn), got=%v", sel)
+		}
+	})
+
+	t.Run("NonRewriteAndReservedLanesExcluded", func(t *testing.T) {
+		files := map[uint32]*valuelog.File{
+			id(0, 1):                    mk("l0-1.log", 100<<10),
+			id(0, 2):                    mk("l0-2.log", 100<<10),
+			id(SystemValueLogLaneID, 1): mk("l254-1.log", 100<<10),
+			id(SystemValueLogLaneID, 2): mk("l254-2.log", 100<<10),
+			id(rewriteLeafLogLaneID, 1): mk("l255-1.log", 100<<10),
+			id(rewriteLeafLogLaneID, 2): mk("l255-2.log", 100<<10),
+		}
+		live := make(map[uint32]int64, len(files))
+		for fid := range files {
+			live[fid] = 100 << 10
+		}
+		if sel := selectRewriteSourceSegments(sparseOpts, files, map[uint32]struct{}{}, live); len(sel) != 0 {
+			t.Fatalf("expected producer/system/leaf lanes excluded from coalescing, got=%v", sel)
+		}
+
+		f1, f2 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2)
+		resFiles := map[uint32]*valuelog.File{
+			f1: mk("r253-1.log", 100<<10),
+			f2: mk("r253-2.log", 100<<10),
+		}
+		resLive := map[uint32]int64{f1: 100 << 10, f2: 100 << 10}
+		resOpts := sparseOpts
+		resOpts.reservedRewriteLanes = []uint32{defaultRewriteLaneID}
+		if sel := selectRewriteSourceSegments(resOpts, resFiles, map[uint32]struct{}{}, resLive); len(sel) != 0 {
+			t.Fatalf("expected reserved lane 253 excluded from coalescing, got=%v", sel)
+		}
+	})
+
+	t.Run("ExplicitSourcesAndAgeAndMaxBounds", func(t *testing.T) {
+		f1, f2, f3 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2), id(defaultRewriteLaneID, 3)
+		files := map[uint32]*valuelog.File{
+			f1: mk("e253-1.log", 100<<10),
+			f2: mk("e253-2.log", 100<<10),
+			f3: mk("e253-3.log", 100<<10),
+		}
+		live := map[uint32]int64{f1: 100 << 10, f2: 100 << 10, f3: 100 << 10}
+
+		// Explicit SourceFileIDs must never drag in unrelated peers.
+		expOpts := sparseOpts
+		expOpts.SourceFileIDs = []uint32{f1}
+		if sel := selectRewriteSourceSegments(expOpts, files, map[uint32]struct{}{}, live); len(sel) != 0 {
+			t.Fatalf("expected explicit SourceFileIDs not to pull in coalescing peers, got=%v", sel)
+		}
+
+		// MaxSourceSegments=1 must not rewrite a single segment alone.
+		oneSegOpts := sparseOpts
+		oneSegOpts.MaxSourceSegments = 1
+		if sel := selectRewriteSourceSegments(oneSegOpts, files, map[uint32]struct{}{}, live); len(sel) != 0 {
+			t.Fatalf("expected MaxSourceSegments=1 not to self-rewrite single small segment, got=%v", sel)
+		}
+
+		// MaxSourceBytes too small for 2 segments must not rewrite a single segment alone.
+		smallBudgetOpts := sparseOpts
+		smallBudgetOpts.MaxSourceBytes = 150 << 10
+		if sel := selectRewriteSourceSegments(smallBudgetOpts, files, map[uint32]struct{}{}, live); len(sel) != 0 {
+			t.Fatalf("expected MaxSourceBytes<2*seg not to self-rewrite single small segment, got=%v", sel)
+		}
+
+		// Young segments blocked by MinSegmentAge must not be coalesced.
+		ageOpts := sparseOpts
+		ageOpts.MinSegmentAge = time.Hour
+		if sel := selectRewriteSourceSegments(ageOpts, files, map[uint32]struct{}{}, live); len(sel) != 0 {
+			t.Fatalf("expected young segments blocked by MinSegmentAge, got=%v", sel)
+		}
+	})
+
+	t.Run("SkewedSizesAvoidChurnUntilPeersOrStandaloneCap", func(t *testing.T) {
+		f1, f2, f3, f4 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2), id(defaultRewriteLaneID, 3), id(defaultRewriteLaneID, 4)
+		pairFiles := map[uint32]*valuelog.File{
+			f1: mk("s253-1.log", 100<<10),
+			f2: mk("s253-2.log", 7500<<10),
+		}
+		pairLive := map[uint32]int64{f1: 100 << 10, f2: 7500 << 10}
+		if sel := selectRewriteSourceSegments(sparseOpts, pairFiles, map[uint32]struct{}{}, pairLive); len(sel) != 0 {
+			t.Fatalf("expected skewed 2-segment pair (100K vs 7.5M) deferred, got=%v", sel)
+		}
+
+		// Adding a second 100K peer lets the two 100K segments coalesce without touching 7.5M.
+		tripleFiles := map[uint32]*valuelog.File{
+			f1: pairFiles[f1],
+			f2: pairFiles[f2],
+			f3: mk("s253-3.log", 100<<10),
+		}
+		tripleLive := map[uint32]int64{f1: 100 << 10, f2: 7500 << 10, f3: 100 << 10}
+		sel := selectRewriteSourceSegments(sparseOpts, tripleFiles, map[uint32]struct{}{}, tripleLive)
+		if len(sel) != 2 {
+			t.Fatalf("expected only the two 100K peers selected, got=%v", sel)
+		}
+		if _, ok := sel[f2]; ok {
+			t.Fatalf("expected 7.5M segment left untouched, got=%v", sel)
+		}
+
+		// At the standalone count cap (4 skewed segments), progress is forced.
+		quadFiles := map[uint32]*valuelog.File{
+			f1: mk("q253-1.log", 100<<10),
+			f2: mk("q253-2.log", 500<<10),
+			f3: mk("q253-3.log", 2000<<10),
+			f4: mk("q253-4.log", 7500<<10),
+		}
+		quadLive := map[uint32]int64{f1: 100 << 10, f2: 500 << 10, f3: 2000 << 10, f4: 7500 << 10}
+		quadSel := selectRewriteSourceSegments(sparseOpts, quadFiles, map[uint32]struct{}{}, quadLive)
+		if len(quadSel) < 2 {
+			t.Fatalf("expected standalone cap to coalesce >=2 skewed segments, got=%v", quadSel)
+		}
+	})
+
+	t.Run("LargeAndHalfTargetSegmentsExcluded", func(t *testing.T) {
+		f1, f2 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2)
+		largeFiles := map[uint32]*valuelog.File{
+			f1: mk("big253-1.log", (defaultRewriteCoalesceMaxSegmentBytes + 1)),
+			f2: mk("big253-2.log", (defaultRewriteCoalesceMaxSegmentBytes + 1)),
+		}
+		largeLive := map[uint32]int64{
+			f1: defaultRewriteCoalesceMaxSegmentBytes + 1,
+			f2: defaultRewriteCoalesceMaxSegmentBytes + 1,
+		}
+		if sel := selectRewriteSourceSegments(sparseOpts, largeFiles, map[uint32]struct{}{}, largeLive); len(sel) != 0 {
+			t.Fatalf("expected segments larger than coalesce max excluded, got=%v", sel)
+		}
+
+		halfOpts := sparseOpts
+		halfOpts.MaxSegmentBytes = 1 << 20
+		tooBigFiles := map[uint32]*valuelog.File{
+			f1: mk("h253-1.log", 600<<10),
+			f2: mk("h253-2.log", 600<<10),
+		}
+		tooBigLive := map[uint32]int64{f1: 600 << 10, f2: 600 << 10}
+		if sel := selectRewriteSourceSegments(halfOpts, tooBigFiles, map[uint32]struct{}{}, tooBigLive); len(sel) != 0 {
+			t.Fatalf("expected segments > MaxSegmentBytes/2 excluded, got=%v", sel)
+		}
+
+		fitFiles := map[uint32]*valuelog.File{
+			f1: mk("fit253-1.log", 200<<10),
+			f2: mk("fit253-2.log", 200<<10),
+		}
+		fitLive := map[uint32]int64{f1: 200 << 10, f2: 200 << 10}
+		if sel := selectRewriteSourceSegments(halfOpts, fitFiles, map[uint32]struct{}{}, fitLive); len(sel) != 2 {
+			t.Fatalf("expected segments <= MaxSegmentBytes/2 coalesced, got=%v", sel)
+		}
+	})
+
+	t.Run("AlreadySelectedStaleSmallLane253JoinsPeer", func(t *testing.T) {
+		f1, f2 := id(defaultRewriteLaneID, 1), id(defaultRewriteLaneID, 2)
+		files := map[uint32]*valuelog.File{
+			f1: mk("join253-1.log", 100<<10),
+			f2: mk("join253-2.log", 100<<10),
+		}
+		live := map[uint32]int64{
+			f1: 50 << 10,  // 50% stale -> staleEligible
+			f2: 100 << 10, // 0% stale -> coalesce peer
+		}
+		sel := selectRewriteSourceSegments(sparseOpts, files, map[uint32]struct{}{}, live)
+		if len(sel) != 2 {
+			t.Fatalf("expected stale small lane-253 segment to coalesce with 0%%-stale peer, got=%v", sel)
+		}
+	})
+}
+
+func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	const cycles = 12
+	expectedVals := make(map[string][]byte, cycles)
+	maxRewriteSegs := 0
+
+	for round := 1; round <= cycles; round++ {
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+		liveKey := fmt.Sprintf("live-%d", round)
+		deadKey := fmt.Sprintf("dead-%d", round)
+		liveVal := bytes.Repeat([]byte{byte(0x20 + round)}, 1024)
+		deadVal := bytes.Repeat([]byte{byte(0x80 + round)}, 2048)
+		expectedVals[liveKey] = liveVal
+
+		// Write both live and dead pointers into a sealed lane-0 segment, then
+		// delete deadKey so the lane-0 segment is >50% stale and triggers an
+		// incremental online rewrite onto lane 253.
+		ptrs := appendPointersInNewSegment(t, dir, 0, uint32(round), uint64(600_000+round*10), 2, func(i int) []byte {
+			if i == 0 {
+				return liveVal
+			}
+			return deadVal
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(liveKey), ptrs[0]); err != nil {
+			t.Fatalf("round %d SetPointer(live): %v", round, err)
+		}
+		if err := b.SetPointer([]byte(deadKey), ptrs[1]); err != nil {
+			t.Fatalf("round %d SetPointer(dead): %v", round, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("round %d Write: %v", round, err)
+		}
+		closeNoErr(t, b)
+		if err := d.Delete([]byte(deadKey)); err != nil {
+			t.Fatalf("round %d Delete(dead): %v", round, err)
+		}
+
+		rwStats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+			MinSegmentStaleRatio: 0.30,
+			MinSegmentStaleBytes: 1,
+			BatchSize:            4,
+		})
+		if err != nil {
+			t.Fatalf("round %d ValueLogRewriteOnline: %v", round, err)
+		}
+		if len(rwStats.SourceFileIDsUnreferenced) > 0 {
+			advancePastRetainedDurableSlotForTest(t, d)
+			if _, err := d.ValueLogGC(ctx, ValueLogGCOptions{
+				ObservedSourceFileIDs:            rwStats.SourceFileIDsUnreferenced,
+				ObservedSourceAssumeUnreferenced: true,
+				ObservedSourceReclaimActive:      true,
+			}); err != nil {
+				t.Fatalf("round %d ValueLogGC: %v", round, err)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("round %d Close: %v", round, err)
+		}
+
+		segs, err := listValueLogSegments(dir)
+		if err != nil {
+			t.Fatalf("round %d listValueLogSegments: %v", round, err)
+		}
+		lane253Count := 0
+		for _, seg := range segs {
+			if !seg.valueLog {
+				continue
+			}
+			lane, seq := valuelog.DecodeFileID(seg.fileID)
+			if lane == 0 {
+				continue
+			}
+			if lane != defaultRewriteLaneID {
+				t.Fatalf("round %d unexpected non-lane-0 segment lane=%d seq=%d path=%s (want %d)", round, lane, seq, seg.path, defaultRewriteLaneID)
+			}
+			lane253Count++
+		}
+		if lane253Count > maxRewriteSegs {
+			maxRewriteSegs = lane253Count
+		}
+		if lane253Count > rewriteCoalesceStandaloneCount {
+			t.Fatalf("round %d lane-253 segment count=%d exceeded bound %d", round, lane253Count, rewriteCoalesceStandaloneCount)
+		}
+	}
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("final Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for k, want := range expectedVals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: len=%d want=%d", k, len(got), len(want))
+		}
+	}
+	t.Logf("cycles=%d max_lane253_segments=%d", cycles, maxRewriteSegs)
+}
+
+func TestValueLogRewriteOnline_LegacySmallLane253SegmentsCoalesceAndStopWithoutChurn(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const count = 7 // 6 sealed non-active + 1 active on lane 253
+	expected := make(map[string][]byte, count)
+	for seq := uint32(1); seq <= count; seq++ {
+		key := fmt.Sprintf("legacy-%d", seq)
+		val := bytes.Repeat([]byte{byte(0x30 + seq)}, 1024)
+		expected[key] = val
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(700_000+seq*10), 1, func(int) []byte {
+			return val
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("seq %d SetPointer: %v", seq, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("seq %d Write: %v", seq, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.30,
+		MinSegmentStaleBytes: 1,
+		BatchSize:            8,
+	}
+
+	// Plan must expose coalescing candidates without marking them codec-upgrade.
+	plan, err := d.ValueLogRewritePlan(ctx, opts)
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan: %v", err)
+	}
+	if plan.SegmentsSelected != count-1 {
+		t.Fatalf("plan.SegmentsSelected=%d want %d (6 non-active small lane-253 segments)", plan.SegmentsSelected, count-1)
+	}
+	if plan.CodecUpgradeSegments != 0 {
+		t.Fatalf("plan.CodecUpgradeSegments=%d want 0", plan.CodecUpgradeSegments)
+	}
+
+	// First rewrite pass coalesces all 6 non-active segments into 1 new segment (7 -> 2 after GC).
+	stats1, err := d.ValueLogRewriteOnline(ctx, opts)
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(1): %v", err)
+	}
+	if stats1.RecordsCopied != count-1 {
+		t.Fatalf("stats1.RecordsCopied=%d want %d", stats1.RecordsCopied, count-1)
+	}
+	if stats1.SourceSegmentsUnreferenced != count-1 || stats1.SourceSegmentsStillReferenced != 0 {
+		t.Fatalf("stats1 unreferenced=%d stillReferenced=%d want %d/0",
+			stats1.SourceSegmentsUnreferenced, stats1.SourceSegmentsStillReferenced, count-1)
+	}
+	advancePastRetainedDurableSlotForTest(t, d)
+	if _, err := d.ValueLogGC(ctx, ValueLogGCOptions{
+		ObservedSourceFileIDs:            stats1.SourceFileIDsUnreferenced,
+		ObservedSourceAssumeUnreferenced: true,
+		ObservedSourceReclaimActive:      true,
+	}); err != nil {
+		t.Fatalf("ValueLogGC(1): %v", err)
+	}
+	segsAfter1, err := listValueLogSegments(dir)
+	if err != nil {
+		t.Fatalf("listValueLogSegments(1): %v", err)
+	}
+	if len(segsAfter1) != 2 {
+		t.Fatalf("segments after coalesce+GC=%d want 2 (1 untouched active + 1 coalesced)", len(segsAfter1))
+	}
+
+	// Second rewrite pass must be a strict no-op (only 1 non-active segment left -> zero churn).
+	stats2, err := d.ValueLogRewriteOnline(ctx, opts)
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(2): %v", err)
+	}
+	if stats2.RecordsCopied != 0 {
+		t.Fatalf("stats2.RecordsCopied=%d want 0 (must not churn once consolidated)", stats2.RecordsCopied)
+	}
+	if stats2.SegmentsAfter != 2 {
+		t.Fatalf("stats2.SegmentsAfter=%d want 2", stats2.SegmentsAfter)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	d, err = Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for k, want := range expected {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: len=%d want=%d", k, len(got), len(want))
+		}
+	}
+}
+
+func TestValueLogRewriteOnline_SingleSmallLane253SegmentDoesNotChurn(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	val := bytes.Repeat([]byte("z"), 1024)
+	ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 800_000, 1, func(int) []byte { return val })
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("only"), ptrs[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	opts := ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio: 0.30,
+		MinSegmentStaleBytes: 1,
+	}
+	for pass := 1; pass <= 2; pass++ {
+		stats, err := d.ValueLogRewriteOnline(ctx, opts)
+		if err != nil {
+			t.Fatalf("pass %d ValueLogRewriteOnline: %v", pass, err)
+		}
+		if stats.RecordsCopied != 0 {
+			t.Fatalf("pass %d RecordsCopied=%d want 0", pass, stats.RecordsCopied)
+		}
+		if stats.SegmentsAfter != 1 {
+			t.Fatalf("pass %d SegmentsAfter=%d want 1", pass, stats.SegmentsAfter)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(ValueLogDirPath(dir), fmt.Sprintf("value-l%d-000002.log", defaultRewriteLaneID))); !os.IsNotExist(err) {
+		t.Fatalf("unexpected second lane-253 segment created: stat err=%v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

@@ -46,6 +46,26 @@ import (
 
 const defaultValueLogRewriteSegmentBytes = 128 << 20
 
+const (
+	// defaultRewriteLaneID is the primary dedicated rewrite lane reserved
+	// below SystemValueLogLaneID (254) and rewriteLeafLogLaneID (255).
+	defaultRewriteLaneID uint32 = SystemValueLogLaneID - 1
+	// defaultRewriteCoalesceMaxSegmentBytes bounds which sealed rewrite-lane
+	// segments qualify as small enough to coalesce across incremental online
+	// rewrite cycles (also capped at half the effective target segment size).
+	defaultRewriteCoalesceMaxSegmentBytes int64 = 8 << 20
+	// rewriteCoalesceMinCount requires at least two small rewrite-lane
+	// segments before coalescing so a single segment never self-rewrites.
+	rewriteCoalesceMinCount = 2
+	// rewriteCoalesceStandaloneCount bounds how many small sealed
+	// rewrite-lane segments may sit uncoalesced even under skewed sizes.
+	rewriteCoalesceStandaloneCount = 4
+	// rewriteCoalesceMinPeerRatioDenom requires smaller peers' combined live
+	// bytes to be at least 1/4 of a candidate's live bytes (unless the
+	// standalone count cap is reached) to avoid O(N^2) rewrite amplification.
+	rewriteCoalesceMinPeerRatioDenom = 4
+)
+
 const rewriteDictMinPayloadBytes = 32 << 10
 const rewriteDictBatchMaxK = 64
 const rewriteBlockBatchMaxK = valuelog.MaxFrameK
@@ -313,6 +333,12 @@ type ValueLogRewriteOnlineOptions struct {
 	// rewrite can skip redundant reachability scans when StateToken, value-log
 	// set contents/sizes, and protected paths still match exactly.
 	precomputedAudit *precomputedValueLogRewriteAudit
+	// reservedRewriteLanes carries valuelog.Manager.ReservedRewriteLanes into
+	// sparse selection so producer lanes are never coalesced as rewrite lanes.
+	reservedRewriteLanes []uint32
+	// coalesceTargetSegmentBytes carries the effective target segment size
+	// (including cold-tier caps) into small rewrite-lane coalescing.
+	coalesceTargetSegmentBytes int64
 }
 
 type precomputedValueLogRewriteAudit struct {
@@ -2827,6 +2853,8 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 			intent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 			opts.promotionIntent = &intent
 		}
+		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
 		if err != nil {
 			return plan, err
@@ -3295,6 +3323,143 @@ type rewriteSourceSegment struct {
 	codecUpgrade  bool
 }
 
+type rewriteCoalesceCandidate struct {
+	fileID    uint32
+	liveBytes int64
+}
+
+func isRewriteLaneReserved(lane uint32, reserved []uint32) bool {
+	for _, r := range reserved {
+		if r == lane {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveRewriteCoalesceTargetBytes(opts ValueLogRewriteOnlineOptions) int64 {
+	if opts.coalesceTargetSegmentBytes > 0 {
+		return opts.coalesceTargetSegmentBytes
+	}
+	if opts.MaxSegmentBytes > 0 {
+		return opts.MaxSegmentBytes
+	}
+	return defaultValueLogRewriteSegmentBytes
+}
+
+func rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes int64) int64 {
+	if targetSegBytes <= 0 {
+		return 0
+	}
+	half := targetSegBytes / 2
+	if half > defaultRewriteCoalesceMaxSegmentBytes {
+		return defaultRewriteCoalesceMaxSegmentBytes
+	}
+	return half
+}
+
+func (db *DB) effectiveValueLogRewriteMaxSegmentBytes(opts ValueLogRewriteOnlineOptions) int64 {
+	maxBytes := opts.MaxSegmentBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultValueLogRewriteSegmentBytes
+		if effectiveRewriteTier(opts.compressionTier) == compresspolicy.TierColdCompact &&
+			db != nil && db.valueLogGenerationPolicy == ValueLogGenerationHotWarmCold && db.valueLogColdSegmentTarget > 0 {
+			maxBytes = min(maxBytes, db.valueLogColdSegmentTarget)
+		}
+	}
+	if db != nil && db.indexPackedValuePtr {
+		const packedMax = int64(^uint32(0)) - 4
+		if maxBytes > packedMax {
+			maxBytes = packedMax
+		}
+	}
+	return maxBytes
+}
+
+// selectRewriteCoalesceAdditions returns additional small sealed rewrite-lane
+// segment IDs to coalesce into the current pass while strictly avoiding
+// single-segment self-rewrites, respecting MaxSourceSegments/MaxSourceBytes/
+// targetSegBytes, and bounding rewrite amplification on skewed sizes.
+func selectRewriteCoalesceAdditions(
+	pool []rewriteCoalesceCandidate,
+	selected map[uint32]struct{},
+	selectedBytes int64,
+	maxSourceSegments int,
+	maxSourceBytes int64,
+	targetSegBytes int64,
+) []uint32 {
+	if len(pool) < rewriteCoalesceMinCount || targetSegBytes <= 0 {
+		return nil
+	}
+	var (
+		unselected   []rewriteCoalesceCandidate
+		alreadyCount int
+		alreadyBytes int64
+	)
+	for _, c := range pool {
+		if _, ok := selected[c.fileID]; ok {
+			alreadyCount++
+			alreadyBytes += c.liveBytes
+			continue
+		}
+		unselected = append(unselected, c)
+	}
+	if len(unselected) == 0 || alreadyCount+len(unselected) < rewriteCoalesceMinCount {
+		return nil
+	}
+	remainingSlots := -1
+	if maxSourceSegments > 0 {
+		remainingSlots = maxSourceSegments - len(selected)
+		if remainingSlots <= 0 {
+			return nil
+		}
+	}
+	// Sort ascending by live bytes (then fileID) so small peers buddy up
+	// without repeatedly rewriting a much larger segment.
+	sort.SliceStable(unselected, func(i, j int) bool {
+		if unselected[i].liveBytes != unselected[j].liveBytes {
+			return unselected[i].liveBytes < unselected[j].liveBytes
+		}
+		return unselected[i].fileID < unselected[j].fileID
+	})
+	standalone := len(unselected) >= rewriteCoalesceStandaloneCount
+	var picked []uint32
+	curSelectedBytes := selectedBytes
+	curOutputBytes := alreadyBytes
+	groupLiveSum := alreadyBytes
+	groupCount := alreadyCount
+	for _, c := range unselected {
+		if remainingSlots >= 0 && len(picked) >= remainingSlots {
+			break
+		}
+		if maxSourceBytes > 0 && curSelectedBytes+c.liveBytes > maxSourceBytes {
+			break
+		}
+		if curOutputBytes+c.liveBytes > targetSegBytes {
+			if groupCount >= rewriteCoalesceMinCount {
+				break
+			}
+			continue
+		}
+		if !standalone && groupCount > 0 && c.liveBytes > 0 {
+			// Overflow-safe check for groupLiveSum * denom < c.liveBytes.
+			minPeerSum := (c.liveBytes + rewriteCoalesceMinPeerRatioDenom - 1) / rewriteCoalesceMinPeerRatioDenom
+			if groupLiveSum < minPeerSum {
+				break
+			}
+		}
+		picked = append(picked, c.fileID)
+		curSelectedBytes += c.liveBytes
+		curOutputBytes += c.liveBytes
+		groupLiveSum += c.liveBytes
+		groupCount++
+	}
+	if len(picked) == 0 || groupCount < rewriteCoalesceMinCount {
+		return nil
+	}
+	return picked
+}
+
 func selectRewriteSourceSegments(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64) map[uint32]struct{} {
 	selected, _ := selectRewriteSourceSegmentsWithStats(opts, files, active, liveByID)
 	return selected
@@ -3376,6 +3541,11 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
 	explicitSources := len(opts.SourceFileIDs) > 0
+	explicitChunks := len(opts.SourceChunks) > 0
+	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
+	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
+	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
+	var coalescePool []rewriteCoalesceCandidate
 	for _, id := range candidateFileIDs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -3517,6 +3687,14 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 			}
 		}
+		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
+			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
+				coalescePool = append(coalescePool, rewriteCoalesceCandidate{
+					fileID:    id,
+					liveBytes: liveBytes,
+				})
+			}
+		}
 		if !staleEligible && !codecUpgrade {
 			continue
 		}
@@ -3530,7 +3708,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		})
 	}
 
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && len(coalescePool) < rewriteCoalesceMinCount {
 		return map[uint32]struct{}{}, stats, nil
 	}
 
@@ -3584,6 +3762,11 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				stats.codecUpgradeIDs = make(map[uint32]struct{})
 			}
 			stats.codecUpgradeIDs[candidate.fileID] = struct{}{}
+		}
+	}
+	if len(coalescePool) >= rewriteCoalesceMinCount {
+		for _, id := range selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, targetSegBytes) {
+			selected[id] = struct{}{}
 		}
 	}
 	return selected, stats, nil
@@ -3973,6 +4156,8 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			intent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 			opts.promotionIntent = &intent
 		}
+		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
 			releaseSet()
@@ -4154,30 +4339,19 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
 	var coldValueFrameCap int
-	maxBytes := opts.MaxSegmentBytes
-	if maxBytes <= 0 {
-		maxBytes = defaultValueLogRewriteSegmentBytes
-		// Cold compaction writes to a fresh lane. Its newest segment stays
-		// active for rewrite selection, and any surviving group member keeps
-		// its entire frame live. Honor smaller configured cold targets so
-		// earlier segments can become independently reclaimable.
-		if rewriteTier == compresspolicy.TierColdCompact &&
-			db.valueLogGenerationPolicy == ValueLogGenerationHotWarmCold && db.valueLogColdSegmentTarget > 0 {
-			maxBytes = min(maxBytes, db.valueLogColdSegmentTarget)
-			// One live slot retains the whole frame. Give a small cold
-			// segment independent units of reclamation even when values
-			// survive in several parts of the segment. Single large values
-			// still occupy a frame of their own.
-			coldValueFrameCap = max(1, int(maxBytes/16))
-		}
-	}
-	if db.indexPackedValuePtr {
-		// Packed on-disk pointers store Offset as u32. Ensure rewritten segments
-		// rotate so newly written pointers remain representable.
-		const packedMax = int64(^uint32(0)) - 4
-		if maxBytes > packedMax {
-			maxBytes = packedMax
-		}
+	maxBytes := db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+	// Cold compaction writes to a fresh lane. Its newest segment stays
+	// active for rewrite selection, and any surviving group member keeps
+	// its entire frame live. Honor smaller configured cold targets so
+	// earlier segments can become independently reclaimable.
+	if opts.MaxSegmentBytes <= 0 &&
+		rewriteTier == compresspolicy.TierColdCompact &&
+		db.valueLogGenerationPolicy == ValueLogGenerationHotWarmCold && db.valueLogColdSegmentTarget > 0 {
+		// One live slot retains the whole frame. Give a small cold
+		// segment independent units of reclamation even when values
+		// survive in several parts of the segment. Single large values
+		// still occupy a frame of their own.
+		coldValueFrameCap = max(1, int(maxBytes/16))
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, db.valueLogIdentityPins)

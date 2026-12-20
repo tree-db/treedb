@@ -5273,13 +5273,14 @@ type normalizedInternalEntry struct {
 	repaired    bool
 }
 
-// internalLeafMaxKey returns a cloned copy of the maximum key stored in the
-// leaf referenced by ref. Non-leaf children fail closed as an ambiguous
-// mixed-depth layout rather than chasing potentially cyclic internal chains.
-func (z *Zipper) internalLeafMaxKey(ref page.ChildRef, metrics *adaptive.Metrics, scratch *mergeScratch) ([]byte, bool, error) {
+// internalLeafKeyBounds returns cloned copies of the minimum and maximum keys
+// stored in the leaf referenced by ref. Non-leaf children fail closed as an
+// ambiguous mixed-depth layout rather than chasing potentially cyclic internal
+// chains.
+func (z *Zipper) internalLeafKeyBounds(ref page.ChildRef, metrics *adaptive.Metrics, scratch *mergeScratch) (minKey, maxKey []byte, hasEntries bool, err error) {
 	n, _, leafScratch, leafScratchRef, loadSource, err := z.loadNodeRef(ref, scratch)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	recordZipperNodeLoad(metrics, ref, n, loadSource)
 	if leafScratchRef {
@@ -5289,17 +5290,25 @@ func (z *Zipper) internalLeafMaxKey(ref page.ChildRef, metrics *adaptive.Metrics
 	case page.PageTypeLeaf, 0:
 		cnt := n.Count()
 		if cnt == 0 {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		k, _, keyErr := n.GetLeafKeyFlagsView(cnt - 1)
+		minView, _, keyErr := n.GetLeafKeyFlagsView(0)
 		if keyErr != nil {
-			return nil, false, keyErr
+			return nil, nil, false, keyErr
 		}
-		return scratch.cloneSplitKey(k), true, nil
+		minKey = scratch.cloneSplitKey(minView)
+		if cnt == 1 {
+			return minKey, minKey, true, nil
+		}
+		maxView, _, keyErr := n.GetLeafKeyFlagsView(cnt - 1)
+		if keyErr != nil {
+			return nil, nil, false, keyErr
+		}
+		return minKey, scratch.cloneSplitKey(maxView), true, nil
 	case page.PageTypeInternal:
-		return nil, false, fmt.Errorf("%w: ambiguous mixed-depth non-leaf sibling during empty separator repair", ErrSpanNativeReducerValidation)
+		return nil, nil, false, fmt.Errorf("%w: ambiguous mixed-depth non-leaf sibling during empty separator repair", ErrSpanNativeReducerValidation)
 	default:
-		return nil, false, page.ErrInvalidPageType
+		return nil, nil, false, page.ErrInvalidPageType
 	}
 }
 
@@ -5405,13 +5414,30 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			}
 			return nil, nil, fmt.Errorf("%w: ambiguous empty separator on non-leaf child %d", ErrSpanNativeReducerValidation, i)
 		}
+		checkPrevBounds := func(prev normalizedInternalEntry, idx int) (prevMax []byte, hasPrevMax bool, err error) {
+			prevMin, prevMax, hasPrevMax, err := z.internalLeafKeyBounds(prev.child, metrics, scratch)
+			if err != nil {
+				return nil, false, err
+			}
+			if !hasPrevMax {
+				return nil, false, nil
+			}
+			prevLow := prev.key
+			if len(prevLow) == 0 {
+				prevLow = low
+			}
+			if len(prevLow) > 0 && bytes.Compare(prevMin, prevLow) < 0 {
+				return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes lower bound", ErrSpanNativeReducerValidation, idx)
+			}
+			return prevMax, true, nil
+		}
 		if nCount == 0 {
 			if leafScratchRef {
 				releaseLeafPageScratch(scratch, leafScratch)
 			}
-			// Validate that the retained predecessor is also a leaf and does
-			// not overlap upper bounds before dropping an empty malformed child.
-			prevMax, hasPrevMax, maxErr := z.internalLeafMaxKey(prev.child, metrics, scratch)
+			// Validate that the retained predecessor is also a leaf and stays
+			// within its lower and upper bounds before dropping an empty child.
+			prevMax, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 			if maxErr != nil {
 				return nil, nil, maxErr
 			}
@@ -5454,7 +5480,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		if len(prev.key) > 0 && bytes.Compare(firstKey, prev.key) <= 0 {
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d does not exceed previous separator", ErrSpanNativeReducerValidation, i)
 		}
-		prevMax, hasPrevMax, maxErr := z.internalLeafMaxKey(prev.child, metrics, scratch)
+		prevMax, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 		if maxErr != nil {
 			return nil, nil, maxErr
 		}

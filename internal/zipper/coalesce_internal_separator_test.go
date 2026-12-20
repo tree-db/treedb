@@ -1161,6 +1161,34 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 			t.Fatalf("expected ErrSpanNativeReducerValidation for multi-level ancestor upper bound violation, got %v", err)
 		}
 	})
+
+	t.Run("predecessor-min-below-lower-bound-on-empty-drop", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		// Right subtree has inherited lower bound "m", but its retained first
+		// leaf contains "b" (< "m") followed by a malformed empty child.
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"b", "old"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("b"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for predecessor min below lower bound, got %v", err)
+		}
+	})
 }
 
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {

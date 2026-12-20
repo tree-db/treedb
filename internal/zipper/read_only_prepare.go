@@ -1427,20 +1427,19 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			result.TouchedOldInternalChildren += uint64(count)
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
-		if !result.countTouchedOldEntries && count > 1 {
+		if !result.countTouchedOldEntries && count > 1 && (result.discardLeafSpans || result.leafSpanCallback != nil) {
 			normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
 			if normErr != nil {
 				return normErr
 			}
 			if normalized != nil {
-				// Pre-fix coalesceInternalChildren could leave an empty
-				// separator on a non-first internal child. Emit spans strictly
-				// from the normalized boundaries so ValidateLeafSpans passes,
-				// and force recursive apply so mergeInternal repairs the page.
 				result.ExactLeafSpans = false
 				return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
 			}
 		}
+		savedSpanLen := len(result.LeafSpans)
+		savedArenaLen := len(result.keyArena)
+		savedAbsence := result.primaryAbsenceCount
 		opIdx := 0
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)
@@ -1461,10 +1460,21 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 					// will drop or repair.
 					return fmt.Errorf("%w: malformed empty internal separator at child %d", ErrReadOnlyPrepareProfileLimit, i)
 				}
-				// Pre-fix coalesceInternalChildren could leave an empty
-				// separator on a non-first internal child. Fall back to
-				// recursive apply so span-native does not stitch against a
-				// shifted child range and mergeInternal can repair it.
+				// Roll back any spans emitted from earlier siblings of this
+				// malformed node, normalize boundaries, and force recursive
+				// apply so mergeInternal repairs the page.
+				clear(result.LeafSpans[savedSpanLen:])
+				result.LeafSpans = result.LeafSpans[:savedSpanLen]
+				result.keyArena = result.keyArena[:savedArenaLen]
+				result.primaryAbsenceCount = savedAbsence
+				normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+				if normErr != nil {
+					return normErr
+				}
+				if normalized != nil {
+					result.ExactLeafSpans = false
+					return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+				}
 				result.ExactLeafSpans = false
 			}
 			firstOpBeforeKey := false

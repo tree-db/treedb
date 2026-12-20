@@ -625,6 +625,7 @@ type connHandler struct {
 
 	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
 	txHasExecutedQuery  bool
+	txAbortedByDeadlock bool
 	skipUntilSync       bool
 	discardTrailingCopy bool
 
@@ -870,6 +871,7 @@ func (c *connHandler) cleanup() {
 	}
 	c.txOpts = nil
 	c.txHasExecutedQuery = false
+	c.txAbortedByDeadlock = false
 	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
 	c.releaseImplicitAdvScope()
@@ -1027,6 +1029,9 @@ func (c *connHandler) failExtended(err error) error {
 	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		if pgErr.Code == "40P01" {
+			c.txAbortedByDeadlock = true
+		}
 		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
 	c.skipUntilSync = true
@@ -1044,6 +1049,9 @@ func (c *connHandler) failSimple(err error) error {
 	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
+		if pgErr.Code == "40P01" {
+			c.txAbortedByDeadlock = true
+		}
 		c.releaseXactLocksOnError(pgErr.Code == "40P01")
 	}
 	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
@@ -2401,6 +2409,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		if c.txState == 'E' {
+			c.txAbortedByDeadlock = false
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
 				_ = c.tx.Rollback()
@@ -2469,6 +2478,12 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 						Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
 					}
 				}
+				if c.txAbortedByDeadlock {
+					return true, &PGError{
+						Code:    "25P02",
+						Message: "current transaction is aborted due to deadlock, commands ignored until end of transaction block",
+					}
+				}
 				if _, err := c.tx.ExecContext(ctx, s); err != nil {
 					return true, err
 				}
@@ -2508,6 +2523,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.restoreLocalSessionAll()
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
+		c.txAbortedByDeadlock = false
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil

@@ -152,6 +152,21 @@ func (t *advisoryLockTable) wouldDeadlockLocked(owner *sqlConn, k advisoryLockKe
 	}
 	visited := make(map[*sqlConn]struct{})
 	stack := []advisoryWaitNode{{requester: owner, key: k, shared: shared}}
+	enqueue := func(h *sqlConn) bool {
+		if h == nil {
+			return false
+		}
+		if h == owner {
+			return true
+		}
+		if _, seen := visited[h]; !seen {
+			visited[h] = struct{}{}
+			if w, ok := t.waiting[h]; ok {
+				stack = append(stack, advisoryWaitNode{requester: h, key: w.key, shared: w.shared})
+			}
+		}
+		return false
+	}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -160,15 +175,8 @@ func (t *advisoryLockTable) wouldDeadlockLocked(owner *sqlConn, k advisoryLockKe
 			continue
 		}
 		if e.exclCount > 0 && e.exclOwner != nil && e.exclOwner != cur.requester {
-			h := e.exclOwner
-			if h == owner {
+			if enqueue(e.exclOwner) {
 				return true
-			}
-			if _, seen := visited[h]; !seen {
-				visited[h] = struct{}{}
-				if w, ok := t.waiting[h]; ok {
-					stack = append(stack, advisoryWaitNode{requester: h, key: w.key, shared: w.shared})
-				}
 			}
 		}
 		if !cur.shared && e.sharedCnt != nil {
@@ -176,13 +184,19 @@ func (t *advisoryLockTable) wouldDeadlockLocked(owner *sqlConn, k advisoryLockKe
 				if cnt <= 0 || h == nil || h == cur.requester {
 					continue
 				}
-				if h == owner {
+				if enqueue(h) {
 					return true
 				}
-				if _, seen := visited[h]; !seen {
-					visited[h] = struct{}{}
-					if w, ok := t.waiting[h]; ok {
-						stack = append(stack, advisoryWaitNode{requester: h, key: w.key, shared: w.shared})
+			}
+		}
+		if cur.shared && e.exclWaiters > 0 {
+			holdsKey := e.exclOwner == cur.requester || (e.sharedCnt != nil && e.sharedCnt[cur.requester] > 0)
+			if !holdsKey {
+				for wOwner, w := range t.waiting {
+					if !w.shared && w.key == cur.key && wOwner != cur.requester {
+						if enqueue(wOwner) {
+							return true
+						}
 					}
 				}
 			}
@@ -340,21 +354,24 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		inExclWait      bool
 		waitEntry       *advisoryLockEntry
 	)
-	clearWaitLocked := func() {
+	clearWaitLocked := func(notify bool) {
 		delete(t.waiting, owner)
 		if inExclWait && waitEntry != nil {
 			waitEntry.exclWaiters--
 			inExclWait = false
+			if notify && waitEntry.exclWaiters == 0 {
+				t.notifyWaitersLocked(waitEntry)
+			}
 		}
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			t.mu.Lock()
 			if waitEntry != nil {
-				clearWaitLocked()
+				clearWaitLocked(true)
 				t.cleanupIfEmptyLocked(k, waitEntry)
 			} else {
-				clearWaitLocked()
+				clearWaitLocked(true)
 			}
 			t.mu.Unlock()
 			return err
@@ -362,10 +379,10 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		if checkDisconnect != nil && checkDisconnect() {
 			t.mu.Lock()
 			if waitEntry != nil {
-				clearWaitLocked()
+				clearWaitLocked(true)
 				t.cleanupIfEmptyLocked(k, waitEntry)
 			} else {
-				clearWaitLocked()
+				clearWaitLocked(true)
 			}
 			t.mu.Unlock()
 			return context.Canceled
@@ -374,10 +391,10 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		if owner.advClosed {
 			t.mu.Lock()
 			if waitEntry != nil {
-				clearWaitLocked()
+				clearWaitLocked(true)
 				t.cleanupIfEmptyLocked(k, waitEntry)
 			} else {
-				clearWaitLocked()
+				clearWaitLocked(true)
 			}
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
@@ -386,7 +403,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		t.mu.Lock()
 		e := t.getOrCreateLocked(k)
 		if t.canAcquireLocked(e, owner, shared) {
-			clearWaitLocked()
+			clearWaitLocked(false)
 			t.recordAcquireLocked(e, owner, shared)
 			owner.trackAdvisoryLockLocked(k, shared, xact)
 			t.mu.Unlock()
@@ -394,7 +411,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			return nil
 		}
 		if t.wouldDeadlockLocked(owner, k, shared) {
-			clearWaitLocked()
+			clearWaitLocked(true)
 			t.cleanupIfEmptyLocked(k, e)
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
@@ -427,7 +444,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			case <-tickCh:
 				if checkDisconnect() {
 					t.mu.Lock()
-					clearWaitLocked()
+					clearWaitLocked(true)
 					t.removeWaiterLocked(e, waitCh)
 					t.cleanupIfEmptyLocked(k, e)
 					t.mu.Unlock()
@@ -435,7 +452,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 				}
 			case <-ctx.Done():
 				t.mu.Lock()
-				clearWaitLocked()
+				clearWaitLocked(true)
 				t.removeWaiterLocked(e, waitCh)
 				t.cleanupIfEmptyLocked(k, e)
 				t.mu.Unlock()

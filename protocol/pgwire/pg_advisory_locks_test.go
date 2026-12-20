@@ -599,3 +599,61 @@ done:
 		t.Fatalf("false binary bool = %x, want 00", falseCell)
 	}
 }
+
+func TestPGWire_DeadlockRejectsRollbackToSavepoint(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1901)`, `SAVEPOINT s1`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("cA %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1902)`} {
+		if res := cB.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("cB %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+
+	bDone := make(chan queryResult, 1)
+	go func() {
+		bDone <- cB.simpleQuery(`SELECT pg_advisory_xact_lock(1901)`)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// cA hits deadlock (40P01) which aborts the whole transaction and releases 1901.
+	res := cA.simpleQuery(`SELECT pg_advisory_xact_lock(1902)`)
+	if res.err == nil || res.err.Code != "40P01" {
+		t.Fatalf("expected 40P01 for cA, got %+v", res)
+	}
+
+	// cB unblocks immediately.
+	select {
+	case bRes := <-bDone:
+		if bRes.err != nil {
+			t.Fatalf("surviving cB failed: %s: %v", bRes.err.Code, bRes.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("surviving cB stayed blocked after cA deadlock")
+	}
+
+	// cA must NOT be allowed to resume via ROLLBACK TO SAVEPOINT s1.
+	spRes := cA.simpleQuery(`ROLLBACK TO SAVEPOINT s1`)
+	if spRes.err == nil || spRes.err.Code != "25P02" {
+		t.Fatalf("expected 25P02 rejecting ROLLBACK TO SAVEPOINT after deadlock, got %+v", spRes)
+	}
+
+	// Full ROLLBACK restores idle cleanly, and subsequent BEGIN/SAVEPOINT/ROLLBACK TO works again.
+	if rbRes := cA.simpleQuery(`ROLLBACK`); rbRes.err != nil {
+		t.Fatalf("full ROLLBACK failed: %s: %v", rbRes.err.Code, rbRes.err)
+	}
+	for _, stmt := range []string{`BEGIN`, `SAVEPOINT s2`, `ROLLBACK TO SAVEPOINT s2`, `ROLLBACK`} {
+		if okRes := cA.simpleQuery(stmt); okRes.err != nil {
+			t.Fatalf("post-recovery %s failed: %s: %v", stmt, okRes.err.Code, okRes.err)
+		}
+	}
+	_ = cB.simpleQuery(`COMMIT`)
+}

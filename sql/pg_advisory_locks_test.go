@@ -1440,3 +1440,148 @@ func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {
 		t.Fatalf("expected empty lock table, got entries=%d waiting=%d", entries, waiting)
 	}
 }
+
+func TestPGAdvisoryLock_CancelledExclWaiterWakesSharedAndWriterPrefDeadlock(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+	cC, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cC.Close()
+
+	connector.advisoryMu.Lock()
+	tbl := connector.advisoryLocks
+	connector.advisoryMu.Unlock()
+
+	// Case 1: Cancelling the last queued exclusive waiter wakes waiting shared readers immediately.
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock_shared(1801)`)
+	if tbl == nil {
+		connector.advisoryMu.Lock()
+		tbl = connector.advisoryLocks
+		connector.advisoryMu.Unlock()
+	}
+	keyX := advisoryLockKey{key: 1801}
+	bCtx, cancelB := context.WithCancel(ctx)
+	bDone := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		bDone <- cB.QueryRowContext(bCtx, `SELECT pg_advisory_lock(1801)`).Scan(&dummy)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		e := tbl.entries[keyX]
+		ew := 0
+		if e != nil {
+			ew = e.exclWaiters
+		}
+		tbl.mu.Unlock()
+		if ew == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cDone := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		cDone <- cC.QueryRowContext(ctx, `SELECT pg_advisory_lock_shared(1801)`).Scan(&dummy)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-cDone:
+		cancelB()
+		t.Fatalf("cC shared bypassed queued exclusive waiter cB: %v", err)
+	default:
+	}
+
+	// Cancel cB while cA STILL holds shared 1801 -> cC MUST acquire shared promptly.
+	cancelB()
+	if err := <-bDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cB context.Canceled, got %v", err)
+	}
+	select {
+	case err := <-cDone:
+		if err != nil {
+			t.Fatalf("cC shared failed after cB cancelled: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cC shared stayed blocked after last exclusive waiter cB cancelled")
+	}
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
+
+	// Case 2: 3-session writer-preference deadlock:
+	// A holds shared(X), B waits exclusive(X), C holds exclusive(Y) and waits shared(X) behind B,
+	// A requests exclusive(Y) -> must detect deadlock (40P01) immediately.
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock_shared(1802)`)
+	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_lock(1803)`)
+
+	bCtx2, cancelB2 := context.WithCancel(ctx)
+	bDone2 := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		bDone2 <- cB.QueryRowContext(bCtx2, `SELECT pg_advisory_lock(1802)`).Scan(&dummy)
+	}()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		e := tbl.entries[advisoryLockKey{key: 1802}]
+		ew := 0
+		if e != nil {
+			ew = e.exclWaiters
+		}
+		tbl.mu.Unlock()
+		if ew == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cCtx2, cancelC2 := context.WithCancel(ctx)
+	cDone2 := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		cDone2 <- cC.QueryRowContext(cCtx2, `SELECT pg_advisory_lock_shared(1802)`).Scan(&dummy)
+	}()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		wn := len(tbl.waiting)
+		tbl.mu.Unlock()
+		if wn == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	advLockQuerySQLState(t, ctx, cA, "40P01", `SELECT pg_advisory_lock(1803)`)
+
+	cancelB2()
+	cancelC2()
+	<-bDone2
+	<-cDone2
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, cC, `SELECT pg_advisory_unlock_all()`)
+
+	tbl.mu.Lock()
+	entries, waiting := len(tbl.entries), len(tbl.waiting)
+	tbl.mu.Unlock()
+	if entries != 0 || waiting != 0 {
+		t.Fatalf("expected empty lock table, got entries=%d waiting=%d", entries, waiting)
+	}
+}

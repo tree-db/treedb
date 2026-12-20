@@ -320,6 +320,7 @@ func (p *parser) parseRoleOptions(stmt *RoleStmt, create bool) error {
 // roleInfo is a stored role definition. Attributes are recorded only;
 // TreeDB does not enforce authentication or privileges.
 type roleInfo struct {
+	oid                                             uint32
 	name                                            string
 	superuser, createDB, createRole, inherit, login bool
 	replication, bypassRLS                          bool
@@ -359,8 +360,9 @@ func (r *roleInfo) apply(o *RoleOptions) {
 // TODO(#6851): persist roles with other catalog metadata and expose them via
 // pg_roles / pg_user once those catalog views exist.
 type roleRegistry struct {
-	mu    sync.Mutex
-	roles map[string]*roleInfo
+	mu      sync.Mutex
+	nextOID uint32
+	roles   map[string]*roleInfo
 }
 
 func reservedRoleName(name string) error {
@@ -374,14 +376,17 @@ func reservedRoleName(name string) error {
 	return nil
 }
 
-func (r *roleRegistry) exists(name string) bool {
+func (r *roleRegistry) lookupOID(name string) (uint32, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.roles == nil {
-		return false
+		return 0, false
 	}
-	_, ok := r.roles[name]
-	return ok
+	info, ok := r.roles[name]
+	if !ok {
+		return 0, false
+	}
+	return info.oid, true
 }
 
 func (r *roleRegistry) exec(s *RoleStmt) error {
@@ -399,7 +404,11 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		if _, ok := r.roles[name]; ok {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
 		}
-		info := &roleInfo{name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
+		if r.nextOID < 16384 {
+			r.nextOID = 16384
+		}
+		info := &roleInfo{oid: r.nextOID, name: name, inherit: true, login: s.Keyword == "USER", connLimit: -1}
+		r.nextOID++
 		info.apply(&s.Options)
 		r.roles[name] = info
 	case RoleAlter:

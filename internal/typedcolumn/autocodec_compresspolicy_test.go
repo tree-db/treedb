@@ -629,15 +629,28 @@ func TestAutoCodecBalancedLargeDictPolicyAndInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("large_dict_high_leverage_ge_30pct_still_picks_zstd", func(t *testing.T) {
+	t.Run("large_dict_balanced_read_amp_excludes_zstd_without_override", func(t *testing.T) {
+		// Under default balanced L1 (no explicit ZSTDExtraSavingsRatio), the
+		// shared #658 4.0 read-amp ceiling excludes large logical dictionary
+		// ZSTD (4.5) even on high-leverage blocks.
 		sel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, highLevLarge, CompressionNone, nil, true, AutoCodecOptions{Profile: AutoCodecBalanced})
 		if err != nil {
 			t.Fatalf("balanced high-leverage dict: %v", err)
 		}
-		if sel.section.Compression != CompressionZSTD {
-			t.Fatalf("balanced high-leverage large dict (%.2f%% ZSTD delta) got %s, want zstd", highLevExtra*100, sel.section.Compression)
+		if sel.section.Compression != CompressionMinLZ {
+			t.Fatalf("balanced large dict (%.2f%% ZSTD delta) got %s, want minlz under 4.0 read-amp ceiling", highLevExtra*100, sel.section.Compression)
 		}
-		// Explicit override above actual savings forces MinLZ.
+		// Explicit override below actual savings admits ZSTD; above forces MinLZ.
+		admitSel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, highLevLarge, CompressionNone, nil, true, AutoCodecOptions{
+			Profile:               AutoCodecBalanced,
+			ZSTDExtraSavingsRatio: 0.30,
+		})
+		if err != nil {
+			t.Fatalf("override 0.30 high-leverage dict: %v", err)
+		}
+		if admitSel.section.Compression != CompressionZSTD {
+			t.Fatalf("explicit 0.30 override got %s, want zstd", admitSel.section.Compression)
+		}
 		overrideSel, _, err := selectImageSectionPayloadWithAutoCodecInto(nil, dictSec, highLevLarge, CompressionNone, nil, true, AutoCodecOptions{
 			Profile:               AutoCodecBalanced,
 			ZSTDExtraSavingsRatio: 0.90,

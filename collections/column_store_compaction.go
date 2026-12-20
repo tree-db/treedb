@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -186,6 +187,16 @@ func (c *Collection) columnStoreCompactWithLockTimeout(ctx context.Context, opts
 	if c == nil {
 		return stats, errCollectionNil
 	}
+	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
+		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
+	}
+	if opts.TypedColumnCompression != "" {
+		canonicalComp, err := canonicalCompactionTypedColumnCompression(opts.TypedColumnCompression)
+		if err != nil {
+			return stats, err
+		}
+		opts.TypedColumnCompression = canonicalComp
+	}
 	if c.nativeJSON != nil {
 		return c.nativeColumnStoreCompact(ctx, opts)
 	}
@@ -313,6 +324,13 @@ func (c *Collection) closeCollectionAndSiblingVectorIndexPreparedSearchCaches() 
 	}
 }
 
+func canonicalCompactionTypedColumnCompression(raw ColumnStoreTypedColumnCompression) (ColumnStoreTypedColumnCompression, error) {
+	if strings.EqualFold(strings.TrimSpace(string(raw)), string(ColumnStoreTypedColumnCompressionZSTD)) {
+		return ColumnStoreTypedColumnCompressionZSTD, nil
+	}
+	return canonicalColumnStoreTypedColumnCompression("typed_column_compression", raw)
+}
+
 func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
@@ -325,9 +343,6 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
 
-	if !compresspolicy.CompressionGoal(opts.CompressionGoal).Valid() {
-		return stats, fmt.Errorf("collections: invalid compression_goal %d", opts.CompressionGoal)
-	}
 	if opts.AutoCodecProfile != "" {
 		canonicalProfile, err := canonicalColumnStoreAutoCodecProfile(opts.AutoCodecProfile)
 		if err != nil {

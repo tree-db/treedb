@@ -1363,7 +1363,7 @@ func rewritePartitionedUpdateDefaults(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateColumnDefaultExprAST(sc, expr); err != nil {
+		if err := validateColumnDefaultExprASTWithMgr(sc, expr, mgr); err != nil {
 			return nil, err
 		}
 		if columnDefaultIsVolatile(expr) {

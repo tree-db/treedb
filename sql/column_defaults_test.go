@@ -2905,3 +2905,91 @@ func TestColumnDefaultsVolatileTextRejectedOnTemporalColumns(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnDefaultsTimestampWithTimeZonePrecisionCast(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE def_tstz_prec (
+		id INT PRIMARY KEY,
+		a TIMESTAMPTZ DEFAULT '2024-01-01 12:00:00+02'::timestamp(3) with time zone,
+		b TIMESTAMPTZ DEFAULT '2024-01-01 12:00:00+02'::timestamptz(3)
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE def_tstz_prec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO def_tstz_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT def_tstz_prec: %v", err)
+	}
+	var a, b string
+	if err := db.QueryRowContext(ctx, `SELECT a, b FROM def_tstz_prec WHERE id = 1`).Scan(&a, &b); err != nil {
+		t.Fatalf("SELECT def_tstz_prec: %v", err)
+	}
+	if a != b {
+		t.Fatalf("timestamp(3) with time zone default (%q) != timestamptz(3) default (%q)", a, b)
+	}
+	if !strings.HasPrefix(a, "2024-01-01 10:00:00") {
+		t.Fatalf("expected UTC-converted 2024-01-01 10:00:00..., got %q", a)
+	}
+}
+
+func TestColumnDefaultsVolatileTextRejectedOnJSONB(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"version_jsonb", `CREATE TABLE bad_vj_1 (id INT PRIMARY KEY, n JSONB DEFAULT version()) ENGINE = row`},
+		{"current_database_jsonb", `CREATE TABLE bad_vj_2 (id INT PRIMARY KEY, n JSONB DEFAULT current_database()) ENGINE = row`},
+		{"version_json", `CREATE TABLE bad_vj_3 (id INT PRIMARY KEY, n JSON DEFAULT version()) ENGINE = row`},
+		{"current_database_json", `CREATE TABLE bad_vj_4 (id INT PRIMARY KEY, n JSON DEFAULT current_database()) ENGINE = row`},
+	} {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		table   string
+		defExpr string
+	}{
+		{"version_to_jsonb", "alt_vj_1", "version()"},
+		{"current_database_to_jsonb", "alt_vj_2", "current_database()"},
+	} {
+		t.Run("alter_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, "CREATE TABLE "+tc.table+" (id INT PRIMARY KEY, c TEXT DEFAULT "+tc.defExpr+") ENGINE = row"); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+tc.table+" ALTER COLUMN c TYPE JSONB"); err == nil {
+				t.Fatalf("expected ALTER COLUMN TYPE JSONB on %s default to fail", tc.defExpr)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsNestedInvalidCastInVolatileDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('s4', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("SELECT setval('s4', 10): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_nested_cast (id INT PRIMARY KEY, v TEXT DEFAULT (nextval('s4')::nosuchtype)::text) ENGINE = row`); err == nil {
+		t.Fatalf("expected CREATE TABLE with nested invalid cast to fail")
+	}
+	var got int64
+	if err := db.QueryRowContext(ctx, `SELECT nextval('s4')`).Scan(&got); err != nil {
+		t.Fatalf("SELECT nextval('s4'): %v", err)
+	}
+	if got != 11 {
+		t.Fatalf("expected sequence s4 to remain untouched (nextval=11), got %d", got)
+	}
+}

@@ -704,7 +704,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 				if err != nil {
 					return nil, err
 				}
-				if err := validateColumnDefaultExprAST(*rowCol, expr); err != nil {
+				if err := validateColumnDefaultExprASTWithMgr(*rowCol, expr, mgr); err != nil {
 					return nil, err
 				}
 				if columnDefaultIsVolatile(expr) {

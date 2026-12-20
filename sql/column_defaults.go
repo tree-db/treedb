@@ -65,7 +65,7 @@ func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionM
 			return err
 		}
 	}
-	if err := validateColumnDefaultExprAST(col, expr); err != nil {
+	if err := validateColumnDefaultExprASTWithMgr(col, expr, mgr); err != nil {
 		return err
 	}
 	if columnDefaultIsVolatile(expr) {
@@ -95,10 +95,14 @@ func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionM
 }
 
 func validateColumnDefaultExprAST(col collections.RowColumnDef, e Expr) error {
-	return validateColumnDefaultExprASTAt(col, e, true)
+	return validateColumnDefaultExprASTAt(col, e, true, nil)
 }
 
-func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot bool) error {
+func validateColumnDefaultExprASTWithMgr(col collections.RowColumnDef, e Expr, mgr *collections.CollectionManager) error {
+	return validateColumnDefaultExprASTAt(col, e, true, mgr)
+}
+
+func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot bool, mgr *collections.CollectionManager) error {
 	if e == nil {
 		return fmt.Errorf("%w: DEFAULT expression for column %q cannot be empty", ErrSyntax, col.Name)
 	}
@@ -130,40 +134,40 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 		}
 		return fmt.Errorf("treedb/sql: DEFAULT expression for column %q cannot reference column or identifier %q", col.Name, n.Path())
 	case *BinaryExpr:
-		if err := validateColumnDefaultExprASTAt(col, n.Left, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Left, false, mgr); err != nil {
 			return err
 		}
-		return validateColumnDefaultExprASTAt(col, n.Right, false)
+		return validateColumnDefaultExprASTAt(col, n.Right, false, mgr)
 	case *UnaryExpr:
 		switch n.Op {
 		case query.OpNeg, query.OpNot, query.OpBitNot:
 		default:
 			return fmt.Errorf("%w: unsupported unary operator in DEFAULT clause for column %q (see #766)", ErrUnsupportedSQL, col.Name)
 		}
-		return validateColumnDefaultExprASTAt(col, n.Child, false)
+		return validateColumnDefaultExprASTAt(col, n.Child, false, mgr)
 	case *InExpr:
-		if err := validateColumnDefaultExprASTAt(col, n.Child, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
 			return err
 		}
 		for _, item := range n.List {
-			if err := validateColumnDefaultExprASTAt(col, item, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, item, false, mgr); err != nil {
 				return err
 			}
 		}
 		return nil
 	case *BetweenExpr:
-		if err := validateColumnDefaultExprASTAt(col, n.Child, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
 			return err
 		}
-		if err := validateColumnDefaultExprASTAt(col, n.Low, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Low, false, mgr); err != nil {
 			return err
 		}
-		return validateColumnDefaultExprASTAt(col, n.High, false)
+		return validateColumnDefaultExprASTAt(col, n.High, false, mgr)
 	case *LikeExpr:
-		if err := validateColumnDefaultExprASTAt(col, n.Child, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
 			return err
 		}
-		return validateColumnDefaultExprASTAt(col, n.Pattern, false)
+		return validateColumnDefaultExprASTAt(col, n.Pattern, false, mgr)
 	case *JSONPathExpr:
 		return fmt.Errorf("%w: JSON path expression is not supported in DEFAULT clause for column %q", ErrUnsupportedSQL, col.Name)
 	case *FuncExpr:
@@ -178,7 +182,7 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 			return nil
 		}
 		for _, arg := range n.Args {
-			if err := validateColumnDefaultExprASTAt(col, arg, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, arg, false, mgr); err != nil {
 				return err
 			}
 		}
@@ -192,35 +196,45 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 		}
 		return nil
 	case *CastExpr:
-		return validateColumnDefaultExprASTAt(col, n.Expr, false)
+		if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+			if mgr != nil {
+				if _, ok, lErr := lookupUserType(mgr, n.TargetType); lErr != nil {
+					return lErr
+				} else if ok {
+					return validateColumnDefaultExprASTAt(col, n.Expr, false, mgr)
+				}
+			}
+			return fmt.Errorf("treedb/sql: invalid DEFAULT cast target type %q for column %q: %w", n.TargetType, col.Name, err)
+		}
+		return validateColumnDefaultExprASTAt(col, n.Expr, false, mgr)
 	case *ArrayExpr:
 		for _, el := range n.Elements {
-			if err := validateColumnDefaultExprASTAt(col, el, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, el, false, mgr); err != nil {
 				return err
 			}
 		}
 		return nil
 	case *SubscriptExpr:
-		if err := validateColumnDefaultExprASTAt(col, n.Target, false); err != nil {
+		if err := validateColumnDefaultExprASTAt(col, n.Target, false, mgr); err != nil {
 			return err
 		}
-		return validateColumnDefaultExprASTAt(col, n.Index, false)
+		return validateColumnDefaultExprASTAt(col, n.Index, false, mgr)
 	case *CaseExpr:
 		if n.Operand != nil {
-			if err := validateColumnDefaultExprASTAt(col, n.Operand, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, n.Operand, false, mgr); err != nil {
 				return err
 			}
 		}
 		for _, w := range n.Whens {
-			if err := validateColumnDefaultExprASTAt(col, w.Cond, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, w.Cond, false, mgr); err != nil {
 				return err
 			}
-			if err := validateColumnDefaultExprASTAt(col, w.Result, false); err != nil {
+			if err := validateColumnDefaultExprASTAt(col, w.Result, false, mgr); err != nil {
 				return err
 			}
 		}
 		if n.Else != nil {
-			return validateColumnDefaultExprASTAt(col, n.Else, false)
+			return validateColumnDefaultExprASTAt(col, n.Else, false, mgr)
 		}
 		return nil
 	case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
@@ -388,9 +402,7 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			return volatileDefaultType{rowType: collections.RowColString}, true
 		}
 	case *CastExpr:
-		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
-		base, _, _ := strings.Cut(t, "(")
-		base = strings.TrimSpace(base)
+		base, _ := splitCastTargetTypeModifier(n.TargetType)
 		switch base {
 		case "UUID":
 			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
@@ -507,7 +519,7 @@ func volatileDefaultExprCompatible(inferred volatileDefaultType, target collecti
 	if isTemporalDeclaredType(target) {
 		return isTemporalLogicalType(inferred.declaredType)
 	}
-	if inferred.declaredType == "UUID" && target.Type == collections.RowColJSON && target.ArrayElementType == "" {
+	if target.Type == collections.RowColJSON && target.ArrayElementType == "" && inferred.rowType == collections.RowColString {
 		return false
 	}
 	return volatileDefaultTypeCompatible(inferred.rowType, target)
@@ -522,7 +534,7 @@ func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target co
 	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" {
 		switch inferred {
-		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool, collections.RowColString:
+		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool:
 			return true
 		}
 	}
@@ -599,7 +611,7 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	}
 	valCol := col
 	valCol.Nullable = true
-	if err := validateColumnDefaultExprAST(valCol, expr); err != nil {
+	if err := validateColumnDefaultExprASTWithMgr(valCol, expr, mgr); err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
 	if columnDefaultIsVolatile(expr) {
@@ -926,16 +938,22 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 	}
 }
 
-func temporalCastColumnDef(targetType, colName string) (collections.RowColumnDef, bool) {
+func splitCastTargetTypeModifier(targetType string) (base, precSuffix string) {
 	t := strings.ToUpper(strings.TrimSpace(targetType))
-	base, rest, hasParen := strings.Cut(t, "(")
-	base = strings.TrimSpace(base)
-	precSuffix := ""
-	if hasParen {
-		if numStr, _, ok := strings.Cut(rest, ")"); ok {
-			precSuffix = "(" + strings.TrimSpace(numStr) + ")"
+	if lp := strings.IndexByte(t, '('); lp >= 0 {
+		if rp := strings.IndexByte(t[lp+1:], ')'); rp >= 0 {
+			rp += lp + 1
+			precSuffix = "(" + strings.TrimSpace(t[lp+1:rp]) + ")"
+			base = strings.Join(strings.Fields(t[:lp]+" "+t[rp+1:]), " ")
+			return base, precSuffix
 		}
+		return strings.TrimSpace(t[:lp]), ""
 	}
+	return strings.Join(strings.Fields(t), " "), ""
+}
+
+func temporalCastColumnDef(targetType, colName string) (collections.RowColumnDef, bool) {
+	base, precSuffix := splitCastTargetTypeModifier(targetType)
 	var declared string
 	switch base {
 	case "DATE":
@@ -972,9 +990,7 @@ func defaultExprPreservesLiteralWallClock(e Expr) bool {
 	case *LiteralExpr:
 		return n.Val.Kind == query.KindString
 	case *CastExpr:
-		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
-		base, _, _ := strings.Cut(t, "(")
-		base = strings.TrimSpace(base)
+		base, _ := splitCastTargetTypeModifier(n.TargetType)
 		switch base {
 		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "DATE", "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
 			return defaultExprPreservesLiteralWallClock(n.Expr)
@@ -1030,7 +1046,7 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	if err := validateColumnDefaultExprAST(sc, expr); err != nil {
+	if err := validateColumnDefaultExprASTWithMgr(sc, expr, mgr); err != nil {
 		return collections.RowValue{}, err
 	}
 	return evalColumnDefaultExpr(ctx, sc, expr, mgr)

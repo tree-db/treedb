@@ -54,7 +54,7 @@ func parseColumnDefaultExprCached(exprSQL string) (Expr, error) {
 	return expr, nil
 }
 
-func validateColumnDefaultExpr(col collections.RowColumnDef, expr Expr) error {
+func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionManager, col collections.RowColumnDef, expr Expr) error {
 	if strings.TrimSpace(col.DefaultExpr) == "" {
 		return fmt.Errorf("%w: DEFAULT expression for column %q cannot be empty", ErrSyntax, col.Name)
 	}
@@ -69,15 +69,22 @@ func validateColumnDefaultExpr(col collections.RowColumnDef, expr Expr) error {
 		return err
 	}
 	if columnDefaultIsVolatile(expr) {
-		if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, col) {
-			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", col.Name, inferred, col.Type)
+		if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, col) {
+			targetType := rowDeclaredSQLType(col)
+			if targetType == "" {
+				targetType = string(col.Type)
+			}
+			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", col.Name, inferred, targetType)
 		}
 		return nil
 	}
-	stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stubCtx := context.WithValue(ctx, insertStatementTimestampKey{}, int64(0))
 	valCol := col
 	valCol.Nullable = true
-	if _, err := evalColumnDefaultExpr(stubCtx, valCol, expr, nil); err != nil {
+	if _, err := evalColumnDefaultExpr(stubCtx, valCol, expr, mgr); err != nil {
 		return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
 	}
 	return nil
@@ -338,48 +345,68 @@ func columnDefaultIsVolatile(e Expr) bool {
 	}
 }
 
-func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
+type volatileDefaultType struct {
+	rowType      collections.RowColumnType
+	declaredType string
+}
+
+func (v volatileDefaultType) String() string {
+	if v.declaredType != "" {
+		return v.declaredType
+	}
+	return string(v.rowType)
+}
+
+func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		switch n.Val.Kind {
 		case query.KindInt64, query.KindUint64:
-			return collections.RowColInt64, true
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case query.KindFloat64:
-			return collections.RowColFloat64, true
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case query.KindString:
-			return collections.RowColString, true
+			return volatileDefaultType{rowType: collections.RowColString}, true
 		case query.KindBool:
-			return collections.RowColBool, true
+			return volatileDefaultType{rowType: collections.RowColBool}, true
 		}
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
-			return collections.RowColInt64, true
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "RANDOM":
-			return collections.RowColFloat64, true
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
-			return collections.RowColString, true
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
 		}
 	case *CastExpr:
 		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
 		base, _, _ := strings.Cut(t, "(")
 		base = strings.TrimSpace(base)
 		switch base {
-		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "DATE", "TIMESTAMP", "TIMESTAMPTZ":
-			return collections.RowColString, true
+		case "UUID":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
+		case "DATE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "DATE"}, true
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMP"}, true
+		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMPTZ"}, true
+		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return volatileDefaultType{rowType: collections.RowColString}, true
 		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
-			return collections.RowColInt64, true
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
-			return collections.RowColFloat64, true
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case "BOOL", "BOOLEAN":
-			return collections.RowColBool, true
+			return volatileDefaultType{rowType: collections.RowColBool}, true
 		case "BYTEA":
-			return collections.RowColBytes, true
+			return volatileDefaultType{rowType: collections.RowColBytes}, true
 		case "JSON", "JSONB":
-			return collections.RowColJSON, true
+			return volatileDefaultType{rowType: collections.RowColJSON}, true
 		}
 	case *UnaryExpr:
-		return inferVolatileDefaultRowType(n.Child)
+		return inferVolatileDefaultType(n.Child)
 	case *BinaryExpr:
 		switch n.Op {
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
@@ -387,28 +414,43 @@ func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 			query.OpAnd, query.OpOr,
 			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
 			query.OpTextSearchMatch:
-			return collections.RowColBool, true
+			return volatileDefaultType{rowType: collections.RowColBool}, true
 		case query.OpConcat:
-			return collections.RowColString, true
+			return volatileDefaultType{rowType: collections.RowColString}, true
 		case query.OpDiv, query.OpPow:
-			return collections.RowColFloat64, true
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
-			lt, lok := inferVolatileDefaultRowType(n.Left)
-			rt, rok := inferVolatileDefaultRowType(n.Right)
+			lt, lok := inferVolatileDefaultType(n.Left)
+			rt, rok := inferVolatileDefaultType(n.Right)
 			if lok && rok {
-				if lt == collections.RowColFloat64 || rt == collections.RowColFloat64 {
-					return collections.RowColFloat64, true
+				if lt.rowType == collections.RowColFloat64 || rt.rowType == collections.RowColFloat64 {
+					return volatileDefaultType{rowType: collections.RowColFloat64}, true
 				}
-				if lt == collections.RowColInt64 && rt == collections.RowColInt64 {
-					return collections.RowColInt64, true
+				if lt.rowType == collections.RowColInt64 && rt.rowType == collections.RowColInt64 {
+					return volatileDefaultType{rowType: collections.RowColInt64}, true
 				}
 			}
-			return "", false
+			return volatileDefaultType{}, false
 		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
-			return collections.RowColInt64, true
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		}
 	}
-	return "", false
+	return volatileDefaultType{}, false
+}
+
+func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
+	inferred, ok := inferVolatileDefaultType(e)
+	if !ok {
+		return "", false
+	}
+	return inferred.rowType, true
+}
+
+func volatileDefaultExprCompatible(inferred volatileDefaultType, target collections.RowColumnDef) bool {
+	if inferred.declaredType == "UUID" && isTemporalDeclaredType(target) {
+		return false
+	}
+	return volatileDefaultTypeCompatible(inferred.rowType, target)
 }
 
 func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target collections.RowColumnDef) bool {
@@ -499,11 +541,11 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
 	if columnDefaultIsVolatile(expr) {
-		inferred, ok := inferVolatileDefaultRowType(expr)
+		inferred, ok := inferVolatileDefaultType(expr)
 		if !ok {
 			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetType)
 		}
-		if !volatileDefaultTypeCompatible(inferred, col) {
+		if !volatileDefaultExprCompatible(inferred, col) {
 			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with new type %s (use DROP DEFAULT first)", col.Name, inferred, targetType)
 		}
 		if targetUT != nil {
@@ -807,7 +849,28 @@ func isTemporalDeclaredType(sc collections.RowColumnDef) bool {
 		d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(")
 }
 
-func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
+func defaultExprPreservesLiteralWallClock(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val.Kind == query.KindString
+	case *CastExpr:
+		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
+		base, _, _ := strings.Cut(t, "(")
+		base = strings.TrimSpace(base)
+		switch base {
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "DATE", "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return defaultExprPreservesLiteralWallClock(n.Expr)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.RowColumnDef, rv collections.RowValue, preserveLiteralWallClock bool) (collections.RowValue, error) {
 	if rv.IsNull || !isTemporalDeclaredType(sc) {
 		return rv, nil
 	}
@@ -817,7 +880,7 @@ func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.Row
 	}
 	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
 	if declared == "DATE" {
-		if hasTZ {
+		if hasTZ && !preserveLiteralWallClock {
 			loc, err := columnDefaultLocation(ctx)
 			if err != nil {
 				return collections.RowValue{}, err
@@ -827,7 +890,7 @@ func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.Row
 		return collections.RowString(t.Format("2006-01-02")), nil
 	}
 	isWithTZ := columnDefaultNowWithTZ(sc)
-	if hasTZ || isWithTZ {
+	if isWithTZ {
 		loc, err := columnDefaultLocation(ctx)
 		if err != nil {
 			return collections.RowValue{}, err
@@ -837,6 +900,12 @@ func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.Row
 		} else {
 			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
 		}
+	} else if hasTZ && !preserveLiteralWallClock {
+		loc, err := columnDefaultLocation(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		t = t.In(loc)
 	}
 	return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
 }
@@ -875,7 +944,7 @@ func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, exp
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv)
+	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv, defaultExprPreservesLiteralWallClock(expr))
 }
 
 func columnDefaultUsesStatementClock(e Expr) bool {

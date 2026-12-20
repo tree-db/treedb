@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -13,14 +14,14 @@ func TestColumnDefaultsASTCacheBoundedAndDDLUncached(t *testing.T) {
 	columnDefaultASTCacheMu.Unlock()
 
 	// Rejected and accepted DDL validation must not populate the global cache.
-	if err := validateColumnDefaultExpr(collections.RowColumnDef{
+	if err := validateColumnDefaultExpr(context.Background(), nil, collections.RowColumnDef{
 		Name:        "bad",
 		Type:        collections.RowColInt64,
 		DefaultExpr: "(TRUE AND FALSE)",
 	}, nil); err == nil {
 		t.Fatal("expected incompatible compound default to fail DDL validation")
 	}
-	if err := validateColumnDefaultExpr(collections.RowColumnDef{
+	if err := validateColumnDefaultExpr(context.Background(), nil, collections.RowColumnDef{
 		Name:        "ok",
 		Type:        collections.RowColInt64,
 		DefaultExpr: "42 + 1",

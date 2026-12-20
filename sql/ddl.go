@@ -1357,7 +1357,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 				if col.DefaultExpr == "" {
 					continue
 				}
-				if err := validateColumnDefaultExpr(cfg.RowSchema.Columns[i], col.DefaultAST); err != nil {
+				if err := validateColumnDefaultExpr(ctx, mgr, cfg.RowSchema.Columns[i], col.DefaultAST); err != nil {
 					return err
 				}
 			}

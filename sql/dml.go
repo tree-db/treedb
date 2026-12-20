@@ -311,6 +311,7 @@ func execUpdateCore(
 		if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
 		}
+
 		var totalAffected int64
 		for i, id := range joinRes.matchedIDs {
 			if err := ctx.Err(); err != nil {
@@ -361,6 +362,12 @@ func execUpdateCore(
 		if affected > 0 {
 			stats.ChunksExecuted++
 		}
+		return affected, stats, err
+	}
+
+	if format == collections.DocumentFormatTemplateV1 && hasVolatileDefaultOps(ops) {
+		affected, st, err := applyUpdateTemplateV1VolatileDefaults(ctx, mgr, col, ids, ops, chunkSize)
+		stats.add(st)
 		return affected, stats, err
 	}
 
@@ -701,8 +708,12 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 					return nil, err
 				}
 				if columnDefaultIsVolatile(expr) {
-					if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, *rowCol) {
-						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, rowCol.Type)
+					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, *rowCol) {
+						targetType := rowDeclaredSQLType(*rowCol)
+						if targetType == "" {
+							targetType = string(rowCol.Type)
+						}
+						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, targetType)
 					}
 					defCopy := *rowCol
 					op.DefaultCol = &defCopy
@@ -1087,6 +1098,92 @@ func applyUpdateSingle(
 	}
 }
 
+func buildTemplateV1UpdateItems(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+) ([]collections.TemplateV1PatchBatchItem, int64, error) {
+	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+	var noopMatched int64
+	colName := col.Meta().Name
+	for _, id := range ids {
+		filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !found {
+			continue
+		}
+		if len(filteredOps) == 0 {
+			noopMatched++
+			continue
+		}
+		if hasDeferredDefaultOps(filteredOps) {
+			filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		patches, err := buildTemplateV1Patches(filteredOps)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, collections.TemplateV1PatchBatchItem{
+			DocumentID: id,
+			Patches:    patches,
+		})
+	}
+	return items, noopMatched, nil
+}
+
+func applyUpdateTemplateV1VolatileDefaults(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+	chunkSize int,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	items, noopMatched, err := buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
+	if err != nil {
+		return 0, stats, err
+	}
+	if len(items) == 0 {
+		return noopMatched, stats, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultDMLChunkSize
+	}
+	matched := noopMatched
+	for start := 0; start < len(items); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return matched, stats, err
+		}
+		end := start + chunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		results, pstats, err := col.UpdateTemplateV1PatchBatch(items[start:end])
+		stats.TemplateV1PatchStats.FastPathSpliced += pstats.FastPathSpliced
+		stats.TemplateV1PatchStats.TemplateReusedWithoutJSON += pstats.TemplateReusedWithoutJSON
+		stats.TemplateV1PatchStats.NewTemplatePrepared += pstats.NewTemplatePrepared
+		stats.TemplateV1PatchStats.UnchangedNoOp += pstats.UnchangedNoOp
+		stats.ChunksExecuted++
+		if err != nil {
+			return matched, stats, err
+		}
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+	}
+	return matched, stats, nil
+}
+
 func applyUpdateChunk(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1104,34 +1201,10 @@ func applyUpdateChunk(
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64
 		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
-			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
-			colName := col.Meta().Name
-			for _, id := range ids {
-				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
-				if err != nil {
-					return 0, stats, err
-				}
-				if !found {
-					continue
-				}
-				if len(filteredOps) == 0 {
-					noopMatched++
-					continue
-				}
-				if hasDeferredDefaultOps(filteredOps) {
-					filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
-					if err != nil {
-						return 0, stats, err
-					}
-				}
-				patches, err := buildTemplateV1Patches(filteredOps)
-				if err != nil {
-					return 0, stats, err
-				}
-				items = append(items, collections.TemplateV1PatchBatchItem{
-					DocumentID: id,
-					Patches:    patches,
-				})
+			var err error
+			items, noopMatched, err = buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
+			if err != nil {
+				return 0, stats, err
 			}
 		} else {
 			patches, err := buildTemplateV1Patches(ops)

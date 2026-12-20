@@ -2173,3 +2173,161 @@ func TestColumnDefaultsPartitionedAndReturningNullDefaultAndAtthasdef(t *testing
 		t.Fatalf("expected atthasdef=false and column_default=NULL after DROP DEFAULT, got atthasdef=%v column_default=%+v", hasDefV, colDef)
 	}
 }
+
+func TestColumnDefaultsEnumAndDomainCastDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TYPE mood AS ENUM ('happy', 'sad')`); err != nil {
+		t.Fatalf("CREATE TYPE mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mood_tbl (id INT PRIMARY KEY, m mood NOT NULL DEFAULT 'happy'::mood)`); err != nil {
+		t.Fatalf("CREATE TABLE mood_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO mood_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT mood_tbl: %v", err)
+	}
+	var m string
+	if err := db.QueryRowContext(ctx, `SELECT m FROM mood_tbl WHERE id = 1`).Scan(&m); err != nil {
+		t.Fatalf("SELECT mood_tbl: %v", err)
+	}
+	if m != "happy" {
+		t.Fatalf("mood default = %q, want 'happy'", m)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mood_bad (id INT PRIMARY KEY, m mood NOT NULL DEFAULT 'angry'::mood)`); err == nil {
+		t.Fatal("expected invalid enum cast default to fail")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_score AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN pos_score: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE score_tbl (id INT PRIMARY KEY, s pos_score NOT NULL DEFAULT 5::pos_score)`); err != nil {
+		t.Fatalf("CREATE TABLE score_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO score_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT score_tbl: %v", err)
+	}
+	var s int64
+	if err := db.QueryRowContext(ctx, `SELECT s FROM score_tbl WHERE id = 1`).Scan(&s); err != nil {
+		t.Fatalf("SELECT score_tbl: %v", err)
+	}
+	if s != 5 {
+		t.Fatalf("domain default = %d, want 5", s)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE score_bad (id INT PRIMARY KEY, s pos_score NOT NULL DEFAULT (-1)::pos_score)`); err == nil {
+		t.Fatal("expected invalid domain cast default to fail")
+	}
+}
+
+func TestColumnDefaultsVolatileUpdateChunkAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr, tdbsql.WithDMLChunkSize(1)))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('vol_chunk_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_chunk_tbl (
+		id INT PRIMARY KEY,
+		v INT NOT NULL DEFAULT CASE WHEN nextval('vol_chunk_s') = 2 THEN NULL ELSE 1 END
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_chunk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_chunk_tbl (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT vol_chunk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_chunk_tbl SET v = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE with volatile default failing on second chunk to return an error")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+	var v1, v2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM vol_chunk_tbl WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM vol_chunk_tbl WHERE id = 2`).Scan(&v2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if v1 != 10 || v2 != 20 {
+		t.Fatalf("partial update leaked: got (v1=%d, v2=%d), want original (10, 20)", v1, v2)
+	}
+}
+
+func TestColumnDefaultsTimestampLiteralPreservesWallClock(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE ts_wallclock (
+		id INT PRIMARY KEY,
+		ts_lit TIMESTAMP NOT NULL DEFAULT '2024-01-01 12:00:00+02',
+		ts_tz_expr TIMESTAMP NOT NULL DEFAULT '2024-01-01 12:00:00+02'::timestamptz
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE ts_wallclock: %v", err)
+	}
+
+	utcCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "UTC", key == "timezone"
+	})
+	nyCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+
+	if _, err := db.ExecContext(utcCtx, `INSERT INTO ts_wallclock (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT utc: %v", err)
+	}
+	if _, err := db.ExecContext(nyCtx, `INSERT INTO ts_wallclock (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT ny: %v", err)
+	}
+
+	var lit1, lit2, tz1, tz2 string
+	if err := db.QueryRowContext(ctx, `SELECT ts_lit, ts_tz_expr FROM ts_wallclock WHERE id = 1`).Scan(&lit1, &tz1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ts_lit, ts_tz_expr FROM ts_wallclock WHERE id = 2`).Scan(&lit2, &tz2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if lit1 != "2024-01-01 12:00:00" || lit2 != "2024-01-01 12:00:00" {
+		t.Fatalf("TIMESTAMP literal default shifted by session tz: utc=%q ny=%q, want both '2024-01-01 12:00:00'", lit1, lit2)
+	}
+	if tz1 != "2024-01-01 10:00:00" || tz2 != "2024-01-01 05:00:00" {
+		t.Fatalf("TIMESTAMPTZ-cast default did not convert to session tz: utc=%q ny=%q, want '2024-01-01 10:00:00' and '2024-01-01 05:00:00'", tz1, tz2)
+	}
+}
+
+func TestColumnDefaultsUUIDVolatileTemporalRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ"} {
+		ddl := `CREATE TABLE uuid_bad_` + strings.ToLower(colType) + ` (id INT PRIMARY KEY, d ` + colType + ` DEFAULT gen_random_uuid())`
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected CREATE TABLE with %s DEFAULT gen_random_uuid() to fail", colType)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_alter_tbl (id INT PRIMARY KEY, s TEXT DEFAULT gen_random_uuid())`); err != nil {
+		t.Fatalf("CREATE TABLE uuid_alter_tbl: %v", err)
+	}
+	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ"} {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE uuid_alter_tbl ALTER COLUMN s TYPE `+colType); err == nil {
+			t.Fatalf("expected ALTER TABLE ... TYPE %s on gen_random_uuid() default to fail", colType)
+		} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+			t.Fatalf("expected DROP DEFAULT hint for ALTER TYPE %s, got: %v", colType, err)
+		}
+	}
+}

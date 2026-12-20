@@ -1305,3 +1305,75 @@ func TestPrivateCOWLeafPackDebtTimeoutClearsCodecUpgradeDeferral(t *testing.T) {
 			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
 	}
 }
+
+func TestPrivateCOWLeafPackNewDebtInvalidatesCodecUpgradeDeferralAt3s(t *testing.T) {
+	cases := []struct {
+		name     string
+		newGens  int
+		newBytes int64
+	}{
+		{name: "below_watermark_new_sealed_gen", newGens: 3, newBytes: 58 << 20},
+		{name: "above_debt_watermark", newGens: privateCOWLeafPackDebtGenerations, newBytes: privateCOWLeafPackDebtBytes},
+		{name: "emergency_debt_threshold", newGens: privateCOWLeafPackDebtGenerations, newBytes: privateCOWLeafPackEmergencyDebtBytes},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, backend := newCOWLeafPackBackoffFixture(t)
+			t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+			t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+			cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+			cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+			cache.valueLogGenerationLeafTarget = 128 << 20
+			backend.debtGenerations = 2
+			backend.debtBytes = 50 << 20
+			cache.vlogCodecUpgrade.leafPackDrainPending.Store(true)
+			cache.lastForegroundWriteUnixNano.Store(time.Now().Add(-5 * time.Second).UnixNano())
+			cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+
+			// Read-active no_candidates pass records deferral against (2, 50 MiB) -> 30s.
+			backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+				return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+			}
+			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+			if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+				t.Fatalf("read-active no_candidates slice: attempted=%v err=%v", attempted, err)
+			}
+			if !cache.privateCOWLeafPackCodecUpgradeDeferred() {
+				t.Fatal("expected codecUpgradeDeferred=true")
+			}
+
+			// Retain lastAttempt strictly between 3s and 30s ago (do NOT zero it!).
+			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-5 * time.Second).UnixNano())
+			// Unchanged debt while reads stay active remains deferred at 30s.
+			callsBefore := backend.calls
+			if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil || backend.calls != callsBefore {
+				t.Fatalf("unchanged deferred debt ran early: attempted=%v err=%v calls=%d want %d", attempted, err, backend.calls, callsBefore)
+			}
+
+			// New sealed debt arrives while reads remain active; deferral MUST
+			// invalidate immediately so runPrivateCOWLeafPackSlice admits at 3s.
+			backend.debtGenerations = tc.newGens
+			backend.debtBytes = tc.newBytes
+			cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+			attempted, err := cache.runPrivateCOWLeafPackSlice()
+			if !attempted || err != nil {
+				t.Fatalf("new debt after 5s with reads active was not admitted: attempted=%v err=%v", attempted, err)
+			}
+			if backend.calls != callsBefore+1 {
+				t.Fatalf("expected backend call for new debt: calls=%d want %d", backend.calls, callsBefore+1)
+			}
+			if backend.lastOpts.RepackCodecUpgradeToZSTD {
+				t.Fatal("expected RepackCodecUpgradeToZSTD=false while reads remain active")
+			}
+			wantDeferred := tc.newGens < privateCOWLeafPackDebtGenerations && tc.newBytes < privateCOWLeafPackDebtBytes
+			if got := cache.privateCOWLeafPackCodecUpgradeDeferred(); got != wantDeferred {
+				t.Fatalf("codecUpgradeDeferred=%v want %v after new-debt no_candidates pass", got, wantDeferred)
+			}
+			if !wantDeferred {
+				if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval {
+					t.Fatalf("above-watermark debt interval=%v want %v", interval, privateCOWLeafPackDebtInterval)
+				}
+			}
+		})
+	}
+}

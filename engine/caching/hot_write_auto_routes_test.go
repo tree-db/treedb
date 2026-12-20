@@ -253,6 +253,77 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("smaller compressible batch was clamped by stale 8KiB K=1 geometry: got K=%d", k3)
 		}
 	})
+
+	t.Run("resolve_vlog_write_mode_dict_id_transition_invalidates_dict_state", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.45, throughput: 1.5, samples: 8}
+		sel.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.15, throughput: 1.2, samples: 8}
+
+		db := &DB{
+			valueLogCompressionMode:  uint8(vlogCompressionAuto),
+			valueLogAutoPolicy:       uint8(vlogAutoBalanced),
+			valueLogBlockCodec:       valuelog.BlockCodecMinLZ,
+			valueLogBlockTargetBytes: 4096,
+		}
+		l := &lane{vlogCompressionSelector: sel}
+
+		// First nonzero dictID=101 wins dict mode and populates dictGeneration=101.
+		mode1, _, _ := db.resolveVlogWriteMode(l, 101, 4<<10, 4<<10, false)
+		if !isVlogWriteDictMode(mode1) {
+			t.Fatalf("dictID=101 expected dict mode winner, got %v", mode1)
+		}
+		sel.mu.Lock()
+		gen1 := sel.dictGeneration
+		sel.mu.Unlock()
+		if gen1 != 101 {
+			t.Fatalf("expected dictGeneration=101, got %d", gen1)
+		}
+
+		// Transitioning to a different nonzero dictID=202 must advance
+		// dictGeneration and invalidate the previous dictionary's cached
+		// measurements/winner.
+		mode2, codec2, _ := db.resolveVlogWriteMode(l, 202, 4<<10, 4<<10, false)
+		sel.mu.Lock()
+		gen2 := sel.dictGeneration
+		dictSamples := sel.metrics[vlogAutoCandidateDict].samples
+		sel.mu.Unlock()
+		if gen2 != 202 {
+			t.Fatalf("expected dictGeneration=202 after transition, got %d", gen2)
+		}
+		if dictSamples != 0 {
+			t.Fatalf("expected stale dict metrics cleared on 101->202 transition, got samples=%d", dictSamples)
+		}
+		if mode2 != vlogWriteBlock || codec2 != valuelog.BlockCodecMinLZ {
+			t.Fatalf("dictID=202 expected fallback to measured block/minlz after invalidation, got mode=%v codec=%v", mode2, codec2)
+		}
+	})
+
+	t.Run("semantic_goal_overrides_legacy_auto_policy", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoSize, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.setIntent(compresspolicy.Intent{
+			Goal:       compresspolicy.GoalWriteSpeed,
+			Tier:       compresspolicy.TierGen0HotValue,
+			Durability: compresspolicy.DurabilityRelaxed,
+		})
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		sel.currentCandidate = vlogAutoCandidateBlockMinLZ
+		// MinLZ is smaller (0.30) but much slower (0.10); LZ4 is larger (0.50)
+		// but 10x faster (1.00). GoalWriteSpeed must beat legacy AutoPolicy=Size
+		// and select ObjectiveThroughputHot -> LZ4.
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.30, throughput: 0.10, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.50, throughput: 1.00, samples: 8}
+
+		mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("GoalWriteSpeed + AutoPolicy=Size got (%v, %v), want (block, lz4)", mode, codec)
+		}
+		if cnt := sel.decisionCounters(); cnt.EffectiveIntent != "value_vlog:throughput_hot" || cnt.WinnerCodec != "lz4" {
+			t.Fatalf("unexpected counters for GoalWriteSpeed + AutoPolicy=Size: %+v", cnt)
+		}
+	})
 }
 
 func BenchmarkAutoHotWriteRoutes(b *testing.B) {

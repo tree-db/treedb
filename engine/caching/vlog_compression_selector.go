@@ -409,15 +409,30 @@ func selectorEffectiveIntentLabel(stream compresspolicy.StreamClass, policy vlog
 	}
 }
 
+func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
+	if s.dictGeneration == gen {
+		return
+	}
+	prev := s.dictGeneration
+	s.dictGeneration = gen
+	s.compCache = compresspolicy.CompetitionCache{}
+	if prev != 0 && gen != 0 {
+		// Transitioning between two nonzero dictionary IDs invalidates the
+		// previous dictionary's measured/seeded metrics so the new dictionary is
+		// evaluated cleanly while preserving seed hints on 0 -> first dictID.
+		s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{}
+		s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
+		s.seededCandidates[vlogAutoCandidateDict] = false
+		s.seededCandidates[vlogAutoCandidateDictLZ4] = false
+	}
+}
+
 func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.dictGeneration != gen {
-		s.dictGeneration = gen
-		s.compCache = compresspolicy.CompetitionCache{}
-	}
+	s.setDictGenerationLocked(gen)
 	s.mu.Unlock()
 }
 
@@ -519,13 +534,7 @@ func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unit
 func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (compresspolicy.CompetitionResult, valuelog.FrameGeometryDecision, bool) {
 	intent := s.effectiveIntent()
 	stream := selectorStreamClass(intent)
-	obj := compresspolicy.ObjectiveBalanced
-	switch normalizeVlogAutoPolicy(uint8(s.policy)) {
-	case vlogAutoThroughput:
-		obj = compresspolicy.ObjectiveThroughputHot
-	case vlogAutoSize:
-		obj = compresspolicy.ObjectiveNetBytesCold
-	}
+	obj := compresspolicy.ObjectiveAuto
 	if unitPayloadBytes <= 0 {
 		unitPayloadBytes = rawPayloadBytes
 	}
@@ -1943,6 +1952,10 @@ func newVlogCompressionSelector(policy vlogAutoPolicy, holdBytes, probeBytes uin
 }
 
 func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (vlogCompressionWriteMode, valuelog.BlockCodec, bool) {
+	return s.chooseWithDictID(dictAvailable, 0, rawPayloadBytes, unitPayloadBytes)
+}
+
+func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID uint64, rawPayloadBytes, unitPayloadBytes int) (vlogCompressionWriteMode, valuelog.BlockCodec, bool) {
 	if s == nil {
 		if dictAvailable {
 			return vlogWriteDict, valuelog.BlockCodecSnappy, false
@@ -1954,6 +1967,9 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if dictID != 0 {
+		s.setDictGenerationLocked(dictID)
+	}
 	if rawPayloadBytes <= 0 {
 		return vlogWriteOff, s.seedCodec, false
 	}
@@ -2815,7 +2831,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
 		if db.vlogSelectorEnabled(mode) && l != nil && l.vlogCompressionSelector != nil {
-			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(true, rawPayloadBytes, unitPayloadBytes)
+			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(true, dictID, rawPayloadBytes, unitPayloadBytes)
 			if chosenMode == vlogWriteOff {
 				// In dict mode prefer block fallback over raw/off to preserve
 				// compression ratio when dict loses.
@@ -2851,7 +2867,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 				return chosenMode, chosenCodec, probe
 			}
 		} else if l != nil && l.vlogCompressionSelector != nil && l.vlogCompressionSelector.inIncompressibleHold() {
-			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(dictID != 0, rawPayloadBytes, unitPayloadBytes)
+			chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
 			if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
 				return vlogWriteDict, db.valueLogBlockCodec, probe
 			}
@@ -2869,7 +2885,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			}
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
-		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(dictID != 0, rawPayloadBytes, unitPayloadBytes)
+		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.chooseWithDictID(dictID != 0, dictID, rawPayloadBytes, unitPayloadBytes)
 		if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
 			return vlogWriteDict, db.valueLogBlockCodec, probe
 		}

@@ -459,4 +459,170 @@ func TestDuplicateCreateTableCommitCancelCleansSequenceOnRecreate(t *testing.T) 
 			t.Fatalf("first generated id after contested canceled COMMIT = %d, want 1", gotID)
 		}
 	})
+
+	t.Run("contested_commit_timeout_then_tx_recreate", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		c := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		const tbl = "cancel_tx_recreate"
+		if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			_ = c.abortActiveTx()
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+		tblUnlocked := false
+		defer func() {
+			if !tblUnlocked {
+				unlockTbl()
+			}
+		}()
+
+		commitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		commitErr := make(chan error, 1)
+		go func() {
+			commitErr <- c.commitActiveTx(commitCtx, c.activeTx)
+		}()
+
+		select {
+		case err := <-commitErr:
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				t.Fatalf("commitActiveTx err = %v, want context cancellation", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("canceled commitActiveTx blocked while destination table lock was held")
+		}
+
+		// Competing holder releases without creating the table; unlock drains the deferred reset.
+		unlockTbl()
+		tblUnlocked = true
+
+		// Recreate and insert inside a brand-new transaction.
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		tx2, err := db.Begin()
+		if err != nil {
+			t.Fatalf("tx2 Begin: %v", err)
+		}
+		if _, err := tx2.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 CREATE TABLE: %v", err)
+		}
+		var gotID int64
+		if err := tx2.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('b') RETURNING id`).Scan(&gotID); err != nil {
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 INSERT: %v", err)
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatalf("tx2 Commit: %v", err)
+		}
+		if gotID != 1 {
+			t.Fatalf("first generated id in transactional recreate = %d, want 1", gotID)
+		}
+	})
+
+	t.Run("contested_commit_competing_create_close_no_leak", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		ctx := context.Background()
+
+		c := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			cleanup()
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		const tbl = "cancel_leak_check"
+		key := makeTableLockKey(mgr, tbl)
+		if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c.abortActiveTx()
+			cleanup()
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			_ = c.abortActiveTx()
+			cleanup()
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+
+		commitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		commitErr := make(chan error, 1)
+		go func() {
+			commitErr <- c.commitActiveTx(commitCtx, c.activeTx)
+		}()
+		select {
+		case err := <-commitErr:
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				unlockTbl()
+				cleanup()
+				t.Fatalf("commitActiveTx err = %v, want context cancellation", err)
+			}
+		case <-time.After(2 * time.Second):
+			unlockTbl()
+			cleanup()
+			t.Fatalf("canceled commitActiveTx blocked")
+		}
+
+		// Competing writer publishes the table, advances its sequence, then unlocks.
+		stmt, err := Parse(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`)
+		if err != nil {
+			unlockTbl()
+			cleanup()
+			t.Fatalf("Parse: %v", err)
+		}
+		meta, _, err := buildCreateTableMeta(ctx, mgr, stmt.(*CreateTableStmt), false)
+		if err != nil {
+			unlockTbl()
+			cleanup()
+			t.Fatalf("buildCreateTableMeta: %v", err)
+		}
+		if _, existed, err := mgr.CreateCollectionWithStatus(meta); err != nil || existed {
+			unlockTbl()
+			cleanup()
+			t.Fatalf("competing CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+		}
+		initColumnSerialSequence(mgr, tbl, "id", 3)
+		unlockTbl()
+
+		// Competing sequence must remain untouched, and lock entry must be reclaimed on unlock.
+		col, err := mgr.OpenCollection(tbl)
+		if err != nil {
+			cleanup()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		nextID, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+		if err != nil {
+			cleanup()
+			t.Fatalf("nextSerialValue: %v", err)
+		}
+		if nextID != 4 {
+			cleanup()
+			t.Fatalf("nextSerialValue = %d, want 4", nextID)
+		}
+
+		cleanup()
+		sqlTableLockMu.Lock()
+		_, leaked := sqlTableLocks[key]
+		sqlTableLockMu.Unlock()
+		if leaked {
+			t.Fatalf("table lock entry for closed DB key %+v leaked in sqlTableLocks", key)
+		}
+	})
 }

@@ -139,7 +139,6 @@ func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name st
 		return
 	}
 	resetTableSerialSequences(mgr, name)
-	clearPendingAbortedTableSequenceReset(mgr, name)
 }
 
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
@@ -178,22 +177,12 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 			continue
 		}
 		if ctx.Err() != nil {
-			if unlock, ok := tryAcquireTableWriteLock(mgr, name); ok {
-				resetAbortedTableSequenceLocked(mgr, name)
-				unlock()
-				continue
-			}
-			markPendingAbortedTableSequenceReset(mgr, name)
+			tryResetOrDeferAbortedTableSequence(mgr, name)
 			continue
 		}
 		unlock, err := acquireTableWriteLock(ctx, mgr, name)
 		if err != nil {
-			if unlockNow, ok := tryAcquireTableWriteLock(mgr, name); ok {
-				resetAbortedTableSequenceLocked(mgr, name)
-				unlockNow()
-				continue
-			}
-			markPendingAbortedTableSequenceReset(mgr, name)
+			tryResetOrDeferAbortedTableSequence(mgr, name)
 			continue
 		}
 		resetAbortedTableSequenceLocked(mgr, name)

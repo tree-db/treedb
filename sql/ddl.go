@@ -160,6 +160,17 @@ func (m *ctxRWMutex) tryLock() bool {
 	return true
 }
 
+func (m *ctxRWMutex) tryUpgradeLastReader() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writer || m.readers != 1 {
+		return false
+	}
+	m.readers = 0
+	m.writer = true
+	return true
+}
+
 func (m *ctxRWMutex) unlock() {
 	m.mu.Lock()
 	m.writer = false
@@ -177,59 +188,58 @@ func (m *ctxRWMutex) runlock() {
 }
 
 type tableLockEntry struct {
-	mu   ctxRWMutex
-	refs int
+	mu              ctxRWMutex
+	refs            int
+	pendingSeqReset bool
 }
 
 var (
 	sqlTableLockMu sync.Mutex
 	sqlTableLocks  = make(map[tableLockKey]*tableLockEntry)
 
-	pendingSeqResetMu sync.Mutex
-	pendingSeqResets  = make(map[tableLockKey]struct{})
-
 	tempTableOwnerMu sync.Mutex
 	tempTableOwners  = make(map[tableLockKey]uint64)
 	nextTempOwnerSeq atomic.Uint64
 )
 
-func markPendingAbortedTableSequenceReset(mgr *collections.CollectionManager, table string) {
+func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bool, mgr *collections.CollectionManager, table string) {
+	sqlTableLockMu.Lock()
+	if !exclusive {
+		if entry.pendingSeqReset && entry.mu.tryUpgradeLastReader() {
+			exclusive = true
+		} else {
+			entry.mu.runlock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			sqlTableLockMu.Unlock()
+			return
+		}
+	}
+	for entry.pendingSeqReset {
+		entry.pendingSeqReset = false
+		sqlTableLockMu.Unlock()
+		resetAbortedTableSequenceLocked(mgr, table)
+		sqlTableLockMu.Lock()
+	}
+	entry.mu.unlock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(sqlTableLocks, key)
+	}
+	sqlTableLockMu.Unlock()
+}
+
+// tryResetOrDeferAbortedTableSequence performs resetAbortedTableSequenceLocked
+// immediately if the table write lock is uncontested. Otherwise it attaches the
+// reset to the active tableLockEntry so the current lock holder (or last
+// concurrent reader) drains it under the exclusive write lock before unlocking.
+// This avoids blocking canceled COMMITs, avoids leaking background goroutines,
+// and ensures zero retained DB pointers once the lock entry's refcount hits 0.
+func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, table string) {
 	if mgr == nil || table == "" || isReservedInternalCollection(table) {
 		return
-	}
-	key := makeTableLockKey(mgr, table)
-	pendingSeqResetMu.Lock()
-	pendingSeqResets[key] = struct{}{}
-	pendingSeqResetMu.Unlock()
-}
-
-func clearPendingAbortedTableSequenceReset(mgr *collections.CollectionManager, table string) {
-	if mgr == nil || table == "" {
-		return
-	}
-	key := makeTableLockKey(mgr, table)
-	pendingSeqResetMu.Lock()
-	delete(pendingSeqResets, key)
-	pendingSeqResetMu.Unlock()
-}
-
-func takePendingAbortedTableSequenceReset(mgr *collections.CollectionManager, table string) bool {
-	if mgr == nil || table == "" {
-		return false
-	}
-	key := makeTableLockKey(mgr, table)
-	pendingSeqResetMu.Lock()
-	_, ok := pendingSeqResets[key]
-	if ok {
-		delete(pendingSeqResets, key)
-	}
-	pendingSeqResetMu.Unlock()
-	return ok
-}
-
-func tryAcquireTableWriteLock(mgr *collections.CollectionManager, table string) (func(), bool) {
-	if mgr == nil || table == "" {
-		return func() {}, true
 	}
 	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
@@ -239,26 +249,18 @@ func tryAcquireTableWriteLock(mgr *collections.CollectionManager, table string) 
 		sqlTableLocks[key] = entry
 	}
 	entry.refs++
-	sqlTableLockMu.Unlock()
-
-	if !entry.mu.tryLock() {
-		sqlTableLockMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(sqlTableLocks, key)
-		}
+	if entry.mu.tryLock() {
 		sqlTableLockMu.Unlock()
-		return nil, false
+		resetAbortedTableSequenceLocked(mgr, table)
+		releaseTableLockEntry(key, entry, true, mgr, table)
+		return
 	}
-	return func() {
-		entry.mu.unlock()
-		sqlTableLockMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(sqlTableLocks, key)
-		}
-		sqlTableLockMu.Unlock()
-	}, true
+	entry.pendingSeqReset = true
+	entry.refs--
+	if entry.refs == 0 {
+		delete(sqlTableLocks, key)
+	}
+	sqlTableLockMu.Unlock()
 }
 
 func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
@@ -296,17 +298,7 @@ func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, t
 		return nil, lockErr
 	}
 	return func() {
-		if exclusive {
-			entry.mu.unlock()
-		} else {
-			entry.mu.runlock()
-		}
-		sqlTableLockMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(sqlTableLocks, key)
-		}
-		sqlTableLockMu.Unlock()
+		releaseTableLockEntry(key, entry, exclusive, mgr, table)
 	}, nil
 }
 
@@ -738,12 +730,6 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 			return nil
 		}
 		return schemaErr("42P07", "relation %q already exists", stmt.Name)
-	}
-	// If an earlier canceled COMMIT could not acquire this table's write lock to
-	// clean up an aborted staged sequence, clear that stale state now before any
-	// row can be inserted into the brand-new table.
-	if !isReservedInternalCollection(stmt.Name) && takePendingAbortedTableSequenceReset(mgr, stmt.Name) {
-		resetTableSerialSequences(mgr, stmt.Name)
 	}
 
 	// Fail closed if a typed-column or hybrid table was created on a DB without

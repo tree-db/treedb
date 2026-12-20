@@ -3994,22 +3994,49 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				additions = cand
 				break
 			}
-			addSet := make(map[uint32]struct{}, len(cand))
-			for _, id := range cand {
-				addSet[id] = struct{}{}
+			origCand := cand
+			for len(cand) >= rewriteCoalesceMinCount {
+				addSet := make(map[uint32]struct{}, len(cand))
+				for _, id := range cand {
+					addSet[id] = struct{}{}
+				}
+				key := rewriteCoalesceGroupKey(targetSegBytes, addSet, coalesceSizes, liveByID)
+				if key == "" {
+					additions = cand
+					break
+				}
+				if _, skip := opts.coalesceSkipGroups[key]; !skip {
+					additions = cand
+					break
+				}
+				if len(cand) == rewriteCoalesceMinCount {
+					break
+				}
+				// Drop the largest member (by liveBytes, tie-break fileID) so
+				// a smaller viable subset (e.g. [A, B] after [A, B, C] hit the
+				// swap cap) can still coalesce.
+				dropIdx := 0
+				for i := 1; i < len(cand); i++ {
+					li, lj := liveByID[cand[i]], liveByID[cand[dropIdx]]
+					if li > lj || (li == lj && cand[i] > cand[dropIdx]) {
+						dropIdx = i
+					}
+				}
+				shrunk := make([]uint32, 0, len(cand)-1)
+				shrunk = append(shrunk, cand[:dropIdx]...)
+				shrunk = append(shrunk, cand[dropIdx+1:]...)
+				cand = shrunk
 			}
-			key := rewriteCoalesceGroupKey(targetSegBytes, addSet, coalesceSizes, liveByID)
-			if key == "" {
-				additions = cand
+			if len(additions) > 0 {
 				break
 			}
-			if _, skip := opts.coalesceSkipGroups[key]; !skip {
-				additions = cand
-				break
+			excludeSet := make(map[uint32]struct{}, len(origCand))
+			for _, id := range origCand {
+				excludeSet[id] = struct{}{}
 			}
-			next := make([]rewriteCoalesceCandidate, 0, len(remainingPool)-len(cand))
+			next := make([]rewriteCoalesceCandidate, 0, len(remainingPool)-len(origCand))
 			for _, c := range remainingPool {
-				if _, excluded := addSet[c.fileID]; excluded {
+				if _, excluded := excludeSet[c.fileID]; excluded {
 					continue
 				}
 				next = append(next, c)
@@ -5159,10 +5186,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 					stats.BytesAfter = stats.BytesBefore
 					if isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs))) {
 						liveForKey := sourceLiveByID
-						if liveForKey == nil {
-							liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
+						var estErr error
+						if liveForKey == nil && ctx.Err() == nil {
+							liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
 						}
-						db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+						if estErr == nil && liveForKey != nil {
+							db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+						}
 					}
 					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
 						var closeErr error
@@ -5212,10 +5242,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			if !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
 				(isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs)))) {
 				liveForKey := sourceLiveByID
-				if liveForKey == nil {
-					liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
+				var estErr error
+				if liveForKey == nil && ctx.Err() == nil {
+					liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
 				}
-				db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+				if estErr == nil && liveForKey != nil {
+					db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+				}
 			}
 			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 			writer = nil

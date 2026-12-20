@@ -348,6 +348,45 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("expected D selected, got=%v", got)
 		}
 	})
+
+	t.Run("ShrinksCachedThreeSegmentGroupToPair", func(t *testing.T) {
+		fA := id(defaultRewriteLaneID, 1)
+		fB := id(defaultRewriteLaneID, 2)
+		fC := id(defaultRewriteLaneID, 3)
+		fActive := id(defaultRewriteLaneID, 4)
+		files := map[uint32]*valuelog.File{
+			fA:      mk("shrink-a.log", 100<<10),
+			fB:      mk("shrink-b.log", 100<<10),
+			fC:      mk("shrink-c.log", 120<<10),
+			fActive: mk("shrink-active.log", 100<<10),
+		}
+		live := map[uint32]int64{
+			fA:      100 << 10,
+			fB:      100 << 10,
+			fC:      120 << 10,
+			fActive: 100 << 10,
+		}
+		sizes := map[uint32]int64{
+			fA: 100 << 10,
+			fB: 100 << 10,
+			fC: 120 << 10,
+		}
+		targetBytes := effectiveRewriteCoalesceTargetBytes(sparseOpts)
+		skipKey := rewriteCoalesceGroupKey(targetBytes, map[uint32]struct{}{fA: {}, fB: {}, fC: {}}, sizes, live)
+		opts := sparseOpts
+		opts.coalesceTargetSegmentBytes = targetBytes
+		opts.coalesceSkipGroups = map[string]struct{}{skipKey: {}}
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{fActive: {}}, live)
+		if len(got) != 2 {
+			t.Fatalf("expected shrunk pair [A B] selected when [A B C] is cached, got=%v", got)
+		}
+		if _, ok := got[fA]; !ok {
+			t.Fatalf("expected A selected, got=%v", got)
+		}
+		if _, ok := got[fB]; !ok {
+			t.Fatalf("expected B selected, got=%v", got)
+		}
+	})
 }
 
 func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {

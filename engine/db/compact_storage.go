@@ -1625,8 +1625,40 @@ const (
 
 func compactStorageRetryableDurableRootCandidateStale(err error) bool {
 	return err != nil &&
-		errors.Is(err, errDurableRootCandidateStale) &&
-		!CommitPublicationAccepted(err)
+		!CommitPublicationAccepted(err) &&
+		compactStorageOnlyDurableRootCandidateStaleCauses(err)
+}
+
+func compactStorageOnlyDurableRootCandidateStaleCauses(err error) bool {
+	if err == nil {
+		return false
+	}
+	var accepted interface {
+		CommitPublicationAccepted() bool
+	}
+	if ok := errors.As(err, &accepted); ok && accepted.CommitPublicationAccepted() {
+		return false
+	}
+	if err == errDurableRootCandidateStale {
+		return true
+	}
+	switch cause := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := cause.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, child := range causes {
+			if !compactStorageOnlyDurableRootCandidateStaleCauses(child) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return compactStorageOnlyDurableRootCandidateStaleCauses(cause.Unwrap())
+	default:
+		return false
+	}
 }
 
 func retryCompactStorageDurableRootCandidateStale(ctx context.Context, fn func() error) error {

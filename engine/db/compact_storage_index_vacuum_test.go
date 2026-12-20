@@ -443,6 +443,53 @@ func TestRetryCompactStorageDurableRootCandidateStale(t *testing.T) {
 			t.Fatalf("attempts=%d want 1", attempts)
 		}
 	})
+
+	t.Run("joined stale errors converge", func(t *testing.T) {
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			if attempts == 1 {
+				return errors.Join(staleErr, staleErr)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected convergence on joined stale errors, got %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts=%d want 2", attempts)
+		}
+	})
+
+	t.Run("mixed stale and non-stale fails closed immediately", func(t *testing.T) {
+		wantErr := errors.New("unrelated barrier failure")
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return errors.Join(staleErr, wantErr)
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) || !errors.Is(err, wantErr) {
+			t.Fatalf("err=%v want joined stale and %v", err, wantErr)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+
+	t.Run("mixed stale and accepted stale fails closed immediately", func(t *testing.T) {
+		acceptedErr := wrapAcceptedFinalizeCommitError(fmt.Errorf("%w: base=1 current=2", errDurableRootCandidateStale))
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return errors.Join(staleErr, acceptedErr)
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) || !CommitPublicationAccepted(err) {
+			t.Fatalf("err=%v want accepted joined stale error", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
 }
 
 func TestCompactStoragePostVacuumCheckpointRetriesStaleBase(t *testing.T) {
@@ -540,4 +587,70 @@ func TestCompactStoragePostVacuumCheckpointRetriesStaleBase(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mixed stale and non-stale command-WAL barriers fail closed without retry", func(t *testing.T) {
+		dir := t.TempDir()
+		d, _ := openVacuumM0Fixture(t, vacuumM0Options(dir))
+		defer func() { _ = d.Close() }()
+
+		d.compactStorageVacuumIndexOnlineHook = func(context.Context, bool) error { return nil }
+		t.Cleanup(func() { d.compactStorageVacuumIndexOnlineHook = nil })
+
+		var armed atomic.Bool
+		var calls1, calls2 atomic.Int32
+		prevCommandWAL := d.commandWAL
+		d.compactStorageBeforePhase = func(name string) {
+			isTarget := name == "checkpoint-after-index-vacuum"
+			armed.Store(isTarget)
+			if isTarget {
+				d.commandWAL = true
+			}
+		}
+		t.Cleanup(func() {
+			d.compactStorageBeforePhase = nil
+			d.commandWAL = prevCommandWAL
+		})
+
+		unregister1 := d.RegisterCommandWALRawPublishBarrier(func() error {
+			if !armed.Load() {
+				return nil
+			}
+			if calls1.Add(1) == 1 {
+				return staleErr
+			}
+			return nil
+		})
+		defer unregister1()
+		unregister2 := d.RegisterCommandWALRawPublishBarrier(func() error {
+			if !armed.Load() {
+				return nil
+			}
+			if calls2.Add(1) == 1 {
+				return nonStaleErr
+			}
+			return nil
+		})
+		defer unregister2()
+
+		stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive})
+		d.commandWAL = prevCommandWAL
+		if !errors.Is(err, errDurableRootCandidateStale) || !errors.Is(err, nonStaleErr) {
+			t.Fatalf("CompactStorage err=%v want joined stale and %v", err, nonStaleErr)
+		}
+		if !strings.Contains(err.Error(), "checkpoint-after-index-vacuum:") {
+			t.Fatalf("expected checkpoint-after-index-vacuum phase prefix in err=%v", err)
+		}
+		if got1, got2 := calls1.Load(), calls2.Load(); got1 != 1 || got2 != 1 {
+			t.Fatalf("barrier calls=(%d,%d) want (1,1)", got1, got2)
+		}
+		foundPhase := false
+		for _, phase := range stats.Phases {
+			if phase.Name == "checkpoint-after-index-vacuum" {
+				foundPhase = true
+			}
+		}
+		if !foundPhase {
+			t.Fatalf("missing checkpoint-after-index-vacuum phase in %+v", stats.Phases)
+		}
+	})
 }

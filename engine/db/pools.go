@@ -709,12 +709,16 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 		old = nil
 		m.metadata.RemovePending(oldCharge)
 	}
+	var mappedBytes uint64
+	if allowWait {
+		mappedBytes = ghostIndexMappedBytes(gen)
+	}
 	m.nextSeq++
 	now := time.Now()
 	m.ghosts = append(m.ghosts, ghostIndex{
 		gen:            gen,
 		retiredAt:      now,
-		mappedBytes:    ghostIndexMappedBytes(gen),
+		mappedBytes:    mappedBytes,
 		seq:            m.nextSeq,
 		growthQuiesced: growthQuiesced,
 	})

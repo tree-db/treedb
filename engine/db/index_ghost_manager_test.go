@@ -909,12 +909,18 @@ func TestIndexGhostManager_CloseOversizedRetiredSnapshotInWithStableResourceFile
 		t.Fatalf("expected retired pager mapped capacity (%d) > defaultIndexGhostMaxBytes (%d)", retiredGen.pager.MappingCapacityBytes(), defaultIndexGhostMaxBytes)
 	}
 
+	writerDone := make(chan error, 1)
 	done := make(chan error, 1)
 	go func() {
-		// WithStableResourceFile holds retiredGen.pager's read lock; closing
-		// retiredSnap inside the callback enters addAsync and must never
-		// quiesce pre-growth or dispose the pager inline.
+		// WithStableResourceFile holds retiredGen.pager's read lock; queue a
+		// pager writer (mu.Lock) before calling retiredSnap.Close() so any
+		// nested RLock in addAsync would deadlock behind the pending writer.
 		done <- retiredGen.pager.WithStableResourceFile(func(*os.File) error {
+			targetPages := retiredGen.pager.PageCount() + uint64(chunkSize/page.PageSize)
+			go func() {
+				writerDone <- retiredGen.pager.GrowTo(targetPages)
+			}()
+			time.Sleep(25 * time.Millisecond)
 			return retiredSnap.Close()
 		})
 	}()
@@ -925,7 +931,13 @@ func TestIndexGhostManager_CloseOversizedRetiredSnapshotInWithStableResourceFile
 			t.Fatalf("WithStableResourceFile close failed: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("deadlock closing oversized retired snapshot inside WithStableResourceFile")
+		t.Fatal("deadlock closing oversized retired snapshot inside WithStableResourceFile with queued pager writer")
+	}
+
+	select {
+	case <-writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for queued pager writer to complete after WithStableResourceFile returned")
 	}
 
 	deadline := time.Now().Add(2 * time.Second)

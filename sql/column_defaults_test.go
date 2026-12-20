@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -2625,5 +2628,151 @@ func TestColumnDefaultsPartitionUserTypeDefaults(t *testing.T) {
 	}
 	if gotDom != 5 {
 		t.Fatalf("expected d=5 after failed UPDATE, got %d", gotDom)
+	}
+}
+
+func TestColumnDefaultsNullIDDefaultConsistency(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_null (_id TEXT DEFAULT NULL, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id with DEFAULT NULL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (_id, v) VALUES (DEFAULT, 2)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id with DEFAULT NULL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (_id, v) VALUES (NULL, 3)`); err == nil {
+		t.Fatal("expected INSERT explicit NULL _id to fail")
+	}
+
+	var id1, id2 string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_null WHERE v = 1`).Scan(&id1); err != nil {
+		t.Fatalf("SELECT v=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_null WHERE v = 2`).Scan(&id2); err != nil {
+		t.Fatalf("SELECT v=2: %v", err)
+	}
+	if id1 == "" || id2 == "" {
+		t.Fatalf("expected generated non-empty _id values, got id1=%q id2=%q", id1, id2)
+	}
+	if id1 == id2 {
+		t.Fatalf("expected distinct generated _id values, got %q", id1)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_str (_id TEXT DEFAULT 'fixed-id', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_str: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_str (_id, v) VALUES (DEFAULT, 1)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id with non-null default: %v", err)
+	}
+	var gotID string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_str WHERE v = 1`).Scan(&gotID); err != nil {
+		t.Fatalf("SELECT id_def_str: %v", err)
+	}
+	if gotID != "fixed-id" {
+		t.Fatalf("expected _id='fixed-id', got %q", gotID)
+	}
+}
+
+func TestColumnDefaultsExecInsertSharedStatementTimestamp(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	createStmt, err := tdbsql.Parse(`CREATE TABLE exec_ins_ts (id INT PRIMARY KEY, explicit_ts TIMESTAMP, default_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE = row`)
+	if err != nil {
+		t.Fatalf("Parse CREATE: %v", err)
+	}
+	if err := tdbsql.ExecCreateTable(ctx, mgr, createStmt.(*tdbsql.CreateTableStmt)); err != nil {
+		t.Fatalf("ExecCreateTable: %v", err)
+	}
+
+	// Repeat several times to catch clock ticks between explicit CURRENT_TIMESTAMP
+	// and default evaluation when ExecInsert is called directly without the driver.
+	for i := 1; i <= 50; i++ {
+		stmt, err := tdbsql.Parse(`INSERT INTO exec_ins_ts (id, explicit_ts) VALUES ($1, CURRENT_TIMESTAMP)`)
+		if err != nil {
+			t.Fatalf("Parse INSERT: %v", err)
+		}
+		if _, err := tdbsql.ExecInsert(ctx, mgr, stmt.(*tdbsql.InsertStmt), []tdbsql.ParamValue{{Val: query.Int64Value(int64(i))}}, collections.DocumentFormatJSON); err != nil {
+			t.Fatalf("ExecInsert iter %d: %v", i, err)
+		}
+	}
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT id, explicit_ts, default_ts FROM exec_ins_ts ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT exec_ins_ts: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var id int
+		var explicitTS, defaultTS string
+		if err := rows.Scan(&id, &explicitTS, &defaultTS); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		count++
+		if explicitTS == "" || defaultTS == "" {
+			t.Fatalf("row %d: empty timestamp explicit=%q default=%q", id, explicitTS, defaultTS)
+		}
+		if explicitTS != defaultTS {
+			t.Fatalf("row %d: explicit CURRENT_TIMESTAMP (%q) != default CURRENT_TIMESTAMP (%q)", id, explicitTS, defaultTS)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if count != 50 {
+		t.Fatalf("expected 50 rows, got %d", count)
+	}
+}
+
+func TestColumnDefaultsVolatileTypeInferenceRejectsIncompatible(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	cases := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "current_database_int",
+			ddl:  `CREATE TABLE bad_vol_curdb (id INT PRIMARY KEY, n INT DEFAULT current_database())`,
+		},
+		{
+			name: "current_schema_int",
+			ddl:  `CREATE TABLE bad_vol_curschema (id INT PRIMARY KEY, n INT DEFAULT current_schema())`,
+		},
+		{
+			name: "compound_concat_current_database_int",
+			ddl:  `CREATE TABLE bad_vol_concat_curdb (id INT PRIMARY KEY, n INT DEFAULT (current_database() || '_x'))`,
+		},
+		{
+			name: "compound_case_mixed_types",
+			ddl:  `CREATE TABLE bad_vol_case_mixed (id INT PRIMARY KEY, n INT DEFAULT CASE WHEN random() > 0.5 THEN 'x' ELSE 1 END)`,
+		},
+		{
+			name: "compound_unknown_volatile_func",
+			ddl:  `CREATE TABLE bad_vol_compound (id INT PRIMARY KEY, n INT DEFAULT coalesce(current_database(), 'x'))`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
 	}
 }

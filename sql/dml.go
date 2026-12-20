@@ -3101,14 +3101,9 @@ func prepareInsertRowSchema(
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
-	defaultCtx := ctx
-	defaultStmtTimeInit := false
+	stmtCtx := ensureColumnDefaultStatementCtx(ctx)
 	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
-		if !defaultStmtTimeInit {
-			defaultCtx = ensureColumnDefaultStatementCtx(ctx)
-			defaultStmtTimeInit = true
-		}
-		rv, err := evalColumnDefaultRowValue(defaultCtx, sc, mgr)
+		rv, err := evalColumnDefaultRowValue(stmtCtx, sc, mgr)
 		if err != nil {
 			return collections.RowValue{}, err
 		}
@@ -3191,14 +3186,14 @@ func prepareInsertRowSchema(
 			var rv collections.RowValue
 			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
 				if statementTimestamp == "" {
-					statementTimestamp, err = formatInsertCurrentTimestamp(ctx)
+					statementTimestamp, err = formatInsertCurrentTimestamp(stmtCtx)
 					if err != nil {
 						return nil, nil, err
 					}
 				}
 				rv = collections.RowString(statementTimestamp)
 			} else {
-				rv, err = evalExprToRowValueContext(ctx, expr, params, sc, mgr)
+				rv, err = evalExprToRowValueContext(stmtCtx, expr, params, sc, mgr)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -3283,7 +3278,8 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if hasDeclaredIDCol && ((idColIdx >= 0 && idColIdx < len(row)) || (assigned[idSchemaIdx] && !cells[idSchemaIdx].IsNull)) {
+		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
+		if hasDeclaredIDCol && (explicitIDExpr || (assigned[idSchemaIdx] && !cells[idSchemaIdx].IsNull)) {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {
 				return nil, nil, err

@@ -69,11 +69,15 @@ func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionM
 		return err
 	}
 	if columnDefaultIsVolatile(expr) {
-		if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, col) {
-			targetType := rowDeclaredSQLType(col)
-			if targetType == "" {
-				targetType = string(col.Type)
-			}
+		targetType := rowDeclaredSQLType(col)
+		if targetType == "" {
+			targetType = string(col.Type)
+		}
+		inferred, ok := inferVolatileDefaultType(expr)
+		if !ok {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against %s", col.Name, targetType)
+		}
+		if !volatileDefaultExprCompatible(inferred, col) {
 			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", col.Name, inferred, targetType)
 		}
 		return nil
@@ -372,12 +376,16 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 		}
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
-		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
+		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID":
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "RANDOM":
 			return volatileDefaultType{rowType: collections.RowColFloat64}, true
 		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
 			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
+		case "CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
+			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY":
+			return volatileDefaultType{rowType: collections.RowColString}, true
 		}
 	case *CastExpr:
 		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
@@ -434,6 +442,47 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		}
+	case *CaseExpr:
+		var out volatileDefaultType
+		haveType := false
+		mergeBranch := func(branch Expr) bool {
+			if branch == nil {
+				return true
+			}
+			if lit, ok := branch.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+				return true
+			}
+			bt, ok := inferVolatileDefaultType(branch)
+			if !ok {
+				return false
+			}
+			if !haveType {
+				out = bt
+				haveType = true
+				return true
+			}
+			if out.rowType == bt.rowType {
+				if out.declaredType != bt.declaredType {
+					out.declaredType = ""
+				}
+				return true
+			}
+			if (out.rowType == collections.RowColInt64 && bt.rowType == collections.RowColFloat64) ||
+				(out.rowType == collections.RowColFloat64 && bt.rowType == collections.RowColInt64) {
+				out = volatileDefaultType{rowType: collections.RowColFloat64}
+				return true
+			}
+			return false
+		}
+		for _, w := range n.Whens {
+			if !mergeBranch(w.Result) {
+				return volatileDefaultType{}, false
+			}
+		}
+		if !mergeBranch(n.Else) {
+			return volatileDefaultType{}, false
+		}
+		return out, haveType
 	}
 	return volatileDefaultType{}, false
 }

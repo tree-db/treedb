@@ -444,6 +444,66 @@ func TestIndexGhostManager_ByteCapUsesPagerMappingCapacity(t *testing.T) {
 	}
 }
 
+func TestIndexGhostManager_QuiescesGrowthBeforeCachingMappingCapacity(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.db = db
+
+	const chunkSize = int64(16 << 20) // == defaultIndexGhostMaxBytes
+	p, err := pager.OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), chunkSize, pager.OpenOptions{
+		DisablePreGrow: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Grow near the chunk boundary so async pre-growth may schedule a second
+	// 16 MiB chunk (32 MiB total > defaultIndexGhostMaxBytes).
+	if err := p.GrowTo(uint64(chunkSize/page.PageSize) - 8); err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+
+	g, err := newIndexGenWithMetadata(1, p, nil, nil, &owner)
+	if err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	if rem := g.release(); rem != 0 {
+		_ = g.close()
+		t.Fatalf("expected refs=0, got %d", rem)
+	}
+	if metadata, charge, err := m.add(g); err != nil || metadata != nil || charge != 0 {
+		t.Fatalf("add(g)=(%p,%d,%v)", metadata, charge, err)
+	}
+
+	// If async pre-growth already installed a second chunk before quiescence,
+	// g must have been evicted immediately. Otherwise, background growth must be
+	// stopped so a retained ghost cannot later exceed defaultIndexGhostMaxBytes.
+	if !g.closeCompleted {
+		time.Sleep(50 * time.Millisecond)
+		gotCap := p.MappingCapacityBytes()
+		if gotCap > defaultIndexGhostMaxBytes {
+			t.Fatalf("retained ghost grew to %d bytes > defaultIndexGhostMaxBytes (%d) after enqueue", gotCap, defaultIndexGhostMaxBytes)
+		}
+		m.mu.Lock()
+		cached := m.ghosts[0].mappedBytes
+		m.mu.Unlock()
+		if cached != gotCap {
+			t.Fatalf("cached mappedBytes=%d != post-quiesce MappingCapacityBytes=%d", cached, gotCap)
+		}
+	}
+
+	db.closeGhostManagerCompletionV6(true)
+	if owner.Bytes() != 0 {
+		t.Fatalf("retained bytes after teardown=%d, want 0", owner.Bytes())
+	}
+}
+
 func TestIndexGhostManager_ConcurrentScavengeAndAdmissionCallbackNoDeadlock(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")

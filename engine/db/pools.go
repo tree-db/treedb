@@ -626,7 +626,35 @@ func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint6
 	return m.addWithDrain(gen, false)
 }
 
+func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
+	if gen == nil {
+		return
+	}
+	var current *indexGen
+	if db != nil {
+		current = db.idx.Load()
+	}
+	if gen.pager != nil && (current == nil || current.pager != gen.pager) {
+		gen.pager.QuiesceBackgroundGrowth()
+	}
+	if gen.primary != nil {
+		if primaryPager := gen.primary.Pager(); primaryPager != nil && primaryPager != gen.pager && (current == nil || current.primary == nil || current.primary.Pager() != primaryPager) {
+			primaryPager.QuiesceBackgroundGrowth()
+		}
+	}
+}
+
 func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
+	m.mu.Lock()
+	stopped := m.stopped
+	ownerDB := m.db
+	m.mu.Unlock()
+	if !stopped {
+		// Quiesce background pre-growth on exclusively retired pagers before
+		// caching mappedBytes so pending growth cannot push a retained ghost
+		// past defaultIndexGhostMaxBytes after enqueue.
+		quiesceRetiredGenerationGrowth(ownerDB, gen)
+	}
 	m.retirementMu.Lock()
 	m.mu.Lock()
 	if m.stopped {

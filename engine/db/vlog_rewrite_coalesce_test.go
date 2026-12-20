@@ -198,6 +198,27 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 		if len(quadSel) < 2 {
 			t.Fatalf("expected standalone cap to coalesce >=2 skewed segments, got=%v", quadSel)
 		}
+
+		// Outlier singleton [100 KiB, 1 MiB, 1 MiB] must skip 100 KiB and coalesce the two 1 MiB peers.
+		outlierFiles := map[uint32]*valuelog.File{
+			f1: mk("o253-1.log", 100<<10),
+			f2: mk("o253-2.log", 1<<20),
+			f3: mk("o253-3.log", 1<<20),
+		}
+		outlierLive := map[uint32]int64{f1: 100 << 10, f2: 1 << 20, f3: 1 << 20}
+		outlierSel := selectRewriteSourceSegments(sparseOpts, outlierFiles, map[uint32]struct{}{}, outlierLive)
+		if len(outlierSel) != 2 {
+			t.Fatalf("expected two 1 MiB peers coalesced past 100 KiB outlier, got=%v", outlierSel)
+		}
+		if _, ok := outlierSel[f1]; ok {
+			t.Fatalf("expected 100 KiB outlier untouched, got=%v", outlierSel)
+		}
+		if _, ok := outlierSel[f2]; !ok {
+			t.Fatalf("missing f2 (1 MiB) in selected=%v", outlierSel)
+		}
+		if _, ok := outlierSel[f3]; !ok {
+			t.Fatalf("missing f3 (1 MiB) in selected=%v", outlierSel)
+		}
 	})
 
 	t.Run("LargeAndHalfTargetSegmentsExcluded", func(t *testing.T) {
@@ -627,6 +648,69 @@ func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t
 		}
 		if stats.ValueLogRewrite.RecordsCopied != 0 {
 			t.Fatalf("CompactStorage copied=%d records want 0", stats.ValueLogRewrite.RecordsCopied)
+		}
+	})
+
+	t.Run("MaxCopiedBytesDefersCoalescingWhenOnlyOneRecordFits", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		const recSize = 1024
+		var oneSegSize int64
+		for seq := uint32(1); seq <= 3; seq++ {
+			val := make([]byte, recSize)
+			rand.New(rand.NewSource(int64(7400 + seq))).Read(val)
+			ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(950_000+seq*10), 1, func(int) []byte { return val })
+			if seq == 1 {
+				segPath := filepath.Join(ValueLogDirPath(dir), fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+				info, err := os.Stat(segPath)
+				if err != nil {
+					t.Fatalf("stat %s: %v", segPath, err)
+				}
+				oneSegSize = info.Size()
+			}
+			b := d.NewBatch().(*Batch)
+			if err := b.SetPointer([]byte(fmt.Sprintf("mc-%d", seq)), ptrs[0]); err != nil {
+				t.Fatalf("seq %d SetPointer: %v", seq, err)
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("seq %d Write: %v", seq, err)
+			}
+			closeNoErr(t, b)
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		// Budget fits 1 segment/record, not 2 coalescing peers.
+		copyBudget := oneSegSize + oneSegSize/2
+		csOpts := normalizeCompactStorageOptions(CompactStorageOptions{
+			Mode:                          CompactStorageFull,
+			ValueLogRewriteMaxCopiedBytes: copyBudget,
+		})
+		planOpts := compactStorageRewritePlanOptions(csOpts, nil)
+		if planOpts.MaxCopiedBytes != copyBudget {
+			t.Fatalf("compactStorageRewritePlanOptions.MaxCopiedBytes=%d want %d", planOpts.MaxCopiedBytes, copyBudget)
+		}
+		for pass := 1; pass <= 2; pass++ {
+			plan, err := d.ValueLogRewritePlan(ctx, planOpts)
+			if err != nil {
+				t.Fatalf("pass %d ValueLogRewritePlan: %v", pass, err)
+			}
+			if plan.SegmentsSelected != 0 {
+				t.Fatalf("pass %d expected 0 coalescing segments selected under 1-record MaxCopiedBytes=%d, got=%v", pass, copyBudget, plan.SourceFileIDs)
+			}
+			stats, err := d.ValueLogRewriteOnline(ctx, planOpts)
+			if err != nil {
+				t.Fatalf("pass %d ValueLogRewriteOnline: %v", pass, err)
+			}
+			if stats.RecordsCopied != 0 {
+				t.Fatalf("pass %d expected 0 records copied under 1-record MaxCopiedBytes=%d, got=%d", pass, copyBudget, stats.RecordsCopied)
+			}
 		}
 	})
 

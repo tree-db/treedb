@@ -2325,6 +2325,7 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	}
 	return ValueLogRewriteOnlineOptions{
 		MaxSegmentBytes:              opts.ValueLogRewriteMaxSegmentBytes,
+		MaxCopiedBytes:               opts.ValueLogRewriteMaxCopiedBytes,
 		MinSegmentStaleRatio:         ratio,
 		MinSegmentStaleBytes:         staleBytes,
 		MinSegmentStaleBytesCapRatio: staleBytesCapRatio,

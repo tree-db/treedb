@@ -3379,13 +3379,15 @@ func (db *DB) effectiveValueLogRewriteMaxSegmentBytes(opts ValueLogRewriteOnline
 // selectRewriteCoalesceAdditions returns additional small sealed rewrite-lane
 // segment IDs to coalesce into the current pass while strictly avoiding
 // single-segment self-rewrites, respecting MaxSourceSegments/MaxSourceBytes/
-// targetSegBytes, and bounding rewrite amplification on skewed sizes.
+// MaxCopiedBytes/targetSegBytes, and bounding rewrite amplification on skewed
+// sizes.
 func selectRewriteCoalesceAdditions(
 	pool []rewriteCoalesceCandidate,
 	selected map[uint32]struct{},
 	selectedBytes int64,
 	maxSourceSegments int,
 	maxSourceBytes int64,
+	maxCopiedBytes int64,
 	targetSegBytes int64,
 ) []uint32 {
 	if len(pool) < rewriteCoalesceMinCount || targetSegBytes <= 0 {
@@ -3414,6 +3416,10 @@ func selectRewriteCoalesceAdditions(
 			return nil
 		}
 	}
+	budgetBytes := maxSourceBytes
+	if maxCopiedBytes > 0 && (budgetBytes <= 0 || maxCopiedBytes < budgetBytes) {
+		budgetBytes = maxCopiedBytes
+	}
 	// Sort ascending by live bytes (then fileID) so small peers buddy up
 	// without repeatedly rewriting a much larger segment.
 	sort.SliceStable(unselected, func(i, j int) bool {
@@ -3432,7 +3438,7 @@ func selectRewriteCoalesceAdditions(
 		if remainingSlots >= 0 && len(picked) >= remainingSlots {
 			break
 		}
-		if maxSourceBytes > 0 && curSelectedBytes+c.liveBytes > maxSourceBytes {
+		if budgetBytes > 0 && curSelectedBytes+c.liveBytes > budgetBytes {
 			break
 		}
 		if curOutputBytes+c.liveBytes > targetSegBytes {
@@ -3445,7 +3451,18 @@ func selectRewriteCoalesceAdditions(
 			// Overflow-safe check for groupLiveSum * denom < c.liveBytes.
 			minPeerSum := (c.liveBytes + rewriteCoalesceMinPeerRatioDenom - 1) / rewriteCoalesceMinPeerRatioDenom
 			if groupLiveSum < minPeerSum {
-				break
+				if alreadyCount == 0 && len(picked) == 1 {
+					// Discard the tiny singleton outlier and try starting a new
+					// group at this larger candidate so comparable peers (e.g.
+					// [100 KiB, 1 MiB, 1 MiB]) can still coalesce.
+					picked = picked[:0]
+					curSelectedBytes = selectedBytes
+					curOutputBytes = 0
+					groupLiveSum = 0
+					groupCount = 0
+				} else {
+					break
+				}
 			}
 		}
 		picked = append(picked, c.fileID)
@@ -3765,7 +3782,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		}
 	}
 	if len(coalescePool) >= rewriteCoalesceMinCount {
-		for _, id := range selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, targetSegBytes) {
+		for _, id := range selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes) {
 			selected[id] = struct{}{}
 		}
 	}

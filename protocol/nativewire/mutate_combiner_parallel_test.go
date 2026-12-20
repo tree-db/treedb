@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,7 +168,8 @@ func TestMutateCombinerParallelSameIDContention(t *testing.T) {
 }
 
 func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
-	t.Parallel()
+	// Keep the 15s deadlock check independent of parallel tests competing
+	// for WAL syncs. The workers below still race on the same combiner.
 
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
 	opts.MemtableMode = "cow_btree"
@@ -217,6 +219,7 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 
 	const workers = 12
 	const opsPerWorker = 15
+	var completed [workers]atomic.Int32
 	done := make(chan error, 1)
 	go func() {
 		var wg sync.WaitGroup
@@ -257,6 +260,7 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 						errCh <- fmt.Errorf("unexpected res %+v", res.res)
 						return
 					}
+					completed[w].Add(1)
 				}
 			}()
 		}
@@ -275,6 +279,10 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("deadlock: mixed AckSynced/AckFlushed/AckVisible combiner hung")
+		var progress [workers]int32
+		for w := range progress {
+			progress[w] = completed[w].Load()
+		}
+		t.Fatalf("mixed AckSynced/AckFlushed/AckVisible combiner timed out: completed per worker %v (want %d each)", progress, opsPerWorker)
 	}
 }

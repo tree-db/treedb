@@ -374,6 +374,16 @@ func reservedRoleName(name string) error {
 	return nil
 }
 
+func (r *roleRegistry) exists(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.roles == nil {
+		return false
+	}
+	_, ok := r.roles[name]
+	return ok
+}
+
 func (r *roleRegistry) exec(s *RoleStmt) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

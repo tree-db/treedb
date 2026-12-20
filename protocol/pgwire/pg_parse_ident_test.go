@@ -28,6 +28,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('public.Notes'), '{}'::text[])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident('public.Notes'), '{}')`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), '{}')`, OIDTextArray, `{}`},
+		{`SELECT COALESCE(parse_ident('public.notes'), '{fallback}')`, OIDTextArray, `{public,notes}`},
+		{`SELECT COALESCE(parse_ident(NULL), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT COALESCE(parse_ident(NULL), 'fallback')`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), '{a,}')`, OIDText, `{a,}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
@@ -199,5 +201,36 @@ func TestPGWire_TextArrayNullElements(t *testing.T) {
 	}
 	if _, err := appendEncodedText(nil, []byte(`[[[1,2]],[[3]]]`), OIDTextArray); err == nil {
 		t.Fatalf("expected error for ragged 3D JSON array")
+	}
+
+	// 6-dimensional arrays must succeed; 7-dimensional arrays must return SQLSTATE 54000.
+	wrapQV := func(v query.Value, depth int) query.Value {
+		for i := 1; i < depth; i++ {
+			v = query.ArrayValue([]query.Value{v})
+		}
+		return v
+	}
+	wrapJSON := func(depth int) []byte {
+		s := "1"
+		for i := 0; i < depth; i++ {
+			s = "[" + s + "]"
+		}
+		return []byte(s)
+	}
+	if got, err := appendEncodedQueryValueText(nil, wrapQV(query.ArrayValue([]query.Value{query.Int64Value(1)}), 6), OIDTextArray); err != nil || string(got) != "{{{{{{1}}}}}}" {
+		t.Fatalf("6D query.Value array = (%q, %v), want ({{{{{{1}}}}}}, nil)", got, err)
+	}
+	if got, err := appendEncodedText(nil, wrapJSON(6), OIDTextArray); err != nil || string(got) != "{{{{{{1}}}}}}" {
+		t.Fatalf("6D JSON array = (%q, %v), want ({{{{{{1}}}}}}, nil)", got, err)
+	}
+	if _, err := appendEncodedQueryValueText(nil, wrapQV(query.ArrayValue([]query.Value{query.Int64Value(1)}), 7), OIDTextArray); err == nil {
+		t.Fatalf("expected SQLSTATE 54000 for 7D query.Value array")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != "54000" {
+		t.Fatalf("7D query.Value array err = %v, want PGError 54000", err)
+	}
+	if _, err := appendEncodedText(nil, wrapJSON(7), OIDTextArray); err == nil {
+		t.Fatalf("expected SQLSTATE 54000 for 7D JSON array")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != "54000" {
+		t.Fatalf("7D JSON array err = %v, want PGError 54000", err)
 	}
 }

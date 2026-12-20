@@ -4351,7 +4351,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					continue
 				}
 				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
-					if strings.TrimSpace(lit.Val.AsString()) != "{}" {
+					if _, err := query.EvalCastValue(lit.Val, "TEXT[]", nil); err != nil {
 						return 0
 					}
 					continue

@@ -1228,6 +1228,21 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error
 	return append(dst, '}'), nil
 }
 
+const pgMaxArrayDimensions = 6
+
+func validatePGArrayDims(n int, firstDims []int) ([]int, error) {
+	dims := make([]int, 1+len(firstDims))
+	dims[0] = n
+	copy(dims[1:], firstDims)
+	if len(dims) > pgMaxArrayDimensions {
+		return nil, &PGError{
+			Code:    "54000",
+			Message: fmt.Sprintf("number of array dimensions exceeds the maximum allowed (%d)", pgMaxArrayDimensions),
+		}
+	}
+	return dims, nil
+}
+
 func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
 	var hasArray, hasScalar bool
 	var firstDims []int
@@ -1256,10 +1271,7 @@ func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
 			}
 		}
 	}
-	if hasArray {
-		return append([]int{len(elems)}, firstDims...), nil
-	}
-	return []int{len(elems)}, nil
+	return validatePGArrayDims(len(elems), firstDims)
 }
 
 func decodeAnyArrayValue(v any) ([]any, bool) {
@@ -1360,10 +1372,7 @@ func validatePGAnyArrayRect(elems []any) ([]int, error) {
 			}
 		}
 	}
-	if hasArray {
-		return append([]int{len(elems)}, firstDims...), nil
-	}
-	return []int{len(elems)}, nil
+	return validatePGArrayDims(len(elems), firstDims)
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

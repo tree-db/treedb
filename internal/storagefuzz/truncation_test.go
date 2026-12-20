@@ -105,12 +105,16 @@ func (s truncScenario) buildOptions(dir string, ring treedb.EncryptionKeyRing) t
 		opts.ValueLog.BlockCodec = s.codec.blockCodec
 	}
 	if s.codec.compression == treedb.ValueLogCompressionDict {
+		opts.ValueLog.AutoPolicy = treedb.ValueLogAutoSize
+		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: treedb.AutotuneOff}
+		opts.ValueLog.DictAdaptiveRatio = -1
 		opts.ValueLog.DictTrain = treedb.TrainConfig{
-			TrainBytes:     4 << 10,
+			TrainBytes:     64 << 10,
 			DictBytes:      4 << 10,
 			MinRecords:     8,
 			MaxRecordBytes: 4 << 10,
 			SampleStride:   1,
+			DedupWindow:    16,
 		}
 	}
 	opts.IndexOuterLeavesInValueLog = true
@@ -1016,6 +1020,59 @@ func buildTruncFixture(t testing.TB, sc truncScenario, stress bool) truncFixture
 			t.Fatalf("%s: p1 batch.Set(%q): %v", sc.name, k, err)
 		}
 		p1Ops = append(p1Ops, storagefuzz.BatchOp{Kind: storagefuzz.BatchSet, Key: k, Value: vd})
+	}
+	if sc.codec.compression == treedb.ValueLogCompressionDict {
+		// Seed a realistic shared-vocabulary cohort in flushed chunks so the
+		// asynchronous holdout trainer sees workload growth, amortizes retained
+		// dictionary bytes, and beats non-dict ZSTD before p1/Checkpoint.
+		vocab := make([][]byte, 128)
+		for i := range vocab {
+			vocab[i] = []byte(fmt.Sprintf(
+				`"acct_field_%03d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+				i, i%16, i%24, i%8, i%5,
+			))
+		}
+		rng := rand.New(rand.NewSource(sc.seed))
+		dictPublished := func() bool {
+			if stats := db.Stats(); stats != nil {
+				if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+					if parsed, parseErr := strconv.ParseUint(rawID, 10, 64); parseErr == nil && parsed > 0 {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		const maxDictBatches = 16
+		const rowsPerBatch = 256
+		for b := 0; b < maxDictBatches; b++ {
+			dictBatch := db.NewBatch()
+			for j := 0; j < rowsPerBatch; j++ {
+				i := b*rowsPerBatch + j
+				k := []byte(fmt.Sprintf("trunc/dict/%04d", i))
+				trackKey(k)
+				var buf bytes.Buffer
+				buf.WriteByte('{')
+				buf.Write(vocab[rng.Intn(len(vocab))])
+				buf.Write(vocab[rng.Intn(len(vocab))])
+				fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+				val := append([]byte(nil), buf.Bytes()...)
+				if err := dictBatch.Set(k, val); err != nil {
+					_ = dictBatch.Close()
+					t.Fatalf("%s: p1 dict batch.Set(%q): %v", sc.name, k, err)
+				}
+				recordSetAll(k, val)
+			}
+			if err := dictBatch.WriteSync(); err != nil {
+				_ = dictBatch.Close()
+				t.Fatalf("%s: p1 dict batch.WriteSync: %v", sc.name, err)
+			}
+			_ = dictBatch.Close()
+			if dictPublished() {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	if err := p1Batch.WriteSync(); err != nil {
 		_ = p1Batch.Close()

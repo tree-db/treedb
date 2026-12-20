@@ -294,6 +294,16 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res := c.simpleQuery(`WITH t AS (SELECT d FROM t_date_scalar) SELECT COALESCE(ARRAY[d], '{}'::date[]) FROM t`); res.err != nil {
 		t.Fatalf("COALESCE ARRAY[DATE] via CTE: unexpected err: %v", res.err)
 	}
+	if res := c.simpleQuery(`WITH t AS (SELECT ARRAY['2026-01-01']::date[] AS a) SELECT COALESCE(a, '{}'::date[]) FROM t`); res.err != nil {
+		t.Fatalf("COALESCE date[] cast via CTE: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `["2026-01-01"]` {
+		t.Fatalf("COALESCE date[] cast via CTE = %q, want [\"2026-01-01\"]", res.rows)
+	}
+	if res := c.simpleQuery(`SELECT CASE WHEN false THEN ARRAY[d] ELSE 'fallback' END FROM t_date_scalar`); res.err != nil {
+		t.Fatalf("CASE ARRAY[DATE] fallback: unexpected err: %v", res.err)
+	} else if len(res.cols) != 1 || res.cols[0].OID != OIDText || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("CASE ARRAY[DATE] fallback = (cols=%+v rows=%q), want (OIDText, fallback)", res.cols, res.rows)
+	}
 	res = c.simpleQuery(`SELECT COALESCE(ARRAY[abs(1)], ARRAY[abs(2)])`)
 	if res.err != nil {
 		t.Fatalf("COALESCE ARRAY[abs()]: unexpected err: %v", res.err)

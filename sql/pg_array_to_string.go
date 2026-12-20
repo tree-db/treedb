@@ -368,6 +368,11 @@ func arrayToStringProjectedType(expr Expr) string {
 	case *CastExpr:
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if elem, _, array := strings.Cut(typ, "[]"); array {
+			if elem == "TEXT" {
+				if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) {
+					return strings.ToUpper(raw)
+				}
+			}
 			return elem + "[]"
 		}
 		if typ == "TEXT" {

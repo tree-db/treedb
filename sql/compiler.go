@@ -2196,6 +2196,12 @@ func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, b
 	return arrayToStringColumnScalarType(*col), false
 }
 
+// IsTextFamilyDeclaredType reports whether declared (with optional schema,
+// length modifier, or array suffix) names a text-family SQL type.
+func IsTextFamilyDeclaredType(declared string) bool {
+	return isTextFamilyDeclaredType(declared)
+}
+
 func isTextFamilyDeclaredType(declared string) bool {
 	norm := strings.ToUpper(strings.TrimSpace(declared))
 	for {

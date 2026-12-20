@@ -3299,11 +3299,13 @@ type selectSchemaScope struct {
 	primaryAlias    string
 	primaryOIDs     map[string]uint32
 	primaryPopulate map[string]bool
+	primaryNonText  map[string]bool
 
 	joinTable    string
 	joinAlias    string
 	joinOIDs     map[string]uint32
 	joinPopulate map[string]bool
+	joinNonText  map[string]bool
 
 	extraJoins []joinScopeEntry
 
@@ -3434,6 +3436,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
 	} else {
 		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
+		scope.primaryNonText = c.nonTextRowColMap(s.From.Name)
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -3451,6 +3454,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
 		} else {
 			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table, false)
+			scope.joinNonText = c.nonTextRowColMap(s.Join.Table)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -3490,6 +3494,52 @@ func (s *selectSchemaScope) isForeignPrefix(name string) bool {
 		return false
 	}
 	return s.joinTable != "" && name == s.joinTable
+}
+
+func (c *connHandler) nonTextRowColMap(name string) map[string]bool {
+	if c == nil || name == "" {
+		return nil
+	}
+	meta, ok := c.lookupCollectionMeta(name)
+	if !ok || meta.Options.RowSchema == nil {
+		return nil
+	}
+	var out map[string]bool
+	for _, sc := range meta.Options.RowSchema.Columns {
+		if sc.DeclaredType != "" && !tdbsql.IsTextFamilyDeclaredType(sc.DeclaredType) {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[sc.Name] = true
+		}
+	}
+	return out
+}
+
+func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {
+	if s == nil || id == nil || len(id.Parts) == 0 {
+		return false
+	}
+	if len(id.Parts) == 1 {
+		col := id.Parts[0]
+		if s.primaryNonText[col] {
+			return true
+		}
+		if s.joinNonText[col] && s.primaryOIDs[col] == 0 {
+			return true
+		}
+		return false
+	}
+	if len(id.Parts) == 2 {
+		qual, col := id.Parts[0], id.Parts[1]
+		if qual == s.primaryAlias || qual == s.primaryTable {
+			return s.primaryNonText[col]
+		}
+		if qual == s.joinAlias || qual == s.joinTable {
+			return s.joinNonText[col]
+		}
+	}
+	return false
 }
 
 func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
@@ -4516,6 +4566,9 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.LiteralExpr:
 		return x.Val.Kind == query.KindString
 	case *tdbsql.IdentExpr:
+		if scope != nil && scope.isNonTextDeclaredIdent(x) {
+			return false
+		}
 		return inferExprOID(x, scope) == OIDText
 	case *tdbsql.CastExpr:
 		return tdbsql.IsTextScalarCastTarget(x.TargetType)

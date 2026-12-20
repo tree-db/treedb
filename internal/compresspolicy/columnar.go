@@ -58,6 +58,14 @@ const (
 	// which must be decoded in full on dictionary open rather than lazily per
 	// pruned granule.
 	ColumnarBlockDictionary
+	// ColumnarBlockInteger represents integer/boolean/code column blocks.
+	ColumnarBlockInteger
+	// ColumnarBlockString represents variable-length string/byte column blocks.
+	ColumnarBlockString
+	// ColumnarBlockVector represents dense or packed vector column blocks.
+	ColumnarBlockVector
+	// ColumnarBlockNoisy represents incompressible/high-entropy blocks.
+	ColumnarBlockNoisy
 )
 
 // ColumnarCodecSpec is the compiled AutoCodec admission, level, and Pareto
@@ -301,4 +309,194 @@ func ResolveRowStorePreset(goal CompressionGoal, durability DurabilitySensitivit
 	}
 
 	return preset
+}
+
+// ColumnarDataClass identifies the logical data class of a typed-column block
+// for shared Auto cost competition (CompeteColumnarCandidates).
+//
+// Important distinction: ColumnarClassLargeDictionary refers to a **logical
+// string dictionary** section (decoded in full when a columnar part is opened),
+// NOT a value-log **compression dictionary**. Compression dictionaries are
+// illegal on StreamColumn; only raw, MinLZ, and plain ZSTD are legal on
+// StreamColumn (pre-transforms such as ByteSplit4 are separate steps encoded
+// under plain ZSTD).
+type ColumnarDataClass uint8
+
+const (
+	ColumnarClassRegular ColumnarDataClass = iota
+	ColumnarClassInteger
+	ColumnarClassString
+	ColumnarClassLargeDictionary
+	ColumnarClassVector
+	ColumnarClassNoisy
+)
+
+// String returns the canonical bounded label for c.
+func (c ColumnarDataClass) String() string {
+	switch c {
+	case ColumnarClassRegular:
+		return "regular"
+	case ColumnarClassInteger:
+		return "integer"
+	case ColumnarClassString:
+		return "string"
+	case ColumnarClassLargeDictionary:
+		return "large_dictionary"
+	case ColumnarClassVector:
+		return "vector"
+	case ColumnarClassNoisy:
+		return "noisy"
+	default:
+		return "unknown"
+	}
+}
+
+// ColumnarDataClassForBlock maps a ColumnarBlockClass and raw block length onto
+// the corresponding ColumnarDataClass.
+func ColumnarDataClassForBlock(class ColumnarBlockClass, blockBytes int) ColumnarDataClass {
+	switch class {
+	case ColumnarBlockDictionary:
+		if blockBytes >= DefaultColumnarBalancedLargeBlockBytes {
+			return ColumnarClassLargeDictionary
+		}
+		return ColumnarClassString
+	case ColumnarBlockInteger:
+		return ColumnarClassInteger
+	case ColumnarBlockString:
+		return ColumnarClassString
+	case ColumnarBlockVector:
+		return ColumnarClassVector
+	case ColumnarBlockNoisy:
+		return ColumnarClassNoisy
+	default:
+		return ColumnarClassRegular
+	}
+}
+
+// DefaultLargeDictReadAmpFactor models the full-dictionary decode amplification
+// penalty charged to ZSTD when opening a large (>= 256 KiB) logical string
+// dictionary part (compared to lazy per-granule decode for regular blocks).
+const DefaultLargeDictReadAmpFactor = 4.5
+
+// ColumnarDecisionSummary exposes bounded, zero-allocation attribution for one
+// typed-column block competition decision alongside the shared #652/#658
+// 5-key BoundedDecisionCounters.
+type ColumnarDecisionSummary struct {
+	ObservedClass   string                  `json:"observed_class"`
+	EligibleChoices int                     `json:"eligible_choices"`
+	ActualCodec     string                  `json:"actual_codec"`
+	FallbackReason  string                  `json:"fallback_reason"`
+	Counters        BoundedDecisionCounters `json:"counters"`
+}
+
+func resolveColumnarCompetitionObjective(intent Intent) CompetitionObjective {
+	switch intent.Goal {
+	case GoalStorageDense:
+		return ObjectiveNetBytesCold
+	case GoalReadLatency:
+		return ObjectiveThroughputHot
+	case GoalWriteSpeed:
+		switch intent.Tier {
+		case TierGen1ColumnL1, TierGen1WarmRewrite, TierColdCompact:
+			if intent.Override.DisableGenerational {
+				return ObjectiveThroughputHot
+			}
+			return ObjectiveBalanced
+		default:
+			return ObjectiveThroughputHot
+		}
+	default: // GoalAuto, GoalBalanced
+		switch intent.Tier {
+		case TierGen0ColumnL0:
+			return ObjectiveThroughputHot
+		case TierColdCompact:
+			return ObjectiveNetBytesCold
+		default:
+			return ObjectiveBalanced
+		}
+	}
+}
+
+// ColumnarEffectiveIntentLabel returns the canonical objective-based
+// EffectiveIntent counter label for StreamColumn under intent (matching
+// CompeteColumnarCandidates / CompeteCandidates).
+func ColumnarEffectiveIntentLabel(intent Intent) string {
+	effObj := resolveCompetitionObjective(intent, resolveColumnarCompetitionObjective(intent))
+	return effectiveIntentLabel(StreamColumn, effObj)
+}
+
+// ColumnarEffectiveMaxReadAmpFactor returns the effective read-amplification
+// ceiling enforced by CompeteColumnarCandidates for intent and lim.
+func ColumnarEffectiveMaxReadAmpFactor(intent Intent, lim CompetitionLimits) float64 {
+	effObj := resolveCompetitionObjective(intent, resolveColumnarCompetitionObjective(intent))
+	effLim := normalizeCompetitionLimits(intent, effObj, lim)
+	return effLim.MaxReadAmpFactor
+}
+
+// CompeteColumnarCandidates evaluates legal StreamColumn candidates using the
+// shared #658 CompeteCandidates engine with zero heap allocations.
+//
+// Rules enforced:
+//   - Filters exclusively to StreamColumn legal encodings (raw, MinLZ, and
+//     plain ZSTD); compression dictionaries, Snappy, LZ4, and ZSTDByteSplit4
+//     are rejected by IsCandidateLegalForStream.
+//   - Accounts for transformMetaBytes in HeaderBytes for non-raw candidates.
+//   - Distinguishes logical string dictionaries (ColumnarClassLargeDictionary)
+//     by applying DefaultLargeDictReadAmpFactor to ZSTD when no explicit
+//     ReadAmpFactor is already set, reflecting full-open decode amplification.
+//   - Emits bounded ColumnarDecisionSummary attribution (observed_class,
+//     eligible_choices, actual_codec, fallback_reason) plus #652/#658 counters.
+func CompeteColumnarCandidates(
+	intent Intent,
+	blockBytes int,
+	class ColumnarDataClass,
+	transformMetaBytes int64,
+	lim CompetitionLimits,
+	cands []CandidateObservation,
+) (CompetitionResult, ColumnarDecisionSummary, error) {
+	if transformMetaBytes < 0 {
+		transformMetaBytes = 0
+	}
+	obj := resolveColumnarCompetitionObjective(intent)
+
+	// Apply transform metadata + large logical dictionary decode amplification
+	// on a fixed stack buffer (zero heap allocations for standard <= 4 choices).
+	var stackBuf [4]CandidateObservation
+	work := cands
+	if len(cands) <= len(stackBuf) {
+		copy(stackBuf[:len(cands)], cands)
+		work = stackBuf[:len(cands)]
+	} else {
+		work = make([]CandidateObservation, len(cands))
+		copy(work, cands)
+	}
+	for i := range work {
+		if work[i].ID.IsRaw() {
+			continue
+		}
+		if transformMetaBytes > 0 && work[i].HeaderBytes >= 0 {
+			work[i].HeaderBytes = satAddInt64(work[i].HeaderBytes, transformMetaBytes)
+		}
+		if class == ColumnarClassLargeDictionary && blockBytes >= DefaultColumnarBalancedLargeBlockBytes &&
+			IsZSTDCodec(work[i].ID.Codec) && work[i].ReadAmpFactor <= 0 {
+			work[i].ReadAmpFactor = DefaultLargeDictReadAmpFactor
+		}
+	}
+
+	res, err := CompeteCandidates(intent, StreamColumn, obj, lim, 0, work)
+	if err != nil {
+		return CompetitionResult{}, ColumnarDecisionSummary{}, err
+	}
+	fallback := res.SkipReason
+	if fallback == "none" {
+		fallback = ""
+	}
+	summary := ColumnarDecisionSummary{
+		ObservedClass:   class.String(),
+		EligibleChoices: res.EligibleCount,
+		ActualCodec:     res.Winner.Name(),
+		FallbackReason:  fallback,
+		Counters:        res.Counters,
+	}
+	return res, summary, nil
 }

@@ -3922,11 +3922,18 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	appendPayload := intent.payload
 	appendPayloadCRC := intent.payloadCRC
 	appendHasPayloadCRC := intent.hasPayloadCRC
-	if db.valueLogCompressionGoal != CompressionGoalOff &&
-		intent.kind == commitlog.CommandKindRawKVBatch &&
+	if intent.kind == commitlog.CommandKindRawKVBatch &&
 		(intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV1 ||
 			intent.payloadFormat == commitlog.PayloadFormatRawKVBatchV2) {
-		if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
+		if db.valueLogCompressionGoal == CompressionGoalOff {
+			dec := compresspolicy.ResolveCommandWALCompression(
+				compresspolicy.GoalOff,
+				dbDurabilityToPolicy(db.durability),
+				len(appendPayload),
+				0,
+			)
+			db.RecordCommandWALDecision(dec.Counters)
+		} else if scratchCap := commitlog.RawKVBatchCompressedScratchCap(len(appendPayload)); scratchCap > 0 {
 			compScratch := acquireRawKVDirectPayloadBuf(scratchCap)
 			// A single oversized batch must not permanently raise the memory
 			// floor of an embedded database. Keep reuse across nearby writes
@@ -3938,16 +3945,34 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 				overflow := compScratch
 				defer rawKVDirectPayloadPools[idx].pool.Put(&overflow)
 			}
-			if compPayload, compressed := commitlog.CompressRawKVBatchPayloadWithRetention(
+			compPayload, compressed, compDec := commitlog.CompressRawKVBatchPayloadWithDecision(
 				compScratch,
 				appendPayload,
 				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
 				dbDurabilityToPolicy(db.durability), retain,
-			); compressed {
+			)
+			db.RecordCommandWALDecision(compDec.Counters)
+			if compressed {
 				appendPayload = compPayload
 				appendPayloadCRC = 0
 				appendHasPayloadCRC = false
 			}
+		} else {
+			dec := compresspolicy.ResolveCommandWALCompression(
+				compresspolicy.CompressionGoal(db.valueLogCompressionGoal),
+				dbDurabilityToPolicy(db.durability),
+				len(appendPayload),
+				0,
+			)
+			if dec.Counters.SkipReason == "" || dec.Counters.SkipReason == "none" {
+				if len(appendPayload) > commitlog.RawKVBatchCompressMaxBytes {
+					dec.Counters.SkipReason = "above_max_size"
+				} else {
+					dec.Counters.SkipReason = "below_min_size"
+				}
+				dec.Counters.WinnerCodec = "raw"
+			}
+			db.RecordCommandWALDecision(dec.Counters)
 		}
 	}
 	if requestTiming != nil {

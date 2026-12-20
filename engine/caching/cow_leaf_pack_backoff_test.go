@@ -1032,3 +1032,86 @@ func TestPrivateCOWLeafPackClearsDrainPendingWhenNoSealedGenerationsRemain(t *te
 			privateCOWLeafPackInterval, privateCOWLeafPackGenerations, privateCOWLeafPackCopyBytes)
 	}
 }
+
+func TestPrivateCOWLeafPackPreservesDrainPendingAcrossCheckpointNoCandidates(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 128 << 20
+	// Two 25 MiB codec-only generations: below both numeric debt thresholds
+	// (< 6 gens and < 64 MiB), so leafPackDrainPending is the sole debt signal,
+	// while still meeting checkpoint debt thresholds (>= 2 gens and >= 32 MiB).
+	backend.debtGenerations = 2
+	backend.debtBytes = 50 << 20
+	cache.vlogCodecUpgrade.leafPackDrainPending.Store(true)
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	// Slice 1: periodic quiet codec-upgrade slice times out -> timeoutShift=1 (3 gens, 32 MiB).
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("periodic timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected periodic timeout slice to enable RepackCodecUpgradeToZSTD")
+	}
+	if !cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
+		t.Fatal("timeout cleared leafPackDrainPending")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || singleGen {
+		t.Fatalf("after timeout backoff=(shift=%d,singleGen=%v) want (1,false)", shift, singleGen)
+	}
+
+	// Clean checkpoint runs with allowCodecUpgrade=false and adaptiveDebtBackoff=false
+	// and returns plan_admission:no_candidates. Both leafPackDrainPending and
+	// periodic timeout backoff MUST remain intact.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	}
+	callsBeforeCheckpoint := backend.calls
+	cache.flushMu.Lock()
+	err := cache.maybeRunPrivateCOWLeafPackAtCheckpointLocked(context.Background(), false)
+	cache.flushMu.Unlock()
+	if err != nil {
+		t.Fatalf("clean checkpoint leaf pack: %v", err)
+	}
+	if backend.calls != callsBeforeCheckpoint+1 {
+		t.Fatalf("expected checkpoint to invoke pack once: calls=%d want %d", backend.calls, callsBeforeCheckpoint+1)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected checkpoint to pass RepackCodecUpgradeToZSTD=false")
+	}
+	if !cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
+		t.Fatal("clean checkpoint no_candidates cleared leafPackDrainPending")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || singleGen {
+		t.Fatalf("clean checkpoint no_candidates cleared backoff: (shift=%d,singleGen=%v) want (1,false)", shift, singleGen)
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != 3 || maxCopy != 32<<20 {
+		t.Fatalf("post-checkpoint policy=(%v,%d,%d) want (%v,3,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
+	}
+
+	// Next periodic quiet retry still receives reduced limits (3 gens, 32 MiB)
+	// and clears both drainPending and backoff once allowCodecUpgrade=true sees no_candidates.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("periodic quiet retry slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD || backend.lastOpts.MaxGenerations != 3 || backend.lastOpts.MaxBytesToCopy != 32<<20 {
+		t.Fatalf("periodic retry opts=(upgrade=%v,gens=%d,copy=%d) want (true,3,%d)",
+			backend.lastOpts.RepackCodecUpgradeToZSTD, backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy, 32<<20)
+	}
+	if cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
+		t.Fatal("quiet no_candidates did not clear leafPackDrainPending")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
+		t.Fatalf("quiet no_candidates did not clear backoff: (shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
+	}
+}

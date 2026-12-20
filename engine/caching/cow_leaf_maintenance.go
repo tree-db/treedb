@@ -823,18 +823,17 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			}
 			steppedDown := false
 			sealedGenerations, _, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
-			preserveCodecUpgradeBackoff := adaptiveDebtBackoff &&
-				(skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
+			preserveCodecUpgradeDrain := (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
 				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
-				hasSealedDebt && sealedGenerations > 0 && db.privateCOWLeafPackInDebtMode()
+				hasSealedDebt && sealedGenerations > 0
 			if adaptiveDebtBackoff {
 				if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
 					steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()
-				} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") && !preserveCodecUpgradeBackoff {
+				} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") && !preserveCodecUpgradeDrain {
 					db.resetPrivateCOWLeafPackDebtTimeout()
 				}
 			}
-			if !steppedDown && !preserveCodecUpgradeBackoff {
+			if !steppedDown && !preserveCodecUpgradeDrain {
 				db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 			}
 		}

@@ -559,6 +559,7 @@ func (ec *extendedExecCtx) loadPartitionedTableSource(
 	base := buildEmptyPartitionParentMemTable(parentMeta, name, alias)
 	base.databaseName = DatabaseNameFromContext(ec.ctx)
 	base.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	base.catalogCtx = ec.ctx
 
 	children := partMeta.Children
 	if where != nil && len(children) > 0 {
@@ -828,6 +829,7 @@ func execPartitionedInsertReturning(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
@@ -996,6 +998,7 @@ func (c *sqlConn) execPartitionedInsertReturningInTx(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
@@ -1619,5 +1622,6 @@ func emptyPartitionReturningRows(
 	src := buildEmptyReturningMemTable(parentMeta, table, DatabaseNameFromContext(ctx))
 	registerReturningTableAlias(src, alias)
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	return projectReturningMemTable(src, returning, params, budget)
 }

@@ -123,17 +123,8 @@ func acquireSharedAdvisoryLockTable(mgr *collections.CollectionManager) (*adviso
 	return t, true
 }
 
-func (c *Connector) releaseSharedAdvisoryLockTable() {
-	if c == nil {
-		return
-	}
-	c.advisoryMu.Lock()
-	t := c.advisoryLocks
-	shared := c.advisoryShared
-	c.advisoryLocks = nil
-	c.advisoryShared = false
-	c.advisoryMu.Unlock()
-	if !shared || t == nil {
+func releaseSharedAdvisoryTableRef(t *advisoryLockTable) {
+	if t == nil {
 		return
 	}
 	sharedAdvisoryMu.Lock()
@@ -142,6 +133,15 @@ func (c *Connector) releaseSharedAdvisoryLockTable() {
 		delete(sharedAdvisoryTables, t.dbID)
 	}
 	sharedAdvisoryMu.Unlock()
+}
+
+func (c *Connector) clearAdvisoryLockTableCache() {
+	if c == nil {
+		return
+	}
+	c.advisoryMu.Lock()
+	c.advisoryLocks = nil
+	c.advisoryMu.Unlock()
 }
 
 // wouldDeadlockLocked reports whether having owner wait on (k, shared) would
@@ -339,6 +339,9 @@ func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, x
 		owner.advisoryMu.Unlock()
 		return false, nil
 	}
+	if owner.advTable == nil {
+		owner.advTable = t
+	}
 	t.recordAcquireLocked(e, owner, shared)
 	owner.trackAdvisoryLockLocked(k, shared, xact)
 	t.mu.Unlock()
@@ -404,6 +407,9 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		e := t.getOrCreateLocked(k)
 		if t.canAcquireLocked(e, owner, shared) {
 			clearWaitLocked(false)
+			if owner.advTable == nil {
+				owner.advTable = t
+			}
 			t.recordAcquireLocked(e, owner, shared)
 			owner.trackAdvisoryLockLocked(k, shared, xact)
 			t.mu.Unlock()
@@ -479,23 +485,42 @@ func (c *sqlConn) advisoryLockTable() *advisoryLockTable {
 	if c == nil || c.connector == nil {
 		return nil
 	}
-	c.connector.advisoryMu.Lock()
-	if c.connector.advisoryLocks == nil {
-		c.connector.advisoryLocks, c.connector.advisoryShared = acquireSharedAdvisoryLockTable(c.connector.mgr)
+	c.advisoryMu.Lock()
+	t := c.advTable
+	c.advisoryMu.Unlock()
+	if t != nil {
+		return t
 	}
-	t := c.connector.advisoryLocks
-	c.connector.advisoryMu.Unlock()
+	var shared bool
+	if c.connector.mgr == nil {
+		c.connector.advisoryMu.Lock()
+		if c.connector.advisoryLocks == nil {
+			c.connector.advisoryLocks = newAdvisoryLockTable()
+		}
+		t = c.connector.advisoryLocks
+		c.connector.advisoryMu.Unlock()
+	} else {
+		t, shared = acquireSharedAdvisoryLockTable(c.connector.mgr)
+		c.connector.advisoryMu.Lock()
+		c.connector.advisoryLocks = t
+		c.connector.advisoryMu.Unlock()
+	}
+	c.advisoryMu.Lock()
+	if c.advTable == nil {
+		c.advTable = t
+		c.advTableShared = shared
+	} else {
+		if shared {
+			releaseSharedAdvisoryTableRef(t)
+		}
+		t = c.advTable
+	}
+	c.advisoryMu.Unlock()
 	return t
 }
 
-func (c *sqlConn) existingAdvisoryLockTable() *advisoryLockTable {
-	if c == nil || c.connector == nil {
-		return nil
-	}
-	c.connector.advisoryMu.Lock()
-	t := c.connector.advisoryLocks
-	c.connector.advisoryMu.Unlock()
-	return t
+func (c *sqlConn) existingAdvisoryLockTableLocked() *advisoryLockTable {
+	return c.advTable
 }
 
 func (c *sqlConn) trackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool) {
@@ -623,7 +648,7 @@ func (c *sqlConn) rollbackXactAdvisoryLocksTo(snapshot map[advisoryHoldKey]int) 
 		}
 	}
 	if len(toRelease) > 0 {
-		if t := c.existingAdvisoryLockTable(); t != nil {
+		if t := c.existingAdvisoryLockTableLocked(); t != nil {
 			t.mu.Lock()
 			for hk, count := range toRelease {
 				t.releaseCountLocked(c, hk.lock, hk.shared, count)
@@ -642,7 +667,7 @@ func (c *sqlConn) releaseAllSessionAdvisoryLocks() {
 	held := c.sessAdvLocks
 	c.sessAdvLocks = nil
 	if len(held) > 0 {
-		if t := c.existingAdvisoryLockTable(); t != nil {
+		if t := c.existingAdvisoryLockTableLocked(); t != nil {
 			t.mu.Lock()
 			for hk, count := range held {
 				t.releaseCountLocked(c, hk.lock, hk.shared, count)
@@ -661,7 +686,7 @@ func (c *sqlConn) releaseAllXactAdvisoryLocks() {
 	held := c.xactAdvLocks
 	c.xactAdvLocks = nil
 	if len(held) > 0 {
-		if t := c.existingAdvisoryLockTable(); t != nil {
+		if t := c.existingAdvisoryLockTableLocked(); t != nil {
 			t.mu.Lock()
 			for hk, count := range held {
 				t.releaseCountLocked(c, hk.lock, hk.shared, count)
@@ -685,7 +710,7 @@ func (c *sqlConn) releaseAllAdvisoryLocks(markClosed bool) {
 	c.sessAdvLocks = nil
 	c.xactAdvLocks = nil
 	if len(sess) > 0 || len(xact) > 0 {
-		if t := c.existingAdvisoryLockTable(); t != nil {
+		if t := c.existingAdvisoryLockTableLocked(); t != nil {
 			t.mu.Lock()
 			for hk, count := range sess {
 				t.releaseCountLocked(c, hk.lock, hk.shared, count)
@@ -694,6 +719,15 @@ func (c *sqlConn) releaseAllAdvisoryLocks(markClosed bool) {
 				t.releaseCountLocked(c, hk.lock, hk.shared, count)
 			}
 			t.mu.Unlock()
+		}
+	}
+	if markClosed && c.advTable != nil {
+		t := c.advTable
+		shared := c.advTableShared
+		c.advTable = nil
+		c.advTableShared = false
+		if shared {
+			releaseSharedAdvisoryTableRef(t)
 		}
 	}
 	c.advisoryMu.Unlock()

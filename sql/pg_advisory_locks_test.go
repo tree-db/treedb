@@ -1304,11 +1304,15 @@ func TestPGAdvisoryLock_SharedAcrossConnectors(t *testing.T) {
 		t.Fatal("db2 unexpectedly acquired lock 42 held by db1 on same CollectionManager")
 	}
 
-	// Closing c1 and db1 releases lock 42 while keeping shared table alive for db2.
-	_ = c1.Close()
+	// Closing db1 BEFORE its checked-out conn c1 must keep the shared table
+	// reachable so closing c1 still releases lock 42 for db2.
 	_ = db1.Close()
+	if advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
+		t.Fatal("db2 acquired lock 42 while db1's checked-out conn c1 was still open")
+	}
+	_ = c1.Close()
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(42)`) {
-		t.Fatal("db2 failed to acquire lock 42 after db1 closed")
+		t.Fatal("db2 failed to acquire lock 42 after db1's checked-out conn c1 closed")
 	}
 	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(42)`) {
 		t.Fatal("db2 unlock 42 failed")
@@ -1322,6 +1326,55 @@ func TestPGAdvisoryLock_SharedAcrossConnectors(t *testing.T) {
 	if stillPresent {
 		t.Fatal("sharedAdvisoryTables leaked entry after all connectors closed")
 	}
+}
+
+func TestPGAdvisoryLock_PartitionedInsertReturning(t *testing.T) {
+	db, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_part (id BIGINT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE partitioned parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_part_p1 PARTITION OF adv_part FOR VALUES FROM (0) TO (100)`); err != nil {
+		t.Fatalf("CREATE partition: %v", err)
+	}
+
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2101)`)
+	var got bool
+	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_part (id) VALUES (1) RETURNING pg_try_advisory_lock(2101)`).Scan(&got); err != nil {
+		t.Fatalf("partitioned INSERT RETURNING try_lock (conflict): %v", err)
+	}
+	if got {
+		t.Fatal("c2 partitioned INSERT RETURNING pg_try_advisory_lock(2101) returned true while c1 held 2101")
+	}
+	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_part (id) VALUES (2) RETURNING pg_try_advisory_lock(2102)`).Scan(&got); err != nil {
+		t.Fatalf("partitioned INSERT RETURNING try_lock (free): %v", err)
+	}
+	if !got {
+		t.Fatal("c2 partitioned INSERT RETURNING pg_try_advisory_lock(2102) returned false")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2102)`) {
+		t.Fatal("c1 acquired 2102 despite c2 acquiring it via partitioned INSERT RETURNING")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
 }
 
 func TestPGAdvisoryLock_ExclWaiterPreventsSharedStarvation(t *testing.T) {

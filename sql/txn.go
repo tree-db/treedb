@@ -232,7 +232,7 @@ func (t *sqlTx) Rollback() error {
 	t.tx = nil
 	var unlock func()
 	if t.conn != nil {
-		if t.conn.activeTx == tx {
+		if t.conn.activeTx == tx && !(t.conn.txManagedByDriver && t.conn.advAutoXactDepth > 0) {
 			defer t.conn.releaseAllXactAdvisoryLocks()
 		}
 		if t.conn.connector != nil {

@@ -97,9 +97,8 @@ type Connector struct {
 
 	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
 
-	advisoryMu     sync.Mutex
-	advisoryLocks  *advisoryLockTable
-	advisoryShared bool
+	advisoryMu    sync.Mutex
+	advisoryLocks *advisoryLockTable
 }
 
 const maxVectorOrdinalFilterCacheEntries = 64
@@ -407,7 +406,7 @@ func (c *Connector) Driver() driver.Driver {
 // Borrowed CollectionManagers created via NewConnector/OpenDB are never closed.
 func (c *Connector) Close() error {
 	c.closeCollectionCache()
-	c.releaseSharedAdvisoryLockTable()
+	c.clearAdvisoryLockTableCache()
 	if !c.owned {
 		return nil
 	}
@@ -820,6 +819,8 @@ type sqlConn struct {
 	tempTables                map[string]uint64
 	advisoryMu                sync.Mutex
 	advClosed                 bool
+	advTable                  *advisoryLockTable
+	advTableShared            bool
 	advAutoXactDepth          int
 	sessAdvLocks              map[advisoryHoldKey]int
 	xactAdvLocks              map[advisoryHoldKey]int

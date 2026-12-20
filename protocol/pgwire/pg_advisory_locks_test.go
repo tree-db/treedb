@@ -657,3 +657,70 @@ func TestPGWire_DeadlockRejectsRollbackToSavepoint(t *testing.T) {
 	}
 	_ = cB.simpleQuery(`COMMIT`)
 }
+
+func TestPGWire_StorageFallbackPreservesOuterXactLock(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	if res := cA.simpleQuery(`CREATE TABLE adv_fb (id BIGINT)`); res.err != nil {
+		t.Fatalf("CREATE TABLE adv_fb: %s: %v", res.err.Code, res.err)
+	}
+
+	drainToCmdComplete := func(c *pgClient, label string) {
+		t.Helper()
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("%s readMsg: %v", label, err)
+			}
+			if typ == respError {
+				t.Fatalf("%s unexpected error: %+v", label, parseErrorPayload(payload))
+			}
+			if typ == respCommandComplete {
+				return
+			}
+		}
+	}
+
+	// Step 1: acquire xact lock 2201 in extended query (no Sync).
+	cA.writeParse("", `SELECT pg_advisory_xact_lock(2201)`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	if err := cA.writeMsg(msgFlush, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cA.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	drainToCmdComplete(cA, "lock 2201")
+
+	// Step 2: INSERT into legacy template-v1 row table triggers rollbackStorageAttempt fallback.
+	cA.writeParse("", `INSERT INTO adv_fb (id) VALUES (1)`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	if err := cA.writeMsg(msgFlush, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cA.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	drainToCmdComplete(cA, "fallback insert")
+
+	// Step 3: BEFORE Sync, xact lock 2201 MUST still be held.
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2201)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "f" {
+		t.Fatalf("storage fallback released outer xact lock 2201 before Sync: %+v", res)
+	}
+
+	// Step 4: Sync ends the implicit cycle and releases 2201.
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err != nil {
+		t.Fatalf("cA Sync failed: %s: %v", res.err.Code, res.err)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2201)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("cB could not acquire 2201 after Sync: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}

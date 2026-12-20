@@ -183,6 +183,14 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 
 	// Concurrent online writer exercising live commits while bounded compaction runs.
 	writerReady := make(chan struct{}, 1)
+	firstWriteDone := make(chan struct{})
+	var firstWriteDoneOnce sync.Once
+	var firstWriteCompleted atomic.Bool
+	markFirstWriteDone := func() {
+		firstWriteDoneOnce.Do(func() {
+			close(firstWriteDone)
+		})
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -204,9 +212,15 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		}
 		select {
 		case <-stopWorkers:
+			markFirstWriteDone()
 			return
 		case <-writerReady:
-			if !writeOne() {
+			ok := writeOne()
+			if ok {
+				firstWriteCompleted.Store(true)
+			}
+			markFirstWriteDone()
+			if !ok {
 				return
 			}
 		}
@@ -301,13 +315,29 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		nonProgressRuns            int
 	)
 
+	var writerTriggerOnce sync.Once
+	var firstWriteTimedOut atomic.Bool
+	db.compactStorageBeforePhase = func(name string) {
+		if name != "leaf-generation-pack-1" {
+			return
+		}
+		writerTriggerOnce.Do(func() {
+			writerReady <- struct{}{}
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-firstWriteDone:
+			case <-timer.C:
+				firstWriteTimedOut.Store(true)
+			}
+		})
+	}
+	t.Cleanup(func() { db.compactStorageBeforePhase = nil })
+
 	for r := 1; r <= maxRounds; r++ {
 		rounds = r
 		writesBefore := liveWrites.Load()
 		readsBefore := liveReads.Load()
-		if r == 1 {
-			writerReady <- struct{}{}
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		stats, err := db.CompactStorage(ctx, CompactStorageOptions{
 			Mode:                            CompactStorageFull,
@@ -424,12 +454,16 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 
 	close(stopWorkers)
 	wg.Wait()
+	db.compactStorageBeforePhase = nil
 
 	workerErrMu.Lock()
 	wErr := workerErr
 	workerErrMu.Unlock()
 	if wErr != nil {
 		t.Fatalf("concurrent worker error: %v", wErr)
+	}
+	if firstWriteTimedOut.Load() || !firstWriteCompleted.Load() {
+		t.Fatalf("expected hook-triggered concurrent SetSync to complete inside leaf-generation-pack-1 (timed_out=%v completed=%v)", firstWriteTimedOut.Load(), firstWriteCompleted.Load())
 	}
 	if liveWrites.Load() == 0 {
 		t.Fatal("expected concurrent writer to commit at least once during catch-up")

@@ -52,6 +52,11 @@ func TestPGTempSchemaOIDInferenceAndEncoding(t *testing.T) {
 	if got := inferExprOID(negOID, nil); got != OIDInt8 {
 		t.Fatalf("inferExprOID(-pg_my_temp_schema()) = %d, want OIDInt8(%d)", got, OIDInt8)
 	}
+	// SUM over OIDOID must widen to OIDInt8 (not overflow 32-bit OIDOID).
+	sumOID := &tdbsql.FuncExpr{Name: "SUM", Args: []tdbsql.Expr{&tdbsql.ParamExpr{Index: 0}}}
+	if got := inferExprOID(sumOID, &selectSchemaScope{paramOIDs: []uint32{OIDOID}}); got != OIDInt8 {
+		t.Fatalf("inferExprOID(SUM($1::oid)) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
 
 	// Binary OID encoding must reject out-of-range ints (22003) and non-integer values (22P02).
 	for _, bad := range []int64{-1, 4294967296} {
@@ -225,5 +230,61 @@ func TestPGTempSchemaDescribeInferredParamOID(t *testing.T) {
 		if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{0}) {
 			t.Fatalf("execExtended(%q, bin 3000000000) = (rows=%v, err=%v), want ([[0]], nil)", q, r.rows, r.err)
 		}
+	}
+}
+
+func TestPGTempSchemaSumOIDWidensToInt8(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if r := c.simpleQuery(`CREATE TABLE t_sum_oid (id BIGINT PRIMARY KEY) ENGINE=row`); r.err != nil {
+		t.Fatalf("CREATE TABLE: %v", r.err)
+	}
+	if r := c.simpleQuery(`INSERT INTO t_sum_oid (id) VALUES (1), (2)`); r.err != nil {
+		t.Fatalf("INSERT: %v", r.err)
+	}
+
+	const q = `SELECT SUM($1) FROM t_sum_oid WHERE NOT pg_is_other_temp_schema($1)`
+	c.parseStmt(t, "s_sum_oid", q, nil)
+	descPayload := append(append([]byte{'S'}, "s_sum_oid"...), 0)
+	if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+		t.Fatalf("write Describe: %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("write Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	var gotCols []colDesc
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respRowDescription:
+			gotCols = parseRowDescription(payload)
+		case respReadyForQuery:
+			goto described
+		case respError:
+			t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+		}
+	}
+described:
+	if len(gotCols) != 1 || gotCols[0].OID != OIDInt8 {
+		t.Fatalf("Describe(%q) cols = %+v, want OIDInt8(%d)", q, gotCols, OIDInt8)
+	}
+
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], 3000000000)
+	r := c.execExtended(t, "s_sum_oid", []int16{FormatBinary}, [][]byte{buf[:]}, []int16{FormatBinary}, 0)
+	if r.err != nil {
+		t.Fatalf("execExtended(%q, 3000000000) err: %v", q, r.err)
+	}
+	wantBin := binary.BigEndian.AppendUint64(nil, 6000000000)
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], wantBin) {
+		t.Fatalf("execExtended(%q, 3000000000) rows = %x, want %x (6000000000)", q, r.rows, wantBin)
 	}
 }

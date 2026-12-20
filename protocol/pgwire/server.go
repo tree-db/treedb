@@ -4354,6 +4354,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					if isIntOID(inner) {
 						return OIDText
 					}
+					if inner == OIDOID {
+						return OIDInt8
+					}
 					return inner
 				}
 			}

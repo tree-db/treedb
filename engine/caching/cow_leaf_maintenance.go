@@ -888,8 +888,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
 			}
 			steppedDown := false
+			isOversizeSelectionSkip := strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring)
+			isNoCandidatePlanSkip := skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations"
+			isCodecHiddenSkip := isNoCandidatePlanSkip || (strings.HasPrefix(skipReason, "selection:") && !isOversizeSelectionSkip)
 			sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
-			preserveCodecUpgradeDrain := (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
+			preserveCodecUpgradeDrain := isCodecHiddenSkip &&
 				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
 				hasSealedDebt && sealedGenerations > 0
 			belowNumericDebt := sealedGenerations < privateCOWLeafPackDebtGenerations && sealedBytes < privateCOWLeafPackDebtBytes
@@ -899,9 +902,9 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.setPrivateCOWLeafPackCodecUpgradeDeferred(true, sealedGenerations, sealedBytes)
 			}
 			if adaptiveDebtBackoff {
-				if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
+				if isOversizeSelectionSkip {
 					steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()
-				} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") && !preserveCodecUpgradeDrain {
+				} else if isNoCandidatePlanSkip && !preserveCodecUpgradeDrain {
 					db.resetPrivateCOWLeafPackDebtTimeout()
 				}
 			}

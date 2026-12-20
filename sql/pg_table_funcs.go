@@ -13,6 +13,7 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	emptyTbl := newMemTable(nil)
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	emptyTbl.catalogCtx = ec.ctx
 	name := strings.ToLower(tf.Name)
 	if isPopulateRecordFunc(tf.Name) {
 		return ec.evalPopulateRecordFunc(tf, alias, colAliases, outer, emptyTbl)
@@ -103,6 +104,7 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	tbl := newMemTable(cols)
 	tbl.databaseName = emptyTbl.databaseName
 	tbl.sessionLookup = emptyTbl.sessionLookup
+	tbl.catalogCtx = emptyTbl.catalogCtx
 	tbl.rows = rows
 	if alias == "" {
 		alias = name

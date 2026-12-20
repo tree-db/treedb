@@ -863,3 +863,54 @@ done2:
 	}
 	_ = c.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGWire_BeginPreservesExecutedQueryForAdvScope(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	// Acquire xact lock 2701 in extended query (no Sync yet), then promote via BEGIN.
+	cA.writeParse("", `SELECT pg_advisory_xact_lock(2701)`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	if err := cA.writeMsg(msgFlush, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cA.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		typ, payload, err := cA.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		if typ == respError {
+			t.Fatalf("unexpected error: %+v", parseErrorPayload(payload))
+		}
+		if typ == respCommandComplete {
+			break
+		}
+	}
+
+	cA.writeParse("", `BEGIN`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err != nil {
+		t.Fatalf("BEGIN promote failed: %s: %v", res.err.Code, res.err)
+	}
+
+	// SET TRANSACTION ISOLATION LEVEL must be rejected with 25001 because
+	// a query already executed in the promoted advisory scope.
+	setRes := cA.simpleQuery(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`)
+	if setRes.err == nil || setRes.err.Code != "25001" {
+		t.Fatalf("expected 25001 rejecting SET TRANSACTION ISOLATION LEVEL, got %+v", setRes)
+	}
+	_ = cA.simpleQuery(`ROLLBACK`)
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2701)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("cB could not acquire 2701 after ROLLBACK: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}

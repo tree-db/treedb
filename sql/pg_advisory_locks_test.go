@@ -1799,3 +1799,72 @@ func TestPGAdvisoryLock_ConcurrentFirstLookupVsClose(t *testing.T) {
 		t.Fatal("sharedAdvisoryTables leaked entry after concurrent first-lookup vs Close")
 	}
 }
+
+func TestPGAdvisoryLock_TableFuncArgs(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Conflicting lock inside table-function arg must return false (not 0A000 or true).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2601)`)
+	if advLockQueryBool(t, ctx, c2, `SELECT * FROM unnest(ARRAY[pg_try_advisory_lock(2601)])`) {
+		t.Fatal("unnest(ARRAY[pg_try_advisory_lock(2601)]) returned true while c1 held 2601")
+	}
+
+	// Free lock inside table-function arg acquires the lock on c2.
+	if !advLockQueryBool(t, ctx, c2, `SELECT * FROM unnest(ARRAY[pg_try_advisory_lock(2602)])`) {
+		t.Fatal("unnest(ARRAY[pg_try_advisory_lock(2602)]) returned false for free lock")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2602)`) {
+		t.Fatal("c1 acquired 2602 despite c2 locking it via unnest arg")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_mix (id BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock(2801)`)
+
+	// Blocking advisory lock inside RETURNING is rejected immediately with 0A000
+	// so it cannot deadlock against the table write lock.
+	advLockQuerySQLState(t, ctx, cB, "0A000", `INSERT INTO adv_mix (id) VALUES (1) RETURNING pg_advisory_lock(2801)`)
+
+	// Non-blocking try_lock in RETURNING still works without blocking or deadlocking.
+	if advLockQueryBool(t, ctx, cB, `INSERT INTO adv_mix (id) VALUES (2) RETURNING pg_try_advisory_lock(2801)`) {
+		t.Fatal("cB try_lock in RETURNING returned true while cA held 2801")
+	}
+	if !advLockQueryBool(t, ctx, cA, `INSERT INTO adv_mix (id) VALUES (3) RETURNING pg_try_advisory_lock(2801)`) {
+		t.Fatal("cA re-entrant try_lock in RETURNING returned false")
+	}
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+}

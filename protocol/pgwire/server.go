@@ -2381,10 +2381,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
+		hadImplicitAdv := c.implicitAdvExit != nil
 		c.tx = tx
 		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
-		c.txHasExecutedQuery = false
+		c.txHasExecutedQuery = hadImplicitAdv
 		c.localSessionUndo = nil
 		c.txState = 'T'
 		return true, c.wc.writeCommandComplete("BEGIN")

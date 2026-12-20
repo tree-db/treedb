@@ -828,6 +828,36 @@ func isPGAdvisoryLockFuncName(upper string) bool {
 	}
 }
 
+// isBlockingPGAdvisoryLockFuncName reports whether upper (optionally
+// PG_CATALOG.-qualified) names a blocking PostgreSQL advisory lock function.
+func isBlockingPGAdvisoryLockFuncName(upper string) bool {
+	upper = strings.TrimPrefix(upper, "PG_CATALOG.")
+	switch upper {
+	case "PG_ADVISORY_LOCK",
+		"PG_ADVISORY_LOCK_SHARED",
+		"PG_ADVISORY_XACT_LOCK",
+		"PG_ADVISORY_XACT_LOCK_SHARED":
+		return true
+	default:
+		return false
+	}
+}
+
+func exprHasBlockingAdvisoryLock(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		if fn, ok := cur.(*FuncExpr); ok && isBlockingPGAdvisoryLockFuncName(strings.ToUpper(fn.Name)) {
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, false, nil
+	})
+	return found
+}
+
 func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Context) (*query.Expr, bool, error) {
 	var (
 		shared bool

@@ -688,6 +688,11 @@ func projectReturningMemTable(
 	params []ParamValue,
 	budget *memBudget,
 ) (driver.Rows, error) {
+	for _, it := range items {
+		if exprHasBlockingAdvisoryLock(it.Expr) {
+			return nil, schemaErr("0A000", "blocking advisory locks are not supported in RETURNING")
+		}
+	}
 	if err := validateReturningItems(items); err != nil {
 		return nil, err
 	}

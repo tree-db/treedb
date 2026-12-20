@@ -903,11 +903,11 @@ func rewriteCodecDecodeNsEstimate(codec valuelog.BlockCodec, rawBytes int64) int
 
 // zstdMinExtraSaveAction checks PromotionTarget's minimum extra-savings margin
 // before approving a ZSTD-family upgrade over the incumbent or a competitive
-// MinLZ baseline. Returns:
+// MinLZ baseline that itself clears minCompressibilitySave. Returns:
 //   - "keep_incumbent" if savings vs currentStoredBytes < minExtraSave
-//   - "keep_minlz" if savings vs minLZBytes < minExtraSave (and current != MinLZ)
+//   - "keep_minlz" if MinLZ clears minCompressibilitySave and savings vs minLZBytes < minExtraSave (and current != MinLZ)
 //   - "" if the ZSTD upgrade clears the threshold.
-func zstdMinExtraSaveAction(currentCodec valuelog.BlockCodec, currentStoredBytes, minLZBytes, rawBytes, winnerStoredBytes int64, minExtraSave float64) string {
+func zstdMinExtraSaveAction(currentCodec valuelog.BlockCodec, currentStoredBytes, minLZBytes, rawBytes, winnerStoredBytes int64, minExtraSave, minCompressibilitySave float64) string {
 	if minExtraSave <= 0 {
 		return ""
 	}
@@ -920,7 +920,11 @@ func zstdMinExtraSaveAction(currentCodec valuelog.BlockCodec, currentStoredBytes
 			return "keep_incumbent"
 		}
 	}
-	if minLZBytes > 0 && minLZBytes < rawBytes && winnerStoredBytes < minLZBytes && currentCodec != valuelog.BlockCodecMinLZ {
+	minLZSave := 0.0
+	if rawBytes > 0 && minLZBytes < rawBytes {
+		minLZSave = float64(rawBytes-minLZBytes) / float64(rawBytes)
+	}
+	if minLZBytes > 0 && minLZSave >= minCompressibilitySave && winnerStoredBytes < minLZBytes && currentCodec != valuelog.BlockCodecMinLZ {
 		saveVsMinLZ := float64(minLZBytes-winnerStoredBytes) / float64(minLZBytes)
 		if saveVsMinLZ < minExtraSave {
 			return "keep_minlz"
@@ -1131,19 +1135,6 @@ func evaluateReaderAtRewriteCompetition(
 	if comp.Winner.IsRaw() {
 		winnerCodec = valuelog.BlockCodecNone
 	}
-	geomRecords := probe.TotalRecords
-	if geomRecords <= 0 {
-		geomRecords = probe.SampledFrames
-	}
-	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
-		Records:               geomRecords,
-		RawPayloadBytes:       int(min(probe.RawBytes, int64(math.MaxInt/2))),
-		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(0),
-		ObservedRatio:         comp.NetRatio,
-		Codec:                 winnerCodec,
-		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
-		IncumbentK:            0,
-	})
 
 	// Build compatible PromotionDecision preserving keep-as-is identity and
 	// hysteresis (including mixed raw-dominant segments priced at CurrentStoredBytes).
@@ -1172,9 +1163,9 @@ func evaluateReaderAtRewriteCompetition(
 	}
 	// Preserve PromotionTarget's minimum extra-savings threshold (e.g. 3% for
 	// cold ZSTD) before approving a ZSTD-family upgrade over the incumbent or
-	// a competitive MinLZ baseline.
+	// a competitive MinLZ baseline that clears MinCompressibilitySave.
 	if !wonIncumbent && !mixedKeepBetter && compresspolicy.IsZSTDCodec(winnerCodec) {
-		switch zstdMinExtraSaveAction(probe.CurrentCodec, probe.CurrentStoredBytes, probe.MinLZBytes, probe.RawBytes, comp.NetStoredBytes, minExtraSave) {
+		switch zstdMinExtraSaveAction(probe.CurrentCodec, probe.CurrentStoredBytes, probe.MinLZBytes, probe.RawBytes, comp.NetStoredBytes, minExtraSave, lim.MinCompressibilitySave) {
 		case "keep_incumbent":
 			mixedKeepBetter = true
 			mixedKeepReason = compresspolicy.PromotionSkipParetoOptimal
@@ -1235,6 +1226,21 @@ func evaluateReaderAtRewriteCompetition(
 		promo.ShouldRewrite = true
 		promo.SkipReason = compresspolicy.PromotionSkipNone
 	}
+
+	// Compute frame geometry from the finalized winner and ratio.
+	geomRecords := probe.TotalRecords
+	if geomRecords <= 0 {
+		geomRecords = probe.SampledFrames
+	}
+	geom := valuelog.ChooseFrameGeometry(valuelog.FrameGeometryBudget{
+		Records:               geomRecords,
+		RawPayloadBytes:       int(min(probe.RawBytes, int64(math.MaxInt/2))),
+		TargetCompressedBytes: valuelog.NormalizeBlockTargetCompressedBytes(0),
+		ObservedRatio:         comp.NetRatio,
+		Codec:                 winnerCodec,
+		PointReadTrace:        intent.Goal == compresspolicy.GoalReadLatency || intent.Tier == compresspolicy.TierGen0HotValue,
+		IncumbentK:            0,
+	})
 
 	return RewriteCompetitionDecision{
 		Promotion:     promo,
@@ -6592,33 +6598,34 @@ type rewriteWriter struct {
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
 	// not consult this setting.
-	blockCompression        bool
-	leafBlockCompression    bool
-	leafBlockCompressionSet bool
-	blockCodec              valuelog.BlockCodec
-	leafBlockCodec          valuelog.BlockCodec
-	blockZSTDLevel          zstd.EncoderLevel
-	leafBlockZSTDLevel      zstd.EncoderLevel
-	blockBatchMaxKLimit     int
-	blockBatchMaxRawCap     int
-	coldValueFrameCap       int
-	keepIoNsPerByte         float64
-	keepEncodeNsRaw         float64
-	keepSafetyMargin        float64
-	leafDictID              uint64
-	leafDict                []byte
-	leafDictUseRawPages     bool
-	valueDictID             uint64
-	valueDict               []byte
-	templateMode            template.Mode
-	templateEngineValue     *template.Engine
-	templateEngineOuterLeaf *template.Engine
-	templateStore           template.Store
-	templateCfg             template.Config
-	templateAttempts        int
-	templateKept            int
-	templateInBytes         int64
-	templateOutBytes        int64
+	blockCompression           bool
+	leafBlockCompression       bool
+	leafBlockCompressionSet    bool
+	blockCodec                 valuelog.BlockCodec
+	leafBlockCodec             valuelog.BlockCodec
+	blockZSTDLevel             zstd.EncoderLevel
+	leafBlockZSTDLevel         zstd.EncoderLevel
+	blockBatchMaxKLimit        int
+	segmentValueBatchMaxKLimit int
+	blockBatchMaxRawCap        int
+	coldValueFrameCap          int
+	keepIoNsPerByte            float64
+	keepEncodeNsRaw            float64
+	keepSafetyMargin           float64
+	leafDictID                 uint64
+	leafDict                   []byte
+	leafDictUseRawPages        bool
+	valueDictID                uint64
+	valueDict                  []byte
+	templateMode               template.Mode
+	templateEngineValue        *template.Engine
+	templateEngineOuterLeaf    *template.Engine
+	templateStore              template.Store
+	templateCfg                template.Config
+	templateAttempts           int
+	templateKept               int
+	templateInBytes            int64
+	templateOutBytes           int64
 
 	templatePointerAttempts int
 	templatePointerKept     int
@@ -6802,6 +6809,7 @@ func (w *rewriteWriter) cloneLeafPageLogLane(seqAlloc *leafLogSeqAllocator, ridA
 	clone.blockZSTDLevel = w.blockZSTDLevel
 	clone.leafBlockZSTDLevel = w.leafBlockZSTDLevel
 	clone.blockBatchMaxKLimit = w.blockBatchMaxKLimit
+	clone.segmentValueBatchMaxKLimit = w.segmentValueBatchMaxKLimit
 	clone.blockBatchMaxRawCap = w.blockBatchMaxRawCap
 	clone.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	clone.SetTemplateCompression(w.templateMode, w.templateCfg, w.templateStore)
@@ -8322,6 +8330,9 @@ func (w *rewriteWriter) appendBlockValue(class rewriteTemplateClass, rid uint64,
 	if w != nil && w.blockBatchMaxKLimit > 0 && w.blockBatchMaxKLimit < maxK {
 		maxK = w.blockBatchMaxKLimit
 	}
+	if w != nil && w.segmentValueBatchMaxKLimit > 0 && w.segmentValueBatchMaxKLimit < maxK {
+		maxK = w.segmentValueBatchMaxKLimit
+	}
 	if maxK < 1 {
 		maxK = 1
 	}
@@ -8677,19 +8688,17 @@ type rewriteIterator struct {
 	flags          byte
 	policyFrame    *rewritePolicyFrameScratch
 
-	preferredDictByFile     map[uint32]uint64
-	preferredDictGlobal     uint64
-	dictCache               map[uint64]rewriteDictCacheEntry
-	rawOnly                 bool
-	disableDict             bool
-	enforceTargetCodec      bool
-	intent                  compresspolicy.Intent
-	baseDecision            compresspolicy.Decision
-	baseBlockCodec          valuelog.BlockCodec
-	segmentPromotions       map[uint32]segmentPromotionCacheEntry
-	dictAdmissionCache      map[rewriteDictAdmissionKey]bool
-	hasBaseBlockBatchMaxK   bool
-	baseBlockBatchMaxKLimit int
+	preferredDictByFile map[uint32]uint64
+	preferredDictGlobal uint64
+	dictCache           map[uint64]rewriteDictCacheEntry
+	rawOnly             bool
+	disableDict         bool
+	enforceTargetCodec  bool
+	intent              compresspolicy.Intent
+	baseDecision        compresspolicy.Decision
+	baseBlockCodec      valuelog.BlockCodec
+	segmentPromotions   map[uint32]segmentPromotionCacheEntry
+	dictAdmissionCache  map[rewriteDictAdmissionKey]bool
 }
 
 type rewritePolicyFrameScratch struct {
@@ -9037,16 +9046,13 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 		return false, nil
 	}
 	if !it.baseDecision.Enabled {
+		it.writer.segmentValueBatchMaxKLimit = 0
 		return true, it.writer.setRuntimeBlockCodec(valuelog.BlockCodecNone, false, zstd.SpeedFastest)
-	}
-	if !it.hasBaseBlockBatchMaxK {
-		it.baseBlockBatchMaxKLimit = it.writer.blockBatchMaxKLimit
-		it.hasBaseBlockBatchMaxK = true
 	}
 	entry := it.segmentPromotionEntry(fileID)
 	segPromo, probed := entry.decision, entry.probed
 	if !probed || it.hasExplicitBlockCodecPin() {
-		it.writer.blockBatchMaxKLimit = it.baseBlockBatchMaxKLimit
+		it.writer.segmentValueBatchMaxKLimit = 0
 		codec := it.baseDecision.Codec
 		if codec == valuelog.BlockCodecNone {
 			codec = it.baseBlockCodec
@@ -9056,11 +9062,7 @@ func (it *rewriteIterator) configureWriterForSegment(fileID uint32) (emitRaw boo
 		}
 		return false, it.writer.setRuntimeBlockCodec(codec, true, zstdEncoderLevelFromPolicy(it.baseDecision.ZSTDLevel))
 	}
-	limitK := it.baseBlockBatchMaxKLimit
-	if entry.geometry.K > 0 && (limitK == 0 || entry.geometry.K < limitK) {
-		limitK = entry.geometry.K
-	}
-	it.writer.blockBatchMaxKLimit = limitK
+	it.writer.segmentValueBatchMaxKLimit = entry.geometry.K
 	switch segPromo.Action {
 	case compresspolicy.PromotionUpgrade:
 		return false, it.writer.setRuntimeBlockCodec(segPromo.TargetCodec, true, zstdEncoderLevelFromPolicy(segPromo.TargetZSTDLevel))

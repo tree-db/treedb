@@ -500,6 +500,19 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 		retired = append(retired, reclaimed...)
 		clear(entries)
 		entries = entries[:0]
+		if len(ranges) == 0 && !baseMalformed && primaryEntriesFitKeys(ops) {
+			// Union-only overflow materialized existing directory entries, not
+			// incoming ops that still fit in the overlay. Verify their paths
+			// against the post-materialization base before leaving them overlaid.
+			postBaseNode, loadErr := z.loadPrimaryOperand(base, nil, &metrics, scratch)
+			if loadErr != nil {
+				return 0, nil, metrics, loadErr
+			}
+			baseMalformed, err = z.primaryBasePathHasEmptyInternalKey(base.Ref, postBaseNode, ops, &metrics, scratch)
+			if err != nil {
+				return 0, nil, metrics, err
+			}
+		}
 		if len(ranges) > 0 || baseMalformed || !primaryEntriesFitKeys(ops) {
 			delta := batch.New(nil, page.PageSize)
 			defer delta.Close()

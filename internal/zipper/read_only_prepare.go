@@ -912,9 +912,7 @@ func (r *ReadOnlyPrepareResult) addLeafSpan(ref page.ChildRef, low, high []byte,
 	// ownership. Clip at emission so retained and streamed views agree while
 	// preserving every recursive read and touched-entry count.
 	if r.primaryRouting {
-		if low == nil || bytes.Compare(low, r.primaryRouteLow) < 0 {
-			low = r.primaryRouteLow
-		}
+		low = r.primaryRouteLow
 		if r.primaryRouteHigh != nil && (high == nil || bytes.Compare(high, r.primaryRouteHigh) > 0) {
 			high = r.primaryRouteHigh
 		}

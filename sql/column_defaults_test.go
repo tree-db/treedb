@@ -1635,3 +1635,50 @@ func TestColumnDefaultsNestedTemporalJSONBVolatileAndDivPow(t *testing.T) {
 		t.Fatalf("failed ALTER TYPE BIGINT advanced sequence: currval=%d, want 50", cur)
 	}
 }
+
+func TestColumnDefaultsShowCreateCurrentDateTimestampAndUnknownFunc(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. SHOW CREATE TABLE preserves DEFAULT clause.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE show_def (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7, tag TEXT DEFAULT 'general')`); err != nil {
+		t.Fatalf("CREATE TABLE show_def: %v", err)
+	}
+	var showTbl, showDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE show_def`).Scan(&showTbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE show_def: %v", err)
+	}
+	if !strings.Contains(showDDL, "DEFAULT 7") || !strings.Contains(showDDL, "DEFAULT 'general'") {
+		t.Fatalf("SHOW CREATE TABLE missing DEFAULT clauses: %s", showDDL)
+	}
+
+	// 2. CURRENT_DATE on TIMESTAMP / TIMESTAMPTZ coerces to session-local midnight.
+	zoneCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE curdate_ts (id INT PRIMARY KEY, d DATE NOT NULL DEFAULT CURRENT_DATE, ts TIMESTAMP NOT NULL DEFAULT CURRENT_DATE, tstz TIMESTAMPTZ NOT NULL DEFAULT CURRENT_DATE)`); err != nil {
+		t.Fatalf("CREATE TABLE curdate_ts: %v", err)
+	}
+	if _, err := db.ExecContext(zoneCtx, `INSERT INTO curdate_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT curdate_ts: %v", err)
+	}
+	var d, ts, tstz string
+	if err := db.QueryRowContext(ctx, `SELECT d, ts, tstz FROM curdate_ts WHERE id = 1`).Scan(&d, &ts, &tstz); err != nil {
+		t.Fatalf("SELECT curdate_ts: %v", err)
+	}
+	if wantTS := d + " 00:00:00"; ts != wantTS {
+		t.Fatalf("TIMESTAMP DEFAULT CURRENT_DATE = %q, want %q", ts, wantTS)
+	}
+	tstzRe := regexp.MustCompile(`^` + regexp.QuoteMeta(d) + ` 00:00:00[+-]\d{2}(:\d{2})?$`)
+	if !tstzRe.MatchString(tstz) {
+		t.Fatalf("TIMESTAMPTZ DEFAULT CURRENT_DATE = %q, want midnight with timezone offset for %s", tstz, d)
+	}
+
+	// 3. Unknown function in DEFAULT rejected at CREATE TABLE time.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_fn_def (id INT PRIMARY KEY, v TEXT DEFAULT unknown_fn())`); err == nil {
+		t.Fatal("expected unknown_fn() in DEFAULT to be rejected at CREATE TABLE time")
+	} else if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected DEFAULT-labeled error for unknown_fn(), got: %v", err)
+	}
+}

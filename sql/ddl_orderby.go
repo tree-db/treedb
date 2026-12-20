@@ -298,6 +298,9 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			if !col.Nullable && !col.AutoIncrement {
 				def += " NOT NULL"
 			}
+			if col.DefaultExpr != "" {
+				def += " DEFAULT " + col.DefaultExpr
+			}
 			if col.PrimaryKey {
 				def += " PRIMARY KEY"
 			}

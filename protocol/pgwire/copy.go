@@ -615,8 +615,16 @@ func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCo
 		}
 	}
 	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable {
-			return nil, &PGError{Code: SQLStateNotNullViolation, Message: fmt.Sprintf("missing required NOT NULL column %q in COPY into %q", sc.Name, table)}
+		if !provided[si] {
+			if sc.DefaultExpr != "" {
+				return nil, &PGError{
+					Code:    SQLStateFeatureNotSupported,
+					Message: fmt.Sprintf("COPY omitting column %q with DEFAULT expression is not supported yet (see #766)", sc.Name),
+				}
+			}
+			if !sc.Nullable {
+				return nil, &PGError{Code: SQLStateNotNullViolation, Message: fmt.Sprintf("missing required NOT NULL column %q in COPY into %q", sc.Name, table)}
+			}
 		}
 	}
 	return m, nil

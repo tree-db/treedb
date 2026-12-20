@@ -5623,7 +5623,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						stats.SegmentCountReductionAborted = true
 						var closeErr error
 						closeRewriteSnapshot(&closeErr, snap)
-						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)
+						return stats, errors.Join(cleanupErr, closeErr)
 					}
 					if autoRequireMultipleContributingSources && !isCoalesceOnlyPlan && !callerHasContributorGuard && opts.retryStaleOnlyWithoutCoalesce != nil {
 						var closeErr error
@@ -5632,10 +5632,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							*opts.retryStaleOnlyWithoutCoalesce = true
 							return stats, nil
 						}
-						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)
+						return stats, errors.Join(cleanupErr, closeErr)
 					}
 				}
-				err = joinOriginalWriterCleanup(err, cleanupErr)
+				err = errors.Join(err, cleanupErr)
 			}
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
@@ -5644,14 +5644,14 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	closeRewriteSnapshot(&err, snap)
 	if err != nil {
 		if deferPublishForSegmentReduction {
-			err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+			err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 		}
 		return stats, err
 	}
 	if deferPublishForSegmentReduction {
 		if canceledErr != nil {
-			canceledErr = joinOriginalWriterCleanup(canceledErr, cleanupUnpublishedRewriteWriter(writer))
+			canceledErr = errors.Join(canceledErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -5663,7 +5663,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
 		if snapErr != nil {
-			snapErr = joinOriginalWriterCleanup(snapErr, cleanupUnpublishedRewriteWriter(writer))
+			snapErr = errors.Join(snapErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			return stats, snapErr
 		}
@@ -5745,19 +5745,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		if opts.SyncEachBatch {
 			if err := writer.Sync(); err != nil {
-				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+				err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
 		} else {
 			if err := writer.Flush(); err != nil {
-				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+				err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+			err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -5778,10 +5778,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				pendingCoalesceBatches = nil
 				for _, prev := range registeredCreated {
 					if db.valueLogManager != nil {
-						rollbackErr = joinOriginalWriterCleanup(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
+						rollbackErr = errors.Join(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
 					}
 				}
-				err = joinOriginalWriterCleanup(err, rollbackErr)
+				err = errors.Join(err, rollbackErr)
 				stats.RecordsCopied = 0
 				stats.ValueRecordsCopied = 0
 				stats.ValueBytesCopied = 0

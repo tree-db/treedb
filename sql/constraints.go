@@ -612,6 +612,38 @@ func validateCheckConstraintsOnTupleContext(ctx context.Context, tableName strin
 	return nil
 }
 
+func validateFKChildDomainsOnTuple(ctx context.Context, mgr *collections.CollectionManager, childTable string, childSchema *collections.RowSchema, cols []string, tuple []query.Value) error {
+	if mgr == nil || childSchema == nil || len(cols) == 0 {
+		return nil
+	}
+	userTypes, err := loadTableEnumColumnsCtx(ctx, mgr, childTable)
+	if err != nil || len(userTypes) == 0 {
+		return err
+	}
+	for _, colName := range cols {
+		ut, ok := userTypes[colName]
+		if !ok || ut.Kind != UserTypeDomain {
+			continue
+		}
+		for ci, sc := range childSchema.Columns {
+			if sc.Name != colName {
+				continue
+			}
+			rv, err := queryValueToRowValueForCol(tuple[ci], sc)
+			if err != nil {
+				return err
+			}
+			coerced, err := coerceRowValueForDomainContext(ctx, ut, sc, rv)
+			if err != nil {
+				return err
+			}
+			tuple[ci] = rowValueToQueryValue(sc, coerced)
+			break
+		}
+	}
+	return nil
+}
+
 func validateCheckConstraintsOnRowValues(tableName string, schema *collections.RowSchema, row []collections.RowValue) error {
 	return validateCheckConstraintsOnRowValuesContext(context.Background(), tableName, schema, row)
 }
@@ -1113,6 +1145,9 @@ func (c *sqlConn) enforceParentDeleteFKsInTx(
 						}
 					}
 				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
+				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err
 				}
@@ -1268,6 +1303,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 						}
 					}
 				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
+				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err
 				}
@@ -1308,6 +1346,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 							break
 						}
 					}
+				}
+				if err := validateFKChildDomainsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, ref.fk.Columns, newTuple); err != nil {
+					return err
 				}
 				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
 					return err

@@ -531,6 +531,30 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	if _, err := db.ExecContext(appCtx, `INSERT INTO t_sess_chk (id, owner_oid) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET owner_oid = to_regrole(current_setting('application_name')) WHERE t_sess_chk.owner_oid = to_regrole(current_setting('application_name'))`); err != nil {
 		t.Fatalf("ON CONFLICT with current_setting: %v", err)
 	}
+
+	// ON UPDATE CASCADE into a child column typed as a domain with CHECK (VALUE = to_regrole('alice_dom'))
+	// must fail with 23514 and leave both parent and child original rows intact.
+	if _, err := db.Exec(`CREATE TABLE t_fk_dom_parent (owner_oid BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_dom_parent: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_fk_dom_child (id INT PRIMARY KEY, owner_oid role_chk_dom REFERENCES t_fk_dom_parent(owner_oid) ON UPDATE CASCADE)`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_dom_child: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_fk_dom_parent (owner_oid) VALUES ($1)`, domWantOID.Int64); err != nil {
+		t.Fatalf("INSERT t_fk_dom_parent: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_fk_dom_child (id, owner_oid) VALUES (1, $1)`, domWantOID.Int64); err != nil {
+		t.Fatalf("INSERT t_fk_dom_child: %v", err)
+	}
+	_, err = db.Exec(`UPDATE t_fk_dom_parent SET owner_oid = $1 WHERE owner_oid = $2`, domWantOID.Int64+1, domWantOID.Int64)
+	assertRegRoleSQLState(t, err, "23514")
+	var parentAfter, childAfter stdsql.NullInt64
+	if err := db.QueryRow(`SELECT owner_oid FROM t_fk_dom_parent`).Scan(&parentAfter); err != nil || !parentAfter.Valid || parentAfter.Int64 != domWantOID.Int64 {
+		t.Fatalf("after rejected cascade, parent owner_oid = (%+v, %v), want (%d, nil)", parentAfter, err, domWantOID.Int64)
+	}
+	if err := db.QueryRow(`SELECT owner_oid FROM t_fk_dom_child WHERE id = 1`).Scan(&childAfter); err != nil || !childAfter.Valid || childAfter.Int64 != domWantOID.Int64 {
+		t.Fatalf("after rejected cascade, child owner_oid = (%+v, %v), want (%d, nil)", childAfter, err, domWantOID.Int64)
+	}
 }
 
 func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {

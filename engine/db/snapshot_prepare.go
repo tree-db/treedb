@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -272,17 +271,14 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 			return false, err
 		}
 		if _, err := f.ReadAt(recordHeader[:], off); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return false, nil
-			}
 			return false, err
 		}
 		if recordHeader[4] != valuelog.Version {
-			return false, nil
+			return false, fmt.Errorf("%w: invalid record version %d in %s at offset %d", valuelog.ErrCorrupt, recordHeader[4], filepath.Base(path), off)
 		}
 		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
 		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
-			return false, nil
+			return false, fmt.Errorf("%w: out-of-bounds record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
 		}
 		next := off + int64(valuelog.HeaderSize) + bodyLen
 		if recordHeader[5]&recordFlagGrouped == 0 {
@@ -290,12 +286,9 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 			continue
 		}
 		if bodyLen < int64(valuelog.FrameHeaderSize) {
-			return false, nil
+			return false, fmt.Errorf("%w: truncated grouped record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
 		}
 		if _, err := f.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return false, nil
-			}
 			return false, err
 		}
 		if frameHeader[0] != valuelog.FrameVersion {
@@ -309,13 +302,10 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 		}
 		prefixLen := int64(valuelog.FrameHeaderSize + (k * 8) + ((k + 1) * 4))
 		if bodyLen < prefixLen {
-			return false, nil
+			return false, fmt.Errorf("%w: truncated grouped frame prefix length %d < %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, prefixLen, filepath.Base(path), off)
 		}
 		rawLenOff := off + int64(valuelog.HeaderSize) + prefixLen - 4
 		if _, err := f.ReadAt(totalRawBuf[:], rawLenOff); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return false, nil
-			}
 			return false, err
 		}
 		if uint64(binary.LittleEndian.Uint32(totalRawBuf[:])) > uint64(maxRawBytes) {

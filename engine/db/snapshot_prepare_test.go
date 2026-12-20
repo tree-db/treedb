@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -414,6 +415,124 @@ func TestPrepareSnapshot_CapsSingleSegmentOversizedGroupedFrame(t *testing.T) {
 	}
 	if !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
 		t.Fatalf("idempotent PrepareSnapshot replaced segment %s", paths[0])
+	}
+}
+
+func TestPrepareSnapshot_InvalidRecordBeforeOversizedFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header func(origLen int) [valuelog.HeaderSize]byte
+	}{
+		{
+			name: "invalid_version",
+			header: func(_ int) [valuelog.HeaderSize]byte {
+				var hdr [valuelog.HeaderSize]byte
+				hdr[4] = valuelog.Version + 1
+				return hdr
+			},
+		},
+		{
+			name: "out_of_bounds_body_len",
+			header: func(_ int) [valuelog.HeaderSize]byte {
+				var hdr [valuelog.HeaderSize]byte
+				hdr[4] = valuelog.Version
+				binary.LittleEndian.PutUint32(hdr[16:20], ^uint32(0))
+				return hdr
+			},
+		},
+		{
+			name: "body_len_just_past_eof",
+			header: func(origLen int) [valuelog.HeaderSize]byte {
+				var hdr [valuelog.HeaderSize]byte
+				hdr[4] = valuelog.Version
+				binary.LittleEndian.PutUint32(hdr[16:20], uint32(origLen+1))
+				return hdr
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const (
+				valSize = 8 << 10 // 8 KiB
+				rows    = 64      // 512 KiB raw (> 256 KiB cap) in a single segment
+			)
+
+			opts := Options{
+				Dir:                    dir,
+				ResolvedProfile:        ProfileNoWALFast,
+				Durability:             DurabilityWALOffRelaxed,
+				DisableBackgroundPrune: true,
+				ValueLog: ValueLogOptions{
+					CompressionGoal: CompressionGoalAuto,
+					Compression:     ValueLogCompressionBlock,
+					BlockCodec:      ValueLogBlockLZ4,
+					ForcePointers:   true,
+				},
+			}
+			db, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			vals := make([][]byte, rows)
+			for i := 0; i < rows; i++ {
+				vals[i] = makeSnapshotCompressibleValue(i, valSize)
+			}
+			ptrs := writeGroupedFrameSegment(t, dir, 0, 1, valuelog.BlockCodecLZ4, 1, vals)
+
+			beforeFrames := scanSnapshotValueLogFrames(t, dir)
+			if beforeFrames.maxGroupedRaw <= rewriteBlockBatchZSTDMaxRawBytes {
+				t.Fatalf("expected pre-existing grouped frame > %d bytes, got %+v", rewriteBlockBatchZSTDMaxRawBytes, beforeFrames)
+			}
+
+			// Prepend an invalid unreferenced record header before the valid oversized frame.
+			segPath := filepath.Join(resolveStorageLayout(dir).valueVLogDir, "value-l0-000001.log")
+			orig, err := os.ReadFile(segPath)
+			if err != nil {
+				t.Fatalf("ReadFile %s: %v", segPath, err)
+			}
+			hdr := tc.header(len(orig))
+			prefixed := make([]byte, 0, len(hdr)+len(orig))
+			prefixed = append(prefixed, hdr[:]...)
+			prefixed = append(prefixed, orig...)
+			if err := os.WriteFile(segPath, prefixed, 0o644); err != nil {
+				t.Fatalf("WriteFile %s: %v", segPath, err)
+			}
+
+			b := db.NewBatch().(*Batch)
+			for i, ptr := range ptrs {
+				ptr.Offset += uint64(len(hdr))
+				k := fmt.Sprintf("k%04d", i)
+				if err := b.SetPointer([]byte(k), ptr); err != nil {
+					t.Fatalf("SetPointer %s: %v", k, err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
+				t.Fatalf("WriteSync: %v", err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("b Close: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("db Close: %v", err)
+			}
+
+			layout, sparse, err := snapshotLayout(dir, 16<<20)
+			if err != nil {
+				t.Fatalf("snapshotLayout: %v", err)
+			}
+			if layout.ValueFiles != 1 || sparse {
+				t.Fatalf("expected single non-sparse segment, got layout=%+v sparse=%v", layout, sparse)
+			}
+
+			prep, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+			if !errors.Is(err, valuelog.ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt when invalid record precedes oversized frame, got prep=%+v err=%v", prep, err)
+			}
+			if prep.Rewritten {
+				t.Fatalf("unexpected rewrite on corrupt segment scan: %+v", prep)
+			}
+		})
 	}
 }
 

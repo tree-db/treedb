@@ -361,6 +361,67 @@ type ValueLogRewriteOnlineOptions struct {
 	// CoalesceOnly passes so compressed segments whose decoded payloads exceed
 	// target/2 cannot churn endlessly).
 	RequireSegmentCountReduction bool
+	// coalesceSkipGroups carries exact (target, sorted fileID:size) keys of
+	// standalone CoalesceOnly groups previously observed to produce no
+	// segment-count reduction.
+	coalesceSkipGroups map[string]struct{}
+}
+
+const maxRewriteCoalesceSkipGroups = 64
+
+func rewriteCoalesceGroupKey(targetSegBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64) string {
+	if len(ids) < rewriteCoalesceMinCount {
+		return ""
+	}
+	sorted := make([]uint32, 0, len(ids))
+	for id := range ids {
+		if id == 0 {
+			continue
+		}
+		sorted = append(sorted, id)
+	}
+	if len(sorted) < rewriteCoalesceMinCount {
+		return ""
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	var b strings.Builder
+	fmt.Fprintf(&b, "t=%d", targetSegBytes)
+	for _, id := range sorted {
+		fmt.Fprintf(&b, ",%d:%d", id, sizes[id])
+	}
+	return b.String()
+}
+
+func (db *DB) snapshotRewriteCoalesceSkipGroups() map[string]struct{} {
+	if db == nil {
+		return nil
+	}
+	db.rewriteCoalesceSkipMu.Lock()
+	defer db.rewriteCoalesceSkipMu.Unlock()
+	if len(db.rewriteCoalesceSkipGroups) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(db.rewriteCoalesceSkipGroups))
+	for k := range db.rewriteCoalesceSkipGroups {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64) {
+	if db == nil {
+		return
+	}
+	key := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes)
+	if key == "" {
+		return
+	}
+	db.rewriteCoalesceSkipMu.Lock()
+	defer db.rewriteCoalesceSkipMu.Unlock()
+	if db.rewriteCoalesceSkipGroups == nil || len(db.rewriteCoalesceSkipGroups) >= maxRewriteCoalesceSkipGroups {
+		db.rewriteCoalesceSkipGroups = make(map[string]struct{})
+	}
+	db.rewriteCoalesceSkipGroups[key] = struct{}{}
 }
 
 type precomputedValueLogRewriteAudit struct {
@@ -2891,6 +2952,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+		opts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
 		if err != nil {
 			return plan, err
@@ -3625,6 +3687,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
 	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
 	var coalescePool []rewriteCoalesceCandidate
+	var coalesceSizes map[uint32]int64
 	for _, id := range candidateFileIDs {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -3772,6 +3835,10 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 					fileID:    id,
 					liveBytes: liveBytes,
 				})
+				if coalesceSizes == nil {
+					coalesceSizes = make(map[uint32]int64)
+				}
+				coalesceSizes[id] = size
 			}
 		}
 		if !staleEligible && !codecUpgrade {
@@ -3845,28 +3912,40 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	}
 	if len(coalescePool) >= rewriteCoalesceMinCount {
 		if additions := selectRewriteCoalesceAdditions(coalescePool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes); len(additions) > 0 {
-			for _, id := range additions {
-				if _, alreadySelected := selected[id]; alreadySelected {
-					continue
+			skipStandalone := false
+			if len(selected) == 0 && len(opts.coalesceSkipGroups) > 0 {
+				addSet := make(map[uint32]struct{}, len(additions))
+				for _, id := range additions {
+					addSet[id] = struct{}{}
 				}
-				selected[id] = struct{}{}
-				if stats.coalesceOnlyIDs == nil {
-					stats.coalesceOnlyIDs = make(map[uint32]struct{})
+				if key := rewriteCoalesceGroupKey(targetSegBytes, addSet, coalesceSizes); key != "" {
+					_, skipStandalone = opts.coalesceSkipGroups[key]
 				}
-				stats.coalesceOnlyIDs[id] = struct{}{}
 			}
-			// Mark every selected member of the coalescing pool (including
-			// already-selected small stale peers) as CoalescePeer so cached
-			// filtering and batching keep mixed stale+coalesce pairs together
-			// without allowing unrelated stale segments to qualify.
-			for _, c := range coalescePool {
-				if _, ok := selected[c.fileID]; !ok {
-					continue
+			if !skipStandalone {
+				for _, id := range additions {
+					if _, alreadySelected := selected[id]; alreadySelected {
+						continue
+					}
+					selected[id] = struct{}{}
+					if stats.coalesceOnlyIDs == nil {
+						stats.coalesceOnlyIDs = make(map[uint32]struct{})
+					}
+					stats.coalesceOnlyIDs[id] = struct{}{}
 				}
-				if stats.coalescePeerIDs == nil {
-					stats.coalescePeerIDs = make(map[uint32]struct{})
+				// Mark every selected member of the coalescing pool (including
+				// already-selected small stale peers) as CoalescePeer so cached
+				// filtering and batching keep mixed stale+coalesce pairs together
+				// without allowing unrelated stale segments to qualify.
+				for _, c := range coalescePool {
+					if _, ok := selected[c.fileID]; !ok {
+						continue
+					}
+					if stats.coalescePeerIDs == nil {
+						stats.coalescePeerIDs = make(map[uint32]struct{})
+					}
+					stats.coalescePeerIDs[c.fileID] = struct{}{}
 				}
-				stats.coalescePeerIDs[c.fileID] = struct{}{}
 			}
 		}
 	}
@@ -4261,6 +4340,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
+		opts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
 		var selStats rewriteSourceSelectionStats
 		sourceIDs, selStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
@@ -4312,6 +4392,12 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.SegmentsAfter = stats.SegmentsBefore
 		stats.BytesAfter = stats.BytesBefore
 		return stats, nil
+	}
+	if !restrictSource && opts.RequireSegmentCountReduction {
+		// Derive unrestricted local rewrite segment count from the eligible
+		// local segments in oldValueIDs (remote segments are already excluded
+		// when !AllowRemoteRehydration).
+		sourceSegmentCount = len(oldValueIDs)
 	}
 	if opts.RequireSegmentCountReduction && sourceSegmentCount < 2 {
 		// Segment-count reduction requires at least two surviving sources; do
@@ -4963,6 +5049,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			// physical segment count (e.g. compressed segments whose decoded
 			// payload exceeded target/2). Abort without publishing or mutating
 			// pointers so repeated passes do not churn.
+			if !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount && isCoalesceOnlyPlan {
+				db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), sourceIDs, sourceSegmentBytes)
+			}
 			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 			writer = nil
 			stats.RecordsCopied = 0
@@ -4985,6 +5074,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				writer = nil
 				return stats, err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+			writer = nil
+			stats.RecordsCopied = 0
+			stats.ValueRecordsCopied = 0
+			stats.ValueBytesCopied = 0
+			stats.SourceBytesProcessed = 0
+			stats.SegmentsAfter = stats.SegmentsBefore
+			stats.BytesAfter = stats.BytesBefore
+			return stats, err
 		}
 		for _, seg := range createdForCheck {
 			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {

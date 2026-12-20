@@ -472,6 +472,9 @@ type DB struct {
 	rewritePlanLiveBytesCache   valueLogRewriteLiveBytesCache
 	rewriteDescriptorAliasCache *collectionDescriptorAliasIndex
 
+	rewriteCoalesceSkipMu     sync.Mutex
+	rewriteCoalesceSkipGroups map[string]struct{}
+
 	// Stage-5 publish watermark metrics (backend commit publish path).
 	publishWatermarkWaitTotalNs    atomic.Uint64
 	publishWatermarkHoldTotalNs    atomic.Uint64

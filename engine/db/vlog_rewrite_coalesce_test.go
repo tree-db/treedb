@@ -1373,6 +1373,17 @@ func TestCompactStoragePrecomputedRewrite_CompressedCoalesceNoSegmentReductionNo
 		t.Fatalf("RefreshValueLogSet: %v", err)
 	}
 
+	planBefore, err := d.CompactStoragePlan(ctx, CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(before): %v", err)
+	}
+	if planBefore.ValueLogRewritePlan.SegmentsSelected != 2 {
+		t.Fatalf("expected initial CompactStoragePlan to select 2 compressed lane-253 peers, got=%v", planBefore.ValueLogRewritePlan.SourceFileIDs)
+	}
+
 	csStats, err := d.CompactStorage(ctx, CompactStorageOptions{
 		Mode:                           CompactStorageFull,
 		ValueLogRewriteMaxSegmentBytes: 1 << 20,
@@ -1380,11 +1391,14 @@ func TestCompactStoragePrecomputedRewrite_CompressedCoalesceNoSegmentReductionNo
 	if err != nil {
 		t.Fatalf("CompactStorage: %v", err)
 	}
-	if csStats.ValueLogRewritePlan.SegmentsSelected != 2 {
-		t.Fatalf("expected CompactStorage plan to select 2 compressed lane-253 peers, got=%v", csStats.ValueLogRewritePlan.SourceFileIDs)
+	if csStats.ValueLogRewrite.SourceSegmentsRequested != 2 {
+		t.Fatalf("expected first CompactStorage rewrite to attempt the 2 compressed peers, got requested=%d", csStats.ValueLogRewrite.SourceSegmentsRequested)
 	}
 	if csStats.ValueLogRewrite.RecordsCopied != 0 {
 		t.Fatalf("expected precomputed CompactStorage coalesce rewrite to abort with 0 copied records, got=%d", csStats.ValueLogRewrite.RecordsCopied)
+	}
+	if csStats.ValueLogRewritePlan.SegmentsSelected != 0 {
+		t.Fatalf("expected final CompactStorage audit after non-reducible abort to report 0 phantom debt, got=%v", csStats.ValueLogRewritePlan.SourceFileIDs)
 	}
 	for _, p := range []string{seg1, seg2} {
 		if _, err := os.Stat(p); err != nil {
@@ -1397,6 +1411,25 @@ func TestCompactStoragePrecomputedRewrite_CompressedCoalesceNoSegmentReductionNo
 	}
 	if len(entries) != 3 {
 		t.Fatalf("expected no leaked temp segments (3 files), got=%d", len(entries))
+	}
+
+	// Second pass must skip the exact non-reducible group completely without
+	// even attempting to copy or reporting phantom debt.
+	csStats2, err := d.CompactStorage(ctx, CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("second CompactStorage: %v", err)
+	}
+	if csStats2.ValueLogRewrite.SourceSegmentsRequested != 0 {
+		t.Fatalf("expected second CompactStorage pass not to retry cached non-reducible group, got requested=%d", csStats2.ValueLogRewrite.SourceSegmentsRequested)
+	}
+	if csStats2.ValueLogRewritePlan.SegmentsSelected != 0 {
+		t.Fatalf("expected second CompactStorage pass to skip cached non-reducible group, got=%v", csStats2.ValueLogRewritePlan.SourceFileIDs)
+	}
+	if csStats2.ValueLogRewrite.RecordsCopied != 0 {
+		t.Fatalf("expected second CompactStorage pass RecordsCopied=0, got=%d", csStats2.ValueLogRewrite.RecordsCopied)
 	}
 }
 
@@ -1678,5 +1711,53 @@ func TestCleanupUnpublishedRewriteWriter_DiscardsPendingWithoutFlushing(t *testi
 	}
 	if err := cleanupUnpublishedRewriteWriter(wErr); err == nil {
 		t.Fatalf("expected cleanupUnpublishedRewriteWriter to preserve remove error for non-empty dir")
+	}
+}
+
+func TestValueLogRewriteOnline_UnrestrictedLocalRequireSegmentCountReduction(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vals := make(map[string][]byte, 2)
+	for seq := uint32(1); seq <= 2; seq++ {
+		val := bytes.Repeat([]byte{byte(0x80 + seq)}, 2048)
+		key := fmt.Sprintf("unres-%d", seq)
+		vals[key] = val
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(9_100_000+seq*10), 1, func(int) []byte { return val })
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", seq, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(unrestricted local): %v", err)
+	}
+	if stats.RecordsCopied != 2 {
+		t.Fatalf("expected unrestricted local rewrite with 2 small segments to consolidate both records, got RecordsCopied=%d", stats.RecordsCopied)
+	}
+	for k, want := range vals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
 	}
 }

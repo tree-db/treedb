@@ -287,6 +287,13 @@ type ReadOnlyLeafSpanWorkerRangeSummary struct {
 // ReadOnlyPrepareResult is the read-only portion of a root apply attempt. It is
 // safe to discard on root mismatch because it has not allocated or persisted
 // output pages.
+type readOnlyNormalizedCacheKey struct {
+	ref     page.ChildRef
+	low     string
+	high    string
+	hasHigh bool
+}
+
 type ReadOnlyPrepareResult struct {
 	RootID       uint64
 	Ops          int
@@ -332,6 +339,7 @@ type ReadOnlyPrepareResult struct {
 	primaryRouteHigh        []byte
 	primaryAbsencePositions [node.PrimaryDirectoryMaxEntries]int
 	primaryAbsenceCount     int
+	normalizedCache         map[readOnlyNormalizedCacheKey][]normalizedInternalEntry
 }
 
 // PurePointOutputPageUpperBound returns a conservative count of pages a
@@ -904,9 +912,7 @@ func (r *ReadOnlyPrepareResult) addLeafSpan(ref page.ChildRef, low, high []byte,
 	// ownership. Clip at emission so retained and streamed views agree while
 	// preserving every recursive read and touched-entry count.
 	if r.primaryRouting {
-		if low == nil || bytes.Compare(low, r.primaryRouteLow) < 0 {
-			low = r.primaryRouteLow
-		}
+		low = r.primaryRouteLow
 		if r.primaryRouteHigh != nil && (high == nil || bytes.Compare(high, r.primaryRouteHigh) > 0) {
 			high = r.primaryRouteHigh
 		}
@@ -1342,7 +1348,8 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		}
 		result.Metrics.PrimaryDirectoryPagesRead++
 		base, _ := directory.Base()
-		if _, err = z.loadPrimaryOperand(base, nil, &result.Metrics, scratch); err != nil {
+		baseNode, err := z.loadPrimaryOperand(base, nil, &result.Metrics, scratch)
+		if err != nil {
 			return err
 		}
 		// Directory cells are routing operands, not ordinary whole-leaf spans.
@@ -1353,6 +1360,28 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				return ErrReadOnlyPrepareProfileLimit
 			}
 			result.TouchedOldInternalChildren += uint64(directory.Count())
+			if len(ranges) == 0 && primaryEntriesFitKeys(ops) {
+				var dirEntriesBuf [node.PrimaryDirectoryMaxEntries]node.PrimaryDirectoryEntry
+				dirEntries := dirEntriesBuf[:directory.Count()]
+				for i := range dirEntries {
+					dirEntries[i], _ = directory.Entry(i)
+				}
+				if !primaryEntriesFitUnion(dirEntries, ops) {
+					return fmt.Errorf("%w: primary directory union overflow requires materialization", ErrReadOnlyPrepareProfileLimit)
+				}
+				// Match applyPrimaryDirectory's malformed-base preflight across
+				// directory hits and inline absences so shadowed keys over a
+				// malformed or ambiguous base cannot bypass pre-WAL admission.
+				// Enforce the caller's page/depth/entry budget on every visited
+				// internal page during preflight.
+				baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKeyWithProfile(base.Ref, baseNode, ops, &result.Metrics, scratch, result, depth+1)
+				if pathErr != nil {
+					return pathErr
+				}
+				if baseMalformed {
+					return fmt.Errorf("%w: malformed empty internal separator in primary base", ErrReadOnlyPrepareProfileLimit)
+				}
+			}
 		}
 		if len(ranges) > 0 {
 			return z.prepareReadOnlyRecursive(base.Ref, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth+1, absencePoint)
@@ -1388,7 +1417,11 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			result.primaryRouting = true
 			result.primaryRouteLow, result.primaryRouteHigh = op.Key, next
-			err = z.prepareReadOnlyRecursive(selected, ops[i:i+1], opBase+i, nil, rangeBase, op.Key, next, result, scratch, depth+1, absencePoint)
+			// Pass physical subtree bounds (low, high) during traversal so
+			// malformed internal separator checks never mistake logical route
+			// keys for physical fences; addLeafSpan clips emitted spans to
+			// [primaryRouteLow, primaryRouteHigh).
+			err = z.prepareReadOnlyRecursive(selected, ops[i:i+1], opBase+i, nil, rangeBase, low, high, result, scratch, depth+1, absencePoint)
 			result.primaryRouting = false
 			result.primaryRouteLow, result.primaryRouteHigh = nil, nil
 			if err != nil {
@@ -1427,6 +1460,43 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			result.TouchedOldInternalChildren += uint64(count)
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
+		if !result.countTouchedOldEntries && count > 1 {
+			var normalized []normalizedInternalEntry
+			var cacheKey readOnlyNormalizedCacheKey
+			var cacheHit bool
+			if result.primaryRouting && result.normalizedCache != nil {
+				cacheKey = readOnlyNormalizedCacheKey{
+					ref:     ref,
+					low:     string(low),
+					high:    string(high),
+					hasHigh: high != nil,
+				}
+				normalized, cacheHit = result.normalizedCache[cacheKey]
+			}
+			if !cacheHit {
+				var normErr error
+				normalized, _, normErr = z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+				if normErr != nil {
+					return normErr
+				}
+				if result.primaryRouting && normalized != nil {
+					if result.normalizedCache == nil {
+						result.normalizedCache = make(map[readOnlyNormalizedCacheKey][]normalizedInternalEntry)
+					}
+					cacheKey = readOnlyNormalizedCacheKey{
+						ref:     ref,
+						low:     string(low),
+						high:    string(high),
+						hasHigh: high != nil,
+					}
+					result.normalizedCache[cacheKey] = normalized
+				}
+			}
+			if normalized != nil {
+				result.ExactLeafSpans = false
+				return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+			}
+		}
 		opIdx := 0
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)
@@ -1440,6 +1510,12 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				key = []byte{}
 			}
 			keyNonEmpty := len(key) != 0
+			if i > 0 && !keyNonEmpty {
+				// Pre-WAL point profiling must not count or bound output
+				// against malformed empty separator boundaries that apply
+				// will drop or repair.
+				return fmt.Errorf("%w: malformed empty internal separator at child %d", ErrReadOnlyPrepareProfileLimit, i)
+			}
 			firstOpBeforeKey := false
 			if keyNonEmpty && opIdx < len(ops) && bytes.Compare(ops[opIdx].Key, key) < 0 {
 				firstOpBeforeKey = true
@@ -1470,7 +1546,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			childLow := low
 			childLowFromSeparator := false
 			if keyNonEmpty {
-				if len(childOps) > 0 && firstOpBeforeKey {
+				if len(childOps) > 0 && firstOpBeforeKey && !result.primaryRouting {
 					childLow = childOps[0].Key
 				} else {
 					childLow = key
@@ -1479,28 +1555,45 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			childHigh := high
 			childHighFromSeparator := false
-			if endKey != nil {
+			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 				childHigh = endKey
 				childHighFromSeparator = true
 			}
 
+			savedSplitArena := -1
+			if result.OmitKeys && scratch != nil {
+				savedSplitArena = len(scratch.splitKeyArena)
+			}
 			rangeStart, rangeEnd := 0, 0
 			if len(ranges) > 0 {
-				childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result)
+				childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
 				if err != nil {
+					if savedSplitArena >= 0 {
+						scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+					}
 					return err
 				}
 				rangeStart, rangeEnd = deleteRangeIndexSpan(ranges, childLow, childHigh)
 			}
 			if len(childOps) == 0 && rangeStart == rangeEnd {
+				if savedSplitArena >= 0 {
+					scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+				}
 				continue
 			}
 
-			childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result)
+			childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
 			if err != nil {
+				if savedSplitArena >= 0 {
+					scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+				}
 				return err
 			}
-			if err := z.prepareReadOnlyRecursive(childRef, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint); err != nil {
+			err = z.prepareReadOnlyRecursive(childRef, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint)
+			if savedSplitArena >= 0 {
+				scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1510,13 +1603,26 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 	}
 }
 
-func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16, childLow, childHigh []byte, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys bool, result *ReadOnlyPrepareResult) ([]byte, []byte, bool, bool, error) {
+func cloneReadOnlyTraversalBound(src []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch) []byte {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []byte{}
+	}
+	if result != nil && !result.OmitKeys {
+		return result.cloneKey(src)
+	}
+	return scratch.cloneSplitKey(src)
+}
+
+func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16, inheritedLow, childLow, childHigh []byte, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys bool, result *ReadOnlyPrepareResult, scratch *mergeScratch) ([]byte, []byte, bool, bool, error) {
 	if childLowFromSeparator {
 		if baseDeltaInternalKeys {
 			if childHighFromSeparator {
 				// Base-delta internal keys can share node scratch; keep the
 				// already-decoded high separator stable before refetching low.
-				childHigh = result.cloneKey(childHigh)
+				childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
 				childHighFromSeparator = false
 			}
 			key, _, err := oldNode.GetInternalEntryRefView(childIndex)
@@ -1528,13 +1634,14 @@ func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16,
 			}
 			childLow = key
 		}
-		childLow = result.cloneKey(childLow)
+		childLow = cloneReadOnlyTraversalBound(childLow, result, scratch)
 		childLowFromSeparator = false
 	}
 	if childHighFromSeparator {
-		childHigh = result.cloneKey(childHigh)
+		childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
 		childHighFromSeparator = false
 	}
+	childLow = tightestLowerBound(inheritedLow, childLow)
 	return childLow, childHigh, childLowFromSeparator, childHighFromSeparator, nil
 }
 
@@ -1563,4 +1670,54 @@ func deleteRangeIndexSpan(ranges []batch.DeleteRange, low, high []byte) (int, in
 		return 0, 0
 	}
 	return start, end
+}
+
+func (z *Zipper) prepareReadOnlyNormalizedInternal(normalized []normalizedInternalEntry, ops []batch.Entry, opBase int, ranges []batch.DeleteRange, rangeBase int, low, high []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch, depth uint32, absencePoint func(int)) error {
+	opIdx := 0
+	for i := range normalized {
+		e := normalized[i]
+		key := e.key
+		keyNonEmpty := len(key) != 0
+		firstOpBeforeKey := keyNonEmpty && opIdx < len(ops) && bytes.Compare(ops[opIdx].Key, key) < 0
+
+		var endKey []byte
+		if i+1 < len(normalized) {
+			endKey = normalized[i+1].key
+		}
+		startOpIdx := opIdx
+		for opIdx < len(ops) {
+			if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
+				opIdx++
+				continue
+			}
+			break
+		}
+		childOps := ops[startOpIdx:opIdx]
+
+		childLow := low
+		if keyNonEmpty {
+			if len(childOps) > 0 && firstOpBeforeKey && !result.primaryRouting {
+				childLow = childOps[0].Key
+			} else {
+				childLow = key
+			}
+		}
+		childLow = tightestLowerBound(low, childLow)
+		childHigh := high
+		if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
+			childHigh = endKey
+		}
+
+		rangeStart, rangeEnd := 0, 0
+		if len(ranges) > 0 {
+			rangeStart, rangeEnd = deleteRangeIndexSpan(ranges, childLow, childHigh)
+		}
+		if len(childOps) == 0 && rangeStart == rangeEnd {
+			continue
+		}
+		if err := z.prepareReadOnlyRecursive(e.child, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint); err != nil {
+			return err
+		}
+	}
+	return nil
 }

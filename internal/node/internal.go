@@ -547,6 +547,123 @@ func (n *Node) GetInternalEntryRefView(index uint16) (key []byte, childRef page.
 	return key, page.PageChildRef(childID), nil
 }
 
+// HasEmptyNonFirstInternalKey reports whether any child at index >= 1 carries
+// an empty separator key without reconstructing healthy keys or touching
+// keyScratch. It detects legacy pre-fix coalesceInternalChildren layouts in
+// O(1) per entry for fixed/offset encodings and a single forward pass for
+// prefix-compressed internal nodes.
+func (n *Node) HasEmptyNonFirstInternalKey() (bool, error) {
+	if n.ptype != page.PageTypeInternal || n.count <= 1 {
+		return false, nil
+	}
+	if n.internalPrefixCompressed() {
+		m, err := n.parseInternalPrefixMeta()
+		if err != nil {
+			return false, err
+		}
+		if m.count <= 1 {
+			return false, nil
+		}
+		data := n.data
+		limit := m.streamEnd
+		restarts := (m.count + internalPrefixRestartInterval - 1) / internalPrefixRestartInterval
+		for r := 0; r < restarts; r++ {
+			pos := int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+			if pos < m.streamStart || pos >= m.streamEnd {
+				return false, ErrCorruptedNode
+			}
+			var st internalPrefixChildDecodeState
+			startIdx := r * internalPrefixRestartInterval
+			endIdx := startIdx + internalPrefixRestartInterval
+			if endIdx > m.count {
+				endIdx = m.count
+			}
+			keyLen := 0
+			for i := startIdx; i < endIdx; i++ {
+				isRestart := i == startIdx
+				sLen := 0
+				if !isRestart {
+					sv, npos, ok := readUvarintFast(data, pos, limit)
+					if !ok || sv > uint64(keyLen) {
+						return false, ErrCorruptedNode
+					}
+					sLen = int(sv)
+					pos = npos
+				}
+				sufV, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || sufV > uint64(limit-npos) {
+					return false, ErrCorruptedNode
+				}
+				keyLen = sLen + int(sufV)
+				if i > 0 && keyLen == 0 {
+					return true, nil
+				}
+				pos = npos + int(sufV)
+				np, derr := advanceInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+				if derr != nil {
+					return false, derr
+				}
+				pos = np
+			}
+		}
+		return false, nil
+	}
+	if n.internalBaseDelta() {
+		meta, err := n.internalBaseDeltaMeta()
+		if err != nil {
+			return false, err
+		}
+		if len(meta.prefix) > 0 {
+			return false, nil
+		}
+		_, entryHeader := n.internalBaseDeltaEntryWidths()
+		for i := uint16(1); i < n.count; i++ {
+			offset, err := n.getOffset(i)
+			if err != nil {
+				return false, err
+			}
+			ptr := int(offset)
+			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				return false, ErrCorruptedNode
+			}
+			if getUint16(n.data[ptr:ptr+2]) == 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if n.internalLeafLogRefs() {
+		for i := uint16(1); i < n.count; i++ {
+			offset, err := n.getOffset(i)
+			if err != nil {
+				return false, err
+			}
+			ptr := int(offset)
+			if ptr+internalLeafLogRefHeaderSize > len(n.data) {
+				return false, ErrCorruptedNode
+			}
+			if binary.LittleEndian.Uint16(n.data[ptr:ptr+2]) == 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for i := uint16(1); i < n.count; i++ {
+		offset, err := n.getOffset(i)
+		if err != nil {
+			return false, err
+		}
+		ptr := int(offset)
+		if ptr+10 > len(n.data) {
+			return false, ErrCorruptedNode
+		}
+		if binary.LittleEndian.Uint16(n.data[ptr:ptr+2]) == 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // InternalFenceBounds returns exact subtree bounds when persisted on this
 // internal page: low inclusive and high exclusive. A nil/empty high bound means
 // unbounded.

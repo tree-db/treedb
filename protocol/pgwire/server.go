@@ -4342,6 +4342,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDText
 		case "CURRENT_SCHEMAS":
 			return OIDNameArray
+		case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
+			return OIDTextArray
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND", "RANDOM":

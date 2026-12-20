@@ -172,7 +172,9 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		rewriteOpts := opts
 		// The offline writer takes its segment target from this legacy option.
 		rewriteOpts.WALMaxSegmentBytes = target
-		out.Rewrite, err = valueLogRewriteOfflineLocked(rewriteOpts, lock)
+		// Keep portable grouped frames bounded to 256 KiB (#747) so readonly's
+		// 4 MiB FIFO cache is not thrashed, without altering ordinary defaults.
+		out.Rewrite, err = valueLogRewriteOfflineLocked(rewriteOpts, lock, rewriteBlockBatchZSTDMaxRawBytes)
 		if err != nil {
 			return out, err
 		}

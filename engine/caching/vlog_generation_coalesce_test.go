@@ -1431,6 +1431,7 @@ func TestVlogGenerationRewrite_FreshCoalesceOnlyPlanTotalByteTriggerExecutesPair
 	db.valueLogRewriteBudgetBytes = 64 << 20
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
 
+	// Pass 1: fresh total-byte trigger.
 	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
 		bypassQuiet:    true,
 		skipCheckpoint: true,
@@ -1529,5 +1530,82 @@ func TestVlogGenerationRewrite_SwapCapExceededConsumesCoalescePair(t *testing.T)
 	}
 	if state := db2.vlogGenerationSchedulerState.Load(); state != vlogGenerationSchedulerError {
 		t.Fatalf("expected scheduler state error when cleanup error joined with swap-cap, got=%d", state)
+	}
+}
+
+func TestVlogGenerationRewrite_ThreePeerSwapCapRetriesAlternativePair(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	idC, err := valuelog.EncodeFileID(253, 3)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 3): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{idA, idB, idC},
+			SegmentsSelected:   3,
+			SelectedBytesTotal: 320 << 10,
+			SelectedBytesLive:  320 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: idC, BytesTotal: 120 << 10, BytesLive: 120 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: smallest pair [A, B] fails with swap-cap error.
+	stub.rewriteErr = backenddb.ErrDeferredRewriteSwapCapExceeded
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("pass 1 expected 1 rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != idA || got[1] != idB {
+		t.Fatalf("pass 1 expected smallest pair [%d %d], got=%v", idA, idB, got)
+	}
+
+	// Pass 2: must skip rejected [A, B] and select overlapping viable pair [A, C].
+	stub.rewriteErr = nil
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 2 {
+		t.Fatalf("pass 2 expected alternative pair rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != idA || got[1] != idC {
+		t.Fatalf("pass 2 expected overlapping viable pair [%d %d], got=%v", idA, idC, got)
 	}
 }

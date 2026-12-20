@@ -3,10 +3,12 @@ package caching
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	backenddb "treedb.dev/engine/db"
@@ -1088,6 +1090,10 @@ func vlogGenerationRewriteLedgerChunkWithPenalty(ledger []backenddb.ValueLogRewr
 }
 
 func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backenddb.ValueLogRewritePlanSegment, history map[uint32]valueLogGenerationRewriteHistory, penalties map[uint32]valueLogGenerationRewritePenalty, maxSegments int, budgetLiveBytes int64, coalesceBudgetBytes int64) []uint32 {
+	return vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(ledger, history, penalties, maxSegments, budgetLiveBytes, coalesceBudgetBytes, nil)
+}
+
+func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(ledger []backenddb.ValueLogRewritePlanSegment, history map[uint32]valueLogGenerationRewriteHistory, penalties map[uint32]valueLogGenerationRewritePenalty, maxSegments int, budgetLiveBytes int64, coalesceBudgetBytes int64, skipGroups map[string]struct{}) []uint32 {
 	if len(ledger) == 0 || maxSegments <= 0 {
 		return nil
 	}
@@ -1159,26 +1165,203 @@ func vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(ledger []backe
 				}
 				return coalesceCandidates[i].FileID < coalesceCandidates[j].FileID
 			})
-			coalesceIDs := make([]uint32, 0, 2)
-			for _, seg := range coalesceCandidates {
-				if len(ids)+len(coalesceIDs) >= maxSegments {
-					break
-				}
-				live := seg.BytesLive
-				if coalesceCapEnabled && live > coalesceRemaining {
-					continue
-				}
-				coalesceIDs = append(coalesceIDs, seg.FileID)
-				if coalesceCapEnabled {
-					coalesceRemaining -= live
-				}
-			}
+			coalesceIDs := pickVlogGenerationCoalesceSubset(coalesceCandidates, maxSegments-len(ids), coalesceCapEnabled, coalesceRemaining, admittedCoalescePeers, skipGroups)
 			if len(coalesceIDs) > 0 && admittedCoalescePeers+len(coalesceIDs) >= 2 {
 				ids = append(ids, coalesceIDs...)
 			}
 		}
 	}
 	return ids
+}
+
+const (
+	maxVlogGenerationCoalesceRejected = 64
+	vlogGenerationCoalesceRejectedTTL = 10 * time.Minute
+)
+
+func vlogGenerationCoalescePairKey(ids []uint32) string {
+	if len(ids) < 2 {
+		return ""
+	}
+	sorted := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		if id != 0 {
+			sorted = append(sorted, id)
+		}
+	}
+	if len(sorted) < 2 {
+		return ""
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	var b strings.Builder
+	for i, id := range sorted {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", id)
+	}
+	return b.String()
+}
+
+func (db *DB) snapshotVlogGenerationCoalesceRejected() map[string]struct{} {
+	if db == nil {
+		return nil
+	}
+	now := time.Now()
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	defer db.vlogGenerationCoalesceRejectedMu.Unlock()
+	if len(db.vlogGenerationCoalesceRejected) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(db.vlogGenerationCoalesceRejected))
+	for k, exp := range db.vlogGenerationCoalesceRejected {
+		if !exp.After(now) {
+			delete(db.vlogGenerationCoalesceRejected, k)
+			continue
+		}
+		out[k] = struct{}{}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (db *DB) recordVlogGenerationCoalesceRejected(ids []uint32) {
+	if db == nil {
+		return
+	}
+	key := vlogGenerationCoalescePairKey(ids)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	defer db.vlogGenerationCoalesceRejectedMu.Unlock()
+	if db.vlogGenerationCoalesceRejected == nil {
+		db.vlogGenerationCoalesceRejected = make(map[string]time.Time)
+	} else {
+		for k, exp := range db.vlogGenerationCoalesceRejected {
+			if !exp.After(now) {
+				delete(db.vlogGenerationCoalesceRejected, k)
+			}
+		}
+		if len(db.vlogGenerationCoalesceRejected) >= maxVlogGenerationCoalesceRejected {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range db.vlogGenerationCoalesceRejected {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(db.vlogGenerationCoalesceRejected, oldestKey)
+			}
+		}
+	}
+	db.vlogGenerationCoalesceRejected[key] = now.Add(vlogGenerationCoalesceRejectedTTL)
+}
+
+func pickVlogGenerationCoalesceSubset(candidates []backenddb.ValueLogRewritePlanSegment, maxCount int, capEnabled bool, budget int64, admittedPeers int, skipGroups map[string]struct{}) []uint32 {
+	if maxCount <= 0 || len(candidates) == 0 {
+		return nil
+	}
+	greedy := func(pool []backenddb.ValueLogRewritePlanSegment) []uint32 {
+		rem := budget
+		out := make([]uint32, 0, maxCount)
+		for _, seg := range pool {
+			if len(out) >= maxCount {
+				break
+			}
+			live := seg.BytesLive
+			if capEnabled && live > rem {
+				continue
+			}
+			out = append(out, seg.FileID)
+			if capEnabled {
+				rem -= live
+			}
+		}
+		if len(out) == 0 || admittedPeers+len(out) < 2 {
+			return nil
+		}
+		return out
+	}
+	first := greedy(candidates)
+	if len(first) == 0 || len(skipGroups) == 0 {
+		return first
+	}
+	isSkipped := func(ids []uint32) bool {
+		key := vlogGenerationCoalescePairKey(ids)
+		if key == "" {
+			return false
+		}
+		_, skip := skipGroups[key]
+		return skip
+	}
+	if !isSkipped(first) {
+		return first
+	}
+	// Bounded BFS dropping one member at a time from rejected subsets (e.g.
+	// [A, B, C] with cap=2 and [A, B] rejected selects [A, C]).
+	const maxAltAttempts = 16
+	poolKey := func(pool []backenddb.ValueLogRewritePlanSegment) string {
+		ids := make([]uint32, len(pool))
+		for i, seg := range pool {
+			ids[i] = seg.FileID
+		}
+		return vlogGenerationCoalescePairKey(ids)
+	}
+	seen := make(map[string]struct{}, maxAltAttempts)
+	type queueItem struct {
+		pool     []backenddb.ValueLogRewritePlanSegment
+		rejected []uint32
+	}
+	queue := make([]queueItem, 0, maxAltAttempts)
+	enqueue := func(pool []backenddb.ValueLogRewritePlanSegment, rejected []uint32) {
+		// Drop larger/later members first so [A, B, C] with [A, B] rejected
+		// tries [A, C] before [B, C].
+		for i := len(rejected) - 1; i >= 0; i-- {
+			if len(seen) >= maxAltAttempts {
+				return
+			}
+			dropID := rejected[i]
+			next := make([]backenddb.ValueLogRewritePlanSegment, 0, len(pool)-1)
+			for _, seg := range pool {
+				if seg.FileID == dropID {
+					continue
+				}
+				next = append(next, seg)
+			}
+			if admittedPeers+len(next) < 2 || len(next) == 0 {
+				continue
+			}
+			k := poolKey(next)
+			if k == "" {
+				continue
+			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			queue = append(queue, queueItem{pool: next})
+		}
+	}
+	enqueue(candidates, first)
+	for qi := 0; qi < len(queue); qi++ {
+		cand := greedy(queue[qi].pool)
+		if len(cand) == 0 {
+			continue
+		}
+		if !isSkipped(cand) {
+			return cand
+		}
+		enqueue(queue[qi].pool, cand)
+	}
+	return nil
 }
 
 func vlogGenerationRewriteLedgerChunk(ledger []backenddb.ValueLogRewritePlanSegment, maxSegments int, budgetLiveBytes int64) []uint32 {

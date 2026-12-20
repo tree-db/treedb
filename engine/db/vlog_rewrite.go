@@ -449,7 +449,19 @@ func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint
 			}
 		}
 		if len(db.rewriteCoalesceSkipGroups) >= maxRewriteCoalesceSkipGroups {
-			db.rewriteCoalesceSkipGroups = make(map[string]time.Time)
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range db.rewriteCoalesceSkipGroups {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if oldestKey != "" {
+				delete(db.rewriteCoalesceSkipGroups, oldestKey)
+			}
 		}
 	}
 	db.rewriteCoalesceSkipGroups[key] = now.Add(rewriteCoalesceSkipTTL)
@@ -4000,20 +4012,22 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				if len(cand) == rewriteCoalesceMinCount {
 					return nil
 				}
-				// Drop the largest member (by liveBytes, tie-break fileID) so
-				// a smaller viable subset (e.g. [A, B] after [A, B, C] hit the
-				// swap cap) can still coalesce.
-				dropIdx := 0
-				for i := 1; i < len(cand); i++ {
-					li, lj := liveByID[cand[i]], liveByID[cand[dropIdx]]
-					if li > lj || (li == lj && cand[i] > cand[dropIdx]) {
-						dropIdx = i
-					}
+				// Halve the candidate count (dropping largest members first,
+				// floor rewriteCoalesceMinCount) so large non-reducible groups
+				// converge in O(log N) passes even when >64 prefixes would fail.
+				nextLen := len(cand) / 2
+				if nextLen < rewriteCoalesceMinCount {
+					nextLen = rewriteCoalesceMinCount
 				}
-				shrunk := make([]uint32, 0, len(cand)-1)
-				shrunk = append(shrunk, cand[:dropIdx]...)
-				shrunk = append(shrunk, cand[dropIdx+1:]...)
-				cand = shrunk
+				sorted := append([]uint32(nil), cand...)
+				sort.Slice(sorted, func(i, j int) bool {
+					li, lj := liveByID[sorted[i]], liveByID[sorted[j]]
+					if li != lj {
+						return li < lj
+					}
+					return sorted[i] < sorted[j]
+				})
+				cand = sorted[:nextLen]
 			}
 			return nil
 		}

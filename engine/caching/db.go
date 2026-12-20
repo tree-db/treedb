@@ -11347,6 +11347,8 @@ type DB struct {
 	vlogGenerationRewriteLedgerByFileID                          map[uint32]backenddb.ValueLogRewritePlanSegment
 	vlogGenerationRewriteHistory                                 map[uint32]valueLogGenerationRewriteHistory
 	vlogGenerationRewritePenalties                               map[uint32]valueLogGenerationRewritePenalty
+	vlogGenerationCoalesceRejectedMu                             sync.Mutex
+	vlogGenerationCoalesceRejected                               map[string]time.Time
 	vlogGenerationRewriteStagePending                            bool
 	vlogGenerationRewriteStageObservedUnixNano                   int64
 	vlogGenerationRewriteQueueLoaded                             bool
@@ -26291,9 +26293,9 @@ planned:
 						chunkBudgetTokens = 0
 					}
 					if hadRewriteQueue {
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(plannedLedgerForExec, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, chunkBudgetTokens, budgetTokens)
+						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(plannedLedgerForExec, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, chunkBudgetTokens, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 					} else {
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunk(plannedLedgerForExec, rewriteMaxSegments, chunkBudgetTokens)
+						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(plannedLedgerForExec, nil, nil, rewriteMaxSegments, chunkBudgetTokens, chunkBudgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 					}
 					if len(processedRewriteIDs) == 0 {
 						if isVlogGenerationCoalesceOnlyLedger(plannedLedgerForExec) {
@@ -26400,7 +26402,12 @@ planned:
 								vlogGenerationRewriteMinSegmentStaleBytes,
 							)
 						}
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens)
+						if rewriteMaxSegments < 2 && opts.rewriteDebtDrain && len(rewriteLedgerEligible) >= 2 && isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
+							if minPairBytes, ok := vlogGenerationCoalescePairMinBudget(rewriteLedgerEligible); ok && (!db.vlogGenerationRewriteBudgetEnabled() || budgetTokens >= minPairBytes) {
+								rewriteMaxSegments = 2
+							}
+						}
+						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 						if len(processedRewriteIDs) == 0 {
 							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
 								remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(ledger)
@@ -26494,14 +26501,22 @@ planned:
 			if err != nil {
 				if rewriteOpts.RequireSegmentCountReduction && err == backenddb.ErrDeferredRewriteSwapCapExceeded {
 					db.debugVlogMaintf("rewrite_skip reason=%s coalesce_swap_cap_exceeded=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
-					if len(processedRewriteIDs) > 0 {
-						if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
-							return fmt.Errorf("consume generational coalesce rewrite queue after swap cap: %w", consumeErr)
-						}
+					db.recordVlogGenerationCoalesceRejected(processedRewriteIDs)
+					checkLedger := rewriteLedgerEligible
+					if len(checkLedger) == 0 {
+						checkLedger, _ = db.currentVlogGenerationRewriteLedger()
 					}
-					if stagePending && vlogGenerationIsStageConfirmSource(opts) {
-						if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
-							return fmt.Errorf("clear generational rewrite stage after swap cap: %w", clearErr)
+					remainingAlt := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(checkLedger, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
+					if len(remainingAlt) == 0 {
+						if len(processedRewriteIDs) > 0 {
+							if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
+								return fmt.Errorf("consume generational coalesce rewrite queue after swap cap: %w", consumeErr)
+							}
+						}
+						if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+							if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+								return fmt.Errorf("clear generational rewrite stage after swap cap: %w", clearErr)
+							}
 						}
 					}
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)

@@ -430,6 +430,75 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("expected alternative pair including C, got=%v", got)
 		}
 	})
+
+	t.Run("HalvingConvergesAcrossMoreThan64Segments", func(t *testing.T) {
+		const totalSegs = 140
+		const maxRunnable = 54
+		files := make(map[uint32]*valuelog.File, totalSegs+1)
+		live := make(map[uint32]int64, totalSegs+1)
+		sizes := make(map[uint32]int64, totalSegs)
+		for seq := uint32(1); seq <= totalSegs; seq++ {
+			fid := id(defaultRewriteLaneID, seq)
+			files[fid] = mk(fmt.Sprintf("h-%d.log", seq), 100<<10)
+			live[fid] = 100 << 10
+			sizes[fid] = 100 << 10
+		}
+		fActive := id(defaultRewriteLaneID, totalSegs+1)
+		files[fActive] = mk("h-active.log", 100<<10)
+		live[fActive] = 100 << 10
+
+		d, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		// Use a large target so all 140 small segments fit in byte terms and
+		// only the halving shrink brings count below maxRunnable.
+		const targetBytes = int64(32 << 20)
+		converged := false
+		var passes int
+		for passes = 1; passes <= 10; passes++ {
+			opts := sparseOpts
+			opts.coalesceTargetSegmentBytes = targetBytes
+			opts.coalesceSkipGroups = d.snapshotRewriteCoalesceSkipGroups()
+			got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{fActive: {}}, live)
+			if len(got) == 0 {
+				t.Fatalf("pass %d unexpectedly selected 0 segments", passes)
+			}
+			if len(got) <= maxRunnable {
+				if len(got) < 2 {
+					t.Fatalf("pass %d converged to singleton %v", passes, got)
+				}
+				converged = true
+				break
+			}
+			d.recordNonReducibleCoalesceGroup(targetBytes, got, sizes, live)
+		}
+		if !converged {
+			t.Fatalf("expected halving to converge <=%d within 10 passes (passes=%d)", maxRunnable, passes)
+		}
+		if passes > 4 {
+			t.Fatalf("expected O(log N) convergence in <=4 passes for 140 segments, got=%d", passes)
+		}
+
+		// Verify cache eviction removes only the oldest entry instead of
+		// clearing the entire map wholesale.
+		d2, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open(d2): %v", err)
+		}
+		defer func() { _ = d2.Close() }()
+		for i := uint32(1); i <= maxRewriteCoalesceSkipGroups+5; i++ {
+			pair := map[uint32]struct{}{id(defaultRewriteLaneID, i): {}, id(defaultRewriteLaneID, i+1000): {}}
+			sz := map[uint32]int64{id(defaultRewriteLaneID, i): 100 << 10, id(defaultRewriteLaneID, i+1000): 100 << 10}
+			d2.recordNonReducibleCoalesceGroup(targetBytes, pair, sz, sz)
+		}
+		snap := d2.snapshotRewriteCoalesceSkipGroups()
+		if len(snap) != maxRewriteCoalesceSkipGroups {
+			t.Fatalf("expected oldest-only eviction to keep %d entries, got=%d", maxRewriteCoalesceSkipGroups, len(snap))
+		}
+	})
 }
 
 func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {

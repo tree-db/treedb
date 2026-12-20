@@ -2595,3 +2595,217 @@ func TestValueLogRewriteOnline_MixedCoalesceSkipsMissingStalePeer(t *testing.T) 
 		t.Fatalf("expected lone CoalesceOnly segment untouched (1 file), got=%d", len(entries))
 	}
 }
+
+func TestValueLogRewriteOnline_UnrelatedStaleExcludesCoalesceAdditions(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Lane 0 segment 1: 2 records, only 1 referenced (50% stale unrelated producer work).
+	staleLiveVal := bytes.Repeat([]byte("U"), 8192)
+	ptrs0 := appendPointersInNewSegment(t, dir, 0, 1, 17_000_000, 2, func(i int) []byte {
+		if i == 0 {
+			return staleLiveVal
+		}
+		return bytes.Repeat([]byte("D"), 8192)
+	})
+	// Lane 253 segments 1 & 2: two small fully-live rewrite-lane peers.
+	peerVal1 := bytes.Repeat([]byte("P"), 4096)
+	peerVal2 := bytes.Repeat([]byte("Q"), 4096)
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 17_100_000, 1, func(int) []byte { return peerVal1 })
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 17_200_000, 1, func(int) []byte { return peerVal2 })
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("unrelated-stale-live"), ptrs0[0]); err != nil {
+		t.Fatalf("SetPointer(0): %v", err)
+	}
+	if err := b.SetPointer([]byte("peer-1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(1): %v", err)
+	}
+	if err := b.SetPointer([]byte("peer-2"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(2): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id0 := mustRewriteLaneFileID(t, 0, 1)
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	defer func() { _ = d.valueLogManager.Release(set) }()
+	files := set.Files
+	active := map[uint32]struct{}{}
+	live := map[uint32]int64{
+		id0: fileSize(files[id0]) / 2,
+		id1: fileSize(files[id1]),
+		id2: fileSize(files[id2]),
+	}
+	sel, selStats, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		ctx,
+		ValueLogRewriteOnlineOptions{
+			AllowSmallRewriteLaneCoalesce: true,
+			MinSegmentStaleRatio:          0.25,
+			MinSegmentStaleBytes:          1,
+			MaxSegmentBytes:               1 << 20,
+			coalesceTargetSegmentBytes:    1 << 20,
+			reservedRewriteLanes:          d.valueLogManager.ReservedRewriteLanes(),
+		},
+		files,
+		active,
+		live,
+		false,
+		map[uint32]int64{
+			id0: fileSize(files[id0]),
+			id1: fileSize(files[id1]),
+			id2: fileSize(files[id2]),
+		},
+	)
+	if err != nil {
+		t.Fatalf("selectRewriteSourceSegments: %v", err)
+	}
+	if _, ok := sel[id0]; !ok {
+		t.Fatalf("expected unrelated stale segment %d selected, got=%v", id0, sel)
+	}
+	if _, ok := sel[id1]; ok {
+		t.Fatalf("expected coalesce peer %d excluded when unrelated stale work is selected, got=%v", id1, sel)
+	}
+	if _, ok := sel[id2]; ok {
+		t.Fatalf("expected coalesce peer %d excluded when unrelated stale work is selected, got=%v", id2, sel)
+	}
+	if len(selStats.coalesceOnlyIDs) != 0 {
+		t.Fatalf("expected no CoalesceOnly additions mixed with unrelated stale work, got=%v", selStats.coalesceOnlyIDs)
+	}
+}
+
+func TestValueLogRewriteOnline_MixedCoalesceIgnoresUnrelatedStaleContributor(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// A (lane 253, seq 1): stale peer on disk with 0 live references.
+	// B (lane 253, seq 2): CoalesceOnly peer with 1 live reference.
+	// C (lane 0, seq 1): unrelated stale segment with 1 live reference.
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 18_100_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 2048)
+	})
+	valB := bytes.Repeat([]byte("B"), 2048)
+	valC := bytes.Repeat([]byte("C"), 2048)
+	ptrsB := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 18_200_000, 1, func(int) []byte { return valB })
+	ptrsC := appendPointersInNewSegment(t, dir, 0, 1, 18_300_000, 1, func(int) []byte { return valC })
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("peer-b"), ptrsB[0]); err != nil {
+		t.Fatalf("SetPointer(B): %v", err)
+	}
+	if err := b.SetPointer([]byte("unrelated-c"), ptrsC[0]); err != nil {
+		t.Fatalf("SetPointer(C): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	idA := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	idB := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	idC := mustRewriteLaneFileID(t, 0, 1)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                      []uint32{idA, idB, idC},
+		RequireMultipleContributingSources: true,
+		RequiredContributingPeerIDs:        []uint32{idA, idB},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true when only B and unrelated C contribute")
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when qualifying peer A has no live swaps, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no temp segment created (3 files), got=%d", len(entries))
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceByteCapStopsMidBatch(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// 4 large keys (800B each) across 2 lane-253 segments inside a single batch.
+	// With deferredRewriteSwapMaxBytes = 2048:
+	//   key 1: 64 + 800 = 864 <= 2048
+	//   key 2: 128 + 1600 = 1728 <= 2048
+	//   key 3: 192 + 2400 = 2592 > 2048 -> aborts mid-batch before appending/writing
+	val := bytes.Repeat([]byte("K"), 256)
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 19_100_000, 2, func(int) []byte { return val })
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 19_200_000, 2, func(int) []byte { return val })
+
+	b := d.NewBatch().(*Batch)
+	for i := 0; i < 2; i++ {
+		k1 := append([]byte(fmt.Sprintf("k1-%d-", i)), bytes.Repeat([]byte("x"), 795)...)
+		k2 := append([]byte(fmt.Sprintf("k2-%d-", i)), bytes.Repeat([]byte("y"), 795)...)
+		if err := b.SetPointer(k1, ptrs1[i]); err != nil {
+			t.Fatalf("SetPointer(k1): %v", err)
+		}
+		if err := b.SetPointer(k2, ptrs2[i]); err != nil {
+			t.Fatalf("SetPointer(k2): %v", err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	prevMaxBytes := deferredRewriteSwapMaxBytes
+	deferredRewriteSwapMaxBytes = 2048
+	defer func() { deferredRewriteSwapMaxBytes = prevMaxBytes }()
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    100,
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+	})
+	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded mid-batch, got=%v", err)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when mid-batch byte cap trips, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected no temp segment created (2 files), got=%d", len(entries))
+	}
+}

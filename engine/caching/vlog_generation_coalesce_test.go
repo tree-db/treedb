@@ -1893,3 +1893,66 @@ func TestVlogGenerationRewrite_MixedNonReducingAbortDropsCoalesceAndRetainsStale
 		t.Fatalf("pass 2 expected stale segment [%d] only, got=%v", staleID, got)
 	}
 }
+
+func TestVlogGenerationRewrite_MixedPassesRequiredContributingPeerIDs(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	peerA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	peerB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	unrelatedC, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(0, 1): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{peerA, peerB, unrelatedC},
+			SegmentsSelected:   3,
+			SelectedBytesTotal: 300 << 10,
+			SelectedBytesLive:  200 << 10,
+			SelectedBytesStale: 100 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: peerA, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50, CoalescePeer: true},
+				{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: unrelatedC, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50, CoalescePeer: false},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 3
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("expected 1 rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	if !stub.lastRewrite.RequireMultipleContributingSources {
+		t.Fatalf("expected RequireMultipleContributingSources=true")
+	}
+	gotPeers := stub.lastRewrite.RequiredContributingPeerIDs
+	if len(gotPeers) != 2 || gotPeers[0] != peerA || gotPeers[1] != peerB {
+		t.Fatalf("expected RequiredContributingPeerIDs=[%d %d] (excluding unrelated %d), got=%v", peerA, peerB, unrelatedC, gotPeers)
+	}
+}

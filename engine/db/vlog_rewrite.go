@@ -370,6 +370,12 @@ type ValueLogRewriteOnlineOptions struct {
 	// CoalesceOnly ledgers so losing the stale peer never rewrites the lone
 	// CoalesceOnly peer by itself).
 	RequireMultipleContributingSources bool
+	// RequiredContributingPeerIDs, when non-empty and
+	// RequireMultipleContributingSources is true, requires at least two
+	// distinct surviving/contributing source segments from this peer set
+	// before publishing (preventing an unrelated stale segment from
+	// satisfying a CoalesceOnly segment's peer requirement).
+	RequiredContributingPeerIDs []uint32
 	// coalesceSkipGroups carries exact (target, sorted fileID:size:live) keys
 	// of standalone CoalesceOnly groups previously observed to produce no
 	// segment-count reduction.
@@ -4015,7 +4021,20 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			stats.codecUpgradeIDs[candidate.fileID] = struct{}{}
 		}
 	}
-	if len(coalescePool) >= rewriteCoalesceMinCount && !(len(selected) == 0 && opts.coalesceSaturated) {
+	selectedHasUnrelatedStale := false
+	if len(selected) > 0 && len(coalescePool) > 0 {
+		coalescePoolIDs := make(map[uint32]struct{}, len(coalescePool))
+		for _, c := range coalescePool {
+			coalescePoolIDs[c.fileID] = struct{}{}
+		}
+		for id := range selected {
+			if _, ok := coalescePoolIDs[id]; !ok {
+				selectedHasUnrelatedStale = true
+				break
+			}
+		}
+	}
+	if !selectedHasUnrelatedStale && len(coalescePool) >= rewriteCoalesceMinCount && !(len(selected) == 0 && opts.coalesceSaturated) {
 		var additions []uint32
 		checkCandWithShrink := func(cand []uint32) []uint32 {
 			for len(cand) >= rewriteCoalesceMinCount {
@@ -4634,10 +4653,40 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		// when !AllowRemoteRehydration).
 		sourceSegmentCount = len(oldValueIDs)
 	}
-	if (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && sourceSegmentCount < 2 {
+	var requiredContributingPeers map[uint32]struct{}
+	if opts.RequireMultipleContributingSources && len(opts.RequiredContributingPeerIDs) > 0 {
+		requiredContributingPeers = make(map[uint32]struct{}, len(opts.RequiredContributingPeerIDs))
+		for _, id := range opts.RequiredContributingPeerIDs {
+			if id != 0 {
+				requiredContributingPeers[id] = struct{}{}
+			}
+		}
+		if len(requiredContributingPeers) == 0 {
+			requiredContributingPeers = nil
+		}
+	}
+	survivingSourceCount := sourceSegmentCount
+	if len(requiredContributingPeers) > 0 {
+		survivingSourceCount = 0
+		if restrictSource {
+			for id := range requiredContributingPeers {
+				if _, ok := sourceIDs[id]; ok {
+					survivingSourceCount++
+				}
+			}
+		} else {
+			for id := range requiredContributingPeers {
+				if _, ok := oldValueIDs[id]; ok {
+					survivingSourceCount++
+				}
+			}
+		}
+	}
+	if (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && survivingSourceCount < 2 {
 		// Segment-count reduction and multi-contributor coalescing require at
-		// least two surviving sources; do not rewrite a lone segment when a
-		// peer is missing or invalid.
+		// least two surviving sources (from RequiredContributingPeerIDs when
+		// specified); do not rewrite a lone segment when a peer is missing or
+		// invalid.
 		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
@@ -4645,7 +4694,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.SegmentCountReductionAborted = true
 		return stats, nil
 	}
-	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && sourceSegmentCount >= 2
+	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && survivingSourceCount >= 2
 	skipGroupIDs := sourceIDs
 	skipGroupSizes := sourceSegmentBytes
 	if deferPublishForSegmentReduction && len(skipGroupIDs) == 0 && !restrictSource {
@@ -4915,7 +4964,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	)
 	localityPolicy := normalizeValueLogRewriteLocalityPolicy(opts.LocalityPolicy)
 	candidates := make([]rewriteCandidate, 0, batchSize)
-	candidateKeyArena := make([]byte, 0, 16<<10)
+	var candidateKeyArena []byte
+	var candidateOldArenasBytes int64
+	if !deferPublishForSegmentReduction {
+		candidateKeyArena = make([]byte, 0, 16<<10)
+	}
 	// Seed decode scratch so ReadUnsafeTo can immediately reuse caller-owned
 	// storage for grouped compressed reads instead of allocating per-record.
 	const rewriteReadScratchInitCap = 1024
@@ -5123,7 +5176,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		if deferPublishForSegmentReduction {
 			batchCount := len(swaps)
-			batchBytes := int64(batchCount)*deferredRewriteSwapStructSize + int64(len(candidateKeyArena))
+			batchBytes := int64(batchCount)*deferredRewriteSwapStructSize + candidateOldArenasBytes + int64(cap(candidateKeyArena))
 			if pendingCoalesceSwapCount+batchCount > deferredRewriteSwapMaxCount ||
 				pendingCoalesceSwapBytes+batchBytes > deferredRewriteSwapMaxBytes {
 				return ErrDeferredRewriteSwapCapExceeded
@@ -5137,6 +5190,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			})
 			candidates = candidates[:0]
 			candidateKeyArena = nil
+			candidateOldArenasBytes = 0
 			return nil
 		}
 		if opts.SyncEachBatch {
@@ -5243,6 +5297,29 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 						stopScanning = true
 						break
 					}
+				}
+			}
+			if deferPublishForSegmentReduction {
+				keyLen := int64(len(unsafeKey))
+				nextCount := pendingCoalesceSwapCount + len(candidates) + 1
+				nextStructBytes := pendingCoalesceSwapBytes + int64(len(candidates)+1)*deferredRewriteSwapStructSize
+				nextKeyBytes := candidateOldArenasBytes + int64(len(candidateKeyArena)) + keyLen
+				if nextCount > deferredRewriteSwapMaxCount || nextStructBytes+nextKeyBytes > deferredRewriteSwapMaxBytes {
+					return ErrDeferredRewriteSwapCapExceeded
+				}
+				if keyLen > 0 && len(candidateKeyArena)+len(unsafeKey) > cap(candidateKeyArena) {
+					if len(candidateKeyArena) > 0 {
+						candidateOldArenasBytes += int64(cap(candidateKeyArena))
+					}
+					maxNewCap := deferredRewriteSwapMaxBytes - nextStructBytes - candidateOldArenasBytes
+					if maxNewCap < keyLen {
+						return ErrDeferredRewriteSwapCapExceeded
+					}
+					growCap := len(unsafeKey)
+					if len(unsafeKey) < 16<<10 && maxNewCap >= 16<<10 {
+						growCap = 16 << 10
+					}
+					candidateKeyArena = make([]byte, 0, growCap)
 				}
 			}
 			keyStart := len(candidateKeyArena)
@@ -5360,9 +5437,20 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			shouldAbortForReduction = budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount)
 		} else if opts.RequireMultipleContributingSources {
 			// Mixed stale + CoalesceOnly ledger: keep valid mixed rewrites
-			// where both contributed, but abort if losing the stale peer would
-			// rewrite the lone CoalesceOnly peer alone.
-			shouldAbortForReduction = len(contributingSourceIDs) < 2
+			// where qualifying peers contributed, but abort if losing the
+			// stale peer would rewrite a CoalesceOnly peer alone (or alongside
+			// only unrelated stale segments).
+			if len(requiredContributingPeers) > 0 {
+				contributingPeers := 0
+				for id := range contributingSourceIDs {
+					if _, ok := requiredContributingPeers[id]; ok {
+						contributingPeers++
+					}
+				}
+				shouldAbortForReduction = contributingPeers < 2
+			} else {
+				shouldAbortForReduction = len(contributingSourceIDs) < 2
+			}
 		}
 		if shouldAbortForReduction {
 			// Coalescing either skipped an eligible record because copying it

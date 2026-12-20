@@ -26457,6 +26457,7 @@ planned:
 					rewriteOpts.RequireSegmentCountReduction = true
 				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireMultipleContributingSources = true
+					rewriteOpts.RequiredContributingPeerIDs = vlogGenerationCoalescePeerIDs(ledger, processedRewriteIDs)
 				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {
 					rewriteOpts.MaxCopiedBytes = budgetTokens

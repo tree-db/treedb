@@ -415,6 +415,9 @@ func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	case collections.RowColBool:
 		return "BOOL"
 	case collections.RowColString:
+		if decl := rowDeclaredSQLType(col); decl != "" && !isTextFamilyDeclaredType(decl) {
+			return decl
+		}
 		return "TEXT"
 	case collections.RowColBytes:
 		return "BYTEA"

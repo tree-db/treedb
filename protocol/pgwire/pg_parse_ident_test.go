@@ -291,6 +291,9 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res := c.simpleQuery(`SELECT COALESCE(ARRAY[d], '{}'::date[]) FROM t_date_scalar`); res.err != nil {
 		t.Fatalf("COALESCE ARRAY[DATE]: unexpected err: %v", res.err)
 	}
+	if res := c.simpleQuery(`WITH t AS (SELECT d FROM t_date_scalar) SELECT COALESCE(ARRAY[d], '{}'::date[]) FROM t`); res.err != nil {
+		t.Fatalf("COALESCE ARRAY[DATE] via CTE: unexpected err: %v", res.err)
+	}
 	res = c.simpleQuery(`SELECT COALESCE(ARRAY[abs(1)], ARRAY[abs(2)])`)
 	if res.err != nil {
 		t.Fatalf("COALESCE ARRAY[abs()]: unexpected err: %v", res.err)

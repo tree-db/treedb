@@ -2092,3 +2092,95 @@ func TestVlogGenerationRewrite_StagedPenaltyFilterClearsUnderGlobalTrigger(t *te
 		t.Fatalf("expected staged ledger cleared after penalty filter, got=%+v", ledger)
 	}
 }
+
+func TestVlogGenerationRewrite_StagedChunkPenaltyFilterClearsUnderGlobalTrigger(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	penID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(0, 1): %v", err)
+	}
+	peerA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	peerB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	penChunk := backenddb.ValueLogRewritePlanChunk{
+		FileID:      penID,
+		ChunkOffset: 0,
+		BytesTotal:  1 << 20,
+		BytesLive:   128 << 10,
+		BytesStale:  896 << 10,
+		StaleRatio:  0.875,
+	}
+	unrelatedCoalescePlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{peerA, peerB},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: peerA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		chunkPlanFn: func(chunkBytes int64) backenddb.ValueLogRewriteChunkPlan {
+			return backenddb.ValueLogRewriteChunkPlan{
+				ChunkBytes:         chunkBytes,
+				SourceChunks:       []backenddb.ValueLogRewritePlanChunk{penChunk},
+				ChunksSelected:     1,
+				ChunksTotal:        1,
+				SelectedBytesTotal: penChunk.BytesTotal,
+				SelectedBytesLive:  penChunk.BytesLive,
+				SelectedBytesStale: penChunk.BytesStale,
+				BytesTotal:         penChunk.BytesTotal,
+				BytesLive:          penChunk.BytesLive,
+				BytesStale:         penChunk.BytesStale,
+			}
+		},
+		segPlan: unrelatedCoalescePlan,
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1 // active global total-byte trigger
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Stage penChunk and penalize penID so penalty filtering empties the chunk
+	// confirmation while an active global total-byte trigger and an unrelated
+	// runnable coalescing pair are both present.
+	if err := db.setVlogGenerationRewriteChunkLedgerWithStage([]backenddb.ValueLogRewritePlanChunk{penChunk}, 1<<20, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("setVlogGenerationRewriteChunkLedgerWithStage: %v", err)
+	}
+	if err := db.recordVlogGenerationRewritePenalty([]uint32{penID}, time.Now().Add(time.Hour), 0); err != nil {
+		t.Fatalf("recordVlogGenerationRewritePenalty: %v", err)
+	}
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		debugSource:    "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected 0 rewrite calls when penalty filter empties staged chunk confirmation under active global trigger, got=%d", stub.rewriteCalls)
+	}
+	if stub.segmentCalls != 0 {
+		t.Fatalf("expected generic segment planner not called after penalty-filtered staged chunk confirmation, got=%d", stub.segmentCalls)
+	}
+	if remaining, _, err := db.currentVlogGenerationRewriteChunkLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteChunkLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("expected staged chunk ledger cleared after penalty filter, got=%+v", remaining)
+	}
+}

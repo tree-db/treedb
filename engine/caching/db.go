@@ -25639,7 +25639,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewriteChunkPlan = chunkPlan
 					haveRewriteChunkPlan = true
-				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after penalty filter: %w", err))
@@ -25652,6 +25652,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteQueueEligible = nil
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 			} else if chunkPlan.SegmentFallbackPossible && (chunkPlan.SegmentFallbackPlan != nil || hasPlanner) {
 				stagedIsChunkLedger := false

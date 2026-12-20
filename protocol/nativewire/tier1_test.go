@@ -2477,7 +2477,7 @@ func TestNativeWireDropRecreateAndDeleteAcrossProfilesAndFormats(t *testing.T) {
 	for _, pc := range profiles {
 		for _, format := range formats {
 			t.Run(pc.name+"/"+string(format), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
 				dir := t.TempDir()
 

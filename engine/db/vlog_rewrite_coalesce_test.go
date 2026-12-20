@@ -3595,3 +3595,146 @@ func TestCompactStorage_MixedSwapCapExceededRetriesStaleOnlyReclamation(t *testi
 		t.Fatalf("expected fully-live coalesce peer %d left untouched on stale-only retry, got unref=%v", id2, csStats.ValueLogRewrite.SourceFileIDsUnreferenced)
 	}
 }
+
+func TestValueLogRewriteOnline_ZeroThresholdsMixedSwapCapRetriesWithoutCoalescing(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Direct ValueLogRewriteOnline with zero stale thresholds auto-enables
+	// coalescing. Mixed group (seq 1 stale + seq 2 live = 3 live swaps)
+	// exceeds deferredRewriteSwapMaxCount = 2, so the retry must set
+	// disableSmallRewriteLaneCoalesce=true instead of re-entering coalescing.
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 30_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("S"), 4096)
+		}
+		return bytes.Repeat([]byte("D"), 4096)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 30_200_000, 2, func(int) []byte {
+		return bytes.Repeat([]byte("L"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 30_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 4096)
+	})
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("z-s1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(s1): %v", err)
+	}
+	if err := b.SetPointer([]byte("z-l2-0"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(l2-0): %v", err)
+	}
+	if err := b.SetPointer([]byte("z-l2-1"), ptrs2[1]); err != nil {
+		t.Fatalf("SetPointer(l2-1): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	prevMaxCount := deferredRewriteSwapMaxCount
+	deferredRewriteSwapMaxCount = 2
+	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("expected stale-only retry without coalescing under zero thresholds, got err=%v", err)
+	}
+	if stats.SegmentCountReductionAborted {
+		t.Fatalf("expected retry to complete cleanly without abort flag")
+	}
+}
+
+func TestValueLogRewriteOnline_FollowUpCancelAfterPublishMergesStats(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Pass 1: stale lane-0 producer (seq 1) + active marker (seq 2).
+	ptrs0 := appendPointersInNewSegment(t, dir, 0, 1, 31_000_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("S"), 4096)
+		}
+		return bytes.Repeat([]byte("D"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, 0, 2, 31_050_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("Z"), 4096)
+	})
+	// Pass 2: two sealed small lane-253 peers (2 records each) + active marker.
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 31_100_000, 2, func(i int) []byte {
+		return bytes.Repeat([]byte{byte(0x41 + i)}, 1024)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 31_200_000, 2, func(i int) []byte {
+		return bytes.Repeat([]byte{byte(0x51 + i)}, 1024)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 31_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("M"), 1024)
+	})
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("p0"), ptrs0[0]); err != nil {
+		t.Fatalf("SetPointer(p0): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := b.SetPointer([]byte(fmt.Sprintf("p1-%d", i)), ptrs1[i]); err != nil {
+			t.Fatalf("SetPointer(p1-%d): %v", i, err)
+		}
+		if err := b.SetPointer([]byte(fmt.Sprintf("p2-%d", i)), ptrs2[i]); err != nil {
+			t.Fatalf("SetPointer(p2-%d): %v", i, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unreg := registerValueLogRewriteDeferredBatchHook(func(batchIndex int) {
+		if batchIndex == 0 {
+			cancel()
+		}
+	})
+	defer unreg()
+
+	stats, err := d.ValueLogRewriteOnline(cancelCtx, ValueLogRewriteOnlineOptions{
+		BatchSize:                     1,
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from pass-2 publication cancel, got=%v", err)
+	}
+	if stats.SourceSegmentsUnreferenced != len(stats.SourceFileIDsUnreferenced) {
+		t.Fatalf("expected SourceSegmentsUnreferenced (%d) == len(SourceFileIDsUnreferenced) (%d): %v",
+			stats.SourceSegmentsUnreferenced, len(stats.SourceFileIDsUnreferenced), stats.SourceFileIDsUnreferenced)
+	}
+	if stats.SourceSegmentsStillReferenced != len(stats.SourceFileIDsStillReferenced) {
+		t.Fatalf("expected SourceSegmentsStillReferenced (%d) == len(SourceFileIDsStillReferenced) (%d): %v",
+			stats.SourceSegmentsStillReferenced, len(stats.SourceFileIDsStillReferenced), stats.SourceFileIDsStillReferenced)
+	}
+	// Pass 1 copied 1 record; pass 2 published at least 1 deferred batch before canceling.
+	if stats.RecordsCopied < 2 {
+		t.Fatalf("expected merged RecordsCopied >= 2 (pass 1 + pass 2 committed batch), got=%d", stats.RecordsCopied)
+	}
+	if stats.SegmentsAfter == 0 || stats.BytesAfter == 0 {
+		t.Fatalf("expected non-zero final SegmentsAfter/BytesAfter, got segs=%d bytes=%d", stats.SegmentsAfter, stats.BytesAfter)
+	}
+}

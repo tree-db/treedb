@@ -389,6 +389,11 @@ type ValueLogRewriteOnlineOptions struct {
 	// codec-upgrade sources) so producer rewrites cannot starve coalescing
 	// without mixing CoalesceOnly additions into unrelated stale batches.
 	coalesceOnlyPass bool
+	// disableSmallRewriteLaneCoalesce unconditionally disables small
+	// rewrite-lane coalescing (used for stale-only retries when callers passed
+	// zero stale thresholds, where AllowSmallRewriteLaneCoalesce=false alone
+	// still auto-enables coalescing).
+	disableSmallRewriteLaneCoalesce bool
 	// runFollowUpCoalesce is set to true by valueLogRewriteOnlineOnceWithOwner
 	// when unrelated stale work caused CoalesceOnly additions to be skipped.
 	runFollowUpCoalesce *bool
@@ -3827,7 +3832,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
 	explicitSources := len(opts.SourceFileIDs) > 0
 	explicitChunks := len(opts.SourceChunks) > 0
-	coalesceAllowed := opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0)
+	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
 	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
@@ -4447,8 +4452,10 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 	if src.SourceSegmentsRequested == 0 && src.RecordsCopied == 0 {
 		return
 	}
-	dst.SegmentsAfter = src.SegmentsAfter
-	dst.BytesAfter = src.BytesAfter
+	if src.SegmentsAfter > 0 || src.BytesAfter > 0 {
+		dst.SegmentsAfter = src.SegmentsAfter
+		dst.BytesAfter = src.BytesAfter
+	}
 	dst.RecordsCopied += src.RecordsCopied
 	dst.ValueRecordsCopied += src.ValueRecordsCopied
 	dst.ValueBytesCopied += src.ValueBytesCopied
@@ -4483,6 +4490,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if retryStaleOnlyWithoutCoalesce && allowFollowUp && (ctx == nil || ctx.Err() == nil) {
 		staleOnlyOpts := opts
 		staleOnlyOpts.AllowSmallRewriteLaneCoalesce = false
+		staleOnlyOpts.disableSmallRewriteLaneCoalesce = true
 		staleOnlyOpts.precomputedAudit = nil
 		staleOnlyOpts.runFollowUpCoalesce = nil
 		staleOnlyOpts.firstPassSelectedLiveBytes = nil
@@ -4520,22 +4528,10 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		followUp.MaxCopiedBytes = rem
 	}
 	stats2, err2 := db.valueLogRewriteOnlineOnceWithOwner(ctx, followUp, lockMaintenance, owner)
+	mergeValueLogRewriteFollowUpStats(&stats, stats2)
 	if err2 != nil {
-		if stats2.SegmentCountReductionAborted {
-			stats.SegmentCountReductionAborted = true
-		}
-		stats.SourceSegmentsRetainedRecoverableRootStale += stats2.SourceSegmentsRetainedRecoverableRootStale
-		stats.SourceBytesRetainedRecoverableRootStale += stats2.SourceBytesRetainedRecoverableRootStale
-		if stats2.LeafGenerationCleanupRetainedRecoverableRootStale {
-			stats.LeafGenerationCleanupRetainedRecoverableRootStale = true
-		}
-		if len(stats2.SourceFileIDsUnreferenced) > 0 || len(stats2.SourceFileIDsStillReferenced) > 0 {
-			stats.SourceFileIDsUnreferenced = mergeUniqueUint32s(stats.SourceFileIDsUnreferenced, stats2.SourceFileIDsUnreferenced)
-			stats.SourceFileIDsStillReferenced = mergeUniqueUint32s(stats.SourceFileIDsStillReferenced, stats2.SourceFileIDsStillReferenced)
-		}
 		return stats, err2
 	}
-	mergeValueLogRewriteFollowUpStats(&stats, stats2)
 	return stats, nil
 }
 

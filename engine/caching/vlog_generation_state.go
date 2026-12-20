@@ -1385,6 +1385,24 @@ func isVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSe
 	return sawAny
 }
 
+// vlogGenerationIDsIncludeCoalesceOnly reports whether any ID in ids maps to a
+// CoalesceOnly entry in ledger.
+func vlogGenerationIDsIncludeCoalesceOnly(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) bool {
+	if len(ids) == 0 || len(ledger) == 0 {
+		return false
+	}
+	byID := buildVlogGenerationRewriteLedgerByFileID(ledger)
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // vlogGenerationIDsAreCoalesceOnly reports whether every ID in ids maps to a
 // CoalesceOnly entry in ledger.
 func vlogGenerationIDsAreCoalesceOnly(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32) bool {

@@ -354,7 +354,7 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 			segOpts.CodecUpgradeToZSTD = false
 			segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 			segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
-			segOpts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
+			segOpts.coalesceSkipGroups, segOpts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 			segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, segFiles, active, liveByFile, false, nil)
 			if segErr != nil {
 				return plan, segErr

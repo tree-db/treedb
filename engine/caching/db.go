@@ -26455,6 +26455,8 @@ planned:
 				rewriteOpts.SourceFileIDs = processedRewriteIDs
 				if vlogGenerationIDsAreCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireSegmentCountReduction = true
+				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
+					rewriteOpts.RequireMultipleContributingSources = true
 				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {
 					rewriteOpts.MaxCopiedBytes = budgetTokens
@@ -26498,29 +26500,32 @@ planned:
 			stats, err := rewriter.ValueLogRewriteOnline(ctx, rewriteOpts)
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
+			handleRejectedCoalesce := func(label string) error {
+				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
+				db.recordVlogGenerationCoalesceRejected(processedRewriteIDs)
+				checkLedger := rewriteLedgerEligible
+				if len(checkLedger) == 0 {
+					checkLedger, _ = db.currentVlogGenerationRewriteLedger()
+				}
+				remainingAlt := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(checkLedger, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
+				if len(remainingAlt) == 0 {
+					if len(processedRewriteIDs) > 0 {
+						if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
+							return fmt.Errorf("consume generational coalesce rewrite queue after %s: %w", label, consumeErr)
+						}
+					}
+					if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+						if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+							return fmt.Errorf("clear generational rewrite stage after %s: %w", label, clearErr)
+						}
+					}
+				}
+				db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+				return nil
+			}
 			if err != nil {
 				if rewriteOpts.RequireSegmentCountReduction && err == backenddb.ErrDeferredRewriteSwapCapExceeded {
-					db.debugVlogMaintf("rewrite_skip reason=%s coalesce_swap_cap_exceeded=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
-					db.recordVlogGenerationCoalesceRejected(processedRewriteIDs)
-					checkLedger := rewriteLedgerEligible
-					if len(checkLedger) == 0 {
-						checkLedger, _ = db.currentVlogGenerationRewriteLedger()
-					}
-					remainingAlt := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(checkLedger, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
-					if len(remainingAlt) == 0 {
-						if len(processedRewriteIDs) > 0 {
-							if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
-								return fmt.Errorf("consume generational coalesce rewrite queue after swap cap: %w", consumeErr)
-							}
-						}
-						if stagePending && vlogGenerationIsStageConfirmSource(opts) {
-							if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
-								return fmt.Errorf("clear generational rewrite stage after swap cap: %w", clearErr)
-							}
-						}
-					}
-					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
-					return nil
+					return handleRejectedCoalesce("coalesce_swap_cap_exceeded")
 				}
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
@@ -26539,6 +26544,9 @@ planned:
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
 				}
 				return fmt.Errorf("generational rewrite: %w", err)
+			}
+			if rewriteOpts.RequireSegmentCountReduction && stats.SegmentCountReductionAborted {
+				return handleRejectedCoalesce("coalesce_non_reducing")
 			}
 			db.observeVlogGenerationRewriteExecDuration(rewriteDur)
 			db.debugVlogMaintf(

@@ -1048,7 +1048,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 			opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		}
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-		opts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
+		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		var err error
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), selectionFileSizes)
 		if err != nil {

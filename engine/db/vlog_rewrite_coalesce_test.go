@@ -499,6 +499,48 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("expected oldest-only eviction to keep %d entries, got=%d", maxRewriteCoalesceSkipGroups, len(snap))
 		}
 	})
+
+	t.Run("SaturatedRejectCacheStopsCyclingPairOne", func(t *testing.T) {
+		const totalSegs = 130
+		files := make(map[uint32]*valuelog.File, totalSegs+1)
+		live := make(map[uint32]int64, totalSegs+1)
+		sizes := make(map[uint32]int64, totalSegs)
+		for seq := uint32(1); seq <= totalSegs; seq++ {
+			fid := id(defaultRewriteLaneID, seq)
+			files[fid] = mk(fmt.Sprintf("sat-%d.log", seq), 100<<10)
+			live[fid] = 100 << 10
+			sizes[fid] = 100 << 10
+		}
+		fActive := id(defaultRewriteLaneID, totalSegs+1)
+		files[fActive] = mk("sat-active.log", 100<<10)
+		live[fActive] = 100 << 10
+
+		d, err := Open(Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		targetBytes := effectiveRewriteCoalesceTargetBytes(sparseOpts)
+		for p := uint32(0); p < maxRewriteCoalesceSkipGroups+1; p++ {
+			f1 := id(defaultRewriteLaneID, 2*p+1)
+			f2 := id(defaultRewriteLaneID, 2*p+2)
+			d.recordNonReducibleCoalesceGroup(targetBytes, map[uint32]struct{}{f1: {}, f2: {}}, sizes, live)
+		}
+		skipGroups, saturated := d.snapshotRewriteCoalesceSkipState()
+		if !saturated {
+			t.Fatalf("expected saturation cooldown set after evicting oldest entry past %d groups", maxRewriteCoalesceSkipGroups)
+		}
+		opts := sparseOpts
+		opts.MaxSourceSegments = 2
+		opts.coalesceTargetSegmentBytes = targetBytes
+		opts.coalesceSkipGroups = skipGroups
+		opts.coalesceSaturated = saturated
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{fActive: {}}, live)
+		if len(got) != 0 {
+			t.Fatalf("expected saturated reject cache to stop cycling pair 1, got=%v", got)
+		}
+	})
 }
 
 func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {
@@ -1273,6 +1315,24 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 		defer func() { _ = d.Close() }()
 
 		for seq := uint32(1); seq <= 3; seq++ {
+			if seq <= 2 {
+				// Two equal records per remote segment, keeping only record 0
+				// live so each remote segment is genuinely 50% stale (stale
+				// selection applies under AllowRemoteRehydration; remote peers
+				// are never admitted to the coalescing pool).
+				ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(1_600_000+seq*10), 2, func(i int) []byte {
+					return bytes.Repeat([]byte{byte(0x40 + seq + uint32(i)*8)}, 2048)
+				})
+				b := d.NewBatch().(*Batch)
+				if err := b.SetPointer([]byte(fmt.Sprintf("rem-%d", seq)), ptrs[0]); err != nil {
+					t.Fatalf("SetPointer(%d): %v", seq, err)
+				}
+				if err := b.Write(); err != nil {
+					t.Fatalf("Write(%d): %v", seq, err)
+				}
+				closeNoErr(t, b)
+				continue
+			}
 			val := bytes.Repeat([]byte{byte(0x40 + seq)}, 1024)
 			ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(1_600_000+seq*10), 1, func(int) []byte { return val })
 			b := d.NewBatch().(*Batch)
@@ -1335,7 +1395,12 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 			t.Fatalf("ValueLogRewriteChunkPlan(rehydrate): %v", err)
 		}
 		if !chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan == nil || chunkPlan.SegmentFallbackPlan.SegmentsSelected != 2 {
-			t.Fatalf("expected remote lane-253 peers eligible with AllowRemoteRehydration=true, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+			t.Fatalf("expected stale remote lane-253 segments eligible with AllowRemoteRehydration=true, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+		}
+		for _, seg := range chunkPlan.SegmentFallbackPlan.SelectedSegments {
+			if seg.CoalesceOnly {
+				t.Fatalf("expected remote segment %d selected via stale policy, not CoalesceOnly: %+v", seg.FileID, seg)
+			}
 		}
 	})
 }
@@ -2421,5 +2486,64 @@ func TestValueLogRewriteOnline_DeferredCoalesceSkipsWhenOneExistingSourceUnrefer
 	}
 	if !bytes.Equal(got, liveVal) {
 		t.Fatalf("Get(only-live) mismatch")
+	}
+}
+
+func TestValueLogRewriteOnline_MixedCoalesceSkipsWhenStalePeerHasNoLiveSwaps(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Segment 1 (CoalesceOnly peer) has 1 live record; segment 2 (formerly
+	// stale peer) exists on disk with 0 live references.
+	liveVal := bytes.Repeat([]byte("C"), 2048)
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 15_100_000, 1, func(int) []byte { return liveVal })
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 15_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("S"), 2048)
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("mixed-live"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                      []uint32{id1, id2},
+		RequireMultipleContributingSources: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true when stale peer contributes 0 live swaps")
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when stale peer contributes 0 live swaps, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected no temp segment created (2 files), got=%d", len(entries))
+	}
+	got, err := d.Get([]byte("mixed-live"))
+	if err != nil {
+		t.Fatalf("Get(mixed-live): %v", err)
+	}
+	if !bytes.Equal(got, liveVal) {
+		t.Fatalf("Get(mixed-live) mismatch")
 	}
 }

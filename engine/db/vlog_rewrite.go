@@ -113,6 +113,10 @@ type ValueLogRewriteStats struct {
 	// SourceChunksRequested is the number of explicit source chunks selected for
 	// this rewrite run when chunk-restricted execution is used.
 	SourceChunksRequested int
+	// SegmentCountReductionAborted is true when a deferred segment-reduction
+	// or multi-source coalescing rewrite aborted before publishing (for example,
+	// output segments >= contributing sources or an early copy-budget stop).
+	SegmentCountReductionAborted bool
 	// SourceSegmentsStillReferenced is the subset of selected source segments
 	// that remained referenced after rewrite pointer swaps and cleanup.
 	SourceSegmentsStillReferenced  int
@@ -361,10 +365,18 @@ type ValueLogRewriteOnlineOptions struct {
 	// CoalesceOnly passes so compressed segments whose decoded payloads exceed
 	// target/2 cannot churn endlessly).
 	RequireSegmentCountReduction bool
-	// coalesceSkipGroups carries exact (target, sorted fileID:size) keys of
-	// standalone CoalesceOnly groups previously observed to produce no
+	// RequireMultipleContributingSources aborts without publishing if fewer
+	// than two source segments contribute live swaps (used for mixed stale +
+	// CoalesceOnly ledgers so losing the stale peer never rewrites the lone
+	// CoalesceOnly peer by itself).
+	RequireMultipleContributingSources bool
+	// coalesceSkipGroups carries exact (target, sorted fileID:size:live) keys
+	// of standalone CoalesceOnly groups previously observed to produce no
 	// segment-count reduction.
 	coalesceSkipGroups map[string]struct{}
+	// coalesceSaturated indicates the bounded skip-group cache saturated and
+	// standalone coalescing is cooling down to avoid evict/retry cycling.
+	coalesceSaturated bool
 }
 
 const (
@@ -406,14 +418,20 @@ func rewriteCoalesceGroupKey(targetSegBytes int64, ids map[uint32]struct{}, size
 }
 
 func (db *DB) snapshotRewriteCoalesceSkipGroups() map[string]struct{} {
+	groups, _ := db.snapshotRewriteCoalesceSkipState()
+	return groups
+}
+
+func (db *DB) snapshotRewriteCoalesceSkipState() (map[string]struct{}, bool) {
 	if db == nil {
-		return nil
+		return nil, false
 	}
 	now := time.Now()
 	db.rewriteCoalesceSkipMu.Lock()
 	defer db.rewriteCoalesceSkipMu.Unlock()
+	saturated := db.rewriteCoalesceSaturatedUntil.After(now)
 	if len(db.rewriteCoalesceSkipGroups) == 0 {
-		return nil
+		return nil, saturated
 	}
 	out := make(map[string]struct{}, len(db.rewriteCoalesceSkipGroups))
 	for k, expiresAt := range db.rewriteCoalesceSkipGroups {
@@ -424,9 +442,9 @@ func (db *DB) snapshotRewriteCoalesceSkipGroups() map[string]struct{} {
 		out[k] = struct{}{}
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, saturated
 	}
-	return out
+	return out, saturated
 }
 
 func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) {
@@ -462,6 +480,9 @@ func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint
 			if oldestKey != "" {
 				delete(db.rewriteCoalesceSkipGroups, oldestKey)
 			}
+			// Mark standalone coalescing saturated until cooldown expires so
+			// evicting the oldest pair does not restart cycling from pair 1.
+			db.rewriteCoalesceSaturatedUntil = now.Add(rewriteCoalesceSkipTTL)
 		}
 	}
 	db.rewriteCoalesceSkipGroups[key] = now.Add(rewriteCoalesceSkipTTL)
@@ -2995,7 +3016,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-		opts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
+		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
 		if err != nil {
 			return plan, err
@@ -3994,7 +4015,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			stats.codecUpgradeIDs[candidate.fileID] = struct{}{}
 		}
 	}
-	if len(coalescePool) >= rewriteCoalesceMinCount {
+	if len(coalescePool) >= rewriteCoalesceMinCount && !(len(selected) == 0 && opts.coalesceSaturated) {
 		var additions []uint32
 		checkCandWithShrink := func(cand []uint32) []uint32 {
 			for len(cand) >= rewriteCoalesceMinCount {
@@ -4554,7 +4575,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-		opts.coalesceSkipGroups = db.snapshotRewriteCoalesceSkipGroups()
+		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		var selStats rewriteSourceSelectionStats
 		sourceIDs, selStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
@@ -4622,7 +4643,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.BytesAfter = stats.BytesBefore
 		return stats, nil
 	}
-	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction) && sourceSegmentCount >= 2
+	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && sourceSegmentCount >= 2
 	skipGroupIDs := sourceIDs
 	skipGroupSizes := sourceSegmentBytes
 	if deferPublishForSegmentReduction && len(skipGroupIDs) == 0 && !restrictSource {
@@ -4632,7 +4653,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			skipGroupSizes[id] = fileSize(files[id])
 		}
 	}
-	if deferPublishForSegmentReduction {
+	if (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction) && deferPublishForSegmentReduction {
 		if skipGroups := db.snapshotRewriteCoalesceSkipGroups(); len(skipGroups) > 0 {
 			liveForKey := sourceLiveByID
 			if liveForKey == nil {
@@ -5331,7 +5352,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if len(contributingSourceIDs) < effectiveSourceCount {
 			effectiveSourceCount = len(contributingSourceIDs)
 		}
-		if budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount) {
+		needReductionCheck := isCoalesceOnlyPlan || opts.RequireSegmentCountReduction
+		shouldAbortForReduction := false
+		if needReductionCheck {
+			shouldAbortForReduction = budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount)
+		} else if opts.RequireMultipleContributingSources {
+			// Mixed stale + CoalesceOnly ledger: keep valid mixed rewrites
+			// where both contributed, but abort if losing the stale peer would
+			// rewrite the lone CoalesceOnly peer alone.
+			shouldAbortForReduction = len(contributingSourceIDs) < 2
+		}
+		if shouldAbortForReduction {
 			// Coalescing either skipped an eligible record because copying it
 			// would exceed MaxCopiedBytes (which would leave sources
 			// referenced and increase segment count) or failed to reduce
@@ -5340,7 +5371,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			// decoded payload exceeded target/2, or an explicit pair where one
 			// existing peer had become completely unreferenced). Abort without
 			// publishing or mutating pointers so repeated passes do not churn.
-			if !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
+			if needReductionCheck && !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
 				len(contributingSourceIDs) == sourceSegmentCount &&
 				(isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs)))) {
 				liveForKey := sourceLiveByID
@@ -5360,6 +5391,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			stats.SourceBytesProcessed = 0
 			stats.SegmentsAfter = stats.SegmentsBefore
 			stats.BytesAfter = stats.BytesBefore
+			stats.SegmentCountReductionAborted = true
 			return stats, cleanupErr
 		}
 		if opts.SyncEachBatch {
@@ -5386,10 +5418,30 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			stats.BytesAfter = stats.BytesBefore
 			return stats, err
 		}
+		var registeredCreated []rewriteCreatedSegment
 		for _, seg := range createdForCheck {
 			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
+				// No pointer swaps have been published yet: close and remove
+				// unpublished outputs, then unregister any segments registered
+				// earlier in this loop.
+				rollbackErr := cleanupUnpublishedRewriteWriter(writer)
+				writer = nil
+				pendingCoalesceBatches = nil
+				for _, prev := range registeredCreated {
+					if db.valueLogManager != nil {
+						rollbackErr = joinOriginalWriterCleanup(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
+					}
+				}
+				err = joinOriginalWriterCleanup(err, rollbackErr)
+				stats.RecordsCopied = 0
+				stats.ValueRecordsCopied = 0
+				stats.ValueBytesCopied = 0
+				stats.SourceBytesProcessed = 0
+				stats.SegmentsAfter = stats.SegmentsBefore
+				stats.BytesAfter = stats.BytesBefore
 				return stats, err
 			}
+			registeredCreated = append(registeredCreated, seg)
 		}
 		coalesceSegmentsRegistered = true
 		for i, batch := range pendingCoalesceBatches {

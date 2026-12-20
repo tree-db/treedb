@@ -25,9 +25,9 @@ func TestPublicCommandWALRouteUnwind(t *testing.T) {
 	for _, route := range []string{"point-flush", "point-sync", "batch-flush", "batch-postappend-hook", "batch-assigned-hook", "batch-assigned-drain", "batch-assigned-flush", "range-flush", "range-postappend-hook", "mixed-flush", "cow-batch-append"} {
 		for _, mode := range []string{"modern-nil", "legacy-nil", "goexit"} {
 			t.Run(route+"/"+mode, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPublicCommandWALRouteUnwind$", "-test.timeout=17s", "-test.v")
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPublicCommandWALRouteUnwind$", "-test.timeout=60s", "-test.v")
 				debug := "panicnil=0"
 				if mode != "modern-nil" {
 					debug = "panicnil=1"
@@ -44,6 +44,10 @@ func TestPublicCommandWALRouteUnwind(t *testing.T) {
 }
 
 func publicCommandWALRouteUnwindChild(t *testing.T, spec string) {
+	// Keep the original deadline through fault unwinding, recovery and
+	// verification. Closing the recovered DB can additionally block on
+	// Windows FlushViewOfFile while persisting the fallback checkpoint.
+	proofDeadline := time.Now().Add(17 * time.Second)
 	route, mode, _ := strings.Cut(spec, "/")
 	cow := strings.HasPrefix(route, "cow-")
 	route = strings.TrimPrefix(route, "cow-")
@@ -247,10 +251,17 @@ func publicCommandWALRouteUnwindChild(t *testing.T, spec string) {
 	if e != nil {
 		t.Fatalf("reopen: %v", e)
 	}
-	defer reopened.Close()
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close recovered DB: %v", err)
+		}
+	}()
 	got, e := reopened.Get(anchor)
 	if e != nil || string(got) != string(value) {
 		t.Fatalf("durable anchor=%q err=%v", got, e)
+	}
+	if !time.Now().Before(proofDeadline) {
+		t.Fatal("route unwind and durable anchor verification exceeded 17s")
 	}
 }
 

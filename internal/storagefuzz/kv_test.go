@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +38,8 @@ type kvConfig struct {
 	memtableShards     int
 	maxQueuedMemtables int
 	dictTrain          treedb.TrainConfig
+	dictCandidateK     []int
+	autoPolicy         treedb.ValueLogAutoPolicy
 	disableAutotune    bool
 	dictAdaptiveRatio  float64
 }
@@ -77,6 +80,9 @@ func (c kvConfig) buildOptions(dir string) treedb.Options {
 
 	// Compression & value-log layout configuration.
 	opts.ValueLog.Compression = c.compression
+	if c.autoPolicy != 0 {
+		opts.ValueLog.AutoPolicy = c.autoPolicy
+	}
 	if c.compression == treedb.ValueLogCompressionBlock {
 		opts.ValueLog.BlockCodec = c.blockCodec
 	}
@@ -90,6 +96,9 @@ func (c kvConfig) buildOptions(dir string) treedb.Options {
 	}
 	if c.disableAutotune {
 		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: valuelog.AutotuneOff}
+	}
+	if len(c.dictCandidateK) > 0 {
+		opts.ValueLog.CompressionAutotune.CandidateK = c.dictCandidateK
 	}
 	if c.dictAdaptiveRatio != 0 {
 		opts.ValueLog.DictAdaptiveRatio = c.dictAdaptiveRatio
@@ -1009,45 +1018,83 @@ func TestStorageKVSmoke(t *testing.T) {
 					forcePointers:    true,
 					flushThreshold:   64 << 10,
 					dictTrain: treedb.TrainConfig{
-						TrainBytes:     64 << 10,
-						DictBytes:      8 << 10,
-						MinRecords:     8,
-						MaxRecordBytes: 16 << 10,
-						SampleStride:   1,
-						DedupWindow:    16,
+						TrainBytes:          64 << 10,
+						DictBytes:           8 << 10,
+						MinRecords:          8,
+						MaxRecordBytes:      16 << 10,
+						SampleStride:        1,
+						DedupWindow:         16,
+						ExpectedUsefulBytes: 8 << 20,
 					},
+					dictCandidateK:    []int{1, 2, 4, 8},
 					disableAutotune:   true,
+					autoPolicy:        treedb.ValueLogAutoSize,
 					dictAdaptiveRatio: -1,
 				}
 				db := openAndVerifyProfile(t, dir, cfg)
 				want := make(map[string][]byte, 128)
 
-				// Phase 1: write compressible samples and checkpoint to trigger dict training.
-				for i := 0; i < 64; i++ {
-					k := fmt.Sprintf("dict-train-%04d", i)
-					v := makeCompressiblePayload(i, 4096)
-					if err := db.Set([]byte(k), v); err != nil {
-						_ = db.Close()
-						t.Fatalf("Set(%s): %v", k, err)
-					}
-					want[k] = v
+				// Use realistic short structured records drawn from a shared
+				// vocabulary so a trained dictionary genuinely beats non-dict
+				// ZSTD on the holdout gate (charging retained dictionary storage),
+				// matching engine/kv/force_value_log_test.go.
+				vocab := make([][]byte, 64)
+				for i := range vocab {
+					vocab[i] = []byte(fmt.Sprintf(
+						`{"evt":"%02x_auth_token_refresh_handler","svc":"%02x_gateway_edge_proxy","ns":"%02x_prod_us_west_az","err":"none_%02x"},`,
+						i, (i*7+3)%64, (i*13+5)%64, (i*11+1)%64,
+					))
 				}
-				if err := db.Checkpoint(); err != nil {
-					_ = db.Close()
-					t.Fatalf("Checkpoint(train): %v", err)
+				rng := rand.New(rand.NewSource(7))
+				makeDictPayload := func(i int) []byte {
+					var buf bytes.Buffer
+					buf.WriteByte('{')
+					buf.Write(vocab[rng.Intn(len(vocab))])
+					buf.Write(vocab[rng.Intn(len(vocab))])
+					fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+					return buf.Bytes()
+				}
+
+				// Phase 1: write compressible samples across multiple checkpoints so the
+				// asynchronous holdout trainer observes workload growth past its initial
+				// 64 KiB training batch and publishes once net savings beat non-dict ZSTD.
+				publishedDictID := uint64(0)
+				checkPublished := func() uint64 {
+					if stats := db.Stats(); stats != nil {
+						if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+							if parsed, err := strconv.ParseUint(rawID, 10, 64); err == nil && parsed > 0 {
+								return parsed
+							}
+						}
+					}
+					return 0
+				}
+				const totalTrainRows = 4096
+				const chunkRows = 512
+				for base := 0; base < totalTrainRows; base += chunkRows {
+					for i := base; i < base+chunkRows && i < totalTrainRows; i++ {
+						k := fmt.Sprintf("dict-train-%04d", i)
+						v := makeDictPayload(i)
+						if err := db.Set([]byte(k), v); err != nil {
+							_ = db.Close()
+							t.Fatalf("Set(%s): %v", k, err)
+						}
+						want[k] = v
+					}
+					if err := db.Checkpoint(); err != nil {
+						_ = db.Close()
+						t.Fatalf("Checkpoint(train): %v", err)
+					}
+					if publishedDictID = checkPublished(); publishedDictID > 0 {
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
 				}
 
 				deadline := time.Now().Add(10 * time.Second)
-				publishedDictID := uint64(0)
-				for time.Now().Before(deadline) {
-					stats := db.Stats()
-					if stats != nil {
-						if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
-							if parsed, err := strconv.ParseUint(rawID, 10, 64); err == nil && parsed > 0 {
-								publishedDictID = parsed
-								break
-							}
-						}
+				for publishedDictID == 0 && time.Now().Before(deadline) {
+					if publishedDictID = checkPublished(); publishedDictID > 0 {
+						break
 					}
 					time.Sleep(25 * time.Millisecond)
 				}
@@ -1058,9 +1105,9 @@ func TestStorageKVSmoke(t *testing.T) {
 				}
 
 				// Phase 2: write additional compressible records that must be encoded with the published dictionary.
-				for i := 64; i < 96; i++ {
+				for i := 4096; i < 4352; i++ {
 					k := fmt.Sprintf("dict-active-%04d", i)
-					v := makeCompressiblePayload(i, 4096)
+					v := makeDictPayload(i)
 					if err := db.Set([]byte(k), v); err != nil {
 						_ = db.Close()
 						t.Fatalf("Set(%s): %v", k, err)

@@ -1,9 +1,8 @@
 package kv
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
+	mrand "math/rand"
 	"strconv"
 	"testing"
 	"time"
@@ -40,15 +39,16 @@ func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats non-dict ZSTD on the holdout gate
+	// (charging retained dictionary storage), matching dict_mode_dx_test.go.
+	vocab := makeSharedVocabForDictTest("acct", 128)
+	rng := mrand.New(mrand.NewSource(42))
 
 	writeBatch := func(prefix string, n int) {
 		for i := 0; i < n; i++ {
 			key := []byte(fmt.Sprintf("%s%06d", prefix, i))
-			val := make([]byte, valueSize)
-			copy(val, base)
-			binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
+			val := makeSharedVocabValueForDictTest(rng, vocab, i)
 			if err := db.Set(key, val); err != nil {
 				t.Fatalf("Set: %v", err)
 			}
@@ -56,7 +56,7 @@ func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 	}
 
 	// Phase 1: publish a dictionary.
-	writeBatch("a", 128) // ~2MiB
+	writeBatch("a", 4096) // ~1 MiB
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase1): %v", err)
@@ -71,28 +71,46 @@ func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 		default:
 		}
 		stats := db.Stats()
-		if stats != nil && stats["treedb.cache.vlog_dict.last_applied_dict_id"] != "0" {
-			break
+		if stats != nil {
+			if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+				break
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Phase 2: write enough bytes for auto mode to emit dict frames.
-	writeBatch("b", 512) // ~8MiB
-	if err := db.Checkpoint(); err != nil {
-		_ = db.Close()
-		t.Fatalf("Checkpoint(phase2): %v", err)
+	// Flush in bounded chunks and stop as soon as auto mode probes the dict
+	// so slower/race hosts cannot miss the probe window.
+	var dictFrames uint64
+	for round := 0; round < 4; round++ {
+		writeBatch(fmt.Sprintf("b%d_", round), 8192) // ~2 MiB/round
+		if err := db.Checkpoint(); err != nil {
+			_ = db.Close()
+			t.Fatalf("Checkpoint(phase2/%d): %v", round, err)
+		}
+		stats := db.Stats()
+		if stats == nil {
+			_ = db.Close()
+			t.Fatalf("Stats: nil")
+		}
+		dictZSTDFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
+		dictLZ4Frames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict_lz4"], 10, 64)
+		dictFrames = dictZSTDFrames + dictLZ4Frames
+		if dictFrames > 0 {
+			break
+		}
 	}
 	stats := db.Stats()
 	if stats == nil {
 		_ = db.Close()
 		t.Fatalf("Stats: nil")
 	}
-	dictFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
 	if dictFrames == 0 {
 		_ = db.Close()
-		t.Fatalf("expected at least one dict frame, got frames.dict=%q last_applied_dict_id=%q",
+		t.Fatalf("expected at least one dict frame, got frames.dict=%q frames.dict_lz4=%q last_applied_dict_id=%q",
 			stats["treedb.cache.vlog_auto.frames.dict"],
+			stats["treedb.cache.vlog_auto.frames.dict_lz4"],
 			stats["treedb.cache.vlog_dict.last_applied_dict_id"],
 		)
 	}

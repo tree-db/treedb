@@ -74,13 +74,20 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 			Compression:      ValueLogCompressionAuto,
 			AutoPolicy:       ValueLogAutoSize,
 			// Keep the test deterministic: publish the first accepted dictionary
-			// without autotune dwell/gain gating.
-			CompressionAutotune: AutotuneOptions{Mode: AutotuneOff},
+			// without autotune dwell/gain gating, and bound candidate K so slow
+			// 2-core runners evaluate compact dict cohorts reliably.
+			CompressionAutotune: AutotuneOptions{
+				Mode:       AutotuneOff,
+				CandidateK: []int{1, 2, 4, 8},
+			},
 			// Avoid default adaptive pause thresholds so publication/probing can be
 			// observed reliably on slower CI hosts.
 			DictAdaptiveRatio: -1,
 			// Leave DictTrain.TrainBytes unset (0): auto mode should still train
 			// dictionaries so dict compression can become active.
+			DictTrain: TrainConfig{
+				ExpectedUsefulBytes: 8 << 20,
+			},
 		},
 		NotifyError: func(err error) {
 			select {
@@ -114,29 +121,47 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 		}
 	}
 
-	// Phase 1: produce enough data for the dict trainer to publish a dictionary.
-	writeBatch("a", 4096) // ~1 MiB
-	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint(phase1): %v", err)
-	}
-
+	// Phase 1: produce enough data in bounded checkpoints so the dict trainer
+	// publishes reliably even on slow/2-core CI hosts.
 	var stats map[string]string
-	deadline := time.Now().Add(20 * time.Second)
 	published := false
-	for time.Now().Before(deadline) {
+	checkPublished := func() bool {
+		stats = db.Stats()
+		if stats != nil {
+			if v, ok := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; ok {
+				if id, err := strconv.ParseUint(v, 10, 64); err == nil && id > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for base := 0; base < 4096; base += 512 {
+		writeBatch(fmt.Sprintf("a%04d_", base), 512)
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(phase1/%d): %v", base, err)
+		}
 		select {
 		case err := <-bgErrCh:
 			t.Fatalf("background error: %v", err)
 		default:
 		}
-		stats = db.Stats()
-		if stats != nil {
-			if v, ok := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; ok {
-				if id, err := strconv.ParseUint(v, 10, 64); err == nil && id > 0 {
-					published = true
-					break
-				}
-			}
+		if checkPublished() {
+			published = true
+			break
+		}
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !published && time.Now().Before(deadline) {
+		select {
+		case err := <-bgErrCh:
+			t.Fatalf("background error: %v", err)
+		default:
+		}
+		if checkPublished() {
+			published = true
+			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -158,12 +183,16 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 	if stats == nil {
 		t.Fatalf("Stats: nil")
 	}
-	dictFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
-	if dictFrames == 0 {
-		t.Fatalf("expected auto mode to probe dict frames, got frames.dict=%q frames.block_lz4=%q frames.block_snappy=%q frames.off=%q last_applied_dict_id=%q",
+	dictZSTDFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
+	dictLZ4Frames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict_lz4"], 10, 64)
+	if dictZSTDFrames+dictLZ4Frames == 0 {
+		t.Fatalf("expected auto mode to probe dict frames, got frames.dict=%q frames.dict_lz4=%q frames.block_lz4=%q frames.block_snappy=%q frames.block_minlz=%q frames.block_zstd=%q frames.off=%q last_applied_dict_id=%q",
 			stats["treedb.cache.vlog_auto.frames.dict"],
+			stats["treedb.cache.vlog_auto.frames.dict_lz4"],
 			stats["treedb.cache.vlog_auto.frames.block_lz4"],
 			stats["treedb.cache.vlog_auto.frames.block_snappy"],
+			stats["treedb.cache.vlog_auto.frames.block_minlz"],
+			stats["treedb.cache.vlog_auto.frames.block_zstd"],
 			stats["treedb.cache.vlog_auto.frames.off"],
 			stats["treedb.cache.vlog_dict.last_applied_dict_id"],
 		)

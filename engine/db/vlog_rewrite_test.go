@@ -7070,3 +7070,314 @@ func TestRewriteWriterAppendLeafPagesCapsGroupedFrames(t *testing.T) {
 		t.Fatalf("ptr[%d]=%+v remained in first frame capped at %d", rewriteLeafLogBatchMaxK, ptrs[rewriteLeafLogBatchMaxK], rewriteLeafLogBatchMaxK)
 	}
 }
+
+func TestChooseRewriteLane_ReservesLeafAndSystemAndReusesLane253(t *testing.T) {
+	mustSeg := func(lane, seq uint32) logSegment {
+		t.Helper()
+		id, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d, %d): %v", lane, seq, err)
+		}
+		return logSegment{valueLog: true, lane: int(lane), seq: uint64(seq), fileID: id}
+	}
+
+	const maxSegSeq = (1 << 23) - 1
+
+	if lane, seq := chooseRewriteLane(nil); lane != 253 || seq != 0 {
+		t.Fatalf("empty chooseRewriteLane=(%d, %d) want (253, 0)", lane, seq)
+	}
+	if lane, seq := chooseRewriteLane([]logSegment{mustSeg(255, 4), mustSeg(254, 9)}); lane != 253 || seq != 0 {
+		t.Fatalf("reserved-only chooseRewriteLane=(%d, %d) want (253, 0)", lane, seq)
+	}
+	if lane, seq := chooseRewriteLane([]logSegment{mustSeg(253, 7)}); lane != 253 || seq != 7 {
+		t.Fatalf("reuse chooseRewriteLane=(%d, %d) want (253, 7)", lane, seq)
+	}
+	if lane, seq := chooseRewriteLane([]logSegment{mustSeg(253, 7)}, 253); lane != 252 || seq != 0 {
+		t.Fatalf("explicit-reserved chooseRewriteLane=(%d, %d) want (252, 0)", lane, seq)
+	}
+	if lane, seq := chooseRewriteLane([]logSegment{mustSeg(253, maxSegSeq), mustSeg(252, 3)}); lane != 252 || seq != 3 {
+		t.Fatalf("saturated-253 chooseRewriteLane=(%d, %d) want (252, 3)", lane, seq)
+	}
+
+	allSaturated := make([]logSegment, 0, 256)
+	for lane := uint32(0); lane <= 255; lane++ {
+		seq := uint32(maxSegSeq)
+		if lane == 0 {
+			seq = 42
+		}
+		allSaturated = append(allSaturated, mustSeg(lane, seq))
+	}
+	if lane, seq := chooseRewriteLane(allSaturated); lane != 0 || seq != 42 {
+		t.Fatalf("all-saturated chooseRewriteLane=(%d, %d) want (0, 42)", lane, seq)
+	}
+}
+
+func TestValueLogRewriteOnline_ReusesLane253AcrossReopens(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	const rounds = 3
+	expectedVals := make(map[string][]byte, rounds)
+
+	for round := 1; round <= rounds; round++ {
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+		key := fmt.Sprintf("k-%d", round)
+		val := bytes.Repeat([]byte{byte(0x40 + round)}, 256)
+		expectedVals[key] = val
+
+		ptrs := appendPointersInNewSegment(t, dir, 0, uint32(round), uint64(400_000+round*10), 1, func(int) []byte {
+			return val
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("round %d SetPointer: %v", round, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("round %d Write: %v", round, err)
+		}
+		closeNoErr(t, b)
+
+		if _, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+			SourceFileIDs: []uint32{ptrs[0].FileID},
+			BatchSize:     1,
+		}); err != nil {
+			t.Fatalf("round %d ValueLogRewriteOnline: %v", round, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("round %d Close: %v", round, err)
+		}
+
+		// Verify rewritten segments all reside on lane 253 with monotonic seq 1..round.
+		segs, err := listValueLogSegments(dir)
+		if err != nil {
+			t.Fatalf("round %d listValueLogSegments: %v", round, err)
+		}
+		var rewriteSeqs []uint32
+		for _, seg := range segs {
+			if !seg.valueLog {
+				continue
+			}
+			lane, seq := valuelog.DecodeFileID(seg.fileID)
+			if lane == 0 {
+				continue
+			}
+			if lane != 253 {
+				t.Fatalf("round %d unexpected non-lane-0 segment lane=%d seq=%d path=%s (want lane 253)", round, lane, seq, seg.path)
+			}
+			rewriteSeqs = append(rewriteSeqs, seq)
+		}
+		if len(rewriteSeqs) != round {
+			t.Fatalf("round %d rewrite segments on lane 253=%v want %d segments", round, rewriteSeqs, round)
+		}
+		for i, seq := range rewriteSeqs {
+			wantSeq := uint32(i + 1)
+			if seq != wantSeq {
+				t.Fatalf("round %d rewriteSeqs=%v want seq[%d]=%d", round, rewriteSeqs, i, wantSeq)
+			}
+		}
+	}
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("final Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for k, want := range expectedVals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: len=%d want=%d", k, len(got), len(want))
+		}
+	}
+}
+
+func TestValueLogRewriteOnline_SkipsReservedProducerLane253(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	const rounds = 2
+	expectedVals := make(map[string][]byte, rounds)
+
+	for round := 1; round <= rounds; round++ {
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+		d.SetReservedValueLogRewriteLane(253, true)
+
+		key := fmt.Sprintf("rk-%d", round)
+		val := bytes.Repeat([]byte{byte(0x70 + round)}, 256)
+		expectedVals[key] = val
+
+		ptrs := appendPointersInNewSegment(t, dir, 0, uint32(round), uint64(450_000+round*10), 1, func(int) []byte {
+			return val
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("round %d SetPointer: %v", round, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("round %d Write: %v", round, err)
+		}
+		closeNoErr(t, b)
+
+		if _, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+			SourceFileIDs: []uint32{ptrs[0].FileID},
+			BatchSize:     1,
+		}); err != nil {
+			t.Fatalf("round %d ValueLogRewriteOnline: %v", round, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("round %d Close: %v", round, err)
+		}
+
+		segs, err := listValueLogSegments(dir)
+		if err != nil {
+			t.Fatalf("round %d listValueLogSegments: %v", round, err)
+		}
+		var rewriteSeqs []uint32
+		for _, seg := range segs {
+			if !seg.valueLog {
+				continue
+			}
+			lane, seq := valuelog.DecodeFileID(seg.fileID)
+			if lane == 0 {
+				continue
+			}
+			if lane != 252 {
+				t.Fatalf("round %d unexpected rewrite segment lane=%d seq=%d path=%s (want lane 252, skipping reserved 253/254/255)", round, lane, seq, seg.path)
+			}
+			rewriteSeqs = append(rewriteSeqs, seq)
+		}
+		if len(rewriteSeqs) != round {
+			t.Fatalf("round %d rewrite segments on lane 252=%v want %d", round, rewriteSeqs, round)
+		}
+		for i, seq := range rewriteSeqs {
+			if seq != uint32(i+1) {
+				t.Fatalf("round %d rewriteSeqs=%v want seq[%d]=%d", round, rewriteSeqs, i, i+1)
+			}
+		}
+	}
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("final Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for k, want := range expectedVals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: len=%d want=%d", k, len(got), len(want))
+		}
+	}
+}
+
+func TestValueLogRewriteOnline_OverflowsLaneMidRewriteAtMaxSegmentSeq(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const maxSegSeq = (1 << 23) - 1
+	// Pre-populate lane 253 at maxSegSeq-1 so only a single output segment
+	// (seq=maxSegSeq) fits on lane 253 before rotation must overflow to lane 252.
+	appendPointersInNewSegment(t, dir, 253, maxSegSeq-1, 500_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xAA}, 64)
+	})
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	const count = 6
+	values := make([][]byte, count)
+	for i := range values {
+		buf := make([]byte, 1024)
+		seed := uint64(0x9e3779b97f4a7c15) ^ uint64(i+1)*0xbf58476d1ce4e5b9
+		for j := range buf {
+			seed = seed*6364136223846793005 + 1442695040888963407
+			buf[j] = byte(seed >> 56)
+		}
+		values[i] = buf
+	}
+	ptrs := appendPointersInNewSegment(t, dir, 0, 1, 510_000, count, func(i int) []byte {
+		return values[i]
+	})
+	b := d.NewBatch().(*Batch)
+	for i, ptr := range ptrs {
+		if err := b.SetPointer([]byte(fmt.Sprintf("ovf-%d", i)), ptr); err != nil {
+			t.Fatalf("SetPointer(%d): %v", i, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:   []uint32{ptrs[0].FileID},
+		BatchSize:       1,
+		MaxSegmentBytes: 1536,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline overflow: %v", err)
+	}
+	if stats.RecordsCopied != count {
+		t.Fatalf("RecordsCopied=%d want %d", stats.RecordsCopied, count)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	segs, err := listValueLogSegments(dir)
+	if err != nil {
+		t.Fatalf("listValueLogSegments: %v", err)
+	}
+	var saw253Max, saw252 bool
+	for _, seg := range segs {
+		if !seg.valueLog {
+			continue
+		}
+		lane, seq := valuelog.DecodeFileID(seg.fileID)
+		switch lane {
+		case 0:
+		case 253:
+			if seq == maxSegSeq {
+				saw253Max = true
+			}
+		case 252:
+			saw252 = true
+		default:
+			t.Fatalf("unexpected segment lane=%d seq=%d path=%s", lane, seq, seg.path)
+		}
+	}
+	if !saw253Max || !saw252 {
+		t.Fatalf("expected lane 253 seq=%d and overflow to lane 252; saw253Max=%v saw252=%v", maxSegSeq, saw253Max, saw252)
+	}
+
+	d, err = Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	for i, want := range values {
+		key := fmt.Sprintf("ovf-%d", i)
+		got, err := d.Get([]byte(key))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", key, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%q) mismatch: len=%d want=%d", key, len(got), len(want))
+		}
+	}
+}

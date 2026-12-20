@@ -3513,7 +3513,7 @@ func executeSelectInTx(
 	}
 	// DML predicates use this executor directly. Only provide catalog
 	// access when evaluation can occur outside the transaction scan lock.
-	sessionEval := selectNeedsSession(sel)
+	sessionEval := selectNeedsSession(sel) || selectHasSessionDomainCast(sc.sessionLookup, sel)
 	if sessionEval {
 		sc.catalogCtx = ctx
 	}

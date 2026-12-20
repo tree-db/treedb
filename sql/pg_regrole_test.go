@@ -453,6 +453,33 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO t_dom_gen (id) VALUES ($1)`, domWantOID.Int64-1); err != nil {
 		t.Fatalf("expected generated domain column matching alice_dom (%d) to succeed: %v", domWantOID.Int64, err)
 	}
+
+	// Ordinary enum and ordinary domain casts with FOR UPDATE inside an explicit tx must succeed.
+	if _, err := db.Exec(`CREATE TYPE ord_status_enum AS ENUM ('open', 'closed')`); err != nil {
+		t.Fatalf("CREATE TYPE ord_status_enum: %v", err)
+	}
+	if _, err := db.Exec(`CREATE DOMAIN ord_pos_dom AS BIGINT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN ord_pos_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_for_upd_cast (id INT PRIMARY KEY, status TEXT, n BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_for_upd_cast: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_for_upd_cast (id, status, n) VALUES (1, 'open', 5)`); err != nil {
+		t.Fatalf("INSERT t_for_upd_cast: %v", err)
+	}
+	fuTx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin FOR UPDATE tx: %v", err)
+	}
+	var gotStatus string
+	var gotN int64
+	if err := fuTx.QueryRow(`SELECT status::ord_status_enum, n::ord_pos_dom FROM t_for_upd_cast WHERE id = 1 FOR UPDATE`).Scan(&gotStatus, &gotN); err != nil || gotStatus != "open" || gotN != 5 {
+		_ = fuTx.Rollback()
+		t.Fatalf("FOR UPDATE enum/domain cast got (%q, %d, %v), want (\"open\", 5, nil)", gotStatus, gotN, err)
+	}
+	if err := fuTx.Commit(); err != nil {
+		t.Fatalf("Commit FOR UPDATE tx: %v", err)
+	}
 }
 
 func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {

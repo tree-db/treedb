@@ -4273,9 +4273,43 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			if len(cand) == 0 {
 				break
 			}
-			if len(selected) > 0 || len(opts.coalesceSkipGroups) == 0 {
+			if len(opts.coalesceSkipGroups) == 0 {
 				additions = cand
 				break
+			}
+			if len(selected) > 0 {
+				combinedSet := make(map[uint32]struct{}, len(selected)+len(cand))
+				for id := range selected {
+					combinedSet[id] = struct{}{}
+				}
+				for _, id := range cand {
+					combinedSet[id] = struct{}{}
+				}
+				key := rewriteCoalesceGroupKey(targetSegBytes, combinedSet, coalesceSizes, liveByID)
+				if key == "" {
+					additions = cand
+					break
+				}
+				if _, skip := opts.coalesceSkipGroups[key]; !skip {
+					additions = cand
+					break
+				}
+				// Suppress this rejected mixed group's additions while keeping
+				// the already-selected stale sources eligible (and try other
+				// remaining peers if any exist).
+				excludeSet := make(map[uint32]struct{}, len(cand))
+				for _, id := range cand {
+					excludeSet[id] = struct{}{}
+				}
+				next := make([]rewriteCoalesceCandidate, 0, len(remainingPool))
+				for _, c := range remainingPool {
+					if _, excluded := excludeSet[c.fileID]; excluded {
+						continue
+					}
+					next = append(next, c)
+				}
+				remainingPool = next
+				continue
 			}
 			origCand := append([]uint32(nil), cand...)
 			if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
@@ -5770,6 +5804,11 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		return nil
 	}
+	abortUnpublishedDeferred := func(w *rewriteWriter) error {
+		cleanupErr := cleanupUnpublishedRewriteWriter(w)
+		resetUnpublishedRewriteCopyStats(&stats)
+		return cleanupErr
+	}
 	for _, root := range roots {
 		if stopScanning || canceledErr != nil {
 			break
@@ -5783,12 +5822,13 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if err := scanRoot(root); err != nil {
 			if deferPublishForSegmentReduction {
 				capErr := errors.Is(err, ErrDeferredRewriteSwapCapExceeded)
-				cleanupErr := cleanupUnpublishedRewriteWriter(writer)
+				cleanupErr := abortUnpublishedDeferred(writer)
 				writer = nil
 				pendingCoalesceBatches = nil
 				if capErr {
-					resetUnpublishedRewriteCopyStats(&stats)
-					if isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs))) {
+					if isCoalesceOnlyPlan ||
+						(autoRequireMultipleContributingSources && !callerHasContributorGuard) ||
+						(opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs))) {
 						liveForKey := sourceLiveByID
 						var estErr error
 						if liveForKey == nil && ctx.Err() == nil {
@@ -5823,21 +5863,20 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	closeRewriteSnapshot(&err, snap)
 	if err != nil {
 		if deferPublishForSegmentReduction {
-			err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
+			err = joinNonNilErrors(err, abortUnpublishedDeferred(writer))
 			writer = nil
 		}
 		return stats, err
 	}
 	if deferPublishForSegmentReduction {
 		if canceledErr != nil {
-			canceledErr = joinNonNilErrors(canceledErr, cleanupUnpublishedRewriteWriter(writer))
+			canceledErr = joinNonNilErrors(canceledErr, abortUnpublishedDeferred(writer))
 			writer = nil
-			resetUnpublishedRewriteCopyStats(&stats)
 			return stats, canceledErr
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
 		if snapErr != nil {
-			snapErr = joinNonNilErrors(snapErr, cleanupUnpublishedRewriteWriter(writer))
+			snapErr = joinNonNilErrors(snapErr, abortUnpublishedDeferred(writer))
 			writer = nil
 			return stats, snapErr
 		}
@@ -5906,29 +5945,27 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
 				}
 			}
-			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
+			cleanupErr := abortUnpublishedDeferred(writer)
 			writer = nil
-			resetUnpublishedRewriteCopyStats(&stats)
 			stats.SegmentCountReductionAborted = true
 			return stats, cleanupErr
 		}
 		if opts.SyncEachBatch {
 			if err := writer.Sync(); err != nil {
-				err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
+				err = joinNonNilErrors(err, abortUnpublishedDeferred(writer))
 				writer = nil
 				return stats, err
 			}
 		} else {
 			if err := writer.Flush(); err != nil {
-				err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
+				err = joinNonNilErrors(err, abortUnpublishedDeferred(writer))
 				writer = nil
 				return stats, err
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
+			err = joinNonNilErrors(err, abortUnpublishedDeferred(writer))
 			writer = nil
-			resetUnpublishedRewriteCopyStats(&stats)
 			return stats, err
 		}
 		var registeredCreated []rewriteCreatedSegment
@@ -5937,7 +5974,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				// No pointer swaps have been published yet: close and remove
 				// unpublished outputs, then unregister any segments registered
 				// earlier in this loop.
-				rollbackErr := cleanupUnpublishedRewriteWriter(writer)
+				rollbackErr := abortUnpublishedDeferred(writer)
 				writer = nil
 				pendingCoalesceBatches = nil
 				for _, prev := range registeredCreated {
@@ -5946,7 +5983,6 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					}
 				}
 				err = joinNonNilErrors(err, rollbackErr)
-				resetUnpublishedRewriteCopyStats(&stats)
 				return stats, err
 			}
 			registeredCreated = append(registeredCreated, seg)

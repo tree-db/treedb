@@ -2658,11 +2658,16 @@ func TestVlogGenerationRewrite_FollowUpCoalescePropagatesErrorsAndChargesPartial
 	}
 	_ = b.Close()
 
-	// Case 1: follow-up rewrite returns ErrRecoveryRequired alongside partial
-	// ValueBytesCopied -> error propagates AND budget is charged for copied work.
-	const partialCopied = int64(4096)
+	// Case 1: follow-up rewrite returns ErrRecoveryRequired alongside unequal
+	// SourceBytesProcessed and ValueBytesCopied -> error propagates AND budget
+	// is charged in source-byte units (SourceBytesProcessed), NOT decoded payload.
+	const sourceProcessed = int64(512)
+	const decodedPayload = int64(4096)
 	spy.execErr = backenddb.ErrRecoveryRequired
-	spy.execStats = backenddb.ValueLogRewriteStats{ValueBytesCopied: partialCopied}
+	spy.execStats = backenddb.ValueLogRewriteStats{
+		SourceBytesProcessed: sourceProcessed,
+		ValueBytesCopied:     decodedPayload,
+	}
 	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
 		t.Fatalf("pass 1 (staging) expected nil, got=%v", err)
 	}
@@ -2670,8 +2675,8 @@ func TestVlogGenerationRewrite_FollowUpCoalescePropagatesErrorsAndChargesPartial
 	if !errors.Is(err, backenddb.ErrRecoveryRequired) {
 		t.Fatalf("expected ErrRecoveryRequired propagated from follow-up rewrite, got=%v", err)
 	}
-	if got := db.vlogGenerationRewriteBudgetTokensBytes.Load(); got != startTokens-partialCopied {
-		t.Fatalf("expected budget charged for partial copied work (%d), got=%d (want %d)", partialCopied, got, startTokens-partialCopied)
+	if got := db.vlogGenerationRewriteBudgetTokensBytes.Load(); got != startTokens-sourceProcessed {
+		t.Fatalf("expected budget charged in source-byte units (%d, not decoded %d), got=%d (want %d)", sourceProcessed, decodedPayload, got, startTokens-sourceProcessed)
 	}
 
 	// Case 2: DiscardedValueBytesCopied from an aborted follow-up rewrite is

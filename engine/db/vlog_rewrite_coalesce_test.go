@@ -4527,4 +4527,93 @@ func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *t
 		t.Fatalf("expected discarded (%d) + processed (%d) <= MaxCopiedBytes (%d)",
 			statsStrict.DiscardedValueBytesCopied, statsStrict.SourceBytesProcessed, smallerPeerBudget)
 	}
+
+	// Second identical invocation MUST suppress the cached mixed group while
+	// keeping the stale peer eligible so reclamation makes progress instead of
+	// repeating the same zero-progress swap-cap discard loop.
+	statsSecond, err := d3.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+		MaxCopiedBytes:                smallerPeerBudget,
+	})
+	if err != nil {
+		t.Fatalf("second mixed cap invocation: %v", err)
+	}
+	if statsSecond.DiscardedValueBytesCopied != 0 {
+		t.Fatalf("expected cached mixed group suppressed with 0 discarded bytes on pass 2, got=%+v", statsSecond)
+	}
+	if statsSecond.RecordsCopied != 2 || statsSecond.SourceSegmentsUnreferenced != 1 || statsSecond.SourceFileIDsUnreferenced[0] != id3_1 {
+		t.Fatalf("expected stale peer [%d] reclaimed on pass 2, got=%+v", id3_1, statsSecond)
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredAbortOnReadErrorTransfersDiscardedCopyBytes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Two small lane-253 segments plus active seq 3.
+	p1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 54_100_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xA1}, 1024)
+	})
+	p2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 54_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xA2}, 1024)
+	})
+	p3 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 54_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xA3}, 512)
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("a-first"), p1[0]); err != nil {
+		t.Fatalf("SetPointer a-first: %v", err)
+	}
+	if err := b.SetPointer([]byte("z-second"), p2[0]); err != nil {
+		t.Fatalf("SetPointer z-second: %v", err)
+	}
+	if err := b.SetPointer([]byte("z-active"), p3[0]); err != nil {
+		t.Fatalf("SetPointer z-active: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	// Truncate the second segment after RefreshValueLogSet so batch 1 copies
+	// record 1 into unpublished deferred output and reading record 2 fails.
+	seg2Path := filepath.Join(dir, "value_vlog", "value-l253-000002.log")
+	if err := os.Truncate(seg2Path, 10); err != nil {
+		t.Fatalf("Truncate seg2: %v", err)
+	}
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		BatchSize:                    1,
+	})
+	if err == nil {
+		t.Fatalf("expected read error from truncated second segment, got nil (stats=%+v)", stats)
+	}
+	if stats.RecordsCopied != 0 || stats.ValueRecordsCopied != 0 || stats.ValueBytesCopied != 0 || stats.SourceBytesProcessed != 0 {
+		t.Fatalf("expected published copy counters reset after pre-publication failure, got=%+v", stats)
+	}
+	if stats.DiscardedValueBytesCopied <= 0 {
+		t.Fatalf("expected DiscardedValueBytesCopied > 0 for batch 1 work discarded on read error, got=%+v", stats)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if readErr != nil {
+		t.Fatalf("ReadDir value_vlog: %v", readErr)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no leaked temp segments after read-error abort (3 files), got=%d", len(entries))
+	}
 }

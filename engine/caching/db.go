@@ -23440,10 +23440,12 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		ReserveRIDs:                          db.ReserveValueLogRIDs,
 	})
 	execCancel()
-	// Charge any completed or discarded copy work before returning, including error paths.
-	followConsumed := followStats.ValueBytesCopied
-	if followConsumed <= 0 && followStats.SourceBytesProcessed > 0 {
-		followConsumed = followStats.SourceBytesProcessed
+	// Charge any completed or discarded copy work in source-byte units
+	// (matching primary maintenance and MaxCopiedBytes), falling back to
+	// ValueBytesCopied when SourceBytesProcessed is unset.
+	followConsumed := followStats.SourceBytesProcessed
+	if followConsumed <= 0 && followStats.ValueBytesCopied > 0 {
+		followConsumed = followStats.ValueBytesCopied
 	}
 	followConsumed += followStats.DiscardedValueBytesCopied
 	if followConsumed > 0 {

@@ -898,4 +898,30 @@ func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {
 	if err := vdb.QueryRow(`SELECT id FROM t_vec_cmp WHERE _id = 'b1'`).Scan(&bID); err != nil || !bID.Valid || bID.Int64 != sID.Int64 {
 		t.Fatalf("bulk vector id = (%+v, %v), want (%d, nil)", bID, err, sID.Int64)
 	}
+
+	// Bulk vector fast path must decline sequence-calling expressions before row evaluation
+	// so a retained-ID mismatch fallback does not double-advance nextval().
+	sdb, sclose := openSeqDB(t)
+	defer sclose()
+	sconn, err := sdb.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("sdb.Conn: %v", err)
+	}
+	defer sconn.Close()
+	if _, err := sconn.ExecContext(context.Background(), `CREATE TABLE t_vec_seq ENGINE = vector WITH (vector_field = 'emb', vector_dim = 2, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE TABLE t_vec_seq: %v", err)
+	}
+	if _, err := sconn.ExecContext(context.Background(), `INSERT INTO t_vec_seq (_id, id, seq_v, emb) VALUES ('seq1', 'other1', nextval('s_vec_once'), ?), ('seq2', 'other2', nextval('s_vec_once'), ?)`, []float32{1, 0}, []float32{0, 1}); err != nil {
+		t.Fatalf("vector INSERT with nextval and mismatched id/_id: %v", err)
+	}
+	var seq1, seq2, curVal int64
+	if err := sconn.QueryRowContext(context.Background(), `SELECT seq_v FROM t_vec_seq WHERE _id = 'seq1'`).Scan(&seq1); err != nil || seq1 != 1 {
+		t.Fatalf("seq1 seq_v = (%d, %v), want (1, nil)", seq1, err)
+	}
+	if err := sconn.QueryRowContext(context.Background(), `SELECT seq_v FROM t_vec_seq WHERE _id = 'seq2'`).Scan(&seq2); err != nil || seq2 != 2 {
+		t.Fatalf("seq2 seq_v = (%d, %v), want (2, nil)", seq2, err)
+	}
+	if err := sconn.QueryRowContext(context.Background(), `SELECT currval('s_vec_once')`).Scan(&curVal); err != nil || curVal != 2 {
+		t.Fatalf("currval('s_vec_once') = (%d, %v), want (2, nil)", curVal, err)
+	}
 }

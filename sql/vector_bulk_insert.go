@@ -42,6 +42,13 @@ func tryExecBulkVectorInsert(
 	if n < 2 || n > collections.DefaultTypedBulkInsertBatchSize || docColIdx >= 0 || meta.Options.Engine != collections.EngineVector || format != collections.DocumentFormatJSON || col.RLSEnabled() {
 		return 0, false, nil
 	}
+	for _, row := range stmt.Rows {
+		for _, expr := range row {
+			if exprCallsSeqFunc(expr) {
+				return 0, false, nil
+			}
+		}
+	}
 
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 || layout.RetainedPayload != collections.ColumnRetainedPayloadNonColumn {

@@ -820,3 +820,43 @@ func TestCommandWALRelaxedPointRejectsRecoveryRequiredDuringAssignRevision(t *te
 		t.Fatalf("expected lsn=0 on poisoned append, got %d", lsn)
 	}
 }
+
+func TestCommandWALByteSamplingDuringClose(t *testing.T) {
+	for _, lanes := range []int{1, 2} {
+		t.Run(strconv.Itoa(lanes), func(t *testing.T) {
+			db, err := Open(Options{Dir: t.TempDir(), CommandWAL: true, JournalLanes: lanes, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Set([]byte("key"), []byte("value")); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			started, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = db.CommandWALBytes()
+				close(started)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						_ = db.CommandWALBytes()
+						_ = db.CommandWALActiveBytes()
+					}
+				}
+			}()
+			<-started
+			err = db.Close()
+			close(stop)
+			<-done
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path, active := db.commandWALActiveSegmentSnapshot(); path != "" || active != 0 {
+				t.Fatalf("detached active segment: %q, %d bytes", path, active)
+			}
+		})
+	}
+}

@@ -412,6 +412,14 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 			start++
 			continue
 		}
+		if c.autoRawSinglePage {
+			for i := start + 1; i < windowEnd; i++ {
+				if !c.leafProfileForFile(ptrs[i].ValueLogFileID()).blockCompression {
+					windowEnd = i
+					break
+				}
+			}
+		}
 		runEnd := c.contiguousProfileRunEnd(ptrs, start, firstProf, windowEnd)
 		if runEnd == windowEnd {
 			ranges = append(ranges, leafPackFrameRange{

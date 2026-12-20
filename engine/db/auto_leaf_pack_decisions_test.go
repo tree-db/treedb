@@ -642,6 +642,38 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		if len(emitRanges) != 5 || emitRanges[0].end-emitRanges[0].start != 4 {
 			t.Fatalf("expected [4,1,1,1,1] emit ranges for auto raw single-page, got %+v", emitRanges)
 		}
+
+		// Compressed-first interleaved window [compressed, raw, raw, raw] with K=4:
+		// autoRawSinglePage must stop the compressed window at the first raw page
+		// and emit every raw page separately (never coalescing into a 4-page raw frame).
+		interleaved := []page.LeafLogPtr{
+			mkPtr(f1, 1),
+			mkPtr(f2, 1), mkPtr(f2, 2), mkPtr(f2, 3),
+		}
+		ctx.autoRawSinglePage = true
+		ilRanges := ctx.buildLeafPackFrameRanges(interleaved, 4)
+		if len(ilRanges) != 4 || !ilRanges[0].profile.blockCompression || ilRanges[0].end-ilRanges[0].start != 1 {
+			t.Fatalf("expected [comp(1), raw(1), raw(1), raw(1)] for compressed-first auto window, got %+v", ilRanges)
+		}
+		for i := 1; i < len(ilRanges); i++ {
+			if ilRanges[i].end-ilRanges[i].start != 1 || ilRanges[i].profile.blockCompression {
+				t.Fatalf("expected interleaved raw range %d to have K=1, got %+v", i, ilRanges[i])
+			}
+		}
+		ilEmits := []coalescedLeafEmit{
+			{profile: compProf},
+			{profile: rawProf}, {profile: rawProf}, {profile: rawProf},
+		}
+		ilEmitRanges := ctx.buildEmitFrameRanges(ilEmits, 4)
+		if len(ilEmitRanges) != 4 || !ilEmitRanges[0].profile.blockCompression {
+			t.Fatalf("expected [comp(1), raw(1), raw(1), raw(1)] emit ranges, got %+v", ilEmitRanges)
+		}
+		// Explicit positive LeafFrameK (autoRawSinglePage=false) retains majority coalescing.
+		ctx.autoRawSinglePage = false
+		expILRanges := ctx.buildLeafPackFrameRanges(interleaved, 4)
+		if len(expILRanges) != 1 || expILRanges[0].end-expILRanges[0].start != 4 || expILRanges[0].profile.blockCompression {
+			t.Fatalf("expected single majority raw(4) range for explicit LeafFrameK, got %+v", expILRanges)
+		}
 	})
 
 	t.Run("emitted_leaf_winner_codec_tracks_actual_frames", func(t *testing.T) {

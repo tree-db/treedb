@@ -1084,6 +1084,7 @@ func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, 
 	if len(sourceIDs) == 0 {
 		return plan, active, selectionFileSizes, activeValid, nil
 	}
+	plan.skippedCoalesceForUnrelatedStale = selectionStats.skippedCoalesceForUnrelatedStale
 	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
 	for id := range sourceIDs {
 		plan.SourceFileIDs = append(plan.SourceFileIDs, id)

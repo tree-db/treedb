@@ -251,6 +251,7 @@ type ValueLogRewritePlan struct {
 	CodecUpgradeBytes                 int64
 	CodecUpgradeSkippedPareto         int
 	CodecUpgradeSkippedIncompressible int
+	skippedCoalesceForUnrelatedStale  bool
 }
 
 // ValueLogRewriteOnlineOptions controls online rewrite behavior.
@@ -391,6 +392,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// runFollowUpCoalesce is set to true by valueLogRewriteOnlineOnceWithOwner
 	// when unrelated stale work caused CoalesceOnly additions to be skipped.
 	runFollowUpCoalesce *bool
+	// firstPassSelectedLiveBytes records the estimated live bytes selected by
+	// the first pass so the follow-up coalescing pass charges MaxSourceBytes
+	// against estimated live bytes rather than physical segment sizes.
+	firstPassSelectedLiveBytes *int64
 }
 
 const (
@@ -503,17 +508,19 @@ func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint
 }
 
 type precomputedValueLogRewriteAudit struct {
-	stateToken               StateToken
-	valueLogFiles            map[uint32]*valuelog.File
-	valueLogFileSizes        map[uint32]int64
-	protectedPathSetHash     [32]byte
-	activeIDs                map[uint32]struct{}
-	sourceFileIDs            []uint32
-	coalesceOnly             bool
-	liveBytesBySegment       map[uint32]int64
-	referencedSegments       map[uint32]struct{}
-	referencedSegmentsByRoot map[uint64]map[uint32]struct{}
-	rootUsesAllOuterLeafRefs map[uint64]bool
+	stateToken                       StateToken
+	valueLogFiles                    map[uint32]*valuelog.File
+	valueLogFileSizes                map[uint32]int64
+	protectedPathSetHash             [32]byte
+	activeIDs                        map[uint32]struct{}
+	sourceFileIDs                    []uint32
+	coalesceOnly                     bool
+	skippedCoalesceForUnrelatedStale bool
+	selectedLiveBytes                int64
+	liveBytesBySegment               map[uint32]int64
+	referencedSegments               map[uint32]struct{}
+	referencedSegmentsByRoot         map[uint64]map[uint32]struct{}
+	rootUsesAllOuterLeafRefs         map[uint64]bool
 }
 
 func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorageAuditSession, plan ValueLogRewritePlan, expectedToken StateToken) *precomputedValueLogRewriteAudit {
@@ -582,17 +589,19 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		}
 	}
 	return &precomputedValueLogRewriteAudit{
-		stateToken:               token,
-		valueLogFiles:            files,
-		valueLogFileSizes:        sizes,
-		protectedPathSetHash:     auditSession.key.ProtectedPathSetHash,
-		activeIDs:                activeIDs,
-		sourceFileIDs:            append([]uint32(nil), plan.SourceFileIDs...),
-		coalesceOnly:             coalesceOnly,
-		liveBytesBySegment:       auditSession.raw.valueLogLiveBytesBySegment,
-		referencedSegments:       auditSession.raw.valueLogReferencedSegments,
-		referencedSegmentsByRoot: auditSession.raw.valueLogReferencedSegmentsByRoot,
-		rootUsesAllOuterLeafRefs: auditSession.raw.rootUsesAllOuterLeafRefs,
+		stateToken:                       token,
+		valueLogFiles:                    files,
+		valueLogFileSizes:                sizes,
+		protectedPathSetHash:             auditSession.key.ProtectedPathSetHash,
+		activeIDs:                        activeIDs,
+		sourceFileIDs:                    append([]uint32(nil), plan.SourceFileIDs...),
+		coalesceOnly:                     coalesceOnly,
+		skippedCoalesceForUnrelatedStale: plan.skippedCoalesceForUnrelatedStale,
+		selectedLiveBytes:                plan.SelectedBytesLive,
+		liveBytesBySegment:               auditSession.raw.valueLogLiveBytesBySegment,
+		referencedSegments:               auditSession.raw.valueLogReferencedSegments,
+		referencedSegmentsByRoot:         auditSession.raw.valueLogReferencedSegmentsByRoot,
+		rootUsesAllOuterLeafRefs:         auditSession.raw.rootUsesAllOuterLeafRefs,
 	}
 }
 
@@ -4432,20 +4441,25 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 
 func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
 	var runFollowUpCoalesce bool
-	if !opts.coalesceOnlyPass {
+	var firstPassSelectedLiveBytes int64
+	allowFollowUp := !opts.coalesceOnlyPass &&
+		!opts.RequireSegmentCountReduction &&
+		!opts.RequireMultipleContributingSources &&
+		len(opts.RequiredContributingPeerIDs) == 0
+	if allowFollowUp {
 		opts.runFollowUpCoalesce = &runFollowUpCoalesce
+		opts.firstPassSelectedLiveBytes = &firstPassSelectedLiveBytes
 	}
 	stats, err = db.valueLogRewriteOnlineOnceWithOwner(ctx, opts, lockMaintenance, owner)
-	if err != nil || !runFollowUpCoalesce || opts.coalesceOnlyPass || (ctx != nil && ctx.Err() != nil) {
+	if err != nil || stats.SegmentCountReductionAborted || !runFollowUpCoalesce || !allowFollowUp || (ctx != nil && ctx.Err() != nil) {
 		return stats, err
 	}
 	followUp := opts
 	followUp.coalesceOnlyPass = true
 	followUp.runFollowUpCoalesce = nil
+	followUp.firstPassSelectedLiveBytes = nil
 	followUp.RotateActiveSegments = false
-	followUp.RequireSegmentCountReduction = false
-	followUp.RequireMultipleContributingSources = false
-	followUp.RequiredContributingPeerIDs = nil
+	followUp.precomputedAudit = nil
 	if opts.MaxSourceSegments > 0 {
 		rem := opts.MaxSourceSegments - stats.SourceSegmentsRequested
 		if rem < rewriteCoalesceMinCount {
@@ -4454,11 +4468,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		followUp.MaxSourceSegments = rem
 	}
 	if opts.MaxSourceBytes > 0 {
-		used := stats.SourceBytesRequested
-		if used < stats.SourceBytesProcessed {
-			used = stats.SourceBytesProcessed
-		}
-		rem := opts.MaxSourceBytes - used
+		rem := opts.MaxSourceBytes - firstPassSelectedLiveBytes
 		if rem <= 0 {
 			return stats, nil
 		}
@@ -4666,6 +4676,12 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		precomputedAuditUsed = true
 		isCoalesceOnlyPlan = precomputed.coalesceOnly
 		sourceLiveByID = precomputed.liveBytesBySegment
+		if precomputed.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
+			*opts.runFollowUpCoalesce = true
+		}
+		if opts.firstPassSelectedLiveBytes != nil {
+			*opts.firstPassSelectedLiveBytes = precomputed.selectedLiveBytes
+		}
 		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
 			singleSourceID = id
 			restrictSingleID = true
@@ -4715,6 +4731,21 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		if selStats.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
 			*opts.runFollowUpCoalesce = true
+		}
+		if opts.firstPassSelectedLiveBytes != nil {
+			var selectedLive int64
+			for id := range sourceIDs {
+				sz := fileSize(files[id])
+				live := liveByID[id]
+				if live < 0 {
+					live = 0
+				}
+				if sz > 0 && live > sz {
+					live = sz
+				}
+				selectedLive += live
+			}
+			*opts.firstPassSelectedLiveBytes = selectedLive
 		}
 		restrictSource = true
 		sourceSegmentCount = len(sourceIDs)

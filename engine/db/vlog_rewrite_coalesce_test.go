@@ -304,6 +304,50 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("fully-live peer f2 must be marked CoalescePeer: %v", selStats.coalescePeerIDs)
 		}
 	})
+
+	t.Run("SkipsCachedNonReducibleGroupAndSelectsPeerPair", func(t *testing.T) {
+		fA := id(defaultRewriteLaneID, 1)
+		fB := id(defaultRewriteLaneID, 2)
+		fC := id(defaultRewriteLaneID, 3)
+		fD := id(defaultRewriteLaneID, 4)
+		fActive := id(defaultRewriteLaneID, 5)
+		files := map[uint32]*valuelog.File{
+			fA:      mk("skip-a.log", 100<<10),
+			fB:      mk("skip-b.log", 100<<10),
+			fC:      mk("skip-c.log", 120<<10),
+			fD:      mk("skip-d.log", 120<<10),
+			fActive: mk("skip-active.log", 100<<10),
+		}
+		live := map[uint32]int64{
+			fA:      100 << 10,
+			fB:      100 << 10,
+			fC:      120 << 10,
+			fD:      120 << 10,
+			fActive: 100 << 10,
+		}
+		sizes := map[uint32]int64{
+			fA: 100 << 10,
+			fB: 100 << 10,
+			fC: 120 << 10,
+			fD: 120 << 10,
+		}
+		targetBytes := effectiveRewriteCoalesceTargetBytes(sparseOpts)
+		skipKey := rewriteCoalesceGroupKey(targetBytes, map[uint32]struct{}{fA: {}, fB: {}}, sizes, live)
+		opts := sparseOpts
+		opts.MaxSourceSegments = 2
+		opts.coalesceTargetSegmentBytes = targetBytes
+		opts.coalesceSkipGroups = map[string]struct{}{skipKey: {}}
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{fActive: {}}, live)
+		if len(got) != 2 {
+			t.Fatalf("expected uncached peer pair [C D] selected, got=%v", got)
+		}
+		if _, ok := got[fC]; !ok {
+			t.Fatalf("expected C selected, got=%v", got)
+		}
+		if _, ok := got[fD]; !ok {
+			t.Fatalf("expected D selected, got=%v", got)
+		}
+	})
 }
 
 func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {
@@ -1759,5 +1803,99 @@ func TestValueLogRewriteOnline_UnrestrictedLocalRequireSegmentCountReduction(t *
 		if !bytes.Equal(got, want) {
 			t.Fatalf("Get(%s) mismatch", k)
 		}
+	}
+}
+
+func TestValueLogRewriteOnline_ExplicitRequireSegmentCountReductionCachesNonReduciblePair(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:      dir,
+		ValueLog: ValueLogOptions{Compression: ValueLogCompressionBlock, BlockCodec: ValueLogBlockZSTD},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	rawVal1 := bytes.Repeat([]byte("M"), 1<<20)
+	rawVal2 := bytes.Repeat([]byte("N"), 1<<20)
+	rawVal3 := bytes.Repeat([]byte("O"), 1024)
+	writeCompressedLane253 := func(seq uint32, rid uint64, val []byte) page.ValuePtr {
+		walDir := filepath.Join(dir, "value_vlog")
+		if err := os.MkdirAll(walDir, 0o755); err != nil {
+			t.Fatalf("mkdir value_vlog: %v", err)
+		}
+		fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+		segPath := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%d): %v", seq, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		registerTestValueLogProducer(t, dir, segPath, fileID)
+		return ptrs[0]
+	}
+	p1 := writeCompressedLane253(1, 10_100_001, rawVal1)
+	p2 := writeCompressedLane253(2, 10_200_001, rawVal2)
+	p3 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 10_300_001, 1, func(int) []byte { return rawVal3 })
+	for _, kv := range []struct {
+		k string
+		p page.ValuePtr
+	}{
+		{"ec1", p1},
+		{"ec2", p2},
+		{"ec3", p3[0]},
+	} {
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(kv.k), kv.p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", kv.k, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%s): %v", kv.k, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(explicit non-reducible): %v", err)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied, got=%d", stats.RecordsCopied)
+	}
+
+	plan, err := d.ValueLogRewritePlan(ctx, ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:               1 << 20,
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(after explicit abort): %v", err)
+	}
+	if plan.SegmentsSelected != 0 {
+		t.Fatalf("expected subsequent plan to skip cached explicit non-reducible pair, got=%v", plan.SourceFileIDs)
 	}
 }

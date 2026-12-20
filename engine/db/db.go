@@ -473,7 +473,7 @@ type DB struct {
 	rewriteDescriptorAliasCache *collectionDescriptorAliasIndex
 
 	rewriteCoalesceSkipMu     sync.Mutex
-	rewriteCoalesceSkipGroups map[string]struct{}
+	rewriteCoalesceSkipGroups map[string]time.Time
 
 	// Stage-5 publish watermark metrics (backend commit publish path).
 	publishWatermarkWaitTotalNs    atomic.Uint64

@@ -789,3 +789,49 @@ func TestRetiredVlogReconcileNotifyErrorCallingCloseDoesNotDeadlock(t *testing.T
 		}
 	})
 }
+
+type rewriteLaneReservingMockBackend struct {
+	*MockBackend
+	mu       sync.Mutex
+	reserved map[uint32]bool
+}
+
+func (b *rewriteLaneReservingMockBackend) SetReservedValueLogRewriteLane(lane uint32, reserved bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reserved == nil {
+		b.reserved = make(map[uint32]bool)
+	}
+	b.reserved[lane] = reserved
+}
+
+func TestOpenReservesActiveProducerLanesFromRewrite(t *testing.T) {
+	backend := &rewriteLaneReservingMockBackend{MockBackend: NewMockBackend()}
+	db, err := Open(t.TempDir(), backend, Options{
+		DisableWAL:   true,
+		AllowUnsafe:  true,
+		JournalLanes: 4,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	got := db.valueLogReader.ReservedRewriteLanes()
+	want := []uint32{0, 1, 2, 3}
+	if len(got) != len(want) {
+		t.Fatalf("valueLogReader.ReservedRewriteLanes()=%v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("valueLogReader.ReservedRewriteLanes()=%v want %v", got, want)
+		}
+		if !backend.reserved[want[i]] {
+			t.Fatalf("backend missing reserved producer lane %d (got=%v)", want[i], backend.reserved)
+		}
+	}
+}

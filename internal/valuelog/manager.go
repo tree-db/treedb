@@ -2010,6 +2010,7 @@ type Manager struct {
 	// writers that share an encoded lane can remain current simultaneously.
 	currentWritableByLane     map[uint32]uint32
 	multiCurrentWritableLanes map[uint32]bool
+	reservedRewriteLanes      [256]bool
 	hiddenUnpublished         map[uint32]int
 
 	refreshScans atomic.Uint64
@@ -3397,6 +3398,34 @@ func (m *Manager) CurrentWritableFileIDs() []uint32 {
 	return ids
 }
 
+// SetReservedRewriteLane marks lane as owned by an active producer or
+// subsystem so RewriteLaneHint and rewrite lane selection skip it.
+func (m *Manager) SetReservedRewriteLane(lane uint32, reserved bool) {
+	if m == nil || lane >= uint32(len(m.reservedRewriteLanes)) {
+		return
+	}
+	m.mu.Lock()
+	m.reservedRewriteLanes[lane] = reserved
+	m.mu.Unlock()
+}
+
+// ReservedRewriteLanes returns a sorted slice of lanes explicitly reserved away
+// from rewrite output selection.
+func (m *Manager) ReservedRewriteLanes() []uint32 {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var lanes []uint32
+	for l, reserved := range m.reservedRewriteLanes {
+		if reserved {
+			lanes = append(lanes, uint32(l))
+		}
+	}
+	return lanes
+}
+
 // RewriteLaneHint returns a best-effort lane/start-seq hint for creating new
 // rewrite segments without scanning the filesystem.
 //
@@ -3410,23 +3439,29 @@ func (m *Manager) RewriteLaneHint() (lane uint32, startSeq uint32, ok bool) {
 	defer m.mu.RUnlock()
 
 	const lanes = 256
-	var used [lanes]bool
 	var maxSeq [lanes]uint32
 	for id := range m.files {
 		l, s := DecodeFileID(id)
 		if l >= lanes {
 			continue
 		}
-		used[l] = true
 		if s > maxSeq[l] {
 			maxSeq[l] = s
 		}
 	}
-	// Lane 255 is the format-reserved outer-leaf namespace and must never be
-	// offered for ordinary value-log rewrites, even when it is currently empty.
+	// Lane 255 (ReservedLeafLogLaneID) is the format-reserved outer-leaf
+	// namespace, and lane 254 (SystemLaneID) is reserved for raw system-tree
+	// records (skipped by SystemMetadataGC and RID-watermark caching).
+	// Also skip any lane explicitly reserved for active producers.
+	// Reuse the highest non-reserved lane (normally 253) monotonically instead
+	// of leaking a fresh lane ID per rewrite; spill downward only when a lane
+	// reaches maxSegmentSeq.
 	for l := uint32(ReservedLeafLogLaneID - 1); l > 0; l-- {
-		if !used[l] {
-			return l, 0, true
+		if l == SystemLaneID || m.reservedRewriteLanes[l] {
+			continue
+		}
+		if maxSeq[l] < maxSegmentSeq {
+			return l, maxSeq[l], true
 		}
 	}
 	return 0, maxSeq[0], true

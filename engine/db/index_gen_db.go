@@ -57,6 +57,10 @@ func (db *DB) trackIndex(gen *indexGen) {
 }
 
 func (db *DB) releaseIndex(gen *indexGen) {
+	db.releaseIndexWithDrain(gen, true)
+}
+
+func (db *DB) releaseIndexWithDrain(gen *indexGen, allowWait bool) {
 	if gen == nil {
 		return
 	}
@@ -100,7 +104,11 @@ func (db *DB) releaseIndex(gen *indexGen) {
 	var charge uint64
 	var err error
 	if db.ghostManager != nil {
-		metadata, charge, err = db.ghostManager.add(gen)
+		if allowWait {
+			metadata, charge, err = db.ghostManager.add(gen)
+		} else {
+			metadata, charge, err = db.ghostManager.addAsync(gen)
+		}
 	} else {
 		metadata, charge, err = gen.closeWithCompletionV6()
 	}

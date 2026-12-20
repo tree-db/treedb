@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -1412,8 +1413,35 @@ func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDea
 			if err := snapA.Close(); err != nil {
 				return err
 			}
-			time.Sleep(50 * time.Millisecond)
-			return snapB.Close()
+			// Wait for the scavenger to enter disposing state on genA's pager
+			// lock before closing snapB so snapB routes deterministically to
+			// m.deferred and activates disposal backpressure.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				d.ghostManager.mu.Lock()
+				disposing := d.ghostManager.disposing
+				d.ghostManager.mu.Unlock()
+				if disposing {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if err := snapB.Close(); err != nil {
+				return err
+			}
+			// Trigger a non-noop VacuumIndexOnline while holding genA's pager
+			// read lock and with disposal backpressure active; admission must
+			// return ErrVacuumInProgress immediately instead of waiting.
+			if err := d.Set([]byte("key"), []byte("v4")); err != nil {
+				return err
+			}
+			if err := d.Checkpoint(); err != nil {
+				return err
+			}
+			if vacErr := d.VacuumIndexOnline(context.Background()); !errors.Is(vacErr, ErrVacuumInProgress) {
+				return fmt.Errorf("expected ErrVacuumInProgress under disposal backpressure inside WithStableResourceFile, got %v", vacErr)
+			}
+			return nil
 		})
 	}()
 
@@ -1479,76 +1507,55 @@ func TestIndexGhostManager_BackpressureWhileRetiredPagerReadLockHeld(t *testing.
 	owner.Initialize(0)
 	d.ghostManager.retirementMu.Lock()
 	d.ghostManager.mu.Lock()
-	d.ghostManager.setDisposingLocked(true)
+	d.ghostManager.disposing = true
 	d.ghostManager.mu.Unlock()
 	deferredGen := newUnpinnedTestIndexGen(t, 777, &owner)
 	if _, _, err := d.ghostManager.addAsync(deferredGen); err != nil {
 		d.ghostManager.mu.Lock()
-		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.disposing = false
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
 		t.Fatal(err)
 	}
-
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- d.ghostManager.waitForDisposalIfDeferredContext(context.Background())
-	}()
-	time.Sleep(25 * time.Millisecond)
-	select {
-	case err := <-waitDone:
+	if !d.ghostManager.disposalBackpressureActive() {
 		d.ghostManager.mu.Lock()
-		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.disposing = false
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
-		t.Fatalf("waitForDisposalIfDeferredContext returned while disposal batch was still blocked with deferred entries: %v", err)
-	default:
-	}
-
-	d.ghostManager.mu.Lock()
-	d.ghostManager.setDisposingLocked(false)
-	d.ghostManager.mu.Unlock()
-	d.ghostManager.retirementMu.Unlock()
-
-	select {
-	case err := <-waitDone:
-		if err != nil {
-			t.Fatalf("waitForDisposalIfDeferredContext failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for waitForDisposalIfDeferredContext after disposal unblocked")
-	}
-
-	// Verify backpressure waits outside maintenanceMu: AcquireStableSnapshot
-	// from another goroutine (e.g., a retired pager callback) must succeed while
-	// a concurrent VacuumIndexOnline is waiting on backpressure.
-	d.ghostManager.retirementMu.Lock()
-	d.ghostManager.mu.Lock()
-	d.ghostManager.setDisposingLocked(true)
-	d.ghostManager.mu.Unlock()
-	deferredGen2 := newUnpinnedTestIndexGen(t, 778, &owner)
-	if _, _, err := d.ghostManager.addAsync(deferredGen2); err != nil {
-		d.ghostManager.mu.Lock()
-		d.ghostManager.setDisposingLocked(false)
-		d.ghostManager.mu.Unlock()
-		d.ghostManager.retirementMu.Unlock()
-		t.Fatal(err)
+		t.Fatal("expected disposalBackpressureActive while disposing with deferred entry")
 	}
 	if err := d.Set([]byte("bp"), []byte("1")); err != nil {
 		d.ghostManager.mu.Lock()
-		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.disposing = false
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
 		t.Fatal(err)
 	}
-	vacCtx, vacCancel := context.WithCancel(context.Background())
-	defer vacCancel()
+
+	// Vacuum admission must fail fast with ErrVacuumInProgress instead of
+	// waiting indefinitely (e.g., when called from a retired pager callback).
 	vacDone := make(chan error, 1)
 	go func() {
-		vacDone <- d.VacuumIndexOnline(vacCtx)
+		vacDone <- d.VacuumIndexOnline(context.Background())
 	}()
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-vacDone:
+		if !errors.Is(err, ErrVacuumInProgress) {
+			d.ghostManager.mu.Lock()
+			d.ghostManager.disposing = false
+			d.ghostManager.mu.Unlock()
+			d.ghostManager.retirementMu.Unlock()
+			t.Fatalf("expected ErrVacuumInProgress under disposal backpressure, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal("VacuumIndexOnline blocked under disposal backpressure instead of returning ErrVacuumInProgress")
+	}
 
+	// AcquireStableSnapshot must remain unblocked while disposal is stalled.
 	snapDone := make(chan *Snapshot, 1)
 	go func() {
 		snapDone <- d.AcquireStableSnapshot()
@@ -1559,19 +1566,138 @@ func TestIndexGhostManager_BackpressureWhileRetiredPagerReadLockHeld(t *testing.
 			_ = s.Close()
 		}
 	case <-time.After(5 * time.Second):
-		vacCancel()
 		d.ghostManager.mu.Lock()
-		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.disposing = false
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
-		t.Fatal("AcquireStableSnapshot deadlocked against VacuumIndexOnline waiting on disposal backpressure")
+		t.Fatal("AcquireStableSnapshot deadlocked under disposal backpressure")
 	}
-	vacCancel()
+
 	d.ghostManager.mu.Lock()
-	d.ghostManager.setDisposingLocked(false)
+	d.ghostManager.disposing = false
 	d.ghostManager.mu.Unlock()
 	d.ghostManager.retirementMu.Unlock()
-	<-vacDone
+	if d.ghostManager.disposalBackpressureActive() {
+		t.Fatal("expected disposalBackpressureActive to clear after disposal finished")
+	}
+}
+
+func TestIndexGhostManager_SynchronousRetirementOutsideMaintenanceMuNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	snap := d.AcquireSnapshot()
+	oldGen := snap.idx
+	if oldGen.pager.MappingCapacityBytes() <= defaultIndexGhostMaxBytes {
+		_ = snap.Close()
+		t.Fatalf("expected oldGen mapped capacity (%d) > defaultIndexGhostMaxBytes (%d)", oldGen.pager.MappingCapacityBytes(), defaultIndexGhostMaxBytes)
+	}
+
+	if err := d.Set([]byte("key"), []byte("v2")); err != nil {
+		_ = snap.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = snap.Close()
+		t.Fatal(err)
+	}
+
+	swapPublished := make(chan struct{})
+	var swapOnce sync.Once
+	d.vacuumAfterSwapPublishHook = func(VacuumOnlineStats) {
+		swapOnce.Do(func() { close(swapPublished) })
+	}
+	defer func() { d.vacuumAfterSwapPublishHook = nil }()
+
+	refZero := make(chan struct{})
+	var refZeroOnce sync.Once
+	prevHook := testAfterReleaseIndexRefZeroHook
+	testAfterReleaseIndexRefZeroHook = func(g *indexGen) {
+		if prevHook != nil {
+			prevHook(g)
+		}
+		if g == oldGen {
+			refZeroOnce.Do(func() { close(refZero) })
+		}
+	}
+	defer func() { testAfterReleaseIndexRefZeroHook = prevHook }()
+
+	vacDone := make(chan error, 1)
+	cbDone := make(chan error, 1)
+	go func() {
+		cbDone <- oldGen.pager.WithStableResourceFile(func(*os.File) error {
+			// Start online vacuum while holding oldGen's pager read lock.
+			go func() {
+				vacDone <- d.VacuumIndexOnline(context.Background())
+			}()
+			select {
+			case <-swapPublished:
+			case <-time.After(5 * time.Second):
+				return errors.New("timed out waiting for vacuum swap publish")
+			}
+			// Drop the last external snapshot before vacuum releases its
+			// DB-held reference, so vacuum performs synchronous oversized
+			// disposal of oldGen directly.
+			if err := snap.Close(); err != nil {
+				return err
+			}
+			select {
+			case <-refZero:
+			case <-time.After(5 * time.Second):
+				return errors.New("timed out waiting for vacuum to release oldGen ref to zero")
+			}
+			// Give vacuum time to enter oldGen.pager.Close() on the read lock.
+			time.Sleep(25 * time.Millisecond)
+			// AcquireStableSnapshot acquires maintenanceMu; it must succeed
+			// because synchronous retirement disposal runs outside maintenanceMu.
+			s2 := d.AcquireStableSnapshot()
+			if s2 == nil {
+				return errors.New("AcquireStableSnapshot returned nil")
+			}
+			return s2.Close()
+		})
+	}()
+
+	select {
+	case err := <-cbDone:
+		if err != nil {
+			t.Fatalf("WithStableResourceFile callback failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock between synchronous oversized retirement disposal and AcquireStableSnapshot")
+	}
+
+	select {
+	case err := <-vacDone:
+		if err != nil {
+			t.Fatalf("VacuumIndexOnline failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for VacuumIndexOnline after WithStableResourceFile returned")
+	}
+
+	if !indexGenCloseCompleted(oldGen) {
+		t.Fatal("expected oversized oldGen closed synchronously by VacuumIndexOnline")
+	}
 }
 
 func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {

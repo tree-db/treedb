@@ -591,15 +591,14 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 		}
 		return nil
 	}
+	if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
+		// Fail fast with a retryable busy error instead of waiting on an
+		// active disposal batch: callers inside WithStableResourceFile may
+		// hold the very retired pager read lock blocking that batch.
+		return ErrVacuumInProgress
+	}
+	var postMaintenanceReleaseGen *indexGen
 	if lockMaintenance {
-		if db.ghostManager != nil {
-			// Apply disposal backpressure strictly outside maintenanceMu so a
-			// retired pager callback calling AcquireStableSnapshot cannot
-			// deadlock against a vacuum waiting on a blocked disposal batch.
-			if err := db.ghostManager.waitForDisposalIfDeferredContext(ctx); err != nil {
-				return err
-			}
-		}
 		db.vacuumOnlinePhase.Store("publication-drain")
 		if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
 			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
@@ -613,6 +612,14 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 		if err := db.lockMaintenanceContext(ctx); err != nil {
 			return err
 		}
+		// Release the previous DB-held index reference strictly AFTER
+		// maintenanceMu unlocks so synchronous oversized-ghost disposal cannot
+		// deadlock with a retired pager callback calling AcquireStableSnapshot.
+		defer func() {
+			if postMaintenanceReleaseGen != nil {
+				db.releaseIndex(postMaintenanceReleaseGen)
+			}
+		}()
 		defer db.maintenanceMu.Unlock()
 		if afterMaintenanceLock != nil {
 			unlockHook, hookErr := afterMaintenanceLock()
@@ -653,7 +660,11 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 	rebuildStarted = true
 	db.vacuumOnlinePhase.Store("rebuild")
 	seed.Phase = "rebuild"
-	return db.vacuumIndexOnlineRebuildV1(ctx, false, nil, roots, &seed, attemptStarted, result)
+	var postReleasePtr **indexGen
+	if lockMaintenance {
+		postReleasePtr = &postMaintenanceReleaseGen
+	}
+	return db.vacuumIndexOnlineRebuildV1(ctx, false, nil, roots, &seed, attemptStarted, result, postReleasePtr)
 }
 
 // vacuumIndexOnlineLegacyV1 retains the pre-root-publication rebuild algorithm
@@ -667,7 +678,11 @@ func (db *DB) vacuumIndexOnlineLegacyV1(ctx context.Context, lockMaintenance boo
 	return db.vacuumIndexOnlineRebuildV1(ctx, lockMaintenance, capability, nil, nil, time.Time{}, nil)
 }
 
-func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bool, capability legacyOnlineVacuumCapabilityV1, recoverableRoots *RecoverableRootSet, seed *VacuumOnlineStats, attemptStarted time.Time, result *VacuumOnlineStats) (retErr error) {
+func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bool, capability legacyOnlineVacuumCapabilityV1, recoverableRoots *RecoverableRootSet, seed *VacuumOnlineStats, attemptStarted time.Time, result *VacuumOnlineStats, postReleaseGens ...**indexGen) (retErr error) {
+	var postReleaseGen **indexGen
+	if len(postReleaseGens) != 0 {
+		postReleaseGen = postReleaseGens[0]
+	}
 	if capability == nil && (recoverableRoots == nil || recoverableRoots.db != db || recoverableRoots.released.Load()) {
 		return errors.Join(ErrVacuumUnsupported, ErrVacuumRecoverableRootSetRequired)
 	}
@@ -712,9 +727,18 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 	if runtime.GOOS == "windows" {
 		return ErrVacuumUnsupported
 	}
+	var legacyPostMaintenanceReleaseGen *indexGen
 	if lockMaintenance {
+		defer func() {
+			if legacyPostMaintenanceReleaseGen != nil {
+				db.releaseIndex(legacyPostMaintenanceReleaseGen)
+			}
+		}()
 		db.maintenanceMu.Lock()
 		defer db.maintenanceMu.Unlock()
+		if postReleaseGen == nil {
+			postReleaseGen = &legacyPostMaintenanceReleaseGen
+		}
 	}
 	if !db.vacuumInProgress.CompareAndSwap(false, true) {
 		return ErrVacuumInProgress
@@ -2479,7 +2503,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}
 			basis.snapshot = nil
 		}
-		db.releaseIndex(oldGen)
+		if postReleaseGen != nil {
+			*postReleaseGen = oldGen
+		} else {
+			// Caller holds maintenanceMu; enqueue asynchronously so disposal
+			// cannot block on pager locks while maintenanceMu is held.
+			db.releaseIndexWithDrain(oldGen, false)
+		}
 		if retErr != nil {
 			db.publicationPoisoned.Store(true)
 			return errors.Join(ErrRecoveryRequired, retErr)

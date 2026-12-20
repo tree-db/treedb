@@ -591,12 +591,6 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 		}
 		return nil
 	}
-	if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
-		// Fail fast with a retryable busy error instead of waiting on an
-		// active disposal batch: callers inside WithStableResourceFile may
-		// hold the very retired pager read lock blocking that batch.
-		return ErrVacuumInProgress
-	}
 	if lockMaintenance {
 		db.vacuumOnlinePhase.Store("publication-drain")
 		if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
@@ -612,6 +606,13 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 			return err
 		}
 		defer db.maintenanceMu.Unlock()
+		if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
+			// Check disposal backpressure under maintenanceMu so teardown
+			// (DB.Close clearing db.ghostManager) cannot race with the lookup.
+			// Fail fast with ErrVacuumInProgress instead of waiting on a batch
+			// that may be blocked by the caller's own retired pager read lock.
+			return ErrVacuumInProgress
+		}
 		if afterMaintenanceLock != nil {
 			unlockHook, hookErr := afterMaintenanceLock()
 			if hookErr != nil {
@@ -621,6 +622,8 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 				defer unlockHook()
 			}
 		}
+	} else if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
+		return ErrVacuumInProgress
 	}
 	attemptID := db.vacuumOnlineAttemptID.Add(1)
 	attemptStarted := time.Now()

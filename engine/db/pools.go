@@ -511,12 +511,6 @@ type ghostIndex struct {
 	growthQuiesced bool
 }
 
-type deferredGhost struct {
-	gen       *indexGen
-	retiredAt time.Time
-	seq       uint64
-}
-
 type indexGhostManager struct {
 	retirementMu   sync.Mutex
 	stopped        bool
@@ -524,11 +518,12 @@ type indexGhostManager struct {
 	metadata       *retainedalloc.Owner
 	metadataCharge uint64
 	ghostCharge    uint64
-	deferredCharge uint64
 	mu             sync.Mutex
 	disposing      bool
 	ghosts         []ghostIndex
-	deferred       []deferredGhost
+	deferredHead   *indexGen
+	deferredTail   *indexGen
+	deferredLen    int
 	nextSeq        uint64
 	scavengeCh     chan struct{}
 	stopCh         chan struct{}
@@ -708,66 +703,39 @@ func (m *indexGhostManager) appendGhostWithSeqLocked(gen *indexGen, mappedBytes 
 	return nil
 }
 
-func (m *indexGhostManager) appendDeferredLocked(gen *indexGen) error {
+func (m *indexGhostManager) appendDeferredLocked(gen *indexGen) {
 	m.nextSeq++
-	if err := m.appendDeferredEntryLocked(deferredGhost{gen: gen, retiredAt: time.Now(), seq: m.nextSeq}); err != nil {
-		m.nextSeq--
-		return err
+	gen.ghostRetiredAt = time.Now()
+	gen.ghostSeq = m.nextSeq
+	gen.ghostNext = nil
+	if m.deferredTail == nil {
+		m.deferredHead = gen
+		m.deferredTail = gen
+	} else {
+		m.deferredTail.ghostNext = gen
+		m.deferredTail = gen
 	}
-	return nil
-}
-
-func (m *indexGhostManager) appendDeferredEntryLocked(entry deferredGhost) error {
-	if len(m.deferred) == cap(m.deferred) {
-		capacity := cap(m.deferred) * 2
-		if capacity < 4 {
-			capacity = 4
-		}
-		if capacity < cap(m.deferred) || uint64(capacity) > ^uint64(0)/uint64(unsafe.Sizeof(deferredGhost{})) {
-			return retainedalloc.ErrCapacity
-		}
-		charge := retainedalloc.AllocationCharge(uint64(capacity) * uint64(unsafe.Sizeof(deferredGhost{})))
-		if err := m.metadata.AddPending(charge); err != nil {
-			return err
-		}
-		old, oldCharge := m.deferred, m.deferredCharge
-		next := make([]deferredGhost, len(old), capacity)
-		copy(next, old)
-		m.deferred, m.deferredCharge = next, charge
-		clear(old[:cap(old)])
-		old = nil
-		m.metadata.RemovePending(oldCharge)
-	}
-	m.deferred = append(m.deferred, entry)
-	return nil
+	m.deferredLen++
 }
 
 func (m *indexGhostManager) flushDeferredLocked() {
-	if len(m.deferred) == 0 {
-		return
-	}
-	i := 0
-	for ; i < len(m.deferred); i++ {
-		d := m.deferred[i]
+	for m.deferredHead != nil {
+		gen := m.deferredHead
 		// Preserve the sequence number and retirement timestamp assigned when
-		// the generation first entered m.deferred so explicit drain cutoffs
-		// still cover concurrently promoted entries.
-		if err := m.appendGhostWithSeqLocked(d.gen, 0, false, d.retiredAt, d.seq); err != nil {
-			break
+		// the generation first entered the deferred list so explicit drain
+		// cutoffs still cover concurrently promoted entries.
+		if err := m.appendGhostWithSeqLocked(gen, 0, false, gen.ghostRetiredAt, gen.ghostSeq); err != nil {
+			return
 		}
-		m.deferred[i] = deferredGhost{}
-	}
-	if i == len(m.deferred) {
-		old, oldCharge := m.deferred, m.deferredCharge
-		clear(old[:cap(old)])
-		m.deferred, m.deferredCharge = nil, 0
-		m.metadata.RemovePending(oldCharge)
-		return
-	}
-	if i > 0 {
-		remaining := copy(m.deferred, m.deferred[i:])
-		clear(m.deferred[remaining:])
-		m.deferred = m.deferred[:remaining]
+		next := gen.ghostNext
+		gen.ghostNext = nil
+		gen.ghostRetiredAt = time.Time{}
+		gen.ghostSeq = 0
+		m.deferredHead = next
+		if next == nil {
+			m.deferredTail = nil
+		}
+		m.deferredLen--
 	}
 }
 
@@ -790,23 +758,22 @@ func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint6
 		m.mu.Unlock()
 		return gen.closeWithCompletionV6()
 	}
-	var err error
 	if m.disposing {
-		err = m.appendDeferredLocked(gen)
-	} else {
-		err = m.appendGhostLocked(gen, 0, false)
+		m.appendDeferredLocked(gen)
+	} else if err := m.appendGhostLocked(gen, 0, false); err != nil {
+		// Preserve retirement ownership without allocating when retainedalloc
+		// refuses growth of m.ghosts.
+		m.appendDeferredLocked(gen)
 	}
-	if err == nil {
-		m.signalScavengeLocked()
-	}
+	m.signalScavengeLocked()
 	m.mu.Unlock()
-	return nil, 0, err
+	return nil, 0, nil
 }
 
 func (m *indexGhostManager) disposalBackpressureActive() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return !m.stopped && m.disposing && len(m.deferred) >= defaultIndexGhostMaxCount
+	return !m.stopped && m.disposing && m.deferredLen >= defaultIndexGhostMaxCount
 }
 
 func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
@@ -834,9 +801,13 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 	}
 	m.flushDeferredLocked()
 	if err := m.appendGhostLocked(gen, mappedBytes, !stopped); err != nil {
+		// Preserve retirement ownership via the allocation-free intrusive
+		// deferred queue instead of dropping an already-untracked generation.
+		m.appendDeferredLocked(gen)
+		m.signalScavengeLocked()
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
-		return nil, 0, err
+		return nil, 0, nil
 	}
 	needsScavenge := m.needsScavengeLocked(time.Now(), defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 	m.mu.Unlock()
@@ -890,67 +861,59 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 	// and dispose unpinned entries directly without growing m.ghosts.
 	m.retirementMu.Lock()
 	m.mu.Lock()
-	if m.stopped || len(m.deferred) == 0 {
+	if m.stopped || m.deferredHead == nil {
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
 		return
 	}
-	batch := m.deferred
-	batchCharge := m.deferredCharge
-	m.deferred = nil
-	m.deferredCharge = 0
+	head := m.deferredHead
+	m.deferredHead = nil
+	m.deferredTail = nil
+	m.deferredLen = 0
 	m.disposing = true
-	owner := m.metadata
 	m.mu.Unlock()
 
-	kept := 0
-	for _, entry := range batch {
-		if entry.gen == nil {
+	var keptHead, keptTail *indexGen
+	keptLen := 0
+	for entry := head; entry != nil; {
+		next := entry.ghostNext
+		entry.ghostNext = nil
+		if !ghostUnpinned(entry) {
+			if keptTail == nil {
+				keptHead = entry
+				keptTail = entry
+			} else {
+				keptTail.ghostNext = entry
+				keptTail = entry
+			}
+			keptLen++
+			entry = next
 			continue
 		}
-		if !ghostUnpinned(entry.gen) {
-			batch[kept] = entry
-			kept++
-			continue
-		}
-		quiesceRetiredGenerationGrowth(ownerDB, entry.gen)
-		metadata, charge := m.closeOriginalGeneration(entry.gen)
+		quiesceRetiredGenerationGrowth(ownerDB, entry)
+		metadata, charge := m.closeOriginalGeneration(entry)
 		if charge != 0 {
 			metadata.RemovePending(charge)
 		}
+		entry = next
 	}
-	clear(batch[kept:cap(batch)])
 	m.mu.Lock()
-	if kept > 0 {
-		if len(m.deferred) == 0 {
-			// Reuse the already-charged batch backing with zero new allocation.
-			old, oldCharge := m.deferred, m.deferredCharge
-			m.deferred, m.deferredCharge = batch[:kept], batchCharge
-			batch, batchCharge = old, oldCharge
-		} else {
-			for i := 0; i < kept; i++ {
-				if err := m.appendDeferredEntryLocked(batch[i]); err != nil {
-					if ownerDB != nil {
-						ownerDB.retainOriginalCleanupError(batch[i].gen.originalCloseFailure(err))
-						ownerDB.quiesceFailedRetiredGeneration(batch[i].gen)
-					}
-				}
-				batch[i] = deferredGhost{}
-			}
+	if keptHead != nil {
+		// Prepend still-pinned entries ahead of any newly deferred generations
+		// with zero allocation and zero metadata error paths.
+		keptTail.ghostNext = m.deferredHead
+		m.deferredHead = keptHead
+		if m.deferredTail == nil {
+			m.deferredTail = keptTail
 		}
+		m.deferredLen += keptLen
 	}
 	m.disposing = false
 	m.flushDeferredLocked()
-	if len(m.deferred) > 0 || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
+	if m.deferredLen > 0 || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
 		m.signalScavengeLocked()
 	}
 	m.mu.Unlock()
-	if batch != nil {
-		clear(batch[:cap(batch)])
-		if owner != nil && batchCharge != 0 {
-			owner.RemovePending(batchCharge)
-		}
-	}
 	m.retirementMu.Unlock()
 }
 
@@ -975,7 +938,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 			return
 		}
 		m.flushDeferredLocked()
-		hadDeferredRemain = len(m.deferred) > 0
+		hadDeferredRemain = m.deferredLen > 0
 		now = time.Now()
 		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
 			m.mu.Unlock()
@@ -1147,7 +1110,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	m.mu.Lock()
 	m.disposing = false
 	m.flushDeferredLocked()
-	stillNeedsScavenge := len(m.deferred) > 0 || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
+	stillNeedsScavenge := m.deferredLen > 0 || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	if stillNeedsScavenge {
 		m.signalScavengeLocked()
 	}
@@ -1174,8 +1137,10 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.disposing = false
 	original := m.ghosts
 	m.ghosts = nil
-	deferred := m.deferred
-	m.deferred = nil
+	deferredHead := m.deferredHead
+	m.deferredHead = nil
+	m.deferredTail = nil
+	m.deferredLen = 0
 	m.mu.Unlock()
 	for i := range original {
 		metadata, charge := m.closeOriginalGeneration(original[i].gen)
@@ -1184,24 +1149,22 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 			metadata.RemovePending(charge)
 		}
 	}
-	for i := range deferred {
-		metadata, charge := m.closeOriginalGeneration(deferred[i].gen)
-		deferred[i] = deferredGhost{}
+	for entry := deferredHead; entry != nil; {
+		next := entry.ghostNext
+		entry.ghostNext = nil
+		metadata, charge := m.closeOriginalGeneration(entry)
 		if charge != 0 {
 			metadata.RemovePending(charge)
 		}
+		entry = next
 	}
 	if original != nil {
 		clear(original[:cap(original)])
 		original = nil
 	}
-	if deferred != nil {
-		clear(deferred[:cap(deferred)])
-		deferred = nil
-	}
 	m.mu.Lock()
-	owner, charge := m.metadata, m.ghostCharge+m.deferredCharge+m.metadataCharge
-	m.metadata, m.ghostCharge, m.deferredCharge, m.metadataCharge = nil, 0, 0, 0
+	owner, charge := m.metadata, m.ghostCharge+m.metadataCharge
+	m.metadata, m.ghostCharge, m.metadataCharge = nil, 0, 0
 	m.scavengeCh, m.stopCh, m.doneCh = nil, nil, nil
 	m.db = nil
 	m.mu.Unlock()

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
@@ -811,7 +810,7 @@ func TestIndexGhostManager_ExplicitDrainIncludesDeferredGeneration(t *testing.T)
 		t.Fatalf("addAsync=(%p,%d,%v)", metadata, charge, err)
 	}
 	d.ghostManager.mu.Lock()
-	gotDeferred := len(d.ghostManager.deferred)
+	gotDeferred := d.ghostManager.deferredLen
 	d.ghostManager.mu.Unlock()
 	if gotDeferred != 1 {
 		d.ghostManager.mu.Lock()
@@ -855,7 +854,7 @@ func TestIndexGhostManager_ExplicitDrainIncludesDeferredGeneration(t *testing.T)
 		t.Fatal("expected deferred generation retired before DrainRetiredIndexGenerations to be closed before drain returned")
 	}
 	d.ghostManager.mu.Lock()
-	gotDeferred = len(d.ghostManager.deferred)
+	gotDeferred = d.ghostManager.deferredLen
 	d.ghostManager.mu.Unlock()
 	if gotDeferred != 0 {
 		t.Fatalf("expected deferred queue empty after drain, got %d", gotDeferred)
@@ -919,27 +918,23 @@ func TestIndexGhostManager_ExplicitDrainClosesDeferredWhenGhostGrowthRefused(t *
 		}
 	}
 
-	// Cap retained metadata tightly enough to admit m.deferred (cap=4 pointers)
-	// while refusing m.ghosts growth to cap=8 ghostIndex structs.
+	// Freeze retained metadata at its current usage (zero headroom) so neither
+	// m.ghosts nor any auxiliary slice can grow; addAsync must still preserve
+	// ownership via the allocation-free intrusive deferred queue.
 	deferredGen := newUnpinnedTestIndexGen(t, 100, &owner)
-	ghostGrowCharge := retainedalloc.AllocationCharge(uint64(8) * uint64(unsafe.Sizeof(ghostIndex{})))
-	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof(deferredGhost{})))
-	if deferredCharge >= ghostGrowCharge {
-		t.Fatalf("expected deferredCharge (%d) < ghostGrowCharge (%d)", deferredCharge, ghostGrowCharge)
-	}
 	budget := &refuseAboveBudget{limit: ^uint64(0)}
 	capture, err := owner.Enroll(budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer capture.Close()
-	budget.limit = budget.used + deferredCharge
+	budget.limit = budget.used
 
 	m.mu.Lock()
 	m.disposing = true
 	m.mu.Unlock()
 	if _, _, err := m.addAsync(deferredGen); err != nil {
-		t.Fatalf("expected deferred enqueue admitted within budget, got %v", err)
+		t.Fatalf("expected intrusive deferred enqueue to succeed with zero metadata headroom, got %v", err)
 	}
 	m.mu.Lock()
 	m.disposing = false
@@ -950,7 +945,7 @@ func TestIndexGhostManager_ExplicitDrainClosesDeferredWhenGhostGrowthRefused(t *
 		t.Fatal("expected explicit drain to close deferred generation even when m.ghosts cannot grow")
 	}
 	m.mu.Lock()
-	remDeferred := len(m.deferred)
+	remDeferred := m.deferredLen
 	m.mu.Unlock()
 	if remDeferred != 0 {
 		t.Fatalf("expected deferred queue empty, got %d", remDeferred)
@@ -988,18 +983,13 @@ func TestIndexGhostManager_ExplicitDrainPreservesSeqAcrossDeferredPromotion(t *t
 	}
 
 	deferredGen := newUnpinnedTestIndexGen(t, 200, &owner)
-	ghostGrowCharge := retainedalloc.AllocationCharge(uint64(8) * uint64(unsafe.Sizeof(ghostIndex{})))
-	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof(deferredGhost{})))
-	if deferredCharge >= ghostGrowCharge {
-		t.Fatalf("expected deferredCharge (%d) < ghostGrowCharge (%d)", deferredCharge, ghostGrowCharge)
-	}
 	budget := &refuseAboveBudget{limit: ^uint64(0)}
 	capture, err := owner.Enroll(budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer capture.Close()
-	budget.limit = budget.used + deferredCharge
+	budget.limit = budget.used
 
 	// Enqueue deferredGen while disposing=true; verify it receives seq=5.
 	m.mu.Lock()
@@ -1010,8 +1000,8 @@ func TestIndexGhostManager_ExplicitDrainPreservesSeqAcrossDeferredPromotion(t *t
 	}
 	m.mu.Lock()
 	m.disposing = false
-	origSeq := m.deferred[0].seq
-	origRetiredAt := m.deferred[0].retiredAt
+	origSeq := m.deferredHead.ghostSeq
+	origRetiredAt := m.deferredHead.ghostRetiredAt
 	m.mu.Unlock()
 
 	// Hold an active snapshot acquire phase so explicitDrain blocks after
@@ -1457,7 +1447,7 @@ func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDea
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		d.ghostManager.mu.Lock()
-		deferredLen := len(d.ghostManager.deferred)
+		deferredLen := d.ghostManager.deferredLen
 		d.ghostManager.mu.Unlock()
 		if indexGenCloseCompleted(genA) && deferredLen == 0 {
 			break
@@ -1468,7 +1458,7 @@ func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDea
 		t.Fatal("expected oversized genA closed promptly after WithStableResourceFile returned")
 	}
 	d.ghostManager.mu.Lock()
-	deferredLen := len(d.ghostManager.deferred)
+	deferredLen := d.ghostManager.deferredLen
 	d.ghostManager.mu.Unlock()
 	if deferredLen != 0 {
 		t.Fatalf("expected deferred inbox drained, got len=%d", deferredLen)
@@ -1645,7 +1635,7 @@ func TestIndexGhostManager_SingleRetiredSnapshotCallbackVacuumNoDeadlock(t *test
 			for time.Now().Before(deadline) {
 				d.ghostManager.mu.Lock()
 				disposing := d.ghostManager.disposing
-				deferredLen := len(d.ghostManager.deferred)
+				deferredLen := d.ghostManager.deferredLen
 				d.ghostManager.mu.Unlock()
 				if disposing {
 					if deferredLen != 0 {
@@ -1674,7 +1664,7 @@ func TestIndexGhostManager_SingleRetiredSnapshotCallbackVacuumNoDeadlock(t *test
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		d.ghostManager.mu.Lock()
-		deferredLen := len(d.ghostManager.deferred)
+		deferredLen := d.ghostManager.deferredLen
 		d.ghostManager.mu.Unlock()
 		if indexGenCloseCompleted(genA) && deferredLen == 0 {
 			break
@@ -1834,6 +1824,46 @@ func TestIndexGhostManager_ConcurrentCloseDuringVacuumNoRace(t *testing.T) {
 	}
 	if !indexGenCloseCompleted(oldGen) {
 		t.Fatal("expected oldGen closed by teardown")
+	}
+}
+
+func TestIndexGhostManager_ConcurrentCloseDuringPreAdmissionVacuumNoRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+
+	vacDone := make(chan error, 1)
+	go func() {
+		vacDone <- d.VacuumIndexOnline(context.Background())
+	}()
+	// Concurrently close during pre-admission vacuum startup; the backpressure
+	// check reads db.ghostManager under maintenanceMu so no race or nil panic
+	// can occur with DB.Close clearing db.ghostManager.
+	closeErr := d.Close()
+	vacErr := <-vacDone
+	if closeErr != nil {
+		t.Fatalf("DB.Close failed: %v", closeErr)
+	}
+	if vacErr != nil && !errors.Is(vacErr, ErrClosed) && !errors.Is(vacErr, ErrVacuumInProgress) && !errors.Is(vacErr, context.Canceled) {
+		// Any teardown-induced error is acceptable; only panics/races fail.
+		t.Logf("VacuumIndexOnline returned during concurrent close: %v", vacErr)
 	}
 }
 

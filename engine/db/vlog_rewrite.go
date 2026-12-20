@@ -3244,6 +3244,44 @@ var valueLogRewriteScanRootHook struct {
 	fn func(rootID uint64)
 }
 
+var valueLogRewriteDeferredBatchHook struct {
+	mu sync.Mutex
+	fn func(batchIndex int)
+}
+
+func registerValueLogRewriteDeferredBatchHook(hook func(batchIndex int)) func() {
+	valueLogRewriteDeferredBatchHook.mu.Lock()
+	prev := valueLogRewriteDeferredBatchHook.fn
+	valueLogRewriteDeferredBatchHook.fn = hook
+	valueLogRewriteDeferredBatchHook.mu.Unlock()
+	return func() {
+		valueLogRewriteDeferredBatchHook.mu.Lock()
+		valueLogRewriteDeferredBatchHook.fn = prev
+		valueLogRewriteDeferredBatchHook.mu.Unlock()
+	}
+}
+
+func runValueLogRewriteDeferredBatchHook(batchIndex int) {
+	valueLogRewriteDeferredBatchHook.mu.Lock()
+	hook := valueLogRewriteDeferredBatchHook.fn
+	valueLogRewriteDeferredBatchHook.mu.Unlock()
+	if hook != nil {
+		hook(batchIndex)
+	}
+}
+
+const (
+	defaultMaxDeferredRewriteSwapCount       = 65536
+	defaultMaxDeferredRewriteSwapBytes int64 = 16 << 20
+	deferredRewriteSwapStructSize      int64 = 64
+)
+
+var (
+	deferredRewriteSwapMaxCount       = defaultMaxDeferredRewriteSwapCount
+	deferredRewriteSwapMaxBytes       = defaultMaxDeferredRewriteSwapBytes
+	errDeferredRewriteSwapCapExceeded = errors.New("value-log rewrite: deferred coalescing swap buffer exceeded cap")
+)
+
 func registerValueLogRewriteScanRootHook(hook func(rootID uint64)) func() {
 	valueLogRewriteScanRootHook.mu.Lock()
 	prev := valueLogRewriteScanRootHook.fn
@@ -4219,6 +4257,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	if opts.RequireSegmentCountReduction && hasExplicitRewriteChunks(opts) {
+		return stats, errors.New("value-log rewrite: RequireSegmentCountReduction is unsupported with explicit SourceChunks")
+	}
 	if db.valueLogManager == nil {
 		return stats, fmt.Errorf("value log manager unavailable")
 	}
@@ -4469,7 +4510,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		collectionState *collectionRewriteRootState
 		swaps           []rewriteSwap
 	}
-	var pendingCoalesceBatches []pendingRewriteSwapBatch
+	var (
+		pendingCoalesceBatches   []pendingRewriteSwapBatch
+		pendingCoalesceSwapCount int
+		pendingCoalesceSwapBytes int64
+	)
 	coalesceSegmentsRegistered := false
 
 	nextRID := uint64(0)
@@ -4903,6 +4948,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			})
 		}
 		if deferPublishForSegmentReduction {
+			batchCount := len(swaps)
+			batchBytes := int64(batchCount)*deferredRewriteSwapStructSize + int64(len(candidateKeyArena))
+			if pendingCoalesceSwapCount+batchCount > deferredRewriteSwapMaxCount ||
+				pendingCoalesceSwapBytes+batchBytes > deferredRewriteSwapMaxBytes {
+				return errDeferredRewriteSwapCapExceeded
+			}
+			pendingCoalesceSwapCount += batchCount
+			pendingCoalesceSwapBytes += batchBytes
 			pendingCoalesceBatches = append(pendingCoalesceBatches, pendingRewriteSwapBatch{
 				root:            root,
 				collectionState: collectionState,
@@ -5066,6 +5119,24 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			if deferPublishForSegmentReduction {
 				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
+				pendingCoalesceBatches = nil
+				if errors.Is(err, errDeferredRewriteSwapCapExceeded) {
+					stats.RecordsCopied = 0
+					stats.ValueRecordsCopied = 0
+					stats.ValueBytesCopied = 0
+					stats.SourceBytesProcessed = 0
+					stats.SegmentsAfter = stats.SegmentsBefore
+					stats.BytesAfter = stats.BytesBefore
+					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
+						liveForKey := sourceLiveByID
+						if liveForKey == nil {
+							liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
+						}
+						db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), sourceIDs, sourceSegmentBytes, liveForKey)
+						closeRewriteSnapshot(&err, snap)
+						return stats, nil
+					}
+				}
 			}
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
@@ -5152,10 +5223,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			}
 		}
 		coalesceSegmentsRegistered = true
-		for _, batch := range pendingCoalesceBatches {
+		for i, batch := range pendingCoalesceBatches {
+			if i > 0 {
+				if err := ctx.Err(); err != nil {
+					canceledErr = err
+					break
+				}
+			}
 			if err := db.applyRewriteSwapBatchToMaintenanceRootWithOwner(batch.root, batch.collectionState, batch.swaps, opts.SyncEachBatch, owner); err != nil {
 				return stats, err
 			}
+			runValueLogRewriteDeferredBatchHook(i)
 		}
 		pendingCoalesceBatches = nil
 	}

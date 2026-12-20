@@ -1899,3 +1899,173 @@ func TestValueLogRewriteOnline_ExplicitRequireSegmentCountReductionCachesNonRedu
 		t.Fatalf("expected subsequent plan to skip cached explicit non-reducible pair, got=%v", plan.SourceFileIDs)
 	}
 }
+
+func TestValueLogRewriteOnline_RequireSegmentCountReductionRejectsSourceChunks(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	_, err = d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceChunks:                 []ValueLogRewritePlanChunk{{FileID: mustRewriteLaneFileID(t, defaultRewriteLaneID, 1), ChunkOffset: 0}},
+		RequireSegmentCountReduction: true,
+	})
+	if err == nil {
+		t.Fatalf("expected error when RequireSegmentCountReduction is combined with SourceChunks")
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceCancelBetweenBatchCommits(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vals := make(map[string][]byte, 4)
+	for seq := uint32(1); seq <= 2; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(11_100_000+seq*10), 2, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x90 + seq*2 + uint32(i))}, 1024)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			key := fmt.Sprintf("cb-%d-%d", seq, i)
+			vals[key] = bytes.Repeat([]byte{byte(0x90 + seq*2 + uint32(i))}, 1024)
+			if err := b.SetPointer([]byte(key), p); err != nil {
+				t.Fatalf("SetPointer(%s): %v", key, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	batchesCommitted := 0
+	unreg := registerValueLogRewriteDeferredBatchHook(func(batchIndex int) {
+		batchesCommitted++
+		if batchIndex == 0 {
+			cancel()
+		}
+	})
+	defer unreg()
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	_, err = d.ValueLogRewriteOnline(cancelCtx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		BatchSize:                    1,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after first deferred batch commit, got=%v", err)
+	}
+	if batchesCommitted != 1 {
+		t.Fatalf("expected commit loop to stop after first batch, got=%d commits", batchesCommitted)
+	}
+	for k, want := range vals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vals := make(map[string][]byte, 4)
+	for seq := uint32(1); seq <= 3; seq++ {
+		n := 2
+		if seq == 3 {
+			n = 1
+		}
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(12_100_000+seq*10), n, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0xA0 + seq*4 + uint32(i))}, 1024)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			key := fmt.Sprintf("cap-%d-%d", seq, i)
+			vals[key] = bytes.Repeat([]byte{byte(0xA0 + seq*4 + uint32(i))}, 1024)
+			if err := b.SetPointer([]byte(key), p); err != nil {
+				t.Fatalf("SetPointer(%s): %v", key, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	prevMaxCount := deferredRewriteSwapMaxCount
+	deferredRewriteSwapMaxCount = 2
+	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
+
+	// Explicit RequireSegmentCountReduction returns errDeferredRewriteSwapCapExceeded
+	// without publishing or leaking temp segments.
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		BatchSize:                    1,
+	})
+	if !errors.Is(err, errDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected errDeferredRewriteSwapCapExceeded, got err=%v stats=%+v", err, stats)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on cap abort, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no leaked temp segments (3 files), got=%d", len(entries))
+	}
+
+	// Automatic CoalesceOnly selection returns clean no-op and caches the
+	// skipped group so subsequent passes do not retry indefinitely.
+	autoStats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+	})
+	if err != nil {
+		t.Fatalf("automatic coalesce cap abort expected nil err, got=%v", err)
+	}
+	if autoStats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on automatic cap abort, got=%d", autoStats.RecordsCopied)
+	}
+	for k, want := range vals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
+	}
+}

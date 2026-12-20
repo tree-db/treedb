@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/valuelog"
 )
 
 func readAllLiveKVForParity(t *testing.T, db *DB) map[string][]byte {
@@ -314,6 +315,136 @@ func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.
 	}
 	if rwStats.SourceSegmentsRequested != numSealed || rwStats.RecordsCopied == 0 {
 		t.Fatalf("unexpected warm-cache rewrite stats: %+v", rwStats)
+	}
+}
+
+func TestCompactStoragePrecomputedRewrite_WarmCacheSkipsLeafLogStats(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		LeafPageReadCacheEntries:   -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	t.Cleanup(func() { closeNoErr(t, leafLog) })
+	t.Cleanup(func() { closeNoErr(t, db) })
+
+	// Create ordinary value-log segments (2 sealed 75%-stale + 1 active).
+	const numSealed = 2
+	b := db.NewBatch().(*Batch)
+	for seq := uint32(1); seq <= numSealed; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, 0, seq, uint64(seq)*10_000, 8, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('a' + (int(seq)+i)%23)}, 256)
+		})
+		for i := 0; i < 2; i++ {
+			if err := b.SetPointer([]byte(fmt.Sprintf("mix-%02d-%02d", seq, i)), ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+	}
+	activePtrs := appendPointersInNewSegment(t, dir, 0, numSealed+1, 900_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("z"), 256)
+	})
+	if err := b.SetPointer([]byte("mix-active"), activePtrs[0]); err != nil {
+		closeNoErr(t, b)
+		t.Fatalf("SetPointer active: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		closeNoErr(t, b)
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+
+	// Write outer-leaf keys so leaf_vlog segments exist in ValueLogSet.
+	writeLeafGenerationKeys(t, db, "mix-leaf", 1024, 'l')
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	var valueFiles, leafFiles uint64
+	if set := db.valueLogManager.CurrentSetNoRefresh(); set != nil {
+		for id := range set.Files {
+			lane, _ := valuelog.DecodeFileID(id)
+			if lane == rewriteLeafLogLaneID {
+				leafFiles++
+			} else {
+				valueFiles++
+			}
+		}
+		_ = db.valueLogManager.Release(set)
+	}
+	if leafFiles == 0 || valueFiles != numSealed+1 {
+		t.Fatalf("expected mixed set with leafFiles>0 and valueFiles=%d, got leafFiles=%d valueFiles=%d", numSealed+1, leafFiles, valueFiles)
+	}
+
+	var valueStats, leafStats atomic.Uint64
+	unregStat := registerPrecomputedAuditFileSizeHook(func(id uint32) {
+		lane, _ := valuelog.DecodeFileID(id)
+		if lane == rewriteLeafLogLaneID {
+			leafStats.Add(1)
+		} else {
+			valueStats.Add(1)
+		}
+	})
+	t.Cleanup(unregStat)
+
+	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+	session := &compactStorageAuditSession{}
+	var auditStats CompactStorageStats
+	if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+		t.Fatalf("populateCompactStorageAudit: %v", err)
+	}
+	token, ok := db.StateToken()
+	if !ok {
+		t.Fatal("StateToken unavailable")
+	}
+	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+	if precomputed == nil || len(precomputed.sourceFileIDs) != numSealed {
+		t.Fatalf("expected %d source segments, got %+v", numSealed, precomputed)
+	}
+	if got := leafStats.Load(); got != 0 {
+		t.Fatalf("capture leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
+	}
+	if got := valueStats.Load(); got != valueFiles {
+		t.Fatalf("capture value-log fileSize calls=%d want %d", got, valueFiles)
+	}
+
+	valueStats.Store(0)
+	leafStats.Store(0)
+	var liveScans atomic.Uint64
+	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+	t.Cleanup(unregLive)
+	rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+	rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+	rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+	rewriteOpts.precomputedAudit = precomputed
+
+	rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+	if err != nil {
+		t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+	}
+	if got := leafStats.Load(); got != 0 {
+		t.Fatalf("rewrite leaf-log fileSize calls=%d want 0 (leafFiles=%d)", got, leafFiles)
+	}
+	if got := valueStats.Load(); got != valueFiles {
+		t.Fatalf("rewrite value-log fileSize calls=%d want %d", got, valueFiles)
+	}
+	if liveScans.Load() != 0 {
+		t.Fatalf("live-estimate scans=%d want 0", liveScans.Load())
+	}
+	if rwStats.SourceSegmentsRequested != numSealed || rwStats.RecordsCopied == 0 {
+		t.Fatalf("unexpected mixed rewrite stats: %+v", rwStats)
 	}
 }
 

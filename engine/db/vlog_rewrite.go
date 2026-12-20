@@ -393,13 +393,14 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 	)
 	if state.ValueLogSet != nil && len(state.ValueLogSet.Files) > 0 {
 		files = make(map[uint32]*valuelog.File, len(state.ValueLogSet.Files))
-		sizes = make(map[uint32]int64, len(state.ValueLogSet.Files))
+		sizes = make(map[uint32]int64, len(auditSession.selectionFileSizes))
 		for id, f := range state.ValueLogSet.Files {
 			files[id] = f
+			// Only record sizes for files that participated in ordinary
+			// value-log selection; leaf-log and remote segments are still
+			// checked by exact file identity in valueLogFileMapsMatch.
 			if sz, ok := auditSession.selectionFileSizes[id]; ok {
 				sizes[id] = sz
-			} else {
-				sizes[id] = precomputedAuditFileSize(id, f)
 			}
 		}
 	}
@@ -448,13 +449,17 @@ func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles m
 		if expectedSizes == nil {
 			continue
 		}
+		expectedSize, hasExpected := expectedSizes[id]
+		if !hasExpected {
+			continue
+		}
 		var size int64
 		if known, hasKnown := knownSizes[id]; hasKnown {
 			size = known
 		} else {
 			size = precomputedAuditFileSize(id, cur)
 		}
-		if size != expectedSizes[id] {
+		if size != expectedSize {
 			return false
 		}
 	}

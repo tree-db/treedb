@@ -970,3 +970,65 @@ func TestPrivateCOWLeafPackCheckpointTimeoutsDoNotExhaustPeriodicBackoff(t *test
 			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
 	}
 }
+
+func TestPrivateCOWLeafPackClearsDrainPendingWhenNoSealedGenerationsRemain(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 128 << 20
+	backend.debtGenerations = 2
+	backend.debtBytes = 50 << 20
+	cache.vlogCodecUpgrade.leafPackDrainPending.Store(true)
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	// Slice 1: quiet codec-upgrade slice times out while fallback GC removes
+	// all remaining sealed generations (debt drops to 0 gens / 0 bytes).
+	backend.gcDeleted = 2
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		backend.debtGenerations = 0
+		backend.debtBytes = 0
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("quiet timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if !cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
+		t.Fatal("expected leafPackDrainPending=true immediately after timeout")
+	}
+	if shift, _ := cache.privateCOWLeafPackBackoff(); shift != 1 {
+		t.Fatalf("after timeout shift=%d want 1", shift)
+	}
+
+	// Slice 2: foreground read keeps allowCodecUpgrade=false while 0 sealed
+	// generations remain and planner returns plan_admission:no_candidates.
+	// Both leafPackDrainPending and timeout backoff MUST clear so the scheduler
+	// stops spinning at the 3s debt cadence with nothing to process.
+	cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+	backend.gcDeleted = 0
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("read-active empty no_candidates slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active foreground read")
+	}
+	if cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
+		t.Fatal("expected leafPackDrainPending=false when 0 sealed generations remain")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
+		t.Fatalf("expected backoff cleared when 0 sealed generations remain, got (shift=%d,singleGen=%v)", shift, singleGen)
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != privateCOWLeafPackGenerations || maxCopy != privateCOWLeafPackCopyBytes {
+		t.Fatalf("post-clear policy=(%v,%d,%d) want (%v,%d,%d)",
+			interval, maxGens, maxCopy,
+			privateCOWLeafPackInterval, privateCOWLeafPackGenerations, privateCOWLeafPackCopyBytes)
+	}
+}

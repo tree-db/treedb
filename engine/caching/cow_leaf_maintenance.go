@@ -167,15 +167,23 @@ func (db *DB) stepDownPrivateCOWLeafPackDebtTimeout() bool {
 	}
 }
 
-func (db *DB) privateCOWLeafPackInDebtMode() bool {
+func (db *DB) privateCOWLeafPackSealedDebt() (generations int, bytes int64, ok bool) {
 	if db == nil {
-		return false
+		return 0, 0, false
 	}
 	reader, ok := db.backend.(backendLeafGenerationSealedDebtReader)
 	if !ok {
+		return 0, 0, false
+	}
+	generations, bytes = reader.LeafGenerationSealedDebt()
+	return generations, bytes, true
+}
+
+func (db *DB) privateCOWLeafPackInDebtMode() bool {
+	sealedGenerations, sealedBytes, ok := db.privateCOWLeafPackSealedDebt()
+	if !ok {
 		return false
 	}
-	sealedGenerations, sealedBytes := reader.LeafGenerationSealedDebt()
 	return db.vlogCodecUpgrade.leafPackDrainPending.Load() ||
 		sealedGenerations >= privateCOWLeafPackDebtGenerations ||
 		sealedBytes >= privateCOWLeafPackDebtBytes
@@ -814,9 +822,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
 			}
 			steppedDown := false
+			sealedGenerations, _, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
 			preserveCodecUpgradeBackoff := adaptiveDebtBackoff &&
 				(skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
-				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() && db.privateCOWLeafPackInDebtMode()
+				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
+				hasSealedDebt && sealedGenerations > 0 && db.privateCOWLeafPackInDebtMode()
 			if adaptiveDebtBackoff {
 				if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
 					steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()

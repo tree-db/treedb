@@ -450,6 +450,19 @@ func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewri
 	return db.precomputedValueLogRewriteAuditStateMatches(p)
 }
 
+func precomputedSourcesOverlapActive(sourceFileIDs []uint32, files map[uint32]*valuelog.File) bool {
+	if len(sourceFileIDs) == 0 || len(files) == 0 {
+		return false
+	}
+	active := currentValueLogIDs(&valuelog.Set{Files: files})
+	for _, id := range sourceFileIDs {
+		if _, ok := active[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) precomputedValueLogRewriteAuditTokenMatches(p *precomputedValueLogRewriteAudit) bool {
 	if db == nil || p == nil {
 		return false
@@ -3857,7 +3870,8 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	} else if precomputed := opts.precomputedAudit; precomputed != nil &&
 		!opts.AllowRemoteRehydration &&
 		len(opts.SourceFileIDs) == 0 &&
-		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths) {
+		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths) &&
+		!precomputedSourcesOverlapActive(precomputed.sourceFileIDs, files) {
 		precomputedAuditUsed = true
 		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
 			singleSourceID = id

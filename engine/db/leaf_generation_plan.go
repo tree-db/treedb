@@ -632,6 +632,7 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 					return LeafGenerationPlan{}, firstErr
 				}
 			}
+			var candidateIdxByGenID map[uint64]int
 			for k, idx := range probeIdxs {
 				res := probeResults[k]
 				if !res.hasFast {
@@ -654,12 +655,18 @@ func (db *DB) leafGenerationPlanFromLiveStatsWithActiveFiles(ctx context.Context
 					g.Eligible = true
 					g.SkipReason = ""
 					plan.Candidates = append(plan.Candidates, *g)
+					if candidateIdxByGenID != nil {
+						candidateIdxByGenID[g.GenerationID] = len(plan.Candidates) - 1
+					}
 				} else {
-					for j := range plan.Candidates {
-						if plan.Candidates[j].GenerationID == g.GenerationID {
-							plan.Candidates[j].CodecUpgradeEligible = true
-							break
+					if candidateIdxByGenID == nil {
+						candidateIdxByGenID = make(map[uint64]int, len(plan.Candidates))
+						for j := range plan.Candidates {
+							candidateIdxByGenID[plan.Candidates[j].GenerationID] = j
 						}
+					}
+					if j, ok := candidateIdxByGenID[g.GenerationID]; ok {
+						plan.Candidates[j].CodecUpgradeEligible = true
 					}
 				}
 			}
@@ -955,8 +962,8 @@ func leafGenerationPlanEligibility(gen LeafGenerationPlanGeneration, opts LeafGe
 
 func rankLeafGenerationPlanCandidates(gens []LeafGenerationPlanGeneration) {
 	sort.SliceStable(gens, func(i, j int) bool {
-		a := gens[i]
-		b := gens[j]
+		a := &gens[i]
+		b := &gens[j]
 		cmp := compareDeadPerLive(a.BytesDead, a.BytesLive, b.BytesDead, b.BytesLive)
 		if cmp != 0 {
 			return cmp > 0

@@ -894,6 +894,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	initialValueLogGCEligible := stats.ValueLogGC.SegmentsEligible
 	initialAuditStateToken, initialAuditStateOK := db.StateToken()
+	var precomputedRewriteAudit *precomputedValueLogRewriteAudit
+	if !opts.DryRun && initialAuditStateOK {
+		precomputedRewriteAudit = db.capturePrecomputedValueLogRewriteAudit(auditSession, stats.ValueLogRewritePlan, initialAuditStateToken)
+	}
 	initialIndexDebt, err := db.compactStorageIndexVacuumDebt(ctx, opts)
 	if err != nil {
 		return stats, err
@@ -972,6 +976,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
 			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+			rewriteOpts.precomputedAudit = precomputedRewriteAudit
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err

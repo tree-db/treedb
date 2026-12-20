@@ -1,0 +1,421 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"treedb.dev/internal/compresspolicy"
+)
+
+func readAllLiveKVForParity(t *testing.T, db *DB) map[string][]byte {
+	t.Helper()
+	out := make(map[string][]byte)
+	it, err := db.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	defer closeNoErr(t, it)
+	for ; it.Valid(); it.Next() {
+		k := append([]byte(nil), it.Key()...)
+		v := append([]byte(nil), it.Value()...)
+		out[string(k)] = v
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("Iterator error: %v", err)
+	}
+	return out
+}
+
+func assertKVParity(t *testing.T, got, want map[string][]byte) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("key count mismatch: got=%d want=%d", len(got), len(want))
+	}
+	for k, wv := range want {
+		gv, ok := got[k]
+		if !ok {
+			t.Fatalf("missing key %q", k)
+		}
+		if !bytes.Equal(gv, wv) {
+			t.Fatalf("value mismatch for key %q: got len=%d want len=%d", k, len(gv), len(wv))
+		}
+	}
+}
+
+func TestCompactStoragePrecomputedRewrite_MatchingStateTokenSkipsRedundantScanAndMatchesParity(t *testing.T) {
+	// Control: baseline fresh-scan rewrite (no precomputed audit, cold live-bytes cache).
+	controlDB := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+	controlDir := controlDB.dir
+	controlWant := readAllLiveKVForParity(t, controlDB)
+	clearRewritePlanLiveBytesCacheForTest(controlDB)
+	var controlLiveScans atomic.Uint64
+	unregControlLive := registerRewritePlanLiveEstimateHook(func() { controlLiveScans.Add(1) })
+	controlOpts := compactStorageRewritePlanOptions(CompactStorageOptions{Mode: CompactStorageFull}, []string{""})
+	controlOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+	controlOpts.compressionTier = compresspolicy.TierColdCompact
+	controlRewrite, err := controlDB.valueLogRewriteOnlineWithOwner(context.Background(), controlOpts, true, nil)
+	unregControlLive()
+	if err != nil {
+		closeNoErr(t, controlDB)
+		t.Fatalf("control valueLogRewriteOnlineWithOwner: %v", err)
+	}
+	if controlLiveScans.Load() != 1 {
+		closeNoErr(t, controlDB)
+		t.Fatalf("control live-estimate scans=%d want 1", controlLiveScans.Load())
+	}
+	if controlRewrite.SourceSegmentsRequested == 0 || controlRewrite.RecordsCopied == 0 {
+		closeNoErr(t, controlDB)
+		t.Fatalf("control rewrite did not copy expected records: %+v", controlRewrite)
+	}
+	closeNoErr(t, controlDB)
+
+	reopenedControl, err := Open(Options{Dir: controlDir})
+	if err != nil {
+		t.Fatalf("reopen control: %v", err)
+	}
+	controlGot := readAllLiveKVForParity(t, reopenedControl)
+	closeNoErr(t, reopenedControl)
+	assertKVParity(t, controlGot, controlWant)
+
+	// Subject: CompactStorageFull with rewritePlanLiveBytesCache cleared right
+	// after the initial audit during checkpoint(true) while StateToken stays unchanged.
+	db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+	dir := db.dir
+	wantKV := readAllLiveKVForParity(t, db)
+	var (
+		liveScans              atomic.Uint64
+		reachabilityScans      atomic.Uint64
+		scansBeforeRewriteRoot atomic.Uint64
+		enteredRewriteRoot     atomic.Bool
+		clearedCache           atomic.Bool
+	)
+	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+	unregReach := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		reachabilityScans.Add(1)
+	})
+	unregRoot := registerValueLogRewriteScanRootHook(func(uint64) {
+		if enteredRewriteRoot.CompareAndSwap(false, true) {
+			scansBeforeRewriteRoot.Store(reachabilityScans.Load())
+		}
+	})
+	db.testCheckpointAfterPoisonPreflightHook = func() {
+		if clearedCache.CompareAndSwap(false, true) {
+			clearRewritePlanLiveBytesCacheForTest(db)
+		}
+	}
+	t.Cleanup(func() {
+		db.testCheckpointAfterPoisonPreflightHook = nil
+		unregRoot()
+		unregReach()
+		unregLive()
+	})
+
+	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		DisableZeroByteValueLogCleanup: true,
+	})
+	if err != nil {
+		closeNoErr(t, db)
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if !clearedCache.Load() {
+		closeNoErr(t, db)
+		t.Fatalf("expected checkpoint hook to clear live-bytes cache")
+	}
+	if !enteredRewriteRoot.Load() {
+		closeNoErr(t, db)
+		t.Fatalf("expected rewrite phase to scan roots")
+	}
+	if got := liveScans.Load(); got != 0 {
+		closeNoErr(t, db)
+		t.Fatalf("live-estimate scans=%d want 0 (precomputed audit should skip fresh scan)", got)
+	}
+	if got := scansBeforeRewriteRoot.Load(); got != 1 {
+		closeNoErr(t, db)
+		t.Fatalf("maintenanceReachabilityScan calls before rewrite root scan=%d want 1", got)
+	}
+	if stats.ValueLogRewrite.SourceSegmentsRequested != controlRewrite.SourceSegmentsRequested ||
+		stats.ValueLogRewrite.RecordsCopied != controlRewrite.RecordsCopied ||
+		stats.ValueLogRewrite.ValueBytesCopied != controlRewrite.ValueBytesCopied {
+		closeNoErr(t, db)
+		t.Fatalf("rewrite stats mismatch vs fresh scan: got=%+v want=%+v", stats.ValueLogRewrite, controlRewrite)
+	}
+	closeNoErr(t, db)
+
+	reopened, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer closeNoErr(t, reopened)
+	gotKV := readAllLiveKVForParity(t, reopened)
+	assertKVParity(t, gotKV, wantKV)
+	assertKVParity(t, gotKV, controlGot)
+}
+
+func TestCompactStoragePrecomputedRewrite_MatchingTokenSkipsRootAndReferencedAfterScans(t *testing.T) {
+	db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+	defer closeNoErr(t, db)
+
+	// Capture a valid audit and force an empty source selection to verify that
+	// matching StateToken skips both live-byte estimation and referencedAfter scans.
+	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+	session := &compactStorageAuditSession{}
+	var auditStats CompactStorageStats
+	if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+		t.Fatalf("populateCompactStorageAudit: %v", err)
+	}
+	token, ok := db.StateToken()
+	if !ok {
+		t.Fatal("StateToken unavailable")
+	}
+	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+	if precomputed == nil || len(precomputed.sourceFileIDs) == 0 {
+		t.Fatalf("expected non-empty precomputed audit, got %+v", precomputed)
+	}
+	// Replace sourceFileIDs with a single unreferenced-by-any-root ID check via
+	// an untouched collection root hint to confirm root-hint reuse with cold cache.
+	clearRewritePlanLiveBytesCacheForTest(db)
+	userRootID := db.State().RootPageID
+	fakeUnmatchedID := uint32(999_999)
+	precomputed.referencedSegmentsByRoot = map[uint64]map[uint32]struct{}{
+		userRootID: {fakeUnmatchedID: {}},
+	}
+
+	var (
+		liveScans         atomic.Uint64
+		reachabilityScans atomic.Uint64
+		rootsScanned      atomic.Uint64
+	)
+	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+	unregReach := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		reachabilityScans.Add(1)
+	})
+	unregRoot := registerValueLogRewriteScanRootHook(func(rootID uint64) {
+		if rootID == userRootID {
+			rootsScanned.Add(1)
+		}
+	})
+	t.Cleanup(func() {
+		unregRoot()
+		unregReach()
+		unregLive()
+	})
+
+	rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+	rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+	rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+	rewriteOpts.precomputedAudit = precomputed
+
+	rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+	if err != nil {
+		t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+	}
+	if rwStats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 records copied when root hint excluded user root, got %d", rwStats.RecordsCopied)
+	}
+	if liveScans.Load() != 0 {
+		t.Fatalf("live-estimate scans=%d want 0", liveScans.Load())
+	}
+	if rootsScanned.Load() != 0 {
+		t.Fatalf("user root scanned=%d want 0 (precomputed root hint should skip it)", rootsScanned.Load())
+	}
+	if reachabilityScans.Load() != 0 {
+		t.Fatalf("maintenanceReachabilityScan calls=%d want 0 (referencedAfter should reuse verified audit)", reachabilityScans.Load())
+	}
+}
+
+func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t *testing.T) {
+	t.Run("stale-token-direct-rewrite", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		staleToken, ok := db.StateToken()
+		if !ok {
+			t.Fatal("StateToken unavailable")
+		}
+		stalePrecomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, staleToken)
+		if stalePrecomputed == nil {
+			t.Fatal("expected non-nil precomputed audit")
+		}
+		// Intentionally give the stale audit an empty source list so we can
+		// prove rewrite fell back to a fresh scan rather than trusting it.
+		stalePrecomputed.sourceFileIDs = nil
+
+		// Mutate DB state: add a new live key in a new segment (advancing StateToken
+		// and ValueLogSet).
+		newPtrs := appendPointersInNewSegment(t, dir, 0, 3, 560_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte("m"), 256)
+		})
+		if err := db.RefreshValueLogSet(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		b := db.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte("post-audit-live"), newPtrs[0]); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("SetPointer post-audit-live: %v", err)
+		}
+		if err := b.WriteSync(); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("WriteSync: %v", err)
+		}
+		closeNoErr(t, b)
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = stalePrecomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (stale token must fall back to fresh scan)", liveScans.Load())
+		}
+		if rwStats.RecordsCopied == 0 || rwStats.SourceSegmentsRequested == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected fresh fallback scan to rewrite stale segment, got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
+	t.Run("protected-path-mismatch", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil || len(precomputed.sourceFileIDs) == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected non-empty precomputed audit, got %+v", precomputed)
+		}
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		// Protect the candidate segment after audit so hash mismatch forces fallback.
+		seg1Path := filepath.Join(ValueLogDirPath(dir), "value-l0-000001.log")
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, []string{seg1Path})
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (protected-path mismatch must fall back)", liveScans.Load())
+		}
+		if rwStats.RecordsCopied != 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected protected segment to be skipped, got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
+	t.Run("compact-storage-checkpoint-mutation", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		var (
+			liveScans atomic.Uint64
+			mutated   atomic.Bool
+		)
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		db.testCheckpointAfterPoisonPreflightHook = func() {
+			if mutated.CompareAndSwap(false, true) {
+				clearRewritePlanLiveBytesCacheForTest(db)
+				b := db.NewBatch().(*Batch)
+				if err := b.Set([]byte("during-checkpoint"), []byte(fmt.Sprintf("%064d", 1))); err != nil {
+					t.Errorf("Set during checkpoint: %v", err)
+				}
+				if err := b.Write(); err != nil {
+					t.Errorf("Write during checkpoint: %v", err)
+				}
+				_ = b.Close()
+			}
+		}
+		t.Cleanup(func() {
+			db.testCheckpointAfterPoisonPreflightHook = nil
+			unregLive()
+		})
+
+		_, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+			Mode:                           CompactStorageFull,
+			DisableZeroByteValueLogCleanup: true,
+		})
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		if !mutated.Load() {
+			closeNoErr(t, db)
+			t.Fatal("expected checkpoint hook to mutate DB state")
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (state mutation must fail closed to fresh scan)", liveScans.Load())
+		}
+		wantKV := readAllLiveKVForParity(t, db)
+		if _, ok := wantKV["during-checkpoint"]; !ok {
+			closeNoErr(t, db)
+			t.Fatal("missing key written during checkpoint")
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+}

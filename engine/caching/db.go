@@ -24027,6 +24027,34 @@ func (db *DB) filterVlogGenerationRewriteChunkPlanPenalties(plan backenddb.Value
 	return filterVlogGenerationRewriteChunkPlanByPenalty(plan, penalties, now), nil
 }
 
+func filterVlogGenerationRewriteChunkPlanToChunks(plan backenddb.ValueLogRewriteChunkPlan, chunks []backenddb.ValueLogRewritePlanChunk) backenddb.ValueLogRewriteChunkPlan {
+	if len(chunks) == 0 {
+		plan.SourceChunks = nil
+		plan.ChunksSelected = 0
+		plan.SelectedBytesTotal = 0
+		plan.SelectedBytesLive = 0
+		plan.SelectedBytesStale = 0
+		return plan
+	}
+	filtered := make([]backenddb.ValueLogRewritePlanChunk, 0, len(chunks))
+	var total, live, stale int64
+	for _, chunk := range chunks {
+		if chunk.FileID == 0 {
+			continue
+		}
+		filtered = append(filtered, chunk)
+		total += chunk.BytesTotal
+		live += chunk.BytesLive
+		stale += chunk.BytesStale
+	}
+	plan.SourceChunks = filtered
+	plan.ChunksSelected = len(filtered)
+	plan.SelectedBytesTotal = total
+	plan.SelectedBytesLive = live
+	plan.SelectedBytesStale = stale
+	return plan
+}
+
 func filterVlogGenerationRewritePlanToSegments(plan backenddb.ValueLogRewritePlan, segments []backenddb.ValueLogRewritePlanSegment) backenddb.ValueLogRewritePlan {
 	if len(segments) == 0 {
 		plan.SourceFileIDs = nil
@@ -25587,6 +25615,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 							confirmed = stableVlogGenerationRewriteLedgerChunksWithSegmentFallback(stagedChunks, stagedLedger, chunkPlan.SourceChunks)
 						}
 						if len(confirmed) > 0 {
+							chunkPlan = filterVlogGenerationRewriteChunkPlanToChunks(chunkPlan, confirmed)
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {

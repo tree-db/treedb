@@ -784,6 +784,44 @@ func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t
 			t.Fatalf("expected reserved lane-253 segments excluded from audit coalescing, got=%v", plan.SourceFileIDs)
 		}
 	})
+
+	t.Run("ExplicitStaleBytesFloorSkipsCoalescing", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		f1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+		f2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+		f3 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 3)
+		set := &valuelog.Set{
+			Files: map[uint32]*valuelog.File{
+				f1: rewriteSelectorTestFile(t, "floor-l253-1.log", 100<<10),
+				f2: rewriteSelectorTestFile(t, "floor-l253-2.log", 100<<10),
+				f3: rewriteSelectorTestFile(t, "floor-l253-3.log", 100<<10),
+			},
+		}
+		liveByID := map[uint32]int64{
+			f1: 100 << 10,
+			f2: 100 << 10,
+			f3: 100 << 10,
+		}
+		planOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{
+			Mode:                                CompactStorageQuick,
+			ValueLogRewriteMinSegmentStaleBytes: 1 << 20,
+		}), nil)
+		planOpts.compressionTier = compresspolicy.TierColdCompact
+
+		plan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, planOpts, set, liveByID)
+		if err != nil {
+			t.Fatalf("compactStorageRewritePlanFromAuditWithActive(explicit stale floor): %v", err)
+		}
+		if plan.SegmentsSelected != 0 {
+			t.Fatalf("expected explicit 1 MiB stale-byte floor to skip fully-live lane-253 coalescing, got=%v", plan.SourceFileIDs)
+		}
+	})
 }
 
 func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {

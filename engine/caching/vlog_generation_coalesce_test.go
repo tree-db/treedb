@@ -1286,3 +1286,105 @@ func TestVlogGenerationRewrite_PenalizedPeerDropsOrphanedCoalesceOnlySegment(t *
 		t.Fatalf("confirm pass expected obsolete staged ledger cleared (not restaging orphaned A), got=%+v", ledger)
 	}
 }
+
+func TestVlogGenerationRewrite_StagedSegmentPairThenChunkPlanExecutesOnlyConfirmedChunk(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	idC := uint32(91)
+
+	chunkCalls := 0
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		chunkPlanFn: func(chunkBytes int64) backenddb.ValueLogRewriteChunkPlan {
+			chunkCalls++
+			if chunkCalls == 1 {
+				return backenddb.ValueLogRewriteChunkPlan{
+					ChunkBytes:              chunkBytes,
+					SegmentFallbackPossible: true,
+				}
+			}
+			chunkA := backenddb.ValueLogRewritePlanChunk{
+				FileID:      idA,
+				ChunkOffset: 0,
+				BytesTotal:  128 << 10,
+				BytesLive:   32 << 10,
+				BytesStale:  96 << 10,
+				StaleRatio:  0.75,
+			}
+			chunkC := backenddb.ValueLogRewritePlanChunk{
+				FileID:      idC,
+				ChunkOffset: 0,
+				BytesTotal:  128 << 10,
+				BytesLive:   32 << 10,
+				BytesStale:  96 << 10,
+				StaleRatio:  0.75,
+			}
+			return backenddb.ValueLogRewriteChunkPlan{
+				ChunkBytes:         chunkBytes,
+				SourceChunks:       []backenddb.ValueLogRewritePlanChunk{chunkA, chunkC},
+				ChunksTotal:        2,
+				ChunksSelected:     2,
+				SelectedBytesTotal: chunkA.BytesTotal + chunkC.BytesTotal,
+				SelectedBytesLive:  chunkA.BytesLive + chunkC.BytesLive,
+				SelectedBytesStale: chunkA.BytesStale + chunkC.BytesStale,
+			}
+		},
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{idA, idB},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  200 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Pass 1: empty chunk plan falls back and stages segment pair [A, B].
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if ledger, _ := db.currentVlogGenerationRewriteLedger(); len(ledger) != 2 || ledger[0].FileID != idA || ledger[1].FileID != idB {
+		t.Fatalf("pass 1 expected [A B] staged, got=%+v", ledger)
+	}
+
+	// Pass 2 (confirm): chunk plan returns [A, C]; only confirmed chunk A must
+	// execute (never unconfirmed C).
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("pass 2 expected confirmed chunk executed, got=%d calls", stub.rewriteCalls)
+	}
+	if len(stub.lastRewrite.SourceChunks) != 1 || stub.lastRewrite.SourceChunks[0].FileID != idA {
+		t.Fatalf("pass 2 expected only confirmed chunk [%d] rewritten, got=%+v", idA, stub.lastRewrite.SourceChunks)
+	}
+}

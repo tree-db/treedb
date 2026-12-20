@@ -2307,25 +2307,55 @@ func TestVlogGenerationRewrite_ContinuousProducerWorkDoesNotStarveCoalescing(t *
 	lane253 := 0
 	lane0 := 0
 	var lane253Names []string
+	var lane253IDs []uint32
 	var lane0Names []string
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, "value-l253-") && strings.HasSuffix(name, ".log") {
 			lane253++
 			lane253Names = append(lane253Names, name)
+			if id, ok := valuelog.ParseSegmentFileID(name); ok {
+				lane253IDs = append(lane253IDs, id)
+			}
 		}
 		if strings.HasPrefix(name, "value-l0-0001") && strings.HasSuffix(name, ".log") {
 			lane0++
 			lane0Names = append(lane0Names, name)
 		}
 	}
+	// Advance past the previous recoverable-root ring slot, then measure
+	// currently reachable/live lane-253 segments directly via a dry-run GC
+	// reachability probe (not by subtracting historical followUnref).
+	if err := db.Set([]byte("probe-rot-1"), []byte("1")); err != nil {
+		t.Fatalf("Set probe-rot-1: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint probe-rot-1: %v", err)
+	}
+	if err := db.Set([]byte("probe-rot-2"), []byte("2")); err != nil {
+		t.Fatalf("Set probe-rot-2: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint probe-rot-2: %v", err)
+	}
+	liveLane253 := 0
+	if len(lane253IDs) > 0 {
+		gcStats, gcErr := backend.ValueLogGC(context.Background(), backenddb.ValueLogGCOptions{
+			DryRun:                true,
+			ObservedSourceFileIDs: lane253IDs,
+		})
+		if gcErr != nil {
+			t.Fatalf("dry-run ValueLogGC probe: %v", gcErr)
+		}
+		liveLane253 = gcStats.ObservedSourceSegmentsReferenced
+	}
 	db.vlogGenerationCoalesceRejectedMu.Lock()
 	pendingCopy := append([]uint32(nil), db.vlogGenerationFollowUpCoalescePending...)
 	db.vlogGenerationCoalesceRejectedMu.Unlock()
 	followRuns := db.vlogGenerationFollowUpCoalesceRuns.Load()
 	followUnref := db.vlogGenerationFollowUpCoalesceUnreferenced.Load()
-	t.Logf("after %d producer cycles: lane0=%d (%v) lane253=%d (%v) pending=%v rewriteRuns=%d followRuns=%d followUnref=%d gcDel=%d",
-		cycles, lane0, lane0Names, lane253, lane253Names, pendingCopy,
+	t.Logf("after %d producer cycles: lane0=%d (%v) lane253=%d (%v) liveLane253=%d pending=%v rewriteRuns=%d followRuns=%d followUnref=%d gcDel=%d",
+		cycles, lane0, lane0Names, lane253, lane253Names, liveLane253, pendingCopy,
 		db.vlogGenerationRewriteRuns.Load(),
 		followRuns,
 		followUnref,
@@ -2340,8 +2370,8 @@ func TestVlogGenerationRewrite_ContinuousProducerWorkDoesNotStarveCoalescing(t *
 	if followRuns < 1 || followUnref < 2 {
 		t.Fatalf("expected follow-up coalescing to consolidate >= 2 lane-253 peers while producer work runs every cycle, got followRuns=%d followUnref=%d", followRuns, followUnref)
 	}
-	if liveLane253 := lane253 - int(followUnref); liveLane253 > 4 {
-		t.Fatalf("expected bounded active/live lane-253 segment count (<= 4) across %d continuous producer rewrite cycles, got=%d (total=%d unref=%d)", cycles, liveLane253, lane253, followUnref)
+	if liveLane253 > 4 {
+		t.Fatalf("expected bounded active/live lane-253 segment count (<= 4) across %d continuous producer rewrite cycles, got=%d (total=%d)", cycles, liveLane253, lane253)
 	}
 	for k, want := range liveVals {
 		got, err := backend.Get([]byte(k))
@@ -2545,5 +2575,171 @@ func TestVlogGenerationRewrite_FollowUpCoalesceProtectsQueuedCachedPaths(t *test
 	}
 	if len(spy.lastExecOpts.SourceFileIDs) != 2 || spy.lastExecOpts.SourceFileIDs[0] != id1 || spy.lastExecOpts.SourceFileIDs[1] != id2 {
 		t.Fatalf("expected follow-up exec SourceFileIDs=[%d %d], got=%v", id1, id2, spy.lastExecOpts.SourceFileIDs)
+	}
+}
+
+type followUpErrorSpyBackend struct {
+	*backenddb.DB
+	execErr    error
+	execStats  backenddb.ValueLogRewriteStats
+	gcErr      error
+	gcCalls    int
+	execCalls  int
+	planCalled int
+}
+
+func (s *followUpErrorSpyBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+	s.planCalled++
+	return s.DB.ValueLogRewritePlan(ctx, opts)
+}
+
+func (s *followUpErrorSpyBackend) ValueLogRewriteOnline(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	s.execCalls++
+	if s.execErr != nil {
+		return s.execStats, s.execErr
+	}
+	return s.DB.ValueLogRewriteOnline(ctx, opts)
+}
+
+func (s *followUpErrorSpyBackend) ValueLogGC(ctx context.Context, opts backenddb.ValueLogGCOptions) (backenddb.ValueLogGCStats, error) {
+	s.gcCalls++
+	if s.gcErr != nil {
+		return backenddb.ValueLogGCStats{}, s.gcErr
+	}
+	return s.DB.ValueLogGC(ctx, opts)
+}
+
+func TestVlogGenerationRewrite_FollowUpCoalescePropagatesErrorsAndChargesPartialWork(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	spy := &followUpErrorSpyBackend{DB: backend}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	const startTokens = int64(64 << 20)
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+
+	_, _, p1 := writeFollowUpTestSegment(t, dir, 253, 1, 3001, bytes.Repeat([]byte{0x51}, 4096))
+	_, _, p2 := writeFollowUpTestSegment(t, dir, 253, 2, 3002, bytes.Repeat([]byte{0x52}, 4096))
+	_, _, p3 := writeFollowUpTestSegment(t, dir, 253, 3, 3003, bytes.Repeat([]byte{0x53}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	for k, p := range map[string]page.ValuePtr{"e1": p1, "e2": p2, "e3": p3} {
+		if err := b.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", k, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	// Case 1: follow-up rewrite returns ErrRecoveryRequired alongside partial
+	// ValueBytesCopied -> error propagates AND budget is charged for copied work.
+	const partialCopied = int64(4096)
+	spy.execErr = backenddb.ErrRecoveryRequired
+	spy.execStats = backenddb.ValueLogRewriteStats{ValueBytesCopied: partialCopied}
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("pass 1 (staging) expected nil, got=%v", err)
+	}
+	err = db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil)
+	if !errors.Is(err, backenddb.ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired propagated from follow-up rewrite, got=%v", err)
+	}
+	if got := db.vlogGenerationRewriteBudgetTokensBytes.Load(); got != startTokens-partialCopied {
+		t.Fatalf("expected budget charged for partial copied work (%d), got=%d (want %d)", partialCopied, got, startTokens-partialCopied)
+	}
+
+	// Case 2: follow-up rewrite succeeds but observed-source ValueLogGC fails ->
+	// gcErr propagates cleanly.
+	spy.execErr = nil
+	spy.execStats = backenddb.ValueLogRewriteStats{}
+	injectedGC := errors.New("injected follow-up gc failure")
+	spy.gcErr = injectedGC
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("pass 1 (gc case staging) expected nil, got=%v", err)
+	}
+	err = db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil)
+	if !errors.Is(err, injectedGC) {
+		t.Fatalf("expected injected GC error propagated from follow-up coalesce, got=%v", err)
+	}
+}
+
+func TestVlogGenerationRewrite_PersistedCoalesceGroupDropsProtectedPeerBeforeExec(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	peerAPath, peerA, pA := writeFollowUpTestSegment(t, dir, 253, 1, 4001, bytes.Repeat([]byte{0x61}, 4096))
+	peerBPath, peerB, pB := writeFollowUpTestSegment(t, dir, 253, 2, 4002, bytes.Repeat([]byte{0x62}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	if err := b.SetPointer([]byte("protA"), pA); err != nil {
+		t.Fatalf("SetPointer A: %v", err)
+	}
+	if err := b.SetPointer([]byte("protB"), pB); err != nil {
+		t.Fatalf("SetPointer B: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	// Verify helper drops protected member and orphaned CoalesceOnly partner.
+	ledger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: peerA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if got := filterProtectedVlogGenerationCoalesceIDs(ledger, []uint32{peerA, peerB}, []string{peerBPath}); len(got) != 0 {
+		t.Fatalf("expected orphaned coalesce pair dropped when peerB protected, got=%v", got)
+	}
+	_ = peerAPath
+
+	// End-to-end cached maintenance: persist [peerA, peerB], protect peerB,
+	// and assert rewrite is skipped and persisted ledger is cleared.
+	spy := &followUpCoalesceSpyBackend{DB: backend}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, spy)
+	t.Cleanup(cleanup)
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	if err := db.setVlogGenerationRewriteLedger(ledger); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	db.valueLogMu.Lock()
+	db.valueLogRetain[peerBPath] = struct{}{}
+	db.valueLogMu.Unlock()
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if spy.execCalls != 0 {
+		t.Fatalf("expected 0 rewrite exec calls when one peer of persisted coalesce pair is protected, got=%d (ids=%v)", spy.execCalls, spy.lastExecOpts.SourceFileIDs)
+	}
+	if remaining, err := db.currentVlogGenerationRewriteLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("expected unrunnable persisted coalesce ledger cleared, got=%+v", remaining)
 	}
 }

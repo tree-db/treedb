@@ -1388,7 +1388,11 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			result.primaryRouting = true
 			result.primaryRouteLow, result.primaryRouteHigh = op.Key, next
-			err = z.prepareReadOnlyRecursive(selected, ops[i:i+1], opBase+i, nil, rangeBase, op.Key, next, result, scratch, depth+1, absencePoint)
+			// Pass physical subtree bounds (low, high) during traversal so
+			// malformed internal separator checks never mistake logical route
+			// keys for physical fences; addLeafSpan clips emitted spans to
+			// [primaryRouteLow, primaryRouteHigh).
+			err = z.prepareReadOnlyRecursive(selected, ops[i:i+1], opBase+i, nil, rangeBase, low, high, result, scratch, depth+1, absencePoint)
 			result.primaryRouting = false
 			result.primaryRouteLow, result.primaryRouteHigh = nil, nil
 			if err != nil {

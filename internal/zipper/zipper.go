@@ -5382,6 +5382,14 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 	}
 	for i, e := range raw {
 		if i == 0 {
+			if len(e.key) > 0 {
+				if len(low) > 0 && bytes.Compare(e.key, low) < 0 {
+					return nil, nil, fmt.Errorf("%w: internal separator at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, i)
+				}
+				if high != nil && bytes.Compare(e.key, high) >= 0 {
+					return nil, nil, fmt.Errorf("%w: internal separator at child %d exceeds inherited upper bound", ErrSpanNativeReducerValidation, i)
+				}
+			}
 			out = append(out, e)
 			continue
 		}
@@ -5422,11 +5430,10 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if !hasPrevMax {
 				return nil, false, nil
 			}
-			prevLow := prev.key
-			if len(prevLow) == 0 {
-				prevLow = low
+			if len(low) > 0 && bytes.Compare(prevMin, low) < 0 {
+				return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, idx)
 			}
-			if len(prevLow) > 0 && bytes.Compare(prevMin, prevLow) < 0 {
+			if len(prev.key) > 0 && bytes.Compare(prevMin, prev.key) < 0 {
 				return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes lower bound", ErrSpanNativeReducerValidation, idx)
 			}
 			return prevMax, true, nil

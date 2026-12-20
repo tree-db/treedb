@@ -12,6 +12,9 @@ import (
 	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/pager"
+	"treedb.dev/internal/primaryarena"
+	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 )
 
 func collectLeafEntriesForTest(t *testing.T, p *pager.Pager, rootID uint64) [][2]string {
@@ -1189,6 +1192,163 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 			t.Fatalf("expected ErrSpanNativeReducerValidation for predecessor min below lower bound, got %v", err)
 		}
 	})
+
+	t.Run("explicit-first-separator-below-inherited-lower-bound", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		// Right subtree has inherited lower bound "m", an explicit first
+		// separator "b" (< "m") holding "b", and a malformed empty second child.
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte("b"), child: page.PageChildRef(buildLeaf([][2]string{{"b", "old"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for explicit first separator below inherited lower bound, got %v", err)
+		}
+	})
+}
+
+func TestPrepareReadOnly_PrimaryDirectorySeparatesPhysicalRepairBounds(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	a, err := primaryarena.Open(filepath.Join(dir, "index.db.primary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.SetMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AttachPrimaryBankPager(a.Pager()); err != nil {
+		t.Fatal(err)
+	}
+	z.SetPrimaryArena(a)
+
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	// Reserve page 0 so base rootID != 0.
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	leaf0 := buildLeaf([][2]string{{"a", "1"}})
+	leaf1Empty := buildLeaf(nil)
+	baseRoot, err := alloc.Alloc(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.GetForWrite(baseRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b.SetPageID(baseRoot)
+	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf1Empty)); err != nil {
+		t.Fatal(err)
+	}
+	b.FinishNoNode()
+
+	entries := []node.PrimaryDirectoryEntry{
+		{Key: []byte("c"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	}
+	dirRoot, err := z.RebasePrimaryRoot(baseRoot, 1, entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.SetOps([]batch.Entry{{Type: batch.OpPut, Key: []byte("z"), Value: []byte("2"), Revision: 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retained preparation path (lazy normalization).
+	retained, err := z.PrepareReadOnly(dirRoot, wb, ReadOnlyPrepareOptions{})
+	if err != nil {
+		t.Fatalf("retained PrepareReadOnly failed: %v", err)
+	}
+	if retained.ExactLeafSpans {
+		t.Fatalf("expected ExactLeafSpans=false")
+	}
+	if len(retained.LeafSpans) != 1 || !bytes.Equal(retained.LeafSpans[0].LowKey, []byte("z")) || retained.LeafSpans[0].HighKey != nil {
+		t.Fatalf("unexpected retained spans: %+v", retained.LeafSpans)
+	}
+
+	// Callback/discarded preparation path (eager normalization).
+	var streamed []ReadOnlyLeafSpan
+	if _, err := z.PrepareReadOnly(dirRoot, wb, ReadOnlyPrepareOptions{
+		DiscardLeafSpans: true,
+		LeafSpanCallback: func(span ReadOnlyLeafSpan) { streamed = append(streamed, span) },
+	}); err != nil {
+		t.Fatalf("callback PrepareReadOnly failed: %v", err)
+	}
+	if len(streamed) != 1 || !bytes.Equal(streamed[0].LowKey, []byte("z")) || streamed[0].HighKey != nil {
+		t.Fatalf("unexpected streamed spans: %+v", streamed)
+	}
+
+	// ApplyWithOptions through primary directory must succeed (directory apply
+	// preserves the base and records the new entry).
+	res, err := z.ApplyWithOptions(dirRoot, wb, ApplyOptions{SpanNativeApply: true})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions failed: %v", err)
+	}
+	resImg, err := p.Get(res.RootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := node.DecodePrimaryDirectory(resImg)
+	if err != nil {
+		t.Fatalf("DecodePrimaryDirectory: %v", err)
+	}
+	if base, _ := d.Base(); base.Ref.Page != baseRoot {
+		t.Fatalf("directory base=%d want %d", base.Ref.Page, baseRoot)
+	}
+	tr := tree.New(p, nil, res.RootID)
+	if got, err := tr.Get([]byte("z")); err != nil || string(got) != "2" {
+		t.Fatalf("Get(z)=(%q, %v) want (\"2\", nil)", got, err)
+	}
+	if _, err := tr.Get([]byte("c")); err == nil {
+		t.Fatalf("Get(c) unexpectedly succeeded")
+	}
 }
 
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {

@@ -917,3 +917,56 @@ func TestPrivateCOWLeafPackFloorTimeoutBacksOffToSlowCadence(t *testing.T) {
 			privateCOWLeafPackDebtInterval, privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
 	}
 }
+
+func TestPrivateCOWLeafPackCheckpointTimeoutsDoNotExhaustPeriodicBackoff(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+
+	// Clean/idle checkpoint runs up to privateCOWCheckpointLeafPackMaxPasses
+	// with the fixed 256 MiB checkpoint copy budget. All passes hitting
+	// DeadlineExceeded must NOT touch the periodic timeoutShift / singleGenCap.
+	cache.flushMu.Lock()
+	err := cache.maybeRunPrivateCOWLeafPackAtCheckpointLocked(context.Background(), false)
+	cache.flushMu.Unlock()
+	if err != nil {
+		t.Fatalf("checkpoint leaf pack: %v", err)
+	}
+	if backend.calls != privateCOWCheckpointLeafPackMaxPasses {
+		t.Fatalf("checkpoint calls=%d want %d", backend.calls, privateCOWCheckpointLeafPackMaxPasses)
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWCheckpointLeafPackCopyBytes {
+		t.Fatalf("checkpoint MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWCheckpointLeafPackCopyBytes)
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
+		t.Fatalf("checkpoint timeouts mutated periodic backoff: (shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
+	}
+	if !cache.vlogGenerationLeafPackLastAttemptErrored.Load() {
+		t.Fatal("checkpoint DeadlineExceeded should preserve LastAttemptErrored=true")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != privateCOWLeafPackDebtGenerationsBatch || maxCopy != privateCOWLeafPackDebtCopyBytes {
+		t.Fatalf("post-checkpoint policy=(%v,%d,%d) want (%v,%d,%d)",
+			interval, maxGens, maxCopy,
+			privateCOWLeafPackInterval, privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
+	}
+
+	// Next periodic slice still receives the full (6, 64 MiB) debt budget and
+	// begins progressive shrinking from timeoutShift=0 -> 1 on a periodic timeout.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("periodic slice after checkpoint timeouts: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.MaxGenerations != privateCOWLeafPackDebtGenerationsBatch || backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackDebtCopyBytes {
+		t.Fatalf("periodic slice opts=(%d,%d) want (%d,%d)",
+			backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy,
+			privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || singleGen {
+		t.Fatalf("periodic timeout backoff=(shift=%d,singleGen=%v) want (1,false)", shift, singleGen)
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != 3 || maxCopy != 32<<20 {
+		t.Fatalf("post-periodic-timeout policy=(%v,%d,%d) want (%v,3,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
+	}
+}

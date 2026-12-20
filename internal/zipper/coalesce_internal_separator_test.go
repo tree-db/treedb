@@ -422,6 +422,10 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyNonFirstInternalKey(t *testin
 		leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
 		leaf1 := buildLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
 		leaf2Empty := buildLeaf(nil)
+		// Reserve page 0 so rootID != 0 (0 denotes an empty/cold-build tree).
+		if _, err := alloc.Alloc(0); err != nil {
+			t.Fatal(err)
+		}
 		rootID, err := alloc.Alloc(0)
 		if err != nil {
 			t.Fatal(err)
@@ -580,6 +584,10 @@ func TestPrepareReadOnlyAndApply_RepairsEmptyLeftEdgePair(t *testing.T) {
 				leaf1 = buildLeaf(nil)
 			}
 
+			// Reserve page 0 so rootID != 0 (0 denotes an empty/cold-build tree).
+			if _, err := alloc.Alloc(0); err != nil {
+				t.Fatal(err)
+			}
 			rootID, err := alloc.Alloc(0)
 			if err != nil {
 				t.Fatal(err)
@@ -737,6 +745,10 @@ func TestPrepareReadOnly_CountTouchedOldEntriesRejectsMalformedEmptyNonFirstKey(
 
 	leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
 	leaf1Empty := buildLeaf(nil)
+	// Reserve page 0 so rootID != 0 (0 denotes an empty/cold-build tree).
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
 	rootID, err := alloc.Alloc(0)
 	if err != nil {
 		t.Fatal(err)
@@ -1071,4 +1083,175 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 			t.Fatalf("expected ErrSpanNativeReducerValidation for mixed-depth cyclic predecessor, got %v", err)
 		}
 	})
+}
+
+func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	store := newSerialBatchSpyStore()
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetOuterLeavesInValueLog(true)
+	z.SetLeafPageLog(store)
+	z.SetLeafPageReader(store)
+	z.SetIndexInternalPrefixCompression(true, true)
+
+	appendLeaf := func(kvs [][2]string) page.LeafLogPtr {
+		buf := make([]byte, page.PageSize)
+		b := z.newLeafBuilder(buf, nil)
+		b.SetPageID(0)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		ptr, err := store.AppendLeafPage(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ptr
+	}
+
+	leaf0 := appendLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+	leaf1 := appendLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
+	leaf2Empty := appendLeaf(nil)
+
+	// Reserve page 0 so rootID != 0 (0 denotes an empty/cold-build tree).
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	rootID, err := alloc.Alloc(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.GetForWrite(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b.SetPageID(rootID)
+	for _, e := range []internalEntry{
+		{key: []byte{}, child: page.LeafLogChildRef(leaf0)},
+		{key: []byte("b1"), child: page.LeafLogChildRef(leaf1)},
+		{key: []byte{}, child: page.LeafLogChildRef(leaf2Empty)},
+	} {
+		if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.FinishNoNode()
+
+	// Delete b2 (in leaf1) and insert m1 (after b2) with CollectOldPointerRefs=true.
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.Delete([]byte("b2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{
+		SpanNativeApply:       true,
+		CollectOldPointerRefs: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions failed: %v", err)
+	}
+	if res.SpanNativeUsed {
+		t.Fatalf("expected span-native fallback on corrupted empty non-first leaf-log key")
+	}
+
+	// Dropped empty leaf2Empty must appear exactly once in RetiredOuterLeafPtrs.
+	retired := res.RetiredOuterLeafPtrs()
+	emptyCount := 0
+	for _, ptr := range retired {
+		if ptr == leaf2Empty {
+			emptyCount++
+		}
+	}
+	if emptyCount != 1 {
+		t.Fatalf("leaf2Empty retired count=%d want 1 (all=%v)", emptyCount, retired)
+	}
+
+	// Verify healed tree contents, strict internal ordering, and exact
+	// leaf-count delta accounting (coalesceLeafChildren may also merge leaf0+leaf1
+	// during delete maintenance, producing 1 leaf and net delta -2 instead of -1).
+	var got [][2]string
+	rootData, err := p.Get(res.RootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootNode := node.NewNode(rootData)
+	if rootNode.Count() < 1 || rootNode.Count() > 2 {
+		t.Fatalf("repaired root count=%d want 1 or 2", rootNode.Count())
+	}
+	var prevSep []byte
+	for i := uint16(0); i < rootNode.Count(); i++ {
+		sep, cr, err := rootNode.GetInternalEntryRefView(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 && (len(sep) == 0 || bytes.Compare(sep, prevSep) <= 0) {
+			t.Fatalf("repaired root[%d] invalid separator: prev=%q key=%q", i, prevSep, sep)
+		}
+		prevSep = append([]byte(nil), sep...)
+		raw, err := store.Read(cr.Log.ValuePtr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := node.NewNode(raw)
+		for j := uint16(0); j < ln.Count(); j++ {
+			k, v, _, _, _, err := ln.GetLeafEntryViewWithRevision(j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, [2]string{string(k), string(v)})
+		}
+	}
+	// RawLeafReferenceDelta must equal finalLeafCount - initialLeafCount (3).
+	wantDelta := int64(rootNode.Count()) - 3
+	deltas := make(map[uint32]int64)
+	ok, err := z.RawLeafReferenceDelta(&res, rootID, res.RootID, func(id uint32, d int64) error {
+		deltas[id] += d
+		return nil
+	})
+	if err != nil || !ok {
+		t.Fatalf("RawLeafReferenceDelta ok=%v err=%v", ok, err)
+	}
+	if deltas[leaf2Empty.ValueLogFileID()] != wantDelta {
+		t.Fatalf("RawLeafReferenceDelta[%d]=%d want %d (all=%v)", leaf2Empty.ValueLogFileID(), deltas[leaf2Empty.ValueLogFileID()], wantDelta, deltas)
+	}
+	want := [][2]string{{"a1", "v1"}, {"a2", "v2"}, {"b1", "vb1"}, {"m1", "vm1"}}
+	if len(got) != len(want) {
+		t.Fatalf("scan=%v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scan[%d]=%v want %v", i, got[i], want[i])
+		}
+	}
+
+	// Follow-up span-native apply on healed root must succeed using span-native.
+	wb2 := batch.New(nil, 1024)
+	defer wb2.Close()
+	if err := wb2.Set([]byte("m2"), []byte("vm2")); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := z.ApplyWithOptions(res.RootID, wb2, ApplyOptions{
+		SpanNativeApply:       true,
+		CollectOldPointerRefs: true,
+	})
+	if err != nil {
+		t.Fatalf("follow-up ApplyWithOptions failed: %v", err)
+	}
+	if !res2.SpanNativeUsed {
+		t.Fatalf("expected follow-up apply on repaired root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
+	}
 }

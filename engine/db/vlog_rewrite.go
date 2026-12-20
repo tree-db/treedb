@@ -3706,6 +3706,12 @@ func (db *DB) HasSmallRewriteLaneCoalesceCandidates(opts ValueLogRewriteOnlineOp
 	if db == nil || db.valueLogManager == nil {
 		return false
 	}
+	db.rewriteCoalesceSkipMu.Lock()
+	saturated := db.rewriteCoalesceSaturatedUntil.After(time.Now())
+	db.rewriteCoalesceSkipMu.Unlock()
+	if saturated {
+		return false
+	}
 	if isRewriteLaneReserved(defaultRewriteLaneID, db.valueLogManager.ReservedRewriteLanes()) {
 		return false
 	}
@@ -3888,16 +3894,41 @@ func pickRewriteCoalesceGroup(
 	if n < rewriteCoalesceMinCount {
 		return nil
 	}
-	// Precompute suffix minimum copyBytes in O(n) so tight budgets return nil
-	// immediately without rescanning every suffix quadratically.
-	suffixMinCopy := make([]int64, n)
-	suffixMinCopy[n-1] = unselected[n-1].copyBytes
-	for i := n - 2; i >= 0; i-- {
-		minCopy := unselected[i].copyBytes
-		if suffixMinCopy[i+1] < minCopy {
-			minCopy = suffixMinCopy[i+1]
+	maxLiveForGroup := targetSegBytes
+	if maxSourceBytes > 0 {
+		remSource := maxSourceBytes - selectedBytes
+		if remSource < maxLiveForGroup {
+			maxLiveForGroup = remSource
 		}
-		suffixMinCopy[i] = minCopy
+	}
+	if maxLiveForGroup <= 0 {
+		return nil
+	}
+	// Precompute prefix 1st and 2nd smallest copyBytes in O(n) (unselected is
+	// sorted ascending by liveBytes) so each candidate checks whether ANY
+	// distinct peer fits both maxLiveForGroup and maxCopiedBytes in O(log n),
+	// avoiding quadratic rescans even when copy and source budgets conflict.
+	prefMin1 := make([]int64, n)
+	prefMin1Idx := make([]int, n)
+	prefMin2 := make([]int64, n)
+	prefMin1[0] = unselected[0].copyBytes
+	prefMin1Idx[0] = 0
+	prefMin2[0] = math.MaxInt64
+	for i := 1; i < n; i++ {
+		c := unselected[i].copyBytes
+		if c < prefMin1[i-1] {
+			prefMin1[i] = c
+			prefMin1Idx[i] = i
+			prefMin2[i] = prefMin1[i-1]
+		} else {
+			prefMin1[i] = prefMin1[i-1]
+			prefMin1Idx[i] = prefMin1Idx[i-1]
+			if c < prefMin2[i-1] {
+				prefMin2[i] = c
+			} else {
+				prefMin2[i] = prefMin2[i-1]
+			}
+		}
 	}
 	hasTried := false
 	var minTriedCopyBytes int64
@@ -3905,8 +3936,23 @@ func pickRewriteCoalesceGroup(
 		if n-start < rewriteCoalesceMinCount {
 			break
 		}
+		candLive := unselected[start].liveBytes
+		if candLive > maxLiveForGroup {
+			break
+		}
+		maxPeerLive := maxLiveForGroup - candLive
+		r := sort.Search(n, func(i int) bool {
+			return unselected[i].liveBytes > maxPeerLive
+		}) - 1
+		if r <= start {
+			continue
+		}
+		bestPeerCopy := prefMin1[r]
+		if prefMin1Idx[r] == start {
+			bestPeerCopy = prefMin2[r]
+		}
 		copyBytes := unselected[start].copyBytes
-		if copyBytes > maxCopiedBytes || suffixMinCopy[start+1] > maxCopiedBytes-copyBytes {
+		if copyBytes > maxCopiedBytes || bestPeerCopy > maxCopiedBytes-copyBytes {
 			continue
 		}
 		if hasTried && copyBytes >= minTriedCopyBytes {

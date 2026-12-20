@@ -4359,6 +4359,28 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 	if got := selectRewriteCoalesceAdditions(bigPool, map[uint32]struct{}{}, 0, 0, 0, minPairCopy, 1<<20); len(got) != 2 || got[0] != bigPool[bigN-2].fileID || got[1] != bigPool[bigN-1].fileID {
 		t.Fatalf("expected final exact-fit pair [%d %d] under budget %d, got=%v", bigPool[bigN-2].fileID, bigPool[bigN-1].fileID, minPairCopy, got)
 	}
+
+	// Conflicting maxSourceBytes + maxCopiedBytes: 2,000 segments with
+	// liveBytes=1_000_000 and decreasing copyBytes, plus a final outlier with
+	// liveBytes=1_000_001 and copyBytes=940_001 that satisfies maxCopiedBytes
+	// with earlier candidates but violates maxSourceBytes=2_000_000.
+	// Prefix min + binary search must return nil without quadratic rescans.
+	conflictPool := make([]rewriteCoalesceCandidate, bigN+1)
+	for i := 0; i < bigN; i++ {
+		conflictPool[i] = rewriteCoalesceCandidate{
+			fileID:    mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+1)),
+			liveBytes: 1_000_000,
+			copyBytes: int64(999_000 - i),
+		}
+	}
+	conflictPool[bigN] = rewriteCoalesceCandidate{
+		fileID:    mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(bigN+1)),
+		liveBytes: 1_000_001,
+		copyBytes: 940_001,
+	}
+	if got := selectRewriteCoalesceAdditions(conflictPool, map[uint32]struct{}{}, 0, 0, 2_000_000, 1_940_000, 4<<20); len(got) != 0 {
+		t.Fatalf("expected nil under conflicting source/copy budgets, got=%v", got)
+	}
 }
 
 func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {
@@ -4754,6 +4776,108 @@ func TestValueLogRewriteOnline_FollowUpCoalesceSkipsLiveEstimateWithoutTwoEligib
 	}
 	if liveEstimateCalls != 1 {
 		t.Fatalf("expected only 1 live-byte estimation (follow-up skipped with <2 eligible small lane-253 peers), got=%d", liveEstimateCalls)
+	}
+}
+
+func TestHasSmallRewriteLaneCoalesceCandidates_SkipsDuringSaturationCooldown(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// One stale lane-0 segment (behind active marker) + two small sealed
+	// lane-253 peers (behind active lane-253 marker).
+	incomp := make([]byte, 600<<10)
+	for i := range incomp {
+		incomp[i] = byte((i*37 + 13) ^ (i >> 8))
+	}
+	dead := make([]byte, 700<<10)
+	for i := range dead {
+		dead[i] = byte((i*23 + 19) ^ (i >> 9))
+	}
+	pLane0 := appendPointersInNewSegment(t, dir, 0, 1, 93_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return incomp
+		}
+		return dead
+	})
+	pLane0Act := appendPointersInNewSegment(t, dir, 0, 2, 93_150_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xD1}, 512)
+	})
+	p1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 93_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xE1}, 4096)
+	})
+	p2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 93_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xE2}, 4096)
+	})
+	pAct := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 93_400_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xE3}, 4096)
+	})
+	b := d.NewBatch().(*Batch)
+	for k, p := range map[string]page.ValuePtr{
+		"sat-l0":   pLane0[0],
+		"sat-l0-a": pLane0Act[0],
+		"sat-p1":   p1[0],
+		"sat-p2":   p2[0],
+		"sat-act":  pAct[0],
+	} {
+		if err := b.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", k, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	opts := ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:               1 << 20,
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+	}
+	if !d.HasSmallRewriteLaneCoalesceCandidates(opts) {
+		t.Fatalf("expected candidates available before saturation cooldown")
+	}
+
+	// Activate saturation cooldown: HasSmallRewriteLaneCoalesceCandidates must
+	// return false and follow-up coalescing must skip its live-byte scan.
+	d.rewriteCoalesceSkipMu.Lock()
+	d.rewriteCoalesceSaturatedUntil = time.Now().Add(time.Minute)
+	d.rewriteCoalesceSkipMu.Unlock()
+	if d.HasSmallRewriteLaneCoalesceCandidates(opts) {
+		t.Fatalf("expected HasSmallRewriteLaneCoalesceCandidates=false during saturation cooldown")
+	}
+
+	var liveEstimateCalls int
+	unregister := registerRewritePlanLiveEstimateHook(func() {
+		liveEstimateCalls++
+	})
+	defer unregister()
+
+	stats, err := d.ValueLogRewriteOnline(ctx, opts)
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(during cooldown): %v", err)
+	}
+	if stats.RecordsCopied != 1 {
+		t.Fatalf("expected only stale lane-0 record rewritten during cooldown, got=%+v", stats)
+	}
+	if liveEstimateCalls != 1 {
+		t.Fatalf("expected only 1 live-byte estimation (follow-up skipped during cooldown), got=%d", liveEstimateCalls)
+	}
+
+	// Once cooldown expires, candidates are visible again.
+	d.rewriteCoalesceSkipMu.Lock()
+	d.rewriteCoalesceSaturatedUntil = time.Now().Add(-time.Second)
+	d.rewriteCoalesceSkipMu.Unlock()
+	if !d.HasSmallRewriteLaneCoalesceCandidates(opts) {
+		t.Fatalf("expected candidates visible again after saturation cooldown expires")
 	}
 }
 

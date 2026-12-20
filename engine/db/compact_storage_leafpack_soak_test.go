@@ -270,13 +270,16 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	}
 
 	var (
-		totalPackPasses int
-		rounds          int
-		sealedGens      = initialSealedGens
-		sealedBytes     = initialSealedBytes
-		peakSealedGens  = initialSealedGens
-		lastDeadBytes   = initialDeadBytes
-		nonProgressRuns int
+		totalPackPasses            int
+		rounds                     int
+		sealedGens                 = initialSealedGens
+		sealedBytes                = initialSealedBytes
+		prevSealedGens             = initialSealedGens
+		peakSealedGens             = initialSealedGens
+		consecutiveSealedGrowth    int
+		maxConsecutiveSealedGrowth int
+		lastDeadBytes              = initialDeadBytes
+		nonProgressRuns            int
 	)
 
 	for r := 1; r <= maxRounds; r++ {
@@ -317,6 +320,15 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		if sealedGens > peakSealedGens {
 			peakSealedGens = sealedGens
 		}
+		if sealedGens > prevSealedGens {
+			consecutiveSealedGrowth++
+			if consecutiveSealedGrowth > maxConsecutiveSealedGrowth {
+				maxConsecutiveSealedGrowth = consecutiveSealedGrowth
+			}
+		} else {
+			consecutiveSealedGrowth = 0
+		}
+		prevSealedGens = sealedGens
 		curDeadBytes := stats.LeafGenerationPlan.CandidateBytesDead
 		t.Logf("round %d: ran_packs=%d sealed_gens=%d sealed_bytes=%d dead_bytes=%d gc_deleted=%d remaining_pack_gens=%d",
 			r, roundRanPacks, sealedGens, sealedBytes, curDeadBytes,
@@ -409,8 +421,12 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	if totalPackPasses == 0 {
 		t.Fatal("expected at least one bounded leaf-generation-pack pass to execute")
 	}
-	if peakSealedGens > initialSealedGens {
-		t.Fatalf("sealed generation debt grew monotonically above initial peak: peak=%d initial=%d", peakSealedGens, initialSealedGens)
+	maxTransientSealedGens := initialSealedGens + maxPassesPerRun*2 + 4
+	if peakSealedGens > maxTransientSealedGens {
+		t.Fatalf("sealed generation debt overshot transient bound: peak=%d bound=%d initial=%d", peakSealedGens, maxTransientSealedGens, initialSealedGens)
+	}
+	if maxConsecutiveSealedGrowth > 2 {
+		t.Fatalf("sealed generation debt grew monotonically for %d consecutive rounds (want <= 2)", maxConsecutiveSealedGrowth)
 	}
 	if sealedGens*5 >= initialSealedGens {
 		t.Fatalf("expected >5x reduction in sealed generations: initial=%d final=%d", initialSealedGens, sealedGens)

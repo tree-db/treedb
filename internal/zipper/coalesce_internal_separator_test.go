@@ -2813,4 +2813,206 @@ func TestLazyEmptyInternalKeyDetection_MutatesEarlierChildAndRollsBackPrepare(t 
 			t.Fatalf("scan=%v want %v", got, want)
 		}
 	})
+
+	t.Run("retry_reclaims_abandoned_pages", func(t *testing.T) {
+		for _, useWithOptions := range []bool{false, true} {
+			name := "apply"
+			if useWithOptions {
+				name = "apply_with_options"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				baseAlloc := &MockAllocator{p: p}
+				var allocated []uint64
+				alloc := &trackingAllocator{inner: baseAlloc, onAlloc: func(id uint64) { allocated = append(allocated, id) }}
+				z := New(p, alloc)
+
+				buildLeaf := func(kvs [][2]string) uint64 {
+					id, err := baseAlloc.Alloc(0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := p.GetForWrite(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b := z.newLeafBuilder(data, nil)
+					b.SetPageID(id)
+					for _, kv := range kvs {
+						if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					b.FinishNoNode()
+					return id
+				}
+
+				if _, err := baseAlloc.Alloc(0); err != nil {
+					t.Fatal(err)
+				}
+				leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+				leaf1 := buildLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
+				leaf2Empty := buildLeaf(nil)
+				rootID, err := baseAlloc.Alloc(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rdata, err := p.GetForWrite(rootID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rb := z.newBuilderForType(rdata, page.PageTypeInternal, nil)
+				rb.SetPageID(rootID)
+				for _, e := range []internalEntry{
+					{key: []byte{}, child: page.PageChildRef(leaf0)},
+					{key: []byte("b1"), child: page.PageChildRef(leaf1)},
+					{key: []byte{}, child: page.PageChildRef(leaf2Empty)},
+				} {
+					if err := rb.AddInternalChildRef(e.key, e.child); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rb.FinishNoNode()
+
+				wb := batch.New(nil, 1024)
+				defer wb.Close()
+				if err := wb.Set([]byte("a1"), []byte("v1-new")); err != nil {
+					t.Fatal(err)
+				}
+				if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+					t.Fatal(err)
+				}
+				var (
+					newRoot uint64
+					retired []uint64
+				)
+				if useWithOptions {
+					res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{CollectOldPointerRefs: true})
+					if err != nil {
+						t.Fatalf("ApplyWithOptions: %v", err)
+					}
+					newRoot, retired = res.RootID, res.PendingRetiredPages
+				} else {
+					var err error
+					newRoot, retired, _, err = z.Apply(rootID, wb)
+					if err != nil {
+						t.Fatalf("Apply: %v", err)
+					}
+				}
+				reachable := make(map[uint64]bool)
+				var walk func(uint64)
+				walk = func(id uint64) {
+					reachable[id] = true
+					img, err := p.Get(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := node.NewNode(img)
+					if n.Type() != page.PageTypeInternal {
+						return
+					}
+					for i := uint16(0); i < n.Count(); i++ {
+						_, cr, err := n.GetInternalEntryRefView(i)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if cr.Kind == page.ChildRefPage {
+							walk(cr.Page)
+						}
+					}
+				}
+				walk(newRoot)
+				retiredSet := make(map[uint64]bool, len(retired))
+				for _, id := range retired {
+					retiredSet[id] = true
+				}
+				// Every allocated page (including those from the aborted first
+				// attempt) must be either reachable from newRoot or reclaimed in retired.
+				if len(allocated) == 0 {
+					t.Fatal("expected allocations during apply")
+				}
+				for _, id := range allocated {
+					if !reachable[id] && !retiredSet[id] {
+						t.Fatalf("allocated page %d leaked (not reachable from newRoot=%d and not in retired=%v)", id, newRoot, retired)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("direct_apply_rejects_cycle_before_empty_separator", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		alloc := &MockAllocator{p: p}
+		z := New(p, alloc)
+		if _, err := alloc.Alloc(0); err != nil {
+			t.Fatal(err)
+		}
+		leafID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ldata, err := p.GetForWrite(leafID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lb := z.newLeafBuilder(ldata, nil)
+		lb.SetPageID(leafID)
+		if err := lb.AddLeafEntry([]byte("b"), []byte("1"), node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatal(err)
+		}
+		lb.FinishNoNode()
+
+		rootID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdata, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb := z.newBuilderForType(rdata, page.PageTypeInternal, nil)
+		rb.SetPageID(rootID)
+		for _, e := range []internalEntry{
+			{key: []byte{}, child: page.PageChildRef(rootID)},
+			{key: []byte("b"), child: page.PageChildRef(leafID)},
+			{key: []byte{}, child: page.PageChildRef(rootID)},
+		} {
+			if err := rb.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rb.FinishNoNode()
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := z.Apply(rootID, wb); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("Apply err=%v want ErrSpanNativeReducerValidation", err)
+		}
+	})
+}
+
+type trackingAllocator struct {
+	inner   PageAllocator
+	onAlloc func(uint64)
+}
+
+func (a *trackingAllocator) Alloc(hint uint64) (uint64, error) {
+	id, err := a.inner.Alloc(hint)
+	if err == nil && a.onAlloc != nil {
+		a.onAlloc(id)
+	}
+	return id, err
 }

@@ -400,6 +400,8 @@ type mergeScratch struct {
 	spanRangeRetiredScratch   [][]uint64
 	spanRangeSplitsScratch    []spanNativeLeafSplitRange
 	spanRootRefsScratch       []Split
+	attemptAllocs             []uint64
+	trackAttemptAllocs        bool
 }
 
 func newMergeScratch() *mergeScratch {
@@ -492,6 +494,12 @@ func (s *mergeScratch) reset() {
 	} else {
 		clear(s.splitArena)
 		s.splitArena = s.splitArena[:0]
+	}
+	s.trackAttemptAllocs = false
+	if cap(s.attemptAllocs) > mergeSplitArenaKeepCap {
+		s.attemptAllocs = nil
+	} else {
+		s.attemptAllocs = s.attemptAllocs[:0]
 	}
 	if cap(s.outerLeafBuildPages) > mergeOuterLeafPageKeepCap {
 		if len(s.outerLeafBuildPages) > mergeOuterLeafPageKeepCap {
@@ -2076,6 +2084,7 @@ type applyRunConfig struct {
 	oldEntriesRemoved           *uint64
 	unchangedPrimaryBase        *unchangedPrimaryBaseEvidence
 	eagerMalformedInternalCheck bool
+	writeDepth                  uint16
 }
 
 // Apply applies the batch to the tree rooted at rootID.
@@ -2143,12 +2152,31 @@ func (z *Zipper) applyWithConfig(rootID uint64, b *batch.Batch, cfg applyRunConf
 	if cfg.rawLeaves != nil || cfg.oldPointerRefs != nil || cfg.oldEntriesRemoved != nil {
 		newRootRef, splits, retired, metrics, err = z.runWriteRecursiveTracked(rootID, ops, ranges, maintenance, budget, metrics, scratch, cfg)
 	} else {
+		track := scratch != nil && !maintenance && !cfg.eagerMalformedInternalCheck
+		if track {
+			scratch.attemptAllocs = scratch.attemptAllocs[:0]
+			scratch.trackAttemptAllocs = true
+		}
 		newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, cfg)
 		if errors.Is(err, errMalformedEmptyInternalKeyRetry) && !cfg.eagerMalformedInternalCheck {
+			var abandoned []uint64
+			if track && len(scratch.attemptAllocs) > 0 {
+				abandoned = append([]uint64(nil), scratch.attemptAllocs...)
+			}
+			if scratch != nil {
+				scratch.attemptAllocs = scratch.attemptAllocs[:0]
+				scratch.trackAttemptAllocs = false
+			}
 			retired = nil
 			metrics = adaptive.Metrics{ZipperApplyOps: len(ops) + len(ranges)}
 			cfg.eagerMalformedInternalCheck = true
 			newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, cfg)
+			if err == nil && len(abandoned) > 0 {
+				retired = append(retired, abandoned...)
+			}
+		} else if scratch != nil {
+			scratch.attemptAllocs = scratch.attemptAllocs[:0]
+			scratch.trackAttemptAllocs = false
 		}
 	}
 	if err != nil {
@@ -2304,9 +2332,22 @@ func (z *Zipper) runWriteRecursiveTracked(rootID uint64, ops []batch.Entry, rang
 	if cfg.oldEntriesRemoved != nil {
 		attemptCfg.oldEntriesRemoved = &localOldEntries
 	}
+	track := scratch != nil && !maintenance && !attemptCfg.eagerMalformedInternalCheck
+	if track {
+		scratch.attemptAllocs = scratch.attemptAllocs[:0]
+		scratch.trackAttemptAllocs = true
+	}
 	var retired []uint64
 	newRootRef, splits, err := z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, attemptCfg)
 	if errors.Is(err, errMalformedEmptyInternalKeyRetry) && !attemptCfg.eagerMalformedInternalCheck {
+		var abandoned []uint64
+		if track && len(scratch.attemptAllocs) > 0 {
+			abandoned = append([]uint64(nil), scratch.attemptAllocs...)
+		}
+		if scratch != nil {
+			scratch.attemptAllocs = scratch.attemptAllocs[:0]
+			scratch.trackAttemptAllocs = false
+		}
 		retired = nil
 		metrics = adaptive.Metrics{ZipperApplyOps: len(ops) + len(ranges)}
 		if cfg.rawLeaves != nil {
@@ -2320,6 +2361,12 @@ func (z *Zipper) runWriteRecursiveTracked(rootID uint64, ops []batch.Entry, rang
 		}
 		attemptCfg.eagerMalformedInternalCheck = true
 		newRootRef, splits, err = z.writeRecursive(page.PageChildRef(rootID), ops, ranges, maintenance, budget, &metrics, nil, nil, &retired, scratch, true, attemptCfg)
+		if err == nil && len(abandoned) > 0 {
+			retired = append(retired, abandoned...)
+		}
+	} else if scratch != nil {
+		scratch.attemptAllocs = scratch.attemptAllocs[:0]
+		scratch.trackAttemptAllocs = false
 	}
 	if err != nil {
 		return page.ChildRef{}, nil, nil, metrics, err
@@ -2818,9 +2865,14 @@ func (z *Zipper) ensureRootPage(key []byte, ref page.ChildRef, metrics *adaptive
 	return rootID, nil
 }
 
+const maxWriteRecursiveDepth = 64
+
 // writeRecursive handles the COW merge.
 // Returns: newPageID, splits, error.
 func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []batch.DeleteRange, maintenance bool, budget *maintenanceBudget, metrics *adaptive.Metrics, low, high []byte, retired *[]uint64, scratch *mergeScratch, isRoot bool, cfg applyRunConfig) (page.ChildRef, []Split, error) {
+	if cfg.writeDepth > maxWriteRecursiveDepth {
+		return page.ChildRef{}, nil, fmt.Errorf("%w: internal page cycle or excessive write depth %d", ErrSpanNativeReducerValidation, cfg.writeDepth)
+	}
 	oldNode, oldFromPager, leafScratch, leafScratchRef, leafViewLease, loadSource, err := z.loadNodeRefView(ref, scratch)
 	if err != nil {
 		return page.ChildRef{}, nil, err
@@ -2884,6 +2936,9 @@ func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []b
 		if err != nil {
 			return page.ChildRef{}, nil, err
 		}
+		if scratch != nil && scratch.trackAttemptAllocs {
+			scratch.attemptAllocs = append(scratch.attemptAllocs, newPageID)
+		}
 		newData, err := z.pager.GetForWrite(newPageID)
 		if err != nil {
 			return page.ChildRef{}, nil, err
@@ -2898,6 +2953,9 @@ func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []b
 		newPageID, err := z.allocator.Alloc(ref.Page)
 		if err != nil {
 			return page.ChildRef{}, nil, err
+		}
+		if scratch != nil && scratch.trackAttemptAllocs {
+			scratch.attemptAllocs = append(scratch.attemptAllocs, newPageID)
 		}
 		newData, err := z.pager.GetForWrite(newPageID)
 		if err != nil {
@@ -3341,6 +3399,9 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 				if err != nil {
 					return page.ChildRef{}, nil, err
 				}
+				if scratch != nil && scratch.trackAttemptAllocs {
+					scratch.attemptAllocs = append(scratch.attemptAllocs, sid)
+				}
 				sdata, err = z.pager.GetForWrite(sid)
 				if err != nil {
 					return page.ChildRef{}, nil, err
@@ -3664,6 +3725,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					}
 				}
 				childCfg := cfg
+				childCfg.writeDepth++
 				childCfg.leafPagePersister = leafBatcher
 				recurseLow := tightestLowerBound(low, childLowKey)
 				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
@@ -3686,7 +3748,9 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					return page.ChildRef{}, nil, err
 				}
 				recurseLow := tightestLowerBound(low, childLowKey)
-				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
+				childCfg := cfg
+				childCfg.writeDepth++
+				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
 				if writeErr != nil {
 					return page.ChildRef{}, nil, writeErr
 				}
@@ -3867,6 +3931,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			var childMetrics adaptive.Metrics
 			childRet := children[i].retired[:0]
 			localCfg := childCfg
+			localCfg.writeDepth++
 			if childRawLeaves != nil {
 				localCfg.rawLeaves = &childRawLeaves[i]
 			}
@@ -3975,6 +4040,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		for i := range children {
 			if len(children[i].ops) > 0 {
 				childCfg := cfg
+				childCfg.writeDepth++
 				if canBatchOuterLeaves && children[i].child.Kind == page.ChildRefLeafLog {
 					if leafBatcher == nil {
 						leafBatcher = acquireSerialLeafBatcher()
@@ -5396,7 +5462,9 @@ func (z *Zipper) applyNormalizedInternal(oldNode *node.Node, builder *node.Build
 				firstEntry = false
 				continue
 			}
-			newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
+			childCfg := cfg
+			childCfg.writeDepth++
+			newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
 			if writeErr != nil {
 				return page.ChildRef{}, nil, writeErr
 			}
@@ -5448,7 +5516,9 @@ func (z *Zipper) applyNormalizedInternal(oldNode *node.Node, builder *node.Build
 			entries = append(entries, internalEntry{key: e.key, child: e.child})
 			continue
 		}
-		newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, cfg)
+		childCfg := cfg
+		childCfg.writeDepth++
+		newChildRef, childSplits, writeErr := z.writeRecursive(e.child, childOps, childRanges, maintenance, budget, metrics, recurseLow, childHigh, retired, scratch, false, childCfg)
 		if writeErr != nil {
 			return page.ChildRef{}, nil, writeErr
 		}
@@ -5740,6 +5810,9 @@ func (z *Zipper) createNewSplitInternal(currentTarget, rootBuilder *node.Builder
 	sid, err := z.allocator.Alloc(prevPageID)
 	if err != nil {
 		return nil, err
+	}
+	if scratch != nil && scratch.trackAttemptAllocs {
+		scratch.attemptAllocs = append(scratch.attemptAllocs, sid)
 	}
 
 	sdata, err := z.pager.GetForWrite(sid)

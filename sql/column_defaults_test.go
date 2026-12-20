@@ -1333,3 +1333,117 @@ func TestColumnDefaultsUnaryNullPredicateRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnDefaultsQuotedDefaultIdentNotKeyword(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE quoted_def (id INT PRIMARY KEY, n INT DEFAULT 8)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO quoted_def (id, n) VALUES (1, "DEFAULT")`); err == nil {
+		t.Fatal(`expected INSERT with quoted "DEFAULT" to fail instead of using column DEFAULT`)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO quoted_def (id, n) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE quoted_def SET n = "DEFAULT" WHERE id = 1`); err == nil {
+		t.Fatal(`expected UPDATE with quoted "DEFAULT" to fail instead of using column DEFAULT`)
+	}
+	var n int64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM quoted_def WHERE id = 1`).Scan(&n); err != nil || n != 10 {
+		t.Fatalf("row should remain unchanged at n=10, got n=%d err=%v", n, err)
+	}
+}
+
+func TestColumnDefaultsJSONBUpdateSetDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE jsonb_defs (
+		id INT PRIMARY KEY,
+		j_str JSONB NOT NULL DEFAULT '"hello"',
+		j_numstr JSONB NOT NULL DEFAULT '"123"',
+		j_obj JSONB NOT NULL DEFAULT '{"a":1}',
+		j_null JSONB DEFAULT 'null'
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE jsonb_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jsonb_defs (id, j_str, j_numstr, j_obj, j_null) VALUES (1, '"x"', '"0"', '{}', '{"k":1}')`); err != nil {
+		t.Fatalf("INSERT jsonb_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE jsonb_defs SET j_str = DEFAULT, j_numstr = DEFAULT, j_obj = DEFAULT, j_null = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE jsonb_defs SET DEFAULT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jsonb_defs (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT jsonb_defs omitted: %v", err)
+	}
+	var jStr, jNumStr any
+	var jObj string
+	var jNull stdsql.NullString
+	var insStr, insNumStr any
+	var insObj string
+	var insNull stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT j_str, j_numstr, j_obj, j_null FROM jsonb_defs WHERE id = 1`).Scan(&jStr, &jNumStr, &jObj, &jNull); err != nil {
+		t.Fatalf("SELECT jsonb_defs updated: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT j_str, j_numstr, j_obj, j_null FROM jsonb_defs WHERE id = 2`).Scan(&insStr, &insNumStr, &insObj, &insNull); err != nil {
+		t.Fatalf("SELECT jsonb_defs inserted: %v", err)
+	}
+	if s, ok := jStr.(string); !ok || s != "hello" {
+		t.Fatalf("j_str = %#v (%T), want string %q", jStr, jStr, "hello")
+	}
+	if s, ok := jNumStr.(string); !ok || s != "123" {
+		t.Fatalf("j_numstr = %#v (%T), want string %q", jNumStr, jNumStr, "123")
+	}
+	if jObj != `{"a":1}` {
+		t.Fatalf("j_obj = %q, want %q", jObj, `{"a":1}`)
+	}
+	if jStr != insStr || jNumStr != insNumStr || jObj != insObj || jNull != insNull {
+		t.Fatalf("UPDATE SET DEFAULT (%#v,%#v,%q,%+v) != INSERT omitted (%#v,%#v,%q,%+v)", jStr, jNumStr, jObj, jNull, insStr, insNumStr, insObj, insNull)
+	}
+	if jNull.Valid {
+		t.Fatalf("j_null = %+v, want NULL", jNull)
+	}
+}
+
+func TestColumnDefaultsUpdateReturningVolatileRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ret_vol_s', 20)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ret_vol (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('ret_vol_s'), g INT GENERATED ALWAYS AS (n * 2) STORED NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE ret_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ret_vol (id, n) VALUES (1, 5)`); err != nil {
+		t.Fatalf("INSERT ret_vol: %v", err)
+	}
+	var g int64
+	err = conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING g`).Scan(&g)
+	if err == nil {
+		t.Fatal("expected UPDATE ... RETURNING with volatile DEFAULT to fail closed (#766)")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 20 {
+		t.Fatalf("rejected UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	}
+}

@@ -1826,6 +1826,9 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
+	if hasDeferredDefaultOps(ops) {
+		return nil, stats, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
+	}
 
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err

@@ -710,7 +710,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 					if err != nil {
 						return nil, err
 					}
-					op.Val = rowValueToQueryValue(*rowCol, rv)
+					op.Val = defaultRowValueToUpdateQueryValue(*rowCol, rv)
 				}
 			} else {
 				op.Val = query.NullValue()
@@ -2935,7 +2935,7 @@ func observeSerialValue(
 
 func isDefaultKeywordExpr(expr Expr) bool {
 	id, ok := expr.(*IdentExpr)
-	return ok && len(id.Parts) == 1 && strings.EqualFold(id.Parts[0], "DEFAULT")
+	return ok && len(id.Parts) == 1 && (len(id.quotedParts) == 0 || !id.quotedParts[0]) && strings.EqualFold(id.Parts[0], "DEFAULT")
 }
 
 func execInsertRowSchema(

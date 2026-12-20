@@ -362,6 +362,16 @@ func hasDeferredDefaultOps(ops []compiledUpdateOp) bool {
 	return false
 }
 
+func defaultRowValueToUpdateQueryValue(col collections.RowColumnDef, rv collections.RowValue) query.Value {
+	if col.Type == collections.RowColJSON && col.ArrayElementType == "" && !rv.IsNull {
+		if len(rv.Bytes) > 0 {
+			return query.StringValue(string(rv.Bytes))
+		}
+		return query.StringValue(rv.String)
+	}
+	return rowValueToQueryValue(col, rv)
+}
+
 func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) ([]compiledUpdateOp, error) {
 	if !hasDeferredDefaultOps(ops) {
 		return ops, nil
@@ -377,7 +387,7 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 		if err != nil {
 			return nil, err
 		}
-		out[i].Val = rowValueToQueryValue(sc, rv)
+		out[i].Val = defaultRowValueToUpdateQueryValue(sc, rv)
 		out[i].DefaultCol = nil
 	}
 	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, out); err != nil {

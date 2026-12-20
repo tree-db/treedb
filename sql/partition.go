@@ -487,8 +487,11 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 	inherited := make([]ColumnDef, len(parentMeta.Options.RowSchema.Columns))
 	for i, c := range parentMeta.Options.RowSchema.Columns {
 		tname := rowColTypeToSQL[c.Type]
+		declaredType := rowDeclaredSQLType(c)
 		if c.ArrayElementType != "" {
 			tname = c.ArrayElementType + "[]"
+		} else if declaredType != "" {
+			tname, _, _ = strings.Cut(declaredType, "(")
 		} else if tname == "" {
 			tname = "TEXT"
 		}
@@ -496,7 +499,7 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 		if c.GeneratedExpr != "" {
 			genExpr = rebindCheckExprSQL(c.GeneratedExpr, stmt.PartitionOf.Parent)
 		}
-		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement, GeneratedExpr: genExpr}
+		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, declaredType: declaredType, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement, GeneratedExpr: genExpr, DefaultExpr: c.DefaultExpr}
 	}
 	eff := *stmt
 	eff.Columns = inherited

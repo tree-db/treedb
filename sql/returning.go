@@ -1588,8 +1588,9 @@ func applyUpdateChunkReturningIDs(
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
-		if hasIncOp(ops) {
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
 			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+			colName := col.Meta().Name
 			for _, id := range ids {
 				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 				if err != nil {
@@ -1601,6 +1602,12 @@ func applyUpdateChunkReturningIDs(
 				if len(filteredOps) == 0 {
 					matchedIDs = append(matchedIDs, id)
 					continue
+				}
+				if hasDeferredDefaultOps(filteredOps) {
+					filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+					if err != nil {
+						return nil, stats, err
+					}
 				}
 				patches, err := buildTemplateV1Patches(filteredOps)
 				if err != nil {
@@ -1847,9 +1854,13 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
+	}
+	if hasVolatileDefaultOps(ops) {
+		return nil, stats, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
 	}
 
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {

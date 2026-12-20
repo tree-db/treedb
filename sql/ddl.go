@@ -1201,6 +1201,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					ArrayElementType: mappedCols[i].arrayElemType,
 
 					GeneratedExpr: col.GeneratedExpr,
+					DefaultExpr:   col.DefaultExpr,
 				}
 			}
 			return &collections.RowSchema{
@@ -1540,9 +1541,22 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if col.GeneratedExpr != "" && cfg.RowSchema == nil {
 				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 			}
+			if col.DefaultExpr != "" && cfg.RowSchema == nil {
+				return fmt.Errorf("treedb/sql: DEFAULT expression on column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 		}
 		if err := validateGeneratedColumnDefs(stmt.Name, stmt.Columns); err != nil {
 			return err
+		}
+		if cfg.RowSchema != nil {
+			for i, col := range stmt.Columns {
+				if col.DefaultExpr == "" {
+					continue
+				}
+				if err := validateColumnDefaultExpr(ctx, mgr, cfg.RowSchema.Columns[i], col.DefaultAST); err != nil {
+					return err
+				}
+			}
 		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
@@ -1823,6 +1837,10 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
 				genExpr = rebindCheckExprSQL(rc.GeneratedExpr, lc.SourceTable)
 			}
+			var defaultExpr string
+			if lc.IncludeDefaults {
+				defaultExpr = rc.DefaultExpr
+			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
@@ -1833,6 +1851,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
 				AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
 				GeneratedExpr: genExpr,
+				DefaultExpr:   defaultExpr,
 			})
 		}
 		return cols, nil
@@ -4946,6 +4965,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	colDef := stmt.Column
+	if colDef.DefaultExpr != "" {
+		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
+	}
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
 	}
@@ -5942,6 +5964,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	var droppedUserTypeCols []string
 	retypedUserTypes := map[string]string{}
 	targetEnumByCol := map[string]*persistedUserType{}
+	typeChangedCols := map[string]bool{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -6077,7 +6100,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.GeneratedExpr != "" {
 				return errGeneratedAlterDefault(c.def.Name)
 			}
-			// Columns never carry a persisted default, so this is a valid no-op.
+			c.def.DefaultExpr = ""
 		case AlterActionSetNotNull:
 			c.def.Nullable = false
 		case AlterActionDropNotNull:
@@ -6135,6 +6158,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			c.def.SQLIntegerBits = 0
+			typeChangedCols[c.def.Name] = true
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType
@@ -6143,6 +6167,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usings = append(usings, act.Using)
 				}
 			}
+		}
+	}
+	for _, c := range plan {
+		if c.def.DefaultExpr == "" || !typeChangedCols[c.def.Name] {
+			continue
+		}
+		if err := validateAlterColumnDefault(ctx, c.def, mgr, targetEnumByCol[c.def.Name]); err != nil {
+			return err
 		}
 	}
 	origTypes := make(map[string]collections.RowColumnType, len(oldCols))

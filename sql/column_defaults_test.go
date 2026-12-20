@@ -1,0 +1,2995 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
+	"treedb.dev/query"
+	tdbsql "treedb.dev/sql"
+)
+
+func colDefOpenDB(t *testing.T, dir string) *stdsql.DB {
+	t.Helper()
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("open treedb %q: %v", dir, err)
+	}
+	return db
+}
+
+func colDefAssertSQLState(t *testing.T, err error, wantCode string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error with SQLSTATE %s, got nil", wantCode)
+	}
+	var stateErr *tdbsql.SQLStateError
+	if !errors.As(err, &stateErr) {
+		t.Fatalf("expected *SQLStateError(%s), got %T: %v", wantCode, err, err)
+	}
+	if stateErr.Code != wantCode {
+		t.Fatalf("SQLSTATE = %q, want %q (err: %v)", stateErr.Code, wantCode, err)
+	}
+}
+
+func TestColumnDefaultsLuxoNotesAndExplicitDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const notesDDL = `CREATE TABLE "notes" (
+		"id" SERIAL PRIMARY KEY,
+		"body" TEXT NOT NULL DEFAULT '',
+		"created_at" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		"done" BOOLEAN NOT NULL DEFAULT FALSE,
+		"pinned" BOOLEAN NOT NULL DEFAULT FALSE,
+		"tag" TEXT NOT NULL DEFAULT 'general',
+		"title" TEXT NOT NULL,
+		"updated_at" TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);`
+	if _, err := db.ExecContext(ctx, notesDDL); err != nil {
+		t.Fatalf("CREATE TABLE notes: %v", err)
+	}
+
+	before := time.Now().UTC().Add(-time.Second)
+	if _, err := db.ExecContext(ctx, `INSERT INTO "notes" ("title") VALUES ('first')`); err != nil {
+		t.Fatalf("INSERT omitted defaults: %v", err)
+	}
+	after := time.Now().UTC().Add(time.Second)
+
+	var (
+		id        int64
+		body      string
+		createdAt string
+		done      bool
+		pinned    bool
+		tag       string
+		title     string
+		updatedAt string
+	)
+	if err := db.QueryRowContext(ctx, `SELECT "id", "body", "created_at", "done", "pinned", "tag", "title", "updated_at" FROM "notes" WHERE "title" = 'first'`).
+		Scan(&id, &body, &createdAt, &done, &pinned, &tag, &title, &updatedAt); err != nil {
+		t.Fatalf("SELECT first note: %v", err)
+	}
+	if id != 1 || body != "" || done || pinned || tag != "general" || title != "first" {
+		t.Fatalf("unexpected row values: id=%d body=%q done=%v pinned=%v tag=%q title=%q", id, body, done, pinned, tag, title)
+	}
+	if createdAt != updatedAt {
+		t.Fatalf("expected created_at == updated_at for single statement, got %q vs %q", createdAt, updatedAt)
+	}
+	ts, err := time.Parse("2006-01-02 15:04:05.999999-07", createdAt)
+	if err != nil {
+		ts, err = time.Parse("2006-01-02 15:04:05-07", createdAt)
+	}
+	if err != nil {
+		t.Fatalf("TIMESTAMPTZ DEFAULT NOW() produced invalid timestamp %q: %v", createdAt, err)
+	}
+	if ts.Before(before) || ts.After(after) {
+		t.Fatalf("timestamp %s outside [%s, %s]", ts, before, after)
+	}
+
+	// Explicit DEFAULT keyword in VALUES list.
+	if _, err := db.ExecContext(ctx, `INSERT INTO "notes" ("id", "body", "created_at", "done", "pinned", "tag", "title", "updated_at") VALUES (DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, 'second', DEFAULT)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT "id", "body", "done", "pinned", "tag" FROM "notes" WHERE "title" = 'second'`).
+		Scan(&id, &body, &done, &pinned, &tag); err != nil {
+		t.Fatalf("SELECT second note: %v", err)
+	}
+	if id != 2 || body != "" || done || pinned || tag != "general" {
+		t.Fatalf("unexpected explicit DEFAULT row: id=%d body=%q done=%v pinned=%v tag=%q", id, body, done, pinned, tag)
+	}
+}
+
+func TestColumnDefaultsTypesExpressionsAndTemporalSemantics(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE events (
+		id INT PRIMARY KEY,
+		flag_true BOOLEAN NOT NULL DEFAULT TRUE,
+		flag_false BOOLEAN NOT NULL DEFAULT FALSE,
+		score INT NOT NULL DEFAULT 42,
+		neg INT NOT NULL DEFAULT -7,
+		ratio DOUBLE PRECISION NOT NULL DEFAULT 3.5,
+		calc INT NOT NULL DEFAULT 10 + 5,
+		ts_plain TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		ts_prec TIMESTAMP(6) NOT NULL DEFAULT NOW(),
+		ts_tz TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		ts_tz_prec TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		ev_date DATE NOT NULL DEFAULT CURRENT_DATE,
+		note TEXT NOT NULL DEFAULT 'hi'
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE events: %v", err)
+	}
+
+	zoneCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	txBefore := time.Now().UTC()
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	txAfter := time.Now().UTC()
+	time.Sleep(25 * time.Millisecond)
+
+	if _, err := conn.ExecContext(zoneCtx, `INSERT INTO events (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT event 1: %v", err)
+	}
+	if _, err := conn.ExecContext(zoneCtx, `INSERT INTO events (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT event 2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		flagTrue, flagFalse    bool
+		score, neg, calc       int64
+		ratio                  float64
+		tsPlain, tsPrec        string
+		tsTZ, tsTZPrec, evDate string
+		note                   string
+		tsPlain2, tsTZ2        string
+	)
+	if err := conn.QueryRowContext(ctx, `SELECT flag_true, flag_false, score, neg, ratio, calc, ts_plain, ts_prec, ts_tz, ts_tz_prec, ev_date, note FROM events WHERE id = 1`).
+		Scan(&flagTrue, &flagFalse, &score, &neg, &ratio, &calc, &tsPlain, &tsPrec, &tsTZ, &tsTZPrec, &evDate, &note); err != nil {
+		t.Fatalf("SELECT event 1: %v", err)
+	}
+	if !flagTrue || flagFalse || score != 42 || neg != -7 || ratio != 3.5 || calc != 15 || note != "hi" {
+		t.Fatalf("unexpected scalar defaults: flagTrue=%v flagFalse=%v score=%d neg=%d ratio=%v calc=%d note=%q", flagTrue, flagFalse, score, neg, ratio, calc, note)
+	}
+
+	// TIMESTAMP and TIMESTAMP(6) must NOT carry timezone offsets.
+	tzSuffixRe := regexp.MustCompile(`[+-]\d{2}(:\d{2})?$`)
+	if tzSuffixRe.MatchString(tsPlain) {
+		t.Fatalf("TIMESTAMP default unexpectedly included timezone offset: %q", tsPlain)
+	}
+	if tzSuffixRe.MatchString(tsPrec) {
+		t.Fatalf("TIMESTAMP(6) default unexpectedly included timezone offset: %q", tsPrec)
+	}
+	// TIMESTAMPTZ and TIMESTAMPTZ(6) MUST carry timezone offsets.
+	if !tzSuffixRe.MatchString(tsTZ) {
+		t.Fatalf("TIMESTAMPTZ default missing timezone offset: %q", tsTZ)
+	}
+	if !tzSuffixRe.MatchString(tsTZPrec) {
+		t.Fatalf("TIMESTAMPTZ(6) default missing timezone offset: %q", tsTZPrec)
+	}
+
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyCurrentTimestampWindow(t, tsPlain, txBefore.In(nyLoc), txAfter.In(nyLoc))
+	verifyCurrentTimestampWindow(t, tsPrec, txBefore.In(nyLoc), txAfter.In(nyLoc))
+	if wantDate := txBefore.In(nyLoc).Format("2006-01-02"); evDate != wantDate && evDate != txAfter.In(nyLoc).Format("2006-01-02") {
+		t.Fatalf("CURRENT_DATE default = %q, want %q", evDate, wantDate)
+	}
+
+	// Transaction timestamp stability across statements in the same tx.
+	if err := conn.QueryRowContext(ctx, `SELECT ts_plain, ts_tz FROM events WHERE id = 2`).Scan(&tsPlain2, &tsTZ2); err != nil {
+		t.Fatalf("SELECT event 2: %v", err)
+	}
+	if tsPlain2 != tsPlain || tsTZ2 != tsTZ {
+		t.Fatalf("expected tx-stable defaults: (%q,%q) vs (%q,%q)", tsPlain, tsTZ, tsPlain2, tsTZ2)
+	}
+}
+
+func TestColumnDefaultsRejectionsAndNonRowEngines(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	stateCases := []struct {
+		name string
+		ddl  string
+		code string
+	}{
+		{"default_after_constraint", `CREATE TABLE t1 (a INT CONSTRAINT c1 DEFAULT 1)`, "42601"},
+		{"duplicate_default", `CREATE TABLE t2 (a INT DEFAULT 1 DEFAULT 2)`, "42601"},
+		{"default_with_serial", `CREATE TABLE t3 (a SERIAL DEFAULT 1)`, "42601"},
+		{"default_with_generated", `CREATE TABLE t4 (a INT, b INT DEFAULT 1 GENERATED ALWAYS AS (a + 1) STORED)`, "42601"},
+		{"generated_with_default", `CREATE TABLE t5 (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED DEFAULT 1)`, "42601"},
+		{"default_param", `CREATE TABLE t6 (a INT DEFAULT $1)`, "42601"},
+	}
+	for _, tc := range stateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			colDefAssertSQLState(t, err, tc.code)
+		})
+	}
+
+	errCases := []struct {
+		name       string
+		ddl        string
+		wantSubstr string
+	}{
+		{"default_ident", `CREATE TABLE e1 (a INT DEFAULT foo)`, "DEFAULT"},
+		{"default_subquery", `CREATE TABLE e2 (a INT DEFAULT (SELECT 1))`, "DEFAULT"},
+		{"default_aggregate", `CREATE TABLE e3 (a INT DEFAULT COUNT(*))`, "DEFAULT"},
+		{"int_default_now", `CREATE TABLE e4 (a INT DEFAULT NOW())`, "DEFAULT"},
+		{"bigint_default_current_timestamp", `CREATE TABLE e5 (a BIGINT DEFAULT CURRENT_TIMESTAMP)`, "DEFAULT"},
+		{"int_default_current_date", `CREATE TABLE e6 (a INT DEFAULT CURRENT_DATE)`, "DEFAULT"},
+		{"engine_document", `CREATE TABLE e7 (a TEXT DEFAULT 'x') ENGINE = document`, "row schema"},
+		{"engine_column", `CREATE TABLE e8 (a INT DEFAULT 1) ENGINE = column`, "row schema"},
+		{"engine_vector", `CREATE TABLE e9 (a VECTOR(2), b TEXT DEFAULT 'x') ENGINE = vector`, "row schema"},
+		{"engine_hybrid_non_row", `CREATE TABLE e10 (a TEXT DEFAULT 'x') ENGINE = hybrid WITH (document_format = 'json')`, "row schema"},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.ddl)
+			}
+			if strings.Contains(err.Error(), "invalid CHECK expression") {
+				t.Fatalf("error leaked CHECK label: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error %q missing substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsPersistAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	db1 := colDefOpenDB(t, dir)
+	if _, err := db1.ExecContext(ctx, `CREATE TABLE prefs (id INT PRIMARY KEY, theme TEXT NOT NULL DEFAULT 'light', active BOOLEAN NOT NULL DEFAULT TRUE)`); err != nil {
+		db1.Close()
+		t.Fatalf("CREATE TABLE prefs: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, `INSERT INTO prefs (id) VALUES (1)`); err != nil {
+		db1.Close()
+		t.Fatalf("INSERT prefs 1: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	db2 := colDefOpenDB(t, dir)
+	defer db2.Close()
+	if _, err := db2.ExecContext(ctx, `INSERT INTO prefs (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT prefs 2 after reopen: %v", err)
+	}
+	var theme string
+	var active bool
+	if err := db2.QueryRowContext(ctx, `SELECT theme, active FROM prefs WHERE id = 2`).Scan(&theme, &active); err != nil {
+		t.Fatalf("SELECT prefs 2 after reopen: %v", err)
+	}
+	if theme != "light" || !active {
+		t.Fatalf("after reopen got theme=%q active=%v, want 'light', true", theme, active)
+	}
+}
+
+func TestColumnDefaultsDomainAndEnumValidation(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TYPE note_tag AS ENUM ('general', 'work')`); err != nil {
+		t.Fatalf("CREATE TYPE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE enum_ok (id INT PRIMARY KEY, tag note_tag NOT NULL DEFAULT 'general')`); err != nil {
+		t.Fatalf("CREATE TABLE enum_ok: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO enum_ok (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT enum_ok: %v", err)
+	}
+	var got string
+	if err := db.QueryRowContext(ctx, `SELECT tag FROM enum_ok WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("SELECT enum_ok: %v", err)
+	}
+	if got != "general" {
+		t.Fatalf("enum default = %q, want 'general'", got)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE enum_bad (id INT PRIMARY KEY, tag note_tag NOT NULL DEFAULT 'invalid')`); err != nil {
+		t.Fatalf("CREATE TABLE enum_bad: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO enum_bad (id) VALUES (1)`); err == nil {
+		t.Fatal("expected enum validation error on INSERT with invalid DEFAULT, got nil")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN coldef_pos AS INT NOT NULL DEFAULT 10 CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dom_ok (id INT PRIMARY KEY, n coldef_pos DEFAULT 5)`); err != nil {
+		t.Fatalf("CREATE TABLE dom_ok: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dom_ok (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT dom_ok: %v", err)
+	}
+	var domVal int64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM dom_ok WHERE id = 1`).Scan(&domVal); err != nil {
+		t.Fatalf("SELECT dom_ok: %v", err)
+	}
+	if domVal != 5 {
+		t.Fatalf("domain column default = %d, want 5", domVal)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dom_bad (id INT PRIMARY KEY, n coldef_pos DEFAULT -1)`); err != nil {
+		t.Fatalf("CREATE TABLE dom_bad: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dom_bad (id) VALUES (1)`); err == nil {
+		t.Fatal("expected domain CHECK validation error on INSERT with DEFAULT -1, got nil")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nn_null_def (id INT PRIMARY KEY, v INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE nn_null_def: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nn_null_def (id) VALUES (1)`); err == nil {
+		t.Fatal("expected NOT NULL error on INSERT with DEFAULT NULL, got nil")
+	}
+}
+
+func TestColumnDefaultsAlterAddColumnRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_def_tbl (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	_, err := db.ExecContext(ctx, `ALTER TABLE alter_def_tbl ADD COLUMN status TEXT DEFAULT 'new'`)
+	if err == nil {
+		t.Fatal("expected ALTER TABLE ... ADD COLUMN ... DEFAULT to be rejected, got nil")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected error mentioning DEFAULT, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsLikeIncludingDefaults(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_def_src (id SERIAL PRIMARY KEY, tag TEXT NOT NULL DEFAULT 'general', score INT NOT NULL DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE like_def_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_def_copy (LIKE like_def_src INCLUDING DEFAULTS)`); err != nil {
+		t.Fatalf("CREATE TABLE like_def_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_def_copy (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitting defaulted columns on LIKE copy: %v", err)
+	}
+	var tag string
+	var score int64
+	if err := db.QueryRowContext(ctx, `SELECT tag, score FROM like_def_copy WHERE id = 1`).Scan(&tag, &score); err != nil {
+		t.Fatalf("SELECT like_def_copy: %v", err)
+	}
+	if tag != "general" || score != 7 {
+		t.Fatalf("LIKE INCLUDING DEFAULTS got tag=%q score=%d, want 'general', 7", tag, score)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_all_copy (LIKE like_def_src INCLUDING ALL)`); err != nil {
+		t.Fatalf("CREATE TABLE like_all_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_all_copy (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT omitting defaulted columns on LIKE INCLUDING ALL copy: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT tag, score FROM like_all_copy WHERE id = 2`).Scan(&tag, &score); err != nil {
+		t.Fatalf("SELECT like_all_copy: %v", err)
+	}
+	if tag != "general" || score != 7 {
+		t.Fatalf("LIKE INCLUDING ALL got tag=%q score=%d, want 'general', 7", tag, score)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_plain_copy (LIKE like_def_src)`); err != nil {
+		t.Fatalf("CREATE TABLE like_plain_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_plain_copy (id) VALUES (3)`); err == nil {
+		t.Fatal("expected plain LIKE copy without INCLUDING DEFAULTS to reject omitted NOT NULL column")
+	}
+}
+
+func TestColumnDefaultsPartitionInheritance(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_def_parent (id INT NOT NULL, tag TEXT NOT NULL DEFAULT 'general', score INT NOT NULL DEFAULT 11) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_def_child PARTITION OF part_def_parent FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE child: %v", err)
+	}
+	// Through parent: omitted and explicit DEFAULT.
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_parent (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT parent omitted: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_parent (id, tag, score) VALUES (2, DEFAULT, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT parent explicit DEFAULT: %v", err)
+	}
+	// Directly into child: omitted and explicit DEFAULT.
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_child (id) VALUES (3)`); err != nil {
+		t.Fatalf("INSERT child omitted: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_child (id, tag, score) VALUES (4, DEFAULT, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT child explicit DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 2, 3, 4} {
+		var tag string
+		var score int64
+		if err := db.QueryRowContext(ctx, `SELECT tag, score FROM part_def_parent WHERE id = $1`, id).Scan(&tag, &score); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if tag != "general" || score != 11 {
+			t.Fatalf("id=%d got tag=%q score=%d, want 'general', 11", id, tag, score)
+		}
+	}
+}
+
+func TestColumnDefaultsCompoundTemporalExpressions(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE compound_ts (
+		id INT PRIMARY KEY,
+		date_cast TEXT NOT NULL DEFAULT CURRENT_DATE::TEXT,
+		ts_cast TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP::TEXT,
+		date_coal TEXT NOT NULL DEFAULT COALESCE(CURRENT_DATE, 'fallback')
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE compound_ts: %v", err)
+	}
+	before := time.Now().UTC()
+	if _, err := db.ExecContext(ctx, `INSERT INTO compound_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT compound_ts: %v", err)
+	}
+	after := time.Now().UTC()
+
+	var dateCast, tsCast, dateCoal string
+	if err := db.QueryRowContext(ctx, `SELECT date_cast, ts_cast, date_coal FROM compound_ts WHERE id = 1`).Scan(&dateCast, &tsCast, &dateCoal); err != nil {
+		t.Fatalf("SELECT compound_ts: %v", err)
+	}
+	wantDateBefore := before.Format("2006-01-02")
+	wantDateAfter := after.Format("2006-01-02")
+	if dateCast != wantDateBefore && dateCast != wantDateAfter {
+		t.Fatalf("CURRENT_DATE::TEXT = %q, want %q or %q", dateCast, wantDateBefore, wantDateAfter)
+	}
+	if dateCoal != dateCast {
+		t.Fatalf("COALESCE(CURRENT_DATE, 'fallback') = %q, want %q", dateCoal, dateCast)
+	}
+	tzSuffixRe := regexp.MustCompile(`[+-]\d{2}(:\d{2})?$`)
+	if !tzSuffixRe.MatchString(tsCast) {
+		t.Fatalf("CURRENT_TIMESTAMP::TEXT missing timezone offset: %q", tsCast)
+	}
+}
+
+func TestColumnDefaultsInformationSchemaColumns(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE info_defs (id INT PRIMARY KEY, score INT DEFAULT 42, plain TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE info_defs: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'info_defs' ORDER BY ordinal_position`)
+	if err != nil {
+		t.Fatalf("SELECT information_schema.columns: %v", err)
+	}
+	defer rows.Close()
+
+	got := map[string]stdsql.NullString{}
+	for rows.Next() {
+		var name string
+		var def stdsql.NullString
+		if err := rows.Scan(&name, &def); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got[name] = def
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d columns, want 3: %+v", len(got), got)
+	}
+	if got["id"].Valid {
+		t.Fatalf("id column_default = %+v, want NULL", got["id"])
+	}
+	if !got["score"].Valid || got["score"].String != "42" {
+		t.Fatalf("score column_default = %+v, want '42'", got["score"])
+	}
+	if got["plain"].Valid {
+		t.Fatalf("plain column_default = %+v, want NULL", got["plain"])
+	}
+}
+
+func TestColumnDefaultsAlterDropDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Non-transactional DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE drop_def_nontx (id INT PRIMARY KEY, v INT DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE drop_def_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE drop_def_nontx ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("ALTER DROP DEFAULT (non-tx): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drop_def_nontx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT drop_def_nontx: %v", err)
+	}
+	var gotVal stdsql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM drop_def_nontx WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("SELECT drop_def_nontx: %v", err)
+	}
+	if gotVal.Valid {
+		t.Fatalf("non-tx DROP DEFAULT inserted %d, want NULL", gotVal.Int64)
+	}
+	var catDef stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'drop_def_nontx' AND column_name = 'v'`).Scan(&catDef); err != nil {
+		t.Fatalf("SELECT info_schema non-tx: %v", err)
+	}
+	if catDef.Valid {
+		t.Fatalf("non-tx DROP DEFAULT column_default = %q, want NULL", catDef.String)
+	}
+
+	// Transactional DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE drop_def_tx (id INT PRIMARY KEY, v INT DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE drop_def_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE drop_def_tx ALTER COLUMN v DROP DEFAULT`); err != nil {
+		tx.Rollback()
+		t.Fatalf("ALTER DROP DEFAULT (tx): %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("COMMIT DROP DEFAULT (tx): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drop_def_tx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT drop_def_tx: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM drop_def_tx WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("SELECT drop_def_tx: %v", err)
+	}
+	if gotVal.Valid {
+		t.Fatalf("tx DROP DEFAULT inserted %d, want NULL", gotVal.Int64)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'drop_def_tx' AND column_name = 'v'`).Scan(&catDef); err != nil {
+		t.Fatalf("SELECT info_schema tx: %v", err)
+	}
+	if catDef.Valid {
+		t.Fatalf("tx DROP DEFAULT column_default = %q, want NULL", catDef.String)
+	}
+}
+
+func TestColumnDefaultsPartitionTimestampDeclaredType(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ts_parent (id INT NOT NULL, ts TIMESTAMP NOT NULL DEFAULT NOW(), tstz TIMESTAMPTZ NOT NULL DEFAULT NOW()) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ts_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ts_child PARTITION OF part_ts_parent FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ts_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ts_parent (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ts_child (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT child: %v", err)
+	}
+
+	tzSuffixRe := regexp.MustCompile(`[+-]\d{2}(:\d{2})?$`)
+	for _, id := range []int{1, 2} {
+		var ts, tstz string
+		if err := db.QueryRowContext(ctx, `SELECT ts, tstz FROM part_ts_parent WHERE id = $1`, id).Scan(&ts, &tstz); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if tzSuffixRe.MatchString(ts) {
+			t.Fatalf("id=%d TIMESTAMP default unexpectedly included timezone offset: %q", id, ts)
+		}
+		if !tzSuffixRe.MatchString(tstz) {
+			t.Fatalf("id=%d TIMESTAMPTZ default missing timezone offset: %q", id, tstz)
+		}
+	}
+}
+
+func TestColumnDefaultsAlterColumnTypeIncompatibleDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Non-transactional ALTER COLUMN TYPE with incompatible default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_type_nontx (id INT PRIMARY KEY, v INT DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_type_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_nontx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT alter_type_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_type_nontx ALTER COLUMN v TYPE TEXT`); err == nil {
+		t.Fatal("expected non-tx ALTER COLUMN TYPE with incompatible default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	// Verify schema was not mutated: omitting insert still stores integer 7.
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_nontx (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT after failed non-tx ALTER: %v", err)
+	}
+	var gotInt int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM alter_type_nontx WHERE id = 2`).Scan(&gotInt); err != nil {
+		t.Fatalf("SELECT after failed non-tx ALTER: %v", err)
+	}
+	if gotInt != 7 {
+		t.Fatalf("after failed non-tx ALTER got %d, want 7", gotInt)
+	}
+
+	// Dropping default allows ALTER COLUMN TYPE to succeed.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_type_nontx ALTER COLUMN v DROP DEFAULT, ALTER COLUMN v TYPE TEXT`); err != nil {
+		t.Fatalf("ALTER DROP DEFAULT + TYPE TEXT: %v", err)
+	}
+
+	// Transactional ALTER COLUMN TYPE with incompatible default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_type_tx (id INT PRIMARY KEY, v INT DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_type_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE alter_type_tx ALTER COLUMN v TYPE TEXT`); err == nil {
+		tx.Rollback()
+		t.Fatal("expected tx ALTER COLUMN TYPE with incompatible default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		tx.Rollback()
+		t.Fatalf("expected DROP DEFAULT hint in tx, got: %v", err)
+	}
+	_ = tx.Rollback()
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_tx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT after failed tx ALTER: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM alter_type_tx WHERE id = 1`).Scan(&gotInt); err != nil {
+		t.Fatalf("SELECT after failed tx ALTER: %v", err)
+	}
+	if gotInt != 9 {
+		t.Fatalf("after failed tx ALTER got %d, want 9", gotInt)
+	}
+}
+
+func TestColumnDefaultsJSONPathRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	_, err := db.ExecContext(ctx, `CREATE TABLE json_path_def (v TEXT DEFAULT ('{"key":"value"}'::JSONB ->> 'key'))`)
+	if err == nil {
+		t.Fatal("expected JSON path expression in DEFAULT to be rejected at CREATE TABLE time")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected error mentioning DEFAULT, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsUpdateSetDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE upd_defs (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7, tag TEXT DEFAULT 'general')`); err != nil {
+		t.Fatalf("CREATE TABLE upd_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO upd_defs (id, n, tag) VALUES (1, 99, 'custom')`); err != nil {
+		t.Fatalf("INSERT upd_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE upd_defs SET n = DEFAULT, tag = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE SET DEFAULT: %v", err)
+	}
+	var n int64
+	var tag string
+	if err := db.QueryRowContext(ctx, `SELECT n, tag FROM upd_defs WHERE id = 1`).Scan(&n, &tag); err != nil {
+		t.Fatalf("SELECT upd_defs: %v", err)
+	}
+	if n != 7 || tag != "general" {
+		t.Fatalf("UPDATE SET DEFAULT got n=%d tag=%q, want 7, 'general'", n, tag)
+	}
+}
+
+func TestColumnDefaultsDeclaredIDDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_omit (_id TEXT DEFAULT 'fixed', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_omit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_omit (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id: %v", err)
+	}
+	var id string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_omit WHERE v = 1`).Scan(&id); err != nil {
+		t.Fatalf("SELECT _id: %v", err)
+	}
+	if id != "fixed" {
+		t.Fatalf("omitted _id default = %q, want 'fixed'", id)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_omit (v) VALUES (2)`); err == nil {
+		t.Fatal("expected duplicate-key error on second omitted _id default insert")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_expl (_id TEXT DEFAULT 'fixed', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_expl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_expl (_id, v) VALUES (DEFAULT, 1)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_expl (_id, v) VALUES (DEFAULT, 2)`); err == nil {
+		t.Fatal("expected duplicate-key error on second explicit DEFAULT _id insert")
+	}
+}
+
+func TestColumnDefaultsSequenceNextval(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var initVal int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('coldef_seq', 9)`).Scan(&initVal); err != nil {
+		t.Fatalf("setval coldef_seq: %v", err)
+	}
+	if initVal != 9 {
+		t.Fatalf("setval = %d, want 9", initVal)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE seq_def_tbl (id INT PRIMARY KEY DEFAULT nextval('coldef_seq'), name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE seq_def_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO seq_def_tbl (name) VALUES ('a')`); err != nil {
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO seq_def_tbl (name) VALUES ('b')`); err != nil {
+		t.Fatalf("INSERT b: %v", err)
+	}
+	var idA, idB int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM seq_def_tbl WHERE name = 'a'`).Scan(&idA); err != nil {
+		t.Fatalf("SELECT a: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM seq_def_tbl WHERE name = 'b'`).Scan(&idB); err != nil {
+		t.Fatalf("SELECT b: %v", err)
+	}
+	if idA != 10 || idB != 11 {
+		t.Fatalf("nextval defaults got (%d, %d), want (10, 11)", idA, idB)
+	}
+}
+
+func TestColumnDefaultsAlterTypeToEnumDomainValidatesDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TYPE coldef_status AS ENUM ('valid')`); err != nil {
+		t.Fatalf("CREATE TYPE: %v", err)
+	}
+
+	// Empty table: TEXT DEFAULT 'invalid' -> coldef_status must fail.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_enum_empty (id INT PRIMARY KEY, s TEXT DEFAULT 'invalid')`); err != nil {
+		t.Fatalf("CREATE TABLE alter_enum_empty: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_enum_empty ALTER COLUMN s TYPE coldef_status`); err == nil {
+		t.Fatal("expected ALTER TYPE to enum with invalid default on empty table to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+
+	// Non-empty table whose existing rows are valid, while the default is invalid.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_enum_rows (id INT PRIMARY KEY, s TEXT DEFAULT 'invalid')`); err != nil {
+		t.Fatalf("CREATE TABLE alter_enum_rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_enum_rows (id, s) VALUES (1, 'valid')`); err != nil {
+		t.Fatalf("INSERT alter_enum_rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_enum_rows ALTER COLUMN s TYPE coldef_status`); err == nil {
+		t.Fatal("expected ALTER TYPE to enum with invalid default on valid-rows table to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+
+	// Domain CHECK constraint validation on ALTER COLUMN TYPE.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN coldef_pos2 AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_dom_bad (id INT PRIMARY KEY, n INT DEFAULT -5)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_dom_bad: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_dom_bad ALTER COLUMN n TYPE coldef_pos2`); err == nil {
+		t.Fatal("expected ALTER TYPE to domain with invalid default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint for domain, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsVolatileUpdatePerRowAndZeroMatch(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('upd_seq_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE upd_seq (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('upd_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE upd_seq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO upd_seq (id, n) VALUES (1, 1), (2, 2), (3, 3)`); err != nil {
+		t.Fatalf("INSERT upd_seq: %v", err)
+	}
+
+	// Zero-match point and query-wide UPDATE must consume 0 sequence values.
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id = 999`); err != nil {
+		t.Fatalf("zero-match point UPDATE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id > 100`); err != nil {
+		t.Fatalf("zero-match scan UPDATE: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('upd_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after zero-match: %v", err)
+	}
+	if cur != 100 {
+		t.Fatalf("zero-match UPDATE consumed sequence: currval=%d, want 100", cur)
+	}
+
+	// Multi-row UPDATE must assign distinct sequence values per matched row.
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id <= 3`); err != nil {
+		t.Fatalf("multi-row UPDATE: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT n FROM upd_seq ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT upd_seq: %v", err)
+	}
+	defer rows.Close()
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if seen[n] {
+			t.Fatalf("duplicate sequence value %d assigned by multi-row UPDATE", n)
+		}
+		seen[n] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !seen[101] || !seen[102] || !seen[103] || len(seen) != 3 {
+		t.Fatalf("expected {101, 102, 103}, got %v", seen)
+	}
+	// Transactional multi-row UPDATE also gets distinct values.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id = 999`); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx zero-match UPDATE: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id <= 2`); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx multi-row UPDATE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('upd_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after tx UPDATE: %v", err)
+	}
+	if cur != 105 {
+		t.Fatalf("after tx UPDATE currval=%d, want 105", cur)
+	}
+}
+
+func TestColumnDefaultsAlterTypePreservesSequenceState(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('alt_seq_s', 200)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE alt_seq_tbl (id INT PRIMARY KEY, n INT DEFAULT nextval('alt_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE alt_seq_tbl: %v", err)
+	}
+	// Compatible ALTER TYPE must not advance the sequence.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE alt_seq_tbl ALTER COLUMN n TYPE BIGINT`); err != nil {
+		t.Fatalf("ALTER TYPE BIGINT: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('alt_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after BIGINT alter: %v", err)
+	}
+	if cur != 200 {
+		t.Fatalf("ALTER TYPE BIGINT advanced sequence: currval=%d, want 200", cur)
+	}
+	// Incompatible ALTER TYPE must fail statically and also preserve sequence state.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE alt_seq_tbl ALTER COLUMN n TYPE TEXT`); err == nil {
+		t.Fatal("expected ALTER TYPE TEXT on nextval default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('alt_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after failed TEXT alter: %v", err)
+	}
+	if cur != 200 {
+		t.Fatalf("failed ALTER TYPE TEXT advanced sequence: currval=%d, want 200", cur)
+	}
+	// Next INSERT consumes 201.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO alt_seq_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT after alters: %v", err)
+	}
+	var got int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM alt_seq_tbl WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("SELECT alt_seq_tbl: %v", err)
+	}
+	if got != 201 {
+		t.Fatalf("post-alter INSERT got %d, want 201", got)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_upd_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_tbl (id INT NOT NULL, n INT NOT NULL DEFAULT nextval('part_upd_s')) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_c1 PARTITION OF part_upd_tbl FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_c2 PARTITION OF part_upd_tbl FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_tbl (id, n) VALUES (1, 1), (11, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err == nil {
+		t.Fatal("expected partitioned UPDATE with volatile DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 10 {
+		t.Fatalf("rejected partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
+	}
+}
+
+func TestColumnDefaultsVolatileBinaryOperatorsAndAlterFailClosed(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('bool_seq_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_bool_ops (
+		id INT PRIMARY KEY,
+		rand_cmp BOOLEAN NOT NULL DEFAULT (random() < random()),
+		seq_cmp BOOLEAN NOT NULL DEFAULT (nextval('bool_seq_s') > nextval('bool_seq_s')),
+		seq_plus INT NOT NULL DEFAULT (nextval('bool_seq_s') + 1)
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_bool_ops: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_bool_ops (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT vol_bool_ops: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_bool_ops SET rand_cmp = DEFAULT, seq_cmp = DEFAULT, seq_plus = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE vol_bool_ops SET DEFAULT: %v", err)
+	}
+	var randCmp, seqCmp bool
+	var seqPlus int64
+	if err := conn.QueryRowContext(ctx, `SELECT rand_cmp, seq_cmp, seq_plus FROM vol_bool_ops WHERE id = 1`).Scan(&randCmp, &seqCmp, &seqPlus); err != nil {
+		t.Fatalf("SELECT vol_bool_ops: %v", err)
+	}
+	if seqCmp {
+		t.Fatalf("expected nextval() > nextval() to be false, got true")
+	}
+	if seqPlus <= 1 {
+		t.Fatalf("expected seq_plus > 1, got %d", seqPlus)
+	}
+
+	// ALTER TYPE on nextval('s') + 1 -> TEXT must fail closed.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE vol_bool_ops ALTER COLUMN seq_plus TYPE TEXT`); err == nil {
+		t.Fatal("expected ALTER TYPE INT -> TEXT on (nextval + 1) default to fail closed")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsPartitionKeyVolatileDefaultUpdateRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('pk_vol_s', 8)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_p (id INT NOT NULL DEFAULT nextval('pk_vol_s'), v INT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_c1 PARTITION OF pk_vol_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pk_vol_c2 PARTITION OF pk_vol_p FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pk_vol_p (id, v) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err == nil {
+		t.Fatal("expected UPDATE of partition key to volatile DEFAULT to fail closed")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	var v int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM pk_vol_p WHERE id = 1`).Scan(&v); err != nil || v != 100 {
+		t.Fatalf("row should remain unchanged at id=1 v=100, got v=%d err=%v", v, err)
+	}
+}
+
+func TestColumnDefaultsSharedStatementClockOnUpdateAndPartitions(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('clk_seq_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_upd (id INT PRIMARY KEY, stamp TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text || '#' || nextval('clk_seq_s')::text))`); err != nil {
+		t.Fatalf("CREATE TABLE clk_upd: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO clk_upd (id, stamp) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT clk_upd: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE clk_upd SET stamp = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE clk_upd: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT stamp FROM clk_upd ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT clk_upd: %v", err)
+	}
+	defer rows.Close()
+	var tsPart string
+	seqs := map[string]bool{}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		tp, sp, ok := strings.Cut(s, "#")
+		if !ok {
+			t.Fatalf("unexpected stamp format %q", s)
+		}
+		if tsPart == "" {
+			tsPart = tp
+		} else if tp != tsPart {
+			t.Fatalf("expected shared statement timestamp across rows, got %q vs %q", tsPart, tp)
+		}
+		seqs[sp] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seqs) != 3 {
+		t.Fatalf("expected 3 distinct sequence suffixes, got %v", seqs)
+	}
+
+	// Partitioned UPDATE shares one NOW() across child partitions.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part (id INT NOT NULL, ts TIMESTAMPTZ NOT NULL DEFAULT NOW()) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part_1 PARTITION OF clk_part FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part_1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE clk_part_2 PARTITION OF clk_part FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE clk_part_2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO clk_part (id, ts) VALUES (1, '2020-01-01 00:00:00+00'), (11, '2020-01-01 00:00:00+00')`); err != nil {
+		t.Fatalf("INSERT clk_part: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE clk_part SET ts = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE clk_part: %v", err)
+	}
+	var ts1, ts2 string
+	if err := conn.QueryRowContext(ctx, `SELECT ts FROM clk_part WHERE id = 1`).Scan(&ts1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT ts FROM clk_part WHERE id = 11`).Scan(&ts2); err != nil {
+		t.Fatal(err)
+	}
+	if ts1 != ts2 {
+		t.Fatalf("expected identical statement timestamp across partitions, got %q vs %q", ts1, ts2)
+	}
+}
+
+func TestColumnDefaultsTemporalDeclaredDateAndPrecision(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE temp_prec (
+		id INT PRIMARY KEY,
+		d_from_ts DATE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		ts0 TIMESTAMP(0) NOT NULL DEFAULT NOW(),
+		tstz0 TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE temp_prec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO temp_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT temp_prec: %v", err)
+	}
+	var dFromTS, ts0, tstz0 string
+	if err := db.QueryRowContext(ctx, `SELECT d_from_ts, ts0, tstz0 FROM temp_prec WHERE id = 1`).Scan(&dFromTS, &ts0, &tstz0); err != nil {
+		t.Fatalf("SELECT temp_prec: %v", err)
+	}
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	if !dateRe.MatchString(dFromTS) {
+		t.Fatalf("DATE DEFAULT CURRENT_TIMESTAMP = %q, want YYYY-MM-DD", dFromTS)
+	}
+	ts0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
+	if !ts0Re.MatchString(ts0) {
+		t.Fatalf("TIMESTAMP(0) DEFAULT NOW() = %q, want YYYY-MM-DD HH:MM:SS (no fractional seconds)", ts0)
+	}
+	tstz0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(:\d{2})?$`)
+	if !tstz0Re.MatchString(tstz0) {
+		t.Fatalf("TIMESTAMPTZ(0) DEFAULT NOW() = %q, want YYYY-MM-DD HH:MM:SS±TZ (no fractional seconds)", tstz0)
+	}
+}
+
+func TestColumnDefaultsUUIDPerRowUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_upd (id INT PRIMARY KEY, token TEXT NOT NULL DEFAULT gen_random_uuid())`); err != nil {
+		t.Fatalf("CREATE TABLE uuid_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uuid_upd (id) VALUES (1), (2), (3)`); err != nil {
+		t.Fatalf("INSERT uuid_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE uuid_upd SET token = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE uuid_upd SET DEFAULT: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT token FROM uuid_upd ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var tok string
+		if err := rows.Scan(&tok); err != nil {
+			t.Fatal(err)
+		}
+		if tok == "" {
+			t.Fatal("empty UUID default")
+		}
+		if seen[tok] {
+			t.Fatalf("duplicate UUID %q assigned across rows by UPDATE SET DEFAULT", tok)
+		}
+		seen[tok] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 distinct UUIDs, got %d", len(seen))
+	}
+}
+
+func TestColumnDefaultsUpdateFromAndOnConflictRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err == nil {
+		t.Fatal("expected UPDATE ... FROM SET col = DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("UPDATE FROM expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err == nil {
+		t.Fatal("expected ON CONFLICT DO UPDATE SET col = DEFAULT to fail closed (#766)")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("ON CONFLICT expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+}
+
+func TestColumnDefaultsUnaryNullPredicateRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"is_null", `CREATE TABLE unary_is_null (b BOOLEAN DEFAULT (NULL IS NULL))`},
+		{"is_not_null", `CREATE TABLE unary_is_not_null (b BOOLEAN DEFAULT (NULL IS NOT NULL))`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.ddl)
+			}
+			if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+			}
+			if !strings.Contains(err.Error(), "DEFAULT") || !strings.Contains(err.Error(), "#766") {
+				t.Fatalf("expected DEFAULT and #766 in error, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsQuotedDefaultIdentNotKeyword(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE quoted_def (id INT PRIMARY KEY, n INT DEFAULT 8)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO quoted_def (id, n) VALUES (1, "DEFAULT")`); err == nil {
+		t.Fatal(`expected INSERT with quoted "DEFAULT" to fail instead of using column DEFAULT`)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO quoted_def (id, n) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE quoted_def SET n = "DEFAULT" WHERE id = 1`); err == nil {
+		t.Fatal(`expected UPDATE with quoted "DEFAULT" to fail instead of using column DEFAULT`)
+	}
+	var n int64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM quoted_def WHERE id = 1`).Scan(&n); err != nil || n != 10 {
+		t.Fatalf("row should remain unchanged at n=10, got n=%d err=%v", n, err)
+	}
+}
+
+func TestColumnDefaultsJSONBUpdateSetDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE jsonb_defs (
+		id INT PRIMARY KEY,
+		j_str JSONB NOT NULL DEFAULT '"hello"',
+		j_numstr JSONB NOT NULL DEFAULT '"123"',
+		j_obj JSONB NOT NULL DEFAULT '{"a":1}',
+		j_null JSONB DEFAULT 'null'
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE jsonb_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jsonb_defs (id, j_str, j_numstr, j_obj, j_null) VALUES (1, '"x"', '"0"', '{}', '{"k":1}')`); err != nil {
+		t.Fatalf("INSERT jsonb_defs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE jsonb_defs SET j_str = DEFAULT, j_numstr = DEFAULT, j_obj = DEFAULT, j_null = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE jsonb_defs SET DEFAULT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jsonb_defs (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT jsonb_defs omitted: %v", err)
+	}
+	var jStr, jNumStr any
+	var jObj string
+	var jNull stdsql.NullString
+	var insStr, insNumStr any
+	var insObj string
+	var insNull stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT j_str, j_numstr, j_obj, j_null FROM jsonb_defs WHERE id = 1`).Scan(&jStr, &jNumStr, &jObj, &jNull); err != nil {
+		t.Fatalf("SELECT jsonb_defs updated: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT j_str, j_numstr, j_obj, j_null FROM jsonb_defs WHERE id = 2`).Scan(&insStr, &insNumStr, &insObj, &insNull); err != nil {
+		t.Fatalf("SELECT jsonb_defs inserted: %v", err)
+	}
+	if s, ok := jStr.(string); !ok || s != "hello" {
+		t.Fatalf("j_str = %#v (%T), want string %q", jStr, jStr, "hello")
+	}
+	if s, ok := jNumStr.(string); !ok || s != "123" {
+		t.Fatalf("j_numstr = %#v (%T), want string %q", jNumStr, jNumStr, "123")
+	}
+	if jObj != `{"a":1}` {
+		t.Fatalf("j_obj = %q, want %q", jObj, `{"a":1}`)
+	}
+	if jStr != insStr || jNumStr != insNumStr || jObj != insObj || jNull != insNull {
+		t.Fatalf("UPDATE SET DEFAULT (%#v,%#v,%q,%+v) != INSERT omitted (%#v,%#v,%q,%+v)", jStr, jNumStr, jObj, jNull, insStr, insNumStr, insObj, insNull)
+	}
+	if jNull.Valid {
+		t.Fatalf("j_null = %+v, want NULL", jNull)
+	}
+}
+
+func TestColumnDefaultsUpdateReturningVolatileRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ret_vol_s', 20)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ret_vol (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('ret_vol_s'), g INT GENERATED ALWAYS AS (n * 2) STORED NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE ret_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ret_vol (id, n) VALUES (1, 5)`); err != nil {
+		t.Fatalf("INSERT ret_vol: %v", err)
+	}
+	var g int64
+	err = conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING g`).Scan(&g)
+	if err == nil {
+		t.Fatal("expected UPDATE ... RETURNING with volatile DEFAULT to fail closed (#766)")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
+		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 20 {
+		t.Fatalf("rejected UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	}
+}
+
+func TestColumnDefaultsPartitionTimezoneDateBoundary(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	now := time.Now().UTC()
+	utcDate := now.Format("2006-01-02")
+	tzName := "Pacific/Honolulu"
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now.In(loc).Format("2006-01-02") == utcDate {
+		tzName = "Pacific/Kiritimati"
+		loc, err = time.LoadLocation(tzName)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tzDate := now.In(loc).Format("2006-01-02")
+	if tzDate == utcDate {
+		t.Fatalf("expected %s date %q to differ from UTC date %q", tzName, tzDate, utcDate)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_tz_p (d TEXT NOT NULL DEFAULT CURRENT_DATE, v INT) PARTITION BY LIST (d)`); err != nil {
+		t.Fatalf("CREATE TABLE part_tz_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_tz_c PARTITION OF part_tz_p FOR VALUES IN ('`+utcDate+`')`); err != nil {
+		t.Fatalf("CREATE TABLE part_tz_c: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_tz_p (d, v) VALUES ('`+utcDate+`', 1)`); err != nil {
+		t.Fatalf("INSERT part_tz_p: %v", err)
+	}
+
+	zoneCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return tzName, key == "timezone"
+	})
+	if _, err := db.ExecContext(zoneCtx, `UPDATE part_tz_p SET d = DEFAULT WHERE v = 1`); err == nil {
+		t.Fatalf("expected UPDATE with session tz %s (date %s) into LIST partition (%s) to fail preflight", tzName, tzDate, utcDate)
+	}
+	var gotDate string
+	if err := db.QueryRowContext(ctx, `SELECT d FROM part_tz_p WHERE v = 1`).Scan(&gotDate); err != nil {
+		t.Fatalf("SELECT part_tz_p: %v", err)
+	}
+	if gotDate != utcDate {
+		t.Fatalf("row date mutated to %q despite failed preflight, want %q", gotDate, utcDate)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateParentSchemaWins(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('att_vol_s', 99)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_parent (id INT NOT NULL, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_diff (id INT NOT NULL, v INT DEFAULT 8)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_diff: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_none (id INT NOT NULL, v INT)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_none: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_vol (id INT NOT NULL, v INT DEFAULT nextval('att_vol_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_diff FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("ATTACH ps_c_diff: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_none FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("ATTACH ps_c_none: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_vol FOR VALUES FROM (20) TO (30)`); err != nil {
+		t.Fatalf("ATTACH ps_c_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ps_parent (id, v) VALUES (1, 100), (11, 200), (21, 300)`); err != nil {
+		t.Fatalf("INSERT ps_parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE ps_parent SET v = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE ps_parent SET v = DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 11, 21} {
+		var v int64
+		if err := conn.QueryRowContext(ctx, `SELECT v FROM ps_parent WHERE id = $1`, id).Scan(&v); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if v != 7 {
+			t.Fatalf("id=%d got v=%d, want parent default 7", id, v)
+		}
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('att_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 99 {
+		t.Fatalf("child volatile default ran despite parent default: currval=%d, want 99", cur)
+	}
+}
+
+func TestColumnDefaultsNestedTemporalJSONBVolatileAndDivPow(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Nested temporal expressions allowed when root result matches column type.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE nested_temp (id INT PRIMARY KEY, eq_date BOOLEAN NOT NULL DEFAULT (CURRENT_DATE = CURRENT_DATE), eq_now BOOLEAN NOT NULL DEFAULT (NOW() = NOW()))`); err != nil {
+		t.Fatalf("CREATE TABLE nested_temp: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO nested_temp (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT nested_temp: %v", err)
+	}
+	var eqDate, eqNow bool
+	if err := conn.QueryRowContext(ctx, `SELECT eq_date, eq_now FROM nested_temp WHERE id = 1`).Scan(&eqDate, &eqNow); err != nil {
+		t.Fatalf("SELECT nested_temp: %v", err)
+	}
+	if !eqDate || !eqNow {
+		t.Fatalf("nested temporal defaults got (%v, %v), want (true, true)", eqDate, eqNow)
+	}
+	// Standalone incompatible temporal default remains rejected.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE bad_int_now (id INT PRIMARY KEY, x INT DEFAULT NOW())`); err == nil {
+		t.Fatal("expected INT DEFAULT NOW() to remain rejected")
+	}
+
+	// 2. JSONB volatile default works on both INSERT and UPDATE SET DEFAULT.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('jsonb_seq_s', 30)`).Scan(&sv); err != nil {
+		t.Fatalf("setval jsonb_seq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE jsonb_vol (id INT PRIMARY KEY, j JSONB NOT NULL DEFAULT nextval('jsonb_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE jsonb_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO jsonb_vol (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT jsonb_vol: %v", err)
+	}
+	var gotJ string
+	if err := conn.QueryRowContext(ctx, `SELECT j FROM jsonb_vol WHERE id = 1`).Scan(&gotJ); err != nil {
+		t.Fatalf("SELECT jsonb_vol insert: %v", err)
+	}
+	if gotJ != "31" {
+		t.Fatalf("INSERT jsonb_vol got %q, want %q", gotJ, "31")
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE jsonb_vol SET j = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE jsonb_vol SET DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT j FROM jsonb_vol WHERE id = 1`).Scan(&gotJ); err != nil {
+		t.Fatalf("SELECT jsonb_vol update: %v", err)
+	}
+	if gotJ != "32" {
+		t.Fatalf("UPDATE jsonb_vol got %q, want %q", gotJ, "32")
+	}
+
+	// 3. OpDiv and OpPow infer RowColFloat64; ALTER TYPE to BIGINT rejects without advancing sequence.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('div_seq_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval div_seq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE div_vol (id INT PRIMARY KEY, d DOUBLE PRECISION DEFAULT (nextval('div_seq_s') / 2))`); err != nil {
+		t.Fatalf("CREATE TABLE div_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE div_vol ALTER COLUMN d TYPE BIGINT`); err == nil {
+		t.Fatal("expected ALTER TYPE DOUBLE PRECISION -> BIGINT on (nextval / 2) to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('div_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval div_seq_s: %v", err)
+	}
+	if cur != 50 {
+		t.Fatalf("failed ALTER TYPE BIGINT advanced sequence: currval=%d, want 50", cur)
+	}
+}
+
+func TestColumnDefaultsShowCreateCurrentDateTimestampAndUnknownFunc(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. SHOW CREATE TABLE preserves DEFAULT clause.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE show_def (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7, tag TEXT DEFAULT 'general')`); err != nil {
+		t.Fatalf("CREATE TABLE show_def: %v", err)
+	}
+	var showTbl, showDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE show_def`).Scan(&showTbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE show_def: %v", err)
+	}
+	if !strings.Contains(showDDL, "DEFAULT 7") || !strings.Contains(showDDL, "DEFAULT 'general'") {
+		t.Fatalf("SHOW CREATE TABLE missing DEFAULT clauses: %s", showDDL)
+	}
+
+	// 2. CURRENT_DATE on TIMESTAMP / TIMESTAMPTZ coerces to session-local midnight.
+	zoneCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE curdate_ts (id INT PRIMARY KEY, d DATE NOT NULL DEFAULT CURRENT_DATE, ts TIMESTAMP NOT NULL DEFAULT CURRENT_DATE, tstz TIMESTAMPTZ NOT NULL DEFAULT CURRENT_DATE)`); err != nil {
+		t.Fatalf("CREATE TABLE curdate_ts: %v", err)
+	}
+	if _, err := db.ExecContext(zoneCtx, `INSERT INTO curdate_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT curdate_ts: %v", err)
+	}
+	var d, ts, tstz string
+	if err := db.QueryRowContext(ctx, `SELECT d, ts, tstz FROM curdate_ts WHERE id = 1`).Scan(&d, &ts, &tstz); err != nil {
+		t.Fatalf("SELECT curdate_ts: %v", err)
+	}
+	if wantTS := d + " 00:00:00"; ts != wantTS {
+		t.Fatalf("TIMESTAMP DEFAULT CURRENT_DATE = %q, want %q", ts, wantTS)
+	}
+	tstzRe := regexp.MustCompile(`^` + regexp.QuoteMeta(d) + ` 00:00:00[+-]\d{2}(:\d{2})?$`)
+	if !tstzRe.MatchString(tstz) {
+		t.Fatalf("TIMESTAMPTZ DEFAULT CURRENT_DATE = %q, want midnight with timezone offset for %s", tstz, d)
+	}
+
+	// 3. Unknown function in DEFAULT rejected at CREATE TABLE time.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_fn_def (id INT PRIMARY KEY, v TEXT DEFAULT unknown_fn())`); err == nil {
+		t.Fatal("expected unknown_fn() in DEFAULT to be rejected at CREATE TABLE time")
+	} else if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected DEFAULT-labeled error for unknown_fn(), got: %v", err)
+	}
+}
+
+func TestColumnDefaultsNestedIntrinsicTemporalAndVolatileArity(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Nested NOW() and CURRENT_DATE retain intrinsic types inside CASE on a DATE column.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_intrinsic (id INT PRIMARY KEY, d DATE NOT NULL DEFAULT CASE WHEN NOW()::TEXT = CURRENT_DATE::TEXT THEN '2000-01-01' ELSE '2001-01-01' END)`); err != nil {
+		t.Fatalf("CREATE TABLE nested_intrinsic: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nested_intrinsic (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT nested_intrinsic: %v", err)
+	}
+	var gotDate string
+	if err := db.QueryRowContext(ctx, `SELECT d FROM nested_intrinsic WHERE id = 1`).Scan(&gotDate); err != nil {
+		t.Fatalf("SELECT nested_intrinsic: %v", err)
+	}
+	if gotDate != "2001-01-01" {
+		t.Fatalf("nested NOW() vs CURRENT_DATE CASE got %q, want '2001-01-01'", gotDate)
+	}
+
+	// 2. Malformed volatile function arity rejected at CREATE TABLE time.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"nextval_0_args", `CREATE TABLE bad_nv0 (id INT PRIMARY KEY, v INT DEFAULT nextval())`},
+		{"setval_0_args", `CREATE TABLE bad_sv0 (id INT PRIMARY KEY, v INT DEFAULT setval())`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			if err == nil {
+				t.Fatalf("expected %s to be rejected at CREATE TABLE time", tc.ddl)
+			}
+			if !strings.Contains(err.Error(), "DEFAULT") {
+				t.Fatalf("expected DEFAULT-labeled error for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsLiteralMismatchCommentAndTxReturning(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Incompatible literals rejected at CREATE TABLE time.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"int_bool", `CREATE TABLE bad_lit_bool (id INT PRIMARY KEY, n INT DEFAULT TRUE)`},
+		{"int_str", `CREATE TABLE bad_lit_str (id INT PRIMARY KEY, n INT DEFAULT 'bad')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail at CREATE TABLE time", tc.ddl)
+			} else if !strings.Contains(err.Error(), "DEFAULT") {
+				t.Fatalf("expected DEFAULT-labeled error, got: %v", err)
+			}
+		})
+	}
+
+	// 2. Trailing line comment stripped from persisted DefaultExpr; SHOW CREATE TABLE stays valid.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE comment_def (n INT DEFAULT 1 -- note\n NOT NULL, t TEXT DEFAULT '--keep')"); err != nil {
+		t.Fatalf("CREATE TABLE comment_def: %v", err)
+	}
+	var tbl, showDDL string
+	if err := db.QueryRowContext(ctx, `SHOW CREATE TABLE comment_def`).Scan(&tbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE comment_def: %v", err)
+	}
+	if strings.Contains(showDDL, "-- note") {
+		t.Fatalf("SHOW CREATE TABLE leaked line comment: %s", showDDL)
+	}
+	if !strings.Contains(showDDL, "DEFAULT 1") || !strings.Contains(showDDL, "DEFAULT '--keep'") {
+		t.Fatalf("SHOW CREATE TABLE missing expected defaults: %s", showDDL)
+	}
+	replayDDL := strings.Replace(showDDL, "CREATE TABLE comment_def ", "CREATE TABLE comment_def_replay ", 1)
+	if _, err := db.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay SHOW CREATE TABLE %q failed: %v", replayDDL, err)
+	}
+
+	// 3. Transactional partitioned UPDATE ... SET DEFAULT RETURNING uses parent default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE p_tx_ret (id INT NOT NULL, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE p_tx_ret_c (id INT NOT NULL, v INT DEFAULT 8)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE p_tx_ret ATTACH PARTITION p_tx_ret_c FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO p_tx_ret (id, v) VALUES (1, 100)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retV int64
+	if err := tx.QueryRowContext(ctx, `UPDATE p_tx_ret SET v = DEFAULT WHERE id = 1 RETURNING v`).Scan(&retV); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx partitioned UPDATE RETURNING: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if retV != 7 {
+		t.Fatalf("tx partitioned UPDATE RETURNING got %d, want parent default 7", retV)
+	}
+}
+
+func TestColumnDefaultsCommentTokensDollarQuoteAndReplay(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// 1. Block comment token separation (10-/**/-2 == 12) and dollar-quoted string preservation ($$a/*b*/c$$),
+	//    persisted across database reopen.
+	db1 := colDefOpenDB(t, dir)
+	const ddl = `CREATE TABLE tok_def (
+		id INT PRIMARY KEY,
+		n INT NOT NULL DEFAULT 10-/**/-2,
+		s TEXT NOT NULL DEFAULT $$a/*b*/c$$
+	);`
+	if _, err := db1.ExecContext(ctx, ddl); err != nil {
+		db1.Close()
+		t.Fatalf("CREATE TABLE tok_def: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, `INSERT INTO tok_def (id) VALUES (1)`); err != nil {
+		db1.Close()
+		t.Fatalf("INSERT tok_def 1: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	db2 := colDefOpenDB(t, dir)
+	defer db2.Close()
+	if _, err := db2.ExecContext(ctx, `INSERT INTO tok_def (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT tok_def 2 after reopen: %v", err)
+	}
+	for _, id := range []int{1, 2} {
+		var n int64
+		var s string
+		if err := db2.QueryRowContext(ctx, `SELECT n, s FROM tok_def WHERE id = $1`, id).Scan(&n, &s); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if n != 12 {
+			t.Fatalf("id=%d n = %d, want 12 (10-/**/-2 must not collapse to 10--2)", id, n)
+		}
+		if s != "a/*b*/c" {
+			t.Fatalf("id=%d s = %q, want %q", id, s, "a/*b*/c")
+		}
+	}
+
+	// 2. Compound temporal defaults coerce final result to destination column type and precision
+	//    on both INSERT and UPDATE SET DEFAULT.
+	const compDDL = `CREATE TABLE comp_temp_coerce (
+		id INT PRIMARY KEY,
+		d_now DATE NOT NULL DEFAULT COALESCE(NOW(), NOW()),
+		d_cd DATE NOT NULL DEFAULT COALESCE(CURRENT_DATE, CURRENT_DATE),
+		ts_cd TIMESTAMP NOT NULL DEFAULT COALESCE(CURRENT_DATE, CURRENT_DATE),
+		ts0_now TIMESTAMP(0) NOT NULL DEFAULT COALESCE(NOW(), NOW()),
+		tstz0_ct TIMESTAMPTZ(0) NOT NULL DEFAULT COALESCE(CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+	);`
+	if _, err := db2.ExecContext(ctx, compDDL); err != nil {
+		t.Fatalf("CREATE TABLE comp_temp_coerce: %v", err)
+	}
+	if _, err := db2.ExecContext(ctx, `INSERT INTO comp_temp_coerce (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT comp_temp_coerce: %v", err)
+	}
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	tsMidnightRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} 00:00:00$`)
+	ts0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
+	tstz0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(:\d{2})?$`)
+	checkCompRow := func(label string) {
+		t.Helper()
+		var dNow, dCD, tsCD, ts0Now, tstz0CT string
+		if err := db2.QueryRowContext(ctx, `SELECT d_now, d_cd, ts_cd, ts0_now, tstz0_ct FROM comp_temp_coerce WHERE id = 1`).Scan(&dNow, &dCD, &tsCD, &ts0Now, &tstz0CT); err != nil {
+			t.Fatalf("%s SELECT: %v", label, err)
+		}
+		if !dateRe.MatchString(dNow) {
+			t.Fatalf("%s d_now = %q, want YYYY-MM-DD", label, dNow)
+		}
+		if !dateRe.MatchString(dCD) {
+			t.Fatalf("%s d_cd = %q, want YYYY-MM-DD", label, dCD)
+		}
+		if !tsMidnightRe.MatchString(tsCD) {
+			t.Fatalf("%s ts_cd = %q, want YYYY-MM-DD 00:00:00", label, tsCD)
+		}
+		if !ts0Re.MatchString(ts0Now) {
+			t.Fatalf("%s ts0_now = %q, want YYYY-MM-DD HH:MM:SS", label, ts0Now)
+		}
+		if !tstz0Re.MatchString(tstz0CT) {
+			t.Fatalf("%s tstz0_ct = %q, want YYYY-MM-DD HH:MM:SS±TZ", label, tstz0CT)
+		}
+	}
+	checkCompRow("INSERT")
+	if _, err := db2.ExecContext(ctx, `UPDATE comp_temp_coerce SET d_now = DEFAULT, d_cd = DEFAULT, ts_cd = DEFAULT, ts0_now = DEFAULT, tstz0_ct = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE comp_temp_coerce SET DEFAULT: %v", err)
+	}
+	checkCompRow("UPDATE")
+
+	// 3. SHOW CREATE TABLE preserves declared temporal types and precision across replay.
+	const srcDDL = `CREATE TABLE show_temp_src (
+		id INT PRIMARY KEY,
+		d_col DATE NOT NULL DEFAULT NOW(),
+		ts_col TIMESTAMP NOT NULL DEFAULT CURRENT_DATE,
+		ts0_col TIMESTAMP(0) NOT NULL DEFAULT NOW(),
+		tstz0_col TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()
+	);`
+	if _, err := db2.ExecContext(ctx, srcDDL); err != nil {
+		t.Fatalf("CREATE TABLE show_temp_src: %v", err)
+	}
+	var tbl, showDDL string
+	if err := db2.QueryRowContext(ctx, `SHOW CREATE TABLE show_temp_src`).Scan(&tbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE show_temp_src: %v", err)
+	}
+	for _, want := range []string{"DATE NOT NULL DEFAULT NOW()", "TIMESTAMP NOT NULL DEFAULT CURRENT_DATE", "TIMESTAMP(0) NOT NULL DEFAULT NOW()", "TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()"} {
+		if !strings.Contains(showDDL, want) {
+			t.Fatalf("SHOW CREATE TABLE %q missing %q", showDDL, want)
+		}
+	}
+	replayDDL := strings.Replace(showDDL, "CREATE TABLE show_temp_src ", "CREATE TABLE show_temp_dst ", 1)
+	if _, err := db2.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay %q failed: %v", replayDDL, err)
+	}
+	if _, err := db2.ExecContext(ctx, `INSERT INTO show_temp_dst (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT show_temp_dst: %v", err)
+	}
+	var dCol, tsCol, ts0Col, tstz0Col string
+	if err := db2.QueryRowContext(ctx, `SELECT d_col, ts_col, ts0_col, tstz0_col FROM show_temp_dst WHERE id = 1`).Scan(&dCol, &tsCol, &ts0Col, &tstz0Col); err != nil {
+		t.Fatalf("SELECT show_temp_dst: %v", err)
+	}
+	if !dateRe.MatchString(dCol) {
+		t.Fatalf("replayed d_col = %q, want YYYY-MM-DD", dCol)
+	}
+	if !tsMidnightRe.MatchString(tsCol) {
+		t.Fatalf("replayed ts_col = %q, want YYYY-MM-DD 00:00:00", tsCol)
+	}
+	if !ts0Re.MatchString(ts0Col) {
+		t.Fatalf("replayed ts0_col = %q, want YYYY-MM-DD HH:MM:SS", ts0Col)
+	}
+	if !tstz0Re.MatchString(tstz0Col) {
+		t.Fatalf("replayed tstz0_col = %q, want YYYY-MM-DD HH:MM:SS±TZ", tstz0Col)
+	}
+}
+
+func TestColumnDefaultsDSTWallClockInvalidTemporalCompoundTypeAndZeroMatchNotNull(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Naive TIMESTAMP preserves wall-clock time during America/New_York DST gap.
+	nyCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dst_ts (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL DEFAULT '2024-03-10 02:30:00')`); err != nil {
+		t.Fatalf("CREATE TABLE dst_ts: %v", err)
+	}
+	if _, err := db.ExecContext(nyCtx, `INSERT INTO dst_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT dst_ts: %v", err)
+	}
+	var gotTS string
+	if err := db.QueryRowContext(ctx, `SELECT ts FROM dst_ts WHERE id = 1`).Scan(&gotTS); err != nil {
+		t.Fatalf("SELECT dst_ts: %v", err)
+	}
+	if gotTS != "2024-03-10 02:30:00" {
+		t.Fatalf("DST wall-clock shifted: got %q, want %q", gotTS, "2024-03-10 02:30:00")
+	}
+	if _, err := db.ExecContext(nyCtx, `UPDATE dst_ts SET ts = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE dst_ts SET DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ts FROM dst_ts WHERE id = 1`).Scan(&gotTS); err != nil {
+		t.Fatalf("SELECT dst_ts after update: %v", err)
+	}
+	if gotTS != "2024-03-10 02:30:00" {
+		t.Fatalf("DST wall-clock shifted after UPDATE: got %q, want %q", gotTS, "2024-03-10 02:30:00")
+	}
+
+	// 2. Malformed temporal default rejected at CREATE TABLE time.
+	for _, ddl := range []string{
+		`CREATE TABLE bad_date_def (id INT PRIMARY KEY, d DATE DEFAULT 'bad')`,
+		`CREATE TABLE bad_ts_def (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT 'not-a-timestamp')`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected %s to fail at CREATE TABLE time", ddl)
+		} else if !strings.Contains(err.Error(), "DEFAULT") {
+			t.Fatalf("expected DEFAULT-labeled error for %s, got: %v", ddl, err)
+		}
+	}
+
+	// 3. Incompatible deterministic compound default rejected at CREATE TABLE time.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_compound_type (id INT PRIMARY KEY, n INT DEFAULT (TRUE AND FALSE))`); err == nil {
+		t.Fatal("expected INT DEFAULT (TRUE AND FALSE) to fail at CREATE TABLE time")
+	} else if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected DEFAULT-labeled error, got: %v", err)
+	}
+
+	// 4. Zero-match UPDATE ... SET n = DEFAULT on NOT NULL DEFAULT NULL succeeds with 0 rows affected;
+	//    matching UPDATE still rejects with NOT NULL error.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nn_null_upd (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE nn_null_upd: %v", err)
+	}
+	res, err := db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("zero-match point UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	res, err = db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id > 0`)
+	if err != nil {
+		t.Fatalf("zero-match scan UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nn_null_upd (id, n) VALUES (1, 42)`); err != nil {
+		t.Fatalf("INSERT nn_null_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id = 1`); err == nil {
+		t.Fatal("expected matching UPDATE on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 5. Partitioned UPDATE ... FROM rejects parent column DEFAULT even when child has no default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_parent (id INT PRIMARY KEY, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_child (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE part_upd_from_parent ATTACH PARTITION part_upd_from_child FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("ATTACH PARTITION part_upd_from_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_parent (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT part_upd_from_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT part_upd_from_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err == nil {
+		t.Fatal("expected partitioned UPDATE ... FROM with parent DEFAULT to fail closed")
+	} else if !strings.Contains(err.Error(), "DEFAULT in UPDATE FROM") {
+		t.Fatalf("expected DEFAULT in UPDATE FROM error, got: %v", err)
+	}
+	var gotV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_upd_from_parent WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT part_upd_from_parent: %v", err)
+	}
+	if gotV != 10 {
+		t.Fatalf("rejected partitioned UPDATE ... FROM mutated row: got v=%d, want 10", gotV)
+	}
+}
+
+func TestColumnDefaultsCurrentDatabaseAndVolatileTypeCheck(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. current_database() default reflects WithDatabaseName on INSERT and UPDATE SET DEFAULT.
+	appCtx := tdbsql.WithDatabaseName(ctx, "appdb")
+	if _, err := db.ExecContext(appCtx, `CREATE TABLE curdb_def (id INT PRIMARY KEY, dbname TEXT NOT NULL DEFAULT current_database())`); err != nil {
+		t.Fatalf("CREATE TABLE curdb_def: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO curdb_def (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT curdb_def omitted: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO curdb_def (id, dbname) VALUES (2, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT curdb_def explicit DEFAULT: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `UPDATE curdb_def SET dbname = 'other' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE curdb_def literal: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `UPDATE curdb_def SET dbname = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE curdb_def DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 2} {
+		var gotDB string
+		if err := db.QueryRowContext(appCtx, `SELECT dbname FROM curdb_def WHERE id = $1`, id).Scan(&gotDB); err != nil {
+			t.Fatalf("SELECT curdb_def id=%d: %v", id, err)
+		}
+		if gotDB != "appdb" {
+			t.Fatalf("curdb_def id=%d got %q, want %q", id, gotDB, "appdb")
+		}
+	}
+
+	// 2. Incompatible volatile defaults rejected statically at CREATE TABLE without executing them.
+	for _, ddl := range []string{
+		`CREATE TABLE bad_vol_uuid (id INT PRIMARY KEY, v INT DEFAULT gen_random_uuid())`,
+		`CREATE TABLE bad_vol_seq (id INT PRIMARY KEY, b BOOLEAN DEFAULT nextval('ddl_vol_seq'))`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected %s to fail at CREATE TABLE time", ddl)
+		} else if !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("expected incompatible error for %s, got: %v", ddl, err)
+		}
+	}
+}
+
+func TestColumnDefaultsPartitionedAndReturningNullDefaultAndAtthasdef(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Partitioned UPDATE on NOT NULL DEFAULT NULL: zero-match succeeds, matching fails NOT NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nn_null (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_nn_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nn_null_p1 PARTITION OF part_nn_null FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_nn_null_p1: %v", err)
+	}
+	res, err := db.ExecContext(ctx, `UPDATE part_nn_null SET n = DEFAULT WHERE id = 3`)
+	if err != nil {
+		t.Fatalf("zero-match partitioned UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nn_null (id, n) VALUES (3, 11)`); err != nil {
+		t.Fatalf("INSERT part_nn_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_nn_null SET n = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected matching partitioned UPDATE on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 2. UPDATE ... RETURNING on NOT NULL DEFAULT NULL: zero-match succeeds, matching fails NOT NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nn_ret (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE nn_ret: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `UPDATE nn_ret SET n = DEFAULT WHERE id = 3 RETURNING n`)
+	if err != nil {
+		t.Fatalf("zero-match UPDATE ... RETURNING on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("expected 0 returned rows")
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nn_ret (id, n) VALUES (3, 22)`); err != nil {
+		t.Fatalf("INSERT nn_ret: %v", err)
+	}
+	if _, err := db.QueryContext(ctx, `UPDATE nn_ret SET n = DEFAULT WHERE id = 3 RETURNING n`); err == nil {
+		t.Fatal("expected matching UPDATE ... RETURNING on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 3. pg_attribute.atthasdef matches information_schema.columns.column_default across CREATE and DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE attr_def_chk (id INT PRIMARY KEY, v INT DEFAULT 7, plain INT)`); err != nil {
+		t.Fatalf("CREATE TABLE attr_def_chk: %v", err)
+	}
+	var hasDefV, hasDefPlain bool
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'v'`).Scan(&hasDefV); err != nil {
+		t.Fatalf("query atthasdef v: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'plain'`).Scan(&hasDefPlain); err != nil {
+		t.Fatalf("query atthasdef plain: %v", err)
+	}
+	if !hasDefV || hasDefPlain {
+		t.Fatalf("unexpected atthasdef before DROP DEFAULT: v=%v plain=%v", hasDefV, hasDefPlain)
+	}
+	var colDef stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'attr_def_chk' AND column_name = 'v'`).Scan(&colDef); err != nil {
+		t.Fatalf("query column_default v: %v", err)
+	}
+	if !colDef.Valid || colDef.String != "7" {
+		t.Fatalf("unexpected column_default before DROP DEFAULT: %+v", colDef)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE attr_def_chk ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("DROP DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT a.atthasdef FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'attr_def_chk' AND a.attname = 'v'`).Scan(&hasDefV); err != nil {
+		t.Fatalf("query atthasdef v after DROP DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'attr_def_chk' AND column_name = 'v'`).Scan(&colDef); err != nil {
+		t.Fatalf("query column_default v after DROP DEFAULT: %v", err)
+	}
+	if hasDefV || colDef.Valid {
+		t.Fatalf("expected atthasdef=false and column_default=NULL after DROP DEFAULT, got atthasdef=%v column_default=%+v", hasDefV, colDef)
+	}
+}
+
+func TestColumnDefaultsEnumAndDomainCastDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TYPE mood AS ENUM ('happy', 'sad')`); err != nil {
+		t.Fatalf("CREATE TYPE mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mood_tbl (id INT PRIMARY KEY, m mood NOT NULL DEFAULT 'happy'::mood)`); err != nil {
+		t.Fatalf("CREATE TABLE mood_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO mood_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT mood_tbl: %v", err)
+	}
+	var m string
+	if err := db.QueryRowContext(ctx, `SELECT m FROM mood_tbl WHERE id = 1`).Scan(&m); err != nil {
+		t.Fatalf("SELECT mood_tbl: %v", err)
+	}
+	if m != "happy" {
+		t.Fatalf("mood default = %q, want 'happy'", m)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mood_bad (id INT PRIMARY KEY, m mood NOT NULL DEFAULT 'angry'::mood)`); err == nil {
+		t.Fatal("expected invalid enum cast default to fail")
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_score AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN pos_score: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE score_tbl (id INT PRIMARY KEY, s pos_score NOT NULL DEFAULT 5::pos_score)`); err != nil {
+		t.Fatalf("CREATE TABLE score_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO score_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT score_tbl: %v", err)
+	}
+	var s int64
+	if err := db.QueryRowContext(ctx, `SELECT s FROM score_tbl WHERE id = 1`).Scan(&s); err != nil {
+		t.Fatalf("SELECT score_tbl: %v", err)
+	}
+	if s != 5 {
+		t.Fatalf("domain default = %d, want 5", s)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE score_bad (id INT PRIMARY KEY, s pos_score NOT NULL DEFAULT (-1)::pos_score)`); err == nil {
+		t.Fatal("expected invalid domain cast default to fail")
+	}
+}
+
+func TestColumnDefaultsVolatileUpdateChunkAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr, tdbsql.WithDMLChunkSize(1)))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('vol_chunk_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_chunk_tbl (
+		id INT PRIMARY KEY,
+		v INT NOT NULL DEFAULT CASE WHEN nextval('vol_chunk_s') = 2 THEN NULL ELSE 1 END
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_chunk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_chunk_tbl (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT vol_chunk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_chunk_tbl SET v = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE with volatile default failing on second chunk to return an error")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+	var v1, v2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM vol_chunk_tbl WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM vol_chunk_tbl WHERE id = 2`).Scan(&v2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if v1 != 10 || v2 != 20 {
+		t.Fatalf("partial update leaked: got (v1=%d, v2=%d), want original (10, 20)", v1, v2)
+	}
+}
+
+func TestColumnDefaultsVolatileUpdateUniqueConflictAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr, tdbsql.WithDMLChunkSize(1)))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('vol_uniq_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_uniq_tbl (
+		id INT PRIMARY KEY,
+		n INT NOT NULL DEFAULT CASE WHEN nextval('vol_uniq_s') > 0 THEN 7 ELSE 9 END
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_uniq_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX vol_uniq_tbl_n_idx ON vol_uniq_tbl (n)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_uniq_tbl (id, n) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT vol_uniq_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	var n1, n2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
+}
+
+func TestColumnDefaultsTimestampLiteralPreservesWallClock(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE ts_wallclock (
+		id INT PRIMARY KEY,
+		ts_lit TIMESTAMP NOT NULL DEFAULT '2024-01-01 12:00:00+02',
+		ts_tz_expr TIMESTAMP NOT NULL DEFAULT '2024-01-01 12:00:00+02'::timestamptz
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE ts_wallclock: %v", err)
+	}
+
+	utcCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "UTC", key == "timezone"
+	})
+	nyCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+
+	if _, err := db.ExecContext(utcCtx, `INSERT INTO ts_wallclock (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT utc: %v", err)
+	}
+	if _, err := db.ExecContext(nyCtx, `INSERT INTO ts_wallclock (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT ny: %v", err)
+	}
+
+	var lit1, lit2, tz1, tz2 string
+	if err := db.QueryRowContext(ctx, `SELECT ts_lit, ts_tz_expr FROM ts_wallclock WHERE id = 1`).Scan(&lit1, &tz1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ts_lit, ts_tz_expr FROM ts_wallclock WHERE id = 2`).Scan(&lit2, &tz2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if lit1 != "2024-01-01 12:00:00" || lit2 != "2024-01-01 12:00:00" {
+		t.Fatalf("TIMESTAMP literal default shifted by session tz: utc=%q ny=%q, want both '2024-01-01 12:00:00'", lit1, lit2)
+	}
+	if tz1 != "2024-01-01 10:00:00" || tz2 != "2024-01-01 05:00:00" {
+		t.Fatalf("TIMESTAMPTZ-cast default did not convert to session tz: utc=%q ny=%q, want '2024-01-01 10:00:00' and '2024-01-01 05:00:00'", tz1, tz2)
+	}
+}
+
+func TestColumnDefaultsUUIDVolatileTemporalRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ", "JSON", "JSONB"} {
+		ddl := `CREATE TABLE uuid_bad_` + strings.ToLower(colType) + ` (id INT PRIMARY KEY, d ` + colType + ` DEFAULT gen_random_uuid())`
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected CREATE TABLE with %s DEFAULT gen_random_uuid() to fail", colType)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE uuid_alter_tbl (id INT PRIMARY KEY, s TEXT DEFAULT gen_random_uuid())`); err != nil {
+		t.Fatalf("CREATE TABLE uuid_alter_tbl: %v", err)
+	}
+	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ"} {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE uuid_alter_tbl ALTER COLUMN s TYPE `+colType); err == nil {
+			t.Fatalf("expected ALTER TABLE ... TYPE %s on gen_random_uuid() default to fail", colType)
+		} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+			t.Fatalf("expected DROP DEFAULT hint for ALTER TYPE %s, got: %v", colType, err)
+		}
+	}
+	for _, colType := range []string{"JSON", "JSONB"} {
+		stmt := `ALTER TABLE uuid_alter_tbl ALTER COLUMN s TYPE ` + colType + ` USING to_jsonb(s)`
+		if _, err := db.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected %s on gen_random_uuid() default to fail", stmt)
+		} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+			t.Fatalf("expected DROP DEFAULT hint for ALTER TYPE %s, got: %v", colType, err)
+		}
+	}
+}
+
+func TestColumnDefaultsExplicitDefaultEvalOrder(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE a (id INT PRIMARY KEY DEFAULT nextval('aseq'), k INT)`); err != nil {
+		t.Fatalf("CREATE TABLE a: %v", err)
+	}
+
+	// Fresh sequence: explicit DEFAULT must run before currval('aseq').
+	var id, k int64
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (DEFAULT, currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (DEFAULT, currval) on fresh sequence: %v", err)
+	}
+	if id != 1 || k != 1 {
+		t.Fatalf("row 1: got (%d, %d), want (1, 1)", id, k)
+	}
+
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (nextval('aseq'), currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (nextval, currval): %v", err)
+	}
+	if id != 2 || k != 2 {
+		t.Fatalf("row 2: got (%d, %d), want (2, 2)", id, k)
+	}
+
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (DEFAULT, currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (DEFAULT, currval) #2: %v", err)
+	}
+	if id != 3 || k != 3 {
+		t.Fatalf("row 3: got (%d, %d), want (3, 3)", id, k)
+	}
+
+	// Reverse column order: currval runs before explicit DEFAULT nextval.
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (k, id) VALUES (currval('aseq'), DEFAULT) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (currval, DEFAULT): %v", err)
+	}
+	if id != 4 || k != 3 {
+		t.Fatalf("row 4: got (%d, %d), want (4, 3)", id, k)
+	}
+}
+
+func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'))`); err != nil {
+		t.Fatalf("CREATE TABLE g_tx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_tx (id, n) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT g_tx: %v", err)
+	}
+
+	// Explicit transaction path.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var gotN int64
+	err = tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// Sequence must not have been consumed.
+	var nextVal int64
+	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
+		t.Fatalf("SELECT nextval after explicit tx rejection: %v", err)
+	}
+	if nextVal != 1 {
+		t.Fatalf("explicit tx rejection consumed sequence: got nextval=%d, want 1", nextVal)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM g_tx WHERE id = 1`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT g_tx: %v", err)
+	}
+	if gotN != 100 {
+		t.Fatalf("explicit tx rejection modified row: got n=%d, want 100", gotN)
+	}
+
+	// Implicit constraint transaction path (CHECK constraint forces in-tx execution).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_check (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'), CHECK (n > 0))`); err != nil {
+		t.Fatalf("CREATE TABLE g_check: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_check (id, n) VALUES (1, 200)`); err != nil {
+		t.Fatalf("INSERT g_check: %v", err)
+	}
+	err = db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
+		t.Fatalf("SELECT nextval after implicit constraint tx rejection: %v", err)
+	}
+	if nextVal != 2 {
+		t.Fatalf("implicit constraint tx rejection consumed sequence: got nextval=%d, want 2", nextVal)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM g_check WHERE id = 1`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT g_check: %v", err)
+	}
+	if gotN != 200 {
+		t.Fatalf("implicit constraint tx rejection modified row: got n=%d, want 200", gotN)
+	}
+}
+
+func TestColumnDefaultsAlterNotNullDefaultNullTypeChange(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Autocommit path.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE b_auto (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE b_auto: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE b_auto ALTER COLUMN n TYPE DOUBLE PRECISION`); err != nil {
+		t.Fatalf("autocommit ALTER TABLE b_auto TYPE DOUBLE PRECISION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_auto (id, n) VALUES (1, DEFAULT)`); err == nil {
+		t.Fatal("expected INSERT DEFAULT NULL into NOT NULL column b_auto to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error for b_auto, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_auto (id, n) VALUES (1, 1.5)`); err != nil {
+		t.Fatalf("INSERT valid double into b_auto: %v", err)
+	}
+
+	// Transactional path.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE b_tx (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE b_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE b_tx ALTER COLUMN n TYPE DOUBLE PRECISION`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("transactional ALTER TABLE b_tx TYPE DOUBLE PRECISION: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_tx (id, n) VALUES (1, DEFAULT)`); err == nil {
+		t.Fatal("expected INSERT DEFAULT NULL into NOT NULL column b_tx to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error for b_tx, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_tx (id, n) VALUES (1, 2.5)`); err != nil {
+		t.Fatalf("INSERT valid double into b_tx: %v", err)
+	}
+}
+
+func TestColumnDefaultsPartitionUserTypeDefaults(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Enum user-type bindings must propagate to PARTITION OF children and be
+	// validated on direct child INSERT and parent UPDATE SET col = DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE part_mood AS ENUM ('ok', 'bad')`); err != nil {
+		t.Fatalf("CREATE TYPE part_mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_enum_p (id INT PRIMARY KEY, m part_mood DEFAULT 'other') PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_enum_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_enum_c1 PARTITION OF part_enum_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE part_enum_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_p (id) VALUES (1)`); err == nil {
+		t.Fatal("expected parent INSERT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on parent INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_c1 (id) VALUES (2)`); err == nil {
+		t.Fatal("expected direct child INSERT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on direct child INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_enum_c1 (id, m) VALUES (3, 'ok')`); err != nil {
+		t.Fatalf("INSERT valid enum into child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_enum_p SET m = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected parent UPDATE SET m = DEFAULT with invalid enum default to fail")
+	} else if !strings.Contains(err.Error(), "enum") {
+		t.Fatalf("expected enum error on parent UPDATE SET DEFAULT, got: %v", err)
+	}
+	var gotMood string
+	if err := db.QueryRowContext(ctx, `SELECT m FROM part_enum_p WHERE id = 3`).Scan(&gotMood); err != nil {
+		t.Fatalf("SELECT part_enum_p: %v", err)
+	}
+	if gotMood != "ok" {
+		t.Fatalf("expected m='ok' after failed UPDATE, got %q", gotMood)
+	}
+
+	// Domain user-type bindings must propagate to PARTITION OF children and be
+	// validated on direct child INSERT and parent UPDATE SET col = DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN part_pos_int AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN part_pos_int: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dom_p (id INT PRIMARY KEY, d part_pos_int DEFAULT -1) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dom_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dom_c1 PARTITION OF part_dom_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dom_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_p (id) VALUES (1)`); err == nil {
+		t.Fatal("expected parent INSERT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on parent INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_c1 (id) VALUES (2)`); err == nil {
+		t.Fatal("expected direct child INSERT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on direct child INSERT, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dom_c1 (id, d) VALUES (3, 5)`); err != nil {
+		t.Fatalf("INSERT valid domain into child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_dom_p SET d = DEFAULT WHERE id = 3`); err == nil {
+		t.Fatal("expected parent UPDATE SET d = DEFAULT with invalid domain default to fail")
+	} else if !strings.Contains(err.Error(), "domain") {
+		t.Fatalf("expected domain error on parent UPDATE SET DEFAULT, got: %v", err)
+	}
+	var gotDom int
+	if err := db.QueryRowContext(ctx, `SELECT d FROM part_dom_p WHERE id = 3`).Scan(&gotDom); err != nil {
+		t.Fatalf("SELECT part_dom_p: %v", err)
+	}
+	if gotDom != 5 {
+		t.Fatalf("expected d=5 after failed UPDATE, got %d", gotDom)
+	}
+}
+
+func TestColumnDefaultsNullIDDefaultConsistency(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_null (_id TEXT DEFAULT NULL, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_null: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id with DEFAULT NULL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (_id, v) VALUES (DEFAULT, 2)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id with DEFAULT NULL: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_null (_id, v) VALUES (NULL, 3)`); err == nil {
+		t.Fatal("expected INSERT explicit NULL _id to fail")
+	}
+
+	var id1, id2 string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_null WHERE v = 1`).Scan(&id1); err != nil {
+		t.Fatalf("SELECT v=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_null WHERE v = 2`).Scan(&id2); err != nil {
+		t.Fatalf("SELECT v=2: %v", err)
+	}
+	if id1 == "" || id2 == "" {
+		t.Fatalf("expected generated non-empty _id values, got id1=%q id2=%q", id1, id2)
+	}
+	if id1 == id2 {
+		t.Fatalf("expected distinct generated _id values, got %q", id1)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_def_str (_id TEXT DEFAULT 'fixed-id', v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE id_def_str: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO id_def_str (_id, v) VALUES (DEFAULT, 1)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id with non-null default: %v", err)
+	}
+	var gotID string
+	if err := db.QueryRowContext(ctx, `SELECT _id FROM id_def_str WHERE v = 1`).Scan(&gotID); err != nil {
+		t.Fatalf("SELECT id_def_str: %v", err)
+	}
+	if gotID != "fixed-id" {
+		t.Fatalf("expected _id='fixed-id', got %q", gotID)
+	}
+}
+
+func TestColumnDefaultsExecInsertSharedStatementTimestamp(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	createStmt, err := tdbsql.Parse(`CREATE TABLE exec_ins_ts (id INT PRIMARY KEY, explicit_ts TIMESTAMP, default_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE = row`)
+	if err != nil {
+		t.Fatalf("Parse CREATE: %v", err)
+	}
+	if err := tdbsql.ExecCreateTable(ctx, mgr, createStmt.(*tdbsql.CreateTableStmt)); err != nil {
+		t.Fatalf("ExecCreateTable: %v", err)
+	}
+
+	// Repeat several times to catch clock ticks between explicit CURRENT_TIMESTAMP
+	// and default evaluation when ExecInsert is called directly without the driver.
+	for i := 1; i <= 50; i++ {
+		stmt, err := tdbsql.Parse(`INSERT INTO exec_ins_ts (id, explicit_ts) VALUES ($1, CURRENT_TIMESTAMP)`)
+		if err != nil {
+			t.Fatalf("Parse INSERT: %v", err)
+		}
+		if _, err := tdbsql.ExecInsert(ctx, mgr, stmt.(*tdbsql.InsertStmt), []tdbsql.ParamValue{{Val: query.Int64Value(int64(i))}}, collections.DocumentFormatJSON); err != nil {
+			t.Fatalf("ExecInsert iter %d: %v", i, err)
+		}
+	}
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT id, explicit_ts, default_ts FROM exec_ins_ts ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT exec_ins_ts: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var id int
+		var explicitTS, defaultTS string
+		if err := rows.Scan(&id, &explicitTS, &defaultTS); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		count++
+		if explicitTS == "" || defaultTS == "" {
+			t.Fatalf("row %d: empty timestamp explicit=%q default=%q", id, explicitTS, defaultTS)
+		}
+		if explicitTS != defaultTS {
+			t.Fatalf("row %d: explicit CURRENT_TIMESTAMP (%q) != default CURRENT_TIMESTAMP (%q)", id, explicitTS, defaultTS)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if count != 50 {
+		t.Fatalf("expected 50 rows, got %d", count)
+	}
+}
+
+func TestColumnDefaultsVolatileTypeInferenceRejectsIncompatible(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	cases := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "current_database_int",
+			ddl:  `CREATE TABLE bad_vol_curdb (id INT PRIMARY KEY, n INT DEFAULT current_database())`,
+		},
+		{
+			name: "current_schema_int",
+			ddl:  `CREATE TABLE bad_vol_curschema (id INT PRIMARY KEY, n INT DEFAULT current_schema())`,
+		},
+		{
+			name: "compound_concat_current_database_int",
+			ddl:  `CREATE TABLE bad_vol_concat_curdb (id INT PRIMARY KEY, n INT DEFAULT (current_database() || '_x'))`,
+		},
+		{
+			name: "compound_case_mixed_types",
+			ddl:  `CREATE TABLE bad_vol_case_mixed (id INT PRIMARY KEY, n INT DEFAULT CASE WHEN random() > 0.5 THEN 'x' ELSE 1 END)`,
+		},
+		{
+			name: "compound_unknown_volatile_func",
+			ddl:  `CREATE TABLE bad_vol_compound (id INT PRIMARY KEY, n INT DEFAULT coalesce(current_database(), 'x'))`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsNullDefaultIDBeforeGeneratedCol(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_def_id (_id TEXT DEFAULT NULL, tag TEXT GENERATED ALWAYS AS ('id:' || _id) STORED, v INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE g_def_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (v) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (_id, v) VALUES (DEFAULT, 2)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT _id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_id (_id, v) VALUES (NULL, 3)`); err == nil {
+		t.Fatalf("expected INSERT explicit NULL _id to fail")
+	}
+
+	for _, v := range []int{1, 2} {
+		var id, tag string
+		if err := db.QueryRowContext(ctx, `SELECT _id, tag FROM g_def_id WHERE v = $1`, v).Scan(&id, &tag); err != nil {
+			t.Fatalf("SELECT v=%d: %v", v, err)
+		}
+		if id == "" {
+			t.Fatalf("v=%d: expected non-empty generated _id", v)
+		}
+		if want := "id:" + id; tag != want {
+			t.Fatalf("v=%d: expected generated tag %q, got %q", v, want, tag)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_def_vals (_id TEXT DEFAULT NULL, tag TEXT GENERATED ALWAYS AS ('id:' || _id) STORED) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE g_def_vals: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_def_vals DEFAULT VALUES`); err != nil {
+		t.Fatalf("INSERT DEFAULT VALUES: %v", err)
+	}
+	var id, tag string
+	if err := db.QueryRowContext(ctx, `SELECT _id, tag FROM g_def_vals`).Scan(&id, &tag); err != nil {
+		t.Fatalf("SELECT g_def_vals: %v", err)
+	}
+	if id == "" {
+		t.Fatalf("DEFAULT VALUES: expected non-empty generated _id")
+	}
+	if want := "id:" + id; tag != want {
+		t.Fatalf("DEFAULT VALUES: expected generated tag %q, got %q", want, tag)
+	}
+}
+
+func TestColumnDefaultsNestedTemporalCasts(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE def_nested_temporal (
+		id INT PRIMARY KEY,
+		ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP::date,
+		txt TEXT DEFAULT NOW()::date::text,
+		ts_lit TIMESTAMP DEFAULT '2026-01-02 23:30:00+02'::date::timestamp
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE def_nested_temporal: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO def_nested_temporal (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var ts, txt, tsLit string
+	if err := db.QueryRowContext(ctx, `SELECT ts, txt, ts_lit FROM def_nested_temporal WHERE id = 1`).Scan(&ts, &txt, &tsLit); err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	if len(txt) != 10 {
+		t.Fatalf("expected YYYY-MM-DD for NOW()::date::text, got %q", txt)
+	}
+	if wantTS := txt + " 00:00:00"; ts != wantTS {
+		t.Fatalf("expected midnight timestamp %q for CURRENT_TIMESTAMP::date, got %q", wantTS, ts)
+	}
+	if tsLit != "2026-01-02 00:00:00" {
+		t.Fatalf("expected '2026-01-02 00:00:00' for literal::date::timestamp, got %q", tsLit)
+	}
+}
+
+func TestColumnDefaultsVolatileTextRejectedOnTemporalColumns(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	createCases := []struct {
+		name string
+		ddl  string
+	}{
+		{"version_date", `CREATE TABLE bad_vt_1 (id INT PRIMARY KEY, d DATE DEFAULT version())`},
+		{"version_timestamp", `CREATE TABLE bad_vt_2 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT version())`},
+		{"version_timestamptz", `CREATE TABLE bad_vt_3 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT version())`},
+		{"current_database_date", `CREATE TABLE bad_vt_4 (id INT PRIMARY KEY, d DATE DEFAULT current_database())`},
+		{"current_database_timestamp", `CREATE TABLE bad_vt_5 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT current_database())`},
+		{"current_database_timestamptz", `CREATE TABLE bad_vt_6 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT current_database())`},
+		{"uuid_text_date", `CREATE TABLE bad_vt_7 (id INT PRIMARY KEY, d DATE DEFAULT gen_random_uuid()::text)`},
+		{"uuid_text_timestamp", `CREATE TABLE bad_vt_8 (id INT PRIMARY KEY, d TIMESTAMP DEFAULT gen_random_uuid()::text)`},
+		{"uuid_text_timestamptz", `CREATE TABLE bad_vt_9 (id INT PRIMARY KEY, d TIMESTAMPTZ DEFAULT gen_random_uuid()::text)`},
+	}
+	for _, tc := range createCases {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
+	}
+
+	alterCases := []struct {
+		name       string
+		table      string
+		defExpr    string
+		targetType string
+	}{
+		{"version_to_date", "alt_vt_1", "version()", "DATE"},
+		{"current_database_to_timestamp", "alt_vt_2", "current_database()", "TIMESTAMP"},
+		{"uuid_text_to_timestamptz", "alt_vt_3", "gen_random_uuid()::text", "TIMESTAMPTZ"},
+	}
+	for _, tc := range alterCases {
+		t.Run("alter_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, "CREATE TABLE "+tc.table+" (id INT PRIMARY KEY, c TEXT DEFAULT "+tc.defExpr+") ENGINE = row"); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+tc.table+" ALTER COLUMN c TYPE "+tc.targetType); err == nil {
+				t.Fatalf("expected ALTER COLUMN TYPE %s on %s default to fail", tc.targetType, tc.defExpr)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsTimestampWithTimeZonePrecisionCast(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE def_tstz_prec (
+		id INT PRIMARY KEY,
+		a TIMESTAMPTZ DEFAULT '2024-01-01 12:00:00+02'::timestamp(3) with time zone,
+		b TIMESTAMPTZ DEFAULT '2024-01-01 12:00:00+02'::timestamptz(3)
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE def_tstz_prec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO def_tstz_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT def_tstz_prec: %v", err)
+	}
+	var a, b string
+	if err := db.QueryRowContext(ctx, `SELECT a, b FROM def_tstz_prec WHERE id = 1`).Scan(&a, &b); err != nil {
+		t.Fatalf("SELECT def_tstz_prec: %v", err)
+	}
+	if a != b {
+		t.Fatalf("timestamp(3) with time zone default (%q) != timestamptz(3) default (%q)", a, b)
+	}
+	if !strings.HasPrefix(a, "2024-01-01 10:00:00") {
+		t.Fatalf("expected UTC-converted 2024-01-01 10:00:00..., got %q", a)
+	}
+}
+
+func TestColumnDefaultsVolatileTextRejectedOnJSONB(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"version_jsonb", `CREATE TABLE bad_vj_1 (id INT PRIMARY KEY, n JSONB DEFAULT version()) ENGINE = row`},
+		{"current_database_jsonb", `CREATE TABLE bad_vj_2 (id INT PRIMARY KEY, n JSONB DEFAULT current_database()) ENGINE = row`},
+		{"version_json", `CREATE TABLE bad_vj_3 (id INT PRIMARY KEY, n JSON DEFAULT version()) ENGINE = row`},
+		{"current_database_json", `CREATE TABLE bad_vj_4 (id INT PRIMARY KEY, n JSON DEFAULT current_database()) ENGINE = row`},
+	} {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail", tc.ddl)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		table   string
+		defExpr string
+	}{
+		{"version_to_jsonb", "alt_vj_1", "version()"},
+		{"current_database_to_jsonb", "alt_vj_2", "current_database()"},
+	} {
+		t.Run("alter_"+tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, "CREATE TABLE "+tc.table+" (id INT PRIMARY KEY, c TEXT DEFAULT "+tc.defExpr+") ENGINE = row"); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+tc.table+" ALTER COLUMN c TYPE JSONB"); err == nil {
+				t.Fatalf("expected ALTER COLUMN TYPE JSONB on %s default to fail", tc.defExpr)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsNestedInvalidCastInVolatileDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('s4', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("SELECT setval('s4', 10): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_nested_cast (id INT PRIMARY KEY, v TEXT DEFAULT (nextval('s4')::nosuchtype)::text) ENGINE = row`); err == nil {
+		t.Fatalf("expected CREATE TABLE with nested invalid cast to fail")
+	}
+	var got int64
+	if err := db.QueryRowContext(ctx, `SELECT nextval('s4')`).Scan(&got); err != nil {
+		t.Fatalf("SELECT nextval('s4'): %v", err)
+	}
+	if got != 11 {
+		t.Fatalf("expected sequence s4 to remain untouched (nextval=11), got %d", got)
+	}
+}

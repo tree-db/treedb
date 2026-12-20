@@ -1,0 +1,1220 @@
+package sql
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+const maxColumnDefaultASTCacheEntries = 1024
+
+var (
+	columnDefaultASTCacheMu sync.Mutex
+	columnDefaultASTCache   = make(map[string]Expr)
+)
+
+func parseColumnDefaultExpr(exprSQL string) (Expr, error) {
+	p := &parser{lex: NewLexer(exprSQL)}
+	p.advance()
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, fmt.Errorf("treedb/sql: invalid DEFAULT expression %q: %w", exprSQL, err)
+	}
+	if p.cur.Kind != TokEOF {
+		return nil, fmt.Errorf("%w: unexpected trailing token %q in DEFAULT expression %q", ErrSyntax, p.cur.Raw, exprSQL)
+	}
+	return expr, nil
+}
+
+func parseColumnDefaultExprCached(exprSQL string) (Expr, error) {
+	columnDefaultASTCacheMu.Lock()
+	if cached, ok := columnDefaultASTCache[exprSQL]; ok {
+		columnDefaultASTCacheMu.Unlock()
+		return cached, nil
+	}
+	columnDefaultASTCacheMu.Unlock()
+
+	expr, err := parseColumnDefaultExpr(exprSQL)
+	if err != nil {
+		return nil, err
+	}
+
+	columnDefaultASTCacheMu.Lock()
+	if len(columnDefaultASTCache) >= maxColumnDefaultASTCacheEntries {
+		clear(columnDefaultASTCache)
+	}
+	columnDefaultASTCache[exprSQL] = expr
+	columnDefaultASTCacheMu.Unlock()
+	return expr, nil
+}
+
+func validateColumnDefaultExpr(ctx context.Context, mgr *collections.CollectionManager, col collections.RowColumnDef, expr Expr) error {
+	if strings.TrimSpace(col.DefaultExpr) == "" {
+		return fmt.Errorf("%w: DEFAULT expression for column %q cannot be empty", ErrSyntax, col.Name)
+	}
+	if expr == nil {
+		var err error
+		expr, err = parseColumnDefaultExpr(col.DefaultExpr)
+		if err != nil {
+			return err
+		}
+	}
+	if err := validateColumnDefaultExprASTWithMgr(col, expr, mgr); err != nil {
+		return err
+	}
+	if columnDefaultIsVolatile(expr) {
+		targetType := rowDeclaredSQLType(col)
+		if targetType == "" {
+			targetType = string(col.Type)
+		}
+		inferred, ok := inferVolatileDefaultType(expr)
+		if !ok {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against %s", col.Name, targetType)
+		}
+		if !volatileDefaultExprCompatible(inferred, col) {
+			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", col.Name, inferred, targetType)
+		}
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stubCtx := context.WithValue(ctx, insertStatementTimestampKey{}, int64(0))
+	valCol := col
+	valCol.Nullable = true
+	if _, err := evalColumnDefaultExpr(stubCtx, valCol, expr, mgr); err != nil {
+		return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
+	}
+	return nil
+}
+
+func validateColumnDefaultExprAST(col collections.RowColumnDef, e Expr) error {
+	return validateColumnDefaultExprASTAt(col, e, true, nil)
+}
+
+func validateColumnDefaultExprASTWithMgr(col collections.RowColumnDef, e Expr, mgr *collections.CollectionManager) error {
+	return validateColumnDefaultExprASTAt(col, e, true, mgr)
+}
+
+func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot bool, mgr *collections.CollectionManager) error {
+	if e == nil {
+		return fmt.Errorf("%w: DEFAULT expression for column %q cannot be empty", ErrSyntax, col.Name)
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		if atRoot && !n.Val.IsNullOrMissing() {
+			if _, err := evalExprToRowValueContext(context.Background(), n, nil, col, nil); err != nil {
+				return fmt.Errorf("treedb/sql: incompatible DEFAULT literal for column %q: %w", col.Name, err)
+			}
+		}
+		return nil
+	case *ParamExpr:
+		return &SQLStateError{
+			Code:    sqlStateSyntaxError,
+			Message: fmt.Sprintf("cannot use parameter references in DEFAULT expression for column %q", col.Name),
+		}
+	case *IdentExpr:
+		if isInsertCurrentTimestamp(n) {
+			if atRoot && col.Type != collections.RowColString {
+				return fmt.Errorf("treedb/sql: DEFAULT CURRENT_TIMESTAMP on column %q requires a timestamp/timestamptz/text column (got %s)", col.Name, col.Type)
+			}
+			return nil
+		}
+		if isCurrentDateExpr(n) {
+			if atRoot && col.Type != collections.RowColString {
+				return fmt.Errorf("treedb/sql: DEFAULT CURRENT_DATE on column %q requires a date/text column (got %s)", col.Name, col.Type)
+			}
+			return nil
+		}
+		return fmt.Errorf("treedb/sql: DEFAULT expression for column %q cannot reference column or identifier %q", col.Name, n.Path())
+	case *BinaryExpr:
+		if err := validateColumnDefaultExprASTAt(col, n.Left, false, mgr); err != nil {
+			return err
+		}
+		return validateColumnDefaultExprASTAt(col, n.Right, false, mgr)
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNeg, query.OpNot, query.OpBitNot:
+		default:
+			return fmt.Errorf("%w: unsupported unary operator in DEFAULT clause for column %q (see #766)", ErrUnsupportedSQL, col.Name)
+		}
+		return validateColumnDefaultExprASTAt(col, n.Child, false, mgr)
+	case *InExpr:
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
+			return err
+		}
+		for _, item := range n.List {
+			if err := validateColumnDefaultExprASTAt(col, item, false, mgr); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *BetweenExpr:
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
+			return err
+		}
+		if err := validateColumnDefaultExprASTAt(col, n.Low, false, mgr); err != nil {
+			return err
+		}
+		return validateColumnDefaultExprASTAt(col, n.High, false, mgr)
+	case *LikeExpr:
+		if err := validateColumnDefaultExprASTAt(col, n.Child, false, mgr); err != nil {
+			return err
+		}
+		return validateColumnDefaultExprASTAt(col, n.Pattern, false, mgr)
+	case *JSONPathExpr:
+		return fmt.Errorf("%w: JSON path expression is not supported in DEFAULT clause for column %q", ErrUnsupportedSQL, col.Name)
+	case *FuncExpr:
+		upperFn := strings.ToUpper(n.Name)
+		if isAggregateFuncName(upperFn) {
+			return fmt.Errorf("%w: DEFAULT expression for column %q cannot contain aggregate function %s", ErrUnsupportedSQL, col.Name, n.Name)
+		}
+		if len(n.Args) == 0 && (upperFn == "NOW" || upperFn == "CURRENT_TIMESTAMP") {
+			if atRoot && col.Type != collections.RowColString {
+				return fmt.Errorf("treedb/sql: DEFAULT %s() on column %q requires a timestamp/timestamptz/text column (got %s)", n.Name, col.Name, col.Type)
+			}
+			return nil
+		}
+		for _, arg := range n.Args {
+			if err := validateColumnDefaultExprASTAt(col, arg, false, mgr); err != nil {
+				return err
+			}
+		}
+		stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
+		resolved, err := resolveColumnDefaultTemporalExpr(stubCtx, col, n)
+		if err != nil {
+			return err
+		}
+		if _, err := compileMemExpr(resolved, &memTable{}, nil); err != nil {
+			return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
+		}
+		return nil
+	case *CastExpr:
+		if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+			if mgr != nil {
+				if _, ok, lErr := lookupUserType(mgr, n.TargetType); lErr != nil {
+					return lErr
+				} else if ok {
+					return validateColumnDefaultExprASTAt(col, n.Expr, false, mgr)
+				}
+			}
+			return fmt.Errorf("treedb/sql: invalid DEFAULT cast target type %q for column %q: %w", n.TargetType, col.Name, err)
+		}
+		return validateColumnDefaultExprASTAt(col, n.Expr, false, mgr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if err := validateColumnDefaultExprASTAt(col, el, false, mgr); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *SubscriptExpr:
+		if err := validateColumnDefaultExprASTAt(col, n.Target, false, mgr); err != nil {
+			return err
+		}
+		return validateColumnDefaultExprASTAt(col, n.Index, false, mgr)
+	case *CaseExpr:
+		if n.Operand != nil {
+			if err := validateColumnDefaultExprASTAt(col, n.Operand, false, mgr); err != nil {
+				return err
+			}
+		}
+		for _, w := range n.Whens {
+			if err := validateColumnDefaultExprASTAt(col, w.Cond, false, mgr); err != nil {
+				return err
+			}
+			if err := validateColumnDefaultExprASTAt(col, w.Result, false, mgr); err != nil {
+				return err
+			}
+		}
+		if n.Else != nil {
+			return validateColumnDefaultExprASTAt(col, n.Else, false, mgr)
+		}
+		return nil
+	case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
+		return fmt.Errorf("%w: DEFAULT expression for column %q cannot contain subqueries", ErrUnsupportedSQL, col.Name)
+	case *WindowExpr:
+		return fmt.Errorf("%w: DEFAULT expression for column %q cannot contain window functions", ErrUnsupportedSQL, col.Name)
+	default:
+		return fmt.Errorf("%w: unsupported expression in DEFAULT clause for column %q", ErrUnsupportedSQL, col.Name)
+	}
+}
+
+func ensureColumnDefaultStatementCtx(ctx context.Context) context.Context {
+	if c := catalogConn(ctx); c != nil && c.txStartMicros != 0 {
+		return ctx
+	}
+	if _, ok := ctx.Value(insertStatementTimestampKey{}).(int64); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, insertStatementTimestampKey{}, time.Now().UnixMicro())
+}
+
+func columnDefaultLocation(ctx context.Context) (*time.Location, error) {
+	loc := time.UTC
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if zone, ok := lookup("timezone"); ok {
+			var err error
+			loc, err = loadPGTimeZoneW7(zone)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return loc, nil
+}
+
+func columnDefaultTimestampTime(ctx context.Context) (time.Time, error) {
+	var micros int64
+	if c := catalogConn(ctx); c != nil {
+		micros = c.txStartMicros
+	}
+	if micros == 0 {
+		micros, _ = ctx.Value(insertStatementTimestampKey{}).(int64)
+		if micros == 0 {
+			micros = time.Now().UnixMicro()
+		}
+	}
+	loc, err := columnDefaultLocation(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMicro(micros).In(loc), nil
+}
+
+func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "TIMESTAMP" || strings.HasPrefix(declared, "TIMESTAMP(") {
+		return false
+	}
+	return true
+}
+
+func isVolatileDefaultFuncName(upper string) bool {
+	switch upper {
+	case "NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE":
+		return false
+	}
+	return isVolatileGeneratedFuncName(upper)
+}
+
+func columnDefaultIsVolatile(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if isVolatileDefaultFuncName(strings.ToUpper(n.Name)) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if columnDefaultIsVolatile(arg) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return columnDefaultIsVolatile(n.Left) || columnDefaultIsVolatile(n.Right)
+	case *UnaryExpr:
+		return columnDefaultIsVolatile(n.Child)
+	case *InExpr:
+		if columnDefaultIsVolatile(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if columnDefaultIsVolatile(item) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return columnDefaultIsVolatile(n.Child) || columnDefaultIsVolatile(n.Low) || columnDefaultIsVolatile(n.High)
+	case *LikeExpr:
+		return columnDefaultIsVolatile(n.Child) || columnDefaultIsVolatile(n.Pattern)
+	case *CastExpr:
+		return columnDefaultIsVolatile(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if columnDefaultIsVolatile(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return columnDefaultIsVolatile(n.Target) || columnDefaultIsVolatile(n.Index)
+	case *CaseExpr:
+		if columnDefaultIsVolatile(n.Operand) || columnDefaultIsVolatile(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if columnDefaultIsVolatile(w.Cond) || columnDefaultIsVolatile(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+type volatileDefaultType struct {
+	rowType      collections.RowColumnType
+	declaredType string
+}
+
+func (v volatileDefaultType) String() string {
+	if v.declaredType != "" {
+		return v.declaredType
+	}
+	return string(v.rowType)
+}
+
+func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
+	switch n := e.(type) {
+	case *LiteralExpr:
+		switch n.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		case query.KindFloat64:
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
+		case query.KindString:
+			return volatileDefaultType{rowType: collections.RowColString}, true
+		case query.KindBool:
+			return volatileDefaultType{rowType: collections.RowColBool}, true
+		}
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID":
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		case "RANDOM":
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
+		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
+		case "CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
+			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY":
+			return volatileDefaultType{rowType: collections.RowColString}, true
+		}
+	case *CastExpr:
+		base, _ := splitCastTargetTypeModifier(n.TargetType)
+		switch base {
+		case "UUID":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
+		case "DATE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "DATE"}, true
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMP"}, true
+		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMPTZ"}, true
+		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return volatileDefaultType{rowType: collections.RowColString}, true
+		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
+		case "BOOL", "BOOLEAN":
+			return volatileDefaultType{rowType: collections.RowColBool}, true
+		case "BYTEA":
+			return volatileDefaultType{rowType: collections.RowColBytes}, true
+		case "JSON", "JSONB":
+			return volatileDefaultType{rowType: collections.RowColJSON}, true
+		}
+	case *UnaryExpr:
+		return inferVolatileDefaultType(n.Child)
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
+			query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch:
+			return volatileDefaultType{rowType: collections.RowColBool}, true
+		case query.OpConcat:
+			return volatileDefaultType{rowType: collections.RowColString}, true
+		case query.OpDiv, query.OpPow:
+			return volatileDefaultType{rowType: collections.RowColFloat64}, true
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			lt, lok := inferVolatileDefaultType(n.Left)
+			rt, rok := inferVolatileDefaultType(n.Right)
+			if lok && rok {
+				if lt.rowType == collections.RowColFloat64 || rt.rowType == collections.RowColFloat64 {
+					return volatileDefaultType{rowType: collections.RowColFloat64}, true
+				}
+				if lt.rowType == collections.RowColInt64 && rt.rowType == collections.RowColInt64 {
+					return volatileDefaultType{rowType: collections.RowColInt64}, true
+				}
+			}
+			return volatileDefaultType{}, false
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		}
+	case *CaseExpr:
+		var out volatileDefaultType
+		haveType := false
+		mergeBranch := func(branch Expr) bool {
+			if branch == nil {
+				return true
+			}
+			if lit, ok := branch.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+				return true
+			}
+			bt, ok := inferVolatileDefaultType(branch)
+			if !ok {
+				return false
+			}
+			if !haveType {
+				out = bt
+				haveType = true
+				return true
+			}
+			if out.rowType == bt.rowType {
+				if out.declaredType != bt.declaredType {
+					out.declaredType = ""
+				}
+				return true
+			}
+			if (out.rowType == collections.RowColInt64 && bt.rowType == collections.RowColFloat64) ||
+				(out.rowType == collections.RowColFloat64 && bt.rowType == collections.RowColInt64) {
+				out = volatileDefaultType{rowType: collections.RowColFloat64}
+				return true
+			}
+			return false
+		}
+		for _, w := range n.Whens {
+			if !mergeBranch(w.Result) {
+				return volatileDefaultType{}, false
+			}
+		}
+		if !mergeBranch(n.Else) {
+			return volatileDefaultType{}, false
+		}
+		return out, haveType
+	}
+	return volatileDefaultType{}, false
+}
+
+func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
+	inferred, ok := inferVolatileDefaultType(e)
+	if !ok {
+		return "", false
+	}
+	return inferred.rowType, true
+}
+
+func isTemporalLogicalType(declared string) bool {
+	switch declared {
+	case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+		return true
+	}
+	return false
+}
+
+func volatileDefaultExprCompatible(inferred volatileDefaultType, target collections.RowColumnDef) bool {
+	if isTemporalDeclaredType(target) {
+		return isTemporalLogicalType(inferred.declaredType)
+	}
+	if target.Type == collections.RowColJSON && target.ArrayElementType == "" && inferred.rowType == collections.RowColString {
+		return false
+	}
+	return volatileDefaultTypeCompatible(inferred.rowType, target)
+}
+
+func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target collections.RowColumnDef) bool {
+	if inferred == target.Type {
+		return true
+	}
+	if inferred == collections.RowColInt64 && (target.Type == collections.RowColUint64 || target.Type == collections.RowColFloat64) {
+		return true
+	}
+	if target.Type == collections.RowColJSON && target.ArrayElementType == "" {
+		switch inferred {
+		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool:
+			return true
+		}
+	}
+	return false
+}
+
+func hasDeferredDefaultOps(ops []compiledUpdateOp) bool {
+	for i := range ops {
+		if ops[i].DefaultCol != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVolatileDefaultOps(ops []compiledUpdateOp) bool {
+	for i := range ops {
+		if ops[i].DefaultCol != nil && ops[i].DefaultVolatile {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultRowValueToUpdateQueryValue(col collections.RowColumnDef, rv collections.RowValue) query.Value {
+	if col.Type == collections.RowColJSON && col.ArrayElementType == "" && !rv.IsNull {
+		if len(rv.Bytes) > 0 {
+			return query.StringValue(string(rv.Bytes))
+		}
+		return query.StringValue(rv.String)
+	}
+	return rowValueToQueryValue(col, rv)
+}
+
+func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) ([]compiledUpdateOp, error) {
+	if !hasDeferredDefaultOps(ops) {
+		return ops, nil
+	}
+	out := make([]compiledUpdateOp, len(ops))
+	copy(out, ops)
+	for i := range out {
+		if out[i].DefaultCol == nil {
+			continue
+		}
+		sc := *out[i].DefaultCol
+		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Val = defaultRowValueToUpdateQueryValue(sc, rv)
+		out[i].DefaultCol = nil
+	}
+	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, out); err != nil {
+		return nil, err
+	}
+	for _, op := range out {
+		if op.Kind == updateOpSet && op.RowCol != nil {
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager, targetUT *persistedUserType) error {
+	targetType := rowDeclaredSQLType(col)
+	if targetType == "" {
+		targetType = string(col.Type)
+	}
+	expr, err := parseColumnDefaultExpr(col.DefaultExpr)
+	if err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	valCol := col
+	valCol.Nullable = true
+	if err := validateColumnDefaultExprASTWithMgr(valCol, expr, mgr); err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if columnDefaultIsVolatile(expr) {
+		inferred, ok := inferVolatileDefaultType(expr)
+		if !ok {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetType)
+		}
+		if !volatileDefaultExprCompatible(inferred, valCol) {
+			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with new type %s (use DROP DEFAULT first)", col.Name, inferred, targetType)
+		}
+		if targetUT != nil {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetUT.Name)
+		}
+		return nil
+	}
+	rv, err := evalColumnDefaultExpr(ctx, valCol, expr, mgr)
+	if err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if targetUT != nil {
+		if targetUT.Kind == UserTypeDomain {
+			if _, err := coerceRowValueForDomain(targetUT, col, rv); err != nil {
+				return fmt.Errorf("treedb/sql: default for column %q is incompatible with new domain %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
+			}
+		} else if err := validateRowValueForEnum(targetUT, rv); err != nil {
+			return fmt.Errorf("treedb/sql: default for column %q is incompatible with new enum %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
+		}
+	}
+	return nil
+}
+
+func parseTemporalDeclaredPrecision(declared string) (prec int, hasPrec bool) {
+	declared = strings.ToUpper(strings.TrimSpace(declared))
+	_, rest, ok := strings.Cut(declared, "(")
+	if !ok {
+		return 6, false
+	}
+	numStr, _, ok := strings.Cut(rest, ")")
+	if !ok {
+		return 6, false
+	}
+	p, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil || p < 0 {
+		return 6, false
+	}
+	if p > 6 {
+		p = 6
+	}
+	return p, true
+}
+
+func formatColumnDefaultTimestamp(t time.Time, sc collections.RowColumnDef) string {
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "DATE" {
+		return t.Format("2006-01-02")
+	}
+	withTZ := columnDefaultNowWithTZ(sc)
+	if prec, hasPrec := parseTemporalDeclaredPrecision(declared); hasPrec && prec < 6 {
+		unit := time.Microsecond
+		for i := 0; i < 6-prec; i++ {
+			unit *= 10
+		}
+		t = t.Round(unit)
+	}
+	return query.FormatPGTimestampW7(t, withTZ)
+}
+
+func formatColumnDefaultCurrentDate(t time.Time, sc collections.RowColumnDef) string {
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "TIMESTAMP" || strings.HasPrefix(declared, "TIMESTAMP(") ||
+		declared == "TIMESTAMPTZ" || strings.HasPrefix(declared, "TIMESTAMPTZ(") {
+		midnight := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+		return formatColumnDefaultTimestamp(midnight, sc)
+	}
+	return t.Format("2006-01-02")
+}
+
+func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowColumnDef, e Expr) (Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if isNowOrCurrentTimestampExpr(e) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))}, nil
+	}
+	if isCurrentDateExpr(e) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))}, nil
+	}
+	switch n := e.(type) {
+	case *BinaryExpr:
+		left, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Left)
+		if err != nil {
+			return nil, err
+		}
+		right, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Right)
+		if err != nil {
+			return nil, err
+		}
+		if left == n.Left && right == n.Right {
+			return n, nil
+		}
+		cp := *n
+		cp.Left = left
+		cp.Right = right
+		return &cp, nil
+	case *UnaryExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		return &cp, nil
+	case *InExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		changed := child != n.Child
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, item)
+			if err != nil {
+				return nil, err
+			}
+			if r != item {
+				changed = true
+			}
+			list[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.List = list
+		return &cp, nil
+	case *BetweenExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		low, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Low)
+		if err != nil {
+			return nil, err
+		}
+		high, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.High)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child && low == n.Low && high == n.High {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.Low = low
+		cp.High = high
+		return &cp, nil
+	case *LikeExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Pattern)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child && pat == n.Pattern {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.Pattern = pat
+		return &cp, nil
+	case *JSONPathExpr:
+		target, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Target)
+		if err != nil {
+			return nil, err
+		}
+		if target == n.Target {
+			return n, nil
+		}
+		cp := *n
+		cp.Target = target
+		return &cp, nil
+	case *FuncExpr:
+		changed := false
+		args := make([]Expr, len(n.Args))
+		for i, arg := range n.Args {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, arg)
+			if err != nil {
+				return nil, err
+			}
+			if r != arg {
+				changed = true
+			}
+			args[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Args = args
+		return &cp, nil
+	case *CastExpr:
+		inner, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Expr)
+		if err != nil {
+			return nil, err
+		}
+		if castCol, ok := temporalCastColumnDef(n.TargetType, sc.Name); ok && !columnDefaultIsVolatile(inner) {
+			if lit, isLit := inner.(*LiteralExpr); isLit && lit.Val.Kind == query.KindString {
+				rv, err := coerceColumnDefaultTemporalRowValue(ctx, castCol, collections.RowString(string(lit.Val.Bytes)), defaultExprPreservesLiteralWallClock(n.Expr))
+				if err != nil {
+					return nil, err
+				}
+				return &LiteralExpr{Val: query.StringValue(rv.String)}, nil
+			}
+			if columnDefaultUsesStatementClock(n.Expr) {
+				v, err := evalDMLExprContext(ctx, inner, nil, nil)
+				if err != nil {
+					return nil, err
+				}
+				if v.IsNullOrMissing() {
+					return &LiteralExpr{Val: query.NullValue()}, nil
+				}
+				if v.Kind == query.KindString {
+					rv, err := coerceColumnDefaultTemporalRowValue(ctx, castCol, collections.RowString(string(v.Bytes)), defaultExprPreservesLiteralWallClock(n.Expr))
+					if err != nil {
+						return nil, err
+					}
+					return &LiteralExpr{Val: query.StringValue(rv.String)}, nil
+				}
+			}
+		}
+		if inner == n.Expr {
+			return n, nil
+		}
+		cp := *n
+		cp.Expr = inner
+		return &cp, nil
+	case *ArrayExpr:
+		changed := false
+		elems := make([]Expr, len(n.Elements))
+		for i, el := range n.Elements {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, el)
+			if err != nil {
+				return nil, err
+			}
+			if r != el {
+				changed = true
+			}
+			elems[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Elements = elems
+		return &cp, nil
+	case *SubscriptExpr:
+		target, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Target)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Index)
+		if err != nil {
+			return nil, err
+		}
+		if target == n.Target && idx == n.Index {
+			return n, nil
+		}
+		cp := *n
+		cp.Target = target
+		cp.Index = idx
+		return &cp, nil
+	case *CaseExpr:
+		operand, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Operand)
+		if err != nil {
+			return nil, err
+		}
+		changed := operand != n.Operand
+		whens := make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			cond, err := resolveColumnDefaultTemporalExpr(ctx, sc, w.Cond)
+			if err != nil {
+				return nil, err
+			}
+			res, err := resolveColumnDefaultTemporalExpr(ctx, sc, w.Result)
+			if err != nil {
+				return nil, err
+			}
+			if cond != w.Cond || res != w.Result {
+				changed = true
+			}
+			whens[i] = CaseWhen{Cond: cond, Result: res}
+		}
+		elseExpr, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Else)
+		if err != nil {
+			return nil, err
+		}
+		if elseExpr != n.Else {
+			changed = true
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Operand = operand
+		cp.Whens = whens
+		cp.Else = elseExpr
+		return &cp, nil
+	default:
+		return e, nil
+	}
+}
+
+func splitCastTargetTypeModifier(targetType string) (base, precSuffix string) {
+	t := strings.ToUpper(strings.TrimSpace(targetType))
+	if lp := strings.IndexByte(t, '('); lp >= 0 {
+		if rp := strings.IndexByte(t[lp+1:], ')'); rp >= 0 {
+			rp += lp + 1
+			precSuffix = "(" + strings.TrimSpace(t[lp+1:rp]) + ")"
+			base = strings.Join(strings.Fields(t[:lp]+" "+t[rp+1:]), " ")
+			return base, precSuffix
+		}
+		return strings.TrimSpace(t[:lp]), ""
+	}
+	return strings.Join(strings.Fields(t), " "), ""
+}
+
+func temporalCastColumnDef(targetType, colName string) (collections.RowColumnDef, bool) {
+	base, precSuffix := splitCastTargetTypeModifier(targetType)
+	var declared string
+	switch base {
+	case "DATE":
+		declared = "DATE"
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+		declared = "TIMESTAMP" + precSuffix
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		declared = "TIMESTAMPTZ" + precSuffix
+	default:
+		return collections.RowColumnDef{}, false
+	}
+	return collections.RowColumnDef{
+		Name:         colName,
+		Type:         collections.RowColString,
+		DeclaredType: declared,
+	}, true
+}
+
+func isTemporalDeclaredType(sc collections.RowColumnDef) bool {
+	if sc.Type != collections.RowColString {
+		return false
+	}
+	d := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	return d == "DATE" ||
+		d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
+		d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(")
+}
+
+func defaultExprPreservesLiteralWallClock(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val.Kind == query.KindString
+	case *CastExpr:
+		base, _ := splitCastTargetTypeModifier(n.TargetType)
+		switch base {
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "DATE", "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+			return defaultExprPreservesLiteralWallClock(n.Expr)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.RowColumnDef, rv collections.RowValue, preserveLiteralWallClock bool) (collections.RowValue, error) {
+	if rv.IsNull || !isTemporalDeclaredType(sc) {
+		return rv, nil
+	}
+	t, hasTZ, ok := query.ParsePGTimestampW7(rv.String)
+	if !ok {
+		return collections.RowValue{}, fmt.Errorf("treedb/sql: invalid %s DEFAULT value %q for column %q", strings.ToUpper(strings.TrimSpace(sc.DeclaredType)), rv.String, sc.Name)
+	}
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "DATE" {
+		if hasTZ && !preserveLiteralWallClock {
+			loc, err := columnDefaultLocation(ctx)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
+			t = t.In(loc)
+		}
+		return collections.RowString(t.Format("2006-01-02")), nil
+	}
+	isWithTZ := columnDefaultNowWithTZ(sc)
+	if isWithTZ {
+		loc, err := columnDefaultLocation(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if hasTZ {
+			t = t.In(loc)
+		} else {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+		}
+	} else if hasTZ && !preserveLiteralWallClock {
+		loc, err := columnDefaultLocation(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		t = t.In(loc)
+	}
+	return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
+}
+
+func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	if err := validateColumnDefaultExprASTWithMgr(sc, expr, mgr); err != nil {
+		return collections.RowValue{}, err
+	}
+	return evalColumnDefaultExpr(ctx, sc, expr, mgr)
+}
+
+func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, expr Expr, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	if isNowOrCurrentTimestampExpr(expr) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
+	}
+	if isCurrentDateExpr(expr) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		return collections.RowString(formatColumnDefaultCurrentDate(t, sc)), nil
+	}
+	resolved, err := resolveColumnDefaultTemporalExpr(ctx, sc, expr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	rv, err := evalExprToRowValueContext(ctx, resolved, nil, sc, mgr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv, defaultExprPreservesLiteralWallClock(expr))
+}
+
+func columnDefaultUsesStatementClock(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if isNowOrCurrentTimestampExpr(e) || isCurrentDateExpr(e) {
+		return true
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if columnDefaultUsesStatementClock(arg) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return columnDefaultUsesStatementClock(n.Left) || columnDefaultUsesStatementClock(n.Right)
+	case *UnaryExpr:
+		return columnDefaultUsesStatementClock(n.Child)
+	case *InExpr:
+		if columnDefaultUsesStatementClock(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if columnDefaultUsesStatementClock(item) {
+				return true
+			}
+		}
+	case *BetweenExpr:
+		return columnDefaultUsesStatementClock(n.Child) || columnDefaultUsesStatementClock(n.Low) || columnDefaultUsesStatementClock(n.High)
+	case *LikeExpr:
+		return columnDefaultUsesStatementClock(n.Child) || columnDefaultUsesStatementClock(n.Pattern)
+	case *CastExpr:
+		return columnDefaultUsesStatementClock(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if columnDefaultUsesStatementClock(el) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return columnDefaultUsesStatementClock(n.Target) || columnDefaultUsesStatementClock(n.Index)
+	case *CaseExpr:
+		if columnDefaultUsesStatementClock(n.Operand) || columnDefaultUsesStatementClock(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if columnDefaultUsesStatementClock(w.Cond) || columnDefaultUsesStatementClock(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasInsertTemporalDefault reports whether stmt is an INSERT that leaves any
+// column whose DEFAULT uses the statement clock (NOW, CURRENT_TIMESTAMP,
+// CURRENT_DATE) omitted or explicitly assigned DEFAULT.
+func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
+	if schema == nil {
+		return false
+	}
+	ins, ok := stmt.(*InsertStmt)
+	if !ok {
+		return false
+	}
+	colPos := make(map[string]int, len(ins.Columns))
+	for i, name := range ins.Columns {
+		colPos[name] = i
+	}
+	for i, sc := range schema.Columns {
+		if sc.DefaultExpr == "" || sc.GeneratedExpr != "" {
+			continue
+		}
+		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		if err != nil || !columnDefaultUsesStatementClock(expr) {
+			continue
+		}
+		if len(ins.Columns) == 0 {
+			if ins.Select != nil {
+				return true
+			}
+			for _, row := range ins.Rows {
+				if i >= len(row) || isDefaultKeywordExpr(row[i]) {
+					return true
+				}
+			}
+			continue
+		}
+		idx, present := colPos[sc.Name]
+		if !present {
+			return true
+		}
+		for _, row := range ins.Rows {
+			if idx < len(row) && isDefaultKeywordExpr(row[idx]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasUpdateTemporalDefault reports whether stmt is an UPDATE that assigns
+// DEFAULT to any column whose DEFAULT uses the statement clock (NOW,
+// CURRENT_TIMESTAMP, CURRENT_DATE).
+func HasUpdateTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
+	if schema == nil {
+		return false
+	}
+	upd, ok := stmt.(*UpdateStmt)
+	if !ok {
+		return false
+	}
+	for _, a := range upd.Assignments {
+		if !isDefaultKeywordExpr(a.Value) {
+			continue
+		}
+		sc, ok := rowSchemaColumnByName(schema, a.Column)
+		if !ok || sc.DefaultExpr == "" || sc.GeneratedExpr != "" {
+			continue
+		}
+		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		if err == nil && columnDefaultUsesStatementClock(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNowOrCurrentTimestampExpr(expr Expr) bool {
+	if isInsertCurrentTimestamp(expr) {
+		return true
+	}
+	fn, ok := expr.(*FuncExpr)
+	return ok && len(fn.Args) == 0 && (eqFoldASCII(fn.Name, "NOW") || eqFoldASCII(fn.Name, "CURRENT_TIMESTAMP"))
+}
+
+func isCurrentDateExpr(expr Expr) bool {
+	id, ok := expr.(*IdentExpr)
+	return ok && len(id.Parts) == 1 && (len(id.quotedParts) == 0 || !id.quotedParts[0]) && eqFoldASCII(id.Parts[0], "CURRENT_DATE")
+}

@@ -267,6 +267,7 @@ func execUpdateCore(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (int64, UpdateStats, error) {
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	var stats UpdateStats
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
@@ -312,6 +313,7 @@ func execUpdateCore(
 		if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
 		}
+
 		var totalAffected int64
 		for i, id := range joinRes.matchedIDs {
 			if err := ctx.Err(); err != nil {
@@ -362,6 +364,12 @@ func execUpdateCore(
 		if affected > 0 {
 			stats.ChunksExecuted++
 		}
+		return affected, stats, err
+	}
+
+	if format == collections.DocumentFormatTemplateV1 && hasVolatileDefaultOps(ops) {
+		affected, st, err := applyUpdateTemplateV1VolatileDefaults(ctx, mgr, col, ids, ops)
+		stats.add(st)
 		return affected, stats, err
 	}
 
@@ -532,18 +540,20 @@ const (
 )
 
 type compiledUpdateOp struct {
-	Path     string
-	Kind     updateOpKind
-	Val      query.Value
-	Vec      []float32
-	IsVec    bool
-	DeltaI64 int64
-	DeltaU64 uint64
-	DeltaNeg bool
-	DeltaF64 float64
-	IsFloat  bool
-	IsUint   bool
-	RowCol   *collections.RowColumnDef
+	Path            string
+	Kind            updateOpKind
+	Val             query.Value
+	Vec             []float32
+	IsVec           bool
+	DeltaI64        int64
+	DeltaU64        uint64
+	DeltaNeg        bool
+	DeltaF64        float64
+	IsFloat         bool
+	IsUint          bool
+	RowCol          *collections.RowColumnDef
+	DefaultCol      *collections.RowColumnDef
+	DefaultVolatile bool
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
@@ -552,6 +562,8 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 
 func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
+	defaultCtx := ctx
+	defaultStmtTimeInit := false
 	for _, a := range assignments {
 		if a.Column == "_id" {
 			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
@@ -685,8 +697,52 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			} else {
 				op.Val = params[pe.Index].Val
 			}
+		} else if a.deferredNullDefault && rowCol != nil && !rowCol.Nullable {
+			defCopy := *rowCol
+			defCopy.DefaultExpr = "NULL"
+			op.DefaultCol = &defCopy
 		} else if isDefaultKeywordExpr(a.Value) {
-			op.Val = query.NullValue()
+			if rowCol != nil && rowCol.DefaultExpr != "" {
+				expr, err := parseColumnDefaultExprCached(rowCol.DefaultExpr)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateColumnDefaultExprASTWithMgr(*rowCol, expr, mgr); err != nil {
+					return nil, err
+				}
+				if columnDefaultIsVolatile(expr) {
+					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, *rowCol) {
+						targetType := rowDeclaredSQLType(*rowCol)
+						if targetType == "" {
+							targetType = string(rowCol.Type)
+						}
+						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, targetType)
+					}
+					defCopy := *rowCol
+					op.DefaultCol = &defCopy
+					op.DefaultVolatile = true
+				} else {
+					if !defaultStmtTimeInit {
+						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+						defaultStmtTimeInit = true
+					}
+					valCol := *rowCol
+					valCol.Nullable = true
+					rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
+					if err != nil {
+						return nil, err
+					}
+					isJSONNull := rowCol.Type == collections.RowColJSON && rowCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+					if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+						defCopy := *rowCol
+						op.DefaultCol = &defCopy
+					} else {
+						op.Val = defaultRowValueToUpdateQueryValue(*rowCol, rv)
+					}
+				}
+			} else {
+				op.Val = query.NullValue()
+			}
 		} else {
 			v, err := evalDMLExprContext(ctx, a.Value, params, mgr)
 			if err != nil {
@@ -700,7 +756,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		return nil, err
 	}
 	for _, op := range ops {
-		if op.Kind == updateOpSet && op.RowCol != nil {
+		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 				return nil, err
 			}
@@ -969,7 +1025,7 @@ func applyUpdateSingle(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
-		if hasIncOp(ops) {
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
 			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 			if err != nil {
 				return 0, stats, err
@@ -980,6 +1036,12 @@ func applyUpdateSingle(
 			if len(filteredOps) == 0 {
 				// All ops were increments on NULL/missing fields; SQL NULL + delta = NULL.
 				return 1, stats, nil
+			}
+			if hasDeferredDefaultOps(filteredOps) {
+				filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, filteredOps)
+				if err != nil {
+					return 0, stats, err
+				}
 			}
 			ops = filteredOps
 		}
@@ -1039,6 +1101,79 @@ func applyUpdateSingle(
 	}
 }
 
+func buildTemplateV1UpdateItems(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+) ([]collections.TemplateV1PatchBatchItem, int64, error) {
+	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+	var noopMatched int64
+	colName := col.Meta().Name
+	for _, id := range ids {
+		filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !found {
+			continue
+		}
+		if len(filteredOps) == 0 {
+			noopMatched++
+			continue
+		}
+		if hasDeferredDefaultOps(filteredOps) {
+			filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		patches, err := buildTemplateV1Patches(filteredOps)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, collections.TemplateV1PatchBatchItem{
+			DocumentID: id,
+			Patches:    patches,
+		})
+	}
+	return items, noopMatched, nil
+}
+
+func applyUpdateTemplateV1VolatileDefaults(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	items, noopMatched, err := buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
+	if err != nil {
+		return 0, stats, err
+	}
+	if len(items) == 0 {
+		return noopMatched, stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, stats, err
+	}
+	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	stats.TemplateV1PatchStats = pstats
+	stats.ChunksExecuted = 1
+	if err != nil {
+		return 0, stats, err
+	}
+	matched := noopMatched
+	for _, r := range results {
+		if r.Matched {
+			matched++
+		}
+	}
+	return matched, stats, nil
+}
+
 func applyUpdateChunk(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1055,28 +1190,11 @@ func applyUpdateChunk(
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64
-		if hasIncOp(ops) {
-			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
-			for _, id := range ids {
-				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
-				if err != nil {
-					return 0, stats, err
-				}
-				if !found {
-					continue
-				}
-				if len(filteredOps) == 0 {
-					noopMatched++
-					continue
-				}
-				patches, err := buildTemplateV1Patches(filteredOps)
-				if err != nil {
-					return 0, stats, err
-				}
-				items = append(items, collections.TemplateV1PatchBatchItem{
-					DocumentID: id,
-					Patches:    patches,
-				})
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
+			var err error
+			items, noopMatched, err = buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
+			if err != nil {
+				return 0, stats, err
 			}
 		} else {
 			patches, err := buildTemplateV1Patches(ops)
@@ -1734,7 +1852,11 @@ func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *c
 		if exprHasIdentOrSubquery(e) {
 			return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 		}
-		ce, err := compileMemExpr(e, &memTable{catalogCtx: ctx}, params)
+		ce, err := compileMemExpr(e, &memTable{
+			catalogCtx:    ctx,
+			databaseName:  DatabaseNameFromContext(ctx),
+			sessionLookup: SessionParamLookupFromContext(ctx),
+		}, params)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -2089,6 +2211,9 @@ func filterTemplateV1IncOpsForRawDoc(
 			incPaths = append(incPaths, op.Path)
 			incOpIdx = append(incOpIdx, i)
 		}
+	}
+	if len(incPaths) == 0 {
+		return ops, nil
 	}
 	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 	if err != nil {
@@ -2888,7 +3013,7 @@ func observeSerialValue(
 
 func isDefaultKeywordExpr(expr Expr) bool {
 	id, ok := expr.(*IdentExpr)
-	return ok && len(id.Parts) == 1 && strings.EqualFold(id.Parts[0], "DEFAULT")
+	return ok && len(id.Parts) == 1 && (len(id.quotedParts) == 0 || !id.quotedParts[0]) && strings.EqualFold(id.Parts[0], "DEFAULT")
 }
 
 func execInsertRowSchema(
@@ -2971,7 +3096,7 @@ func prepareInsertRowSchema(
 		return nil, nil, err
 	}
 	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && sc.GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, sc.Name) {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && sc.GeneratedExpr == "" && sc.DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, sc.Name) {
 			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
 		}
 	}
@@ -2979,6 +3104,27 @@ func prepareInsertRowSchema(
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
+	stmtCtx := ensureColumnDefaultStatementCtx(ctx)
+	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
+		rv, err := evalColumnDefaultRowValue(stmtCtx, sc, mgr)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if ut, isEnum := enumCols[sc.Name]; isEnum {
+			if ut.Kind == UserTypeDomain {
+				rv, err = coerceRowValueForDomain(ut, sc, rv)
+				if err != nil {
+					return collections.RowValue{}, err
+				}
+			} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				return collections.RowValue{}, err
+			}
+		}
+		if rv.IsNull && !sc.Nullable {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+		}
+		return rv, nil
+	}
 	var statementTimestamp string
 	for ri, row := range stmt.Rows {
 		if len(row) > len(cols) {
@@ -2986,7 +3132,7 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && schema.Columns[si].GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && schema.Columns[si].GeneratedExpr == "" && schema.Columns[si].DefaultExpr == "" && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
@@ -3023,6 +3169,15 @@ func prepareInsertRowSchema(
 				if sc.AutoIncrement {
 					continue
 				}
+				if sc.DefaultExpr != "" {
+					rv, err := evalInsertDefault(sc)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[si] = rv
+					assigned[si] = true
+					continue
+				}
 				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
 					continue
 				}
@@ -3034,14 +3189,14 @@ func prepareInsertRowSchema(
 			var rv collections.RowValue
 			if sc.DeclaredType == "TIMESTAMP" && sc.Type == collections.RowColString && isInsertCurrentTimestamp(expr) {
 				if statementTimestamp == "" {
-					statementTimestamp, err = formatInsertCurrentTimestamp(ctx)
+					statementTimestamp, err = formatInsertCurrentTimestamp(stmtCtx)
 					if err != nil {
 						return nil, nil, err
 					}
 				}
 				rv = collections.RowString(statementTimestamp)
 			} else {
-				rv, err = evalExprToRowValueContext(ctx, expr, params, sc, mgr)
+				rv, err = evalExprToRowValueContext(stmtCtx, expr, params, sc, mgr)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -3087,7 +3242,14 @@ func prepareInsertRowSchema(
 				}
 				assigned[si] = true
 			} else if !assigned[si] && sc.GeneratedExpr == "" {
-				if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
+				if sc.DefaultExpr != "" {
+					rv, err := evalInsertDefault(sc)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[si] = rv
+					assigned[si] = true
+				} else if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
 					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
 					if err != nil {
 						return nil, nil, err
@@ -3097,9 +3259,11 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if hasDeclaredIDCol && pkSchemaIdx < 0 && !assigned[idSchemaIdx] && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
+		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
+		if hasDeclaredIDCol && pkSchemaIdx < 0 && !explicitIDExpr && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
 			genID := nextAutoRowID()
 			cells[idSchemaIdx] = collections.RowString(string(genID))
+			assigned[idSchemaIdx] = false
 			explicitID = genID
 		}
 		if rowSchemaHasGeneratedCols(schema) {
@@ -3119,7 +3283,7 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {
+		if hasDeclaredIDCol && (explicitIDExpr || (assigned[idSchemaIdx] && !cells[idSchemaIdx].IsNull)) {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {
 				return nil, nil, err
@@ -3983,6 +4147,9 @@ func evalMultiUpdateOps(
 						continue
 					}
 					return nil, errGeneratedUpdateWrite(sc.Name)
+				}
+				if sc.DefaultExpr != "" && isDefaultKeywordExpr(a.Value) {
+					return nil, fmt.Errorf("%w: DEFAULT in UPDATE FROM is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
 				}
 				scCopy := sc
 				rowCols[i] = &scCopy

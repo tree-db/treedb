@@ -643,6 +643,18 @@ func collectCreateTableUserTypes(ctx context.Context, mgr *collections.Collectio
 		return nil, nil
 	}
 	var bindings map[string]string
+	if stmt.PartitionOf != nil {
+		parentBindings, err := loadTableColumnBindingsCtx(ctx, mgr, stmt.PartitionOf.Parent)
+		if err != nil {
+			return nil, err
+		}
+		for colName, typeName := range parentBindings {
+			if bindings == nil {
+				bindings = make(map[string]string)
+			}
+			bindings[colName] = typeName
+		}
+	}
 	for _, lc := range stmt.Likes {
 		srcBindings, err := loadTableColumnBindingsCtx(ctx, mgr, lc.SourceTable)
 		if err != nil {
@@ -1096,7 +1108,7 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 		return err
 	}
 	for i := range ops {
-		if ops[i].Kind == updateOpInc {
+		if ops[i].Kind == updateOpInc || ops[i].DefaultCol != nil {
 			continue
 		}
 		if ut, ok := enumCols[ops[i].Path]; ok {

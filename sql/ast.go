@@ -289,8 +289,9 @@ func (*UpdateStmt) stmtNode() {}
 
 // Assignment is one col = expr pair in an UPDATE SET clause.
 type Assignment struct {
-	Column string
-	Value  Expr
+	Column              string
+	Value               Expr
+	deferredNullDefault bool
 }
 
 // DeleteStmt represents DELETE FROM table [[AS] alias] [USING ...] [WHERE expr] [RETURNING ...].
@@ -337,6 +338,8 @@ type ColumnDef struct {
 	AutoIncrement bool   // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
 	GeneratedExpr string // non-empty for GENERATED ALWAYS AS (expr) STORED columns
 	GeneratedAST  Expr   // parsed AST for GeneratedExpr
+	DefaultExpr   string // non-empty for DEFAULT <expr> columns
+	DefaultAST    Expr   // parsed AST for DefaultExpr
 	Checks        []CheckConstraintDef
 	ForeignKeys   []ForeignKeyConstraintDef
 }

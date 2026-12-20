@@ -186,7 +186,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		var ver uint64
-		ticker := time.NewTicker(10 * time.Millisecond)
+		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -278,12 +278,18 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		peakSealedGens             = initialSealedGens
 		consecutiveSealedGrowth    int
 		maxConsecutiveSealedGrowth int
+		writesDuringCompact        int64
+		readsDuringCompact         int64
+		onlineDeadBytes            = initialDeadBytes
+		onlinePlanChecked          bool
 		lastDeadBytes              = initialDeadBytes
 		nonProgressRuns            int
 	)
 
 	for r := 1; r <= maxRounds; r++ {
 		rounds = r
+		writesBefore := liveWrites.Load()
+		readsBefore := liveReads.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		stats, err := db.CompactStorage(ctx, CompactStorageOptions{
 			Mode:                            CompactStorageFull,
@@ -293,10 +299,17 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 			LeafPackMinReclaimPerCopyPPM:    1,
 		})
 		cancel()
+		writesDuringCompact += liveWrites.Load() - writesBefore
+		readsDuringCompact += liveReads.Load() - readsBefore
 		if err != nil {
 			close(stopWorkers)
 			wg.Wait()
 			t.Fatalf("round %d CompactStorage: %v", r, err)
+		}
+		if len(stats.LeafGenerationPacks) > maxPassesPerRun {
+			close(stopWorkers)
+			wg.Wait()
+			t.Fatalf("round %d ran %d pack attempts > LeafPackMaxPasses=%d", r, len(stats.LeafGenerationPacks), maxPassesPerRun)
 		}
 		roundRanPacks := 0
 		for _, p := range stats.LeafGenerationPacks {
@@ -335,7 +348,25 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 			stats.LeafGenerationGC.GenerationsDeleted, stats.RemainingDebt.LeafPackGenerations)
 
 		if sealedGens <= targetSealedGens && curDeadBytes*5 <= initialDeadBytes {
-			break
+			// Confirm via an unfiltered CompactStoragePlan while workers remain
+			// active so hot-key churn written into this round's newly packed
+			// generation doesn't cause a premature exit before catch-up.
+			onlinePlan, planErr := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+				Mode:                            CompactStorageFull,
+				LeafPackMaxGenerationsPerPass:   maxGensPerPass,
+				LeafPackMinExpectedReclaimBytes: 1,
+				LeafPackMinReclaimPerCopyPPM:    1,
+			})
+			if planErr != nil {
+				close(stopWorkers)
+				wg.Wait()
+				t.Fatalf("online CompactStoragePlan: %v", planErr)
+			}
+			onlineDeadBytes = onlinePlan.LeafGenerationPlan.CandidateBytesDead
+			onlinePlanChecked = true
+			if onlineDeadBytes*5 < initialDeadBytes {
+				break
+			}
 		}
 		if roundRanPacks == 0 && stats.LeafGenerationGC.GenerationsDeleted == 0 && curDeadBytes >= lastDeadBytes {
 			nonProgressRuns++
@@ -348,28 +379,27 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		lastDeadBytes = curDeadBytes
 	}
 
-	// Sample unfiltered online debt via an independent CompactStoragePlan call
-	// while the concurrent workers are still active (unlike stats.LeafGenerationPlan,
-	// which filters out compactLeafPackCreatedFileIDs).
 	onlinePackPasses := totalPackPasses
-	onlinePlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
-		Mode:                            CompactStorageFull,
-		LeafPackMaxGenerationsPerPass:   maxGensPerPass,
-		LeafPackMinExpectedReclaimBytes: 1,
-		LeafPackMinReclaimPerCopyPPM:    1,
-	})
-	if err != nil {
-		close(stopWorkers)
-		wg.Wait()
-		t.Fatalf("online CompactStoragePlan: %v", err)
+	if !onlinePlanChecked {
+		onlinePlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+			Mode:                            CompactStorageFull,
+			LeafPackMaxGenerationsPerPass:   maxGensPerPass,
+			LeafPackMinExpectedReclaimBytes: 1,
+			LeafPackMinReclaimPerCopyPPM:    1,
+		})
+		if err != nil {
+			close(stopWorkers)
+			wg.Wait()
+			t.Fatalf("online CompactStoragePlan: %v", err)
+		}
+		onlineDeadBytes = onlinePlan.LeafGenerationPlan.CandidateBytesDead
 	}
-	onlineDeadBytes := onlinePlan.LeafGenerationPlan.CandidateBytesDead
 	onlineSealedGens, onlineSealedBytes := db.LeafGenerationSealedDebt()
 	onlinePeakSealedGens := peakSealedGens
 	onlineMaxConsecutiveSealedGrowth := maxConsecutiveSealedGrowth
 	onlineLeafBytes, onlineLeafFiles := leafPackSoakDirBytesAndFiles(t, LeafLogDirPath(dir))
-	t.Logf("online_final: rounds=%d online_pack_passes=%d sealed_gens=%d->%d peak=%d max_consec_growth=%d sealed_bytes=%d->%d leaf_bytes=%d->%d leaf_files=%d->%d dead_bytes=%d->%d",
-		rounds, onlinePackPasses, initialSealedGens, onlineSealedGens, onlinePeakSealedGens,
+	t.Logf("online_final: rounds=%d online_pack_passes=%d writes_during_compact=%d reads_during_compact=%d sealed_gens=%d->%d peak=%d max_consec_growth=%d sealed_bytes=%d->%d leaf_bytes=%d->%d leaf_files=%d->%d dead_bytes=%d->%d",
+		rounds, onlinePackPasses, writesDuringCompact, readsDuringCompact, initialSealedGens, onlineSealedGens, onlinePeakSealedGens,
 		onlineMaxConsecutiveSealedGrowth, initialSealedBytes, onlineSealedBytes,
 		initialLeafBytes, onlineLeafBytes,
 		initialLeafFiles, onlineLeafFiles, initialDeadBytes, onlineDeadBytes)
@@ -388,6 +418,12 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	}
 	if liveReads.Load() == 0 {
 		t.Fatal("expected concurrent reader to execute at least once during catch-up")
+	}
+	if writesDuringCompact == 0 {
+		t.Fatal("expected concurrent writer to commit at least once during online CompactStorage calls")
+	}
+	if readsDuringCompact == 0 {
+		t.Fatal("expected concurrent reader to execute at least once during online CompactStorage calls")
 	}
 	if onlinePackPasses == 0 {
 		t.Fatal("expected at least one bounded leaf-generation-pack pass to execute while online")
@@ -423,6 +459,9 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	quiesceCancel()
 	if err != nil {
 		t.Fatalf("quiesce CompactStorage: %v", err)
+	}
+	if len(quiesceStats.LeafGenerationPacks) > maxPassesPerRun {
+		t.Fatalf("quiesce ran %d pack attempts > LeafPackMaxPasses=%d", len(quiesceStats.LeafGenerationPacks), maxPassesPerRun)
 	}
 	for _, p := range quiesceStats.LeafGenerationPacks {
 		if len(p.Selection.GenerationIDs) > maxGensPerPass {

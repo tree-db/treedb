@@ -994,4 +994,79 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 			t.Fatalf("expected SegmentFallbackPossible=true when CodecUpgradeToZSTD is enabled on a ZSTD-target DB")
 		}
 	})
+
+	t.Run("RemoteImmutableLane253PeersSkippedWithoutRehydration", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		for seq := uint32(1); seq <= 3; seq++ {
+			val := bytes.Repeat([]byte{byte(0x40 + seq)}, 1024)
+			ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(1_600_000+seq*10), 1, func(int) []byte { return val })
+			b := d.NewBatch().(*Batch)
+			if err := b.SetPointer([]byte(fmt.Sprintf("rem-%d", seq)), ptrs[0]); err != nil {
+				t.Fatalf("SetPointer(%d): %v", seq, err)
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("Write(%d): %v", seq, err)
+			}
+			closeNoErr(t, b)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Move sealed lane-253 seq 1 and seq 2 to immutable remote backing while
+		// leaving seq 3 local (active).
+		remoteRaw := make(map[uint32][]byte, 2)
+		remotePath := make(map[uint32]string, 2)
+		for _, seq := range []uint32{1, 2} {
+			segPath := filepath.Join(dir, "value_vlog", fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+			raw, err := os.ReadFile(segPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", segPath, err)
+			}
+			if err := os.Remove(segPath); err != nil {
+				t.Fatalf("Remove(%s): %v", segPath, err)
+			}
+			remoteRaw[seq] = raw
+			remotePath[seq] = "remote://" + filepath.Base(segPath)
+		}
+		d, err = Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen Open: %v", err)
+		}
+		for _, seq := range []uint32{1, 2} {
+			fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+			raw := remoteRaw[seq]
+			if err := d.valueLogManager.RegisterRemoteReadOnlySegment(fileID, remotePath[seq], int64(len(raw)), bytes.NewReader(raw), nil); err != nil {
+				t.Fatalf("RegisterRemoteReadOnlySegment(%d): %v", seq, err)
+			}
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		noRehydrateOpts := opts
+		noRehydrateOpts.AllowRemoteRehydration = false
+		chunkPlan, err := d.ValueLogRewriteChunkPlan(ctx, noRehydrateOpts, 64<<10)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteChunkPlan(no rehydrate): %v", err)
+		}
+		if chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan != nil {
+			t.Fatalf("expected remote immutable lane-253 peers skipped without AllowRemoteRehydration, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+		}
+
+		rehydrateOpts := opts
+		rehydrateOpts.AllowRemoteRehydration = true
+		chunkPlan, err = d.ValueLogRewriteChunkPlan(ctx, rehydrateOpts, 64<<10)
+		if err != nil {
+			t.Fatalf("ValueLogRewriteChunkPlan(rehydrate): %v", err)
+		}
+		if !chunkPlan.SegmentFallbackPossible || chunkPlan.SegmentFallbackPlan == nil || chunkPlan.SegmentFallbackPlan.SegmentsSelected != 2 {
+			t.Fatalf("expected remote lane-253 peers eligible with AllowRemoteRehydration=true, got possible=%v plan=%+v", chunkPlan.SegmentFallbackPossible, chunkPlan.SegmentFallbackPlan)
+		}
+	})
 }

@@ -343,18 +343,28 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 				liveByFile[id] = size
 			}
 		}
-		segOpts := opts
-		segOpts.CodecUpgradeToZSTD = false
-		segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
-		segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
-		segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, files, active, liveByFile, false, nil)
-		if segErr != nil {
-			return plan, segErr
+		segFiles := files
+		var remoteSegs int
+		var remoteBytes int64
+		if !opts.AllowRemoteRehydration {
+			segFiles, remoteSegs, remoteBytes = splitLocalAndRemoteValueLogFiles(files)
 		}
-		if len(segIDs) > 0 {
-			segPlan := buildValueLogRewritePlanFromSelection(files, liveByFile, segIDs, segStats)
-			plan.SegmentFallbackPlan = &segPlan
-			plan.SegmentFallbackPossible = true
+		if len(segFiles) > 0 {
+			segOpts := opts
+			segOpts.CodecUpgradeToZSTD = false
+			segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
+			segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
+			segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, segFiles, active, liveByFile, false, nil)
+			if segErr != nil {
+				return plan, segErr
+			}
+			if len(segIDs) > 0 {
+				segPlan := buildValueLogRewritePlanFromSelection(segFiles, liveByFile, segIDs, segStats)
+				segPlan.RemoteImmutableSkippedSegments = remoteSegs
+				segPlan.RemoteImmutableSkippedBytes = remoteBytes
+				plan.SegmentFallbackPlan = &segPlan
+				plan.SegmentFallbackPossible = true
+			}
 		}
 	}
 	return plan, nil

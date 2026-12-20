@@ -12,6 +12,12 @@ import (
 	"treedb.dev/internal/valuelog"
 )
 
+func openRewriteCoalesceTestDB(t *testing.T, dir string, backend BackendDB) (*DB, func()) {
+	t.Helper()
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	return openRewriteQueueTestDB(t, dir, backend)
+}
+
 func TestVlogGenerationRewriteLedgerChunk_PreservesCoalesceGroup(t *testing.T) {
 	id1, err := valuelog.EncodeFileID(253, 1)
 	if err != nil {
@@ -118,7 +124,7 @@ func TestVlogGenerationRewritePlanner_UsesWarmSegmentTarget(t *testing.T) {
 		t.Fatalf("open backend: %v", err)
 	}
 	recorder := &rewriteBudgetRecordingBackend{DB: backend}
-	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, recorder)
 	t.Cleanup(cleanup)
 
 	const warmTarget = int64(1 << 20) // 1 MiB -> half-target is 512 KiB
@@ -332,7 +338,7 @@ func TestVlogGenerationRewrite_ChunkPlannerEmptyFallsBackToCoalescePlan(t *testi
 			},
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	const warmTarget = int64(1 << 20)
@@ -419,7 +425,7 @@ func TestVlogGenerationRewrite_DeferredCoalesceOnlyQueueDoesNotBlockFreshStaleDe
 			},
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
@@ -567,7 +573,7 @@ func TestVlogGenerationRewrite_AgeBlockedChunkPlanStillChecksMatureCoalescePeers
 			},
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 1 << 20
@@ -621,7 +627,7 @@ func TestVlogGenerationRewrite_EmptyChunkPlanWithoutFallbackSkipsSegmentPlan(t *
 		DB:              backend,
 		chunkNoFallback: true,
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 1 << 20
@@ -663,7 +669,7 @@ func TestVlogGenerationRewrite_OrdinaryStaleSegmentFallbackConfirmsAndExecutes(t
 			},
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 1 << 20
@@ -762,7 +768,7 @@ func TestVlogGenerationRewrite_DisjointCoalesceGroupRestagesAndConfirms(t *testi
 			return smallPlan
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20
@@ -875,7 +881,7 @@ func TestVlogGenerationRewrite_DisjointChunkPlanRestagesStagedSegmentPairAndConf
 			},
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20
@@ -969,7 +975,7 @@ func TestVlogGenerationRewrite_ReusesChunkPlanSegmentFallbackWithoutSecondScan(t
 			}
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20
@@ -1061,7 +1067,7 @@ func TestVlogGenerationRewrite_PartialOverlapCoalesceGroupRestagesAndConfirms(t 
 			return planBC
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20
@@ -1166,7 +1172,7 @@ func TestVlogGenerationRewrite_SupersetConfirmExecutesOnlyConfirmedSubset(t *tes
 			return planABC
 		},
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20
@@ -1232,7 +1238,7 @@ func TestVlogGenerationRewrite_PenalizedPeerDropsOrphanedCoalesceOnlySegment(t *
 		DB:      backend,
 		segPlan: planAB,
 	}
-	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
 	t.Cleanup(cleanup)
 
 	db.valueLogGenerationWarmTarget = 4 << 20

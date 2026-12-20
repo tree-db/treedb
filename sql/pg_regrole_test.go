@@ -234,11 +234,21 @@ func TestPGRegRoleErrors(t *testing.T) {
 		`CREATE TABLE t_def_bad_int_qual (id INT PRIMARY KEY, v BIGINT DEFAULT pg_catalog.to_regrole(123))`,
 		`CREATE TABLE t_def_bad_bool (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(true))`,
 		`CREATE TABLE t_def_bad_len (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(length('abc')))`,
+		`CREATE TABLE t_def_bad_abs (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(abs(1)))`,
 		`CREATE TABLE t_def_bad_cast (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(123)::bigint)`,
 	} {
 		if _, err := db.Exec(bad); err == nil {
 			t.Fatalf("expected invalid DEFAULT to be rejected: %s", bad)
 		}
+	}
+	if _, err := db.Exec(`CREATE TABLE t_def_lower_regrole (id INT PRIMARY KEY, r OID DEFAULT to_regrole(lower('POSTGRES')))`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(lower('POSTGRES')): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_lower_regrole (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_lower_regrole: %v", err)
+	}
+	if err := db.QueryRow(`SELECT r FROM t_def_lower_regrole WHERE id = 1`).Scan(&oid); err != nil || !oid.Valid || oid.Int64 != 10 {
+		t.Fatalf("t_def_lower_regrole.r = (%+v, %v), want (10, nil)", oid, err)
 	}
 	if _, err := db.Exec(`CREATE ROLE alice_def_oid`); err != nil {
 		t.Fatalf("CREATE ROLE alice_def_oid: %v", err)

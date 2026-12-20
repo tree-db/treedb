@@ -590,11 +590,15 @@ func toRegRoleArgIsTextOrNull(args []Expr) bool {
 	if lit, ok := args[0].(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
 		return true
 	}
-	t, ok := inferVolatileDefaultType(args[0])
-	if !ok {
-		return true
+	if t, ok := inferVolatileDefaultType(args[0]); ok {
+		return t.rowType == collections.RowColString
 	}
-	return t.rowType == collections.RowColString
+	if !columnDefaultIsVolatile(args[0]) && !exprNeedsSession(true, args[0]) {
+		if v, err := evalDMLExpr(args[0], nil); err == nil {
+			return v.IsNullOrMissing() || v.Kind == query.KindString
+		}
+	}
+	return true
 }
 
 func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {

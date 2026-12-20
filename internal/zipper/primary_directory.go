@@ -403,14 +403,20 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 			retired = append(retired, rootID)
 		}
 	}
-	if _, err = z.loadPrimaryOperand(base, nil, &metrics, scratch); err != nil {
+	baseNode, err := z.loadPrimaryOperand(base, nil, &metrics, scratch)
+	if err != nil {
+		return 0, nil, metrics, err
+	}
+	baseMalformed, err := baseNode.HasEmptyNonFirstInternalKey()
+	if err != nil {
 		return 0, nil, metrics, err
 	}
 	unchangedBase := true
-	// Large ordinary batches/ranges and keys exceeding directory capacity use
-	// the genuine materialized-base path. All consolidation and COW work remains
-	// in returned metrics and in the same allocator/retirement packet.
-	if len(ranges) > 0 || !primaryEntriesFitUnion(entries, ops) {
+	// Large ordinary batches/ranges, keys exceeding directory capacity, and
+	// legacy malformed bases use the genuine materialized-base path so reads
+	// never remain routed against broken separators. All consolidation and COW
+	// work remains in returned metrics and in the same allocator/retirement packet.
+	if len(ranges) > 0 || baseMalformed || !primaryEntriesFitUnion(entries, ops) {
 		unchangedBase = false
 		var reclaimed []uint64
 		base, baseSeq, reclaimed, err = z.primaryMaterialize(base, baseSeq, entries, len(entries), cfg, &metrics, scratch)
@@ -420,7 +426,7 @@ func (z *Zipper) applyPrimaryDirectory(rootID uint64, ops []batch.Entry, ranges 
 		retired = append(retired, reclaimed...)
 		clear(entries)
 		entries = entries[:0]
-		if len(ranges) > 0 || !primaryEntriesFitKeys(ops) {
+		if len(ranges) > 0 || baseMalformed || !primaryEntriesFitKeys(ops) {
 			delta := batch.New(nil, page.PageSize)
 			defer delta.Close()
 			if err = delta.SetOps(ops); err != nil {

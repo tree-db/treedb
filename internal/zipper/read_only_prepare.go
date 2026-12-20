@@ -287,6 +287,13 @@ type ReadOnlyLeafSpanWorkerRangeSummary struct {
 // ReadOnlyPrepareResult is the read-only portion of a root apply attempt. It is
 // safe to discard on root mismatch because it has not allocated or persisted
 // output pages.
+type readOnlyNormalizedCacheKey struct {
+	ref     page.ChildRef
+	low     string
+	high    string
+	hasHigh bool
+}
+
 type ReadOnlyPrepareResult struct {
 	RootID       uint64
 	Ops          int
@@ -332,6 +339,7 @@ type ReadOnlyPrepareResult struct {
 	primaryRouteHigh        []byte
 	primaryAbsencePositions [node.PrimaryDirectoryMaxEntries]int
 	primaryAbsenceCount     int
+	normalizedCache         map[readOnlyNormalizedCacheKey][]normalizedInternalEntry
 }
 
 // PurePointOutputPageUpperBound returns a conservative count of pages a
@@ -1432,9 +1440,36 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
 		if !result.countTouchedOldEntries && count > 1 {
-			normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
-			if normErr != nil {
-				return normErr
+			var normalized []normalizedInternalEntry
+			var cacheKey readOnlyNormalizedCacheKey
+			var cacheHit bool
+			if result.primaryRouting && result.normalizedCache != nil {
+				cacheKey = readOnlyNormalizedCacheKey{
+					ref:     ref,
+					low:     string(low),
+					high:    string(high),
+					hasHigh: high != nil,
+				}
+				normalized, cacheHit = result.normalizedCache[cacheKey]
+			}
+			if !cacheHit {
+				var normErr error
+				normalized, _, normErr = z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+				if normErr != nil {
+					return normErr
+				}
+				if result.primaryRouting && normalized != nil {
+					if result.normalizedCache == nil {
+						result.normalizedCache = make(map[readOnlyNormalizedCacheKey][]normalizedInternalEntry)
+					}
+					cacheKey = readOnlyNormalizedCacheKey{
+						ref:     ref,
+						low:     string(low),
+						high:    string(high),
+						hasHigh: high != nil,
+					}
+					result.normalizedCache[cacheKey] = normalized
+				}
 			}
 			if normalized != nil {
 				result.ExactLeafSpans = false

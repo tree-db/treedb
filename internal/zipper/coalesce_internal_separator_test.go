@@ -1623,8 +1623,8 @@ func TestPrepareReadOnly_PrimaryDirectorySeparatesPhysicalRepairBounds(t *testin
 		t.Fatalf("unexpected streamed spans: %+v", streamed)
 	}
 
-	// ApplyWithOptions through primary directory must succeed (directory apply
-	// preserves the base and records the new entry).
+	// ApplyWithOptions through primary directory must materialize and repair
+	// the malformed base so both existing and new keys are readable.
 	res, err := z.ApplyWithOptions(dirRoot, wb, ApplyOptions{SpanNativeApply: true})
 	if err != nil {
 		t.Fatalf("ApplyWithOptions failed: %v", err)
@@ -1637,15 +1637,132 @@ func TestPrepareReadOnly_PrimaryDirectorySeparatesPhysicalRepairBounds(t *testin
 	if err != nil {
 		t.Fatalf("DecodePrimaryDirectory: %v", err)
 	}
-	if base, _ := d.Base(); base.Ref.Page != baseRoot {
-		t.Fatalf("directory base=%d want %d", base.Ref.Page, baseRoot)
+	if base, _ := d.Base(); base.Ref.Page == baseRoot {
+		t.Fatalf("expected malformed base %d to be repaired and replaced", baseRoot)
 	}
 	tr := tree.New(p, nil, res.RootID)
-	if got, err := tr.Get([]byte("z")); err != nil || string(got) != "2" {
-		t.Fatalf("Get(z)=(%q, %v) want (\"2\", nil)", got, err)
+	for _, kv := range [][2]string{{"a", "1"}, {"z", "2"}} {
+		if got, err := tr.Get([]byte(kv[0])); err != nil || string(got) != kv[1] {
+			t.Fatalf("Get(%q)=(%q, %v) want (%q, nil)", kv[0], got, err, kv[1])
+		}
 	}
 	if _, err := tr.Get([]byte("c")); err == nil {
 		t.Fatalf("Get(c) unexpectedly succeeded")
+	}
+}
+
+func TestPrepareReadOnly_PrimaryDirectoryCachesMalformedNormalization(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 256*page.PageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetIndexInternalPrefixCompression(true, true)
+
+	a, err := primaryarena.Open(filepath.Join(dir, "index.db.primary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.SetMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AttachPrimaryBankPager(a.Pager()); err != nil {
+		t.Fatal(err)
+	}
+	z.SetPrimaryArena(a)
+
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	// Reserve page 0 so baseRoot != 0.
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	const count = 137
+	entries := make([]internalEntry, count)
+	for i := 0; i < count-1; i++ {
+		k := fmt.Sprintf("k%03d", i)
+		sep := []byte(k)
+		if i == 0 {
+			sep = []byte{}
+		}
+		entries[i] = internalEntry{
+			key:   sep,
+			child: page.PageChildRef(buildLeaf([][2]string{{k, "v"}})),
+		}
+	}
+	entries[count-1] = internalEntry{
+		key:   []byte{},
+		child: page.PageChildRef(buildLeaf(nil)),
+	}
+	baseRoot, err := alloc.Alloc(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.GetForWrite(baseRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b.SetPageID(baseRoot)
+	for _, e := range entries {
+		if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.FinishNoNode()
+
+	dirEntries := []node.PrimaryDirectoryEntry{
+		{Key: []byte("m000"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	}
+	dirRoot, err := z.RebasePrimaryRoot(baseRoot, 1, dirEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const numOps = 1000
+	ops := make([]batch.Entry, numOps)
+	for i := range ops {
+		ops[i] = batch.Entry{
+			Type:     batch.OpPut,
+			Key:      []byte(fmt.Sprintf("z%04d", i)),
+			Value:    []byte("v"),
+			Revision: 2,
+		}
+	}
+	res, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{
+		OmitKeys:         true,
+		DiscardLeafSpans: true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareReadOnlyPlan failed: %v", err)
+	}
+	// Normalization runs once (137 leaf reads) instead of once per point op
+	// (139,000+ loads).
+	if res.Metrics.ZipperNodeLoads > 3*numOps+2*count {
+		t.Fatalf("expected cached malformed normalization to bound node loads, got %d", res.Metrics.ZipperNodeLoads)
 	}
 }
 

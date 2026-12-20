@@ -4920,33 +4920,6 @@ func (db *DB) drainSnapshotAcquiresForRetirement() {
 	db.waitSnapshotAcquirePhaseZero(active)
 }
 
-// tryDrainSnapshotAcquiresForRetirement returns true when no in-flight lock-free
-// snapshot acquisition can still observe an already-replaced index generation,
-// without blocking on any active acquisition phase (safe from callbacks inside
-// AcquireSnapshotWithAllocationAdmission).
-func (db *DB) tryDrainSnapshotAcquiresForRetirement() bool {
-	if db == nil {
-		return true
-	}
-	if !db.snapshotAcquirePhaseMu.TryLock() {
-		return false
-	}
-	defer db.snapshotAcquirePhaseMu.Unlock()
-	epochBefore := db.snapshotAcquireEpochTotal()
-	if db.snapshotAcquireZeroEpochValid && epochBefore == db.snapshotAcquireLastZeroEpoch {
-		return true
-	}
-	active := db.snapshotAcquirePhase.Load() & 1
-	old := active ^ 1
-	if db.snapshotAcquirePhaseInFlight(active) == 0 && db.snapshotAcquirePhaseInFlight(old) == 0 && db.snapshotAcquireEpochTotal() == epochBefore {
-		db.snapshotAcquireLastZeroEpoch = epochBefore
-		db.snapshotAcquireZeroEpochValid = true
-		return true
-	}
-	db.snapshotAcquireZeroEpochValid = false
-	return false
-}
-
 func (db *DB) snapshotAcquireInFlight() int32 {
 	var total int32
 	for i := range db.snapshotAcquireRO {

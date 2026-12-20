@@ -504,10 +504,11 @@ const (
 )
 
 type ghostIndex struct {
-	gen         *indexGen
-	retiredAt   time.Time
-	mappedBytes uint64
-	seq         uint64
+	gen            *indexGen
+	retiredAt      time.Time
+	mappedBytes    uint64
+	seq            uint64
+	growthQuiesced bool
 }
 
 type indexGhostManager struct {
@@ -663,15 +664,19 @@ func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
 }
 
 func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
-	m.mu.Lock()
-	stopped := m.stopped
-	ownerDB := m.db
-	m.mu.Unlock()
-	if !stopped {
-		// Quiesce background pre-growth on exclusively retired pagers before
-		// caching mappedBytes so pending growth cannot push a retained ghost
-		// past defaultIndexGhostMaxBytes after enqueue.
-		quiesceRetiredGenerationGrowth(ownerDB, gen)
+	growthQuiesced := false
+	if allowWait {
+		m.mu.Lock()
+		stopped := m.stopped
+		ownerDB := m.db
+		m.mu.Unlock()
+		if !stopped {
+			// Quiesce background pre-growth on exclusively retired pagers before
+			// caching mappedBytes so pending growth cannot push a retained ghost
+			// past defaultIndexGhostMaxBytes after enqueue.
+			quiesceRetiredGenerationGrowth(ownerDB, gen)
+			growthQuiesced = true
+		}
 	}
 	m.retirementMu.Lock()
 	m.mu.Lock()
@@ -707,19 +712,27 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 	m.nextSeq++
 	now := time.Now()
 	m.ghosts = append(m.ghosts, ghostIndex{
-		gen:         gen,
-		retiredAt:   now,
-		mappedBytes: ghostIndexMappedBytes(gen),
-		seq:         m.nextSeq,
+		gen:            gen,
+		retiredAt:      now,
+		mappedBytes:    ghostIndexMappedBytes(gen),
+		seq:            m.nextSeq,
+		growthQuiesced: growthQuiesced,
 	})
-	needsScavenge := m.needsScavengeLocked(now, defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	needsScavenge := !growthQuiesced || m.needsScavengeLocked(now, defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 	m.mu.Unlock()
 	// Release retirementMu before any acquisition drain so a callback inside an
 	// active AcquireSnapshotWithAllocationAdmission phase can always enqueue
 	// via addAsync even while another goroutine is blocked waiting to drain.
 	m.retirementMu.Unlock()
 	if needsScavenge {
-		m.scavengeWithCapsMode(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes, allowWait)
+		if allowWait {
+			m.scavengeWithCaps(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+		} else {
+			// Never quiesce pre-growth or dispose pagers synchronously on addAsync:
+			// Snapshot.Close may run inside WithStableResourceFile (holding pager
+			// RLock) or an AcquireSnapshotWithAllocationAdmission callback.
+			m.signalScavenge()
+		}
 	}
 	return nil, 0, nil
 }
@@ -732,7 +745,7 @@ func (m *indexGhostManager) needsScavengeLocked(now time.Time, maxAge time.Durat
 		if !ghostUnpinned(ghost.gen) {
 			continue
 		}
-		if maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
+		if !ghost.growthQuiesced || maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
 			return true
 		}
 		unpinnedCount++
@@ -752,10 +765,6 @@ func (m *indexGhostManager) scavenge(maxAge time.Duration) {
 	m.scavengeWithCaps(maxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 }
 
-func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
-	m.scavengeWithCapsMode(maxAge, maxCount, maxBytes, true)
-}
-
 func ghostIsNewer(a, b ghostIndex) bool {
 	if !a.retiredAt.Equal(b.retiredAt) {
 		return a.retiredAt.After(b.retiredAt)
@@ -763,7 +772,7 @@ func ghostIsNewer(a, b ghostIndex) bool {
 	return a.seq > b.seq
 }
 
-func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount int, maxBytes uint64, allowWait bool) {
+func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
 	explicitDrain := maxAge <= 0
 	m.mu.Lock()
 	if m.stopped || len(m.ghosts) == 0 {
@@ -795,12 +804,7 @@ func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount 
 	// addAsync without deadlocking on retirementMu, and any reader registering
 	// during the drain keeps its generation pinned in m.ghosts.
 	if ownerDB != nil {
-		if allowWait {
-			ownerDB.drainSnapshotAcquiresForRetirement()
-		} else if !ownerDB.tryDrainSnapshotAcquiresForRetirement() {
-			m.signalScavenge()
-			return
-		}
+		ownerDB.drainSnapshotAcquiresForRetirement()
 	}
 
 	// The original queue backing doubles as the retirement batch. Serialize
@@ -813,6 +817,38 @@ func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount 
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
 		return
+	}
+	// Quiesce any entries enqueued via addAsync before reading their final
+	// mappedBytes. Holding retirementMu prevents concurrent removal/close.
+	var hasUnquiesced bool
+	for i := range m.ghosts {
+		if m.ghosts[i].seq <= drainCutoffSeq && !m.ghosts[i].growthQuiesced && ghostUnpinned(m.ghosts[i].gen) {
+			hasUnquiesced = true
+			break
+		}
+	}
+	if hasUnquiesced {
+		m.mu.Unlock()
+		for i := 0; ; i++ {
+			m.mu.Lock()
+			if i >= len(m.ghosts) {
+				m.mu.Unlock()
+				break
+			}
+			ghost := m.ghosts[i]
+			if ghost.seq > drainCutoffSeq || ghost.growthQuiesced || !ghostUnpinned(ghost.gen) {
+				m.mu.Unlock()
+				continue
+			}
+			m.mu.Unlock()
+			quiesceRetiredGenerationGrowth(ownerDB, ghost.gen)
+			mapped := ghostIndexMappedBytes(ghost.gen)
+			m.mu.Lock()
+			m.ghosts[i].mappedBytes = mapped
+			m.ghosts[i].growthQuiesced = true
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
 	}
 	original := m.ghosts
 	// Single linear pass partitions original into:

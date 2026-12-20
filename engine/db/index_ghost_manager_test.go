@@ -15,6 +15,13 @@ import (
 	"treedb.dev/internal/retainedalloc"
 )
 
+func indexGenCloseCompleted(g *indexGen) bool {
+	g.wrapperMu.Lock()
+	done := g.closeCompleted
+	g.wrapperMu.Unlock()
+	return done
+}
+
 func newUnpinnedTestIndexGen(t *testing.T, id uint64, owner *retainedalloc.Owner) *indexGen {
 	t.Helper()
 	g, err := newIndexGenWithMetadata(id, nil, nil, nil, owner)
@@ -88,9 +95,9 @@ func TestIndexGhostManager_BoundsUnpinnedBytes(t *testing.T) {
 	m.mu.Lock()
 	m.nextSeq = 3
 	m.ghosts = []ghostIndex{
-		{gen: g1, retiredAt: now, mappedBytes: 5 << 20, seq: 1},
-		{gen: g2, retiredAt: now, mappedBytes: 5 << 20, seq: 2},
-		{gen: g3, retiredAt: now, mappedBytes: 5 << 20, seq: 3},
+		{gen: g1, retiredAt: now, mappedBytes: 5 << 20, seq: 1, growthQuiesced: true},
+		{gen: g2, retiredAt: now, mappedBytes: 5 << 20, seq: 2, growthQuiesced: true},
+		{gen: g3, retiredAt: now, mappedBytes: 5 << 20, seq: 3, growthQuiesced: true},
 	}
 	m.mu.Unlock()
 
@@ -107,7 +114,7 @@ func TestIndexGhostManager_BoundsUnpinnedBytes(t *testing.T) {
 	g4 := newUnpinnedTestIndexGen(t, 4, &owner)
 	m.mu.Lock()
 	m.nextSeq = 4
-	m.ghosts = append(m.ghosts, ghostIndex{gen: g4, retiredAt: time.Now(), mappedBytes: defaultIndexGhostMaxBytes + 4096, seq: 4})
+	m.ghosts = append(m.ghosts, ghostIndex{gen: g4, retiredAt: time.Now(), mappedBytes: defaultIndexGhostMaxBytes + 4096, seq: 4, growthQuiesced: true})
 	m.mu.Unlock()
 	m.scavengeWithCaps(5*time.Second, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 	if !g3.closeCompleted || !g4.closeCompleted {
@@ -241,26 +248,34 @@ func TestIndexGhostManager_BackToBackOnlineVacuumsBoundGhosts(t *testing.T) {
 	}
 
 	// Pinned generation must stay open and readable across all subsequent vacuums.
-	if pinnedGen.closeCompleted {
+	if indexGenCloseCompleted(pinnedGen) {
 		t.Fatal("pinned generation was closed while snapshot remained live")
 	}
 	if got, err := pinnedSnap.Get([]byte("k-000")); err != nil || string(got) != "initial-value" {
 		t.Fatalf("pinned snapshot read=(%q,%v), want initial-value", got, err)
 	}
 
-	d.ghostManager.mu.Lock()
-	unpinnedGhosts := 0
-	for _, ghost := range d.ghostManager.ghosts {
-		if ghostUnpinned(ghost.gen) {
-			unpinnedGhosts++
+	deadline := time.Now().Add(2 * time.Second)
+	var unpinnedGhosts int
+	for time.Now().Before(deadline) {
+		d.ghostManager.mu.Lock()
+		unpinnedGhosts = 0
+		for _, ghost := range d.ghostManager.ghosts {
+			if ghostUnpinned(ghost.gen) {
+				unpinnedGhosts++
+			}
 		}
+		d.ghostManager.mu.Unlock()
+		if unpinnedGhosts <= defaultIndexGhostMaxCount {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	d.ghostManager.mu.Unlock()
 	if unpinnedGhosts > defaultIndexGhostMaxCount {
 		t.Fatalf("unpinned ghost count=%d exceeds cap %d", unpinnedGhosts, defaultIndexGhostMaxCount)
 	}
 	for i := 0; i < len(retired)-1; i++ {
-		if !retired[i].closeCompleted {
+		if !indexGenCloseCompleted(retired[i]) {
 			t.Fatalf("older retired generation %d was not closed promptly", i)
 		}
 	}
@@ -604,14 +619,39 @@ func TestIndexGhostManager_ConcurrentScavengeAndAdmissionCallbackNoDeadlock(t *t
 		}
 	}
 
+	// Let the background loop settle any async addAsync wakeup from vacuum
+	// before backdating expiredGen, so this test deterministically exercises
+	// the explicit concurrent scavenge against an active admission callback.
+	settleDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(settleDeadline) {
+		d.ghostManager.mu.Lock()
+		unquiesced := false
+		for i := range d.ghostManager.ghosts {
+			if !d.ghostManager.ghosts[i].growthQuiesced && ghostUnpinned(d.ghostManager.ghosts[i].gen) {
+				unquiesced = true
+				break
+			}
+		}
+		d.ghostManager.mu.Unlock()
+		if !unquiesced {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Mark expiredGen past maxAge so scavenge must drain snapshot acquisitions.
 	d.ghostManager.mu.Lock()
+	foundExpired := false
 	for i := range d.ghostManager.ghosts {
 		if d.ghostManager.ghosts[i].gen == expiredGen {
 			d.ghostManager.ghosts[i].retiredAt = time.Now().Add(-10 * time.Second)
+			foundExpired = true
 		}
 	}
 	d.ghostManager.mu.Unlock()
+	if !foundExpired {
+		t.Fatal("expected expiredGen to remain in ghostManager before concurrent scavenge")
+	}
 
 	scavengeDone := make(chan struct{})
 	callbackDone := make(chan error, 1)
@@ -786,10 +826,17 @@ func TestIndexGhostManager_ExclusiveRetirementClaimBetweenReleaseAndSnapshotClos
 	// Last snapshot unregisters its pin and triggers maybeReleaseRetiredIndex -> addAsync.
 	oldGen.registry.Unregister(pinID)
 	d.maybeReleaseRetiredIndex(oldGen)
-	if !oldGen.closeCompleted {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if indexGenCloseCompleted(oldGen) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !indexGenCloseCompleted(oldGen) {
 		close(resume)
 		<-releaseDone
-		t.Fatal("expected oversized oldGen to be claimed and closed immediately by maybeReleaseRetiredIndex")
+		t.Fatal("expected oversized oldGen to be claimed and closed promptly by background scavenger after addAsync")
 	}
 
 	// Resuming releaseIndex must observe oldGen already absent from idxAll and
@@ -814,6 +861,81 @@ func TestIndexGhostManager_ExclusiveRetirementClaimBetweenReleaseAndSnapshotClos
 	if owner.Bytes() != 0 {
 		t.Fatalf("expected all retained metadata refunded after exclusive close, got %d", owner.Bytes())
 	}
+}
+
+func TestIndexGhostManager_CloseOversizedRetiredSnapshotInWithStableResourceFileNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	retiredSnap := d.AcquireSnapshot()
+	if retiredSnap == nil {
+		t.Fatal("expected snapshot")
+	}
+	retiredGen := retiredSnap.idx
+
+	if err := d.Set([]byte("key"), []byte("v2")); err != nil {
+		_ = retiredSnap.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = retiredSnap.Close()
+		t.Fatal(err)
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		_ = retiredSnap.Close()
+		t.Fatal(err)
+	}
+	if retiredGen.pager.MappingCapacityBytes() <= defaultIndexGhostMaxBytes {
+		_ = retiredSnap.Close()
+		t.Fatalf("expected retired pager mapped capacity (%d) > defaultIndexGhostMaxBytes (%d)", retiredGen.pager.MappingCapacityBytes(), defaultIndexGhostMaxBytes)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		// WithStableResourceFile holds retiredGen.pager's read lock; closing
+		// retiredSnap inside the callback enters addAsync and must never
+		// quiesce pre-growth or dispose the pager inline.
+		done <- retiredGen.pager.WithStableResourceFile(func(*os.File) error {
+			return retiredSnap.Close()
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WithStableResourceFile close failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock closing oversized retired snapshot inside WithStableResourceFile")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if indexGenCloseCompleted(retiredGen) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected background scavenger to close oversized retired generation promptly after WithStableResourceFile returned")
 }
 
 func BenchmarkIndexGhostManager_ScavengeDeferredBacklog(b *testing.B) {

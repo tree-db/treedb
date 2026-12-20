@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -509,4 +511,158 @@ func TestValueLogRewriteOnline_SingleSmallLane253SegmentDoesNotChurn(t *testing.
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+}
+
+func TestCompactStorageAudit_CoalesceRespectsMaxSegmentBytesAndReservedLane253(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CustomMaxSegmentBytesPreventsAuditAndExecutionChurn", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		// Two 600 KiB sealed non-active segments + one small active segment on lane 253.
+		const bigSize = 600 << 10
+		f1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+		f2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+		f3 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 3)
+		files := map[uint32]*valuelog.File{
+			f1: rewriteSelectorTestFile(t, "audit-l253-1.log", bigSize),
+			f2: rewriteSelectorTestFile(t, "audit-l253-2.log", bigSize),
+			f3: rewriteSelectorTestFile(t, "audit-l253-3.log", 100<<10),
+		}
+		liveByID := map[uint32]int64{
+			f1: bigSize,
+			f2: bigSize,
+			f3: 100 << 10,
+		}
+		set := &valuelog.Set{Files: files}
+
+		csOpts := normalizeCompactStorageOptions(CompactStorageOptions{
+			Mode:                           CompactStorageFull,
+			ValueLogRewriteMaxSegmentBytes: 1 << 20, // 1 MiB -> half-target is 512 KiB
+		})
+		planOpts := compactStorageRewritePlanOptions(csOpts, nil)
+		if planOpts.MaxSegmentBytes != 1<<20 {
+			t.Fatalf("compactStorageRewritePlanOptions.MaxSegmentBytes=%d want %d", planOpts.MaxSegmentBytes, 1<<20)
+		}
+		planOpts.compressionTier = compresspolicy.TierColdCompact
+
+		plan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, planOpts, set, liveByID)
+		if err != nil {
+			t.Fatalf("compactStorageRewritePlanFromAuditWithActive(custom target): %v", err)
+		}
+		if plan.SegmentsSelected != 0 {
+			t.Fatalf("expected 600 KiB segments > 1 MiB/2 not selected, got=%v", plan.SourceFileIDs)
+		}
+
+		// Cold-tier target cap (with MaxSegmentBytes == 0) must also bound audit coalescing.
+		d.valueLogGenerationPolicy = ValueLogGenerationHotWarmCold
+		d.valueLogColdSegmentTarget = 1 << 20
+		coldCSOpts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		coldPlanOpts := compactStorageRewritePlanOptions(coldCSOpts, nil)
+		coldPlanOpts.compressionTier = compresspolicy.TierColdCompact
+		coldPlan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, coldPlanOpts, set, liveByID)
+		if err != nil {
+			t.Fatalf("compactStorageRewritePlanFromAuditWithActive(cold target): %v", err)
+		}
+		if coldPlan.SegmentsSelected != 0 {
+			t.Fatalf("expected 600 KiB segments > coldTarget/2 not selected, got=%v", coldPlan.SourceFileIDs)
+		}
+	})
+
+	t.Run("CompactStorageSkipsCoalescingAboveHalfCustomTarget", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		const recSize = 600 << 10
+		rng := rand.New(rand.NewSource(740))
+		for seq := uint32(1); seq <= 3; seq++ {
+			size := recSize
+			if seq == 3 {
+				size = 64 << 10
+			}
+			val := make([]byte, size)
+			rng.Read(val)
+			ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(900_000+seq*10), 1, func(int) []byte { return val })
+			if seq <= 2 {
+				segPath := filepath.Join(ValueLogDirPath(dir), fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+				info, err := os.Stat(segPath)
+				if err != nil {
+					t.Fatalf("stat %s: %v", segPath, err)
+				}
+				if info.Size() <= 512<<10 {
+					t.Fatalf("fixture segment %s size=%d want > 512 KiB", segPath, info.Size())
+				}
+			}
+			b := d.NewBatch().(*Batch)
+			if err := b.SetPointer([]byte(fmt.Sprintf("k-%d", seq)), ptrs[0]); err != nil {
+				t.Fatalf("seq %d SetPointer: %v", seq, err)
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("seq %d Write: %v", seq, err)
+			}
+			closeNoErr(t, b)
+		}
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		stats, err := d.CompactStorage(ctx, CompactStorageOptions{
+			Mode:                           CompactStorageFull,
+			ValueLogRewriteMaxSegmentBytes: 1 << 20, // 1 MiB -> two ~600 KiB segments exceed half-target
+		})
+		if err != nil {
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		if stats.ValueLogRewritePlan.SegmentsSelected != 0 {
+			t.Fatalf("CompactStorage selected=%v want 0 for segments exceeding half custom target", stats.ValueLogRewritePlan.SourceFileIDs)
+		}
+		if stats.ValueLogRewrite.RecordsCopied != 0 {
+			t.Fatalf("CompactStorage copied=%d records want 0", stats.ValueLogRewrite.RecordsCopied)
+		}
+	})
+
+	t.Run("ReservedLane253ExcludedFromAuditCoalescing", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		d.SetReservedValueLogRewriteLane(defaultRewriteLaneID, true)
+
+		f1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+		f2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+		f3 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 3)
+		set := &valuelog.Set{
+			Files: map[uint32]*valuelog.File{
+				f1: rewriteSelectorTestFile(t, "res-l253-1.log", 100<<10),
+				f2: rewriteSelectorTestFile(t, "res-l253-2.log", 100<<10),
+				f3: rewriteSelectorTestFile(t, "res-l253-3.log", 100<<10),
+			},
+		}
+		liveByID := map[uint32]int64{
+			f1: 100 << 10,
+			f2: 100 << 10,
+			f3: 100 << 10,
+		}
+		planOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull}), nil)
+		planOpts.compressionTier = compresspolicy.TierColdCompact
+
+		plan, _, _, _, err := d.compactStorageRewritePlanFromAuditWithActive(ctx, planOpts, set, liveByID)
+		if err != nil {
+			t.Fatalf("compactStorageRewritePlanFromAuditWithActive(reserved 253): %v", err)
+		}
+		if plan.SegmentsSelected != 0 {
+			t.Fatalf("expected reserved lane-253 segments excluded from audit coalescing, got=%v", plan.SourceFileIDs)
+		}
+	})
 }

@@ -546,8 +546,11 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	if intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeDict {
 		// Aggressive dictionary mode explicitly enables the selector to adapt
 		// between dictionary and block codecs; do not activate CompeteCandidates'
-		// preferDictOnly filter that would suppress better/faster block codecs.
+		// preferDictOnly filter or explicitAutoPin exclusion of dict codecs.
+		// resolveVlogWriteMode enforces the fallback block codec independently.
 		intent.Override.Mode = compresspolicy.ModeAuto
+		intent.Override.HasBlockCodec = false
+		intent.Override.BlockCodec = 0
 	}
 	obj := compresspolicy.ObjectiveAuto
 	if unitPayloadBytes <= 0 {
@@ -560,6 +563,14 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	var obsBuf [vlogAutoCandidateCount]compresspolicy.CandidateObservation
 	n := 0
 	const refRaw int64 = 16 << 10
+	excludeDominatedZSTD := sel.ZSTDDominatedByMinLZ &&
+		compresspolicy.IsCandidateLegalForStream(
+			intent,
+			stream,
+			compresspolicy.CandidateID{Codec: valuelog.BlockCodecMinLZ},
+			refRaw,
+			dictAvailable,
+		) == compresspolicy.CandidateExcludeNone
 	for _, c := range cands {
 		if !s.candidateAllowedLocked(c) || s.seededCandidates[c] {
 			continue
@@ -582,7 +593,7 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 			EncodeNs:           encodeNs,
 			SampleCount:        m.samples,
 			DictAvailable:      dictAvailable,
-			ProbeFailed:        sel.ZSTDDominatedByMinLZ && c == vlogAutoCandidateBlockZSTD,
+			ProbeFailed:        excludeDominatedZSTD && c == vlogAutoCandidateBlockZSTD,
 			IsIncumbent:        c == s.currentCandidate,
 		}
 		n++

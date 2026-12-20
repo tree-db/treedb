@@ -325,7 +325,7 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("aggressive_dict_mode_preserves_block_competition", func(t *testing.T) {
+	t.Run("aggressive_dict_mode_preserves_block_and_dict_competition", func(t *testing.T) {
 		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.setIntent(compresspolicy.Intent{
 			Goal:       compresspolicy.GoalAuto,
@@ -334,6 +334,8 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			Override: compresspolicy.ExplicitOverride{
 				HasMode:       true,
 				Mode:          compresspolicy.ModeDict,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecMinLZ,
 				HasAutoPolicy: true,
 				AutoPolicy:    compresspolicy.AutoPolicyBalanced,
 			},
@@ -344,9 +346,50 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.90, throughput: 0.10, samples: 8}
 		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.50, throughput: 1.20, samples: 8}
 
+		// Losing dict with HasBlockCodec=true (MinLZ fallback) yields to MinLZ.
 		mode, codec, _ := sel.chooseWithDictID(true, 42, 4<<10, 4<<10)
 		if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
 			t.Fatalf("aggressive dict mode expected MinLZ to beat poor dict, got (%v, %v)", mode, codec)
+		}
+
+		// Winning dict with HasBlockCodec=true (MinLZ fallback) must still be
+		// eligible and beat the fallback block codec.
+		sel.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.20, throughput: 1.40, samples: 8}
+		mode2, _, _ := sel.chooseWithDictID(true, 42, 4<<10, 4<<10)
+		if !isVlogWriteDictMode(mode2) {
+			t.Fatalf("aggressive dict mode with HasBlockCodec=MinLZ excluded winning dict, got mode=%v", mode2)
+		}
+	})
+
+	t.Run("zstd_pin_does_not_drop_zstd_to_raw_on_minlz_pareto_gate", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecZSTD)
+		sel.setIntent(compresspolicy.Intent{
+			Goal:       compresspolicy.GoalAuto,
+			Tier:       compresspolicy.TierGen0HotValue,
+			Durability: compresspolicy.DurabilityRelaxed,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode:             true,
+				Mode:                compresspolicy.ModeAuto,
+				HasBlockCodec:       true,
+				BlockCodec:          valuelog.BlockCodecZSTD,
+				HasAutoPolicy:       true,
+				AutoPolicy:          compresspolicy.AutoPolicyBalanced,
+				DisableGenerational: true,
+			},
+		})
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+		sel.currentCandidate = vlogAutoCandidateBlockZSTD
+		sel.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.214, throughput: 1.15, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.220, throughput: 1.05, samples: 8}
+
+		// With ZSTD pinned by HasBlockCodec=true, MinLZ is rejected by
+		// IsCandidateLegalForStream, so ZSTD must NOT be excluded as ProbeFailed
+		// (which would collapse to raw).
+		mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecZSTD {
+			t.Fatalf("ZSTD-pinned auto mode collapsed away from ZSTD: got (%v, %v), want (block, zstd)", mode, codec)
 		}
 	})
 

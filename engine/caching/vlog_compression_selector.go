@@ -347,11 +347,12 @@ type vlogCompressionSelector struct {
 	bypassBytes       uint64
 
 	// Shared #658/#661 decision cache and #652/#670 5-key bounded counters.
-	compCache         compresspolicy.CompetitionCache
-	dictGeneration    uint64
-	lastCounters      compresspolicy.BoundedDecisionCounters
-	lastGeometry      valuelog.FrameGeometryDecision
-	lastGeometryCodec valuelog.BlockCodec
+	compCache             compresspolicy.CompetitionCache
+	dictGeneration        uint64
+	lastCounters          compresspolicy.BoundedDecisionCounters
+	lastGeometry          valuelog.FrameGeometryDecision
+	lastGeometryCodec     valuelog.BlockCodec
+	lastGeometryUnitBytes int
 }
 
 func selectorStreamClass(intent compresspolicy.Intent) compresspolicy.StreamClass {
@@ -420,13 +421,14 @@ func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
 	s.mu.Unlock()
 }
 
-func (s *vlogCompressionSelector) setFrameGeometry(geom valuelog.FrameGeometryDecision, codec valuelog.BlockCodec) {
+func (s *vlogCompressionSelector) setFrameGeometry(geom valuelog.FrameGeometryDecision, codec valuelog.BlockCodec, unitBytes int) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.lastGeometry = geom
 	s.lastGeometryCodec = codec
+	s.lastGeometryUnitBytes = unitBytes
 	s.mu.Unlock()
 }
 
@@ -451,13 +453,18 @@ func (s *vlogCompressionSelector) frameGeometry() valuelog.FrameGeometryDecision
 }
 
 func (s *vlogCompressionSelector) frameGeometryWithCodec() (valuelog.FrameGeometryDecision, valuelog.BlockCodec) {
+	g, c, _ := s.frameGeometrySnapshot()
+	return g, c
+}
+
+func (s *vlogCompressionSelector) frameGeometrySnapshot() (valuelog.FrameGeometryDecision, valuelog.BlockCodec, int) {
 	if s == nil {
-		return valuelog.FrameGeometryDecision{}, valuelog.BlockCodecNone
+		return valuelog.FrameGeometryDecision{}, valuelog.BlockCodecNone, 0
 	}
 	s.mu.Lock()
-	g, c := s.lastGeometry, s.lastGeometryCodec
+	g, c, u := s.lastGeometry, s.lastGeometryCodec, s.lastGeometryUnitBytes
 	s.mu.Unlock()
-	return g, c
+	return g, c, u
 }
 
 func (s *vlogCompressionSelector) recordDecisionLocked(mode vlogCompressionWriteMode, codec valuelog.BlockCodec, skipReason string, holdoff bool) {
@@ -567,6 +574,7 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 		s.lastCounters = cached.Counters
 		s.lastGeometry = geom
 		s.lastGeometryCodec = cached.Winner.Codec
+		s.lastGeometryUnitBytes = unitPayloadBytes
 		return cached, geom, true
 	}
 
@@ -579,6 +587,7 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	s.lastCounters = res.Counters
 	s.lastGeometry = geom
 	s.lastGeometryCodec = res.Winner.Codec
+	s.lastGeometryUnitBytes = unitPayloadBytes
 	return res, geom, true
 }
 
@@ -867,6 +876,7 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPathForUnit(rawBytes uint64
 				_, curCodec := candidateWriteMode(cur, s.seedCodec)
 				s.lastGeometry = geom
 				s.lastGeometryCodec = curCodec
+				s.lastGeometryUnitBytes = unitPayloadBytes
 				s.lastCounters = res.Counters
 				return vlogWriteBlock, curCodec, true, false
 			}
@@ -2066,6 +2076,7 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 	if hasComp && chosen == target {
 		s.lastGeometry = compGeom
 		s.lastGeometryCodec = codec
+		s.lastGeometryUnitBytes = unitPayloadBytes
 		s.lastCounters = compRes.Counters
 	} else {
 		if hasComp {
@@ -2077,6 +2088,7 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			}
 			s.lastGeometry = computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, chosenRatio, codec)
 			s.lastGeometryCodec = codec
+			s.lastGeometryUnitBytes = unitPayloadBytes
 		}
 		holdoff := s.holdRemaining > 0 || s.incompressibleStreak >= compresspolicy.Gen0IncompressibleBypassStreak
 		skipReason := "none"
@@ -3286,10 +3298,14 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		policy != vlogAutoSize &&
 		!db.storageFirstValueLogAuto(avgPayloadBytes) &&
 		!db.isLiveLeafLogLane(l) {
-		if selGeom, selGeomCodec := l.vlogCompressionSelector.frameGeometryWithCodec(); selGeom.K > 0 && selGeomCodec == codec && selGeom.K < k {
+		if stableFastPath {
+			if geom.K > 0 {
+				l.vlogCompressionSelector.setFrameGeometry(geom, codec, avgPayloadBytes)
+			}
+		} else if selGeom, selGeomCodec, selGeomUnit := l.vlogCompressionSelector.frameGeometrySnapshot(); selGeom.K > 0 && selGeomCodec == codec && selGeomUnit == avgPayloadBytes && selGeom.K < k {
 			k = selGeom.K
 		} else if geom.K > 0 {
-			l.vlogCompressionSelector.setFrameGeometry(geom, codec)
+			l.vlogCompressionSelector.setFrameGeometry(geom, codec, avgPayloadBytes)
 		}
 	}
 	if k < 1 {

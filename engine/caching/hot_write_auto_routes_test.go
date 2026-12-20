@@ -217,6 +217,42 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("chooseValueLogBlockWriteK=%d exceeded selector geometry bound %d", gotK, geom.K)
 		}
 	})
+
+	t.Run("throughput_stable_fast_path_does_not_get_stuck_at_k1", func(t *testing.T) {
+		sel := newVlogCompressionSelector(vlogAutoThroughput, 0, 0)
+		db := &DB{
+			valueLogCompressionMode:  uint8(vlogCompressionAuto),
+			valueLogAutoPolicy:       uint8(vlogAutoThroughput),
+			valueLogBlockCodec:       valuelog.BlockCodecMinLZ,
+			valueLogBlockTargetBytes: 4096,
+		}
+		l := &lane{vlogCompressionSelector: sel}
+
+		// 1. Fresh lane with 512B unmeasured records computes K=1 and caches it.
+		const records = 64
+		const unitBytes = 512
+		k1 := db.chooseValueLogBlockWriteK(l, records, records*unitBytes, valuelog.BlockCodecMinLZ)
+		if k1 != 1 {
+			t.Fatalf("unmeasured throughput batch expected K=1, got %d", k1)
+		}
+
+		// 2. Once lane observations show good compressibility, later throughput
+		// batches must NOT remain clamped to the stale K=1.
+		for i := 0; i < 8; i++ {
+			observeLaneVlogBlockRatio(l, valuelog.BlockCodecMinLZ, unitBytes, unitBytes/4)
+		}
+		k2 := db.chooseValueLogBlockWriteK(l, records, records*unitBytes, valuelog.BlockCodecMinLZ)
+		if k2 <= 1 {
+			t.Fatalf("compressible throughput batch stayed stuck at K=%d, want K>1", k2)
+		}
+
+		// 3. Large-record K=1 bound must NOT clamp a subsequent smaller compressible batch.
+		sel.setFrameGeometry(valuelog.FrameGeometryDecision{K: 1}, valuelog.BlockCodecMinLZ, 8<<10)
+		k3 := db.chooseValueLogBlockWriteK(l, records, records*128, valuelog.BlockCodecMinLZ)
+		if k3 <= 1 {
+			t.Fatalf("smaller compressible batch was clamped by stale 8KiB K=1 geometry: got K=%d", k3)
+		}
+	})
 }
 
 func BenchmarkAutoHotWriteRoutes(b *testing.B) {

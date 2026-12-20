@@ -423,6 +423,13 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			owner.advisoryMu.Unlock()
 			return schemaErr("0A000", "cannot wait on advisory lock while holding transaction DDL barrier")
 		}
+		if owner.activeTx != nil && owner.activeTx.HasRowLocks() {
+			clearWaitLocked(true)
+			t.cleanupIfEmptyLocked(k, e)
+			t.mu.Unlock()
+			owner.advisoryMu.Unlock()
+			return schemaErr("0A000", "cannot wait on advisory lock while holding row locks")
+		}
 		if t.wouldDeadlockLocked(owner, k, shared) {
 			clearWaitLocked(true)
 			t.cleanupIfEmptyLocked(k, e)
@@ -916,6 +923,22 @@ func exprHasAdvisoryLockFunc(e Expr) bool {
 			return cur, false, false, nil
 		}
 		if fn, ok := cur.(*FuncExpr); ok && isPGAdvisoryLockFuncName(strings.ToUpper(fn.Name)) {
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
+func exprHasSubquery(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		switch cur.(type) {
+		case *SubqueryExpr, *ExistsExpr:
 			found = true
 			return cur, false, false, nil
 		}

@@ -1041,6 +1041,16 @@ func (tx *Transaction) shouldValidateReadsLocked() bool {
 	return tx.opts.TrackReadSet || tx.opts.Isolation == IsolationSerializable || tx.hasRowLocks
 }
 
+// HasRowLocks reports whether this transaction currently holds any row-level locks.
+func (tx *Transaction) HasRowLocks() bool {
+	if tx == nil {
+		return false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.hasRowLocks
+}
+
 func (tx *Transaction) shouldValidateReadOnlyCommitLocked() bool {
 	return tx.opts.TrackReadSet || tx.hasRowLocks
 }

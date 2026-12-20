@@ -2395,6 +2395,94 @@ func TestPGAdvisoryLock_LimitZeroSkipsVolatileAdvisoryCalls(t *testing.T) {
 	if advLockQueryBool(t, ctx, cA, `SELECT pg_advisory_unlock(32)`) {
 		t.Fatal("LIMIT 1 query acquired excluded row lock 32")
 	}
+
+	// 6. LIMIT 0 preserves non-evaluating validation (invalid arity and ORDER BY ordinal).
+	if _, err := cA.QueryContext(ctx, `SELECT pg_advisory_lock() LIMIT 0`); err == nil {
+		t.Fatal("expected arity error for SELECT pg_advisory_lock() LIMIT 0")
+	}
+	if _, err := cA.QueryContext(ctx, `SELECT i FROM generate_series(1,2) AS g(i) ORDER BY 2 LIMIT 0`); err == nil {
+		t.Fatal("expected out-of-range ORDER BY error for LIMIT 0 query")
+	}
+
+	// 7. Large LIMIT + positive OFFSET must not overflow offset + limit.
+	var lastRow int64
+	if err := cA.QueryRowContext(ctx, `SELECT i FROM generate_series(1,2) AS g(i) OFFSET 1 LIMIT 9223372036854775807`).Scan(&lastRow); err != nil {
+		t.Fatalf("OFFSET 1 LIMIT MaxInt64 failed: %v", err)
+	}
+	if lastRow != 2 {
+		t.Fatalf("OFFSET 1 LIMIT MaxInt64 got %d, want 2", lastRow)
+	}
+}
+
+func TestPGAdvisoryLock_RejectsBlockingWaitWhileHoldingRowLocks(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open native owner: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_rowlock_tbl (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_rowlock_tbl (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	txA, err := cA.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = txA.Rollback() }()
+	txB, err := cB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = txB.Rollback() }()
+
+	// txA acquires a row lock; txB acquires advisory lock 7.
+	var v int64
+	if err := txA.QueryRowContext(ctx, `SELECT v FROM adv_rowlock_tbl WHERE id = 1 FOR UPDATE`).Scan(&v); err != nil {
+		t.Fatalf("txA SELECT FOR UPDATE: %v", err)
+	}
+	var dummy string
+	if err := txB.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(7)`).Scan(&dummy); err != nil {
+		t.Fatalf("txB pg_advisory_xact_lock(7): %v", err)
+	}
+
+	// txA attempts a blocking wait on advisory lock 7 while holding a row lock;
+	// must fail immediately with 0A000 instead of deadlocking across managers.
+	var se *SQLStateError
+	err = txA.QueryRowContext(ctx, `SELECT pg_advisory_xact_lock(7)`).Scan(&dummy)
+	if !errors.As(err, &se) || se.SQLState() != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for blocking advisory wait while holding row lock, got %v", err)
+	}
 }
 
 func TestPGAdvisoryLock_ReturningUpdateEvaluatesOnce(t *testing.T) {

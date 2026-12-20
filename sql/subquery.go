@@ -956,6 +956,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				}
 				continue
 			}
+			if item.Expr != nil && !exprHasSubquery(item.Expr) {
+				if _, err := compileMemExpr(item.Expr, src, ec.params); err != nil {
+					return nil, err
+				}
+			}
 			colName := item.Alias
 			if colName == "" {
 				if lbl, ok := qualStarLabels[i]; ok {
@@ -965,6 +970,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				}
 			}
 			outCols = append(outCols, colName)
+		}
+		for _, ob := range stmt.OrderBy {
+			if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(outCols)) {
+					return nil, fmt.Errorf("%w: ORDER BY position %d out of range (1..%d)", ErrSyntax, lit.Val.I64, len(outCols))
+				}
+			}
 		}
 		res := newMemTable(outCols)
 		res.databaseName = src.databaseName
@@ -1250,11 +1262,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if offset >= len(src.rows) {
 			src.rows = nil
 		} else {
-			end := offset + limit
-			if end > len(src.rows) {
-				end = len(src.rows)
+			rem := len(src.rows) - offset
+			if limit > rem {
+				limit = rem
 			}
-			src.rows = src.rows[offset:end]
+			src.rows = src.rows[offset : offset+limit]
 		}
 	}
 

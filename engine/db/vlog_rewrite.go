@@ -7264,19 +7264,25 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
-	if trackValueLogRefDelta && newSystemRoot != systemRoot {
+	target.rootID = newCollectionRoot
+	target.inspectedRootID = newCollectionRoot
+	target.systemRoot = newSystemRoot
+	if newSystemRoot != systemRoot {
 		db.mu.RLock()
 		curIdx := db.idx.Load()
 		curSysRoot := db.meta.SystemRootPageID
 		curSysEpoch := db.systemRootPublishEpoch.Load()
 		db.mu.RUnlock()
 		if curIdx == idx && curSysRoot == newSystemRoot && curSysEpoch == systemEpoch+1 {
-			db.advanceCollectionDescriptorAliasIndex(idx.id, systemRoot, systemEpoch, newSystemRoot, curSysEpoch, collectionRoot, newCollectionRoot, target.descriptorAliases)
+			if trackValueLogRefDelta {
+				db.advanceCollectionDescriptorAliasIndex(idx.id, systemRoot, systemEpoch, newSystemRoot, curSysEpoch, collectionRoot, newCollectionRoot, target.descriptorAliases)
+			}
+			target.systemEpoch = curSysEpoch
+			target.systemEpochSet = true
+		} else {
+			target.systemEpochSet = false
 		}
 	}
-	target.rootID = newCollectionRoot
-	target.inspectedRootID = newCollectionRoot
-	target.systemRoot = newSystemRoot
 	db.clearLeafGenerationReachabilityCaches()
 	return nil
 }

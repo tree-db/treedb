@@ -16,8 +16,10 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/iterator"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/rootpublication"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -5601,38 +5603,151 @@ func TestValueLogRewriteOnline_DeferredCoalesceRevalidatesCollectionRootEpoch(t 
 	}
 
 	// Verify applyRewriteSwapBatchToCollectionRootWithOwner revalidates
-	// descriptor aliases whenever systemEpochSet is false or systemEpoch drifts,
-	// even if systemRoot page ID matches.
-	d.mu.RLock()
-	sysRoot := d.meta.SystemRootPageID
-	sysEpoch := d.systemRootPublishEpoch.Load()
-	d.mu.RUnlock()
-	staleState := &collectionRewriteRootState{
-		descriptorKey:  []byte("nonexistent-descriptor"),
-		rootID:         12345,
-		systemRoot:     sysRoot,
-		systemEpoch:    sysEpoch,
-		systemEpochSet: false,
+	// descriptor aliases on nonempty swaps whenever systemEpochSet is false or
+	// systemEpoch drifts (even when systemRoot matches), and advances the
+	// cached systemEpoch across consecutive verified publications.
+	colDir := t.TempDir()
+	cd, err := Open(Options{Dir: colDir})
+	if err != nil {
+		t.Fatalf("Open collection dir: %v", err)
 	}
-	if sysRoot != 0 {
-		// With systemEpochSet=false and missing descriptor, revalidation must
-		// run and return nil without mutating the nonexistent stale rootID.
-		if err := d.applyRewriteSwapBatchToCollectionRootWithOwner(staleState, nil, false, nil); err != nil {
-			t.Fatalf("expected clean no-op when descriptor removed, got=%v", err)
+	defer func() { _ = cd.Close() }()
+
+	oldVal := []byte("collection epoch old value")
+	midVal := []byte("collection epoch mid value")
+	newVal := []byte("collection epoch new value")
+	oldPtr := appendPointersInNewSegment(t, colDir, 0, 1, 740_001, 1, func(int) []byte { return oldVal })[0]
+	midPtr := appendPointersInNewSegment(t, colDir, 0, 2, 740_002, 1, func(int) []byte { return midVal })[0]
+	newPtr := appendPointersInNewSegment(t, colDir, 0, 3, 740_003, 1, func(int) []byte { return newVal })[0]
+	if err := cd.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	const descKey = "collections/root/epoch-check/primary"
+	_, rootIDs, err := cd.PublishOrderedRootGroupWithSystemBuilder([]OrderedRootPublishInput{{
+		BaseRoot:      0,
+		Iter:          mustFrozenSystemPointerMemtable(t, "doc/p", oldPtr).NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStoragePagerLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		return mustFrozenRawMemtable(t, descKey, encodeMaintenanceRootID(rootIDs[0])).NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
+	}
+	oldRoot := rootIDs[0]
+	cd.mu.RLock()
+	sysRoot := cd.meta.SystemRootPageID
+	sysEpoch := cd.systemRootPublishEpoch.Load()
+	cd.mu.RUnlock()
+	if sysRoot == 0 {
+		t.Fatalf("expected non-zero systemRoot after collection publish")
+	}
+
+	// Publish an unreferenced collection root (simulating a root whose
+	// descriptor was removed before a deferred swap batch executes). If
+	// revalidation were skipped when systemEpochSet is false or systemEpoch
+	// drifts (matching systemRoot page ID), the nonempty swap would mutate
+	// orphanRoot and resurrect the missing descriptor.
+	orphanRoot, err := cd.PublishOrderedRootIterator(0, mustFrozenSystemPointerMemtable(t, "doc/p", oldPtr).NewIterator(nil, nil))
+	if err != nil {
+		t.Fatalf("PublishOrderedRootIterator(orphanRoot): %v", err)
+	}
+	assertOrphanUnchanged := func(label string) {
+		t.Helper()
+		snap := cd.AcquireSnapshot()
+		if snap == nil {
+			t.Fatalf("%s: expected snapshot", label)
+		}
+		defer func() { _ = snap.Close() }()
+		got, err := snap.GetAtRoot(orphanRoot, []byte("doc/p"))
+		if err != nil {
+			t.Fatalf("%s: GetAtRoot(orphanRoot): %v", label, err)
+		}
+		if !bytes.Equal(got, oldVal) {
+			t.Fatalf("%s mutated orphanRoot value: got=%q want=%q", label, got, oldVal)
+		}
+		cd.mu.RLock()
+		curSysRoot := cd.meta.SystemRootPageID
+		cd.mu.RUnlock()
+		if gotDesc, err := snap.GetAtRoot(curSysRoot, []byte("collections/root/epoch-check/missing")); err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+			t.Fatalf("%s: GetAtRoot(systemRoot): %v", label, err)
+		} else if err == nil && len(gotDesc) != 0 {
+			t.Fatalf("%s resurrected missing descriptor: got=%x", label, gotDesc)
 		}
 	}
-	// Also test epoch mismatch when systemRoot matches (ABA guard).
+
+	// Unset epoch with matching systemRoot and missing descriptor key must
+	// revalidate (not skip lookup and publish obsolete swap to orphanRoot).
+	unsetEpochState := &collectionRewriteRootState{
+		descriptorKey:     []byte("collections/root/epoch-check/missing"),
+		descriptorAliases: [][]byte{[]byte("collections/root/epoch-check/missing")},
+		rootID:            orphanRoot,
+		systemRoot:        sysRoot,
+		systemEpoch:       sysEpoch,
+		systemEpochSet:    false,
+	}
+	if err := cd.applyRewriteSwapBatchToCollectionRootWithOwner(unsetEpochState, []rewriteSwap{{key: []byte("doc/p"), oldPtr: oldPtr, newPtr: midPtr}}, false, nil); err != nil {
+		t.Fatalf("expected clean no-op when unset epoch triggers revalidation on missing descriptor, got=%v", err)
+	}
+	assertOrphanUnchanged("unset-epoch missing descriptor")
+
+	// Mismatched epoch with matching systemRoot (ABA guard) must also
+	// revalidate and leave orphanRoot untouched.
 	staleEpochState := &collectionRewriteRootState{
-		descriptorKey:  []byte("nonexistent-descriptor"),
-		rootID:         12345,
-		systemRoot:     sysRoot,
-		systemEpoch:    sysEpoch + 99,
-		systemEpochSet: true,
+		descriptorKey:     []byte("collections/root/epoch-check/missing"),
+		descriptorAliases: [][]byte{[]byte("collections/root/epoch-check/missing")},
+		rootID:            orphanRoot,
+		systemRoot:        sysRoot,
+		systemEpoch:       sysEpoch + 99,
+		systemEpochSet:    true,
 	}
-	if sysRoot != 0 {
-		if err := d.applyRewriteSwapBatchToCollectionRootWithOwner(staleEpochState, nil, false, nil); err != nil {
-			t.Fatalf("expected clean no-op on systemEpoch mismatch, got=%v", err)
-		}
+	if err := cd.applyRewriteSwapBatchToCollectionRootWithOwner(staleEpochState, []rewriteSwap{{key: []byte("doc/p"), oldPtr: oldPtr, newPtr: midPtr}}, false, nil); err != nil {
+		t.Fatalf("expected clean no-op on systemEpoch mismatch, got=%v", err)
+	}
+	assertOrphanUnchanged("stale-epoch missing descriptor")
+
+	// Consecutive verified batches must advance target.systemEpoch and keep
+	// systemEpochSet=true so the next batch does not re-scan descriptors.
+	liveTarget := &collectionRewriteRootState{
+		descriptorKey:     []byte(descKey),
+		descriptorAliases: [][]byte{[]byte(descKey)},
+		rootID:            oldRoot,
+		systemRoot:        sysRoot,
+		systemEpoch:       sysEpoch,
+		systemEpochSet:    true,
+	}
+	if err := cd.applyRewriteSwapBatchToCollectionRootWithOwner(liveTarget, []rewriteSwap{{key: []byte("doc/p"), oldPtr: oldPtr, newPtr: midPtr}}, false, nil); err != nil {
+		t.Fatalf("batch 1 applyRewriteSwapBatchToCollectionRootWithOwner: %v", err)
+	}
+	cd.mu.RLock()
+	afterSysRoot1 := cd.meta.SystemRootPageID
+	afterSysEpoch1 := cd.systemRootPublishEpoch.Load()
+	cd.mu.RUnlock()
+	if !liveTarget.systemEpochSet || liveTarget.systemEpoch != afterSysEpoch1 || liveTarget.systemRoot != afterSysRoot1 {
+		t.Fatalf("after batch 1 expected cached epoch=%d set=true root=%d, got epoch=%d set=%t root=%d",
+			afterSysEpoch1, afterSysRoot1, liveTarget.systemEpoch, liveTarget.systemEpochSet, liveTarget.systemRoot)
+	}
+	if afterSysEpoch1 != sysEpoch+1 {
+		t.Fatalf("after batch 1 expected systemEpoch=%d got=%d", sysEpoch+1, afterSysEpoch1)
+	}
+	if got := readCollectionRootValue(t, cd, descKey, []byte("doc/p")); !bytes.Equal(got, midVal) {
+		t.Fatalf("after batch 1 value=%q want=%q", got, midVal)
+	}
+	if err := cd.applyRewriteSwapBatchToCollectionRootWithOwner(liveTarget, []rewriteSwap{{key: []byte("doc/p"), oldPtr: midPtr, newPtr: newPtr}}, false, nil); err != nil {
+		t.Fatalf("batch 2 applyRewriteSwapBatchToCollectionRootWithOwner: %v", err)
+	}
+	cd.mu.RLock()
+	afterSysRoot2 := cd.meta.SystemRootPageID
+	afterSysEpoch2 := cd.systemRootPublishEpoch.Load()
+	cd.mu.RUnlock()
+	if !liveTarget.systemEpochSet || liveTarget.systemEpoch != afterSysEpoch2 || liveTarget.systemRoot != afterSysRoot2 {
+		t.Fatalf("after batch 2 expected cached epoch=%d set=true root=%d, got epoch=%d set=%t root=%d",
+			afterSysEpoch2, afterSysRoot2, liveTarget.systemEpoch, liveTarget.systemEpochSet, liveTarget.systemRoot)
+	}
+	if afterSysEpoch2 != sysEpoch+2 {
+		t.Fatalf("after batch 2 expected systemEpoch=%d got=%d", sysEpoch+2, afterSysEpoch2)
+	}
+	if got := readCollectionRootValue(t, cd, descKey, []byte("doc/p")); !bytes.Equal(got, newVal) {
+		t.Fatalf("after batch 2 value=%q want=%q", got, newVal)
 	}
 }
 

@@ -105,12 +105,13 @@ type Trainer struct {
 	buildDictWS          zstd.BuildDictWorkspace
 	dictEncodeWS         zstd.DictEncodeWorkspace
 
-	mu            sync.Mutex
-	sendMu        sync.RWMutex
-	sampleBytes   uint64
-	sampleRecords uint64
-	samples       [][]byte
-	lastSlabID    uint32
+	mu                  sync.Mutex
+	sendMu              sync.RWMutex
+	sampleBytes         uint64
+	sampleRecords       uint64
+	copiedBytesInFlight atomic.Uint64
+	samples             [][]byte
+	lastSlabID          uint32
 
 	sampleGen           atomic.Uint64
 	sampleStride        uint64
@@ -442,6 +443,74 @@ func (t *Trainer) ShouldCollect() bool {
 	return t.maybeResumeBootstrapCollecting()
 }
 
+// BootstrapPaused reports whether bootstrap sampling is paused awaiting
+// cooldown or workload growth. Callers that gate Collect on ShouldCollect can
+// check this single atomic load before calling RecordPausedObservation.
+func (t *Trainer) BootstrapPaused() bool {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.targetBytes == 0 {
+		return false
+	}
+	return !t.collecting.Load() && t.bootstrapResumeAtUnixNano.Load() != 0
+}
+
+// RecordPausedObservation records eligible payload bytes and records observed
+// while bootstrap sampling is paused after hitting the consecutive-loss
+// budget, allowing workload growth to resume sampling through callers that gate
+// Collect on ShouldCollect. Returns true if sampling resumed.
+func (t *Trainer) RecordPausedObservation(bytes, records uint64) bool {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.targetBytes == 0 {
+		return false
+	}
+	if t.collecting.Load() {
+		return true
+	}
+	if t.bootstrapResumeAtUnixNano.Load() == 0 {
+		return false
+	}
+	if bytes > 0 {
+		t.totalBytesSeen.Add(bytes)
+	}
+	if records > 0 {
+		t.totalRecordsSeen.Add(records)
+	}
+	return t.maybeResumeBootstrapCollecting()
+}
+
+func (t *Trainer) reserveCopiedBytes(n uint64) bool {
+	maxCopied := t.maxCopiedSampleBytes
+	if maxCopied == 0 {
+		maxCopied = DefaultTrainMaxCopiedSampleBytes
+	}
+	if n == 0 || n > maxCopied {
+		return false
+	}
+	for {
+		cur := t.copiedBytesInFlight.Load()
+		if cur > maxCopied || n > maxCopied-cur {
+			return false
+		}
+		if t.copiedBytesInFlight.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (t *Trainer) releaseCopiedBytes(n uint64) {
+	if t == nil || n == 0 {
+		return
+	}
+	for {
+		cur := t.copiedBytesInFlight.Load()
+		next := uint64(0)
+		if cur > n {
+			next = cur - n
+		}
+		if t.copiedBytesInFlight.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
 func (t *Trainer) bootstrapResumeThreshold(lastReject time.Time, lastRejBytes uint64) (int64, uint64) {
 	cooldown := t.lossCooldown
 	if cooldown <= 0 {
@@ -669,6 +738,30 @@ func (t *Trainer) Collect(value []byte) {
 	if len(sample) > t.maxRecord {
 		sample = sample[:t.maxRecord]
 	}
+	sampleLen := uint64(len(sample))
+	maxCopied := t.maxCopiedSampleBytes
+	if maxCopied == 0 {
+		maxCopied = DefaultTrainMaxCopiedSampleBytes
+	}
+	if !t.reserveCopiedBytes(sampleLen) {
+		t.dropped.Add(1)
+		// If this record could fit in an empty buffer, notify appendSample with
+		// a zero-byte sentinel so a full partial cohort can launch training or
+		// reset instead of stalling when producers drop before queueing.
+		if sampleLen > 0 && sampleLen <= maxCopied && t.collecting.Load() {
+			gen := t.sampleGen.Load()
+			t.sendMu.RLock()
+			if !t.closed.Load() {
+				select {
+				case t.sampleCh <- trainerSample{gen: gen}:
+				default:
+				}
+			}
+			t.sendMu.RUnlock()
+		}
+		t.recordCollect(started)
+		return
+	}
 	cp := t.getSampleBuf(len(sample))
 	copy(cp, sample)
 	gen := t.sampleGen.Load()
@@ -723,15 +816,21 @@ func (t *Trainer) appendSample(sample trainerSample) {
 		maxCopied = DefaultTrainMaxCopiedSampleBytes
 	}
 	sampleLen := uint64(len(sample.sample))
-	if sampleLen > maxCopied {
+	bufferFull := false
+	if sampleLen == 0 {
+		// Zero-byte sentinel from Collect indicating the copied-sample budget
+		// could not admit another record; flush/reset only if records exist.
+		if t.sampleRecords == 0 {
+			return
+		}
+		bufferFull = true
+	} else if sampleLen > maxCopied {
 		// Enforce the copied-sample budget on the first record as well: a
 		// single record larger than the cap can never fit in an empty buffer.
 		t.dropped.Add(1)
 		t.putSampleBuf(sample.sample)
 		return
-	}
-	bufferFull := false
-	if t.sampleBytes+sampleLen > maxCopied {
+	} else if t.sampleBytes+sampleLen > maxCopied {
 		t.dropped.Add(1)
 		t.putSampleBuf(sample.sample)
 		if t.sampleRecords == 0 {
@@ -1706,6 +1805,7 @@ func (t *Trainer) putSampleBuf(buf []byte) {
 	if t == nil || len(buf) == 0 {
 		return
 	}
+	t.releaseCopiedBytes(uint64(len(buf)))
 	if t.maxRecord > 0 && cap(buf) > t.maxRecord {
 		return
 	}

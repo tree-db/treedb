@@ -692,11 +692,15 @@ func TestAutoDictionaryHoldout_MaxCopiedSampleBudgetReachable(t *testing.T) {
 		}()
 
 		// Two 8 KiB records fill the 16 KiB budget with only 2 records (< 8).
-		// A third 8 KiB record triggers a reset rather than a permanent wedge.
+		// A third 8 KiB record fails reservation before queueing and sends a
+		// zero-byte sentinel that resets the cohort rather than wedging.
 		big := bytes.Repeat([]byte("B"), 8<<10)
 		tr.Collect(big)
 		tr.Collect(big)
 		tr.Collect(big)
+		waitFor(t, 2*time.Second, func() bool {
+			return tr.Stats().Dropped >= 1 && tr.copiedBytesInFlight.Load() == 0
+		}, "expected insufficient full buffer to reset via sentinel and release reserved bytes")
 
 		// Subsequent small records must be able to form a trainable cohort.
 		small := bytes.Repeat([]byte(`{"a":"b","c":"d"}`), 60) // ~1 KiB
@@ -900,4 +904,87 @@ func TestAutoDictionaryHoldout_ComparableNoDictDecodeCost(t *testing.T) {
 				p.HoldoutBestNoDictDecodeNs, want, p.K, p.HoldoutRawBytes)
 		}
 	})
+}
+
+func TestAutoDictionaryHoldout_NonDivisibleHoldoutUsesEvaluatedRecords(t *testing.T) {
+	// 31 records with CandidateK=[16]: only 16 records are evaluated in complete
+	// K-sized groups, so Samples/AvgSampleBytes/DecodeNsEstimate must reflect 16
+	// evaluated records rather than 31.
+	samples := makeSharedVocabRecords(404, 95, "nondiv")
+	hist := buildStridedHistory(samples[:64], 8<<10)
+	dict, err := buildAndValidateDict(1, samples[:64], hist, zstd.SpeedFastest, nil, nil)
+	if err != nil {
+		t.Fatalf("buildAndValidateDict: %v", err)
+	}
+	eval := samples[64:] // len == 31
+	const decNsPerByte = 2.0
+	p := ChooseKForDictOptions(dict, eval, ChooseKOptions{
+		CandidateK:         []int{16},
+		EncodeNsPerRawByte: 1.0,
+		DecodeNsPerRawByte: decNsPerByte,
+	})
+	if p == nil {
+		t.Fatal("ChooseKForDictOptions returned nil")
+	}
+	if p.K != 16 {
+		t.Fatalf("expected K=16, got %d", p.K)
+	}
+	if p.Samples != 16 {
+		t.Fatalf("expected Samples=16 for 31-record holdout at K=16, got %d", p.Samples)
+	}
+	var wantRaw int64
+	for _, r := range eval[:16] {
+		wantRaw += int64(len(r))
+	}
+	if p.HoldoutRawBytes != wantRaw {
+		t.Fatalf("HoldoutRawBytes=%d want %d", p.HoldoutRawBytes, wantRaw)
+	}
+	wantAvg := int(float64(wantRaw) / 16.0)
+	if p.AvgSampleBytes != wantAvg {
+		t.Fatalf("AvgSampleBytes=%d want %d", p.AvgSampleBytes, wantAvg)
+	}
+	wantDictDec := int64(decNsPerByte*16.0*(float64(wantRaw)/16.0)) * 16
+	if gotDictDec := p.DecodeNsEstimate * int64(p.Samples); gotDictDec != wantDictDec {
+		t.Fatalf("dict decode total=%d want %d (baseline=%d)", gotDictDec, wantDictDec, p.HoldoutBestNoDictDecodeNs)
+	}
+}
+
+func TestAutoDictionaryHoldout_CollectEnforcesCopiedBudgetBeforeQueueing(t *testing.T) {
+	const maxCopied = 16 << 10
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:           32 << 10,
+		DictBytes:            8 << 10,
+		MinRecords:           32,
+		MaxRecordBytes:       64 << 10,
+		MaxCopiedSampleBytes: maxCopied,
+		SampleStride:         1,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatal("NewTrainer returned nil")
+	}
+
+	// Single record > maxCopied must be rejected before allocating/queueing.
+	enqBefore := tr.Stats().Enqueued
+	tr.Collect(bytes.Repeat([]byte("X"), maxCopied+1024))
+	if got := tr.Stats().Enqueued; got != enqBefore {
+		t.Fatalf("oversized record should not be enqueued: before=%d after=%d", enqBefore, got)
+	}
+	if got := tr.copiedBytesInFlight.Load(); got != 0 {
+		t.Fatalf("expected 0 in-flight bytes after oversized drop, got %d", got)
+	}
+
+	// Saturate Collect with 1 KiB records; in-flight copied bytes must never
+	// exceed maxCopied and must drain back to 0 on Close+Wait.
+	rec := bytes.Repeat([]byte("sat_"), 256) // 1024 bytes
+	for i := 0; i < 200; i++ {
+		tr.Collect(rec)
+		if inFlight := tr.copiedBytesInFlight.Load(); inFlight > maxCopied {
+			t.Fatalf("copiedBytesInFlight=%d exceeded MaxCopiedSampleBytes=%d at i=%d", inFlight, maxCopied, i)
+		}
+	}
+	tr.Close()
+	tr.Wait()
+	if inFlight := tr.copiedBytesInFlight.Load(); inFlight != 0 {
+		t.Fatalf("expected copiedBytesInFlight=0 after Close+Wait, got %d", inFlight)
+	}
 }

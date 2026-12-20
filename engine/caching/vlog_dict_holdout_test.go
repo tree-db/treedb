@@ -1,9 +1,14 @@
 package caching
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"fmt"
+	mrand "math/rand"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tree-db/compress/zstd"
 	"treedb.dev/internal/compression"
@@ -358,4 +363,94 @@ func TestAutoDictionaryHoldout_LZ4BlockCodecPinStillAdmitsTrainedDict(t *testing
 	if !db.admitTrainedValueLogDictProfile(vlogDictClassSingleValue, winning) {
 		t.Fatal("expected winning trained dictionary to be admitted when Auto mode has BlockCodecLZ4 default")
 	}
+}
+
+func TestAutoDictionaryHoldout_CachingGrowthResumesPausedBootstrap(t *testing.T) {
+	tr := compression.NewTrainer(compression.TrainConfig{
+		TrainBytes:          16 << 10,
+		DictBytes:           8 << 10,
+		MinRecords:          16,
+		MaxRecordBytes:      4 << 10,
+		SampleStride:        1,
+		ExpectedUsefulBytes: 16 << 20,
+		LossCooldown:        10 * time.Minute,
+	}, compression.Config{Kind: compression.KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatal("NewTrainer returned nil")
+	}
+	defer func() {
+		tr.Close()
+		tr.Wait()
+	}()
+	tr.SetAutotuneCandidates([]int{1, 2, 4}, []int{8 << 10}, []int{8 << 10})
+
+	db := &DB{
+		valueLogCompressionMode: uint8(vlogCompressionDict),
+		valueLogAutoPolicy:      uint8(vlogAutoSize),
+		valueLogDictTrain:       compression.TrainConfig{TrainBytes: 16 << 10},
+		valueLogDictTrainer:     tr,
+	}
+	db.valueLogDictTrainerByClass[vlogDictClassSingleValue] = tr
+
+	makeNoiseBatch := func(n, size int) []valuelog.Record {
+		recs := make([]valuelog.Record, n)
+		for i := range recs {
+			buf := make([]byte, size)
+			_, _ = rand.Read(buf)
+			recs[i].Value = buf
+		}
+		return recs
+	}
+
+	// Drive 4 consecutive losses purely through the caching batch API.
+	for round := 0; round < compression.DefaultTrainMaxConsecutiveLosses; round++ {
+		wantRejects := uint64(round + 1)
+		deadline := time.Now().Add(5 * time.Second)
+		for tr.Stats().ProfileRejects < wantRejects {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for reject %d (stats=%+v)", wantRejects, tr.Stats())
+			}
+			db.valueLogDictCollectSamplesForClass(makeNoiseBatch(24, 1024), vlogDictClassSingleValue)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (!tr.BootstrapPaused() || tr.Stats().Training) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tr.BootstrapPaused() {
+		t.Fatalf("expected trainer to enter bootstrap cooldown after 4 losses (stats=%+v)", tr.Stats())
+	}
+
+	// Build stable shared-vocab records and feed them purely via the caching
+	// collection API with a 10-minute cooldown active.
+	const vocabCount = 64
+	vocab := make([][]byte, vocabCount)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`"cache_field_%02d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+			i, i%16, i%24, i%8, i%5,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(909))
+	stable := make([]valuelog.Record, 256)
+	for i := range stable {
+		var buf bytes.Buffer
+		buf.WriteByte('{')
+		buf.Write(vocab[rng.Intn(vocabCount)])
+		buf.Write(vocab[rng.Intn(vocabCount)])
+		fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+		stable[i].Value = buf.Bytes()
+	}
+
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		db.valueLogDictCollectSamplesForClass(stable, vlogDictClassSingleValue)
+		if p, ok := tr.ActiveProfile(); ok && p != nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected workload growth via caching API to resume bootstrap and accept dict (stats=%+v)", tr.Stats())
 }

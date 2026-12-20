@@ -819,8 +819,23 @@ func (db *DB) CollectValueLogDictSamples(values [][]byte) {
 	if tr == nil {
 		tr = db.valueLogDictTrainer
 	}
-	if tr == nil || !tr.ShouldCollect() {
+	if tr == nil {
 		return
+	}
+	if !tr.ShouldCollect() {
+		if !tr.BootstrapPaused() {
+			return
+		}
+		var obsBytes, obsRecords uint64
+		for _, v := range values {
+			if len(v) > 0 && !db.isNestedAlreadyEncodedValue(v) {
+				obsBytes += uint64(len(v))
+				obsRecords++
+			}
+		}
+		if !tr.RecordPausedObservation(obsBytes, obsRecords) {
+			return
+		}
 	}
 	limit := min(len(values), valueLogDictCollectMinPerBatchRecords)
 	for i := 0; i < limit; i++ {
@@ -866,7 +881,7 @@ func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, clas
 		return
 	}
 	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil || !tr.ShouldCollect() {
+	if tr == nil {
 		return
 	}
 	if !db.valueLogDictShouldTrainClass(class) {
@@ -875,6 +890,22 @@ func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, clas
 	outerLeafTraining := class == vlogDictClassOuterLeaf
 	if !outerLeafTraining && db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
 		return
+	}
+	if !tr.ShouldCollect() {
+		if !tr.BootstrapPaused() {
+			return
+		}
+		var obsBytes, obsRecords uint64
+		for i := range records {
+			v := records[i].Value
+			if len(v) > 0 && !db.isNestedAlreadyEncodedValue(v) {
+				obsBytes += uint64(len(v))
+				obsRecords++
+			}
+		}
+		if !tr.RecordPausedObservation(obsBytes, obsRecords) {
+			return
+		}
 	}
 	paused := false
 	if !outerLeafTraining {
@@ -997,7 +1028,7 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 		return
 	}
 	tr := db.valueLogDictTrainerForClass(class)
-	if tr == nil || !tr.ShouldCollect() {
+	if tr == nil {
 		return
 	}
 	if !db.valueLogDictShouldTrainClass(class) {
@@ -1009,6 +1040,14 @@ func (db *DB) valueLogDictCollectSampleForClass(value []byte, class vlogDictClas
 	outerLeafTraining := class == vlogDictClassOuterLeaf
 	if !outerLeafTraining && db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
 		return
+	}
+	if !tr.ShouldCollect() {
+		if !tr.BootstrapPaused() {
+			return
+		}
+		if !tr.RecordPausedObservation(uint64(len(value)), 1) {
+			return
+		}
 	}
 	if ioNsPerStoredByte := db.valueLogDictTrainerIOCost(); ioNsPerStoredByte > 0 {
 		tr.SetAutotuneIOCost(ioNsPerStoredByte)

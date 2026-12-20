@@ -228,6 +228,14 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 			&encodedScratch,
 		)
 	}
+	evalSamplesCount := best.records
+	if evalSamplesCount <= 0 {
+		evalSamplesCount = len(eval)
+	}
+	holdoutAvgRaw := avgRaw
+	if best.records > 0 && best.raw > 0 {
+		holdoutAvgRaw = float64(best.raw) / float64(best.records)
+	}
 	return &ActiveProfile{
 		DictHash:                  xxhash.Sum64(dict),
 		DictBytes:                 len(dict),
@@ -236,10 +244,10 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 		PayloadRatio:              best.payloadRatio,
 		TotalRatio:                best.totalRatio,
 		SingleSampleRatio:         baseline.payloadRatio,
-		DecodeNsEstimate:          int64(nsPerByte * float64(best.K) * avgRaw),
+		DecodeNsEstimate:          int64(nsPerByte * float64(best.K) * holdoutAvgRaw),
 		EncodeNsEstimate:          encodeNsEstimate,
-		AvgSampleBytes:            int(avgRaw),
-		Samples:                   len(eval),
+		AvgSampleBytes:            int(holdoutAvgRaw),
+		Samples:                   evalSamplesCount,
 		Timestamp:                 time.Now(),
 		HoldoutRawBytes:           int64(best.raw),
 		HoldoutDictStoredBytes:    int64(best.totalBytes),

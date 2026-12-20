@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"treedb.dev/engine/batch"
@@ -2570,4 +2571,448 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRef137Entries(t *testi
 	if !res2.SpanNativeUsed {
 		t.Fatalf("expected follow-up apply on healed 137-entry root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
 	}
+}
+
+func TestLazyEmptyInternalKeyDetection_MutatesEarlierChildAndRollsBackPrepare(t *testing.T) {
+	newFixture := func(t *testing.T) (*pager.Pager, *Zipper, *serialBatchSpyStore, uint64, page.LeafLogPtr) {
+		t.Helper()
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		store := newSerialBatchSpyStore()
+		alloc := &MockAllocator{p: p}
+		z := New(p, alloc)
+		z.SetOuterLeavesInValueLog(true)
+		z.SetLeafPageLog(store)
+		z.SetLeafPageReader(store)
+		z.SetIndexInternalPrefixCompression(true, true)
+
+		appendLeaf := func(kvs [][2]string) page.LeafLogPtr {
+			buf := make([]byte, page.PageSize)
+			b := z.newLeafBuilder(buf, nil)
+			b.SetPageID(0)
+			for _, kv := range kvs {
+				if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.FinishNoNode()
+			ptr, err := store.AppendLeafPage(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ptr
+		}
+
+		leaf0 := appendLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+		leaf1 := appendLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
+		leaf2Empty := appendLeaf(nil)
+
+		if _, err := alloc.Alloc(0); err != nil {
+			t.Fatal(err)
+		}
+		rootID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(rootID)
+		for _, e := range []internalEntry{
+			{key: []byte{}, child: page.LeafLogChildRef(leaf0)},
+			{key: []byte("b1"), child: page.LeafLogChildRef(leaf1)},
+			{key: []byte{}, child: page.LeafLogChildRef(leaf2Empty)},
+		} {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return p, z, store, rootID, leaf2Empty
+	}
+
+	readAll := func(t *testing.T, p *pager.Pager, store *serialBatchSpyStore, rootID uint64) [][2]string {
+		t.Helper()
+		img, err := p.Get(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rn := node.NewNode(img)
+		if ok, err := rn.HasEmptyNonFirstInternalKey(); err != nil || ok {
+			t.Fatalf("healed root HasEmptyNonFirstInternalKey=(%v, %v) want (false, nil)", ok, err)
+		}
+		var out [][2]string
+		for i := uint16(0); i < rn.Count(); i++ {
+			_, cr, err := rn.GetInternalEntryRefView(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := store.Read(cr.Log.ValuePtr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ln := node.NewNode(raw)
+			for j := uint16(0); j < ln.Count(); j++ {
+				k, v, _, _, _, err := ln.GetLeafEntryViewWithRevision(j)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, [2]string{string(k), string(v)})
+			}
+		}
+		return out
+	}
+
+	t.Run("serial_retry_after_child0_mutation", func(t *testing.T) {
+		p, z, store, rootID, leaf2Empty := newFixture(t)
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a1"), []byte("v1-new")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{
+			SpanNativeApply:       true,
+			CollectOldPointerRefs: true,
+		})
+		if err != nil {
+			t.Fatalf("ApplyWithOptions: %v", err)
+		}
+		if res.SpanNativeUsed {
+			t.Fatalf("expected span-native fallback on malformed root")
+		}
+		emptyCount := 0
+		for _, ptr := range res.RetiredOuterLeafPtrs() {
+			if ptr == leaf2Empty {
+				emptyCount++
+			}
+		}
+		if emptyCount != 1 {
+			t.Fatalf("leaf2Empty retired count=%d want 1", emptyCount)
+		}
+		got := readAll(t, p, store, res.RootID)
+		want := [][2]string{{"a1", "v1-new"}, {"a2", "v2"}, {"b1", "vb1"}, {"b2", "vb2"}, {"m1", "vm1"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan=%v want %v", got, want)
+		}
+		img, err := p.Get(res.RootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDelta := int64(node.NewNode(img).Count()) - 3
+		deltas := make(map[uint32]int64)
+		ok, err := z.RawLeafReferenceDelta(&res, rootID, res.RootID, func(id uint32, d int64) error {
+			deltas[id] += d
+			return nil
+		})
+		if err != nil || !ok || deltas[leaf2Empty.ValueLogFileID()] != wantDelta {
+			t.Fatalf("RawLeafReferenceDelta ok=%v err=%v deltas=%v want %d", ok, err, deltas, wantDelta)
+		}
+	})
+
+	t.Run("prepare_rollback_after_child0_span", func(t *testing.T) {
+		_, z, _, rootID, _ := newFixture(t)
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a1"), []byte("v1-new")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{})
+		if err != nil {
+			t.Fatalf("PrepareReadOnly: %v", err)
+		}
+		if prepared.ExactLeafSpans {
+			t.Fatalf("expected ExactLeafSpans=false after rollback normalization")
+		}
+		if len(prepared.LeafSpans) != 2 {
+			t.Fatalf("LeafSpans len=%d want 2 (spans=%+v)", len(prepared.LeafSpans), prepared.LeafSpans)
+		}
+		if prepared.LeafSpans[0].PointOpStart != 0 || prepared.LeafSpans[0].PointOpEnd != 1 ||
+			prepared.LeafSpans[1].PointOpStart != 1 || prepared.LeafSpans[1].PointOpEnd != 2 {
+			t.Fatalf("unexpected rolled-back span op ranges: %+v", prepared.LeafSpans)
+		}
+	})
+
+	t.Run("prepare_streaming_callback_normalizes_eagerly", func(t *testing.T) {
+		_, z, _, rootID, _ := newFixture(t)
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a1"), []byte("v1-new")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+			t.Fatal(err)
+		}
+		var streamed []ReadOnlyLeafSpan
+		prepared, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{
+			DiscardLeafSpans: true,
+			LeafSpanCallback: func(s ReadOnlyLeafSpan) {
+				streamed = append(streamed, s)
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareReadOnly(streaming): %v", err)
+		}
+		if prepared.ExactLeafSpans {
+			t.Fatalf("expected ExactLeafSpans=false")
+		}
+		if len(streamed) != 2 {
+			t.Fatalf("streamed len=%d want 2 (spans=%+v)", len(streamed), streamed)
+		}
+	})
+
+	t.Run("maintenance_children_loop_repairs_empty_key", func(t *testing.T) {
+		p, z, store, rootID, _ := newFixture(t)
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Delete([]byte("a2")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+			t.Fatal(err)
+		}
+		newRoot, _, _, err := z.Apply(rootID, wb)
+		if err != nil {
+			t.Fatalf("Apply(maintenance): %v", err)
+		}
+		got := readAll(t, p, store, newRoot)
+		want := [][2]string{{"a1", "v1"}, {"b1", "vb1"}, {"b2", "vb2"}, {"m1", "vm1"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan=%v want %v", got, want)
+		}
+	})
+
+	t.Run("direct_apply_serial_retry_after_child0_mutation", func(t *testing.T) {
+		p, z, store, rootID, _ := newFixture(t)
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a1"), []byte("v1-direct")); err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+			t.Fatal(err)
+		}
+		newRoot, _, _, err := z.Apply(rootID, wb)
+		if err != nil {
+			t.Fatalf("Apply(direct): %v", err)
+		}
+		got := readAll(t, p, store, newRoot)
+		want := [][2]string{{"a1", "v1-direct"}, {"a2", "v2"}, {"b1", "vb1"}, {"b2", "vb2"}, {"m1", "vm1"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan=%v want %v", got, want)
+		}
+	})
+
+	t.Run("retry_reclaims_abandoned_pages", func(t *testing.T) {
+		for _, useWithOptions := range []bool{false, true} {
+			name := "apply"
+			if useWithOptions {
+				name = "apply_with_options"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Close()
+				baseAlloc := &MockAllocator{p: p}
+				var allocated []uint64
+				alloc := &trackingAllocator{inner: baseAlloc, onAlloc: func(id uint64) { allocated = append(allocated, id) }}
+				z := New(p, alloc)
+
+				buildLeaf := func(kvs [][2]string) uint64 {
+					id, err := baseAlloc.Alloc(0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := p.GetForWrite(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b := z.newLeafBuilder(data, nil)
+					b.SetPageID(id)
+					for _, kv := range kvs {
+						if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					b.FinishNoNode()
+					return id
+				}
+
+				if _, err := baseAlloc.Alloc(0); err != nil {
+					t.Fatal(err)
+				}
+				leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+				leaf1 := buildLeaf([][2]string{{"b1", "vb1"}, {"b2", "vb2"}})
+				leaf2Empty := buildLeaf(nil)
+				rootID, err := baseAlloc.Alloc(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rdata, err := p.GetForWrite(rootID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rb := z.newBuilderForType(rdata, page.PageTypeInternal, nil)
+				rb.SetPageID(rootID)
+				for _, e := range []internalEntry{
+					{key: []byte{}, child: page.PageChildRef(leaf0)},
+					{key: []byte("b1"), child: page.PageChildRef(leaf1)},
+					{key: []byte{}, child: page.PageChildRef(leaf2Empty)},
+				} {
+					if err := rb.AddInternalChildRef(e.key, e.child); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rb.FinishNoNode()
+
+				wb := batch.New(nil, 1024)
+				defer wb.Close()
+				if err := wb.Set([]byte("a1"), []byte("v1-new")); err != nil {
+					t.Fatal(err)
+				}
+				if err := wb.Set([]byte("m1"), []byte("vm1")); err != nil {
+					t.Fatal(err)
+				}
+				var (
+					newRoot uint64
+					retired []uint64
+				)
+				if useWithOptions {
+					res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{CollectOldPointerRefs: true})
+					if err != nil {
+						t.Fatalf("ApplyWithOptions: %v", err)
+					}
+					newRoot, retired = res.RootID, res.PendingRetiredPages
+				} else {
+					var err error
+					newRoot, retired, _, err = z.Apply(rootID, wb)
+					if err != nil {
+						t.Fatalf("Apply: %v", err)
+					}
+				}
+				reachable := make(map[uint64]bool)
+				var walk func(uint64)
+				walk = func(id uint64) {
+					reachable[id] = true
+					img, err := p.Get(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := node.NewNode(img)
+					if n.Type() != page.PageTypeInternal {
+						return
+					}
+					for i := uint16(0); i < n.Count(); i++ {
+						_, cr, err := n.GetInternalEntryRefView(i)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if cr.Kind == page.ChildRefPage {
+							walk(cr.Page)
+						}
+					}
+				}
+				walk(newRoot)
+				retiredSet := make(map[uint64]bool, len(retired))
+				for _, id := range retired {
+					retiredSet[id] = true
+				}
+				// Every allocated page (including those from the aborted first
+				// attempt) must be either reachable from newRoot or reclaimed in retired.
+				if len(allocated) == 0 {
+					t.Fatal("expected allocations during apply")
+				}
+				for _, id := range allocated {
+					if !reachable[id] && !retiredSet[id] {
+						t.Fatalf("allocated page %d leaked (not reachable from newRoot=%d and not in retired=%v)", id, newRoot, retired)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("direct_apply_rejects_cycle_before_empty_separator", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		alloc := &MockAllocator{p: p}
+		z := New(p, alloc)
+		if _, err := alloc.Alloc(0); err != nil {
+			t.Fatal(err)
+		}
+		leafID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ldata, err := p.GetForWrite(leafID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lb := z.newLeafBuilder(ldata, nil)
+		lb.SetPageID(leafID)
+		if err := lb.AddLeafEntry([]byte("b"), []byte("1"), node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatal(err)
+		}
+		lb.FinishNoNode()
+
+		rootID, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdata, err := p.GetForWrite(rootID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb := z.newBuilderForType(rdata, page.PageTypeInternal, nil)
+		rb.SetPageID(rootID)
+		for _, e := range []internalEntry{
+			{key: []byte{}, child: page.PageChildRef(rootID)},
+			{key: []byte("b"), child: page.PageChildRef(leafID)},
+			{key: []byte{}, child: page.PageChildRef(rootID)},
+		} {
+			if err := rb.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rb.FinishNoNode()
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("a"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := z.Apply(rootID, wb); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("Apply err=%v want ErrSpanNativeReducerValidation", err)
+		}
+	})
+}
+
+type trackingAllocator struct {
+	inner   PageAllocator
+	onAlloc func(uint64)
+}
+
+func (a *trackingAllocator) Alloc(hint uint64) (uint64, error) {
+	id, err := a.inner.Alloc(hint)
+	if err == nil && a.onAlloc != nil {
+		a.onAlloc(id)
+	}
+	return id, err
 }

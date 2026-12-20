@@ -1303,6 +1303,8 @@ func (z *Zipper) PrepareReadOnlyPlan(rootID uint64, ops []batch.Entry, ranges []
 	return result, err
 }
 
+const maxReadOnlyPrepareDepth = 64
+
 func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, opBase int, ranges []batch.DeleteRange, rangeBase int, low, high []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch, depth uint32, absencePoint func(int)) error {
 	if result.countTouchedOldEntries && result.maxTouchedDepth != 0 && depth > result.maxTouchedDepth {
 		return fmt.Errorf("%w: depth %d exceeds %d", ErrReadOnlyPrepareProfileLimit, depth, result.maxTouchedDepth)
@@ -1361,25 +1363,8 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			result.TouchedOldInternalChildren += uint64(directory.Count())
 			if len(ranges) == 0 && primaryEntriesFitKeys(ops) {
-				var dirEntriesBuf [node.PrimaryDirectoryMaxEntries]node.PrimaryDirectoryEntry
-				dirEntries := dirEntriesBuf[:directory.Count()]
-				for i := range dirEntries {
-					dirEntries[i], _ = directory.Entry(i)
-				}
-				if !primaryEntriesFitUnion(dirEntries, ops) {
-					return fmt.Errorf("%w: primary directory union overflow requires materialization", ErrReadOnlyPrepareProfileLimit)
-				}
-				// Match applyPrimaryDirectory's malformed-base preflight across
-				// directory hits and inline absences so shadowed keys over a
-				// malformed or ambiguous base cannot bypass pre-WAL admission.
-				// Enforce the caller's page/depth/entry budget on every visited
-				// internal page during preflight.
-				baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKeyWithProfile(base.Ref, baseNode, ops, &result.Metrics, scratch, result, depth+1)
-				if pathErr != nil {
+				if pathErr := z.prepareReadOnlyCheckPrimaryDirectoryBase(directory, base.Ref, baseNode, ops, scratch, result, depth+1); pathErr != nil {
 					return pathErr
-				}
-				if baseMalformed {
-					return fmt.Errorf("%w: malformed empty internal separator in primary base", ErrReadOnlyPrepareProfileLimit)
 				}
 			}
 		}
@@ -1452,6 +1437,9 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		result.addLeafSpan(ref, low, high, ops, opBase, ranges, rangeBase)
 		return nil
 	case page.PageTypeInternal:
+		if depth > maxReadOnlyPrepareDepth {
+			return fmt.Errorf("%w: internal page cycle or excessive depth %d", ErrSpanNativeReducerValidation, depth)
+		}
 		count := oldNode.Count()
 		if result.countTouchedOldEntries {
 			if result.maxTouchedOldEntries != 0 && uint64(count) > result.maxTouchedOldEntries-result.TouchedOldLeafEntries-result.TouchedOldInternalChildren {
@@ -1460,44 +1448,30 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			result.TouchedOldInternalChildren += uint64(count)
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
-		if !result.countTouchedOldEntries && count > 1 {
-			var normalized []normalizedInternalEntry
-			var cacheKey readOnlyNormalizedCacheKey
-			var cacheHit bool
-			if result.primaryRouting && result.normalizedCache != nil {
-				cacheKey = readOnlyNormalizedCacheKey{
-					ref:     ref,
-					low:     string(low),
-					high:    string(high),
-					hasHigh: high != nil,
-				}
-				normalized, cacheHit = result.normalizedCache[cacheKey]
+		if !result.countTouchedOldEntries && count > 1 && (result.leafSpanCallback != nil || (result.primaryRouting && result.normalizedCache != nil)) {
+			handled, normErr := z.prepareReadOnlyCheckEagerOrCachedMalformed(oldNode, ref, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+			if handled || normErr != nil {
+				return normErr
 			}
-			if !cacheHit {
-				var normErr error
-				normalized, _, normErr = z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
-				if normErr != nil {
-					return normErr
-				}
-				if result.primaryRouting && normalized != nil {
-					if result.normalizedCache == nil {
-						result.normalizedCache = make(map[readOnlyNormalizedCacheKey][]normalizedInternalEntry)
-					}
-					cacheKey = readOnlyNormalizedCacheKey{
-						ref:     ref,
-						low:     string(low),
-						high:    string(high),
-						hasHigh: high != nil,
-					}
-					result.normalizedCache[cacheKey] = normalized
-				}
-			}
-			if normalized != nil {
-				result.ExactLeafSpans = false
-				return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+		}
+		var (
+			savedLeafSpans       int
+			savedKeyArena        int
+			savedExact           bool
+			savedEntrySplitArena = -1
+		)
+		canRollbackMalformed := !result.countTouchedOldEntries && count > 1 && result.leafSpanCallback == nil
+		if canRollbackMalformed {
+			savedLeafSpans = len(result.LeafSpans)
+			savedKeyArena = len(result.keyArena)
+			savedExact = result.ExactLeafSpans
+			if baseDeltaInternalKeys && result.OmitKeys && scratch != nil {
+				savedEntrySplitArena = len(scratch.splitKeyArena)
 			}
 		}
 		opIdx := 0
+		needSplitArenaSave := baseDeltaInternalKeys && result.OmitKeys && scratch != nil
+		highUnbounded := high == nil
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)
 			if err != nil {
@@ -1510,7 +1484,10 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				key = []byte{}
 			}
 			keyNonEmpty := len(key) != 0
-			if i > 0 && !keyNonEmpty {
+			if !keyNonEmpty && i > 0 {
+				if canRollbackMalformed {
+					return z.prepareReadOnlyRollbackMalformedInternal(oldNode, ref, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint, savedLeafSpans, savedKeyArena, savedExact, savedEntrySplitArena)
+				}
 				// Pre-WAL point profiling must not count or bound output
 				// against malformed empty separator boundaries that apply
 				// will drop or repair.
@@ -1555,23 +1532,27 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			childHigh := high
 			childHighFromSeparator := false
-			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
+			if endKey != nil && (highUnbounded || bytes.Compare(endKey, high) < 0) {
 				childHigh = endKey
 				childHighFromSeparator = true
 			}
 
 			savedSplitArena := -1
-			if result.OmitKeys && scratch != nil {
+			if needSplitArenaSave {
 				savedSplitArena = len(scratch.splitKeyArena)
 			}
 			rangeStart, rangeEnd := 0, 0
 			if len(ranges) > 0 {
-				childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
-				if err != nil {
-					if savedSplitArena >= 0 {
-						scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+				if baseDeltaInternalKeys {
+					childLow, childHigh, childLowFromSeparator, childHighFromSeparator, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, true, result, scratch)
+					if err != nil {
+						if savedSplitArena >= 0 {
+							scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+						}
+						return err
 					}
-					return err
+				} else if len(low) > 0 {
+					childLow = tightestLowerBound(low, childLow)
 				}
 				rangeStart, rangeEnd = deleteRangeIndexSpan(ranges, childLow, childHigh)
 			}
@@ -1582,12 +1563,16 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				continue
 			}
 
-			childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys, result, scratch)
-			if err != nil {
-				if savedSplitArena >= 0 {
-					scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+			if baseDeltaInternalKeys {
+				childLow, childHigh, _, _, err = stabilizeReadOnlyChildSeparatorBounds(oldNode, i, low, childLow, childHigh, childLowFromSeparator, childHighFromSeparator, true, result, scratch)
+				if err != nil {
+					if savedSplitArena >= 0 {
+						scratch.splitKeyArena = scratch.splitKeyArena[:savedSplitArena]
+					}
+					return err
 				}
-				return err
+			} else if len(low) > 0 {
+				childLow = tightestLowerBound(low, childLow)
 			}
 			err = z.prepareReadOnlyRecursive(childRef, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint)
 			if savedSplitArena >= 0 {
@@ -1603,26 +1588,38 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 	}
 }
 
-func cloneReadOnlyTraversalBound(src []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch) []byte {
+func cloneReadOnlyOmitKeyBound(src []byte, scratch *mergeScratch) []byte {
 	if src == nil {
 		return nil
 	}
 	if len(src) == 0 {
 		return []byte{}
 	}
-	if result != nil && !result.OmitKeys {
-		return result.cloneKey(src)
-	}
 	return scratch.cloneSplitKey(src)
 }
 
 func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16, inheritedLow, childLow, childHigh []byte, childLowFromSeparator, childHighFromSeparator, baseDeltaInternalKeys bool, result *ReadOnlyPrepareResult, scratch *mergeScratch) ([]byte, []byte, bool, bool, error) {
+	omitKeys := result != nil && result.OmitKeys
+	if !baseDeltaInternalKeys && omitKeys {
+		if len(inheritedLow) > 0 {
+			childLow = tightestLowerBound(inheritedLow, childLow)
+		}
+		return childLow, childHigh, false, false, nil
+	}
 	if childLowFromSeparator {
 		if baseDeltaInternalKeys {
 			if childHighFromSeparator {
 				// Base-delta internal keys can share node scratch; keep the
 				// already-decoded high separator stable before refetching low.
-				childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
+				if !omitKeys && result != nil {
+					if childHigh != nil && len(childHigh) == 0 {
+						childHigh = []byte{}
+					} else {
+						childHigh = result.cloneKey(childHigh)
+					}
+				} else {
+					childHigh = cloneReadOnlyOmitKeyBound(childHigh, scratch)
+				}
 				childHighFromSeparator = false
 			}
 			key, _, err := oldNode.GetInternalEntryRefView(childIndex)
@@ -1634,14 +1631,32 @@ func stabilizeReadOnlyChildSeparatorBounds(oldNode node.Node, childIndex uint16,
 			}
 			childLow = key
 		}
-		childLow = cloneReadOnlyTraversalBound(childLow, result, scratch)
+		if !omitKeys && result != nil {
+			if childLow != nil && len(childLow) == 0 {
+				childLow = []byte{}
+			} else {
+				childLow = result.cloneKey(childLow)
+			}
+		} else {
+			childLow = cloneReadOnlyOmitKeyBound(childLow, scratch)
+		}
 		childLowFromSeparator = false
 	}
 	if childHighFromSeparator {
-		childHigh = cloneReadOnlyTraversalBound(childHigh, result, scratch)
+		if !omitKeys && result != nil {
+			if childHigh != nil && len(childHigh) == 0 {
+				childHigh = []byte{}
+			} else {
+				childHigh = result.cloneKey(childHigh)
+			}
+		} else {
+			childHigh = cloneReadOnlyOmitKeyBound(childHigh, scratch)
+		}
 		childHighFromSeparator = false
 	}
-	childLow = tightestLowerBound(inheritedLow, childLow)
+	if len(inheritedLow) > 0 {
+		childLow = tightestLowerBound(inheritedLow, childLow)
+	}
 	return childLow, childHigh, childLowFromSeparator, childHighFromSeparator, nil
 }
 
@@ -1720,4 +1735,97 @@ func (z *Zipper) prepareReadOnlyNormalizedInternal(normalized []normalizedIntern
 		}
 	}
 	return nil
+}
+
+//go:noinline
+func (z *Zipper) prepareReadOnlyCheckPrimaryDirectoryBase(directory node.PrimaryDirectoryView, baseRef page.ChildRef, baseNode node.Node, ops []batch.Entry, scratch *mergeScratch, result *ReadOnlyPrepareResult, depth uint32) error {
+	var dirEntriesBuf [node.PrimaryDirectoryMaxEntries]node.PrimaryDirectoryEntry
+	dirEntries := dirEntriesBuf[:directory.Count()]
+	for i := range dirEntries {
+		dirEntries[i], _ = directory.Entry(i)
+	}
+	if !primaryEntriesFitUnion(dirEntries, ops) {
+		return fmt.Errorf("%w: primary directory union overflow requires materialization", ErrReadOnlyPrepareProfileLimit)
+	}
+	// Match applyPrimaryDirectory's malformed-base preflight across
+	// directory hits and inline absences so shadowed keys over a
+	// malformed or ambiguous base cannot bypass pre-WAL admission.
+	// Enforce the caller's page/depth/entry budget on every visited
+	// internal page during preflight.
+	baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKeyWithProfile(baseRef, baseNode, ops, &result.Metrics, scratch, result, depth)
+	if pathErr != nil {
+		return pathErr
+	}
+	if baseMalformed {
+		return fmt.Errorf("%w: malformed empty internal separator in primary base", ErrReadOnlyPrepareProfileLimit)
+	}
+	return nil
+}
+
+//go:noinline
+func (z *Zipper) prepareReadOnlyCheckEagerOrCachedMalformed(oldNode node.Node, ref page.ChildRef, ops []batch.Entry, opBase int, ranges []batch.DeleteRange, rangeBase int, low, high []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch, depth uint32, absencePoint func(int)) (bool, error) {
+	if result.primaryRouting && result.normalizedCache != nil {
+		cacheKey := readOnlyNormalizedCacheKey{
+			ref:     ref,
+			low:     string(low),
+			high:    string(high),
+			hasHigh: high != nil,
+		}
+		if normalized, cacheHit := result.normalizedCache[cacheKey]; cacheHit {
+			result.ExactLeafSpans = false
+			return true, z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+		}
+	}
+	if result.leafSpanCallback != nil {
+		normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+		if normErr != nil {
+			return true, normErr
+		}
+		if normalized != nil {
+			if result.primaryRouting {
+				if result.normalizedCache == nil {
+					result.normalizedCache = make(map[readOnlyNormalizedCacheKey][]normalizedInternalEntry)
+				}
+				cacheKey := readOnlyNormalizedCacheKey{
+					ref:     ref,
+					low:     string(low),
+					high:    string(high),
+					hasHigh: high != nil,
+				}
+				result.normalizedCache[cacheKey] = normalized
+			}
+			result.ExactLeafSpans = false
+			return true, z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+		}
+	}
+	return false, nil
+}
+
+//go:noinline
+func (z *Zipper) prepareReadOnlyRollbackMalformedInternal(oldNode node.Node, ref page.ChildRef, ops []batch.Entry, opBase int, ranges []batch.DeleteRange, rangeBase int, low, high []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch, depth uint32, absencePoint func(int), savedLeafSpans, savedKeyArena int, savedExact bool, savedEntrySplitArena int) error {
+	clear(result.LeafSpans[savedLeafSpans:])
+	result.LeafSpans = result.LeafSpans[:savedLeafSpans]
+	result.keyArena = result.keyArena[:savedKeyArena]
+	result.ExactLeafSpans = savedExact
+	if savedEntrySplitArena >= 0 {
+		scratch.splitKeyArena = scratch.splitKeyArena[:savedEntrySplitArena]
+	}
+	normalized, _, normErr := z.normalizeKnownMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+	if normErr != nil {
+		return normErr
+	}
+	if result.primaryRouting {
+		if result.normalizedCache == nil {
+			result.normalizedCache = make(map[readOnlyNormalizedCacheKey][]normalizedInternalEntry)
+		}
+		cacheKey := readOnlyNormalizedCacheKey{
+			ref:     ref,
+			low:     string(low),
+			high:    string(high),
+			hasHigh: high != nil,
+		}
+		result.normalizedCache[cacheKey] = normalized
+	}
+	result.ExactLeafSpans = false
+	return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
 }

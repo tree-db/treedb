@@ -3274,8 +3274,9 @@ func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 // 256 KiB and >= 25% of total pages) or chunk/file slack (>= 1.25x expected
 // allocated chunks). Dense post-write indexes skip cleanly with
 // WorkCompleted=false and Phase="below-threshold", increment
-// treedb.vacuum.noop_skips, and record lastVacuumedRoot so repeated calls hit
-// the fast "noop" path.
+// treedb.vacuum.noop_skips, and record a separate below-threshold skip stamp
+// so repeated VacuumIndexOnlineIfNeeded calls hit the fast "noop" path without
+// suppressing subsequent unconditional VacuumIndexOnline rebuilds.
 func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats, error) {
 	if db == nil {
 		return VacuumOnlineStats{}, ErrClosed

@@ -453,8 +453,10 @@ func (db *DB) VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx context.Conte
 // meaningful O(1)-detectable reclaimable freelist debt (>= 64 pages / 256 KiB
 // and >= 25% of total pages) or chunk/file slack (>= 1.25x expected allocated
 // chunks). Dense post-write indexes skip with WorkCompleted=false and
-// Phase="below-threshold", increment treedb.vacuum.noop_skips, and record
-// lastVacuumedRoot so repeated calls hit the fast "noop" path. Callers that
+// Phase="below-threshold", increment treedb.vacuum.noop_skips, and record a
+// separate below-threshold skip stamp so repeated VacuumIndexOnlineIfNeeded
+// calls hit the fast "noop" path without suppressing subsequent unconditional
+// VacuumIndexOnline / VacuumIndexOnlineWithStats rebuilds. Callers that
 // require unconditional replacement (including legacy internal-node upgrades,
 // sparse-node coalescing, or span-debt triggers from IndexVacuumTriggerReport)
 // must use VacuumIndexOnline or VacuumIndexOnlineWithStats.
@@ -544,7 +546,30 @@ func (db *DB) matchesLastVacuumedRootStamp(state *DBState) bool {
 	if db == nil {
 		return false
 	}
-	last := db.lastVacuumedRoot.Load()
+	return matchesVacuumRootStamp(&db.lastVacuumedRoot, state)
+}
+
+func (db *DB) recordBelowThresholdVacuumedRootStamp(state *DBState) {
+	if db == nil {
+		return
+	}
+	stamp, ok := vacuumRootStampForState(state)
+	if !ok {
+		return
+	}
+	copied := stamp
+	db.lastBelowThresholdVacuumedRoot.Store(&copied)
+}
+
+func (db *DB) matchesLastBelowThresholdVacuumedRootStamp(state *DBState) bool {
+	if db == nil {
+		return false
+	}
+	return matchesVacuumRootStamp(&db.lastBelowThresholdVacuumedRoot, state)
+}
+
+func matchesVacuumRootStamp(slot *atomic.Pointer[vacuumRootStamp], state *DBState) bool {
+	last := slot.Load()
 	if last == nil {
 		return false
 	}
@@ -601,7 +626,8 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 	if runtime.GOOS == "windows" {
 		return ErrVacuumUnsupported
 	}
-	if !force && db.matchesLastVacuumedRootStamp(db.state.Load()) {
+	curState := db.state.Load()
+	if !force && (db.matchesLastVacuumedRootStamp(curState) || (skipBelowThreshold && db.matchesLastBelowThresholdVacuumedRootStamp(curState))) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -791,7 +817,7 @@ func (db *DB) trySkipUnforcedVacuum(ctx context.Context, roots *RecoverableRootS
 		return true, releaseErr
 	}
 	if curState != nil && db.idx.Load() == gen {
-		db.recordVacuumedRootStamp(curState)
+		db.recordBelowThresholdVacuumedRootStamp(curState)
 	}
 	db.vacuumNoopSkips.Add(1)
 	seed.Phase = "below-threshold"

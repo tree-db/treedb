@@ -123,10 +123,8 @@ func TestVacuumIndexOnlineSkipGate_DensePostWriteSkipsAndForcedRewrites(t *testi
 				t.Fatalf("treedb.vacuum.noop_skips=%d want %d", got, skipsBefore+2)
 			}
 
-			// (c) Unconditional VacuumIndexOnlineWithStats still rebuilds after a write.
-			if err := db.SetSync([]byte("dense-extra-2"), val); err != nil {
-				t.Fatalf("SetSync extra-2: %v", err)
-			}
+			// (c) Unconditional VacuumIndexOnlineWithStats MUST still rebuild
+			// immediately after a below-threshold skip with zero intervening writes.
 			if err := os.Remove(sentinel); err != nil {
 				t.Fatal(err)
 			}
@@ -135,10 +133,10 @@ func TestVacuumIndexOnlineSkipGate_DensePostWriteSkipsAndForcedRewrites(t *testi
 				t.Fatalf("unconditional VacuumIndexOnlineWithStats: %v", err)
 			}
 			if !uncondStats.WorkCompleted || uncondStats.ReplacementPagerPages == 0 || db.idx.Load() == beforeIdx {
-				t.Fatalf("expected unconditional VacuumIndexOnlineWithStats to replace dense index, got %+v", uncondStats)
+				t.Fatalf("expected unconditional VacuumIndexOnlineWithStats to replace dense index without intervening write, got %+v", uncondStats)
 			}
-			if got, err := db.Get([]byte("dense-extra-2")); err != nil || !bytes.Equal(got, val) {
-				t.Fatalf("post-vacuum Get(dense-extra-2)=%q err=%v", got, err)
+			if got, err := db.Get([]byte("dense-extra")); err != nil || !bytes.Equal(got, val) {
+				t.Fatalf("post-vacuum Get(dense-extra)=%q err=%v", got, err)
 			}
 			// Forced vacuum also always rebuilds even with zero intervening writes.
 			idxAfterUncond := db.idx.Load()

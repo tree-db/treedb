@@ -56,14 +56,12 @@ func TestPublicVacuumIndexOnlineIfNeededSkipsDensePostWriteIndex(t *testing.T) {
 		t.Fatalf("expected noop on repeated call, got %+v", noopStats)
 	}
 
-	// Unconditional VacuumIndexOnline remains intact on a fresh write.
-	if err := db.SetSync([]byte("k-extra-2"), val); err != nil {
-		t.Fatalf("SetSync extra-2: %v", err)
-	}
+	// Unconditional VacuumIndexOnline MUST still rebuild immediately after a
+	// below-threshold skip with no intervening write.
 	if err := db.VacuumIndexOnline(context.Background()); err != nil {
 		t.Fatalf("VacuumIndexOnline: %v", err)
 	}
 	if got := db.VacuumOnlineStats(); !got.WorkCompleted || got.ReplacementPagerPages == 0 {
-		t.Fatalf("expected unconditional VacuumIndexOnline to replace index, got %+v", got)
+		t.Fatalf("expected unconditional VacuumIndexOnline to replace index without intervening write, got %+v", got)
 	}
 }

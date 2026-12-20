@@ -41,6 +41,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(NULLIF('{a}', parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
+		{`SELECT COALESCE('{}'::varchar[], '{}'::varchar[])`, OIDVarcharArray, `{}`},
+		{`SELECT CASE WHEN true THEN '{}'::varchar[] ELSE '{}'::varchar[] END`, OIDVarcharArray, `{}`},
 		{`SELECT COALESCE((SELECT ARRAY['a']::text[]), '{}'::text[])`, OIDText, `["a"]`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
 		{`SELECT NULLIF(ARRAY['a'], parse_ident('b'))`, OIDTextArray, `{a}`},
@@ -243,6 +245,36 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("CASE incompatible LENGTH(): got %v, want SQLSTATE 42804", res.err)
 	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[LENGTH('abc')])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible ARRAY[LENGTH()]: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1 + 2])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible ARRAY[1 + 2]: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT CASE WHEN false THEN parse_ident('a') ELSE ARRAY[LENGTH('abc')] END`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("CASE incompatible ARRAY[LENGTH()]: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(ARRAY[jsonb_path_query_first('{"a":1}'::jsonb, '$.a')], ARRAY['2'::jsonb])`)
+	if res.err != nil {
+		t.Fatalf("COALESCE jsonb_path_query_first array: unexpected err: %v", res.err)
+	}
+	if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `["1"]` {
+		t.Fatalf("COALESCE jsonb_path_query_first array = %q, want [\"1\"]", res.rows)
+	}
+	if res := c.simpleQuery(`CREATE TABLE t_date_arr (id INT PRIMARY KEY, a DATE[])`); res.err != nil {
+		t.Fatalf("CREATE TABLE t_date_arr: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO t_date_arr VALUES (1, '{2026-01-01}')`); res.err != nil {
+		t.Fatalf("INSERT t_date_arr: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(a, '{}'::date[]) FROM t_date_arr`); res.err != nil {
+		t.Fatalf("COALESCE DATE[] column: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `{2026-01-01}` {
+		t.Fatalf("COALESCE DATE[] column = %q, want {2026-01-01}", res.rows)
+	}
 	res = c.simpleQuery(`SELECT COALESCE((SELECT '{"x":["a"]}'::jsonb -> 'x'), '[]'::jsonb)`)
 	if res.err != nil {
 		t.Fatalf("COALESCE JSONB array scalar subquery: unexpected err: %v", res.err)
@@ -340,6 +372,64 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	row = parseDataRow(payload)
 	if len(row) != 1 || string(row[0]) != "fallback" {
 		t.Fatalf("COALESCE param bind returned %q, want %q", row, "fallback")
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeParse("pi_nullif_param", `SELECT NULLIF(parse_ident('a'), $1)`, nil)
+	c.writeDescribe('S', "pi_nullif_param")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 6 || int(binary.BigEndian.Uint16(payload)) != 1 {
+		t.Fatalf("NULLIF param description = %q %v %v", typ, payload, err)
+	}
+	if gotOID := binary.BigEndian.Uint32(payload[2:]); gotOID != OIDTextArray {
+		t.Fatalf("NULLIF param OID = %d, want %d", gotOID, OIDTextArray)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_nullif_param", []int16{0}, [][]byte{[]byte("{a}")}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("NULLIF param bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || row[0] != nil {
+		t.Fatalf("NULLIF param bind returned %q, want NULL", row)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeParse("pi_case_param", `SELECT CASE WHEN false THEN parse_ident('a') ELSE $1 END`, nil)
+	c.writeDescribe('S', "pi_case_param")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 6 || int(binary.BigEndian.Uint16(payload)) != 1 {
+		t.Fatalf("CASE param description = %q %v %v", typ, payload, err)
+	}
+	if gotOID := binary.BigEndian.Uint32(payload[2:]); gotOID != OIDTextArray {
+		t.Fatalf("CASE param OID = %d, want %d", gotOID, OIDTextArray)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_case_param", []int16{0}, [][]byte{[]byte("{fallback}")}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("CASE param bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != `{fallback}` {
+		t.Fatalf("CASE param bind returned %q, want {fallback}", row)
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)

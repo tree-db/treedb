@@ -204,10 +204,7 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	case *FuncExpr:
 		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(n.Name)), "PG_CATALOG.")
 		switch upper {
-		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING",
-			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
-			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
-			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
+		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING":
 			return true
 		case "MIN", "MAX":
 			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0], lookupCol)
@@ -417,6 +414,20 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLoo
 			}
 		case *ArrayExpr:
 			if hasProvenIncompatibleArrayElem(x, lookupCol) {
+				return true
+			}
+		case *BinaryExpr:
+			if x.Op != query.OpConcat {
+				switch x.Op {
+				case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow,
+					query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight,
+					query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+					query.OpAnd, query.OpOr:
+					return true
+				}
+			}
+		default:
+			if exprIsNonTextScalarFuncForCoalesce(elem) {
 				return true
 			}
 		}

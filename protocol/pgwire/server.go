@@ -4316,11 +4316,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			}
 		}
 		var out uint32
+		sawUntyped := false
 		merge := func(branch tdbsql.Expr, oid uint32) bool {
 			if isNullLiteralExpr(branch) {
 				return true
 			}
 			if hasTextArray && isUntypedTextArrayCandidate(branch) {
+				sawUntyped = true
 				return true
 			}
 			if oid == 0 {
@@ -4353,7 +4355,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				return 0
 			}
 		}
-		if hasTextArray && (out == OIDTextArray || out == OIDVarcharArray) {
+		if hasTextArray && sawUntyped && out == OIDVarcharArray {
 			return OIDTextArray
 		}
 		return out
@@ -4411,14 +4413,17 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return 0
 		case "COALESCE":
 			var out uint32
+			sawUntyped := false
 			for _, arg := range x.Args {
 				if isNullLiteralExpr(arg) {
 					continue
 				}
 				if _, ok := arg.(*tdbsql.ParamExpr); ok {
+					sawUntyped = true
 					continue
 				}
 				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
+					sawUntyped = true
 					continue
 				}
 				if isStringArrayExpr(arg, scope) {
@@ -4429,7 +4434,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				if oid != OIDTextArray && oid != OIDVarcharArray {
 					return 0
 				}
-				out = OIDTextArray
+				if out == 0 {
+					out = oid
+				} else if out != oid {
+					out = OIDTextArray
+				}
+			}
+			if sawUntyped && out == OIDVarcharArray {
+				return OIDTextArray
 			}
 			return out
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
@@ -4964,7 +4976,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			paramOID = OIDText
 		}
 		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
-		isTextArrayCoalesce := upper == "COALESCE" && inferExprOID(x, scope) == OIDTextArray
+		isTextArrayCoalesce := (upper == "COALESCE" || upper == "NULLIF") && inferExprOID(x, scope) == OIDTextArray
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
@@ -5005,10 +5017,21 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
+		isTextArrayCase := inferExprOID(x, scope) == OIDTextArray
 		collectExprParamOIDs(x.Operand, scope, out)
 		for _, w := range x.Whens {
 			collectExprParamOIDs(w.Cond, scope, out)
+			if isTextArrayCase {
+				if pe, ok := w.Result.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					out[pe.Index] = OIDTextArray
+				}
+			}
 			collectExprParamOIDs(w.Result, scope, out)
+		}
+		if isTextArrayCase {
+			if pe, ok := x.Else.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+				out[pe.Index] = OIDTextArray
+			}
 		}
 		collectExprParamOIDs(x.Else, scope, out)
 	}

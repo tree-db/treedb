@@ -2202,6 +2202,26 @@ func (c *selectCompiler) classifyTextCoalesceIdent(id *IdentExpr) textCoalesceCo
 		return textCoalesceColUnknown
 	}
 	if col.ArrayElementType != "" {
+		if col.DeclaredType != "" {
+			norm := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
+			for {
+				trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
+				if trimmed == norm {
+					break
+				}
+				norm = trimmed
+			}
+			norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
+			norm = strings.TrimPrefix(norm, "PG_CATALOG.")
+			if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+				norm = strings.TrimSpace(norm[:idx])
+			}
+			switch norm {
+			case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
+			default:
+				return textCoalesceColIncompatible
+			}
+		}
 		switch strings.ToUpper(strings.TrimSpace(col.ArrayElementType)) {
 		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
 			return textCoalesceColTextArray

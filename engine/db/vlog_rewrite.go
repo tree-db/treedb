@@ -308,6 +308,206 @@ type ValueLogRewriteOnlineOptions struct {
 	// promotionIntent optionally carries the compiled compresspolicy.Intent
 	// into segment selection helpers without changing shared helper signatures.
 	promotionIntent *compresspolicy.Intent
+	// precomputedAudit optionally carries verified CompactStorage audit output
+	// (source segment selection, live bytes, and reachability maps) so online
+	// rewrite can skip redundant reachability scans when StateToken, value-log
+	// set contents/sizes, and protected paths still match exactly.
+	precomputedAudit *precomputedValueLogRewriteAudit
+}
+
+type precomputedValueLogRewriteAudit struct {
+	stateToken               StateToken
+	valueLogFiles            map[uint32]*valuelog.File
+	valueLogFileSizes        map[uint32]int64
+	protectedPathSetHash     [32]byte
+	activeIDs                map[uint32]struct{}
+	sourceFileIDs            []uint32
+	liveBytesBySegment       map[uint32]int64
+	referencedSegments       map[uint32]struct{}
+	referencedSegmentsByRoot map[uint64]map[uint32]struct{}
+	rootUsesAllOuterLeafRefs map[uint64]bool
+}
+
+func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorageAuditSession, plan ValueLogRewritePlan, expectedToken StateToken) *precomputedValueLogRewriteAudit {
+	if db == nil || auditSession == nil || !auditSession.valid || !auditSession.selectionActiveIDsValid {
+		return nil
+	}
+	db.rootReuseMu.RLock()
+	db.mu.RLock()
+	view := db.snapshotViewRO.Load()
+	var state *DBState
+	if view != nil {
+		state = view.state
+	}
+	if state == nil || !compactStorageAuditStateMatches(state, auditSession.key) {
+		db.mu.RUnlock()
+		db.rootReuseMu.RUnlock()
+		return nil
+	}
+	token, ok := stateTokenFromState(state)
+	if !ok || token != expectedToken {
+		db.mu.RUnlock()
+		db.rootReuseMu.RUnlock()
+		return nil
+	}
+	db.acquireStateValueLogSetLocked(state)
+	db.mu.RUnlock()
+	db.rootReuseMu.RUnlock()
+	defer func() { _ = db.releaseStateValueLogSet(state) }()
+
+	if !db.compactStorageAuditCurrentMatches(state, auditSession.key) {
+		return nil
+	}
+
+	var (
+		files     map[uint32]*valuelog.File
+		sizes     map[uint32]int64
+		activeIDs map[uint32]struct{}
+	)
+	if state.ValueLogSet != nil && len(state.ValueLogSet.Files) > 0 {
+		files = make(map[uint32]*valuelog.File, len(state.ValueLogSet.Files))
+		sizes = make(map[uint32]int64, len(auditSession.selectionFileSizes))
+		for id, f := range state.ValueLogSet.Files {
+			files[id] = f
+			// Only record sizes for files that participated in ordinary
+			// value-log selection; leaf-log and remote segments are still
+			// checked by exact file identity in valueLogFileMapsMatch.
+			if sz, ok := auditSession.selectionFileSizes[id]; ok {
+				sizes[id] = sz
+			}
+		}
+	}
+	if len(auditSession.selectionActiveIDs) > 0 {
+		activeIDs = make(map[uint32]struct{}, len(auditSession.selectionActiveIDs))
+		for id := range auditSession.selectionActiveIDs {
+			activeIDs[id] = struct{}{}
+		}
+	}
+	return &precomputedValueLogRewriteAudit{
+		stateToken:               token,
+		valueLogFiles:            files,
+		valueLogFileSizes:        sizes,
+		protectedPathSetHash:     auditSession.key.ProtectedPathSetHash,
+		activeIDs:                activeIDs,
+		sourceFileIDs:            append([]uint32(nil), plan.SourceFileIDs...),
+		liveBytesBySegment:       auditSession.raw.valueLogLiveBytesBySegment,
+		referencedSegments:       auditSession.raw.valueLogReferencedSegments,
+		referencedSegmentsByRoot: auditSession.raw.valueLogReferencedSegmentsByRoot,
+		rootUsesAllOuterLeafRefs: auditSession.raw.rootUsesAllOuterLeafRefs,
+	}
+}
+
+func valueLogFileMapsMatch(a map[uint32]*valuelog.File, expectedFiles map[uint32]*valuelog.File) bool {
+	if len(a) != len(expectedFiles) {
+		return false
+	}
+	for id, f := range expectedFiles {
+		cur, ok := a[id]
+		if !ok || cur != f {
+			return false
+		}
+	}
+	return true
+}
+
+func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles map[uint32]*valuelog.File, expectedSizes map[uint32]int64, knownSizes map[uint32]int64) bool {
+	if len(a) != len(expectedFiles) {
+		return false
+	}
+	for id, f := range expectedFiles {
+		cur, ok := a[id]
+		if !ok || cur != f {
+			return false
+		}
+		if expectedSizes == nil {
+			continue
+		}
+		expectedSize, hasExpected := expectedSizes[id]
+		if !hasExpected {
+			continue
+		}
+		var size int64
+		if known, hasKnown := knownSizes[id]; hasKnown {
+			size = known
+		} else {
+			size = fileSize(cur)
+		}
+		if size != expectedSize {
+			return false
+		}
+	}
+	return true
+}
+
+func (db *DB) precomputedValueLogRewriteAuditStateMatches(p *precomputedValueLogRewriteAudit) bool {
+	if db == nil || p == nil {
+		return false
+	}
+	db.rootReuseMu.RLock()
+	db.mu.RLock()
+	view := db.snapshotViewRO.Load()
+	var state *DBState
+	if view != nil {
+		state = view.state
+	}
+	if state == nil {
+		db.mu.RUnlock()
+		db.rootReuseMu.RUnlock()
+		return false
+	}
+	token, ok := stateTokenFromState(state)
+	if !ok || token != p.stateToken {
+		db.mu.RUnlock()
+		db.rootReuseMu.RUnlock()
+		return false
+	}
+	db.acquireStateValueLogSetLocked(state)
+	db.mu.RUnlock()
+	db.rootReuseMu.RUnlock()
+	defer func() { _ = db.releaseStateValueLogSet(state) }()
+
+	var curFiles map[uint32]*valuelog.File
+	if state.ValueLogSet != nil {
+		curFiles = state.ValueLogSet.Files
+	}
+	return valueLogFileMapsMatch(curFiles, p.valueLogFiles)
+}
+
+func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewriteAudit, currentSet *valuelog.Set, protectedPaths []string, knownSizes map[uint32]int64) bool {
+	if db == nil || p == nil {
+		return false
+	}
+	if hashCompactStorageProtectedPaths(canonicalCompactStorageProtectedPaths(protectedPaths)) != p.protectedPathSetHash {
+		return false
+	}
+	var setFiles map[uint32]*valuelog.File
+	if currentSet != nil {
+		setFiles = currentSet.Files
+	}
+	if !valueLogFileMapsMatchWithSizes(setFiles, p.valueLogFiles, p.valueLogFileSizes, knownSizes) {
+		return false
+	}
+	return db.precomputedValueLogRewriteAuditStateMatches(p)
+}
+
+func valueLogIDSetsEqual(a, b map[uint32]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id := range a {
+		if _, ok := b[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (db *DB) precomputedValueLogRewriteAuditTokenMatches(p *precomputedValueLogRewriteAudit) bool {
+	if db == nil || p == nil {
+		return false
+	}
+	curToken, ok := db.StateToken()
+	return ok && curToken == p.stateToken
 }
 
 func effectiveRewriteTier(tier compresspolicy.LifecycleTier) compresspolicy.LifecycleTier {
@@ -718,6 +918,10 @@ func (db *DB) valueLogRewriteTargetCodecIsZSTDForTier(tier compresspolicy.Lifecy
 }
 
 func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, error) {
+	return valueLogFileHasMinLZFramesWithSize(ctx, f, -1)
+}
+
+func valueLogFileHasMinLZFramesWithSize(ctx context.Context, f *valuelog.File, knownSize int64) (bool, error) {
 	if f == nil || f.IsRemote() {
 		return false, nil
 	}
@@ -734,7 +938,10 @@ func valueLogFileHasMinLZFrames(ctx context.Context, f *valuelog.File) (bool, er
 	if r == nil {
 		return false, nil
 	}
-	size := fileSize(f)
+	size := knownSize
+	if size < 0 {
+		size = fileSize(f)
+	}
 	has, complete, err := valuelog.ReaderAtHasBlockCodecFramesContext(ctx, r, size, valuelog.BlockCodecMinLZ)
 	if err != nil {
 		return false, err
@@ -3099,6 +3306,10 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 }
 
 func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool) (map[uint32]struct{}, rewriteSourceSelectionStats, error) {
+	return selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, targetIsZSTD, nil)
+}
+
+func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64, targetIsZSTD bool, knownSizes map[uint32]int64) (map[uint32]struct{}, rewriteSourceSelectionStats, error) {
 	var stats rewriteSourceSelectionStats
 
 	minStaleRatio := normalizeStaleRatio(opts.MinSegmentStaleRatio)
@@ -3183,7 +3394,12 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 				continue
 			}
 		}
-		size := fileSize(f)
+		var size int64
+		if sz, ok := knownSizes[id]; ok {
+			size = sz
+		} else {
+			size = fileSize(f)
+		}
 		if size <= 0 {
 			continue
 		}
@@ -3269,7 +3485,7 @@ func selectRewriteSourceSegmentsWithStatsForCodec(ctx context.Context, opts Valu
 		}
 		codecUpgrade := false
 		if opts.CodecUpgradeToZSTD && targetIsZSTD && !f.IsRemote() && liveBytes > 0 {
-			hasMinLZ, scanErr := valueLogFileHasMinLZFrames(ctx, f)
+			hasMinLZ, scanErr := valueLogFileHasMinLZFramesWithSize(ctx, f, size)
 			if scanErr != nil {
 				if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
 					return nil, stats, scanErr
@@ -3658,20 +3874,32 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	oldValueIDs := make(map[uint32]struct{}, len(files))
+	var beforeFileSizes map[uint32]int64
+	if opts.precomputedAudit != nil {
+		beforeFileSizes = make(map[uint32]int64, len(files))
+	}
 	for id := range files {
 		oldValueIDs[id] = struct{}{}
 		stats.SegmentsBefore++
-		stats.BytesBefore += fileSize(files[id])
+		var sz int64
+		if beforeFileSizes != nil {
+			sz = fileSize(files[id])
+			beforeFileSizes[id] = sz
+		} else {
+			sz = fileSize(files[id])
+		}
+		stats.BytesBefore += sz
 	}
 	var (
-		sourceIDs          map[uint32]struct{}
-		sourceChunkSet     map[valueLogChunkKey]ValueLogRewritePlanChunk
-		sourceChunkBytes   int64
-		singleSourceID     uint32
-		restrictSource     bool
-		restrictSingleID   bool
-		sourceSegmentCount int
-		sourceSegmentBytes map[uint32]int64
+		sourceIDs            map[uint32]struct{}
+		sourceChunkSet       map[valueLogChunkKey]ValueLogRewritePlanChunk
+		sourceChunkBytes     int64
+		singleSourceID       uint32
+		restrictSource       bool
+		restrictSingleID     bool
+		precomputedAuditUsed bool
+		sourceSegmentCount   int
+		sourceSegmentBytes   map[uint32]int64
 	)
 	if hasExplicitRewriteChunks(opts) {
 		sourceChunkBytes = normalizeValueLogRewriteChunkBytes(opts.SourceChunkBytes)
@@ -3705,6 +3933,32 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			sourceSegmentCount = len(sourceIDs)
 		}
 		stats.SourceSegmentsRequested = sourceSegmentCount
+	} else if precomputed := opts.precomputedAudit; precomputed != nil &&
+		!opts.AllowRemoteRehydration &&
+		len(opts.SourceFileIDs) == 0 &&
+		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths, beforeFileSizes) &&
+		valueLogIDSetsEqual(precomputed.activeIDs, currentValueLogIDs(&valuelog.Set{Files: files})) {
+		precomputedAuditUsed = true
+		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
+			singleSourceID = id
+			restrictSingleID = true
+			sourceSegmentBytes = map[uint32]int64{
+				id: beforeFileSizes[id],
+			}
+		} else {
+			sourceIDs = selectExplicitRewriteSourceIDs(precomputed.sourceFileIDs, files)
+			sourceSegmentBytes = make(map[uint32]int64, len(sourceIDs))
+			for id := range sourceIDs {
+				sourceSegmentBytes[id] = beforeFileSizes[id]
+			}
+		}
+		restrictSource = true
+		if restrictSingleID {
+			sourceSegmentCount = 1
+		} else {
+			sourceSegmentCount = len(sourceIDs)
+		}
+		stats.SourceSegmentsRequested = sourceSegmentCount
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
 		var liveByID map[uint32]int64
@@ -3719,7 +3973,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			intent := db.compressPolicyIntent(effectiveRewriteTier(opts.compressionTier))
 			opts.promotionIntent = &intent
 		}
-		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
+		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
 			releaseSet()
 			return stats, err
@@ -4049,8 +4303,19 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		cachedSegmentsByRoot  map[uint64]map[uint32]struct{}
 		cachedRootUsesLeafLog map[uint64]bool
 	)
-	if cacheKey, ok := rewritePlanLiveBytesKeyForState(snap.state); ok {
-		cachedSegmentsByRoot, cachedRootUsesLeafLog, _ = db.loadCachedValueLogRewriteRootHints(cacheKey)
+	if precomputedAuditUsed && opts.precomputedAudit != nil {
+		if snapToken, ok := stateTokenFromState(snap.state); ok &&
+			snapToken == opts.precomputedAudit.stateToken &&
+			snap.state.ValueLogSet != nil &&
+			valueLogFileMapsMatch(snap.state.ValueLogSet.Files, opts.precomputedAudit.valueLogFiles) {
+			cachedSegmentsByRoot = opts.precomputedAudit.referencedSegmentsByRoot
+			cachedRootUsesLeafLog = opts.precomputedAudit.rootUsesAllOuterLeafRefs
+		}
+	}
+	if cachedSegmentsByRoot == nil {
+		if cacheKey, ok := rewritePlanLiveBytesKeyForState(snap.state); ok {
+			cachedSegmentsByRoot, cachedRootUsesLeafLog, _ = db.loadCachedValueLogRewriteRootHints(cacheKey)
+		}
 	}
 	var (
 		descriptorAliases map[uint64][][]byte
@@ -4387,9 +4652,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	// rewrite is logically committed, so value-log segment bookkeeping must always
 	// complete to keep the value-log set and on-disk metadata consistent with the
 	// already-committed pointer swaps, even if the caller's context is canceled.
-	referencedAfter, err := db.referencedValueLogSegments(context.Background())
-	if err != nil {
-		return stats, err
+	var referencedAfter map[uint32]struct{}
+	if stats.RecordsCopied == 0 &&
+		precomputedAuditUsed &&
+		opts.precomputedAudit != nil &&
+		opts.precomputedAudit.referencedSegments != nil &&
+		db.precomputedValueLogRewriteAuditTokenMatches(opts.precomputedAudit) {
+		referencedAfter = opts.precomputedAudit.referencedSegments
+	} else {
+		referencedAfter, err = db.referencedValueLogSegments(context.Background())
+		if err != nil {
+			return stats, err
+		}
 	}
 	if sourceSegmentCount > 0 {
 		if restrictSingleID {
@@ -4540,7 +4814,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	// Enable active-segment skip whenever callers provide explicit protected
 	// scope, and also for internal unlocked rewrite flows where concurrent
 	// writers may append pointers after the index reachability scan.
-	allowActiveSkip := !lockMaintenance || len(opts.ProtectedPaths) > 0 || len(opts.SourceFileIDs) > 0 || len(opts.SourceChunks) > 0
+	allowActiveSkip := !lockMaintenance || len(opts.ProtectedPaths) > 0 || len(opts.SourceFileIDs) > 0 || len(opts.SourceChunks) > 0 || precomputedAuditUsed
 	{
 		currentSet := db.valueLogManager.CurrentSetNoRefresh()
 		if currentSet != nil {

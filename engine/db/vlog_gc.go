@@ -930,9 +930,32 @@ func splitLocalAndRemoteValueLogFiles(files map[uint32]*valuelog.File) (local ma
 	return local, remoteSegments, remoteBytes
 }
 
+var fileSizeHook struct {
+	mu sync.Mutex
+	fn func(id uint32)
+}
+
+func registerFileSizeHook(hook func(id uint32)) func() {
+	fileSizeHook.mu.Lock()
+	prev := fileSizeHook.fn
+	fileSizeHook.fn = hook
+	fileSizeHook.mu.Unlock()
+	return func() {
+		fileSizeHook.mu.Lock()
+		fileSizeHook.fn = prev
+		fileSizeHook.mu.Unlock()
+	}
+}
+
 func fileSize(f *valuelog.File) int64 {
 	if f == nil {
 		return 0
+	}
+	fileSizeHook.mu.Lock()
+	hook := fileSizeHook.fn
+	fileSizeHook.mu.Unlock()
+	if hook != nil {
+		hook(f.ID)
 	}
 	if f.IsRemote() {
 		return f.RemoteSize()

@@ -82,9 +82,12 @@ func (in *compactStorageAuditInput) close() {
 }
 
 type compactStorageAuditSession struct {
-	valid bool
-	key   compactStorageAuditKey
-	raw   compactStorageAuditCachedRaw
+	valid                   bool
+	key                     compactStorageAuditKey
+	raw                     compactStorageAuditCachedRaw
+	selectionActiveIDs      map[uint32]struct{}
+	selectionFileSizes      map[uint32]int64
+	selectionActiveIDsValid bool
 }
 
 func (s *compactStorageAuditSession) close() {}
@@ -1002,9 +1005,14 @@ func addCompactStorageAuditStats(dst *CompactStorageAuditStats, src CompactStora
 }
 
 func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts ValueLogRewriteOnlineOptions, set *valuelog.Set, liveByID map[uint32]int64) (ValueLogRewritePlan, error) {
+	plan, _, _, _, err := db.compactStorageRewritePlanFromAuditWithActive(ctx, opts, set, liveByID)
+	return plan, err
+}
+
+func (db *DB) compactStorageRewritePlanFromAuditWithActive(ctx context.Context, opts ValueLogRewriteOnlineOptions, set *valuelog.Set, liveByID map[uint32]int64) (ValueLogRewritePlan, map[uint32]struct{}, map[uint32]int64, bool, error) {
 	var plan ValueLogRewritePlan
 	if set == nil {
-		return plan, nil
+		return plan, nil, nil, false, nil
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
 	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
@@ -1012,26 +1020,34 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 	plan.RemoteImmutableSkippedBytes = remoteBytes
 	files = localFiles
 	if len(files) == 0 {
-		return plan, nil
+		return plan, nil, nil, false, nil
 	}
 	plan.SegmentsTotal = len(files)
-	for _, f := range files {
-		plan.BytesTotal += fileSize(f)
+	selectionFileSizes := make(map[uint32]int64, len(files))
+	for id, f := range files {
+		sz := fileSize(f)
+		selectionFileSizes[id] = sz
+		plan.BytesTotal += sz
 	}
 	if !rewritePlanNeedsLiveEstimate(opts) {
 		liveByID = nil
 	}
 
 	sourceIDs := map[uint32]struct{}(nil)
-	var selectionStats rewriteSourceSelectionStats
+	var (
+		selectionStats rewriteSourceSelectionStats
+		active         map[uint32]struct{}
+		activeValid    bool
+	)
 	if hasOnlyExplicitRewriteSources(opts) {
 		sourceIDs = selectExplicitRewriteSourceIDs(opts.SourceFileIDs, files)
 	} else if hasRewriteSourceSelection(opts) {
-		active := currentValueLogIDs(&valuelog.Set{Files: files})
+		active = currentValueLogIDs(&valuelog.Set{Files: files})
+		activeValid = true
 		var err error
-		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), selectionFileSizes)
 		if err != nil {
-			return plan, err
+			return plan, nil, nil, false, err
 		}
 	}
 	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
@@ -1043,8 +1059,8 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 	plan.CodecUpgradeSkippedIncompressible = selectionStats.codecUpgradeSkippedIncompressible
 
 	if liveByID != nil {
-		for id, f := range files {
-			size := fileSize(f)
+		for id := range files {
+			size := selectionFileSizes[id]
 			if size <= 0 {
 				continue
 			}
@@ -1061,7 +1077,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 	}
 
 	if len(sourceIDs) == 0 {
-		return plan, nil
+		return plan, active, selectionFileSizes, activeValid, nil
 	}
 	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
 	for id := range sourceIDs {
@@ -1077,7 +1093,7 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 		if f == nil {
 			continue
 		}
-		size := fileSize(f)
+		size := selectionFileSizes[id]
 		if size <= 0 {
 			continue
 		}
@@ -1113,10 +1129,14 @@ func (db *DB) compactStorageRewritePlanFromAudit(ctx context.Context, opts Value
 			CodecUpgradeEligible: codecUpgradeEligible,
 		})
 	}
-	return plan, nil
+	return plan, active, selectionFileSizes, activeValid, nil
 }
 
 func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuelog.Set, referenced map[uint32]struct{}, protected []string) (ValueLogGCStats, error) {
+	return db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, referenced, protected, nil)
+}
+
+func (db *DB) compactStorageValueLogGCFromAuditWithSizes(ctx context.Context, set *valuelog.Set, referenced map[uint32]struct{}, protected []string, knownSizes map[uint32]int64) (ValueLogGCStats, error) {
 	var stats ValueLogGCStats
 	if set == nil {
 		return stats, nil
@@ -1150,7 +1170,12 @@ func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuel
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		size := fileSize(f)
+		var size int64
+		if sz, ok := knownSizes[id]; ok {
+			size = sz
+		} else {
+			size = fileSize(f)
+		}
 		stats.SegmentsTotal++
 		stats.BytesTotal += size
 		switch {

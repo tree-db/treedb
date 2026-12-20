@@ -894,6 +894,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	initialValueLogGCEligible := stats.ValueLogGC.SegmentsEligible
 	initialAuditStateToken, initialAuditStateOK := db.StateToken()
+	var precomputedRewriteAudit *precomputedValueLogRewriteAudit
+	if !opts.DryRun && initialAuditStateOK && len(stats.ValueLogRewritePlan.SourceFileIDs) > 0 {
+		precomputedRewriteAudit = db.capturePrecomputedValueLogRewriteAudit(auditSession, stats.ValueLogRewritePlan, initialAuditStateToken)
+	}
 	initialIndexDebt, err := db.compactStorageIndexVacuumDebt(ctx, opts)
 	if err != nil {
 		return stats, err
@@ -972,6 +976,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
 			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+			rewriteOpts.precomputedAudit = precomputedRewriteAudit
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err
@@ -2662,7 +2667,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
 	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
 	rewritePlanOpts.promotionIntent = &coldIntent
-	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
+	rewritePlan, selectionActiveIDs, selectionFileSizes, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
 		ctx,
 		rewritePlanOpts,
 		set,
@@ -2670,6 +2675,11 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	)
 	if err != nil {
 		return debt, err
+	}
+	if session != nil {
+		session.selectionActiveIDs = selectionActiveIDs
+		session.selectionFileSizes = selectionFileSizes
+		session.selectionActiveIDsValid = selectionActiveIDsValid
 	}
 	stats.ValueLogRewritePlan = rewritePlan
 	debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected
@@ -2680,7 +2690,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	debt.ValueLogCodecUpgradeSegments = rewritePlan.CodecUpgradeSegments
 	debt.ValueLogCodecUpgradeBytes = rewritePlan.CodecUpgradeBytes
 
-	valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, raw.valueLogReferencedSegments, protectedPaths)
+	valueGC, err := db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, raw.valueLogReferencedSegments, protectedPaths, selectionFileSizes)
 	if err != nil {
 		return debt, err
 	}

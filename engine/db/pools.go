@@ -518,6 +518,7 @@ type indexGhostManager struct {
 	mu             sync.Mutex
 	ghosts         []ghostIndex
 	nextSeq        uint64
+	scavengeCh     chan struct{}
 	stopCh         chan struct{}
 	doneCh         chan struct{}
 	stopOnce       sync.Once
@@ -530,27 +531,17 @@ func saturatingAddUint64(a, b uint64) uint64 {
 	return a + b
 }
 
-func saturatingMulUint64(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > math.MaxUint64/b {
-		return math.MaxUint64
-	}
-	return a * b
-}
-
 func ghostIndexMappedBytes(gen *indexGen) uint64 {
 	if gen == nil {
 		return 0
 	}
 	var total uint64
 	if gen.pager != nil {
-		total = saturatingAddUint64(total, saturatingMulUint64(gen.pager.PageCount(), page.PageSize))
+		total = saturatingAddUint64(total, gen.pager.MappingCapacityBytes())
 	}
 	if gen.primary != nil {
 		if primaryPager := gen.primary.Pager(); primaryPager != nil && primaryPager != gen.pager {
-			total = saturatingAddUint64(total, saturatingMulUint64(primaryPager.PageCount(), page.PageSize))
+			total = saturatingAddUint64(total, primaryPager.MappingCapacityBytes())
 		}
 	}
 	return total
@@ -589,9 +580,20 @@ func (m *indexGhostManager) closeOriginalGeneration(gen *indexGen) (*retainedall
 
 func (m *indexGhostManager) start(db *DB) {
 	m.db = db
+	m.scavengeCh = make(chan struct{}, 1)
 	m.stopCh = make(chan struct{})
 	m.doneCh = make(chan struct{})
 	go m.loop()
+}
+
+func (m *indexGhostManager) signalScavenge() {
+	if m.scavengeCh == nil {
+		return
+	}
+	select {
+	case m.scavengeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (m *indexGhostManager) loop() {
@@ -603,6 +605,8 @@ func (m *indexGhostManager) loop() {
 		select {
 		case <-m.stopCh:
 			return
+		case <-m.scavengeCh:
+			m.scavenge(defaultIndexGhostMaxAge)
 		case <-ticker.C:
 			m.scavenge(defaultIndexGhostMaxAge)
 		}
@@ -610,6 +614,14 @@ func (m *indexGhostManager) loop() {
 }
 
 func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
+	return m.addWithDrain(gen, true)
+}
+
+func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
+	return m.addWithDrain(gen, false)
+}
+
+func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
 	m.retirementMu.Lock()
 	defer m.retirementMu.Unlock()
 	m.mu.Lock()
@@ -650,7 +662,7 @@ func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, er
 	needsScavenge := m.needsScavengeLocked(now, defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
 	m.mu.Unlock()
 	if needsScavenge {
-		m.scavengeLocked(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+		m.scavengeLocked(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes, allowWait)
 	}
 	return nil, 0, nil
 }
@@ -689,10 +701,10 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	// appears and one partition remains linear in the number of generations.
 	m.retirementMu.Lock()
 	defer m.retirementMu.Unlock()
-	m.scavengeLocked(maxAge, maxCount, maxBytes)
+	m.scavengeLocked(maxAge, maxCount, maxBytes, true)
 }
 
-func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, maxBytes uint64) {
+func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, maxBytes uint64, allowWait bool) {
 	m.mu.Lock()
 	if len(m.ghosts) == 0 {
 		m.mu.Unlock()
@@ -710,7 +722,14 @@ func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, m
 	// reader that loaded an old generation from snapshotViewRO and registers
 	// during the drain keeps its generation pinned in m.ghosts.
 	if ownerDB != nil {
-		ownerDB.drainSnapshotAcquiresForRetirement()
+		if allowWait {
+			ownerDB.drainSnapshotAcquiresForRetirement()
+		} else if !ownerDB.tryDrainSnapshotAcquiresForRetirement() {
+			// Caller may run inside an active snapshot acquisition callback;
+			// let the background loop drain and evict instead of self-deadlocking.
+			m.signalScavenge()
+			return
+		}
 	}
 
 	m.mu.Lock()
@@ -807,7 +826,7 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.mu.Lock()
 	owner, charge := m.metadata, m.ghostCharge+m.metadataCharge
 	m.metadata, m.ghostCharge, m.metadataCharge = nil, 0, 0
-	m.stopCh, m.doneCh = nil, nil
+	m.scavengeCh, m.stopCh, m.doneCh = nil, nil, nil
 	m.db = nil
 	m.mu.Unlock()
 	m.retirementMu.Unlock()

@@ -3,6 +3,7 @@ package pager
 import (
 	"errors" // Added import
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -922,6 +923,26 @@ func (p *Pager) SetPageCount(count uint64) {
 // PageCount returns the current logical number of pages.
 func (p *Pager) PageCount() uint64 {
 	return p.numPages.Load()
+}
+
+// MappingCapacityBytes returns the total byte capacity currently mapped by p
+// (including chunk rounding, mapping-span rounding, and pre-grown chunks).
+func (p *Pager) MappingCapacityBytes() uint64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	chunks := uint64(len(p.chunks))
+	chunkSize := p.chunkSize
+	p.mu.RUnlock()
+	if chunkSize <= 0 {
+		return 0
+	}
+	cs := uint64(chunkSize)
+	if chunks > math.MaxUint64/cs {
+		return math.MaxUint64
+	}
+	return chunks * cs
 }
 
 // Close closes the pager and unmaps memory.

@@ -3,10 +3,13 @@ package db
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
+	"treedb.dev/engine/page"
+	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
 )
 
@@ -266,5 +269,173 @@ func TestIndexGhostManager_BackToBackOnlineVacuumsBoundGhosts(t *testing.T) {
 	}
 	if !pinnedGen.closeCompleted {
 		t.Fatal("pinned generation not closed on DB close")
+	}
+}
+
+func TestIndexGhostManager_CloseRetiredSnapshotInAdmissionCallbackNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	retiredSnap := d.AcquireSnapshot()
+	if retiredSnap == nil {
+		t.Fatal("expected snapshot")
+	}
+	retiredGen := retiredSnap.idx
+
+	// Rotate twice so retiredGen is retired while pinned, and a second unpinned
+	// generation already sits in ghostManager.
+	for _, v := range []string{"v2", "v3"} {
+		if err := d.Set([]byte("key"), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.VacuumIndexOnline(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callbackDone := make(chan error, 1)
+	newSnapCh := make(chan *Snapshot, 1)
+	go func() {
+		s, acquireErr := d.AcquireSnapshotWithAllocationAdmission(func(SnapshotAllocationSizes) error {
+			// Closing retiredSnap enters maybeReleaseRetiredIndex -> addAsync
+			// while AcquireSnapshotWithAllocationAdmission still holds an active
+			// beginSnapshotAcquire phase; this must not self-deadlock.
+			closeErr := retiredSnap.Close()
+			callbackDone <- closeErr
+			return closeErr
+		})
+		if acquireErr != nil {
+			callbackDone <- acquireErr
+		}
+		newSnapCh <- s
+	}()
+
+	select {
+	case err := <-callbackDone:
+		if err != nil {
+			t.Fatalf("admission callback close failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock closing retired snapshot inside AcquireSnapshotWithAllocationAdmission callback")
+	}
+
+	var newSnap *Snapshot
+	select {
+	case newSnap = <-newSnapCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AcquireSnapshotWithAllocationAdmission to return")
+	}
+	if newSnap != nil {
+		defer newSnap.Close()
+	}
+
+	// Background loop should be woken promptly via scavengeCh and enforce the cap.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.ghostManager.mu.Lock()
+		unpinned := 0
+		for _, ghost := range d.ghostManager.ghosts {
+			if ghostUnpinned(ghost.gen) {
+				unpinned++
+			}
+		}
+		d.ghostManager.mu.Unlock()
+		if unpinned <= defaultIndexGhostMaxCount {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d.ghostManager.mu.Lock()
+	unpinned := 0
+	for _, ghost := range d.ghostManager.ghosts {
+		if ghostUnpinned(ghost.gen) {
+			unpinned++
+		}
+	}
+	d.ghostManager.mu.Unlock()
+	if unpinned > defaultIndexGhostMaxCount {
+		t.Fatalf("unpinned ghost count=%d exceeds cap %d after async scavenge", unpinned, defaultIndexGhostMaxCount)
+	}
+	if retiredGen.refs.Load() != 0 {
+		t.Fatalf("expected retired generation refs=0, got %d", retiredGen.refs.Load())
+	}
+}
+
+func TestIndexGhostManager_ByteCapUsesPagerMappingCapacity(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.db = db
+
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	p, err := pager.OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), chunkSize, pager.OpenOptions{
+		DisablePreGrow: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allocate a single logical page while the underlying chunk maps 32 MiB.
+	if err := p.GrowTo(1); err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	logicalBytes := p.PageCount() * page.PageSize
+	mappedBytes := p.MappingCapacityBytes()
+	if logicalBytes >= defaultIndexGhostMaxBytes {
+		_ = p.Close()
+		t.Fatalf("expected logical bytes (%d) < defaultIndexGhostMaxBytes (%d)", logicalBytes, defaultIndexGhostMaxBytes)
+	}
+	if mappedBytes <= defaultIndexGhostMaxBytes {
+		_ = p.Close()
+		t.Fatalf("expected mapped capacity (%d) > defaultIndexGhostMaxBytes (%d)", mappedBytes, defaultIndexGhostMaxBytes)
+	}
+
+	g, err := newIndexGenWithMetadata(1, p, nil, nil, &owner)
+	if err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	if got := ghostIndexMappedBytes(g); got != mappedBytes {
+		_ = g.close()
+		t.Fatalf("ghostIndexMappedBytes=%d, want MappingCapacityBytes=%d", got, mappedBytes)
+	}
+	if rem := g.release(); rem != 0 {
+		_ = g.close()
+		t.Fatalf("expected refs=0, got %d", rem)
+	}
+	if metadata, charge, err := m.add(g); err != nil || metadata != nil || charge != 0 {
+		t.Fatalf("add(g)=(%p,%d,%v)", metadata, charge, err)
+	}
+	if !g.closeCompleted {
+		t.Fatal("expected retired generation with 32 MiB mapped capacity and 4 KiB logical extent to be evicted immediately")
+	}
+
+	db.closeGhostManagerCompletionV6(true)
+	if owner.Bytes() != 0 {
+		t.Fatalf("retained bytes after teardown=%d, want 0", owner.Bytes())
 	}
 }

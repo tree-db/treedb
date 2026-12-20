@@ -138,7 +138,10 @@ func (db *DB) maybeReleaseRetiredIndex(gen *indexGen) {
 	var charge uint64
 	var err error
 	if db.ghostManager != nil {
-		metadata, charge, err = db.ghostManager.add(gen)
+		// Snapshot.Close can run inside AcquireSnapshotWithAllocationAdmission's
+		// callback while the caller's acquisition phase is active. Enqueue without
+		// synchronously waiting for snapshot acquisitions to drain.
+		metadata, charge, err = db.ghostManager.addAsync(gen)
 	} else {
 		metadata, charge, err = gen.closeWithCompletionV6()
 	}

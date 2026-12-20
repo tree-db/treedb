@@ -109,6 +109,7 @@ const (
 
 var (
 	ErrCollectionNotFound                = errors.New("collections: collection not found")
+	ErrCollectionAlreadyExists           = errors.New("collections: collection already exists")
 	ErrCollectionSchemaIncompatible      = errors.New("collections: existing schema is incompatible")
 	ErrDocumentExists                    = errors.New("collections: document already exists")
 	ErrDuplicateDocumentID               = errors.New("collections: duplicate document id in batch")

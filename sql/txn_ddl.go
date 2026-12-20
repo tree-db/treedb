@@ -270,6 +270,28 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 	cleanupAbortedTableSliceWithLock(ctx, mgr, names, locksHeld)
 }
 
+var testBeforeStageCreateInTx func(table string)
+
+func (c *sqlConn) stageCreateTableInTx(stmt *CreateTableStmt, meta collections.CollectionMeta) (driver.Result, bool, error) {
+	if testBeforeStageCreateInTx != nil {
+		testBeforeStageCreateInTx(stmt.Name)
+	}
+	addedRef := c.trackStagedCreate(stmt.Name)
+	if err := c.activeTx.StageCreateCollection(meta); err != nil {
+		if addedRef {
+			c.untrackStagedCreate(stmt.Name)
+		}
+		if errors.Is(err, collections.ErrCollectionAlreadyExists) {
+			if stmt.IfNotExists {
+				return driver.RowsAffected(0), true, nil
+			}
+			return nil, false, schemaErr("42P07", "relation %q already exists", stmt.Name)
+		}
+		return nil, false, err
+	}
+	return nil, false, nil
+}
+
 func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt, params []ParamValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -320,12 +342,8 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
-	addedRef := c.trackStagedCreate(stmt.Name)
-	if err := c.activeTx.StageCreateCollection(meta); err != nil {
-		if addedRef {
-			c.untrackStagedCreate(stmt.Name)
-		}
-		return nil, err
+	if res, noop, err := c.stageCreateTableInTx(stmt, meta); err != nil || noop {
+		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
@@ -415,12 +433,8 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err != nil {
 		return nil, err
 	}
-	addedRef := c.trackStagedCreate(stmt.Name)
-	if err := c.activeTx.StageCreateCollection(meta); err != nil {
-		if addedRef {
-			c.untrackStagedCreate(stmt.Name)
-		}
-		return nil, err
+	if res, noop, err := c.stageCreateTableInTx(stmt, meta); err != nil || noop {
+		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {

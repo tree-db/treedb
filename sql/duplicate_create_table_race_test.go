@@ -1370,3 +1370,105 @@ func TestDuplicateCreateTableCreateThenDropRetainsPendingReset(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateCreateTableTransactionalStageRace(t *testing.T) {
+	cases := []struct {
+		name        string
+		stmtSQL     string
+		ifNotExists bool
+		tbl         string
+	}{
+		{
+			name:    "create_table_42p07",
+			stmtSQL: `CREATE TABLE stage_race_create (id BIGINT PRIMARY KEY, body TEXT)`,
+			tbl:     "stage_race_create",
+		},
+		{
+			name:        "create_table_if_not_exists_noop",
+			stmtSQL:     `CREATE TABLE IF NOT EXISTS stage_race_create_ine (id BIGINT PRIMARY KEY, body TEXT)`,
+			ifNotExists: true,
+			tbl:         "stage_race_create_ine",
+		},
+		{
+			name:    "ctas_42p07",
+			stmtSQL: `CREATE TABLE stage_race_ctas AS SELECT id, label FROM stage_race_src`,
+			tbl:     "stage_race_ctas",
+		},
+		{
+			name:        "ctas_if_not_exists_noop",
+			stmtSQL:     `CREATE TABLE IF NOT EXISTS stage_race_ctas_ine AS SELECT id, label FROM stage_race_src`,
+			ifNotExists: true,
+			tbl:         "stage_race_ctas_ine",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := dupTblOpenNativeManager(t)
+			defer cleanup()
+			db := OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+			ctx := context.Background()
+
+			if _, err := db.Exec(`CREATE TABLE stage_race_src (id BIGINT PRIMARY KEY, label TEXT)`); err != nil {
+				t.Fatalf("seed src: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO stage_race_src (id, label) VALUES (1, 'a')`); err != nil {
+				t.Fatalf("seed src row: %v", err)
+			}
+
+			c := &sqlConn{connector: NewConnector(mgr)}
+			if _, err := c.ExecContext(ctx, `BEGIN`, nil); err != nil {
+				t.Fatalf("BEGIN: %v", err)
+			}
+			defer func() {
+				if c.activeTx != nil {
+					_ = c.abortActiveTx()
+				}
+			}()
+
+			fired := false
+			var publishErr error
+			prevHook := testBeforeStageCreateInTx
+			testBeforeStageCreateInTx = func(table string) {
+				if table != tc.tbl || fired {
+					return
+				}
+				fired = true
+				// Publish destination table with an incompatible schema right between
+				// CollectionExistsInTx and StageCreateCollection.
+				_, publishErr = db.Exec(`CREATE TABLE ` + tc.tbl + ` (id BIGINT PRIMARY KEY, other INT)`)
+			}
+			defer func() {
+				testBeforeStageCreateInTx = prevHook
+			}()
+
+			_, err := c.ExecContext(ctx, tc.stmtSQL, nil)
+			if !fired {
+				t.Fatalf("expected testBeforeStageCreateInTx hook to fire")
+			}
+			if publishErr != nil {
+				t.Fatalf("competing autocommit CREATE TABLE failed: %v", publishErr)
+			}
+			if tc.ifNotExists {
+				if err != nil {
+					t.Fatalf("IF NOT EXISTS staging race err = %v, want nil no-op", err)
+				}
+			} else {
+				var se *SQLStateError
+				if !errors.As(err, &se) || se.SQLState() != "42P07" {
+					t.Fatalf("staging race err = %v, want SQLSTATE 42P07", err)
+				}
+			}
+
+			// Newly acquired staged-create ref must have been released cleanly.
+			key := makeTableLockKey(mgr, tc.tbl)
+			sqlTableLockMu.Lock()
+			_, leaked := sqlTableLocks[key]
+			sqlTableLockMu.Unlock()
+			if leaked {
+				t.Fatalf("staged-create ref for key %+v leaked after staging race", key)
+			}
+		})
+	}
+}

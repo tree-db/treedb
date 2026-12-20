@@ -674,9 +674,25 @@ func (c *sqlConn) withTriggerStmtSavepoint(table string, fn func() error) error 
 	return fn()
 }
 
+func (c *sqlConn) checkInsertTargetTxSupport(s *InsertStmt) error {
+	if c == nil || c.activeTx == nil || c.connector == nil || c.connector.mgr == nil || s == nil || s.Select == nil {
+		return nil
+	}
+	if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+		return pErr
+	} else if isPart {
+		return nil
+	}
+	_, err := c.activeTx.Meta(s.Table)
+	return err
+}
+
 func (c *sqlConn) materializeInsertSelectForTriggersInTx(ctx context.Context, s *InsertStmt, params []ParamValue) (*InsertStmt, int, error) {
 	if s.Select == nil {
 		return s, -1, nil
+	}
+	if err := c.checkInsertTargetTxSupport(s); err != nil {
+		return nil, -1, err
 	}
 	colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, s.Select, params)
 	if err != nil {

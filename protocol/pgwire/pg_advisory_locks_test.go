@@ -921,3 +921,38 @@ func TestPGWire_BeginPreservesExecutedQueryForAdvScope(t *testing.T) {
 	}
 	_ = cA.simpleQuery(`ROLLBACK`)
 }
+
+func TestPGWire_ExtendedInsertSelectFallbackSingleHold(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	// Legacy template-v1 target triggers ErrTxnUnsupportedSchema -> rollbackStorageAttempt fallback.
+	if res := cA.simpleQuery(`CREATE TABLE adv_ins_sel (ok BOOLEAN)`); res.err != nil {
+		t.Fatalf("CREATE TABLE adv_ins_sel: %s: %v", res.err.Code, res.err)
+	}
+
+	cA.writeParse("", `INSERT INTO adv_ins_sel (ok) SELECT pg_try_advisory_lock(2901)`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err != nil {
+		t.Fatalf("extended INSERT ... SELECT failed: %s: %v", res.err.Code, res.err)
+	}
+
+	// Verify stored value is true.
+	if res := cA.simpleQuery(`SELECT ok FROM adv_ins_sel`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("expected stored ok='t', got %+v", res)
+	}
+
+	// A single unlock MUST release the lock completely (fallback must not double-acquire).
+	if res := cA.simpleQuery(`SELECT pg_advisory_unlock(2901)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("cA first unlock failed: %+v", res)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(2901)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("cB could not acquire 2901 after single unlock (fallback double-acquired!): %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}

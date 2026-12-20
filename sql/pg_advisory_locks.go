@@ -416,6 +416,13 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			owner.advisoryMu.Unlock()
 			return nil
 		}
+		if owner.txDDLUnlock != nil {
+			clearWaitLocked(true)
+			t.cleanupIfEmptyLocked(k, e)
+			t.mu.Unlock()
+			owner.advisoryMu.Unlock()
+			return schemaErr("0A000", "cannot wait on advisory lock while holding transaction DDL barrier")
+		}
 		if t.wouldDeadlockLocked(owner, k, shared) {
 			clearWaitLocked(true)
 			t.cleanupIfEmptyLocked(k, e)

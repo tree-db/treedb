@@ -1875,3 +1875,109 @@ func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
 	}
 	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGAdvisoryLock_LateralJoinOnCondition(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_lat (id BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO adv_lat (id) VALUES (2951), (2952)`); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// c1 holds 2951 so only row 2952 matches JOIN LATERAL ... ON pg_try_advisory_lock(t.id).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(2951)`)
+	rows, err := c2.QueryContext(ctx, `SELECT t.id FROM adv_lat t JOIN LATERAL (SELECT t.id AS id) s ON pg_try_advisory_lock(t.id) ORDER BY t.id`)
+	if err != nil {
+		t.Fatalf("JOIN LATERAL ON pg_try_advisory_lock: %v", err)
+	}
+	var got []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		got = append(got, id)
+	}
+	rows.Close()
+	if len(got) != 1 || got[0] != 2952 {
+		t.Fatalf("JOIN LATERAL matched ids = %v, want [2952]", got)
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(2952)`) {
+		t.Fatal("c1 acquired 2952 despite c2 locking it in JOIN LATERAL ON")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_TxDDLBarrierRejectsContendedWait(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_ddl WITH (document_format = 'json')`); err != nil {
+		t.Fatal(err)
+	}
+
+	cA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cA.Close()
+	cB, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cB.Close()
+
+	// Session A holds advisory lock 1.
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock(1)`)
+
+	// Session B starts a tx and performs DML, acquiring txDDLUnlock.
+	txB, err := cB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = txB.Rollback() }()
+	if _, err := txB.ExecContext(ctx, `INSERT INTO adv_ddl (_id, v) VALUES ('d1', 1)`); err != nil {
+		t.Fatalf("txB insert: %v", err)
+	}
+
+	// Contended blocking advisory wait while holding txDDLUnlock MUST fail
+	// immediately with SQLSTATE 0A000 instead of deadlocking with ALTER TABLE.
+	var dummy stdsql.NullBool
+	err = txB.QueryRowContext(ctx, `SELECT pg_advisory_lock(1)`).Scan(&dummy)
+	var se *SQLStateError
+	if !errors.As(err, &se) || se.SQLState() != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for contended wait holding txDDLUnlock, got %v", err)
+	}
+
+	// Uncontended blocking advisory lock still succeeds while holding txDDLUnlock.
+	if err := txB.QueryRowContext(ctx, `SELECT pg_advisory_lock(2)`).Scan(&dummy); err != nil {
+		t.Fatalf("uncontended pg_advisory_lock(2) failed while holding txDDLUnlock: %v", err)
+	}
+	if err := txB.Rollback(); err != nil {
+		t.Fatalf("txB rollback: %v", err)
+	}
+	// Session A's ALTER TABLE completes cleanly (not deadlocked).
+	if _, err := cA.ExecContext(ctx, `ALTER TABLE adv_ddl ADD COLUMN extra TEXT`); err != nil {
+		t.Fatalf("cA ALTER TABLE failed: %v", err)
+	}
+	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_unlock_all()`)
+	advLockQueryNull(t, ctx, cB, `SELECT pg_advisory_unlock_all()`)
+}

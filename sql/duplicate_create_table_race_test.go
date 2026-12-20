@@ -1427,10 +1427,10 @@ func TestDuplicateCreateTableSavepointDropRollbackRestoresStagedCreateRef(t *tes
 		afterDrop = e.stagedCreates
 	}
 	sqlTableLockMu.Unlock()
-	if afterDrop != 1 {
+	if afterDrop != 2 {
 		_ = cA.abortActiveTx()
 		_ = cB.abortActiveTx()
-		t.Fatalf("stagedCreates after txB DROP = %d, want 1 (txA only)", afterDrop)
+		t.Fatalf("stagedCreates after txB DROP with live savepoint sp1 = %d, want 2 (txA + txB savepoint)", afterDrop)
 	}
 	if _, err := cB.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`, nil); err != nil {
 		_ = cA.abortActiveTx()
@@ -1545,6 +1545,93 @@ func TestDuplicateCreateTableSavepointPreservesOuterSequence(t *testing.T) {
 	}
 	if maxID != 2 {
 		t.Fatalf("max id = %d, want 2", maxID)
+	}
+}
+
+func TestDuplicateCreateTableSavepointProtectsAgainstCompetingReset(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	tbl := "sp_competing_reset_seq"
+	key := makeTableLockKey(mgr, tbl)
+
+	// txA creates t, inserts SERIAL id=1, takes savepoint spA, and drops t.
+	cA := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cA.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cA BEGIN: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA CREATE TABLE: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA INSERT a: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `SAVEPOINT spA`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA SAVEPOINT spA: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `DROP TABLE `+tbl, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA DROP TABLE: %v", err)
+	}
+
+	// txB takes savepoint spB, creates the same table, and rolls back to spB
+	// (attempting a sequence reset while txA's spA can still restore the table).
+	cB := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cB.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB BEGIN: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `SAVEPOINT spB`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB SAVEPOINT spB: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB CREATE TABLE: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `ROLLBACK TO SAVEPOINT spB`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB ROLLBACK TO spB: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB ROLLBACK: %v", err)
+	}
+
+	// txA rolls back to spA, restoring row id=1, and inserts a second row (must get id=2).
+	if _, err := cA.ExecContext(ctx, `ROLLBACK TO SAVEPOINT spA`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA ROLLBACK TO spA: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('b')`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA INSERT b after ROLLBACK TO spA: %v", err)
+	}
+	if err := cA.commitActiveTx(ctx, cA.activeTx); err != nil {
+		t.Fatalf("cA COMMIT: %v", err)
+	}
+
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	var maxID int64
+	if err := db.QueryRow(`SELECT MAX(id) FROM ` + tbl).Scan(&maxID); err != nil {
+		t.Fatalf("MAX(id): %v", err)
+	}
+	if maxID != 2 {
+		t.Fatalf("max id = %d, want 2", maxID)
+	}
+	sqlTableLockMu.Lock()
+	_, leaked := sqlTableLocks[key]
+	sqlTableLockMu.Unlock()
+	if leaked {
+		t.Fatalf("table lock entry for key %+v leaked", key)
 	}
 }
 

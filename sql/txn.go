@@ -273,6 +273,15 @@ func (c *sqlConn) trackStagedCreate(table string) bool {
 	return true
 }
 
+func (c *sqlConn) savepointsRetainStagedCreate(table string) bool {
+	for _, sp := range c.savepoints {
+		if _, ok := sp.txStagedCreateRefs[table]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *sqlConn) untrackStagedCreate(table string) {
 	if c.txStagedCreateRefs == nil {
 		return
@@ -542,8 +551,16 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				}
 				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
 				restoredRefs := cloneStringSet(c.savepoints[i].txStagedCreateRefs)
+				c.savepoints = c.savepoints[:i+1]
 				for tbl := range c.txStagedCreateRefs {
 					if _, keep := restoredRefs[tbl]; !keep {
+						if c.savepointsRetainStagedCreate(tbl) {
+							if restoredRefs == nil {
+								restoredRefs = make(map[string]struct{})
+							}
+							restoredRefs[tbl] = struct{}{}
+							continue
+						}
 						if discardedRefs == nil {
 							discardedRefs = make(map[string]struct{})
 						}
@@ -567,31 +584,12 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.searchPath = append([]string(nil), c.savepoints[i].searchPath...)
 				c.searchPathSet = c.savepoints[i].searchPathSet
 				c.txHasLocalSearchPath = c.savepoints[i].hasLocalSearchPath
-				c.savepoints = c.savepoints[:i+1]
 				break
 			}
 		}
 		if c.connector != nil && len(discardedRefs) > 0 {
 			releaseStagedCreateRefs(c.connector.mgr, discardedRefs)
-			var cleanupRefs map[string]struct{}
-			for tbl := range discardedRefs {
-				retainedBySavepoint := false
-				for _, sp := range c.savepoints {
-					if _, keep := sp.txStagedCreateRefs[tbl]; keep {
-						retainedBySavepoint = true
-						break
-					}
-				}
-				if !retainedBySavepoint {
-					if cleanupRefs == nil {
-						cleanupRefs = make(map[string]struct{})
-					}
-					cleanupRefs[tbl] = struct{}{}
-				}
-			}
-			if len(cleanupRefs) > 0 {
-				cleanupAbortedTableNamesWithContext(ctx, c.connector.mgr, cleanupRefs)
-			}
+			cleanupAbortedTableNamesWithContext(ctx, c.connector.mgr, discardedRefs)
 		}
 		return driver.RowsAffected(0), nil
 

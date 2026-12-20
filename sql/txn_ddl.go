@@ -279,7 +279,9 @@ func (c *sqlConn) stageCreateTableInTx(stmt *CreateTableStmt, meta collections.C
 	addedRef := c.trackStagedCreate(stmt.Name)
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		if addedRef {
-			c.untrackStagedCreate(stmt.Name)
+			if !c.savepointsRetainStagedCreate(stmt.Name) {
+				c.untrackStagedCreate(stmt.Name)
+			}
 		}
 		if errors.Is(err, collections.ErrCollectionAlreadyExists) {
 			if stmt.IfNotExists {
@@ -503,7 +505,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
-	c.untrackStagedCreate(stmt.Name)
+	if !c.savepointsRetainStagedCreate(stmt.Name) {
+		c.untrackStagedCreate(stmt.Name)
+	}
 	if c.txTypeBindings == nil {
 		c.txTypeBindings = make(map[string]map[string]string)
 	}

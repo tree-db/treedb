@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -5385,5 +5386,195 @@ func TestValueLogRewriteOnline_SwapCapCacheIsScopedByBatchSize(t *testing.T) {
 	}
 	if statsLarger.SegmentCountReductionAborted || statsLarger.RecordsCopied != totalSwaps {
 		t.Fatalf("expected BatchSize=16 to copy all %d records, got=%+v", totalSwaps, statsLarger)
+	}
+}
+
+func TestCompactStorageRewritePlanOptions_PropagatesBatchSizeAndConsistentSkipCache(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	planOpts := compactStorageRewritePlanOptions(CompactStorageOptions{
+		ValueLogRewriteBatchSize:       1,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+		ValueLogRewriteMaxCopiedBytes:  4 << 20,
+	}, nil)
+	if planOpts.BatchSize != 1 {
+		t.Fatalf("expected compactStorageRewritePlanOptions BatchSize=1, got=%d", planOpts.BatchSize)
+	}
+
+	const recsPerSeg = 6
+	for seq := uint32(1); seq <= 2; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(85_100_000+seq*100), recsPerSeg, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x20 + seq*10 + uint32(i))}, 128)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			if err := b.SetPointer([]byte(fmt.Sprintf("csb-%d-%02d", seq, i)), p); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+	}
+	// Keep seq 2 sealed behind seq 3.
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 85_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0x77}, 128)
+	})
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	var batchMeta struct {
+		root            maintenanceRoot
+		collectionState *collectionRewriteRootState
+		swaps           []rewriteSwap
+	}
+	batchMetaSize := int64(unsafe.Sizeof(batchMeta))
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	const totalSwaps = recsPerSeg * 2
+	prevCap := deferredRewriteSwapMaxBytes
+	deferredRewriteSwapMaxBytes = int64(16<<10) + totalSwaps*deferredRewriteSwapStructSize + 2*batchMetaSize
+	defer func() { deferredRewriteSwapMaxBytes = prevCap }()
+
+	// Record a BatchSize=1 swap-cap rejection.
+	if _, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	}); !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected BatchSize=1 swap-cap rejection, got=%v", err)
+	}
+
+	// Planning with ValueLogRewriteBatchSize=1 skips the rejected pair;
+	// planning with ValueLogRewriteBatchSize=16 still selects it.
+	opts1 := compactStorageRewritePlanOptions(CompactStorageOptions{
+		ValueLogRewriteBatchSize:       1,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+	}, nil)
+	plan1, err := d.ValueLogRewritePlan(ctx, opts1)
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(batchSize=1): %v", err)
+	}
+	if plan1.SegmentsSelected != 0 {
+		t.Fatalf("expected batchSize=1 plan to skip rejected pair, got=%v", plan1.SourceFileIDs)
+	}
+	opts16 := compactStorageRewritePlanOptions(CompactStorageOptions{
+		ValueLogRewriteBatchSize:       16,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+	}, nil)
+	plan16, err := d.ValueLogRewritePlan(ctx, opts16)
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan(batchSize=16): %v", err)
+	}
+	if plan16.SegmentsSelected != 2 {
+		t.Fatalf("expected batchSize=16 plan to still select [id1 id2], got=%v", plan16.SourceFileIDs)
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceRevalidatesCollectionRootEpoch(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Seed two small sealed lane-253 segments referenced from the user root
+	// and verify the deferred rewrite holds the scan snapshot open across
+	// pendingCoalesceBatches apply, then exercises systemEpoch revalidation.
+	for seq := uint32(1); seq <= 2; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(86_100_000+seq*100), 2, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x40 + seq*5 + uint32(i))}, 256)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			if err := b.SetPointer([]byte(fmt.Sprintf("cr-%d-%d", seq, i)), p); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+
+	// Verify deferred publish keeps the scan snapshot pinned when batch 0
+	// applies (preventing concurrent page-ID reuse during deferred publish),
+	// and unregisters it cleanly before returning.
+	pinnedAtBatch0 := uint64(math.MaxUint64)
+	unreg := registerValueLogRewriteDeferredBatchHook(func(batchIndex int) {
+		if batchIndex == 0 {
+			pinnedAtBatch0 = d.idx.Load().registry.MinPinnedSeq()
+		}
+	})
+	defer unreg()
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 4 || stats.SegmentCountReductionAborted {
+		t.Fatalf("expected 4 records copied, got=%+v", stats)
+	}
+	if pinnedAtBatch0 == math.MaxUint64 {
+		t.Fatalf("expected scan snapshot pinned during deferred batch apply (MinPinnedSeq < MaxUint64)")
+	}
+	if afterPin := d.idx.Load().registry.MinPinnedSeq(); afterPin != math.MaxUint64 {
+		t.Fatalf("expected scan snapshot released after ValueLogRewriteOnline returned, got MinPinnedSeq=%d", afterPin)
+	}
+
+	// Verify applyRewriteSwapBatchToCollectionRootWithOwner revalidates
+	// descriptor aliases whenever systemEpochSet is false or systemEpoch drifts,
+	// even if systemRoot page ID matches.
+	d.mu.RLock()
+	sysRoot := d.meta.SystemRootPageID
+	sysEpoch := d.systemRootPublishEpoch.Load()
+	d.mu.RUnlock()
+	staleState := &collectionRewriteRootState{
+		descriptorKey:  []byte("nonexistent-descriptor"),
+		rootID:         12345,
+		systemRoot:     sysRoot,
+		systemEpoch:    sysEpoch,
+		systemEpochSet: false,
+	}
+	if sysRoot != 0 {
+		// With systemEpochSet=false and missing descriptor, revalidation must
+		// run and return nil without mutating the nonexistent stale rootID.
+		if err := d.applyRewriteSwapBatchToCollectionRootWithOwner(staleState, nil, false, nil); err != nil {
+			t.Fatalf("expected clean no-op when descriptor removed, got=%v", err)
+		}
+	}
+	// Also test epoch mismatch when systemRoot matches (ABA guard).
+	staleEpochState := &collectionRewriteRootState{
+		descriptorKey:  []byte("nonexistent-descriptor"),
+		rootID:         12345,
+		systemRoot:     sysRoot,
+		systemEpoch:    sysEpoch + 99,
+		systemEpochSet: true,
+	}
+	if sysRoot != 0 {
+		if err := d.applyRewriteSwapBatchToCollectionRootWithOwner(staleEpochState, nil, false, nil); err != nil {
+			t.Fatalf("expected clean no-op on systemEpoch mismatch, got=%v", err)
+		}
 	}
 }

@@ -832,6 +832,8 @@ type collectionRewriteRootState struct {
 	rootID            uint64
 	inspectedRootID   uint64
 	systemRoot        uint64
+	systemEpoch       uint64
+	systemEpochSet    bool
 	storagePolicy     OrderedRootStoragePolicy
 }
 
@@ -5773,29 +5775,41 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	selectedSourceBytes := int64(0)
 
 	snap := db.AcquireSnapshot()
+	scanSnapClosed := false
+	closeScanSnap := func(dst *error) {
+		if scanSnapClosed {
+			return
+		}
+		scanSnapClosed = true
+		closeRewriteSnapshot(dst, snap)
+	}
+	// Keep the scan snapshot pinned through deferred publication so concurrent
+	// durable publications cannot retire and reuse captured system/collection
+	// root page IDs before pendingCoalesceBatches finish applying.
+	defer closeScanSnap(&err)
 	if snap == nil {
 		err = fmt.Errorf("missing snapshot")
-		closeRewriteSnapshot(&err, snap)
+		closeScanSnap(&err)
 		return stats, err
 	}
 	if snap.state == nil {
 		err = fmt.Errorf("missing snapshot state")
-		closeRewriteSnapshot(&err, snap)
+		closeScanSnap(&err)
 		return stats, err
 	}
 	if snap.idx == nil {
 		err = fmt.Errorf("missing snapshot index")
-		closeRewriteSnapshot(&err, snap)
+		closeScanSnap(&err)
 		return stats, err
 	}
 	if snap.idx.pager == nil {
 		err = fmt.Errorf("missing snapshot pager")
-		closeRewriteSnapshot(&err, snap)
+		closeScanSnap(&err)
 		return stats, err
 	}
 	roots, err := maintenanceRootsForSnapshot(snap)
 	if err != nil {
-		closeRewriteSnapshot(&err, snap)
+		closeScanSnap(&err)
 		return stats, err
 	}
 	var (
@@ -5856,6 +5870,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			rootID:            root.rootID,
 			inspectedRootID:   root.rootID,
 			systemRoot:        snap.state.SystemRootPageID,
+			systemEpochSet:    !deferPublishForSegmentReduction,
 			storagePolicy:     storagePolicy,
 		}, nil
 	}
@@ -6213,12 +6228,12 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
 						stats.SegmentCountReductionAborted = true
 						var closeErr error
-						closeRewriteSnapshot(&closeErr, snap)
+						closeScanSnap(&closeErr)
 						return stats, joinNonNilErrors(cleanupErr, closeErr)
 					}
 					if autoRequireMultipleContributingSources && !isCoalesceOnlyPlan && !callerHasContributorGuard && opts.retryStaleOnlyWithoutCoalesce != nil {
 						var closeErr error
-						closeRewriteSnapshot(&closeErr, snap)
+						closeScanSnap(&closeErr)
 						if cleanupErr == nil && closeErr == nil {
 							*opts.retryStaleOnlyWithoutCoalesce = true
 							return stats, nil
@@ -6228,11 +6243,13 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				}
 				err = joinNonNilErrors(err, cleanupErr)
 			}
-			closeRewriteSnapshot(&err, snap)
+			closeScanSnap(&err)
 			return stats, err
 		}
 	}
-	closeRewriteSnapshot(&err, snap)
+	if !deferPublishForSegmentReduction {
+		closeScanSnap(&err)
+	}
 	if err != nil {
 		if deferPublishForSegmentReduction {
 			err = joinNonNilErrors(err, abortUnpublishedDeferred(writer))
@@ -6397,6 +6414,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			runValueLogRewriteDeferredBatchHook(i)
 		}
 		pendingCoalesceBatches = nil
+		closeScanSnap(&err)
+		if err != nil {
+			return stats, err
+		}
 	}
 	if err := writer.Sync(); err != nil {
 		return stats, err
@@ -7083,7 +7104,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		return nil
 	}
 
-	if target.systemRoot != systemRoot || target.rootID == 0 || len(target.descriptorAliases) == 0 {
+	if !target.systemEpochSet || target.systemEpoch != systemEpoch || target.systemRoot != systemRoot || target.rootID == 0 || len(target.descriptorAliases) == 0 {
 		reader := newValueReader(state.ValueLogSet)
 		collectionRoot, descriptorAliases, ok, err := lookupCollectionRootDescriptorAliases(idx.pager, reader, systemRoot, target.descriptorKey, target.descriptorAliases, target.rootID)
 		if err != nil {
@@ -7101,6 +7122,8 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 		target.rootID = collectionRoot
 		target.descriptorAliases = descriptorAliases
 		target.systemRoot = systemRoot
+		target.systemEpoch = systemEpoch
+		target.systemEpochSet = true
 	}
 	collectionRoot := target.rootID
 	if target.storagePolicy == OrderedRootStorageDefault || target.inspectedRootID != collectionRoot {

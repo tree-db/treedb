@@ -1867,6 +1867,84 @@ func TestIndexGhostManager_ConcurrentCloseDuringPreAdmissionVacuumNoRace(t *test
 	}
 }
 
+func TestIndexGhostManager_BackgroundScavengeHandlesDeferredWhenGhostAllocRefused(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.start(db)
+	defer db.closeGhostManagerCompletionV6(true)
+
+	// Create both generations before freezing retained metadata so their own
+	// birth charges fit, leaving zero headroom for growing m.ghosts.
+	pinnedGen := newUnpinnedTestIndexGen(t, 301, &owner)
+	pinID, err := pinnedGen.registry.Register(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedGen := newUnpinnedTestIndexGen(t, 302, &owner)
+
+	// Freeze retained metadata at its current usage (zero headroom) while
+	// m.ghosts is completely empty, so addAsync falls back to the intrusive
+	// deferred queue.
+	budget := &refuseAboveBudget{limit: ^uint64(0)}
+	capture, err := owner.Enroll(budget)
+	if err != nil {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal(err)
+	}
+	defer capture.Close()
+	budget.limit = budget.used
+
+	// Enqueue a pinned generation first; background scavenging must leave it
+	// open and must not spin.
+	if _, _, err := m.addAsync(pinnedGen); err != nil {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if indexGenCloseCompleted(pinnedGen) {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal("pinned deferred generation closed while still pinned")
+	}
+
+	// Enqueue an unpinned generation with m.ghosts still empty; the background
+	// scavenger must close it promptly without any explicit drain call.
+	if _, _, err := m.addAsync(unpinnedGen); err != nil {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if indexGenCloseCompleted(unpinnedGen) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !indexGenCloseCompleted(unpinnedGen) {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal("expected background scavenger to close unpinned deferred generation with empty m.ghosts and refused growth")
+	}
+	if indexGenCloseCompleted(pinnedGen) {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatal("pinned deferred generation closed while unpinned entry was scavenged")
+	}
+
+	m.mu.Lock()
+	remDeferred := m.deferredLen
+	remGhosts := len(m.ghosts)
+	m.mu.Unlock()
+	if remDeferred+remGhosts != 1 {
+		pinnedGen.registry.Unregister(pinID)
+		t.Fatalf("expected only pinned generation retained (deferred=%d ghosts=%d)", remDeferred, remGhosts)
+	}
+	pinnedGen.registry.Unregister(pinID)
+}
+
 func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")

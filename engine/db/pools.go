@@ -855,13 +855,30 @@ func ghostIsNewer(a, b ghostIndex) bool {
 	return a.seq > b.seq
 }
 
-func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
-	// Called on explicitDrain when flushDeferredLocked could not grow m.ghosts
-	// under retainedalloc pressure. Steal the deferred slice under retirementMu
-	// and dispose unpinned entries directly without growing m.ghosts.
+func (m *indexGhostManager) hasUnpinnedDeferredLocked() bool {
+	for entry := m.deferredHead; entry != nil; entry = entry.ghostNext {
+		if ghostUnpinned(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB, drainCutoffSeq uint64) {
+	// Called when m.deferredHead still holds unpinned entries after
+	// drainSnapshotAcquiresForRetirement. Try promoting into m.ghosts first
+	// (in case metadata headroom returned); if growth is still refused, steal
+	// the intrusive list under retirementMu and dispose eligible unpinned
+	// entries directly without allocating.
 	m.retirementMu.Lock()
 	m.mu.Lock()
 	if m.stopped || m.deferredHead == nil {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	m.flushDeferredLocked()
+	if !m.hasUnpinnedDeferredLocked() {
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
 		return
@@ -878,7 +895,7 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 	for entry := head; entry != nil; {
 		next := entry.ghostNext
 		entry.ghostNext = nil
-		if !ghostUnpinned(entry) {
+		if entry.ghostSeq > drainCutoffSeq || !ghostUnpinned(entry) {
 			if keptTail == nil {
 				keptHead = entry
 				keptTail = entry
@@ -899,8 +916,8 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 	}
 	m.mu.Lock()
 	if keptHead != nil {
-		// Prepend still-pinned entries ahead of any newly deferred generations
-		// with zero allocation and zero metadata error paths.
+		// Prepend kept entries ahead of any newly deferred generations with
+		// zero allocation and zero metadata error paths.
 		keptTail.ghostNext = m.deferredHead
 		m.deferredHead = keptHead
 		if m.deferredTail == nil {
@@ -910,7 +927,7 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 	}
 	m.disposing = false
 	m.flushDeferredLocked()
-	if m.deferredLen > 0 || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
+	if m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
 		m.signalScavengeLocked()
 	}
 	m.mu.Unlock()
@@ -938,7 +955,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 			return
 		}
 		m.flushDeferredLocked()
-		hadDeferredRemain = m.deferredLen > 0
+		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
 		now = time.Now()
 		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
 			m.mu.Unlock()
@@ -951,12 +968,13 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 		m.retirementMu.Unlock()
 	} else {
 		m.mu.Lock()
-		if m.stopped || len(m.ghosts) == 0 {
+		if m.stopped || (len(m.ghosts) == 0 && m.deferredLen == 0) {
 			m.mu.Unlock()
 			return
 		}
+		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
 		now = time.Now()
-		if !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
+		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
 			m.mu.Unlock()
 			return
 		}
@@ -975,7 +993,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	}
 
 	if hadDeferredRemain {
-		m.closeOverflowDeferredBatch(ownerDB)
+		m.closeOverflowDeferredBatch(ownerDB, drainCutoffSeq)
 	}
 
 	// The original queue backing doubles as the retirement batch. Serialize
@@ -1110,7 +1128,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	m.mu.Lock()
 	m.disposing = false
 	m.flushDeferredLocked()
-	stillNeedsScavenge := m.deferredLen > 0 || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
+	stillNeedsScavenge := m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	if stillNeedsScavenge {
 		m.signalScavengeLocked()
 	}

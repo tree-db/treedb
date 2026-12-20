@@ -150,6 +150,71 @@ func asciiToLower(b byte) byte {
 	return b
 }
 
+func exprIsTextScalarForCoalesce(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val.Kind == query.KindString
+	case *CastExpr:
+		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(n.TargetType)), "PG_CATALOG.")
+		if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+			norm = strings.TrimSpace(norm[:idx])
+		}
+		switch norm {
+		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "JSONPATH":
+			return true
+		}
+	case *BinaryExpr:
+		return n.Op == query.OpConcat
+	case *CaseExpr:
+		hasText := false
+		for _, w := range n.Whens {
+			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+				continue
+			}
+			if !exprIsTextScalarForCoalesce(w.Result) {
+				return false
+			}
+			hasText = true
+		}
+		if n.Else != nil {
+			if lit, ok := n.Else.(*LiteralExpr); !ok || !lit.Val.IsNullOrMissing() {
+				if !exprIsTextScalarForCoalesce(n.Else) {
+					return false
+				}
+				hasText = true
+			}
+		}
+		return hasText
+	case *FuncExpr:
+		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(n.Name)), "PG_CATALOG.")
+		switch upper {
+		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING",
+			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
+			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
+			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
+			return true
+		case "MIN", "MAX":
+			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0])
+		case "COALESCE":
+			hasText := false
+			for _, arg := range n.Args {
+				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+					continue
+				}
+				if !exprIsTextScalarForCoalesce(arg) {
+					return false
+				}
+				hasText = true
+			}
+			return hasText
+		}
+	}
+	return false
+}
+
 func exprIsTextArrayForCoalesce(e Expr) bool {
 	if e == nil {
 		return false
@@ -185,7 +250,10 @@ func exprIsTextArrayForCoalesce(e Expr) bool {
 			return false
 		}
 		for _, elem := range n.Elements {
-			if lit, ok := elem.(*LiteralExpr); ok && (lit.Val.IsNullOrMissing() || lit.Val.Kind == query.KindString) {
+			if lit, ok := elem.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+				continue
+			}
+			if exprIsTextScalarForCoalesce(elem) {
 				continue
 			}
 			if exprIsTextArrayForCoalesce(elem) {

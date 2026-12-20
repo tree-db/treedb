@@ -4907,6 +4907,9 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 	case *tdbsql.SubscriptExpr:
 		collectExprParamOIDs(x.Target, scope, out)
+		if pe, ok := x.Index.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+			out[pe.Index] = OIDInt4
+		}
 		collectExprParamOIDs(x.Index, scope, out)
 	case *tdbsql.CastExpr:
 		targetUpper := strings.ToUpper(strings.TrimSpace(x.TargetType))

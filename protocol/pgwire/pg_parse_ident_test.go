@@ -32,6 +32,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident(NULL), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT (COALESCE(parse_ident(NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE('{fallback}', ARRAY[LOWER('x')]))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['fallback'])`, OIDTextArray, `{fallback}`},
@@ -131,6 +132,40 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+
+	c.writeParse("pi_sub_param", `SELECT (parse_ident($1))[$2]`, nil)
+	c.writeDescribe('S', "pi_sub_param")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	wantSubParamOIDs := []uint32{OIDText, OIDInt4}
+	if err != nil || typ != respParamDescription || len(payload) != 2+4*len(wantSubParamOIDs) || int(binary.BigEndian.Uint16(payload)) != len(wantSubParamOIDs) {
+		t.Fatalf("subscript param index description = %q %v %v", typ, payload, err)
+	}
+	var gotSubParamOIDs []uint32
+	for i := range wantSubParamOIDs {
+		gotSubParamOIDs = append(gotSubParamOIDs, binary.BigEndian.Uint32(payload[2+4*i:]))
+	}
+	if !slices.Equal(gotSubParamOIDs, wantSubParamOIDs) {
+		t.Fatalf("subscript param index OIDs = %v, want %v", gotSubParamOIDs, wantSubParamOIDs)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_sub_param", []int16{0, 0}, [][]byte{[]byte("public.Notes"), []byte("1")}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("subscript param index bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "public" {
+		t.Fatalf("subscript param index bind returned %q, want %q", row, "public")
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
 	res := c.simpleQuery(`SELECT ARRAY[ARRAY[1, 2], ARRAY[3]]::text[]`)
 	if res.err == nil || res.err.Code != "2202E" {
 		t.Fatalf("ragged text[]: got %v, want SQLSTATE 2202E", res.err)
@@ -154,6 +189,10 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), '{a,}')`)
 	if res.err == nil || res.err.Code != "22P02" {
 		t.Fatalf("COALESCE malformed array literal fallback: got %v, want SQLSTATE 22P02", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE('{a,}', ARRAY[LOWER('x')])`)
+	if res.err == nil || res.err.Code != "22P02" {
+		t.Fatalf("COALESCE malformed literal with ARRAY[LOWER('x')]: got %v, want SQLSTATE 22P02", res.err)
 	}
 }
 

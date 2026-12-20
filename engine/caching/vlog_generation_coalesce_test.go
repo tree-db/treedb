@@ -1,11 +1,13 @@
 package caching
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -2182,5 +2184,171 @@ func TestVlogGenerationRewrite_StagedChunkPenaltyFilterClearsUnderGlobalTrigger(
 		t.Fatalf("currentVlogGenerationRewriteChunkLedger: %v", err)
 	} else if len(remaining) != 0 {
 		t.Fatalf("expected staged chunk ledger cleared after penalty filter, got=%+v", remaining)
+	}
+}
+
+func TestVlogGenerationRewrite_ContinuousProducerWorkDoesNotStarveCoalescing(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, backend)
+	t.Cleanup(cleanup)
+	// Write an incompressible value through caching.DB so retained totalBytes
+	// exceeds the cumulative producer live bytes and maxSourceBytes is not
+	// clamped below one chunk + follow-up coalescing peers.
+	anchor := make([]byte, 256<<10)
+	for i := range anchor {
+		anchor[i] = byte(i*31 + 17 ^ (i >> 8))
+	}
+	if err := db.Set([]byte("anchor"), anchor); err != nil {
+		t.Fatalf("Set anchor: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	vlogDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	const cycles = 8
+	liveVals := make(map[string][]byte, cycles)
+	for i := 1; i <= cycles; i++ {
+		seq := uint32(100 + i)
+		fileID, err := valuelog.EncodeFileID(0, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(0, %d): %v", seq, err)
+		}
+		segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l0-%06d.log", seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", i, err)
+		}
+		liveVal := bytes.Repeat([]byte{byte(0x40 + i)}, 4096)
+		deadVal := bytes.Repeat([]byte{byte(0x90 + i)}, 8192)
+		livePtr, err := w.Append(0, nil, uint64(i*100+1), liveVal)
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Append live(%d): %v", i, err)
+		}
+		deadPtr, err := w.Append(0, nil, uint64(i*100+2), deadVal)
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("Append dead(%d): %v", i, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", i, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", i, err)
+		}
+		if err := backend.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet(%d): %v", i, err)
+		}
+
+		liveKey := fmt.Sprintf("prod-live-%d", i)
+		deadKey := fmt.Sprintf("prod-dead-%d", i)
+		liveVals[liveKey] = liveVal
+		b := backend.NewBatch().(*backenddb.Batch)
+		if err := b.SetPointer([]byte(liveKey), livePtr); err != nil {
+			t.Fatalf("SetPointer live(%d): %v", i, err)
+		}
+		if err := b.SetPointer([]byte(deadKey), deadPtr); err != nil {
+			t.Fatalf("SetPointer dead(%d): %v", i, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", i, err)
+		}
+		_ = b.Close()
+		// Overwrite dead key inline so producer segment is ~67% stale and
+		// eligible for chunk rewrite on every cycle.
+		if err := backend.Set([]byte(deadKey), []byte("tomb")); err != nil {
+			t.Fatalf("Set overwrite dead(%d): %v", i, err)
+		}
+
+		// Pass 1: stage the fresh producer chunk.
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+		db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+		db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+			bypassQuiet:    true,
+			skipCheckpoint: true,
+		})
+		// Pass 2: confirm and execute the explicit producer chunk rewrite,
+		// triggering bounded independently confirmed follow-up coalescing.
+		db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+		forceRewriteStageConfirmDue(t, db)
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+			bypassQuiet:           true,
+			skipRetainedPruneWait: true,
+			skipCheckpoint:        false,
+			rewriteDebtDrain:      true,
+			debugSource:           "rewrite_stage_confirm",
+		})
+	}
+
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	lane253 := 0
+	lane0 := 0
+	var lane253Names []string
+	var lane0Names []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "value-l253-") && strings.HasSuffix(name, ".log") {
+			lane253++
+			lane253Names = append(lane253Names, name)
+		}
+		if strings.HasPrefix(name, "value-l0-0001") && strings.HasSuffix(name, ".log") {
+			lane0++
+			lane0Names = append(lane0Names, name)
+		}
+	}
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	pendingCopy := append([]uint32(nil), db.vlogGenerationFollowUpCoalescePending...)
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	followRuns := db.vlogGenerationFollowUpCoalesceRuns.Load()
+	followUnref := db.vlogGenerationFollowUpCoalesceUnreferenced.Load()
+	t.Logf("after %d producer cycles: lane0=%d (%v) lane253=%d (%v) pending=%v rewriteRuns=%d followRuns=%d followUnref=%d gcDel=%d",
+		cycles, lane0, lane0Names, lane253, lane253Names, pendingCopy,
+		db.vlogGenerationRewriteRuns.Load(),
+		followRuns,
+		followUnref,
+		db.vlogGenerationGCSegmentsDeleted.Load(),
+	)
+	if lane0 >= cycles {
+		t.Fatalf("expected producer segments reclaimed across %d cycles, got lane0=%d", cycles, lane0)
+	}
+	if db.vlogGenerationRewriteRuns.Load() < 4 {
+		t.Fatalf("expected >= 4 producer rewrites across %d cycles, got=%d", cycles, db.vlogGenerationRewriteRuns.Load())
+	}
+	if followRuns < 1 || followUnref < 2 {
+		t.Fatalf("expected follow-up coalescing to consolidate >= 2 lane-253 peers while producer work runs every cycle, got followRuns=%d followUnref=%d", followRuns, followUnref)
+	}
+	if liveLane253 := lane253 - int(followUnref); liveLane253 > 4 {
+		t.Fatalf("expected bounded active/live lane-253 segment count (<= 4) across %d continuous producer rewrite cycles, got=%d (total=%d unref=%d)", cycles, liveLane253, lane253, followUnref)
+	}
+	for k, want := range liveVals {
+		got, err := backend.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) value mismatch", k)
+		}
 	}
 }

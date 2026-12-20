@@ -610,3 +610,135 @@ func TestIndexGhostManager_ExplicitDrainWaitsForInFlightDisposalError(t *testing
 		t.Fatal("timed out waiting for DrainRetiredIndexGenerations after disposal completed")
 	}
 }
+
+func TestIndexGhostManager_ExclusiveRetirementClaimBetweenReleaseAndSnapshotClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes so addAsync evicts immediately
+	p, err := pager.OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), chunkSize, pager.OpenOptions{
+		DisablePreGrow: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.GrowTo(1); err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	oldGen, err := newIndexGenWithMetadata(d.nextIndexID(), p, nil, nil, &owner)
+	if err != nil {
+		_ = p.Close()
+		t.Fatal(err)
+	}
+	d.trackIndex(oldGen)
+
+	pinID, err := oldGen.registry.Register(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	prevHook := testAfterReleaseIndexRefZeroHook
+	testAfterReleaseIndexRefZeroHook = func(g *indexGen) {
+		if g == oldGen {
+			close(paused)
+			<-resume
+		}
+	}
+	defer func() { testAfterReleaseIndexRefZeroHook = prevHook }()
+
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		d.releaseIndex(oldGen)
+	}()
+
+	<-paused
+	// Last snapshot unregisters its pin and triggers maybeReleaseRetiredIndex -> addAsync.
+	oldGen.registry.Unregister(pinID)
+	d.maybeReleaseRetiredIndex(oldGen)
+	if !oldGen.closeCompleted {
+		close(resume)
+		<-releaseDone
+		t.Fatal("expected oversized oldGen to be claimed and closed immediately by maybeReleaseRetiredIndex")
+	}
+
+	// Resuming releaseIndex must observe oldGen already absent from idxAll and
+	// return without touching detached metadata or re-enqueuing oldGen.
+	close(resume)
+	<-releaseDone
+
+	d.idxMu.Lock()
+	_, tracked := d.idxAll[oldGen.id]
+	d.idxMu.Unlock()
+	if tracked {
+		t.Fatal("oldGen should not remain in idxAll")
+	}
+	d.ghostManager.mu.Lock()
+	for _, ghost := range d.ghostManager.ghosts {
+		if ghost.gen == oldGen {
+			d.ghostManager.mu.Unlock()
+			t.Fatal("oldGen was double-enqueued into ghostManager")
+		}
+	}
+	d.ghostManager.mu.Unlock()
+	if owner.Bytes() != 0 {
+		t.Fatalf("expected all retained metadata refunded after exclusive close, got %d", owner.Bytes())
+	}
+}
+
+func BenchmarkIndexGhostManager_ScavengeDeferredBacklog(b *testing.B) {
+	const backlog = 2048
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		var owner retainedalloc.Owner
+		owner.Initialize(0)
+		m, err := newIndexGhostManager(&owner)
+		if err != nil {
+			b.Fatal(err)
+		}
+		db := &DB{ghostManager: m}
+		m.db = db
+		now := time.Now()
+		ghosts := make([]ghostIndex, backlog)
+		for j := range ghosts {
+			g, err := newIndexGenWithMetadata(uint64(j+1), nil, nil, nil, &owner)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = g.release()
+			ghosts[j] = ghostIndex{
+				gen:         g,
+				retiredAt:   now,
+				mappedBytes: 256 << 10,
+				seq:         uint64(j + 1),
+			}
+		}
+		m.mu.Lock()
+		m.ghosts = ghosts
+		m.nextSeq = backlog
+		m.mu.Unlock()
+		b.StartTimer()
+		m.scavenge(defaultIndexGhostMaxAge)
+		b.StopTimer()
+		if len(m.ghosts) != defaultIndexGhostMaxCount {
+			b.Fatalf("len(ghosts)=%d, want %d", len(m.ghosts), defaultIndexGhostMaxCount)
+		}
+		db.closeGhostManagerCompletionV6(true)
+	}
+}

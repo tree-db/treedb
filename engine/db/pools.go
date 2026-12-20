@@ -2,8 +2,10 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -708,17 +710,11 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	m.scavengeWithCapsMode(maxAge, maxCount, maxBytes, true)
 }
 
-func countUnpinnedGhostsLocked(ghosts []ghostIndex) (int, uint64) {
-	count := 0
-	var bytes uint64
-	for i := range ghosts {
-		if !ghostUnpinned(ghosts[i].gen) {
-			continue
-		}
-		count++
-		bytes = saturatingAddUint64(bytes, ghosts[i].mappedBytes)
+func ghostIsNewer(a, b ghostIndex) bool {
+	if !a.retiredAt.Equal(b.retiredAt) {
+		return a.retiredAt.After(b.retiredAt)
 	}
-	return count, bytes
+	return a.seq > b.seq
 }
 
 func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount int, maxBytes uint64, allowWait bool) {
@@ -773,40 +769,72 @@ func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount 
 		return
 	}
 	original := m.ghosts
-	kept, boundary := 0, len(original)
-	for kept < boundary {
-		ghost := original[kept]
+	// Single linear pass partitions original into:
+	//   [0:ineligibleEnd]           pinned or seq > drainCutoffSeq (kept)
+	//   [ineligibleEnd:eligibleEnd] unpinned, seq <= drainCutoffSeq, non-expired
+	//   [eligibleEnd:len(original)] evicted (expired or over-cap)
+	ineligibleEnd, eligibleEnd := 0, len(original)
+	for i := 0; i < eligibleEnd; {
+		ghost := original[i]
 		if ghost.seq > drainCutoffSeq || !ghostUnpinned(ghost.gen) {
-			kept++
+			original[ineligibleEnd], original[i] = original[i], original[ineligibleEnd]
+			ineligibleEnd++
+			i++
 			continue
 		}
 		if maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
-			boundary--
-			original[kept], original[boundary] = original[boundary], original[kept]
+			eligibleEnd--
+			original[i], original[eligibleEnd] = original[eligibleEnd], original[i]
 			continue
 		}
-		kept++
+		i++
 	}
-	unpinnedCount, unpinnedBytes := countUnpinnedGhostsLocked(original[:boundary])
-	for (maxCount >= 0 && unpinnedCount > maxCount) || (maxBytes > 0 && unpinnedBytes > maxBytes) {
-		oldestIdx := -1
-		var oldest ghostIndex
-		for i := 0; i < boundary; i++ {
-			ghost := original[i]
-			if ghost.seq > drainCutoffSeq || !ghostUnpinned(ghost.gen) {
-				continue
+	boundary := eligibleEnd
+	candidates := original[ineligibleEnd:eligibleEnd]
+	if len(candidates) > 0 && (maxCount >= 0 || maxBytes > 0) {
+		if maxCount == 0 {
+			boundary = ineligibleEnd
+		} else if maxCount == 1 {
+			// O(N) fast path for the default cap of 1: keep only the single
+			// newest eligible entry if it fits maxBytes; evict everything else.
+			newestIdx := 0
+			for i := 1; i < len(candidates); i++ {
+				if ghostIsNewer(candidates[i], candidates[newestIdx]) {
+					newestIdx = i
+				}
 			}
-			if oldestIdx < 0 || ghost.retiredAt.Before(oldest.retiredAt) || (ghost.retiredAt.Equal(oldest.retiredAt) && ghost.seq < oldest.seq) {
-				oldestIdx = i
-				oldest = ghost
+			if maxBytes == 0 || candidates[newestIdx].mappedBytes <= maxBytes {
+				candidates[0], candidates[newestIdx] = candidates[newestIdx], candidates[0]
+				boundary = ineligibleEnd + 1
+			} else {
+				boundary = ineligibleEnd
 			}
+		} else {
+			// O(N log N) in-place newest-first ordering over immutable metadata
+			// (no atomic reads during sort, zero extra heap allocation).
+			slices.SortFunc(candidates, func(a, b ghostIndex) int {
+				if !a.retiredAt.Equal(b.retiredAt) {
+					if a.retiredAt.After(b.retiredAt) {
+						return -1
+					}
+					return 1
+				}
+				return cmp.Compare(b.seq, a.seq)
+			})
+			keptCount := 0
+			var keptBytes uint64
+			for _, ghost := range candidates {
+				if maxCount >= 0 && keptCount >= maxCount {
+					break
+				}
+				if maxBytes > 0 && (ghost.mappedBytes > maxBytes || keptBytes > maxBytes-ghost.mappedBytes) {
+					break
+				}
+				keptCount++
+				keptBytes += ghost.mappedBytes
+			}
+			boundary = ineligibleEnd + keptCount
 		}
-		if oldestIdx < 0 {
-			break
-		}
-		boundary--
-		original[oldestIdx], original[boundary] = original[boundary], original[oldestIdx]
-		unpinnedCount, unpinnedBytes = countUnpinnedGhostsLocked(original[:boundary])
 	}
 	m.ghosts = original[:boundary]
 	stillNeedsScavenge := m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)

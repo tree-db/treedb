@@ -4350,6 +4350,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				if isNullLiteralExpr(arg) {
 					continue
 				}
+				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
+					continue
+				}
 				oid := inferExprOID(arg, scope)
 				if oid != OIDTextArray {
 					return 0

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"treedb.dev/internal/commitlog"
@@ -181,10 +182,23 @@ func TestCloseCommandWALCheckpointPrefixStillSyncsUnderDurabilityCut(t *testing.
 
 	seedRelaxedRotatedCommandWAL(t, d, 12, 16, 'c')
 
-	var beforeSyncs int
+	// The ahead writer can also emit sync events while the hook is installed.
+	// Only a sync of a previously rotated segment proves the prefix barrier.
+	active, _ := d.commandWALActiveSegmentSnapshot()
+	segments, err := listWALSegments(d.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated := make(map[string]bool)
+	for _, seg := range segments {
+		if !seg.valueLog && isCommandWALLaneSegment(seg) && !samePath(seg.path, active) {
+			rotated[seg.path] = true
+		}
+	}
+	var synced atomic.Bool
 	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
-		if event.Resource == durabilitycut.ResourceCommandWAL && event.Point == durabilitycut.BeforeDependencyFileSync {
-			beforeSyncs++
+		if event.Resource == durabilitycut.ResourceCommandWAL && event.Point == durabilitycut.BeforeDependencyFileSync && rotated[event.Path] {
+			synced.Store(true)
 		}
 		return nil
 	})
@@ -196,7 +210,7 @@ func TestCloseCommandWALCheckpointPrefixStillSyncsUnderDurabilityCut(t *testing.
 	if err != nil {
 		t.Fatalf("closeCommandWALCheckpointPrefixWithDurableApplied: %v", err)
 	}
-	if beforeSyncs == 0 {
+	if !synced.Load() {
 		t.Fatalf("expected durabilitycut mode to preserve rotated WAL dependency file syncs, got 0")
 	}
 }

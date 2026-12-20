@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -361,4 +362,295 @@ func compactStorageFileFingerprint(t *testing.T, path string) string {
 		t.Fatalf("stat %s: %v", path, err)
 	}
 	return fmt.Sprintf("%d:%s", info.Size(), hex.EncodeToString(h.Sum(nil)))
+}
+
+func TestRetryCompactStorageDurableRootCandidateStale(t *testing.T) {
+	staleErr := wrapFinalizeCommitError(fmt.Errorf("%w: base=422819 current=422820", errDurableRootCandidateStale), true)
+
+	t.Run("transient stale converges", func(t *testing.T) {
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			if attempts < 3 {
+				return staleErr
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected convergence, got %v", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts=%d want 3", attempts)
+		}
+	})
+
+	t.Run("non-stale fails closed immediately", func(t *testing.T) {
+		wantErr := errors.New("permanent checkpoint error")
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("err=%v want %v", err, wantErr)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+
+	t.Run("accepted stale fails closed immediately", func(t *testing.T) {
+		acceptedErr := wrapAcceptedFinalizeCommitError(fmt.Errorf("%w: base=1 current=2", errDurableRootCandidateStale))
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return acceptedErr
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) || !CommitPublicationAccepted(err) {
+			t.Fatalf("err=%v want accepted errDurableRootCandidateStale", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+
+	t.Run("exhausts bounded attempts", func(t *testing.T) {
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return staleErr
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) {
+			t.Fatalf("err=%v want errDurableRootCandidateStale", err)
+		}
+		if attempts != compactStoragePostVacuumCheckpointMaxAttempts {
+			t.Fatalf("attempts=%d want %d", attempts, compactStoragePostVacuumCheckpointMaxAttempts)
+		}
+	})
+
+	t.Run("respects context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(ctx, func() error {
+			attempts++
+			cancel()
+			return staleErr
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+
+	t.Run("joined stale errors converge", func(t *testing.T) {
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			if attempts == 1 {
+				return errors.Join(staleErr, staleErr)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected convergence on joined stale errors, got %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts=%d want 2", attempts)
+		}
+	})
+
+	t.Run("mixed stale and non-stale fails closed immediately", func(t *testing.T) {
+		wantErr := errors.New("unrelated barrier failure")
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return errors.Join(staleErr, wantErr)
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) || !errors.Is(err, wantErr) {
+			t.Fatalf("err=%v want joined stale and %v", err, wantErr)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+
+	t.Run("mixed stale and accepted stale fails closed immediately", func(t *testing.T) {
+		acceptedErr := wrapAcceptedFinalizeCommitError(fmt.Errorf("%w: base=1 current=2", errDurableRootCandidateStale))
+		var attempts int
+		err := retryCompactStorageDurableRootCandidateStale(context.Background(), func() error {
+			attempts++
+			return errors.Join(staleErr, acceptedErr)
+		})
+		if !errors.Is(err, errDurableRootCandidateStale) || !CommitPublicationAccepted(err) {
+			t.Fatalf("err=%v want accepted joined stale error", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts=%d want 1", attempts)
+		}
+	})
+}
+
+func TestCompactStoragePostVacuumCheckpointRetriesStaleBase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online index replacement is unsupported on Windows")
+	}
+	staleErr := wrapFinalizeCommitError(fmt.Errorf("%w: base=422819 current=422820", errDurableRootCandidateStale), true)
+	acceptedStaleErr := wrapAcceptedFinalizeCommitError(fmt.Errorf("%w: base=422819 current=422820", errDurableRootCandidateStale))
+	nonStaleErr := errors.New("injected non-stale checkpoint error")
+
+	cases := []struct {
+		name      string
+		injectErr error
+		failOnce  bool
+		wantErr   error
+		wantCalls int32
+		wantAcc   bool
+	}{
+		{
+			name:      "transient stale retries and succeeds",
+			injectErr: staleErr,
+			failOnce:  true,
+			wantCalls: 2,
+		},
+		{
+			name:      "accepted stale fails closed",
+			injectErr: acceptedStaleErr,
+			wantErr:   errDurableRootCandidateStale,
+			wantCalls: 1,
+			wantAcc:   true,
+		},
+		{
+			name:      "non-stale fails closed",
+			injectErr: nonStaleErr,
+			wantErr:   nonStaleErr,
+			wantCalls: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, _ := openVacuumM0Fixture(t, vacuumM0Options(dir))
+			defer func() { _ = d.Close() }()
+
+			d.compactStorageVacuumIndexOnlineHook = func(context.Context, bool) error { return nil }
+			t.Cleanup(func() { d.compactStorageVacuumIndexOnlineHook = nil })
+
+			var armed atomic.Bool
+			var calls atomic.Int32
+			d.compactStorageBeforePhase = func(name string) {
+				armed.Store(name == "checkpoint-after-index-vacuum")
+			}
+			t.Cleanup(func() { d.compactStorageBeforePhase = nil })
+
+			unregister := d.RegisterCommandWALRawPublishBarrier(func() error {
+				if !armed.Load() {
+					return nil
+				}
+				n := calls.Add(1)
+				if tc.failOnce && n > 1 {
+					return nil
+				}
+				return tc.injectErr
+			})
+			defer unregister()
+
+			stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive})
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("CompactStorage: %v", err)
+				}
+			} else {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("CompactStorage err=%v want %v", err, tc.wantErr)
+				}
+				if gotAcc := CommitPublicationAccepted(err); gotAcc != tc.wantAcc {
+					t.Fatalf("CommitPublicationAccepted(err)=%v want %v (err=%v)", gotAcc, tc.wantAcc, err)
+				}
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Fatalf("checkpoint-after-index-vacuum barrier calls=%d want %d", got, tc.wantCalls)
+			}
+			foundPhase := false
+			for _, phase := range stats.Phases {
+				if phase.Name == "checkpoint-after-index-vacuum" {
+					foundPhase = true
+				}
+			}
+			if !foundPhase {
+				t.Fatalf("missing checkpoint-after-index-vacuum phase in %+v", stats.Phases)
+			}
+			if tc.wantErr != nil && !strings.Contains(err.Error(), "checkpoint-after-index-vacuum:") {
+				t.Fatalf("expected checkpoint-after-index-vacuum phase prefix in err=%v", err)
+			}
+		})
+	}
+
+	t.Run("mixed stale and non-stale command-WAL barriers fail closed without retry", func(t *testing.T) {
+		dir := t.TempDir()
+		d, _ := openVacuumM0Fixture(t, vacuumM0Options(dir))
+		defer func() { _ = d.Close() }()
+
+		d.compactStorageVacuumIndexOnlineHook = func(context.Context, bool) error { return nil }
+		t.Cleanup(func() { d.compactStorageVacuumIndexOnlineHook = nil })
+
+		var armed atomic.Bool
+		var calls1, calls2 atomic.Int32
+		prevCommandWAL := d.commandWAL
+		d.compactStorageBeforePhase = func(name string) {
+			isTarget := name == "checkpoint-after-index-vacuum"
+			armed.Store(isTarget)
+			if isTarget {
+				d.commandWAL = true
+			}
+		}
+		t.Cleanup(func() {
+			d.compactStorageBeforePhase = nil
+			d.commandWAL = prevCommandWAL
+		})
+
+		unregister1 := d.RegisterCommandWALRawPublishBarrier(func() error {
+			if !armed.Load() {
+				return nil
+			}
+			if calls1.Add(1) == 1 {
+				return staleErr
+			}
+			return nil
+		})
+		defer unregister1()
+		unregister2 := d.RegisterCommandWALRawPublishBarrier(func() error {
+			if !armed.Load() {
+				return nil
+			}
+			if calls2.Add(1) == 1 {
+				return nonStaleErr
+			}
+			return nil
+		})
+		defer unregister2()
+
+		stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{Mode: CompactStorageExhaustive})
+		d.commandWAL = prevCommandWAL
+		if !errors.Is(err, errDurableRootCandidateStale) || !errors.Is(err, nonStaleErr) {
+			t.Fatalf("CompactStorage err=%v want joined stale and %v", err, nonStaleErr)
+		}
+		if !strings.Contains(err.Error(), "checkpoint-after-index-vacuum:") {
+			t.Fatalf("expected checkpoint-after-index-vacuum phase prefix in err=%v", err)
+		}
+		if got1, got2 := calls1.Load(), calls2.Load(); got1 != 1 || got2 != 1 {
+			t.Fatalf("barrier calls=(%d,%d) want (1,1)", got1, got2)
+		}
+		foundPhase := false
+		for _, phase := range stats.Phases {
+			if phase.Name == "checkpoint-after-index-vacuum" {
+				foundPhase = true
+			}
+		}
+		if !foundPhase {
+			t.Fatalf("missing checkpoint-after-index-vacuum phase in %+v", stats.Phases)
+		}
+	})
 }

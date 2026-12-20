@@ -86,18 +86,25 @@ type backendLeafGenerationDeletedPruner interface {
 
 type privateCOWLeafPackBackoffState struct {
 	timeoutShift atomic.Int32
+	singleGenCap atomic.Bool
 }
 
 var privateCOWLeafPackBackoffs sync.Map // map[weak.Pointer[DB]]*privateCOWLeafPackBackoffState
 
-func (db *DB) privateCOWLeafPackTimeoutShift() int {
+func (db *DB) privateCOWLeafPackBackoff() (timeoutShift int, singleGenCap bool) {
 	if db == nil {
-		return 0
+		return 0, false
 	}
 	if v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db)); ok {
-		return int(v.(*privateCOWLeafPackBackoffState).timeoutShift.Load())
+		st := v.(*privateCOWLeafPackBackoffState)
+		return int(st.timeoutShift.Load()), st.singleGenCap.Load()
 	}
-	return 0
+	return 0, false
+}
+
+func (db *DB) privateCOWLeafPackTimeoutShift() int {
+	shift, _ := db.privateCOWLeafPackBackoff()
+	return shift
 }
 
 func (db *DB) recordPrivateCOWLeafPackDebtTimeout() {
@@ -133,7 +140,9 @@ func (db *DB) resetPrivateCOWLeafPackDebtTimeout() {
 		return
 	}
 	if v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db)); ok {
-		v.(*privateCOWLeafPackBackoffState).timeoutShift.Store(0)
+		st := v.(*privateCOWLeafPackBackoffState)
+		st.timeoutShift.Store(0)
+		st.singleGenCap.Store(false)
 	}
 }
 
@@ -152,6 +161,7 @@ func (db *DB) stepDownPrivateCOWLeafPackDebtTimeout() bool {
 			return false
 		}
 		if st.timeoutShift.CompareAndSwap(cur, cur-1) {
+			st.singleGenCap.Store(true)
 			return true
 		}
 	}
@@ -181,10 +191,13 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 	}
 	maxGenerations = privateCOWLeafPackDebtGenerationsBatch
 	maxCopyBytes = privateCOWLeafPackDebtCopyBytes
-	timeoutShift := db.privateCOWLeafPackTimeoutShift()
+	timeoutShift, singleGenCap := db.privateCOWLeafPackBackoff()
 	if timeoutShift > 0 {
 		maxGenerations = max(privateCOWLeafPackDebtMinGenerations, maxGenerations>>timeoutShift)
 		maxCopyBytes = max(privateCOWLeafPackDebtMinCopyBytes, maxCopyBytes>>timeoutShift)
+	}
+	if singleGenCap {
+		maxGenerations = privateCOWLeafPackDebtMinGenerations
 	}
 	// Preserve existing backoff after no-progress selection skips or hard errors,
 	// while keeping the tighter debt cadence when draining active debt,
@@ -605,7 +618,14 @@ func (db *DB) runPrivateCOWLeafPackLocked(parentCtx context.Context, maxGenerati
 func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, timeout time.Duration, maxGenerations int, maxCopyBytes int64, allowCodecUpgrade bool) (attempted bool, hitSliceCap bool, retErr error) {
 	// A failed accepted handoff must not be retried at every scheduler tick.
 	db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
+	packDebtDeadline := false
 	defer func() {
+		if packDebtDeadline {
+			// Measure the debt-timeout retry delay from slice completion (not
+			// start) so a full 5s timeout does not immediately expire its 3s
+			// interval and retry back-to-back.
+			db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
+		}
 		if retErr != nil {
 			db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 		}
@@ -720,7 +740,6 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 		}
 	}
 	packTimedOut := false
-	packDebtDeadline := false
 	if packErr != nil {
 		packErr = db.privateCOWLeafMaintenanceError(packErr)
 		if db.cow.refreshRequired.Load() {

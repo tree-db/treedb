@@ -362,7 +362,7 @@ func TestPrivateCOWLeafPackRecoversBudgetOnOversizeSelectionSkip(t *testing.T) {
 		return stats, nil
 	}
 
-	// Slice at 16 MiB fails selection -> keeps slower 30s cadence, steps budget up to 32 MiB.
+	// Slice at 16 MiB fails selection -> keeps slower 30s cadence, steps byte budget up to 32 MiB while retaining single-gen cap.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
 		t.Fatalf("16 MiB selection slice: attempted=%v err=%v", attempted, err)
@@ -370,12 +370,12 @@ func TestPrivateCOWLeafPackRecoversBudgetOnOversizeSelectionSkip(t *testing.T) {
 	if backend.last.Ran {
 		t.Fatal("16 MiB slice unexpectedly packed 33 MiB candidate")
 	}
-	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 3 || maxCopy != 32<<20 {
-		t.Fatalf("after 16 MiB skip policy=(%v,%d,%d) want (%v,3,%d)",
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 1 || maxCopy != 32<<20 {
+		t.Fatalf("after 16 MiB skip policy=(%v,%d,%d) want (%v,1,%d)",
 			interval, maxGens, maxCopy, privateCOWLeafPackInterval, 32<<20)
 	}
 
-	// Slice at 32 MiB still cannot fit 33 MiB -> keeps slower 30s cadence, steps budget up to 64 MiB.
+	// Slice at 32 MiB still cannot fit 33 MiB -> keeps slower 30s cadence, steps byte budget up to 64 MiB while retaining single-gen cap.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
 		t.Fatalf("32 MiB selection slice: attempted=%v err=%v", attempted, err)
@@ -383,8 +383,8 @@ func TestPrivateCOWLeafPackRecoversBudgetOnOversizeSelectionSkip(t *testing.T) {
 	if backend.last.Ran {
 		t.Fatal("32 MiB slice unexpectedly packed 33 MiB candidate")
 	}
-	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 6 || maxCopy != 64<<20 {
-		t.Fatalf("after 32 MiB skip policy=(%v,%d,%d) want (%v,6,%d)",
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 1 || maxCopy != 64<<20 {
+		t.Fatalf("after 32 MiB skip policy=(%v,%d,%d) want (%v,1,%d)",
 			interval, maxGens, maxCopy, privateCOWLeafPackInterval, 64<<20)
 	}
 
@@ -516,10 +516,10 @@ func TestPrivateCOWLeafPackDrainPendingPreservedOnOversizeSkip(t *testing.T) {
 	if !cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
 		t.Fatal("oversize selection skip step-down cleared leafPackDrainPending")
 	}
-	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != privateCOWLeafPackDebtGenerationsBatch || maxCopy != privateCOWLeafPackDebtCopyBytes {
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != privateCOWLeafPackDebtMinGenerations || maxCopy != privateCOWLeafPackDebtCopyBytes {
 		t.Fatalf("after step-down policy=(%v,%d,%d) want (%v,%d,%d)",
 			interval, maxGens, maxCopy,
-			privateCOWLeafPackInterval, privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
+			privateCOWLeafPackInterval, privateCOWLeafPackDebtMinGenerations, privateCOWLeafPackDebtCopyBytes)
 	}
 
 	// Slice 3 receives the enlarged 64 MiB budget, packs cleanly, and clears drainPending.
@@ -547,5 +547,127 @@ func TestPrivateCOWLeafPackDrainPendingPreservedOnOversizeSkip(t *testing.T) {
 	}
 	if cache.vlogCodecUpgrade.leafPackDrainPending.Load() {
 		t.Fatal("expected leafPackDrainPending=false when timeoutShift was already 0")
+	}
+}
+
+func TestPrivateCOWLeafPackDebtTimeoutDelaysFromCompletion(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	// Simulate a pack attempt whose start timestamp is already older than the
+	// 3s debt interval (mirroring a real 5s context.DeadlineExceeded timeout).
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-10 * time.Second).UnixNano())
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("full-duration debt timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if age := time.Since(time.Unix(0, cache.vlogGenerationPrivateCOWPackLastAttemptNS.Load())); age >= privateCOWLeafPackDebtInterval {
+		t.Fatalf("lastAttempt not refreshed to completion time: age=%v >= interval=%v", age, privateCOWLeafPackDebtInterval)
+	}
+	callsAfterTimeout := backend.calls
+
+	// Immediate retry must be rejected so another maintenance task gets a turn.
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); attempted || err != nil {
+		t.Fatalf("immediate retry after debt timeout: attempted=%v err=%v want false, nil", attempted, err)
+	}
+	if backend.calls != callsAfterTimeout {
+		t.Fatalf("immediate retry invoked backend: calls=%d want %d", backend.calls, callsAfterTimeout)
+	}
+	attemptsAfterTimeout := cache.vlogGenerationLeafPackAttempts.Load()
+	ran := cache.maybeRunPeriodicVlogGenerationMaintenance(false)
+	if backend.calls != callsAfterTimeout || cache.vlogGenerationLeafPackAttempts.Load() != attemptsAfterTimeout {
+		t.Fatalf("scheduler retry invoked leaf pack before 3s delay: calls=%d (want %d) attempts=%d (want %d)",
+			backend.calls, callsAfterTimeout, cache.vlogGenerationLeafPackAttempts.Load(), attemptsAfterTimeout)
+	}
+	if !ran {
+		t.Fatal("expected scheduler to fall through to another maintenance task after leaf-pack delay")
+	}
+}
+
+func TestPrivateCOWLeafPackCodecUpgradeRetainsSingleGenCapAfterOversizeSkip(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 128 << 20 // 132 MiB codec-upgrade copy budget
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	const (
+		genBytesToCopy = int64(50 << 20)
+		genBytesDead   = int64(15 << 20)
+	)
+	plan := backenddb.LeafGenerationPlan{
+		Admission:              "eligible",
+		CodecUpgradeCandidates: 2,
+		Candidates: []backenddb.LeafGenerationPlanGeneration{
+			{GenerationID: 101, BytesTotal: genBytesToCopy + genBytesDead, BytesLive: genBytesToCopy, BytesDead: genBytesDead, BytesToCopy: genBytesToCopy, CodecUpgradeEligible: true},
+			{GenerationID: 102, BytesTotal: genBytesToCopy + genBytesDead, BytesLive: genBytesToCopy, BytesDead: genBytesDead, BytesToCopy: genBytesToCopy, CodecUpgradeEligible: true},
+		},
+	}
+
+	// Slice 1: quiet 132 MiB / 6-gen codec upgrade selects both 50 MiB gens and times out.
+	backend.packFn = func(ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		sel, err := backenddb.SelectLeafGenerationPackCandidatesWithContext(ctx, plan, backenddb.LeafGenerationPackSelectOptions{
+			MaxGenerations:             opts.MaxGenerations,
+			MaxBytesToCopy:             opts.MaxBytesToCopy,
+			MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
+		})
+		if err != nil {
+			return backenddb.LeafGenerationPackRunOnceStats{Plan: plan, SkipReason: fmt.Sprintf("selection:%v", err)}, nil
+		}
+		if len(sel.GenerationIDs) == 2 {
+			return backenddb.LeafGenerationPackRunOnceStats{Plan: plan, Selection: sel}, context.DeadlineExceeded
+		}
+		return backenddb.LeafGenerationPackRunOnceStats{Plan: plan, Selection: sel, Ran: true}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("slice 1 (two-gen timeout): attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD || backend.lastOpts.MaxBytesToCopy != 132<<20 || backend.lastOpts.MaxGenerations != 6 {
+		t.Fatalf("slice 1 opts=(upgrade=%v,gens=%d,copy=%d) want (true,6,%d)",
+			backend.lastOpts.RepackCodecUpgradeToZSTD, backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy, 132<<20)
+	}
+	if len(backend.last.Selection.GenerationIDs) != 2 {
+		t.Fatalf("slice 1 selected %d gens want 2", len(backend.last.Selection.GenerationIDs))
+	}
+
+	// Slice 2: shrunk 32 MiB budget fits neither 50 MiB gen -> oversize skip restores
+	// byte capacity (timeoutShift -> 0) while pinning maxGenerations=1.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("slice 2 (oversize skip): attempted=%v err=%v", attempted, err)
+	}
+	if backend.last.Ran {
+		t.Fatal("slice 2 at 32 MiB unexpectedly packed 50 MiB candidate")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || !singleGen {
+		t.Fatalf("after slice 2 backoff=(shift=%d,singleGen=%v) want (0,true)", shift, singleGen)
+	}
+
+	// Slice 3: receives full 132 MiB codec-upgrade headroom BUT maxGenerations=1,
+	// so only a single 50 MiB generation is selected, succeeds, and clears backoff.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("slice 3 (single-gen recovery): attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD || backend.lastOpts.MaxBytesToCopy != 132<<20 || backend.lastOpts.MaxGenerations != 1 {
+		t.Fatalf("slice 3 opts=(upgrade=%v,gens=%d,copy=%d) want (true,1,%d)",
+			backend.lastOpts.RepackCodecUpgradeToZSTD, backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy, 132<<20)
+	}
+	if !backend.last.Ran || len(backend.last.Selection.GenerationIDs) != 1 {
+		t.Fatalf("slice 3 expected single-gen success, got ran=%v ids=%v skip=%q",
+			backend.last.Ran, backend.last.Selection.GenerationIDs, backend.last.SkipReason)
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
+		t.Fatalf("after slice 3 success backoff=(shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
 	}
 }

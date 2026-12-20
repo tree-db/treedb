@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -1303,5 +1304,269 @@ func TestValueLogRewriteOnline_CompressedCoalesceNoSegmentReductionNoChurn(t *te
 		if !bytes.Equal(got, want) {
 			t.Fatalf("Get(%s) mismatch: got len=%d want len=%d", k, len(got), len(want))
 		}
+	}
+}
+
+func TestCompactStoragePrecomputedRewrite_CompressedCoalesceNoSegmentReductionNoChurn(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:      dir,
+		ValueLog: ValueLogOptions{Compression: ValueLogCompressionBlock, BlockCodec: ValueLogBlockZSTD},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	rawVal1 := bytes.Repeat([]byte("D"), 1<<20)
+	rawVal2 := bytes.Repeat([]byte("E"), 1<<20)
+	rawVal3 := bytes.Repeat([]byte("F"), 1024)
+	writeCompressedLane253 := func(seq uint32, rid uint64, val []byte) (page.ValuePtr, string) {
+		walDir := filepath.Join(dir, "value_vlog")
+		if err := os.MkdirAll(walDir, 0o755); err != nil {
+			t.Fatalf("mkdir value_vlog: %v", err)
+		}
+		fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+		segPath := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%d): %v", seq, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		registerTestValueLogProducer(t, dir, segPath, fileID)
+		return ptrs[0], segPath
+	}
+	p1, seg1 := writeCompressedLane253(1, 4_100_001, rawVal1)
+	p2, seg2 := writeCompressedLane253(2, 4_200_001, rawVal2)
+	p3 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 4_300_001, 1, func(int) []byte { return rawVal3 })
+	for _, kv := range []struct {
+		k string
+		p page.ValuePtr
+	}{
+		{"pc1", p1},
+		{"pc2", p2},
+		{"pc3", p3[0]},
+	} {
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(kv.k), kv.p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", kv.k, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%s): %v", kv.k, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	csStats, err := d.CompactStorage(ctx, CompactStorageOptions{
+		Mode:                           CompactStorageFull,
+		ValueLogRewriteMaxSegmentBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if csStats.ValueLogRewritePlan.SegmentsSelected != 2 {
+		t.Fatalf("expected CompactStorage plan to select 2 compressed lane-253 peers, got=%v", csStats.ValueLogRewritePlan.SourceFileIDs)
+	}
+	if csStats.ValueLogRewrite.RecordsCopied != 0 {
+		t.Fatalf("expected precomputed CompactStorage coalesce rewrite to abort with 0 copied records, got=%d", csStats.ValueLogRewrite.RecordsCopied)
+	}
+	for _, p := range []string{seg1, seg2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected original segment %s untouched: %v", p, err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no leaked temp segments (3 files), got=%d", len(entries))
+	}
+}
+
+func TestValueLogRewriteOnline_CoalesceCancelReturnsCanceledErrAndPreservesOriginals(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vals := make(map[string][]byte, 3)
+	for seq := uint32(1); seq <= 3; seq++ {
+		val := bytes.Repeat([]byte{byte(0x50 + seq)}, 1024)
+		key := fmt.Sprintf("cancel-%d", seq)
+		vals[key] = val
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(5_100_000+seq*10), 1, func(int) []byte { return val })
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", seq, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	unreg := registerValueLogRewriteScanRootHook(func(uint64) {
+		cancel()
+	})
+	defer unreg()
+
+	stats, err := d.ValueLogRewriteOnline(cancelCtx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on aborted coalescing rewrite, got err=%v stats=%+v", err, stats)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on canceled coalescing rewrite, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no leaked temp segments (3 files), got=%d", len(entries))
+	}
+	for k, want := range vals {
+		got, err := d.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) mismatch", k)
+		}
+	}
+}
+
+func TestValueLogRewriteOnline_RequireSegmentCountReductionSkipsMissingPeer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	val := bytes.Repeat([]byte("s"), 1024)
+	ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 6_100_000, 1, func(int) []byte { return val })
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("solo"), ptrs[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	missingID := mustRewriteLaneFileID(t, defaultRewriteLaneID, 99)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, missingID},
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected lone surviving segment skipped with RequireSegmentCountReduction=true, got RecordsCopied=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected original segment untouched (1 file), got=%d", len(entries))
+	}
+}
+
+func TestValueLogRewriteOnline_CoalesceMaxCopiedBytesEarlyStopAbortsPartialRewrite(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	var segSize int64
+	for seq := uint32(1); seq <= 3; seq++ {
+		n := 4
+		if seq == 3 {
+			n = 1
+		}
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(7_100_000+seq*100), n, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x60 + seq*4 + uint32(i))}, 4096)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			if err := b.SetPointer([]byte(fmt.Sprintf("p-%d-%d", seq, i)), p); err != nil {
+				t.Fatalf("SetPointer(%d,%d): %v", seq, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+		if seq == 1 {
+			fi, err := os.Stat(filepath.Join(dir, "value_vlog", fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq)))
+			if err != nil {
+				t.Fatalf("Stat seg1: %v", err)
+			}
+			segSize = fi.Size()
+		}
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	// MaxCopiedBytes allows planning/copying at most ~1 segment's worth of
+	// records so scanRoot stops early before draining both sources.
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		MaxCopiedBytes:               segSize / 2,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected partial MaxCopiedBytes-stopped coalescing pass aborted with 0 copied records, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no partial output segment created (3 files), got=%d", len(entries))
 	}
 }

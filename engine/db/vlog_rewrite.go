@@ -370,6 +370,7 @@ type precomputedValueLogRewriteAudit struct {
 	protectedPathSetHash     [32]byte
 	activeIDs                map[uint32]struct{}
 	sourceFileIDs            []uint32
+	coalesceOnly             bool
 	liveBytesBySegment       map[uint32]int64
 	referencedSegments       map[uint32]struct{}
 	referencedSegmentsByRoot map[uint64]map[uint32]struct{}
@@ -431,6 +432,16 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 			activeIDs[id] = struct{}{}
 		}
 	}
+	coalesceOnly := false
+	if len(plan.SelectedSegments) >= 2 && len(plan.SelectedSegments) == len(plan.SourceFileIDs) {
+		coalesceOnly = true
+		for _, seg := range plan.SelectedSegments {
+			if !seg.CoalesceOnly {
+				coalesceOnly = false
+				break
+			}
+		}
+	}
 	return &precomputedValueLogRewriteAudit{
 		stateToken:               token,
 		valueLogFiles:            files,
@@ -438,6 +449,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		protectedPathSetHash:     auditSession.key.ProtectedPathSetHash,
 		activeIDs:                activeIDs,
 		sourceFileIDs:            append([]uint32(nil), plan.SourceFileIDs...),
+		coalesceOnly:             coalesceOnly,
 		liveBytesBySegment:       auditSession.raw.valueLogLiveBytesBySegment,
 		referencedSegments:       auditSession.raw.valueLogReferencedSegments,
 		referencedSegmentsByRoot: auditSession.raw.valueLogReferencedSegmentsByRoot,
@@ -4212,6 +4224,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths, beforeFileSizes) &&
 		valueLogIDSetsEqual(precomputed.activeIDs, currentValueLogIDs(&valuelog.Set{Files: files})) {
 		precomputedAuditUsed = true
+		isCoalesceOnlyPlan = precomputed.coalesceOnly
 		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
 			singleSourceID = id
 			restrictSingleID = true
@@ -4294,6 +4307,15 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	if restrictSource && sourceSegmentCount == 0 {
 		// No source segments selected: this rewrite pass is a no-op.
+		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
+		releaseSet()
+		stats.SegmentsAfter = stats.SegmentsBefore
+		stats.BytesAfter = stats.BytesBefore
+		return stats, nil
+	}
+	if opts.RequireSegmentCountReduction && sourceSegmentCount < 2 {
+		// Segment-count reduction requires at least two surviving sources; do
+		// not rewrite a lone segment when a peer is missing or invalid.
 		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
@@ -4923,7 +4945,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			stats.SourceBytesProcessed = 0
 			stats.SegmentsAfter = stats.SegmentsBefore
 			stats.BytesAfter = stats.BytesBefore
-			return stats, nil
+			return stats, canceledErr
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
 		if snapErr != nil {
@@ -4931,11 +4953,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			writer = nil
 			return stats, snapErr
 		}
-		if len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount {
-			// Coalescing failed to reduce physical segment count (e.g.
-			// compressed segments whose decoded payload exceeded target/2).
-			// Abort without publishing or mutating pointers so repeated
-			// passes do not churn.
+		if stopScanning || (len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount) {
+			// Coalescing either stopped early due to MaxCopiedBytes before
+			// draining all source segments (which would leave sources
+			// referenced and increase segment count) or failed to reduce
+			// physical segment count (e.g. compressed segments whose decoded
+			// payload exceeded target/2). Abort without publishing or mutating
+			// pointers so repeated passes do not churn.
 			cleanupUnpublishedRewriteWriter(writer)
 			writer = nil
 			stats.RecordsCopied = 0

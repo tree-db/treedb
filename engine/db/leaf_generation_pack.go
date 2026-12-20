@@ -43,13 +43,11 @@ func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
 }
 
 func leafPackDictCodec(packIntent compresspolicy.Intent, blockCodec valuelog.BlockCodec) valuelog.BlockCodec {
-	// Explicit ModeDict with unset BlockCodec resolves the fallback block
-	// codec to Snappy, which has no dictionary format. Resolve the dictionary
-	// candidate codec independently to ZSTD (the outer-leaf dict encoder).
+	// Explicit ModeDict always uses the outer-leaf ZSTD dictionary encoder
+	// independently of the fallback block codec (e.g. unset->Snappy or LZ4).
 	if packIntent.Goal == compresspolicy.GoalAuto &&
 		packIntent.Override.HasMode &&
-		packIntent.Override.Mode == compresspolicy.ModeDict &&
-		!packIntent.Override.HasBlockCodec {
+		packIntent.Override.Mode == compresspolicy.ModeDict {
 		return valuelog.BlockCodecZSTD
 	}
 	return blockCodec
@@ -341,6 +339,53 @@ func leafPackSourceLivePages(selectedPlan LeafGenerationPlan) int {
 		total = selectedPlan.CandidateLivePages
 	}
 	return total
+}
+
+func leafPackActualWinnerName(prof leafPackEncodingProfile, hasLeafDict bool) string {
+	if !prof.blockCompression {
+		return "raw"
+	}
+	if hasLeafDict && prof.allowDict {
+		return compresspolicy.CandidateID{
+			Codec:     valuelog.BlockCodecZSTD,
+			ZSTDLevel: prof.zstdLevel,
+			IsDict:    true,
+		}.Name()
+	}
+	return compresspolicy.CandidateID{
+		Codec:     prof.codec,
+		ZSTDLevel: prof.zstdLevel,
+	}.Name()
+}
+
+func reconcileLeafPackWinnerCounters(
+	rawSourceIDs []uint32,
+	sourceProfiles map[uint32]leafPackEncodingProfile,
+	defaultProf leafPackEncodingProfile,
+	hasLeafDict bool,
+	counters compresspolicy.BoundedDecisionCounters,
+) compresspolicy.BoundedDecisionCounters {
+	if len(sourceProfiles) == 0 || len(rawSourceIDs) == 0 {
+		counters.WinnerCodec = leafPackActualWinnerName(defaultProf, hasLeafDict)
+		return counters
+	}
+	var first string
+	for i, rawID := range rawSourceIDs {
+		vFileID := page.ValueLogFileID(rawID)
+		prof, ok := sourceProfiles[vFileID]
+		if !ok {
+			prof = defaultProf
+		}
+		name := leafPackActualWinnerName(prof, hasLeafDict)
+		if i == 0 {
+			first = name
+		} else if name != first {
+			counters.WinnerCodec = "mixed"
+			return counters
+		}
+	}
+	counters.WinnerCodec = first
+	return counters
 }
 
 func chooseLeafPackFrameK(packIntent compresspolicy.Intent, packDec compresspolicy.Decision, requestedK int, defaultProf leafPackEncodingProfile, livePages int, sourceBytesLive int64) int {
@@ -843,7 +888,6 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	defaultLeafProfile, packCounters := resolveLeafPackEncodingProfileForIntent(packIntent, baseLeafProfile, packPromo, packPromoProbed)
 	defaultLeafProfile, sourceLeafProfiles, distinctCount, packCounters, anyProfileAllowsDict := aggregateLeafPackCounters(packIntent, baseLeafProfile, rawSourceIDs, perFilePromo, packCounters)
 	stats.LeafProfileClasses = distinctCount
-	stats.CompressionCounters = packCounters
 	blockCompression := defaultLeafProfile.blockCompression
 	leafBlockCodec := defaultLeafProfile.codec
 	blockZSTDLevel := zstdEncoderLevelFromPolicy(defaultLeafProfile.zstdLevel)
@@ -868,6 +912,8 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			}
 		}
 	}
+	hasLeafDict := leafDictID != 0 && len(leafDictBytes) > 0
+	stats.CompressionCounters = reconcileLeafPackWinnerCounters(rawSourceIDs, sourceLeafProfiles, defaultLeafProfile, hasLeafDict, packCounters)
 
 	sourceValueIDs := make(map[uint32]struct{}, len(rawSourceIDs))
 	for _, rawID := range rawSourceIDs {

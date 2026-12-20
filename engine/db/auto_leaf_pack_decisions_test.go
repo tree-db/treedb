@@ -8,6 +8,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/tree-db/compress/zstd"
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
 	"treedb.dev/internal/valuelog"
@@ -73,6 +74,7 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 	})
 
 	t.Run("heterogeneous_snapshot_pack_pinned_reopen_and_gc", func(t *testing.T) {
+		requireLeafGenerationPackPromotionSupport(t)
 		dir := t.TempDir()
 		openDB := func() (*DB, *rewriteWriter) {
 			d, err := Open(Options{
@@ -386,6 +388,135 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		lz4AutoProf := baseLeafPackEncodingProfile(lz4AutoIntent, lz4AutoDec, valuelog.BlockCodecLZ4)
 		if lz4AutoProf.allowDict {
 			t.Fatalf("explicit GoalAuto+ModeAuto+LZ4 must not enable ZSTD outer-leaf dict encoder (prof=%+v)", lz4AutoProf)
+		}
+
+		// ModeDict with explicit BlockCodecLZ4 fallback must still resolve
+		// dict candidate legality independently to ZSTD.
+		dictLZ4Intent := compresspolicy.Intent{
+			Goal: compresspolicy.GoalAuto,
+			Tier: compresspolicy.TierColdCompact,
+			Override: compresspolicy.ExplicitOverride{
+				HasMode:       true,
+				Mode:          compresspolicy.ModeDict,
+				HasBlockCodec: true,
+				BlockCodec:    valuelog.BlockCodecLZ4,
+			},
+		}
+		dictLZ4Dec := compresspolicy.Resolve(dictLZ4Intent, compresspolicy.StreamObservation{})
+		dictLZ4Prof := baseLeafPackEncodingProfile(dictLZ4Intent, dictLZ4Dec, valuelog.BlockCodecLZ4)
+		if !dictLZ4Prof.allowDict {
+			t.Fatalf("expected ModeDict with BlockCodecLZ4 fallback to allow ZSTD outer-leaf dict (prof=%+v)", dictLZ4Prof)
+		}
+
+		// Reconcile WinnerCodec against the actual active dictionary encoding.
+		if got := reconcileLeafPackWinnerCounters(nil, nil, dictUnsetProf, true, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "dict_zstd" {
+			t.Fatalf("ModeDict unset fallback with active dict WinnerCodec=%q, want dict_zstd", got.WinnerCodec)
+		}
+		if got := reconcileLeafPackWinnerCounters(nil, nil, dictUnsetProf, false, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "snappy" {
+			t.Fatalf("ModeDict unset fallback without active dict WinnerCodec=%q, want snappy", got.WinnerCodec)
+		}
+		legacyBlockLZ4Prof := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecLZ4, allowDict: true}
+		if got := reconcileLeafPackWinnerCounters(nil, nil, legacyBlockLZ4Prof, true, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "dict_zstd" {
+			t.Fatalf("legacy ModeBlock+LZ4 with active dict WinnerCodec=%q, want dict_zstd", got.WinnerCodec)
+		}
+		rawProf := leafPackEncodingProfile{blockCompression: false, codec: valuelog.BlockCodecNone}
+		f1, f2 := page.ValueLogFileID(1), page.ValueLogFileID(2)
+		if got := reconcileLeafPackWinnerCounters([]uint32{1, 2}, map[uint32]leafPackEncodingProfile{f1: dictLZ4Prof, f2: rawProf}, dictLZ4Prof, true, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "mixed" {
+			t.Fatalf("heterogeneous dict_zstd+raw WinnerCodec=%q, want mixed", got.WinnerCodec)
+		}
+		if got := reconcileLeafPackWinnerCounters([]uint32{1, 2}, map[uint32]leafPackEncodingProfile{f1: dictLZ4Prof, f2: legacyBlockLZ4Prof}, dictLZ4Prof, true, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "dict_zstd" {
+			t.Fatalf("two profiles both emitting dict_zstd WinnerCodec=%q, want dict_zstd", got.WinnerCodec)
+		}
+	})
+
+	t.Run("mode_dict_with_lz4_fallback_uses_outer_leaf_dict", func(t *testing.T) {
+		requireLeafGenerationPackPromotionSupport(t)
+		dir := t.TempDir()
+		const dictID = uint64(9001)
+		leafA := bytes.Repeat([]byte("outer-leaf-mode-dict-lz4-fallback-alpha-"), 128)
+		leafB := bytes.Repeat([]byte("outer-leaf-mode-dict-lz4-fallback-bravo-"), 128)
+		leafC := bytes.Repeat([]byte("outer-leaf-mode-dict-lz4-fallback-charlie-"), 128)
+		dictBytes, err := zstd.BuildDict(zstd.BuildDictOptions{
+			ID:       uint32(dictID),
+			Contents: [][]byte{leafA, leafB, leafC},
+			History:  append([]byte(nil), leafA...),
+			Offsets:  [3]int{1, 4, 8},
+			Level:    zstd.SpeedFastest,
+		})
+		if err != nil {
+			t.Fatalf("BuildDict: %v", err)
+		}
+		opts := Options{
+			Dir:                        dir,
+			Durability:                 DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+			LeafPrefixCompression:      true,
+			IndexColumnarLeaves:        true,
+			IndexPackedValuePtr:        true,
+			ValueLog: ValueLogOptions{
+				Compression: ValueLogCompressionDict,
+				BlockCodec:  ValueLogBlockLZ4,
+				DictLookup: func(id uint64) ([]byte, error) {
+					if id != dictID {
+						return nil, valuelog.ErrMissingDict
+					}
+					return append([]byte(nil), dictBytes...), nil
+				},
+				DictCurrentForClass: func(_ context.Context, class string) (uint64, error) {
+					if class == "outer_leaf" {
+						return dictID, nil
+					}
+					return 0, nil
+				},
+				DictLeafPayloadMode: func(_ context.Context, id uint64) (bool, bool, error) {
+					if id != dictID {
+						return false, false, nil
+					}
+					return false, true, nil
+				},
+			},
+		}
+		d, err := Open(opts)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+		leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+		d.SetLeafPageLog(leafLog)
+		defer func() {
+			closeNoErr(t, leafLog)
+			closeNoErr(t, d)
+		}()
+
+		writeLeafGenerationKeys(t, d, "dict-lz4-pack", 2048, 'a')
+		_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+		rawFileID1 := page.ValueLogSegmentID(fileID1)
+		if err := leafLog.rotateLeaf(); err != nil {
+			t.Fatalf("rotateLeaf: %v", err)
+		}
+		writeLeafGenerationKeyRange(t, d, "dict-lz4-pack", 0, 1024, 'b')
+		writeLeafGenerationKeys(t, d, "dict-lz4-pack-live", 32, 'z')
+
+		manifest := loadLeafGenerationManifestOrFatal(t, dir)
+		gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{gen1.GenerationID},
+			Force:         true,
+			Sync:          true,
+		})
+		if err != nil {
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		if len(stats.CreatedFileIDs) == 0 {
+			t.Fatalf("CreatedFileIDs empty, stats=%+v", stats)
+		}
+		header := readFirstLeafGenerationFrameHeader(t, dir, stats.CreatedFileIDs[0])
+		if header.DictID != dictID {
+			t.Fatalf("packed leaf frame dictID=%d want %d", header.DictID, dictID)
+		}
+		if stats.CompressionCounters.WinnerCodec != "dict_zstd" {
+			t.Fatalf("expected WinnerCodec=dict_zstd when outer-leaf ZSTD dict was emitted, got %+v", stats.CompressionCounters)
 		}
 	})
 

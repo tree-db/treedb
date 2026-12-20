@@ -231,8 +231,8 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 	}
 
 	// When collecting LeafGenerationTotals across distinct protected roots,
-	// retain memoized per-root subtree totals so generation accounting stays
-	// consistent with the memoized scanner.
+	// streamDirect activates via computeProtectedLeafMult and matches the
+	// memoized reference path byte-for-byte.
 	leafTotalsRes, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
 		Collectors:               maintenanceReachabilityLeafGenerationTotals,
 		ProtectedRootIDs:         []uint64{oldRootID},
@@ -242,11 +242,29 @@ func TestMaintenanceReachabilityScan_StreamDirectWithDistinctProtectedRoot(t *te
 	if err != nil {
 		t.Fatalf("distinct-protected leaf totals scan: %v", err)
 	}
-	if leafTotalsRes.rootUsesAllOuterLeafRefs != nil {
-		t.Fatalf("expected memoized scanner when collecting LeafGenerationTotals across distinct protected roots")
+	if leafTotalsRes.rootUsesAllOuterLeafRefs == nil {
+		t.Fatalf("expected streamDirect to activate when collecting LeafGenerationTotals across distinct protected roots")
 	}
 	if leafTotalsRes.counters.MemoHits == 0 {
-		t.Fatalf("expected memo hits on shared internal pages for distinct protected root leaf totals")
+		t.Fatalf("expected visitedPages hits on shared internal pages for distinct protected root leaf totals")
+	}
+	memoLeafTotalsRes, err := d.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:         []uint64{oldRootID},
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+		disableStreamDirect:      true,
+	})
+	if err != nil {
+		t.Fatalf("distinct-protected memo leaf totals scan: %v", err)
+	}
+	if !reflect.DeepEqual(leafTotalsRes.leafGenerationLive.Generations, memoLeafTotalsRes.leafGenerationLive.Generations) {
+		t.Fatalf("streamDirect vs memo leaf totals mismatch:\n got=%+v\nwant=%+v",
+			leafTotalsRes.leafGenerationLive.Generations, memoLeafTotalsRes.leafGenerationLive.Generations)
+	}
+	if leafTotalsRes.leafFrameProjections != memoLeafTotalsRes.leafFrameProjections {
+		t.Fatalf("leafFrameProjections streamDirect=%d memo=%d",
+			leafTotalsRes.leafFrameProjections, memoLeafTotalsRes.leafFrameProjections)
 	}
 }
 

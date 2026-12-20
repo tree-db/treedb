@@ -85,7 +85,7 @@ func TestPGParseIdent_NullAndArity(t *testing.T) {
 	}
 }
 
-func TestPGParseIdent_SyntaxErrors42601(t *testing.T) {
+func TestPGParseIdent_InvalidParamErrors22023(t *testing.T) {
 	db := openPGCatalogFuncsTestDB(t)
 
 	badQueries := []string{
@@ -114,14 +114,14 @@ func TestPGParseIdent_SyntaxErrors42601(t *testing.T) {
 		var ns stdsql.NullString
 		err := db.QueryRow(q).Scan(&ns)
 		if err == nil {
-			t.Fatalf("%s: expected SQLSTATE 42601 error, got nil", q)
+			t.Fatalf("%s: expected SQLSTATE 22023 error, got nil", q)
 		}
 		var stateErr *tdbsql.SQLStateError
 		if !errors.As(err, &stateErr) {
-			t.Fatalf("%s: expected *SQLStateError(42601), got %T: %v", q, err, err)
+			t.Fatalf("%s: expected *SQLStateError(22023), got %T: %v", q, err, err)
 		}
-		if stateErr.Code != "42601" {
-			t.Fatalf("%s: SQLSTATE = %q, want 42601 (err: %v)", q, stateErr.Code, err)
+		if stateErr.Code != "22023" {
+			t.Fatalf("%s: SQLSTATE = %q, want 22023 (err: %v)", q, stateErr.Code, err)
 		}
 	}
 }

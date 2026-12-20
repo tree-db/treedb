@@ -46,9 +46,9 @@ func evalParseIdent(args []query.Value) (query.Value, error) {
 //   - Unquoted segments fold ASCII uppercase letters to lowercase.
 //   - Double-quoted segments preserve case and unescape doubled quotes ("" -> ").
 //   - Empty quoted identifiers, unterminated quotes, empty inputs, leading or
-//     trailing dots, and consecutive dots fail with SQLSTATE 42601.
+//     trailing dots, and consecutive dots fail with SQLSTATE 22023.
 //   - When strictMode is true, trailing characters after a valid identifier
-//     list fail with SQLSTATE 42601; when false, parsing stops cleanly.
+//     list fail with SQLSTATE 22023; when false, parsing stops cleanly.
 func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 	n := len(input)
 	i := 0
@@ -59,7 +59,7 @@ func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 			i++
 		}
 		if i >= n {
-			return nil, schemaErr("42601", "string is not a valid identifier: %q", input)
+			return nil, schemaErr("22023", "string is not a valid identifier: %q", input)
 		}
 
 		var ident string
@@ -83,11 +83,11 @@ func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 				i++
 			}
 			if !closed {
-				return nil, schemaErr("42601", "string is not a valid identifier: %q", input)
+				return nil, schemaErr("22023", "string is not a valid identifier: %q", input)
 			}
 			ident = b.String()
 			if len(ident) == 0 {
-				return nil, schemaErr("42601", "string is not a valid identifier: %q", input)
+				return nil, schemaErr("22023", "string is not a valid identifier: %q", input)
 			}
 		} else {
 			start := i
@@ -97,7 +97,7 @@ func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 				i++
 			}
 			if i == start {
-				return nil, schemaErr("42601", "string is not a valid identifier: %q", input)
+				return nil, schemaErr("22023", "string is not a valid identifier: %q", input)
 			}
 			ident = b.String()
 		}
@@ -115,7 +115,7 @@ func parsePGIdentString(input string, strictMode bool) ([]string, error) {
 			continue
 		}
 		if strictMode {
-			return nil, schemaErr("42601", "string is not a valid identifier: %q", input)
+			return nil, schemaErr("22023", "string is not a valid identifier: %q", input)
 		}
 		return parts, nil
 	}

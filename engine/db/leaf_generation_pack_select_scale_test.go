@@ -424,6 +424,160 @@ func TestSelectLeafGenerationPackCandidatesWithContext_FastPathsCancelMidScan(t 
 	}
 }
 
+func TestLeafGenerationPackStateArena_MaybeCompactPreservesPathsAndReclaimsDeadNodes(t *testing.T) {
+	arena := newLeafGenerationPackStateArena(4)
+	arena.gcThreshold = 4
+
+	// Build shared roots plus dead branches across multiple compaction cycles.
+	rootA := arena.appendNode(-1, 0)
+	rootDead := arena.appendNode(-1, 99) // unreachable after frontier drops it
+	childDead := arena.appendNode(rootDead, 100)
+	_ = childDead
+	a1 := arena.appendNode(rootA, 1)
+	a2 := arena.appendNode(rootA, 2)
+	b1 := arena.appendNode(a1, 5)
+	b2 := arena.appendNode(a2, 6)
+
+	frontiers := [][]leafGenerationPackFrontierEntry{
+		{{node: -1, candIdx: -1}},
+		{{node: rootA, candIdx: -1}},
+		{{node: a1, candIdx: -1}, {node: a2, candIdx: -1}},
+		{{node: b1, candIdx: -1}, {node: b2, candIdx: -1}},
+	}
+	wantPaths := map[[2]int][]int{
+		{1, 0}: {0},
+		{2, 0}: {0, 1},
+		{2, 1}: {0, 2},
+		{3, 0}: {0, 1, 5},
+		{3, 1}: {0, 2, 6},
+	}
+
+	nodesBefore := len(arena.nodes)
+	arena.maybeCompact(frontiers)
+	if len(arena.nodes) >= nodesBefore {
+		t.Fatalf("first maybeCompact did not reclaim dead nodes: before=%d after=%d", nodesBefore, len(arena.nodes))
+	}
+	for pos, want := range wantPaths {
+		got := arena.reconstruct(frontiers[pos[0]][pos[1]].node, pos[0])
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("after first compact frontier[%d][%d]=%v, want %v", pos[0], pos[1], got, want)
+		}
+	}
+	// Verify prev < id invariant across compacted arena.
+	for id, n := range arena.nodes {
+		if n.prev >= int32(id) {
+			t.Fatalf("compacted node %d has prev=%d >= id", id, n.prev)
+		}
+	}
+
+	// Second cycle: grow live set past gcThreshold so threshold adapts while
+	// preserving all paths and exact compareEntries tie-break ordering.
+	prevThreshold := arena.gcThreshold
+	c1 := arena.appendNode(frontiers[3][0].node, 10)
+	c2 := arena.appendNode(frontiers[3][1].node, 9)
+	d1 := arena.appendNode(c1, 20)
+	d2 := arena.appendNode(c2, 20)
+	// Add unreachable churn to exceed threshold.
+	for i := 0; i < 8; i++ {
+		dead := arena.appendNode(rootA, int32(200+i))
+		_ = dead
+	}
+	frontiers = append(frontiers,
+		[]leafGenerationPackFrontierEntry{{node: c1, candIdx: -1}, {node: c2, candIdx: -1}},
+		[]leafGenerationPackFrontierEntry{{node: d1, candIdx: -1}, {node: d2, candIdx: -1}},
+	)
+	wantPaths[[2]int{4, 0}] = []int{0, 1, 5, 10}
+	wantPaths[[2]int{4, 1}] = []int{0, 2, 6, 9}
+	wantPaths[[2]int{5, 0}] = []int{0, 1, 5, 10, 20}
+	wantPaths[[2]int{5, 1}] = []int{0, 2, 6, 9, 20}
+
+	arena.maybeCompact(frontiers)
+	if arena.gcThreshold <= prevThreshold {
+		t.Fatalf("gcThreshold did not grow after live set exceeded half threshold: prev=%d got=%d live=%d", prevThreshold, arena.gcThreshold, len(arena.nodes))
+	}
+	for pos, want := range wantPaths {
+		got := arena.reconstruct(frontiers[pos[0]][pos[1]].node, pos[0])
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("after second compact frontier[%d][%d]=%v, want %v", pos[0], pos[1], got, want)
+		}
+	}
+	// [0,1,5,10,20] < [0,2,6,9,20]
+	if cmp := arena.compareEntries(frontiers[5][0], frontiers[5][1], 5); cmp >= 0 {
+		t.Fatalf("compareEntries after compaction=%d, want < 0", cmp)
+	}
+	if cmp := arena.compareEntries(frontiers[5][1], frontiers[5][0], 5); cmp <= 0 {
+		t.Fatalf("reverse compareEntries after compaction=%d, want > 0", cmp)
+	}
+}
+
+func TestSelectLeafGenerationPackCandidates_BoundedDPCompactionMatchesReference(t *testing.T) {
+	// Use adversarial equal-ratio distinct sizes with MaxGenerations=4 and a
+	// large copy budget so the DP appends well over the 16,384-node compaction
+	// threshold and triggers arena.maybeCompact end-to-end.
+	plan := buildScaleLeafGenerationPlan(180, 2026, true)
+	opts := LeafGenerationPackSelectOptions{
+		MaxGenerations: 4,
+		MaxBytesToCopy: 64 << 20,
+	}
+
+	// Inline reference DP using slice-copying states.
+	maxGenerations := opts.MaxGenerations
+	frontiers := make([][]leafGenerationPackSelectionState, maxGenerations+1)
+	frontiers[0] = []leafGenerationPackSelectionState{{}}
+	for idx, gen := range plan.Candidates {
+		for selected := maxGenerations - 1; selected >= 0; selected-- {
+			if len(frontiers[selected]) == 0 {
+				continue
+			}
+			next := append([]leafGenerationPackSelectionState(nil), frontiers[selected+1]...)
+			for _, state := range frontiers[selected] {
+				tentativeCopy := state.bytesToCopy + gen.BytesToCopy
+				if opts.MaxBytesToCopy > 0 && tentativeCopy > opts.MaxBytesToCopy {
+					continue
+				}
+				indices := append(append([]int(nil), state.indices...), idx)
+				next = append(next, leafGenerationPackSelectionState{
+					indices:     indices,
+					bytesDead:   state.bytesDead + gen.BytesDead,
+					bytesToCopy: tentativeCopy,
+				})
+			}
+			frontiers[selected+1] = pruneLeafGenerationPackSelectionStates(next)
+		}
+	}
+	var (
+		bestState leafGenerationPackSelectionState
+		haveBest  bool
+	)
+	for selected := 1; selected <= maxGenerations; selected++ {
+		for _, state := range frontiers[selected] {
+			if !haveBest || betterLeafGenerationPackSelectionState(state, bestState) {
+				bestState = cloneLeafGenerationPackSelectionState(state)
+				haveBest = true
+			}
+		}
+	}
+	if !haveBest {
+		t.Fatal("reference DP found no selection")
+	}
+	var want LeafGenerationPackSelection
+	for _, idx := range bestState.indices {
+		appendLeafGenerationPackSelection(&want, plan.Candidates[idx])
+	}
+
+	got, err := SelectLeafGenerationPackCandidatesWithContext(context.Background(), plan, opts)
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidatesWithContext: %v", err)
+	}
+	assertValidLeafGenerationSelection(t, plan, opts, got)
+	if fmt.Sprint(got.GenerationIDs) != fmt.Sprint(want.GenerationIDs) {
+		t.Fatalf("GenerationIDs mismatch: got=%v want=%v", got.GenerationIDs, want.GenerationIDs)
+	}
+	if got.ExpectedReclaimBytes != want.BytesDead || got.BytesToCopy != want.BytesToCopy {
+		t.Fatalf("totals mismatch: got=(dead=%d copy=%d) want=(dead=%d copy=%d)", got.ExpectedReclaimBytes, got.BytesToCopy, want.BytesDead, want.BytesToCopy)
+	}
+}
+
 func BenchmarkSelectLeafGenerationPackCandidates_Scale1200_Bounded32_CopyCap256M(b *testing.B) {
 	plan := buildScaleLeafGenerationPlan(1200, 42, false)
 	opts := LeafGenerationPackSelectOptions{

@@ -2604,7 +2604,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
 	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
 	rewritePlanOpts.promotionIntent = &coldIntent
-	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
+	rewritePlan, selectionActiveIDs, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
 		ctx,
 		rewritePlanOpts,
 		set,
@@ -2612,6 +2612,10 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	)
 	if err != nil {
 		return debt, err
+	}
+	if session != nil {
+		session.selectionActiveIDs = selectionActiveIDs
+		session.selectionActiveIDsValid = selectionActiveIDsValid
 	}
 	stats.ValueLogRewritePlan = rewritePlan
 	debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected

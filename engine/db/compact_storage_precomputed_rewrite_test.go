@@ -745,6 +745,79 @@ func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t 
 		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
 	})
 
+	t.Run("promoted-between-selection-and-capture-same-state-token", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		if len(auditStats.ValueLogRewritePlan.SourceFileIDs) == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected non-empty rewrite plan, got %+v", auditStats.ValueLogRewritePlan)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+		sourceID := auditStats.ValueLogRewritePlan.SourceFileIDs[0]
+
+		// Promote the selected source segment AFTER populateCompactStorageAudit
+		// and BEFORE capturePrecomputedValueLogRewriteAudit, without changing
+		// file pointers, sizes, protected paths, or StateToken.
+		if err := db.valueLogManager.PromoteCurrentWritableReplacing(sourceID, 0); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("PromoteCurrentWritableReplacing(%d): %v", sourceID, err)
+		}
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil {
+			closeNoErr(t, db)
+			t.Fatal("expected non-nil precomputed audit")
+		}
+		afterToken, ok := db.StateToken()
+		if !ok || afterToken != token {
+			closeNoErr(t, db)
+			t.Fatalf("expected StateToken unchanged after promotion: before=%+v after=%+v ok=%v", token, afterToken, ok)
+		}
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (promotion between selection and capture must fall back)", liveScans.Load())
+		}
+		if rwStats.RecordsCopied != 0 || rwStats.SourceSegmentsRequested != 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected promoted segment %d to be excluded by fresh selection, got %+v", sourceID, rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
 	t.Run("protected-path-mismatch", func(t *testing.T) {
 		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
 		dir := db.dir

@@ -356,7 +356,7 @@ func precomputedAuditFileSize(id uint32, f *valuelog.File) int64 {
 }
 
 func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorageAuditSession, plan ValueLogRewritePlan, expectedToken StateToken) *precomputedValueLogRewriteAudit {
-	if db == nil || auditSession == nil || !auditSession.valid {
+	if db == nil || auditSession == nil || !auditSession.valid || !auditSession.selectionActiveIDsValid {
 		return nil
 	}
 	db.rootReuseMu.RLock()
@@ -398,9 +398,11 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 			files[id] = f
 			sizes[id] = precomputedAuditFileSize(id, f)
 		}
-		localFiles, _, _ := splitLocalAndRemoteValueLogFiles(db.valueOnlyValueLogFiles(files))
-		if len(localFiles) > 0 {
-			activeIDs = currentValueLogIDs(&valuelog.Set{Files: localFiles})
+	}
+	if len(auditSession.selectionActiveIDs) > 0 {
+		activeIDs = make(map[uint32]struct{}, len(auditSession.selectionActiveIDs))
+		for id := range auditSession.selectionActiveIDs {
+			activeIDs[id] = struct{}{}
 		}
 	}
 	return &precomputedValueLogRewriteAudit{

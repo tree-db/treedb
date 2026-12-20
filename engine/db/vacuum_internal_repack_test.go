@@ -5202,3 +5202,84 @@ func TestLeafGenerationPackStagedSplitRootRetryRetiresFailedWrapperPages(t *test
 		t.Fatalf("profile after Rollback=%+v, want Valid=true AllocatedPages=3 RetiredPages=3", afterRollback)
 	}
 }
+
+func TestOrdinaryLeafRelocationAllocTrackerSplitRootRetryRetiresFailedWrapperPages(t *testing.T) {
+	for _, cow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cow=%v", cow), func(t *testing.T) {
+			dst, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 16<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dst.Close() }()
+			if _, err := dst.Alloc(2); err != nil {
+				t.Fatal(err)
+			}
+			baseAlloc := freelist.New(dst, 0)
+			if cow {
+				if err := baseAlloc.EnableCOWV1(freelist.MustNewFreelistGenerationV1(1, 2, nil, nil), freelist.NewReservationLedger()); err != nil {
+					t.Fatalf("EnableCOWV1: %v", err)
+				}
+			}
+			tracker := newAllocTracker(baseAlloc)
+
+			sep := bytes.Repeat([]byte("k"), 4056)
+			origPages := []internalRewriteEntry{
+				{key: nil, ref: page.PageChildRef(1048587)},
+				{key: sep, ref: page.PageChildRef(10)},
+			}
+			rootOpts := node.BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			}
+
+			var allocIDs []uint64
+			allocPage := func(hint uint64) (uint64, []byte, error) {
+				pid, allocErr := tracker.Alloc(hint)
+				if allocErr != nil {
+					return 0, nil, allocErr
+				}
+				buf, getErr := dst.GetForWrite(pid)
+				if getErr != nil {
+					return 0, nil, errors.Join(getErr, freeOptionalAllocatedPages(tracker, []uint64{pid}))
+				}
+				allocIDs = append(allocIDs, pid)
+				return pid, buf, nil
+			}
+			resetAttempt := func() error {
+				retErr := freeOptionalAllocatedPages(tracker, allocIDs)
+				allocIDs = nil
+				return retErr
+			}
+
+			destRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, origPages, rootOpts, 1, allocPage, nil, resetAttempt)
+			if err != nil || destRoot == 0 {
+				t.Fatalf("wrapSplitInternalLevelWithRetry: dest=%d err=%v", destRoot, err)
+			}
+
+			livePages := tracker.Pages()
+			if len(livePages) != 1 || livePages[0] != destRoot {
+				t.Fatalf("tracker.Pages()=%v, want [%d]", livePages, destRoot)
+			}
+			if cow {
+				beforeFreeAll := baseAlloc.COWPrepareProfileV1()
+				if !beforeFreeAll.Valid || beforeFreeAll.AllocatedPages != 3 || beforeFreeAll.RetiredPages != 2 {
+					t.Fatalf("profile before FreeAll=%+v, want Valid=true AllocatedPages=3 RetiredPages=2", beforeFreeAll)
+				}
+				if err := tracker.FreeAll(); err != nil {
+					t.Fatalf("tracker.FreeAll: %v", err)
+				}
+				afterFreeAll := baseAlloc.COWPrepareProfileV1()
+				if !afterFreeAll.Valid || afterFreeAll.AllocatedPages != 3 || afterFreeAll.RetiredPages != 3 {
+					t.Fatalf("profile after FreeAll=%+v, want Valid=true AllocatedPages=3 RetiredPages=3", afterFreeAll)
+				}
+			} else {
+				if err := tracker.FreeAll(); err != nil {
+					t.Fatalf("tracker.FreeAll: %v", err)
+				}
+				if got := baseAlloc.Counters().ReclaimablePages(); got != 2 {
+					t.Fatalf("reclaimable after FreeAll=%d, want 2 unique freed pages", got)
+				}
+			}
+		})
+	}
+}

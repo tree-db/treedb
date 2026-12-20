@@ -157,6 +157,21 @@ func TestVlogCompressionSelector_SeededDictGetsRealExplorationBeforeUnsampledBlo
 	}
 }
 
+func TestVlogCompressionSelector_SeededDictExplorationIndependentOfBlockSpeed(t *testing.T) {
+	// Model the first exploration interval after publishing a dictionary.
+	// The current block codec has measurements, the alternatives only priors.
+	for _, speed := range []float64{0.0005, 0.90} {
+		s := newVlogCompressionSelector(vlogAutoSize, 0, 0)
+		s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.65, throughput: speed, samples: 512}
+		s.seedDictCandidate(0.254)
+
+		mode, _, probe := s.choose(true, int(s.exploreRemaining), 245)
+		if !probe || !isVlogWriteDictMode(mode) {
+			t.Fatalf("block speed %g: wanted a dictionary probe, got mode=%v probe=%v", speed, mode, probe)
+		}
+	}
+}
+
 func TestVlogCompressionSelector_DwellPreventsFlap(t *testing.T) {
 	s := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 0, 0, valuelog.BlockCodecSnappy)
 	s.dwellBytes = 4096

@@ -4280,8 +4280,23 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return 0
 	case *tdbsql.CaseExpr:
 		var out uint32
+		hasTextArray := false
+		for _, w := range x.Whens {
+			if oid := inferExprOID(w.Result, scope); oid == OIDTextArray || oid == OIDVarcharArray {
+				hasTextArray = true
+				break
+			}
+		}
+		if !hasTextArray && x.Else != nil {
+			if oid := inferExprOID(x.Else, scope); oid == OIDTextArray || oid == OIDVarcharArray {
+				hasTextArray = true
+			}
+		}
 		merge := func(branch tdbsql.Expr) bool {
 			if isNullLiteralExpr(branch) {
+				return true
+			}
+			if hasTextArray && isUntypedTextArrayCandidate(branch) {
 				return true
 			}
 			oid := inferExprOID(branch, scope)
@@ -4293,6 +4308,10 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				return true
 			}
 			if out == oid {
+				return true
+			}
+			if hasTextArray && (out == OIDTextArray || out == OIDVarcharArray) && (oid == OIDTextArray || oid == OIDVarcharArray) {
+				out = OIDTextArray
 				return true
 			}
 			if (isIntOID(out) && isFloatOID(oid)) || (isFloatOID(out) && isIntOID(oid)) {
@@ -4310,6 +4329,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			if !merge(x.Else) {
 				return 0
 			}
+		}
+		if hasTextArray && (out == OIDTextArray || out == OIDVarcharArray) {
+			return OIDTextArray
 		}
 		return out
 	case *tdbsql.FuncExpr:

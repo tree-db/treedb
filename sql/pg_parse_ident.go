@@ -303,7 +303,13 @@ func exprIsTextArrayForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 			return true
 		}
 		if upper == "NULLIF" && len(n.Args) > 0 {
-			return exprIsTextArrayForCoalesce(n.Args[0], isTextCol)
+			if exprIsTextArrayForCoalesce(n.Args[0], isTextCol) {
+				return true
+			}
+			if len(n.Args) >= 2 && isUntypedTextArrayCandidateSQL(n.Args[0]) && exprIsTextArrayForCoalesce(n.Args[1], isTextCol) {
+				return true
+			}
+			return false
 		}
 		if upper == "COALESCE" {
 			for _, arg := range n.Args {
@@ -312,6 +318,19 @@ func exprIsTextArrayForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 				}
 			}
 		}
+	}
+	return false
+}
+
+func isUntypedTextArrayCandidateSQL(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if _, ok := e.(*ParamExpr); ok {
+		return true
+	}
+	if lit, ok := e.(*LiteralExpr); ok {
+		return lit.Val.IsNullOrMissing() || (lit.Val.Kind == query.KindString && !lit.AsPGArray)
 	}
 	return false
 }

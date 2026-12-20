@@ -251,6 +251,16 @@ func TestPGRegRoleErrors(t *testing.T) {
 	if err := db.QueryRow(`SELECT r FROM t_def_lower_regrole WHERE id = 1`).Scan(&oid); err != nil || !oid.Valid || oid.Int64 != 10 {
 		t.Fatalf("t_def_lower_regrole.r = (%+v, %v), want (10, nil)", oid, err)
 	}
+	if _, err := db.Exec(`CREATE TABLE t_def_text_funcs (id INT PRIMARY KEY, r1 OID DEFAULT to_regrole(quote_ident(current_user)), r2 OID DEFAULT to_regrole(lower(current_user)))`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(quote_ident/lower(current_user)): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_text_funcs (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_text_funcs: %v", err)
+	}
+	var r1, r2 stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r1, r2 FROM t_def_text_funcs WHERE id = 1`).Scan(&r1, &r2); err != nil || !r1.Valid || r1.Int64 != 10 || !r2.Valid || r2.Int64 != 10 {
+		t.Fatalf("t_def_text_funcs = (%+v, %+v, %v), want (10, 10, nil)", r1, r2, err)
+	}
 	if _, err := db.Exec(`CREATE ROLE alice_def_oid`); err != nil {
 		t.Fatalf("CREATE ROLE alice_def_oid: %v", err)
 	}
@@ -638,6 +648,36 @@ func TestPGRegRoleReopenDistinctOIDs(t *testing.T) {
 	}
 	if aliceOID.Int64 == bobOID.Int64 {
 		t.Fatalf("expected distinct OIDs across reopen for alice_reopen and bob_reopen, both got %d", aliceOID.Int64)
+	}
+
+	// Sequential create -> drop -> create for colliding names and drop+recreate must not reuse dropped OIDs.
+	if _, err := db2.Exec(`CREATE ROLE role_359298`); err != nil {
+		t.Fatalf("CREATE ROLE role_359298: %v", err)
+	}
+	var oidFirst, oidSecond, oidRecreate stdsql.NullInt64
+	if err := db2.QueryRow(`SELECT to_regrole('role_359298')`).Scan(&oidFirst); err != nil || !oidFirst.Valid || oidFirst.Int64 <= 0 {
+		t.Fatalf("role_359298 OID = (%+v, %v), want positive OID", oidFirst, err)
+	}
+	if _, err := db2.Exec(`DROP ROLE role_359298`); err != nil {
+		t.Fatalf("DROP ROLE role_359298: %v", err)
+	}
+	if _, err := db2.Exec(`CREATE ROLE role_360416`); err != nil {
+		t.Fatalf("CREATE ROLE role_360416: %v", err)
+	}
+	if err := db2.QueryRow(`SELECT to_regrole('role_360416')`).Scan(&oidSecond); err != nil || !oidSecond.Valid || oidSecond.Int64 <= 0 {
+		t.Fatalf("role_360416 OID = (%+v, %v), want positive OID", oidSecond, err)
+	}
+	if oidFirst.Int64 == oidSecond.Int64 {
+		t.Fatalf("expected distinct OIDs for dropped role_359298 and new role_360416, both got %d", oidFirst.Int64)
+	}
+	if _, err := db2.Exec(`CREATE ROLE role_359298`); err != nil {
+		t.Fatalf("recreate role_359298: %v", err)
+	}
+	if err := db2.QueryRow(`SELECT to_regrole('role_359298')`).Scan(&oidRecreate); err != nil || !oidRecreate.Valid || oidRecreate.Int64 <= 0 {
+		t.Fatalf("recreated role_359298 OID = (%+v, %v), want positive OID", oidRecreate, err)
+	}
+	if oidRecreate.Int64 == oidFirst.Int64 || oidRecreate.Int64 == oidSecond.Int64 {
+		t.Fatalf("recreated role_359298 OID %d must differ from previous %d and colliding %d", oidRecreate.Int64, oidFirst.Int64, oidSecond.Int64)
 	}
 }
 

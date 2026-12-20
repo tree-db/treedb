@@ -407,7 +407,12 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
 			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
 		case "CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
-			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY":
+			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY",
+			"LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
+			"SUBSTR", "SUBSTRING", "REPLACE", "CONCAT", "CONCAT_WS",
+			"QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP",
+			"REPEAT", "REVERSE", "MD5", "FORMAT":
 			return volatileDefaultType{rowType: collections.RowColString}, true
 		}
 	case *CastExpr:

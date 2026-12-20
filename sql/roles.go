@@ -361,31 +361,30 @@ func (r *roleInfo) apply(o *RoleOptions) {
 // TODO(#6851): persist roles with other catalog metadata and expose them via
 // pg_roles / pg_user once those catalog views exist.
 type roleRegistry struct {
-	mu    sync.Mutex
-	roles map[string]*roleInfo
+	mu       sync.Mutex
+	roles    map[string]*roleInfo
+	usedOIDs map[uint32]struct{}
 }
 
 func (r *roleRegistry) allocateOIDLocked(name string) uint32 {
 	const minUserRoleOID uint32 = 16384
 	const oidSpan uint32 = 0x7fff0000
+	if r.usedOIDs == nil {
+		r.usedOIDs = make(map[uint32]struct{})
+	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(name))
 	cand := minUserRoleOID + (h.Sum32() % oidSpan)
-	inUse := func(oid uint32) bool {
-		for _, existing := range r.roles {
-			if existing.oid == oid {
-				return true
-			}
+	for {
+		if _, used := r.usedOIDs[cand]; !used {
+			r.usedOIDs[cand] = struct{}{}
+			return cand
 		}
-		return false
-	}
-	for inUse(cand) {
 		cand++
 		if cand >= minUserRoleOID+oidSpan {
 			cand = minUserRoleOID
 		}
 	}
-	return cand
 }
 
 func reservedRoleName(name string) error {

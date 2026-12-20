@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1183,7 +1184,7 @@ func appendPGTextArrayElem(dst []byte, s string) []byte {
 }
 
 func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error) {
-	if err := validatePGQueryValueArrayRect(elems); err != nil {
+	if _, err := validatePGQueryValueArrayRect(elems); err != nil {
 		return dst, err
 	}
 	dst = append(dst, '{')
@@ -1227,16 +1228,20 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error
 	return append(dst, '}'), nil
 }
 
-func validatePGQueryValueArrayRect(elems []query.Value) error {
+func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
 	var hasArray, hasScalar bool
-	subLen := -1
+	var firstDims []int
 	for _, e := range elems {
 		if e.Kind == query.KindArray {
 			hasArray = true
-			if subLen < 0 {
-				subLen = len(e.Elems)
-			} else if len(e.Elems) != subLen {
-				return &PGError{
+			childDims, err := validatePGQueryValueArrayRect(e.Elems)
+			if err != nil {
+				return nil, err
+			}
+			if firstDims == nil {
+				firstDims = childDims
+			} else if !slices.Equal(childDims, firstDims) {
+				return nil, &PGError{
 					Code:    "2202E",
 					Message: "multidimensional arrays must have array expressions with matching dimensions",
 				}
@@ -1245,13 +1250,16 @@ func validatePGQueryValueArrayRect(elems []query.Value) error {
 			hasScalar = true
 		}
 		if hasArray && hasScalar {
-			return &PGError{
+			return nil, &PGError{
 				Code:    "2202E",
 				Message: "multidimensional arrays must have array expressions with matching dimensions",
 			}
 		}
 	}
-	return nil
+	if hasArray {
+		return append([]int{len(elems)}, firstDims...), nil
+	}
+	return []int{len(elems)}, nil
 }
 
 func decodeAnyArrayValue(v any) ([]any, bool) {
@@ -1290,7 +1298,7 @@ func decodeAnyArrayValue(v any) ([]any, bool) {
 }
 
 func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
-	if err := validatePGAnyArrayRect(elems); err != nil {
+	if _, err := validatePGAnyArrayRect(elems); err != nil {
 		return dst, err
 	}
 	dst = append(dst, '{')
@@ -1324,16 +1332,20 @@ func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
 	return append(dst, '}'), nil
 }
 
-func validatePGAnyArrayRect(elems []any) error {
+func validatePGAnyArrayRect(elems []any) ([]int, error) {
 	var hasArray, hasScalar bool
-	subLen := -1
+	var firstDims []int
 	for _, e := range elems {
 		if sub, ok := e.([]any); ok {
 			hasArray = true
-			if subLen < 0 {
-				subLen = len(sub)
-			} else if len(sub) != subLen {
-				return &PGError{
+			childDims, err := validatePGAnyArrayRect(sub)
+			if err != nil {
+				return nil, err
+			}
+			if firstDims == nil {
+				firstDims = childDims
+			} else if !slices.Equal(childDims, firstDims) {
+				return nil, &PGError{
 					Code:    "2202E",
 					Message: "multidimensional arrays must have array expressions with matching dimensions",
 				}
@@ -1342,13 +1354,16 @@ func validatePGAnyArrayRect(elems []any) error {
 			hasScalar = true
 		}
 		if hasArray && hasScalar {
-			return &PGError{
+			return nil, &PGError{
 				Code:    "2202E",
 				Message: "multidimensional arrays must have array expressions with matching dimensions",
 			}
 		}
 	}
-	return nil
+	if hasArray {
+		return append([]int{len(elems)}, firstDims...), nil
+	}
+	return []int{len(elems)}, nil
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

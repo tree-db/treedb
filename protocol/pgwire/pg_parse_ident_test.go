@@ -31,6 +31,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident(NULL), 'fallback')`, OIDText, `fallback`},
 		{`SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[]`, OIDTextArray, `{{1,2},{3,4}}`},
 		{`SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[][]`, OIDTextArray, `{{1,2},{3,4}}`},
+		{`SELECT ARRAY[ARRAY[ARRAY[1, 2]], ARRAY[ARRAY[3, 4]]]::text[]`, OIDTextArray, `{{{1,2}},{{3,4}}}`},
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 	}
 	for _, tc := range cases {
@@ -124,6 +125,10 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res.err == nil || res.err.Code != "2202E" {
 		t.Fatalf("ragged text[]: got %v, want SQLSTATE 2202E", res.err)
 	}
+	res = c.simpleQuery(`SELECT ARRAY[ARRAY[ARRAY[1, 2]], ARRAY[ARRAY[3]]]::text[]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("ragged 3D text[]: got %v, want SQLSTATE 2202E", res.err)
+	}
 }
 
 func TestPGWire_TextArrayNullElements(t *testing.T) {
@@ -184,5 +189,8 @@ func TestPGWire_TextArrayNullElements(t *testing.T) {
 	}
 	if _, err := appendEncodedText(nil, []byte(`[[1,2],"scalar"]`), OIDTextArray); err == nil {
 		t.Fatalf("expected error for mixed sub-array and scalar JSON array")
+	}
+	if _, err := appendEncodedText(nil, []byte(`[[[1,2]],[[3]]]`), OIDTextArray); err == nil {
+		t.Fatalf("expected error for ragged 3D JSON array")
 	}
 }

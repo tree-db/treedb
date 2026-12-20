@@ -2312,7 +2312,7 @@ func TestManagerRegisterSegment_ReinitializesNilFilesMap(t *testing.T) {
 	mgr = nil
 }
 
-func TestManagerRewriteLaneHint_PrefersHighestUnusedLane(t *testing.T) {
+func TestManagerRewriteLaneHint_ReservesLeafAndSystemAndReusesLane253(t *testing.T) {
 	mgr := &Manager{
 		files: make(map[uint32]*File),
 	}
@@ -2324,29 +2324,72 @@ func TestManagerRewriteLaneHint_PrefersHighestUnusedLane(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeFileID lane1: %v", err)
 	}
-	id255, err := EncodeFileID(255, 9)
+	id254, err := EncodeFileID(SystemLaneID, 9)
+	if err != nil {
+		t.Fatalf("EncodeFileID lane254: %v", err)
+	}
+	id255, err := EncodeFileID(ReservedLeafLogLaneID, 11)
 	if err != nil {
 		t.Fatalf("EncodeFileID lane255: %v", err)
 	}
 	mgr.files[id0] = &File{ID: id0}
 	mgr.files[id1] = &File{ID: id1}
+	mgr.files[id254] = &File{ID: id254}
 	mgr.files[id255] = &File{ID: id255}
 
 	lane, seq, ok := mgr.RewriteLaneHint()
 	if !ok {
 		t.Fatalf("RewriteLaneHint ok=false")
 	}
-	if lane != 254 || seq != 0 {
-		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=254 seq=0", lane, seq)
+	if lane != 253 || seq != 0 {
+		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=253 seq=0", lane, seq)
+	}
+
+	// Tracked segments on lane 253 (including zombies) advance seq monotonically
+	// instead of leaking down to lane 252.
+	id253Seq5, err := EncodeFileID(253, 5)
+	if err != nil {
+		t.Fatalf("EncodeFileID lane253 seq5: %v", err)
+	}
+	zombie253 := &File{ID: id253Seq5}
+	zombie253.IsZombie.Store(true)
+	mgr.files[id253Seq5] = zombie253
+
+	lane, seq, ok = mgr.RewriteLaneHint()
+	if !ok {
+		t.Fatalf("RewriteLaneHint ok=false")
+	}
+	if lane != 253 || seq != 5 {
+		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=253 seq=5", lane, seq)
+	}
+
+	// Spill to lane 252 only when lane 253 reaches maxSegmentSeq.
+	id253Max, err := EncodeFileID(253, maxSegmentSeq)
+	if err != nil {
+		t.Fatalf("EncodeFileID lane253 max: %v", err)
+	}
+	id252Seq11, err := EncodeFileID(252, 11)
+	if err != nil {
+		t.Fatalf("EncodeFileID lane252 seq11: %v", err)
+	}
+	mgr.files[id253Max] = &File{ID: id253Max}
+	mgr.files[id252Seq11] = &File{ID: id252Seq11}
+
+	lane, seq, ok = mgr.RewriteLaneHint()
+	if !ok {
+		t.Fatalf("RewriteLaneHint ok=false")
+	}
+	if lane != 252 || seq != 11 {
+		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=252 seq=11", lane, seq)
 	}
 }
 
-func TestManagerRewriteLaneHint_FallsBackToLaneZeroMaxSeqWhenAllLanesUsed(t *testing.T) {
+func TestManagerRewriteLaneHint_FallsBackToLaneZeroMaxSeqWhenAllLanesSaturated(t *testing.T) {
 	mgr := &Manager{
 		files: make(map[uint32]*File),
 	}
 	for lane := uint32(0); lane <= 255; lane++ {
-		seq := uint32(1)
+		seq := uint32(maxSegmentSeq)
 		if lane == 0 {
 			seq = 42
 		}
@@ -2363,5 +2406,38 @@ func TestManagerRewriteLaneHint_FallsBackToLaneZeroMaxSeqWhenAllLanesUsed(t *tes
 	}
 	if lane != 0 || seq != 42 {
 		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=0 seq=42", lane, seq)
+	}
+}
+
+func TestManagerRewriteLaneHint_SkipsReservedProducerLanes(t *testing.T) {
+	mgr := &Manager{
+		files: make(map[uint32]*File),
+	}
+	mgr.SetReservedRewriteLane(253, true)
+	if got := mgr.ReservedRewriteLanes(); len(got) != 1 || got[0] != 253 {
+		t.Fatalf("ReservedRewriteLanes=%v want [253]", got)
+	}
+
+	id252, err := EncodeFileID(252, 4)
+	if err != nil {
+		t.Fatalf("EncodeFileID lane252: %v", err)
+	}
+	mgr.files[id252] = &File{ID: id252}
+
+	lane, seq, ok := mgr.RewriteLaneHint()
+	if !ok {
+		t.Fatalf("RewriteLaneHint ok=false")
+	}
+	if lane != 252 || seq != 4 {
+		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=252 seq=4", lane, seq)
+	}
+
+	mgr.SetReservedRewriteLane(253, false)
+	lane, seq, ok = mgr.RewriteLaneHint()
+	if !ok {
+		t.Fatalf("RewriteLaneHint ok=false after unreserve")
+	}
+	if lane != 253 || seq != 0 {
+		t.Fatalf("RewriteLaneHint=(lane=%d seq=%d) want lane=253 seq=0", lane, seq)
 	}
 }

@@ -1191,6 +1191,15 @@ func (db *DB) SetMultiCurrentWritableValueLogLane(lane uint32, enabled bool) {
 	db.valueLogManager.SetMultiCurrentWritableLane(lane, enabled)
 }
 
+// SetReservedValueLogRewriteLane marks lane as owned by an active producer so
+// value-log rewrite output selection never collides with it.
+func (db *DB) SetReservedValueLogRewriteLane(lane uint32, reserved bool) {
+	if db == nil || db.valueLogManager == nil {
+		return
+	}
+	db.valueLogManager.SetReservedRewriteLane(lane, reserved)
+}
+
 // RegisterValueLogSegmentReplacing registers a newly created value-log segment
 // and marks it as current writable, sealing previousFileID when it is the prior
 // segment for the same physical writer. Cached leaf-log lanes use this because

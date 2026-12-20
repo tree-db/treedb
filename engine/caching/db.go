@@ -15288,6 +15288,18 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	}
 	db.advanceEntryRevisionFloor(backendMaxEntryRevision(backend))
 	db.rebuildGenerationLaneSets()
+	if laneCount > 0 {
+		rewriteReserver, hasBackendReserver := backend.(interface {
+			SetReservedValueLogRewriteLane(lane uint32, reserved bool)
+		})
+		for i := 0; i < laneCount && i < 256; i++ {
+			laneID := uint32(i)
+			db.valueLogReader.SetReservedRewriteLane(laneID, true)
+			if hasBackendReserver {
+				rewriteReserver.SetReservedValueLogRewriteLane(laneID, true)
+			}
+		}
+	}
 	db.initNativeRootValueLogAppendLanes()
 	if db.nativeRootValueLogAppendShared {
 		setter, ok := backend.(interface {

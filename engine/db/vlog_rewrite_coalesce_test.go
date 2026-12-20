@@ -4324,6 +4324,19 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 	if len(picked) != 2 || picked[0] != id1 || picked[1] != id3 {
 		t.Fatalf("expected [%d %d] selected by skipping over-copy-budget middle candidate %d, got=%v", id1, id3, id2, picked)
 	}
+
+	// Equal liveBytes with differing CRC-exclusive copyBytes: if the first
+	// candidate strands a singleton under MaxCopiedBytes, retry starting at
+	// subsequent candidates so the final two exact-fit peers are selected.
+	pool2 := []rewriteCoalesceCandidate{
+		{fileID: id1, liveBytes: 4096, copyBytes: 4092},
+		{fileID: id2, liveBytes: 4096, copyBytes: 4088},
+		{fileID: id3, liveBytes: 4096, copyBytes: 4088},
+	}
+	picked2 := selectRewriteCoalesceAdditions(pool2, map[uint32]struct{}{}, 0, 0, 0, 8176, 1<<20)
+	if len(picked2) != 2 || picked2[0] != id2 || picked2[1] != id3 {
+		t.Fatalf("expected [%d %d] selected by retrying past copy-budget singleton %d, got=%v", id2, id3, id1, picked2)
+	}
 }
 
 func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {

@@ -3841,6 +3841,37 @@ func pickRewriteCoalesceGroup(
 	targetSegBytes int64,
 	allowSkewedStandalone bool,
 ) []uint32 {
+	if maxCopiedBytes <= 0 || alreadyCount > 0 {
+		return pickRewriteCoalesceGroupOnce(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone)
+	}
+	var minTriedCopyBytes int64
+	for start := 0; start < len(unselected); start++ {
+		if len(unselected)-start < rewriteCoalesceMinCount {
+			break
+		}
+		if start > 0 && unselected[start].copyBytes >= minTriedCopyBytes {
+			continue
+		}
+		minTriedCopyBytes = unselected[start].copyBytes
+		if picked := pickRewriteCoalesceGroupOnce(unselected[start:], 0, 0, 0, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone); len(picked) > 0 {
+			return picked
+		}
+	}
+	return nil
+}
+
+func pickRewriteCoalesceGroupOnce(
+	unselected []rewriteCoalesceCandidate,
+	alreadyCount int,
+	alreadyBytes int64,
+	alreadyCopyBytes int64,
+	selectedBytes int64,
+	maxSourceBytes int64,
+	maxCopiedBytes int64,
+	remainingSlots int,
+	targetSegBytes int64,
+	allowSkewedStandalone bool,
+) []uint32 {
 	var picked []uint32
 	curSelectedBytes := selectedBytes
 	curCopyBytes := alreadyCopyBytes

@@ -573,7 +573,25 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 		}
 		if c.connector != nil && len(discardedRefs) > 0 {
 			releaseStagedCreateRefs(c.connector.mgr, discardedRefs)
-			cleanupAbortedTableNamesWithContext(ctx, c.connector.mgr, discardedRefs)
+			var cleanupRefs map[string]struct{}
+			for tbl := range discardedRefs {
+				retainedBySavepoint := false
+				for _, sp := range c.savepoints {
+					if _, keep := sp.txStagedCreateRefs[tbl]; keep {
+						retainedBySavepoint = true
+						break
+					}
+				}
+				if !retainedBySavepoint {
+					if cleanupRefs == nil {
+						cleanupRefs = make(map[string]struct{})
+					}
+					cleanupRefs[tbl] = struct{}{}
+				}
+			}
+			if len(cleanupRefs) > 0 {
+				cleanupAbortedTableNamesWithContext(ctx, c.connector.mgr, cleanupRefs)
+			}
 		}
 		return driver.RowsAffected(0), nil
 

@@ -1480,6 +1480,74 @@ func TestDuplicateCreateTableSavepointDropRollbackRestoresStagedCreateRef(t *tes
 	}
 }
 
+func TestDuplicateCreateTableSavepointPreservesOuterSequence(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	tbl := "sp_outer_seq"
+	c := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := c.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `SAVEPOINT a`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("SAVEPOINT a: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `DROP TABLE `+tbl, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `SAVEPOINT b`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("SAVEPOINT b: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("recreate CREATE TABLE: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `ROLLBACK TO SAVEPOINT b`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("ROLLBACK TO b: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `ROLLBACK TO SAVEPOINT a`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("ROLLBACK TO a: %v", err)
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('b')`, nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("INSERT b after ROLLBACK TO a: %v", err)
+	}
+	if err := c.commitActiveTx(ctx, c.activeTx); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&count); err != nil {
+		t.Fatalf("COUNT: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("row count = %d, want 2", count)
+	}
+	var maxID int64
+	if err := db.QueryRow(`SELECT MAX(id) FROM ` + tbl).Scan(&maxID); err != nil {
+		t.Fatalf("MAX(id): %v", err)
+	}
+	if maxID != 2 {
+		t.Fatalf("max id = %d, want 2", maxID)
+	}
+}
+
 func TestDuplicateCreateTableTransactionalStageRace(t *testing.T) {
 	cases := []struct {
 		name        string

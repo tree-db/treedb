@@ -6055,10 +6055,10 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			retErr = errors.Join(retErr, lock.Close())
 		}
 	}()
-	return valueLogRewriteOfflineLocked(opts, lock)
+	return valueLogRewriteOfflineLocked(opts, lock, 0)
 }
 
-func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats ValueLogRewriteStats, retErr error) {
+func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock, maxGroupedFrameRawBytes int) (stats ValueLogRewriteStats, retErr error) {
 	valueLogIdentityPins := rootpublication.NewIdentityPinRegistry()
 	defer valueLogIdentityPins.Close()
 
@@ -6267,6 +6267,9 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 		writer.blockBatchMaxKLimit = offlineDec.MaxFrameK
 		writer.blockBatchMaxRawCap = offlineDec.TargetFrameBytes
 	}
+	if maxGroupedFrameRawBytes > 0 && (writer.blockBatchMaxRawCap == 0 || maxGroupedFrameRawBytes < writer.blockBatchMaxRawCap) {
+		writer.blockBatchMaxRawCap = maxGroupedFrameRawBytes
+	}
 	if err := writer.ensureWriter(); err != nil {
 		return stats, err
 	}
@@ -6384,6 +6387,7 @@ func valueLogRewriteOfflineLocked(opts Options, lock *lockfile.Lock) (stats Valu
 			rawOnly:             rawOnly,
 			disableDict:         !allowOfflineValueDict,
 			enforceTargetCodec:  opts.ValueLog.CompressionGoal != CompressionGoalAuto || (offlineIntent.Override.HasMode && offlineIntent.Override.Mode == compresspolicy.ModeBlock && offlineIntent.Override.HasBlockCodec),
+			enforceFrameRawCap:  maxGroupedFrameRawBytes > 0,
 			intent:              offlineIntent,
 			baseDecision:        offlineDec,
 			baseBlockCodec:      offlineBaseBlockCodec,
@@ -9013,6 +9017,7 @@ type rewriteIterator struct {
 	rawOnly             bool
 	disableDict         bool
 	enforceTargetCodec  bool
+	enforceFrameRawCap  bool
 	intent              compresspolicy.Intent
 	baseDecision        compresspolicy.Decision
 	baseBlockCodec      valuelog.BlockCodec
@@ -9201,6 +9206,11 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 		if ok {
 			newPtr = reencoded
 		}
+	} else if it.enforceFrameRawCap && it.frameExceedsRawCap(frameHeader, offsets) {
+		newPtr, ok, err = it.rewriteFrameRecords(ptr, len(raw)-4, frameHeader, rids, offsets, true)
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
 	}
 	if !ok {
 		newPtr, err = it.writer.appendRaw(raw, ptr.Length)
@@ -9332,12 +9342,22 @@ func (it *rewriteIterator) dictAdmittedForFile(fileID uint32, dictID uint64, dic
 	return adm.Admit
 }
 
+func (it *rewriteIterator) frameExceedsRawCap(frameHeader valuelog.FrameHeader, offsets []uint32) bool {
+	if it == nil || it.writer == nil || it.writer.blockBatchMaxRawCap <= 0 {
+		return false
+	}
+	return frameHeader.K > 1 && len(offsets) == int(frameHeader.K)+1 && int(offsets[len(offsets)-1]) > it.writer.blockBatchMaxRawCap
+}
+
 func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.FrameHeader, offsets []uint32) bool {
 	if it == nil || it.writer == nil || it.rawOnly {
 		return false
 	}
 	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
 	hasDict := frameHeader.DictID != 0
+	if it.enforceFrameRawCap && !hasDict && it.frameExceedsRawCap(frameHeader, offsets) {
+		return true
+	}
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
@@ -9412,6 +9432,9 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	}
 	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
 	hasDict := frameHeader.DictID != 0
+	if it.enforceFrameRawCap && it.frameExceedsRawCap(frameHeader, offsets) {
+		return true
+	}
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
@@ -9493,7 +9516,21 @@ func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, recor
 	if err != nil {
 		return page.ValuePtr{}, false, err
 	}
-	var values [][]byte
+	return it.rewriteFrameRecords(ptr, recordLen, frameHeader, rids, offsets, emitRaw)
+}
+
+func (it *rewriteIterator) rewriteFrameRecords(ptr page.ValuePtr, recordLen int, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32, emitRaw bool) (page.ValuePtr, bool, error) {
+	if it == nil || it.writer == nil || it.readValue == nil {
+		return page.ValuePtr{}, false, nil
+	}
+	k := int(frameHeader.K)
+	if k <= 0 || k > valuelog.MaxFrameK || k > len(rids) || k > 255 {
+		return page.ValuePtr{}, false, nil
+	}
+	var (
+		values [][]byte
+		err    error
+	)
 	if k > 1 && it.readValueBatch != nil && len(offsets) == k+1 && offsets[k] <= rewriteBlockBatchMaxRawBytes {
 		if it.policyFrame == nil {
 			it.policyFrame = &rewritePolicyFrameScratch{}

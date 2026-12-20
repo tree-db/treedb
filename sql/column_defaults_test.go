@@ -2041,3 +2041,48 @@ func TestColumnDefaultsDSTWallClockInvalidTemporalCompoundTypeAndZeroMatchNotNul
 		t.Fatalf("rejected partitioned UPDATE ... FROM mutated row: got v=%d, want 10", gotV)
 	}
 }
+
+func TestColumnDefaultsCurrentDatabaseAndVolatileTypeCheck(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. current_database() default reflects WithDatabaseName on INSERT and UPDATE SET DEFAULT.
+	appCtx := tdbsql.WithDatabaseName(ctx, "appdb")
+	if _, err := db.ExecContext(appCtx, `CREATE TABLE curdb_def (id INT PRIMARY KEY, dbname TEXT NOT NULL DEFAULT current_database())`); err != nil {
+		t.Fatalf("CREATE TABLE curdb_def: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO curdb_def (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT curdb_def omitted: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO curdb_def (id, dbname) VALUES (2, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT curdb_def explicit DEFAULT: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `UPDATE curdb_def SET dbname = 'other' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE curdb_def literal: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `UPDATE curdb_def SET dbname = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE curdb_def DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 2} {
+		var gotDB string
+		if err := db.QueryRowContext(appCtx, `SELECT dbname FROM curdb_def WHERE id = $1`, id).Scan(&gotDB); err != nil {
+			t.Fatalf("SELECT curdb_def id=%d: %v", id, err)
+		}
+		if gotDB != "appdb" {
+			t.Fatalf("curdb_def id=%d got %q, want %q", id, gotDB, "appdb")
+		}
+	}
+
+	// 2. Incompatible volatile defaults rejected statically at CREATE TABLE without executing them.
+	for _, ddl := range []string{
+		`CREATE TABLE bad_vol_uuid (id INT PRIMARY KEY, v INT DEFAULT gen_random_uuid())`,
+		`CREATE TABLE bad_vol_seq (id INT PRIMARY KEY, b BOOLEAN DEFAULT nextval('ddl_vol_seq'))`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected %s to fail at CREATE TABLE time", ddl)
+		} else if !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("expected incompatible error for %s, got: %v", ddl, err)
+		}
+	}
+}

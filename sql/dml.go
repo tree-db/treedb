@@ -1785,6 +1785,7 @@ func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *c
 		}
 		ce, err := compileMemExpr(e, &memTable{
 			catalogCtx:    ctx,
+			databaseName:  DatabaseNameFromContext(ctx),
 			sessionLookup: SessionParamLookupFromContext(ctx),
 		}, params)
 		if err != nil {

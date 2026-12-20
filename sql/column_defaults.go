@@ -12,12 +12,14 @@ import (
 	"treedb.dev/query"
 )
 
-var columnDefaultASTCache sync.Map // map[string]Expr
+const maxColumnDefaultASTCacheEntries = 1024
 
-func parseColumnDefaultExprCached(exprSQL string) (Expr, error) {
-	if cached, ok := columnDefaultASTCache.Load(exprSQL); ok {
-		return cached.(Expr), nil
-	}
+var (
+	columnDefaultASTCacheMu sync.Mutex
+	columnDefaultASTCache   = make(map[string]Expr)
+)
+
+func parseColumnDefaultExpr(exprSQL string) (Expr, error) {
 	p := &parser{lex: NewLexer(exprSQL)}
 	p.advance()
 	expr, err := p.parseExpr()
@@ -27,7 +29,28 @@ func parseColumnDefaultExprCached(exprSQL string) (Expr, error) {
 	if p.cur.Kind != TokEOF {
 		return nil, fmt.Errorf("%w: unexpected trailing token %q in DEFAULT expression %q", ErrSyntax, p.cur.Raw, exprSQL)
 	}
-	columnDefaultASTCache.Store(exprSQL, expr)
+	return expr, nil
+}
+
+func parseColumnDefaultExprCached(exprSQL string) (Expr, error) {
+	columnDefaultASTCacheMu.Lock()
+	if cached, ok := columnDefaultASTCache[exprSQL]; ok {
+		columnDefaultASTCacheMu.Unlock()
+		return cached, nil
+	}
+	columnDefaultASTCacheMu.Unlock()
+
+	expr, err := parseColumnDefaultExpr(exprSQL)
+	if err != nil {
+		return nil, err
+	}
+
+	columnDefaultASTCacheMu.Lock()
+	if len(columnDefaultASTCache) >= maxColumnDefaultASTCacheEntries {
+		clear(columnDefaultASTCache)
+	}
+	columnDefaultASTCache[exprSQL] = expr
+	columnDefaultASTCacheMu.Unlock()
 	return expr, nil
 }
 
@@ -37,7 +60,7 @@ func validateColumnDefaultExpr(col collections.RowColumnDef, expr Expr) error {
 	}
 	if expr == nil {
 		var err error
-		expr, err = parseColumnDefaultExprCached(col.DefaultExpr)
+		expr, err = parseColumnDefaultExpr(col.DefaultExpr)
 		if err != nil {
 			return err
 		}
@@ -45,13 +68,17 @@ func validateColumnDefaultExpr(col collections.RowColumnDef, expr Expr) error {
 	if err := validateColumnDefaultExprAST(col, expr); err != nil {
 		return err
 	}
-	if !columnDefaultIsVolatile(expr) {
-		stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
-		valCol := col
-		valCol.Nullable = true
-		if _, err := evalColumnDefaultRowValue(stubCtx, valCol, nil); err != nil {
-			return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
+	if columnDefaultIsVolatile(expr) {
+		if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, col) {
+			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", col.Name, inferred, col.Type)
 		}
+		return nil
+	}
+	stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
+	valCol := col
+	valCol.Nullable = true
+	if _, err := evalColumnDefaultExpr(stubCtx, valCol, expr, nil); err != nil {
+		return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
 	}
 	return nil
 }
@@ -455,7 +482,7 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	if targetType == "" {
 		targetType = string(col.Type)
 	}
-	expr, err := parseColumnDefaultExprCached(col.DefaultExpr)
+	expr, err := parseColumnDefaultExpr(col.DefaultExpr)
 	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
@@ -475,7 +502,7 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 		}
 		return nil
 	}
-	rv, err := evalColumnDefaultRowValue(ctx, col, mgr)
+	rv, err := evalColumnDefaultExpr(ctx, col, expr, mgr)
 	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
@@ -813,6 +840,10 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 	if err := validateColumnDefaultExprAST(sc, expr); err != nil {
 		return collections.RowValue{}, err
 	}
+	return evalColumnDefaultExpr(ctx, sc, expr, mgr)
+}
+
+func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, expr Expr, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	if isNowOrCurrentTimestampExpr(expr) {
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
@@ -836,6 +867,104 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 		return collections.RowValue{}, err
 	}
 	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv)
+}
+
+func columnDefaultUsesStatementClock(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	if isNowOrCurrentTimestampExpr(e) || isCurrentDateExpr(e) {
+		return true
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if columnDefaultUsesStatementClock(arg) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return columnDefaultUsesStatementClock(n.Left) || columnDefaultUsesStatementClock(n.Right)
+	case *UnaryExpr:
+		return columnDefaultUsesStatementClock(n.Child)
+	case *InExpr:
+		if columnDefaultUsesStatementClock(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if columnDefaultUsesStatementClock(item) {
+				return true
+			}
+		}
+	case *BetweenExpr:
+		return columnDefaultUsesStatementClock(n.Child) || columnDefaultUsesStatementClock(n.Low) || columnDefaultUsesStatementClock(n.High)
+	case *LikeExpr:
+		return columnDefaultUsesStatementClock(n.Child) || columnDefaultUsesStatementClock(n.Pattern)
+	case *CastExpr:
+		return columnDefaultUsesStatementClock(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if columnDefaultUsesStatementClock(el) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return columnDefaultUsesStatementClock(n.Target) || columnDefaultUsesStatementClock(n.Index)
+	case *CaseExpr:
+		if columnDefaultUsesStatementClock(n.Operand) || columnDefaultUsesStatementClock(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if columnDefaultUsesStatementClock(w.Cond) || columnDefaultUsesStatementClock(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasInsertTemporalDefault reports whether stmt is an INSERT that leaves any
+// column whose DEFAULT uses the statement clock (NOW, CURRENT_TIMESTAMP,
+// CURRENT_DATE) omitted or explicitly assigned DEFAULT.
+func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
+	if schema == nil {
+		return false
+	}
+	ins, ok := stmt.(*InsertStmt)
+	if !ok {
+		return false
+	}
+	colPos := make(map[string]int, len(ins.Columns))
+	for i, name := range ins.Columns {
+		colPos[name] = i
+	}
+	for i, sc := range schema.Columns {
+		if sc.DefaultExpr == "" || sc.GeneratedExpr != "" {
+			continue
+		}
+		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		if err != nil || !columnDefaultUsesStatementClock(expr) {
+			continue
+		}
+		if len(ins.Columns) == 0 {
+			for _, row := range ins.Rows {
+				if i >= len(row) || isDefaultKeywordExpr(row[i]) {
+					return true
+				}
+			}
+			continue
+		}
+		idx, present := colPos[sc.Name]
+		if !present {
+			return true
+		}
+		for _, row := range ins.Rows {
+			if idx < len(row) && isDefaultKeywordExpr(row[idx]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isNowOrCurrentTimestampExpr(expr Expr) bool {

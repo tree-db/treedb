@@ -1590,7 +1590,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			// Timestamp-producing INSERT RETURNING participates in the same
 			// implicit transaction as a prepared INSERT without RETURNING.
 			var startedImplicit bool
-			if ast := c.sqlPreparedTarget(ps.ast); tdbsql.HasInsertCurrentTimestamp(ast) {
+			if ast := c.sqlPreparedTarget(ps.ast); tdbsql.HasInsertCurrentTimestamp(ast) || c.hasInsertTemporalDefault(ast) {
 				var err error
 				startedImplicit, err = c.ensureImplicitDMLTx(ast)
 				if err != nil {
@@ -1839,6 +1839,14 @@ func (c *connHandler) activeTx() *stdsql.Tx {
 		return c.tx
 	}
 	return c.implicitTx
+}
+
+func (c *connHandler) hasInsertTemporalDefault(ast tdbsql.Stmt) bool {
+	ins, ok := ast.(*tdbsql.InsertStmt)
+	if !ok {
+		return false
+	}
+	return tdbsql.HasInsertTemporalDefault(ins, c.lookupRowSchema(ins.Table))
 }
 
 func (c *connHandler) ensureImplicitDMLTx(ast tdbsql.Stmt) (bool, error) {

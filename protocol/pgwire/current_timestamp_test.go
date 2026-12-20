@@ -124,4 +124,36 @@ func TestPGWireCurrentTimestampPreparedBanking(t *testing.T) {
 		t.Fatalf("timestamp after rollback = %q, parsed as %v (%v), want a fresh instant", stamp, got, err)
 	}
 
+	// Defaulted CURRENT_TIMESTAMP column on prepared INSERT ... RETURNING
+	// must share the implicit transaction timestamp across executions before Sync.
+	exec(`CREATE TABLE pgbench_default_ts (id int primary key, created_at timestamp DEFAULT CURRENT_TIMESTAMP)`)
+	client.writeParse("default_ts_return", `INSERT INTO pgbench_default_ts (id) VALUES ($1) RETURNING created_at`, nil)
+	client.writeBind("dts_first", "default_ts_return", nil, [][]byte{[]byte("1")}, nil)
+	client.writeExecute("dts_first", 0)
+	if err := client.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	client.writeBind("dts_second", "default_ts_return", nil, [][]byte{[]byte("2")}, nil)
+	client.writeExecute("dts_second", 0)
+	client.writeSync()
+	dtsRes := client.readUntilReady(t)
+	if dtsRes.err != nil || len(dtsRes.rows) != 2 || len(dtsRes.rows[0]) != 1 || len(dtsRes.rows[1]) != 1 {
+		t.Fatalf("extended defaulted RETURNING result: %+v", dtsRes)
+	}
+	dts1, dts2 := string(dtsRes.rows[0][0]), string(dtsRes.rows[1][0])
+	if dts1 == "" || dts1 != dts2 {
+		t.Fatalf("defaulted CURRENT_TIMESTAMP changed within implicit tx: %q -> %q", dts1, dts2)
+	}
+	readDTS := func(id string) string {
+		t.Helper()
+		r := client.simpleQuery(`SELECT created_at FROM pgbench_default_ts WHERE id = ` + id)
+		if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 1 || len(r.rows[0][0]) == 0 {
+			t.Fatalf("stored defaulted timestamp for id %s: %+v", id, r)
+		}
+		return string(r.rows[0][0])
+	}
+	if got1, got2 := readDTS("1"), readDTS("2"); got1 != dts1 || got2 != dts1 {
+		t.Fatalf("stored defaulted timestamps = %q and %q, RETURNING = %q", got1, got2, dts1)
+	}
 }

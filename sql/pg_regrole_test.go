@@ -148,6 +148,27 @@ func TestPGRegRoleUniqueOIDAndRename(t *testing.T) {
 	if err := db.QueryRow(`SELECT to_regrole('new_r')`).Scan(&renamedOID); err != nil || !renamedOID.Valid || renamedOID.Int64 != oldOID.Int64 {
 		t.Fatalf("new_r after rename = (%+v, %v), want (%d, nil)", renamedOID, err, oldOID.Int64)
 	}
+
+	_, err := db.Exec(`CREATE ROLE postgres`)
+	assertRegRoleSQLState(t, err, "42710")
+
+	if _, err := db.Exec(`CREATE ROLE alice_r`); err != nil {
+		t.Fatalf("CREATE ROLE alice_r: %v", err)
+	}
+	var aliceOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_r')`).Scan(&aliceOID); err != nil || !aliceOID.Valid || aliceOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_r') = (%+v, %v), want positive OID", aliceOID, err)
+	}
+	_, err = db.Exec(`ALTER ROLE alice_r RENAME TO postgres`)
+	assertRegRoleSQLState(t, err, "42710")
+
+	var pgOID, aliceAfter stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('postgres')`).Scan(&pgOID); err != nil || !pgOID.Valid || pgOID.Int64 != 10 {
+		t.Fatalf("to_regrole('postgres') = (%+v, %v), want (10, nil)", pgOID, err)
+	}
+	if err := db.QueryRow(`SELECT to_regrole('alice_r')`).Scan(&aliceAfter); err != nil || !aliceAfter.Valid || aliceAfter.Int64 != aliceOID.Int64 {
+		t.Fatalf("to_regrole('alice_r') after rejected rename = (%+v, %v), want (%d, nil)", aliceAfter, err, aliceOID.Int64)
+	}
 }
 
 func TestPGRegRoleUnquotedValidation(t *testing.T) {

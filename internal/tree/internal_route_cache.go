@@ -46,7 +46,8 @@ func commonPrefixLen(a, b []byte) int {
 // children are all pager page IDs (ChildRefPage) into an immutable,
 // key-agnostic, GC-friendly InternalRouteEntry. Returns nil with zero
 // allocations for ineligible pages (leaf pages, leaf-log-ref internal pages,
-// or empty pages).
+// empty pages, or malformed pages with empty non-first / non-monotonic
+// separator keys that would violate searchKeyPrefixBounds monotonicity).
 func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEntry {
 	if n == nil || n.Type() != page.PageTypeInternal || n.InternalLeafLogRefsEnabled() {
 		return nil
@@ -75,11 +76,29 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 		copy(prefix, firstKey)
 	}
 
+	// Track previous key on stack so empty non-first or out-of-order separators
+	// are rejected before allocating route buffers (with pass 2 catching keys > 512 B).
+	var prevStack [512]byte
+	prevLen := -1
+	if len(firstKey) <= len(prevStack) {
+		copy(prevStack[:len(firstKey)], firstKey)
+		prevLen = len(firstKey)
+	}
+
 	totalKeyBytes := len(firstKey)
 	for i := uint16(1); i < count; i++ {
 		k, ref, err := n.GetInternalEntryRefView(i)
-		if err != nil || ref.Kind != page.ChildRefPage {
+		if err != nil || ref.Kind != page.ChildRefPage || len(k) == 0 {
 			return nil
+		}
+		if prevLen >= 0 && bytes.Compare(prevStack[:prevLen], k) >= 0 {
+			return nil
+		}
+		if len(k) <= len(prevStack) {
+			copy(prevStack[:len(k)], k)
+			prevLen = len(k)
+		} else {
+			prevLen = -1
 		}
 		totalKeyBytes += len(k)
 		if len(prefix) > 0 {
@@ -137,15 +156,23 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 	childRoutes := make([]atomic.Pointer[pager.InternalRouteEntry], count)
 
 	pos := 0
+	prevStart := 0
 	for i := uint16(0); i < count; i++ {
 		k, ref, err := n.GetInternalEntryRefView(i)
 		if err != nil || ref.Kind != page.ChildRefPage || len(k) < prefixLen {
 			return nil
 		}
+		if i > 0 && len(k) == 0 {
+			return nil
+		}
 		suffix := k[prefixLen:]
+		if i > 0 && bytes.Compare(suffixData[prevStart:pos], suffix) >= 0 {
+			return nil
+		}
 		if pos+len(suffix) > totalSuffixBytes {
 			return nil
 		}
+		prevStart = pos
 		copy(suffixData[pos:], suffix)
 		pos += len(suffix)
 		suffixEnds[i] = uint16(pos)

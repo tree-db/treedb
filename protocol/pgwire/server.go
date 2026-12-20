@@ -4355,6 +4355,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 						return OIDText
 					}
 					if inner == OIDOID {
+						if strings.EqualFold(x.Name, "SUM") {
+							return OIDText
+						}
 						return OIDInt8
 					}
 					return inner
@@ -4791,6 +4794,12 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(arg, scope, out)
 		}
 	case *tdbsql.CastExpr:
+		targetUpper := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if targetUpper == "OID" || targetUpper == "PG_CATALOG.OID" {
+			if pe, ok := x.Expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+				out[pe.Index] = OIDOID
+			}
+		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
 		collectExprParamOIDs(x.Operand, scope, out)

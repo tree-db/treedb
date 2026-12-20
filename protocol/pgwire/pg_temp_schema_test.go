@@ -52,10 +52,14 @@ func TestPGTempSchemaOIDInferenceAndEncoding(t *testing.T) {
 	if got := inferExprOID(negOID, nil); got != OIDInt8 {
 		t.Fatalf("inferExprOID(-pg_my_temp_schema()) = %d, want OIDInt8(%d)", got, OIDInt8)
 	}
-	// SUM over OIDOID must widen to OIDInt8 (not overflow 32-bit OIDOID).
+	// SUM over OIDOID must widen to OIDText (matching overflow-safe integer SUM policy).
 	sumOID := &tdbsql.FuncExpr{Name: "SUM", Args: []tdbsql.Expr{&tdbsql.ParamExpr{Index: 0}}}
-	if got := inferExprOID(sumOID, &selectSchemaScope{paramOIDs: []uint32{OIDOID}}); got != OIDInt8 {
-		t.Fatalf("inferExprOID(SUM($1::oid)) = %d, want OIDInt8(%d)", got, OIDInt8)
+	if got := inferExprOID(sumOID, &selectSchemaScope{paramOIDs: []uint32{OIDOID}}); got != OIDText {
+		t.Fatalf("inferExprOID(SUM($1::oid)) = %d, want OIDText(%d)", got, OIDText)
+	}
+	absOID := &tdbsql.FuncExpr{Name: "ABS", Args: []tdbsql.Expr{&tdbsql.ParamExpr{Index: 0}}}
+	if got := inferExprOID(absOID, &selectSchemaScope{paramOIDs: []uint32{OIDOID}}); got != OIDInt8 {
+		t.Fatalf("inferExprOID(ABS($1::oid)) = %d, want OIDInt8(%d)", got, OIDInt8)
 	}
 
 	// Binary OID encoding must reject out-of-range ints (22003) and non-integer values (22P02).
@@ -189,6 +193,7 @@ func TestPGTempSchemaDescribeInferredParamOID(t *testing.T) {
 	for _, q := range []string{
 		`SELECT pg_is_other_temp_schema($1)`,
 		`SELECT pg_catalog.pg_is_other_temp_schema($1)`,
+		`SELECT pg_is_other_temp_schema($1::oid)`,
 	} {
 		c.parseStmt(t, "s_inf_oid", q, nil)
 		descPayload := append(append([]byte{'S'}, "s_inf_oid"...), 0)
@@ -273,8 +278,8 @@ func TestPGTempSchemaSumOIDWidensToInt8(t *testing.T) {
 		}
 	}
 described:
-	if len(gotCols) != 1 || gotCols[0].OID != OIDInt8 {
-		t.Fatalf("Describe(%q) cols = %+v, want OIDInt8(%d)", q, gotCols, OIDInt8)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDText {
+		t.Fatalf("Describe(%q) cols = %+v, want OIDText(%d)", q, gotCols, OIDText)
 	}
 
 	var buf [4]byte
@@ -283,9 +288,9 @@ described:
 	if r.err != nil {
 		t.Fatalf("execExtended(%q, 3000000000) err: %v", q, r.err)
 	}
-	wantBin := binary.BigEndian.AppendUint64(nil, 6000000000)
-	if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], wantBin) {
-		t.Fatalf("execExtended(%q, 3000000000) rows = %x, want %x (6000000000)", q, r.rows, wantBin)
+	wantText := []byte("6000000000")
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], wantText) {
+		t.Fatalf("execExtended(%q, 3000000000) rows = %q, want %q", q, r.rows, wantText)
 	}
 }
 

@@ -1083,7 +1083,11 @@ func enumHasLabel(ut *persistedUserType, val string) bool {
 }
 
 func evalUserTypeCastValue(v query.Value, ut *persistedUserType) (query.Value, error) {
-	return evalUserTypeCastValueRec(v, ut, nil, 0)
+	return evalUserTypeCastValueContext(context.Background(), v, ut)
+}
+
+func evalUserTypeCastValueContext(ctx context.Context, v query.Value, ut *persistedUserType) (query.Value, error) {
+	return evalUserTypeCastValueRecContext(ctx, v, ut, nil, 0)
 }
 
 func validateRowValueForEnum(ut *persistedUserType, rv collections.RowValue) error {
@@ -1112,7 +1116,7 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 			continue
 		}
 		if ut, ok := enumCols[ops[i].Path]; ok {
-			coerced, err := evalUserTypeCastValue(ops[i].Val, ut)
+			coerced, err := evalUserTypeCastValueContext(ctx, ops[i].Val, ut)
 			if err != nil {
 				return err
 			}

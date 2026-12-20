@@ -353,3 +353,55 @@ func TestPGRegRoleAlterAddColumnCheckAndVectorBulk(t *testing.T) {
 		t.Fatalf("bulk vector owner_oid = (%+v, %v), want (%d, nil)", vecOID, err, vecWantOID.Int64)
 	}
 }
+
+func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	for _, role := range []string{"alice_fk", "alice_dom"} {
+		if _, err := db.Exec(`CREATE ROLE ` + role); err != nil {
+			t.Fatalf("CREATE ROLE %s: %v", role, err)
+		}
+	}
+	var fkOID, domWantOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_fk')`).Scan(&fkOID); err != nil || !fkOID.Valid || fkOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_fk') = (%+v, %v), want positive OID", fkOID, err)
+	}
+	if err := db.QueryRow(`SELECT to_regrole('alice_dom')`).Scan(&domWantOID); err != nil || !domWantOID.Valid || domWantOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_dom') = (%+v, %v), want positive OID", domWantOID, err)
+	}
+
+	// FK ON UPDATE CASCADE must propagate ctx when evaluating child CHECK constraints.
+	if _, err := db.Exec(`CREATE TABLE t_fk_parent (owner_oid BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_parent: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_fk_child (id INT PRIMARY KEY, owner_oid BIGINT REFERENCES t_fk_parent(owner_oid) ON UPDATE CASCADE CHECK (owner_oid = to_regrole('alice_fk')))`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_child: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_fk_parent (owner_oid) VALUES ($1)`, fkOID.Int64); err != nil {
+		t.Fatalf("INSERT t_fk_parent: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_fk_child (id, owner_oid) VALUES (1, $1)`, fkOID.Int64); err != nil {
+		t.Fatalf("INSERT t_fk_child: %v", err)
+	}
+	_, err := db.Exec(`UPDATE t_fk_parent SET owner_oid = $1 WHERE owner_oid = $2`, fkOID.Int64+1, fkOID.Int64)
+	if !errors.Is(err, tdbsql.ErrCheckViolation) {
+		t.Fatalf("ON UPDATE CASCADE expected ErrCheckViolation, got %v", err)
+	}
+
+	// Domain CHECK (VALUE = to_regrole('alice_dom')) must reject default 0 and explicit 0 with 23514.
+	if _, err := db.Exec(`CREATE DOMAIN role_chk_dom AS BIGINT DEFAULT 0 CHECK (VALUE = to_regrole('alice_dom'))`); err != nil {
+		t.Fatalf("CREATE DOMAIN role_chk_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_dom_chk (id INT PRIMARY KEY, r role_chk_dom)`); err != nil {
+		t.Fatalf("CREATE TABLE t_dom_chk: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO t_dom_chk (id) VALUES (1)`)
+	assertRegRoleSQLState(t, err, "23514")
+
+	_, err = db.Exec(`INSERT INTO t_dom_chk (id, r) VALUES (2, 0)`)
+	assertRegRoleSQLState(t, err, "23514")
+
+	if _, err := db.Exec(`INSERT INTO t_dom_chk (id, r) VALUES (3, $1)`, domWantOID.Int64); err != nil {
+		t.Fatalf("expected matching domain OID %d to succeed: %v", domWantOID.Int64, err)
+	}
+}

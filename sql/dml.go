@@ -2661,7 +2661,7 @@ func prepareInsertDocsWithMgr(
 					return nil, nil, err
 				}
 				if ut, isEnum := enumCols[colName]; isEnum {
-					if v, err = evalUserTypeCastValue(v, ut); err != nil {
+					if v, err = evalUserTypeCastValueContext(ctx, v, ut); err != nil {
 						return nil, nil, err
 					}
 				}
@@ -3112,7 +3112,7 @@ func prepareInsertRowSchema(
 		}
 		if ut, isEnum := enumCols[sc.Name]; isEnum {
 			if ut.Kind == UserTypeDomain {
-				rv, err = coerceRowValueForDomain(ut, sc, rv)
+				rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
 				if err != nil {
 					return collections.RowValue{}, err
 				}
@@ -3203,7 +3203,7 @@ func prepareInsertRowSchema(
 			}
 			if ut, isEnum := enumCols[sc.Name]; isEnum {
 				if ut.Kind == UserTypeDomain {
-					rv, err = coerceRowValueForDomain(ut, sc, rv)
+					rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
 					if err != nil {
 						return nil, nil, err
 					}

@@ -2,10 +2,12 @@ package nativewire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -167,7 +169,8 @@ func TestMutateCombinerParallelSameIDContention(t *testing.T) {
 }
 
 func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
-	t.Parallel()
+	// Keep the 15s stall check independent of parallel tests competing
+	// for WAL syncs. The workers below still race on the same combiner.
 
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
 	opts.MemtableMode = "cow_btree"
@@ -217,6 +220,7 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 
 	const workers = 12
 	const opsPerWorker = 15
+	watch := newMixedAckWatchdog(workers)
 	done := make(chan error, 1)
 	go func() {
 		var wg sync.WaitGroup
@@ -257,6 +261,7 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 						errCh <- fmt.Errorf("unexpected res %+v", res.res)
 						return
 					}
+					watch.record(w)
 				}
 			}()
 		}
@@ -269,12 +274,127 @@ func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
 		done <- nil
 	}()
 
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("deadlock: mixed AckSynced/AckFlushed/AckVisible combiner hung")
+	if err := watch.wait(done); err != nil {
+		watch.mu.Lock()
+		progress := append([]int(nil), watch.completed...)
+		watch.mu.Unlock()
+		t.Fatalf("mixed AckSynced/AckFlushed/AckVisible combiner: %v; completed per worker %v (want %d each)", err, progress, opsPerWorker)
 	}
+}
+
+// A synced wave can require a real checkpoint. Bound the gap between
+// verified results independently of total storage throughput.
+const (
+	mixedAckStall = 15 * time.Second
+	mixedAckLimit = time.Minute
+)
+
+var (
+	errMixedAckStall = errors.New("no successful mutation in 15s")
+	errMixedAckLimit = errors.New("exceeded 1m overall deadline")
+)
+
+type mixedAckWatchdog struct {
+	mu        sync.Mutex
+	completed []int
+	last      time.Time
+	limit     time.Time
+}
+
+func newMixedAckWatchdog(workers int) *mixedAckWatchdog {
+	now := time.Now()
+	return &mixedAckWatchdog{completed: make([]int, workers), last: now, limit: now.Add(mixedAckLimit)}
+}
+
+func (w *mixedAckWatchdog) record(worker int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.completed[worker]++
+	// A late completion must not erase a stall if the timer goroutine
+	// was itself delayed.
+	if now := time.Now(); now.Before(w.last.Add(mixedAckStall)) {
+		w.last = now
+	}
+}
+
+func (w *mixedAckWatchdog) wait(done <-chan error) error {
+	finished := false
+	for {
+		w.mu.Lock()
+		stall := w.last.Add(mixedAckStall)
+		deadline, timeout := stall, errMixedAckStall
+		if w.limit.Before(deadline) {
+			deadline, timeout = w.limit, errMixedAckLimit
+		}
+		remaining := time.Until(deadline)
+		w.mu.Unlock()
+		if remaining <= 0 {
+			return timeout
+		}
+		if finished {
+			return nil
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				return err
+			}
+			finished = true
+		case <-time.After(remaining):
+		}
+	}
+}
+
+func TestMixedAckWatchdog(t *testing.T) {
+	workerErr := errors.New("mutation failed")
+	for _, tc := range []struct {
+		name      string
+		successes int
+		finish    bool
+		result    error
+		want      error
+		seconds   int
+	}{
+		{"initial stall", 0, false, nil, errMixedAckStall, 15},
+		{"stall after progress", 2, false, nil, errMixedAckStall, 35},
+		{"worker error", 1, true, workerErr, workerErr, 10},
+		{"steady progress", 4, true, nil, nil, 40},
+		{"overall limit", 5, false, nil, errMixedAckLimit, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				watch := newMixedAckWatchdog(1)
+				done := make(chan error, 1)
+				go func() {
+					for range tc.successes {
+						time.Sleep(10 * time.Second)
+						watch.record(0)
+					}
+					if tc.finish {
+						done <- tc.result
+					}
+				}()
+				if err := watch.wait(done); err != tc.want {
+					t.Fatalf("wait returned %v, want %v", err, tc.want)
+				}
+				if got := time.Since(start); got != time.Duration(tc.seconds)*time.Second {
+					t.Fatalf("wait took %v, want %ds", got, tc.seconds)
+				}
+			})
+		})
+	}
+}
+
+func TestMixedAckWatchdogLateSuccessCannotEraseStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		watch := newMixedAckWatchdog(1)
+		time.Sleep(16 * time.Second)
+		watch.record(0)
+		done := make(chan error, 1)
+		done <- nil
+		if err := watch.wait(done); err != errMixedAckStall {
+			t.Fatalf("late success returned %v, want %v", err, errMixedAckStall)
+		}
+	})
 }

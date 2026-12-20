@@ -134,7 +134,10 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 
 	// A quiet codec-upgrade slice must not re-inflate maxCopyBytes above the
 	// shrunk AIMD limit while timeout backoff is active.
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
 	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
 	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
 	cache.lastForegroundWriteUnixNano.Store(quietAt)
 	cache.lastForegroundReadUnixNano.Store(quietAt)
@@ -144,6 +147,9 @@ func TestPrivateCOWLeafPackDebtTimeoutKeepsDebtCadenceAndShrinksAIMD(t *testing.
 	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
 		t.Fatalf("codec-upgrade debt timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=true during quiet codec-upgrade debt slice")
 	}
 	if backend.lastOpts.MaxBytesToCopy != 8<<20 {
 		t.Fatalf("codec-upgrade inflated shrunk MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, 8<<20)
@@ -301,4 +307,141 @@ func TestPrivateCOWLeafPackHardErrorNonDebtAndCanceledBackOff(t *testing.T) {
 			t.Fatalf("GC DeadlineExceeded interval=%v want %v", interval, privateCOWLeafPackInterval)
 		}
 	})
+}
+
+func TestPrivateCOWLeafPackRecoversBudgetOnOversizeSelectionSkip(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+
+	const (
+		candidateBytesToCopy = int64(33 << 20)
+		candidateBytesDead   = int64(16 << 20)
+		candidateID          = uint64(42)
+	)
+	plan := backenddb.LeafGenerationPlan{
+		Admission: "eligible",
+		Candidates: []backenddb.LeafGenerationPlanGeneration{
+			{
+				GenerationID: candidateID,
+				BytesTotal:   candidateBytesToCopy + candidateBytesDead,
+				BytesLive:    candidateBytesToCopy,
+				BytesDead:    candidateBytesDead,
+				BytesToCopy:  candidateBytesToCopy,
+			},
+		},
+	}
+
+	// Drive two debt-mode timeouts so the copy budget shrinks 64 -> 32 -> 16 MiB.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	for i := 0; i < 2; i++ {
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+			t.Fatalf("timeout %d: attempted=%v err=%v", i+1, attempted, err)
+		}
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != 1 || maxCopy != 16<<20 {
+		t.Fatalf("after 2 timeouts policy=(%v,%d,%d) want (%v,1,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 16<<20)
+	}
+
+	// Wire real candidate selection matching leafGenerationPackRunOnceWithOwner.
+	backend.packFn = func(ctx context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		stats := backenddb.LeafGenerationPackRunOnceStats{Plan: plan}
+		sel, err := backenddb.SelectLeafGenerationPackCandidatesWithContext(ctx, plan, backenddb.LeafGenerationPackSelectOptions{
+			MaxGenerations:             opts.MaxGenerations,
+			MaxBytesToCopy:             opts.MaxBytesToCopy,
+			MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
+		})
+		if err != nil {
+			stats.SkipReason = fmt.Sprintf("selection:%v", err)
+			return stats, nil
+		}
+		stats.Selection = sel
+		stats.Ran = true
+		return stats, nil
+	}
+
+	// Slice at 16 MiB fails selection -> keeps slower 30s cadence, steps budget up to 32 MiB.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("16 MiB selection slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.last.Ran {
+		t.Fatal("16 MiB slice unexpectedly packed 33 MiB candidate")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 3 || maxCopy != 32<<20 {
+		t.Fatalf("after 16 MiB skip policy=(%v,%d,%d) want (%v,3,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackInterval, 32<<20)
+	}
+
+	// Slice at 32 MiB still cannot fit 33 MiB -> keeps slower 30s cadence, steps budget up to 64 MiB.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("32 MiB selection slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.last.Ran {
+		t.Fatal("32 MiB slice unexpectedly packed 33 MiB candidate")
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval || maxGens != 6 || maxCopy != 64<<20 {
+		t.Fatalf("after 32 MiB skip policy=(%v,%d,%d) want (%v,6,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackInterval, 64<<20)
+	}
+
+	// Slice at 64 MiB admits the 33 MiB candidate, packs cleanly, and restores 3s debt cadence.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("64 MiB recovery slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.last.Ran || len(backend.last.Selection.GenerationIDs) != 1 || backend.last.Selection.GenerationIDs[0] != candidateID {
+		t.Fatalf("64 MiB recovery slice did not pack candidate %d: ran=%v ids=%v skip=%q",
+			candidateID, backend.last.Ran, backend.last.Selection.GenerationIDs, backend.last.SkipReason)
+	}
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != privateCOWLeafPackDebtGenerationsBatch || maxCopy != privateCOWLeafPackDebtCopyBytes {
+		t.Fatalf("post-recovery policy=(%v,%d,%d) want (%v,%d,%d)",
+			interval, maxGens, maxCopy,
+			privateCOWLeafPackDebtInterval, privateCOWLeafPackDebtGenerationsBatch, privateCOWLeafPackDebtCopyBytes)
+	}
+}
+
+func TestPrivateCOWLeafPackRestoresCodecUpgradeHeadroomAfterDebtClears(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 32 << 20
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	// Force debt-mode timeout backoff while debt is high.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("debt timeout slice: attempted=%v err=%v", attempted, err)
+	}
+	if shift := cache.privateCOWLeafPackTimeoutShift(); shift != 1 {
+		t.Fatalf("timeoutShift=%d want 1", shift)
+	}
+
+	// Debt drops below threshold (single 32 MiB + overshoot sealed generation).
+	backend.debtGenerations = 1
+	backend.debtBytes = (32 << 20) + (64 << 10)
+	cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("quiet post-debt slice: attempted=%v err=%v", attempted, err)
+	}
+	if shift := cache.privateCOWLeafPackTimeoutShift(); shift != 0 {
+		t.Fatalf("stale timeoutShift=%d after debt cleared, want 0", shift)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=true in quiet post-debt slice")
+	}
+	if backend.lastOpts.MaxBytesToCopy != privateCOWLeafPackCodecUpgradeMinCopyBytes {
+		t.Fatalf("quiet post-debt MaxBytesToCopy=%d want %d", backend.lastOpts.MaxBytesToCopy, privateCOWLeafPackCodecUpgradeMinCopyBytes)
+	}
 }

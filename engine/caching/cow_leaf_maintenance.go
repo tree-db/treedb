@@ -36,6 +36,7 @@ const (
 	privateCOWLeafPackDebtMinGenerations         = 1
 	privateCOWLeafPackDebtMinCopyBytes           = 8 << 20
 	privateCOWLeafPackMaxTimeoutShift            = 3 // 64 MiB >> 3 == 8 MiB
+	privateCOWLeafPackCopyBudgetSkipSubstring    = "no candidate generations fit max-bytes-to-copy="
 	privateCOWLeafPackCodecUpgradeMinCopyBytes   = privateCOWLeafPackDebtCopyBytes
 	privateCOWLeafPackCodecUpgradeOvershootBytes = 4 << 20
 	privateCOWLeafPackCodecUpgradeMaxCopyBytes   = 256 << 20
@@ -136,6 +137,26 @@ func (db *DB) resetPrivateCOWLeafPackDebtTimeout() {
 	}
 }
 
+func (db *DB) stepDownPrivateCOWLeafPackDebtTimeout() {
+	if db == nil {
+		return
+	}
+	v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db))
+	if !ok {
+		return
+	}
+	st := v.(*privateCOWLeafPackBackoffState)
+	for {
+		cur := st.timeoutShift.Load()
+		if cur <= 0 {
+			return
+		}
+		if st.timeoutShift.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
 func (db *DB) privateCOWLeafPackInDebtMode() bool {
 	if db == nil {
 		return false
@@ -155,6 +176,7 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 	maxGenerations = privateCOWLeafPackGenerations
 	maxCopyBytes = privateCOWLeafPackCopyBytes
 	if !db.privateCOWLeafPackInDebtMode() {
+		db.resetPrivateCOWLeafPackDebtTimeout()
 		return interval, maxGenerations, maxCopyBytes
 	}
 	maxGenerations = privateCOWLeafPackDebtGenerationsBatch
@@ -321,8 +343,12 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() {
 		return false, nil
 	}
+	inDebt := db.privateCOWLeafPackInDebtMode()
+	if !inDebt {
+		db.resetPrivateCOWLeafPackDebtTimeout()
+	}
 	allowCodecUpgrade := db.privateCOWLeafPackAllowCodecUpgrade(time.Now())
-	if allowCodecUpgrade && db.privateCOWLeafPackTimeoutShift() == 0 {
+	if allowCodecUpgrade && (!inDebt || db.privateCOWLeafPackTimeoutShift() == 0) {
 		maxCopyBytes = db.privateCOWLeafPackCodecUpgradeCopyBytes(maxCopyBytes)
 	}
 	return db.runPrivateCOWLeafPackLocked(context.Background(), maxGenerations, maxCopyBytes, allowCodecUpgrade)
@@ -757,6 +783,11 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			if atomicValueString(&db.vlogGenerationLeafPackLastSkipReason) == "" || skipReason != "" {
 				db.vlogGenerationLeafPackSkips.Add(1)
 				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
+			}
+			if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
+				db.stepDownPrivateCOWLeafPackDebtTimeout()
+			} else if skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations" {
+				db.resetPrivateCOWLeafPackDebtTimeout()
 			}
 			db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 		}

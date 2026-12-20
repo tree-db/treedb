@@ -182,10 +182,34 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	var lastLiveVer [liveKeyCount]uint64
 
 	// Concurrent online writer exercising live commits while bounded compaction runs.
+	writerReady := make(chan struct{}, 1)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		var ver uint64
+		writeOne := func() bool {
+			ver++
+			idx := int(ver) % liveKeyCount
+			key := fmt.Sprintf("live-%03d", idx)
+			val := leafPackSoakLiveValue(idx, ver)
+			if err := db.SetSync([]byte(key), val); err != nil {
+				recordErr(fmt.Errorf("concurrent SetSync(%s, v=%d): %w", key, ver, err))
+				return false
+			}
+			expectedLiveMu.Lock()
+			expectedLive[key] = val
+			expectedLiveMu.Unlock()
+			liveWrites.Add(1)
+			return true
+		}
+		select {
+		case <-stopWorkers:
+			return
+		case <-writerReady:
+			if !writeOne() {
+				return
+			}
+		}
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -193,18 +217,9 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 			case <-stopWorkers:
 				return
 			case <-ticker.C:
-				ver++
-				idx := int(ver) % liveKeyCount
-				key := fmt.Sprintf("live-%03d", idx)
-				val := leafPackSoakLiveValue(idx, ver)
-				if err := db.SetSync([]byte(key), val); err != nil {
-					recordErr(fmt.Errorf("concurrent SetSync(%s, v=%d): %w", key, ver, err))
+				if !writeOne() {
 					return
 				}
-				expectedLiveMu.Lock()
-				expectedLive[key] = val
-				expectedLiveMu.Unlock()
-				liveWrites.Add(1)
 			}
 		}
 	}()
@@ -281,7 +296,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		writesDuringCompact        int64
 		readsDuringCompact         int64
 		onlineDeadBytes            = initialDeadBytes
-		onlinePlanChecked          bool
+		onlinePlanRound            = -1
 		lastDeadBytes              = initialDeadBytes
 		nonProgressRuns            int
 	)
@@ -290,6 +305,9 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		rounds = r
 		writesBefore := liveWrites.Load()
 		readsBefore := liveReads.Load()
+		if r == 1 {
+			writerReady <- struct{}{}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		stats, err := db.CompactStorage(ctx, CompactStorageOptions{
 			Mode:                            CompactStorageFull,
@@ -363,7 +381,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 				t.Fatalf("online CompactStoragePlan: %v", planErr)
 			}
 			onlineDeadBytes = onlinePlan.LeafGenerationPlan.CandidateBytesDead
-			onlinePlanChecked = true
+			onlinePlanRound = r
 			if onlineDeadBytes*5 < initialDeadBytes {
 				break
 			}
@@ -380,7 +398,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	}
 
 	onlinePackPasses := totalPackPasses
-	if !onlinePlanChecked {
+	if onlinePlanRound != rounds {
 		onlinePlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
 			Mode:                            CompactStorageFull,
 			LeafPackMaxGenerationsPerPass:   maxGensPerPass,

@@ -319,6 +319,7 @@ func TestVlogGenerationRewrite_ChunkPlannerEmptyFallsBackToCoalescePlan(t *testi
 	db.valueLogRewriteTriggerBytes = 0
 	db.valueLogGenerationHotTarget = 0
 	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
 
 	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
@@ -337,6 +338,35 @@ func TestVlogGenerationRewrite_ChunkPlannerEmptyFallsBackToCoalescePlan(t *testi
 	ledger, _ := db.currentVlogGenerationRewriteLedger()
 	if len(ledger) != 2 || !ledger[0].CoalesceOnly || !ledger[1].CoalesceOnly {
 		t.Fatalf("expected coalescing pair persisted after fallback plan, got=%+v", ledger)
+	}
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected first observation to stage without rewriting, got=%d calls", stub.rewriteCalls)
+	}
+
+	// Second (stage-confirm) pass: chunk planner is still empty, so confirmation
+	// must fall back to the segment planner and execute both CoalesceOnly peers together.
+	// Reset lastRewrite timestamp (pass 1 stamped it before returning on stage-only)
+	// to simulate confirmation firing after vlogGenerationRewriteMinInterval.
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        false,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_stage_confirm",
+	})
+	if stub.chunkCalls != 2 {
+		t.Fatalf("expected chunk planner called on confirm pass, got=%d", stub.chunkCalls)
+	}
+	if stub.segmentCalls != 2 {
+		t.Fatalf("expected segment planner fallback on confirm pass, got=%d", stub.segmentCalls)
+	}
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("expected coalescing pair executed on confirm pass, got=%d rewrite calls", stub.rewriteCalls)
+	}
+	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != id1 || got[1] != id2 {
+		t.Fatalf("expected both peers [%d %d] passed to ValueLogRewriteOnline, got=%v", id1, id2, got)
 	}
 }
 

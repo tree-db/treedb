@@ -25604,10 +25604,11 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					chunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
 					planOpts.MinSegmentAge.Milliseconds(),
 				)
-			} else if hasPlanner && !stagePending {
+			} else if hasPlanner && (!stagePending || hasVlogGenerationCoalesceOnlySegment(rewriteLedger)) {
 				// Chunk planning skips fully-live chunks and does not surface
 				// small sealed rewrite-lane coalescing pairs. Fall back to the
-				// segment planner using the same planOpts (including warm target).
+				// segment planner using the same planOpts (including warm target),
+				// including when confirming a staged CoalesceOnly segment ledger.
 				runSegmentPlan = true
 			} else {
 				if stagePending {

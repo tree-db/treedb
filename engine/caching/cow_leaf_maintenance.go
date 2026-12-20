@@ -804,13 +804,14 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				db.storeVlogGenerationLeafPackLastSkipReason(skipReason)
 			}
 			steppedDown := false
+			preserveCodecUpgradeBackoff := (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
+				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() && db.privateCOWLeafPackInDebtMode()
 			if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
 				steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()
-			} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
-				(allowCodecUpgrade || !db.privateCOWLeafPackTargetCodecIsZSTD() || !db.privateCOWLeafPackInDebtMode()) {
+			} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") && !preserveCodecUpgradeBackoff {
 				db.resetPrivateCOWLeafPackDebtTimeout()
 			}
-			if !steppedDown {
+			if !steppedDown && !preserveCodecUpgradeBackoff {
 				db.vlogCodecUpgrade.leafPackDrainPending.Store(false)
 			}
 		}

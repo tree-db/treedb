@@ -806,7 +806,8 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			steppedDown := false
 			if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
 				steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()
-			} else if skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations" {
+			} else if (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
+				(allowCodecUpgrade || !db.privateCOWLeafPackTargetCodecIsZSTD() || !db.privateCOWLeafPackInDebtMode()) {
 				db.resetPrivateCOWLeafPackDebtTimeout()
 			}
 			if !steppedDown {

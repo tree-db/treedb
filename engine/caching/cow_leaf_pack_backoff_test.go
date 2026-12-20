@@ -671,3 +671,91 @@ func TestPrivateCOWLeafPackCodecUpgradeRetainsSingleGenCapAfterOversizeSkip(t *t
 		t.Fatalf("after slice 3 success backoff=(shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
 	}
 }
+
+func TestPrivateCOWLeafPackPreservesCodecUpgradeBackoffAcrossReadActiveNoCandidates(t *testing.T) {
+	cache, backend := newCOWLeafPackBackoffFixture(t)
+	t.Setenv(envLeafGenerationPackMaintenanceWriteBurstGraceMillis, "500")
+	t.Setenv(envVlogCodecUpgradeReadQuietMillis, "500")
+	cache.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	cache.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	cache.valueLogGenerationLeafTarget = 128 << 20
+	quietAt := time.Now().Add(-5 * time.Second).UnixNano()
+	cache.lastForegroundWriteUnixNano.Store(quietAt)
+	cache.lastForegroundReadUnixNano.Store(quietAt)
+
+	// Slice 1 & 2: two quiet codec-upgrade timeouts -> timeoutShift=2 (1 gen, 16 MiB).
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{}, context.DeadlineExceeded
+	}
+	for i := 0; i < 2; i++ {
+		cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+		if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+			t.Fatalf("quiet timeout slice %d: attempted=%v err=%v", i+1, attempted, err)
+		}
+		if !backend.lastOpts.RepackCodecUpgradeToZSTD {
+			t.Fatalf("expected quiet timeout slice %d to enable RepackCodecUpgradeToZSTD", i+1)
+		}
+	}
+	// Step down once via oversize skip so both timeoutShift=1 AND singleGenCap=true are active.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "selection:leaf generation pack selection: no candidate generations fit max-bytes-to-copy=16777216"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("oversize step-down slice: attempted=%v err=%v", attempted, err)
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || !singleGen {
+		t.Fatalf("after step-down backoff=(shift=%d,singleGen=%v) want (1,true)", shift, singleGen)
+	}
+
+	// Slice 2: intervening foreground read disables codec upgrade (allowCodecUpgrade=false);
+	// fully-live codec-upgrade-only generations yield plan_admission:no_candidates.
+	// Debt remains high, so timeoutShift and singleGenCap MUST be preserved.
+	cache.lastForegroundReadUnixNano.Store(time.Now().UnixNano())
+	backend.packFn = func(_ context.Context, opts backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		if opts.RepackCodecUpgradeToZSTD {
+			return backenddb.LeafGenerationPackRunOnceStats{Ran: true}, nil
+		}
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("read-active no_candidates slice: attempted=%v err=%v", attempted, err)
+	}
+	if backend.lastOpts.RepackCodecUpgradeToZSTD {
+		t.Fatal("expected RepackCodecUpgradeToZSTD=false during active foreground read")
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || !singleGen {
+		t.Fatalf("read-active no_candidates cleared backoff: (shift=%d,singleGen=%v) want (1,true)", shift, singleGen)
+	}
+
+	// Same property holds for plan_admission:too_few_generations when !allowCodecUpgrade.
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:too_few_generations"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("read-active too_few_generations slice: attempted=%v err=%v", attempted, err)
+	}
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 1 || !singleGen {
+		t.Fatalf("read-active too_few_generations cleared backoff: (shift=%d,singleGen=%v) want (1,true)", shift, singleGen)
+	}
+
+	// Slice 3: reads go quiet again; retry must STILL use the reduced limits (1 gen, 32 MiB).
+	cache.lastForegroundReadUnixNano.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	backend.packFn = func(_ context.Context, _ backenddb.LeafGenerationPackFromPlanOptions) (backenddb.LeafGenerationPackRunOnceStats, error) {
+		return backenddb.LeafGenerationPackRunOnceStats{SkipReason: "plan_admission:no_candidates"}, nil
+	}
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
+		t.Fatalf("quiet retry slice: attempted=%v err=%v", attempted, err)
+	}
+	if !backend.lastOpts.RepackCodecUpgradeToZSTD || backend.lastOpts.MaxGenerations != 1 || backend.lastOpts.MaxBytesToCopy != 32<<20 {
+		t.Fatalf("quiet retry opts=(upgrade=%v,gens=%d,copy=%d) want (true,1,%d)",
+			backend.lastOpts.RepackCodecUpgradeToZSTD, backend.lastOpts.MaxGenerations, backend.lastOpts.MaxBytesToCopy, 32<<20)
+	}
+	// Now that allowCodecUpgrade=true genuinely saw no_candidates, backoff clears.
+	if shift, singleGen := cache.privateCOWLeafPackBackoff(); shift != 0 || singleGen {
+		t.Fatalf("quiet no_candidates did not clear backoff: (shift=%d,singleGen=%v) want (0,false)", shift, singleGen)
+	}
+}

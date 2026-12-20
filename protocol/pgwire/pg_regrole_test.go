@@ -290,4 +290,109 @@ func TestPGRegRoleOIDArithmeticParamInference(t *testing.T) {
 			t.Fatalf("execExtended(%q, %v) rows = %x, want %x (%v)", tc.query, tc.bind, r.rows, wantBuf, tc.want)
 		}
 	}
+
+	// +, -, *, % with OIDOID on the opposite side must infer OIDInt8 (20).
+	intCases := []struct {
+		query string
+		bind  string
+		want  string
+	}{
+		{query: `SELECT 10::oid + $1`, bind: "5", want: "15"},
+		{query: `SELECT $1 + 10::oid`, bind: "5", want: "15"},
+		{query: `SELECT 10::oid - $1`, bind: "12", want: "-2"},
+		{query: `SELECT $1 - 10::oid`, bind: "3", want: "-7"},
+		{query: `SELECT 10::oid * $1`, bind: "3", want: "30"},
+		{query: `SELECT $1 * 10::oid`, bind: "3", want: "30"},
+		{query: `SELECT 10::oid % $1`, bind: "3", want: "1"},
+		{query: `SELECT $1 % 3::oid`, bind: "10", want: "1"},
+	}
+	for _, tc := range intCases {
+		c.parseStmt(t, "s_oid_int", tc.query, nil)
+		descPayload := append(append([]byte{'S'}, "s_oid_int"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var gotParamOIDs []uint32
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respParamDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				gotParamOIDs = make([]uint32, n)
+				for i := 0; i < n; i++ {
+					gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+				}
+			case respReadyForQuery:
+				goto intDone
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", tc.query, parseErrorPayload(payload))
+			}
+		}
+	intDone:
+		if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDInt8 {
+			t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", tc.query, gotParamOIDs, OIDInt8)
+		}
+		r := c.execExtended(t, "s_oid_int", []int16{FormatText}, [][]byte{[]byte(tc.bind)}, []int16{FormatText}, 0)
+		if r.err != nil {
+			t.Fatalf("execExtended(%q, %q) err: %v", tc.query, tc.bind, r.err)
+		}
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || string(r.rows[0][0]) != tc.want {
+			t.Fatalf("execExtended(%q, %q) rows = %q, want %q", tc.query, tc.bind, r.rows, tc.want)
+		}
+	}
+
+	// Bitwise ops with OIDOID on the opposite side must keep OIDInt8 (20) fallback.
+	c.parseStmt(t, "s_oid_bit", `SELECT 10::oid & $1`, nil)
+	descPayload := append(append([]byte{'S'}, "s_oid_bit"...), 0)
+	if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+		t.Fatalf("write Describe: %v", err)
+	}
+	if err := c.writeMsg(msgSync, nil); err != nil {
+		t.Fatalf("write Sync: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	var gotBitOIDs []uint32
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg: %v", err)
+		}
+		switch typ {
+		case respParamDescription:
+			n := int(binary.BigEndian.Uint16(payload[:2]))
+			gotBitOIDs = make([]uint32, n)
+			for i := 0; i < n; i++ {
+				gotBitOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+			}
+		case respReadyForQuery:
+			goto bitDone
+		case respError:
+			t.Fatalf("Describe(bitwise) error: %v", parseErrorPayload(payload))
+		}
+	}
+bitDone:
+	if len(gotBitOIDs) != 1 || gotBitOIDs[0] != OIDInt8 {
+		t.Fatalf("Describe(10::oid & $1) paramOIDs = %v, want [%d]", gotBitOIDs, OIDInt8)
+	}
+	var negOne [8]byte
+	mask := int64(-1)
+	binary.BigEndian.PutUint64(negOne[:], uint64(mask))
+	r := c.execExtended(t, "s_oid_bit", []int16{FormatBinary}, [][]byte{negOne[:]}, []int16{FormatText}, 0)
+	if r.err != nil {
+		t.Fatalf("execExtended(10::oid & -1) err: %v", r.err)
+	}
+	if len(r.rows) != 1 || len(r.rows[0]) != 1 || string(r.rows[0][0]) != "10" {
+		t.Fatalf("execExtended(10::oid & -1) rows = %q, want \"10\"", r.rows)
+	}
 }

@@ -391,7 +391,8 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
-			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID":
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
+			"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "RANDOM":
 			return volatileDefaultType{rowType: collections.RowColFloat64}, true

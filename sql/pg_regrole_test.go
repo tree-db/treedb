@@ -217,4 +217,14 @@ func TestPGRegRoleErrors(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE t_gen_regrole_qual (id INT PRIMARY KEY, r OID GENERATED ALWAYS AS (pg_catalog.to_regrole('alice')) STORED)`); err == nil {
 		t.Fatalf("expected generated column using pg_catalog.to_regrole to be rejected as non-immutable")
 	}
+
+	if _, err := db.Exec(`CREATE TABLE t_def_regrole (id INT PRIMARY KEY, r OID DEFAULT to_regrole('postgres'))`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole('postgres'): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_regrole (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_regrole: %v", err)
+	}
+	if err := db.QueryRow(`SELECT r FROM t_def_regrole WHERE id = 1`).Scan(&oid); err != nil || !oid.Valid || oid.Int64 != 10 {
+		t.Fatalf("t_def_regrole.r = (%+v, %v), want (10, nil)", oid, err)
+	}
 }

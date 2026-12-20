@@ -26492,6 +26492,21 @@ planned:
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
 			if err != nil {
+				if rewriteOpts.RequireSegmentCountReduction && errors.Is(err, backenddb.ErrDeferredRewriteSwapCapExceeded) {
+					db.debugVlogMaintf("rewrite_skip reason=%s coalesce_swap_cap_exceeded=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
+					if len(processedRewriteIDs) > 0 {
+						if consumeErr := db.consumeVlogGenerationRewriteQueueChunk(processedRewriteIDs); consumeErr != nil {
+							return fmt.Errorf("consume generational coalesce rewrite queue after swap cap: %w", consumeErr)
+						}
+					}
+					if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+						if clearErr := db.clearVlogGenerationRewriteStage(); clearErr != nil {
+							return fmt.Errorf("clear generational rewrite stage after swap cap: %w", clearErr)
+						}
+					}
+					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+					return nil
+				}
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
 				if queuedDebt {

@@ -3277,9 +3277,12 @@ const (
 )
 
 var (
-	deferredRewriteSwapMaxCount       = defaultMaxDeferredRewriteSwapCount
-	deferredRewriteSwapMaxBytes       = defaultMaxDeferredRewriteSwapBytes
-	errDeferredRewriteSwapCapExceeded = errors.New("value-log rewrite: deferred coalescing swap buffer exceeded cap")
+	deferredRewriteSwapMaxCount     = defaultMaxDeferredRewriteSwapCount
+	deferredRewriteSwapMaxBytes     = defaultMaxDeferredRewriteSwapBytes
+	removeUnpublishedRewriteSegment = os.Remove
+	// ErrDeferredRewriteSwapCapExceeded is returned when a deferred
+	// segment-reduction rewrite exceeds the in-memory swap buffer cap.
+	ErrDeferredRewriteSwapCapExceeded = errors.New("value-log rewrite: deferred coalescing swap buffer exceeded cap")
 )
 
 func registerValueLogRewriteScanRootHook(hook func(rootID uint64)) func() {
@@ -4505,6 +4508,32 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction) && sourceSegmentCount >= 2
+	if deferPublishForSegmentReduction {
+		if skipGroups := db.snapshotRewriteCoalesceSkipGroups(); len(skipGroups) > 0 {
+			checkIDs := sourceIDs
+			checkSizes := sourceSegmentBytes
+			if len(checkIDs) == 0 && !restrictSource {
+				checkIDs = oldValueIDs
+				checkSizes = make(map[uint32]int64, len(oldValueIDs))
+				for id := range oldValueIDs {
+					checkSizes[id] = fileSize(files[id])
+				}
+			}
+			liveForKey := sourceLiveByID
+			if liveForKey == nil {
+				liveForKey, _ = db.estimateValueLogLiveBytesBySegment(ctx)
+			}
+			if key := rewriteCoalesceGroupKey(db.effectiveValueLogRewriteMaxSegmentBytes(opts), checkIDs, checkSizes, liveForKey); key != "" {
+				if _, skip := skipGroups[key]; skip {
+					db.populateNoSourceOnlineRewriteCounters(opts, &stats)
+					releaseSet()
+					stats.SegmentsAfter = stats.SegmentsBefore
+					stats.BytesAfter = stats.BytesBefore
+					return stats, nil
+				}
+			}
+		}
+	}
 	type pendingRewriteSwapBatch struct {
 		root            maintenanceRoot
 		collectionState *collectionRewriteRootState
@@ -4952,7 +4981,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			batchBytes := int64(batchCount)*deferredRewriteSwapStructSize + int64(len(candidateKeyArena))
 			if pendingCoalesceSwapCount+batchCount > deferredRewriteSwapMaxCount ||
 				pendingCoalesceSwapBytes+batchBytes > deferredRewriteSwapMaxBytes {
-				return errDeferredRewriteSwapCapExceeded
+				return ErrDeferredRewriteSwapCapExceeded
 			}
 			pendingCoalesceSwapCount += batchCount
 			pendingCoalesceSwapBytes += batchBytes
@@ -5117,26 +5146,31 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		if err := scanRoot(root); err != nil {
 			if deferPublishForSegmentReduction {
-				err = joinOriginalWriterCleanup(err, cleanupUnpublishedRewriteWriter(writer))
+				capErr := errors.Is(err, ErrDeferredRewriteSwapCapExceeded)
+				cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 				writer = nil
 				pendingCoalesceBatches = nil
-				if errors.Is(err, errDeferredRewriteSwapCapExceeded) {
+				if capErr {
 					stats.RecordsCopied = 0
 					stats.ValueRecordsCopied = 0
 					stats.ValueBytesCopied = 0
 					stats.SourceBytesProcessed = 0
 					stats.SegmentsAfter = stats.SegmentsBefore
 					stats.BytesAfter = stats.BytesBefore
-					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
+					if isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs))) {
 						liveForKey := sourceLiveByID
 						if liveForKey == nil {
 							liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
 						}
 						db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), sourceIDs, sourceSegmentBytes, liveForKey)
-						closeRewriteSnapshot(&err, snap)
-						return stats, nil
+					}
+					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
+						var closeErr error
+						closeRewriteSnapshot(&closeErr, snap)
+						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)
 					}
 				}
+				err = joinOriginalWriterCleanup(err, cleanupErr)
 			}
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
@@ -9850,12 +9884,12 @@ func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 		if seg.path == "" {
 			continue
 		}
-		if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
+		if err := removeUnpublishedRewriteSegment(seg.path); err != nil && !os.IsNotExist(err) {
 			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}
 	if w.currentPath != "" {
-		if err := os.Remove(w.currentPath); err != nil && !os.IsNotExist(err) {
+		if err := removeUnpublishedRewriteSegment(w.currentPath); err != nil && !os.IsNotExist(err) {
 			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}

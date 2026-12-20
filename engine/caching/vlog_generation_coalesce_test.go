@@ -273,6 +273,7 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	segPlan         backenddb.ValueLogRewritePlan
 	segPlanFn       func() backenddb.ValueLogRewritePlan
 	rewriteCalls    int
+	rewriteErr      error
 	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
 }
 
@@ -305,6 +306,9 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.C
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteOnline(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
 	b.rewriteCalls++
 	b.lastRewrite = opts
+	if b.rewriteErr != nil {
+		return backenddb.ValueLogRewriteStats{}, b.rewriteErr
+	}
 	return backenddb.ValueLogRewriteStats{
 		RecordsCopied:           len(opts.SourceFileIDs),
 		SourceSegmentsRequested: len(opts.SourceFileIDs),
@@ -1435,5 +1439,58 @@ func TestVlogGenerationRewrite_FreshCoalesceOnlyPlanTotalByteTriggerExecutesPair
 	}
 	if got := stub.lastRewrite.SourceFileIDs; len(got) != 2 || got[0] != idA || got[1] != idB {
 		t.Fatalf("expected [%d %d] rewritten together, got=%v", idA, idB, got)
+	}
+}
+
+func TestVlogGenerationRewrite_SwapCapExceededConsumesCoalescePair(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:         backend,
+		rewriteErr: backenddb.ErrDeferredRewriteSwapCapExceeded,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{idA, idB},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  200 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+				{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("expected 1 rewrite attempt, got=%d", stub.rewriteCalls)
+	}
+	if ledger, _ := db.currentVlogGenerationRewriteLedger(); len(ledger) != 0 {
+		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded to consume coalescing pair, got ledger=%+v", ledger)
+	}
+	if state := db.vlogGenerationSchedulerState.Load(); state != vlogGenerationSchedulerIdle {
+		t.Fatalf("expected scheduler state idle after swap-cap skip, got=%d", state)
 	}
 }

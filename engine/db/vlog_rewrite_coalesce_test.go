@@ -2031,8 +2031,8 @@ func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T
 		RequireSegmentCountReduction: true,
 		BatchSize:                    1,
 	})
-	if !errors.Is(err, errDeferredRewriteSwapCapExceeded) {
-		t.Fatalf("expected errDeferredRewriteSwapCapExceeded, got err=%v stats=%+v", err, stats)
+	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded, got err=%v stats=%+v", err, stats)
 	}
 	if stats.RecordsCopied != 0 {
 		t.Fatalf("expected 0 RecordsCopied on cap abort, got=%d", stats.RecordsCopied)
@@ -2043,6 +2043,54 @@ func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T
 	}
 	if len(entries) != 3 {
 		t.Fatalf("expected no leaked temp segments (3 files), got=%d", len(entries))
+	}
+
+	// Explicit cap abort must also cache [id1, id2] so executing that exact
+	// batch again returns an immediate no-op without copying.
+	repeatStats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+		BatchSize:                    1,
+	})
+	if err != nil {
+		t.Fatalf("expected cached explicit cap-abort pair to short-circuit cleanly, got=%v", err)
+	}
+	if repeatStats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on cached explicit pair, got=%d", repeatStats.RecordsCopied)
+	}
+
+	// Automatic CoalesceOnly selection must preserve cleanup errors even when
+	// suppressing ErrDeferredRewriteSwapCapExceeded.
+	var removeErr = errors.New("injected unpublished remove failure")
+	prevRemove := removeUnpublishedRewriteSegment
+	removeUnpublishedRewriteSegment = func(string) error { return removeErr }
+	d.rewriteCoalesceSkipMu.Lock()
+	d.rewriteCoalesceSkipGroups = nil
+	d.rewriteCoalesceSkipMu.Unlock()
+	autoErrStats, autoErr := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+	})
+	removeUnpublishedRewriteSegment = prevRemove
+	// Remove any temp file left behind by the injected remove failure.
+	if afterEntries, readErr := os.ReadDir(filepath.Join(dir, "value_vlog")); readErr == nil {
+		for _, e := range afterEntries {
+			name := e.Name()
+			if name != "value-l253-000001.log" && name != "value-l253-000002.log" && name != "value-l253-000003.log" {
+				_ = os.Remove(filepath.Join(dir, "value_vlog", name))
+			}
+		}
+	}
+	if !errors.Is(autoErr, removeErr) {
+		t.Fatalf("expected automatic swap-cap abort to return cleanup remove error, got=%v", autoErr)
+	}
+	if errors.Is(autoErr, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded suppressed on automatic abort, got=%v", autoErr)
+	}
+	if autoErrStats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied on automatic cap abort, got=%d", autoErrStats.RecordsCopied)
 	}
 
 	// Automatic CoalesceOnly selection returns clean no-op and caches the

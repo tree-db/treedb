@@ -109,6 +109,29 @@ func (a *leafGenerationPackPublishAllocator) Pages() []uint64 {
 	return append([]uint64(nil), a.pages...)
 }
 
+func (a *leafGenerationPackPublishAllocator) RetirePages(ids []uint64) error {
+	if a == nil || len(ids) == 0 {
+		return nil
+	}
+	if a.allocator == nil || a.retireCommitSeq == 0 {
+		return errors.New("leaf generation pack: cannot retire unpublished pages")
+	}
+	if err := a.allocator.RetireCOWV1(ids, a.retireCommitSeq); err != nil {
+		return fmt.Errorf("leaf generation pack: retire unpublished pages: %w", err)
+	}
+	for _, id := range ids {
+		for i := len(a.pages) - 1; i >= 0; i-- {
+			if a.pages[i] == id {
+				last := len(a.pages) - 1
+				a.pages[i] = a.pages[last]
+				a.pages = a.pages[:last]
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func (a *leafGenerationPackPublishAllocator) Rollback() error {
 	if a == nil {
 		return nil
@@ -1973,6 +1996,9 @@ func freeOptionalAllocatedPages(alloc interface{ Alloc(uint64) (uint64, error) }
 	if len(ids) == 0 {
 		return nil
 	}
+	if retirer, ok := alloc.(interface{ RetirePages([]uint64) error }); ok {
+		return retirer.RetirePages(ids)
+	}
 	freer, ok := alloc.(interface{ Free(uint64) error })
 	if !ok {
 		return nil
@@ -2726,6 +2752,7 @@ func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *le
 	if len(pages) == 1 {
 		return pages[0].ref.Page, nil
 	}
+	var allocIDs []uint64
 	allocPage := func(hint uint64) (uint64, []byte, error) {
 		pid, err := alloc.Alloc(hint)
 		if err != nil {
@@ -2733,13 +2760,19 @@ func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *le
 		}
 		buf, err := alloc.pager.GetForWrite(pid)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, errors.Join(err, freeOptionalAllocatedPages(alloc, []uint64{pid}))
 		}
+		allocIDs = append(allocIDs, pid)
 		return pid, buf, nil
 	}
-	newRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, id, allocPage, nil, nil)
+	resetAttempt := func() error {
+		err := alloc.RetirePages(allocIDs)
+		allocIDs = nil
+		return err
+	}
+	newRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, pages, rootOpts, id, allocPage, nil, resetAttempt)
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(err, resetAttempt())
 	}
 	remap[id] = newRoot
 	return newRoot, nil

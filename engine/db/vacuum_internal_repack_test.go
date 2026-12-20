@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -5096,5 +5097,108 @@ func TestVacuumRecordingAllocatorSplitRootRetryNoDuplicateFrees(t *testing.T) {
 	if len(trace.live) != 0 || len(trace.freed) != len(trace.ids) {
 		t.Fatalf("leaked or duplicate frees after discard: live=%v alloc=%v freed=%v",
 			trace.live, trace.ids, trace.freed)
+	}
+}
+
+func TestLeafGenerationPackStagedSplitRootRetryRetiresFailedWrapperPages(t *testing.T) {
+	// A compact 4,056-byte separator with descending child IDs spaced 1,048,577
+	// apart overflows compact encoding (4,097B) and falls back to a plain
+	// 2-entry root (4,096B). Using leafGenerationPackPublishAllocator, the
+	// resetAttempt hook (same callback used by cloneLeafGenerationPackStagedNode
+	// and leafRefRewriteCtx.rewriteNode via freeOptionalAllocatedPages) must
+	// retire the 2 failed wrapper pages without touching the original split
+	// pages, leaving only reachable pages in publishAlloc.Pages() and zero
+	// duplicate retirements on Rollback().
+	dst, err := pager.Open(filepath.Join(t.TempDir(), "dst.db"), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+	if _, err := dst.Alloc(2); err != nil {
+		t.Fatal(err)
+	}
+	baseAlloc := freelist.New(dst, 0)
+	if err := baseAlloc.EnableCOWV1(freelist.MustNewFreelistGenerationV1(1, 2, nil, nil), freelist.NewReservationLedger()); err != nil {
+		t.Fatalf("EnableCOWV1: %v", err)
+	}
+	publishAlloc := &leafGenerationPackPublishAllocator{
+		pager:           dst,
+		allocator:       baseAlloc,
+		retireCommitSeq: 7,
+	}
+
+	sep := bytes.Repeat([]byte("k"), 4056)
+	origPages := []internalRewriteEntry{
+		{key: nil, ref: page.PageChildRef(1048587)},
+		{key: sep, ref: page.PageChildRef(10)},
+	}
+	rootOpts := node.BuilderOptions{
+		InternalPrefixCompression: true,
+		InternalCompactChildRefs:  true,
+	}
+
+	var allocIDs []uint64
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, allocErr := publishAlloc.Alloc(hint)
+		if allocErr != nil {
+			return 0, nil, allocErr
+		}
+		buf, getErr := publishAlloc.pager.GetForWrite(pid)
+		if getErr != nil {
+			return 0, nil, errors.Join(getErr, freeOptionalAllocatedPages(publishAlloc, []uint64{pid}))
+		}
+		allocIDs = append(allocIDs, pid)
+		return pid, buf, nil
+	}
+	resetAttempt := func() error {
+		retErr := freeOptionalAllocatedPages(publishAlloc, allocIDs)
+		allocIDs = nil
+		return retErr
+	}
+
+	destRoot, err := wrapSplitInternalLevelWithRetry(buildSplitInternalLevel, origPages, rootOpts, 1, allocPage, nil, resetAttempt)
+	if err != nil || destRoot == 0 {
+		t.Fatalf("wrapSplitInternalLevelWithRetry: dest=%d err=%v", destRoot, err)
+	}
+
+	buf, err := dst.Get(destRoot)
+	if err != nil {
+		t.Fatalf("dst.Get(%d): %v", destRoot, err)
+	}
+	n := node.NewNode(buf)
+	if !n.VerifyChecksum() {
+		t.Fatalf("root %d checksum verification failed", destRoot)
+	}
+	if n.InternalPrefixCompressedEnabled() || n.InternalCompactChildRefsEnabled() {
+		t.Fatalf("expected plain root after retry, got prefix=%v compact=%v",
+			n.InternalPrefixCompressedEnabled(), n.InternalCompactChildRefsEnabled())
+	}
+	if n.Count() != 2 {
+		t.Fatalf("root count=%d want 2", n.Count())
+	}
+	for i, want := range origPages {
+		k, ref, eerr := n.GetInternalEntryRefView(uint16(i))
+		if eerr != nil {
+			t.Fatalf("GetInternalEntryRefView(%d): %v", i, eerr)
+		}
+		if ref != want.ref || !bytes.Equal(k, want.key) {
+			t.Fatalf("entry %d mismatch: got (len=%d, %+v) want (len=%d, %+v)", i, len(k), ref, len(want.key), want.ref)
+		}
+	}
+
+	livePages := publishAlloc.Pages()
+	if len(livePages) != 1 || livePages[0] != destRoot {
+		t.Fatalf("publishAlloc.Pages()=%v, want [%d]", livePages, destRoot)
+	}
+	beforeRollback := baseAlloc.COWPrepareProfileV1()
+	if !beforeRollback.Valid || beforeRollback.AllocatedPages != 3 || beforeRollback.RetiredPages != 2 {
+		t.Fatalf("profile before Rollback=%+v, want Valid=true AllocatedPages=3 RetiredPages=2", beforeRollback)
+	}
+	if err := publishAlloc.Rollback(); err != nil {
+		t.Fatalf("publishAlloc.Rollback: %v", err)
+	}
+	afterRollback := baseAlloc.COWPrepareProfileV1()
+	if !afterRollback.Valid || afterRollback.AllocatedPages != 3 || afterRollback.RetiredPages != 3 {
+		t.Fatalf("profile after Rollback=%+v, want Valid=true AllocatedPages=3 RetiredPages=3", afterRollback)
 	}
 }

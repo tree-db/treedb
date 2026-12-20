@@ -92,3 +92,46 @@ func TestPGTempSchemaBinaryOIDBind(t *testing.T) {
 		}
 	}
 }
+
+func TestPGTempSchemaTextOIDInputBinaryOutput(t *testing.T) {
+	// Text OID decoding must parse unsigned 32-bit values (including > math.MaxInt32)
+	// in both decodeParamText and decodeParamValueText, and reject out-of-range / invalid text.
+	if got, err := decodeParamText([]byte("3000000000"), OIDOID); err != nil || got != int64(3000000000) {
+		t.Fatalf("decodeParamText(3000000000, OIDOID) = (%v, %v), want (3000000000, nil)", got, err)
+	}
+	if _, err := decodeParamText([]byte("4294967296"), OIDOID); err == nil {
+		t.Fatalf("decodeParamText(4294967296, OIDOID): expected range error")
+	}
+	if _, err := decodeParamText([]byte("-1"), OIDOID); err == nil {
+		t.Fatalf("decodeParamText(-1, OIDOID): expected invalid syntax error")
+	}
+	if pv, _, err := decodeParamValueText([]byte("3000000000"), OIDOID, nil); err != nil || pv.Val.I64 != int64(3000000000) {
+		t.Fatalf("decodeParamValueText(3000000000, OIDOID) = (%+v, %v), want (3000000000, nil)", pv.Val, err)
+	}
+	if _, _, err := decodeParamValueText([]byte("4294967296"), OIDOID, nil); err == nil {
+		t.Fatalf("decodeParamValueText(4294967296, OIDOID): expected range error")
+	}
+
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	c.parseStmt(t, "s_oid_echo", `SELECT $1`, []uint32{OIDOID})
+	for _, tc := range []struct {
+		text string
+		want uint32
+	}{
+		{text: "16384", want: 16384},
+		{text: "3000000000", want: 3000000000},
+		{text: "4294967295", want: 4294967295},
+	} {
+		r := c.execExtended(t, "s_oid_echo", []int16{FormatText}, [][]byte{[]byte(tc.text)}, []int16{FormatBinary}, 0)
+		if r.err != nil {
+			t.Fatalf("SELECT $1 (text oid=%s, binary out) err: %v", tc.text, r.err)
+		}
+		wantBin := binary.BigEndian.AppendUint32(nil, tc.want)
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || len(r.rows[0][0]) != 4 || !bytes.Equal(r.rows[0][0], wantBin) {
+			t.Fatalf("SELECT $1 (text oid=%s, binary out) rows=%x, want %x (len 4)", tc.text, r.rows, wantBin)
+		}
+	}
+}

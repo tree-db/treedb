@@ -1361,6 +1361,16 @@ func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamVa
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+	case OIDOID:
+		s := string(data)
+		v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return tdbsql.ParamValue{}, arena, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type oid", s)}
+			}
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type oid: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(v))}, arena, nil
 	case OIDInt8:
 		if v, ok := parseIntBytes(data, 64); ok {
 			return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
@@ -1431,6 +1441,16 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return v, nil
+	case OIDOID:
+		s := string(data)
+		v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type oid", s)}
+			}
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type oid: %q", s)}
+		}
+		return int64(v), nil
 	case OIDInt8:
 		if v, ok := parseIntBytes(data, 64); ok {
 			return v, nil

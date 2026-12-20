@@ -278,6 +278,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		peakSealedGens             = initialSealedGens
 		consecutiveSealedGrowth    int
 		maxConsecutiveSealedGrowth int
+		onlineDeadBytes            = initialDeadBytes
 		lastDeadBytes              = initialDeadBytes
 		nonProgressRuns            int
 	)
@@ -330,6 +331,7 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		}
 		prevSealedGens = sealedGens
 		curDeadBytes := stats.LeafGenerationPlan.CandidateBytesDead
+		onlineDeadBytes = curDeadBytes
 		t.Logf("round %d: ran_packs=%d sealed_gens=%d sealed_bytes=%d dead_bytes=%d gc_deleted=%d remaining_pack_gens=%d",
 			r, roundRanPacks, sealedGens, sealedBytes, curDeadBytes,
 			stats.LeafGenerationGC.GenerationsDeleted, stats.RemainingDebt.LeafPackGenerations)
@@ -348,6 +350,16 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		lastDeadBytes = curDeadBytes
 	}
 
+	onlinePackPasses := totalPackPasses
+	onlineSealedGens := sealedGens
+	onlinePeakSealedGens := peakSealedGens
+	onlineMaxConsecutiveSealedGrowth := maxConsecutiveSealedGrowth
+	onlineLeafBytes, onlineLeafFiles := leafPackSoakDirBytesAndFiles(t, LeafLogDirPath(dir))
+	t.Logf("online_final: rounds=%d online_pack_passes=%d sealed_gens=%d->%d peak=%d max_consec_growth=%d leaf_bytes=%d->%d leaf_files=%d->%d dead_bytes=%d->%d",
+		rounds, onlinePackPasses, initialSealedGens, onlineSealedGens, onlinePeakSealedGens,
+		onlineMaxConsecutiveSealedGrowth, initialLeafBytes, onlineLeafBytes,
+		initialLeafFiles, onlineLeafFiles, initialDeadBytes, onlineDeadBytes)
+
 	close(stopWorkers)
 	wg.Wait()
 
@@ -362,6 +374,25 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	}
 	if liveReads.Load() == 0 {
 		t.Fatal("expected concurrent reader to execute at least once during catch-up")
+	}
+	if onlinePackPasses == 0 {
+		t.Fatal("expected at least one bounded leaf-generation-pack pass to execute while online")
+	}
+	maxTransientSealedGens := initialSealedGens + maxPassesPerRun*2 + 4
+	if onlinePeakSealedGens > maxTransientSealedGens {
+		t.Fatalf("online sealed generation debt overshot transient bound: peak=%d bound=%d initial=%d", onlinePeakSealedGens, maxTransientSealedGens, initialSealedGens)
+	}
+	if onlineMaxConsecutiveSealedGrowth > 2 {
+		t.Fatalf("online sealed generation debt grew monotonically for %d consecutive rounds (want <= 2)", onlineMaxConsecutiveSealedGrowth)
+	}
+	if onlineSealedGens*5 >= initialSealedGens {
+		t.Fatalf("expected >5x online reduction in sealed generations: initial=%d online=%d", initialSealedGens, onlineSealedGens)
+	}
+	if initialDeadBytes > 0 && onlineDeadBytes*5 >= initialDeadBytes {
+		t.Fatalf("expected >5x online reduction in dead leaf bytes: initial=%d online=%d", initialDeadBytes, onlineDeadBytes)
+	}
+	if onlineLeafFiles*5 >= initialLeafFiles {
+		t.Fatalf("expected >5x online reduction in leaf_vlog files: initial=%d online=%d", initialLeafFiles, onlineLeafFiles)
 	}
 
 	// Drain any final hot-key overwrite churn emitted by the live writer while
@@ -418,24 +449,17 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		initialLeafFiles, finalLeafFiles,
 		initialDeadBytes, finalDeadBytes)
 
-	if totalPackPasses == 0 {
-		t.Fatal("expected at least one bounded leaf-generation-pack pass to execute")
-	}
-	maxTransientSealedGens := initialSealedGens + maxPassesPerRun*2 + 4
-	if peakSealedGens > maxTransientSealedGens {
-		t.Fatalf("sealed generation debt overshot transient bound: peak=%d bound=%d initial=%d", peakSealedGens, maxTransientSealedGens, initialSealedGens)
-	}
-	if maxConsecutiveSealedGrowth > 2 {
-		t.Fatalf("sealed generation debt grew monotonically for %d consecutive rounds (want <= 2)", maxConsecutiveSealedGrowth)
-	}
+	// Quiescent assertions verify that the final bounded settle pass also
+	// drains the concurrent writer's in-flight hot-key churn to >5x below
+	// initial debt across all metrics.
 	if sealedGens*5 >= initialSealedGens {
-		t.Fatalf("expected >5x reduction in sealed generations: initial=%d final=%d", initialSealedGens, sealedGens)
+		t.Fatalf("expected >5x quiescent reduction in sealed generations: initial=%d final=%d", initialSealedGens, sealedGens)
 	}
 	if finalLeafFiles*5 >= initialLeafFiles {
-		t.Fatalf("expected >5x reduction in leaf_vlog files: initial=%d final=%d", initialLeafFiles, finalLeafFiles)
+		t.Fatalf("expected >5x quiescent reduction in leaf_vlog files: initial=%d final=%d", initialLeafFiles, finalLeafFiles)
 	}
 	if initialDeadBytes > 0 && finalDeadBytes*5 >= initialDeadBytes {
-		t.Fatalf("expected >5x reduction in dead leaf bytes: initial=%d final=%d", initialDeadBytes, finalDeadBytes)
+		t.Fatalf("expected >5x quiescent reduction in dead leaf bytes: initial=%d final=%d", initialDeadBytes, finalDeadBytes)
 	}
 
 	verifyAll := func(label string, target *DB) {

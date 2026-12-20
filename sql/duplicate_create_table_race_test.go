@@ -2,8 +2,11 @@ package sql
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
@@ -33,61 +36,185 @@ func dupTblOpenNativeManager(t *testing.T) (*collections.CollectionManager, func
 	}
 }
 
+func dupTblOpenLegacyManager(t *testing.T) (*collections.CollectionManager, func()) {
+	t.Helper()
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open legacy backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(db)
+	return mgr, func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}
+}
+
 func TestDuplicateCreateTableIncompatibleRace(t *testing.T) {
+	backends := []struct {
+		name     string
+		open     func(*testing.T) (*collections.CollectionManager, func())
+		isNative bool
+	}{
+		{name: "native", open: dupTblOpenNativeManager, isNative: true},
+		{name: "legacy", open: dupTblOpenLegacyManager, isNative: false},
+	}
+
+	for _, tc := range backends {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := tc.open(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			stmt1, err := Parse(`CREATE TABLE race_incompat (id BIGINT PRIMARY KEY, title TEXT)`)
+			if err != nil {
+				t.Fatalf("Parse stmt1: %v", err)
+			}
+			stmt2, err := Parse(`CREATE TABLE race_incompat (id BIGINT PRIMARY KEY, body TEXT, extra INT)`)
+			if err != nil {
+				t.Fatalf("Parse stmt2: %v", err)
+			}
+			meta1, _, err := buildCreateTableMeta(ctx, mgr, stmt1.(*CreateTableStmt), false)
+			if err != nil {
+				t.Fatalf("buildCreateTableMeta 1: %v", err)
+			}
+			meta2, _, err := buildCreateTableMeta(ctx, mgr, stmt2.(*CreateTableStmt), false)
+			if err != nil {
+				t.Fatalf("buildCreateTableMeta 2: %v", err)
+			}
+
+			// Simulate a competing writer that bypasses the SQL table write lock and
+			// publishes meta1 between tableExists and CreateCollectionWithStatus.
+			if _, existed, err := mgr.CreateCollectionWithStatus(meta1); err != nil || existed {
+				t.Fatalf("seed CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+			}
+
+			// Confirm the raw manager call returns ErrCollectionSchemaIncompatible with existed=false
+			// (and preserves the legacy message text and ErrNativeSemanticUnsupported on native).
+			_, existed, rawErr := mgr.CreateCollectionWithStatus(meta2)
+			if existed || !errors.Is(rawErr, collections.ErrCollectionSchemaIncompatible) {
+				t.Fatalf("raw CreateCollectionWithStatus: existed=%v err=%v, want existed=false ErrCollectionSchemaIncompatible", existed, rawErr)
+			}
+			if !strings.Contains(rawErr.Error(), `collections: existing schema for "race_incompat" is incompatible`) {
+				t.Fatalf("raw error text = %q, want legacy incompatible schema substring", rawErr.Error())
+			}
+			if tc.isNative && !errors.Is(rawErr, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("native raw CreateCollectionWithStatus err=%v, want ErrNativeSemanticUnsupported preserved", rawErr)
+			}
+
+			// Our helper must classify the incompatible-schema race as existed=true, err=nil
+			// so both execCreateTableWithCreatedLocked and commitActiveTxWithDDL Phase 1
+			// return SQLSTATE 42P07 (or no-op for IF NOT EXISTS).
+			if _, existed, err := createTableCollectionWithStatus(mgr, meta2); err != nil || !existed {
+				t.Fatalf("createTableCollectionWithStatus(incompatible): existed=%v err=%v, want existed=true err=nil", existed, err)
+			}
+
+			// Non-matching errors and missing-table sentinel errors must not be remapped.
+			if isCreateCollectionExistsConflict(mgr, "race_incompat", errors.New("unrelated failure")) {
+				t.Fatalf("unrelated error on existing table must not be treated as duplicate-table conflict")
+			}
+			if isCreateCollectionExistsConflict(mgr, "missing_table", collections.ErrCollectionSchemaIncompatible) {
+				t.Fatalf("ErrCollectionSchemaIncompatible for missing table must not be treated as duplicate-table conflict")
+			}
+			if isCreateCollectionExistsConflict(mgr, "race_incompat", backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("bare ErrNativeSemanticUnsupported without ErrCollectionSchemaIncompatible must not be remapped")
+			}
+
+			// reservedViewsCollection incompatible schema must not be mapped to existed=true.
+			viewsMeta := meta2
+			viewsMeta.Name = reservedViewsCollection
+			if _, existed, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{Name: reservedViewsCollection}); err != nil || existed {
+				t.Fatalf("seed reservedViewsCollection: existed=%v err=%v", existed, err)
+			}
+			if _, existed, err := createTableCollectionWithStatus(mgr, viewsMeta); existed || !errors.Is(err, collections.ErrCollectionSchemaIncompatible) {
+				t.Fatalf("createTableCollectionWithStatus(reservedViewsCollection): existed=%v err=%v, want existed=false ErrCollectionSchemaIncompatible", existed, err)
+			}
+		})
+	}
+}
+
+func TestDuplicateCreateTableRollbackSeqCleanupSerialized(t *testing.T) {
 	mgr, cleanup := dupTblOpenNativeManager(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	stmt1, err := Parse(`CREATE TABLE race_incompat (id BIGINT PRIMARY KEY, title TEXT)`)
+	c := &sqlConn{connector: NewConnector(mgr)}
+	drvTx, err := c.BeginTx(ctx, driver.TxOptions{})
 	if err != nil {
-		t.Fatalf("Parse stmt1: %v", err)
+		t.Fatalf("BeginTx: %v", err)
 	}
-	stmt2, err := Parse(`CREATE TABLE race_incompat (id BIGINT PRIMARY KEY, body TEXT, extra INT)`)
+	defer func() {
+		if drvTx != nil {
+			_ = drvTx.Rollback()
+		}
+	}()
+
+	const tbl = "seq_lock_race"
+	stmt, err := Parse(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`)
 	if err != nil {
-		t.Fatalf("Parse stmt2: %v", err)
+		t.Fatalf("Parse CREATE TABLE: %v", err)
 	}
-	meta1, _, err := buildCreateTableMeta(ctx, mgr, stmt1.(*CreateTableStmt), false)
+	if _, err := c.execCreateTableInTx(ctx, stmt.(*CreateTableStmt), nil); err != nil {
+		t.Fatalf("execCreateTableInTx: %v", err)
+	}
+	tx := c.activeTx
+
+	// Hold the table write lock to simulate a competing CREATE TABLE in flight.
+	unlock, err := acquireTableWriteLock(ctx, mgr, tbl)
 	if err != nil {
-		t.Fatalf("buildCreateTableMeta 1: %v", err)
+		t.Fatalf("acquireTableWriteLock: %v", err)
 	}
-	meta2, _, err := buildCreateTableMeta(ctx, mgr, stmt2.(*CreateTableStmt), false)
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		cleanupRolledBackSerialSequences(mgr, tx)
+	}()
+
+	// Rollback sequence cleanup must block until the table write lock is released,
+	// proving tableExists + resetTableSerialSequences cannot interleave with CREATE TABLE.
+	select {
+	case <-cleanupDone:
+		unlock()
+		t.Fatalf("cleanupRolledBackSerialSequences completed while table write lock was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// While still holding the table write lock, publish the competing table and advance
+	// its SERIAL sequence high-water mark to 3 (then simulate deleting id=3).
+	meta, _, err := buildCreateTableMeta(ctx, mgr, stmt.(*CreateTableStmt), false)
 	if err != nil {
-		t.Fatalf("buildCreateTableMeta 2: %v", err)
+		unlock()
+		t.Fatalf("buildCreateTableMeta: %v", err)
+	}
+	if _, existed, err := mgr.CreateCollectionWithStatus(meta); err != nil || existed {
+		unlock()
+		t.Fatalf("competing CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+	}
+	initColumnSerialSequence(mgr, tbl, "id", 3)
+	unlock()
+
+	select {
+	case <-cleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("cleanupRolledBackSerialSequences deadlocked after releasing table write lock")
 	}
 
-	// Simulate a competing writer that bypasses the SQL table write lock and
-	// publishes meta1 between tableExists and CreateCollectionWithStatus.
-	if _, existed, err := mgr.CreateCollectionWithStatus(meta1); err != nil || existed {
-		t.Fatalf("seed CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+	// Abort the losing tx cleanly via driver handle.
+	if err := drvTx.Rollback(); err != nil {
+		t.Fatalf("drvTx.Rollback: %v", err)
 	}
+	drvTx = nil
 
-	// Confirm the raw manager call really returns wrapped ErrNativeSemanticUnsupported with existed=false.
-	if _, existed, rawErr := mgr.CreateCollectionWithStatus(meta2); existed || !errors.Is(rawErr, backenddb.ErrNativeSemanticUnsupported) {
-		t.Fatalf("raw CreateCollectionWithStatus: existed=%v err=%v, want existed=false ErrNativeSemanticUnsupported", existed, rawErr)
+	// Next SERIAL value for the competing table MUST be 4 (sequence was preserved).
+	col, err := mgr.OpenCollection(tbl)
+	if err != nil {
+		t.Fatalf("OpenCollection(%q): %v", tbl, err)
 	}
-
-	// Our helper must classify the incompatible-schema race as existed=true, err=nil
-	// so both execCreateTableWithCreatedLocked and commitActiveTxWithDDL Phase 1
-	// return SQLSTATE 42P07 (or no-op for IF NOT EXISTS).
-	if _, existed, err := createTableCollectionWithStatus(mgr, meta2); err != nil || !existed {
-		t.Fatalf("createTableCollectionWithStatus(incompatible): existed=%v err=%v, want existed=true err=nil", existed, err)
+	nextID, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+	if err != nil {
+		t.Fatalf("nextSerialValue: %v", err)
 	}
-
-	// Non-matching errors and missing-table ErrNativeSemanticUnsupported must not be remapped.
-	if isCreateCollectionExistsConflict(mgr, "race_incompat", errors.New("unrelated failure")) {
-		t.Fatalf("unrelated error on existing table must not be treated as duplicate-table conflict")
-	}
-	if isCreateCollectionExistsConflict(mgr, "missing_table", backenddb.ErrNativeSemanticUnsupported) {
-		t.Fatalf("ErrNativeSemanticUnsupported for missing table must not be treated as duplicate-table conflict")
-	}
-
-	// reservedViewsCollection incompatible schema must not be mapped to existed=true.
-	viewsMeta := meta2
-	viewsMeta.Name = reservedViewsCollection
-	if _, existed, err := mgr.CreateCollectionWithStatus(collections.CollectionMeta{Name: reservedViewsCollection}); err != nil || existed {
-		t.Fatalf("seed reservedViewsCollection: existed=%v err=%v", existed, err)
-	}
-	if _, existed, err := createTableCollectionWithStatus(mgr, viewsMeta); existed || !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
-		t.Fatalf("createTableCollectionWithStatus(reservedViewsCollection): existed=%v err=%v, want existed=false ErrNativeSemanticUnsupported", existed, err)
+	if nextID != 4 {
+		t.Fatalf("nextSerialValue after concurrent create + rollback cleanup = %d, want 4", nextID)
 	}
 }

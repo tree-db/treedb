@@ -17,7 +17,6 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
-	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -603,7 +602,7 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 }
 
 func isCreateCollectionExistsConflict(mgr *collections.CollectionManager, name string, err error) bool {
-	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+	if !errors.Is(err, collections.ErrCollectionSchemaIncompatible) {
 		return false
 	}
 	exists, existsErr := tableExists(mgr, name)

@@ -109,6 +109,7 @@ const (
 
 var (
 	ErrCollectionNotFound                = errors.New("collections: collection not found")
+	ErrCollectionSchemaIncompatible      = errors.New("collections: existing schema is incompatible")
 	ErrDocumentExists                    = errors.New("collections: document already exists")
 	ErrDuplicateDocumentID               = errors.New("collections: duplicate document id in batch")
 	ErrIndexNotFound                     = errors.New("collections: index not found")
@@ -4431,7 +4432,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 	}
 	if existing != nil {
 		if !sameCollectionMeta(existing.meta, normalized) {
-			return nil, false, fmt.Errorf("collections: existing schema for %q is incompatible", normalized.Name)
+			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 		}
 		commandWALIntent, err := prepareIntent()
 		if err != nil {
@@ -4584,7 +4585,7 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 			}
 			if existing != nil {
 				if !sameCollectionMeta(existing.meta, normalized) {
-					return nil, fmt.Errorf("collections: existing schema for %q is incompatible", normalized.Name)
+					return nil, fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 				}
 				return nil, errCreateCollectionNoopExistingSchema
 			}
@@ -4643,7 +4644,7 @@ func (m *CollectionManager) createCollectionExistingSchemaPreflight(normalized C
 			return nil
 		}
 		if !sameCollectionMeta(existing.meta, normalized) {
-			return fmt.Errorf("collections: existing schema for %q is incompatible", normalized.Name)
+			return fmt.Errorf("%w: collections: existing schema for %q is incompatible", ErrCollectionSchemaIncompatible, normalized.Name)
 		}
 		return errCreateCollectionNoopExistingSchema
 	}

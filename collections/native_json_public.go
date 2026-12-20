@@ -142,7 +142,7 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 	var native *backenddb.NativePreparedPublication
 	if existing, found := base.names.Get(normalized.Name); found {
 		if !sameCollectionMeta(*existing.schema.meta, normalized) {
-			return nil, false, fmt.Errorf("collections: existing schema for %q is incompatible: %w", normalized.Name, backenddb.ErrNativeSemanticUnsupported)
+			return nil, false, fmt.Errorf("%w: collections: existing schema for %q is incompatible: %w", ErrCollectionSchemaIncompatible, normalized.Name, backenddb.ErrNativeSemanticUnsupported)
 		}
 		alreadyExisted = true
 		if apply == nil {

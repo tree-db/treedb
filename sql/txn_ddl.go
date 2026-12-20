@@ -131,19 +131,50 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
-func shouldResetAbortedTableSequence(mgr *collections.CollectionManager, name string) bool {
-	exists, err := tableExists(mgr, name)
-	return err == nil && !exists
+func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
+	if isReservedInternalCollection(name) {
+		return
+	}
+	if exists, err := tableExists(mgr, name); err != nil || exists {
+		return
+	}
+	resetTableSerialSequences(mgr, name)
 }
 
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(mgr, tx, false)
+}
+
+func cleanupRolledBackSerialSequencesLocked(mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(mgr, tx, true)
+}
+
+func cleanupRolledBackSerialSequencesWithLock(mgr *collections.CollectionManager, tx *collections.Transaction, locksHeld bool) {
 	if mgr == nil || tx == nil || !tx.HasStagedDDL() {
 		return
 	}
-	for _, st := range tx.StagedDDLCollections() {
-		if st.StagedCreated && !st.ExistedInSnap && shouldResetAbortedTableSequence(mgr, st.Name) {
-			resetTableSerialSequences(mgr, st.Name)
+	staged := tx.StagedDDLCollections()
+	names := make([]string, 0, len(staged))
+	for _, st := range staged {
+		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) {
+			names = append(names, st.Name)
 		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		if locksHeld {
+			resetAbortedTableSequenceLocked(mgr, name)
+			continue
+		}
+		unlock, err := acquireTableWriteLock(context.Background(), mgr, name)
+		if err != nil {
+			continue
+		}
+		resetAbortedTableSequenceLocked(mgr, name)
+		unlock()
 	}
 }
 
@@ -1332,7 +1363,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	// Pre-flight validation before mutating CollectionManager:
 	// 1. Validate MVCC conflicts on non-DDL touched collections.
 	if err := tx.Validate(ctx); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1341,18 +1372,18 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedCreated && !st.ExistedInSnap {
 			exists, eErr := tableExists(mgr, st.Name)
 			if eErr != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return eErr
 			}
 			if exists && st.Name != reservedViewsCollection {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return schemaErr("42P07", "relation %q already exists", st.Name)
 			}
 		} else if st.ExistedInSnap {
 			if err := tx.CheckCollectionUnchanged(st.Name); err != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return err
 			}
@@ -1372,7 +1403,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		cleanupRolledBackSerialSequencesLocked(mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1390,7 +1421,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		meta, mErr := tx.Meta(op.table)
 		if mErr != nil {
-			cleanupRolledBackSerialSequences(mgr, tx)
+			cleanupRolledBackSerialSequencesLocked(mgr, tx)
 			_ = tx.Abort()
 			return mErr
 		}
@@ -1403,7 +1434,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				break
 			}
 			if vErr := validateUniqueIndexInTx(ctx, mgr, tx, stagedTemplateJSON, op.table, meta, def); vErr != nil {
-				cleanupRolledBackSerialSequences(mgr, tx)
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
 				_ = tx.Abort()
 				return vErr
 			}
@@ -1423,8 +1454,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			undoFns[i]()
 		}
 		for _, st := range stagedList {
-			if st.StagedCreated && !st.ExistedInSnap && shouldResetAbortedTableSequence(mgr, st.Name) {
-				resetTableSerialSequences(mgr, st.Name)
+			if st.StagedCreated && !st.ExistedInSnap {
+				resetAbortedTableSequenceLocked(mgr, st.Name)
 			}
 		}
 		_ = tx.Abort()

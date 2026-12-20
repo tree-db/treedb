@@ -49,6 +49,7 @@ func TestPGTempSchemaFuncs(t *testing.T) {
 		for _, q := range []string{
 			`SELECT pg_is_other_temp_schema(0)`,
 			`SELECT pg_is_other_temp_schema(16384)`,
+			`SELECT pg_is_other_temp_schema(4294967295)`,
 			`SELECT pg_catalog.pg_is_other_temp_schema(2200)`,
 			`SELECT PG_CATALOG.Pg_Is_Other_Temp_Schema(2200)`,
 			`SELECT pg_is_other_temp_schema('2200')`,
@@ -60,6 +61,12 @@ func TestPGTempSchemaFuncs(t *testing.T) {
 		}
 
 		var got stdsql.NullBool
+		err := db.QueryRow(`SELECT pg_is_other_temp_schema(4294967296)`).Scan(&got)
+		assertTempSchemaSQLState(t, err, "22003")
+
+		err = db.QueryRow(`SELECT pg_is_other_temp_schema(-1)`).Scan(&got)
+		assertTempSchemaSQLState(t, err, "22003")
+
 		if err := db.QueryRow(`SELECT pg_is_other_temp_schema($1)`, "2200").Scan(&got); err != nil || !got.Valid || got.Bool {
 			t.Fatalf("pg_is_other_temp_schema($1='2200') = (%+v, %v), want (false, nil)", got, err)
 		}
@@ -76,7 +83,7 @@ func TestPGTempSchemaFuncs(t *testing.T) {
 			t.Fatalf("expected error for invalid non-numeric oid string")
 		}
 
-		err := db.QueryRow(`SELECT pg_is_other_temp_schema()`).Scan(&got)
+		err = db.QueryRow(`SELECT pg_is_other_temp_schema()`).Scan(&got)
 		assertTempSchemaSQLState(t, err, "42883")
 
 		err = db.QueryRow(`SELECT pg_is_other_temp_schema(1, 2)`).Scan(&got)

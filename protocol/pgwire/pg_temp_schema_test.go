@@ -53,4 +53,42 @@ func TestPGTempSchemaOIDInferenceAndEncoding(t *testing.T) {
 	if string(gotText) != "0" {
 		t.Fatalf("appendEncodedText(0, OIDOID) = %q, want %q", gotText, "0")
 	}
+
+	// Binary OID decoding must accept unsigned 32-bit values (including > math.MaxInt32)
+	// in both decodeParamBinary and decodeParamValueBinary, and reject non-4-byte payloads.
+	const highOID uint32 = 3000000000
+	var highOIDBuf [4]byte
+	binary.BigEndian.PutUint32(highOIDBuf[:], highOID)
+
+	if got, err := decodeParamBinary(highOIDBuf[:], OIDOID); err != nil || got != int64(highOID) {
+		t.Fatalf("decodeParamBinary(3000000000, OIDOID) = (%v, %v), want (%d, nil)", got, err, highOID)
+	}
+	if _, err := decodeParamBinary([]byte{0, 1}, OIDOID); err == nil {
+		t.Fatalf("decodeParamBinary(short, OIDOID): expected error")
+	}
+	if pv, _, err := decodeParamValueBinary(highOIDBuf[:], OIDOID, nil); err != nil || pv.Val.I64 != int64(highOID) {
+		t.Fatalf("decodeParamValueBinary(3000000000, OIDOID) = (%+v, %v), want (%d, nil)", pv.Val, err, highOID)
+	}
+	if _, _, err := decodeParamValueBinary([]byte{0, 1}, OIDOID, nil); err == nil {
+		t.Fatalf("decodeParamValueBinary(short, OIDOID): expected error")
+	}
+}
+
+func TestPGTempSchemaBinaryOIDBind(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	c.parseStmt(t, "s_other_temp", `SELECT pg_is_other_temp_schema($1)`, []uint32{OIDOID})
+	for _, oid := range []uint32{0, 16384, 3000000000, 4294967295} {
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], oid)
+		r := c.execExtended(t, "s_other_temp", []int16{FormatBinary}, [][]byte{buf[:]}, []int16{FormatBinary}, 0)
+		if r.err != nil {
+			t.Fatalf("pg_is_other_temp_schema(bin oid=%d) err: %v", oid, r.err)
+		}
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{0}) {
+			t.Fatalf("pg_is_other_temp_schema(bin oid=%d) rows=%v, want [[0]]", oid, r.rows)
+		}
+	}
 }

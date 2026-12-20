@@ -1205,6 +1205,11 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
 		}
 		return int64(int32(binary.BigEndian.Uint32(data))), nil
+	case OIDOID:
+		if len(data) != 4 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary oid length %d", len(data))}
+		}
+		return int64(binary.BigEndian.Uint32(data)), nil
 	case OIDInt2:
 		if len(data) != 2 {
 			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}
@@ -1281,6 +1286,11 @@ func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.Param
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
 		}
 		return tdbsql.ParamValue{Val: query.Int64Value(int64(int32(binary.BigEndian.Uint32(data))))}, arena, nil
+	case OIDOID:
+		if len(data) != 4 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary oid length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(binary.BigEndian.Uint32(data)))}, arena, nil
 	case OIDInt2:
 		if len(data) != 2 {
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}

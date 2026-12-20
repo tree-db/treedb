@@ -248,7 +248,10 @@ func defaultBtreeIndexValueType(meta collections.CollectionMeta, cols []resolved
 	return collections.IndexValueBSONOrderedV2
 }
 
-func buildBtreeIndexOptions(meta collections.CollectionMeta, idx collections.IndexDefinition, cols []resolvedPGIndexCol) []string {
+func buildBtreeIndexOptions(meta collections.CollectionMeta, idx collections.IndexDefinition, cols []resolvedPGIndexCol) ([]string, error) {
+	if idx.StoragePolicy != collections.RootStorageDefault {
+		return nil, schemaErr("0A000", "pg_get_indexdef does not support index storage policy %q", idx.StoragePolicy)
+	}
 	var opts []string
 	if idx.ValueType != "" && idx.ValueType != defaultBtreeIndexValueType(meta, cols) {
 		opts = append(opts, "value_type = "+formatPGSQLStringLiteral(string(idx.ValueType)))
@@ -262,10 +265,13 @@ func buildBtreeIndexOptions(meta collections.CollectionMeta, idx collections.Ind
 	if idx.ExpireAfterSeconds != nil {
 		opts = append(opts, "expire_after_seconds = "+strconv.FormatInt(*idx.ExpireAfterSeconds, 10))
 	}
-	return opts
+	return opts, nil
 }
 
 func buildTextIndexOptions(idx collections.TextIndexDefinition) ([]string, error) {
+	if idx.StoragePolicy != collections.RootStorageDefault {
+		return nil, schemaErr("0A000", "pg_get_indexdef does not support text index storage policy %q", idx.StoragePolicy)
+	}
 	var opts []string
 	if idx.Analyzer != "" {
 		opts = append(opts, "analyzer = "+formatPGSQLStringLiteral(string(idx.Analyzer)))
@@ -408,6 +414,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 				} else if idx.Field != "" {
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
+				btreeOpts, btreeErr := buildBtreeIndexOptions(meta, idx, idxCols)
 				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
 					kind:          pgIndexKindBtree,
 					schema:        schema,
@@ -416,7 +423,8 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					unique:        idx.Unique,
 					cols:          idxCols,
 					partialFilter: idx.PartialFilter,
-					btreeOptions:  buildBtreeIndexOptions(meta, idx, idxCols),
+					formatErr:     btreeErr,
+					btreeOptions:  btreeOpts,
 				})
 			}
 			for _, idx := range meta.TextIndexes {

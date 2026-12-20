@@ -958,3 +958,69 @@ func TestPGIndexDef_MultiNeGuardVectorReprAndOIDCollision(t *testing.T) {
 		}
 	})
 }
+
+func TestPGIndexDef_StoragePolicyFailsClosed(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	t.Cleanup(cleanup)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "sp_tbl",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("sp_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.CreateIndex(collections.IndexDefinition{
+		Name:          "idx_sp_btree",
+		Field:         "k",
+		ValueType:     collections.IndexValueBSONOrderedV2,
+		StoragePolicy: collections.RootStoragePager,
+		Components: []collections.IndexComponent{
+			{Field: "k", Direction: collections.IndexDirectionAscending},
+		},
+	}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+		Name:          "idx_sp_text",
+		Fields:        []collections.TextIndexField{{Field: "body", Weight: 1.0}},
+		Analyzer:      collections.TextAnalyzerSimple,
+		StoragePolicy: collections.RootStoragePager,
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, tc := range []struct {
+		name string
+		col1 string
+	}{
+		{name: "idx_sp_btree", col1: "k"},
+		{name: "idx_sp_text", col1: "body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var oid int64
+			if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = $1 AND relkind = 'i'`, tc.name).Scan(&oid); err != nil {
+				t.Fatalf("lookup oid: %v", err)
+			}
+			var got string
+			err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+			if err == nil || !strings.Contains(err.Error(), "storage policy") {
+				t.Fatalf("expected storage policy error, got (%q, %v)", got, err)
+			}
+			if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+				t.Fatalf("col 1: %v", err)
+			}
+			if got != tc.col1 {
+				t.Fatalf("col 1 got %q, want %q", got, tc.col1)
+			}
+		})
+	}
+}

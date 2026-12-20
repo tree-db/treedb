@@ -335,24 +335,15 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 			iterReader = newValueReader(iterReader)
 		}
 	}
-	// Reuse a bounded ReadAheadWindow for pointer-backed descriptors; it grows
-	// lazily and allocates nothing when all descriptors are inline.
-	var descWin valuelog.ReadAheadWindow
-	defer descWin.Reset()
-	switch r := reader.(type) {
-	case snapshotLogs:
-		descWin.EnableSnapshotFrameReuse()
-	case valueReader:
-		if _, ok := r.vlogs.(snapshotLogs); ok {
-			descWin.EnableSnapshotFrameReuse()
+	// Defer allocating the descriptor ReadAheadWindow (and optional
+	// snapshotFrame) until the first pointer-backed descriptor passes budget
+	// checks, so inline-only scans allocate neither.
+	var descWin *valuelog.ReadAheadWindow
+	defer func() {
+		if descWin != nil {
+			descWin.Reset()
 		}
-	case *valueReader:
-		if r != nil {
-			if _, ok := r.vlogs.(snapshotLogs); ok {
-				descWin.EnableSnapshotFrameReuse()
-			}
-		}
-	}
+	}()
 	descriptorPrefixes := []struct {
 		prefix    []byte
 		end       []byte
@@ -385,8 +376,13 @@ func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pa
 				copiedBytes += int64(len(key) + len(val))
 				copiedRootIDs += len(val) / 8
 			}
+			if flags&node.FlagPointer != 0 && descWin == nil {
+				if _, ok := reader.(unsafeToWindowReader); ok {
+					descWin = newDescriptorReadAheadWindow(reader)
+				}
+			}
 			var err error
-			val, pointerScratch, err = vacuumCollectionRootDescriptorValue(reader, key, val, ptr, flags, pointerScratch, &descWin)
+			val, pointerScratch, err = vacuumCollectionRootDescriptorValue(reader, key, val, ptr, flags, pointerScratch, descWin)
 			if err != nil {
 				_ = it.Close()
 				return nil, err
@@ -2335,6 +2331,25 @@ func decodeCollectionRootDescriptorRootIDs(key, val []byte, allowList bool) ([]u
 		out[i] = binary.BigEndian.Uint64(val[i*8 : (i+1)*8])
 	}
 	return out, nil
+}
+
+func newDescriptorReadAheadWindow(reader tree.ValueLogReader) *valuelog.ReadAheadWindow {
+	win := &valuelog.ReadAheadWindow{}
+	switch r := reader.(type) {
+	case snapshotLogs:
+		win.EnableSnapshotFrameReuse()
+	case valueReader:
+		if _, ok := r.vlogs.(snapshotLogs); ok {
+			win.EnableSnapshotFrameReuse()
+		}
+	case *valueReader:
+		if r != nil {
+			if _, ok := r.vlogs.(snapshotLogs); ok {
+				win.EnableSnapshotFrameReuse()
+			}
+		}
+	}
+	return win
 }
 
 func vacuumCollectionRootDescriptorValue(reader tree.ValueLogReader, key []byte, val []byte, ptr page.ValuePtr, flags byte, scratch []byte, win *valuelog.ReadAheadWindow) ([]byte, []byte, error) {

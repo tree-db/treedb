@@ -9,9 +9,11 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
+	"treedb.dev/internal/tree"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -434,5 +436,116 @@ func TestVacuumCollectCollectionEntriesFromRoot_ErrorAndCancelPropagation(t *tes
 	_, err = vacuumCollectCollectionEntriesFromRoot(ctx, fx.db.idx.Load().pager, fx.db.valueLogManager, fx.sysRootID)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ctx err=%v want context.Canceled", err)
+	}
+}
+
+func TestVacuumCollectCollectionEntriesFromRoot_InlineDoesNotAllocateDescriptorWindow(t *testing.T) {
+	d, err := Open(Options{
+		Dir:                        t.TempDir(),
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: false,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	gen := d.idx.Load()
+	p := gen.pager
+	colID, err := gen.allocator.Alloc(0)
+	if err != nil {
+		t.Fatalf("alloc col root: %v", err)
+	}
+	cbuf, err := p.GetForWrite(colID)
+	if err != nil {
+		t.Fatalf("get col root: %v", err)
+	}
+	cb := node.NewBuilder(cbuf, page.PageTypeLeaf)
+	cb.SetPageID(colID)
+	if err := cb.AddLeafEntry([]byte("k"), []byte("v"), node.FlagInline, page.ValuePtr{}); err != nil {
+		t.Fatalf("add col entry: %v", err)
+	}
+	cb.Finish()
+
+	sysRootID, err := gen.allocator.Alloc(0)
+	if err != nil {
+		t.Fatalf("alloc sys root: %v", err)
+	}
+	sbuf, err := p.GetForWrite(sysRootID)
+	if err != nil {
+		t.Fatalf("get sys root: %v", err)
+	}
+	sb := node.NewBuilder(sbuf, page.PageTypeLeaf)
+	sb.SetPageID(sysRootID)
+	if err := sb.AddLeafEntry([]byte("collections/root/inline/primary"), encodeCollectionRootDescriptorRootID(colID), node.FlagInline, page.ValuePtr{}); err != nil {
+		t.Fatalf("add inline descriptor: %v", err)
+	}
+	sb.Finish()
+
+	ctx := context.Background()
+	snapReader := valueReader{vlogs: snapshotLogs{Set: &valuelog.Set{}}}
+	plainReader := valueReader{vlogs: &valuelog.Set{}}
+
+	// Warm pools/caches before measuring allocations.
+	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID); err != nil || len(entries) != 1 {
+		t.Fatalf("warm snap scan: entries=%d err=%v", len(entries), err)
+	}
+	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID); err != nil || len(entries) != 1 {
+		t.Fatalf("warm plain scan: entries=%d err=%v", len(entries), err)
+	}
+
+	snapAllocs := testing.AllocsPerRun(200, func() {
+		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("snap scan: entries=%d err=%v", len(entries), err)
+		}
+	})
+	plainAllocs := testing.AllocsPerRun(200, func() {
+		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("plain scan: entries=%d err=%v", len(entries), err)
+		}
+	})
+
+	snapBench := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID)
+			if err != nil || len(entries) != 1 {
+				b.Fatalf("snap bench scan: entries=%d err=%v", len(entries), err)
+			}
+		}
+	})
+	plainBench := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID)
+			if err != nil || len(entries) != 1 {
+				b.Fatalf("plain bench scan: entries=%d err=%v", len(entries), err)
+			}
+		}
+	})
+	windowBytes := int64(unsafe.Sizeof(valuelog.ReadAheadWindow{}))
+	t.Logf("inline scan: snapAllocs=%v plainAllocs=%v snapBytes/op=%d plainBytes/op=%d (sizeof(ReadAheadWindow)=%d)",
+		snapAllocs, plainAllocs, snapBench.AllocedBytesPerOp(), plainBench.AllocedBytesPerOp(), windowBytes)
+	if diff := snapBench.AllocedBytesPerOp() - plainBench.AllocedBytesPerOp(); diff > 64 {
+		t.Fatalf("inline snapshotLogs scan allocated %d B/op more than plain (%d vs %d); snapshotFrame allocated eagerly",
+			diff, snapBench.AllocedBytesPerOp(), plainBench.AllocedBytesPerOp())
+	}
+	if snapBench.AllocedBytesPerOp() > 5600 {
+		t.Fatalf("inline snapshotLogs scan allocated %d B/op (> 5600 budget; sizeof(ReadAheadWindow)=%d); descriptor window may have escaped or allocated eagerly",
+			snapBench.AllocedBytesPerOp(), windowBytes)
+	}
+	var snapReaderIface tree.ValueLogReader = snapReader
+	inlineKey := []byte("collections/root/inline/primary")
+	inlineVal := encodeCollectionRootDescriptorRootID(colID)
+	inlineValAllocs := testing.AllocsPerRun(200, func() {
+		got, _, err := vacuumCollectionRootDescriptorValue(snapReaderIface, inlineKey, inlineVal, page.ValuePtr{}, node.FlagInline, nil, nil)
+		if err != nil || len(got) != 8 {
+			t.Fatalf("inline descriptor value: len=%d err=%v", len(got), err)
+		}
+	})
+	if inlineValAllocs != 0 {
+		t.Fatalf("inline vacuumCollectionRootDescriptorValue allocated %v allocs/op, want 0", inlineValAllocs)
 	}
 }

@@ -393,6 +393,82 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("maybe_switch_uses_competition_winner_after_dwell", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel.setIntent(compresspolicy.Intent{
+			Goal:       compresspolicy.GoalWriteSpeed,
+			Tier:       compresspolicy.TierGen0HotValue,
+			Durability: compresspolicy.DurabilityRelaxed,
+		})
+		sel.exploreBytes = 0
+		sel.dwellBytes = 4 << 10
+		sel.modeBytes = 4 << 10
+		sel.currentCandidate = vlogAutoCandidateBlockSnappy
+		sel.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.80, throughput: 1.0, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.60, throughput: 2.0, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.10, throughput: 0.1, samples: 8}
+
+		// CompeteCandidates selects MinLZ; maybeSwitch must accept the shared
+		// competition winner once dwellBytes is satisfied rather than rejecting
+		// it via legacy ScoreGen0Candidate weights.
+		mode, codec, _ := sel.choose(false, 512, 512)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected switch to shared competition winner MinLZ after dwell, got (%v, %v)", mode, codec)
+		}
+		if cnt := sel.decisionCounters(); cnt.WinnerCodec != "minlz" {
+			t.Fatalf("expected WinnerCodec=minlz, got %+v", cnt)
+		}
+	})
+
+	t.Run("decision_counters_match_actual_probe_and_normalized_returns", func(t *testing.T) {
+		// 1. Exploration probe updates lastCounters to the actual probe candidate.
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 4 << 10
+		sel.exploreRemaining = 512
+		sel.dwellBytes = 0
+		sel.currentCandidate = vlogAutoCandidateBlockMinLZ
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.50, throughput: 1.2, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.55, throughput: 1.1, samples: 0}
+
+		pm, pc, probe := sel.choose(false, 1024, 1024)
+		if !probe {
+			t.Fatalf("expected exploration probe, got (%v, %v, probe=%t)", pm, pc, probe)
+		}
+		if cnt := sel.decisionCounters(); cnt.SkipReason != "exploration_probe" || cnt.WinnerCodec != selectorWinnerCodecLabel(pm, pc) {
+			t.Fatalf("exploration probe counters mismatch: got %+v for (%v, %v)", cnt, pm, pc)
+		}
+
+		// 2. In-hold probe updates lastCounters with HoldoffActive=true.
+		sel.holdRemaining = 64 << 10
+		sel.probeBytes = 16 << 10
+		sel.probeRemaining = 512
+		hm, hc, hprobe := sel.choose(false, 1024, 1024)
+		if !hprobe {
+			t.Fatalf("expected in-hold probe, got (%v, %v, probe=%t)", hm, hc, hprobe)
+		}
+		if cnt := sel.decisionCounters(); cnt.SkipReason != "incompressible_probe" || !cnt.HoldoffActive || cnt.WinnerCodec != selectorWinnerCodecLabel(hm, hc) {
+			t.Fatalf("in-hold probe counters mismatch: got %+v for (%v, %v)", cnt, hm, hc)
+		}
+
+		// 3. Normalized large-payload replacement updates counters and geometry
+		// to the replacement codec (not original Snappy).
+		sel2 := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel2.exploreBytes = 0
+		sel2.dwellBytes = 0
+		sel2.currentCandidate = vlogAutoCandidateBlockSnappy
+		sel2.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.30, throughput: 2.0, samples: 8}
+		nm, nc, nprobe := sel2.choose(false, 16<<10, 16<<10)
+		if nprobe || nm != vlogWriteBlock || nc == valuelog.BlockCodecSnappy {
+			t.Fatalf("expected Snappy normalized away for 16KiB unit, got (%v, %v, probe=%t)", nm, nc, nprobe)
+		}
+		if cnt := sel2.decisionCounters(); cnt.WinnerCodec != selectorWinnerCodecLabel(nm, nc) {
+			t.Fatalf("normalized replacement counters mismatch: got %+v for codec=%v", cnt, nc)
+		}
+		if _, geomCodec := sel2.frameGeometryWithCodec(); geomCodec != nc {
+			t.Fatalf("normalized replacement geometry codec=%v, want %v", geomCodec, nc)
+		}
+	})
+
 	t.Run("dict_generation_transition_clears_incumbent_dwell_and_ignores_stale_obs", func(t *testing.T) {
 		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
 		sel.exploreBytes = 0

@@ -606,10 +606,6 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	key := compresspolicy.BuildCompetitionCacheKeyWithEpoch(intent, stream, obj, s.dictGeneration, targetBytes, valuelog.MaxFrameK, compresspolicy.CompetitionLimits{}, epoch)
 	if cached, ok := s.compCache.Lookup(key); ok {
 		geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, cached.NetRatio, cached.Winner.Codec)
-		s.lastCounters = cached.Counters
-		s.lastGeometry = geom
-		s.lastGeometryCodec = cached.Winner.Codec
-		s.lastGeometryUnitBytes = unitPayloadBytes
 		return cached, geom, true
 	}
 
@@ -619,10 +615,6 @@ func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPaylo
 	}
 	geom := computeSelectorGeometry(intent, rawPayloadBytes, unitPayloadBytes, targetBytes, res.NetRatio, res.Winner.Codec)
 	s.compCache.Store(key, res)
-	s.lastCounters = res.Counters
-	s.lastGeometry = geom
-	s.lastGeometryCodec = res.Winner.Codec
-	s.lastGeometryUnitBytes = unitPayloadBytes
 	return res, geom, true
 }
 
@@ -1842,6 +1834,10 @@ func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandi
 }
 
 func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes uint64, dictAvailable bool) vlogAutoCandidate {
+	return s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, false)
+}
+
+func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate, rawBytes uint64, dictAvailable, trustCompetition bool) vlogAutoCandidate {
 	current := s.currentCandidate
 	if s.disableDictLZ4 && current == vlogAutoCandidateDictLZ4 {
 		if dictAvailable {
@@ -1900,6 +1896,12 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 		s.blockZSTDDominatedByMinLZ(false) {
 		s.modeBytes += rawBytes
 		return current
+	}
+	if trustCompetition {
+		s.switches[current][target]++
+		s.currentCandidate = target
+		s.modeBytes = rawBytes
+		return target
 	}
 	currentScore := s.candidateScore(current)
 	targetScore := s.candidateScore(target)
@@ -2006,6 +2008,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 			s.holdRemaining -= rawBytes
 			if s.probeBytes == 0 {
 				s.bypassBytes += rawBytes
+				s.recordDecisionLocked(vlogWriteOff, s.seedCodec, "incompressible_holdoff", true)
 				return vlogWriteOff, s.seedCodec, false
 			}
 			if s.probeRemaining <= rawBytes {
@@ -2026,6 +2029,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 				candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
 				s.probeAttempts++
 				mode, codec := candidateWriteMode(candidate, s.seedCodec)
+				s.recordDecisionLocked(mode, codec, "incompressible_probe", true)
 				return mode, codec, true
 			}
 			s.probeRemaining -= rawBytes
@@ -2084,6 +2088,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 					if candidate != s.currentCandidate {
 						s.probeAttempts++
 						mode, codec := candidateWriteMode(candidate, s.seedCodec)
+						s.recordDecisionLocked(mode, codec, "exploration_probe", false)
 						return mode, codec, true
 					}
 				}
@@ -2102,6 +2107,7 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 			s.modeBytes += rawBytes
 		}
 		mode, codec := candidateWriteMode(dictCand, s.seedCodec)
+		s.recordDecisionLocked(mode, codec, "large_payload_dict", false)
 		return mode, codec, false
 	}
 
@@ -2112,10 +2118,11 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	} else {
 		target = s.preferredCandidate(dictAvailable)
 	}
+	origTarget := target
 	target = s.normalizeLargePayloadCandidate(target, unitPayloadBytes)
-	chosen := s.maybeSwitch(target, rawBytes, dictAvailable)
+	chosen := s.maybeSwitchWithPolicy(target, rawBytes, dictAvailable, hasComp && target == origTarget)
 	mode, codec := candidateWriteMode(chosen, s.seedCodec)
-	if hasComp && chosen == target {
+	if hasComp && chosen == origTarget {
 		s.lastGeometry = compGeom
 		s.lastGeometryCodec = codec
 		s.lastGeometryUnitBytes = unitPayloadBytes
@@ -2138,6 +2145,8 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 			skipReason = "incompressible_holdoff"
 		} else if chosen == vlogAutoCandidateOff {
 			skipReason = "no_beneficial_candidate"
+		} else if hasComp && origTarget != target && chosen == target {
+			skipReason = "large_payload_normalized"
 		}
 		s.recordDecisionLocked(mode, codec, skipReason, holdoff)
 	}

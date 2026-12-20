@@ -1097,6 +1097,26 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("repaired-boundary-with-explicit-successor-min-below-separator", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}}))},
+			{key: []byte("t"), child: page.PageChildRef(buildLeaf([][2]string{{"s", "old"}, {"u", "3"}}))},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("s"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation for successor min below separator, got %v", err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation for successor min below separator, got %v", err)
+		}
+	})
+
 	t.Run("ancestor-upper-fence-tighter-than-explicit-sibling", func(t *testing.T) {
 		_, _, z, buildLeaf, buildInternal := setup(t)
 		leftSub := buildInternal([]internalEntry{

@@ -5390,6 +5390,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		}
 		return prevMax, true, nil
 	}
+	prevDroppedOrRepaired := false
 	for i, e := range raw {
 		if i == 0 {
 			if len(e.key) > 0 {
@@ -5414,6 +5415,24 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if len(prev.key) > 0 && bytes.Compare(e.key, prev.key) <= 0 {
 				return nil, nil, fmt.Errorf("%w: non-monotonic internal separator at child %d", ErrSpanNativeReducerValidation, i)
 			}
+			if prevDroppedOrRepaired {
+				eMin, eMax, hasE, boundsErr := z.internalLeafKeyBounds(e.child, metrics, scratch)
+				if boundsErr != nil {
+					return nil, nil, boundsErr
+				}
+				if hasE {
+					if len(low) > 0 && bytes.Compare(eMin, low) < 0 {
+						return nil, nil, fmt.Errorf("%w: successor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, i)
+					}
+					if bytes.Compare(eMin, e.key) < 0 {
+						return nil, nil, fmt.Errorf("%w: successor leaf min key at child %d precedes separator", ErrSpanNativeReducerValidation, i)
+					}
+					if err := checkUpperBounds(eMax, i); err != nil {
+						return nil, nil, err
+					}
+				}
+				prevDroppedOrRepaired = false
+			}
 			if len(low) > 0 && bytes.Equal(e.key, low) {
 				_, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 				if maxErr != nil {
@@ -5429,6 +5448,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 						sourceIndex: e.sourceIndex,
 						repaired:    true,
 					}
+					prevDroppedOrRepaired = true
 					continue
 				}
 				return nil, nil, fmt.Errorf("%w: internal separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
@@ -5467,6 +5487,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 				}
 			}
 			dropped = append(dropped, e.child)
+			prevDroppedOrRepaired = true
 			continue
 		}
 		firstKeyView, _, keyErr := n.GetLeafKeyFlagsView(0)
@@ -5521,6 +5542,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 					sourceIndex: e.sourceIndex,
 					repaired:    true,
 				}
+				prevDroppedOrRepaired = true
 				continue
 			}
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
@@ -5528,6 +5550,7 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		e.key = firstKey
 		e.repaired = true
 		out = append(out, e)
+		prevDroppedOrRepaired = true
 	}
 	return out, dropped, nil
 }

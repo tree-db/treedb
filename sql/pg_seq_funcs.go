@@ -324,6 +324,11 @@ func exprNeedsSession(includeCatalog bool, e Expr) bool {
 	case *JSONPathExpr:
 		return exprNeedsSession(includeCatalog, n.Target)
 	case *CastExpr:
+		if includeCatalog {
+			if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+				return true
+			}
+		}
 		return exprNeedsSession(includeCatalog, n.Expr)
 	case *ArrayExpr:
 		for _, a := range n.Elements {

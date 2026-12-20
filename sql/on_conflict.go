@@ -1247,7 +1247,7 @@ func execInsertOnConflictInTxWithTargetInner(
 						continue
 					}
 					if ut, isUT := enumCols[colDef.Name]; isUT {
-						rv, vErr := validateGeneratedColUserType(ut, colDef, updatedRow[cIdx])
+						rv, vErr := validateGeneratedColUserTypeContext(ctx, ut, colDef, updatedRow[cIdx])
 						if vErr != nil {
 							rollbackStmt()
 							return 0, target, nil, vErr

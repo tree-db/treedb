@@ -5197,7 +5197,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				}
 				if isUserType {
 					var vErr error
-					gv, vErr = validateGeneratedColUserType(colUT, newCols[len(oldCols)], gv)
+					gv, vErr = validateGeneratedColUserTypeContext(ctx, colUT, newCols[len(oldCols)], gv)
 					if vErr != nil {
 						return vErr
 					}

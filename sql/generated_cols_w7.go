@@ -591,13 +591,17 @@ func rowValuesToQueryTupleForGenEval(schema *collections.RowSchema, cells []coll
 }
 
 func validateGeneratedColUserType(ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
+	return validateGeneratedColUserTypeContext(context.Background(), ut, sc, rv)
+}
+
+func validateGeneratedColUserTypeContext(ctx context.Context, ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
 	if ut == nil {
 		return rv, nil
 	}
 	if ut.Kind == UserTypeDomain {
-		return coerceRowValueForDomain(ut, sc, rv)
+		return coerceRowValueForDomainContext(ctx, ut, sc, rv)
 	}
-	if err := validateRowValueForEnum(ut, rv); err != nil {
+	if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 		return collections.RowValue{}, err
 	}
 	return rv, nil
@@ -697,7 +701,7 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 			return err
 		}
 		if ut, isUT := enumCols[sc.Name]; isUT {
-			rv, err = validateGeneratedColUserType(ut, sc, rv)
+			rv, err = validateGeneratedColUserTypeContext(ctx, ut, sc, rv)
 			if err != nil {
 				return err
 			}
@@ -744,7 +748,7 @@ func buildGeneratedColUpdateOps(ctx context.Context, mgr *collections.Collection
 			return nil, err
 		}
 		if ut, isUT := enumCols[sc.Name]; isUT {
-			rv, err = validateGeneratedColUserType(ut, sc, rv)
+			rv, err = validateGeneratedColUserTypeContext(ctx, ut, sc, rv)
 			if err != nil {
 				return nil, err
 			}

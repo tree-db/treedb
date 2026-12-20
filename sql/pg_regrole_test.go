@@ -427,4 +427,29 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	}
 	_, err = db.Exec(`ALTER TABLE t_dom_alter ALTER COLUMN r TYPE role_chk_dom`)
 	assertRegRoleSQLState(t, err, "23514")
+
+	// Explicit tx SELECT r::role_chk_dom FROM t_dom_alter must fail with 23514 (not accept 0).
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	var txCastOID stdsql.NullInt64
+	err = tx.QueryRow(`SELECT r::role_chk_dom FROM t_dom_alter WHERE id = 1`).Scan(&txCastOID)
+	_ = tx.Rollback()
+	assertRegRoleSQLState(t, err, "23514")
+
+	// IN list domain cast SELECT 0 IN (0::role_chk_dom) must fail with 23514 (not return true).
+	var inMatch stdsql.NullBool
+	err = db.QueryRow(`SELECT 0 IN (0::role_chk_dom)`).Scan(&inMatch)
+	assertRegRoleSQLState(t, err, "23514")
+
+	// Generated column with domain CHECK (VALUE = to_regrole('alice_dom')) must fail with 23514 for invalid computed value.
+	if _, err := db.Exec(`CREATE TABLE t_dom_gen (id INT PRIMARY KEY, r role_chk_dom GENERATED ALWAYS AS (id + 1) STORED)`); err != nil {
+		t.Fatalf("CREATE TABLE t_dom_gen: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO t_dom_gen (id) VALUES (1)`)
+	assertRegRoleSQLState(t, err, "23514")
+	if _, err := db.Exec(`INSERT INTO t_dom_gen (id) VALUES ($1)`, domWantOID.Int64-1); err != nil {
+		t.Fatalf("expected generated domain column matching alice_dom (%d) to succeed: %v", domWantOID.Int64, err)
+	}
 }

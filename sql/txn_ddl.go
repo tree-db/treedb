@@ -864,7 +864,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				}
 				if isUserType {
 					var vErr error
-					gv, vErr = validateGeneratedColUserType(colUT, newCols[len(oldCols)], gv)
+					gv, vErr = validateGeneratedColUserTypeContext(ctx, colUT, newCols[len(oldCols)], gv)
 					if vErr != nil {
 						return nil, vErr
 					}

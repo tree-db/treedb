@@ -3275,7 +3275,7 @@ func prepareInsertRowSchema(
 					continue
 				}
 				if ut, isUT := enumCols[sc.Name]; isUT {
-					rv, err := validateGeneratedColUserType(ut, sc, cells[si])
+					rv, err := validateGeneratedColUserTypeContext(ctx, ut, sc, cells[si])
 					if err != nil {
 						return nil, nil, err
 					}

@@ -914,7 +914,7 @@ func TestIndexGhostManager_ExplicitDrainClosesDeferredWhenGhostGrowthRefused(t *
 	// while refusing m.ghosts growth to cap=8 ghostIndex structs.
 	deferredGen := newUnpinnedTestIndexGen(t, 100, &owner)
 	ghostGrowCharge := retainedalloc.AllocationCharge(uint64(8) * uint64(unsafe.Sizeof(ghostIndex{})))
-	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof((*indexGen)(nil))))
+	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof(deferredGhost{})))
 	if deferredCharge >= ghostGrowCharge {
 		t.Fatalf("expected deferredCharge (%d) < ghostGrowCharge (%d)", deferredCharge, ghostGrowCharge)
 	}
@@ -950,6 +950,103 @@ func TestIndexGhostManager_ExplicitDrainClosesDeferredWhenGhostGrowthRefused(t *
 	for i := range pinned {
 		pinned[i].registry.Unregister(pinIDs[i])
 	}
+	db.closeGhostManagerCompletionV6(true)
+}
+
+func TestIndexGhostManager_ExplicitDrainPreservesSeqAcrossDeferredPromotion(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.db = db
+
+	// Fill m.ghosts to cap=4 with pinned generations so flushing m.deferred
+	// requires growing m.ghosts to cap=8.
+	pinned := make([]*indexGen, 4)
+	pinIDs := make([]int64, 4)
+	for i := range pinned {
+		pinned[i] = newUnpinnedTestIndexGen(t, uint64(i+1), &owner)
+		pinIDs[i], err = pinned[i].registry.Register(uint64(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := m.add(pinned[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deferredGen := newUnpinnedTestIndexGen(t, 200, &owner)
+	ghostGrowCharge := retainedalloc.AllocationCharge(uint64(8) * uint64(unsafe.Sizeof(ghostIndex{})))
+	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof(deferredGhost{})))
+	if deferredCharge >= ghostGrowCharge {
+		t.Fatalf("expected deferredCharge (%d) < ghostGrowCharge (%d)", deferredCharge, ghostGrowCharge)
+	}
+	budget := &refuseAboveBudget{limit: ^uint64(0)}
+	capture, err := owner.Enroll(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capture.Close()
+	budget.limit = budget.used + deferredCharge
+
+	// Enqueue deferredGen while disposing=true; verify it receives seq=5.
+	m.mu.Lock()
+	m.disposing = true
+	m.mu.Unlock()
+	if _, _, err := m.addAsync(deferredGen); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.disposing = false
+	origSeq := m.deferred[0].seq
+	origRetiredAt := m.deferred[0].retiredAt
+	m.mu.Unlock()
+
+	// Hold an active snapshot acquire phase so explicitDrain blocks after
+	// capturing drainCutoffSeq (== origSeq).
+	shard := snapshotAcquireShard()
+	phase := db.beginSnapshotAcquire(shard)
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		m.scavenge(0)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Concurrently free a slot in m.ghosts and promote deferredGen before
+	// ending the snapshot acquire phase. Its seq and retiredAt must be preserved.
+	pinned[3].registry.Unregister(pinIDs[3])
+	m.mu.Lock()
+	m.ghosts = m.ghosts[:3]
+	m.flushDeferredLocked()
+	var promotedSeq uint64
+	var promotedRetiredAt time.Time
+	for _, g := range m.ghosts {
+		if g.gen == deferredGen {
+			promotedSeq = g.seq
+			promotedRetiredAt = g.retiredAt
+		}
+	}
+	m.mu.Unlock()
+	if promotedSeq != origSeq || !promotedRetiredAt.Equal(origRetiredAt) {
+		db.endSnapshotAcquire(shard, phase)
+		<-drainDone
+		t.Fatalf("promotion rewrote metadata: seq=%d (want %d), retiredAt=%v (want %v)", promotedSeq, origSeq, promotedRetiredAt, origRetiredAt)
+	}
+
+	db.endSnapshotAcquire(shard, phase)
+	<-drainDone
+
+	if !indexGenCloseCompleted(deferredGen) {
+		t.Fatal("expected concurrently promoted deferred generation to be closed by explicit drain")
+	}
+	for i := 0; i < 3; i++ {
+		pinned[i].registry.Unregister(pinIDs[i])
+	}
+	_, _, _ = pinned[3].closeWithCompletionV6()
 	db.closeGhostManagerCompletionV6(true)
 }
 

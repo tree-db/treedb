@@ -2423,6 +2423,23 @@ func TestPGAdvisoryLock_ReturningUpdateEvaluatesOnce(t *testing.T) {
 		_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(45)`)
 		t.Fatal("failed UPDATE unlocked advisory lock 45 during preflight")
 	}
+
+	// 5. Failing branch guarded by pg_try_advisory_lock must error BEFORE committing UPDATE.
+	var beforeV int64
+	if err := c.QueryRowContext(ctx, `SELECT v FROM adv_ret_upd WHERE id = 1`).Scan(&beforeV); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, `UPDATE adv_ret_upd SET v = 999 WHERE id = 1 RETURNING CASE WHEN pg_try_advisory_lock(46) THEN div(v, v-v) ELSE 0 END`); err == nil {
+		t.Fatal("expected division-by-zero error when pg_try_advisory_lock(46) succeeds")
+	}
+	_ = advLockQueryBool(t, ctx, c, `SELECT pg_advisory_unlock(46)`)
+	var afterV int64
+	if err := c.QueryRowContext(ctx, `SELECT v FROM adv_ret_upd WHERE id = 1`).Scan(&afterV); err != nil {
+		t.Fatal(err)
+	}
+	if afterV != beforeV {
+		t.Fatalf("UPDATE committed v=%d despite failing RETURNING branch (want %d)", afterV, beforeV)
+	}
 }
 
 func TestPGAdvisoryLock_DeadlockVictimRejectsBeginMVCCAndSQLBegin(t *testing.T) {

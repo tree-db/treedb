@@ -909,21 +909,19 @@ func exprHasBlockingAdvisoryLock(e Expr) bool {
 	return found
 }
 
-type advisoryPreflightNoopKey struct{}
-
-func withAdvisoryPreflightNoop(ctx context.Context) context.Context {
-	if ctx == nil {
-		return nil
-	}
-	return context.WithValue(ctx, advisoryPreflightNoopKey{}, true)
-}
-
-func isAdvisoryPreflightNoop(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	v, _ := ctx.Value(advisoryPreflightNoopKey{}).(bool)
-	return v
+func exprHasAdvisoryLockFunc(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		if fn, ok := cur.(*FuncExpr); ok && isPGAdvisoryLockFuncName(strings.ToUpper(fn.Name)) {
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
 }
 
 func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Context) (*query.Expr, bool, error) {
@@ -950,9 +948,6 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 			return nil, true, fmt.Errorf("%w: PG_ADVISORY_UNLOCK_ALL takes no arguments", ErrSyntax)
 		}
 		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
-			if isAdvisoryPreflightNoop(ctx) {
-				return query.StringValue(""), nil
-			}
 			c := catalogConn(ctx)
 			if c == nil {
 				return query.Value{}, schemaErr("0A000", "advisory locks require an active connection")
@@ -986,12 +981,6 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 		}
 		if !ok {
 			return query.NullValue(), nil
-		}
-		if isAdvisoryPreflightNoop(ctx) {
-			if unlock || tryOp {
-				return query.BoolValue(false), nil
-			}
-			return query.StringValue(""), nil
 		}
 		c := catalogConn(ctx)
 		if c == nil {

@@ -1236,30 +1236,41 @@ func returningQueryValueToJSONAny(v query.Value) any {
 	}
 }
 
+func returningHasAdvisoryLockFunc(items []SelectItem) bool {
+	for _, it := range items {
+		if exprHasAdvisoryLockFunc(it.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
 func preflightUpdateReturningBudget(
 	ctx context.Context,
 	col *collections.Collection,
 	mgr *collections.CollectionManager,
 	tableName string,
+	alias string,
 	ids [][]byte,
 	ops []compiledUpdateOp,
 	items []SelectItem,
 	params []ParamValue,
 	qOpts query.QueryOptions,
-) error {
+) (driver.Rows, error) {
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	preflightBudget := newMemBudget(qOpts)
 	for _, id := range ids {
 		if err := preflightBudget.addBytes(int64(len(id)) + 24); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	pre, err := loadReturningMemTableByIDs(withAdvisoryPreflightNoop(ctx), col, mgr, tableName, ids, qOpts, preflightBudget)
+	pre, err := loadReturningMemTableByIDs(ctx, col, mgr, tableName, ids, qOpts, preflightBudget)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	registerReturningTableAlias(pre, alias)
 	// Stage slots for any newly introduced document fields (top-level or nested
 	// root) before applying update ops and compiling the preflight projection.
 	addedCols := 0
@@ -1315,7 +1326,7 @@ func preflightUpdateReturningBudget(
 		}
 		if genSchema != nil {
 			if err := recomputeGeneratedColsOnMemRow(ctx, mgr, tableName, genSchema, pre, row); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
@@ -1367,8 +1378,14 @@ func preflightUpdateReturningBudget(
 			}
 		}
 	}
-	_, err = projectReturningMemTable(pre, items, params, preflightBudget)
-	return err
+	rows, err := projectReturningMemTable(pre, items, params, preflightBudget)
+	if err != nil {
+		return nil, err
+	}
+	if returningHasAdvisoryLockFunc(items) {
+		return rows, nil
+	}
+	return nil, nil
 }
 
 func execInsertReturning(
@@ -1838,13 +1855,17 @@ func execUpdateReturning(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
-		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
+		preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, [][]byte{pointID}, ops, stmt.Returning, params, qOpts)
+		if err != nil {
 			return nil, stats, err
 		}
 		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, pointID, ops)
 		stats.add(st)
 		if err != nil {
 			return nil, stats, err
+		}
+		if preRows != nil {
+			return preRows, stats, nil
 		}
 		var retIDs [][]byte
 		if affected > 0 {
@@ -1863,7 +1884,8 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
-	if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, ids, ops, stmt.Returning, params, qOpts); err != nil {
+	preRows, err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, stmt.Alias, ids, ops, stmt.Returning, params, qOpts)
+	if err != nil {
 		return nil, stats, err
 	}
 	var allMatched [][]byte
@@ -1887,6 +1909,9 @@ func execUpdateReturning(
 			}
 			allMatched = append(allMatched, id)
 		}
+	}
+	if preRows != nil {
+		return preRows, stats, nil
 	}
 
 	src, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, allMatched, qOpts, budget)

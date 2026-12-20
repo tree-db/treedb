@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"testing"
 	"time"
+	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
@@ -852,6 +853,205 @@ func TestIndexGhostManager_ExplicitDrainIncludesDeferredGeneration(t *testing.T)
 	}
 	if owner.Bytes() != 0 {
 		t.Fatalf("expected all retained metadata refunded, got %d", owner.Bytes())
+	}
+}
+
+type refuseAboveBudget struct {
+	limit uint64
+	used  uint64
+}
+
+func (b *refuseAboveBudget) AcquireRetention(n uint64) (retainedalloc.Lease, error) {
+	if n > b.limit {
+		return nil, retainedalloc.ErrCapacity
+	}
+	b.used = n
+	return &refuseAboveLease{budget: b, bytes: n}, nil
+}
+
+type refuseAboveLease struct {
+	budget *refuseAboveBudget
+	bytes  uint64
+}
+
+func (l *refuseAboveLease) Resize(n uint64) error {
+	if n > l.budget.limit {
+		return retainedalloc.ErrCapacity
+	}
+	l.bytes = n
+	l.budget.used = n
+	return nil
+}
+
+func (l *refuseAboveLease) Close() {}
+
+func TestIndexGhostManager_ExplicitDrainClosesDeferredWhenGhostGrowthRefused(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{ghostManager: m}
+	m.db = db
+
+	// Fill m.ghosts to cap=4 with pinned generations so flushing m.deferred
+	// requires growing m.ghosts to cap=8.
+	pinned := make([]*indexGen, 4)
+	pinIDs := make([]int64, 4)
+	for i := range pinned {
+		pinned[i] = newUnpinnedTestIndexGen(t, uint64(i+1), &owner)
+		pinIDs[i], err = pinned[i].registry.Register(uint64(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := m.add(pinned[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Cap retained metadata tightly enough to admit m.deferred (cap=4 pointers)
+	// while refusing m.ghosts growth to cap=8 ghostIndex structs.
+	deferredGen := newUnpinnedTestIndexGen(t, 100, &owner)
+	ghostGrowCharge := retainedalloc.AllocationCharge(uint64(8) * uint64(unsafe.Sizeof(ghostIndex{})))
+	deferredCharge := retainedalloc.AllocationCharge(uint64(4) * uint64(unsafe.Sizeof((*indexGen)(nil))))
+	if deferredCharge >= ghostGrowCharge {
+		t.Fatalf("expected deferredCharge (%d) < ghostGrowCharge (%d)", deferredCharge, ghostGrowCharge)
+	}
+	budget := &refuseAboveBudget{limit: ^uint64(0)}
+	capture, err := owner.Enroll(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capture.Close()
+	budget.limit = budget.used + deferredCharge
+
+	m.mu.Lock()
+	m.disposing = true
+	m.mu.Unlock()
+	if _, _, err := m.addAsync(deferredGen); err != nil {
+		t.Fatalf("expected deferred enqueue admitted within budget, got %v", err)
+	}
+	m.mu.Lock()
+	m.disposing = false
+	m.mu.Unlock()
+
+	m.scavenge(0)
+	if !indexGenCloseCompleted(deferredGen) {
+		t.Fatal("expected explicit drain to close deferred generation even when m.ghosts cannot grow")
+	}
+	m.mu.Lock()
+	remDeferred := len(m.deferred)
+	m.mu.Unlock()
+	if remDeferred != 0 {
+		t.Fatalf("expected deferred queue empty, got %d", remDeferred)
+	}
+
+	for i := range pinned {
+		pinned[i].registry.Unregister(pinIDs[i])
+	}
+	db.closeGhostManagerCompletionV6(true)
+}
+
+func TestIndexGhostManager_SyncAddWithQueuedPagerWriterNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	snapA := d.AcquireSnapshot()
+	genA := snapA.idx
+
+	if err := d.Set([]byte("key"), []byte("v2")); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		_ = snapA.Close()
+		t.Fatal(err)
+	}
+	snapB := d.AcquireSnapshot()
+	genB := snapB.idx
+
+	if err := d.Set([]byte("key"), []byte("v3")); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		_ = snapA.Close()
+		_ = snapB.Close()
+		t.Fatal(err)
+	}
+
+	// Queue a pager writer while holding genA's read lock, start synchronous
+	// retirement of genA in another goroutine, then close retired snapB from
+	// inside the callback (which must acquire m.mu without deadlocking).
+	writerDone := make(chan error, 1)
+	syncAddDone := make(chan error, 1)
+	callbackDone := make(chan error, 1)
+	go func() {
+		callbackDone <- genA.pager.WithStableResourceFile(func(*os.File) error {
+			targetPages := genA.pager.PageCount() + uint64(chunkSize/page.PageSize)
+			go func() {
+				writerDone <- genA.pager.GrowTo(targetPages)
+			}()
+			time.Sleep(20 * time.Millisecond)
+			go func() {
+				_, _, err := d.ghostManager.add(genA)
+				syncAddDone <- err
+			}()
+			time.Sleep(20 * time.Millisecond)
+			return snapB.Close()
+		})
+	}()
+
+	select {
+	case err := <-callbackDone:
+		if err != nil {
+			t.Fatalf("WithStableResourceFile callback failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock between synchronous add, queued pager writer, and closing retired snapB inside WithStableResourceFile")
+	}
+	<-writerDone
+	if err := <-syncAddDone; err != nil {
+		t.Fatalf("sync add failed: %v", err)
+	}
+	_ = snapA.Close()
+	if !indexGenCloseCompleted(genB) {
+		lease, err := d.AcquireStableResourceCaptureLease()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		_ = d.DrainRetiredIndexGenerations(lease)
 	}
 }
 

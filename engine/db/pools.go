@@ -784,11 +784,13 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 	stopped := m.stopped
 	ownerDB := m.db
 	m.mu.Unlock()
+	var mappedBytes uint64
 	if !stopped {
-		// Quiesce background pre-growth on exclusively retired pagers before
-		// caching mappedBytes so pending growth cannot push a retained ghost
-		// past defaultIndexGhostMaxBytes after enqueue.
+		// Quiesce background pre-growth and read mappedBytes BEFORE acquiring
+		// retirementMu or m.mu so a queued pager writer cannot block addAsync
+		// from a WithStableResourceFile callback.
 		quiesceRetiredGenerationGrowth(ownerDB, gen)
+		mappedBytes = ghostIndexMappedBytes(gen)
 	}
 	m.retirementMu.Lock()
 	m.mu.Lock()
@@ -798,7 +800,7 @@ func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retain
 		return gen.closeWithCompletionV6()
 	}
 	m.flushDeferredLocked()
-	if err := m.appendGhostLocked(gen, ghostIndexMappedBytes(gen), !stopped); err != nil {
+	if err := m.appendGhostLocked(gen, mappedBytes, !stopped); err != nil {
 		m.mu.Unlock()
 		m.retirementMu.Unlock()
 		return nil, 0, err
@@ -849,12 +851,83 @@ func ghostIsNewer(a, b ghostIndex) bool {
 	return a.seq > b.seq
 }
 
+func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
+	// Called on explicitDrain when flushDeferredLocked could not grow m.ghosts
+	// under retainedalloc pressure. Steal the deferred slice under retirementMu
+	// and dispose unpinned entries directly without growing m.ghosts.
+	m.retirementMu.Lock()
+	m.mu.Lock()
+	if m.stopped || len(m.deferred) == 0 {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	batch := m.deferred
+	batchCharge := m.deferredCharge
+	m.deferred = nil
+	m.deferredCharge = 0
+	m.disposing = true
+	owner := m.metadata
+	m.mu.Unlock()
+
+	kept := 0
+	for _, gen := range batch {
+		if gen == nil {
+			continue
+		}
+		if !ghostUnpinned(gen) {
+			batch[kept] = gen
+			kept++
+			continue
+		}
+		quiesceRetiredGenerationGrowth(ownerDB, gen)
+		metadata, charge := m.closeOriginalGeneration(gen)
+		if charge != 0 {
+			metadata.RemovePending(charge)
+		}
+	}
+	clear(batch[kept:cap(batch)])
+	m.mu.Lock()
+	if kept > 0 {
+		if len(m.deferred) == 0 {
+			// Reuse the already-charged batch backing with zero new allocation.
+			old, oldCharge := m.deferred, m.deferredCharge
+			m.deferred, m.deferredCharge = batch[:kept], batchCharge
+			batch, batchCharge = old, oldCharge
+		} else {
+			for i := 0; i < kept; i++ {
+				if err := m.appendDeferredLocked(batch[i]); err != nil {
+					if ownerDB != nil {
+						ownerDB.retainOriginalCleanupError(batch[i].originalCloseFailure(err))
+						ownerDB.quiesceFailedRetiredGeneration(batch[i])
+					}
+				}
+				batch[i] = nil
+			}
+		}
+	}
+	m.disposing = false
+	m.flushDeferredLocked()
+	if len(m.deferred) > 0 || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
+		m.signalScavengeLocked()
+	}
+	m.mu.Unlock()
+	if batch != nil {
+		clear(batch[:cap(batch)])
+		if owner != nil && batchCharge != 0 {
+			owner.RemovePending(batchCharge)
+		}
+	}
+	m.retirementMu.Unlock()
+}
+
 func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
 	explicitDrain := maxAge <= 0
 	var (
-		now            time.Time
-		ownerDB        *DB
-		drainCutoffSeq uint64
+		now               time.Time
+		ownerDB           *DB
+		drainCutoffSeq    uint64
+		hadDeferredRemain bool
 	)
 	if explicitDrain {
 		// Wait for any in-flight disposal batch and flush deferred entries
@@ -869,8 +942,9 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 			return
 		}
 		m.flushDeferredLocked()
+		hadDeferredRemain = len(m.deferred) > 0
 		now = time.Now()
-		if len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
+		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
 			m.mu.Unlock()
 			m.retirementMu.Unlock()
 			return
@@ -902,6 +976,10 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	// during the drain keeps its generation pinned in m.ghosts.
 	if ownerDB != nil {
 		ownerDB.drainSnapshotAcquiresForRetirement()
+	}
+
+	if hadDeferredRemain {
+		m.closeOverflowDeferredBatch(ownerDB)
 	}
 
 	// The original queue backing doubles as the retirement batch. Serialize

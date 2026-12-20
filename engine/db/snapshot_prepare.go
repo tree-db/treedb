@@ -1,12 +1,14 @@
 package db
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -247,7 +249,10 @@ func snapshotHasOversizedGroupedFrame(ctx context.Context, dir string, maxRawByt
 }
 
 func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawBytes int) (bool, error) {
-	const recordFlagGrouped byte = 1 << 0
+	const (
+		recordFlagGrouped byte = 1 << 0
+		maxFramePrefixLen      = valuelog.FrameHeaderSize + (valuelog.MaxFrameK * 8) + ((valuelog.MaxFrameK + 1) * 4)
+	)
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -261,10 +266,10 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 	if size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
 		return false, nil
 	}
+	br := bufio.NewReaderSize(f, 64<<10)
 	var (
 		recordHeader [valuelog.HeaderSize]byte
-		frameHeader  [valuelog.FrameHeaderSize]byte
-		totalRawBuf  [4]byte
+		prefixBuf    [maxFramePrefixLen]byte
 		crcBuf       [32 << 10]byte
 		off          int64
 	)
@@ -272,7 +277,7 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if _, err := f.ReadAt(recordHeader[:], off); err != nil {
+		if _, err := io.ReadFull(br, recordHeader[:]); err != nil {
 			return false, err
 		}
 		if recordHeader[4] != valuelog.Version {
@@ -282,11 +287,36 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
 			return false, fmt.Errorf("%w: out-of-bounds record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
 		}
-		// Verify record CRC32C before trusting bodyLen to skip ahead.
+		isGrouped := recordHeader[5]&recordFlagGrouped != 0
+		if isGrouped && bodyLen < int64(valuelog.FrameHeaderSize) {
+			return false, fmt.Errorf("%w: truncated grouped record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
+		}
+		// Stream-verify record CRC32C while retaining the bounded frame prefix
+		// so grouped-frame inspection requires zero extra file reads.
 		wantCRC := binary.LittleEndian.Uint32(recordHeader[0:4])
 		sum := crc.Update(0, recordHeader[4:])
-		bodyOff := off + int64(valuelog.HeaderSize)
+		prefixCaptured := 0
 		rem := bodyLen
+		if isGrouped {
+			prefixWant := len(prefixBuf)
+			if rem < int64(prefixWant) {
+				prefixWant = int(rem)
+			}
+			for prefixCaptured < prefixWant {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				n, err := br.Read(prefixBuf[prefixCaptured:prefixWant])
+				if n > 0 {
+					sum = crc.Update(sum, prefixBuf[prefixCaptured:prefixCaptured+n])
+					prefixCaptured += n
+					rem -= int64(n)
+				}
+				if err != nil {
+					return false, err
+				}
+			}
+		}
 		for rem > 0 {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -295,48 +325,31 @@ func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawByt
 			if rem < int64(n) {
 				n = int(rem)
 			}
-			if _, err := f.ReadAt(crcBuf[:n], bodyOff); err != nil {
+			if _, err := io.ReadFull(br, crcBuf[:n]); err != nil {
 				return false, err
 			}
 			sum = crc.Update(sum, crcBuf[:n])
-			bodyOff += int64(n)
 			rem -= int64(n)
 		}
 		if sum != wantCRC {
 			return false, fmt.Errorf("%w: record crc mismatch in %s at offset %d", valuelog.ErrCorrupt, filepath.Base(path), off)
 		}
-		next := off + int64(valuelog.HeaderSize) + bodyLen
-		if recordHeader[5]&recordFlagGrouped == 0 {
-			off = next
-			continue
+		if isGrouped {
+			frameHeader := prefixBuf[:valuelog.FrameHeaderSize]
+			if frameHeader[0] == valuelog.FrameVersion {
+				k := int(frameHeader[2])
+				if k > 1 && k <= valuelog.MaxFrameK {
+					prefixLen := valuelog.FrameHeaderSize + (k * 8) + ((k + 1) * 4)
+					if bodyLen < int64(prefixLen) || prefixCaptured < prefixLen {
+						return false, fmt.Errorf("%w: truncated grouped frame prefix length %d < %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, prefixLen, filepath.Base(path), off)
+					}
+					if uint64(binary.LittleEndian.Uint32(prefixBuf[prefixLen-4:prefixLen])) > uint64(maxRawBytes) {
+						return true, nil
+					}
+				}
+			}
 		}
-		if bodyLen < int64(valuelog.FrameHeaderSize) {
-			return false, fmt.Errorf("%w: truncated grouped record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
-		}
-		if _, err := f.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err != nil {
-			return false, err
-		}
-		if frameHeader[0] != valuelog.FrameVersion {
-			off = next
-			continue
-		}
-		k := int(frameHeader[2])
-		if k <= 1 || k > valuelog.MaxFrameK {
-			off = next
-			continue
-		}
-		prefixLen := int64(valuelog.FrameHeaderSize + (k * 8) + ((k + 1) * 4))
-		if bodyLen < prefixLen {
-			return false, fmt.Errorf("%w: truncated grouped frame prefix length %d < %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, prefixLen, filepath.Base(path), off)
-		}
-		rawLenOff := off + int64(valuelog.HeaderSize) + prefixLen - 4
-		if _, err := f.ReadAt(totalRawBuf[:], rawLenOff); err != nil {
-			return false, err
-		}
-		if uint64(binary.LittleEndian.Uint32(totalRawBuf[:])) > uint64(maxRawBytes) {
-			return true, nil
-		}
-		off = next
+		off += int64(valuelog.HeaderSize) + bodyLen
 	}
 	return false, nil
 }

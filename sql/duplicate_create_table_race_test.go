@@ -218,3 +218,88 @@ func TestDuplicateCreateTableRollbackSeqCleanupSerialized(t *testing.T) {
 		t.Fatalf("nextSerialValue after concurrent create + rollback cleanup = %d, want 4", nextID)
 	}
 }
+
+func TestDuplicateCreateTableCommitCancelReleasesBarrierPromptly(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+
+	const tbl = "cancel_commit_tbl"
+	stmt, err := Parse(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`)
+	if err != nil {
+		t.Fatalf("Parse CREATE TABLE: %v", err)
+	}
+	if _, err := c.execCreateTableInTx(ctx, stmt.(*CreateTableStmt), nil); err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("execCreateTableInTx: %v", err)
+	}
+
+	// Simulate a competing CREATE TABLE / CTAS holding the destination write lock.
+	unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+	if err != nil {
+		_ = c.abortActiveTx()
+		t.Fatalf("acquireTableWriteLock: %v", err)
+	}
+	tblUnlocked := false
+	defer func() {
+		if !tblUnlocked {
+			unlockTbl()
+		}
+	}()
+
+	commitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+
+	commitErr := make(chan error, 1)
+	go func() {
+		commitErr <- c.commitActiveTx(commitCtx, c.activeTx)
+	}()
+
+	// Canceled COMMIT must return promptly even though the table lock is still held.
+	select {
+	case err := <-commitErr:
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("commitActiveTx err = %v, want context cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("canceled commitActiveTx blocked while destination table lock was held")
+	}
+
+	// Exclusive DDL barrier must already be released while destination lock is still held.
+	barrierCtx, barrierCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer barrierCancel()
+	unlockBarrier, err := acquireTableWriteLock(barrierCtx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		t.Fatalf("exclusive DDL barrier was still held after canceled COMMIT: %v", err)
+	}
+	unlockBarrier()
+
+	// Publish the competing table with SERIAL high-water mark = 3 and release the lock.
+	meta, _, err := buildCreateTableMeta(ctx, mgr, stmt.(*CreateTableStmt), false)
+	if err != nil {
+		t.Fatalf("buildCreateTableMeta: %v", err)
+	}
+	if _, existed, err := mgr.CreateCollectionWithStatus(meta); err != nil || existed {
+		t.Fatalf("competing CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+	}
+	initColumnSerialSequence(mgr, tbl, "id", 3)
+	unlockTbl()
+	tblUnlocked = true
+
+	col, err := mgr.OpenCollection(tbl)
+	if err != nil {
+		t.Fatalf("OpenCollection(%q): %v", tbl, err)
+	}
+	nextID, err := nextSerialValue(ctx, mgr, col, tbl, "id")
+	if err != nil {
+		t.Fatalf("nextSerialValue: %v", err)
+	}
+	if nextID != 4 {
+		t.Fatalf("nextSerialValue after canceled COMMIT = %d, want 4", nextID)
+	}
+}

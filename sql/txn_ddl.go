@@ -131,6 +131,18 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
+func metaHasSerialColumn(meta collections.CollectionMeta) bool {
+	if meta.Options.RowSchema == nil {
+		return false
+	}
+	for _, col := range meta.Options.RowSchema.Columns {
+		if col.AutoIncrement {
+			return true
+		}
+	}
+	return false
+}
+
 func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
 	if isReservedInternalCollection(name) {
 		return
@@ -142,21 +154,28 @@ func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name st
 }
 
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
-	cleanupRolledBackSerialSequencesWithLock(mgr, tx, false)
+	cleanupRolledBackSerialSequencesWithLock(context.Background(), mgr, tx, false)
+}
+
+func cleanupRolledBackSerialSequencesWithContext(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction) {
+	cleanupRolledBackSerialSequencesWithLock(ctx, mgr, tx, false)
 }
 
 func cleanupRolledBackSerialSequencesLocked(mgr *collections.CollectionManager, tx *collections.Transaction) {
-	cleanupRolledBackSerialSequencesWithLock(mgr, tx, true)
+	cleanupRolledBackSerialSequencesWithLock(context.Background(), mgr, tx, true)
 }
 
-func cleanupRolledBackSerialSequencesWithLock(mgr *collections.CollectionManager, tx *collections.Transaction, locksHeld bool) {
+func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, locksHeld bool) {
 	if mgr == nil || tx == nil || !tx.HasStagedDDL() {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	staged := tx.StagedDDLCollections()
 	names := make([]string, 0, len(staged))
 	for _, st := range staged {
-		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) {
+		if st.StagedCreated && !st.ExistedInSnap && !isReservedInternalCollection(st.Name) && metaHasSerialColumn(st.Meta) {
 			names = append(names, st.Name)
 		}
 	}
@@ -169,7 +188,7 @@ func cleanupRolledBackSerialSequencesWithLock(mgr *collections.CollectionManager
 			resetAbortedTableSequenceLocked(mgr, name)
 			continue
 		}
-		unlock, err := acquireTableWriteLock(context.Background(), mgr, name)
+		unlock, err := acquireTableWriteLock(ctx, mgr, name)
 		if err != nil {
 			continue
 		}
@@ -1338,23 +1357,31 @@ func (c *sqlConn) commitActiveTxWithDDL(
 ) error {
 	mgr := c.connector.mgr
 	if err := ctx.Err(); err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
 
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
-	defer unlockBarrier()
+	barrierUnlocked := false
+	releaseBarrier := func() {
+		if !barrierUnlocked {
+			barrierUnlocked = true
+			unlockBarrier()
+		}
+	}
+	defer releaseBarrier()
 
 	stagedList := tx.StagedDDLCollections()
 	releaseNames, err := lockRelationCreates(ctx, mgr, stagedList, ddlOps)
 	if err != nil {
-		cleanupRolledBackSerialSequences(mgr, tx)
+		releaseBarrier()
+		cleanupRolledBackSerialSequencesWithContext(ctx, mgr, tx)
 		_ = tx.Abort()
 		return err
 	}
@@ -1454,7 +1481,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			undoFns[i]()
 		}
 		for _, st := range stagedList {
-			if st.StagedCreated && !st.ExistedInSnap {
+			if st.StagedCreated && !st.ExistedInSnap && metaHasSerialColumn(st.Meta) {
 				resetAbortedTableSequenceLocked(mgr, st.Name)
 			}
 		}

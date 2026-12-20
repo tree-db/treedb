@@ -2619,7 +2619,7 @@ func prepareInsertDocsWithMgr(
 					modified := false
 					for colName, ut := range enumCols {
 						val, present := parsed[colName]
-						coerced, changed, err := coerceJSONDocUserTypeValue(ut, val, present, mgr)
+						coerced, changed, err := coerceJSONDocUserTypeValueContext(ctx, ut, val, present, mgr)
 						if err != nil {
 							return nil, nil, err
 						}

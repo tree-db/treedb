@@ -562,6 +562,10 @@ func extractSchemaTupleFromTxDoc(
 // against tuple using SQL three-valued logic: TRUE and NULL pass; FALSE fails
 // with ErrCheckViolation (SQLSTATE 23514).
 func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSchema, tuple []query.Value) error {
+	return validateCheckConstraintsOnTupleContext(context.Background(), tableName, schema, tuple)
+}
+
+func validateCheckConstraintsOnTupleContext(ctx context.Context, tableName string, schema *collections.RowSchema, tuple []query.Value) error {
 	if schema == nil || len(schema.CheckConstraints) == 0 {
 		return nil
 	}
@@ -575,8 +579,9 @@ func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSc
 		colIndex[strings.ToLower(tableName+"."+c.Name)] = i
 	}
 	tbl := &memTable{
-		columns:  colNames,
-		colIndex: colIndex,
+		columns:    colNames,
+		colIndex:   colIndex,
+		catalogCtx: ctx,
 	}
 
 	for _, cc := range schema.CheckConstraints {
@@ -607,10 +612,14 @@ func validateCheckConstraintsOnTuple(tableName string, schema *collections.RowSc
 }
 
 func validateCheckConstraintsOnRowValues(tableName string, schema *collections.RowSchema, row []collections.RowValue) error {
+	return validateCheckConstraintsOnRowValuesContext(context.Background(), tableName, schema, row)
+}
+
+func validateCheckConstraintsOnRowValuesContext(ctx context.Context, tableName string, schema *collections.RowSchema, row []collections.RowValue) error {
 	if schema == nil || len(schema.CheckConstraints) == 0 {
 		return nil
 	}
-	return validateCheckConstraintsOnTuple(tableName, schema, rowValuesToQueryTuple(schema, row))
+	return validateCheckConstraintsOnTupleContext(ctx, tableName, schema, rowValuesToQueryTuple(schema, row))
 }
 
 func queryValuesEqualSQL(a, b query.Value) bool {

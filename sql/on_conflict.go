@@ -1038,7 +1038,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		if !hasConflict {
 			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
 			if meta.Options.RowSchema != nil && i < len(rowValues) {
-				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rowValues[i]); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rowValues[i]); err != nil {
 					rollbackStmt()
 					return 0, target, nil, err
 				}
@@ -1267,7 +1267,7 @@ func execInsertOnConflictInTxWithTargetInner(
 					}
 				}
 			}
-			if err := validateCheckConstraintsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
+			if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, schema, updatedRow); err != nil {
 				rollbackStmt()
 				return 0, target, nil, err
 			}

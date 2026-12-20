@@ -832,7 +832,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
 	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], c.connector.mgr)
+		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], c.connector.mgr)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -1240,7 +1240,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if len(checksToValidate) > 0 {
 		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: checksToValidate}
 		for _, rv := range newRows {
-			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
+			if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, checkSchema, rv); err != nil {
 				return nil, err
 			}
 		}

@@ -1529,7 +1529,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		}
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
 			for _, rv := range rowValues {
-				if err := validateCheckConstraintsOnRowValues(effectiveStmt.Table, meta.Options.RowSchema, rv); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, effectiveStmt.Table, meta.Options.RowSchema, rv); err != nil {
 					return nil, err
 				}
 			}
@@ -1845,12 +1845,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 				if err != nil {
 					return nil, err
 				}
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
 					return nil, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
 					return nil, err
 				}
 				newTuples[i] = ot
@@ -2185,7 +2185,7 @@ func execInsertInTx(
 		}
 		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
 			for _, rv := range rowValues {
-				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rv); err != nil {
+				if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, meta.Options.RowSchema, rv); err != nil {
 					return 0, err
 				}
 			}
@@ -2574,12 +2574,12 @@ func execUpdateInTx(
 				if err != nil {
 					return 0, err
 				}
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, nt); err != nil {
 					return 0, err
 				}
 				newTuples[i] = nt
 			} else {
-				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+				if err := validateCheckConstraintsOnTupleContext(ctx, stmt.Table, schema, ot); err != nil {
 					return 0, err
 				}
 				newTuples[i] = ot

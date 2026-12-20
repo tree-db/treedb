@@ -5133,7 +5133,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
 	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
-		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], mgr)
+		rv, dErr := evalDomainDefaultAndValidateContext(ctx, colUT, newCols[len(oldCols)], mgr)
 		if dErr != nil {
 			return dErr
 		}
@@ -6270,7 +6270,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if len(checksToValidate) > 0 {
 		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: checksToValidate}
 		for _, rv := range newRows {
-			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
+			if err := validateCheckConstraintsOnRowValuesContext(ctx, stmt.Table, checkSchema, rv); err != nil {
 				return err
 			}
 		}

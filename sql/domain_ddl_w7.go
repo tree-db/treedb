@@ -899,6 +899,10 @@ func evalDomainDefaultAndValidateContext(ctx context.Context, ut *persistedUserT
 }
 
 func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {
+	return coerceJSONDocUserTypeValueContext(context.Background(), ut, val, present, mgr)
+}
+
+func coerceJSONDocUserTypeValueContext(ctx context.Context, ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {
 	if ut == nil {
 		return val, false, nil
 	}
@@ -914,7 +918,7 @@ func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mg
 	}
 	if ut.Kind == UserTypeDomain {
 		if !present {
-			v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+			v, err := evalDomainDefaultQueryValueAndValidateContext(ctx, ut, mgr)
 			if err != nil {
 				return nil, false, err
 			}

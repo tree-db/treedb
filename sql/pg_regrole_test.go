@@ -274,3 +274,82 @@ func TestPGRegRoleTxAndDomainDefault(t *testing.T) {
 		t.Fatalf("t_regrole_dom.r = (%+v, %v), want (%d, nil)", domOID, err, aliceOID.Int64)
 	}
 }
+
+func TestPGRegRoleAlterAddColumnCheckAndVectorBulk(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE ROLE alice_bf`); err != nil {
+		t.Fatalf("CREATE ROLE alice_bf: %v", err)
+	}
+	var aliceOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_bf')`).Scan(&aliceOID); err != nil || !aliceOID.Valid || aliceOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_bf') = (%+v, %v), want positive OID", aliceOID, err)
+	}
+
+	// ALTER TABLE ADD COLUMN domain default backfill (outside and inside tx).
+	if _, err := db.Exec(`CREATE DOMAIN role_bf_dom AS BIGINT DEFAULT to_regrole('alice_bf')`); err != nil {
+		t.Fatalf("CREATE DOMAIN role_bf_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_regrole_bf (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE t_regrole_bf: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_regrole_bf (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT t_regrole_bf: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE t_regrole_bf ADD COLUMN r role_bf_dom`); err != nil {
+		t.Fatalf("ALTER TABLE t_regrole_bf ADD COLUMN: %v", err)
+	}
+	var bfOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r FROM t_regrole_bf WHERE id = 1`).Scan(&bfOID); err != nil || !bfOID.Valid || bfOID.Int64 != aliceOID.Int64 {
+		t.Fatalf("backfilled r = (%+v, %v), want (%d, nil)", bfOID, err, aliceOID.Int64)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE t_regrole_bf ADD COLUMN r2 role_bf_dom`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx ALTER TABLE ADD COLUMN: %v", err)
+	}
+	var bfOID2 stdsql.NullInt64
+	if err := tx.QueryRow(`SELECT r2 FROM t_regrole_bf WHERE id = 1`).Scan(&bfOID2); err != nil || !bfOID2.Valid || bfOID2.Int64 != aliceOID.Int64 {
+		_ = tx.Rollback()
+		t.Fatalf("tx backfilled r2 = (%+v, %v), want (%d, nil)", bfOID2, err, aliceOID.Int64)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// CHECK constraint using to_regrole('alice_bf').
+	if _, err := db.Exec(`CREATE TABLE t_regrole_chk (id INT PRIMARY KEY, owner_oid BIGINT CHECK (owner_oid = to_regrole('alice_bf')))`); err != nil {
+		t.Fatalf("CREATE TABLE t_regrole_chk: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_regrole_chk (id, owner_oid) VALUES (1, $1)`, aliceOID.Int64+1); err == nil {
+		t.Fatalf("expected CHECK constraint to reject non-matching owner_oid")
+	}
+	if _, err := db.Exec(`INSERT INTO t_regrole_chk (id, owner_oid) VALUES (2, $1)`, aliceOID.Int64); err != nil {
+		t.Fatalf("expected CHECK constraint to accept matching owner_oid %d: %v", aliceOID.Int64, err)
+	}
+
+	// Bulk vector insert with retained non-column expression to_regrole('alice_bf').
+	vdb, vclose := openAlterNonWALDB(t, t.TempDir())
+	defer vclose()
+	if _, err := vdb.Exec(`CREATE ROLE alice_vec`); err != nil {
+		t.Fatalf("CREATE ROLE alice_vec: %v", err)
+	}
+	var vecWantOID stdsql.NullInt64
+	if err := vdb.QueryRow(`SELECT to_regrole('alice_vec')`).Scan(&vecWantOID); err != nil || !vecWantOID.Valid || vecWantOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_vec') = (%+v, %v), want positive OID", vecWantOID, err)
+	}
+	if _, err := vdb.Exec(`CREATE TABLE t_regrole_vec ENGINE = vector WITH (vector_field = 'emb', vector_dim = 2, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE TABLE t_regrole_vec: %v", err)
+	}
+	if _, err := vdb.Exec(`INSERT INTO t_regrole_vec (_id, emb, owner_oid) VALUES ('1', ?, to_regrole('alice_vec')), ('2', ?, to_regrole('alice_vec'))`, []float32{1, 2}, []float32{3, 4}); err != nil {
+		t.Fatalf("bulk vector INSERT: %v", err)
+	}
+	var vecOID stdsql.NullInt64
+	if err := vdb.QueryRow(`SELECT owner_oid FROM t_regrole_vec WHERE _id = '1'`).Scan(&vecOID); err != nil || !vecOID.Valid || vecOID.Int64 != vecWantOID.Int64 {
+		t.Fatalf("bulk vector owner_oid = (%+v, %v), want (%d, nil)", vecOID, err, vecWantOID.Int64)
+	}
+}

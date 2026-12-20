@@ -217,7 +217,7 @@ func tryExecBulkVectorInsert(
 						v = retainedIDVal
 					} else {
 						var evalErr error
-						v, evalErr = evalDMLExprWithMgr(row[ci], params, mgr)
+						v, evalErr = evalDMLExprContext(ctx, row[ci], params, mgr)
 						if evalErr != nil {
 							return 0, true, evalErr
 						}

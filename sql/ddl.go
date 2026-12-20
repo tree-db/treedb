@@ -150,6 +150,27 @@ func (m *ctxRWMutex) rlock(ctx context.Context) error {
 	}
 }
 
+func (m *ctxRWMutex) tryLock() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writer || m.readers > 0 {
+		return false
+	}
+	m.writer = true
+	return true
+}
+
+func (m *ctxRWMutex) tryUpgradeLastReader() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writer || m.readers != 1 {
+		return false
+	}
+	m.readers = 0
+	m.writer = true
+	return true
+}
+
 func (m *ctxRWMutex) unlock() {
 	m.mu.Lock()
 	m.writer = false
@@ -167,8 +188,11 @@ func (m *ctxRWMutex) runlock() {
 }
 
 type tableLockEntry struct {
-	mu   ctxRWMutex
-	refs int
+	mu              ctxRWMutex
+	refs            int
+	stagedCreates   int
+	pendingSeqReset bool
+	seqResetDone    chan struct{}
 }
 
 var (
@@ -179,6 +203,172 @@ var (
 	tempTableOwners  = make(map[tableLockKey]uint64)
 	nextTempOwnerSeq atomic.Uint64
 )
+
+func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) {
+	_ = acquireTableStagedCreateCtx(context.Background(), mgr, table)
+}
+
+func acquireTableStagedCreateCtx(ctx context.Context, mgr *collections.CollectionManager, table string) error {
+	if mgr == nil || table == "" || isReservedInternalCollection(table) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := makeTableLockKey(mgr, table)
+	sqlTableLockMu.Lock()
+	for {
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			entry = &tableLockEntry{}
+			sqlTableLocks[key] = entry
+		}
+		if ch := entry.seqResetDone; ch != nil {
+			entry.refs++
+			sqlTableLockMu.Unlock()
+			select {
+			case <-ch:
+				sqlTableLockMu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(sqlTableLocks, key)
+				}
+				continue
+			case <-ctx.Done():
+				sqlTableLockMu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(sqlTableLocks, key)
+				}
+				sqlTableLockMu.Unlock()
+				return ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			sqlTableLockMu.Unlock()
+			return err
+		}
+		entry.refs++
+		entry.stagedCreates++
+		// Keep entry.pendingSeqReset intact so if this transaction rolls back
+		// or drops the table before committing, the deferred reset still drains
+		// once stagedCreates returns to 0 and no committed table exists.
+		sqlTableLockMu.Unlock()
+		return nil
+	}
+}
+
+func releaseStagedCreateRefs(mgr *collections.CollectionManager, refs map[string]struct{}) {
+	if mgr == nil || len(refs) == 0 {
+		return
+	}
+	var needsReset []string
+	sqlTableLockMu.Lock()
+	for table := range refs {
+		if table == "" || isReservedInternalCollection(table) {
+			continue
+		}
+		key := makeTableLockKey(mgr, table)
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			continue
+		}
+		if entry.stagedCreates > 0 {
+			entry.stagedCreates--
+		}
+		if entry.stagedCreates == 0 && entry.pendingSeqReset {
+			entry.pendingSeqReset = false
+			needsReset = append(needsReset, table)
+		}
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+	}
+	sqlTableLockMu.Unlock()
+	for _, table := range needsReset {
+		tryResetOrDeferAbortedTableSequence(mgr, table)
+	}
+}
+
+func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bool, mgr *collections.CollectionManager, table string) {
+	sqlTableLockMu.Lock()
+	if !exclusive {
+		if entry.pendingSeqReset && entry.stagedCreates == 0 && entry.mu.tryUpgradeLastReader() {
+			exclusive = true
+		} else {
+			entry.mu.runlock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(sqlTableLocks, key)
+			}
+			sqlTableLockMu.Unlock()
+			return
+		}
+	}
+	for entry.pendingSeqReset {
+		if entry.stagedCreates > 0 {
+			break
+		}
+		entry.pendingSeqReset = false
+		sqlTableLockMu.Unlock()
+		resetAbortedTableSequenceLocked(mgr, table)
+		sqlTableLockMu.Lock()
+	}
+	entry.mu.unlock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(sqlTableLocks, key)
+	}
+	sqlTableLockMu.Unlock()
+}
+
+// tryResetOrDeferAbortedTableSequence performs resetAbortedTableSequenceLocked
+// immediately if the table write lock is uncontested and no other live
+// transaction has staged CREATE TABLE for this name. Otherwise it retains
+// pendingSeqReset on the active tableLockEntry so the current lock holder (or
+// last staged creator) drains it once safe. This avoids blocking canceled
+// COMMITs, avoids leaking background goroutines, and ensures zero retained DB
+// pointers once the lock entry's refcount hits 0.
+func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, table string) {
+	if mgr == nil || table == "" || isReservedInternalCollection(table) {
+		return
+	}
+	key := makeTableLockKey(mgr, table)
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	if entry == nil {
+		entry = &tableLockEntry{}
+		sqlTableLocks[key] = entry
+	}
+	if entry.stagedCreates > 0 {
+		entry.pendingSeqReset = true
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+		sqlTableLockMu.Unlock()
+		return
+	}
+	entry.refs++
+	if entry.mu.tryLock() {
+		sqlTableLockMu.Unlock()
+		resetAbortedTableSequenceLocked(mgr, table)
+		releaseTableLockEntry(key, entry, true, mgr, table)
+		return
+	}
+	entry.pendingSeqReset = true
+	entry.refs--
+	if entry.refs == 0 {
+		delete(sqlTableLocks, key)
+	}
+	sqlTableLockMu.Unlock()
+}
 
 func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
 	if ctx != nil {
@@ -215,17 +405,7 @@ func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, t
 		return nil, lockErr
 	}
 	return func() {
-		if exclusive {
-			entry.mu.unlock()
-		} else {
-			entry.mu.runlock()
-		}
-		sqlTableLockMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(sqlTableLocks, key)
-		}
-		sqlTableLockMu.Unlock()
+		releaseTableLockEntry(key, entry, exclusive, mgr, table)
 	}, nil
 }
 
@@ -601,6 +781,22 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 	return execCreateTableWithCreatedLocked(ctx, mgr, stmt, tempOwnerOut, createdOut, false)
 }
 
+func isCreateCollectionExistsConflict(mgr *collections.CollectionManager, name string, err error) bool {
+	if !errors.Is(err, collections.ErrCollectionSchemaIncompatible) {
+		return false
+	}
+	exists, existsErr := tableExists(mgr, name)
+	return existsErr == nil && exists
+}
+
+func createTableCollectionWithStatus(mgr *collections.CollectionManager, meta collections.CollectionMeta) (*collections.CollectionMeta, bool, error) {
+	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
+	if err != nil && meta.Name != reservedViewsCollection && isCreateCollectionExistsConflict(mgr, meta.Name, err) {
+		return nil, true, nil
+	}
+	return createdMeta, existed, err
+}
+
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
 	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
 	// expanding LIKE sources if the destination table already exists (e.g.
@@ -621,18 +817,18 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	}
 	opts := meta.Options
 
-	// If IF NOT EXISTS was requested and the table already exists, return no-op.
-	if stmt.IfNotExists {
-		exists, err := tableExists(mgr, stmt.Name)
-		if err != nil {
-			return err
-		}
-		if exists {
+	exists, err := tableExists(mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if stmt.IfNotExists {
 			return nil
 		}
+		return schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
-	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
+	createdMeta, existed, err := createTableCollectionWithStatus(mgr, meta)
 	if err != nil {
 		return err
 	}
@@ -640,7 +836,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		if stmt.IfNotExists {
 			return nil
 		}
-		return fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+		return schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
 	// Fail closed if a typed-column or hybrid table was created on a DB without

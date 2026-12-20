@@ -1,17 +1,20 @@
 package db
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"treedb.dev/internal/collectionwal"
 	"treedb.dev/internal/commitlog"
+	"treedb.dev/internal/crc"
 	"treedb.dev/internal/lockfile"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
@@ -41,8 +44,9 @@ type SnapshotLayout struct {
 // SnapshotPreparation describes the verified local artifact.
 type SnapshotPreparation struct {
 	Before, After SnapshotLayout
-	// NeedsRewrite reports whether Before meets the consolidation threshold,
-	// including when VerifyOnly prevents the operation.
+	// NeedsRewrite reports whether Before meets the consolidation threshold
+	// (including when VerifyOnly prevents the operation) or, during writable
+	// preparation, contains oversized grouped frames.
 	NeedsRewrite bool
 	Rewritten    bool
 	SkipReason   string
@@ -160,6 +164,18 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if err != nil {
 		return out, err
 	}
+	if !policy.VerifyOnly && !rewrite {
+		// Enforce the portable 256 KiB grouped-frame cap (#747) even when a
+		// single-segment store does not need segment consolidation.
+		oversized, err := snapshotHasOversizedGroupedFrame(ctx, dir, rewriteBlockBatchZSTDMaxRawBytes)
+		if err != nil {
+			return out, err
+		}
+		if oversized {
+			rewrite = true
+			out.NeedsRewrite = true
+		}
+	}
 	switch {
 	case policy.VerifyOnly:
 		out.SkipReason = "verification only"
@@ -172,7 +188,9 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		rewriteOpts := opts
 		// The offline writer takes its segment target from this legacy option.
 		rewriteOpts.WALMaxSegmentBytes = target
-		out.Rewrite, err = valueLogRewriteOfflineLocked(rewriteOpts, lock)
+		// Keep portable grouped frames bounded to 256 KiB (#747) so readonly's
+		// 4 MiB FIFO cache is not thrashed, without altering ordinary defaults.
+		out.Rewrite, err = valueLogRewriteOfflineLocked(rewriteOpts, lock, rewriteBlockBatchZSTDMaxRawBytes)
 		if err != nil {
 			return out, err
 		}
@@ -201,6 +219,139 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		}
 	}
 	return out, ctx.Err()
+}
+
+func snapshotHasOversizedGroupedFrame(ctx context.Context, dir string, maxRawBytes int) (bool, error) {
+	if maxRawBytes <= 0 {
+		return false, nil
+	}
+	segments, err := listValueLogSegments(dir)
+	if err != nil {
+		return false, err
+	}
+	leafDir := resolveStorageLayout(dir).leafVLogDir
+	for _, seg := range segments {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if seg.size == 0 || filepath.Dir(seg.path) == leafDir || uint32(seg.lane) == SystemValueLogLaneID {
+			continue
+		}
+		oversized, err := segmentHasOversizedGroupedFrame(ctx, seg.path, maxRawBytes)
+		if err != nil {
+			return false, err
+		}
+		if oversized {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawBytes int) (bool, error) {
+	const (
+		recordFlagGrouped byte = 1 << 0
+		maxFramePrefixLen      = valuelog.FrameHeaderSize + (valuelog.MaxFrameK * 8) + ((valuelog.MaxFrameK + 1) * 4)
+	)
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	size := info.Size()
+	if size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+		return false, nil
+	}
+	br := bufio.NewReaderSize(f, 64<<10)
+	var (
+		recordHeader [valuelog.HeaderSize]byte
+		prefixBuf    [maxFramePrefixLen]byte
+		crcBuf       [32 << 10]byte
+		off          int64
+	)
+	for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if _, err := io.ReadFull(br, recordHeader[:]); err != nil {
+			return false, err
+		}
+		if recordHeader[4] != valuelog.Version {
+			return false, fmt.Errorf("%w: invalid record version %d in %s at offset %d", valuelog.ErrCorrupt, recordHeader[4], filepath.Base(path), off)
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
+			return false, fmt.Errorf("%w: out-of-bounds record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
+		}
+		isGrouped := recordHeader[5]&recordFlagGrouped != 0
+		if isGrouped && bodyLen < int64(valuelog.FrameHeaderSize) {
+			return false, fmt.Errorf("%w: truncated grouped record body length %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, filepath.Base(path), off)
+		}
+		// Stream-verify record CRC32C while retaining the bounded frame prefix
+		// so grouped-frame inspection requires zero extra file reads.
+		wantCRC := binary.LittleEndian.Uint32(recordHeader[0:4])
+		sum := crc.Update(0, recordHeader[4:])
+		prefixCaptured := 0
+		rem := bodyLen
+		if isGrouped {
+			prefixWant := len(prefixBuf)
+			if rem < int64(prefixWant) {
+				prefixWant = int(rem)
+			}
+			for prefixCaptured < prefixWant {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				n, err := br.Read(prefixBuf[prefixCaptured:prefixWant])
+				if n > 0 {
+					sum = crc.Update(sum, prefixBuf[prefixCaptured:prefixCaptured+n])
+					prefixCaptured += n
+					rem -= int64(n)
+				}
+				if err != nil {
+					return false, err
+				}
+			}
+		}
+		for rem > 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			n := len(crcBuf)
+			if rem < int64(n) {
+				n = int(rem)
+			}
+			if _, err := io.ReadFull(br, crcBuf[:n]); err != nil {
+				return false, err
+			}
+			sum = crc.Update(sum, crcBuf[:n])
+			rem -= int64(n)
+		}
+		if sum != wantCRC {
+			return false, fmt.Errorf("%w: record crc mismatch in %s at offset %d", valuelog.ErrCorrupt, filepath.Base(path), off)
+		}
+		if isGrouped {
+			frameHeader := prefixBuf[:valuelog.FrameHeaderSize]
+			if frameHeader[0] == valuelog.FrameVersion {
+				k := int(frameHeader[2])
+				if k > 1 && k <= valuelog.MaxFrameK {
+					prefixLen := valuelog.FrameHeaderSize + (k * 8) + ((k + 1) * 4)
+					if bodyLen < int64(prefixLen) || prefixCaptured < prefixLen {
+						return false, fmt.Errorf("%w: truncated grouped frame prefix length %d < %d in %s at offset %d", valuelog.ErrCorrupt, bodyLen, prefixLen, filepath.Base(path), off)
+					}
+					if uint64(binary.LittleEndian.Uint32(prefixBuf[prefixLen-4:prefixLen])) > uint64(maxRawBytes) {
+						return true, nil
+					}
+				}
+			}
+		}
+		off += int64(valuelog.HeaderSize) + bodyLen
+	}
+	return false, nil
 }
 
 func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.Lock, rewriteMode bool) (digest [32]byte, retErr error) {

@@ -2031,6 +2031,23 @@ func TestNormalizeCommandWALCheckpointCleanupErrorPrefersStaleOverUnavailable(t 
 	}
 }
 
+func TestNormalizeCommandWALCheckpointCleanupErrorDefersExactPinAndPropagatesJoinedPin(t *testing.T) {
+	if err := normalizeCommandWALCheckpointCleanupError(rootpublication.ErrResourcePinned); err != nil {
+		t.Fatalf("exact ErrResourcePinned at checkpoint cleanup = %v, want nil (defer WAL removal)", err)
+	}
+	damage := errors.New("namespace sync failed")
+	joined := errors.Join(rootpublication.ErrResourcePinned, damage)
+	if err := normalizeCommandWALCheckpointCleanupError(joined); !errors.Is(err, damage) {
+		t.Fatalf("joined ErrResourcePinned error = %v, want error containing %v", err, damage)
+	}
+	if err := normalizeCommandWALCheckpointCleanupError(errors.Join(
+		rootpublication.ErrResourcePinned,
+		errDurableWALCleanupProofStale,
+	)); !errors.Is(err, ErrDurableWALCleanupProofStale) {
+		t.Fatalf("stale+pinned error should still return durable cleanup retry sentinel")
+	}
+}
+
 func TestCommandWALCleanupAcceptsMonotonicDurableRootAdvance(t *testing.T) {
 	dir := t.TempDir()
 	writeCommandWALFrame(t, dir, 1, 1)

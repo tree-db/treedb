@@ -2613,3 +2613,185 @@ func TestPGAdvisoryLock_DeadlockVictimRejectsBeginMVCCAndSQLBegin(t *testing.T) 
 	}
 	sc.txAbortedByDeadlock = false
 }
+
+func TestPGAdvisoryLock_LimitZeroAggregateAndWindow(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	for _, q := range []string{
+		`SELECT sum(i) FROM generate_series(1,2) AS g(i) LIMIT 0`,
+		`SELECT count(*) FROM generate_series(1,2) AS g(i) LIMIT 0`,
+		`SELECT row_number() OVER (ORDER BY i) FROM generate_series(1,2) AS g(i) LIMIT 0`,
+	} {
+		rows, err := c.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("%s unexpectedly returned a row", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
+	}
+
+	if _, err := c.QueryContext(ctx, `SELECT pg_try_advisory_lock() LIMIT 0`); err == nil {
+		t.Fatal("expected syntax error for invalid zero-arg pg_try_advisory_lock() LIMIT 0")
+	}
+}
+
+func TestPGAdvisoryLock_LimitZeroDerivedTable(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	for _, q := range []string{
+		`SELECT pg_try_advisory_lock(77) FROM (SELECT pg_try_advisory_lock(78) AS a) x LIMIT 0`,
+		`SELECT * FROM (SELECT pg_try_advisory_lock(10) AS ok) AS t LIMIT 0`,
+		`WITH cte AS (SELECT pg_try_advisory_lock(79) AS ok) SELECT * FROM cte LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("%s unexpectedly returned a row", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
+	}
+
+	for _, key := range []int64{10, 77, 78, 79} {
+		if advLockQueryBool(t, ctx, c1, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, key)) {
+			t.Fatalf("LIMIT 0 derived query unexpectedly acquired advisory lock %d", key)
+		}
+	}
+
+	// Verify contended blocking lock inside derived table does not stall LIMIT 0.
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock(80)`)
+	defer advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rows, err := c1.QueryContext(qCtx, `SELECT * FROM (SELECT pg_advisory_lock(80) AS ok) AS t LIMIT 0`)
+	if err != nil {
+		t.Fatalf("contended derived LIMIT 0 failed: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("contended derived LIMIT 0 unexpectedly returned a row")
+	}
+	rows.Close()
+}
+
+func TestPGAdvisoryLock_OrderByLimitDefersLockProjection(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Ascending ORDER BY i LIMIT 1: must acquire ONLY key 1, not 2 or 3.
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(i) FROM generate_series(1,3) AS g(i) ORDER BY i LIMIT 1`) {
+		t.Fatal("expected lock 1 to succeed")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(3)`) {
+		t.Fatal("ORDER BY i LIMIT 1 acquired excluded advisory lock 3")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2)`) {
+		t.Fatal("ORDER BY i LIMIT 1 acquired excluded advisory lock 2")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(3)`) {
+		t.Fatal("c2 could not acquire excluded advisory lock 3")
+	}
+	_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(3)`)
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(1)`) {
+		t.Fatal("expected lock 1 to be held by c1")
+	}
+
+	// Positional ORDER BY 1 DESC LIMIT 1 referencing non-lock column i: must acquire ONLY key 3.
+	rows, err := c1.QueryContext(ctx, `SELECT i, pg_try_advisory_lock(i) FROM generate_series(1,3) AS g(i) ORDER BY 1 DESC LIMIT 1`)
+	if err != nil {
+		t.Fatalf("ORDER BY 1 DESC LIMIT 1 failed: %v", err)
+	}
+	var gotI int64
+	var gotOK bool
+	if !rows.Next() {
+		rows.Close()
+		t.Fatal("expected 1 row from ORDER BY 1 DESC LIMIT 1")
+	}
+	if err := rows.Scan(&gotI, &gotOK); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	if gotI != 3 || !gotOK {
+		t.Fatalf("got (%d, %v), want (3, true)", gotI, gotOK)
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(1)`) {
+		t.Fatal("ORDER BY 1 DESC LIMIT 1 acquired excluded advisory lock 1")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(3)`) {
+		t.Fatal("expected lock 3 to be held by c1")
+	}
+}
+
+func TestPGAdvisoryLock_MaxLimitOffsetNoOverflow(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	rows, err := db.QueryContext(ctx, `SELECT i FROM generate_series(1,3) AS g(i) LIMIT 9223372036854775807 OFFSET 1`)
+	if err != nil {
+		t.Fatalf("max LIMIT + OFFSET query failed: %v", err)
+	}
+	defer rows.Close()
+
+	var got []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != 2 || got[1] != 3 {
+		t.Fatalf("got %v, want [2 3]", got)
+	}
+}

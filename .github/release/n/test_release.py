@@ -46,6 +46,39 @@ class Publication(unittest.TestCase):
         with self.assertRaises(ValueError):
             r.protected([], 10)
 
+    def test_protected_bypass_actors_present_and_redacted(self):
+        cond = {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}}
+        create_rule = {"target": "tag", "enforcement": "active", "conditions": cond,
+                       "rules": [{"type": "creation"}]}
+        fixed_rule = {"target": "tag", "enforcement": "active", "conditions": cond,
+                      "rules": [{"type": "deletion"}, {"type": "update"}]}
+        # Visible bypass_actors matching exact contract passes.
+        r.protected([
+            dict(create_rule, bypass_actors=[{"actor_id": 10, "actor_type": "Integration", "bypass_mode": "always"}]),
+            dict(fixed_rule, bypass_actors=[]),
+        ], 10)
+        # Redacted bypass_actors (administration:read token) still passes when rules match.
+        r.protected([create_rule, fixed_rule], 10)
+        # Missing immutable rule still fails even when bypass_actors is redacted.
+        with self.assertRaises(ValueError):
+            r.protected([create_rule], 10)
+        # Single combined ruleset with redacted bypass_actors fails closed.
+        combined_rule = {"target": "tag", "enforcement": "active", "conditions": cond,
+                         "rules": [{"type": "creation"}, {"type": "deletion"}, {"type": "update"}]}
+        with self.assertRaises(ValueError):
+            r.protected([combined_rule], 10)
+        # Present bypass_actors with wrong actor or unexpected bypass still fails.
+        with self.assertRaises(ValueError):
+            r.protected([
+                dict(create_rule, bypass_actors=[{"actor_id": 99, "actor_type": "Integration", "bypass_mode": "always"}]),
+                dict(fixed_rule, bypass_actors=[]),
+            ], 10)
+        with self.assertRaises(ValueError):
+            r.protected([
+                dict(create_rule, bypass_actors=[{"actor_id": 10, "actor_type": "Integration", "bypass_mode": "always"}]),
+                dict(fixed_rule, bypass_actors=[{"actor_id": 10, "actor_type": "Integration", "bypass_mode": "always"}]),
+            ], 10)
+
     def test_missing_or_duplicate(self):
         with self.assertRaises(ValueError):
             r.complete({"a","b"}, {"a":1})

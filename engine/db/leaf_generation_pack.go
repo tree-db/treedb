@@ -72,6 +72,13 @@ func leafPackDictCandidateLegal(packIntent compresspolicy.Intent, codec valuelog
 	// AND require the actual outer-leaf dict encoder codec (ZSTD) so an
 	// explicit LZ4 Auto pin cannot emit ZSTD dict frames labeled as lz4.
 	if packIntent.Goal == compresspolicy.GoalAuto && packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeBlock {
+		// Unset/inherited BlockCodec (e.g. ProfileNoWALFast+Compression=Block+
+		// BlockCodec=LZ4 matching the profile seed) falls back to Snappy at the
+		// policy layer; keep outer-leaf ZSTD dict reuse allowed unless the
+		// caller explicitly pinned a non-dict codec (e.g. Snappy or MinLZ).
+		if !packIntent.Override.HasBlockCodec || packIntent.Override.BlockCodec == valuelog.BlockCodecNone {
+			return true
+		}
 		return codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecLZ4
 	}
 	dictCodec := leafPackDictCodec(packIntent, codec)

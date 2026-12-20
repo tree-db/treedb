@@ -257,11 +257,16 @@ type CompactStorageOptions struct {
 	// from one caller snapshot when both lists come from the same source.
 	LeafGenerationProtectedRootIDPairFunc func() (rootIDs []uint64, systemRootIDs []uint64)
 	LeafPackMaxPasses                     int
-	LeafPackMaxGenerationsPerPass         int
-	LeafPackMaxBytesToCopyPerPass         int64
-	LeafPackMinExpectedReclaimBytes       int64
-	LeafPackMinExpectedReclaimRatioPPM    int
-	LeafPackMinReclaimPerCopyPPM          int
+	// LeafPackMaxGenerationsPerPass caps the number of sealed leaf generations
+	// selected per pack pass when > 0. CompactStorageFull defaults to 0
+	// (bounded by LeafPackMaxBytesToCopyPerPass); CompactStorageQuick defaults
+	// to 8. Callers running bounded incremental multi-pass catch-up should set
+	// an explicit positive value.
+	LeafPackMaxGenerationsPerPass      int
+	LeafPackMaxBytesToCopyPerPass      int64
+	LeafPackMinExpectedReclaimBytes    int64
+	LeafPackMinExpectedReclaimRatioPPM int
+	LeafPackMinReclaimPerCopyPPM       int
 	// LeafPackForce bypasses leaf-pack admission thresholds. It is enabled by
 	// CompactStorageExhaustive so benchmark/VACUUM-equivalent compaction can
 	// drain low-yield physical debt instead of stopping at production policy
@@ -808,6 +813,8 @@ func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Con
 	return db.RefreshCompactStorageReport(ctx, opts, stats)
 }
 
+// Locks held: acquires maintenanceMu for non-DryRun runs (released on return);
+// CompactStorageQuick keeps CodecUpgradeToZSTD=false and bounded copy limits.
 func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOptions, owner *transactionowner.Owner, allowMetadataFastPlan bool) (stats CompactStorageStats, err error) {
 	if db == nil {
 		return stats, fmt.Errorf("missing db")
@@ -892,6 +899,10 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 	initialValueLogGCEligible := stats.ValueLogGC.SegmentsEligible
 	initialAuditStateToken, initialAuditStateOK := db.StateToken()
+	var precomputedRewriteAudit *precomputedValueLogRewriteAudit
+	if !opts.DryRun && initialAuditStateOK && len(stats.ValueLogRewritePlan.SourceFileIDs) > 0 {
+		precomputedRewriteAudit = db.capturePrecomputedValueLogRewriteAudit(auditSession, stats.ValueLogRewritePlan, initialAuditStateToken)
+	}
 	initialIndexDebt, err := db.compactStorageIndexVacuumDebt(ctx, opts)
 	if err != nil {
 		return stats, err
@@ -970,6 +981,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
 			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
 			rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+			rewriteOpts.precomputedAudit = precomputedRewriteAudit
 			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
 			stats.ValueLogRewrite = rewrite
 			return err
@@ -1092,15 +1104,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 					return stats, vacuumErr
 				}
 				if preVacuumCompleted {
-					if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-pre-pack-index-vacuum", func() error {
-						if err := db.checkpoint(maintenanceLocked); err != nil {
-							return err
-						}
-						if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-							return err
-						}
-						return nil
-					}); err != nil {
+					if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-pre-pack-index-vacuum", maintenanceLocked, owner); err != nil {
 						return stats, err
 					}
 				}
@@ -1228,6 +1232,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			if len(stats.Phases) > 0 {
 				stats.Phases[len(stats.Phases)-1].Skipped = true
 				stats.Phases[len(stats.Phases)-1].SkipReason = pack.SkipReason
+			}
+			break
+		}
+		if compactStorageLeafPackMadeNoProgress(pack) {
+			if len(stats.Phases) > 0 {
+				stats.Phases[len(stats.Phases)-1].Skipped = true
+				stats.Phases[len(stats.Phases)-1].SkipReason = "no_progress"
 			}
 			break
 		}
@@ -1381,15 +1392,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 	if indexVacuumCompleted {
-		if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-index-vacuum", func() error {
-			if err := db.checkpoint(maintenanceLocked); err != nil {
-				return err
-			}
-			if err := db.refreshDurableRootFallback(); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-				return err
-			}
-			return nil
-		}); err != nil {
+		if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-index-vacuum", maintenanceLocked, owner); err != nil {
 			return stats, err
 		}
 	}
@@ -1486,15 +1489,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		case vacuumErr == nil:
 			phase.Status = CompactStoragePhaseStatusSucceeded
 			stats.IndexVacuum = db.vacuumOnlineStatsSnapshot()
-			if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-index-vacuum-settle", func() error {
-				if err := db.checkpoint(maintenanceLocked); err != nil {
-					return err
-				}
-				if err := db.refreshDurableRootFallback(); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-					return err
-				}
-				return nil
-			}); err != nil {
+			if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-index-vacuum-settle", maintenanceLocked, owner); err != nil {
 				return stats, err
 			}
 			// Vacuum can append system leaves and leave their source generation
@@ -1637,6 +1632,93 @@ func (db *DB) compactStorageIndexVacuumDebtForExecution(ctx context.Context, opt
 		}
 	}
 	return debt, nil
+}
+
+const (
+	compactStoragePostVacuumCheckpointMaxAttempts = 8
+	compactStoragePostVacuumCheckpointBaseBackoff = time.Millisecond
+	compactStoragePostVacuumCheckpointMaxBackoff  = 16 * time.Millisecond
+)
+
+func compactStorageRetryableDurableRootCandidateStale(err error) bool {
+	return err != nil &&
+		!CommitPublicationAccepted(err) &&
+		compactStorageOnlyDurableRootCandidateStaleCauses(err)
+}
+
+func compactStorageOnlyDurableRootCandidateStaleCauses(err error) bool {
+	if err == nil {
+		return false
+	}
+	var accepted interface {
+		CommitPublicationAccepted() bool
+	}
+	if ok := errors.As(err, &accepted); ok && accepted.CommitPublicationAccepted() {
+		return false
+	}
+	if err == errDurableRootCandidateStale {
+		return true
+	}
+	switch cause := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := cause.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, child := range causes {
+			if !compactStorageOnlyDurableRootCandidateStaleCauses(child) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return compactStorageOnlyDurableRootCandidateStaleCauses(cause.Unwrap())
+	default:
+		return false
+	}
+}
+
+func retryCompactStorageDurableRootCandidateStale(ctx context.Context, fn func() error) error {
+	backoff := compactStoragePostVacuumCheckpointBaseBackoff
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if !compactStorageRetryableDurableRootCandidateStale(err) || attempt+1 >= compactStoragePostVacuumCheckpointMaxAttempts {
+			return err
+		}
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		} else {
+			runtime.Gosched()
+			time.Sleep(backoff)
+		}
+		backoff *= 2
+		if backoff > compactStoragePostVacuumCheckpointMaxBackoff {
+			backoff = compactStoragePostVacuumCheckpointMaxBackoff
+		}
+	}
+}
+
+func (db *DB) runCompactStoragePostVacuumCheckpoint(ctx context.Context, stats *CompactStorageStats, name string, maintenanceLocked bool, owner *transactionowner.Owner) error {
+	return db.runCompactStoragePhase(ctx, stats, name, func() error {
+		return retryCompactStorageDurableRootCandidateStale(ctx, func() error {
+			if err := db.checkpoint(maintenanceLocked); err != nil {
+				return err
+			}
+			if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
+				return err
+			}
+			return nil
+		})
+	})
 }
 
 func compactStorageFallbackRefreshNonConvergence(err error) bool {
@@ -1964,6 +2046,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 	if ordinaryLeafRelocation {
 		leafWorkPhase = "leaf-generation-relocation"
 	}
+	allowLeafPack := true
 	for pass := 0; pass < maxSettlePasses; pass++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1975,7 +2058,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 			return err
 		}
 		addCompactStorageAuditStats(&stats.Audit, audit.Audit)
-		leafPackDebtActionable := debt.LeafPackGenerations > 0 && *leafPackPassesRemaining > 0
+		leafPackDebtActionable := allowLeafPack && debt.LeafPackGenerations > 0 && *leafPackPassesRemaining > 0
 		if debt.ValueLogGCSegments == 0 && !leafPackDebtActionable && debt.LeafGCGenerations == 0 && len(fencedIDs) == 0 {
 			return nil
 		}
@@ -2061,6 +2144,13 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						stats.Phases[len(stats.Phases)-1].Skipped = true
 						stats.Phases[len(stats.Phases)-1].SkipReason = pack.SkipReason
 					}
+					allowLeafPack = false
+				} else if compactStorageLeafPackMadeNoProgress(pack) {
+					if len(stats.Phases) > 0 {
+						stats.Phases[len(stats.Phases)-1].Skipped = true
+						stats.Phases[len(stats.Phases)-1].SkipReason = "no_progress"
+					}
+					allowLeafPack = false
 				} else {
 					compactStorageRememberLeafPackCreatedFileIDs(ignoredLeafPackRawFileIDs, pack)
 					if err := db.refreshCompactStorageLeafPageLog(compactLeafLog); err != nil {
@@ -2570,6 +2660,13 @@ func compactStorageLeafGenerationFilesIgnored(gen LeafGenerationPlanGeneration, 
 	return true
 }
 
+func compactStorageLeafPackMadeNoProgress(pack LeafGenerationPackRunOnceStats) bool {
+	return len(pack.Pack.CreatedFileIDs) == 0 &&
+		pack.Pack.LeafPagesCopied == 0 &&
+		pack.Pack.BytesCopied == 0 &&
+		pack.Pack.LeafFramesWritten == 0
+}
+
 func compactStorageRememberLeafPackCreatedFileIDs(ignoredRawFileIDs map[uint32]struct{}, pack LeafGenerationPackRunOnceStats) {
 	if len(pack.Pack.CreatedFileIDs) == 0 {
 		return
@@ -2597,7 +2694,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
 	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
 	rewritePlanOpts.promotionIntent = &coldIntent
-	rewritePlan, err := db.compactStorageRewritePlanFromAudit(
+	rewritePlan, selectionActiveIDs, selectionFileSizes, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
 		ctx,
 		rewritePlanOpts,
 		set,
@@ -2605,6 +2702,11 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	)
 	if err != nil {
 		return debt, err
+	}
+	if session != nil {
+		session.selectionActiveIDs = selectionActiveIDs
+		session.selectionFileSizes = selectionFileSizes
+		session.selectionActiveIDsValid = selectionActiveIDsValid
 	}
 	stats.ValueLogRewritePlan = rewritePlan
 	debt.ValueLogRewriteSegments = rewritePlan.SegmentsSelected
@@ -2615,7 +2717,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	debt.ValueLogCodecUpgradeSegments = rewritePlan.CodecUpgradeSegments
 	debt.ValueLogCodecUpgradeBytes = rewritePlan.CodecUpgradeBytes
 
-	valueGC, err := db.compactStorageValueLogGCFromAudit(ctx, set, raw.valueLogReferencedSegments, protectedPaths)
+	valueGC, err := db.compactStorageValueLogGCFromAuditWithSizes(ctx, set, raw.valueLogReferencedSegments, protectedPaths, selectionFileSizes)
 	if err != nil {
 		return debt, err
 	}

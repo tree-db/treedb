@@ -4742,6 +4742,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		followUp.MaxCopiedBytes = rem
 	}
+	if !db.HasSmallRewriteLaneCoalesceCandidates(followUp) {
+		return stats, nil
+	}
 	stats2, err2 := db.valueLogRewriteOnlineOnceWithOwner(ctx, followUp, lockMaintenance, owner)
 	mergeValueLogRewriteFollowUpStats(&stats, stats2)
 	if err2 != nil {

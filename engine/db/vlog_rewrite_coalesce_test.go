@@ -4617,3 +4617,85 @@ func TestValueLogRewriteOnline_DeferredAbortOnReadErrorTransfersDiscardedCopyByt
 		t.Fatalf("expected no leaked temp segments after read-error abort (3 files), got=%d", len(entries))
 	}
 }
+
+func TestValueLogRewriteOnline_FollowUpCoalesceSkipsLiveEstimateWithoutTwoEligiblePeers(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Lane 0 stale segment whose incompressible live record (600 KiB) exceeds
+	// half of MaxSegmentBytes (1 MiB -> 512 KiB), so rewriting it creates an
+	// oversized active lane-253 output.
+	incomp := make([]byte, 600<<10)
+	for i := range incomp {
+		incomp[i] = byte((i*31 + 17) ^ (i >> 8) ^ (i >> 16))
+	}
+	dead := make([]byte, 700<<10)
+	for i := range dead {
+		dead[i] = byte((i*29 + 7) ^ (i >> 9) ^ (i >> 15))
+	}
+	pLane0 := appendPointersInNewSegment(t, dir, 0, 1, 61_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return incomp
+		}
+		return dead
+	})
+	// Keep lane 0 seq 1 sealed behind active seq 2.
+	pLane0Act := appendPointersInNewSegment(t, dir, 0, 2, 61_150_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xC1}, 512)
+	})
+	// One small sealed lane-253 peer (4 KiB) + one oversized previous active
+	// lane-253 segment (600 KiB) -> only 1 eligible small sealed peer exists.
+	pSmall := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 61_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0xB1}, 4096)
+	})
+	pOversize := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 61_300_000, 1, func(int) []byte {
+		return incomp
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("l0-live"), pLane0[0]); err != nil {
+		t.Fatalf("SetPointer l0-live: %v", err)
+	}
+	if err := b.SetPointer([]byte("l0-act"), pLane0Act[0]); err != nil {
+		t.Fatalf("SetPointer l0-act: %v", err)
+	}
+	if err := b.SetPointer([]byte("s-small"), pSmall[0]); err != nil {
+		t.Fatalf("SetPointer s-small: %v", err)
+	}
+	if err := b.SetPointer([]byte("s-big"), pOversize[0]); err != nil {
+		t.Fatalf("SetPointer s-big: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	var liveEstimateCalls int
+	unregister := registerRewritePlanLiveEstimateHook(func() {
+		liveEstimateCalls++
+	})
+	defer unregister()
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:               1 << 20,
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 1 {
+		t.Fatalf("expected 1 stale lane-0 record rewritten, got RecordsCopied=%d (stats=%+v)", stats.RecordsCopied, stats)
+	}
+	if liveEstimateCalls != 1 {
+		t.Fatalf("expected only 1 live-byte estimation (follow-up skipped with <2 eligible small lane-253 peers), got=%d", liveEstimateCalls)
+	}
+}

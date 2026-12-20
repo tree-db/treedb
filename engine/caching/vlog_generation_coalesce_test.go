@@ -3031,3 +3031,132 @@ func TestVlogGenerationRewrite_ReopenWithReservedLaneDropsPersistedCoalesceOnly(
 		t.Fatalf("expected only stale segment [%d] rewritten, got=%v", idA, stub2.lastRewrite.SourceFileIDs)
 	}
 }
+
+func TestVlogGenerationRewrite_ProtectedMixedLedgerDoesNotBlockFreshPlanning(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	staleAPath, staleA, pA := writeFollowUpTestSegment(t, dir, 253, 1, 5001, bytes.Repeat([]byte{0x71}, 4096))
+	_, peerB, pB := writeFollowUpTestSegment(t, dir, 253, 2, 5002, bytes.Repeat([]byte{0x72}, 4096))
+	_, freshC, pC := writeFollowUpTestSegment(t, dir, 0, 10, 5003, bytes.Repeat([]byte{0x73}, 4096))
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	for k, p := range map[string]page.ValuePtr{"mA": pA, "mB": pB, "mC": pC} {
+		if err := b.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", k, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	freshSegPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{freshC},
+		SegmentsSelected:   1,
+		SelectedBytesTotal: 100 << 10,
+		SelectedBytesLive:  40 << 10,
+		SelectedBytesStale: 60 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: freshC, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60},
+		},
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:      backend,
+		segPlan: freshSegPlan,
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Case 1: persist mixed [staleA(CoalescePeer), liveB(CoalesceOnly)] with
+	// staleA protected -> both dropped, ledger cleared, fresh planning unblocked.
+	mixedLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: staleA, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60, CoalescePeer: true},
+		{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(mixedLedger); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	db.valueLogMu.Lock()
+	db.valueLogRetain[staleAPath] = struct{}{}
+	db.valueLogMu.Unlock()
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("pass 1 expected 0 rewrite calls when protected staleA drops mixed pair, got=%d", stub.rewriteCalls)
+	}
+	if remaining, err := db.currentVlogGenerationRewriteLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("pass 1 expected unrunnable protected mixed ledger cleared, got=%+v", remaining)
+	}
+
+	// Pass 2: fresh planning is no longer starved by the cleared mixed ledger.
+	db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.segmentCalls == 0 {
+		t.Fatalf("pass 2 expected fresh segment planning to run once protected mixed ledger was cleared")
+	}
+
+	// Case 2: 3-entry ledger [staleA(protected), liveB(CoalesceOnly), freshC]
+	// drops [staleA, liveB] while preserving independently runnable freshC.
+	threeLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: staleA, BytesTotal: 100 << 10, BytesLive: 20 << 10, BytesStale: 80 << 10, StaleRatio: 0.80, CoalescePeer: true},
+		{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: freshC, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60},
+	}
+	if err := db.setVlogGenerationRewriteLedger(threeLedger); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger(three): %v", err)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	// Pass 1 executes independently runnable freshC even while [staleA, peerB]
+	// are present; pass 2 drops the blocked [staleA, peerB] pair so fresh
+	// planning is not starved.
+	if stub.rewriteCalls != 1 || len(stub.lastRewrite.SourceFileIDs) != 1 || stub.lastRewrite.SourceFileIDs[0] != freshC {
+		t.Fatalf("expected pass 1 to execute unrelated stale segment [%d], got calls=%d ids=%v", freshC, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.vlogGenerationRewriteQueueFollowupBlockedUntilNS.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	remaining, err := db.currentVlogGenerationRewriteLedger()
+	if err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger(three-pass2): %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected blocked mixed pair cleared on pass 2, got=%+v", remaining)
+	}
+}

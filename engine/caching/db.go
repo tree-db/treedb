@@ -26754,16 +26754,48 @@ planned:
 								rewriteMaxSegments = 2
 							}
 						}
-						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
-						processedRewriteIDs = filterProtectedVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, rewriteOpts.ProtectedPaths)
+						beforeFilterIDs := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
+						processedRewriteIDs = filterProtectedVlogGenerationCoalesceIDs(rewriteLedgerEligible, beforeFilterIDs, rewriteOpts.ProtectedPaths)
 						if db.valueLogReader != nil {
 							processedRewriteIDs = filterReservedLaneVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogReader.ReservedRewriteLanes())
 						}
+						filteredOutByGuard := len(beforeFilterIDs) > 0 && len(processedRewriteIDs) == 0
 						if len(processedRewriteIDs) == 0 {
 							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
 								remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(ledger)
 								if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
 									return fmt.Errorf("clear unrunnable generational coalesce-only rewrite ledger: %w", err)
+								}
+								if dropped > 0 {
+									db.observeVlogGenerationRewriteQueuePrune(dropped)
+								}
+								db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+								return nil
+							}
+							if filteredOutByGuard {
+								// Persisted mixed/coalescing entries were blocked by current
+								// protected-path or reserved-lane guards. Drop those blocked
+								// entries (and any orphaned CoalesceOnly peers) while retaining
+								// any unrelated runnable stale work so fresh planning proceeds.
+								blockedIDs := make(map[uint32]struct{}, len(beforeFilterIDs))
+								for _, id := range beforeFilterIDs {
+									blockedIDs[id] = struct{}{}
+								}
+								remainingLedger := make([]backenddb.ValueLogRewritePlanSegment, 0, len(ledger))
+								dropped := 0
+								for _, seg := range ledger {
+									if _, blocked := blockedIDs[seg.FileID]; blocked {
+										dropped++
+										continue
+									}
+									remainingLedger = append(remainingLedger, seg)
+								}
+								if isVlogGenerationCoalesceOnlyLedger(remainingLedger) && len(remainingLedger) < 2 {
+									dropped += len(remainingLedger)
+									remainingLedger = nil
+								}
+								if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+									return fmt.Errorf("clear protected/reserved generational rewrite ledger entries: %w", err)
 								}
 								if dropped > 0 {
 									db.observeVlogGenerationRewriteQueuePrune(dropped)

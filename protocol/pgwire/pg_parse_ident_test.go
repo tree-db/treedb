@@ -26,6 +26,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('public.Notes'), parse_ident('fallback'))`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), '{}'::text[])`, OIDTextArray, `{}`},
 		{`SELECT COALESCE(parse_ident('public.Notes'), '{}'::text[])`, OIDTextArray, `{public,notes}`},
+		{`SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[]`, OIDTextArray, `{{1,2},{3,4}}`},
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 	}
 	for _, tc := range cases {
@@ -141,5 +142,25 @@ func TestPGWire_TextArrayNullElements(t *testing.T) {
 	}
 	if string(gotJSON) != want {
 		t.Fatalf("appendEncodedText = %q, want %q", string(gotJSON), want)
+	}
+
+	nestedQV := query.ArrayValue([]query.Value{
+		query.ArrayValue([]query.Value{query.Int64Value(1), query.Int64Value(2)}),
+		query.ArrayValue([]query.Value{query.NullValue(), query.StringValue(""), query.StringValue("NULL"), query.StringValue("x\fy")}),
+	})
+	const wantNested = "{{1,2},{NULL,\"\",\"NULL\",\"x\fy\"}}"
+	gotNestedQV, err := appendEncodedQueryValueText(nil, nestedQV, OIDTextArray)
+	if err != nil {
+		t.Fatalf("nested appendEncodedQueryValueText: %v", err)
+	}
+	if string(gotNestedQV) != wantNested {
+		t.Fatalf("nested appendEncodedQueryValueText = %q, want %q", string(gotNestedQV), wantNested)
+	}
+	gotNestedJSON, err := appendEncodedText(nil, []byte(`[[1,2],[null,"","NULL","x\u000cy"]]`), OIDTextArray)
+	if err != nil {
+		t.Fatalf("nested appendEncodedText: %v", err)
+	}
+	if string(gotNestedJSON) != wantNested {
+		t.Fatalf("nested appendEncodedText = %q, want %q", string(gotNestedJSON), wantNested)
 	}
 }

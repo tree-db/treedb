@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -861,15 +862,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			return appendPGArrayText(dst, elems), nil
 		}
 		if oid == OIDTextArray {
-			elems := make([]*string, len(v.Elems))
-			for i, e := range v.Elems {
-				if e.IsNullOrMissing() {
-					continue
-				}
-				s := e.AsString()
-				elems[i] = &s
-			}
-			return appendPGNullableArrayText(dst, elems), nil
+			return appendPGQueryValueArrayText(dst, v.Elems), nil
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
@@ -1101,8 +1094,8 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 		}
 	}
 	if oid == OIDTextArray {
-		if elems, ok := decodeNullableStringArrayValue(v); ok {
-			return appendPGNullableArrayText(dst, elems), nil
+		if elems, ok := decodeAnyArrayValue(v); ok {
+			return appendPGAnyArrayText(dst, elems), nil
 		}
 	}
 	switch x := v.(type) {
@@ -1175,57 +1168,119 @@ func pgArrayElemNeedsQuotes(s string) bool {
 	return false
 }
 
-func decodeNullableStringArrayValue(v any) ([]*string, bool) {
-	switch x := v.(type) {
-	case []*string:
-		return x, true
-	case []string:
-		out := make([]*string, len(x))
-		for i := range x {
-			s := x[i]
-			out[i] = &s
+func appendPGTextArrayElem(dst []byte, s string) []byte {
+	if pgArrayElemNeedsQuotes(s) {
+		dst = append(dst, '"')
+		for j := 0; j < len(s); j++ {
+			if s[j] == '"' || s[j] == '\\' {
+				dst = append(dst, '\\')
+			}
+			dst = append(dst, s[j])
 		}
-		return out, true
-	case []byte:
-		var elems []*string
-		if err := json.Unmarshal(x, &elems); err == nil {
-			return elems, true
-		}
-	case string:
-		var elems []*string
-		if err := json.Unmarshal([]byte(x), &elems); err == nil {
-			return elems, true
-		}
+		return append(dst, '"')
 	}
-	return nil, false
+	return append(dst, s...)
 }
 
-func appendPGNullableArrayText(dst []byte, elems []*string) []byte {
+func appendPGQueryValueArrayText(dst []byte, elems []query.Value) []byte {
 	dst = append(dst, '{')
 	for i, e := range elems {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
-		if e == nil {
+		switch e.Kind {
+		case query.KindMissing, query.KindNull:
 			dst = append(dst, "NULL"...)
-			continue
-		}
-		s := *e
-		if pgArrayElemNeedsQuotes(s) {
-			dst = append(dst, '"')
-			for j := 0; j < len(s); j++ {
-				if s[j] == '"' || s[j] == '\\' {
-					dst = append(dst, '\\')
-				}
-				dst = append(dst, s[j])
+		case query.KindArray:
+			dst = appendPGQueryValueArrayText(dst, e.Elems)
+		case query.KindBool:
+			if e.Bool {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
 			}
-			dst = append(dst, '"')
-		} else {
-			dst = append(dst, s...)
+		case query.KindInt64:
+			dst = strconv.AppendInt(dst, e.I64, 10)
+		case query.KindUint64:
+			dst = strconv.AppendUint(dst, e.U64, 10)
+		case query.KindFloat64:
+			dst = strconv.AppendFloat(dst, e.F64, 'g', -1, 64)
+		case query.KindString:
+			dst = appendPGTextArrayElem(dst, e.AsString())
+		case query.KindBytes:
+			dst = appendPGTextArrayElem(dst, string(e.Bytes))
+		default:
+			if raw, err := json.Marshal(queryValueToAnyForJSON(e)); err == nil {
+				dst = appendPGTextArrayElem(dst, string(raw))
+			} else {
+				dst = appendPGTextArrayElem(dst, e.AsString())
+			}
 		}
 	}
-	dst = append(dst, '}')
-	return dst
+	return append(dst, '}')
+}
+
+func decodeAnyArrayValue(v any) ([]any, bool) {
+	decodeJSON := func(b []byte) ([]any, bool) {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		var elems []any
+		if err := dec.Decode(&elems); err == nil {
+			return elems, true
+		}
+		return nil, false
+	}
+	switch x := v.(type) {
+	case []any:
+		return x, true
+	case []*string:
+		out := make([]any, len(x))
+		for i, e := range x {
+			if e != nil {
+				out[i] = *e
+			}
+		}
+		return out, true
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out, true
+	case []byte:
+		return decodeJSON(x)
+	case string:
+		return decodeJSON([]byte(x))
+	}
+	return nil, false
+}
+
+func appendPGAnyArrayText(dst []byte, elems []any) []byte {
+	dst = append(dst, '{')
+	for i, e := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		switch x := e.(type) {
+		case nil:
+			dst = append(dst, "NULL"...)
+		case []any:
+			dst = appendPGAnyArrayText(dst, x)
+		case string:
+			dst = appendPGTextArrayElem(dst, x)
+		case json.Number:
+			dst = appendPGTextArrayElem(dst, x.String())
+		case bool:
+			if x {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		default:
+			dst = appendPGTextArrayElem(dst, fmt.Sprint(x))
+		}
+	}
+	return append(dst, '}')
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

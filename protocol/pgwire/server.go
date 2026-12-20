@@ -618,6 +618,7 @@ type connHandler struct {
 	txOpts            *stdsql.TxOptions
 	implicitTx        *stdsql.Tx
 	implicitIsolation stdsql.IsolationLevel
+	implicitAdvExit   func()
 	isolation         isolationSettings
 	pid               int32
 	secret            int32
@@ -797,9 +798,9 @@ type implicitXactScoper interface {
 	EnterImplicitXact() func()
 }
 
-func (c *connHandler) enterImplicitXact() func() {
-	if c.tx != nil || c.sqlConn == nil {
-		return func() {}
+func (c *connHandler) ensureImplicitAdvScope() {
+	if c.tx != nil || c.implicitAdvExit != nil || c.sqlConn == nil {
+		return
 	}
 	var exit func()
 	_ = c.sqlConn.Raw(func(driverConn any) error {
@@ -808,10 +809,16 @@ func (c *connHandler) enterImplicitXact() func() {
 		}
 		return nil
 	})
-	if exit == nil {
-		return func() {}
+	c.implicitAdvExit = exit
+}
+
+func (c *connHandler) releaseImplicitAdvScope() {
+	if c.implicitAdvExit == nil {
+		return
 	}
-	return exit
+	exit := c.implicitAdvExit
+	c.implicitAdvExit = nil
+	exit()
 }
 
 func (c *connHandler) releaseSessionAdvisoryLocks() {
@@ -843,6 +850,7 @@ func (c *connHandler) cleanup() {
 	c.txHasExecutedQuery = false
 	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
+	c.releaseImplicitAdvScope()
 	if c.sqlConn != nil {
 		c.releaseSessionAdvisoryLocks()
 		_ = c.sqlConn.Close()
@@ -1006,7 +1014,7 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
-	if c.tx == nil && (c.implicitTx != nil || len(c.isolation.changes) != 0) {
+	if c.tx == nil && (c.implicitTx != nil || c.implicitAdvExit != nil || len(c.isolation.changes) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
 	}
@@ -1051,10 +1059,6 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	}
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)
-	if c.tx == nil && c.implicitTx == nil && len(rest) > 0 {
-		exitImplicit := c.enterImplicitXact()
-		defer exitImplicit()
-	}
 
 	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
 		return wireErr
@@ -1088,6 +1092,8 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 	if c.txState == 'E' {
 		return ErrInFailedTxn, nil
 	}
+
+	c.ensureImplicitAdvScope()
 
 	// COPY ... FROM STDIN / COPY ... FROM '<path_or_glob>'
 	if isCopyStatement(stmt) {
@@ -1598,6 +1604,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			return c.wc.writeCommandComplete(ps.tag)
 		}
+		c.ensureImplicitAdvScope()
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
 		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
 		// goroutine registration, and driver.Value/Rows.Scan boxing.
@@ -1918,6 +1925,7 @@ func (c *connHandler) ensureImplicitTx() error {
 }
 
 func (c *connHandler) commitImplicitTx() error {
+	defer c.releaseImplicitAdvScope()
 	if c.implicitTx == nil {
 		if c.tx == nil && len(c.isolation.changes) > 0 {
 			c.finishIsolation(true)
@@ -1932,6 +1940,7 @@ func (c *connHandler) commitImplicitTx() error {
 }
 
 func (c *connHandler) rollbackImplicitTx() {
+	defer c.releaseImplicitAdvScope()
 	if c.tx == nil {
 		c.finishIsolation(false)
 	}
@@ -2320,6 +2329,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			txOpts.Isolation = c.implicitIsolation
 			c.tx = c.implicitTx
 			c.implicitTx = nil
+			c.releaseImplicitAdvScope()
 			c.txOpts = cloneTxOptions(txOpts)
 			c.txHasExecutedQuery = true
 			c.localSessionUndo = nil
@@ -2339,6 +2349,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			return true, err
 		}
 		c.tx = tx
+		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
 		c.txHasExecutedQuery = false
 		c.localSessionUndo = nil

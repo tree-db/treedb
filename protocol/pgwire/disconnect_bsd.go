@@ -25,14 +25,11 @@ func connDisconnected(nc net.Conn) bool {
 		kq, kqErr := syscall.Kqueue()
 		if kqErr == nil {
 			defer func() { _ = syscall.Close(kq) }()
-			ev := []syscall.Kevent_t{{
-				Ident:  uint64(fd),
-				Filter: syscall.EVFILT_READ,
-				Flags:  syscall.EV_ADD | syscall.EV_ONESHOT,
-			}}
+			var ev [1]syscall.Kevent_t
+			syscall.SetKevent(&ev[0], int(fd), syscall.EVFILT_READ, syscall.EV_ADD|syscall.EV_ONESHOT)
 			var out [1]syscall.Kevent_t
 			ts := syscall.Timespec{}
-			n, kerr := syscall.Kevent(kq, ev, out[:], &ts)
+			n, kerr := syscall.Kevent(kq, ev[:], out[:], &ts)
 			if kerr == nil && n > 0 && out[0].Flags&syscall.EV_EOF != 0 {
 				disconnected = true
 				return true

@@ -60,6 +60,17 @@ type advisoryLockEntry struct {
 	waiters   []chan struct{}
 }
 
+type advisoryWait struct {
+	key    advisoryLockKey
+	shared bool
+}
+
+type advisoryWaitNode struct {
+	requester *sqlConn
+	key       advisoryLockKey
+	shared    bool
+}
+
 // advisoryLockTable coordinates PostgreSQL advisory locks across all
 // connections created by a single Connector.
 //
@@ -76,10 +87,61 @@ type advisoryLockEntry struct {
 type advisoryLockTable struct {
 	mu      sync.Mutex
 	entries map[advisoryLockKey]*advisoryLockEntry
+	waiting map[*sqlConn]advisoryWait
 }
 
 func newAdvisoryLockTable() *advisoryLockTable {
-	return &advisoryLockTable{entries: make(map[advisoryLockKey]*advisoryLockEntry)}
+	return &advisoryLockTable{
+		entries: make(map[advisoryLockKey]*advisoryLockEntry),
+		waiting: make(map[*sqlConn]advisoryWait),
+	}
+}
+
+// wouldDeadlockLocked reports whether having owner wait on (k, shared) would
+// close a cycle in the wait-for graph among incompatible lock holders.
+func (t *advisoryLockTable) wouldDeadlockLocked(owner *sqlConn, k advisoryLockKey, shared bool) bool {
+	if len(t.waiting) == 0 {
+		return false
+	}
+	visited := make(map[*sqlConn]struct{})
+	stack := []advisoryWaitNode{{requester: owner, key: k, shared: shared}}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		e := t.entries[cur.key]
+		if e == nil {
+			continue
+		}
+		if e.exclCount > 0 && e.exclOwner != nil && e.exclOwner != cur.requester {
+			h := e.exclOwner
+			if h == owner {
+				return true
+			}
+			if _, seen := visited[h]; !seen {
+				visited[h] = struct{}{}
+				if w, ok := t.waiting[h]; ok {
+					stack = append(stack, advisoryWaitNode{requester: h, key: w.key, shared: w.shared})
+				}
+			}
+		}
+		if !cur.shared && e.sharedCnt != nil {
+			for h, cnt := range e.sharedCnt {
+				if cnt <= 0 || h == nil || h == cur.requester {
+					continue
+				}
+				if h == owner {
+					return true
+				}
+				if _, seen := visited[h]; !seen {
+					visited[h] = struct{}{}
+					if w, ok := t.waiting[h]; ok {
+						stack = append(stack, advisoryWaitNode{requester: h, key: w.key, shared: w.shared})
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (t *advisoryLockTable) getOrCreateLocked(k advisoryLockKey) *advisoryLockEntry {
@@ -217,25 +279,46 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 	)
 	for {
 		if err := ctx.Err(); err != nil {
+			t.mu.Lock()
+			delete(t.waiting, owner)
+			t.mu.Unlock()
 			return err
 		}
 		if checkDisconnect != nil && checkDisconnect() {
+			t.mu.Lock()
+			delete(t.waiting, owner)
+			t.mu.Unlock()
 			return context.Canceled
 		}
 		owner.advisoryMu.Lock()
 		if owner.advClosed {
+			t.mu.Lock()
+			delete(t.waiting, owner)
+			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
 			return fmt.Errorf("%w: connection is closed", driver.ErrBadConn)
 		}
 		t.mu.Lock()
 		e := t.getOrCreateLocked(k)
 		if t.canAcquireLocked(e, owner, shared) {
+			delete(t.waiting, owner)
 			t.recordAcquireLocked(e, owner, shared)
 			owner.trackAdvisoryLockLocked(k, shared, xact)
 			t.mu.Unlock()
 			owner.advisoryMu.Unlock()
 			return nil
 		}
+		if t.wouldDeadlockLocked(owner, k, shared) {
+			delete(t.waiting, owner)
+			t.cleanupIfEmptyLocked(k, e)
+			t.mu.Unlock()
+			owner.advisoryMu.Unlock()
+			return schemaErr("40P01", "deadlock detected")
+		}
+		if t.waiting == nil {
+			t.waiting = make(map[*sqlConn]advisoryWait)
+		}
+		t.waiting[owner] = advisoryWait{key: k, shared: shared}
 		waitCh := make(chan struct{})
 		e.waiters = append(e.waiters, waitCh)
 		t.mu.Unlock()
@@ -254,6 +337,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 			case <-tickCh:
 				if checkDisconnect() {
 					t.mu.Lock()
+					delete(t.waiting, owner)
 					t.removeWaiterLocked(e, waitCh)
 					t.cleanupIfEmptyLocked(k, e)
 					t.mu.Unlock()
@@ -261,6 +345,7 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 				}
 			case <-ctx.Done():
 				t.mu.Lock()
+				delete(t.waiting, owner)
 				t.removeWaiterLocked(e, waitCh)
 				t.cleanupIfEmptyLocked(k, e)
 				t.mu.Unlock()

@@ -1166,3 +1166,105 @@ func TestPGAdvisoryLock_InsertReturningAndFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestPGAdvisoryLock_DeadlockDetection(t *testing.T) {
+	connector, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Case 1: Shared -> exclusive upgrade deadlock on the same key (1101).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock_shared(1101)`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock_shared(1101)`)
+
+	c1Done := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		c1Done <- c1.QueryRowContext(ctx, `SELECT pg_advisory_lock(1101)`).Scan(&dummy)
+	}()
+
+	// Wait until c1 registers as waiting on 1101.
+	connector.advisoryMu.Lock()
+	tbl := connector.advisoryLocks
+	connector.advisoryMu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		n := len(tbl.waiting)
+		tbl.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// c2 requesting exclusive upgrade on 1101 must immediately fail with SQLSTATE 40P01.
+	advLockQuerySQLState(t, ctx, c2, "40P01", `SELECT pg_advisory_lock(1101)`)
+
+	// Releasing c2's shared hold lets c1's upgrade succeed.
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock_shared(1101)`) {
+		t.Fatal("c2 unlock_shared 1101 failed")
+	}
+	select {
+	case err := <-c1Done:
+		if err != nil {
+			t.Fatalf("c1 upgrade after c2 unlock failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("c1 upgrade did not unblock after c2 unlock")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+
+	// Case 2: Opposite-order exclusive deadlock (1102 <-> 1103).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(1102)`)
+	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_lock(1103)`)
+
+	c1Done2 := make(chan error, 1)
+	go func() {
+		var dummy stdsql.NullBool
+		c1Done2 <- c1.QueryRowContext(ctx, `SELECT pg_advisory_lock(1103)`).Scan(&dummy)
+	}()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tbl.mu.Lock()
+		n := len(tbl.waiting)
+		tbl.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	advLockQuerySQLState(t, ctx, c2, "40P01", `SELECT pg_advisory_lock(1102)`)
+
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(1103)`) {
+		t.Fatal("c2 unlock 1103 failed")
+	}
+	select {
+	case err := <-c1Done2:
+		if err != nil {
+			t.Fatalf("c1 lock 1103 after c2 unlock failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("c1 lock 1103 did not unblock after c2 unlock")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+
+	tbl.mu.Lock()
+	entries, waiting := len(tbl.entries), len(tbl.waiting)
+	tbl.mu.Unlock()
+	if entries != 0 || waiting != 0 {
+		t.Fatalf("expected empty lock table after deadlock tests, got entries=%d waiting=%d", entries, waiting)
+	}
+}

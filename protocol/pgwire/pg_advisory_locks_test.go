@@ -212,3 +212,142 @@ func TestPGWire_DiscardAllReleasesSessionLocks(t *testing.T) {
 	}
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGWire_ExtendedQueryHoldsXactLockUntilSync(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	// Send Parse + Bind + Execute + Flush (no Sync yet).
+	cA.writeParse("", `SELECT pg_advisory_xact_lock(1201)`, nil)
+	cA.writeBind("", "", nil, nil, nil)
+	cA.writeExecute("", 0)
+	if err := cA.writeMsg(msgFlush, nil); err != nil {
+		t.Fatalf("write Flush: %v", err)
+	}
+	if err := cA.w.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	// Drain responses up to CommandComplete (no ReadyForQuery until Sync).
+	for {
+		typ, payload, err := cA.readMsg()
+		if err != nil {
+			t.Fatalf("read extended response: %v", err)
+		}
+		if typ == respError {
+			t.Fatalf("unexpected error response: %+v", parseErrorPayload(payload))
+		}
+		if typ == respCommandComplete {
+			break
+		}
+	}
+
+	// Between Execute and Sync, the xact lock MUST remain held.
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1201)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "f" {
+		t.Fatalf("client B acquired 1201 before client A sent Sync: %+v", res)
+	}
+
+	// Sync commits the implicit transaction and releases 1201.
+	cA.writeSync()
+	if res := cA.readUntilReady(t); res.err != nil {
+		t.Fatalf("client A Sync failed: %s: %v", res.err.Code, res.err)
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1201)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("client B could not acquire 1201 after client A Sync: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGWire_MultiStatementTxnBoundaries(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	// Case 1: SELECT pg_advisory_xact_lock(1202); COMMIT; SELECT pg_advisory_lock(1203)
+	// COMMIT must release 1202 even while statement 3 blocks on 1203.
+	if res := cB.simpleQuery(`SELECT pg_advisory_lock(1203)`); res.err != nil {
+		t.Fatalf("client B lock 1203: %s: %v", res.err.Code, res.err)
+	}
+	aDone := make(chan queryResult, 1)
+	go func() {
+		aDone <- cA.simpleQuery(`SELECT pg_advisory_xact_lock(1202); COMMIT; SELECT pg_advisory_lock(1203)`)
+	}()
+
+	// Wait until 1202 is released after COMMIT while statement 3 blocks on 1203.
+	time.Sleep(60 * time.Millisecond)
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1202)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1203)`)
+		t.Fatalf("COMMIT inside multi-statement did not release xact lock 1202: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1202)`)
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1203)`)
+	select {
+	case res := <-aDone:
+		if res.err != nil {
+			t.Fatalf("case 1 client A failed: %s: %v", res.err.Code, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("case 1 client A did not complete")
+	}
+	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+
+	// Case 2: Message starting inside an explicit tx and continuing after COMMIT.
+	for _, stmt := range []string{`BEGIN`, `SELECT pg_advisory_xact_lock(1204)`} {
+		if res := cA.simpleQuery(stmt); res.err != nil {
+			t.Fatalf("case 2 setup %s: %s: %v", stmt, res.err.Code, res.err)
+		}
+	}
+	if res := cB.simpleQuery(`SELECT pg_advisory_lock(1206)`); res.err != nil {
+		t.Fatalf("client B lock 1206: %s: %v", res.err.Code, res.err)
+	}
+	aDone2 := make(chan queryResult, 1)
+	go func() {
+		aDone2 <- cA.simpleQuery(`COMMIT; SELECT pg_advisory_xact_lock(1205); SELECT pg_advisory_lock(1206)`)
+	}()
+
+	// Wait until client A has committed 1204 and acquired 1205 while blocked on 1206.
+	deadline := time.Now().Add(3 * time.Second)
+	held1205 := false
+	for time.Now().Before(deadline) {
+		res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1205)`)
+		if res.err != nil {
+			t.Fatalf("client B probe 1205: %s: %v", res.err.Code, res.err)
+		}
+		if len(res.rows) == 1 && string(res.rows[0][0]) == "f" {
+			held1205 = true
+			break
+		}
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1205)`)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !held1205 {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1206)`)
+		t.Fatal("post-COMMIT xact lock 1205 was not held while final statement blocked on 1206")
+	}
+	// Pre-COMMIT lock 1204 must already be free.
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1204)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1206)`)
+		t.Fatalf("pre-COMMIT lock 1204 was not released: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1204)`)
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1206)`)
+	select {
+	case res := <-aDone2:
+		if res.err != nil {
+			t.Fatalf("case 2 client A failed: %s: %v", res.err.Code, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("case 2 client A did not complete")
+	}
+	// Post-message, 1205 must be released.
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1205)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("post-COMMIT lock 1205 was not released after message finished: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}

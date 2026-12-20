@@ -387,10 +387,18 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 
 		// With ZSTD pinned by HasBlockCodec=true, MinLZ is rejected by
 		// IsCandidateLegalForStream, so ZSTD must NOT be excluded as ProbeFailed
-		// (which would collapse to raw).
-		mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
-		if mode != vlogWriteBlock || codec != valuelog.BlockCodecZSTD {
-			t.Fatalf("ZSTD-pinned auto mode collapsed away from ZSTD: got (%v, %v), want (block, zstd)", mode, codec)
+		// (which would collapse to raw) regardless of incumbent.
+		for _, incumbent := range []vlogAutoCandidate{
+			vlogAutoCandidateBlockZSTD,
+			vlogAutoCandidateOff,
+			vlogAutoCandidateBlockMinLZ,
+		} {
+			sel.currentCandidate = incumbent
+			sel.modeBytes = 0
+			mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
+			if mode != vlogWriteBlock || codec != valuelog.BlockCodecZSTD {
+				t.Fatalf("ZSTD-pinned auto mode with incumbent=%v collapsed away from ZSTD: got (%v, %v), want (block, zstd)", incumbent, mode, codec)
+			}
 		}
 	})
 
@@ -1144,6 +1152,52 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		}
 		if after.samples != before.samples || after.ratio != before.ratio || after.throughput != before.throughput {
 			t.Fatalf("shared dictID=101 metrics lost after single_value rotation: got %+v, want %+v", after, before)
+		}
+	})
+
+	t.Run("seed_dict_candidate_preserves_measured_active_and_inactive_slots", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1024, 2000, false)
+		sel.observeWithDictID(vlogWriteDictLZ4, valuelog.BlockCodecLZ4, 101, 4<<10, 1536, 1500, false)
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 202)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 1280, 2500, false)
+		sel.observeWithDictID(vlogWriteDictLZ4, valuelog.BlockCodecLZ4, 202, 4<<10, 1792, 1800, false)
+
+		sel.mu.Lock()
+		activeZSTDBefore := sel.metrics[vlogAutoCandidateDict]
+		activeLZ4Before := sel.metrics[vlogAutoCandidateDictLZ4]
+		inactiveZSTDBefore := sel.activeDictEntries[vlogDictClassSingleValue].metrics[0]
+		inactiveLZ4Before := sel.activeDictEntries[vlogDictClassSingleValue].metrics[1]
+		sel.mu.Unlock()
+
+		// Reseed both active (202) and inactive (101) dict generations with a
+		// stronger ratio hint; real measurements and seeded=false must survive.
+		sel.seedDictCandidateForDict(202, 0.05)
+		sel.seedDictCandidateForDict(101, 0.05)
+
+		sel.mu.Lock()
+		defer sel.mu.Unlock()
+		if sel.seededCandidates[vlogAutoCandidateDict] || sel.seededCandidates[vlogAutoCandidateDictLZ4] {
+			t.Fatalf("reseeding marked measured active dict 202 as seeded: zstd=%t lz4=%t",
+				sel.seededCandidates[vlogAutoCandidateDict], sel.seededCandidates[vlogAutoCandidateDictLZ4])
+		}
+		if sel.metrics[vlogAutoCandidateDict] != activeZSTDBefore || sel.metrics[vlogAutoCandidateDictLZ4] != activeLZ4Before {
+			t.Fatalf("reseeding overwrote measured active dict 202 metrics: got (%+v, %+v), want (%+v, %+v)",
+				sel.metrics[vlogAutoCandidateDict], sel.metrics[vlogAutoCandidateDictLZ4],
+				activeZSTDBefore, activeLZ4Before)
+		}
+		e101 := sel.activeDictEntries[vlogDictClassSingleValue]
+		if e101.seeded[0] || e101.seeded[1] {
+			t.Fatalf("reseeding marked measured inactive dict 101 as seeded: %+v", e101.seeded)
+		}
+		if e101.metrics[0] != inactiveZSTDBefore || e101.metrics[1] != inactiveLZ4Before {
+			t.Fatalf("reseeding overwrote measured inactive dict 101 metrics: got (%+v, %+v), want (%+v, %+v)",
+				e101.metrics[0], e101.metrics[1], inactiveZSTDBefore, inactiveLZ4Before)
 		}
 	})
 }

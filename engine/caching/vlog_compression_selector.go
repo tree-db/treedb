@@ -1220,6 +1220,10 @@ func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio 
 			e := &s.activeDictEntries[idx]
 			applySeed := func(slot int, r float64) {
 				m := e.metrics[slot]
+				if m.samples > 0 && !e.seeded[slot] {
+					// Preserve real measurements; never re-mark a measured dict as seeded.
+					return
+				}
 				if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
 					m.ratio = r
 				}
@@ -1244,21 +1248,27 @@ func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio 
 		}
 	}
 
-	m := s.metrics[vlogAutoCandidateDict]
-	if m.samples == 0 || ratio < normalizeMetricRatio(m.ratio) {
-		m.ratio = ratio
+	applyActiveSeed := func(cand vlogAutoCandidate, r float64) {
+		m := s.metrics[cand]
+		if m.samples > 0 && !s.seededCandidates[cand] {
+			// Preserve real measurements; never re-mark a measured dict as seeded.
+			return
+		}
+		if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
+			m.ratio = r
+		}
+		// Keep throughput neutral to avoid biasing policy decisions toward "size at
+		// all costs" in throughput mode.
+		if m.throughput <= 0 {
+			m.throughput = 1.0
+		}
+		if m.samples == 0 {
+			m.samples = 1
+		}
+		s.metrics[cand] = m
+		s.seededCandidates[cand] = true
 	}
-	// Keep throughput neutral to avoid biasing policy decisions toward "size at
-	// all costs" in throughput mode.
-	if m.throughput <= 0 {
-		m.throughput = 1.0
-	}
-	if m.samples == 0 {
-		m.samples = 1
-	}
-	s.metrics[vlogAutoCandidateDict] = m
-	s.seededCandidates[vlogAutoCandidateDict] = true
-
+	applyActiveSeed(vlogAutoCandidateDict, ratio)
 	if !s.disableDictLZ4 {
 		// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
 		// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
@@ -1266,18 +1276,7 @@ func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio 
 		if lz4Ratio > 0.97 {
 			lz4Ratio = 0.97
 		}
-		ml := s.metrics[vlogAutoCandidateDictLZ4]
-		if ml.samples == 0 || lz4Ratio < normalizeMetricRatio(ml.ratio) {
-			ml.ratio = lz4Ratio
-		}
-		if ml.throughput <= 0 {
-			ml.throughput = 1.0
-		}
-		if ml.samples == 0 {
-			ml.samples = 1
-		}
-		s.metrics[vlogAutoCandidateDictLZ4] = ml
-		s.seededCandidates[vlogAutoCandidateDictLZ4] = true
+		applyActiveSeed(vlogAutoCandidateDictLZ4, lz4Ratio)
 	}
 	s.saveActiveDictMetricsLocked()
 }
@@ -2182,6 +2181,14 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 		s.modeBytes += rawBytes
 		return current
 	}
+	if trustCompetition {
+		// Honor the stream-legal winner returned by shared competition before
+		// applying the legacy MinLZ-vs-ZSTD Pareto checks.
+		s.switches[current][target]++
+		s.currentCandidate = target
+		s.modeBytes = rawBytes
+		return target
+	}
 	// Honor the MinLZ-vs-ZSTD Pareto gate symmetrically in switch decisions:
 	// - When ZSTD is current and is now dominated by MinLZ under the Pareto gate,
 	//   switch away from ZSTD to the highest-ranked eligible target (MinLZ, LZ4,
@@ -2198,12 +2205,6 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 		s.blockZSTDDominatedByMinLZ(false) {
 		s.modeBytes += rawBytes
 		return current
-	}
-	if trustCompetition {
-		s.switches[current][target]++
-		s.currentCandidate = target
-		s.modeBytes = rawBytes
-		return target
 	}
 	currentScore := s.candidateScore(current)
 	targetScore := s.candidateScore(target)

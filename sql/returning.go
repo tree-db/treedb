@@ -1409,6 +1409,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, pErr
 	} else if isPart {
@@ -1740,6 +1741,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, stats, pErr
 	} else if isPart {
@@ -1921,6 +1923,7 @@ func execDeleteReturning(
 		return nil, err
 	}
 	defer unlock()
+	ctx = withTableLockHeld(ctx)
 	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
 		return nil, pErr
 	} else if isPart {

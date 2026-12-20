@@ -571,10 +571,39 @@ func (c *sqlConn) ReleaseSessionAdvisoryLocks() {
 	c.releaseAllSessionAdvisoryLocks()
 }
 
+type advisoryTableLockCtxKey struct{}
+
+func withTableLockHeld(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, advisoryTableLockCtxKey{}, true)
+}
+
+func tableLockHeldFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(advisoryTableLockCtxKey{}).(bool)
+	return v
+}
+
 // ReleaseXactAdvisoryLocks releases all transaction-level advisory locks held
 // by this connection while preserving session-level advisory locks.
 func (c *sqlConn) ReleaseXactAdvisoryLocks() {
 	c.releaseAllXactAdvisoryLocks()
+}
+
+// HasXactAdvisoryLocks reports whether this connection currently holds any
+// transaction-level advisory locks.
+func (c *sqlConn) HasXactAdvisoryLocks() bool {
+	if c == nil {
+		return false
+	}
+	c.advisoryMu.Lock()
+	n := len(c.xactAdvLocks)
+	c.advisoryMu.Unlock()
+	return n > 0
 }
 
 // RollbackXactAdvisoryLocksToTopSavepoint releases transaction-level advisory
@@ -853,7 +882,7 @@ func exprHasBlockingAdvisoryLock(e Expr) bool {
 			found = true
 			return cur, false, false, nil
 		}
-		return cur, false, false, nil
+		return cur, false, true, nil
 	})
 	return found
 }
@@ -903,6 +932,9 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 
 	if len(args) < 1 || len(args) > 2 {
 		return nil, true, fmt.Errorf("%w: %s requires 1 or 2 arguments", ErrSyntax, upper)
+	}
+	if !tryOp && !unlock && tableLockHeldFromContext(ctx) {
+		return nil, true, schemaErr("0A000", "blocking advisory locks are not supported while holding a table lock")
 	}
 
 	return query.CallCustom(upper, func(evalArgs []query.Value) (query.Value, error) {

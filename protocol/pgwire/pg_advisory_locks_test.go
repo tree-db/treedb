@@ -913,4 +913,11 @@ func TestPGWire_BeginPreservesExecutedQueryForAdvScope(t *testing.T) {
 		t.Fatalf("cB could not acquire 2701 after ROLLBACK: %+v", res)
 	}
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+
+	// SET (without any xact advisory lock) followed by BEGIN MUST still allow
+	// SET TRANSACTION ISOLATION LEVEL SERIALIZABLE.
+	if res := cA.simpleQuery(`SET application_name = 'test'; BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`); res.err != nil {
+		t.Fatalf("SET + BEGIN + SET TRANSACTION ISOLATION LEVEL failed: %s: %v", res.err.Code, res.err)
+	}
+	_ = cA.simpleQuery(`ROLLBACK`)
 }

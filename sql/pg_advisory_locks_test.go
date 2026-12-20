@@ -1855,9 +1855,16 @@ func TestPGAdvisoryLock_MixedReturningTableLockNoDeadlock(t *testing.T) {
 
 	advLockQueryNull(t, ctx, cA, `SELECT pg_advisory_lock(2801)`)
 
-	// Blocking advisory lock inside RETURNING is rejected immediately with 0A000
-	// so it cannot deadlock against the table write lock.
+	// Blocking advisory lock inside RETURNING (direct or wrapped) and inside
+	// DML VALUES is rejected immediately with 0A000 so it cannot deadlock
+	// against table locks.
 	advLockQuerySQLState(t, ctx, cB, "0A000", `INSERT INTO adv_mix (id) VALUES (1) RETURNING pg_advisory_lock(2801)`)
+	advLockQuerySQLState(t, ctx, cB, "0A000", `INSERT INTO adv_mix (id) VALUES (1) RETURNING pg_advisory_lock(2801) IS NULL`)
+	advLockQuerySQLState(t, ctx, cB, "0A000", `INSERT INTO adv_mix (id) VALUES (pg_advisory_lock(2801)) RETURNING id`)
+	// A can still insert into adv_mix without deadlock.
+	if _, err := cA.ExecContext(ctx, `INSERT INTO adv_mix (id) VALUES (4)`); err != nil {
+		t.Fatalf("cA insert after rejected blocking DML: %v", err)
+	}
 
 	// Non-blocking try_lock in RETURNING still works without blocking or deadlocking.
 	if advLockQueryBool(t, ctx, cB, `INSERT INTO adv_mix (id) VALUES (2) RETURNING pg_try_advisory_lock(2801)`) {

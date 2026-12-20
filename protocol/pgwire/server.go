@@ -798,6 +798,21 @@ type sessionAdvisoryLockReleaser interface {
 type xactAdvisoryLockReleaser interface {
 	ReleaseXactAdvisoryLocks()
 	RollbackXactAdvisoryLocksToTopSavepoint()
+	HasXactAdvisoryLocks() bool
+}
+
+func (c *connHandler) hasXactAdvisoryLocks() bool {
+	if c.sqlConn == nil {
+		return false
+	}
+	has := false
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if r, ok := driverConn.(xactAdvisoryLockReleaser); ok {
+			has = r.HasXactAdvisoryLocks()
+		}
+		return nil
+	})
+	return has
 }
 
 func (c *connHandler) releaseXactLocksOnError(isDeadlock bool) {
@@ -2381,11 +2396,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err != nil {
 			return true, err
 		}
-		hadImplicitAdv := c.implicitAdvExit != nil
+		hadXactAdv := c.hasXactAdvisoryLocks()
 		c.tx = tx
 		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
-		c.txHasExecutedQuery = hadImplicitAdv
+		c.txHasExecutedQuery = hadXactAdv
 		c.localSessionUndo = nil
 		c.txState = 'T'
 		return true, c.wc.writeCommandComplete("BEGIN")

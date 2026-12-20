@@ -4454,4 +4454,77 @@ func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *t
 		t.Fatalf("expected discarded (%d) + retry processed (%d) <= MaxCopiedBytes (%d)",
 			statsTight.DiscardedValueBytesCopied, statsTight.SourceBytesProcessed, exactMixedBudget)
 	}
+
+	// Case 3: smaller live peer (512B) + stale peer with two larger live
+	// records (1024B each + 4096B dead). After discarding the two 1024B
+	// records, remaining budget equals only the 512B live peer (< 1024B
+	// first stale record). Strict first-record enforcement MUST reject the
+	// first stale record so discarded + processed <= MaxCopiedBytes.
+	dir3 := t.TempDir()
+	d3, err := Open(Options{Dir: dir3})
+	if err != nil {
+		t.Fatalf("Open d3: %v", err)
+	}
+	t.Cleanup(func() { _ = d3.Close() })
+	q1 := appendPointersInNewSegment(t, dir3, defaultRewriteLaneID, 1, 53_100_000, 3, func(i int) []byte {
+		if i < 2 {
+			return bytes.Repeat([]byte{byte(0x41 + i)}, 1024)
+		}
+		return bytes.Repeat([]byte{0x43}, 4096)
+	})
+	q2 := appendPointersInNewSegment(t, dir3, defaultRewriteLaneID, 2, 53_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0x51}, 512)
+	})
+	q3 := appendPointersInNewSegment(t, dir3, defaultRewriteLaneID, 3, 53_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0x61}, 512)
+	})
+	b3 := d3.NewBatch().(*Batch)
+	for k, p := range map[string]page.ValuePtr{"q1-0": q1[0], "q1-1": q1[1], "q2-0": q2[0], "q3-act": q3[0]} {
+		if err := b3.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer %s: %v", k, err)
+		}
+	}
+	if err := b3.Write(); err != nil {
+		t.Fatalf("Write d3: %v", err)
+	}
+	closeNoErr(t, b3)
+	if err := d3.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet d3: %v", err)
+	}
+	id3_1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id3_2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	d3Set := d3.valueLogManager.CurrentSetNoRefresh()
+	if d3Set == nil {
+		t.Fatalf("CurrentSetNoRefresh d3 returned nil")
+	}
+	_, copyByFile3, err := d3.estimateValueLogLiveAndCopyBytesBySegment(ctx)
+	_ = d3.valueLogManager.Release(d3Set)
+	if err != nil {
+		t.Fatalf("estimateValueLogLiveAndCopyBytesBySegment d3: %v", err)
+	}
+	smallerPeerBudget := copyByFile3[id3_1] + copyByFile3[id3_2]
+	if copyByFile3[id3_2] >= copyByFile3[id3_1]/2 {
+		t.Fatalf("expected smaller live peer (%d) < single stale record (~%d)", copyByFile3[id3_2], copyByFile3[id3_1]/2)
+	}
+	statsStrict, err := d3.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+		MaxCopiedBytes:                smallerPeerBudget,
+	})
+	if err != nil {
+		t.Fatalf("strict first-record mixed cap retry: %v", err)
+	}
+	if statsStrict.DiscardedValueBytesCopied <= 0 {
+		t.Fatalf("expected DiscardedValueBytesCopied > 0 on strict retry case, got=%+v", statsStrict)
+	}
+	if statsStrict.RecordsCopied != 0 || statsStrict.SourceBytesProcessed != 0 {
+		t.Fatalf("expected retry to reject first 1024B stale record under remaining ~512B budget, got RecordsCopied=%d SourceBytesProcessed=%d stats=%+v",
+			statsStrict.RecordsCopied, statsStrict.SourceBytesProcessed, statsStrict)
+	}
+	if statsStrict.DiscardedValueBytesCopied+statsStrict.SourceBytesProcessed > smallerPeerBudget {
+		t.Fatalf("expected discarded (%d) + processed (%d) <= MaxCopiedBytes (%d)",
+			statsStrict.DiscardedValueBytesCopied, statsStrict.SourceBytesProcessed, smallerPeerBudget)
+	}
 }

@@ -26795,7 +26795,16 @@ planned:
 			stats, err := rewriter.ValueLogRewriteOnline(ctx, rewriteOpts)
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
+			discardedCharged := false
+			chargeDiscardedCopyWork := func() {
+				if discardedCharged || stats.DiscardedValueBytesCopied <= 0 {
+					return
+				}
+				discardedCharged = true
+				db.vlogGenerationConsumeRewriteBudgetBytes(stats.DiscardedValueBytesCopied, activeSourceIdx)
+			}
 			handleRejectedCoalesce := func(label string) error {
+				chargeDiscardedCopyWork()
 				db.debugVlogMaintf("rewrite_skip reason=%s %s=1 source_ids=%d dur_ms=%.3f", vlogGenerationReasonString(reason), label, len(processedRewriteIDs), float64(rewriteDur.Microseconds())/1000)
 				db.recordVlogGenerationCoalesceRejected(processedRewriteIDs)
 				checkLedger := rewriteLedgerEligible
@@ -26819,6 +26828,7 @@ planned:
 				return nil
 			}
 			handleMixedCoalesceAbort := func(label string) error {
+				chargeDiscardedCopyWork()
 				currentLedger, ledgerErr := db.currentVlogGenerationRewriteLedger()
 				if ledgerErr != nil {
 					return fmt.Errorf("load generational rewrite ledger after %s: %w", label, ledgerErr)
@@ -26868,6 +26878,7 @@ planned:
 				} else if errors.Is(err, context.DeadlineExceeded) {
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
 				}
+				chargeDiscardedCopyWork()
 				return fmt.Errorf("generational rewrite: %w", err)
 			}
 			if stats.SegmentCountReductionAborted {
@@ -27424,6 +27435,7 @@ planned:
 			if consumed > 0 {
 				db.vlogGenerationConsumeRewriteBudgetBytes(consumed, activeSourceIdx)
 			}
+			chargeDiscardedCopyWork()
 			if len(processedRewriteIDs) > 0 &&
 				!rewriteOpts.RequireSegmentCountReduction &&
 				!rewriteOpts.RequireMultipleContributingSources &&

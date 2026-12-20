@@ -410,6 +410,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// unpublished-output teardown and no caller-supplied guards), signaling
 	// the wrapper to retry ordinary stale reclamation without coalescing.
 	retryStaleOnlyWithoutCoalesce *bool
+	// strictFirstRecordCopyBudget enforces MaxCopiedBytes even on the first
+	// scanned record (used on stale-only retries after discarded copy work so
+	// discarded + processed never exceeds the caller's original MaxCopiedBytes).
+	strictFirstRecordCopyBudget bool
 	// coalesceCopyBytesByID carries per-segment live record lengths excluding
 	// 4 CRC bytes per physical record so MaxCopiedBytes selection matches
 	// execution byte accounting.
@@ -4659,6 +4663,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				return stats, nil
 			}
 			staleOnlyOpts.MaxCopiedBytes = rem
+			staleOnlyOpts.strictFirstRecordCopyBudget = true
 		}
 		staleOnlyOpts.AllowSmallRewriteLaneCoalesce = false
 		staleOnlyOpts.disableSmallRewriteLaneCoalesce = true
@@ -5688,7 +5693,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							return err
 						}
 						sourceBytes = int64(recordLen)
-						if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+						if (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 							budgetSkippedRecord = true
 							stopScanning = true
 							break
@@ -5701,7 +5706,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						return err
 					}
 					sourceBytes = int64(recordLen)
-					if selectedSourceBytes > 0 && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+					if (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 						budgetSkippedRecord = true
 						stopScanning = true
 						break

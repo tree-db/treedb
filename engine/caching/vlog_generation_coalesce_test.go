@@ -279,6 +279,8 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	rewriteCalls    int
 	rewriteErr      error
 	rewriteAborted  bool
+	rewriteStats    backenddb.ValueLogRewriteStats
+	rewriteStatsSet bool
 	lastRewrite     backenddb.ValueLogRewriteOnlineOptions
 }
 
@@ -311,6 +313,16 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.C
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteOnline(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
 	b.rewriteCalls++
 	b.lastRewrite = opts
+	if b.rewriteStatsSet {
+		st := b.rewriteStats
+		if st.SourceSegmentsRequested == 0 {
+			st.SourceSegmentsRequested = len(opts.SourceFileIDs)
+		}
+		if b.rewriteErr != nil {
+			return st, b.rewriteErr
+		}
+		return st, nil
+	}
 	if b.rewriteErr != nil {
 		return backenddb.ValueLogRewriteStats{}, b.rewriteErr
 	}
@@ -2812,4 +2824,86 @@ func TestVlogGenerationRewrite_PersistedCoalesceGroupDropsProtectedPeerBeforeExe
 	} else if len(remaining) != 0 {
 		t.Fatalf("expected unrunnable persisted coalesce ledger cleared, got=%+v", remaining)
 	}
+}
+
+func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T) {
+	runCase := func(name string, ledger []backenddb.ValueLogRewritePlanSegment, errRet error, statsRet backenddb.ValueLogRewriteStats, wantDeduct int64) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			stub := &chunkEmptyThenSegmentCoalesceBackend{
+				DB:              backend,
+				rewriteErr:      errRet,
+				rewriteStats:    statsRet,
+				rewriteStatsSet: true,
+			}
+			db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+			t.Cleanup(cleanup)
+
+			const startTokens = int64(64 << 20)
+			db.valueLogGenerationWarmTarget = 4 << 20
+			db.valueLogRewriteMinSegmentAge = 0
+			db.valueLogRewriteTriggerBytes = 0
+			db.valueLogGenerationHotTarget = 0
+			db.valueLogRewriteTriggerRatioPPM = 300_000
+			db.valueLogRewriteBudgetBytes = startTokens
+			db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+
+			if err := db.setVlogGenerationRewriteLedger(ledger); err != nil {
+				t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+			}
+			db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				bypassQuiet:           true,
+				skipRetainedPruneWait: true,
+				skipCheckpoint:        true,
+				rewriteDebtDrain:      true,
+				debugSource:           "rewrite_queue_pending",
+			})
+			if stub.rewriteCalls != 1 {
+				t.Fatalf("expected 1 rewrite call, got=%d", stub.rewriteCalls)
+			}
+			gotTokens := db.vlogGenerationRewriteBudgetTokensBytes.Load()
+			if gotTokens != startTokens-wantDeduct {
+				t.Fatalf("expected token balance %d (deducted %d), got=%d (deducted %d)",
+					startTokens-wantDeduct, wantDeduct, gotTokens, startTokens-gotTokens)
+			}
+		})
+	}
+
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID A: %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID B: %v", err)
+	}
+	coalescePair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	mixedPair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+
+	runCase("non_reducing_coalesce_abort", coalescePair, nil, backenddb.ValueLogRewriteStats{
+		SegmentCountReductionAborted: true,
+		DiscardedValueBytesCopied:    3072,
+	}, 3072)
+	runCase("swap_cap_coalesce_abort", coalescePair, backenddb.ErrDeferredRewriteSwapCapExceeded, backenddb.ValueLogRewriteStats{
+		DiscardedValueBytesCopied: 4096,
+	}, 4096)
+	runCase("mixed_swap_cap_abort", mixedPair, backenddb.ErrDeferredRewriteSwapCapExceeded, backenddb.ValueLogRewriteStats{
+		DiscardedValueBytesCopied: 2048,
+	}, 2048)
+	runCase("normal_completion_charges_processed_plus_discarded_once", coalescePair, nil, backenddb.ValueLogRewriteStats{
+		RecordsCopied:             2,
+		SourceBytesProcessed:      1024,
+		DiscardedValueBytesCopied: 2048,
+	}, 3072)
 }

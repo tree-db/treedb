@@ -25496,6 +25496,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			MinSegmentAge:        db.valueLogRewriteMinSegmentAge,
 		}
 		planStart := time.Now()
+		runSegmentPlan := !hasChunkPlanner
 		if hasChunkPlanner {
 			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
 			cancel()
@@ -25603,6 +25604,11 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					chunkPlan.AgeBlockedMinRemainingAge.Milliseconds(),
 					planOpts.MinSegmentAge.Milliseconds(),
 				)
+			} else if hasPlanner && !stagePending {
+				// Chunk planning skips fully-live chunks and does not surface
+				// small sealed rewrite-lane coalescing pairs. Fall back to the
+				// segment planner using the same planOpts (including warm target).
+				runSegmentPlan = true
 			} else {
 				if stagePending {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
@@ -25617,7 +25623,11 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			if updatePlanTimestamp {
 				db.vlogGenerationLastRewritePlanUnixNano.Store(now.UnixNano())
 			}
-		} else {
+		}
+		if runSegmentPlan && hasPlanner {
+			if hasChunkPlanner {
+				ctx, cancel = db.vlogGenerationRewritePlanContext(30*time.Second, opts)
+			}
 			plan, err := planner.ValueLogRewritePlan(ctx, planOpts)
 			cancel()
 			planDur := time.Since(planStart)
@@ -26142,6 +26152,18 @@ planned:
 						processedRewriteIDs = vlogGenerationRewriteLedgerChunk(plannedLedgerForExec, rewriteMaxSegments, chunkBudgetTokens)
 					}
 					if len(processedRewriteIDs) == 0 {
+						if isVlogGenerationCoalesceOnlyLedger(plannedLedgerForExec) {
+							currentLedger, _ := db.currentVlogGenerationRewriteLedger()
+							remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(currentLedger)
+							if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+								return fmt.Errorf("clear unrunnable generational coalesce-only rewrite ledger: %w", err)
+							}
+							if dropped > 0 {
+								db.observeVlogGenerationRewriteQueuePrune(dropped)
+							}
+							db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+							return nil
+						}
 						if hadRewriteQueue {
 							db.vlogGenerationRewriteQueuedDebtSkipNoChunk.Add(1)
 						}
@@ -26236,6 +26258,17 @@ planned:
 						}
 						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens)
 						if len(processedRewriteIDs) == 0 {
+							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
+								remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(ledger)
+								if err := db.setVlogGenerationRewriteLedger(remainingLedger); err != nil {
+									return fmt.Errorf("clear unrunnable generational coalesce-only rewrite ledger: %w", err)
+								}
+								if dropped > 0 {
+									db.observeVlogGenerationRewriteQueuePrune(dropped)
+								}
+								db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+								return nil
+							}
 							if hadRewriteQueue {
 								db.vlogGenerationRewriteQueuedDebtSkipNoChunk.Add(1)
 							}

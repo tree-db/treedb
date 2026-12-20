@@ -1178,6 +1178,39 @@ func vlogGenerationRewriteLedgerChunk(ledger []backenddb.ValueLogRewritePlanSegm
 	return vlogGenerationRewriteLedgerChunkWithPenalty(ledger, nil, nil, maxSegments, budgetLiveBytes)
 }
 
+func isVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSegment) bool {
+	if len(ledger) == 0 {
+		return false
+	}
+	sawAny := false
+	for _, seg := range ledger {
+		if seg.FileID == 0 {
+			continue
+		}
+		sawAny = true
+		if !seg.CoalesceOnly {
+			return false
+		}
+	}
+	return sawAny
+}
+
+func dropVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSegment) ([]backenddb.ValueLogRewritePlanSegment, int) {
+	if len(ledger) == 0 {
+		return nil, 0
+	}
+	out := make([]backenddb.ValueLogRewritePlanSegment, 0, len(ledger))
+	dropped := 0
+	for _, seg := range ledger {
+		if seg.CoalesceOnly {
+			dropped++
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out, dropped
+}
+
 func stableVlogGenerationRewriteLedgerSegments(prev, planned []backenddb.ValueLogRewritePlanSegment) []backenddb.ValueLogRewritePlanSegment {
 	if len(prev) == 0 || len(planned) == 0 {
 		return nil

@@ -253,3 +253,159 @@ func TestVlogGenerationRewriteLedgerChunk_SkewedCoalesceRespectsResumeBudget(t *
 		t.Fatalf("mixed resume got=%v want [%d] (ordinary stale debt only)", gotMixed, stale10.FileID)
 	}
 }
+
+type chunkEmptyThenSegmentCoalesceBackend struct {
+	*backenddb.DB
+	chunkCalls   int
+	segmentCalls int
+	lastSegOpts  backenddb.ValueLogRewriteOnlineOptions
+	segPlan      backenddb.ValueLogRewritePlan
+	rewriteCalls int
+	lastRewrite  backenddb.ValueLogRewriteOnlineOptions
+}
+
+func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, _ backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
+	b.chunkCalls++
+	return backenddb.ValueLogRewriteChunkPlan{ChunkBytes: chunkBytes}, nil
+}
+
+func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+	b.segmentCalls++
+	b.lastSegOpts = opts
+	return b.segPlan, nil
+}
+
+func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteOnline(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	b.rewriteCalls++
+	b.lastRewrite = opts
+	return backenddb.ValueLogRewriteStats{
+		RecordsCopied:           len(opts.SourceFileIDs),
+		SourceSegmentsRequested: len(opts.SourceFileIDs),
+	}, nil
+}
+
+func TestVlogGenerationRewrite_ChunkPlannerEmptyFallsBackToCoalescePlan(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	id1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	id2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{id1, id2},
+			SegmentsSelected:   2,
+			SelectedBytesTotal: 200 << 10,
+			SelectedBytesLive:  200 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: id1, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+				{FileID: id2, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+			},
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	const warmTarget = int64(1 << 20)
+	db.valueLogGenerationWarmTarget = warmTarget
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+	})
+	if stub.chunkCalls != 1 {
+		t.Fatalf("expected chunk planner called once, got=%d", stub.chunkCalls)
+	}
+	if stub.segmentCalls != 1 {
+		t.Fatalf("expected empty chunk plan to fall back to segment planner once, got=%d", stub.segmentCalls)
+	}
+	if stub.lastSegOpts.MaxSegmentBytes != warmTarget {
+		t.Fatalf("fallback segment plan MaxSegmentBytes=%d want %d", stub.lastSegOpts.MaxSegmentBytes, warmTarget)
+	}
+	ledger, _ := db.currentVlogGenerationRewriteLedger()
+	if len(ledger) != 2 || !ledger[0].CoalesceOnly || !ledger[1].CoalesceOnly {
+		t.Fatalf("expected coalescing pair persisted after fallback plan, got=%+v", ledger)
+	}
+}
+
+func TestVlogGenerationRewrite_DeferredCoalesceOnlyQueueDoesNotBlockFreshStaleDebt(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	id1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	id2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	staleID := uint32(99)
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		segPlan: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{staleID},
+			SegmentsSelected:   1,
+			SelectedBytesTotal: 100 << 10,
+			SelectedBytesLive:  40 << 10,
+			SelectedBytesStale: 60 << 10,
+			SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+				{FileID: staleID, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60},
+			},
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+	coalesceLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: id1, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+		{FileID: id2, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(coalesceLedger); err != nil {
+		t.Fatalf("seed coalesce ledger: %v", err)
+	}
+
+	// Non-automatic queue retry caps a 2-entry queue at maxSegments=1; it must
+	// clear the unrunnable CoalesceOnly ledger rather than stranding it forever.
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: false,
+		debugSource:    "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected 0 singleton rewrites on unrunnable CoalesceOnly pair, got=%d (%v)", stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+	if afterLedger, _ := db.currentVlogGenerationRewriteLedger(); len(afterLedger) != 0 {
+		t.Fatalf("expected unrunnable CoalesceOnly-only ledger cleared, got=%+v", afterLedger)
+	}
+
+	// Next maintenance pass must run fresh planning and execute the stale segment.
+	db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(true, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: false,
+	})
+	if stub.segmentCalls == 0 {
+		t.Fatalf("expected fresh planning after clearing unrunnable CoalesceOnly ledger")
+	}
+	if stub.rewriteCalls != 1 || len(stub.lastRewrite.SourceFileIDs) != 1 || stub.lastRewrite.SourceFileIDs[0] != staleID {
+		t.Fatalf("expected stale segment %d rewritten on fresh pass, calls=%d ids=%v", staleID, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+}

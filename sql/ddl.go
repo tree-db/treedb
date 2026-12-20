@@ -247,18 +247,6 @@ func releaseStagedCreateRefs(mgr *collections.CollectionManager, refs map[string
 	sqlTableLockMu.Unlock()
 }
 
-func tableHasActiveStagedCreate(mgr *collections.CollectionManager, table string) bool {
-	if mgr == nil || table == "" {
-		return false
-	}
-	key := makeTableLockKey(mgr, table)
-	sqlTableLockMu.Lock()
-	entry := sqlTableLocks[key]
-	has := entry != nil && entry.stagedCreates > 0
-	sqlTableLockMu.Unlock()
-	return has
-}
-
 func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bool, mgr *collections.CollectionManager, table string) {
 	sqlTableLockMu.Lock()
 	if !exclusive {

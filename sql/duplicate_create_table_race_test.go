@@ -1092,3 +1092,196 @@ func TestDuplicateCreateTableDeferredResetPreservesNewerStagedTx(t *testing.T) {
 		}
 	})
 }
+
+func TestDuplicateCreateTableSavepointRollbackReleasesStagedRef(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	const tbl = "sp_ref_tbl"
+	key := makeTableLockKey(mgr, tbl)
+
+	// txA creates a table inside a savepoint and rolls back to that savepoint.
+	cA := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cA.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cA BEGIN: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `SAVEPOINT s`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA SAVEPOINT s: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA CREATE TABLE: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `ROLLBACK TO SAVEPOINT s`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA ROLLBACK TO SAVEPOINT s: %v", err)
+	}
+
+	// txB stages the same table, allocates SERIAL id=1, and rolls back.
+	// Because txA already released its stagedCreates ref on ROLLBACK TO s,
+	// txB's rollback must clean up the sequence.
+	cB := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cB.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB BEGIN: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB CREATE TABLE: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('b')`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB INSERT: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB ROLLBACK: %v", err)
+	}
+
+	// txA commits with no staged DDL.
+	if err := cA.commitActiveTx(ctx, cA.activeTx); err != nil {
+		t.Fatalf("cA commitActiveTx: %v", err)
+	}
+
+	// Recreate the table and verify the first generated SERIAL ID is 1 (not 2).
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("recreate %s: %v", tbl, err)
+	}
+	var gotID int64
+	if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('fresh') RETURNING id`).Scan(&gotID); err != nil {
+		t.Fatalf("insert recreated %s: %v", tbl, err)
+	}
+	if gotID != 1 {
+		t.Fatalf("first generated id after savepoint rollback + txB abort = %d, want 1", gotID)
+	}
+
+	sqlTableLockMu.Lock()
+	_, leaked := sqlTableLocks[key]
+	sqlTableLockMu.Unlock()
+	if leaked {
+		t.Fatalf("table lock entry for key %+v leaked", key)
+	}
+
+	// Also verify RELEASE SAVEPOINT preserves the outer ref until outer ROLLBACK TO / COMMIT.
+	const innerTbl = "sp_inner_tbl"
+	innerKey := makeTableLockKey(mgr, innerTbl)
+	cC := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cC.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cC BEGIN: %v", err)
+	}
+	if _, err := cC.ExecContext(ctx, `SAVEPOINT s1`, nil); err != nil {
+		_ = cC.abortActiveTx()
+		t.Fatalf("cC SAVEPOINT s1: %v", err)
+	}
+	if _, err := cC.ExecContext(ctx, `SAVEPOINT s2`, nil); err != nil {
+		_ = cC.abortActiveTx()
+		t.Fatalf("cC SAVEPOINT s2: %v", err)
+	}
+	if _, err := cC.ExecContext(ctx, `CREATE TABLE `+innerTbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cC.abortActiveTx()
+		t.Fatalf("cC CREATE innerTbl: %v", err)
+	}
+	if _, err := cC.ExecContext(ctx, `RELEASE SAVEPOINT s2`, nil); err != nil {
+		_ = cC.abortActiveTx()
+		t.Fatalf("cC RELEASE s2: %v", err)
+	}
+	if _, err := cC.ExecContext(ctx, `ROLLBACK TO SAVEPOINT s1`, nil); err != nil {
+		_ = cC.abortActiveTx()
+		t.Fatalf("cC ROLLBACK TO s1: %v", err)
+	}
+	if err := cC.commitActiveTx(ctx, cC.activeTx); err != nil {
+		t.Fatalf("cC commitActiveTx: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	_, innerLeaked := sqlTableLocks[innerKey]
+	sqlTableLockMu.Unlock()
+	if innerLeaked {
+		t.Fatalf("nested savepoint table lock entry for key %+v leaked", innerKey)
+	}
+}
+
+func TestDuplicateCreateTableAtomicStagedCheckAndReset(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	const tbl = "atomic_seq_tbl"
+	c1 := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := c1.BeginTx(ctx, driver.TxOptions{}); err != nil {
+		t.Fatalf("c1 BeginTx: %v", err)
+	}
+	if _, err := c1.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = c1.abortActiveTx()
+		t.Fatalf("c1 CREATE TABLE: %v", err)
+	}
+	if _, err := c1.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('tx1')`, nil); err != nil {
+		_ = c1.abortActiveTx()
+		t.Fatalf("c1 INSERT: %v", err)
+	}
+
+	c2 := &sqlConn{connector: NewConnector(mgr)}
+	fired := false
+	var hookErr error
+	prevHook := testAfterAbortedSeqExistsCheck
+	testAfterAbortedSeqExistsCheck = func(table string) {
+		if table != tbl || fired {
+			return
+		}
+		fired = true
+		if _, err := c2.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			hookErr = err
+			return
+		}
+		if _, err := c2.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			hookErr = err
+			return
+		}
+		if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row1')`, nil); err != nil {
+			hookErr = err
+			return
+		}
+	}
+	defer func() {
+		testAfterAbortedSeqExistsCheck = prevHook
+	}()
+
+	// Abort c1: tableExists sees false, hook stages c2 and allocates row1 BEFORE
+	// resetAbortedTableSequenceLocked acquires sqlTableLockMu. The atomic check
+	// under sqlTableLockMu must see c2's stagedCreates > 0 and skip the reset.
+	if err := c1.abortActiveTx(); err != nil {
+		_ = c2.abortActiveTx()
+		t.Fatalf("c1 abortActiveTx: %v", err)
+	}
+	if !fired {
+		_ = c2.abortActiveTx()
+		t.Fatalf("expected testAfterAbortedSeqExistsCheck hook to fire")
+	}
+	if hookErr != nil {
+		_ = c2.abortActiveTx()
+		t.Fatalf("hook tx2 setup failed: %v", hookErr)
+	}
+
+	if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row2')`, nil); err != nil {
+		_ = c2.abortActiveTx()
+		t.Fatalf("c2 INSERT row2: %v", err)
+	}
+	if err := c2.commitActiveTx(ctx, c2.activeTx); err != nil {
+		t.Fatalf("c2 commitActiveTx: %v", err)
+	}
+
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	var cnt, minID, maxID int64
+	if err := db.QueryRow(`SELECT COUNT(*), MIN(id), MAX(id) FROM `+tbl).Scan(&cnt, &minID, &maxID); err != nil {
+		t.Fatalf("SELECT summary: %v", err)
+	}
+	if cnt != 2 || maxID != minID+1 {
+		t.Fatalf("got count=%d min=%d max=%d, want 2 rows with distinct consecutive IDs", cnt, minID, maxID)
+	}
+}

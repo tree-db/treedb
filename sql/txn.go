@@ -247,18 +247,43 @@ func (t *sqlTx) Rollback() error {
 	return tx.Abort()
 }
 
-func (c *sqlConn) trackStagedCreate(table string) {
+func cloneStringSet(src map[string]struct{}) map[string]struct{} {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]struct{}, len(src))
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
+}
+
+func (c *sqlConn) trackStagedCreate(table string) bool {
 	if c.connector == nil || table == "" || isReservedInternalCollection(table) {
-		return
+		return false
 	}
 	if c.txStagedCreateRefs == nil {
 		c.txStagedCreateRefs = make(map[string]struct{})
 	}
 	if _, exists := c.txStagedCreateRefs[table]; exists {
-		return
+		return false
 	}
 	c.txStagedCreateRefs[table] = struct{}{}
 	acquireTableStagedCreate(c.connector.mgr, table)
+	return true
+}
+
+func (c *sqlConn) untrackStagedCreate(table string) {
+	if c.txStagedCreateRefs == nil {
+		return
+	}
+	if _, exists := c.txStagedCreateRefs[table]; !exists {
+		return
+	}
+	delete(c.txStagedCreateRefs, table)
+	if c.connector != nil {
+		releaseStagedCreateRefs(c.connector.mgr, map[string]struct{}{table: {}})
+	}
 }
 
 func (c *sqlConn) detachTxStagedCreateRefs(tx *collections.Transaction) map[string]struct{} {
@@ -493,6 +518,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			stagedTemplateJSON:      cloneStagedTemplateJSON(c.stagedTemplateJSON),
 			txDDLOpsLen:             len(c.txDDLOps),
 			txTempTables:            cloneStringBoolMap(c.txTempTables),
+			txStagedCreateRefs:      cloneStringSet(c.txStagedCreateRefs),
 			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
@@ -507,6 +533,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 		if err := c.activeTx.RollbackToSavepoint(name); err != nil {
 			return nil, err
 		}
+		var discardedRefs map[string]struct{}
 		for i := len(c.savepoints) - 1; i >= 0; i-- {
 			if c.savepoints[i].name == name {
 				c.stagedTemplateJSON = cloneStagedTemplateJSON(c.savepoints[i].stagedTemplateJSON)
@@ -514,6 +541,16 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 					c.txDDLOps = c.txDDLOps[:c.savepoints[i].txDDLOpsLen]
 				}
 				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
+				restoredRefs := cloneStringSet(c.savepoints[i].txStagedCreateRefs)
+				for tbl := range c.txStagedCreateRefs {
+					if _, keep := restoredRefs[tbl]; !keep {
+						if discardedRefs == nil {
+							discardedRefs = make(map[string]struct{})
+						}
+						discardedRefs[tbl] = struct{}{}
+					}
+				}
+				c.txStagedCreateRefs = restoredRefs
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
 				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
@@ -526,6 +563,10 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				c.savepoints = c.savepoints[:i+1]
 				break
 			}
+		}
+		if c.connector != nil && len(discardedRefs) > 0 {
+			releaseStagedCreateRefs(c.connector.mgr, discardedRefs)
+			cleanupAbortedTableNamesWithContext(ctx, c.connector.mgr, discardedRefs)
 		}
 		return driver.RowsAffected(0), nil
 

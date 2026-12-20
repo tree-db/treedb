@@ -131,14 +131,75 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
+var testAfterAbortedSeqExistsCheck func(table string)
+
+// resetAbortedTableSequenceLocked checks tableExists under the caller-held
+// table write lock, then checks stagedCreates == 0 and resets serial sequences
+// atomically under sqlTableLockMu so a concurrent transactional CREATE TABLE
+// cannot register a staged ref and allocate a SERIAL ID between check and reset.
+// Lock order: sqlTableLockMu -> serialSeqMu (serialSeqMu is strictly a leaf lock).
 func resetAbortedTableSequenceLocked(mgr *collections.CollectionManager, name string) {
-	if isReservedInternalCollection(name) || tableHasActiveStagedCreate(mgr, name) {
+	if mgr == nil || name == "" || isReservedInternalCollection(name) {
 		return
 	}
 	if exists, err := tableExists(mgr, name); err != nil || exists {
 		return
 	}
+	if testAfterAbortedSeqExistsCheck != nil {
+		testAfterAbortedSeqExistsCheck(name)
+	}
+	key := makeTableLockKey(mgr, name)
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	if entry != nil && entry.stagedCreates > 0 {
+		sqlTableLockMu.Unlock()
+		return
+	}
 	resetTableSerialSequences(mgr, name)
+	sqlTableLockMu.Unlock()
+}
+
+func cleanupAbortedTableNamesWithContext(ctx context.Context, mgr *collections.CollectionManager, tableSet map[string]struct{}) {
+	if mgr == nil || len(tableSet) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	names := make([]string, 0, len(tableSet))
+	for name := range tableSet {
+		if name != "" && !isReservedInternalCollection(name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	cleanupAbortedTableSliceWithLock(ctx, mgr, names, false)
+}
+
+func cleanupAbortedTableSliceWithLock(ctx context.Context, mgr *collections.CollectionManager, names []string, locksHeld bool) {
+	if len(names) == 0 {
+		return
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		if locksHeld {
+			resetAbortedTableSequenceLocked(mgr, name)
+			continue
+		}
+		if ctx.Err() != nil {
+			tryResetOrDeferAbortedTableSequence(mgr, name)
+			continue
+		}
+		unlock, err := acquireTableWriteLock(ctx, mgr, name)
+		if err != nil {
+			tryResetOrDeferAbortedTableSequence(mgr, name)
+			continue
+		}
+		resetAbortedTableSequenceLocked(mgr, name)
+		unlock()
+	}
 }
 
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
@@ -167,27 +228,7 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 			names = append(names, st.Name)
 		}
 	}
-	if len(names) == 0 {
-		return
-	}
-	slices.Sort(names)
-	for _, name := range slices.Compact(names) {
-		if locksHeld {
-			resetAbortedTableSequenceLocked(mgr, name)
-			continue
-		}
-		if ctx.Err() != nil {
-			tryResetOrDeferAbortedTableSequence(mgr, name)
-			continue
-		}
-		unlock, err := acquireTableWriteLock(ctx, mgr, name)
-		if err != nil {
-			tryResetOrDeferAbortedTableSequence(mgr, name)
-			continue
-		}
-		resetAbortedTableSequenceLocked(mgr, name)
-		unlock()
-	}
+	cleanupAbortedTableSliceWithLock(ctx, mgr, names, locksHeld)
 }
 
 func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt, params []ParamValue) (driver.Result, error) {
@@ -240,10 +281,13 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
+	addedRef := c.trackStagedCreate(stmt.Name)
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
+		if addedRef {
+			c.untrackStagedCreate(stmt.Name)
+		}
 		return nil, err
 	}
-	c.trackStagedCreate(stmt.Name)
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
 		return nil, err
@@ -332,10 +376,13 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err != nil {
 		return nil, err
 	}
+	addedRef := c.trackStagedCreate(stmt.Name)
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
+		if addedRef {
+			c.untrackStagedCreate(stmt.Name)
+		}
 		return nil, err
 	}
-	c.trackStagedCreate(stmt.Name)
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
 		return nil, err

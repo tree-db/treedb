@@ -234,13 +234,6 @@ func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, b
 	} else if prof.allowDict && !leafPackDictCandidateLegal(packIntent, prof.codec, prof.zstdLevel) {
 		prof.allowDict = false
 	}
-	obj := compresspolicy.ObjectiveBalanced
-	switch {
-	case packIntent.Goal == compresspolicy.GoalStorageDense || packIntent.Tier == compresspolicy.TierColdCompact:
-		obj = compresspolicy.ObjectiveNetBytesCold
-	case packIntent.Goal == compresspolicy.GoalWriteSpeed || packIntent.Goal == compresspolicy.GoalReadLatency:
-		obj = compresspolicy.ObjectiveThroughputHot
-	}
 	winnerCodec := "raw"
 	if prof.blockCompression {
 		winnerCodec = compresspolicy.CandidateID{Codec: prof.codec, ZSTDLevel: prof.zstdLevel}.Name()
@@ -248,13 +241,7 @@ func resolveLeafPackEncodingProfileForIntent(packIntent compresspolicy.Intent, b
 	if !prof.blockCompression && skipReason == "none" {
 		skipReason = "emit_raw"
 	}
-	effIntent := "leaf_vlog:balanced"
-	switch obj {
-	case compresspolicy.ObjectiveNetBytesCold:
-		effIntent = "leaf_vlog:net_bytes_cold"
-	case compresspolicy.ObjectiveThroughputHot:
-		effIntent = "leaf_vlog:throughput_hot"
-	}
+	effIntent := compresspolicy.ResolveEffectiveIntentLabel(packIntent, compresspolicy.StreamLeafVLog, compresspolicy.ObjectiveAuto)
 	counters := compresspolicy.BoundedDecisionCounters{
 		RequestedIntent: packIntent.Goal.String(),
 		EffectiveIntent: effIntent,
@@ -993,6 +980,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			protectedSystemRootIDs:  opts.ProtectedSystemRootIDs,
 			sourceLeafProfileByFile: sourceLeafProfiles,
 			defaultLeafProfile:      defaultLeafProfile,
+			autoRawSinglePage:       opts.LeafFrameK <= 0,
 		}
 		leafFrameK := chooseLeafPackFrameK(packIntent, packDec, opts.LeafFrameK, defaultLeafProfile, leafPackSourceLivePages(selectedPlan), stats.SourceBytesLive)
 		stats.LeafFrameKChosen = leafFrameK
@@ -1047,6 +1035,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		stats.SubtreesPruned = rewriteStats.SubtreesPruned
 		stats.LeafFramesWritten = rewriteStats.LeafFramesWritten
 		stats.MaxLeafFrameK = rewriteStats.MaxLeafFrameK
+		if actual := writer.emittedLeafWinnerCodec(defaultLeafProfile.zstdLevel); actual != "" {
+			stats.CompressionCounters.WinnerCodec = actual
+		}
 		if copied > 0 {
 			createdIDs, err := writer.createdFileIDs()
 			if err != nil {

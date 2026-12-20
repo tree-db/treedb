@@ -578,4 +578,102 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 			t.Fatalf("expected K from 32 live pages (%d) > K from compressed bytes (%d)", kFromPages, kFromBytes)
 		}
 	})
+
+	t.Run("effective_intent_matches_shared_policy_warm_and_cold", func(t *testing.T) {
+		for _, tier := range []compresspolicy.LifecycleTier{compresspolicy.TierGen1WarmRewrite, compresspolicy.TierColdCompact} {
+			intent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: tier}
+			dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+			base := baseLeafPackEncodingProfile(intent, dec, valuelog.BlockCodecZSTD)
+			_, counters := resolveLeafPackEncodingProfileForIntent(intent, base, compresspolicy.PromotionDecision{}, false)
+			want := compresspolicy.ResolveEffectiveIntentLabel(intent, compresspolicy.StreamLeafVLog, compresspolicy.ObjectiveAuto)
+			if counters.EffectiveIntent != want || want != "leaf_vlog:net_bytes_cold" {
+				t.Fatalf("tier=%s EffectiveIntent=%q want %q (leaf_vlog:net_bytes_cold)", tier, counters.EffectiveIntent, want)
+			}
+		}
+	})
+
+	t.Run("auto_raw_single_page_per_profile_on_heterogeneous_packs", func(t *testing.T) {
+		compProf := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecZSTD, zstdLevel: compresspolicy.ZSTDLevelDefault}
+		rawProf := leafPackEncodingProfile{blockCompression: false, codec: valuelog.BlockCodecNone}
+		f1 := uint32(1)
+		f2 := uint32(2)
+		mkPtr := func(fid uint32, idx uint32) page.LeafLogPtr {
+			return page.LeafLogPtr{FileID: fid, Offset: uint64(idx * page.PageSize)}
+		}
+		ptrs := []page.LeafLogPtr{
+			mkPtr(f1, 1), mkPtr(f1, 2), mkPtr(f1, 3), mkPtr(f1, 4),
+			mkPtr(f2, 1), mkPtr(f2, 2), mkPtr(f2, 3), mkPtr(f2, 4),
+		}
+		ctx := &leafRefRewriteCtx{
+			sourceLeafProfileByFile: map[uint32]leafPackEncodingProfile{
+				page.ValueLogFileID(f1): compProf,
+				page.ValueLogFileID(f2): rawProf,
+			},
+			defaultLeafProfile: compProf,
+			autoRawSinglePage:  true,
+		}
+		ranges := ctx.buildLeafPackFrameRanges(ptrs, 4)
+		// Compressed run stays grouped (4 pages), raw run splits into K=1 frames.
+		if len(ranges) != 5 || ranges[0].end-ranges[0].start != 4 {
+			t.Fatalf("expected [4,1,1,1,1] ranges for auto raw single-page, got %+v", ranges)
+		}
+		for i := 1; i < len(ranges); i++ {
+			if ranges[i].end-ranges[i].start != 1 || ranges[i].profile.blockCompression {
+				t.Fatalf("expected raw range %d to have K=1, got %+v", i, ranges[i])
+			}
+		}
+		// Explicit positive LeafFrameK (autoRawSinglePage=false) preserves grouped raw ranges.
+		ctx.autoRawSinglePage = false
+		expRanges := ctx.buildLeafPackFrameRanges(ptrs, 4)
+		if len(expRanges) != 2 || expRanges[1].end-expRanges[1].start != 4 {
+			t.Fatalf("expected [4,4] ranges for explicit LeafFrameK, got %+v", expRanges)
+		}
+		// buildEmitFrameRanges honors autoRawSinglePage too.
+		emits := make([]coalescedLeafEmit, len(ptrs))
+		for i := range emits {
+			prof := compProf
+			if i >= 4 {
+				prof = rawProf
+			}
+			emits[i] = coalescedLeafEmit{profile: prof}
+		}
+		ctx.autoRawSinglePage = true
+		emitRanges := ctx.buildEmitFrameRanges(emits, 4)
+		if len(emitRanges) != 5 || emitRanges[0].end-emitRanges[0].start != 4 {
+			t.Fatalf("expected [4,1,1,1,1] emit ranges for auto raw single-page, got %+v", emitRanges)
+		}
+	})
+
+	t.Run("emitted_leaf_winner_codec_tracks_actual_frames", func(t *testing.T) {
+		w := &rewriteWriter{}
+		// No-benefit raw fallback frame body (compressed flag clear).
+		var rawBody [valuelog.FrameHeaderSize]byte
+		rawBody[0] = valuelog.FrameVersion
+		w.recordEmittedLeafEncodedFrame(rawBody[:])
+		if got := w.emittedLeafWinnerCodec(compresspolicy.ZSTDLevelDefault); got != "raw" {
+			t.Fatalf("expected raw on uncompressed fallback frame, got %q", got)
+		}
+		// Single-codec coalesced MinLZ outcome.
+		w2 := &rewriteWriter{}
+		w2.recordEmittedLeafCodec(valuelog.BlockCodecMinLZ, 0, true)
+		if got := w2.emittedLeafWinnerCodec(compresspolicy.ZSTDLevelDefault); got != "minlz" {
+			t.Fatalf("expected minlz, got %q", got)
+		}
+		// Adding a raw frame yields mixed.
+		w2.recordEmittedLeafCodec(valuelog.BlockCodecMinLZ, 0, false)
+		if got := w2.emittedLeafWinnerCodec(compresspolicy.ZSTDLevelDefault); got != "mixed" {
+			t.Fatalf("expected mixed after MinLZ + raw fallback, got %q", got)
+		}
+		// Encoded ZSTD dict frame records canonical dict_zstd.
+		w3 := &rewriteWriter{}
+		var dictBody [valuelog.FrameHeaderSize]byte
+		dictBody[0] = valuelog.FrameVersion
+		dictBody[1] = valuelog.FrameFlagCompressed
+		dictBody[3] = byte(valuelog.BlockCodecZSTD)
+		dictBody[4] = 1 // DictID = 1
+		w3.recordEmittedLeafEncodedFrame(dictBody[:])
+		if got := w3.emittedLeafWinnerCodec(compresspolicy.ZSTDLevelDefault); got != "dict_zstd" {
+			t.Fatalf("expected dict_zstd, got %q", got)
+		}
+	})
 }

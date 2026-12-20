@@ -264,15 +264,16 @@ type leafRefRewriteCtx struct {
 	fencedRebaseLeavesRemaining int
 	fencedLeafAppended          bool
 
-	retired         []uint64
-	copied          int
-	copiedBytes     int64
-	internalVisited int
-	subtreesPruned  int
-	maxCopiedBytes  int64
-	leafFrameK      int
-	leafFrames      int
-	maxLeafFrameK   int
+	retired           []uint64
+	copied            int
+	copiedBytes       int64
+	internalVisited   int
+	subtreesPruned    int
+	maxCopiedBytes    int64
+	leafFrameK        int
+	autoRawSinglePage bool
+	leafFrames        int
+	maxLeafFrameK     int
 
 	sourceScan                  *leafGenerationScanContext
 	sourceGenerationByFile      map[uint32]uint64
@@ -375,6 +376,9 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 		k = 1
 	}
 	if !c.hasPerSourceLeafProfiles() {
+		if c.autoRawSinglePage && !c.defaultLeafProfile.blockCompression {
+			k = 1
+		}
 		numFrames := (len(ptrs) + k - 1) / k
 		ranges := make([]leafPackFrameRange, 0, numFrames)
 		for start := 0; start < len(ptrs); start += k {
@@ -399,6 +403,15 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 			windowEnd = len(ptrs)
 		}
 		firstProf := c.leafProfileForFile(ptrs[start].ValueLogFileID())
+		if c.autoRawSinglePage && !firstProf.blockCompression {
+			ranges = append(ranges, leafPackFrameRange{
+				start:   start,
+				end:     start + 1,
+				profile: firstProf,
+			})
+			start++
+			continue
+		}
 		runEnd := c.contiguousProfileRunEnd(ptrs, start, firstProf, windowEnd)
 		if runEnd == windowEnd {
 			ranges = append(ranges, leafPackFrameRange{
@@ -509,6 +522,7 @@ type leafRefRewriteRunStats struct {
 	sourceLiveMovedByGeneration            map[uint64]leafGenerationLiveTotals
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
+	autoRawSinglePage                      bool
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -3138,9 +3152,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		maxCopiedBytes:       maxCopiedBytes,
 		leafFrameK:           leafFrameK,
 	}
-	if runStats != nil && len(runStats.sourceLeafProfileByFile) > 0 {
-		leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
-		leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+	if runStats != nil {
+		if len(runStats.sourceLeafProfileByFile) > 0 {
+			leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		} else if runStats.autoRawSinglePage {
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		}
+		leafCtx.autoRawSinglePage = runStats.autoRawSinglePage
 	}
 	if runStats != nil && runStats.trackSourceLiveMoved {
 		leafCtx.sourceScan = &leafGenerationScanContext{

@@ -207,12 +207,18 @@ func (c *leafRefRewriteCtx) buildEmitFrameRanges(emits []coalescedLeafEmit, k in
 		prof := c.defaultLeafProfile
 		if hasPerSource {
 			prof = emits[start].profile
-			for i := start + 1; i < end; i++ {
-				if emits[i].profile != prof {
-					end = i
-					break
+			if c.autoRawSinglePage && !prof.blockCompression {
+				end = start + 1
+			} else {
+				for i := start + 1; i < end; i++ {
+					if emits[i].profile != prof {
+						end = i
+						break
+					}
 				}
 			}
+		} else if c.autoRawSinglePage && !prof.blockCompression {
+			end = start + 1
 		}
 		ranges = append(ranges, leafPackFrameRange{
 			start:   start,

@@ -533,3 +533,176 @@ func TestColumnDefaultsInformationSchemaColumns(t *testing.T) {
 		t.Fatalf("plain column_default = %+v, want NULL", got["plain"])
 	}
 }
+
+func TestColumnDefaultsAlterDropDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Non-transactional DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE drop_def_nontx (id INT PRIMARY KEY, v INT DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE drop_def_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE drop_def_nontx ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("ALTER DROP DEFAULT (non-tx): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drop_def_nontx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT drop_def_nontx: %v", err)
+	}
+	var gotVal stdsql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM drop_def_nontx WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("SELECT drop_def_nontx: %v", err)
+	}
+	if gotVal.Valid {
+		t.Fatalf("non-tx DROP DEFAULT inserted %d, want NULL", gotVal.Int64)
+	}
+	var catDef stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'drop_def_nontx' AND column_name = 'v'`).Scan(&catDef); err != nil {
+		t.Fatalf("SELECT info_schema non-tx: %v", err)
+	}
+	if catDef.Valid {
+		t.Fatalf("non-tx DROP DEFAULT column_default = %q, want NULL", catDef.String)
+	}
+
+	// Transactional DROP DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE drop_def_tx (id INT PRIMARY KEY, v INT DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE drop_def_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE drop_def_tx ALTER COLUMN v DROP DEFAULT`); err != nil {
+		tx.Rollback()
+		t.Fatalf("ALTER DROP DEFAULT (tx): %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("COMMIT DROP DEFAULT (tx): %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO drop_def_tx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT drop_def_tx: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM drop_def_tx WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("SELECT drop_def_tx: %v", err)
+	}
+	if gotVal.Valid {
+		t.Fatalf("tx DROP DEFAULT inserted %d, want NULL", gotVal.Int64)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns WHERE table_name = 'drop_def_tx' AND column_name = 'v'`).Scan(&catDef); err != nil {
+		t.Fatalf("SELECT info_schema tx: %v", err)
+	}
+	if catDef.Valid {
+		t.Fatalf("tx DROP DEFAULT column_default = %q, want NULL", catDef.String)
+	}
+}
+
+func TestColumnDefaultsPartitionTimestampDeclaredType(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ts_parent (id INT NOT NULL, ts TIMESTAMP NOT NULL DEFAULT NOW(), tstz TIMESTAMPTZ NOT NULL DEFAULT NOW()) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ts_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ts_child PARTITION OF part_ts_parent FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ts_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ts_parent (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ts_child (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT child: %v", err)
+	}
+
+	tzSuffixRe := regexp.MustCompile(`[+-]\d{2}(:\d{2})?$`)
+	for _, id := range []int{1, 2} {
+		var ts, tstz string
+		if err := db.QueryRowContext(ctx, `SELECT ts, tstz FROM part_ts_parent WHERE id = $1`, id).Scan(&ts, &tstz); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if tzSuffixRe.MatchString(ts) {
+			t.Fatalf("id=%d TIMESTAMP default unexpectedly included timezone offset: %q", id, ts)
+		}
+		if !tzSuffixRe.MatchString(tstz) {
+			t.Fatalf("id=%d TIMESTAMPTZ default missing timezone offset: %q", id, tstz)
+		}
+	}
+}
+
+func TestColumnDefaultsAlterColumnTypeIncompatibleDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Non-transactional ALTER COLUMN TYPE with incompatible default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_type_nontx (id INT PRIMARY KEY, v INT DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_type_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_nontx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT alter_type_nontx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_type_nontx ALTER COLUMN v TYPE TEXT`); err == nil {
+		t.Fatal("expected non-tx ALTER COLUMN TYPE with incompatible default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	// Verify schema was not mutated: omitting insert still stores integer 7.
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_nontx (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT after failed non-tx ALTER: %v", err)
+	}
+	var gotInt int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM alter_type_nontx WHERE id = 2`).Scan(&gotInt); err != nil {
+		t.Fatalf("SELECT after failed non-tx ALTER: %v", err)
+	}
+	if gotInt != 7 {
+		t.Fatalf("after failed non-tx ALTER got %d, want 7", gotInt)
+	}
+
+	// Dropping default allows ALTER COLUMN TYPE to succeed.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE alter_type_nontx ALTER COLUMN v DROP DEFAULT, ALTER COLUMN v TYPE TEXT`); err != nil {
+		t.Fatalf("ALTER DROP DEFAULT + TYPE TEXT: %v", err)
+	}
+
+	// Transactional ALTER COLUMN TYPE with incompatible default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_type_tx (id INT PRIMARY KEY, v INT DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE alter_type_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE alter_type_tx ALTER COLUMN v TYPE TEXT`); err == nil {
+		tx.Rollback()
+		t.Fatal("expected tx ALTER COLUMN TYPE with incompatible default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		tx.Rollback()
+		t.Fatalf("expected DROP DEFAULT hint in tx, got: %v", err)
+	}
+	_ = tx.Rollback()
+	if _, err := db.ExecContext(ctx, `INSERT INTO alter_type_tx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT after failed tx ALTER: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM alter_type_tx WHERE id = 1`).Scan(&gotInt); err != nil {
+		t.Fatalf("SELECT after failed tx ALTER: %v", err)
+	}
+	if gotInt != 9 {
+		t.Fatalf("after failed tx ALTER got %d, want 9", gotInt)
+	}
+}
+
+func TestColumnDefaultsJSONPathRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	_, err := db.ExecContext(ctx, `CREATE TABLE json_path_def (v TEXT DEFAULT ('{"key":"value"}'::JSONB ->> 'key'))`)
+	if err == nil {
+		t.Fatal("expected JSON path expression in DEFAULT to be rejected at CREATE TABLE time")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected error mentioning DEFAULT, got: %v", err)
+	}
+}

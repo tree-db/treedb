@@ -101,7 +101,7 @@ func validateColumnDefaultExprAST(col collections.RowColumnDef, e Expr) error {
 		}
 		return validateColumnDefaultExprAST(col, n.Pattern)
 	case *JSONPathExpr:
-		return validateColumnDefaultExprAST(col, n.Target)
+		return fmt.Errorf("%w: JSON path expression is not supported in DEFAULT clause for column %q", ErrUnsupportedSQL, col.Name)
 	case *FuncExpr:
 		upperFn := strings.ToUpper(n.Name)
 		if isAggregateFuncName(upperFn) {
@@ -200,6 +200,20 @@ func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
 		return false
 	}
 	return true
+}
+
+func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager) error {
+	targetType := rowDeclaredSQLType(col)
+	if targetType == "" {
+		targetType = string(col.Type)
+	}
+	if err := validateColumnDefaultExpr(col, nil); err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if _, err := evalColumnDefaultRowValue(ctx, col, mgr); err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	return nil
 }
 
 func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowColumnDef, e Expr) (Expr, error) {

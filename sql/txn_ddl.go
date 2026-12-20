@@ -796,6 +796,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	var addedFKs []collections.RowForeignKeyConstraint
 	var usings []Expr
 	dropIdx := map[string]bool{}
+	typeChangedCols := map[string]bool{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -925,6 +926,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if colPlan.def.GeneratedExpr != "" {
 				return nil, errGeneratedAlterDefault(colPlan.def.Name)
 			}
+			colPlan.def.DefaultExpr = ""
 		case AlterActionSetNotNull:
 			colPlan.def.Nullable = false
 		case AlterActionDropNotNull:
@@ -966,6 +968,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			colPlan.def.SQLIntegerBits = 0
+			typeChangedCols[colPlan.def.Name] = true
 			if mc.rowType != colPlan.def.Type || act.Using != nil {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType
@@ -974,6 +977,14 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					usings = append(usings, act.Using)
 				}
 			}
+		}
+	}
+	for _, cp := range plan {
+		if cp.def.DefaultExpr == "" || !typeChangedCols[cp.def.Name] {
+			continue
+		}
+		if err := validateAlterColumnDefault(ctx, cp.def, c.connector.mgr); err != nil {
+			return nil, err
 		}
 	}
 	origTypes := make(map[string]collections.RowColumnType, len(oldCols))

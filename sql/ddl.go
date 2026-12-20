@@ -5768,6 +5768,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	var droppedUserTypeCols []string
 	retypedUserTypes := map[string]string{}
 	targetEnumByCol := map[string]*persistedUserType{}
+	typeChangedCols := map[string]bool{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -5903,7 +5904,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.GeneratedExpr != "" {
 				return errGeneratedAlterDefault(c.def.Name)
 			}
-			// Columns never carry a persisted default, so this is a valid no-op.
+			c.def.DefaultExpr = ""
 		case AlterActionSetNotNull:
 			c.def.Nullable = false
 		case AlterActionDropNotNull:
@@ -5961,6 +5962,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			c.def.SQLIntegerBits = 0
+			typeChangedCols[c.def.Name] = true
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType
@@ -5969,6 +5971,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usings = append(usings, act.Using)
 				}
 			}
+		}
+	}
+	for _, c := range plan {
+		if c.def.DefaultExpr == "" || !typeChangedCols[c.def.Name] {
+			continue
+		}
+		if err := validateAlterColumnDefault(ctx, c.def, mgr); err != nil {
+			return err
 		}
 	}
 	origTypes := make(map[string]collections.RowColumnType, len(oldCols))

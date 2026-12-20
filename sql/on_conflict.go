@@ -877,6 +877,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			budget := newMemBudget(qOpts)
 			emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 			emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+			emptyTbl.catalogCtx = ctx
 			rows, rErr := projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 			if rErr != nil {
 				return 0, target, nil, rErr

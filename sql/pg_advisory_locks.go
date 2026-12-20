@@ -9,9 +9,35 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"treedb.dev/query"
 )
+
+type advisoryDisconnectCtxKey struct{}
+
+// WithAdvisoryDisconnectCheck attaches a non-blocking peer disconnect probe to
+// ctx. Blocking advisory lock waits poll it periodically so a disconnected wire
+// client aborts its wait and releases any other locks it holds promptly.
+func WithAdvisoryDisconnectCheck(ctx context.Context, fn func() bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, advisoryDisconnectCtxKey{}, fn)
+}
+
+// AdvisoryDisconnectCheckFromContext returns the disconnect probe attached via
+// WithAdvisoryDisconnectCheck, or nil if unset.
+func AdvisoryDisconnectCheckFromContext(ctx context.Context) func() bool {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(advisoryDisconnectCtxKey{}).(func() bool)
+	return fn
+}
 
 // advisoryLockKey uniquely identifies a PostgreSQL advisory lock.
 // Single-argument (bigint) locks and two-argument (int4, int4) locks occupy
@@ -184,9 +210,17 @@ func (t *advisoryLockTable) tryLock(owner *sqlConn, k advisoryLockKey, shared, x
 }
 
 func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisoryLockKey, shared, xact bool) error {
+	var (
+		ticker          *time.Ticker
+		tickCh          <-chan time.Time
+		checkDisconnect = AdvisoryDisconnectCheckFromContext(ctx)
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if checkDisconnect != nil && checkDisconnect() {
+			return context.Canceled
 		}
 		owner.advisoryMu.Lock()
 		if owner.advClosed {
@@ -207,14 +241,31 @@ func (t *advisoryLockTable) lock(ctx context.Context, owner *sqlConn, k advisory
 		t.mu.Unlock()
 		owner.advisoryMu.Unlock()
 
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			t.mu.Lock()
-			t.removeWaiterLocked(e, waitCh)
-			t.cleanupIfEmptyLocked(k, e)
-			t.mu.Unlock()
-			return ctx.Err()
+		if checkDisconnect != nil && ticker == nil {
+			ticker = time.NewTicker(25 * time.Millisecond)
+			defer ticker.Stop()
+			tickCh = ticker.C
+		}
+	waitLoop:
+		for {
+			select {
+			case <-waitCh:
+				break waitLoop
+			case <-tickCh:
+				if checkDisconnect() {
+					t.mu.Lock()
+					t.removeWaiterLocked(e, waitCh)
+					t.cleanupIfEmptyLocked(k, e)
+					t.mu.Unlock()
+					return context.Canceled
+				}
+			case <-ctx.Done():
+				t.mu.Lock()
+				t.removeWaiterLocked(e, waitCh)
+				t.cleanupIfEmptyLocked(k, e)
+				t.mu.Unlock()
+				return ctx.Err()
+			}
 		}
 	}
 }
@@ -294,6 +345,26 @@ func (c *sqlConn) untrackAdvisoryLockLocked(k advisoryLockKey, shared, xact bool
 // immediately rather than waiting for ResetSession on pool reuse.
 func (c *sqlConn) ReleaseSessionAdvisoryLocks() {
 	c.releaseAllSessionAdvisoryLocks()
+}
+
+// EnterImplicitXact begins an implicit transaction scope for transaction-level
+// advisory locks across multiple statements (e.g. a pgwire simple Query).
+// The returned function releases xact advisory locks when the scope ends unless
+// an explicit transaction is active.
+func (c *sqlConn) EnterImplicitXact() func() {
+	if c == nil || c.activeTx != nil {
+		return func() {}
+	}
+	c.advAutoXactDepth++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.advAutoXactDepth--
+			if c.activeTx == nil {
+				c.releaseAllXactAdvisoryLocks()
+			}
+		})
+	}
 }
 
 func (c *sqlConn) snapshotXactAdvisoryLocks() map[advisoryHoldKey]int {
@@ -509,9 +580,11 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 			return nil, true, fmt.Errorf("%w: PG_ADVISORY_UNLOCK_ALL takes no arguments", ErrSyntax)
 		}
 		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
-			if c := catalogConn(ctx); c != nil {
-				c.releaseAllSessionAdvisoryLocks()
+			c := catalogConn(ctx)
+			if c == nil {
+				return query.Value{}, schemaErr("0A000", "advisory locks require an active connection")
 			}
+			c.releaseAllSessionAdvisoryLocks()
 			return query.NullValue(), nil
 		}), true, nil
 	case "PG_ADVISORY_XACT_LOCK":
@@ -540,24 +613,11 @@ func lowerPGAdvisoryLockFunc(upper string, args []*query.Expr, ctx context.Conte
 		}
 		c := catalogConn(ctx)
 		if c == nil {
-			// Standalone evaluation without a connection handle (e.g., DDL validation).
-			if unlock {
-				return query.BoolValue(false), nil
-			}
-			if tryOp {
-				return query.BoolValue(true), nil
-			}
-			return query.NullValue(), nil
+			return query.Value{}, schemaErr("0A000", "advisory locks require an active connection")
 		}
 		t := c.advisoryLockTable()
 		if t == nil {
-			if unlock {
-				return query.BoolValue(false), nil
-			}
-			if tryOp {
-				return query.BoolValue(true), nil
-			}
-			return query.NullValue(), nil
+			return query.Value{}, schemaErr("0A000", "advisory locks require an active connection")
 		}
 		if unlock {
 			return query.BoolValue(t.unlockOne(c, k, shared)), nil

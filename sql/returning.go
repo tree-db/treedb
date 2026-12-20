@@ -238,6 +238,7 @@ func attachFromColsForReturning(
 		rootAliases:   outRoots,
 		databaseName:  targetTbl.databaseName,
 		sessionLookup: targetTbl.sessionLookup,
+		catalogCtx:    targetTbl.catalogCtx,
 		rows:          outRows,
 	}
 }
@@ -401,6 +402,7 @@ func loadReturningMemTableByIDs(
 	if len(ids) == 0 {
 		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		return tbl, nil
 	}
 
@@ -447,6 +449,7 @@ func loadReturningMemTableByIDs(
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		registerReturningTableAliases(tbl, tableName)
 
 		opts := qOpts
@@ -644,6 +647,7 @@ func loadReturningMemTableByIDs(
 	tbl.databaseName = dbName
 	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+	tbl.catalogCtx = ctx
 	tbl.hidden = make([]bool, len(cols))
 	for i, c := range cols {
 		if c != "_id" && c != "_doc" {
@@ -779,6 +783,7 @@ func buildReturningMemTableFromStoredDocs(
 	if len(ids) == 0 {
 		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		tbl.catalogCtx = ctx
 		return tbl, nil
 	}
 	tbl, err := buildReturningMemTableFromDocs(ctx, col, meta, tableName, ids, storedDocs, docFmt, dbName, budget)
@@ -786,6 +791,7 @@ func buildReturningMemTableFromStoredDocs(
 		return nil, err
 	}
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+	tbl.catalogCtx = ctx
 	return tbl, nil
 }
 
@@ -1449,6 +1455,7 @@ func execInsertReturning(
 	if len(effectiveStmt.Rows) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 
@@ -1465,6 +1472,7 @@ func execInsertReturning(
 			return nil, err
 		}
 		src.sessionLookup = SessionParamLookupFromContext(ctx)
+		src.catalogCtx = ctx
 		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1510,6 +1518,7 @@ func execInsertReturning(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
@@ -2003,6 +2012,7 @@ func execDeleteReturning(
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 		registerReturningTableAlias(emptyTbl, stmt.Alias)
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 

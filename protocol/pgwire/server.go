@@ -403,7 +403,10 @@ func (s *Server) serveConn(nc net.Conn) {
 		h.session["application_name"] = app
 	}
 	h.dbName = h.databaseName()
-	h.dbCtx = tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam)
+	h.dbCtx = tdbsql.WithAdvisoryDisconnectCheck(
+		tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam),
+		func() bool { return connDisconnected(h.nc) },
+	)
 
 	s.mu.Lock()
 	if s.closed {
@@ -790,6 +793,27 @@ type sessionAdvisoryLockReleaser interface {
 	ReleaseSessionAdvisoryLocks()
 }
 
+type implicitXactScoper interface {
+	EnterImplicitXact() func()
+}
+
+func (c *connHandler) enterImplicitXact() func() {
+	if c.tx != nil || c.sqlConn == nil {
+		return func() {}
+	}
+	var exit func()
+	_ = c.sqlConn.Raw(func(driverConn any) error {
+		if s, ok := driverConn.(implicitXactScoper); ok {
+			exit = s.EnterImplicitXact()
+		}
+		return nil
+	})
+	if exit == nil {
+		return func() {}
+	}
+	return exit
+}
+
 func (c *connHandler) releaseSessionAdvisoryLocks() {
 	if c.sqlConn == nil {
 		return
@@ -1027,6 +1051,10 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	}
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)
+	if c.tx == nil && c.implicitTx == nil && len(rest) > 0 {
+		exitImplicit := c.enterImplicitXact()
+		defer exitImplicit()
+	}
 
 	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
 		return wireErr
@@ -2751,6 +2779,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			}
 		}
 		if all {
+			c.releaseSessionAdvisoryLocks()
 			c.stageIsolationDefault(stdsql.LevelReadCommitted, false)
 		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")

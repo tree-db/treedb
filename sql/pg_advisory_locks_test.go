@@ -11,6 +11,7 @@ import (
 
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	"treedb.dev/query"
 )
 
 func advLockOpenDB(t testing.TB) (*Connector, *stdsql.DB, func()) {
@@ -1073,4 +1074,95 @@ func TestPGAdvisoryLock_AutocommitXactHeldForFullStatement(t *testing.T) {
 		t.Fatal("c2 failed to acquire 903 after c1 autocommit statement was cancelled")
 	}
 	advLockQueryNull(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+}
+
+func TestPGAdvisoryLock_InsertReturningAndFailClosed(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_ret (id BIGINT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE adv_ret_tx WITH (document_format = 'json')`); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// c1 holds key 1001. c2's INSERT ... RETURNING pg_try_advisory_lock(1001) must return false (NOT silently true).
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_lock(1001)`)
+	var got bool
+	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_ret (id) VALUES (1) RETURNING pg_try_advisory_lock(1001)`).Scan(&got); err != nil {
+		t.Fatalf("INSERT RETURNING try_lock (conflict): %v", err)
+	}
+	if got {
+		t.Fatal("c2 INSERT RETURNING pg_try_advisory_lock(1001) returned true while c1 held key 1001")
+	}
+
+	// Non-conflicting INSERT ... RETURNING must actually acquire key 1002 on c2.
+	if err := c2.QueryRowContext(ctx, `INSERT INTO adv_ret (id) VALUES (2) RETURNING pg_try_advisory_lock(1002)`).Scan(&got); err != nil {
+		t.Fatalf("INSERT RETURNING try_lock (free): %v", err)
+	}
+	if !got {
+		t.Fatal("c2 INSERT RETURNING pg_try_advisory_lock(1002) returned false for free lock")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_try_advisory_lock(1002)`) {
+		t.Fatal("c1 acquired 1002 even though c2 acquired it via INSERT RETURNING")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(1002)`) {
+		t.Fatal("c2 unlock 1002 failed")
+	}
+
+	// Also verify transactional INSERT ... RETURNING path propagates catalogCtx.
+	tx, err := c2.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRowContext(ctx, `INSERT INTO adv_ret_tx (_id, id) VALUES ('r1', 1) RETURNING pg_try_advisory_lock(1001)`).Scan(&got); err != nil {
+		t.Fatalf("tx INSERT RETURNING try_lock (conflict): %v", err)
+	}
+	if got {
+		t.Fatal("c2 tx INSERT RETURNING pg_try_advisory_lock(1001) returned true while c1 held key 1001")
+	}
+	advLockQueryNull(t, ctx, c1, `SELECT pg_advisory_unlock_all()`)
+
+	// Direct evaluation without a connection context must fail closed with SQLSTATE 0A000.
+	litArg := []*query.Expr{query.Lit(query.Int64Value(1))}
+	for _, tc := range []struct {
+		name string
+		args []*query.Expr
+	}{
+		{"PG_TRY_ADVISORY_LOCK", litArg},
+		{"PG_ADVISORY_LOCK", litArg},
+		{"PG_ADVISORY_UNLOCK", litArg},
+		{"PG_ADVISORY_UNLOCK_ALL", nil},
+	} {
+		expr, handled, lerr := lowerPGAdvisoryLockFunc(tc.name, tc.args, context.Background())
+		if !handled || lerr != nil {
+			t.Fatalf("lower %s: handled=%v err=%v", tc.name, handled, lerr)
+		}
+		ce, cerr := query.CompileExpr(expr, func(string) int { return 0 }, nil)
+		if cerr != nil {
+			t.Fatalf("compile %s: %v", tc.name, cerr)
+		}
+		if _, evalErr := ce.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL); evalErr == nil {
+			t.Fatalf("%s without connection must fail closed", tc.name)
+		} else {
+			var se *SQLStateError
+			if !errors.As(evalErr, &se) || se.SQLState() != "0A000" {
+				t.Fatalf("%s: expected SQLSTATE 0A000, got %T: %v", tc.name, evalErr, evalErr)
+			}
+		}
+	}
 }

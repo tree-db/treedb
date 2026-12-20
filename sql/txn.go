@@ -1355,6 +1355,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	if len(effectiveStmt.Rows) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, effectiveStmt.Table, dbName)
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		emptyTbl.catalogCtx = ctx
 		return projectReturningMemTable(emptyTbl, effectiveStmt.Returning, params, budget)
 	}
 
@@ -1371,6 +1372,7 @@ func (c *sqlConn) execInsertReturningInTx(
 			return nil, err
 		}
 		src.sessionLookup = SessionParamLookupFromContext(ctx)
+		src.catalogCtx = ctx
 		rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1441,6 +1443,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, err
 	}
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	src.catalogCtx = ctx
 	rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
 	if err != nil {
 		return nil, err

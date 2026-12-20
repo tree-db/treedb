@@ -9177,13 +9177,13 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 	}
 	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
 	hasDict := frameHeader.DictID != 0
+	if it.enforceFrameRawCap && !hasDict && it.frameExceedsRawCap(frameHeader, offsets) {
+		return true
+	}
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
 	if it.disableDict && hasDict {
-		return true
-	}
-	if it.enforceFrameRawCap && !hasDict && it.frameExceedsRawCap(frameHeader, offsets) {
 		return true
 	}
 	if !it.enforceTargetCodec {
@@ -9247,13 +9247,13 @@ func (it *rewriteIterator) frameViolatesTargetPolicy(fileID uint32, frameHeader 
 	}
 	isCompressed := frameHeader.Flags&valuelog.FrameFlagCompressed != 0
 	hasDict := frameHeader.DictID != 0
+	if it.enforceFrameRawCap && it.frameExceedsRawCap(frameHeader, offsets) {
+		return true
+	}
 	if !it.baseDecision.Enabled {
 		return isCompressed || hasDict
 	}
 	if it.disableDict && hasDict {
-		return true
-	}
-	if it.enforceFrameRawCap && it.frameExceedsRawCap(frameHeader, offsets) {
 		return true
 	}
 	if it.enforceTargetCodec {

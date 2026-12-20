@@ -315,6 +315,201 @@ func TestPrepareSnapshot_SplitsOversizedFrameUnderDefaultAuto(t *testing.T) {
 	verifySnapshotLogicalParity(t, dir, opts, expected)
 }
 
+func TestPrepareSnapshot_CapsSingleSegmentOversizedGroupedFrame(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		valSize = 8 << 10 // 8 KiB
+		rows    = 64      // 512 KiB raw (> 256 KiB cap) in a single segment
+	)
+	expected := make(map[string][]byte, rows)
+
+	opts := Options{
+		Dir:                    dir,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+		ValueLog: ValueLogOptions{
+			CompressionGoal: CompressionGoalAuto,
+			Compression:     ValueLogCompressionBlock,
+			BlockCodec:      ValueLogBlockLZ4,
+			ForcePointers:   true,
+		},
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	vals := make([][]byte, rows)
+	for i := 0; i < rows; i++ {
+		vals[i] = makeSnapshotCompressibleValue(i, valSize)
+	}
+	ptrs := writeGroupedFrameSegment(t, dir, 0, 1, valuelog.BlockCodecLZ4, 1, vals)
+	b := db.NewBatch().(*Batch)
+	for i, ptr := range ptrs {
+		k := fmt.Sprintf("k%04d", i)
+		expected[k] = vals[i]
+		if err := b.SetPointer([]byte(k), ptr); err != nil {
+			t.Fatalf("SetPointer %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("b Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db Close: %v", err)
+	}
+
+	layout, sparse, err := snapshotLayout(dir, 16<<20)
+	if err != nil {
+		t.Fatalf("snapshotLayout: %v", err)
+	}
+	if layout.ValueFiles != 1 || sparse {
+		t.Fatalf("expected single non-sparse segment, got layout=%+v sparse=%v", layout, sparse)
+	}
+	beforeFrames := scanSnapshotValueLogFrames(t, dir)
+	if beforeFrames.maxGroupedRaw <= rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("expected pre-existing grouped frame > %d bytes, got %+v", rewriteBlockBatchZSTDMaxRawBytes, beforeFrames)
+	}
+
+	prep, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	if !prep.NeedsRewrite || !prep.Rewritten {
+		t.Fatalf("expected single-segment oversized frame rewrite, got %+v", prep)
+	}
+
+	afterFrames := scanSnapshotValueLogFrames(t, dir)
+	if afterFrames.groupedFrames < 2 {
+		t.Fatalf("expected oversized frame to be split into >= 2 grouped frames, got %+v", afterFrames)
+	}
+	if afterFrames.maxGroupedRaw > rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("PrepareSnapshot emitted grouped frame raw=%d > %d (codecs=%v)", afterFrames.maxGroupedRaw, rewriteBlockBatchZSTDMaxRawBytes, afterFrames.codecs)
+	}
+	verifySnapshotLogicalParity(t, dir, opts, expected)
+
+	paths, err := filepath.Glob(filepath.Join(resolveStorageLayout(dir).valueVLogDir, "*.log"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected 1 segment after rewrite, got %v err=%v", paths, err)
+	}
+	beforeInfo, err := os.Stat(paths[0])
+	if err != nil {
+		t.Fatalf("Stat before retry: %v", err)
+	}
+
+	noop, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("second PrepareSnapshot: %v", err)
+	}
+	if noop.NeedsRewrite || noop.Rewritten || noop.After != prep.After {
+		t.Fatalf("expected idempotent no-op, got %+v (prev=%+v)", noop, prep)
+	}
+	afterInfo, err := os.Stat(paths[0])
+	if err != nil {
+		t.Fatalf("Stat after retry: %v", err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("idempotent PrepareSnapshot replaced segment %s", paths[0])
+	}
+}
+
+func TestPrepareSnapshot_CapsOversizedUncompressedGroupedFrameWhenCompressionOff(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		valSize  = 8 << 10 // 8 KiB
+		seg1Rows = 64      // 512 KiB raw (> 256 KiB cap)
+		seg2Rows = 8       // 64 KiB raw (second segment forces consolidation)
+	)
+	expected := make(map[string][]byte, seg1Rows+seg2Rows)
+
+	opts := Options{
+		Dir:                    dir,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+		ValueLog: ValueLogOptions{
+			Compression:   ValueLogCompressionOff,
+			ForcePointers: true,
+		},
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	seg1Vals := make([][]byte, seg1Rows)
+	for i := 0; i < seg1Rows; i++ {
+		seg1Vals[i] = makeSnapshotCompressibleValue(i, valSize)
+	}
+	seg2Vals := make([][]byte, seg2Rows)
+	for i := 0; i < seg2Rows; i++ {
+		seg2Vals[i] = makeSnapshotCompressibleValue(seg1Rows+i, valSize)
+	}
+
+	// Uncompressed, dictionary-free grouped frames with compression disabled.
+	ptrs1 := writeGroupedFrameSegment(t, dir, 0, 1, valuelog.BlockCodecNone, 1, seg1Vals)
+	ptrs2 := writeGroupedFrameSegment(t, dir, 0, 2, valuelog.BlockCodecNone, 1000, seg2Vals)
+
+	b := db.NewBatch().(*Batch)
+	for i, ptr := range ptrs1 {
+		k := fmt.Sprintf("k%04d", i)
+		expected[k] = seg1Vals[i]
+		if err := b.SetPointer([]byte(k), ptr); err != nil {
+			t.Fatalf("SetPointer %s: %v", k, err)
+		}
+	}
+	for i, ptr := range ptrs2 {
+		k := fmt.Sprintf("k%04d", seg1Rows+i)
+		expected[k] = seg2Vals[i]
+		if err := b.SetPointer([]byte(k), ptr); err != nil {
+			t.Fatalf("SetPointer %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("b Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db Close: %v", err)
+	}
+
+	beforeFrames := scanSnapshotValueLogFrames(t, dir)
+	if beforeFrames.maxGroupedRaw <= rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("expected pre-existing uncompressed grouped frame > %d bytes, got %+v", rewriteBlockBatchZSTDMaxRawBytes, beforeFrames)
+	}
+
+	prep, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	if !prep.NeedsRewrite || !prep.Rewritten {
+		t.Fatalf("expected rewrite with compression off, got %+v", prep)
+	}
+
+	afterFrames := scanSnapshotValueLogFrames(t, dir)
+	if afterFrames.maxGroupedRaw > rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("PrepareSnapshot with ValueLogCompressionOff emitted grouped frame raw=%d > %d (codecs=%v)", afterFrames.maxGroupedRaw, rewriteBlockBatchZSTDMaxRawBytes, afterFrames.codecs)
+	}
+	if afterFrames.groupedFrames != 1 || afterFrames.maxGroupedRaw != seg2Rows*valSize {
+		t.Fatalf("expected only the 64 KiB grouped frame to remain, got %+v", afterFrames)
+	}
+	verifySnapshotLogicalParity(t, dir, opts, expected)
+
+	noop, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("second PrepareSnapshot: %v", err)
+	}
+	if noop.NeedsRewrite || noop.Rewritten {
+		t.Fatalf("expected idempotent no-op, got %+v", noop)
+	}
+}
+
 func TestValueLogRewriteOffline_KeepsDefaultFrameCap(t *testing.T) {
 	dir := t.TempDir()
 	const (

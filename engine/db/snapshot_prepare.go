@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -41,8 +42,9 @@ type SnapshotLayout struct {
 // SnapshotPreparation describes the verified local artifact.
 type SnapshotPreparation struct {
 	Before, After SnapshotLayout
-	// NeedsRewrite reports whether Before meets the consolidation threshold,
-	// including when VerifyOnly prevents the operation.
+	// NeedsRewrite reports whether Before meets the consolidation threshold
+	// (including when VerifyOnly prevents the operation) or, during writable
+	// preparation, contains oversized grouped frames.
 	NeedsRewrite bool
 	Rewritten    bool
 	SkipReason   string
@@ -160,6 +162,18 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 	if err != nil {
 		return out, err
 	}
+	if !policy.VerifyOnly && !rewrite {
+		// Enforce the portable 256 KiB grouped-frame cap (#747) even when a
+		// single-segment store does not need segment consolidation.
+		oversized, err := snapshotHasOversizedGroupedFrame(ctx, dir, rewriteBlockBatchZSTDMaxRawBytes)
+		if err != nil {
+			return out, err
+		}
+		if oversized {
+			rewrite = true
+			out.NeedsRewrite = true
+		}
+	}
 	switch {
 	case policy.VerifyOnly:
 		out.SkipReason = "verification only"
@@ -203,6 +217,113 @@ func PrepareSnapshot(ctx context.Context, dir string, policy SnapshotPolicy) (ou
 		}
 	}
 	return out, ctx.Err()
+}
+
+func snapshotHasOversizedGroupedFrame(ctx context.Context, dir string, maxRawBytes int) (bool, error) {
+	if maxRawBytes <= 0 {
+		return false, nil
+	}
+	segments, err := listValueLogSegments(dir)
+	if err != nil {
+		return false, err
+	}
+	leafDir := resolveStorageLayout(dir).leafVLogDir
+	for _, seg := range segments {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if seg.size == 0 || filepath.Dir(seg.path) == leafDir || uint32(seg.lane) == SystemValueLogLaneID {
+			continue
+		}
+		oversized, err := segmentHasOversizedGroupedFrame(ctx, seg.path, maxRawBytes)
+		if err != nil {
+			return false, err
+		}
+		if oversized {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func segmentHasOversizedGroupedFrame(ctx context.Context, path string, maxRawBytes int) (bool, error) {
+	const recordFlagGrouped byte = 1 << 0
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	size := info.Size()
+	if size < int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) {
+		return false, nil
+	}
+	var (
+		recordHeader [valuelog.HeaderSize]byte
+		frameHeader  [valuelog.FrameHeaderSize]byte
+		totalRawBuf  [4]byte
+		off          int64
+	)
+	for off+int64(valuelog.HeaderSize+valuelog.FrameHeaderSize) <= size {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if _, err := f.ReadAt(recordHeader[:], off); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false, nil
+			}
+			return false, err
+		}
+		if recordHeader[4] != valuelog.Version {
+			return false, nil
+		}
+		bodyLen := int64(binary.LittleEndian.Uint32(recordHeader[16:20]))
+		if bodyLen < 0 || bodyLen > size-off-int64(valuelog.HeaderSize) {
+			return false, nil
+		}
+		next := off + int64(valuelog.HeaderSize) + bodyLen
+		if recordHeader[5]&recordFlagGrouped == 0 {
+			off = next
+			continue
+		}
+		if bodyLen < int64(valuelog.FrameHeaderSize) {
+			return false, nil
+		}
+		if _, err := f.ReadAt(frameHeader[:], off+int64(valuelog.HeaderSize)); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false, nil
+			}
+			return false, err
+		}
+		if frameHeader[0] != valuelog.FrameVersion {
+			off = next
+			continue
+		}
+		k := int(frameHeader[2])
+		if k <= 1 || k > valuelog.MaxFrameK {
+			off = next
+			continue
+		}
+		prefixLen := int64(valuelog.FrameHeaderSize + (k * 8) + ((k + 1) * 4))
+		if bodyLen < prefixLen {
+			return false, nil
+		}
+		rawLenOff := off + int64(valuelog.HeaderSize) + prefixLen - 4
+		if _, err := f.ReadAt(totalRawBuf[:], rawLenOff); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return false, nil
+			}
+			return false, err
+		}
+		if uint64(binary.LittleEndian.Uint32(totalRawBuf[:])) > uint64(maxRawBytes) {
+			return true, nil
+		}
+		off = next
+	}
+	return false, nil
 }
 
 func inspectPreparedSnapshot(ctx context.Context, opts Options, lock *lockfile.Lock, rewriteMode bool) (digest [32]byte, retErr error) {

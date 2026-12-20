@@ -6506,7 +6506,7 @@ func (db *DB) Prune() {
 		return
 	}
 	defer func() {
-		db.releaseIndex(idx)
+		db.releaseIndexWithDrain(idx, false)
 		metadata, charge, err := idx.releaseWrapperBorrowCompletionV6(nil, nil)
 		if err != nil {
 			db.retainOriginalCleanupError(&idx.closeFailure)

@@ -1945,6 +1945,132 @@ func TestIndexGhostManager_BackgroundScavengeHandlesDeferredWhenGhostAllocRefuse
 	pinnedGen.registry.Unregister(pinID)
 }
 
+func TestIndexGhostManager_PruneInsideWithStableResourceFileAfterVacuumNoDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Prune having borrowed oldGen before a concurrent vacuum rotated
+	// it and dropped the DB-held reference, then releasing its final ref inside
+	// oldGen.pager.WithStableResourceFile.
+	oldGen := d.acquireIndexWithWrapperBorrow()
+	if oldGen == nil {
+		t.Fatal("expected current generation")
+	}
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		d.releaseIndexWithDrain(oldGen, false)
+		_, _, _ = oldGen.releaseWrapperBorrowCompletionV6(nil, nil)
+		t.Fatal(err)
+	}
+	if indexGenCloseCompleted(oldGen) {
+		d.releaseIndexWithDrain(oldGen, false)
+		_, _, _ = oldGen.releaseWrapperBorrowCompletionV6(nil, nil)
+		t.Fatal("expected oldGen kept alive while Prune holds physical ref")
+	}
+
+	cbDone := make(chan error, 1)
+	go func() {
+		cbDone <- oldGen.pager.WithStableResourceFile(func(*os.File) error {
+			d.releaseIndexWithDrain(oldGen, false)
+			_, _, err := oldGen.releaseWrapperBorrowCompletionV6(nil, nil)
+			return err
+		})
+	}()
+
+	select {
+	case err := <-cbDone:
+		if err != nil {
+			t.Fatalf("Prune-style release inside WithStableResourceFile failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock releasing final oversized Prune ref inside WithStableResourceFile")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if indexGenCloseCompleted(oldGen) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected oversized oldGen closed promptly after WithStableResourceFile returned")
+}
+
+func TestIndexGhostManager_SystemReadFallbackPinsGenerationAcrossVacuum(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	const chunkSize = int64(32 << 20) // > defaultIndexGhostMaxBytes (16 MiB)
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ChunkSize:              chunkSize,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, sysRoot, err := d.acquireSystemReadRootFallback()
+	if err != nil {
+		t.Fatalf("acquireSystemReadRootFallback failed: %v", err)
+	}
+	if idx == nil || idx.pager == nil {
+		t.Fatalf("expected live idx and pager, got idx=%v sysRoot=%d", idx, sysRoot)
+	}
+
+	// Rotate and attempt disposal while the fallback read retains idx.
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		d.releaseIndexWithDrain(idx, false)
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if indexGenCloseCompleted(idx) {
+		d.releaseIndexWithDrain(idx, false)
+		t.Fatal("retired generation was closed while system-read fallback held its reference")
+	}
+
+	// Release the fallback reference; the oversized retired generation must
+	// then close promptly via the background scavenger.
+	d.releaseIndexWithDrain(idx, false)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if indexGenCloseCompleted(idx) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected oversized generation closed promptly after system-read fallback released")
+}
+
 func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")

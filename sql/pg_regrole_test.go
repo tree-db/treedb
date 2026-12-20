@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"fmt"
@@ -479,6 +480,56 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	}
 	if err := fuTx.Commit(); err != nil {
 		t.Fatalf("Commit FOR UPDATE tx: %v", err)
+	}
+
+	// Explicit tx SELECT SUM(r::role_chk_dom) FROM t_dom_alter must route to extended executor and return 23514.
+	sumTx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin SUM tx: %v", err)
+	}
+	var sumVal stdsql.NullInt64
+	err = sumTx.QueryRow(`SELECT SUM(r::role_chk_dom) FROM t_dom_alter`).Scan(&sumVal)
+	_ = sumTx.Rollback()
+	assertRegRoleSQLState(t, err, "23514")
+
+	// SessionParamLookupFromContext must be initialized for CHECK, domain CHECK, and ON CONFLICT.
+	if _, err := db.Exec(`CREATE ROLE alice_app`); err != nil {
+		t.Fatalf("CREATE ROLE alice_app: %v", err)
+	}
+	var appOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_app')`).Scan(&appOID); err != nil || !appOID.Valid || appOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_app') = (%+v, %v), want positive OID", appOID, err)
+	}
+	appCtx := tdbsql.WithSessionParamLookup(context.Background(), func(k string) (string, bool) {
+		if k == "application_name" {
+			return "alice_app", true
+		}
+		return "", false
+	})
+	if _, err := db.ExecContext(appCtx, `CREATE TABLE t_sess_chk (id INT PRIMARY KEY, owner_oid BIGINT CHECK (owner_oid = to_regrole(current_setting('application_name'))))`); err != nil {
+		t.Fatalf("CREATE TABLE t_sess_chk: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO t_sess_chk (id, owner_oid) VALUES (1, $1)`, appOID.Int64+1); !errors.Is(err, tdbsql.ErrCheckViolation) {
+		t.Fatalf("CHECK with current_setting expected ErrCheckViolation, got %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `INSERT INTO t_sess_chk (id, owner_oid) VALUES (1, $1)`, appOID.Int64); err != nil {
+		t.Fatalf("CHECK with current_setting valid insert: %v", err)
+	}
+
+	if _, err := db.ExecContext(appCtx, `CREATE DOMAIN sess_role_dom AS BIGINT CHECK (VALUE = to_regrole(current_setting('application_name')))`); err != nil {
+		t.Fatalf("CREATE DOMAIN sess_role_dom: %v", err)
+	}
+	if _, err := db.ExecContext(appCtx, `CREATE TABLE t_sess_dom (id INT PRIMARY KEY, r sess_role_dom)`); err != nil {
+		t.Fatalf("CREATE TABLE t_sess_dom: %v", err)
+	}
+	_, err = db.ExecContext(appCtx, `INSERT INTO t_sess_dom (id, r) VALUES (1, 0)`)
+	assertRegRoleSQLState(t, err, "23514")
+	if _, err := db.ExecContext(appCtx, `INSERT INTO t_sess_dom (id, r) VALUES (1, $1)`, appOID.Int64); err != nil {
+		t.Fatalf("domain CHECK with current_setting valid insert: %v", err)
+	}
+
+	if _, err := db.ExecContext(appCtx, `INSERT INTO t_sess_chk (id, owner_oid) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET owner_oid = to_regrole(current_setting('application_name')) WHERE t_sess_chk.owner_oid = to_regrole(current_setting('application_name'))`); err != nil {
+		t.Fatalf("ON CONFLICT with current_setting: %v", err)
 	}
 }
 

@@ -579,9 +579,10 @@ func validateCheckConstraintsOnTupleContext(ctx context.Context, tableName strin
 		colIndex[strings.ToLower(tableName+"."+c.Name)] = i
 	}
 	tbl := &memTable{
-		columns:    colNames,
-		colIndex:   colIndex,
-		catalogCtx: ctx,
+		columns:       colNames,
+		colIndex:      colIndex,
+		catalogCtx:    ctx,
+		sessionLookup: SessionParamLookupFromContext(ctx),
 	}
 
 	for _, cc := range schema.CheckConstraints {

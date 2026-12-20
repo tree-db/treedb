@@ -375,9 +375,10 @@ func domainCheckMemTable() *memTable {
 
 func domainCheckMemTableContext(ctx context.Context) *memTable {
 	return &memTable{
-		columns:    []string{"value"},
-		colIndex:   map[string]int{"value": 0, "VALUE": 0},
-		catalogCtx: ctx,
+		columns:       []string{"value"},
+		colIndex:      map[string]int{"value": 0, "VALUE": 0},
+		catalogCtx:    ctx,
+		sessionLookup: SessionParamLookupFromContext(ctx),
 	}
 }
 

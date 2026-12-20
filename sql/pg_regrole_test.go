@@ -404,4 +404,27 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO t_dom_chk (id, r) VALUES (3, $1)`, domWantOID.Int64); err != nil {
 		t.Fatalf("expected matching domain OID %d to succeed: %v", domWantOID.Int64, err)
 	}
+
+	// Explicit domain cast SELECT 0::role_chk_dom must fail with 23514.
+	var castOID stdsql.NullInt64
+	err = db.QueryRow(`SELECT 0::role_chk_dom`).Scan(&castOID)
+	assertRegRoleSQLState(t, err, "23514")
+
+	// ON CONFLICT DO UPDATE SET r = 0 must fail with 23514 leaving row 3 unchanged.
+	_, err = db.Exec(`INSERT INTO t_dom_chk (id, r) VALUES (3, $1) ON CONFLICT (id) DO UPDATE SET r = 0`, domWantOID.Int64)
+	assertRegRoleSQLState(t, err, "23514")
+	var afterConflict stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r FROM t_dom_chk WHERE id = 3`).Scan(&afterConflict); err != nil || !afterConflict.Valid || afterConflict.Int64 != domWantOID.Int64 {
+		t.Fatalf("after rejected DO UPDATE, r = (%+v, %v), want (%d, nil)", afterConflict, err, domWantOID.Int64)
+	}
+
+	// ALTER TABLE ... ALTER COLUMN ... TYPE role_chk_dom must reject existing 0 with 23514.
+	if _, err := db.Exec(`CREATE TABLE t_dom_alter (id INT PRIMARY KEY, r BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_dom_alter: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_dom_alter (id, r) VALUES (1, 0)`); err != nil {
+		t.Fatalf("INSERT t_dom_alter: %v", err)
+	}
+	_, err = db.Exec(`ALTER TABLE t_dom_alter ALTER COLUMN r TYPE role_chk_dom`)
+	assertRegRoleSQLState(t, err, "23514")
 }

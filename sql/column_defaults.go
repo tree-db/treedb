@@ -634,10 +634,10 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	}
 	if targetUT != nil {
 		if targetUT.Kind == UserTypeDomain {
-			if _, err := coerceRowValueForDomain(targetUT, col, rv); err != nil {
+			if _, err := coerceRowValueForDomainContext(ctx, targetUT, col, rv); err != nil {
 				return fmt.Errorf("treedb/sql: default for column %q is incompatible with new domain %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
 			}
-		} else if err := validateRowValueForEnum(targetUT, rv); err != nil {
+		} else if err := validateRowValueForEnumContext(ctx, targetUT, rv); err != nil {
 			return fmt.Errorf("treedb/sql: default for column %q is incompatible with new enum %s (use DROP DEFAULT first): %w", col.Name, targetUT.Name, err)
 		}
 	}

@@ -1824,7 +1824,7 @@ func evalDMLExprContext(ctx context.Context, e Expr, params []ParamValue, mgr *c
 		if err != nil {
 			return query.Value{}, err
 		}
-		return evalSQLCastExprValueWithMgr(n.Expr, v, n.TargetType, mgr)
+		return evalSQLCastExprValueWithMgrContext(ctx, n.Expr, v, n.TargetType, mgr)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
@@ -3116,7 +3116,7 @@ func prepareInsertRowSchema(
 				if err != nil {
 					return collections.RowValue{}, err
 				}
-			} else if err := validateRowValueForEnum(ut, rv); err != nil {
+			} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 				return collections.RowValue{}, err
 			}
 		}
@@ -3207,7 +3207,7 @@ func prepareInsertRowSchema(
 					if err != nil {
 						return nil, nil, err
 					}
-				} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return nil, nil, err
 				}
 			}

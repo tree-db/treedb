@@ -6250,11 +6250,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if ut, ok := targetEnumByCol[c.def.Name]; ok {
 				if ut.Kind == UserTypeDomain {
 					var dErr error
-					rv, dErr = coerceRowValueForDomain(ut, c.def, rv)
+					rv, dErr = coerceRowValueForDomainContext(ctx, ut, c.def, rv)
 					if dErr != nil {
 						return dErr
 					}
-				} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				} else if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 					return err
 				}
 			}

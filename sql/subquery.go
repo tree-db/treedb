@@ -6369,10 +6369,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			return nil, err
 		}
 		var lookup func(string) (string, bool)
+		var catalogCtx context.Context
 		if tbl != nil {
 			lookup = tbl.sessionLookup
+			catalogCtx = tbl.catalogCtx
 		}
-		return lowerSQLCastExprWithLookup(n.Expr, ch, n.TargetType, lookup)
+		return lowerSQLCastExprWithLookupContext(catalogCtx, n.Expr, ch, n.TargetType, lookup)
 	case *ArrayExpr:
 		args := make([]*query.Expr, len(n.Elements))
 		allLit := true

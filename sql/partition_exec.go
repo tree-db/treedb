@@ -1385,7 +1385,7 @@ func rewritePartitionedUpdateDefaults(
 			continue
 		}
 		if ut := parentUserTypes[sc.Name]; ut != nil {
-			if err := validateRowValueForEnum(ut, rv); err != nil {
+			if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 				return nil, err
 			}
 		}

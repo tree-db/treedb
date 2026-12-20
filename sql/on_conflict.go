@@ -1219,7 +1219,7 @@ func execInsertOnConflictInTxWithTargetInner(
 					return 0, target, nil, rErr
 				}
 				if ut, isEnum := enumCols[colDef.Name]; isEnum {
-					if vErr := validateRowValueForEnum(ut, rv); vErr != nil {
+					if vErr := validateRowValueForEnumContext(ctx, ut, rv); vErr != nil {
 						rollbackStmt()
 						return 0, target, nil, vErr
 					}

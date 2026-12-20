@@ -1091,11 +1091,15 @@ func evalUserTypeCastValueContext(ctx context.Context, v query.Value, ut *persis
 }
 
 func validateRowValueForEnum(ut *persistedUserType, rv collections.RowValue) error {
+	return validateRowValueForEnumContext(context.Background(), ut, rv)
+}
+
+func validateRowValueForEnumContext(ctx context.Context, ut *persistedUserType, rv collections.RowValue) error {
 	if ut == nil {
 		return nil
 	}
 	if ut.Kind == UserTypeDomain {
-		return validateRowValueForDomain(ut, rv)
+		return validateRowValueForDomainContext(ctx, ut, rv)
 	}
 	if ut.Kind != UserTypeEnum || rv.IsNull || enumHasLabel(ut, rv.String) {
 		return nil
@@ -1127,12 +1131,16 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 }
 
 func evalSQLCastExprValueWithLookup(innerAST Expr, v query.Value, targetType string, sessionLookup func(string) (string, bool)) (query.Value, error) {
+	return evalSQLCastExprValueWithLookupContext(context.Background(), innerAST, v, targetType, sessionLookup)
+}
+
+func evalSQLCastExprValueWithLookupContext(ctx context.Context, innerAST Expr, v query.Value, targetType string, sessionLookup func(string) (string, bool)) (query.Value, error) {
 	res, err := evalSQLCastExprValue(innerAST, v, targetType)
 	if err == nil {
 		return res, nil
 	}
 	if ut, ok := lookupUserTypeFromSession(sessionLookup, targetType); ok {
-		return evalUserTypeCastValueRec(v, ut, func(name string) (*persistedUserType, bool) {
+		return evalUserTypeCastValueRecContext(ctx, v, ut, func(name string) (*persistedUserType, bool) {
 			return lookupUserTypeFromSession(sessionLookup, name)
 		}, 0)
 	}
@@ -1140,6 +1148,10 @@ func evalSQLCastExprValueWithLookup(innerAST Expr, v query.Value, targetType str
 }
 
 func evalSQLCastExprValueWithMgr(innerAST Expr, v query.Value, targetType string, mgr *collections.CollectionManager) (query.Value, error) {
+	return evalSQLCastExprValueWithMgrContext(context.Background(), innerAST, v, targetType, mgr)
+}
+
+func evalSQLCastExprValueWithMgrContext(ctx context.Context, innerAST Expr, v query.Value, targetType string, mgr *collections.CollectionManager) (query.Value, error) {
 	res, err := evalSQLCastExprValue(innerAST, v, targetType)
 	if err == nil {
 		return res, nil
@@ -1147,12 +1159,16 @@ func evalSQLCastExprValueWithMgr(innerAST Expr, v query.Value, targetType string
 	if ut, ok, lErr := lookupUserType(mgr, targetType); lErr != nil {
 		return query.Value{}, lErr
 	} else if ok {
-		return evalUserTypeCastValueRec(v, ut, nil, 0)
+		return evalUserTypeCastValueRecContext(ctx, v, ut, nil, 0)
 	}
 	return query.Value{}, err
 }
 
 func lowerSQLCastExprWithLookup(innerAST Expr, inner *query.Expr, targetType string, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
+	return lowerSQLCastExprWithLookupContext(context.Background(), innerAST, inner, targetType, sessionLookup)
+}
+
+func lowerSQLCastExprWithLookupContext(ctx context.Context, innerAST Expr, inner *query.Expr, targetType string, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
 	expr, err := lowerSQLCastExpr(innerAST, inner, targetType)
 	if err == nil {
 		return expr, nil
@@ -1162,7 +1178,7 @@ func lowerSQLCastExprWithLookup(innerAST Expr, inner *query.Expr, targetType str
 			return lookupUserTypeFromSession(sessionLookup, name)
 		}
 		if inner != nil && inner.Kind == query.ExprLiteral {
-			v, err := evalUserTypeCastValueRec(inner.Lit, ut, parentLookup, 0)
+			v, err := evalUserTypeCastValueRecContext(ctx, inner.Lit, ut, parentLookup, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -1173,7 +1189,7 @@ func lowerSQLCastExprWithLookup(innerAST Expr, inner *query.Expr, targetType str
 			if len(args) != 1 {
 				return query.NullValue(), nil
 			}
-			return evalUserTypeCastValueRec(args[0], &utCopy, parentLookup, 0)
+			return evalUserTypeCastValueRecContext(ctx, args[0], &utCopy, parentLookup, 0)
 		}, inner), nil
 	}
 	return nil, err

@@ -936,3 +936,139 @@ func TestCoalesceInternalChildren_NearCapacityMergeWithExplicitRightKey(t *testi
 		t.Fatalf("retired=%v want 2", retired)
 	}
 }
+
+func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
+	setup := func(t *testing.T) (*pager.Pager, *MockAllocator, *Zipper, func([][2]string) uint64, func([]internalEntry) uint64) {
+		t.Helper()
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		alloc := &MockAllocator{p: p}
+		z := New(p, alloc)
+		buildLeaf := func(kvs [][2]string) uint64 {
+			id, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := p.GetForWrite(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := z.newLeafBuilder(data, nil)
+			b.SetPageID(id)
+			for _, kv := range kvs {
+				if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.FinishNoNode()
+			return id
+		}
+		buildInternal := func(entries []internalEntry) uint64 {
+			id, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := p.GetForWrite(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+			b.SetPageID(id)
+			for _, e := range entries {
+				if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.FinishNoNode()
+			return id
+		}
+		return p, alloc, z, buildLeaf, buildInternal
+	}
+
+	t.Run("equal-lower-fence-with-delete-range", func(t *testing.T) {
+		p, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"n", "3"}}))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.DeleteRange([]byte("a"), []byte("z")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true})
+		if err != nil {
+			t.Fatalf("ApplyWithOptions with DeleteRange failed: %v", err)
+		}
+		got := collectLeafEntriesForTest(t, p, res.RootID)
+		if len(got) != 0 {
+			t.Fatalf("expected all entries deleted, got %v", got)
+		}
+	})
+
+	t.Run("ancestor-upper-fence-tighter-than-explicit-sibling", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "3"}}))},
+			{key: []byte("zz"), child: page.PageChildRef(buildLeaf([][2]string{{"zz", "4"}}))},
+		})
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"t", "5"}}))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("t"), child: page.PageChildRef(rightSub)},
+		})
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("b"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); err == nil {
+			t.Fatalf("expected error when repaired child exceeds ancestor upper fence despite later explicit separator")
+		}
+	})
+
+	t.Run("cyclic-mixed-depth-predecessor-rejected", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		// Self-referencing internal page at child[0], leaf at child[1] with empty key.
+		cycID := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(0)}})
+		pData, err := z.pager.GetForWrite(cycID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cb := z.newBuilderForType(pData, page.PageTypeInternal, nil)
+		cb.SetPageID(cycID)
+		if err := cb.AddInternalChildRef([]byte{}, page.PageChildRef(cycID)); err != nil {
+			t.Fatal(err)
+		}
+		cb.FinishNoNode()
+
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(cycID)},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "1"}}))},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("z"), []byte("2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for mixed-depth cyclic predecessor, got %v", err)
+		}
+	})
+}

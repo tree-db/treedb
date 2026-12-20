@@ -258,6 +258,7 @@ func TestIndexGhostManager_BackToBackOnlineVacuumsBoundGhosts(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	var unpinnedGhosts int
+	allOlderClosed := false
 	for time.Now().Before(deadline) {
 		d.ghostManager.mu.Lock()
 		unpinnedGhosts = 0
@@ -267,7 +268,14 @@ func TestIndexGhostManager_BackToBackOnlineVacuumsBoundGhosts(t *testing.T) {
 			}
 		}
 		d.ghostManager.mu.Unlock()
-		if unpinnedGhosts <= defaultIndexGhostMaxCount {
+		allOlderClosed = true
+		for i := 0; i < len(retired)-1; i++ {
+			if !indexGenCloseCompleted(retired[i]) {
+				allOlderClosed = false
+				break
+			}
+		}
+		if unpinnedGhosts <= defaultIndexGhostMaxCount && allOlderClosed {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1447,6 +1455,66 @@ func TestIndexGhostManager_CloseTwoRetiredSnapshotsInWithStableResourceFileNoDea
 	}
 	if !indexGenCloseCompleted(genB) {
 		t.Fatal("expected genB closed after explicit DrainRetiredIndexGenerations")
+	}
+}
+
+func TestIndexGhostManager_BackpressureWhileRetiredPagerReadLockHeld(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Simulate an active disposal batch holding retirementMu while one
+	// unpinned generation is already deferred.
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	d.ghostManager.retirementMu.Lock()
+	d.ghostManager.mu.Lock()
+	d.ghostManager.disposing = true
+	d.ghostManager.mu.Unlock()
+	deferredGen := newUnpinnedTestIndexGen(t, 777, &owner)
+	if _, _, err := d.ghostManager.addAsync(deferredGen); err != nil {
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal(err)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		d.ghostManager.waitForDisposalIfDeferred()
+	}()
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-waitDone:
+		d.ghostManager.mu.Lock()
+		d.ghostManager.disposing = false
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal("waitForDisposalIfDeferred returned while disposal batch was still blocked with deferred entries")
+	default:
+	}
+
+	d.ghostManager.mu.Lock()
+	d.ghostManager.disposing = false
+	d.ghostManager.mu.Unlock()
+	d.ghostManager.retirementMu.Unlock()
+
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for waitForDisposalIfDeferred after disposal unblocked")
 	}
 }
 

@@ -803,6 +803,17 @@ func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint6
 	return nil, 0, err
 }
 
+func (m *indexGhostManager) waitForDisposalIfDeferred() {
+	m.mu.Lock()
+	shouldWait := !m.stopped && m.disposing && len(m.deferred) >= defaultIndexGhostMaxCount
+	m.mu.Unlock()
+	if !shouldWait {
+		return
+	}
+	m.retirementMu.Lock()
+	m.retirementMu.Unlock()
+}
+
 func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
 	if !allowWait {
 		return m.addAsync(gen)

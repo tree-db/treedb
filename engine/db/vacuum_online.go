@@ -2472,6 +2472,12 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			basis.snapshot = nil
 		}
 		db.releaseIndex(oldGen)
+		if db.ghostManager != nil {
+			// Apply backpressure outside the writer pause when a blocked pager
+			// disposal leaves deferred retirements queued, so repeated online
+			// vacuums cannot pile up unbounded unlinked mappings.
+			db.ghostManager.waitForDisposalIfDeferred()
+		}
 		if retErr != nil {
 			db.publicationPoisoned.Store(true)
 			return errors.Join(ErrRecoveryRequired, retErr)

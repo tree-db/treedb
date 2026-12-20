@@ -22,7 +22,7 @@ func evalParseIdent(args []query.Value) (query.Value, error) {
 		var err error
 		strictMode, err = pgCatalogArgAsBool(args[1])
 		if err != nil {
-			return query.Value{}, err
+			return query.Value{}, schemaErr("22P02", "%s", err.Error())
 		}
 	}
 	if args[0].Kind != query.KindString {

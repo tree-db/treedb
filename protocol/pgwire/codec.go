@@ -853,7 +853,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 		}
 		return append(dst, v.Bytes...), nil
 	case query.KindArray:
-		if oid == OIDNameArray {
+		if oid == OIDNameArray || oid == OIDTextArray {
 			elems := make([]string, len(v.Elems))
 			for i, e := range v.Elems {
 				elems[i] = e.AsString()
@@ -1084,7 +1084,7 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 }
 
 func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
-	if oid == OIDNameArray {
+	if oid == OIDNameArray || oid == OIDTextArray {
 		if elems, ok := decodeStringArrayValue(v); ok {
 			return appendPGArrayText(dst, elems), nil
 		}

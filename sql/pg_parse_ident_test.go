@@ -82,6 +82,14 @@ func TestPGParseIdent_NullAndArity(t *testing.T) {
 
 	if err := db.QueryRow(`SELECT parse_ident('a', 'invalid_bool')`).Scan(&ns); err == nil {
 		t.Fatalf("expected error for invalid strict_mode boolean")
+	} else {
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(err, &stateErr) {
+			t.Fatalf("invalid_bool: expected *SQLStateError(22P02), got %T: %v", err, err)
+		}
+		if stateErr.Code != "22P02" {
+			t.Fatalf("invalid_bool: SQLSTATE = %q, want 22P02 (err: %v)", stateErr.Code, err)
+		}
 	}
 }
 

@@ -258,11 +258,15 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	hasExtraProtectedRoots := opts.ExplicitRootIDs == nil && len(roots) > baseRootCount
 	sharedSubtrees := hasExtraProtectedRoots ||
 		(opts.ExplicitRootIDs != nil && len(roots) > 1)
-	streamDirectWithShared := opts.ExplicitRootIDs == nil &&
-		!opts.ProjectProtectedValueLog
-	directValueLogProjection := valueLogRootCount == 1 ||
-		(!sharedSubtrees && valueLogRootCount > 0) ||
-		(streamDirectWithShared && valueLogRootCount > 0)
+	hasOuterLeafStorage := db.indexOuterLeavesInValueLog || snap.state.LeafGenerations != nil
+	streamDirectWithShared := !opts.disableStreamDirect &&
+		opts.ExplicitRootIDs == nil &&
+		!opts.ProjectProtectedValueLog &&
+		(hasOuterLeafStorage || !collectValueLog)
+	directValueLogProjection := !opts.disableStreamDirect &&
+		(valueLogRootCount == 1 ||
+			(!sharedSubtrees && valueLogRootCount > 0) ||
+			(streamDirectWithShared && valueLogRootCount > 0))
 
 	type valueLogSegmentTally struct {
 		references uint64
@@ -328,11 +332,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if sharedSubtrees {
 			visitedPages = make(map[uint64]struct{}, 64)
 			if collectLeafTotals {
+				var multPages, multBytes uint64
 				var multErr error
-				protLeafMult, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
+				protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
 				if multErr != nil {
 					return result, multErr
 				}
+				result.counters.PagesVisited += multPages
+				result.counters.PhysicalBytesRead += multBytes
 				if len(protLeafMult) > 0 {
 					protMultApplied = make(map[uint64]struct{})
 				}
@@ -1422,10 +1429,12 @@ func (p pendingOuterLeaf) leafWeight() int64 {
 // computeProtectedLeafMult performs an index-only DAG multiplicity pass (zero
 // leaf_vlog or value_vlog I/O) over extra protected roots so streamDirect can
 // skip shared subtrees during protected-root walks while preserving exact
-// byte-for-byte leafGenerationLive parity with the memoized scanner.
-func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoots []maintenanceRoot, verifyAlways bool) (map[uint64]uint32, error) {
+// byte-for-byte leafGenerationLive parity with the memoized scanner. It returns
+// the page and physical-byte counts read during the traversal using the same
+// accounting rules as the main walk.
+func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoots []maintenanceRoot, verifyAlways bool) (map[uint64]uint32, uint64, uint64, error) {
 	if len(protectedRoots) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	pager := snap.idx.pager
 	mult := make(map[uint64]uint32, len(protectedRoots))
@@ -1433,13 +1442,14 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 	inDeg := make(map[uint64]int)
 	var dagChildren map[uint64][]uint64
 	var leafPages map[uint64]struct{}
+	var pagesVisited, physicalBytesRead uint64
 	stack := make([]uint64, 0, len(protectedRoots))
 	for _, root := range protectedRoots {
 		if root.rootID == 0 {
 			continue
 		}
 		if mult[root.rootID] == math.MaxUint32 {
-			return nil, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", root.rootID)
+			return nil, 0, 0, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", root.rootID)
 		}
 		mult[root.rootID]++
 		if _, seen := visited[root.rootID]; !seen {
@@ -1452,7 +1462,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 	for len(stack) > 0 {
 		if steps&63 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 		}
 		steps++
@@ -1460,12 +1470,14 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		stack = stack[:len(stack)-1]
 		data, err := pager.Get(pageID)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
+		pagesVisited++
+		physicalBytesRead += uint64(len(data))
 		n := node.NewNodeView(data)
 		if verifyAlways || !pager.IsVerified(pageID) {
 			if !n.VerifyChecksum() {
-				return nil, fmt.Errorf("maintenance reachability: checksum mismatch on page %d", pageID)
+				return nil, 0, 0, fmt.Errorf("maintenance reachability: checksum mismatch on page %d", pageID)
 			}
 			if !verifyAlways {
 				pager.MarkVerified(pageID)
@@ -1477,15 +1489,15 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		case page.PageTypePrimaryDirectory:
 			directory, err := node.DecodePrimaryDirectory(data)
 			if err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 			base, _ := directory.Base()
 			baseImage, err := pager.Get(base.Ref.Page)
 			if err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 			if !node.VerifyPrimaryOperand(base, baseImage) {
-				return nil, fmt.Errorf("maintenance primary %d base %d: %w", pageID, base.Ref.Page, node.ErrPrimaryDirectory)
+				return nil, 0, 0, fmt.Errorf("maintenance primary %d base %d: %w", pageID, base.Ref.Page, node.ErrPrimaryDirectory)
 			}
 			childScratch = append(childScratch, base.Ref.Page)
 			for i := 0; i < directory.Count(); i++ {
@@ -1494,17 +1506,21 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 					continue
 				}
 				if component.Operand.Ref.Kind != page.ChildRefPage {
-					return nil, node.ErrPrimaryDirectory
+					return nil, 0, 0, node.ErrPrimaryDirectory
 				}
 				image, err := pager.Get(component.Operand.Ref.Page)
 				if err != nil {
-					return nil, err
+					return nil, 0, 0, err
 				}
+				pagesVisited++
+				physicalBytesRead += uint64(len(image))
 				if err = node.ValidatePrimaryComponent(component, image); err != nil {
-					return nil, fmt.Errorf("maintenance primary %d component %d key %q: %w", pageID, component.Operand.Ref.Page, component.Key, err)
+					return nil, 0, 0, fmt.Errorf("maintenance primary %d component %d key %q: %w", pageID, component.Operand.Ref.Page, component.Key, err)
 				}
 				childScratch = append(childScratch, component.Operand.Ref.Page)
 			}
+			pagesVisited++
+			physicalBytesRead += uint64(len(baseImage))
 		case page.PageTypeLeaf:
 			continue
 		case page.PageTypeInternal:
@@ -1513,10 +1529,10 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 				return nil
 			})
 			if err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 		default:
-			return nil, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
+			return nil, 0, 0, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
 		}
 		if hasLeafRefs {
 			if leafPages == nil {
@@ -1541,7 +1557,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		}
 	}
 	if len(leafPages) == 0 {
-		return nil, nil
+		return nil, pagesVisited, physicalBytesRead, nil
 	}
 	// Kahn topological propagation computes exact root-to-page path counts
 	// matching the memoized scanner even for nested roots or duplicate edges.
@@ -1559,7 +1575,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		mu := mult[u]
 		for _, c := range dagChildren[u] {
 			if mult[c] > math.MaxUint32-mu {
-				return nil, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", c)
+				return nil, 0, 0, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", c)
 			}
 			mult[c] += mu
 			inDeg[c]--
@@ -1569,7 +1585,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 		}
 	}
 	if processed != len(visited) {
-		return nil, fmt.Errorf("maintenance reachability: cycle detected across protected roots (%d/%d nodes)", processed, len(visited))
+		return nil, 0, 0, fmt.Errorf("maintenance reachability: cycle detected across protected roots (%d/%d nodes)", processed, len(visited))
 	}
 	out := make(map[uint64]uint32, len(leafPages))
 	for pageID := range leafPages {
@@ -1577,7 +1593,7 @@ func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoot
 			out[pageID] = m
 		}
 	}
-	return out, nil
+	return out, pagesVisited, physicalBytesRead, nil
 }
 
 var maintenanceReachabilityScanHook struct {

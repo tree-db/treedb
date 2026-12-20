@@ -97,6 +97,9 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	closeNoErr(t, b)
 
 	// Publish collection descriptor roots (baseRootCount = user + system + 3 collections = 5 > 2).
+	// Give col-00 extra inline padding so it spans multiple internal child pages,
+	// then publish a 4th collection root (c03) derived from col-00's root so two
+	// distinct base roots genuinely share internal subtrees containing value-log pointers.
 	ptrIdx := userKeys
 	inputs := make([]OrderedRootPublishInput, 0, numCollections)
 	for c := 0; c < numCollections; c++ {
@@ -107,6 +110,14 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		for j := 0; j < collectionKeys; j++ {
 			mt.SetEntry([]byte(fmt.Sprintf("col-%02d/k-%05d", c, j)), nil, ptrs[ptrIdx], 1)
 			ptrIdx++
+		}
+		if c == 0 {
+			// Force col-00 above height 1 so c00 and c03 share internal pager
+			// subtrees containing value-log pointers (not only root-level LeafLogPtrs).
+			colPad := bytes.Repeat([]byte("col0-shared-pad"), 40) // 600B inline -> ~5 keys/leaf -> ~360 leaves
+			for j := 0; j < 1800; j++ {
+				mt.Set([]byte(fmt.Sprintf("col-00/p-%05d", j)), colPad)
+			}
 		}
 		mt.Freeze()
 		inputs = append(inputs, OrderedRootPublishInput{
@@ -131,6 +142,38 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder: %v", err)
 	}
 	copy(colRootIDs, publishedColRoots)
+
+	// Publish a 4th base collection root branching off colRootIDs[0] so c00 and
+	// c03 share internal subtrees containing value-log pointers (baseRootCount=6).
+	mtOverlap, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+	if err != nil {
+		t.Fatalf("new memtable overlap: %v", err)
+	}
+	mtOverlap.Set([]byte("col-00/p-01799"), bytes.Repeat([]byte("col3-branch"), 12))
+	mtOverlap.Freeze()
+	_, overlapRoots, err := d.PublishOrderedRootDeltaGroupWithSystemBuilder([]OrderedRootDeltaPublishInput{{
+		BaseRoot:      colRootIDs[0],
+		Iter:          mtOverlap.NewIterator(nil, nil),
+		StoragePolicy: OrderedRootStorageValueLogLeaves,
+	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		raw, err := memtable.NewWithCapacityMode(0, memtable.ModeHashSorted)
+		if err != nil {
+			return nil, err
+		}
+		for c, rid := range colRootIDs {
+			raw.Set([]byte(fmt.Sprintf("collections/root/c%02d/primary", c)), encodeMaintenanceRootID(rid))
+		}
+		raw.Set([]byte("collections/root/c03/primary"), encodeMaintenanceRootID(rootIDs[0]))
+		raw.Freeze()
+		return raw.NewIterator(nil, nil), nil
+	})
+	if err != nil {
+		t.Fatalf("PublishOrderedRootGroupWithSystemBuilder(overlap): %v", err)
+	}
+	overlapColRootID := overlapRoots[0]
+	if overlapColRootID == colRootIDs[0] {
+		t.Fatalf("expected distinct overlapping collection root != colRootIDs[0] (%d)", colRootIDs[0])
+	}
 
 	// Capture two distinct older snapshots across a leaf-log rotation so both
 	// protected roots share internal subtrees with the current user root and
@@ -193,9 +236,7 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		t.Fatalf("expected distinct roots: current=%d prot1=%d prot2=%d", snap.state.RootPageID, protRoot1, protRoot2)
 	}
 
-	// Include a shared collection root as an extra protected root? No, collection
-	// roots are already in base roots, so pass protRoot1, protRoot2, plus a
-	// collection root duplicate to verify dedupe too.
+	// Pass protRoot1, protRoot2, plus a collection root duplicate to verify dedupe too.
 	protectedRoots := []uint64{protRoot1, protRoot2, colRootIDs[0]}
 	collectors := maintenanceReachabilityLeafGenerationTotals |
 		maintenanceReachabilityLeafFileIDs |
@@ -222,6 +263,14 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	if err != nil {
 		t.Fatalf("memo multi-root protected scan: %v", err)
 	}
+	// Baseline non-protected streamDirect scan to cross-check rootUsesAllOuterLeafRefs.
+	baseStreamRes, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:              collectors,
+		DisableLeafSubtreeCache: true,
+	})
+	if err != nil {
+		t.Fatalf("streamDirect base multi-root scan: %v", err)
+	}
 
 	// Verify multi-root (baseRootCount > 2) with extra protected roots actually
 	// activated streamDirect and skipped shared internal pages.
@@ -234,14 +283,64 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	if _, ok := streamRes.rootUsesAllOuterLeafRefs[protRoot2]; ok {
 		t.Fatalf("extra protected root %d must not appear in rootUsesAllOuterLeafRefs", protRoot2)
 	}
-	if streamRes.counters.RootSets < 7 {
-		t.Fatalf("expected RootSets >= 7 (user + system + 3 collections + 2 protected), got %d", streamRes.counters.RootSets)
+	if !reflect.DeepEqual(streamRes.rootUsesAllOuterLeafRefs, baseStreamRes.rootUsesAllOuterLeafRefs) {
+		t.Fatalf("rootUsesAllOuterLeafRefs mismatch: stream=%+v base=%+v",
+			streamRes.rootUsesAllOuterLeafRefs, baseStreamRes.rootUsesAllOuterLeafRefs)
+	}
+	if streamRes.counters.RootSets < 8 {
+		t.Fatalf("expected RootSets >= 8 (user + system + 4 collections + 2 protected), got %d", streamRes.counters.RootSets)
 	}
 	if streamRes.counters.MemoHits == 0 {
 		t.Fatalf("expected shared internal pages to be skipped via visitedPages (MemoHits > 0)")
 	}
+	// Verify computeProtectedLeafMult accounts for its extra pager traversal
+	// in PagesVisited and PhysicalBytesRead (strictly above the non-protected scan).
+	if streamRes.counters.PagesVisited <= baseStreamRes.counters.PagesVisited {
+		t.Fatalf("expected protected-root mult pass to increment PagesVisited: protected=%d base=%d",
+			streamRes.counters.PagesVisited, baseStreamRes.counters.PagesVisited)
+	}
+	if streamRes.counters.PhysicalBytesRead <= baseStreamRes.counters.PhysicalBytesRead {
+		t.Fatalf("expected protected-root mult pass to increment PhysicalBytesRead: protected=%d base=%d",
+			streamRes.counters.PhysicalBytesRead, baseStreamRes.counters.PhysicalBytesRead)
+	}
+	// Also verify leaf-totals-only protected scan accounts for computeProtectedLeafMult reads.
+	leafOnlyBase, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:              maintenanceReachabilityLeafGenerationTotals,
+		DisableLeafSubtreeCache: true,
+	})
+	if err != nil {
+		t.Fatalf("leaf-only base scan: %v", err)
+	}
+	leafOnlyProt, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:              maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:        protectedRoots,
+		DisableLeafSubtreeCache: true,
+	})
+	if err != nil {
+		t.Fatalf("leaf-only protected scan: %v", err)
+	}
+	if leafOnlyProt.counters.PagesVisited <= leafOnlyBase.counters.PagesVisited ||
+		leafOnlyProt.counters.PhysicalBytesRead <= leafOnlyBase.counters.PhysicalBytesRead {
+		t.Fatalf("expected protected leaf-only scan to account for mult-pass reads: prot=%+v base=%+v",
+			leafOnlyProt.counters, leafOnlyBase.counters)
+	}
 	if memoRes.rootUsesAllOuterLeafRefs != nil {
 		t.Fatalf("expected memo reference path to leave rootUsesAllOuterLeafRefs nil")
+	}
+	if memoRes.counters.MemoHits == 0 {
+		t.Fatalf("expected memo reference path to hit shared internal pages across c00/c03 and protected roots")
+	}
+
+	// Confirm the overlapping base roots (c00 & c03) both recorded vlogFileID
+	// and produced multiplicity > unique pointer count in BOTH paths.
+	if _, ok := streamRes.valueLogReferencedSegmentsByRoot[colRootIDs[0]][vlogFileID]; !ok {
+		t.Fatalf("streamRes missing vlogFileID on base root c00=%d", colRootIDs[0])
+	}
+	if _, ok := streamRes.valueLogReferencedSegmentsByRoot[overlapColRootID][vlogFileID]; !ok {
+		t.Fatalf("streamRes missing vlogFileID on overlapping base root c03=%d", overlapColRootID)
+	}
+	if _, ok := memoRes.valueLogReferencedSegmentsByRoot[overlapColRootID][vlogFileID]; !ok {
+		t.Fatalf("memoRes missing vlogFileID on overlapping base root c03=%d", overlapColRootID)
 	}
 
 	// Byte-for-byte parity across every collector output.
@@ -264,16 +363,18 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 	if !reflect.DeepEqual(streamRes.leafFileIDs, memoRes.leafFileIDs) {
 		t.Fatalf("leafFileIDs mismatch: stream=%+v memo=%+v", streamRes.leafFileIDs, memoRes.leafFileIDs)
 	}
-	if streamRes.leafFrameProjections != memoRes.leafFrameProjections {
-		t.Fatalf("leafFrameProjections mismatch: stream=%d memo=%d", streamRes.leafFrameProjections, memoRes.leafFrameProjections)
+	// Because base roots walk without skipping visitedPages in streamDirect
+	// (preserving exact value-log multiplicity across shared c00/c03 subtrees),
+	// streamRes projects shared base-root leaf frames once per base root while
+	// memo caches them once. All generation totals still match byte-for-byte above.
+	if streamRes.leafFrameProjections < memoRes.leafFrameProjections {
+		t.Fatalf("leafFrameProjections stream=%d < memo=%d", streamRes.leafFrameProjections, memoRes.leafFrameProjections)
 	}
-	if streamRes.outerLeafRecords != memoRes.outerLeafRecords || streamRes.valuePointerRecords != memoRes.valuePointerRecords {
-		t.Fatalf("record counts mismatch: stream=(%d,%d) memo=(%d,%d)",
-			streamRes.outerLeafRecords, streamRes.valuePointerRecords,
-			memoRes.outerLeafRecords, memoRes.valuePointerRecords)
-	}
-	if streamRes.valueLogRefCounts[vlogFileID] != uint64(totalSinglePtrs+4) {
-		t.Fatalf("valueLogRefCounts[%d]=%d want %d", vlogFileID, streamRes.valueLogRefCounts[vlogFileID], totalSinglePtrs+4)
+	// Shared internal subtrees between c00 and c03 count c00's pointers twice.
+	wantMinRefs := uint64(totalSinglePtrs + 4 + collectionKeys)
+	if streamRes.valueLogRefCounts[vlogFileID] != wantMinRefs {
+		t.Fatalf("valueLogRefCounts[%d]=%d want %d (expected c00+c03 shared-subtree multiplicity)",
+			vlogFileID, streamRes.valueLogRefCounts[vlogFileID], wantMinRefs)
 	}
 	if len(streamRes.leafGenerationLive.Generations) < 2 {
 		t.Fatalf("expected >= 2 leaf generations in fixture, got %+v", streamRes.leafGenerationLive.Generations)

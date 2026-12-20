@@ -2,8 +2,10 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -490,9 +492,23 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	// Do not make the exported handle reusable. See SnapshotPool's contract.
 }
 
+const (
+	// Retain at most one recently retired unpinned index generation (up to
+	// 16 MiB) during the 5s grace window. Larger or older unpinned generations
+	// are drained of in-flight lock-free snapshot acquisitions and closed
+	// promptly so back-to-back online vacuums cannot pile up unlinked
+	// index.db.bak mmaps.
+	defaultIndexGhostMaxAge   = 5 * time.Second
+	defaultIndexGhostMaxCount = 1
+	defaultIndexGhostMaxBytes = uint64(16 << 20)
+)
+
 type ghostIndex struct {
-	gen       *indexGen
-	retiredAt time.Time
+	gen            *indexGen
+	retiredAt      time.Time
+	mappedBytes    uint64
+	seq            uint64
+	growthQuiesced bool
 }
 
 type indexGhostManager struct {
@@ -503,10 +519,49 @@ type indexGhostManager struct {
 	metadataCharge uint64
 	ghostCharge    uint64
 	mu             sync.Mutex
+	disposing      bool
 	ghosts         []ghostIndex
+	deferredHead   *indexGen
+	deferredTail   *indexGen
+	deferredLen    int
+	nextSeq        uint64
+	scavengeCh     chan struct{}
 	stopCh         chan struct{}
 	doneCh         chan struct{}
 	stopOnce       sync.Once
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func ghostIndexMappedBytes(gen *indexGen) uint64 {
+	if gen == nil {
+		return 0
+	}
+	var total uint64
+	if gen.pager != nil {
+		total = saturatingAddUint64(total, gen.pager.MappingCapacityBytes())
+	}
+	if gen.primary != nil {
+		if primaryPager := gen.primary.Pager(); primaryPager != nil && primaryPager != gen.pager {
+			total = saturatingAddUint64(total, primaryPager.MappingCapacityBytes())
+		}
+	}
+	return total
+}
+
+func ghostUnpinned(gen *indexGen) bool {
+	if gen == nil {
+		return true
+	}
+	if gen.refs.Load() != 0 {
+		return false
+	}
+	return gen.registry == nil || gen.registry.MinPinnedSeq() == math.MaxUint64
 }
 
 func newIndexGhostManager(metadata *retainedalloc.Owner) (*indexGhostManager, error) {
@@ -532,9 +587,23 @@ func (m *indexGhostManager) closeOriginalGeneration(gen *indexGen) (*retainedall
 
 func (m *indexGhostManager) start(db *DB) {
 	m.db = db
+	m.scavengeCh = make(chan struct{}, 1)
 	m.stopCh = make(chan struct{})
 	m.doneCh = make(chan struct{})
 	go m.loop()
+}
+
+func (m *indexGhostManager) signalScavenge() {
+	m.mu.Lock()
+	ch := m.scavengeCh
+	m.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (m *indexGhostManager) loop() {
@@ -546,32 +615,75 @@ func (m *indexGhostManager) loop() {
 		select {
 		case <-m.stopCh:
 			return
+		case <-m.scavengeCh:
+			m.scavenge(defaultIndexGhostMaxAge)
 		case <-ticker.C:
-			m.scavenge(5 * time.Second)
+			m.scavenge(defaultIndexGhostMaxAge)
 		}
 	}
 }
 
 func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
-	m.retirementMu.Lock()
-	defer m.retirementMu.Unlock()
-	m.mu.Lock()
-	if m.stopped {
-		m.mu.Unlock()
-		return gen.closeWithCompletionV6()
+	return m.addWithDrain(gen, true)
+}
+
+func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
+	if gen == nil {
+		return
 	}
-	defer m.mu.Unlock()
+	var dataPager, primaryPager *pager.Pager
+	if db != nil {
+		// Mirror quiesceFailedRetiredGeneration: read db.idx and inspect
+		// current.pager/current.primary under db.idxMu so a concurrent vacuum
+		// cannot retire and detach current before we finish reading its fields.
+		db.idxMu.Lock()
+		current := db.idx.Load()
+		if gen.pager != nil && (current == nil || current.pager != gen.pager) {
+			dataPager = gen.pager
+		}
+		if gen.primary != nil {
+			if p := gen.primary.Pager(); p != nil && p != gen.pager && (current == nil || current.primary == nil || current.primary.Pager() != p) {
+				primaryPager = p
+			}
+		}
+		db.idxMu.Unlock()
+	} else {
+		dataPager = gen.pager
+		if gen.primary != nil {
+			if p := gen.primary.Pager(); p != nil && p != gen.pager {
+				primaryPager = p
+			}
+		}
+	}
+	if dataPager != nil {
+		dataPager.QuiesceBackgroundGrowth()
+	}
+	if primaryPager != nil {
+		primaryPager.QuiesceBackgroundGrowth()
+	}
+}
+
+func (m *indexGhostManager) appendGhostLocked(gen *indexGen, mappedBytes uint64, growthQuiesced bool) error {
+	m.nextSeq++
+	if err := m.appendGhostWithSeqLocked(gen, mappedBytes, growthQuiesced, time.Now(), m.nextSeq); err != nil {
+		m.nextSeq--
+		return err
+	}
+	return nil
+}
+
+func (m *indexGhostManager) appendGhostWithSeqLocked(gen *indexGen, mappedBytes uint64, growthQuiesced bool, retiredAt time.Time, seq uint64) error {
 	if len(m.ghosts) == cap(m.ghosts) {
 		capacity := cap(m.ghosts) * 2
 		if capacity < 4 {
 			capacity = 4
 		}
 		if capacity < cap(m.ghosts) || uint64(capacity) > ^uint64(0)/uint64(unsafe.Sizeof(ghostIndex{})) {
-			return nil, 0, retainedalloc.ErrCapacity
+			return retainedalloc.ErrCapacity
 		}
 		charge := retainedalloc.AllocationCharge(uint64(capacity) * uint64(unsafe.Sizeof(ghostIndex{})))
 		if err := m.metadata.AddPending(charge); err != nil {
-			return nil, 0, err
+			return err
 		}
 		old, oldCharge := m.ghosts, m.ghostCharge
 		next := make([]ghostIndex, len(old), capacity)
@@ -581,28 +693,428 @@ func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, er
 		old = nil
 		m.metadata.RemovePending(oldCharge)
 	}
-	m.ghosts = append(m.ghosts, ghostIndex{gen: gen, retiredAt: time.Now()})
+	m.ghosts = append(m.ghosts, ghostIndex{
+		gen:            gen,
+		retiredAt:      retiredAt,
+		mappedBytes:    mappedBytes,
+		seq:            seq,
+		growthQuiesced: growthQuiesced,
+	})
+	return nil
+}
+
+func (m *indexGhostManager) appendDeferredLocked(gen *indexGen) {
+	m.nextSeq++
+	gen.ghostRetiredAt = time.Now()
+	gen.ghostSeq = m.nextSeq
+	gen.ghostNext = nil
+	if m.deferredTail == nil {
+		m.deferredHead = gen
+		m.deferredTail = gen
+	} else {
+		m.deferredTail.ghostNext = gen
+		m.deferredTail = gen
+	}
+	m.deferredLen++
+}
+
+func (m *indexGhostManager) flushDeferredLocked() {
+	for m.deferredHead != nil {
+		gen := m.deferredHead
+		// Preserve the sequence number and retirement timestamp assigned when
+		// the generation first entered the deferred list so explicit drain
+		// cutoffs still cover concurrently promoted entries.
+		if err := m.appendGhostWithSeqLocked(gen, 0, false, gen.ghostRetiredAt, gen.ghostSeq); err != nil {
+			return
+		}
+		next := gen.ghostNext
+		gen.ghostNext = nil
+		gen.ghostRetiredAt = time.Time{}
+		gen.ghostSeq = 0
+		m.deferredHead = next
+		if next == nil {
+			m.deferredTail = nil
+		}
+		m.deferredLen--
+	}
+}
+
+func (m *indexGhostManager) signalScavengeLocked() {
+	if ch := m.scavengeCh; ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint64, error) {
+	// Never acquire retirementMu or touch pager/acquisition locks on addAsync:
+	// Snapshot.Close may run inside WithStableResourceFile (holding pager
+	// RLock) or an AcquireSnapshotWithAllocationAdmission callback while a
+	// background scavenger holds retirementMu waiting on that same lock.
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return gen.closeWithCompletionV6()
+	}
+	if m.disposing {
+		m.appendDeferredLocked(gen)
+	} else if err := m.appendGhostLocked(gen, 0, false); err != nil {
+		// Preserve retirement ownership without allocating when retainedalloc
+		// refuses growth of m.ghosts.
+		m.appendDeferredLocked(gen)
+	}
+	m.signalScavengeLocked()
+	m.mu.Unlock()
 	return nil, 0, nil
 }
 
-func (m *indexGhostManager) scavenge(maxAge time.Duration) {
-	// The original queue backing doubles as the retirement batch. Serialize
-	// growth until its tail is consumed, so no copied list or premature refund
-	// appears and one partition remains linear in the number of generations.
-	m.retirementMu.Lock()
-	defer m.retirementMu.Unlock()
+func (m *indexGhostManager) disposalBackpressureActive() bool {
 	m.mu.Lock()
-	original := m.ghosts
-	now := time.Now()
-	kept, boundary := 0, len(original)
-	for kept < boundary {
-		ghost := original[kept]
-		if now.Sub(ghost.retiredAt) <= maxAge || (ghost.gen.registry != nil && ghost.gen.registry.MinPinnedSeq() != math.MaxUint64) {
-			kept++
+	defer m.mu.Unlock()
+	return !m.stopped && m.disposing && m.deferredLen >= defaultIndexGhostMaxCount
+}
+
+func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
+	if !allowWait {
+		return m.addAsync(gen)
+	}
+	m.mu.Lock()
+	stopped := m.stopped
+	ownerDB := m.db
+	m.mu.Unlock()
+	var mappedBytes uint64
+	if !stopped {
+		// Quiesce background pre-growth and read mappedBytes BEFORE acquiring
+		// retirementMu or m.mu so a queued pager writer cannot block addAsync
+		// from a WithStableResourceFile callback.
+		quiesceRetiredGenerationGrowth(ownerDB, gen)
+		mappedBytes = ghostIndexMappedBytes(gen)
+	}
+	m.retirementMu.Lock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return gen.closeWithCompletionV6()
+	}
+	m.flushDeferredLocked()
+	if err := m.appendGhostLocked(gen, mappedBytes, !stopped); err != nil {
+		// Preserve retirement ownership via the allocation-free intrusive
+		// deferred queue instead of dropping an already-untracked generation.
+		m.appendDeferredLocked(gen)
+		m.signalScavengeLocked()
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return nil, 0, nil
+	}
+	needsScavenge := m.needsScavengeLocked(time.Now(), defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	m.mu.Unlock()
+	// Release retirementMu before any acquisition drain so synchronous drains
+	// never block callbacks holding active acquisition phases.
+	m.retirementMu.Unlock()
+	if needsScavenge {
+		m.scavengeWithCaps(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	}
+	return nil, 0, nil
+}
+
+func (m *indexGhostManager) needsScavengeLocked(now time.Time, maxAge time.Duration, maxCount int, maxBytes uint64) bool {
+	unpinnedCount := 0
+	var unpinnedBytes uint64
+	for i := range m.ghosts {
+		ghost := m.ghosts[i]
+		if !ghostUnpinned(ghost.gen) {
 			continue
 		}
-		boundary--
-		original[kept], original[boundary] = original[boundary], original[kept]
+		if !ghost.growthQuiesced || maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
+			return true
+		}
+		unpinnedCount++
+		unpinnedBytes = saturatingAddUint64(unpinnedBytes, ghost.mappedBytes)
+		if (maxCount >= 0 && unpinnedCount > maxCount) || (maxBytes > 0 && unpinnedBytes > maxBytes) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *indexGhostManager) scavenge(maxAge time.Duration) {
+	if maxAge <= 0 {
+		m.scavengeWithCaps(0, 0, 0)
+		return
+	}
+	m.scavengeWithCaps(maxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+}
+
+func ghostIsNewer(a, b ghostIndex) bool {
+	if !a.retiredAt.Equal(b.retiredAt) {
+		return a.retiredAt.After(b.retiredAt)
+	}
+	return a.seq > b.seq
+}
+
+func (m *indexGhostManager) hasUnpinnedDeferredLocked() bool {
+	for entry := m.deferredHead; entry != nil; entry = entry.ghostNext {
+		if ghostUnpinned(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB, drainCutoffSeq uint64) {
+	// Called when m.deferredHead still holds unpinned entries after
+	// drainSnapshotAcquiresForRetirement. Try promoting into m.ghosts first
+	// (in case metadata headroom returned); if growth is still refused, steal
+	// the intrusive list under retirementMu and dispose eligible unpinned
+	// entries directly without allocating.
+	m.retirementMu.Lock()
+	m.mu.Lock()
+	if m.stopped || m.deferredHead == nil {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	m.flushDeferredLocked()
+	if !m.hasUnpinnedDeferredLocked() {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	head := m.deferredHead
+	m.deferredHead = nil
+	m.deferredTail = nil
+	m.deferredLen = 0
+	m.disposing = true
+	m.mu.Unlock()
+
+	var keptHead, keptTail *indexGen
+	keptLen := 0
+	for entry := head; entry != nil; {
+		next := entry.ghostNext
+		entry.ghostNext = nil
+		if entry.ghostSeq > drainCutoffSeq || !ghostUnpinned(entry) {
+			if keptTail == nil {
+				keptHead = entry
+				keptTail = entry
+			} else {
+				keptTail.ghostNext = entry
+				keptTail = entry
+			}
+			keptLen++
+			entry = next
+			continue
+		}
+		quiesceRetiredGenerationGrowth(ownerDB, entry)
+		metadata, charge := m.closeOriginalGeneration(entry)
+		if charge != 0 {
+			metadata.RemovePending(charge)
+		}
+		entry = next
+	}
+	m.mu.Lock()
+	if keptHead != nil {
+		// Prepend kept entries ahead of any newly deferred generations with
+		// zero allocation and zero metadata error paths.
+		keptTail.ghostNext = m.deferredHead
+		m.deferredHead = keptHead
+		if m.deferredTail == nil {
+			m.deferredTail = keptTail
+		}
+		m.deferredLen += keptLen
+	}
+	m.disposing = false
+	m.flushDeferredLocked()
+	if m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
+		m.signalScavengeLocked()
+	}
+	m.mu.Unlock()
+	m.retirementMu.Unlock()
+}
+
+func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
+	explicitDrain := maxAge <= 0
+	var (
+		now               time.Time
+		ownerDB           *DB
+		drainCutoffSeq    uint64
+		hadDeferredRemain bool
+	)
+	if explicitDrain {
+		// Wait for any in-flight disposal batch and flush deferred entries
+		// BEFORE capturing drainCutoffSeq so DrainRetiredIndexGenerations
+		// observes both in-flight errors and previously deferred generations.
+		// Release retirementMu before draining snapshot acquisitions.
+		m.retirementMu.Lock()
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			m.retirementMu.Unlock()
+			return
+		}
+		m.flushDeferredLocked()
+		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
+		now = time.Now()
+		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
+			m.mu.Unlock()
+			m.retirementMu.Unlock()
+			return
+		}
+		ownerDB = m.db
+		drainCutoffSeq = m.nextSeq
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+	} else {
+		m.mu.Lock()
+		if m.stopped || (len(m.ghosts) == 0 && m.deferredLen == 0) {
+			m.mu.Unlock()
+			return
+		}
+		hadDeferredRemain = m.hasUnpinnedDeferredLocked()
+		now = time.Now()
+		if !hadDeferredRemain && (len(m.ghosts) == 0 || !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)) {
+			m.mu.Unlock()
+			return
+		}
+		ownerDB = m.db
+		drainCutoffSeq = m.nextSeq
+		m.mu.Unlock()
+	}
+
+	// Drain in-flight lock-free snapshot acquisitions WITHOUT holding
+	// retirementMu or mu, and BEFORE partitioning. An admission callback
+	// running inside an active acquisition phase can therefore enqueue via
+	// addAsync without deadlocking on retirementMu, and any reader registering
+	// during the drain keeps its generation pinned in m.ghosts.
+	if ownerDB != nil {
+		ownerDB.drainSnapshotAcquiresForRetirement()
+	}
+
+	if hadDeferredRemain {
+		m.closeOverflowDeferredBatch(ownerDB, drainCutoffSeq)
+	}
+
+	// The original queue backing doubles as the retirement batch. Serialize
+	// growth under retirementMu until its tail is consumed, so no copied list
+	// or premature refund appears. Only generations with seq <= drainCutoffSeq
+	// are covered by the drain above.
+	m.retirementMu.Lock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	m.flushDeferredLocked()
+	if len(m.ghosts) == 0 {
+		m.mu.Unlock()
+		m.retirementMu.Unlock()
+		return
+	}
+	// Mark disposing while holding retirementMu so addAsync routes new entries
+	// into m.deferred using only m.mu, never blocking on pager close/quiesce.
+	m.disposing = true
+	// Quiesce any entries enqueued via addAsync before reading their final
+	// mappedBytes. Holding retirementMu with disposing=true prevents mutation.
+	var hasUnquiesced bool
+	for i := range m.ghosts {
+		if m.ghosts[i].seq <= drainCutoffSeq && !m.ghosts[i].growthQuiesced && ghostUnpinned(m.ghosts[i].gen) {
+			hasUnquiesced = true
+			break
+		}
+	}
+	if hasUnquiesced {
+		m.mu.Unlock()
+		for i := 0; ; i++ {
+			m.mu.Lock()
+			if i >= len(m.ghosts) {
+				m.mu.Unlock()
+				break
+			}
+			ghost := m.ghosts[i]
+			if ghost.seq > drainCutoffSeq || ghost.growthQuiesced || !ghostUnpinned(ghost.gen) {
+				m.mu.Unlock()
+				continue
+			}
+			m.mu.Unlock()
+			quiesceRetiredGenerationGrowth(ownerDB, ghost.gen)
+			mapped := ghostIndexMappedBytes(ghost.gen)
+			m.mu.Lock()
+			m.ghosts[i].mappedBytes = mapped
+			m.ghosts[i].growthQuiesced = true
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
+	}
+	original := m.ghosts
+	// Single linear pass partitions original into:
+	//   [0:ineligibleEnd]           pinned or seq > drainCutoffSeq (kept)
+	//   [ineligibleEnd:eligibleEnd] unpinned, seq <= drainCutoffSeq, non-expired
+	//   [eligibleEnd:len(original)] evicted (expired or over-cap)
+	ineligibleEnd, eligibleEnd := 0, len(original)
+	for i := 0; i < eligibleEnd; {
+		ghost := original[i]
+		if ghost.seq > drainCutoffSeq || !ghostUnpinned(ghost.gen) {
+			original[ineligibleEnd], original[i] = original[i], original[ineligibleEnd]
+			ineligibleEnd++
+			i++
+			continue
+		}
+		if maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
+			eligibleEnd--
+			original[i], original[eligibleEnd] = original[eligibleEnd], original[i]
+			continue
+		}
+		i++
+	}
+	boundary := eligibleEnd
+	candidates := original[ineligibleEnd:eligibleEnd]
+	if len(candidates) > 0 && (maxCount >= 0 || maxBytes > 0) {
+		if maxCount == 0 {
+			boundary = ineligibleEnd
+		} else if maxCount == 1 {
+			// O(N) fast path for the default cap of 1: keep only the single
+			// newest eligible entry if it fits maxBytes; evict everything else.
+			newestIdx := 0
+			for i := 1; i < len(candidates); i++ {
+				if ghostIsNewer(candidates[i], candidates[newestIdx]) {
+					newestIdx = i
+				}
+			}
+			if maxBytes == 0 || candidates[newestIdx].mappedBytes <= maxBytes {
+				candidates[0], candidates[newestIdx] = candidates[newestIdx], candidates[0]
+				boundary = ineligibleEnd + 1
+			} else {
+				boundary = ineligibleEnd
+			}
+		} else {
+			// O(N log N) in-place newest-first ordering over immutable metadata
+			// (no atomic reads during sort, zero extra heap allocation).
+			slices.SortFunc(candidates, func(a, b ghostIndex) int {
+				if !a.retiredAt.Equal(b.retiredAt) {
+					if a.retiredAt.After(b.retiredAt) {
+						return -1
+					}
+					return 1
+				}
+				return cmp.Compare(b.seq, a.seq)
+			})
+			keptCount := 0
+			var keptBytes uint64
+			for _, ghost := range candidates {
+				if maxCount >= 0 && keptCount >= maxCount {
+					break
+				}
+				if maxBytes > 0 && (ghost.mappedBytes > maxBytes || keptBytes > maxBytes-ghost.mappedBytes) {
+					break
+				}
+				keptCount++
+				keptBytes += ghost.mappedBytes
+			}
+			boundary = ineligibleEnd + keptCount
+		}
 	}
 	m.ghosts = original[:boundary]
 	m.mu.Unlock()
@@ -613,6 +1125,15 @@ func (m *indexGhostManager) scavenge(maxAge time.Duration) {
 			metadata.RemovePending(charge)
 		}
 	}
+	m.mu.Lock()
+	m.disposing = false
+	m.flushDeferredLocked()
+	stillNeedsScavenge := m.hasUnpinnedDeferredLocked() || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
+	if stillNeedsScavenge {
+		m.signalScavengeLocked()
+	}
+	m.mu.Unlock()
+	m.retirementMu.Unlock()
 }
 
 func (m *indexGhostManager) stopWithCompletionV6() (*retainedalloc.Owner, uint64) {
@@ -631,8 +1152,13 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.retirementMu.Lock()
 	m.mu.Lock()
 	m.stopped = true
+	m.disposing = false
 	original := m.ghosts
 	m.ghosts = nil
+	deferredHead := m.deferredHead
+	m.deferredHead = nil
+	m.deferredTail = nil
+	m.deferredLen = 0
 	m.mu.Unlock()
 	for i := range original {
 		metadata, charge := m.closeOriginalGeneration(original[i].gen)
@@ -641,12 +1167,23 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 			metadata.RemovePending(charge)
 		}
 	}
-	clear(original[:cap(original)])
-	original = nil
+	for entry := deferredHead; entry != nil; {
+		next := entry.ghostNext
+		entry.ghostNext = nil
+		metadata, charge := m.closeOriginalGeneration(entry)
+		if charge != 0 {
+			metadata.RemovePending(charge)
+		}
+		entry = next
+	}
+	if original != nil {
+		clear(original[:cap(original)])
+		original = nil
+	}
 	m.mu.Lock()
 	owner, charge := m.metadata, m.ghostCharge+m.metadataCharge
 	m.metadata, m.ghostCharge, m.metadataCharge = nil, 0, 0
-	m.stopCh, m.doneCh = nil, nil
+	m.scavengeCh, m.stopCh, m.doneCh = nil, nil, nil
 	m.db = nil
 	m.mu.Unlock()
 	m.retirementMu.Unlock()

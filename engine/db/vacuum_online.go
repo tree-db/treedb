@@ -665,6 +665,13 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 			return err
 		}
 		defer db.maintenanceMu.Unlock()
+		if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
+			// Check disposal backpressure under maintenanceMu so teardown
+			// (DB.Close clearing db.ghostManager) cannot race with the lookup.
+			// Fail fast with ErrVacuumInProgress instead of waiting on a batch
+			// that may be blocked by the caller's own retired pager read lock.
+			return ErrVacuumInProgress
+		}
 		if afterMaintenanceLock != nil {
 			unlockHook, hookErr := afterMaintenanceLock()
 			if hookErr != nil {
@@ -674,6 +681,8 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 				defer unlockHook()
 			}
 		}
+	} else if db.ghostManager != nil && db.ghostManager.disposalBackpressureActive() {
+		return ErrVacuumInProgress
 	}
 	attemptID := db.vacuumOnlineAttemptID.Add(1)
 	attemptStarted := time.Now()
@@ -2655,7 +2664,11 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			}
 			basis.snapshot = nil
 		}
-		db.releaseIndex(oldGen)
+		// Enqueue oldGen asynchronously while maintenanceMu is still held:
+		// this excludes concurrent DB.Close teardown across the idxAll claim
+		// and ghostManager enqueue, and ensures vacuum never blocks on
+		// retirementMu or a pager read lock borrowed by its caller.
+		db.releaseIndexWithDrain(oldGen, false)
 		if retErr != nil {
 			db.publicationPoisoned.Store(true)
 			return errors.Join(ErrRecoveryRequired, retErr)

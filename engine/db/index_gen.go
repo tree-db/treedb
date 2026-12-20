@@ -5,6 +5,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"treedb.dev/internal/freelist"
@@ -67,6 +68,12 @@ type indexGen struct {
 	stableNamespaceFailure      primaryCleanupFailureV5
 	closeFailure                originalDBCleanupFailure
 	failedNext                  *indexGen
+
+	// Intrusive FIFO link and metadata for ghost-manager deferred retirement.
+	// Guarded solely by indexGhostManager.mu so addAsync never allocates.
+	ghostNext      *indexGen
+	ghostRetiredAt time.Time
+	ghostSeq       uint64
 
 	// Startup borrows the SAME containing DB, Manager and namespace LOCK until
 	// original construction and its actual physical cleanup have completed.

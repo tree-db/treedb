@@ -57,11 +57,18 @@ func (db *DB) trackIndex(gen *indexGen) {
 }
 
 func (db *DB) releaseIndex(gen *indexGen) {
+	db.releaseIndexWithDrain(gen, true)
+}
+
+func (db *DB) releaseIndexWithDrain(gen *indexGen, allowWait bool) {
 	if gen == nil {
 		return
 	}
 	if gen.release() != 0 {
 		return
+	}
+	if hook := testAfterReleaseIndexRefZeroHook; hook != nil {
+		hook(gen)
 	}
 
 	db.idxMu.Lock()
@@ -72,15 +79,23 @@ func (db *DB) releaseIndex(gen *indexGen) {
 		db.idxMu.Unlock()
 		return
 	}
-	if db.idxAll != nil {
-		// Keep retired generations tracked while snapshot readers remain pinned
-		// so Snapshot.Close can release them once the registry drains.
-		if gen.registry == nil || gen.registry.MinPinnedSeq() == math.MaxUint64 {
-			delete(db.idxAll, gen.id)
-		} else {
-			db.idxMu.Unlock()
-			return
-		}
+	if db.idxAll == nil {
+		db.idxMu.Unlock()
+		return
+	}
+	if tracked, ok := db.idxAll[gen.id]; !ok || tracked != gen {
+		// Another retirement path (maybeReleaseRetiredIndex or closeAllIndexes)
+		// already claimed this generation; do not inspect or re-enqueue it.
+		db.idxMu.Unlock()
+		return
+	}
+	// Keep retired generations tracked while snapshot readers remain pinned
+	// so Snapshot.Close can release them once the registry drains.
+	if gen.registry == nil || gen.registry.MinPinnedSeq() == math.MaxUint64 {
+		delete(db.idxAll, gen.id)
+	} else {
+		db.idxMu.Unlock()
+		return
 	}
 	db.idxMu.Unlock()
 
@@ -89,7 +104,11 @@ func (db *DB) releaseIndex(gen *indexGen) {
 	var charge uint64
 	var err error
 	if db.ghostManager != nil {
-		metadata, charge, err = db.ghostManager.add(gen)
+		if allowWait {
+			metadata, charge, err = db.ghostManager.add(gen)
+		} else {
+			metadata, charge, err = db.ghostManager.addAsync(gen)
+		}
 	} else {
 		metadata, charge, err = gen.closeWithCompletionV6()
 	}
@@ -127,7 +146,7 @@ func (db *DB) maybeReleaseRetiredIndex(gen *indexGen) {
 		db.idxMu.Unlock()
 		return
 	}
-	if _, ok := db.idxAll[gen.id]; !ok {
+	if tracked, ok := db.idxAll[gen.id]; !ok || tracked != gen {
 		db.idxMu.Unlock()
 		return
 	}
@@ -138,7 +157,10 @@ func (db *DB) maybeReleaseRetiredIndex(gen *indexGen) {
 	var charge uint64
 	var err error
 	if db.ghostManager != nil {
-		metadata, charge, err = db.ghostManager.add(gen)
+		// Snapshot.Close can run inside AcquireSnapshotWithAllocationAdmission's
+		// callback while the caller's acquisition phase is active. Enqueue without
+		// synchronously waiting for snapshot acquisitions to drain.
+		metadata, charge, err = db.ghostManager.addAsync(gen)
 	} else {
 		metadata, charge, err = gen.closeWithCompletionV6()
 	}
@@ -196,6 +218,8 @@ func (db *DB) closeAllIndexes() error {
 	}
 	return errors.Join(errs...)
 }
+
+var testAfterReleaseIndexRefZeroHook func(*indexGen)
 
 // Prune borrows original wrapper aliases before terminal discovery withdrawal.
 // Physical refs retain their existing retirement meaning.

@@ -4893,6 +4893,34 @@ func (db *DB) drainPriorSnapshotAcquires(visibleRetentionFloor uint64) {
 	db.waitSnapshotAcquirePhaseZero(active)
 }
 
+// drainSnapshotAcquiresForRetirement waits for every in-flight lock-free
+// snapshot acquisition that could have observed an already-replaced index
+// generation, without raising either phase retention floor.
+func (db *DB) drainSnapshotAcquiresForRetirement() {
+	if db == nil {
+		return
+	}
+	db.snapshotAcquirePhaseMu.Lock()
+	defer db.snapshotAcquirePhaseMu.Unlock()
+	epochBefore := db.snapshotAcquireEpochTotal()
+	if db.snapshotAcquireZeroEpochValid && epochBefore == db.snapshotAcquireLastZeroEpoch {
+		return
+	}
+	active := db.snapshotAcquirePhase.Load() & 1
+	old := active ^ 1
+	if db.snapshotAcquirePhaseInFlight(active) == 0 && db.snapshotAcquirePhaseInFlight(old) == 0 && db.snapshotAcquireEpochTotal() == epochBefore {
+		db.snapshotAcquireLastZeroEpoch = epochBefore
+		db.snapshotAcquireZeroEpochValid = true
+		return
+	}
+	db.snapshotAcquireZeroEpochValid = false
+	db.waitSnapshotAcquirePhaseZero(old)
+	// Existing phase floors remain <= the current published commit seq, so
+	// switching active -> old without overwriting floors stays conservative.
+	db.snapshotAcquirePhase.Store(old)
+	db.waitSnapshotAcquirePhaseZero(active)
+}
+
 func (db *DB) snapshotAcquireInFlight() int32 {
 	var total int32
 	for i := range db.snapshotAcquireRO {
@@ -6479,7 +6507,7 @@ func (db *DB) Prune() {
 		return
 	}
 	defer func() {
-		db.releaseIndex(idx)
+		db.releaseIndexWithDrain(idx, false)
 		metadata, charge, err := idx.releaseWrapperBorrowCompletionV6(nil, nil)
 		if err != nil {
 			db.retainOriginalCleanupError(&idx.closeFailure)
@@ -6623,18 +6651,24 @@ func (s *Snapshot) GetEntryExact(key []byte) (node.LeafEntry, error) {
 
 // Getters
 func (db *DB) Pager() *pager.Pager {
+	db.idxMu.Lock()
 	idx := db.idx.Load()
-	if idx == nil {
-		return nil
+	var p *pager.Pager
+	if idx != nil {
+		p = idx.pager
 	}
-	return idx.pager
+	db.idxMu.Unlock()
+	return p
 }
 func (db *DB) Zipper() *zipper.Zipper {
+	db.idxMu.Lock()
 	idx := db.idx.Load()
-	if idx == nil {
-		return nil
+	var z *zipper.Zipper
+	if idx != nil {
+		z = idx.zipper
 	}
-	return idx.zipper
+	db.idxMu.Unlock()
+	return z
 }
 
 // SetPostValueLogGCHook registers an optional callback invoked after every

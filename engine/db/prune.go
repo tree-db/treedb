@@ -134,7 +134,7 @@ func (db *DB) pruneSome(stopCh <-chan struct{}, maxPages int, maxDuration time.D
 		return 0, nil
 	}
 	defer idx.releaseWrapperBorrow(nil, nil)
-	defer db.releaseIndex(idx)
+	defer db.releaseIndexWithDrain(idx, false)
 
 	var deadline time.Time
 	if maxDuration > 0 {

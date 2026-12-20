@@ -178,6 +178,32 @@ func (db *DB) CountSystemPrefix(prefix []byte) (int, error) {
 	return count, nil
 }
 
+// acquireSystemReadRootFallback safely pins the current generation alongside a
+// coherent SystemRootPageID when AcquireSnapshot returned nil (early
+// open/recovery before initialState is published, or reader-registry refusal
+// on a live DB). Acquires db.mu.RLock -> db.idxMu.Lock matching canonical lock
+// order. Callers MUST release idx with db.releaseIndexWithDrain(idx, false).
+func (db *DB) acquireSystemReadRootFallback() (*indexGen, uint64, error) {
+	db.mu.RLock()
+	db.idxMu.Lock()
+	idx := db.idx.Load()
+	if idx == nil || idx.pager == nil {
+		db.idxMu.Unlock()
+		db.mu.RUnlock()
+		return nil, 0, ErrClosed
+	}
+	var sysRoot uint64
+	if state := db.state.Load(); state != nil {
+		sysRoot = state.SystemRootPageID
+	} else {
+		sysRoot = db.meta.SystemRootPageID
+	}
+	idx.acquire()
+	db.idxMu.Unlock()
+	db.mu.RUnlock()
+	return idx, sysRoot, nil
+}
+
 // GetSystem reads a value from SystemRootPageID (resolving both inline values
 // and raw value-log pointers). Returns (nil, nil) when key is absent.
 func (db *DB) GetSystem(key []byte) ([]byte, error) {
@@ -202,14 +228,15 @@ func (db *DB) GetSystem(key []byte) ([]byte, error) {
 		}
 		return append([]byte(nil), val...), nil
 	}
-	// Early open/recovery fallback before initialState is published.
-	idx := db.idx.Load()
-	if idx == nil || idx.pager == nil {
-		return nil, ErrClosed
+	// Fallback when AcquireSnapshot returns nil (early open/recovery before
+	// initialState is published, or reader-registry refusal on a live DB).
+	// Retain a generation ref alongside a coherent root under db.mu -> db.idxMu
+	// so concurrent vacuum retirement cannot unmap idx during traversal.
+	idx, sysRoot, err := db.acquireSystemReadRootFallback()
+	if err != nil {
+		return nil, err
 	}
-	db.mu.RLock()
-	sysRoot := db.meta.SystemRootPageID
-	db.mu.RUnlock()
+	defer db.releaseIndexWithDrain(idx, false)
 	if sysRoot == 0 {
 		return nil, nil
 	}
@@ -490,14 +517,13 @@ func (db *DB) loadSystemDictBytesUncached(dictID uint64) ([]byte, error) {
 		tr := tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
 		return loadFromTree(tr, snap.reader.Read)
 	}
-	// Early open/recovery fallback before initialState is published.
-	idx := db.idx.Load()
-	if idx == nil || idx.pager == nil {
-		return nil, ErrClosed
+	// Fallback when AcquireSnapshot returns nil (early open/recovery before
+	// initialState is published, or reader-registry refusal on a live DB).
+	idx, sysRoot, err := db.acquireSystemReadRootFallback()
+	if err != nil {
+		return nil, err
 	}
-	db.mu.RLock()
-	sysRoot := db.meta.SystemRootPageID
-	db.mu.RUnlock()
+	defer db.releaseIndexWithDrain(idx, false)
 	if sysRoot == 0 {
 		return nil, fmt.Errorf("treedb: dict %d not found: %w", dictID, valuelog.ErrMissingDict)
 	}
@@ -678,13 +704,11 @@ func (db *DB) loadSystemTemplateDefUncached(templateID uint64) ([]byte, error) {
 		tr := tree.New(snap.idx.pager, &snap.reader, snap.state.SystemRootPageID)
 		return loadFromTree(tr, snap.reader.Read)
 	}
-	idx := db.idx.Load()
-	if idx == nil || idx.pager == nil {
-		return nil, ErrClosed
+	idx, sysRoot, err := db.acquireSystemReadRootFallback()
+	if err != nil {
+		return nil, err
 	}
-	db.mu.RLock()
-	sysRoot := db.meta.SystemRootPageID
-	db.mu.RUnlock()
+	defer db.releaseIndexWithDrain(idx, false)
 	if sysRoot == 0 {
 		return nil, templ.ErrMissingTemplate
 	}

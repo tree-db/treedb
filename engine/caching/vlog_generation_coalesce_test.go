@@ -164,3 +164,92 @@ func TestVlogGenerationRewritePlanner_UsesWarmSegmentTarget(t *testing.T) {
 		t.Fatalf("expected 600 KiB lane-253 peers > warmTarget/2 not selected, got=%v", plan.SourceFileIDs)
 	}
 }
+
+func TestSaveLoadValueLogGenerationRewriteState_PreservesCoalesceOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vlog_generation_state.json")
+	id1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	id2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	inLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: id1, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+		{FileID: id2, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true},
+	}
+	if err := saveValueLogGenerationRewriteState(path, []uint32{id1, id2}, inLedger, nil, 0, nil, nil, false, 0); err != nil {
+		t.Fatalf("saveValueLogGenerationRewriteState: %v", err)
+	}
+	_, loadedLedger, _, _, _, _, _, _, err := loadValueLogGenerationRewriteState(path)
+	if err != nil {
+		t.Fatalf("loadValueLogGenerationRewriteState: %v", err)
+	}
+	if len(loadedLedger) != 2 {
+		t.Fatalf("loadedLedger len=%d want 2", len(loadedLedger))
+	}
+	for i, seg := range loadedLedger {
+		if !seg.CoalesceOnly {
+			t.Fatalf("loadedLedger[%d] (file=%d) lost CoalesceOnly flag: %+v", i, seg.FileID, seg)
+		}
+	}
+	filtered := filterVlogGenerationRewriteLedgerByQuality(loadedLedger, 0.50, 1)
+	if len(filtered) != 2 {
+		t.Fatalf("expected reloaded CoalesceOnly pair to survive quality filter, got=%+v", filtered)
+	}
+	if got := vlogGenerationRewriteLedgerChunk(filtered, 1, 0); len(got) != 0 {
+		t.Fatalf("expected reloaded CoalesceOnly pair deferred at maxSegments=1, got=%v", got)
+	}
+	if got := vlogGenerationRewriteLedgerChunk(filtered, 2, 0); len(got) != 2 {
+		t.Fatalf("expected reloaded CoalesceOnly pair admitted together at maxSegments=2, got=%v", got)
+	}
+}
+
+func TestVlogGenerationRewriteLedgerChunk_SkewedCoalesceRespectsResumeBudget(t *testing.T) {
+	id1, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	id2, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	id5, err := valuelog.EncodeFileID(253, 5)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 5): %v", err)
+	}
+	c5 := backenddb.ValueLogRewritePlanSegment{FileID: id5, BytesTotal: 5 << 20, BytesLive: 5 << 20, CoalesceOnly: true}
+	c1a := backenddb.ValueLogRewritePlanSegment{FileID: id1, BytesTotal: 1 << 20, BytesLive: 1 << 20, CoalesceOnly: true}
+	c1b := backenddb.ValueLogRewritePlanSegment{FileID: id2, BytesTotal: 1 << 20, BytesLive: 1 << 20, CoalesceOnly: true}
+
+	// Queued resume passes budgetLiveBytes=0 (so ordinary stale debt keeps
+	// partial-copy behavior) and coalesceBudgetBytes=5 MiB. The two 1 MiB
+	// peers must be picked together rather than selecting the 5 MiB peer first.
+	got := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(
+		[]backenddb.ValueLogRewritePlanSegment{c5, c1a, c1b},
+		nil,
+		nil,
+		2,
+		0,
+		5<<20,
+	)
+	if len(got) != 2 || got[0] != id1 || got[1] != id2 {
+		t.Fatalf("skewed resume got=%v want [%d %d] (not oversized 5 MiB peer %d)", got, id1, id2, id5)
+	}
+
+	// With ordinary stale debt consuming the token budget, ordinary stale debt
+	// still runs (partial-copy preserved) while CoalesceOnly peers defer.
+	stale10 := backenddb.ValueLogRewritePlanSegment{FileID: 10, BytesTotal: 12 << 20, BytesLive: 10 << 20, BytesStale: 2 << 20, StaleRatio: 1.0 / 6.0}
+	gotMixed := vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudget(
+		[]backenddb.ValueLogRewritePlanSegment{stale10, c1a, c1b},
+		nil,
+		nil,
+		3,
+		0,
+		5<<20,
+	)
+	if len(gotMixed) != 1 || gotMixed[0] != stale10.FileID {
+		t.Fatalf("mixed resume got=%v want [%d] (ordinary stale debt only)", gotMixed, stale10.FileID)
+	}
+}

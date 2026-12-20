@@ -625,6 +625,126 @@ func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t 
 		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
 	})
 
+	t.Run("demoted-active-segment-same-state-token", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		// Three segments in lane 0: seg1 and seg2 are both 75% stale (eligible
+		// once sealed), seg3 is the highest sequence (active by sequence).
+		seg1Ptrs := appendPointersInNewSegment(t, dir, 0, 1, 360_000, 64, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('a' + i%23)}, 256)
+		})
+		seg2Ptrs := appendPointersInNewSegment(t, dir, 0, 2, 460_000, 64, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('b' + i%23)}, 256)
+		})
+		seg3Ptrs := appendPointersInNewSegment(t, dir, 0, 3, 560_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte("z"), 256)
+		})
+		b := db.NewBatch().(*Batch)
+		for i := 0; i < 16; i++ {
+			if err := b.SetPointer([]byte(fmt.Sprintf("seg1-live-%02d", i)), seg1Ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				closeNoErr(t, db)
+				t.Fatalf("SetPointer seg1 %d: %v", i, err)
+			}
+			if err := b.SetPointer([]byte(fmt.Sprintf("seg2-live-%02d", i)), seg2Ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				closeNoErr(t, db)
+				t.Fatalf("SetPointer seg2 %d: %v", i, err)
+			}
+		}
+		if err := b.SetPointer([]byte("seg3-live"), seg3Ptrs[0]); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("SetPointer seg3: %v", err)
+		}
+		if err := b.WriteSync(); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("WriteSync: %v", err)
+		}
+		closeNoErr(t, b)
+		if err := db.RefreshValueLogSet(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		seg1ID := seg1Ptrs[0].FileID
+		seg2ID := seg2Ptrs[0].FileID
+		seg3ID := seg3Ptrs[0].FileID
+		// Mark seg2 current-writable before audit so audit excludes seg2 and
+		// selects only seg1.
+		if err := db.valueLogManager.PromoteCurrentWritableReplacing(seg2ID, seg3ID); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("PromoteCurrentWritableReplacing(seg2, seg3): %v", err)
+		}
+
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil || len(precomputed.sourceFileIDs) != 1 || precomputed.sourceFileIDs[0] != seg1ID {
+			closeNoErr(t, db)
+			t.Fatalf("expected audit to select only seg1 (%d), got %+v", seg1ID, precomputed)
+		}
+
+		// Demote/seal seg2 and promote seg3 in place without changing file
+		// pointers, sizes, protected paths, or StateToken.
+		if err := db.valueLogManager.PromoteCurrentWritableReplacing(seg3ID, seg2ID); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("PromoteCurrentWritableReplacing(seg3, seg2): %v", err)
+		}
+		afterToken, ok := db.StateToken()
+		if !ok || afterToken != token {
+			closeNoErr(t, db)
+			t.Fatalf("expected StateToken unchanged after demotion: before=%+v after=%+v ok=%v", token, afterToken, ok)
+		}
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (demoted active segment must fall back)", liveScans.Load())
+		}
+		if rwStats.SourceSegmentsRequested != 2 || rwStats.RecordsCopied != 32 {
+			closeNoErr(t, db)
+			t.Fatalf("expected fresh selection to rewrite both seg1 and seg2 (2 segs, 32 records), got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
 	t.Run("protected-path-mismatch", func(t *testing.T) {
 		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
 		dir := db.dir

@@ -320,6 +320,7 @@ type precomputedValueLogRewriteAudit struct {
 	valueLogFiles            map[uint32]*valuelog.File
 	valueLogFileSizes        map[uint32]int64
 	protectedPathSetHash     [32]byte
+	activeIDs                map[uint32]struct{}
 	sourceFileIDs            []uint32
 	liveBytesBySegment       map[uint32]int64
 	referencedSegments       map[uint32]struct{}
@@ -386,8 +387,9 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 	}
 
 	var (
-		files map[uint32]*valuelog.File
-		sizes map[uint32]int64
+		files     map[uint32]*valuelog.File
+		sizes     map[uint32]int64
+		activeIDs map[uint32]struct{}
 	)
 	if state.ValueLogSet != nil && len(state.ValueLogSet.Files) > 0 {
 		files = make(map[uint32]*valuelog.File, len(state.ValueLogSet.Files))
@@ -396,12 +398,17 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 			files[id] = f
 			sizes[id] = precomputedAuditFileSize(id, f)
 		}
+		localFiles, _, _ := splitLocalAndRemoteValueLogFiles(db.valueOnlyValueLogFiles(files))
+		if len(localFiles) > 0 {
+			activeIDs = currentValueLogIDs(&valuelog.Set{Files: localFiles})
+		}
 	}
 	return &precomputedValueLogRewriteAudit{
 		stateToken:               token,
 		valueLogFiles:            files,
 		valueLogFileSizes:        sizes,
 		protectedPathSetHash:     auditSession.key.ProtectedPathSetHash,
+		activeIDs:                activeIDs,
 		sourceFileIDs:            append([]uint32(nil), plan.SourceFileIDs...),
 		liveBytesBySegment:       auditSession.raw.valueLogLiveBytesBySegment,
 		referencedSegments:       auditSession.raw.valueLogReferencedSegments,
@@ -499,17 +506,16 @@ func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewri
 	return db.precomputedValueLogRewriteAuditStateMatches(p)
 }
 
-func precomputedSourcesOverlapActive(sourceFileIDs []uint32, files map[uint32]*valuelog.File) bool {
-	if len(sourceFileIDs) == 0 || len(files) == 0 {
+func valueLogIDSetsEqual(a, b map[uint32]struct{}) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	active := currentValueLogIDs(&valuelog.Set{Files: files})
-	for _, id := range sourceFileIDs {
-		if _, ok := active[id]; ok {
-			return true
+	for id := range a {
+		if _, ok := b[id]; !ok {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (db *DB) precomputedValueLogRewriteAuditTokenMatches(p *precomputedValueLogRewriteAudit) bool {
@@ -3931,7 +3937,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		!opts.AllowRemoteRehydration &&
 		len(opts.SourceFileIDs) == 0 &&
 		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths, beforeFileSizes) &&
-		!precomputedSourcesOverlapActive(precomputed.sourceFileIDs, files) {
+		valueLogIDSetsEqual(precomputed.activeIDs, currentValueLogIDs(&valuelog.Set{Files: files})) {
 		precomputedAuditUsed = true
 		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
 			singleSourceID = id

@@ -191,8 +191,15 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		if stats.CompressionCounters.RequestedIntent == "" || stats.CompressionCounters.EffectiveIntent == "" || stats.CompressionCounters.WinnerCodec == "" || stats.CompressionCounters.SkipReason == "" {
 			t.Fatalf("expected all bounded counter keys populated, got %+v", stats.CompressionCounters)
 		}
+		if stats.LeafFrameKChosen == leafGenerationPackDefaultLeafFrameK {
+			t.Fatalf("expected automatic LeafFrameKChosen to adapt away from fixed default %d, got %d (source_bytes_live=%d)",
+				leafGenerationPackDefaultLeafFrameK, stats.LeafFrameKChosen, stats.SourceBytesLive)
+		}
 		if stats.LeafFrameKChosen < 1 || stats.LeafFrameKChosen > valuelog.MaxFrameK {
 			t.Fatalf("LeafFrameKChosen=%d out of [1, %d]", stats.LeafFrameKChosen, valuelog.MaxFrameK)
+		}
+		if stats.LeafProfileClasses == 2 && stats.CompressionCounters.WinnerCodec != "mixed" {
+			t.Fatalf("expected heterogeneous WinnerCodec=mixed, got %+v", stats.CompressionCounters)
 		}
 		if stats.LeafProfileClasses < 1 {
 			t.Fatalf("LeafProfileClasses=%d want >= 1", stats.LeafProfileClasses)
@@ -247,6 +254,73 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		}
 		if len(ptrs) != 1 {
 			t.Fatalf("expected 1 ptr, got %d", len(ptrs))
+		}
+	})
+
+	t.Run("preserve_unset_leaf_frame_k_sentinel_and_explicit_override", func(t *testing.T) {
+		for _, in := range []int{0, -1} {
+			got := normalizeLeafGenerationPackOptions(LeafGenerationPackOptions{LeafFrameK: in, Force: true})
+			if got.LeafFrameK != in {
+				t.Fatalf("normalizeLeafGenerationPackOptions(LeafFrameK=%d) = %d, want sentinel preserved", in, got.LeafFrameK)
+			}
+		}
+		if got := normalizeLeafGenerationPackOptions(LeafGenerationPackOptions{LeafFrameK: valuelog.MaxFrameK + 10, Force: true}); got.LeafFrameK != valuelog.MaxFrameK {
+			t.Fatalf("expected positive over-limit LeafFrameK clamped to %d, got %d", valuelog.MaxFrameK, got.LeafFrameK)
+		}
+		intent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}
+		dec := compresspolicy.Resolve(intent, compresspolicy.StreamObservation{})
+		rawProf := leafPackEncodingProfile{blockCompression: false, codec: valuelog.BlockCodecNone}
+		if k := chooseLeafPackFrameK(intent, dec, 0, rawProf, 16*page.PageSize); k != 1 {
+			t.Fatalf("raw automatic LeafFrameK = %d, want 1", k)
+		}
+		compProf := leafPackEncodingProfile{blockCompression: true, codec: valuelog.BlockCodecZSTD}
+		autoK := chooseLeafPackFrameK(intent, dec, 0, compProf, 8*page.PageSize)
+		if autoK == leafGenerationPackDefaultLeafFrameK || autoK < 1 || autoK > 8 {
+			t.Fatalf("small compressed automatic LeafFrameK = %d, want adapted <= 8 (!= %d)", autoK, leafGenerationPackDefaultLeafFrameK)
+		}
+		if negK := chooseLeafPackFrameK(intent, dec, -5, compProf, 8*page.PageSize); negK != autoK {
+			t.Fatalf("negative sentinel LeafFrameK = %d, want %d", negK, autoK)
+		}
+		if expK := chooseLeafPackFrameK(intent, dec, 12, compProf, 8*page.PageSize); expK != 12 {
+			t.Fatalf("explicit LeafFrameK override = %d, want 12", expK)
+		}
+	})
+
+	t.Run("heterogeneous_counter_aggregation_order_independent", func(t *testing.T) {
+		intent := compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}
+		baseProf := leafPackEncodingProfile{
+			blockCompression: true,
+			codec:            valuelog.BlockCodecZSTD,
+			zstdLevel:        compresspolicy.ZSTDLevelDefault,
+		}
+		rawA := page.ValueLogFileID(1)
+		rawB := page.ValueLogFileID(2)
+		perFile := map[uint32]compresspolicy.PromotionDecision{
+			rawA: {Action: compresspolicy.PromotionKeepMinLZ, TargetCodec: valuelog.BlockCodecMinLZ},
+			rawB: {Action: compresspolicy.PromotionEmitRaw, TargetCodec: valuelog.BlockCodecNone, Incompressible: true},
+		}
+		for _, tc := range []struct {
+			name  string
+			order []uint32
+		}{
+			{name: "minlz_then_raw", order: []uint32{rawA, rawB}},
+			{name: "raw_then_minlz", order: []uint32{rawB, rawA}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, distinct, counters, _ := aggregateLeafPackCounters(intent, baseProf, tc.order, perFile, compresspolicy.BoundedDecisionCounters{})
+				if distinct != 2 {
+					t.Fatalf("distinct=%d, want 2", distinct)
+				}
+				if counters.WinnerCodec != "mixed" {
+					t.Fatalf("WinnerCodec=%q, want mixed (must not report fallback ZSTD)", counters.WinnerCodec)
+				}
+				if counters.SkipReason != "heterogeneous_sources" {
+					t.Fatalf("SkipReason=%q, want heterogeneous_sources", counters.SkipReason)
+				}
+				if !counters.HoldoffActive {
+					t.Fatalf("HoldoffActive=false, want true (OR across sources)")
+				}
+			})
 		}
 	})
 }

@@ -1331,34 +1331,40 @@ func TestDuplicateCreateTableCreateThenDropRetainsPendingReset(t *testing.T) {
 				t.Fatalf("cB DROP TABLE: %v", err)
 			}
 
-			// txA rolls back while txB still holds stagedCreates; pendingSeqReset must be retained.
+			// txA rolls back while txB is still open (txB already dropped its staged table
+			// and released its stagedCreates ref, so A's sequence reset runs immediately).
 			if _, err := cA.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
 				_ = cB.abortActiveTx()
 				t.Fatalf("cA ROLLBACK: %v", err)
 			}
 
+			// Recreate the table and insert BEFORE txB finishes to verify txB's
+			// dropped staged table does not indefinitely defer A's SERIAL reset.
+			db := OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+				_ = cB.abortActiveTx()
+				t.Fatalf("recreate %s before txB finish: %v", tbl, err)
+			}
+			var gotID int64
+			if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('fresh') RETURNING id`).Scan(&gotID); err != nil {
+				_ = cB.abortActiveTx()
+				t.Fatalf("insert recreated %s before txB finish: %v", tbl, err)
+			}
+			if gotID != 1 {
+				_ = cB.abortActiveTx()
+				t.Fatalf("first generated id before txB finish (%s) = %d, want 1", name, gotID)
+			}
+
 			if commitTxB {
+				// Expected to conflict with the already-committed autocommit CREATE TABLE or commit cleanly.
 				if err := cB.commitActiveTx(ctx, cB.activeTx); err != nil {
-					t.Fatalf("cB commitActiveTx: %v", err)
+					_ = cB.abortActiveTx()
 				}
 			} else {
 				if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
 					t.Fatalf("cB ROLLBACK: %v", err)
 				}
-			}
-
-			// Recreate table and verify first generated SERIAL ID is 1 (not 2).
-			db := OpenDB(mgr)
-			defer func() { _ = db.Close() }()
-			if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
-				t.Fatalf("recreate %s: %v", tbl, err)
-			}
-			var gotID int64
-			if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('fresh') RETURNING id`).Scan(&gotID); err != nil {
-				t.Fatalf("insert recreated %s: %v", tbl, err)
-			}
-			if gotID != 1 {
-				t.Fatalf("first generated id after %s = %d, want 1", name, gotID)
 			}
 
 			sqlTableLockMu.Lock()
@@ -1368,6 +1374,109 @@ func TestDuplicateCreateTableCreateThenDropRetainsPendingReset(t *testing.T) {
 				t.Fatalf("table lock entry for key %+v leaked", key)
 			}
 		})
+	}
+}
+
+func TestDuplicateCreateTableSavepointDropRollbackRestoresStagedCreateRef(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	tbl := "sp_drop_restore_seq"
+	key := makeTableLockKey(mgr, tbl)
+
+	// txA stages CREATE TABLE + INSERT (allocates SERIAL id=1).
+	cA := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cA.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cA BEGIN: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA CREATE TABLE: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA INSERT: %v", err)
+	}
+
+	// txB stages CREATE TABLE, takes savepoint, drops table (releases ref),
+	// then ROLLBACK TO savepoint (must re-acquire stagedCreates ref).
+	cB := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cB.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB BEGIN: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB CREATE TABLE: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `SAVEPOINT sp1`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB SAVEPOINT: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `DROP TABLE `+tbl, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB DROP TABLE: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	var afterDrop int
+	if e := sqlTableLocks[key]; e != nil {
+		afterDrop = e.stagedCreates
+	}
+	sqlTableLockMu.Unlock()
+	if afterDrop != 1 {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("stagedCreates after txB DROP = %d, want 1 (txA only)", afterDrop)
+	}
+	if _, err := cB.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB ROLLBACK TO sp1: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	var afterRestore int
+	if e := sqlTableLocks[key]; e != nil {
+		afterRestore = e.stagedCreates
+	}
+	sqlTableLockMu.Unlock()
+	if afterRestore != 2 {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("stagedCreates after txB ROLLBACK TO sp1 = %d, want 2 (txA + txB)", afterRestore)
+	}
+
+	// Now txA rolls back while txB holds its restored ref; pendingSeqReset must be deferred.
+	if _, err := cA.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		_ = cB.abortActiveTx()
+		t.Fatalf("cA ROLLBACK: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	if entry == nil || !entry.pendingSeqReset || entry.stagedCreates != 1 {
+		var pending bool
+		var sc int
+		if entry != nil {
+			pending = entry.pendingSeqReset
+			sc = entry.stagedCreates
+		}
+		sqlTableLockMu.Unlock()
+		_ = cB.abortActiveTx()
+		t.Fatalf("after cA rollback: pendingSeqReset=%v stagedCreates=%d, want true and 1", pending, sc)
+	}
+	sqlTableLockMu.Unlock()
+
+	if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		t.Fatalf("cB ROLLBACK: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	_, leaked := sqlTableLocks[key]
+	sqlTableLockMu.Unlock()
+	if leaked {
+		t.Fatalf("table lock entry for key %+v leaked", key)
 	}
 }
 

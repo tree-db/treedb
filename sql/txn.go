@@ -550,6 +550,13 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 						discardedRefs[tbl] = struct{}{}
 					}
 				}
+				if c.connector != nil {
+					for tbl := range restoredRefs {
+						if _, had := c.txStagedCreateRefs[tbl]; !had {
+							acquireTableStagedCreate(c.connector.mgr, tbl)
+						}
+					}
+				}
 				c.txStagedCreateRefs = restoredRefs
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)

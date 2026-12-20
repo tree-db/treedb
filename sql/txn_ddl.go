@@ -503,6 +503,7 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
+	c.untrackStagedCreate(stmt.Name)
 	if c.txTypeBindings == nil {
 		c.txTypeBindings = make(map[string]map[string]string)
 	}

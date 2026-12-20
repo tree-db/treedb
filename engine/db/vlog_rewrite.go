@@ -1482,6 +1482,17 @@ func aggregatePromotionDecisions(decisions []compresspolicy.PromotionDecision, i
 	if allFastOrRaw && hasKeepMinLZ {
 		return keepMinLZDecision, true
 	}
+	allSameEffective := true
+	first := decisions[0]
+	for _, d := range decisions[1:] {
+		if d.Action != first.Action || d.TargetCodec != first.TargetCodec || d.TargetZSTDLevel != first.TargetZSTDLevel {
+			allSameEffective = false
+			break
+		}
+	}
+	if allSameEffective {
+		return first, true
+	}
 	_, targetCodec, targetLevel, _ := compresspolicy.PromotionTarget(intent)
 	return compresspolicy.PromotionDecision{
 		Action:          compresspolicy.PromotionKeepCurrent,
@@ -3827,12 +3838,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		sort.Slice(probeSourceIDs, func(i, j int) bool { return probeSourceIDs[i] < probeSourceIDs[j] })
 	}
 	explicitBlockPin := intentHasExplicitBlockCodecPin(rewriteIntent)
-	if len(probeSourceIDs) > 0 && !explicitBlockPin {
-		var promoErr error
-		sourcePromoByFile, sourcePromo, sourcePromoProbed, promoErr = evaluateValueLogFilesPromotionPerFile(ctx, files, probeSourceIDs, rewriteIntent)
-		if promoErr != nil {
-			releaseSet()
-			return stats, promoErr
+	if len(probeSourceIDs) > 0 {
+		if !explicitBlockPin {
+			var promoErr error
+			sourcePromoByFile, sourcePromo, sourcePromoProbed, promoErr = evaluateValueLogFilesPromotionPerFile(ctx, files, probeSourceIDs, rewriteIntent)
+			if promoErr != nil {
+				releaseSet()
+				return stats, promoErr
+			}
 		}
 		if allowValueRewriteDictForIntent(rewriteIntent) &&
 			!(sourcePromoProbed && sourcePromo.Incompressible) &&

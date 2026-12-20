@@ -4804,6 +4804,8 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		paramOID := advisoryLockParamOID(upper, len(x.Args))
 		if paramOID == 0 && len(x.Args) == 1 && (upper == "PG_IS_OTHER_TEMP_SCHEMA" || upper == "PG_CATALOG.PG_IS_OTHER_TEMP_SCHEMA") {
 			paramOID = OIDOID
+		} else if paramOID == 0 && len(x.Args) == 1 && (upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE") {
+			paramOID = OIDText
 		}
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {

@@ -70,7 +70,8 @@ func isVolatileGeneratedFuncName(upper string) bool {
 		"TXID_CURRENT", "PG_CURRENT_XACT_ID",
 		"CURRENT_USER", "SESSION_USER", "CURRENT_DATABASE",
 		"CURRENT_SCHEMA", "CURRENT_SCHEMAS", "CURRENT_SETTING",
-		"SET_CONFIG", "VERSION", "PG_BACKEND_PID":
+		"SET_CONFIG", "VERSION", "PG_BACKEND_PID",
+		"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
 		return true
 	default:
 		return false

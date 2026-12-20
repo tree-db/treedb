@@ -210,4 +210,11 @@ func TestPGRegRoleErrors(t *testing.T) {
 	if err := db.QueryRow(`SELECT to_regrole(123)`).Scan(&oid); err == nil {
 		t.Fatalf("expected error for non-text argument to to_regrole")
 	}
+
+	if _, err := db.Exec(`CREATE TABLE t_gen_regrole (id INT PRIMARY KEY, r OID GENERATED ALWAYS AS (to_regrole('alice')) STORED)`); err == nil {
+		t.Fatalf("expected generated column using to_regrole to be rejected as non-immutable")
+	}
+	if _, err := db.Exec(`CREATE TABLE t_gen_regrole_qual (id INT PRIMARY KEY, r OID GENERATED ALWAYS AS (pg_catalog.to_regrole('alice')) STORED)`); err == nil {
+		t.Fatalf("expected generated column using pg_catalog.to_regrole to be rejected as non-immutable")
+	}
 }

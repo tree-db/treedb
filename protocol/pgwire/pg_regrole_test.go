@@ -124,3 +124,108 @@ described:
 		t.Fatalf("rows = %x, want %x (6000000000)", r.rows, want)
 	}
 }
+
+func TestPGRegRoleArgParamOIDAndNegatedOID(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	for _, q := range []string{
+		`SELECT to_regrole($1)`,
+		`SELECT pg_catalog.to_regrole($1)`,
+	} {
+		c.parseStmt(t, "s_regrole_arg", q, nil)
+		descPayload := append(append([]byte{'S'}, "s_regrole_arg"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var gotParamOIDs []uint32
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respParamDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				gotParamOIDs = make([]uint32, n)
+				for i := 0; i < n; i++ {
+					gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+				}
+			case respReadyForQuery:
+				goto argDone
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+			}
+		}
+	argDone:
+		if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDText {
+			t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", q, gotParamOIDs, OIDText)
+		}
+		r := c.execExtended(t, "s_regrole_arg", []int16{FormatBinary}, [][]byte{[]byte("postgres")}, []int16{FormatBinary}, 0)
+		if r.err != nil {
+			t.Fatalf("execExtended(%q, \"postgres\") err: %v", q, r.err)
+		}
+		want := binary.BigEndian.AppendUint32(nil, 10)
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], want) {
+			t.Fatalf("execExtended(%q, \"postgres\") rows = %x, want %x", q, r.rows, want)
+		}
+	}
+
+	// Negated OIDOID comparison must infer OIDInt8 (not OIDOID).
+	for _, q := range []string{
+		`SELECT -(10::oid) = $1`,
+		`SELECT -to_regrole('postgres') = $1`,
+	} {
+		c.parseStmt(t, "s_neg_oid", q, nil)
+		descPayload := append(append([]byte{'S'}, "s_neg_oid"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var gotParamOIDs []uint32
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respParamDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				gotParamOIDs = make([]uint32, n)
+				for i := 0; i < n; i++ {
+					gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+				}
+			case respReadyForQuery:
+				goto negDone
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", q, parseErrorPayload(payload))
+			}
+		}
+	negDone:
+		if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDInt8 {
+			t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", q, gotParamOIDs, OIDInt8)
+		}
+		var neg10 [8]byte
+		v := int64(-10)
+		binary.BigEndian.PutUint64(neg10[:], uint64(v))
+		r := c.execExtended(t, "s_neg_oid", []int16{FormatBinary}, [][]byte{neg10[:]}, []int16{FormatBinary}, 0)
+		if r.err != nil {
+			t.Fatalf("execExtended(%q, -10) err: %v", q, r.err)
+		}
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{1}) {
+			t.Fatalf("execExtended(%q, -10) rows = %v, want [[1]]", q, r.rows)
+		}
+	}
+}

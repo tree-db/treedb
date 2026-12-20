@@ -1113,6 +1113,54 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 			t.Fatalf("expected ErrSpanNativeReducerValidation for duplicate child ref, got %v", err)
 		}
 	})
+
+	t.Run("overlapping-predecessor-max-on-empty-drop", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}, {"z", "2"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+			{key: []byte("t"), child: page.PageChildRef(buildLeaf([][2]string{{"t", "3"}}))},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("z"), []byte("4")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for overlapping predecessor max on empty drop, got %v", err)
+		}
+	})
+
+	t.Run("multi-level-tighter-ancestor-upper-bound", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		// Grandchild under root[0] (upper bound "t") via intermediate separator "zz" (> "t").
+		malformedLeaf := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "3"}}))},
+		})
+		midLeft := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(malformedLeaf)},
+			{key: []byte("zz"), child: page.PageChildRef(buildLeaf([][2]string{{"zz", "4"}}))},
+		})
+		rightLeaf := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"t", "5"}}))},
+		})
+		rightMid := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(rightLeaf)},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(midLeft)},
+			{key: []byte("t"), child: page.PageChildRef(rightMid)},
+		})
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.Set([]byte("b"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for multi-level ancestor upper bound violation, got %v", err)
+		}
+	})
 }
 
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {

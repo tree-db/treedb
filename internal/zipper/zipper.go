@@ -3471,7 +3471,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 						endKey = normalizedEntries[i+1].key
 					}
 					childHigh := high
-					if endKey != nil {
+					if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 						childHigh = endKey
 					}
 					startOpIdx := opIdx
@@ -3535,7 +3535,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 					endKey = normalizedEntries[i+1].key
 				}
 				childHigh := high
-				if endKey != nil {
+				if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 					childHigh = endKey
 				}
 				startOpIdx := opIdx
@@ -3672,7 +3672,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 				endKey = nextKey
 			}
 			childHigh := high
-			if endKey != nil {
+			if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 				childHigh = endKey
 			}
 
@@ -3796,7 +3796,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			endKey = children[i+1].key
 		}
 		childHigh := high
-		if endKey != nil {
+		if endKey != nil && (high == nil || bytes.Compare(endKey, high) < 0) {
 			childHigh = endKey
 		}
 		children[i].high = childHigh
@@ -5356,6 +5356,21 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 
 	out := make([]normalizedInternalEntry, 0, len(raw))
 	var dropped []page.ChildRef
+	checkUpperBounds := func(maxKey []byte, idx int) error {
+		if high != nil && bytes.Compare(maxKey, high) >= 0 {
+			return fmt.Errorf("%w: child %d max key exceeds inherited upper bound", ErrSpanNativeReducerValidation, idx)
+		}
+		for j := idx + 1; j < len(raw); j++ {
+			if len(raw[j].key) == 0 {
+				continue
+			}
+			if bytes.Compare(maxKey, raw[j].key) >= 0 {
+				return fmt.Errorf("%w: child %d max key exceeds next separator", ErrSpanNativeReducerValidation, idx)
+			}
+			break
+		}
+		return nil
+	}
 	for i, e := range raw {
 		if i == 0 {
 			out = append(out, e)
@@ -5394,10 +5409,16 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if leafScratchRef {
 				releaseLeafPageScratch(scratch, leafScratch)
 			}
-			// Validate that the retained predecessor is also a leaf before
-			// dropping an empty malformed child, avoiding mixed-depth cycles.
-			if _, _, maxErr := z.internalLeafMaxKey(prev.child, metrics, scratch); maxErr != nil {
+			// Validate that the retained predecessor is also a leaf and does
+			// not overlap upper bounds before dropping an empty malformed child.
+			prevMax, hasPrevMax, maxErr := z.internalLeafMaxKey(prev.child, metrics, scratch)
+			if maxErr != nil {
 				return nil, nil, maxErr
+			}
+			if hasPrevMax {
+				if err := checkUpperBounds(prevMax, i); err != nil {
+					return nil, nil, err
+				}
 			}
 			dropped = append(dropped, e.child)
 			continue
@@ -5440,17 +5461,8 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		if hasPrevMax && bytes.Compare(firstKey, prevMax) <= 0 {
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d overlaps previous child", ErrSpanNativeReducerValidation, i)
 		}
-		if high != nil && bytes.Compare(lastKey, high) >= 0 {
-			return nil, nil, fmt.Errorf("%w: repaired child %d max key exceeds inherited upper bound", ErrSpanNativeReducerValidation, i)
-		}
-		for j := i + 1; j < len(raw); j++ {
-			if len(raw[j].key) == 0 {
-				continue
-			}
-			if bytes.Compare(lastKey, raw[j].key) >= 0 {
-				return nil, nil, fmt.Errorf("%w: repaired child %d max key exceeds next separator", ErrSpanNativeReducerValidation, i)
-			}
-			break
+		if err := checkUpperBounds(lastKey, i); err != nil {
+			return nil, nil, err
 		}
 		if len(low) > 0 && bytes.Equal(firstKey, low) {
 			if len(out) == 1 && len(prev.key) == 0 && !hasPrevMax {

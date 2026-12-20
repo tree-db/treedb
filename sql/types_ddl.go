@@ -1096,7 +1096,7 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 		return err
 	}
 	for i := range ops {
-		if ops[i].Kind == updateOpInc {
+		if ops[i].Kind == updateOpInc || ops[i].DefaultCol != nil {
 			continue
 		}
 		if ut, ok := enumCols[ops[i].Path]; ok {

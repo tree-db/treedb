@@ -784,6 +784,12 @@ func patchDocBytesWithGeneratedCols(
 		err         error
 	)
 	if len(ops) > 0 {
+		if hasDeferredDefaultOps(ops) {
+			ops, err = materializeDeferredDefaultOps(ctx, mgr, tableName, ops)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
 		repl, patchedJSON, changed, err = patchDocBytesForTx(col, format, current, stagedRawJSON, hasStagedRawJSON, ops)
 		if err != nil {
 			return nil, nil, false, err
@@ -850,6 +856,13 @@ func prepareUpdatePatchesWithGeneratedCols(
 			return nil, false, fErr
 		}
 		activeOps = filtered
+	}
+	if len(activeOps) > 0 && hasDeferredDefaultOps(activeOps) {
+		materialized, mErr := materializeDeferredDefaultOps(ctx, mgr, meta.Name, activeOps)
+		if mErr != nil {
+			return nil, false, mErr
+		}
+		activeOps = materialized
 	}
 	var baseDoc []byte = cur
 	if len(activeOps) > 0 {

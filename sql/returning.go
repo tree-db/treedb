@@ -1556,8 +1556,9 @@ func applyUpdateChunkReturningIDs(
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
-		if hasIncOp(ops) {
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
 			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+			colName := col.Meta().Name
 			for _, id := range ids {
 				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 				if err != nil {
@@ -1569,6 +1570,12 @@ func applyUpdateChunkReturningIDs(
 				if len(filteredOps) == 0 {
 					matchedIDs = append(matchedIDs, id)
 					continue
+				}
+				if hasDeferredDefaultOps(filteredOps) {
+					filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+					if err != nil {
+						return nil, stats, err
+					}
 				}
 				patches, err := buildTemplateV1Patches(filteredOps)
 				if err != nil {

@@ -848,3 +848,195 @@ func TestColumnDefaultsAlterTypeToEnumDomainValidatesDefault(t *testing.T) {
 		t.Fatalf("expected DROP DEFAULT hint for domain, got: %v", err)
 	}
 }
+
+func TestColumnDefaultsVolatileUpdatePerRowAndZeroMatch(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('upd_seq_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE upd_seq (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('upd_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE upd_seq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO upd_seq (id, n) VALUES (1, 1), (2, 2), (3, 3)`); err != nil {
+		t.Fatalf("INSERT upd_seq: %v", err)
+	}
+
+	// Zero-match point and query-wide UPDATE must consume 0 sequence values.
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id = 999`); err != nil {
+		t.Fatalf("zero-match point UPDATE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id > 100`); err != nil {
+		t.Fatalf("zero-match scan UPDATE: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('upd_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after zero-match: %v", err)
+	}
+	if cur != 100 {
+		t.Fatalf("zero-match UPDATE consumed sequence: currval=%d, want 100", cur)
+	}
+
+	// Multi-row UPDATE must assign distinct sequence values per matched row.
+	if _, err := conn.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id <= 3`); err != nil {
+		t.Fatalf("multi-row UPDATE: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT n FROM upd_seq ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT upd_seq: %v", err)
+	}
+	defer rows.Close()
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if seen[n] {
+			t.Fatalf("duplicate sequence value %d assigned by multi-row UPDATE", n)
+		}
+		seen[n] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !seen[101] || !seen[102] || !seen[103] || len(seen) != 3 {
+		t.Fatalf("expected {101, 102, 103}, got %v", seen)
+	}
+	// Transactional multi-row UPDATE also gets distinct values.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id = 999`); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx zero-match UPDATE: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE upd_seq SET n = DEFAULT WHERE id <= 2`); err != nil {
+		tx.Rollback()
+		t.Fatalf("tx multi-row UPDATE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('upd_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after tx UPDATE: %v", err)
+	}
+	if cur != 105 {
+		t.Fatalf("after tx UPDATE currval=%d, want 105", cur)
+	}
+}
+
+func TestColumnDefaultsAlterTypePreservesSequenceState(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('alt_seq_s', 200)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE alt_seq_tbl (id INT PRIMARY KEY, n INT DEFAULT nextval('alt_seq_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE alt_seq_tbl: %v", err)
+	}
+	// Compatible ALTER TYPE must not advance the sequence.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE alt_seq_tbl ALTER COLUMN n TYPE BIGINT`); err != nil {
+		t.Fatalf("ALTER TYPE BIGINT: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('alt_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after BIGINT alter: %v", err)
+	}
+	if cur != 200 {
+		t.Fatalf("ALTER TYPE BIGINT advanced sequence: currval=%d, want 200", cur)
+	}
+	// Incompatible ALTER TYPE must fail statically and also preserve sequence state.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE alt_seq_tbl ALTER COLUMN n TYPE TEXT`); err == nil {
+		t.Fatal("expected ALTER TYPE TEXT on nextval default to fail")
+	} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+		t.Fatalf("expected DROP DEFAULT hint, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('alt_seq_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after failed TEXT alter: %v", err)
+	}
+	if cur != 200 {
+		t.Fatalf("failed ALTER TYPE TEXT advanced sequence: currval=%d, want 200", cur)
+	}
+	// Next INSERT consumes 201.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO alt_seq_tbl (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT after alters: %v", err)
+	}
+	var got int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM alt_seq_tbl WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("SELECT alt_seq_tbl: %v", err)
+	}
+	if got != 201 {
+		t.Fatalf("post-alter INSERT got %d, want 201", got)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_upd_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_tbl (id INT NOT NULL, n INT NOT NULL DEFAULT nextval('part_upd_s')) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_c1 PARTITION OF part_upd_tbl FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_c2 PARTITION OF part_upd_tbl FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_tbl (id, n) VALUES (1, 1), (11, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err != nil {
+		t.Fatalf("partitioned UPDATE SET DEFAULT: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT n FROM part_upd_tbl ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	defer rows.Close()
+	var got []int64
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, n)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] == got[1] || (got[0] != 11 && got[0] != 12) || (got[1] != 11 && got[1] != 12) {
+		t.Fatalf("partitioned UPDATE SET DEFAULT got %v, want permutation of [11 12]", got)
+	}
+}

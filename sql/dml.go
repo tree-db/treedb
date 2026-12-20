@@ -529,18 +529,19 @@ const (
 )
 
 type compiledUpdateOp struct {
-	Path     string
-	Kind     updateOpKind
-	Val      query.Value
-	Vec      []float32
-	IsVec    bool
-	DeltaI64 int64
-	DeltaU64 uint64
-	DeltaNeg bool
-	DeltaF64 float64
-	IsFloat  bool
-	IsUint   bool
-	RowCol   *collections.RowColumnDef
+	Path       string
+	Kind       updateOpKind
+	Val        query.Value
+	Vec        []float32
+	IsVec      bool
+	DeltaI64   int64
+	DeltaU64   uint64
+	DeltaNeg   bool
+	DeltaF64   float64
+	IsFloat    bool
+	IsUint     bool
+	RowCol     *collections.RowColumnDef
+	DefaultCol *collections.RowColumnDef
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
@@ -686,15 +687,30 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			}
 		} else if isDefaultKeywordExpr(a.Value) {
 			if rowCol != nil && rowCol.DefaultExpr != "" {
-				if !defaultStmtTimeInit {
-					defaultCtx = ensureColumnDefaultStatementCtx(ctx)
-					defaultStmtTimeInit = true
-				}
-				rv, err := evalColumnDefaultRowValue(defaultCtx, *rowCol, mgr)
+				expr, err := parseColumnDefaultExprCached(rowCol.DefaultExpr)
 				if err != nil {
 					return nil, err
 				}
-				op.Val = rowValueToQueryValue(*rowCol, rv)
+				if err := validateColumnDefaultExprAST(*rowCol, expr); err != nil {
+					return nil, err
+				}
+				if columnDefaultIsVolatile(expr) {
+					if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, rowCol.Type) {
+						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, rowCol.Type)
+					}
+					defCopy := *rowCol
+					op.DefaultCol = &defCopy
+				} else {
+					if !defaultStmtTimeInit {
+						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+						defaultStmtTimeInit = true
+					}
+					rv, err := evalColumnDefaultRowValue(defaultCtx, *rowCol, mgr)
+					if err != nil {
+						return nil, err
+					}
+					op.Val = rowValueToQueryValue(*rowCol, rv)
+				}
 			} else {
 				op.Val = query.NullValue()
 			}
@@ -711,7 +727,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		return nil, err
 	}
 	for _, op := range ops {
-		if op.Kind == updateOpSet && op.RowCol != nil {
+		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 				return nil, err
 			}
@@ -980,7 +996,7 @@ func applyUpdateSingle(
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
 			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
-		if hasIncOp(ops) {
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
 			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 			if err != nil {
 				return 0, stats, err
@@ -991,6 +1007,12 @@ func applyUpdateSingle(
 			if len(filteredOps) == 0 {
 				// All ops were increments on NULL/missing fields; SQL NULL + delta = NULL.
 				return 1, stats, nil
+			}
+			if hasDeferredDefaultOps(filteredOps) {
+				filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, col.Meta().Name, filteredOps)
+				if err != nil {
+					return 0, stats, err
+				}
 			}
 			ops = filteredOps
 		}
@@ -1066,8 +1088,9 @@ func applyUpdateChunk(
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64
-		if hasIncOp(ops) {
+		if hasIncOp(ops) || hasDeferredDefaultOps(ops) {
 			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+			colName := col.Meta().Name
 			for _, id := range ids {
 				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 				if err != nil {
@@ -1079,6 +1102,12 @@ func applyUpdateChunk(
 				if len(filteredOps) == 0 {
 					noopMatched++
 					continue
+				}
+				if hasDeferredDefaultOps(filteredOps) {
+					filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+					if err != nil {
+						return 0, stats, err
+					}
 				}
 				patches, err := buildTemplateV1Patches(filteredOps)
 				if err != nil {
@@ -2103,6 +2132,9 @@ func filterTemplateV1IncOpsForRawDoc(
 			incPaths = append(incPaths, op.Path)
 			incOpIdx = append(incOpIdx, i)
 		}
+	}
+	if len(incPaths) == 0 {
+		return ops, nil
 	}
 	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 	if err != nil {

@@ -202,13 +202,185 @@ func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
 	return true
 }
 
+func isVolatileDefaultFuncName(upper string) bool {
+	switch upper {
+	case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL", "RANDOM":
+		return true
+	default:
+		return false
+	}
+}
+
+func columnDefaultIsVolatile(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if isVolatileDefaultFuncName(strings.ToUpper(n.Name)) {
+			return true
+		}
+		for _, arg := range n.Args {
+			if columnDefaultIsVolatile(arg) {
+				return true
+			}
+		}
+		return false
+	case *BinaryExpr:
+		return columnDefaultIsVolatile(n.Left) || columnDefaultIsVolatile(n.Right)
+	case *UnaryExpr:
+		return columnDefaultIsVolatile(n.Child)
+	case *InExpr:
+		if columnDefaultIsVolatile(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if columnDefaultIsVolatile(item) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return columnDefaultIsVolatile(n.Child) || columnDefaultIsVolatile(n.Low) || columnDefaultIsVolatile(n.High)
+	case *LikeExpr:
+		return columnDefaultIsVolatile(n.Child) || columnDefaultIsVolatile(n.Pattern)
+	case *CastExpr:
+		return columnDefaultIsVolatile(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if columnDefaultIsVolatile(el) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return columnDefaultIsVolatile(n.Target) || columnDefaultIsVolatile(n.Index)
+	case *CaseExpr:
+		if columnDefaultIsVolatile(n.Operand) || columnDefaultIsVolatile(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if columnDefaultIsVolatile(w.Cond) || columnDefaultIsVolatile(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
+	switch n := e.(type) {
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL":
+			return collections.RowColInt64, true
+		case "RANDOM":
+			return collections.RowColFloat64, true
+		}
+	case *CastExpr:
+		t := strings.ToUpper(strings.TrimSpace(n.TargetType))
+		base, _, _ := strings.Cut(t, "(")
+		base = strings.TrimSpace(base)
+		switch base {
+		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+			return collections.RowColString, true
+		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8":
+			return collections.RowColInt64, true
+		case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
+			return collections.RowColFloat64, true
+		case "BOOL", "BOOLEAN":
+			return collections.RowColBool, true
+		case "BYTEA":
+			return collections.RowColBytes, true
+		case "JSON", "JSONB":
+			return collections.RowColJSON, true
+		}
+	case *UnaryExpr:
+		return inferVolatileDefaultRowType(n.Child)
+	case *BinaryExpr:
+		lt, lok := inferVolatileDefaultRowType(n.Left)
+		rt, rok := inferVolatileDefaultRowType(n.Right)
+		if lok && rok {
+			if lt == collections.RowColFloat64 || rt == collections.RowColFloat64 {
+				return collections.RowColFloat64, true
+			}
+			if lt == collections.RowColInt64 && rt == collections.RowColInt64 {
+				return collections.RowColInt64, true
+			}
+		}
+	}
+	return "", false
+}
+
+func volatileDefaultTypeCompatible(inferred, target collections.RowColumnType) bool {
+	if inferred == target {
+		return true
+	}
+	return inferred == collections.RowColInt64 && (target == collections.RowColUint64 || target == collections.RowColFloat64)
+}
+
+func hasDeferredDefaultOps(ops []compiledUpdateOp) bool {
+	for i := range ops {
+		if ops[i].DefaultCol != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) ([]compiledUpdateOp, error) {
+	if !hasDeferredDefaultOps(ops) {
+		return ops, nil
+	}
+	out := make([]compiledUpdateOp, len(ops))
+	copy(out, ops)
+	for i := range out {
+		if out[i].DefaultCol == nil {
+			continue
+		}
+		sc := *out[i].DefaultCol
+		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Val = rowValueToQueryValue(sc, rv)
+		out[i].DefaultCol = nil
+	}
+	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, out); err != nil {
+		return nil, err
+	}
+	for _, op := range out {
+		if op.Kind == updateOpSet && op.RowCol != nil {
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
 func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager, targetUT *persistedUserType) error {
 	targetType := rowDeclaredSQLType(col)
 	if targetType == "" {
 		targetType = string(col.Type)
 	}
-	if err := validateColumnDefaultExpr(col, nil); err != nil {
+	expr, err := parseColumnDefaultExprCached(col.DefaultExpr)
+	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if err := validateColumnDefaultExprAST(col, expr); err != nil {
+		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
+	}
+	if columnDefaultIsVolatile(expr) {
+		if inferred, ok := inferVolatileDefaultRowType(expr); ok && !volatileDefaultTypeCompatible(inferred, col.Type) {
+			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with new type %s (use DROP DEFAULT first)", col.Name, inferred, targetType)
+		}
+		if targetUT != nil {
+			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetUT.Name)
+		}
+		return nil
 	}
 	rv, err := evalColumnDefaultRowValue(ctx, col, mgr)
 	if err != nil {

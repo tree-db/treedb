@@ -515,6 +515,7 @@ type precomputedValueLogRewriteAudit struct {
 	activeIDs                        map[uint32]struct{}
 	sourceFileIDs                    []uint32
 	coalesceOnly                     bool
+	coalescePeerIDs                  []uint32
 	skippedCoalesceForUnrelatedStale bool
 	selectedLiveBytes                int64
 	liveBytesBySegment               map[uint32]int64
@@ -579,14 +580,23 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		}
 	}
 	coalesceOnly := false
+	hasCoalesceOnly := false
+	var coalescePeerIDs []uint32
 	if len(plan.SelectedSegments) >= 2 && len(plan.SelectedSegments) == len(plan.SourceFileIDs) {
 		coalesceOnly = true
 		for _, seg := range plan.SelectedSegments {
-			if !seg.CoalesceOnly {
+			if seg.CoalesceOnly {
+				hasCoalesceOnly = true
+			} else {
 				coalesceOnly = false
-				break
+			}
+			if seg.CoalescePeer && seg.FileID != 0 {
+				coalescePeerIDs = append(coalescePeerIDs, seg.FileID)
 			}
 		}
+	}
+	if coalesceOnly || !hasCoalesceOnly {
+		coalescePeerIDs = nil
 	}
 	return &precomputedValueLogRewriteAudit{
 		stateToken:                       token,
@@ -596,6 +606,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		activeIDs:                        activeIDs,
 		sourceFileIDs:                    append([]uint32(nil), plan.SourceFileIDs...),
 		coalesceOnly:                     coalesceOnly,
+		coalescePeerIDs:                  coalescePeerIDs,
 		skippedCoalesceForUnrelatedStale: plan.skippedCoalesceForUnrelatedStale,
 		selectedLiveBytes:                plan.SelectedBytesLive,
 		liveBytesBySegment:               auditSession.raw.valueLogLiveBytesBySegment,
@@ -4691,6 +4702,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		valueLogIDSetsEqual(precomputed.activeIDs, currentValueLogIDs(&valuelog.Set{Files: files})) {
 		precomputedAuditUsed = true
 		isCoalesceOnlyPlan = precomputed.coalesceOnly
+		if !isCoalesceOnlyPlan && len(precomputed.coalescePeerIDs) > 0 {
+			opts.RequireMultipleContributingSources = true
+			opts.RequiredContributingPeerIDs = append([]uint32(nil), precomputed.coalescePeerIDs...)
+		}
 		sourceLiveByID = precomputed.liveBytesBySegment
 		if precomputed.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
 			*opts.runFollowUpCoalesce = true
@@ -4744,6 +4759,14 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		if len(sourceIDs) >= 2 && len(selStats.coalesceOnlyIDs) == len(sourceIDs) {
 			isCoalesceOnlyPlan = true
+		} else if len(selStats.coalesceOnlyIDs) > 0 && len(selStats.coalescePeerIDs) > 0 {
+			peers := make([]uint32, 0, len(selStats.coalescePeerIDs))
+			for id := range selStats.coalescePeerIDs {
+				peers = append(peers, id)
+			}
+			sort.Slice(peers, func(i, j int) bool { return peers[i] < peers[j] })
+			opts.RequireMultipleContributingSources = true
+			opts.RequiredContributingPeerIDs = peers
 		}
 		if selStats.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
 			*opts.runFollowUpCoalesce = true
@@ -4888,7 +4911,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	var (
 		pendingCoalesceBatches   []pendingRewriteSwapBatch
 		pendingCoalesceSwapCount int
-		pendingCoalesceSwapBytes int64
+		deferredAllArenasCap     int64
 		contributingSourceIDs    map[uint32]struct{}
 	)
 	if deferPublishForSegmentReduction {
@@ -5124,7 +5147,6 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	localityPolicy := normalizeValueLogRewriteLocalityPolicy(opts.LocalityPolicy)
 	candidates := make([]rewriteCandidate, 0, batchSize)
 	var candidateKeyArena []byte
-	var candidateOldArenasBytes int64
 	if !deferPublishForSegmentReduction {
 		candidateKeyArena = make([]byte, 0, 16<<10)
 	}
@@ -5335,21 +5357,21 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		if deferPublishForSegmentReduction {
 			batchCount := len(swaps)
-			batchBytes := int64(batchCount)*deferredRewriteSwapStructSize + candidateOldArenasBytes + int64(cap(candidateKeyArena))
-			if pendingCoalesceSwapCount+batchCount > deferredRewriteSwapMaxCount ||
-				pendingCoalesceSwapBytes+batchBytes > deferredRewriteSwapMaxBytes {
+			totalCount := pendingCoalesceSwapCount + batchCount
+			totalBytes := int64(totalCount)*deferredRewriteSwapStructSize + deferredAllArenasCap + int64(cap(candidateKeyArena))
+			if totalCount > deferredRewriteSwapMaxCount || totalBytes > deferredRewriteSwapMaxBytes {
 				return ErrDeferredRewriteSwapCapExceeded
 			}
-			pendingCoalesceSwapCount += batchCount
-			pendingCoalesceSwapBytes += batchBytes
+			pendingCoalesceSwapCount = totalCount
 			pendingCoalesceBatches = append(pendingCoalesceBatches, pendingRewriteSwapBatch{
 				root:            root,
 				collectionState: collectionState,
 				swaps:           append([]rewriteSwap(nil), swaps...),
 			})
 			candidates = candidates[:0]
-			candidateKeyArena = nil
-			candidateOldArenasBytes = 0
+			// Keep candidateKeyArena alive across deferred batches so small
+			// BatchSize runs share 16 KiB slabs instead of allocating and
+			// charging a fresh 16 KiB backing array per batch.
 			return nil
 		}
 		if opts.SyncEachBatch {
@@ -5461,16 +5483,16 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			if deferPublishForSegmentReduction {
 				keyLen := int64(len(unsafeKey))
 				nextCount := pendingCoalesceSwapCount + len(candidates) + 1
-				nextStructBytes := pendingCoalesceSwapBytes + int64(len(candidates)+1)*deferredRewriteSwapStructSize
-				nextKeyBytes := candidateOldArenasBytes + int64(len(candidateKeyArena)) + keyLen
+				nextStructBytes := int64(nextCount) * deferredRewriteSwapStructSize
+				nextKeyBytes := deferredAllArenasCap + int64(len(candidateKeyArena)) + keyLen
 				if nextCount > deferredRewriteSwapMaxCount || nextStructBytes+nextKeyBytes > deferredRewriteSwapMaxBytes {
 					return ErrDeferredRewriteSwapCapExceeded
 				}
 				if keyLen > 0 && len(candidateKeyArena)+len(unsafeKey) > cap(candidateKeyArena) {
 					if len(candidateKeyArena) > 0 {
-						candidateOldArenasBytes += int64(cap(candidateKeyArena))
+						deferredAllArenasCap += int64(cap(candidateKeyArena))
 					}
-					maxNewCap := deferredRewriteSwapMaxBytes - nextStructBytes - candidateOldArenasBytes
+					maxNewCap := deferredRewriteSwapMaxBytes - nextStructBytes - deferredAllArenasCap
 					if maxNewCap < keyLen {
 						return ErrDeferredRewriteSwapCapExceeded
 					}

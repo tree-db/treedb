@@ -490,9 +490,22 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	// Do not make the exported handle reusable. See SnapshotPool's contract.
 }
 
+const (
+	// Retain at most one recently retired unpinned index generation (up to
+	// 16 MiB) during the 5s grace window. Larger or older unpinned generations
+	// are drained of in-flight lock-free snapshot acquisitions and closed
+	// promptly so back-to-back online vacuums cannot pile up unlinked
+	// index.db.bak mmaps.
+	defaultIndexGhostMaxAge   = 5 * time.Second
+	defaultIndexGhostMaxCount = 1
+	defaultIndexGhostMaxBytes = uint64(16 << 20)
+)
+
 type ghostIndex struct {
-	gen       *indexGen
-	retiredAt time.Time
+	gen         *indexGen
+	retiredAt   time.Time
+	mappedBytes uint64
+	seq         uint64
 }
 
 type indexGhostManager struct {
@@ -504,9 +517,53 @@ type indexGhostManager struct {
 	ghostCharge    uint64
 	mu             sync.Mutex
 	ghosts         []ghostIndex
+	nextSeq        uint64
 	stopCh         chan struct{}
 	doneCh         chan struct{}
 	stopOnce       sync.Once
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func saturatingMulUint64(a, b uint64) uint64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > math.MaxUint64/b {
+		return math.MaxUint64
+	}
+	return a * b
+}
+
+func ghostIndexMappedBytes(gen *indexGen) uint64 {
+	if gen == nil {
+		return 0
+	}
+	var total uint64
+	if gen.pager != nil {
+		total = saturatingAddUint64(total, saturatingMulUint64(gen.pager.PageCount(), page.PageSize))
+	}
+	if gen.primary != nil {
+		if primaryPager := gen.primary.Pager(); primaryPager != nil && primaryPager != gen.pager {
+			total = saturatingAddUint64(total, saturatingMulUint64(primaryPager.PageCount(), page.PageSize))
+		}
+	}
+	return total
+}
+
+func ghostUnpinned(gen *indexGen) bool {
+	if gen == nil {
+		return true
+	}
+	if gen.refs.Load() != 0 {
+		return false
+	}
+	return gen.registry == nil || gen.registry.MinPinnedSeq() == math.MaxUint64
 }
 
 func newIndexGhostManager(metadata *retainedalloc.Owner) (*indexGhostManager, error) {
@@ -547,7 +604,7 @@ func (m *indexGhostManager) loop() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			m.scavenge(5 * time.Second)
+			m.scavenge(defaultIndexGhostMaxAge)
 		}
 	}
 }
@@ -560,17 +617,18 @@ func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, er
 		m.mu.Unlock()
 		return gen.closeWithCompletionV6()
 	}
-	defer m.mu.Unlock()
 	if len(m.ghosts) == cap(m.ghosts) {
 		capacity := cap(m.ghosts) * 2
 		if capacity < 4 {
 			capacity = 4
 		}
 		if capacity < cap(m.ghosts) || uint64(capacity) > ^uint64(0)/uint64(unsafe.Sizeof(ghostIndex{})) {
+			m.mu.Unlock()
 			return nil, 0, retainedalloc.ErrCapacity
 		}
 		charge := retainedalloc.AllocationCharge(uint64(capacity) * uint64(unsafe.Sizeof(ghostIndex{})))
 		if err := m.metadata.AddPending(charge); err != nil {
+			m.mu.Unlock()
 			return nil, 0, err
 		}
 		old, oldCharge := m.ghosts, m.ghostCharge
@@ -581,28 +639,131 @@ func (m *indexGhostManager) add(gen *indexGen) (*retainedalloc.Owner, uint64, er
 		old = nil
 		m.metadata.RemovePending(oldCharge)
 	}
-	m.ghosts = append(m.ghosts, ghostIndex{gen: gen, retiredAt: time.Now()})
+	m.nextSeq++
+	now := time.Now()
+	m.ghosts = append(m.ghosts, ghostIndex{
+		gen:         gen,
+		retiredAt:   now,
+		mappedBytes: ghostIndexMappedBytes(gen),
+		seq:         m.nextSeq,
+	})
+	needsScavenge := m.needsScavengeLocked(now, defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	m.mu.Unlock()
+	if needsScavenge {
+		m.scavengeLocked(defaultIndexGhostMaxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+	}
 	return nil, 0, nil
 }
 
+func (m *indexGhostManager) needsScavengeLocked(now time.Time, maxAge time.Duration, maxCount int, maxBytes uint64) bool {
+	unpinnedCount := 0
+	var unpinnedBytes uint64
+	for i := range m.ghosts {
+		ghost := m.ghosts[i]
+		if !ghostUnpinned(ghost.gen) {
+			continue
+		}
+		if maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
+			return true
+		}
+		unpinnedCount++
+		unpinnedBytes = saturatingAddUint64(unpinnedBytes, ghost.mappedBytes)
+		if (maxCount >= 0 && unpinnedCount > maxCount) || (maxBytes > 0 && unpinnedBytes > maxBytes) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *indexGhostManager) scavenge(maxAge time.Duration) {
+	if maxAge <= 0 {
+		m.scavengeWithCaps(0, 0, 0)
+		return
+	}
+	m.scavengeWithCaps(maxAge, defaultIndexGhostMaxCount, defaultIndexGhostMaxBytes)
+}
+
+func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int, maxBytes uint64) {
 	// The original queue backing doubles as the retirement batch. Serialize
 	// growth until its tail is consumed, so no copied list or premature refund
 	// appears and one partition remains linear in the number of generations.
 	m.retirementMu.Lock()
 	defer m.retirementMu.Unlock()
+	m.scavengeLocked(maxAge, maxCount, maxBytes)
+}
+
+func (m *indexGhostManager) scavengeLocked(maxAge time.Duration, maxCount int, maxBytes uint64) {
+	m.mu.Lock()
+	if len(m.ghosts) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
+		m.mu.Unlock()
+		return
+	}
+	ownerDB := m.db
+	m.mu.Unlock()
+
+	// Drain in-flight lock-free snapshot acquisitions BEFORE partitioning so a
+	// reader that loaded an old generation from snapshotViewRO and registers
+	// during the drain keeps its generation pinned in m.ghosts.
+	if ownerDB != nil {
+		ownerDB.drainSnapshotAcquiresForRetirement()
+	}
+
 	m.mu.Lock()
 	original := m.ghosts
-	now := time.Now()
 	kept, boundary := 0, len(original)
+	unpinnedCount := 0
+	var unpinnedBytes uint64
 	for kept < boundary {
 		ghost := original[kept]
-		if now.Sub(ghost.retiredAt) <= maxAge || (ghost.gen.registry != nil && ghost.gen.registry.MinPinnedSeq() != math.MaxUint64) {
+		if !ghostUnpinned(ghost.gen) {
 			kept++
 			continue
 		}
+		if maxAge <= 0 || now.Sub(ghost.retiredAt) > maxAge {
+			boundary--
+			original[kept], original[boundary] = original[boundary], original[kept]
+			continue
+		}
+		unpinnedCount++
+		unpinnedBytes = saturatingAddUint64(unpinnedBytes, ghost.mappedBytes)
+		kept++
+	}
+	for (maxCount >= 0 && unpinnedCount > maxCount) || (maxBytes > 0 && unpinnedBytes > maxBytes) {
+		oldestIdx := -1
+		var oldest ghostIndex
+		for i := 0; i < boundary; i++ {
+			ghost := original[i]
+			if !ghostUnpinned(ghost.gen) {
+				continue
+			}
+			if oldestIdx < 0 || ghost.retiredAt.Before(oldest.retiredAt) || (ghost.retiredAt.Equal(oldest.retiredAt) && ghost.seq < oldest.seq) {
+				oldestIdx = i
+				oldest = ghost
+			}
+		}
+		if oldestIdx < 0 {
+			break
+		}
+		unpinnedCount--
+		if unpinnedBytes == math.MaxUint64 {
+			unpinnedBytes = 0
+			for i := 0; i < boundary; i++ {
+				if i != oldestIdx && ghostUnpinned(original[i].gen) {
+					unpinnedBytes = saturatingAddUint64(unpinnedBytes, original[i].mappedBytes)
+				}
+			}
+		} else if oldest.mappedBytes >= unpinnedBytes {
+			unpinnedBytes = 0
+		} else {
+			unpinnedBytes -= oldest.mappedBytes
+		}
 		boundary--
-		original[kept], original[boundary] = original[boundary], original[kept]
+		original[oldestIdx], original[boundary] = original[boundary], original[oldestIdx]
 	}
 	m.ghosts = original[:boundary]
 	m.mu.Unlock()

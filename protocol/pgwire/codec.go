@@ -1183,9 +1183,22 @@ func appendPGTextArrayElem(dst []byte, s string) []byte {
 	return append(dst, s...)
 }
 
+func pgArrayHasZeroDim(dims []int) bool {
+	for _, d := range dims {
+		if d == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error) {
-	if _, err := validatePGQueryValueArrayRect(elems); err != nil {
+	dims, err := validatePGQueryValueArrayRect(elems)
+	if err != nil {
 		return dst, err
+	}
+	if pgArrayHasZeroDim(dims) {
+		return append(dst, "{}"...), nil
 	}
 	dst = append(dst, '{')
 	for i, e := range elems {
@@ -1310,8 +1323,12 @@ func decodeAnyArrayValue(v any) ([]any, bool) {
 }
 
 func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
-	if _, err := validatePGAnyArrayRect(elems); err != nil {
+	dims, err := validatePGAnyArrayRect(elems)
+	if err != nil {
 		return dst, err
+	}
+	if pgArrayHasZeroDim(dims) {
+		return append(dst, "{}"...), nil
 	}
 	dst = append(dst, '{')
 	for i, e := range elems {

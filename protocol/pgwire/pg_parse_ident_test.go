@@ -32,6 +32,11 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident(NULL), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT (COALESCE(parse_ident(NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') END, '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
+		{`SELECT ARRAY['{}'::text[], '{}'::text[]]::text[]`, OIDTextArray, `{}`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY['{}'::text[], '{}'::text[]])`, OIDTextArray, `{}`},
 		{`SELECT (COALESCE('{fallback}', ARRAY[LOWER('x')]))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
@@ -194,6 +199,43 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res.err == nil || res.err.Code != "22P02" {
 		t.Fatalf("COALESCE malformed literal with ARRAY[LOWER('x')]: got %v, want SQLSTATE 22P02", res.err)
 	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 123)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible int literal: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1, 2])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible int array: got %v, want SQLSTATE 42804", res.err)
+	}
+
+	c.writeParse("pi_coalesce_param", `SELECT (COALESCE(parse_ident(NULL), $1))[1]`, nil)
+	c.writeDescribe('S', "pi_coalesce_param")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 6 || int(binary.BigEndian.Uint16(payload)) != 1 {
+		t.Fatalf("COALESCE param description = %q %v %v", typ, payload, err)
+	}
+	if gotOID := binary.BigEndian.Uint32(payload[2:]); gotOID != OIDTextArray {
+		t.Fatalf("COALESCE param OID = %d, want %d", gotOID, OIDTextArray)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_coalesce_param", []int16{0}, [][]byte{[]byte("{fallback}")}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("COALESCE param bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "fallback" {
+		t.Fatalf("COALESCE param bind returned %q, want %q", row, "fallback")
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
 }
 
 func TestPGWire_TextArrayNullElements(t *testing.T) {

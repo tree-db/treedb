@@ -262,10 +262,20 @@ func exprIsTextArrayForCoalesce(e Expr) bool {
 			return false
 		}
 		return true
+	case *CaseExpr:
+		for _, w := range n.Whens {
+			if exprIsTextArrayForCoalesce(w.Result) {
+				return true
+			}
+		}
+		return exprIsTextArrayForCoalesce(n.Else)
 	case *FuncExpr:
 		upper := strings.ToUpper(strings.TrimSpace(n.Name))
 		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
 			return true
+		}
+		if upper == "NULLIF" && len(n.Args) > 0 {
+			return exprIsTextArrayForCoalesce(n.Args[0])
 		}
 		if upper == "COALESCE" {
 			for _, arg := range n.Args {
@@ -278,11 +288,24 @@ func exprIsTextArrayForCoalesce(e Expr) bool {
 	return false
 }
 
+func evalCoerceTextArrayParam(vals []query.Value) (query.Value, error) {
+	if len(vals) != 1 || vals[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if vals[0].Kind == query.KindArray {
+		return vals[0], nil
+	}
+	if vals[0].Kind == query.KindString {
+		return query.EvalCastValue(vals[0], "TEXT[]", nil)
+	}
+	return query.Value{}, schemaErr("42804", "COALESCE types text[] and %s cannot be matched", vals[0].Kind)
+}
+
 // coerceCoalesceParseIdentLiterals converts untyped string literal fallbacks
-// (e.g. '{fallback}') inside COALESCE expressions with text[] arguments
-// (including nested COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))
-// into native text[] query.Values, returning SQLSTATE 22P02 if a literal is
-// malformed.
+// (e.g. '{fallback}') and string-valued parameter fallbacks inside COALESCE
+// expressions with text[] arguments (including nested COALESCE, CASE, and
+// NULLIF) into native text[] query.Values. Malformed literals fail with
+// SQLSTATE 22P02 and incompatible typed arguments fail with SQLSTATE 42804.
 func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 	if fn == nil || !strings.EqualFold(fn.Name, "COALESCE") || len(fn.Args) != len(args) {
 		return nil
@@ -298,15 +321,26 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 		return nil
 	}
 	for i, a := range fn.Args {
-		lit, ok := a.(*LiteralExpr)
-		if !ok || lit.Val.Kind != query.KindString {
-			continue
+		switch x := a.(type) {
+		case *LiteralExpr:
+			if x.Val.IsNullOrMissing() {
+				continue
+			}
+			if x.Val.Kind != query.KindString {
+				return schemaErr("42804", "COALESCE types text[] and %s cannot be matched", x.Val.Kind)
+			}
+			parsed, err := query.EvalCastValue(x.Val, "TEXT[]", nil)
+			if err != nil {
+				return err
+			}
+			args[i] = query.Lit(parsed)
+		case *ArrayExpr:
+			if !exprIsTextArrayForCoalesce(x) {
+				return schemaErr("42804", "COALESCE types text[] and non-text array cannot be matched")
+			}
+		case *ParamExpr:
+			args[i] = query.CallCustom("COALESCE_TEXT_ARRAY_PARAM", evalCoerceTextArrayParam, args[i])
 		}
-		parsed, err := query.EvalCastValue(lit.Val, "TEXT[]", nil)
-		if err != nil {
-			return err
-		}
-		args[i] = query.Lit(parsed)
 	}
 	return nil
 }

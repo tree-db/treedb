@@ -408,8 +408,14 @@ func queryValueToPGArrayDriverValue(v query.Value) (driver.Value, error) {
 		return nil, nil
 	}
 	if v.Kind == query.KindArray {
-		if _, err := validateSQLPGArrayShape(v.Elems); err != nil {
+		dims, err := validateSQLPGArrayShape(v.Elems)
+		if err != nil {
 			return nil, err
+		}
+		for _, d := range dims {
+			if d == 0 {
+				return "{}", nil
+			}
 		}
 		b, err := query.FormatValueString(v, nil)
 		if err != nil {

@@ -6594,6 +6594,7 @@ type rewriteWriter struct {
 	lastLeafRecordLen      uint32
 	lastLeafAppendFrames   int
 	lastLeafAppendMaxK     int
+	emittedLeafCodecMask   uint16
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
 	// not consult this setting.
@@ -7498,6 +7499,93 @@ func (w *rewriteWriter) appendPreparedLeafPageBatch(prepared rewritePreparedLeaf
 	return w.appendPreparedLeafPageBatchSlice(records, prepared.rawPayloadBytes, prepared.dictID, prepared.dict, capture)
 }
 
+const (
+	leafEmittedRaw uint16 = 1 << iota
+	leafEmittedSnappy
+	leafEmittedLZ4
+	leafEmittedMinLZ
+	leafEmittedZSTD
+	leafEmittedZSTDByteSplit4
+	leafEmittedDictZSTD
+	leafEmittedDictLZ4
+)
+
+func (w *rewriteWriter) recordEmittedLeafCodec(codec valuelog.BlockCodec, dictID uint64, kept bool) {
+	if w == nil {
+		return
+	}
+	if !kept {
+		w.emittedLeafCodecMask |= leafEmittedRaw
+		return
+	}
+	if dictID != 0 {
+		if codec == valuelog.BlockCodecLZ4 {
+			w.emittedLeafCodecMask |= leafEmittedDictLZ4
+		} else {
+			w.emittedLeafCodecMask |= leafEmittedDictZSTD
+		}
+		return
+	}
+	switch codec {
+	case valuelog.BlockCodecSnappy:
+		w.emittedLeafCodecMask |= leafEmittedSnappy
+	case valuelog.BlockCodecLZ4:
+		w.emittedLeafCodecMask |= leafEmittedLZ4
+	case valuelog.BlockCodecMinLZ:
+		w.emittedLeafCodecMask |= leafEmittedMinLZ
+	case valuelog.BlockCodecZSTD:
+		w.emittedLeafCodecMask |= leafEmittedZSTD
+	case valuelog.BlockCodecZSTDByteSplit4:
+		w.emittedLeafCodecMask |= leafEmittedZSTDByteSplit4
+	default:
+		w.emittedLeafCodecMask |= leafEmittedRaw
+	}
+}
+
+func (w *rewriteWriter) recordEmittedLeafEncodedFrame(body []byte) {
+	if w == nil || len(body) < valuelog.FrameHeaderSize {
+		return
+	}
+	flags := body[1]
+	if flags&valuelog.FrameFlagCompressed == 0 {
+		w.emittedLeafCodecMask |= leafEmittedRaw
+		return
+	}
+	codec := valuelog.BlockCodec(body[3])
+	dictID := binary.LittleEndian.Uint64(body[4:12])
+	w.recordEmittedLeafCodec(codec, dictID, true)
+}
+
+func (w *rewriteWriter) emittedLeafWinnerCodec(fallbackZSTDLevel compresspolicy.ZSTDLevelHint) string {
+	if w == nil || w.emittedLeafCodecMask == 0 {
+		return ""
+	}
+	m := w.emittedLeafCodecMask
+	if m&(m-1) != 0 {
+		return "mixed"
+	}
+	switch m {
+	case leafEmittedRaw:
+		return "raw"
+	case leafEmittedSnappy:
+		return "snappy"
+	case leafEmittedLZ4:
+		return "lz4"
+	case leafEmittedMinLZ:
+		return "minlz"
+	case leafEmittedZSTD:
+		return compresspolicy.CandidateID{Codec: valuelog.BlockCodecZSTD, ZSTDLevel: fallbackZSTDLevel}.Name()
+	case leafEmittedZSTDByteSplit4:
+		return "zstd_bytesplit4"
+	case leafEmittedDictZSTD:
+		return "dict_zstd"
+	case leafEmittedDictLZ4:
+		return "dict_lz4"
+	default:
+		return "raw"
+	}
+}
+
 func (w *rewriteWriter) appendPreparedLeafPageBatchSlice(records []valuelog.Record, rawPayloadBytes int, dictID uint64, dict []byte, capture *rewriteStableOuterLeafCapture) ([]page.LeafLogPtr, error) {
 	if err := w.ensureLeafWriterCapture(capture); err != nil {
 		return nil, err
@@ -7509,10 +7597,20 @@ func (w *rewriteWriter) appendPreparedLeafPageBatchSlice(records []valuelog.Reco
 		w.leafBatchValuePtrs = make([]page.ValuePtr, len(records))
 	}
 	valuePtrs := w.leafBatchValuePtrs[:len(records)]
-	valuePtrs, _, err := w.leafW.AppendFrameWithStatsInto(dictID, dict, records, valuePtrs)
+	valuePtrs, frameStats, err := w.leafW.AppendFrameWithStatsInto(dictID, dict, records, valuePtrs)
 	if err != nil {
 		return nil, err
 	}
+	codec := w.leafBlockCodec
+	if codec == 0 {
+		codec = w.blockCodec
+	}
+	if dictID != 0 {
+		// rewriteWriter never calls w.leafW.SetDictCodec(LZ4); outer-leaf
+		// dictionary frames are always encoded with ZSTD.
+		codec = valuelog.BlockCodecZSTD
+	}
+	w.recordEmittedLeafCodec(codec, dictID, frameStats.Kept)
 	if len(valuePtrs) != len(records) {
 		return nil, fmt.Errorf("vlog-rewrite: leaf batch pointer count mismatch got=%d want=%d", len(valuePtrs), len(records))
 	}
@@ -7595,6 +7693,7 @@ func (w *rewriteWriter) appendEncodedLeafFrame(body []byte, count int) ([]page.L
 	if err != nil {
 		return nil, err
 	}
+	w.recordEmittedLeafEncodedFrame(body)
 	if len(valuePtrs) != count {
 		return nil, fmt.Errorf("vlog-rewrite: leaf batch pointer count mismatch got=%d want=%d", len(valuePtrs), count)
 	}
@@ -7648,10 +7747,15 @@ func (w *rewriteWriter) appendLeafPageSplitCapture(rid uint64, leafPage []byte, 
 		if err := w.maybeRotateLeafForEstimateCapture(rewriteDictFrameRecordLen(len(leafPage), 1), capture); err != nil {
 			return page.LeafLogPtr{}, err
 		}
-		ptr, err := w.leafW.Append(dictID, dict, rid, leafPage)
+		var recBuf [1]valuelog.Record
+		recBuf[0] = valuelog.Record{RID: rid, Value: leafPage}
+		var ptrBuf [1]page.ValuePtr
+		ptrsOut, frameStats, err := w.leafW.AppendFrameWithStatsInto(dictID, dict, recBuf[:], ptrBuf[:])
 		if err != nil {
 			return page.LeafLogPtr{}, err
 		}
+		ptr := ptrsOut[0]
+		w.recordEmittedLeafCodec(valuelog.BlockCodecZSTD, dictID, frameStats.Kept)
 		w.records++
 		w.lastLeafRecordLen = page.ValuePtrRecordLength(ptr)
 		return page.LeafLogPtrFromValuePtr(ptr)
@@ -7677,10 +7781,19 @@ func (w *rewriteWriter) appendLeafPageSplitCapture(rid uint64, leafPage []byte, 
 	if err := w.maybeRotateLeafForEstimateCapture(int64(valuelog.HeaderSize+len(leafPage)), capture); err != nil {
 		return page.LeafLogPtr{}, err
 	}
-	ptr, err := w.leafW.Append(0, nil, rid, leafPage)
+	var recBuf [1]valuelog.Record
+	recBuf[0] = valuelog.Record{RID: rid, Value: leafPage}
+	var ptrBuf [1]page.ValuePtr
+	ptrsOut, frameStats, err := w.leafW.AppendFrameWithStatsInto(0, nil, recBuf[:], ptrBuf[:])
 	if err != nil {
 		return page.LeafLogPtr{}, err
 	}
+	ptr := ptrsOut[0]
+	codec := w.leafBlockCodec
+	if codec == 0 {
+		codec = w.blockCodec
+	}
+	w.recordEmittedLeafCodec(codec, 0, frameStats.Kept)
 	w.records++
 	w.lastLeafRecordLen = page.ValuePtrRecordLength(ptr)
 	return page.LeafLogPtrFromValuePtr(ptr)

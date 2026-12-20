@@ -520,6 +520,13 @@ func resolveCompetitionObjective(intent Intent, obj CompetitionObjective) Compet
 	return ObjectiveBalanced
 }
 
+// ResolveEffectiveIntentLabel resolves the canonical objective-based
+// EffectiveIntent counter label for stream under intent using the shared
+// resolveCompetitionObjective policy.
+func ResolveEffectiveIntentLabel(intent Intent, stream StreamClass, obj CompetitionObjective) string {
+	return effectiveIntentLabel(stream, resolveCompetitionObjective(intent, obj))
+}
+
 // isDictWireCodecLegal reports whether codec supports dictionary compression on
 // disk in internal/valuelog. Only legacy ZSTD (0/BlockCodecZSTD) and LZ4 (2) are legal.
 func isDictWireCodecLegal(codec valuelog.BlockCodec) bool {

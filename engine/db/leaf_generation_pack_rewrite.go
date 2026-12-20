@@ -264,15 +264,16 @@ type leafRefRewriteCtx struct {
 	fencedRebaseLeavesRemaining int
 	fencedLeafAppended          bool
 
-	retired         []uint64
-	copied          int
-	copiedBytes     int64
-	internalVisited int
-	subtreesPruned  int
-	maxCopiedBytes  int64
-	leafFrameK      int
-	leafFrames      int
-	maxLeafFrameK   int
+	retired           []uint64
+	copied            int
+	copiedBytes       int64
+	internalVisited   int
+	subtreesPruned    int
+	maxCopiedBytes    int64
+	leafFrameK        int
+	autoRawSinglePage bool
+	leafFrames        int
+	maxLeafFrameK     int
 
 	sourceScan                  *leafGenerationScanContext
 	sourceGenerationByFile      map[uint32]uint64
@@ -294,6 +295,8 @@ func (c *leafRefRewriteCtx) hasPerSourceLeafProfiles() bool {
 	return c != nil && len(c.sourceLeafProfileByFile) > 0
 }
 
+// Locks held: none; sourceLeafProfileByFile is immutable for the lifetime of
+// one leaf-generation pack copy attempt.
 func (c *leafRefRewriteCtx) leafProfileForFile(fileID uint32) leafPackEncodingProfile {
 	if c == nil {
 		return leafPackEncodingProfile{}
@@ -373,6 +376,9 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 		k = 1
 	}
 	if !c.hasPerSourceLeafProfiles() {
+		if c.autoRawSinglePage && !c.defaultLeafProfile.blockCompression {
+			k = 1
+		}
 		numFrames := (len(ptrs) + k - 1) / k
 		ranges := make([]leafPackFrameRange, 0, numFrames)
 		for start := 0; start < len(ptrs); start += k {
@@ -397,6 +403,23 @@ func (c *leafRefRewriteCtx) buildLeafPackFrameRanges(ptrs []page.LeafLogPtr, k i
 			windowEnd = len(ptrs)
 		}
 		firstProf := c.leafProfileForFile(ptrs[start].ValueLogFileID())
+		if c.autoRawSinglePage && !firstProf.blockCompression {
+			ranges = append(ranges, leafPackFrameRange{
+				start:   start,
+				end:     start + 1,
+				profile: firstProf,
+			})
+			start++
+			continue
+		}
+		if c.autoRawSinglePage {
+			for i := start + 1; i < windowEnd; i++ {
+				if !c.leafProfileForFile(ptrs[i].ValueLogFileID()).blockCompression {
+					windowEnd = i
+					break
+				}
+			}
+		}
 		runEnd := c.contiguousProfileRunEnd(ptrs, start, firstProf, windowEnd)
 		if runEnd == windowEnd {
 			ranges = append(ranges, leafPackFrameRange{
@@ -507,6 +530,7 @@ type leafRefRewriteRunStats struct {
 	sourceLiveMovedByGeneration            map[uint64]leafGenerationLiveTotals
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
+	autoRawSinglePage                      bool
 }
 
 type leafGenerationPackCopyPhase uint8
@@ -900,12 +924,18 @@ func (c *leafRefRewriteCtx) appendLeafPages(leafPages [][]byte) ([]page.LeafLogP
 	return c.appendLeafPagesWithDictControl(leafPages, false)
 }
 
+// Locks held: maintenanceMu held by caller; db.writeMu is NOT held during the
+// copy stage. Guards against attaching a dictionary encoder when block
+// compression is disabled and raw-page dictionary mode is inactive.
 func (c *leafRefRewriteCtx) appendLeafPagesWithDictControl(leafPages [][]byte, disableLeafDict bool) ([]page.LeafLogPtr, error) {
 	if c == nil || c.writer == nil || c.ridAlloc == nil {
 		return nil, errors.New("vlog-rewrite: missing leaf-ref rewrite appender state")
 	}
 	if len(leafPages) == 0 {
 		return nil, nil
+	}
+	if !disableLeafDict && c.writer.leafDictID != 0 && !c.writer.leafBlockCompression && !c.writer.leafDictUseRawPages {
+		disableLeafDict = true
 	}
 	if c.ctx != nil {
 		if err := c.ctx.Err(); err != nil {
@@ -3130,9 +3160,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		maxCopiedBytes:       maxCopiedBytes,
 		leafFrameK:           leafFrameK,
 	}
-	if runStats != nil && len(runStats.sourceLeafProfileByFile) > 0 {
-		leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
-		leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+	if runStats != nil {
+		if len(runStats.sourceLeafProfileByFile) > 0 {
+			leafCtx.sourceLeafProfileByFile = runStats.sourceLeafProfileByFile
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		} else if runStats.autoRawSinglePage {
+			leafCtx.defaultLeafProfile = runStats.defaultLeafProfile
+		}
+		leafCtx.autoRawSinglePage = runStats.autoRawSinglePage
 	}
 	if runStats != nil && runStats.trackSourceLiveMoved {
 		leafCtx.sourceScan = &leafGenerationScanContext{

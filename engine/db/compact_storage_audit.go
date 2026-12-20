@@ -37,6 +37,7 @@ type compactStorageAuditCachedRaw struct {
 	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
 	rootUsesAllOuterLeafRefs         map[uint64]bool
 	valueLogLiveBytesBySegment       map[uint32]int64
+	valueLogLiveCopyBytesBySegment   map[uint32]int64
 	leafGenerationLive               leafGenerationLiveScanStats
 	counters                         compactStorageAuditCounters
 }
@@ -556,6 +557,7 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 			valueLogReferencedSegmentsByRoot: result.valueLogReferencedSegmentsByRoot,
 			rootUsesAllOuterLeafRefs:         result.rootUsesAllOuterLeafRefs,
 			valueLogLiveBytesBySegment:       result.valueLogLiveBytesBySegment,
+			valueLogLiveCopyBytesBySegment:   result.valueLogLiveCopyBytesBySegment,
 			leafGenerationLive:               result.leafGenerationLive,
 			counters:                         counters,
 		},
@@ -677,7 +679,7 @@ func (db *DB) compactStorageSharedAuditWithStalePolicy(ctx context.Context, opts
 			raw.countRecords.close()
 			if raw.valueLogLiveBytesBySegment != nil && in.snap != nil && in.snap.state != nil {
 				if cacheKey, ok := rewritePlanLiveBytesKeyForState(in.snap.state); ok {
-					db.storeCachedValueLogLiveBytes(cacheKey, raw.valueLogLiveBytesBySegment, raw.valueLogReferencedSegmentsByRoot, raw.rootUsesAllOuterLeafRefs)
+					db.storeCachedValueLogLiveAndCopyBytes(cacheKey, raw.valueLogLiveBytesBySegment, raw.valueLogLiveCopyBytesBySegment, raw.valueLogReferencedSegmentsByRoot, raw.rootUsesAllOuterLeafRefs)
 				}
 			}
 			if session != nil {

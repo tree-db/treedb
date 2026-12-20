@@ -4130,6 +4130,28 @@ func TestValueLogRewriteOnline_AutomaticCoalesceExactFitMaxCopiedBytes(t *testin
 	if len(plan.SourceFileIDs) != 2 || plan.SourceFileIDs[0] != id1 || plan.SourceFileIDs[1] != id2 {
 		t.Fatalf("expected automatic plan to select both exact-fit peers [%d %d] under MaxCopiedBytes=%d, got=%v", id1, id2, exactCopyBytes, plan.SourceFileIDs)
 	}
+	chunkPlan, err := d.ValueLogRewriteChunkPlan(ctx, ValueLogRewriteOnlineOptions{
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxCopiedBytes:                exactCopyBytes,
+	}, 1<<20)
+	if err != nil {
+		t.Fatalf("ValueLogRewriteChunkPlan: %v", err)
+	}
+	if chunkPlan.SegmentFallbackPlan == nil || len(chunkPlan.SegmentFallbackPlan.SourceFileIDs) != 2 ||
+		chunkPlan.SegmentFallbackPlan.SourceFileIDs[0] != id1 || chunkPlan.SegmentFallbackPlan.SourceFileIDs[1] != id2 {
+		t.Fatalf("expected chunk fallback plan to select both exact-fit peers [%d %d] under MaxCopiedBytes=%d, got=%+v", id1, id2, exactCopyBytes, chunkPlan.SegmentFallbackPlan)
+	}
+	csAudit, err := d.CompactStoragePlan(ctx, CompactStorageOptions{
+		Mode:                          CompactStorageQuick,
+		ValueLogRewriteMaxCopiedBytes: exactCopyBytes,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	if len(csAudit.ValueLogRewritePlan.SourceFileIDs) != 2 ||
+		csAudit.ValueLogRewritePlan.SourceFileIDs[0] != id1 || csAudit.ValueLogRewritePlan.SourceFileIDs[1] != id2 {
+		t.Fatalf("expected CompactStorage audit plan to select both exact-fit peers [%d %d] under MaxCopiedBytes=%d, got=%v", id1, id2, exactCopyBytes, csAudit.ValueLogRewritePlan.SourceFileIDs)
+	}
 	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
 		AllowSmallRewriteLaneCoalesce: true,
 		MaxCopiedBytes:                exactCopyBytes,
@@ -4142,5 +4164,20 @@ func TestValueLogRewriteOnline_AutomaticCoalesceExactFitMaxCopiedBytes(t *testin
 	}
 	if stats.SourceSegmentsUnreferenced != 2 {
 		t.Fatalf("expected both exact-fit peers unreferenced, got=%d (ids=%v)", stats.SourceSegmentsUnreferenced, stats.SourceFileIDsUnreferenced)
+	}
+}
+
+func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testing.T) {
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	id3 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 3)
+	pool := []rewriteCoalesceCandidate{
+		{fileID: id1, liveBytes: 1000, copyBytes: 996},
+		{fileID: id2, liveBytes: 1100, copyBytes: 1096},
+		{fileID: id3, liveBytes: 1200, copyBytes: 1000},
+	}
+	picked := selectRewriteCoalesceAdditions(pool, map[uint32]struct{}{}, 0, 0, 0, 2000, 1<<20)
+	if len(picked) != 2 || picked[0] != id1 || picked[1] != id3 {
+		t.Fatalf("expected [%d %d] selected by skipping over-copy-budget middle candidate %d, got=%v", id1, id3, id2, picked)
 	}
 }

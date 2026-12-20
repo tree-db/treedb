@@ -2673,6 +2673,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	rewritePlanOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
 	rewritePlanOpts.compressionTier = compresspolicy.TierColdCompact
 	rewritePlanOpts.promotionIntent = &coldIntent
+	rewritePlanOpts.coalesceCopyBytesByID = raw.valueLogLiveCopyBytesBySegment
 	rewritePlan, selectionActiveIDs, selectionFileSizes, selectionActiveIDsValid, err := db.compactStorageRewritePlanFromAuditWithActive(
 		ctx,
 		rewritePlanOpts,

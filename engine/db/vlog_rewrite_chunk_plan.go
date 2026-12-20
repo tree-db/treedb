@@ -148,12 +148,17 @@ func (db *DB) collectValueLogPtrLiveBytes(ptr page.ValuePtr, seenGroupedRecords 
 	return observe(ptr, recordLen)
 }
 
-func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes int64) (_ map[valueLogChunkKey]int64, err error) {
+func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes int64) (map[valueLogChunkKey]int64, error) {
+	liveByChunk, _, err := db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+	return liveByChunk, err
+}
+
+func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunkBytes int64) (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
 	if db == nil {
-		return nil, fmt.Errorf("missing db")
+		return nil, nil, fmt.Errorf("missing db")
 	}
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
-	estimate := func() (_ map[valueLogChunkKey]int64, err error) {
+	estimate := func() (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -161,42 +166,47 @@ func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes i
 		snap := db.AcquireSnapshot()
 		if snap == nil || snap.state == nil || snap.idx == nil {
 			closeRewriteSnapshot(&err, snap)
-			return nil, fmt.Errorf("missing snapshot state")
+			return nil, nil, fmt.Errorf("missing snapshot state")
 		}
 		defer closeRewriteSnapshot(&err, snap)
 
 		liveByChunk := make(map[valueLogChunkKey]int64)
+		copyByFile := make(map[uint32]int64)
 		var seenGroupedRecords map[groupedRecordKey]struct{}
 
 		roots, err := maintenanceRootsForSnapshot(snap)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		roots = dedupeMaintenanceRootsByRootID(roots)
 		for _, root := range roots {
 			iter := tree.New(snap.idx.pager, &snap.reader, root.rootID).
 				IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
-			if err := db.collectValueLogLiveBytesByChunk(ctx, iter, liveByChunk, &seenGroupedRecords, snap.state.ValueLogSet, chunkBytes); err != nil {
+			if err := db.collectValueLogLiveBytesByChunkWithCopy(ctx, iter, liveByChunk, copyByFile, &seenGroupedRecords, snap.state.ValueLogSet, chunkBytes); err != nil {
 				_ = iter.Close()
-				return nil, err
+				return nil, nil, err
 			}
 			_ = iter.Close()
 		}
 
-		return liveByChunk, nil
+		return liveByChunk, copyByFile, nil
 	}
 
-	liveByChunk, err := estimate()
+	liveByChunk, copyByFile, err := estimate()
 	if err != nil && errors.Is(err, valuelog.ErrFileNotFound) {
 		if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
-			return nil, refreshErr
+			return nil, nil, refreshErr
 		}
 		return estimate()
 	}
-	return liveByChunk, err
+	return liveByChunk, copyByFile, err
 }
 
 func (db *DB) collectValueLogLiveBytesByChunk(ctx context.Context, it iterator.UnsafeIterator, liveByChunk map[valueLogChunkKey]int64, seenGroupedRecords *map[groupedRecordKey]struct{}, set *valuelog.Set, chunkBytes int64) error {
+	return db.collectValueLogLiveBytesByChunkWithCopy(ctx, it, liveByChunk, nil, seenGroupedRecords, set, chunkBytes)
+}
+
+func (db *DB) collectValueLogLiveBytesByChunkWithCopy(ctx context.Context, it iterator.UnsafeIterator, liveByChunk map[valueLogChunkKey]int64, copyByFile map[uint32]int64, seenGroupedRecords *map[groupedRecordKey]struct{}, set *valuelog.Set, chunkBytes int64) error {
 	for it.Valid() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -211,8 +221,12 @@ func (db *DB) collectValueLogLiveBytesByChunk(ctx context.Context, it iterator.U
 			if err != nil {
 				return err
 			}
-			// Chunk/file byte budgets include the CRC preceding ptr.Offset.
+			// Chunk/file byte budgets include the CRC preceding ptr.Offset;
+			// copyByFile excludes it to match execution MaxCopiedBytes accounting.
 			liveByChunk[valueLogChunkKey{fileID: ptr.FileID, chunkOffset: chunkOffset}] += int64(recordLen) + 4
+			if copyByFile != nil {
+				copyByFile[ptr.FileID] += int64(recordLen)
+			}
 			return nil
 		}); err != nil {
 			return err
@@ -277,9 +291,10 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 	}
 
 	var liveByChunk map[valueLogChunkKey]int64
+	var copyByFile map[uint32]int64
 	var err error
 	if rewritePlanNeedsLiveEstimate(opts) {
-		liveByChunk, err = db.estimateValueLogLiveBytesByChunk(ctx, chunkBytes)
+		liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
 		if err != nil {
 			return plan, err
 		}
@@ -355,6 +370,7 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 			segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 			segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
 			segOpts.coalesceSkipGroups, segOpts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
+			segOpts.coalesceCopyBytesByID = copyByFile
 			segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, segFiles, active, liveByFile, false, nil)
 			if segErr != nil {
 				return plan, segErr

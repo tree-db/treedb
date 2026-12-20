@@ -3761,7 +3761,7 @@ func pickRewriteCoalesceGroup(
 			break
 		}
 		if maxCopiedBytes > 0 && curCopyBytes+c.copyBytes > maxCopiedBytes {
-			break
+			continue
 		}
 		if curOutputBytes+c.liveBytes > targetSegBytes {
 			if groupCount >= rewriteCoalesceMinCount {

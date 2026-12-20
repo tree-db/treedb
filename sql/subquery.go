@@ -964,10 +964,12 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	// 4. Resolve subqueries in WHERE and filter rows.
 	if stmt.Where != nil {
 		if zeroRowMode {
-			if !exprHasSubquery(stmt.Where) {
-				if _, err := compileMemExpr(stmt.Where, src, ec.params); err != nil {
+			if exprHasSubquery(stmt.Where) {
+				if err := ec.validateSubqueriesZeroRow(stmt.Where, curScope); err != nil {
 					return nil, err
 				}
+			} else if _, err := compileMemExpr(stmt.Where, src, ec.params); err != nil {
+				return nil, err
 			}
 		} else {
 			resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
@@ -1004,12 +1006,18 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	selItems := make([]SelectItem, len(selectList))
 	for i, item := range selectList {
 		selItems[i] = item
-		if !item.Star && item.Expr != nil && !zeroRowMode {
-			re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
-			if err != nil {
-				return nil, err
+		if !item.Star && item.Expr != nil {
+			if zeroRowMode {
+				if err := ec.validateSubqueriesZeroRow(item.Expr, curScope); err != nil {
+					return nil, err
+				}
+			} else {
+				re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
+				if err != nil {
+					return nil, err
+				}
+				selItems[i].Expr = re
 			}
-			selItems[i].Expr = re
 		}
 	}
 	groupBy := make([]Expr, len(stmt.GroupBy))
@@ -1019,6 +1027,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			groupByPositional[i] = true
 		}
 		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(ge, curScope); err != nil {
+				return nil, err
+			}
 			groupBy[i] = ge
 		} else {
 			re, err := ec.resolveSubqueriesInExpr(ge, curScope, src)
@@ -1031,6 +1042,9 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var having Expr
 	if stmt.Having != nil {
 		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(stmt.Having, curScope); err != nil {
+				return nil, err
+			}
 			having = stmt.Having
 		} else {
 			having, err = ec.resolveSubqueriesInExpr(stmt.Having, curScope, src)
@@ -1046,7 +1060,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			orderByPositional[i] = true
 		}
-		if !zeroRowMode {
+		if zeroRowMode {
+			if err := ec.validateSubqueriesZeroRow(ob.Expr, curScope); err != nil {
+				return nil, err
+			}
+		} else {
 			re, err := ec.resolveSubqueriesInExpr(ob.Expr, curScope, src)
 			if err != nil {
 				return nil, err
@@ -1321,6 +1339,8 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	// projections are never evaluated for rows excluded by ORDER BY / LIMIT.
 	preSlicedLimit := false
 	preSortedOrder := false
+	var preSortedOrderKeys [][]query.Value
+	var projKeyIdx []int
 	if hasLimit && !stmt.Distinct && !hasAgg && len(groupBy) == 0 && having == nil && len(winPlan.exprs) == 0 {
 		if len(orderBy) == 0 {
 			preSlicedLimit = true
@@ -1351,6 +1371,15 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 				}
 			}
 			if canDeferProj {
+				projKeyIdx = make([]int, len(projExprs))
+				for i := range projKeyIdx {
+					projKeyIdx[i] = -1
+				}
+				for k, ev := range evals {
+					if ev.fromProj && projKeyIdx[ev.projIdx] == -1 {
+						projKeyIdx[ev.projIdx] = k
+					}
+				}
 				valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 				perRowKeyBase := int64(24) + int64(len(evals))*valSlotBytes
 				if err := ec.budget.addBytes(int64(len(src.rows)) * (24 + perRowKeyBase)); err != nil {
@@ -1364,7 +1393,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 						var v query.Value
 						var eErr error
 						if ev.fromProj {
-							v, eErr = projExprs[ev.projIdx].eval(row)
+							if firstK := projKeyIdx[ev.projIdx]; firstK >= 0 && firstK < k {
+								v = keys[firstK]
+							} else {
+								v, eErr = projExprs[ev.projIdx].eval(row)
+							}
 						} else {
 							v, eErr = ev.srcExpr.eval(row)
 						}
@@ -1412,8 +1445,10 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 					perm = perm[offset : offset+limit]
 				}
 				orderedSrc := make([][]query.Value, len(perm))
+				preSortedOrderKeys = make([][]query.Value, len(perm))
 				for i, p := range perm {
 					orderedSrc[i] = src.rows[p]
+					preSortedOrderKeys[i] = orderKeys[p]
 				}
 				src.rows = orderedSrc
 				preSlicedLimit = true
@@ -1428,6 +1463,10 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		for rIdx, row := range src.rows {
 			outRow := make([]query.Value, len(projExprs))
 			for cIdx, ce := range projExprs {
+				if preSortedOrder && cIdx < len(projKeyIdx) && projKeyIdx[cIdx] >= 0 {
+					outRow[cIdx] = preSortedOrderKeys[rIdx][projKeyIdx[cIdx]]
+					continue
+				}
 				v, err := ce.eval(row)
 				if err != nil {
 					return nil, err
@@ -3694,6 +3733,36 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 		cols[sub.Unnest.Alias] = true
 	}
 	return innerAliases, cols, nil
+}
+
+func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {
+	if e == nil {
+		return nil
+	}
+	var firstErr error
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if firstErr != nil {
+			return cur, false, false, nil
+		}
+		switch s := cur.(type) {
+		case *SubqueryExpr:
+			if s.Query != nil {
+				if _, err := ec.evalSelectWithMode(s.Query, outer, true); err != nil {
+					firstErr = err
+				}
+			}
+			return cur, false, false, nil
+		case *ExistsExpr:
+			if s.Query != nil {
+				if _, err := ec.evalSelectWithMode(s.Query, outer, true); err != nil {
+					firstErr = err
+				}
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return firstErr
 }
 
 func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, outerTbl *memTable) (Expr, error) {

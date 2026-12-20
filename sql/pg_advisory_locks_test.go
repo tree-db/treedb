@@ -2795,3 +2795,86 @@ func TestPGAdvisoryLock_MaxLimitOffsetNoOverflow(t *testing.T) {
 		t.Fatalf("got %v, want [2 3]", got)
 	}
 }
+
+func TestPGAdvisoryLock_OrderByLimitReusesVolatileProjection(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	// Sequences are created lazily on first nextval().
+	var got int64
+	if err := c1.QueryRowContext(ctx, `SELECT nextval('adv_order_seq') FROM generate_series(1,3) AS g(i) ORDER BY 1 LIMIT 1`).Scan(&got); err != nil {
+		t.Fatalf("ORDER BY 1 LIMIT 1 nextval: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("got %d, want 1", got)
+	}
+	var cur int64
+	if err := c1.QueryRowContext(ctx, `SELECT currval('adv_order_seq')`).Scan(&cur); err != nil {
+		t.Fatalf("currval(adv_order_seq): %v", err)
+	}
+	if cur != 3 {
+		t.Fatalf("currval = %d, want 3 (projection must not be evaluated twice)", cur)
+	}
+
+	if err := c1.QueryRowContext(ctx, `SELECT nextval('adv_order_seq_dup') FROM generate_series(1,3) AS g(i) ORDER BY 1, 1 DESC LIMIT 1`).Scan(&got); err != nil {
+		t.Fatalf("ORDER BY 1, 1 DESC LIMIT 1 nextval: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("dup got %d, want 1", got)
+	}
+	if err := c1.QueryRowContext(ctx, `SELECT currval('adv_order_seq_dup')`).Scan(&cur); err != nil {
+		t.Fatalf("currval(adv_order_seq_dup): %v", err)
+	}
+	if cur != 3 {
+		t.Fatalf("dup currval = %d, want 3 (duplicate ORDER BY projection key must not re-evaluate)", cur)
+	}
+}
+
+func TestPGAdvisoryLock_LimitZeroValidatesSubqueries(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	for _, q := range []string{
+		`SELECT (SELECT 1 FROM missing_review_table) LIMIT 0`,
+		`SELECT 1 WHERE EXISTS (SELECT 1 FROM missing_review_table) LIMIT 0`,
+		`SELECT 1 ORDER BY (SELECT 1 FROM missing_review_table) LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err == nil {
+			rows.Close()
+			t.Fatalf("%s: expected error for missing table, got nil", q)
+		}
+	}
+
+	// Valid subquery containing advisory lock must still not execute under LIMIT 0.
+	rows, err := c1.QueryContext(ctx, `SELECT (SELECT pg_advisory_lock(91)) LIMIT 0`)
+	if err != nil {
+		t.Fatalf("LIMIT 0 advisory-lock subquery failed: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("LIMIT 0 advisory-lock subquery unexpectedly returned a row")
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("LIMIT 0 advisory-lock subquery rows.Err: %v", err)
+	}
+	rows.Close()
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(91)`) {
+		t.Fatal("LIMIT 0 advisory-lock subquery unexpectedly acquired lock 91")
+	}
+}

@@ -314,26 +314,27 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		plan.SelectedBytesLive += chunk.BytesLive
 		plan.SelectedBytesStale += chunk.BytesStale
 	}
-	if len(selectedChunks) == 0 && liveByChunk != nil {
+	if len(selectedChunks) == 0 && opts.CodecUpgradeToZSTD && db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier) {
+		// Codec promotion is evaluated only at segment granularity; signal
+		// fallback conservatively so callers never skip eligible upgrades.
+		plan.SegmentFallbackPossible = true
+	} else if len(selectedChunks) == 0 && liveByChunk != nil {
+		// Sum raw per-chunk live counts (a single record crossing a chunk
+		// boundary is attributed to its starting chunk) and clamp only the
+		// final per-file total to physical file size.
 		liveByFile := make(map[uint32]int64, len(fileIDs))
+		for key, live := range liveByChunk {
+			if live > 0 {
+				liveByFile[key.fileID] += live
+			}
+		}
 		for _, id := range fileIDs {
 			size := fileSize(files[id])
 			if size <= 0 {
 				continue
 			}
-			for chunkOffset := int64(0); chunkOffset < size; chunkOffset += chunkBytes {
-				chunkTotal := chunkBytes
-				if remaining := size - chunkOffset; remaining < chunkTotal {
-					chunkTotal = remaining
-				}
-				live := liveByChunk[valueLogChunkKey{fileID: id, chunkOffset: chunkOffset}]
-				if live < 0 {
-					live = 0
-				}
-				if live > chunkTotal {
-					live = chunkTotal
-				}
-				liveByFile[id] += live
+			if liveByFile[id] > size {
+				liveByFile[id] = size
 			}
 		}
 		segOpts := opts

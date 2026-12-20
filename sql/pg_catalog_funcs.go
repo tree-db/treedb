@@ -57,6 +57,18 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		}
 		return query.CallCustom(upper, evalPGTableIsVisible, args...), true, nil
 
+	case "PG_MY_TEMP_SCHEMA", "PG_CATALOG.PG_MY_TEMP_SCHEMA":
+		if fn.Star || len(args) != 0 {
+			return nil, true, schemaErr("42883", "pg_my_temp_schema() requires 0 arguments")
+		}
+		return query.CallCustom(upper, evalPGMyTempSchema, args...), true, nil
+
+	case "PG_IS_OTHER_TEMP_SCHEMA", "PG_CATALOG.PG_IS_OTHER_TEMP_SCHEMA":
+		if len(args) != 1 {
+			return nil, true, schemaErr("42883", "pg_is_other_temp_schema(oid) requires 1 argument")
+		}
+		return query.CallCustom(upper, evalPGIsOtherTempSchema, args...), true, nil
+
 	case "CURRENT_SCHEMAS":
 		if len(args) != 1 {
 			return nil, true, fmt.Errorf("%w: CURRENT_SCHEMAS requires 1 argument", ErrSyntax)

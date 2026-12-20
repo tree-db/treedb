@@ -4257,6 +4257,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				if isIntOID(inner) {
 					return OIDText
 				}
+				if inner == OIDOID {
+					return OIDInt8
+				}
 				return inner
 			}
 			return 0
@@ -4312,6 +4315,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"PG_IS_OTHER_TEMP_SCHEMA", "PG_CATALOG.PG_IS_OTHER_TEMP_SCHEMA",
 			"PG_TRY_ADVISORY_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_LOCK",
 			"PG_TRY_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_TRY_ADVISORY_LOCK_SHARED",
 			"PG_TRY_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_TRY_ADVISORY_XACT_LOCK",
@@ -4321,6 +4325,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ",
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
+		case "PG_MY_TEMP_SCHEMA", "PG_CATALOG.PG_MY_TEMP_SCHEMA":
+			return OIDOID
 		case "PG_ADVISORY_LOCK", "PG_CATALOG.PG_ADVISORY_LOCK",
 			"PG_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_ADVISORY_LOCK_SHARED",
 			"PG_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_ADVISORY_XACT_LOCK",
@@ -4349,6 +4355,12 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					if isIntOID(inner) {
 						return OIDText
 					}
+					if inner == OIDOID {
+						if strings.EqualFold(x.Name, "SUM") {
+							return OIDText
+						}
+						return OIDInt8
+					}
 					return inner
 				}
 			}
@@ -4370,6 +4382,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDInt8
 		case "INT4":
 			return OIDInt4
+		case "OID", "PG_CATALOG.OID":
+			return OIDOID
 		case "FLOAT", "DOUBLE", "FLOAT8", "FLOAT64":
 			return OIDFloat8
 		case "BOOL", "BOOLEAN":
@@ -4654,7 +4668,11 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.UnaryExpr:
 		switch x.Op {
 		case query.OpNeg:
-			return inferParamExprOID(x.Child, scope)
+			if inner := inferParamExprOID(x.Child, scope); inner == OIDOID {
+				return OIDInt8
+			} else {
+				return inner
+			}
 		case query.OpBitNot:
 			return OIDInt8
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
@@ -4664,7 +4682,11 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.FuncExpr:
 		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
-			return inferParamExprOID(x.Args[0], scope)
+			if inner := inferParamExprOID(x.Args[0], scope); inner == OIDOID {
+				return OIDInt8
+			} else {
+				return inner
+			}
 		}
 		return inferExprOID(x, scope)
 	default:
@@ -4697,6 +4719,33 @@ func defaultBinaryOperandOID(op query.BinaryOp) uint32 {
 	}
 }
 
+func binaryOIDOperandFallback(op query.BinaryOp) (uint32, bool) {
+	switch op {
+	case query.OpDiv:
+		return OIDFloat8, true
+	case query.OpAdd, query.OpSub, query.OpMul, query.OpMod,
+		query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+		return OIDInt8, true
+	default:
+		return 0, false
+	}
+}
+
+func resolveBinaryParamOID(op query.BinaryOp, fixedOID, otherOID uint32) uint32 {
+	if fixedOID != 0 {
+		return fixedOID
+	}
+	if otherOID != 0 {
+		if otherOID == OIDOID {
+			if fb, noProp := binaryOIDOperandFallback(op); noProp {
+				return fb
+			}
+		}
+		return otherOID
+	}
+	return defaultBinaryOperandOID(op)
+}
+
 func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
 	if e == nil {
 		return
@@ -4705,21 +4754,13 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	case *tdbsql.BinaryExpr:
 		fixedOID := fixedBinaryOperandOID(x.Op)
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if fixedOID != 0 {
-				out[pe.Index] = fixedOID
-			} else if oid := inferParamExprOID(x.Left, scope); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Left, scope)); oid != 0 {
 				out[pe.Index] = oid
-			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
-				out[pe.Index] = def
 			}
 		}
 		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if fixedOID != 0 {
-				out[pe.Index] = fixedOID
-			} else if oid := inferParamExprOID(x.Right, scope); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Right, scope)); oid != 0 {
 				out[pe.Index] = oid
-			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
-				out[pe.Index] = def
 			}
 		}
 		collectExprParamOIDs(x.Left, scope, out)
@@ -4758,19 +4799,29 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			collectExprParamOIDs(item, scope, out)
 		}
 	case *tdbsql.FuncExpr:
-		advOID := advisoryLockParamOID(strings.ToUpper(x.Name), len(x.Args))
+		upper := strings.ToUpper(x.Name)
+		paramOID := advisoryLockParamOID(upper, len(x.Args))
+		if paramOID == 0 && len(x.Args) == 1 && (upper == "PG_IS_OTHER_TEMP_SCHEMA" || upper == "PG_CATALOG.PG_IS_OTHER_TEMP_SCHEMA") {
+			paramOID = OIDOID
+		}
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
 			}
-			if advOID != 0 {
+			if paramOID != 0 {
 				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
-					out[pe.Index] = advOID
+					out[pe.Index] = paramOID
 				}
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
 	case *tdbsql.CastExpr:
+		targetUpper := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if targetUpper == "OID" || targetUpper == "PG_CATALOG.OID" {
+			if pe, ok := x.Expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+				out[pe.Index] = OIDOID
+			}
+		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
 		collectExprParamOIDs(x.Operand, scope, out)

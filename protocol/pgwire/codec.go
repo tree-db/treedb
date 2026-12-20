@@ -41,6 +41,7 @@ const (
 	OIDInt2             uint32 = 21
 	OIDInt4             uint32 = 23
 	OIDText             uint32 = 25
+	OIDOID              uint32 = 26
 	OIDJSON             uint32 = 114
 	OIDJSONArray        uint32 = 199
 	OIDFloat4           uint32 = 700
@@ -266,7 +267,7 @@ func oidTypeSize(oid uint32) int16 {
 		return 1
 	case OIDInt2:
 		return 2
-	case OIDInt4, OIDFloat4, OIDVoid:
+	case OIDInt4, OIDOID, OIDFloat4, OIDVoid:
 		return 4
 	case OIDInt8, OIDFloat8:
 		return 8
@@ -1009,6 +1010,28 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	case OIDJSONB:
 		dst = append(dst, 1) // jsonb binary format version 1
 		return appendEncodedText(dst, v, oid)
+	case OIDOID:
+		var x int64
+		switch n := v.(type) {
+		case int64:
+			x = n
+		case int:
+			x = int64(n)
+		case int32:
+			x = int64(n)
+		default:
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type oid: %T", v),
+			}
+		}
+		if x < 0 || x > math.MaxUint32 {
+			return dst, &PGError{
+				Code:    "22003",
+				Message: fmt.Sprintf("oid out of range: %d", x),
+			}
+		}
+		return binary.BigEndian.AppendUint32(dst, uint32(x)), nil
 	case OIDNameArray:
 		if elems, ok := decodeStringArrayValue(v); ok {
 			return appendPGNameArrayBinary(dst, elems), nil
@@ -1202,6 +1225,11 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
 		}
 		return int64(int32(binary.BigEndian.Uint32(data))), nil
+	case OIDOID:
+		if len(data) != 4 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary oid length %d", len(data))}
+		}
+		return int64(binary.BigEndian.Uint32(data)), nil
 	case OIDInt2:
 		if len(data) != 2 {
 			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}
@@ -1278,6 +1306,11 @@ func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.Param
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
 		}
 		return tdbsql.ParamValue{Val: query.Int64Value(int64(int32(binary.BigEndian.Uint32(data))))}, arena, nil
+	case OIDOID:
+		if len(data) != 4 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary oid length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(binary.BigEndian.Uint32(data)))}, arena, nil
 	case OIDInt2:
 		if len(data) != 2 {
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}
@@ -1348,6 +1381,12 @@ func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamVa
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+	case OIDOID:
+		v, err := parseOIDOIDText(string(data))
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, err
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
 	case OIDInt8:
 		if v, ok := parseIntBytes(data, 64); ok {
 			return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
@@ -1393,6 +1432,20 @@ func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamVa
 	}
 }
 
+func parseOIDOIDText(s string) (int64, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type oid", s)}
+		}
+		return 0, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type oid: %q", s)}
+	}
+	if v < 0 || v > math.MaxUint32 {
+		return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type oid", s)}
+	}
+	return v, nil
+}
+
 func decodeParamText(data []byte, oid uint32) (any, error) {
 	switch oid {
 	case OIDInt2:
@@ -1418,6 +1471,8 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return v, nil
+	case OIDOID:
+		return parseOIDOIDText(string(data))
 	case OIDInt8:
 		if v, ok := parseIntBytes(data, 64); ok {
 			return v, nil

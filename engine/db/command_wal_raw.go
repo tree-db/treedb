@@ -1173,12 +1173,13 @@ func (db *DB) CleanupCommandWALCoveredSegments(_ bool) (retErr error) {
 
 // CleanupCommandWALCoveredSegmentsAtCheckpoint performs opportunistic cleanup
 // after a checkpoint durability boundary. A checkpoint can be fully successful
-// while cleanup authority is intentionally unavailable, for example when this
+// while cleanup authority is intentionally unavailable (for example when this
 // journal session recovered a relaxed frame above the physically classified WAL
-// frontier. Retain the WAL and report checkpoint success in that case. Every
-// stale-proof, unlink, namespace-sync, poison, and admission failure still
-// propagates; explicit cleanup callers continue to receive the unavailable
-// authority error from CleanupCommandWALCoveredSegments.
+// frontier) or when deletion preflight finds an exact live pin before any
+// unlink. Retain the WAL and report checkpoint success in those cases. Every
+// stale-proof, joined pin, unlink, namespace-sync, poison, and admission failure
+// still propagates; explicit cleanup callers continue to receive the exact
+// error from CleanupCommandWALCoveredSegments.
 func (db *DB) CleanupCommandWALCoveredSegmentsAtCheckpoint(sync bool) error {
 	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(sync, nil)
 }
@@ -1250,7 +1251,9 @@ func normalizeCommandWALCheckpointCleanupError(err error) error {
 	if errors.Is(err, errDurableWALCleanupProofStale) || errors.Is(err, commitlog.ErrCommandWALCleanupSnapshotStale) {
 		return errors.Join(ErrDurableWALCleanupProofStale, err)
 	}
-	if errors.Is(err, errDurableWALCleanupProofUnavailable) {
+	// The exact refusal means deletion preflight found a live pin before any
+	// unlink. A joined error can include namespace damage and must propagate.
+	if err == rootpublication.ErrResourcePinned || errors.Is(err, errDurableWALCleanupProofUnavailable) {
 		return nil
 	}
 	return err

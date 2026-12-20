@@ -2911,4 +2911,123 @@ func TestVlogGenerationRewrite_PrimaryPathChargesDiscardedCopyBytes(t *testing.T
 		SourceBytesProcessed:      1024,
 		DiscardedValueBytesCopied: 2048,
 	}, 3072)
+	runCase("canceled_after_batch_charges_completed_plus_discarded", coalescePair, context.Canceled, backenddb.ValueLogRewriteStats{
+		RecordsCopied:             1,
+		SourceBytesProcessed:      1536,
+		ValueBytesCopied:          4096,
+		DiscardedValueBytesCopied: 512,
+	}, 2048)
+}
+
+func TestVlogGenerationRewrite_ReopenWithReservedLaneDropsPersistedCoalesceOnly(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	openBackend := func(t *testing.T) *backenddb.DB {
+		t.Helper()
+		b, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		return b
+	}
+	openWithLanes := func(t *testing.T, lanes int, stub BackendDB) *DB {
+		t.Helper()
+		db, err := Open(dir, stub, Options{
+			AllowUnsafe:                      true,
+			DisableWAL:                       true,
+			JournalLanes:                     lanes,
+			ValueLogGenerationPolicy:         uint8(backenddb.ValueLogGenerationHotWarmCold),
+			ValueLogRewriteTriggerTotalBytes: 1,
+			ValueLogRewriteBudgetBytesPerSec: 1024,
+			ForceValueLogPointers:            true,
+		})
+		if err != nil {
+			t.Fatalf("Open(lanes=%d): %v", lanes, err)
+		}
+		db.testSkipVlogCheckpointKick = true
+		db.valueLogGenerationWarmTarget = 4 << 20
+		db.valueLogRewriteMinSegmentAge = 0
+		db.valueLogRewriteTriggerBytes = 0
+		db.valueLogGenerationHotTarget = 0
+		db.valueLogRewriteTriggerRatioPPM = 300_000
+		db.valueLogRewriteBudgetBytes = 64 << 20
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+		return db
+	}
+
+	// Case 1: persist a pure CoalesceOnly lane-253 pair with JournalLanes=1,
+	// reopen with JournalLanes=254 (reserving lane 253) -> dropped with 0 calls.
+	coalescePair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	db1 := openWithLanes(t, 1, openBackend(t))
+	if err := db1.setVlogGenerationRewriteLedger(coalescePair); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	stub1 := &chunkEmptyThenSegmentCoalesceBackend{DB: openBackend(t)}
+	db2 := openWithLanes(t, 254, stub1)
+	db2.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub1.rewriteCalls != 0 {
+		t.Fatalf("expected 0 rewrite calls for persisted lane-253 CoalesceOnly pair after reopen with JournalLanes=254, got=%d (ids=%v)",
+			stub1.rewriteCalls, stub1.lastRewrite.SourceFileIDs)
+	}
+	if remaining, err := db2.currentVlogGenerationRewriteLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("expected persisted lane-253 CoalesceOnly ledger cleared after reopen, got=%+v", remaining)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close db2: %v", err)
+	}
+
+	// Case 2: mixed ledger [stale lane-253, CoalesceOnly lane-253] reopened
+	// with JournalLanes=254 -> drops CoalesceOnly addition, keeps stale work.
+	mixedPair := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60, CoalescePeer: true},
+		{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	db3 := openWithLanes(t, 1, openBackend(t))
+	if err := db3.setVlogGenerationRewriteLedger(mixedPair); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger(mixed): %v", err)
+	}
+	if err := db3.Close(); err != nil {
+		t.Fatalf("close db3: %v", err)
+	}
+
+	stub2 := &chunkEmptyThenSegmentCoalesceBackend{DB: openBackend(t)}
+	db4 := openWithLanes(t, 254, stub2)
+	defer func() { _ = db4.Close() }()
+	db4.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub2.rewriteCalls != 1 {
+		t.Fatalf("expected stale segment executed once after dropping reserved CoalesceOnly addition, got=%d calls", stub2.rewriteCalls)
+	}
+	if len(stub2.lastRewrite.SourceFileIDs) != 1 || stub2.lastRewrite.SourceFileIDs[0] != idA {
+		t.Fatalf("expected only stale segment [%d] rewritten, got=%v", idA, stub2.lastRewrite.SourceFileIDs)
+	}
 }

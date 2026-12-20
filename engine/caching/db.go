@@ -23296,6 +23296,14 @@ type backendValueLogCoalesceCandidateChecker interface {
 	HasSmallRewriteLaneCoalesceCandidates(opts backenddb.ValueLogRewriteOnlineOptions) bool
 }
 
+func vlogRewriteStatsAttemptedCopyBytes(stats backenddb.ValueLogRewriteStats) int64 {
+	completed := stats.SourceBytesProcessed
+	if completed <= 0 && stats.ValueBytesCopied > 0 {
+		completed = stats.ValueBytesCopied
+	}
+	return completed + stats.DiscardedValueBytesCopied
+}
+
 func (db *DB) runVlogGenerationFollowUpCoalesce(
 	planner backendValueLogRewritePlanner,
 	rewriter backendValueLogRewriter,
@@ -23443,12 +23451,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	// Charge any completed or discarded copy work in source-byte units
 	// (matching primary maintenance and MaxCopiedBytes), falling back to
 	// ValueBytesCopied when SourceBytesProcessed is unset.
-	followConsumed := followStats.SourceBytesProcessed
-	if followConsumed <= 0 && followStats.ValueBytesCopied > 0 {
-		followConsumed = followStats.ValueBytesCopied
-	}
-	followConsumed += followStats.DiscardedValueBytesCopied
-	if followConsumed > 0 {
+	if followConsumed := vlogRewriteStatsAttemptedCopyBytes(followStats); followConsumed > 0 {
 		db.vlogGenerationConsumeRewriteBudgetBytes(followConsumed, activeSourceIdx)
 	}
 	if execErr == backenddb.ErrDeferredRewriteSwapCapExceeded || (execErr == nil && followStats.SegmentCountReductionAborted) {
@@ -23548,6 +23551,55 @@ func filterProtectedVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewrite
 		out = append(out, id)
 	}
 	return out
+}
+
+func filterReservedLaneVlogGenerationCoalesceIDs(ledger []backenddb.ValueLogRewritePlanSegment, ids []uint32, reservedLanes []uint32) []uint32 {
+	if len(ids) == 0 || len(reservedLanes) == 0 || len(ledger) == 0 {
+		return ids
+	}
+	reserved := make(map[uint32]struct{}, len(reservedLanes))
+	for _, lane := range reservedLanes {
+		reserved[lane] = struct{}{}
+	}
+	byID := make(map[uint32]backenddb.ValueLogRewritePlanSegment, len(ledger))
+	for _, seg := range ledger {
+		if seg.FileID != 0 {
+			byID[seg.FileID] = seg
+		}
+	}
+	out := make([]uint32, 0, len(ids))
+	dropped := false
+	for _, id := range ids {
+		seg, ok := byID[id]
+		if ok && seg.CoalesceOnly {
+			lane, _ := valuelog.DecodeFileID(id)
+			if _, isReserved := reserved[lane]; isReserved {
+				dropped = true
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	if !dropped {
+		return ids
+	}
+	coalescePeers := 0
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && (seg.CoalesceOnly || seg.CoalescePeer) {
+			coalescePeers++
+		}
+	}
+	if coalescePeers >= 2 {
+		return out
+	}
+	cleaned := make([]uint32, 0, len(out))
+	for _, id := range out {
+		if seg, ok := byID[id]; ok && seg.CoalesceOnly {
+			continue
+		}
+		cleaned = append(cleaned, id)
+	}
+	return cleaned
 }
 
 func sumVlogRewritePlanBytes(segments []backenddb.ValueLogRewritePlanSegment, ids []uint32) (total, live, stale int64, ok bool) {
@@ -26704,6 +26756,9 @@ planned:
 						}
 						processedRewriteIDs = vlogGenerationRewriteLedgerChunkWithPenaltyAndCoalesceBudgetAndSkip(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties, rewriteMaxSegments, 0, budgetTokens, db.snapshotVlogGenerationCoalesceRejected())
 						processedRewriteIDs = filterProtectedVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, rewriteOpts.ProtectedPaths)
+						if db.valueLogReader != nil {
+							processedRewriteIDs = filterReservedLaneVlogGenerationCoalesceIDs(rewriteLedgerEligible, processedRewriteIDs, db.valueLogReader.ReservedRewriteLanes())
+						}
 						if len(processedRewriteIDs) == 0 {
 							if isVlogGenerationCoalesceOnlyLedger(rewriteLedgerEligible) {
 								remainingLedger, dropped := dropVlogGenerationCoalesceOnlyLedger(ledger)
@@ -26797,12 +26852,23 @@ planned:
 			stats, err := rewriter.ValueLogRewriteOnline(ctx, rewriteOpts)
 			cancel()
 			rewriteDur := time.Since(rewriteStart)
-			discardedCharged := false
-			chargeDiscardedCopyWork := func() {
-				if discardedCharged || stats.DiscardedValueBytesCopied <= 0 {
+			attemptedCharged := false
+			chargeAttemptedCopyWork := func() {
+				if attemptedCharged {
 					return
 				}
-				discardedCharged = true
+				attempted := vlogRewriteStatsAttemptedCopyBytes(stats)
+				if attempted <= 0 {
+					return
+				}
+				attemptedCharged = true
+				db.vlogGenerationConsumeRewriteBudgetBytes(attempted, activeSourceIdx)
+			}
+			chargeDiscardedCopyWork := func() {
+				if attemptedCharged || stats.DiscardedValueBytesCopied <= 0 {
+					return
+				}
+				attemptedCharged = true
 				db.vlogGenerationConsumeRewriteBudgetBytes(stats.DiscardedValueBytesCopied, activeSourceIdx)
 			}
 			handleRejectedCoalesce := func(label string) error {
@@ -26880,7 +26946,7 @@ planned:
 				} else if errors.Is(err, context.DeadlineExceeded) {
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
 				}
-				chargeDiscardedCopyWork()
+				chargeAttemptedCopyWork()
 				return fmt.Errorf("generational rewrite: %w", err)
 			}
 			if stats.SegmentCountReductionAborted {

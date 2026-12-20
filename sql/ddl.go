@@ -17,6 +17,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	"treedb.dev/query"
 )
 
@@ -601,6 +602,22 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 	return execCreateTableWithCreatedLocked(ctx, mgr, stmt, tempOwnerOut, createdOut, false)
 }
 
+func isCreateCollectionExistsConflict(mgr *collections.CollectionManager, name string, err error) bool {
+	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		return false
+	}
+	exists, existsErr := tableExists(mgr, name)
+	return existsErr == nil && exists
+}
+
+func createTableCollectionWithStatus(mgr *collections.CollectionManager, meta collections.CollectionMeta) (*collections.CollectionMeta, bool, error) {
+	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
+	if err != nil && meta.Name != reservedViewsCollection && isCreateCollectionExistsConflict(mgr, meta.Name, err) {
+		return nil, true, nil
+	}
+	return createdMeta, existed, err
+}
+
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
 	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
 	// expanding LIKE sources if the destination table already exists (e.g.
@@ -632,7 +649,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		return schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
-	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
+	createdMeta, existed, err := createTableCollectionWithStatus(mgr, meta)
 	if err != nil {
 		return err
 	}

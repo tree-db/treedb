@@ -221,4 +221,105 @@ func TestDuplicateCreateTable(t *testing.T) {
 			t.Fatalf("concurrent CREATE TABLE successes = %d, want 1", successes)
 		}
 	})
+
+	t.Run("losing_race_preserves_committed_serial_sequence", func(t *testing.T) {
+		db, cleanup := dupTblOpenDB(t)
+		defer cleanup()
+
+		seedHighWater := func(tbl string) {
+			t.Helper()
+			for i := 1; i <= 3; i++ {
+				var id int64
+				if err := db.QueryRow(fmt.Sprintf(`INSERT INTO %s (name) VALUES ('r%d') RETURNING id`, tbl, i)).Scan(&id); err != nil {
+					t.Fatalf("%s insert %d: %v", tbl, i, err)
+				}
+				if id != int64(i) {
+					t.Fatalf("%s insert %d got id=%d, want %d", tbl, i, id, i)
+				}
+			}
+			dupTblMustExec(t, db, fmt.Sprintf(`DELETE FROM %s WHERE id = 3`, tbl))
+		}
+
+		// Multi-table preflight race: tx2 stages both seq_multi_a and seq_multi_b
+		// (plus an uncommitted seq_only_loser) before tx1 commits seq_multi_a/b.
+		tx1, err := db.Begin()
+		if err != nil {
+			t.Fatalf("tx1 Begin: %v", err)
+		}
+		tx2, err := db.Begin()
+		if err != nil {
+			_ = tx1.Rollback()
+			t.Fatalf("tx2 Begin: %v", err)
+		}
+		if _, err := tx1.Exec(`CREATE TABLE seq_multi_a (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx1 CREATE seq_multi_a: %v", err)
+		}
+		if _, err := tx1.Exec(`CREATE TABLE seq_multi_b (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx1 CREATE seq_multi_b: %v", err)
+		}
+		if _, err := tx2.Exec(`CREATE TABLE seq_multi_a (id SERIAL PRIMARY KEY, other TEXT)`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 CREATE seq_multi_a: %v", err)
+		}
+		if _, err := tx2.Exec(`CREATE TABLE seq_multi_b (id SERIAL PRIMARY KEY, other TEXT)`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 CREATE seq_multi_b: %v", err)
+		}
+		if _, err := tx2.Exec(`CREATE TABLE seq_only_loser (id SERIAL PRIMARY KEY, other TEXT)`); err != nil {
+			_ = tx1.Rollback()
+			_ = tx2.Rollback()
+			t.Fatalf("tx2 CREATE seq_only_loser: %v", err)
+		}
+		if err := tx1.Commit(); err != nil {
+			_ = tx2.Rollback()
+			t.Fatalf("tx1 Commit: %v", err)
+		}
+
+		seedHighWater("seq_multi_a")
+		seedHighWater("seq_multi_b")
+
+		err = tx2.Commit()
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.SQLState() != "42P07" {
+			t.Fatalf("tx2 Commit err = %v, want SQLSTATE 42P07", err)
+		}
+
+		for _, tbl := range []string{"seq_multi_a", "seq_multi_b"} {
+			var nextID int64
+			if err := db.QueryRow(fmt.Sprintf(`INSERT INTO %s (name) VALUES ('after_race') RETURNING id`, tbl)).Scan(&nextID); err != nil {
+				t.Fatalf("%s insert after losing race: %v", tbl, err)
+			}
+			if nextID != 4 {
+				t.Fatalf("%s next id after losing race = %d, want 4 (sequence was reset!)", tbl, nextID)
+			}
+		}
+
+		// Rollback path: tx3 stages CREATE TABLE seq_rb before seq_rb is committed by another writer.
+		tx3, err := db.Begin()
+		if err != nil {
+			t.Fatalf("tx3 Begin: %v", err)
+		}
+		if _, err := tx3.Exec(`CREATE TABLE seq_rb (id SERIAL PRIMARY KEY, other TEXT)`); err != nil {
+			_ = tx3.Rollback()
+			t.Fatalf("tx3 CREATE seq_rb: %v", err)
+		}
+		dupTblMustExec(t, db, `CREATE TABLE seq_rb (id SERIAL PRIMARY KEY, name TEXT)`)
+		seedHighWater("seq_rb")
+		if err := tx3.Rollback(); err != nil {
+			t.Fatalf("tx3 Rollback: %v", err)
+		}
+		var rbNextID int64
+		if err := db.QueryRow(`INSERT INTO seq_rb (name) VALUES ('after_rollback') RETURNING id`).Scan(&rbNextID); err != nil {
+			t.Fatalf("seq_rb insert after rollback: %v", err)
+		}
+		if rbNextID != 4 {
+			t.Fatalf("seq_rb next id after losing rollback = %d, want 4 (sequence was reset!)", rbNextID)
+		}
+	})
 }

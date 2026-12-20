@@ -131,12 +131,17 @@ func listTablesInTx(ctx context.Context, mgr *collections.CollectionManager, tx 
 	return out, nil
 }
 
+func shouldResetAbortedTableSequence(mgr *collections.CollectionManager, name string) bool {
+	exists, err := tableExists(mgr, name)
+	return err == nil && !exists
+}
+
 func cleanupRolledBackSerialSequences(mgr *collections.CollectionManager, tx *collections.Transaction) {
 	if mgr == nil || tx == nil || !tx.HasStagedDDL() {
 		return
 	}
 	for _, st := range tx.StagedDDLCollections() {
-		if st.StagedCreated && !st.ExistedInSnap {
+		if st.StagedCreated && !st.ExistedInSnap && shouldResetAbortedTableSequence(mgr, st.Name) {
 			resetTableSerialSequences(mgr, st.Name)
 		}
 	}
@@ -1418,7 +1423,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			undoFns[i]()
 		}
 		for _, st := range stagedList {
-			if st.StagedCreated && !st.ExistedInSnap {
+			if st.StagedCreated && !st.ExistedInSnap && shouldResetAbortedTableSequence(mgr, st.Name) {
 				resetTableSerialSequences(mgr, st.Name)
 			}
 		}
@@ -1435,7 +1440,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if !st.StagedCreated || st.ExistedInSnap {
 			continue
 		}
-		_, existed, cErr := mgr.CreateCollectionWithStatus(st.Meta)
+		_, existed, cErr := createTableCollectionWithStatus(mgr, st.Meta)
 		if cErr != nil {
 			runUndo()
 			return cErr

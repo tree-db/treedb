@@ -25518,6 +25518,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		runSegmentPlan := !hasChunkPlanner
 		chunkPlanAgeBlocked := false
 		var ageBlockedChunkPlan backenddb.ValueLogRewriteChunkPlan
+		var precomputedSegmentPlan *backenddb.ValueLogRewritePlan
 		if hasChunkPlanner {
 			chunkPlan, err := chunkPlanner.ValueLogRewriteChunkPlan(ctx, planOpts, vlogGenerationRewriteChunkBytesForPlan(maxSourceBytes))
 			planDur := time.Since(planStart)
@@ -25617,7 +25618,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
 				}
-			} else if hasPlanner && chunkPlan.SegmentFallbackPossible {
+			} else if chunkPlan.SegmentFallbackPossible && (chunkPlan.SegmentFallbackPlan != nil || hasPlanner) {
 				stagedIsChunkLedger := false
 				if stagePending {
 					if stagedChunks, _, chunkErr := db.currentVlogGenerationRewriteChunkLedger(); chunkErr == nil && len(stagedChunks) > 0 {
@@ -25628,12 +25629,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					// Chunk planning skips fully-live chunks (and marks young chunks
 					// age-blocked before checking stale eligibility), as well as
 					// segments with one fully-dead and one fully-live chunk. Reuse
-					// the remaining planning context deadline for the segment plan
-					// fallback before deferring for age.
+					// SegmentFallbackPlan directly when supplied to avoid a second
+					// full reachability scan, otherwise reuse the caller deadline.
 					if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 						chunkPlanAgeBlocked = true
 						ageBlockedChunkPlan = chunkPlan
 					}
+					precomputedSegmentPlan = chunkPlan.SegmentFallbackPlan
 					runSegmentPlan = true
 				} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
@@ -25692,9 +25694,18 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 				cancel()
 			}
 		}
-		if runSegmentPlan && hasPlanner {
-			plan, err := planner.ValueLogRewritePlan(ctx, planOpts)
-			cancel()
+		if runSegmentPlan && (precomputedSegmentPlan != nil || hasPlanner) {
+			var (
+				plan backenddb.ValueLogRewritePlan
+				err  error
+			)
+			if precomputedSegmentPlan != nil {
+				cancel()
+				plan = *precomputedSegmentPlan
+			} else {
+				plan, err = planner.ValueLogRewritePlan(ctx, planOpts)
+				cancel()
+			}
 			planDur := time.Since(planStart)
 			db.debugVlogMaintf(
 				"rewrite_plan stale_ratio_trigger min_ratio=%.6f max_source_bytes=%d selected=%d/%d selected_bytes_total=%d selected_bytes_live=%d selected_bytes_stale=%d total_bytes=%d live_bytes=%d stale_bytes=%d dur_ms=%.3f err=%v",
@@ -25744,13 +25755,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 							return
 						}
 						confirmed := stableVlogGenerationRewriteLedgerSegments(stagedLedger, plan.SelectedSegments)
-						if len(confirmed) > 0 {
+						if vlogGenerationConfirmedSegmentsRunnable(confirmed) {
 							shouldRewrite = true
 							reason = vlogGenerationReasonRewriteResume
 						} else {
-							// Disjoint non-empty plan: replace the obsolete staged
-							// ledger with a fresh observation timestamp so confirmation
-							// advances to the new group instead of looping forever.
+							// Disjoint or non-runnable partial-overlap plan (e.g.
+							// [A, B] followed by [B, C], where only B was confirmed):
+							// replace the staged ledger with a fresh observation
+							// timestamp and defer execution until the next confirm pass.
 							if len(plan.SelectedSegments) > 0 {
 								if err := db.setVlogGenerationRewriteLedgerWithStage(plan.SelectedSegments, true, now.UnixNano()); err != nil {
 									db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)

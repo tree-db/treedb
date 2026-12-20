@@ -1202,6 +1202,27 @@ func isVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSe
 	return sawAny
 }
 
+// vlogGenerationConfirmedSegmentsRunnable reports whether a confirmed subset
+// can execute without leaving a lone CoalesceOnly segment: either any
+// non-CoalesceOnly segment is confirmed, or at least two CoalesceOnly peers
+// are confirmed together.
+func vlogGenerationConfirmedSegmentsRunnable(confirmed []backenddb.ValueLogRewritePlanSegment) bool {
+	if len(confirmed) == 0 {
+		return false
+	}
+	coalesceOnly := 0
+	for _, seg := range confirmed {
+		if seg.FileID == 0 {
+			continue
+		}
+		if !seg.CoalesceOnly {
+			return true
+		}
+		coalesceOnly++
+	}
+	return coalesceOnly >= 2
+}
+
 func dropVlogGenerationCoalesceOnlyLedger(ledger []backenddb.ValueLogRewritePlanSegment) ([]backenddb.ValueLogRewritePlanSegment, int) {
 	if len(ledger) == 0 {
 		return nil, 0

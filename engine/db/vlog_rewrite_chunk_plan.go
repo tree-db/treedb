@@ -60,6 +60,12 @@ type ValueLogRewriteChunkPlan struct {
 	// thresholds). Callers can skip a fallback ValueLogRewritePlan scan when
 	// this is false.
 	SegmentFallbackPossible bool
+	// SegmentFallbackPlan carries the precomputed segment plan when segment
+	// selection was already evaluated from the chunk scan's live-byte totals,
+	// avoiding a second full reachability scan. It may be nil when
+	// SegmentFallbackPossible is set conservatively (for example,
+	// CodecUpgradeToZSTD).
+	SegmentFallbackPlan *ValueLogRewritePlan
 }
 
 type valueLogChunkKey struct {
@@ -341,13 +347,113 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		segOpts.CodecUpgradeToZSTD = false
 		segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
-		segIDs, _, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, files, active, liveByFile, false, nil)
+		segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, files, active, liveByFile, false, nil)
 		if segErr != nil {
 			return plan, segErr
 		}
-		plan.SegmentFallbackPossible = len(segIDs) > 0
+		if len(segIDs) > 0 {
+			segPlan := buildValueLogRewritePlanFromSelection(files, liveByFile, segIDs, segStats)
+			plan.SegmentFallbackPlan = &segPlan
+			plan.SegmentFallbackPossible = true
+		}
 	}
 	return plan, nil
+}
+
+func buildValueLogRewritePlanFromSelection(
+	files map[uint32]*valuelog.File,
+	liveByID map[uint32]int64,
+	sourceIDs map[uint32]struct{},
+	selectionStats rewriteSourceSelectionStats,
+) ValueLogRewritePlan {
+	var plan ValueLogRewritePlan
+	plan.SegmentsTotal = len(files)
+	for id, f := range files {
+		if f == nil {
+			continue
+		}
+		size := fileSize(f)
+		if size <= 0 {
+			continue
+		}
+		plan.BytesTotal += size
+		if liveByID != nil {
+			live := liveByID[id]
+			if live < 0 {
+				live = 0
+			}
+			if live > size {
+				live = size
+			}
+			plan.BytesLive += live
+			plan.BytesStale += size - live
+		}
+	}
+	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
+	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
+	plan.AgeBlockedBytesLive = selectionStats.ageBlockedBytesLive
+	plan.AgeBlockedBytesStale = selectionStats.ageBlockedBytesStale
+	plan.AgeBlockedMinRemainingAge = selectionStats.ageBlockedMinRemainingAge
+	plan.CodecUpgradeSkippedPareto = selectionStats.codecUpgradeSkippedPareto
+	plan.CodecUpgradeSkippedIncompressible = selectionStats.codecUpgradeSkippedIncompressible
+	if len(sourceIDs) == 0 {
+		return plan
+	}
+	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
+	for id := range sourceIDs {
+		plan.SourceFileIDs = append(plan.SourceFileIDs, id)
+	}
+	sort.Slice(plan.SourceFileIDs, func(i, j int) bool { return plan.SourceFileIDs[i] < plan.SourceFileIDs[j] })
+	plan.SegmentsSelected = len(plan.SourceFileIDs)
+	if liveByID != nil {
+		plan.SelectedSegments = make([]ValueLogRewritePlanSegment, 0, len(plan.SourceFileIDs))
+	}
+	for _, id := range plan.SourceFileIDs {
+		f := files[id]
+		if f == nil {
+			continue
+		}
+		size := fileSize(f)
+		if size <= 0 {
+			continue
+		}
+		plan.SelectedBytesTotal += size
+		_, codecUpgradeEligible := selectionStats.codecUpgradeIDs[id]
+		if codecUpgradeEligible {
+			plan.CodecUpgradeSegments++
+			plan.CodecUpgradeBytes += size
+		}
+		if liveByID == nil {
+			continue
+		}
+		live := liveByID[id]
+		if live < 0 {
+			live = 0
+		}
+		if live > size {
+			live = size
+		}
+		plan.SelectedBytesLive += live
+		stale := size - live
+		plan.SelectedBytesStale += stale
+		staleRatio := float64(0)
+		if size > 0 && stale > 0 {
+			staleRatio = float64(stale) / float64(size)
+		}
+		_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
+		_, coalescePeer := selectionStats.coalescePeerIDs[id]
+		plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
+			FileID:               id,
+			BytesTotal:           size,
+			BytesLive:            live,
+			BytesStale:           stale,
+			StaleRatio:           staleRatio,
+			CodecUpgradeEligible: codecUpgradeEligible,
+			CoalesceOnly:         coalesceOnly,
+			CoalescePeer:         coalescePeer,
+		})
+	}
+	return plan
 }
 
 func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByChunk map[valueLogChunkKey]int64, chunkBytes int64) ([]ValueLogRewritePlanChunk, rewriteSourceSelectionStats) {

@@ -859,6 +859,14 @@ func TestValueLogRewriteChunkPlan_SegmentFallbackPossible(t *testing.T) {
 		if !chunkPlan.SegmentFallbackPossible {
 			t.Fatalf("expected SegmentFallbackPossible=true with two small sealed lane-253 peers")
 		}
+		if chunkPlan.SegmentFallbackPlan == nil || chunkPlan.SegmentFallbackPlan.SegmentsSelected != 2 {
+			t.Fatalf("expected SegmentFallbackPlan with 2 coalescing peers, got=%+v", chunkPlan.SegmentFallbackPlan)
+		}
+		for _, seg := range chunkPlan.SegmentFallbackPlan.SelectedSegments {
+			if !seg.CoalesceOnly || !seg.CoalescePeer {
+				t.Fatalf("expected SegmentFallbackPlan segment %d marked CoalesceOnly+CoalescePeer: %+v", seg.FileID, seg)
+			}
+		}
 	})
 
 	t.Run("OneFullyDeadChunkAndOneFullyLiveChunk_True", func(t *testing.T) {

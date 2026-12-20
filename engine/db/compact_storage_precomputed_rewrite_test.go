@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -291,6 +292,167 @@ func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t 
 		if liveScans.Load() != 1 {
 			closeNoErr(t, db)
 			t.Fatalf("live-estimate scans=%d want 1 (stale token must fall back to fresh scan)", liveScans.Load())
+		}
+		if rwStats.RecordsCopied == 0 || rwStats.SourceSegmentsRequested == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected fresh fallback scan to rewrite stale segment, got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
+	t.Run("refreshed-file-set-same-state-token", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil || len(precomputed.sourceFileIDs) == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected non-empty precomputed audit, got %+v", precomputed)
+		}
+		// Force empty precomputed source selection so fresh fallback is proven by
+		// both liveScans == 1 and rewritten records.
+		precomputed.sourceFileIDs = nil
+
+		// Add a new segment and refresh the value-log set WITHOUT committing a
+		// batch so StateToken remains strictly equal.
+		appendPointersInNewSegment(t, dir, 0, 3, 560_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte("r"), 256)
+		})
+		if err := db.RefreshValueLogSet(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		afterToken, ok := db.StateToken()
+		if !ok || afterToken != token {
+			closeNoErr(t, db)
+			t.Fatalf("expected StateToken unchanged after RefreshValueLogSet: before=%+v after=%+v ok=%v", token, afterToken, ok)
+		}
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (refreshed file set must fall back)", liveScans.Load())
+		}
+		if rwStats.RecordsCopied == 0 || rwStats.SourceSegmentsRequested == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected fresh fallback scan to rewrite stale segment, got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
+	t.Run("changed-file-size-same-state-token", func(t *testing.T) {
+		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
+		dir := db.dir
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil || len(precomputed.sourceFileIDs) == 0 {
+			closeNoErr(t, db)
+			t.Fatalf("expected non-empty precomputed audit, got %+v", precomputed)
+		}
+		precomputed.sourceFileIDs = nil
+
+		// Append a valid framed record directly to the active segment file on
+		// disk without refreshing the set or committing a batch, so file identity
+		// and StateToken remain identical while file size increases.
+		_, extraPath, _ := appendPointersInUnregisteredNewSegment(t, t.TempDir(), 0, 2, 560_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte("s"), 256)
+		})
+		extraBytes, err := os.ReadFile(extraPath)
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("read extra record: %v", err)
+		}
+		seg2Path := filepath.Join(ValueLogDirPath(dir), "value-l0-000002.log")
+		f, err := os.OpenFile(seg2Path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("open seg2 for append: %v", err)
+		}
+		if _, err := f.Write(extraBytes); err != nil {
+			_ = f.Close()
+			closeNoErr(t, db)
+			t.Fatalf("append seg2: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("close seg2: %v", err)
+		}
+		afterToken, ok := db.StateToken()
+		if !ok || afterToken != token {
+			closeNoErr(t, db)
+			t.Fatalf("expected StateToken unchanged after file size change: before=%+v after=%+v ok=%v", token, afterToken, ok)
+		}
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (changed file size must fall back)", liveScans.Load())
 		}
 		if rwStats.RecordsCopied == 0 || rwStats.SourceSegmentsRequested == 0 {
 			closeNoErr(t, db)

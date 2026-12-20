@@ -383,6 +383,14 @@ type ValueLogRewriteOnlineOptions struct {
 	// coalesceSaturated indicates the bounded skip-group cache saturated and
 	// standalone coalescing is cooling down to avoid evict/retry cycling.
 	coalesceSaturated bool
+	// coalesceOnlyPass runs a decoupled follow-up pass that considers only
+	// small sealed lane-253 coalescing candidates (skipping unrelated stale or
+	// codec-upgrade sources) so producer rewrites cannot starve coalescing
+	// without mixing CoalesceOnly additions into unrelated stale batches.
+	coalesceOnlyPass bool
+	// runFollowUpCoalesce is set to true by valueLogRewriteOnlineOnceWithOwner
+	// when unrelated stale work caused CoalesceOnly additions to be skipped.
+	runFollowUpCoalesce *bool
 }
 
 const (
@@ -740,6 +748,7 @@ type rewriteSourceSelectionStats struct {
 	coalescePeerIDs                   map[uint32]struct{}
 	codecUpgradeSkippedPareto         int
 	codecUpgradeSkippedIncompressible int
+	skippedCoalesceForUnrelatedStale  bool
 }
 
 type rewriteRIDAllocator struct {
@@ -3952,7 +3961,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				coalesceSizes[id] = size
 			}
 		}
-		if !staleEligible && !codecUpgrade {
+		if opts.coalesceOnlyPass || (!staleEligible && !codecUpgrade) {
 			continue
 		}
 		candidates = append(candidates, rewriteSourceSegment{
@@ -4033,6 +4042,9 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				break
 			}
 		}
+	}
+	if selectedHasUnrelatedStale && !explicitSources && !explicitChunks && !opts.coalesceOnlyPass && coalesceAllowed && !opts.coalesceSaturated && len(coalescePool) >= rewriteCoalesceMinCount-1 {
+		stats.skippedCoalesceForUnrelatedStale = true
 	}
 	if !selectedHasUnrelatedStale && len(coalescePool) >= rewriteCoalesceMinCount && !(len(selected) == 0 && opts.coalesceSaturated) {
 		var additions []uint32
@@ -4374,7 +4386,104 @@ func (db *DB) populateNoSourceOnlineRewriteCounters(opts ValueLogRewriteOnlineOp
 	stats.CompressionCounters = buildOnlineRewriteCounters(nopIntent, nopDec, compresspolicy.PromotionDecision{}, false, false, valuelog.BlockCodecNone, compresspolicy.ZSTDLevelFastest, skip)
 }
 
+func mergeUniqueUint32s(a, b []uint32) []uint32 {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return append([]uint32(nil), b...)
+	}
+	seen := make(map[uint32]struct{}, len(a)+len(b))
+	out := make([]uint32, 0, len(a)+len(b))
+	for _, id := range a {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	for _, id := range b {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRewriteStats) {
+	if src.SourceSegmentsRequested == 0 && src.RecordsCopied == 0 {
+		return
+	}
+	dst.SegmentsAfter = src.SegmentsAfter
+	dst.BytesAfter = src.BytesAfter
+	dst.RecordsCopied += src.RecordsCopied
+	dst.ValueRecordsCopied += src.ValueRecordsCopied
+	dst.ValueBytesCopied += src.ValueBytesCopied
+	dst.SourceSegmentsRequested += src.SourceSegmentsRequested
+	dst.SourceSegmentsStillReferenced += src.SourceSegmentsStillReferenced
+	dst.SourceSegmentsUnreferenced += src.SourceSegmentsUnreferenced
+	dst.SourceBytesRequested += src.SourceBytesRequested
+	dst.SourceBytesStillReferenced += src.SourceBytesStillReferenced
+	dst.SourceBytesUnreferenced += src.SourceBytesUnreferenced
+	dst.SourceBytesProcessed += src.SourceBytesProcessed
+	dst.SourceFileIDsStillReferenced = mergeUniqueUint32s(dst.SourceFileIDsStillReferenced, src.SourceFileIDsStillReferenced)
+	dst.SourceFileIDsUnreferenced = mergeUniqueUint32s(dst.SourceFileIDsUnreferenced, src.SourceFileIDsUnreferenced)
+}
+
 func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
+	var runFollowUpCoalesce bool
+	if !opts.coalesceOnlyPass {
+		opts.runFollowUpCoalesce = &runFollowUpCoalesce
+	}
+	stats, err = db.valueLogRewriteOnlineOnceWithOwner(ctx, opts, lockMaintenance, owner)
+	if err != nil || !runFollowUpCoalesce || opts.coalesceOnlyPass || (ctx != nil && ctx.Err() != nil) {
+		return stats, err
+	}
+	followUp := opts
+	followUp.coalesceOnlyPass = true
+	followUp.runFollowUpCoalesce = nil
+	followUp.RotateActiveSegments = false
+	followUp.RequireSegmentCountReduction = false
+	followUp.RequireMultipleContributingSources = false
+	followUp.RequiredContributingPeerIDs = nil
+	if opts.MaxSourceSegments > 0 {
+		rem := opts.MaxSourceSegments - stats.SourceSegmentsRequested
+		if rem < rewriteCoalesceMinCount {
+			return stats, nil
+		}
+		followUp.MaxSourceSegments = rem
+	}
+	if opts.MaxSourceBytes > 0 {
+		used := stats.SourceBytesRequested
+		if used < stats.SourceBytesProcessed {
+			used = stats.SourceBytesProcessed
+		}
+		rem := opts.MaxSourceBytes - used
+		if rem <= 0 {
+			return stats, nil
+		}
+		followUp.MaxSourceBytes = rem
+	}
+	if opts.MaxCopiedBytes > 0 {
+		rem := opts.MaxCopiedBytes - stats.SourceBytesProcessed
+		if rem <= 0 {
+			return stats, nil
+		}
+		followUp.MaxCopiedBytes = rem
+	}
+	stats2, err2 := db.valueLogRewriteOnlineOnceWithOwner(ctx, followUp, lockMaintenance, owner)
+	if err2 != nil {
+		if len(stats2.SourceFileIDsUnreferenced) > 0 || len(stats2.SourceFileIDsStillReferenced) > 0 {
+			stats.SourceFileIDsUnreferenced = mergeUniqueUint32s(stats.SourceFileIDsUnreferenced, stats2.SourceFileIDsUnreferenced)
+			stats.SourceFileIDsStillReferenced = mergeUniqueUint32s(stats.SourceFileIDsStillReferenced, stats2.SourceFileIDsStillReferenced)
+		}
+		return stats, err2
+	}
+	mergeValueLogRewriteFollowUpStats(&stats, stats2)
+	return stats, nil
+}
+
+func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
 	if db == nil {
 		return stats, fmt.Errorf("missing db")
 	}
@@ -4603,6 +4712,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		if len(sourceIDs) >= 2 && len(selStats.coalesceOnlyIDs) == len(sourceIDs) {
 			isCoalesceOnlyPlan = true
+		}
+		if selStats.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
+			*opts.runFollowUpCoalesce = true
 		}
 		restrictSource = true
 		sourceSegmentCount = len(sourceIDs)
@@ -5435,11 +5547,13 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		shouldAbortForReduction := false
 		if needReductionCheck {
 			shouldAbortForReduction = budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount)
-		} else if opts.RequireMultipleContributingSources {
+		}
+		if opts.RequireMultipleContributingSources {
 			// Mixed stale + CoalesceOnly ledger: keep valid mixed rewrites
 			// where qualifying peers contributed, but abort if losing the
 			// stale peer would rewrite a CoalesceOnly peer alone (or alongside
-			// only unrelated stale segments).
+			// only unrelated stale segments). Evaluate independently of
+			// RequireSegmentCountReduction so both flags remain enforced.
 			if len(requiredContributingPeers) > 0 {
 				contributingPeers := 0
 				for id := range contributingSourceIDs {
@@ -5447,9 +5561,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 						contributingPeers++
 					}
 				}
-				shouldAbortForReduction = contributingPeers < 2
-			} else {
-				shouldAbortForReduction = len(contributingSourceIDs) < 2
+				if contributingPeers < 2 {
+					shouldAbortForReduction = true
+				}
+			} else if len(contributingSourceIDs) < 2 {
+				shouldAbortForReduction = true
 			}
 		}
 		if shouldAbortForReduction {

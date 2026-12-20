@@ -2809,3 +2809,68 @@ func TestValueLogRewriteOnline_DeferredCoalesceByteCapStopsMidBatch(t *testing.T
 		t.Fatalf("expected no temp segment created (2 files), got=%d", len(entries))
 	}
 }
+
+func TestValueLogRewriteOnline_BothReductionAndRequiredPeersEnforcedIndependently(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// A (lane 253, seq 1): required peer with 1 live reference.
+	// B (lane 253, seq 2): required peer on disk with 0 live references.
+	// C (lane 0, seq 1): unrelated stale source with 1 live reference.
+	// Even though A and C can produce 1 output from 2 contributing sources
+	// (satisfying RequireSegmentCountReduction), B did not contribute so
+	// RequiredContributingPeerIDs must still abort publication.
+	valA := bytes.Repeat([]byte("A"), 2048)
+	valC := bytes.Repeat([]byte("C"), 2048)
+	ptrsA := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 20_100_000, 1, func(int) []byte { return valA })
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 20_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("B"), 2048)
+	})
+	ptrsC := appendPointersInNewSegment(t, dir, 0, 1, 20_300_000, 1, func(int) []byte { return valC })
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("peer-a"), ptrsA[0]); err != nil {
+		t.Fatalf("SetPointer(A): %v", err)
+	}
+	if err := b.SetPointer([]byte("unrelated-c"), ptrsC[0]); err != nil {
+		t.Fatalf("SetPointer(C): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	idA := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	idB := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	idC := mustRewriteLaneFileID(t, 0, 1)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                      []uint32{idA, idB, idC},
+		RequireSegmentCountReduction:       true,
+		RequireMultipleContributingSources: true,
+		RequiredContributingPeerIDs:        []uint32{idA, idB},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true when both flags set and required peer B has no live swaps")
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when required peer B has no live swaps, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no temp segment created (3 files), got=%d", len(entries))
+	}
+}

@@ -2877,6 +2877,9 @@ func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {
 	if opts.CodecUpgradeToZSTD {
 		return true
 	}
+	if opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce {
+		return true
+	}
 	return false
 }
 
@@ -2971,7 +2974,7 @@ func rewritePlanNeedsLiveEstimate(opts ValueLogRewriteOnlineOptions) bool {
 		return false
 	}
 	if len(opts.SourceFileIDs) == 0 {
-		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD
+		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD || (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce)
 	}
 	return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0
 }
@@ -8475,6 +8478,10 @@ func (w *rewriteWriter) resetLeafLogSeqAtLeast(seq uint32) error {
 	return nil
 }
 
+var rewriteWriterStableIdentity = func(w *valuelog.Writer) (rootpublication.StableIdentity, error) {
+	return w.StableIdentity()
+}
+
 func (w *rewriteWriter) noteCreatedSegment(path string, fileID uint32, writer *valuelog.Writer) error {
 	if w == nil || path == "" || fileID == 0 {
 		return nil
@@ -8482,7 +8489,7 @@ func (w *rewriteWriter) noteCreatedSegment(path string, fileID uint32, writer *v
 	if writer == nil {
 		return errors.New("vlog-rewrite: created segment has no writer handle")
 	}
-	identity, err := writer.StableIdentity()
+	identity, err := rewriteWriterStableIdentity(writer)
 	if err != nil {
 		return err
 	}
@@ -9545,15 +9552,26 @@ func (w *rewriteWriter) rotate() error {
 		w.w = writer
 		w.lane = nextLane
 		w.seq = nextSeq
+		w.currentPath = path
+		w.currentFileID = fileID
 		if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
 			cleanupErr := w.w.Close()
 			if cleanupErr == nil {
 				w.w = nil
 			}
+			rmErr := removeUnpublishedRewriteSegment(path)
+			if rmErr != nil && !os.IsNotExist(rmErr) {
+				cleanupErr = joinOriginalWriterCleanup(cleanupErr, rmErr)
+			} else {
+				if w.hideUnpublishedManager != nil && len(w.hiddenUnpublishedIDs) > 0 {
+					w.hiddenUnpublishedIDs = w.hiddenUnpublishedIDs[:len(w.hiddenUnpublishedIDs)-1]
+					w.hideUnpublishedManager.UnhideUnpublishedSegment(fileID)
+				}
+				w.currentPath = ""
+				w.currentFileID = 0
+			}
 			return joinOriginalWriterCleanup(err, cleanupErr)
 		}
-		w.currentPath = path
-		w.currentFileID = fileID
 		return nil
 	}
 	hideID()
@@ -9565,11 +9583,11 @@ func (w *rewriteWriter) rotate() error {
 	w.w.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.lane = nextLane
 	w.seq = nextSeq
+	w.currentPath = path
+	w.currentFileID = fileID
 	if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
 		return err
 	}
-	w.currentPath = path
-	w.currentFileID = fileID
 	return nil
 }
 

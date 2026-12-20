@@ -13,6 +13,7 @@ import (
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/compresspolicy"
+	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/valuelog"
 )
 
@@ -3856,5 +3857,160 @@ func TestValueLogRewriteOnline_DeferredAbortHidesOutputFromConcurrentRefresh(t *
 	}
 	if stats.SourceSegmentsUnreferenced != 2 {
 		t.Fatalf("expected both peers consolidated on retry, got unref=%d", stats.SourceSegmentsUnreferenced)
+	}
+}
+
+func TestValueLogRewrite_OptInOnlyCoalescesWithoutTouchingProducer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Unrelated fully-live lane-0 producer (seq 1 + active seq 2).
+	ptrs0 := appendPointersInNewSegment(t, dir, 0, 1, 33_000_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("U"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, 0, 2, 33_050_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("Z"), 4096)
+	})
+	// Two sealed small lane-253 peers (+ active seq 3).
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 33_100_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("P"), 4096)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 33_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("Q"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 33_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("M"), 4096)
+	})
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("u0"), ptrs0[0]); err != nil {
+		t.Fatalf("SetPointer(0): %v", err)
+	}
+	if err := b.SetPointer([]byte("p1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(1): %v", err)
+	}
+	if err := b.SetPointer([]byte("p2"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(2): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id0 := mustRewriteLaneFileID(t, 0, 1)
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+
+	// Opt-in only (with and without MinSegmentAge) must activate sparse
+	// selection and live-byte estimation, selecting only [id1, id2].
+	for _, minAge := range []time.Duration{0, time.Nanosecond} {
+		plan, err := d.ValueLogRewritePlan(ctx, ValueLogRewriteOnlineOptions{
+			AllowSmallRewriteLaneCoalesce: true,
+			MinSegmentAge:                 minAge,
+		})
+		if err != nil {
+			t.Fatalf("ValueLogRewritePlan(minAge=%v): %v", minAge, err)
+		}
+		if len(plan.SourceFileIDs) != 2 || plan.SourceFileIDs[0] != id1 || plan.SourceFileIDs[1] != id2 {
+			t.Fatalf("plan(minAge=%v) expected [%d %d], got=%v", minAge, id1, id2, plan.SourceFileIDs)
+		}
+	}
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		AllowSmallRewriteLaneCoalesce: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(opt-in only): %v", err)
+	}
+	unref := make(map[uint32]struct{}, len(stats.SourceFileIDsUnreferenced))
+	for _, id := range stats.SourceFileIDsUnreferenced {
+		unref[id] = struct{}{}
+	}
+	if _, ok := unref[id0]; ok {
+		t.Fatalf("expected unrelated fully-live producer %d untouched, got unref=%v", id0, stats.SourceFileIDsUnreferenced)
+	}
+	if _, ok := unref[id1]; !ok {
+		t.Fatalf("expected peer %d coalesced, got unref=%v", id1, stats.SourceFileIDsUnreferenced)
+	}
+	if _, ok := unref[id2]; !ok {
+		t.Fatalf("expected peer %d coalesced, got unref=%v", id2, stats.SourceFileIDsUnreferenced)
+	}
+}
+
+func TestRewriteWriter_StableIdentityFailureCleansUpInitialAndRotatedOutputs(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	walDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	injectedErr := errors.New("injected StableIdentity failure")
+	prevFn := rewriteWriterStableIdentity
+	defer func() { rewriteWriterStableIdentity = prevFn }()
+
+	// Case 1: initial creation fails StableIdentity -> file removed and hidden mark released.
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	path1 := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, 1))
+	rewriteWriterStableIdentity = func(*valuelog.Writer) (rootpublication.StableIdentity, error) {
+		return rootpublication.StableIdentity{}, injectedErr
+	}
+	w1 := newRewriteWriter(walDir, defaultRewriteLaneID, 0, 1<<20)
+	w1.hideUnpublishedManager = d.valueLogManager
+	err = w1.rotate()
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("initial rotate expected injected error, got=%v", err)
+	}
+	if _, statErr := os.Stat(path1); !os.IsNotExist(statErr) {
+		t.Fatalf("expected initial output %s removed after StableIdentity failure, statErr=%v", path1, statErr)
+	}
+	if d.valueLogManager.IsUnpublishedSegment(id1) {
+		t.Fatalf("expected hidden mark released for %d after initial StableIdentity failure", id1)
+	}
+
+	// Case 2: rotation fails StableIdentity -> cleanupUnpublishedRewriteWriter removes both files and releases hidden marks.
+	calls := 0
+	rewriteWriterStableIdentity = func(w *valuelog.Writer) (rootpublication.StableIdentity, error) {
+		calls++
+		if calls == 2 {
+			return rootpublication.StableIdentity{}, injectedErr
+		}
+		return w.StableIdentity()
+	}
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	path2 := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, 2))
+	w2 := newRewriteWriter(walDir, defaultRewriteLaneID, 0, 1<<20)
+	w2.hideUnpublishedManager = d.valueLogManager
+	if err := w2.rotate(); err != nil {
+		t.Fatalf("first rotate on w2: %v", err)
+	}
+	err = w2.rotate()
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("second rotate expected injected error, got=%v", err)
+	}
+	if err := cleanupUnpublishedRewriteWriter(w2); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriter(w2): %v", err)
+	}
+	for _, p := range []string{path1, path2} {
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Fatalf("expected rotated output %s removed after cleanup, statErr=%v", p, statErr)
+		}
+	}
+	for _, id := range []uint32{id1, id2} {
+		if d.valueLogManager.IsUnpublishedSegment(id) {
+			t.Fatalf("expected hidden mark released for %d after rotation cleanup", id)
+		}
 	}
 }

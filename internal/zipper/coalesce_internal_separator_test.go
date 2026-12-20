@@ -1819,3 +1819,137 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *
 		t.Fatalf("expected follow-up apply on repaired root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
 	}
 }
+
+func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRef137Entries(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	store := newSerialBatchSpyStore()
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetOuterLeavesInValueLog(true)
+	z.SetLeafPageLog(store)
+	z.SetLeafPageReader(store)
+	z.SetIndexInternalPrefixCompression(true, true)
+
+	appendLeaf := func(kvs [][2]string) page.LeafLogPtr {
+		buf := make([]byte, page.PageSize)
+		b := z.newLeafBuilder(buf, nil)
+		b.SetPageID(0)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		ptr, err := store.AppendLeafPage(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ptr
+	}
+
+	const count = 137
+	entries := make([]internalEntry, count)
+	for i := 0; i < count-1; i++ {
+		k := fmt.Sprintf("k%03d", i)
+		sep := []byte(k)
+		if i == 0 {
+			sep = []byte{}
+		}
+		entries[i] = internalEntry{
+			key:   sep,
+			child: page.LeafLogChildRef(appendLeaf([][2]string{{k, "v"}})),
+		}
+	}
+	emptyTrailing := appendLeaf(nil)
+	entries[count-1] = internalEntry{
+		key:   []byte{},
+		child: page.LeafLogChildRef(emptyTrailing),
+	}
+
+	// Reserve page 0 so rootID != 0 (0 denotes an empty/cold-build tree).
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	rootID, err := alloc.Alloc(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.GetForWrite(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b.SetPageID(rootID)
+	for _, e := range entries {
+		if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+			t.Fatalf("AddInternalChildRef: %v", err)
+		}
+	}
+	b.FinishNoNode()
+
+	// Verify the corrupted 137-entry page is detected across restart blocks.
+	rootImg, err := p.Get(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasEmpty, err := node.NewNode(rootImg).HasEmptyNonFirstInternalKey()
+	if err != nil || !hasEmpty {
+		t.Fatalf("HasEmptyNonFirstInternalKey=(%v, %v) want (true, nil)", hasEmpty, err)
+	}
+
+	// First apply targeting after the last real key must fall back and heal.
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.Set([]byte("z999"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{
+		SpanNativeApply:       true,
+		CollectOldPointerRefs: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyWithOptions failed: %v", err)
+	}
+	if res.SpanNativeUsed {
+		t.Fatalf("expected span-native fallback on 137-entry corrupted leaf-log root")
+	}
+	retiredCount := 0
+	for _, ptr := range res.RetiredOuterLeafPtrs() {
+		if ptr == emptyTrailing {
+			retiredCount++
+		}
+	}
+	if retiredCount != 1 {
+		t.Fatalf("emptyTrailing retired count=%d want 1", retiredCount)
+	}
+
+	// Repaired root must report no empty non-first internal keys.
+	healedImg, err := p.Get(res.RootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasEmpty, err = node.NewNode(healedImg).HasEmptyNonFirstInternalKey()
+	if err != nil || hasEmpty {
+		t.Fatalf("healed HasEmptyNonFirstInternalKey=(%v, %v) want (false, nil)", hasEmpty, err)
+	}
+
+	// Follow-up apply must succeed using span-native.
+	wb2 := batch.New(nil, 1024)
+	defer wb2.Close()
+	if err := wb2.Set([]byte("z998"), []byte("new2")); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := z.ApplyWithOptions(res.RootID, wb2, ApplyOptions{SpanNativeApply: true})
+	if err != nil {
+		t.Fatalf("follow-up ApplyWithOptions failed: %v", err)
+	}
+	if !res2.SpanNativeUsed {
+		t.Fatalf("expected follow-up apply on healed 137-entry root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
+	}
+}

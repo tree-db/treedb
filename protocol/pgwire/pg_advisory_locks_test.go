@@ -351,3 +351,66 @@ func TestPGWire_MultiStatementTxnBoundaries(t *testing.T) {
 	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
 }
+
+func TestPGWire_ConstrainedDMLPreservesOuterXactLock(t *testing.T) {
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
+	cA := dialPG(t, "tcp", env.addr, false)
+	defer cA.close()
+	cB := dialPG(t, "tcp", env.addr, false)
+	defer cB.close()
+
+	if res := cA.simpleQuery(`CREATE TABLE adv_chk (id BIGINT CHECK (id > 0))`); res.err != nil {
+		t.Fatalf("CREATE TABLE adv_chk: %s: %v", res.err.Code, res.err)
+	}
+	if res := cB.simpleQuery(`SELECT pg_advisory_lock(1302)`); res.err != nil {
+		t.Fatalf("client B lock 1302: %s: %v", res.err.Code, res.err)
+	}
+
+	aDone := make(chan queryResult, 1)
+	go func() {
+		aDone <- cA.simpleQuery(`SELECT pg_advisory_xact_lock(1301); INSERT INTO adv_chk (id) VALUES (1); SELECT pg_advisory_lock(1302)`)
+	}()
+
+	// Wait until client A has acquired 1301, completed the constrained INSERT, and blocked on 1302.
+	deadline := time.Now().Add(3 * time.Second)
+	held := false
+	for time.Now().Before(deadline) {
+		res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1301)`)
+		if res.err != nil {
+			t.Fatalf("client B probe 1301: %s: %v", res.err.Code, res.err)
+		}
+		if len(res.rows) == 1 && string(res.rows[0][0]) == "f" {
+			held = true
+			break
+		}
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1301)`)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !held {
+		_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
+		t.Fatal("constrained INSERT released outer xact lock 1301 before final statement finished")
+	}
+
+	// Verify 1301 is still held after the INSERT has already committed its row.
+	if res := cB.simpleQuery(`SELECT COUNT(*) FROM adv_chk`); res.err == nil && len(res.rows) == 1 && string(res.rows[0][0]) == "1" {
+		if probe := cB.simpleQuery(`SELECT pg_try_advisory_lock(1301)`); probe.err != nil || len(probe.rows) != 1 || string(probe.rows[0][0]) != "f" {
+			_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
+			t.Fatalf("1301 became free after constrained INSERT committed: %+v", probe)
+		}
+	}
+
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock(1302)`)
+	select {
+	case res := <-aDone:
+		if res.err != nil {
+			t.Fatalf("client A multi-statement failed: %s: %v", res.err.Code, res.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("client A did not complete after unlock 1302")
+	}
+	if res := cB.simpleQuery(`SELECT pg_try_advisory_lock(1301)`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "t" {
+		t.Fatalf("1301 was not released after message finished: %+v", res)
+	}
+	_ = cB.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+	_ = cA.simpleQuery(`SELECT pg_advisory_unlock_all()`)
+}

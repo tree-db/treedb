@@ -1256,7 +1256,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if c.activeTx == tx {
+	if c.activeTx == tx && !(c.inAutocommitConstraintTx && c.advAutoXactDepth > 0) {
 		defer c.releaseAllXactAdvisoryLocks()
 	}
 	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {

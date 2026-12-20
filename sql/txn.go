@@ -265,7 +265,9 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 }
 
 func (c *sqlConn) abortActiveTx() error {
-	defer c.releaseAllXactAdvisoryLocks()
+	if !(c.inAutocommitConstraintTx && c.advAutoXactDepth > 0) {
+		defer c.releaseAllXactAdvisoryLocks()
+	}
 	unlock := c.detachTxDDLUnlock()
 	defer releaseTxDDLUnlock(unlock)
 	tx := c.activeTx

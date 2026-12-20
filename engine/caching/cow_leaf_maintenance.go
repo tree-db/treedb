@@ -130,6 +130,9 @@ func (db *DB) privateCOWLeafPackCodecUpgradeDeferredActive(now time.Time, sealed
 		st.codecUpgradeDeferred.Store(false)
 		st.deferredSealedGens.Store(0)
 		st.deferredSealedBytes.Store(0)
+		if lastSkip := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason); strings.HasPrefix(lastSkip, "selection:") && !strings.Contains(lastSkip, privateCOWLeafPackCopyBudgetSkipSubstring) {
+			db.storeVlogGenerationLeafPackLastSkipReason("")
+		}
 		return false
 	}
 	return true

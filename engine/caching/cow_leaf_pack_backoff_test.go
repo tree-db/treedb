@@ -1456,12 +1456,22 @@ func TestPrivateCOWLeafPackPreservesCodecDrainAcrossReclaimThresholdSkip(t *test
 		t.Fatal("expected codecUpgradeDeferred=true while reads keep codec upgrades disabled")
 	}
 
-	// Slice 3: reads become quiet again; retry must STILL receive the reduced
-	// 32 MiB budget (3 gens, 32 MiB) and pack one 25 MiB codec-only generation.
+	// Slice 3: retain lastAttempt at 5s ago (between 3s and 30s — do NOT zero!).
+	// While reads stay active and debt is unchanged, policy stays at 30s.
+	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().Add(-5 * time.Second).UnixNano())
+	if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackInterval {
+		t.Fatalf("still-deferred read-active interval=%v want %v", interval, privateCOWLeafPackInterval)
+	}
+	// Reads become quiet again; retry must resume the 3s debt cadence (even on
+	// repeated policy() calls), be admitted at 5s, retain the reduced 32 MiB
+	// budget (3 gens, 32 MiB), and pack one 25 MiB codec-only generation.
 	cache.lastForegroundReadUnixNano.Store(time.Now().Add(-5 * time.Second).UnixNano())
-	cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
+	if interval, maxGens, maxCopy := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval || maxGens != 3 || maxCopy != 32<<20 {
+		t.Fatalf("quiet retry policy=(%v,%d,%d) want (%v,3,%d)",
+			interval, maxGens, maxCopy, privateCOWLeafPackDebtInterval, 32<<20)
+	}
 	if attempted, err := cache.runPrivateCOWLeafPackSlice(); !attempted || err != nil {
-		t.Fatalf("quiet retry slice: attempted=%v err=%v", attempted, err)
+		t.Fatalf("quiet retry slice at 5s: attempted=%v err=%v", attempted, err)
 	}
 	if !backend.lastOpts.RepackCodecUpgradeToZSTD || backend.lastOpts.MaxGenerations != 3 || backend.lastOpts.MaxBytesToCopy != 32<<20 {
 		t.Fatalf("quiet retry opts=(upgrade=%v,gens=%d,copy=%d) want (true,3,%d)",

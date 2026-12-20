@@ -329,6 +329,8 @@ func TestAutoDictionaryHoldout(t *testing.T) {
 			SampleStride:        1,
 			ExpectedUsefulBytes: 2 << 20,
 			LossCooldown:        5 * time.Second,
+			EncodeNsPerRawByte:  1.0,
+			DecodeNsPerRawByte:  1.0,
 		}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
 		if tr == nil {
 			t.Fatal("NewTrainer returned nil")

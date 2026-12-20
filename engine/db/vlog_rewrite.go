@@ -327,6 +327,33 @@ type precomputedValueLogRewriteAudit struct {
 	rootUsesAllOuterLeafRefs map[uint64]bool
 }
 
+var precomputedAuditFileSizeHook struct {
+	mu sync.Mutex
+	fn func(id uint32)
+}
+
+func registerPrecomputedAuditFileSizeHook(hook func(id uint32)) func() {
+	precomputedAuditFileSizeHook.mu.Lock()
+	prev := precomputedAuditFileSizeHook.fn
+	precomputedAuditFileSizeHook.fn = hook
+	precomputedAuditFileSizeHook.mu.Unlock()
+	return func() {
+		precomputedAuditFileSizeHook.mu.Lock()
+		precomputedAuditFileSizeHook.fn = prev
+		precomputedAuditFileSizeHook.mu.Unlock()
+	}
+}
+
+func precomputedAuditFileSize(id uint32, f *valuelog.File) int64 {
+	precomputedAuditFileSizeHook.mu.Lock()
+	hook := precomputedAuditFileSizeHook.fn
+	precomputedAuditFileSizeHook.mu.Unlock()
+	if hook != nil {
+		hook(id)
+	}
+	return fileSize(f)
+}
+
 func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorageAuditSession, plan ValueLogRewritePlan, expectedToken StateToken) *precomputedValueLogRewriteAudit {
 	if db == nil || auditSession == nil || !auditSession.valid {
 		return nil
@@ -367,7 +394,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		sizes = make(map[uint32]int64, len(state.ValueLogSet.Files))
 		for id, f := range state.ValueLogSet.Files {
 			files[id] = f
-			sizes[id] = fileSize(f)
+			sizes[id] = precomputedAuditFileSize(id, f)
 		}
 	}
 	return &precomputedValueLogRewriteAudit{
@@ -383,7 +410,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 	}
 }
 
-func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles map[uint32]*valuelog.File, expectedSizes map[uint32]int64) bool {
+func valueLogFileMapsMatch(a map[uint32]*valuelog.File, expectedFiles map[uint32]*valuelog.File) bool {
 	if len(a) != len(expectedFiles) {
 		return false
 	}
@@ -392,7 +419,29 @@ func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles m
 		if !ok || cur != f {
 			return false
 		}
-		if expectedSizes != nil && fileSize(cur) != expectedSizes[id] {
+	}
+	return true
+}
+
+func valueLogFileMapsMatchWithSizes(a map[uint32]*valuelog.File, expectedFiles map[uint32]*valuelog.File, expectedSizes map[uint32]int64, knownSizes map[uint32]int64) bool {
+	if len(a) != len(expectedFiles) {
+		return false
+	}
+	for id, f := range expectedFiles {
+		cur, ok := a[id]
+		if !ok || cur != f {
+			return false
+		}
+		if expectedSizes == nil {
+			continue
+		}
+		var size int64
+		if known, hasKnown := knownSizes[id]; hasKnown {
+			size = known
+		} else {
+			size = precomputedAuditFileSize(id, cur)
+		}
+		if size != expectedSizes[id] {
 			return false
 		}
 	}
@@ -430,10 +479,10 @@ func (db *DB) precomputedValueLogRewriteAuditStateMatches(p *precomputedValueLog
 	if state.ValueLogSet != nil {
 		curFiles = state.ValueLogSet.Files
 	}
-	return valueLogFileMapsMatchWithSizes(curFiles, p.valueLogFiles, p.valueLogFileSizes)
+	return valueLogFileMapsMatch(curFiles, p.valueLogFiles)
 }
 
-func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewriteAudit, currentSet *valuelog.Set, protectedPaths []string) bool {
+func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewriteAudit, currentSet *valuelog.Set, protectedPaths []string, knownSizes map[uint32]int64) bool {
 	if db == nil || p == nil {
 		return false
 	}
@@ -444,7 +493,7 @@ func (db *DB) precomputedValueLogRewriteAuditMatches(p *precomputedValueLogRewri
 	if currentSet != nil {
 		setFiles = currentSet.Files
 	}
-	if !valueLogFileMapsMatchWithSizes(setFiles, p.valueLogFiles, p.valueLogFileSizes) {
+	if !valueLogFileMapsMatchWithSizes(setFiles, p.valueLogFiles, p.valueLogFileSizes, knownSizes) {
 		return false
 	}
 	return db.precomputedValueLogRewriteAuditStateMatches(p)
@@ -3819,10 +3868,21 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	oldValueIDs := make(map[uint32]struct{}, len(files))
+	var beforeFileSizes map[uint32]int64
+	if opts.precomputedAudit != nil {
+		beforeFileSizes = make(map[uint32]int64, len(files))
+	}
 	for id := range files {
 		oldValueIDs[id] = struct{}{}
 		stats.SegmentsBefore++
-		stats.BytesBefore += fileSize(files[id])
+		var sz int64
+		if beforeFileSizes != nil {
+			sz = precomputedAuditFileSize(id, files[id])
+			beforeFileSizes[id] = sz
+		} else {
+			sz = fileSize(files[id])
+		}
+		stats.BytesBefore += sz
 	}
 	var (
 		sourceIDs            map[uint32]struct{}
@@ -3870,20 +3930,20 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	} else if precomputed := opts.precomputedAudit; precomputed != nil &&
 		!opts.AllowRemoteRehydration &&
 		len(opts.SourceFileIDs) == 0 &&
-		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths) &&
+		db.precomputedValueLogRewriteAuditMatches(precomputed, set, opts.ProtectedPaths, beforeFileSizes) &&
 		!precomputedSourcesOverlapActive(precomputed.sourceFileIDs, files) {
 		precomputedAuditUsed = true
 		if id, ok := selectSingleExplicitRewriteSourceID(precomputed.sourceFileIDs, files); ok {
 			singleSourceID = id
 			restrictSingleID = true
 			sourceSegmentBytes = map[uint32]int64{
-				id: fileSize(files[id]),
+				id: beforeFileSizes[id],
 			}
 		} else {
 			sourceIDs = selectExplicitRewriteSourceIDs(precomputed.sourceFileIDs, files)
 			sourceSegmentBytes = make(map[uint32]int64, len(sourceIDs))
 			for id := range sourceIDs {
-				sourceSegmentBytes[id] = fileSize(files[id])
+				sourceSegmentBytes[id] = beforeFileSizes[id]
 			}
 		}
 		restrictSource = true
@@ -4241,7 +4301,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		if snapToken, ok := stateTokenFromState(snap.state); ok &&
 			snapToken == opts.precomputedAudit.stateToken &&
 			snap.state.ValueLogSet != nil &&
-			valueLogFileMapsMatchWithSizes(snap.state.ValueLogSet.Files, opts.precomputedAudit.valueLogFiles, opts.precomputedAudit.valueLogFileSizes) {
+			valueLogFileMapsMatch(snap.state.ValueLogSet.Files, opts.precomputedAudit.valueLogFiles) {
 			cachedSegmentsByRoot = opts.precomputedAudit.referencedSegmentsByRoot
 			cachedRootUsesLeafLog = opts.precomputedAudit.rootUsesAllOuterLeafRefs
 		}

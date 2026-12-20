@@ -229,6 +229,94 @@ func TestCompactStoragePrecomputedRewrite_MatchingTokenSkipsRootAndReferencedAft
 	}
 }
 
+func TestCompactStoragePrecomputedRewrite_WarmCacheStatsEachFileOnce(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, db)
+
+	const numSealed = 16
+	b := db.NewBatch().(*Batch)
+	for seq := uint32(1); seq <= numSealed; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, 0, seq, uint64(seq)*10_000, 8, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('a' + (int(seq)+i)%23)}, 256)
+		})
+		// Keep 2 live and 6 stale per sealed segment (75% stale).
+		for i := 0; i < 2; i++ {
+			if err := b.SetPointer([]byte(fmt.Sprintf("warm-%02d-%02d", seq, i)), ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+	}
+	activePtrs := appendPointersInNewSegment(t, dir, 0, numSealed+1, 900_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("z"), 256)
+	})
+	if err := b.SetPointer([]byte("warm-active"), activePtrs[0]); err != nil {
+		closeNoErr(t, b)
+		t.Fatalf("SetPointer active: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		closeNoErr(t, b)
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	const wantFiles = uint64(numSealed + 1)
+	var statCalls atomic.Uint64
+	unregStat := registerPrecomputedAuditFileSizeHook(func(uint32) { statCalls.Add(1) })
+	t.Cleanup(unregStat)
+
+	opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+	session := &compactStorageAuditSession{}
+	var auditStats CompactStorageStats
+	if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+		t.Fatalf("populateCompactStorageAudit: %v", err)
+	}
+	token, ok := db.StateToken()
+	if !ok {
+		t.Fatal("StateToken unavailable")
+	}
+	// Capture sizes once per file.
+	precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+	if precomputed == nil || len(precomputed.sourceFileIDs) != numSealed {
+		t.Fatalf("expected %d source segments, got %+v", numSealed, precomputed)
+	}
+	if got := statCalls.Load(); got != wantFiles {
+		t.Fatalf("capture fileSize calls=%d want %d (once per file)", got, wantFiles)
+	}
+
+	// Warm-cache rewrite validation + BytesBefore + sourceSegmentBytes +
+	// snapshot root-hint check must stat each value-log file at most once.
+	statCalls.Store(0)
+	var liveScans atomic.Uint64
+	unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+	t.Cleanup(unregLive)
+	rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+	rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+	rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+	rewriteOpts.precomputedAudit = precomputed
+
+	rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+	if err != nil {
+		t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+	}
+	if got := statCalls.Load(); got != wantFiles {
+		t.Fatalf("warm-cache rewrite fileSize calls=%d want %d (once per file, not multiplied)", got, wantFiles)
+	}
+	if liveScans.Load() != 0 {
+		t.Fatalf("live-estimate scans=%d want 0", liveScans.Load())
+	}
+	if rwStats.SourceSegmentsRequested != numSealed || rwStats.RecordsCopied == 0 {
+		t.Fatalf("unexpected warm-cache rewrite stats: %+v", rwStats)
+	}
+}
+
 func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t *testing.T) {
 	t.Run("stale-token-direct-rewrite", func(t *testing.T) {
 		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)

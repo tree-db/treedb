@@ -1094,15 +1094,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 					return stats, vacuumErr
 				}
 				if preVacuumCompleted {
-					if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-pre-pack-index-vacuum", func() error {
-						if err := db.checkpoint(maintenanceLocked); err != nil {
-							return err
-						}
-						if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-							return err
-						}
-						return nil
-					}); err != nil {
+					if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-pre-pack-index-vacuum", maintenanceLocked, owner); err != nil {
 						return stats, err
 					}
 				}
@@ -1383,15 +1375,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 	if indexVacuumCompleted {
-		if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-index-vacuum", func() error {
-			if err := db.checkpoint(maintenanceLocked); err != nil {
-				return err
-			}
-			if err := db.refreshDurableRootFallback(); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-				return err
-			}
-			return nil
-		}); err != nil {
+		if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-index-vacuum", maintenanceLocked, owner); err != nil {
 			return stats, err
 		}
 	}
@@ -1488,15 +1472,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		case vacuumErr == nil:
 			phase.Status = CompactStoragePhaseStatusSucceeded
 			stats.IndexVacuum = db.vacuumOnlineStatsSnapshot()
-			if err := db.runCompactStoragePhase(ctx, &stats, "checkpoint-after-index-vacuum-settle", func() error {
-				if err := db.checkpoint(maintenanceLocked); err != nil {
-					return err
-				}
-				if err := db.refreshDurableRootFallback(); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-					return err
-				}
-				return nil
-			}); err != nil {
+			if err := db.runCompactStoragePostVacuumCheckpoint(ctx, &stats, "checkpoint-after-index-vacuum-settle", maintenanceLocked, owner); err != nil {
 				return stats, err
 			}
 			// Vacuum can append system leaves and leave their source generation
@@ -1639,6 +1615,61 @@ func (db *DB) compactStorageIndexVacuumDebtForExecution(ctx context.Context, opt
 		}
 	}
 	return debt, nil
+}
+
+const (
+	compactStoragePostVacuumCheckpointMaxAttempts = 8
+	compactStoragePostVacuumCheckpointBaseBackoff = time.Millisecond
+	compactStoragePostVacuumCheckpointMaxBackoff  = 16 * time.Millisecond
+)
+
+func compactStorageRetryableDurableRootCandidateStale(err error) bool {
+	return err != nil &&
+		errors.Is(err, errDurableRootCandidateStale) &&
+		!CommitPublicationAccepted(err)
+}
+
+func retryCompactStorageDurableRootCandidateStale(ctx context.Context, fn func() error) error {
+	backoff := compactStoragePostVacuumCheckpointBaseBackoff
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if !compactStorageRetryableDurableRootCandidateStale(err) || attempt+1 >= compactStoragePostVacuumCheckpointMaxAttempts {
+			return err
+		}
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		} else {
+			runtime.Gosched()
+			time.Sleep(backoff)
+		}
+		backoff *= 2
+		if backoff > compactStoragePostVacuumCheckpointMaxBackoff {
+			backoff = compactStoragePostVacuumCheckpointMaxBackoff
+		}
+	}
+}
+
+func (db *DB) runCompactStoragePostVacuumCheckpoint(ctx context.Context, stats *CompactStorageStats, name string, maintenanceLocked bool, owner *transactionowner.Owner) error {
+	return db.runCompactStoragePhase(ctx, stats, name, func() error {
+		return retryCompactStorageDurableRootCandidateStale(ctx, func() error {
+			if err := db.checkpoint(maintenanceLocked); err != nil {
+				return err
+			}
+			if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
+				return err
+			}
+			return nil
+		})
+	})
 }
 
 func compactStorageFallbackRefreshNonConvergence(err error) bool {

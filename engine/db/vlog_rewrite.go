@@ -5165,6 +5165,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					releaseSet()
 					stats.SegmentsAfter = stats.SegmentsBefore
 					stats.BytesAfter = stats.BytesBefore
+					stats.SegmentCountReductionAborted = true
 					return stats, nil
 				}
 			}
@@ -5674,8 +5675,9 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 
 	stopScanning := false
 	budgetSkippedRecord := false
+	trackSourceBytes := maxCopiedBytes > 0 || deferPublishForSegmentReduction
 	var seenGroupedSourceFrames map[groupedRecordKey]struct{}
-	if maxCopiedBytes > 0 {
+	if trackSourceBytes {
 		seenGroupedSourceFrames = make(map[groupedRecordKey]struct{})
 	}
 	scanRoot := func(root maintenanceRoot) error {
@@ -5718,7 +5720,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			unsafeKey := it.UnsafeKey()
 			sourceBytes := int64(0)
-			if maxCopiedBytes > 0 {
+			if trackSourceBytes {
 				if page.ValuePtrIsGrouped(oldPtr) {
 					gk, gkErr := groupedRecordKeyForPtr(oldPtr)
 					if gkErr != nil {
@@ -5730,7 +5732,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							return err
 						}
 						sourceBytes = int64(recordLen)
-						if (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+						if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 							budgetSkippedRecord = true
 							stopScanning = true
 							break
@@ -5743,7 +5745,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						return err
 					}
 					sourceBytes = int64(recordLen)
-					if (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
+					if maxCopiedBytes > 0 && (opts.strictFirstRecordCopyBudget || selectedSourceBytes > 0) && selectedSourceBytes+sourceBytes > maxCopiedBytes {
 						budgetSkippedRecord = true
 						stopScanning = true
 						break

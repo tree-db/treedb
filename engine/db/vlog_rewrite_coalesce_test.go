@@ -2225,6 +2225,28 @@ func TestValueLogRewriteOnline_ExplicitRequireSegmentCountReductionCachesNonRedu
 	if stats.RecordsCopied != 0 {
 		t.Fatalf("expected 0 RecordsCopied, got=%d", stats.RecordsCopied)
 	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true on non-reducing abort")
+	}
+	if stats.DiscardedValueBytesCopied <= 0 || stats.DiscardedValueBytesCopied >= 64<<10 {
+		t.Fatalf("expected DiscardedValueBytesCopied to reflect encoded source bytes (0 < x < 64KiB, not 2MiB decoded), got=%d", stats.DiscardedValueBytesCopied)
+	}
+
+	// Second call hits the skip cache and must still report
+	// SegmentCountReductionAborted=true with zero discarded copy work so
+	// caching callers treat it as a rejected coalescing group rather than
+	// penalizing individual segments as no_progress.
+	statsCached, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(skip-cache hit): %v", err)
+	}
+	if statsCached.RecordsCopied != 0 || !statsCached.SegmentCountReductionAborted || statsCached.DiscardedValueBytesCopied != 0 {
+		t.Fatalf("expected skip-cache hit to report RecordsCopied=0, SegmentCountReductionAborted=true, DiscardedValueBytesCopied=0; got=%+v", statsCached)
+	}
 
 	plan, err := d.ValueLogRewritePlan(ctx, ValueLogRewriteOnlineOptions{
 		MaxSegmentBytes:               1 << 20,

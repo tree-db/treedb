@@ -3160,3 +3160,182 @@ func TestVlogGenerationRewrite_ProtectedMixedLedgerDoesNotBlockFreshPlanning(t *
 		t.Fatalf("expected blocked mixed pair cleared on pass 2, got=%+v", remaining)
 	}
 }
+
+func TestVlogGenerationRewrite_SkipCacheHitAndCompressedAbortTokenAccounting(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		ValueLog: backenddb.ValueLogOptions{
+			Compression: backenddb.ValueLogCompressionBlock,
+			BlockCodec:  backenddb.ValueLogBlockZSTD,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, backend)
+	t.Cleanup(cleanup)
+
+	vlogDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	writeSeg := func(seq uint32, rid uint64, val []byte, compressed bool) (uint32, page.ValuePtr, int64) {
+		fileID, err := valuelog.EncodeFileID(253, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(253, %d): %v", seq, err)
+		}
+		segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l253-%06d.log", seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		if compressed {
+			w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		}
+		ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%d): %v", seq, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat(%d): %v", seq, err)
+		}
+		return fileID, ptrs[0], fi.Size()
+	}
+
+	idA, pA, szA := writeSeg(1, 71_100_001, bytes.Repeat([]byte("M"), 1<<20), true)
+	idB, pB, szB := writeSeg(2, 71_200_001, bytes.Repeat([]byte("N"), 1<<20), true)
+	idC, pC, szC := writeSeg(3, 71_300_001, bytes.Repeat([]byte("O"), 1024), false)
+	if err := backend.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := backend.NewBatch().(*backenddb.Batch)
+	for _, kv := range []struct {
+		k string
+		p page.ValuePtr
+	}{
+		{"c-a", pA},
+		{"c-b", pB},
+		{"c-c", pC},
+	} {
+		if err := b.SetPointer([]byte(kv.k), kv.p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", kv.k, err)
+		}
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	_ = b.Close()
+
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 2
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 1 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 0
+	db.valueLogRewriteBudgetBytes = 1 << 20
+
+	// Subtest 1: compressed non-reducing abort with MaxCopiedBytes unset
+	// (processedLedgerLiveBytes < budgetTokens) must charge encoded source
+	// bytes, NOT the 2 MiB decoded payload size.
+	const initialBudget = int64(1 << 20)
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(initialBudget)
+	consumedBefore := db.vlogGenerationRewriteBudgetConsumed.Load()
+	pairLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: szA, BytesLive: szA, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: szB, BytesLive: szB, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(pairLedger); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger(pair): %v", err)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	deducted := int64(db.vlogGenerationRewriteBudgetConsumed.Load() - consumedBefore)
+	if deducted <= 0 || deducted >= 64<<10 {
+		t.Fatalf("expected compressed non-reducing abort to deduct encoded source bytes (0 < x < 64KiB, not 2MiB decoded), deducted=%d", deducted)
+	}
+	if len(db.vlogGenerationRewriteHistory) != 0 {
+		t.Fatalf("expected no individual no_progress penalty on aborted coalescing pair, history=%+v", db.vlogGenerationRewriteHistory)
+	}
+
+	// Subtest 2: fresh caching instance (empty caching rejection set) selects
+	// [A, B] from a 3-segment ledger while backend skip cache already holds
+	// [A, B]. Must report SegmentCountReductionAborted=true, charge 0 tokens,
+	// apply no individual penalty, keep the ledger intact, and try [A, C] next.
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	db.vlogGenerationCoalesceRejected = nil
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(initialBudget)
+	db.vlogGenerationRewriteQueueFollowupBlockedUntilNS.Store(0)
+	consumedBefore = db.vlogGenerationRewriteBudgetConsumed.Load()
+	threeLedger := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: idA, BytesTotal: szA, BytesLive: szA, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idB, BytesTotal: szB, BytesLive: szB + 1, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: idC, BytesTotal: szC, BytesLive: szC + 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(threeLedger); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger(three): %v", err)
+	}
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if got := db.vlogGenerationRewriteBudgetConsumed.Load() - consumedBefore; got != 0 {
+		t.Fatalf("expected skip-cache hit to charge 0 tokens, got=%d", got)
+	}
+	if len(db.vlogGenerationRewriteHistory) != 0 {
+		t.Fatalf("expected skip-cache hit to apply no individual segment penalty, history=%+v", db.vlogGenerationRewriteHistory)
+	}
+	rem, err := db.currentVlogGenerationRewriteLedger()
+	if err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger(after skip-cache hit): %v", err)
+	}
+	if len(rem) != 3 {
+		t.Fatalf("expected ledger retained after skip-cache hit so alternative pair can run, got=%+v", rem)
+	}
+
+	// Pass 2 skips rejected [A, B] and attempts alternative pair [A, C].
+	consumedBefore = db.vlogGenerationRewriteBudgetConsumed.Load()
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	db.vlogGenerationRewriteQueueFollowupBlockedUntilNS.Store(0)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if got := db.vlogGenerationRewriteBudgetConsumed.Load() - consumedBefore; got == 0 {
+		t.Fatalf("expected pass 2 to attempt alternative pair [A, C] and consume copy budget, consumed=%d", got)
+	}
+	if got := len(db.snapshotVlogGenerationCoalesceRejected()); got == 0 {
+		t.Fatalf("expected [A, B] recorded in caching coalesce rejected set")
+	}
+}

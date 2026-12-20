@@ -49,6 +49,26 @@ func (t *allocTracker) Pages() []uint64 {
 	return append([]uint64(nil), t.pages...)
 }
 
+func (t *allocTracker) Free(id uint64) error {
+	if t == nil || t.alloc == nil {
+		return nil
+	}
+	if err := t.alloc.Free(id); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	for i := len(t.pages) - 1; i >= 0; i-- {
+		if t.pages[i] == id {
+			last := len(t.pages) - 1
+			t.pages[i] = t.pages[last]
+			t.pages = t.pages[:last]
+			break
+		}
+	}
+	t.mu.Unlock()
+	return nil
+}
+
 func (t *allocTracker) FreeAll() error {
 	if t == nil {
 		return nil

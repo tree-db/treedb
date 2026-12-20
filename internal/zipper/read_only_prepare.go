@@ -1348,7 +1348,8 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 		}
 		result.Metrics.PrimaryDirectoryPagesRead++
 		base, _ := directory.Base()
-		if _, err = z.loadPrimaryOperand(base, nil, &result.Metrics, scratch); err != nil {
+		baseNode, err := z.loadPrimaryOperand(base, nil, &result.Metrics, scratch)
+		if err != nil {
 			return err
 		}
 		// Directory cells are routing operands, not ordinary whole-leaf spans.
@@ -1359,6 +1360,18 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				return ErrReadOnlyPrepareProfileLimit
 			}
 			result.TouchedOldInternalChildren += uint64(directory.Count())
+			if len(ranges) == 0 && primaryEntriesFitKeys(ops) {
+				// Match applyPrimaryDirectory's malformed-base preflight across
+				// directory hits and inline absences so shadowed keys over a
+				// malformed or ambiguous base cannot bypass pre-WAL admission.
+				baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKey(base.Ref, baseNode, ops, &result.Metrics, scratch)
+				if pathErr != nil {
+					return pathErr
+				}
+				if baseMalformed {
+					return fmt.Errorf("%w: malformed empty internal separator in primary base", ErrReadOnlyPrepareProfileLimit)
+				}
+			}
 		}
 		if len(ranges) > 0 {
 			return z.prepareReadOnlyRecursive(base.Ref, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth+1, absencePoint)

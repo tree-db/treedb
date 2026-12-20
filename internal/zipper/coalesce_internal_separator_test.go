@@ -2140,6 +2140,94 @@ func TestPrepareReadOnly_PrimaryDirectoryUnionOverflowRepairsIncomingMalformedPa
 	}
 }
 
+func TestPrepareReadOnly_CountTouchedOldEntriesRejectsShadowedMalformedPrimaryBase(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	a, err := primaryarena.Open(filepath.Join(dir, "index.db.primary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.SetMetadataDecoder(rootpublication.PrimaryBankMetadataEdgesV5); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AttachPrimaryBankPager(a.Pager()); err != nil {
+		t.Fatal(err)
+	}
+	z.SetPrimaryArena(a)
+
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	// Ambiguous malformed base (empty non-first separator on an internal child).
+	sub0 := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))}})
+	sub1 := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"z", "2"}}))}})
+	baseRoot := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(sub0)},
+		{key: []byte{}, child: page.PageChildRef(sub1)},
+	})
+
+	// Inline absence shadows key "m" in the directory.
+	dirRoot, err := z.RebasePrimaryRoot(baseRoot, 1, []node.PrimaryDirectoryEntry{
+		{Key: []byte("m"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ops := []batch.Entry{{Type: batch.OpPut, Key: []byte("m"), Value: []byte("new"), Revision: 2}}
+	if _, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{CountTouchedOldEntries: true}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("PrepareReadOnlyPlan(CountTouchedOldEntries) err=%v want ErrReadOnlyPrepareProfileLimit", err)
+	}
+}
+
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {
 	dir := t.TempDir()
 	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)

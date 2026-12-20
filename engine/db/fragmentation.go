@@ -328,7 +328,7 @@ func (db *DB) IndexVacuumTriggerReportContext(ctx context.Context) (IndexVacuumT
 	}
 
 	emitFragmentationProbeEvent(FragmentationProbeEventTriggerCollectionRootWalk)
-	collection, err := collectionRootFragmentationStatsWithContext(ctx, snap.idx, snap.state)
+	collection, err := collectionRootFragmentationStatsWithReader(ctx, snap.idx, snap.state, snap.reader)
 	if err != nil {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
@@ -615,6 +615,14 @@ func collectionRootFragmentationStats(idx *indexGen, state *DBState) (collection
 }
 
 func collectionRootFragmentationStatsWithContext(ctx context.Context, idx *indexGen, state *DBState) (collectionRootFragmentation, error) {
+	var vlogs tree.ValueLogReader
+	if state != nil {
+		vlogs = state.ValueLogSet
+	}
+	return collectionRootFragmentationStatsWithReader(ctx, idx, state, newValueReader(vlogs))
+}
+
+func collectionRootFragmentationStatsWithReader(ctx context.Context, idx *indexGen, state *DBState, reader tree.ValueLogReader) (collectionRootFragmentation, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -626,7 +634,12 @@ func collectionRootFragmentationStatsWithContext(ctx context.Context, idx *index
 		return out, nil
 	}
 	out.uniquePageIDs = newFragmentationPageSet(idx.pager.PageCount())
-	reader := newValueReader(state.ValueLogSet)
+	if reader == nil {
+		reader = newValueReader(state.ValueLogSet)
+	} else if vr, ok := reader.(valueReader); ok && vr.vlogs == nil {
+		vr.vlogs = state.ValueLogSet
+		reader = vr
+	}
 	sysTree := tree.New(idx.pager, reader, state.SystemRootPageID)
 	if err := sysTree.WalkPages(func(pageID uint64, _ node.Node) error {
 		if err := ctx.Err(); err != nil {

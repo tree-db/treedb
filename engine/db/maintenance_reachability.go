@@ -50,6 +50,8 @@ type maintenanceReachabilityScanOptions struct {
 	// ownership during caching retained-log pruning.
 	ExcludePrimaryLeafFileIDs bool
 	DisableLeafSubtreeCache   bool
+	// disableStreamDirect forces the memoized reference path for parity tests.
+	disableStreamDirect bool
 }
 
 type maintenanceReachabilityResult struct {
@@ -256,13 +258,15 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	hasExtraProtectedRoots := opts.ExplicitRootIDs == nil && len(roots) > baseRootCount
 	sharedSubtrees := hasExtraProtectedRoots ||
 		(opts.ExplicitRootIDs != nil && len(roots) > 1)
-	streamDirectWithShared := opts.ExplicitRootIDs == nil &&
+	hasOuterLeafStorage := db.indexOuterLeavesInValueLog || snap.state.LeafGenerations != nil
+	streamDirectWithShared := !opts.disableStreamDirect &&
+		opts.ExplicitRootIDs == nil &&
 		!opts.ProjectProtectedValueLog &&
-		!collectLeafTotals &&
-		(!collectValueLog || baseRootCount <= 2)
-	directValueLogProjection := valueLogRootCount == 1 ||
-		(!sharedSubtrees && valueLogRootCount > 0) ||
-		(streamDirectWithShared && valueLogRootCount > 0)
+		(hasOuterLeafStorage || !collectValueLog)
+	directValueLogProjection := !opts.disableStreamDirect &&
+		(valueLogRootCount == 1 ||
+			(!sharedSubtrees && valueLogRootCount > 0) ||
+			(streamDirectWithShared && valueLogRootCount > 0))
 
 	type valueLogSegmentTally struct {
 		references uint64
@@ -300,30 +304,52 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	leafCacheEffective := !opts.DisableLeafSubtreeCache && snap.idx.pager.PageCount() <= leafSubtreeCachePagerLimit()
 	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && leafCacheEffective && !verifyAlways
 	// Stream outer leaves in bounded parallel sorted batches whenever we are not
-	// relying on per-page subtree caching and do not need multi-root memoized
-	// value-log or per-root leaf-total projection. When distinct extra protected
-	// roots exist without ProjectProtectedValueLog and without collectLeafTotals:
-	// - !collectValueLog (e.g. LeafGenerationGC leafFileIDs) can always
-	//   streamDirect with visitedPages skipping shared internal subtrees.
-	// - collectValueLog with only primary user/system roots (baseRootCount <= 2)
-	//   can also streamDirect with visitedPages because primary roots are disjoint
-	//   and extra protected roots do not project value-log pointers.
-	// - collectLeafTotals or collectValueLog with collection descriptor roots
-	//   (baseRootCount > 2) keeps memoized projection so shared subtrees preserve
-	//   exact per-root leaf totals and ref-count multiplicity.
-	streamDirect := !leafCacheOnly &&
+	// relying on per-page subtree caching and do not need ProjectProtectedValueLog
+	// or ExplicitRootIDs multi-root memoization. When distinct extra protected
+	// roots exist without ProjectProtectedValueLog:
+	// - Base roots (i < baseRootCount) walk without skipping visitedPages so
+	//   value-log ref counts, live bytes, per-root segment maps, and
+	//   rootUsesAllOuterLeafRefs match memoized projection even when
+	//   baseRootCount > 2 (collections / overlay roots sharing subtrees).
+	// - Extra protected roots (i >= baseRootCount) skip pages already in
+	//   visitedPages (counting MemoHits) and never project value-log pointers.
+	// - When collectLeafTotals is enabled with extra protected roots, an
+	//   index-only DAG multiplicity pass (computeProtectedLeafMult, zero
+	//   leaf_vlog/value_vlog I/O) weights each unique leaf-parent page so
+	//   leafGenerationLive matches the memoized scanner byte-for-byte without
+	//   retaining O(internal_pages) memo maps or falling back to single-threaded
+	//   random-order scanLeafGenerationPtrTotals.
+	streamDirect := !opts.disableStreamDirect &&
+		!leafCacheOnly &&
 		!(opts.ExcludePrimaryLeafFileIDs && collectLeafFiles) &&
 		(!collectValueLog || directValueLogProjection) &&
 		(!sharedSubtrees || streamDirectWithShared)
 	var visitedPages map[uint64]struct{}
+	var protLeafMult map[uint64]uint32
+	var protMultApplied map[uint64]struct{}
 	if streamDirect {
 		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, baseRootCount)
 		if sharedSubtrees {
 			visitedPages = make(map[uint64]struct{}, 64)
+			if leafScan != nil {
+				var multPages, multBytes uint64
+				var multErr error
+				protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
+				if multErr != nil {
+					return result, multErr
+				}
+				result.counters.PagesVisited += multPages
+				result.counters.PhysicalBytesRead += multBytes
+				if len(protLeafMult) > 0 {
+					protMultApplied = make(map[uint64]struct{})
+				}
+			}
 		}
 	}
+	var isExtraProtectedRoot bool
 	var activeRootHasLeafRef bool
 	var activeRootHasNonLeafRef bool
+	var activeRootSkippedShared bool
 	useMemo := !streamDirect && (collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles))
 	var memo map[uint64]memoEntry
 	var leafMemo map[uint64]leafGenerationSubtreeStats
@@ -332,17 +358,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	} else if !streamDirect {
 		leafMemo = make(map[uint64]leafGenerationSubtreeStats, 64)
 	}
-	// Batch up to 4M outer leaves (~96 MiB, lazily grown via append so small DBs
-	// allocate only their actual leaf count) before sorting by physical
-	// (FileID, Offset, SubIndex) order. This increases intra-file density 8x on
-	// multi-hundred-GiB databases so consecutive frames land inside the 128 KiB
-	// ReadAheadWindow instead of triggering per-leaf scattered preads.
+	// Batch up to 4M outer leaves (32B/entry = 128 MiB, lazily grown via append
+	// so small DBs allocate only their actual leaf count) before sorting by
+	// physical (FileID, Offset, SubIndex) order. This increases intra-file
+	// density 8x on multi-hundred-GiB databases so consecutive frames land
+	// inside the 128 KiB ReadAheadWindow instead of triggering per-leaf
+	// scattered preads.
 	const maxPendingOuterLeaves = 4 << 20
 	childStacks := make([][]uint64, 0, 8)
-	type pendingOuterLeaf struct {
-		pageID uint64
-		ptr    page.LeafLogPtr
-	}
 	var pendingOuterLeaves []pendingOuterLeaf
 	var flushPendingOuterLeaves func(runValueLog bool) error
 	var activeRootSegments map[uint32]struct{}
@@ -490,9 +513,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
 		if visitedPages != nil {
-			if _, seen := visitedPages[pageID]; seen {
-				result.counters.MemoHits++
-				return nil, nil
+			if isExtraProtectedRoot || (!collectValueLog && leafScan == nil) {
+				if _, seen := visitedPages[pageID]; seen {
+					result.counters.MemoHits++
+					activeRootSkippedShared = true
+					return nil, nil
+				}
 			}
 			visitedPages[pageID] = struct{}{}
 		}
@@ -603,6 +629,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				childStacks = append(childStacks, nil)
 			}
 			children := childStacks[depth][:0]
+			var leafWeight uint32
+			if streamDirect && protLeafMult != nil {
+				if isExtraProtectedRoot {
+					leafWeight = protLeafMult[pageID]
+				} else if pm := protLeafMult[pageID]; pm > 0 {
+					if _, applied := protMultApplied[pageID]; !applied {
+						protMultApplied[pageID] = struct{}{}
+						if pm > math.MaxUint32-1 {
+							return nil, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", pageID)
+						}
+						leafWeight = 1 + pm
+					}
+				}
+			}
 			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
 				if streamDirect {
 					activeRootHasLeafRef = true
@@ -616,7 +656,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 				if streamDirect {
 					if leafScan != nil || valueLogProjection {
-						pendingOuterLeaves = append(pendingOuterLeaves, pendingOuterLeaf{pageID: pageID, ptr: ptr})
+						pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, leafWeight))
 						if len(pendingOuterLeaves) >= maxPendingOuterLeaves {
 							if flushErr := flushPendingOuterLeaves(valueLogProjection); flushErr != nil {
 								return flushErr
@@ -634,7 +674,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				}
 				if valueLogProjection {
-					pendingOuterLeaves = append(pendingOuterLeaves, pendingOuterLeaf{pageID: pageID, ptr: ptr})
+					pendingOuterLeaves = append(pendingOuterLeaves, makePendingOuterLeaf(pageID, ptr, 0))
 				}
 				return nil
 			})
@@ -742,14 +782,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		// read, decrypt, and decompress each leaf_vlog frame at most once.
 		if len(pendingOuterLeaves) > 1 {
 			slices.SortFunc(pendingOuterLeaves, func(a, b pendingOuterLeaf) int {
-				if a.ptr.FileID != b.ptr.FileID {
-					return cmp.Compare(a.ptr.FileID, b.ptr.FileID)
+				if a.fileID != b.fileID {
+					return cmp.Compare(a.fileID, b.fileID)
 				}
-				if a.ptr.Offset != b.ptr.Offset {
-					return cmp.Compare(a.ptr.Offset, b.ptr.Offset)
+				if a.offset != b.offset {
+					return cmp.Compare(a.offset, b.offset)
 				}
-				if a.ptr.SubIndex != b.ptr.SubIndex {
-					return cmp.Compare(a.ptr.SubIndex, b.ptr.SubIndex)
+				if a.subIndex != b.subIndex {
+					return cmp.Compare(a.subIndex, b.subIndex)
 				}
 				return cmp.Compare(a.pageID, b.pageID)
 			})
@@ -831,17 +871,18 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			accumulateLeafRun := func(j, runEnd int) error {
 				first := pendingOuterLeaves[j]
-				fileState, err := resolveWorkerFileState(first.ptr.FileID)
+				firstPtr := first.ptr()
+				fileState, err := resolveWorkerFileState(firstPtr.FileID)
 				if err != nil {
 					return err
 				}
-				if first.ptr.Offset < 4 || first.ptr.Offset > math.MaxInt64 {
+				if firstPtr.Offset < 4 || firstPtr.Offset > math.MaxInt64 {
 					return valuelog.ErrCorrupt
 				}
 				if wr.leafTotals == nil {
 					wr.leafTotals = make(leafGenerationSubtreeStats, 4)
 				}
-				if first.ptr.IsGrouped() {
+				if firstPtr.IsGrouped() {
 					// Choose whether to route header decode through the worker's
 					// 128 KiB ReadAheadWindow: always share &win when runValueLog
 					// is about to read the same frame payload immediately below,
@@ -852,27 +893,29 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					if runValueLog {
 						frameWin = &win
 					} else {
-						vptr := first.ptr.ValuePtr()
-						start := int64(first.ptr.Offset - 4)
+						vptr := firstPtr.ValuePtr()
+						start := int64(firstPtr.Offset - 4)
 						if win.Contains(vptr.FileID, start, len(headerPrefixBuf)) {
 							frameWin = &win
 						} else if runEnd < r.end &&
-							pendingOuterLeaves[runEnd].ptr.FileID == first.ptr.FileID &&
-							pendingOuterLeaves[runEnd].ptr.Offset >= first.ptr.Offset &&
-							pendingOuterLeaves[runEnd].ptr.Offset-first.ptr.Offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
+							pendingOuterLeaves[runEnd].fileID == first.fileID &&
+							pendingOuterLeaves[runEnd].offset >= first.offset &&
+							pendingOuterLeaves[runEnd].offset-first.offset <= uint64(valuelog.ReadAheadWindowSlotBytes-len(headerPrefixBuf)) {
 							frameWin = &win
 						}
 					}
-					firstRecLen := first.ptr.RecordLength()
+					firstRecLen := firstPtr.RecordLength()
 					frameInfo, grouped, err := db.decodeLeafGenerationGroupedFrameInfo(
-						snap, fileState, first.ptr, firstRecLen, frameWin, headerPrefixBuf[:], offsetsBuf[:],
+						snap, fileState, firstPtr, firstRecLen, frameWin, headerPrefixBuf[:], offsetsBuf[:],
 					)
 					if err != nil {
 						return err
 					}
 					totals := wr.leafTotals[fileState.genID]
 					for idx := j; idx < runEnd; idx++ {
-						ptr := pendingOuterLeaves[idx].ptr
+						item := pendingOuterLeaves[idx]
+						ptr := item.ptr()
+						weight := item.leafWeight()
 						wr.leafFrameProjections++
 						recLen := ptr.RecordLength()
 						if grouped {
@@ -890,8 +933,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							if contribution, ok := frameInfo.liveByteContribution(ptr.SubIndex); ok {
 								liveBytes = contribution
 							}
-							totals.LivePages++
-							totals.LiveBytes += int64(liveBytes)
+							totals.LivePages += int(weight)
+							totals.LiveBytes += int64(liveBytes) * weight
 							continue
 						}
 						if recLen == 0 {
@@ -905,17 +948,17 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						if liveBytes <= ^uint32(0)-4 {
 							liveBytes += 4
 						}
-						totals.LivePages++
-						totals.LiveBytes += int64(liveBytes)
+						totals.LivePages += int(weight)
+						totals.LiveBytes += int64(liveBytes) * weight
 					}
 					wr.leafTotals[fileState.genID] = totals
 					return nil
 				}
 				wr.leafFrameProjections++
-				recLen := first.ptr.RecordLength()
+				recLen := firstPtr.RecordLength()
 				if recLen == 0 {
 					var lenErr error
-					recLen, lenErr = fileState.readRecordLength(first.ptr)
+					recLen, lenErr = fileState.readRecordLength(firstPtr)
 					if lenErr != nil {
 						return lenErr
 					}
@@ -924,32 +967,34 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				if liveBytes <= ^uint32(0)-4 {
 					liveBytes += 4
 				}
+				weight := first.leafWeight()
 				totals := wr.leafTotals[fileState.genID]
-				totals.LivePages++
-				totals.LiveBytes += int64(liveBytes)
+				totals.LivePages += int(weight)
+				totals.LiveBytes += int64(liveBytes) * weight
 				wr.leafTotals[fileState.genID] = totals
 				return nil
 			}
 			scanLeafBytes := func(item pendingOuterLeaf, data []byte, state tree.LeafLogPageReadState, lease tree.LeafLogPageViewLease) error {
+				itemPtr := item.ptr()
 				if len(data) != page.PageSize {
-					return fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), item.ptr.FileID, item.ptr.Offset)
+					return fmt.Errorf("maintenance reachability: invalid outer leaf size %d for file=%d offset=%d", len(data), itemPtr.FileID, itemPtr.Offset)
 				}
 				wr.physicalBytesRead += uint64(len(data))
 				n := node.NewNodeView(data)
 				if readChecksum && !(state.PageChecksumVerified && state.RecordChecksumVerified) {
 					if !n.VerifyChecksum() {
-						return fmt.Errorf("maintenance reachability: checksum mismatch on outer leaf file=%d offset=%d", item.ptr.FileID, item.ptr.Offset)
+						return fmt.Errorf("maintenance reachability: checksum mismatch on outer leaf file=%d offset=%d", itemPtr.FileID, itemPtr.Offset)
 					}
 					if state.RecordChecksumVerified && state.CacheEntryPresent {
 						if marker, ok := lease.(tree.LeafLogPageViewChecksumMarker); ok {
 							marker.MarkLeafLogPageViewChecksumVerified()
 						} else {
-							snap.reader.MarkLeafLogPageChecksumVerified(item.ptr)
+							snap.reader.MarkLeafLogPageChecksumVerified(itemPtr)
 						}
 					}
 				}
 				if n.Type() != page.PageTypeLeaf {
-					return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), item.ptr.FileID, item.ptr.Offset)
+					return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), itemPtr.FileID, itemPtr.Offset)
 				}
 				wr.outerLeafRecords++
 				wr.outerLeafBytes += int64(len(data))
@@ -978,11 +1023,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					nextCtxCheck = j + 64
 				}
 				first := pendingOuterLeaves[j]
+				firstPtr := first.ptr()
 				runEnd := j + 1
-				if first.ptr.IsGrouped() {
+				if firstPtr.IsGrouped() {
 					for runEnd < r.end &&
-						pendingOuterLeaves[runEnd].ptr.FileID == first.ptr.FileID &&
-						pendingOuterLeaves[runEnd].ptr.Offset == first.ptr.Offset {
+						pendingOuterLeaves[runEnd].fileID == first.fileID &&
+						pendingOuterLeaves[runEnd].offset == first.offset {
 						runEnd++
 					}
 				}
@@ -998,14 +1044,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				}
 
 				if runEnd-j == 1 {
-					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(first.ptr)
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(firstPtr)
 					if err != nil {
 						wr.err = err
 						return wr
 					}
 					if !ok {
 						if seqReader != nil {
-							data, err = seqReader.ReadAppend(first.ptr.ValuePtr(), scratch[:0])
+							data, err = seqReader.ReadAppend(firstPtr.ValuePtr(), scratch[:0])
 							if err != nil {
 								wr.err = err
 								return wr
@@ -1013,7 +1059,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							scratch = data[:0]
 							state = tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
 						} else {
-							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(first.ptr, scratch[:0], &win)
+							data, _, state, err = snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(firstPtr, scratch[:0], &win)
 							if err != nil {
 								wr.err = err
 								return wr
@@ -1040,7 +1086,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				missVPtrs = missVPtrs[:0]
 				for idx := j; idx < runEnd; idx++ {
 					item := pendingOuterLeaves[idx]
-					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(item.ptr)
+					itemPtr := item.ptr()
+					data, lease, ok, state, err := snap.reader.ReadLeafLogPageUnsafeViewWithState(itemPtr)
 					if err != nil {
 						wr.err = err
 						return wr
@@ -1057,13 +1104,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						continue
 					}
 					missItems = append(missItems, item)
-					missVPtrs = append(missVPtrs, item.ptr.ValuePtr())
+					missVPtrs = append(missVPtrs, itemPtr.ValuePtr())
 				}
 
 				if len(missItems) > 0 && seqReader != nil {
 					seqState := tree.LeafLogPageReadState{RecordChecksumVerified: readChecksum}
 					for _, item := range missItems {
-						data, err := seqReader.ReadAppend(item.ptr.ValuePtr(), scratch[:0])
+						data, err := seqReader.ReadAppend(item.ptr().ValuePtr(), scratch[:0])
 						if err != nil {
 							wr.err = err
 							return wr
@@ -1076,7 +1123,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 				} else if len(missItems) == 1 {
 					item := missItems[0]
-					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr, scratch[:0], &win)
+					data, _, state, err := snap.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(item.ptr(), scratch[:0], &win)
 					if err != nil {
 						wr.err = err
 						return wr
@@ -1132,8 +1179,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				waveEnd = nTotal
 			} else {
 				for waveEnd < nTotal &&
-					pendingOuterLeaves[waveEnd].ptr.FileID == pendingOuterLeaves[waveEnd-1].ptr.FileID &&
-					pendingOuterLeaves[waveEnd].ptr.Offset == pendingOuterLeaves[waveEnd-1].ptr.Offset {
+					pendingOuterLeaves[waveEnd].fileID == pendingOuterLeaves[waveEnd-1].fileID &&
+					pendingOuterLeaves[waveEnd].offset == pendingOuterLeaves[waveEnd-1].offset {
 					waveEnd++
 				}
 			}
@@ -1153,8 +1200,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 						end = pos + 1
 					}
 					for end < waveEnd &&
-						pendingOuterLeaves[end].ptr.FileID == pendingOuterLeaves[end-1].ptr.FileID &&
-						pendingOuterLeaves[end].ptr.Offset == pendingOuterLeaves[end-1].ptr.Offset {
+						pendingOuterLeaves[end].fileID == pendingOuterLeaves[end-1].fileID &&
+						pendingOuterLeaves[end].offset == pendingOuterLeaves[end-1].offset {
 						end++
 					}
 					if end > waveEnd {
@@ -1302,12 +1349,14 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 
 	for i, root := range roots {
+		isExtraProtectedRoot = i >= baseRootCount
 		valueLogProjection := i < valueLogRootCount
 		if valueLogProjection {
 			activeRootSegments = nil
 		}
 		activeRootHasLeafRef = false
 		activeRootHasNonLeafRef = false
+		activeRootSkippedShared = false
 		recordLeafFiles := collectLeafFiles && (!opts.ExcludePrimaryLeafFileIDs || (root.rootID != snap.state.RootPageID && root.rootID != snap.state.SystemRootPageID))
 		stats, err := walk(root.rootID, 0, valueLogProjection, recordLeafFiles)
 		if err != nil {
@@ -1327,7 +1376,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if valueLogProjection {
 			result.valueLogReferencedSegmentsByRoot[root.rootID] = activeRootSegments
 		}
-		if streamDirect && (!sharedSubtrees || i < baseRootCount) {
+		if streamDirect && (!sharedSubtrees || i < baseRootCount) && !activeRootSkippedShared {
 			result.rootUsesAllOuterLeafRefs[root.rootID] = activeRootHasLeafRef && !activeRootHasNonLeafRef
 		}
 	}
@@ -1340,6 +1389,214 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	result.counters.SharedScans = 1
 	runMaintenanceReachabilityScanHook(result)
 	return result, nil
+}
+
+// pendingOuterLeaf packs the per-page leaf-total weight into the trailing
+// padding of page.LogRecordRef so each queued entry remains 32 bytes.
+type pendingOuterLeaf struct {
+	pageID           uint64
+	offset           uint64
+	fileID           uint32
+	recordLengthHint uint32
+	weight           uint32 // 0 means 1
+	subIndex         uint16
+}
+
+func makePendingOuterLeaf(pageID uint64, ptr page.LeafLogPtr, weight uint32) pendingOuterLeaf {
+	return pendingOuterLeaf{
+		pageID:           pageID,
+		offset:           ptr.Offset,
+		fileID:           ptr.FileID,
+		recordLengthHint: ptr.RecordLengthHint,
+		weight:           weight,
+		subIndex:         ptr.SubIndex,
+	}
+}
+
+func (p pendingOuterLeaf) ptr() page.LeafLogPtr {
+	return page.LeafLogPtr{
+		FileID:           p.fileID,
+		Offset:           p.offset,
+		RecordLengthHint: p.recordLengthHint,
+		SubIndex:         p.subIndex,
+	}
+}
+
+func (p pendingOuterLeaf) leafWeight() int64 {
+	if p.weight == 0 {
+		return 1
+	}
+	return int64(p.weight)
+}
+
+// computeProtectedLeafMult performs an index-only DAG multiplicity pass (zero
+// leaf_vlog or value_vlog I/O) over extra protected roots so streamDirect can
+// skip shared subtrees during protected-root walks while preserving exact
+// byte-for-byte leafGenerationLive parity with the memoized scanner. It returns
+// the page and physical-byte counts read during the traversal using the same
+// accounting rules as the main walk.
+func computeProtectedLeafMult(ctx context.Context, snap *Snapshot, protectedRoots []maintenanceRoot, verifyAlways bool) (map[uint64]uint32, uint64, uint64, error) {
+	if len(protectedRoots) == 0 {
+		return nil, 0, 0, nil
+	}
+	pager := snap.idx.pager
+	mult := make(map[uint64]uint32, len(protectedRoots))
+	visited := make(map[uint64]struct{}, len(protectedRoots))
+	inDeg := make(map[uint64]int)
+	var dagChildren map[uint64][]uint64
+	var leafPages map[uint64]struct{}
+	var pagesVisited, physicalBytesRead uint64
+	stack := make([]uint64, 0, len(protectedRoots))
+	for _, root := range protectedRoots {
+		if root.rootID == 0 {
+			continue
+		}
+		if mult[root.rootID] == math.MaxUint32 {
+			return nil, 0, 0, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", root.rootID)
+		}
+		mult[root.rootID]++
+		if _, seen := visited[root.rootID]; !seen {
+			visited[root.rootID] = struct{}{}
+			stack = append(stack, root.rootID)
+		}
+	}
+	var childScratch []uint64
+	steps := 0
+	for len(stack) > 0 {
+		if steps&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		steps++
+		pageID := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		data, err := pager.Get(pageID)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		pagesVisited++
+		physicalBytesRead += uint64(len(data))
+		n := node.NewNodeView(data)
+		if verifyAlways || !pager.IsVerified(pageID) {
+			if !n.VerifyChecksum() {
+				return nil, 0, 0, fmt.Errorf("maintenance reachability: checksum mismatch on page %d", pageID)
+			}
+			if !verifyAlways {
+				pager.MarkVerified(pageID)
+			}
+		}
+		childScratch = childScratch[:0]
+		hasLeafRefs := false
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			directory, err := node.DecodePrimaryDirectory(data)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			base, _ := directory.Base()
+			baseImage, err := pager.Get(base.Ref.Page)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			if !node.VerifyPrimaryOperand(base, baseImage) {
+				return nil, 0, 0, fmt.Errorf("maintenance primary %d base %d: %w", pageID, base.Ref.Page, node.ErrPrimaryDirectory)
+			}
+			childScratch = append(childScratch, base.Ref.Page)
+			for i := 0; i < directory.Count(); i++ {
+				component, _ := directory.Entry(i)
+				if component.InlineAbsence() {
+					continue
+				}
+				if component.Operand.Ref.Kind != page.ChildRefPage {
+					return nil, 0, 0, node.ErrPrimaryDirectory
+				}
+				image, err := pager.Get(component.Operand.Ref.Page)
+				if err != nil {
+					return nil, 0, 0, err
+				}
+				pagesVisited++
+				physicalBytesRead += uint64(len(image))
+				if err = node.ValidatePrimaryComponent(component, image); err != nil {
+					return nil, 0, 0, fmt.Errorf("maintenance primary %d component %d key %q: %w", pageID, component.Operand.Ref.Page, component.Key, err)
+				}
+				childScratch = append(childScratch, component.Operand.Ref.Page)
+			}
+			pagesVisited++
+			physicalBytesRead += uint64(len(baseImage))
+		case page.PageTypeLeaf:
+			continue
+		case page.PageTypeInternal:
+			err := n.WalkInternalChildren(&childScratch, func(page.LeafLogPtr) error {
+				hasLeafRefs = true
+				return nil
+			})
+			if err != nil {
+				return nil, 0, 0, err
+			}
+		default:
+			return nil, 0, 0, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
+		}
+		if hasLeafRefs {
+			if leafPages == nil {
+				leafPages = make(map[uint64]struct{})
+			}
+			leafPages[pageID] = struct{}{}
+		}
+		if len(childScratch) > 0 {
+			if dagChildren == nil {
+				dagChildren = make(map[uint64][]uint64)
+			}
+			children := make([]uint64, len(childScratch))
+			copy(children, childScratch)
+			dagChildren[pageID] = children
+			for _, childID := range children {
+				inDeg[childID]++
+				if _, seen := visited[childID]; !seen {
+					visited[childID] = struct{}{}
+					stack = append(stack, childID)
+				}
+			}
+		}
+	}
+	if len(leafPages) == 0 {
+		return nil, pagesVisited, physicalBytesRead, nil
+	}
+	// Kahn topological propagation computes exact root-to-page path counts
+	// matching the memoized scanner even for nested roots or duplicate edges.
+	queue := make([]uint64, 0, len(protectedRoots))
+	for pageID := range visited {
+		if inDeg[pageID] == 0 {
+			queue = append(queue, pageID)
+		}
+	}
+	processed := 0
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		processed++
+		mu := mult[u]
+		for _, c := range dagChildren[u] {
+			if mult[c] > math.MaxUint32-mu {
+				return nil, 0, 0, fmt.Errorf("maintenance reachability: protected root multiplicity overflow on page %d", c)
+			}
+			mult[c] += mu
+			inDeg[c]--
+			if inDeg[c] == 0 {
+				queue = append(queue, c)
+			}
+		}
+	}
+	if processed != len(visited) {
+		return nil, 0, 0, fmt.Errorf("maintenance reachability: cycle detected across protected roots (%d/%d nodes)", processed, len(visited))
+	}
+	out := make(map[uint64]uint32, len(leafPages))
+	for pageID := range leafPages {
+		if m := mult[pageID]; m > 0 {
+			out[pageID] = m
+		}
+	}
+	return out, pagesVisited, physicalBytesRead, nil
 }
 
 var maintenanceReachabilityScanHook struct {

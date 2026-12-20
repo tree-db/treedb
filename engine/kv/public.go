@@ -3297,9 +3297,9 @@ func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats,
 	if db.bgVac.deferredVectorBuildClosed.Load() {
 		return VacuumOnlineStats{}, ErrClosed
 	}
-	db.endDeferredVectorBuild()
 	stats, err := db.vacuumIndexOnlineStatsWithSkipGate(ctx, true)
-	if err == nil {
+	if err == nil && stats.WorkCompleted {
+		db.endDeferredVectorBuild()
 		db.bgVac.deferredVectorBuildDebt.Store(false)
 	}
 	return stats, err

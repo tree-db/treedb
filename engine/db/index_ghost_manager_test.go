@@ -1479,43 +1479,99 @@ func TestIndexGhostManager_BackpressureWhileRetiredPagerReadLockHeld(t *testing.
 	owner.Initialize(0)
 	d.ghostManager.retirementMu.Lock()
 	d.ghostManager.mu.Lock()
-	d.ghostManager.disposing = true
+	d.ghostManager.setDisposingLocked(true)
 	d.ghostManager.mu.Unlock()
 	deferredGen := newUnpinnedTestIndexGen(t, 777, &owner)
 	if _, _, err := d.ghostManager.addAsync(deferredGen); err != nil {
 		d.ghostManager.mu.Lock()
-		d.ghostManager.disposing = false
+		d.ghostManager.setDisposingLocked(false)
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
 		t.Fatal(err)
 	}
 
-	waitDone := make(chan struct{})
+	waitDone := make(chan error, 1)
 	go func() {
-		defer close(waitDone)
-		d.ghostManager.waitForDisposalIfDeferred()
+		waitDone <- d.ghostManager.waitForDisposalIfDeferredContext(context.Background())
 	}()
 	time.Sleep(25 * time.Millisecond)
 	select {
-	case <-waitDone:
+	case err := <-waitDone:
 		d.ghostManager.mu.Lock()
-		d.ghostManager.disposing = false
+		d.ghostManager.setDisposingLocked(false)
 		d.ghostManager.mu.Unlock()
 		d.ghostManager.retirementMu.Unlock()
-		t.Fatal("waitForDisposalIfDeferred returned while disposal batch was still blocked with deferred entries")
+		t.Fatalf("waitForDisposalIfDeferredContext returned while disposal batch was still blocked with deferred entries: %v", err)
 	default:
 	}
 
 	d.ghostManager.mu.Lock()
-	d.ghostManager.disposing = false
+	d.ghostManager.setDisposingLocked(false)
 	d.ghostManager.mu.Unlock()
 	d.ghostManager.retirementMu.Unlock()
 
 	select {
-	case <-waitDone:
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("waitForDisposalIfDeferredContext failed: %v", err)
+		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for waitForDisposalIfDeferred after disposal unblocked")
+		t.Fatal("timed out waiting for waitForDisposalIfDeferredContext after disposal unblocked")
 	}
+
+	// Verify backpressure waits outside maintenanceMu: AcquireStableSnapshot
+	// from another goroutine (e.g., a retired pager callback) must succeed while
+	// a concurrent VacuumIndexOnline is waiting on backpressure.
+	d.ghostManager.retirementMu.Lock()
+	d.ghostManager.mu.Lock()
+	d.ghostManager.setDisposingLocked(true)
+	d.ghostManager.mu.Unlock()
+	deferredGen2 := newUnpinnedTestIndexGen(t, 778, &owner)
+	if _, _, err := d.ghostManager.addAsync(deferredGen2); err != nil {
+		d.ghostManager.mu.Lock()
+		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal(err)
+	}
+	if err := d.Set([]byte("bp"), []byte("1")); err != nil {
+		d.ghostManager.mu.Lock()
+		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal(err)
+	}
+	vacCtx, vacCancel := context.WithCancel(context.Background())
+	defer vacCancel()
+	vacDone := make(chan error, 1)
+	go func() {
+		vacDone <- d.VacuumIndexOnline(vacCtx)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	snapDone := make(chan *Snapshot, 1)
+	go func() {
+		snapDone <- d.AcquireStableSnapshot()
+	}()
+	select {
+	case s := <-snapDone:
+		if s != nil {
+			_ = s.Close()
+		}
+	case <-time.After(5 * time.Second):
+		vacCancel()
+		d.ghostManager.mu.Lock()
+		d.ghostManager.setDisposingLocked(false)
+		d.ghostManager.mu.Unlock()
+		d.ghostManager.retirementMu.Unlock()
+		t.Fatal("AcquireStableSnapshot deadlocked against VacuumIndexOnline waiting on disposal backpressure")
+	}
+	vacCancel()
+	d.ghostManager.mu.Lock()
+	d.ghostManager.setDisposingLocked(false)
+	d.ghostManager.mu.Unlock()
+	d.ghostManager.retirementMu.Unlock()
+	<-vacDone
 }
 
 func TestIndexGhostManager_ConcurrentGettersAndOversizedVacuums(t *testing.T) {

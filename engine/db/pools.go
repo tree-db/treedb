@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"math"
 	"slices"
@@ -527,6 +528,7 @@ type indexGhostManager struct {
 	deferredCharge uint64
 	mu             sync.Mutex
 	disposing      bool
+	disposalDone   chan struct{}
 	ghosts         []ghostIndex
 	deferred       []deferredGhost
 	nextSeq        uint64
@@ -803,15 +805,37 @@ func (m *indexGhostManager) addAsync(gen *indexGen) (*retainedalloc.Owner, uint6
 	return nil, 0, err
 }
 
-func (m *indexGhostManager) waitForDisposalIfDeferred() {
-	m.mu.Lock()
-	shouldWait := !m.stopped && m.disposing && len(m.deferred) >= defaultIndexGhostMaxCount
-	m.mu.Unlock()
-	if !shouldWait {
+func (m *indexGhostManager) setDisposingLocked(v bool) {
+	if m.disposing == v {
 		return
 	}
-	m.retirementMu.Lock()
-	m.retirementMu.Unlock()
+	m.disposing = v
+	if v {
+		m.disposalDone = make(chan struct{})
+	} else if m.disposalDone != nil {
+		close(m.disposalDone)
+		m.disposalDone = nil
+	}
+}
+
+func (m *indexGhostManager) waitForDisposalIfDeferredContext(ctx context.Context) error {
+	for {
+		m.mu.Lock()
+		if m.stopped || !m.disposing || len(m.deferred) < defaultIndexGhostMaxCount {
+			m.mu.Unlock()
+			return nil
+		}
+		waitCh := m.disposalDone
+		m.mu.Unlock()
+		if waitCh == nil {
+			return nil
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (m *indexGhostManager) addWithDrain(gen *indexGen, allowWait bool) (*retainedalloc.Owner, uint64, error) {
@@ -905,6 +929,7 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 	m.deferred = nil
 	m.deferredCharge = 0
 	m.disposing = true
+	m.disposalDone = make(chan struct{})
 	owner := m.metadata
 	m.mu.Unlock()
 
@@ -944,7 +969,7 @@ func (m *indexGhostManager) closeOverflowDeferredBatch(ownerDB *DB) {
 			}
 		}
 	}
-	m.disposing = false
+	m.setDisposingLocked(false)
 	m.flushDeferredLocked()
 	if len(m.deferred) > 0 || m.needsScavengeLocked(time.Now(), 0, 0, 0) {
 		m.signalScavengeLocked()
@@ -1039,7 +1064,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 	}
 	// Mark disposing while holding retirementMu so addAsync routes new entries
 	// into m.deferred using only m.mu, never blocking on pager close/quiesce.
-	m.disposing = true
+	m.setDisposingLocked(true)
 	// Quiesce any entries enqueued via addAsync before reading their final
 	// mappedBytes. Holding retirementMu with disposing=true prevents mutation.
 	var hasUnquiesced bool
@@ -1150,7 +1175,7 @@ func (m *indexGhostManager) scavengeWithCaps(maxAge time.Duration, maxCount int,
 		}
 	}
 	m.mu.Lock()
-	m.disposing = false
+	m.setDisposingLocked(false)
 	m.flushDeferredLocked()
 	stillNeedsScavenge := len(m.deferred) > 0 || m.needsScavengeLocked(now, maxAge, maxCount, maxBytes)
 	if stillNeedsScavenge {
@@ -1176,7 +1201,7 @@ func (m *indexGhostManager) closeAllWithCompletionV6() (*retainedalloc.Owner, ui
 	m.retirementMu.Lock()
 	m.mu.Lock()
 	m.stopped = true
-	m.disposing = false
+	m.setDisposingLocked(false)
 	original := m.ghosts
 	m.ghosts = nil
 	deferred := m.deferred

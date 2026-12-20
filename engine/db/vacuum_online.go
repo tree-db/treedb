@@ -592,6 +592,14 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndForce(ctx context.Context,
 		return nil
 	}
 	if lockMaintenance {
+		if db.ghostManager != nil {
+			// Apply disposal backpressure strictly outside maintenanceMu so a
+			// retired pager callback calling AcquireStableSnapshot cannot
+			// deadlock against a vacuum waiting on a blocked disposal batch.
+			if err := db.ghostManager.waitForDisposalIfDeferredContext(ctx); err != nil {
+				return err
+			}
+		}
 		db.vacuumOnlinePhase.Store("publication-drain")
 		if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
 			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
@@ -2472,12 +2480,6 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			basis.snapshot = nil
 		}
 		db.releaseIndex(oldGen)
-		if db.ghostManager != nil {
-			// Apply backpressure outside the writer pause when a blocked pager
-			// disposal leaves deferred retirements queued, so repeated online
-			// vacuums cannot pile up unbounded unlinked mappings.
-			db.ghostManager.waitForDisposalIfDeferred()
-		}
 		if retErr != nil {
 			db.publicationPoisoned.Store(true)
 			return errors.Join(ErrRecoveryRequired, retErr)

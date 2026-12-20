@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"testing"
 )
 
@@ -226,6 +227,67 @@ func TestPGRegRoleArgParamOIDAndNegatedOID(t *testing.T) {
 		}
 		if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], []byte{1}) {
 			t.Fatalf("execExtended(%q, -10) rows = %v, want [[1]]", q, r.rows)
+		}
+	}
+}
+
+func TestPGRegRoleOIDArithmeticParamInference(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	cases := []struct {
+		query string
+		bind  float64
+		want  float64
+	}{
+		{query: `SELECT 10::oid / $1`, bind: 2.5, want: 4},
+		{query: `SELECT $1 / 2::oid`, bind: 2.5, want: 1.25},
+	}
+	for _, tc := range cases {
+		c.parseStmt(t, "s_oid_div", tc.query, nil)
+		descPayload := append(append([]byte{'S'}, "s_oid_div"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var gotParamOIDs []uint32
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respParamDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				gotParamOIDs = make([]uint32, n)
+				for i := 0; i < n; i++ {
+					gotParamOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i : 6+4*i])
+				}
+			case respReadyForQuery:
+				goto divDone
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", tc.query, parseErrorPayload(payload))
+			}
+		}
+	divDone:
+		if len(gotParamOIDs) != 1 || gotParamOIDs[0] != OIDFloat8 {
+			t.Fatalf("Describe(%q) paramOIDs = %v, want [%d]", tc.query, gotParamOIDs, OIDFloat8)
+		}
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], math.Float64bits(tc.bind))
+		r := c.execExtended(t, "s_oid_div", []int16{FormatBinary}, [][]byte{buf[:]}, []int16{FormatBinary}, 0)
+		if r.err != nil {
+			t.Fatalf("execExtended(%q, %v) err: %v", tc.query, tc.bind, r.err)
+		}
+		wantBuf := binary.BigEndian.AppendUint64(nil, math.Float64bits(tc.want))
+		if len(r.rows) != 1 || len(r.rows[0]) != 1 || !bytes.Equal(r.rows[0][0], wantBuf) {
+			t.Fatalf("execExtended(%q, %v) rows = %x, want %x (%v)", tc.query, tc.bind, r.rows, wantBuf, tc.want)
 		}
 	}
 }

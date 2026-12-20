@@ -2249,8 +2249,8 @@ func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T
 		RequireSegmentCountReduction: true,
 		BatchSize:                    1,
 	})
-	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
-		t.Fatalf("expected ErrDeferredRewriteSwapCapExceeded, got err=%v stats=%+v", err, stats)
+	if err != ErrDeferredRewriteSwapCapExceeded {
+		t.Fatalf("expected bare ErrDeferredRewriteSwapCapExceeded sentinel (unwrapped when cleanup succeeds), got err=%T:%v stats=%+v", err, err, stats)
 	}
 	if stats.RecordsCopied != 0 {
 		t.Fatalf("expected 0 RecordsCopied on cap abort, got=%d", stats.RecordsCopied)
@@ -4076,5 +4076,71 @@ func TestRewriteWriter_StableIdentityFailureCleansUpInitialAndRotatedOutputs(t *
 		if d.valueLogManager.IsUnpublishedSegment(id) {
 			t.Fatalf("expected hidden mark released for %d after rotation cleanup", id)
 		}
+	}
+}
+
+func TestValueLogRewriteOnline_AutomaticCoalesceExactFitMaxCopiedBytes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Two fully-live sealed lane-253 peers (+ active seq 3). MaxCopiedBytes
+	// equals the exact sum of record lengths (excluding 4 CRC bytes per record)
+	// charged by execution; automatic selection must still select both peers.
+	var exactCopyBytes int64
+	for seq := uint32(1); seq <= 3; seq++ {
+		val := bytes.Repeat([]byte{byte(0x60 + seq)}, 4096)
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(34_100_000+seq*100), 1, func(int) []byte { return val })
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(fmt.Sprintf("af-%d", seq)), ptrs[0]); err != nil {
+			t.Fatalf("SetPointer(%d): %v", seq, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%d): %v", seq, err)
+		}
+		closeNoErr(t, b)
+		if seq <= 2 {
+			if err := d.RefreshValueLogSet(); err != nil {
+				t.Fatalf("RefreshValueLogSet(%d): %v", seq, err)
+			}
+			recLen, err := d.valueLogRecordLengthForRewrite(ptrs[0])
+			if err != nil {
+				t.Fatalf("valueLogRecordLengthForRewrite(%d): %v", seq, err)
+			}
+			exactCopyBytes += int64(recLen)
+		}
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	plan, err := d.ValueLogRewritePlan(ctx, ValueLogRewriteOnlineOptions{
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxCopiedBytes:                exactCopyBytes,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewritePlan: %v", err)
+	}
+	if len(plan.SourceFileIDs) != 2 || plan.SourceFileIDs[0] != id1 || plan.SourceFileIDs[1] != id2 {
+		t.Fatalf("expected automatic plan to select both exact-fit peers [%d %d] under MaxCopiedBytes=%d, got=%v", id1, id2, exactCopyBytes, plan.SourceFileIDs)
+	}
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		AllowSmallRewriteLaneCoalesce: true,
+		MaxCopiedBytes:                exactCopyBytes,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.SegmentCountReductionAborted {
+		t.Fatalf("expected exact-fit automatic coalescing to publish without abort")
+	}
+	if stats.SourceSegmentsUnreferenced != 2 {
+		t.Fatalf("expected both exact-fit peers unreferenced, got=%d (ids=%v)", stats.SourceSegmentsUnreferenced, stats.SourceFileIDsUnreferenced)
 	}
 }

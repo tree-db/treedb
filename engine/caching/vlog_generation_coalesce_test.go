@@ -2030,3 +2030,65 @@ func TestVlogGenerationRewrite_StagedChunkEmptyWithGlobalTriggerDoesNotExecuteGe
 		t.Fatalf("expected staged chunk ledger cleared, got=%+v", remaining)
 	}
 }
+
+func TestVlogGenerationRewrite_StagedPenaltyFilterClearsUnderGlobalTrigger(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	peerA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	peerB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	segPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{peerA, peerB},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: peerA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:      backend,
+		segPlan: segPlan,
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1 // active global total-byte trigger
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Stage [peerA, peerB] and penalize peerB so penalty filtering leaves
+	// orphaned peerA and drops the entire runnable plan.
+	if err := db.setVlogGenerationRewriteLedgerWithStage(segPlan.SelectedSegments, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedgerWithStage: %v", err)
+	}
+	if err := db.recordVlogGenerationRewritePenalty([]uint32{peerB}, time.Now().Add(time.Hour), 0); err != nil {
+		t.Fatalf("recordVlogGenerationRewritePenalty: %v", err)
+	}
+
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		debugSource:    "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected 0 rewrite calls when penalty filter empties staged plan under active global trigger, got=%d", stub.rewriteCalls)
+	}
+	if ledger, err := db.currentVlogGenerationRewriteLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+	} else if len(ledger) != 0 {
+		t.Fatalf("expected staged ledger cleared after penalty filter, got=%+v", ledger)
+	}
+}

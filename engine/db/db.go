@@ -922,6 +922,7 @@ type valueLogRewriteLiveBytesCache struct {
 	// may snapshot the map headers under RLock without racing a writer mutating
 	// the same maps.
 	liveByID                 map[uint32]int64
+	liveCopyByID             map[uint32]int64
 	segmentsByRoot           map[uint64]map[uint32]struct{}
 	rootUsesAllOuterLeafRefs map[uint64]bool
 }

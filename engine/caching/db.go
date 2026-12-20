@@ -25839,7 +25839,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewritePlan = plan
 					haveRewritePlan = true
-				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if stagePending && (!shouldRewrite || vlogGenerationIsStageConfirmSource(opts) || len(rewritePlan.SelectedSegments) == 0) {
 					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after penalty filter: %w", err))
@@ -25852,6 +25852,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					rewriteQueueEligible = nil
 					rewriteLedger = nil
 					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 			} else if shouldDeferVlogGenerationRewritePlanForAge(plan, planOpts.MinSegmentAge) {
 				if stagePending {

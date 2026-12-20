@@ -406,6 +406,10 @@ type ValueLogRewriteOnlineOptions struct {
 	// unpublished-output teardown and no caller-supplied guards), signaling
 	// the wrapper to retry ordinary stale reclamation without coalescing.
 	retryStaleOnlyWithoutCoalesce *bool
+	// coalesceCopyBytesByID carries per-segment live record lengths excluding
+	// 4 CRC bytes per physical record so MaxCopiedBytes selection matches
+	// execution byte accounting.
+	coalesceCopyBytesByID map[uint32]int64
 }
 
 const (
@@ -3040,13 +3044,14 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 	}
 
 	var liveByID map[uint32]int64
+	var liveCopyByID map[uint32]int64
 	var err error
 	// Without selection knobs, the plan is just the global totals and should not
 	// scan the tree to estimate live bytes. Explicit SourceFileIDs normally also
 	// skip estimation, except when callers provide stale-byte/ratio filters and
 	// need current live-byte economics for those exact IDs.
 	if rewritePlanNeedsLiveEstimate(opts) {
-		liveByID, err = db.estimateValueLogLiveBytesBySegment(ctx)
+		liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegment(ctx)
 		if err != nil {
 			return plan, err
 		}
@@ -3065,6 +3070,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
+		opts.coalesceCopyBytesByID = liveCopyByID
 		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
 		if err != nil {
 			return plan, err
@@ -3276,21 +3282,45 @@ func (db *DB) loadCachedValueLogRewriteRootHints(key valueLogRewriteLiveBytesKey
 	return segmentsByRoot, rootUsesAllOuterLeafRefs, true
 }
 
-func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}, rootUsesAllOuterLeafRefs map[uint64]bool) {
+func (db *DB) loadCachedValueLogLiveAndCopyBytes(key valueLogRewriteLiveBytesKey) (map[uint32]int64, map[uint32]int64, bool) {
+	if db == nil {
+		return nil, nil, false
+	}
+	db.rewritePlanLiveBytesMu.RLock()
+	if db.rewritePlanLiveBytesCache.key != key || db.rewritePlanLiveBytesCache.liveByID == nil {
+		db.rewritePlanLiveBytesMu.RUnlock()
+		return nil, nil, false
+	}
+	liveByID := db.rewritePlanLiveBytesCache.liveByID
+	liveCopyByID := db.rewritePlanLiveBytesCache.liveCopyByID
+	db.rewritePlanLiveBytesMu.RUnlock()
+	return liveByID, liveCopyByID, true
+}
+
+func (db *DB) storeCachedValueLogLiveAndCopyBytes(key valueLogRewriteLiveBytesKey, liveByID, liveCopyByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}, rootUsesAllOuterLeafRefs map[uint64]bool) {
 	if db == nil {
 		return
 	}
 	cloned := cloneValueLogLiveBytesMap(liveByID)
+	var clonedCopy map[uint32]int64
+	if liveCopyByID != nil {
+		clonedCopy = cloneValueLogLiveBytesMap(liveCopyByID)
+	}
 	clonedRoots := cloneValueLogReferencedSegmentsByRoot(segmentsByRoot)
 	clonedLeafLog := cloneRootUsesAllOuterLeafRefs(rootUsesAllOuterLeafRefs)
 	db.rewritePlanLiveBytesMu.Lock()
 	db.rewritePlanLiveBytesCache = valueLogRewriteLiveBytesCache{
 		key:                      key,
 		liveByID:                 cloned,
+		liveCopyByID:             clonedCopy,
 		segmentsByRoot:           clonedRoots,
 		rootUsesAllOuterLeafRefs: clonedLeafLog,
 	}
 	db.rewritePlanLiveBytesMu.Unlock()
+}
+
+func (db *DB) storeCachedValueLogLiveBytes(key valueLogRewriteLiveBytesKey, liveByID map[uint32]int64, segmentsByRoot map[uint64]map[uint32]struct{}, rootUsesAllOuterLeafRefs map[uint64]bool) {
+	db.storeCachedValueLogLiveAndCopyBytes(key, liveByID, nil, segmentsByRoot, rootUsesAllOuterLeafRefs)
 }
 
 func rootReferencesRewriteTarget(rootSegs map[uint32]struct{}, restrictSource, restrictSingleID bool, singleSourceID uint32, sourceIDs map[uint32]struct{}) bool {
@@ -3428,8 +3458,13 @@ func closeRewriteSnapshot(errp *error, snap *Snapshot) {
 	}
 }
 
-func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (_ map[uint32]int64, err error) {
-	estimate := func() (_ map[uint32]int64, err error) {
+func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (map[uint32]int64, error) {
+	liveByID, _, err := db.estimateValueLogLiveAndCopyBytesBySegment(ctx)
+	return liveByID, err
+}
+
+func (db *DB) estimateValueLogLiveAndCopyBytesBySegment(ctx context.Context) (_ map[uint32]int64, _ map[uint32]int64, err error) {
+	estimate := func() (_ map[uint32]int64, _ map[uint32]int64, err error) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -3437,13 +3472,13 @@ func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (_ map[uin
 		snap := db.AcquireSnapshot()
 		if snap == nil || snap.state == nil || snap.idx == nil {
 			closeRewriteSnapshot(&err, snap)
-			return nil, fmt.Errorf("missing snapshot state")
+			return nil, nil, fmt.Errorf("missing snapshot state")
 		}
 		defer closeRewriteSnapshot(&err, snap)
 		cacheKey, cacheable := rewritePlanLiveBytesKeyForState(snap.state)
 		if cacheable {
-			if liveByID, ok := db.loadCachedValueLogLiveBytes(cacheKey); ok {
-				return liveByID, nil
+			if liveByID, liveCopyByID, ok := db.loadCachedValueLogLiveAndCopyBytes(cacheKey); ok && liveCopyByID != nil {
+				return liveByID, liveCopyByID, nil
 			}
 		}
 		runRewritePlanLiveEstimateHook()
@@ -3451,25 +3486,26 @@ func (db *DB) estimateValueLogLiveBytesBySegment(ctx context.Context) (_ map[uin
 			Collectors: maintenanceReachabilityValueLogLiveBytes,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		liveByID := result.valueLogLiveBytesBySegment
+		liveCopyByID := result.valueLogLiveCopyBytesBySegment
 		if cacheable {
-			db.storeCachedValueLogLiveBytes(cacheKey, liveByID, result.valueLogReferencedSegmentsByRoot, result.rootUsesAllOuterLeafRefs)
+			db.storeCachedValueLogLiveAndCopyBytes(cacheKey, liveByID, liveCopyByID, result.valueLogReferencedSegmentsByRoot, result.rootUsesAllOuterLeafRefs)
 		}
-		return liveByID, nil
+		return liveByID, liveCopyByID, nil
 	}
 
-	liveByID, err := estimate()
+	liveByID, liveCopyByID, err := estimate()
 	if err != nil && errors.Is(err, valuelog.ErrFileNotFound) {
 		// Refresh/re-publish value-log set once when live-byte estimation races
 		// segment registration (for example, new outer-leaf segments).
 		if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
-			return nil, refreshErr
+			return nil, nil, refreshErr
 		}
 		return estimate()
 	}
-	return liveByID, err
+	return liveByID, liveCopyByID, err
 }
 
 type groupedRecordKey struct {
@@ -3581,6 +3617,7 @@ type rewriteSourceSegment struct {
 type rewriteCoalesceCandidate struct {
 	fileID    uint32
 	liveBytes int64
+	copyBytes int64
 }
 
 func isRewriteLaneReserved(lane uint32, reserved []uint32) bool {
@@ -3649,16 +3686,23 @@ func selectRewriteCoalesceAdditions(
 		return nil
 	}
 	var (
-		unselected   []rewriteCoalesceCandidate
-		alreadyCount int
-		alreadyBytes int64
+		unselected       []rewriteCoalesceCandidate
+		alreadyCount     int
+		alreadyBytes     int64
+		alreadyCopyBytes int64
 	)
 	for _, c := range pool {
+		copyBytes := c.copyBytes
+		if copyBytes <= 0 {
+			copyBytes = c.liveBytes
+		}
 		if _, ok := selected[c.fileID]; ok {
 			alreadyCount++
 			alreadyBytes += c.liveBytes
+			alreadyCopyBytes += copyBytes
 			continue
 		}
+		c.copyBytes = copyBytes
 		unselected = append(unselected, c)
 	}
 	if len(unselected) == 0 || alreadyCount+len(unselected) < rewriteCoalesceMinCount {
@@ -3671,10 +3715,6 @@ func selectRewriteCoalesceAdditions(
 			return nil
 		}
 	}
-	budgetBytes := maxSourceBytes
-	if maxCopiedBytes > 0 && (budgetBytes <= 0 || maxCopiedBytes < budgetBytes) {
-		budgetBytes = maxCopiedBytes
-	}
 	// Sort ascending by live bytes (then fileID) so small peers buddy up
 	// without repeatedly rewriting a much larger segment.
 	sort.SliceStable(unselected, func(i, j int) bool {
@@ -3686,11 +3726,11 @@ func selectRewriteCoalesceAdditions(
 	// Always try the peer-ratio-guarded pass first so a viable small group
 	// never drags in a much larger outlier solely because >=4 segments exist.
 	// Only fall back to standalone mode when the guarded pass finds no group.
-	if picked := pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, selectedBytes, remainingSlots, budgetBytes, targetSegBytes, false); len(picked) > 0 {
+	if picked := pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, false); len(picked) > 0 {
 		return picked
 	}
 	if len(unselected) >= rewriteCoalesceStandaloneCount {
-		return pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, selectedBytes, remainingSlots, budgetBytes, targetSegBytes, true)
+		return pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, true)
 	}
 	return nil
 }
@@ -3699,14 +3739,17 @@ func pickRewriteCoalesceGroup(
 	unselected []rewriteCoalesceCandidate,
 	alreadyCount int,
 	alreadyBytes int64,
+	alreadyCopyBytes int64,
 	selectedBytes int64,
+	maxSourceBytes int64,
+	maxCopiedBytes int64,
 	remainingSlots int,
-	budgetBytes int64,
 	targetSegBytes int64,
 	allowSkewedStandalone bool,
 ) []uint32 {
 	var picked []uint32
 	curSelectedBytes := selectedBytes
+	curCopyBytes := alreadyCopyBytes
 	curOutputBytes := alreadyBytes
 	groupLiveSum := alreadyBytes
 	groupCount := alreadyCount
@@ -3714,7 +3757,10 @@ func pickRewriteCoalesceGroup(
 		if remainingSlots >= 0 && len(picked) >= remainingSlots {
 			break
 		}
-		if budgetBytes > 0 && curSelectedBytes+c.liveBytes > budgetBytes {
+		if maxSourceBytes > 0 && curSelectedBytes+c.liveBytes > maxSourceBytes {
+			break
+		}
+		if maxCopiedBytes > 0 && curCopyBytes+c.copyBytes > maxCopiedBytes {
 			break
 		}
 		if curOutputBytes+c.liveBytes > targetSegBytes {
@@ -3733,6 +3779,7 @@ func pickRewriteCoalesceGroup(
 					// [100 KiB, 1 MiB, 1 MiB]) can still coalesce.
 					picked = picked[:0]
 					curSelectedBytes = selectedBytes
+					curCopyBytes = 0
 					curOutputBytes = 0
 					groupLiveSum = 0
 					groupCount = 0
@@ -3743,6 +3790,7 @@ func pickRewriteCoalesceGroup(
 		}
 		picked = append(picked, c.fileID)
 		curSelectedBytes += c.liveBytes
+		curCopyBytes += c.copyBytes
 		curOutputBytes += c.liveBytes
 		groupLiveSum += c.liveBytes
 		groupCount++
@@ -3984,9 +4032,16 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		}
 		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
 			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
+				copyBytes := liveBytes
+				if opts.coalesceCopyBytesByID != nil {
+					if cb, ok := opts.coalesceCopyBytesByID[id]; ok {
+						copyBytes = cb
+					}
+				}
 				coalescePool = append(coalescePool, rewriteCoalesceCandidate{
 					fileID:    id,
 					liveBytes: liveBytes,
+					copyBytes: copyBytes,
 				})
 				if coalesceSizes == nil {
 					coalesceSizes = make(map[uint32]int64)
@@ -4768,8 +4823,9 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	} else if hasRewriteSourceSelection(opts) {
 		active := currentValueLogIDs(&valuelog.Set{Files: files})
 		var liveByID map[uint32]int64
+		var liveCopyByID map[uint32]int64
 		if rewritePlanNeedsLiveEstimate(opts) {
-			liveByID, err = db.estimateValueLogLiveBytesBySegment(ctx)
+			liveByID, liveCopyByID, err = db.estimateValueLogLiveAndCopyBytesBySegment(ctx)
 			if err != nil {
 				releaseSet()
 				return stats, err
@@ -4783,6 +4839,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
+		opts.coalesceCopyBytesByID = liveCopyByID
 		var selStats rewriteSourceSelectionStats
 		sourceIDs, selStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
@@ -5623,7 +5680,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						stats.SegmentCountReductionAborted = true
 						var closeErr error
 						closeRewriteSnapshot(&closeErr, snap)
-						return stats, errors.Join(cleanupErr, closeErr)
+						return stats, joinNonNilErrors(cleanupErr, closeErr)
 					}
 					if autoRequireMultipleContributingSources && !isCoalesceOnlyPlan && !callerHasContributorGuard && opts.retryStaleOnlyWithoutCoalesce != nil {
 						var closeErr error
@@ -5632,10 +5689,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							*opts.retryStaleOnlyWithoutCoalesce = true
 							return stats, nil
 						}
-						return stats, errors.Join(cleanupErr, closeErr)
+						return stats, joinNonNilErrors(cleanupErr, closeErr)
 					}
 				}
-				err = errors.Join(err, cleanupErr)
+				err = joinNonNilErrors(err, cleanupErr)
 			}
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
@@ -5644,14 +5701,14 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	closeRewriteSnapshot(&err, snap)
 	if err != nil {
 		if deferPublishForSegmentReduction {
-			err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
+			err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 		}
 		return stats, err
 	}
 	if deferPublishForSegmentReduction {
 		if canceledErr != nil {
-			canceledErr = errors.Join(canceledErr, cleanupUnpublishedRewriteWriter(writer))
+			canceledErr = joinNonNilErrors(canceledErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -5663,7 +5720,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
 		if snapErr != nil {
-			snapErr = errors.Join(snapErr, cleanupUnpublishedRewriteWriter(writer))
+			snapErr = joinNonNilErrors(snapErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			return stats, snapErr
 		}
@@ -5745,19 +5802,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		if opts.SyncEachBatch {
 			if err := writer.Sync(); err != nil {
-				err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
+				err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
 		} else {
 			if err := writer.Flush(); err != nil {
-				err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
+				err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
 				writer = nil
 				return stats, err
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			err = errors.Join(err, cleanupUnpublishedRewriteWriter(writer))
+			err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
 			stats.RecordsCopied = 0
 			stats.ValueRecordsCopied = 0
@@ -5778,10 +5835,10 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				pendingCoalesceBatches = nil
 				for _, prev := range registeredCreated {
 					if db.valueLogManager != nil {
-						rollbackErr = errors.Join(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
+						rollbackErr = joinNonNilErrors(rollbackErr, db.valueLogManager.RemoveSegment(prev.fileID))
 					}
 				}
-				err = errors.Join(err, rollbackErr)
+				err = joinNonNilErrors(err, rollbackErr)
 				stats.RecordsCopied = 0
 				stats.ValueRecordsCopied = 0
 				stats.ValueBytesCopied = 0
@@ -11783,6 +11840,16 @@ func removeOldValueLogSegments(segments []logSegment) error {
 		}
 	}
 	return nil
+}
+
+func joinNonNilErrors(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return errors.Join(a, b)
 }
 
 // Reuse an original physical-cleanup receipt so its containing payload and

@@ -4346,7 +4346,16 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDTextArray
 		case "NULLIF":
 			if len(x.Args) > 0 {
-				return inferExprOID(x.Args[0], scope)
+				oid := inferExprOID(x.Args[0], scope)
+				if oid == OIDTextArray || oid == OIDVarcharArray {
+					return oid
+				}
+				if len(x.Args) >= 2 && isUntypedTextArrayCandidate(x.Args[0]) {
+					if oid2 := inferExprOID(x.Args[1], scope); oid2 == OIDTextArray || oid2 == OIDVarcharArray {
+						return OIDTextArray
+					}
+				}
+				return oid
 			}
 			return 0
 		case "COALESCE":
@@ -4488,6 +4497,17 @@ func pgTextOrVarcharArrayCastOID(targetType string) uint32 {
 func isNullLiteralExpr(e tdbsql.Expr) bool {
 	lit, ok := e.(*tdbsql.LiteralExpr)
 	return ok && lit.Val.Kind == query.KindNull
+}
+
+func isUntypedTextArrayCandidate(e tdbsql.Expr) bool {
+	if isNullLiteralExpr(e) {
+		return true
+	}
+	if _, ok := e.(*tdbsql.ParamExpr); ok {
+		return true
+	}
+	lit, ok := e.(*tdbsql.LiteralExpr)
+	return ok && lit.Val.Kind == query.KindString
 }
 
 func isIntOID(oid uint32) bool {

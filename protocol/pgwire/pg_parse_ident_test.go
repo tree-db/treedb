@@ -33,10 +33,12 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (COALESCE(parse_ident(NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') END, '{fallback}'))[1]`, OIDText, `fallback`},
+		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') ELSE '{fallback}' END, '{other}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
 		{`SELECT COALESCE((SELECT ARRAY['a']::text[]), '{}'::text[])`, OIDText, `["a"]`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
+		{`SELECT NULLIF('{a}', parse_ident('b'))`, OIDTextArray, `{a}`},
 		{`SELECT NULLIF(parse_ident('a'), '{b}')`, OIDTextArray, `{a}`},
 		{`SELECT COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT ARRAY['{}'::text[], '{}'::text[]]::text[]`, OIDTextArray, `{}`},
@@ -265,6 +267,11 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 		if len(res.rows) != 1 || len(res.rows[0]) != 1 {
 			t.Fatalf("%s: unexpected rows %q", q, res.rows)
 		}
+	}
+	if res := c.simpleQuery(`SELECT (COALESCE('{fallback}', ARRAY[name]))[1] FROM tr_pi`); res.err != nil {
+		t.Fatalf("COALESCE literal with ARRAY[text_col]: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != "fallback" {
+		t.Fatalf("COALESCE literal with ARRAY[text_col] = %q, want fallback", res.rows)
 	}
 
 	c.writeParse("pi_coalesce_param", `SELECT (COALESCE(parse_ident(NULL), $1))[1]`, nil)

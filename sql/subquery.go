@@ -6450,6 +6450,9 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			args = append(args, el)
 		}
+		if err := coerceCaseTextArrayBranches(n, args, nil); err != nil {
+			return nil, err
+		}
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
 		if n.Name == "ARRAY_TO_STRING" {

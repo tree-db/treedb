@@ -1419,6 +1419,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			args = append(args, el)
 		}
+		if err := coerceCaseTextArrayBranches(n, args, c.isTextScalarIdent); err != nil {
+			return nil, err
+		}
 		return query.Call("CASE", args...), nil
 
 	case *FuncExpr:
@@ -1577,7 +1580,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
 		}
-		if err := coerceCoalesceParseIdentLiterals(fn, args); err != nil {
+		if err := coerceCoalesceParseIdentLiteralsWithCols(fn, args, c.isTextScalarIdent); err != nil {
 			return nil, err
 		}
 		return query.Call(fn.Name, args...), nil
@@ -2191,6 +2194,11 @@ func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, b
 		return "JSONB", false
 	}
 	return arrayToStringColumnScalarType(*col), false
+}
+
+func (c *selectCompiler) isTextScalarIdent(id *IdentExpr) bool {
+	col := c.lookupRowColumn(id)
+	return col != nil && col.ArrayElementType == "" && col.Type == collections.RowColString
 }
 
 func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {

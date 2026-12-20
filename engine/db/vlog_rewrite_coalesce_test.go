@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -1976,6 +1977,103 @@ func TestCleanupUnpublishedRewriteWriter_DiscardsPendingWithoutFlushing(t *testi
 	}
 }
 
+func TestCleanupUnpublishedRewriteWriter_SkipsReboundPathAndDeduplicates(t *testing.T) {
+	dir := t.TempDir()
+	prevRemove := removeUnpublishedRewriteSegment
+	var removed []string
+	removeUnpublishedRewriteSegment = func(p string) error {
+		removed = append(removed, p)
+		return os.Remove(p)
+	}
+	defer func() { removeUnpublishedRewriteSegment = prevRemove }()
+
+	// Case 1: createdSegments containing currentPath removes the matching file exactly once.
+	wDedup := newRewriteWriter(dir, defaultRewriteLaneID, 0, 1<<20)
+	if err := wDedup.rotate(); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	dedupPath := wDedup.currentPath
+	removed = nil
+	if err := cleanupUnpublishedRewriteWriter(wDedup); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriter(dedup): %v", err)
+	}
+	if len(removed) != 1 || filepath.Clean(removed[0]) != filepath.Clean(dedupPath) {
+		t.Fatalf("expected exactly one remove of %s, got=%v", dedupPath, removed)
+	}
+	if _, err := os.Stat(dedupPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed, stat err=%v", dedupPath, err)
+	}
+
+	// Case 2: rebound createdSegment pathname survives cleanup and returns conflict + recovery required.
+	wRebound := newRewriteWriter(dir, defaultRewriteLaneID, 1, 1<<20)
+	if err := wRebound.rotate(); err != nil {
+		t.Fatalf("rotate rebound: %v", err)
+	}
+	reboundPath := wRebound.currentPath
+	replacementData := []byte("replacement-must-survive")
+	if err := os.Remove(reboundPath); err != nil {
+		t.Fatalf("remove original: %v", err)
+	}
+	if err := os.WriteFile(reboundPath, replacementData, 0o644); err != nil {
+		t.Fatalf("write replacement: %v", err)
+	}
+	removed = nil
+	err := cleanupUnpublishedRewriteWriter(wRebound)
+	if !errors.Is(err, rootpublication.ErrResourceConflict) || !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("expected ErrResourceConflict + ErrRecoveryRequired on rebound created segment, got=%v", err)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("expected rebound path not passed to remove, got=%v", removed)
+	}
+	got, readErr := os.ReadFile(reboundPath)
+	if readErr != nil || !bytes.Equal(got, replacementData) {
+		t.Fatalf("expected replacement file to survive intact, got=%q err=%v", got, readErr)
+	}
+
+	// Case 3: rotation fails before noteCreatedSegment AND currentPath is rebound while writer fd is open ->
+	// cleanup captures identity from open writer handle before closing and preserves the replacement.
+	injectedErr := errors.New("injected StableIdentity failure")
+	prevStable := rewriteWriterStableIdentity
+	calls := 0
+	rewriteWriterStableIdentity = func(w *valuelog.Writer) (rootpublication.StableIdentity, error) {
+		calls++
+		if calls == 2 {
+			return rootpublication.StableIdentity{}, injectedErr
+		}
+		return w.StableIdentity()
+	}
+	defer func() { rewriteWriterStableIdentity = prevStable }()
+
+	wRotRebound := newRewriteWriter(dir, defaultRewriteLaneID, 2, 1<<20)
+	if err := wRotRebound.rotate(); err != nil {
+		t.Fatalf("first rotate: %v", err)
+	}
+	firstPath := wRotRebound.currentPath
+	if err := wRotRebound.rotate(); !errors.Is(err, injectedErr) {
+		t.Fatalf("second rotate expected injected error, got=%v", err)
+	}
+	secondPath := wRotRebound.currentPath
+	replacement2 := []byte("rotated-replacement-must-survive")
+	if err := os.Remove(secondPath); err != nil {
+		t.Fatalf("remove rotated original: %v", err)
+	}
+	if err := os.WriteFile(secondPath, replacement2, 0o644); err != nil {
+		t.Fatalf("write rotated replacement: %v", err)
+	}
+	removed = nil
+	err = cleanupUnpublishedRewriteWriter(wRotRebound)
+	if !errors.Is(err, rootpublication.ErrResourceConflict) || !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("expected ErrResourceConflict + ErrRecoveryRequired on rebound unrecorded currentPath, got=%v", err)
+	}
+	if len(removed) != 1 || filepath.Clean(removed[0]) != filepath.Clean(firstPath) {
+		t.Fatalf("expected only %s removed (not rebound %s), got=%v", firstPath, secondPath, removed)
+	}
+	got2, readErr := os.ReadFile(secondPath)
+	if readErr != nil || !bytes.Equal(got2, replacement2) {
+		t.Fatalf("expected rotated replacement file to survive intact, got=%q err=%v", got2, readErr)
+	}
+}
+
 func TestValueLogRewriteOnline_UnrestrictedLocalRequireSegmentCountReduction(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1986,11 +2084,20 @@ func TestValueLogRewriteOnline_UnrestrictedLocalRequireSegmentCountReduction(t *
 	defer func() { _ = d.Close() }()
 
 	vals := make(map[string][]byte, 2)
+	var expectedRequestedBytes int64
+	var wantIDs []uint32
 	for seq := uint32(1); seq <= 2; seq++ {
 		val := bytes.Repeat([]byte{byte(0x80 + seq)}, 2048)
 		key := fmt.Sprintf("unres-%d", seq)
 		vals[key] = val
 		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(9_100_000+seq*10), 1, func(int) []byte { return val })
+		segPath := filepath.Join(dir, "value_vlog", fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+		fi, err := os.Stat(segPath)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", segPath, err)
+		}
+		expectedRequestedBytes += fi.Size()
+		wantIDs = append(wantIDs, mustRewriteLaneFileID(t, defaultRewriteLaneID, seq))
 		b := d.NewBatch().(*Batch)
 		if err := b.SetPointer([]byte(key), ptrs[0]); err != nil {
 			t.Fatalf("SetPointer(%d): %v", seq, err)
@@ -2012,6 +2119,21 @@ func TestValueLogRewriteOnline_UnrestrictedLocalRequireSegmentCountReduction(t *
 	}
 	if stats.RecordsCopied != 2 {
 		t.Fatalf("expected unrestricted local rewrite with 2 small segments to consolidate both records, got RecordsCopied=%d", stats.RecordsCopied)
+	}
+	if stats.SourceSegmentsRequested != 2 {
+		t.Fatalf("expected SourceSegmentsRequested=2, got=%d", stats.SourceSegmentsRequested)
+	}
+	if stats.SourceBytesRequested != expectedRequestedBytes {
+		t.Fatalf("expected SourceBytesRequested=%d, got=%d", expectedRequestedBytes, stats.SourceBytesRequested)
+	}
+	if stats.SourceSegmentsStillReferenced != 0 || stats.SourceBytesStillReferenced != 0 || len(stats.SourceFileIDsStillReferenced) != 0 {
+		t.Fatalf("expected 0 still-referenced source accounting, got segs=%d bytes=%d ids=%v", stats.SourceSegmentsStillReferenced, stats.SourceBytesStillReferenced, stats.SourceFileIDsStillReferenced)
+	}
+	if stats.SourceSegmentsUnreferenced != 2 || stats.SourceBytesUnreferenced != expectedRequestedBytes {
+		t.Fatalf("expected SourceSegmentsUnreferenced=2 and SourceBytesUnreferenced=%d, got segs=%d bytes=%d", expectedRequestedBytes, stats.SourceSegmentsUnreferenced, stats.SourceBytesUnreferenced)
+	}
+	if !slices.Equal(stats.SourceFileIDsUnreferenced, wantIDs) {
+		t.Fatalf("expected SourceFileIDsUnreferenced=%v, got=%v", wantIDs, stats.SourceFileIDsUnreferenced)
 	}
 	for k, want := range vals {
 		got, err := d.Get([]byte(k))

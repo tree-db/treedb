@@ -4899,6 +4899,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		sourceSegmentCount = len(sourceIDs)
 		stats.SourceSegmentsRequested = sourceSegmentCount
 	}
+	if !restrictSource && (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || autoRequireMultipleContributingSources) {
+		// Derive unrestricted local rewrite segment count and source accounting
+		// from the eligible local segments in oldValueIDs (remote segments are
+		// already excluded when !AllowRemoteRehydration).
+		sourceIDs = make(map[uint32]struct{}, len(oldValueIDs))
+		sourceSegmentBytes = make(map[uint32]int64, len(oldValueIDs))
+		for id := range oldValueIDs {
+			sourceIDs[id] = struct{}{}
+			sourceSegmentBytes[id] = fileSize(files[id])
+		}
+		sourceSegmentCount = len(sourceIDs)
+		stats.SourceSegmentsRequested = sourceSegmentCount
+	}
 	if sourceSegmentCount > 0 && stats.SourceBytesRequested == 0 {
 		if restrictSingleID {
 			if size, ok := sourceSegmentBytes[singleSourceID]; ok && size > 0 {
@@ -4923,12 +4936,6 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		return stats, nil
 	}
 	callerHasContributorGuard := opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || len(opts.RequiredContributingPeerIDs) > 0
-	if !restrictSource && (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || autoRequireMultipleContributingSources) {
-		// Derive unrestricted local rewrite segment count from the eligible
-		// local segments in oldValueIDs (remote segments are already excluded
-		// when !AllowRemoteRehydration).
-		sourceSegmentCount = len(oldValueIDs)
-	}
 	var requiredContributingPeers map[uint32]struct{}
 	if opts.RequireMultipleContributingSources && len(opts.RequiredContributingPeerIDs) > 0 {
 		requiredContributingPeers = make(map[uint32]struct{}, len(opts.RequiredContributingPeerIDs))
@@ -8279,6 +8286,7 @@ type rewriteWriter struct {
 	// CurrentValueLogSegment can avoid per-call path/fileID recomputation.
 	currentPath            string
 	currentFileID          uint32
+	currentIdentity        rootpublication.StableIdentity
 	leafCurrentPath        string
 	leafCurrentFileID      uint32
 	stableResourcePins     *rootpublication.IdentityPinRegistry
@@ -9615,24 +9623,38 @@ func (w *rewriteWriter) rotate() error {
 		w.seq = nextSeq
 		w.currentPath = path
 		w.currentFileID = fileID
+		w.currentIdentity = rootpublication.StableIdentity{}
 		if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
+			fallbackIdentity, fallbackIdentityErr := w.w.StableIdentity()
 			cleanupErr := w.w.Close()
 			if cleanupErr == nil {
 				w.w = nil
 			}
-			rmErr := removeUnpublishedRewriteSegment(path)
+			var rmErr error
+			if fallbackIdentityErr != nil {
+				cleanupErr = joinOriginalWriterCleanup(cleanupErr, fallbackIdentityErr)
+			} else if fallbackIdentity == (rootpublication.StableIdentity{}) {
+				cleanupErr = joinOriginalWriterCleanup(cleanupErr, errors.Join(
+					fmt.Errorf("%w: unpublished rewrite segment %d missing identity", rootpublication.ErrResourceConflict, fileID),
+					ErrRecoveryRequired,
+				))
+			} else {
+				rmErr = removeUnpublishedRewriteSegmentChecked(path, fileID, fallbackIdentity)
+			}
 			if rmErr != nil && !os.IsNotExist(rmErr) {
 				cleanupErr = joinOriginalWriterCleanup(cleanupErr, rmErr)
-			} else {
+			} else if fallbackIdentityErr == nil && fallbackIdentity != (rootpublication.StableIdentity{}) {
 				if w.hideUnpublishedManager != nil && len(w.hiddenUnpublishedIDs) > 0 {
 					w.hiddenUnpublishedIDs = w.hiddenUnpublishedIDs[:len(w.hiddenUnpublishedIDs)-1]
 					w.hideUnpublishedManager.UnhideUnpublishedSegment(fileID)
 				}
 				w.currentPath = ""
 				w.currentFileID = 0
+				w.currentIdentity = rootpublication.StableIdentity{}
 			}
 			return joinOriginalWriterCleanup(err, cleanupErr)
 		}
+		w.currentIdentity = w.createdSegments[len(w.createdSegments)-1].identity
 		return nil
 	}
 	hideID()
@@ -9646,9 +9668,11 @@ func (w *rewriteWriter) rotate() error {
 	w.seq = nextSeq
 	w.currentPath = path
 	w.currentFileID = fileID
+	w.currentIdentity = rootpublication.StableIdentity{}
 	if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
 		return err
 	}
+	w.currentIdentity = w.createdSegments[len(w.createdSegments)-1].identity
 	return nil
 }
 
@@ -10476,6 +10500,30 @@ func (w *rewriteWriter) createdFileIDs() ([]uint32, error) {
 	return w.createdIDs[:len(w.createdIDs):len(w.createdIDs)], nil
 }
 
+func removeUnpublishedRewriteSegmentChecked(path string, fileID uint32, expected rootpublication.StableIdentity) error {
+	if expected != (rootpublication.StableIdentity{}) {
+		file, err := os.Open(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		actual, identityErr := rootpublication.StableIdentityFromFile(file)
+		closeErr := file.Close()
+		if identityErr != nil || closeErr != nil {
+			return errors.Join(identityErr, closeErr)
+		}
+		if !rootpublication.SamePhysicalIdentity(actual, expected) {
+			return errors.Join(
+				fmt.Errorf("%w: unpublished rewrite segment %d path was rebound", rootpublication.ErrResourceConflict, fileID),
+				ErrRecoveryRequired,
+			)
+		}
+	}
+	return removeUnpublishedRewriteSegment(path)
+}
+
 func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 	if w == nil {
 		return nil
@@ -10493,6 +10541,25 @@ func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 	w.pendingDictRaw = 0
 	w.leafBatchRecords = w.leafBatchRecords[:0]
 	w.leafBatchValuePtrs = w.leafBatchValuePtrs[:0]
+	createdPaths := make(map[string]struct{}, len(created))
+	for _, seg := range created {
+		if seg.path != "" {
+			createdPaths[filepath.Clean(seg.path)] = struct{}{}
+		}
+	}
+	currentPath := w.currentPath
+	currentFileID := w.currentFileID
+	currentIdentity := w.currentIdentity
+	needCurrentCleanup := false
+	if currentPath != "" {
+		if _, already := createdPaths[filepath.Clean(currentPath)]; !already {
+			needCurrentCleanup = true
+		}
+	}
+	var currentIdentityErr error
+	if needCurrentCleanup && currentIdentity == (rootpublication.StableIdentity{}) && w.w != nil {
+		currentIdentity, currentIdentityErr = w.w.StableIdentity()
+	}
 	var cleanupErr error
 	if w.w != nil {
 		cleanupErr = joinOriginalWriterCleanup(cleanupErr, w.w.Close())
@@ -10503,16 +10570,29 @@ func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 		w.leafW = nil
 	}
 	w.closeTemplateCompression()
+	removedPaths := make(map[string]struct{}, len(created)+1)
 	for _, seg := range created {
 		if seg.path == "" {
 			continue
 		}
-		if err := removeUnpublishedRewriteSegment(seg.path); err != nil && !os.IsNotExist(err) {
+		cleanPath := filepath.Clean(seg.path)
+		if _, already := removedPaths[cleanPath]; already {
+			continue
+		}
+		removedPaths[cleanPath] = struct{}{}
+		if err := removeUnpublishedRewriteSegmentChecked(seg.path, seg.fileID, seg.identity); err != nil && !os.IsNotExist(err) {
 			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}
-	if w.currentPath != "" {
-		if err := removeUnpublishedRewriteSegment(w.currentPath); err != nil && !os.IsNotExist(err) {
+	if needCurrentCleanup {
+		if currentIdentityErr != nil {
+			cleanupErr = joinOriginalWriterCleanup(cleanupErr, currentIdentityErr)
+		} else if currentIdentity == (rootpublication.StableIdentity{}) {
+			cleanupErr = joinOriginalWriterCleanup(cleanupErr, errors.Join(
+				fmt.Errorf("%w: unpublished rewrite segment %d missing identity", rootpublication.ErrResourceConflict, currentFileID),
+				ErrRecoveryRequired,
+			))
+		} else if err := removeUnpublishedRewriteSegmentChecked(currentPath, currentFileID, currentIdentity); err != nil && !os.IsNotExist(err) {
 			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}

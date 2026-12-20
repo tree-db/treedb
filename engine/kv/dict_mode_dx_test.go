@@ -158,12 +158,16 @@ func TestValueLogCompressionAuto_DefaultsToDictTrainingAndProbesDict(t *testing.
 	if stats == nil {
 		t.Fatalf("Stats: nil")
 	}
-	dictFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
-	if dictFrames == 0 {
-		t.Fatalf("expected auto mode to probe dict frames, got frames.dict=%q frames.block_lz4=%q frames.block_snappy=%q frames.off=%q last_applied_dict_id=%q",
+	dictZSTDFrames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict"], 10, 64)
+	dictLZ4Frames, _ := strconv.ParseUint(stats["treedb.cache.vlog_auto.frames.dict_lz4"], 10, 64)
+	if dictZSTDFrames+dictLZ4Frames == 0 {
+		t.Fatalf("expected auto mode to probe dict frames, got frames.dict=%q frames.dict_lz4=%q frames.block_lz4=%q frames.block_snappy=%q frames.block_minlz=%q frames.block_zstd=%q frames.off=%q last_applied_dict_id=%q",
 			stats["treedb.cache.vlog_auto.frames.dict"],
+			stats["treedb.cache.vlog_auto.frames.dict_lz4"],
 			stats["treedb.cache.vlog_auto.frames.block_lz4"],
 			stats["treedb.cache.vlog_auto.frames.block_snappy"],
+			stats["treedb.cache.vlog_auto.frames.block_minlz"],
+			stats["treedb.cache.vlog_auto.frames.block_zstd"],
 			stats["treedb.cache.vlog_auto.frames.off"],
 			stats["treedb.cache.vlog_dict.last_applied_dict_id"],
 		)

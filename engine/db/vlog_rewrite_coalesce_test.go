@@ -3454,3 +3454,144 @@ func TestValueLogRewriteOnline_DeferredCoalesceBatchSize1With1600ShortKeysSuccee
 		}
 	}
 }
+
+func TestValueLogRewriteOnline_SparseMixedPlanPreservesCallerRequiredPeers(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Sparse mixed plan: stale lane-253 seq 1 + live lane-253 seq 2 (+ active seq 3).
+	// Caller explicitly requires absent peer IDs {98, 99}. Automatic mixed-plan
+	// peer discovery must NOT overwrite the caller's RequiredContributingPeerIDs.
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 28_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("S"), 4096)
+		}
+		return bytes.Repeat([]byte("D"), 4096)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 28_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("L"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 28_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 4096)
+	})
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("s1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(1): %v", err)
+	}
+	if err := b.SetPointer([]byte("l2"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(2): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	missingA := mustRewriteLaneFileID(t, defaultRewriteLaneID, 98)
+	missingB := mustRewriteLaneFileID(t, defaultRewriteLaneID, 99)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:               0.30,
+		MinSegmentStaleBytes:               1,
+		AllowSmallRewriteLaneCoalesce:      true,
+		RequireMultipleContributingSources: true,
+		RequiredContributingPeerIDs:        []uint32{missingA, missingB},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if !stats.SegmentCountReductionAborted {
+		t.Fatalf("expected SegmentCountReductionAborted=true when caller's required peers are absent")
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected 0 RecordsCopied when caller's required peers are absent, got=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected no temp segment created (3 files), got=%d", len(entries))
+	}
+}
+
+func TestCompactStorage_MixedSwapCapExceededRetriesStaleOnlyReclamation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Stale lane-253 seq 1 (1 live + 1 dead) + fully live lane-253 seq 2 (2 live)
+	// + active lane-253 seq 3. With deferredRewriteSwapMaxCount = 2, the
+	// automatic mixed plan (3 live swaps) exceeds the swap cap, so
+	// CompactStorage must retry ordinary stale reclamation (1 live swap)
+	// without coalescing and reclaim seq 1 without returning an error.
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 29_100_000, 2, func(i int) []byte {
+		if i == 0 {
+			return bytes.Repeat([]byte("S"), 4096)
+		}
+		return bytes.Repeat([]byte("D"), 4096)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 29_200_000, 2, func(i int) []byte {
+		return bytes.Repeat([]byte("L"), 4096)
+	})
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 29_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 4096)
+	})
+
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("mix-s1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(s1): %v", err)
+	}
+	if err := b.SetPointer([]byte("mix-l2-0"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(l2-0): %v", err)
+	}
+	if err := b.SetPointer([]byte("mix-l2-1"), ptrs2[1]); err != nil {
+		t.Fatalf("SetPointer(l2-1): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	prevMaxCount := deferredRewriteSwapMaxCount
+	deferredRewriteSwapMaxCount = 2
+	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	csStats, err := d.CompactStorage(ctx, CompactStorageOptions{
+		Mode: CompactStorageQuick,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage should retry stale-only reclamation on mixed swap-cap abort, got=%v", err)
+	}
+	var reclaimedStale, touchedLive bool
+	for _, id := range csStats.ValueLogRewrite.SourceFileIDsUnreferenced {
+		if id == id1 {
+			reclaimedStale = true
+		}
+		if id == id2 {
+			touchedLive = true
+		}
+	}
+	if !reclaimedStale {
+		t.Fatalf("expected stale segment %d reclaimed on retry, got unref=%v", id1, csStats.ValueLogRewrite.SourceFileIDsUnreferenced)
+	}
+	if touchedLive {
+		t.Fatalf("expected fully-live coalesce peer %d left untouched on stale-only retry, got unref=%v", id2, csStats.ValueLogRewrite.SourceFileIDsUnreferenced)
+	}
+}

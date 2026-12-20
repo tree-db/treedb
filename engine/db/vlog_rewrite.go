@@ -396,6 +396,11 @@ type ValueLogRewriteOnlineOptions struct {
 	// the first pass so the follow-up coalescing pass charges MaxSourceBytes
 	// against estimated live bytes rather than physical segment sizes.
 	firstPassSelectedLiveBytes *int64
+	// retryStaleOnlyWithoutCoalesce is set to true when an automatically
+	// constructed mixed plan exceeds the deferred swap cap (with clean
+	// unpublished-output teardown and no caller-supplied guards), signaling
+	// the wrapper to retry ordinary stale reclamation without coalescing.
+	retryStaleOnlyWithoutCoalesce *bool
 }
 
 const (
@@ -4461,6 +4466,7 @@ func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRe
 func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogRewriteOnlineOptions, lockMaintenance bool, owner *transactionowner.Owner) (stats ValueLogRewriteStats, err error) {
 	var runFollowUpCoalesce bool
 	var firstPassSelectedLiveBytes int64
+	var retryStaleOnlyWithoutCoalesce bool
 	allowFollowUp := !opts.coalesceOnlyPass &&
 		!opts.RequireSegmentCountReduction &&
 		!opts.RequireMultipleContributingSources &&
@@ -4468,10 +4474,23 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if allowFollowUp {
 		opts.runFollowUpCoalesce = &runFollowUpCoalesce
 		opts.firstPassSelectedLiveBytes = &firstPassSelectedLiveBytes
+		opts.retryStaleOnlyWithoutCoalesce = &retryStaleOnlyWithoutCoalesce
 	}
 	stats, err = db.valueLogRewriteOnlineOnceWithOwner(ctx, opts, lockMaintenance, owner)
-	if err != nil || stats.SegmentCountReductionAborted || !runFollowUpCoalesce || !allowFollowUp || (ctx != nil && ctx.Err() != nil) {
+	if err != nil {
 		return stats, err
+	}
+	if retryStaleOnlyWithoutCoalesce && allowFollowUp && (ctx == nil || ctx.Err() == nil) {
+		staleOnlyOpts := opts
+		staleOnlyOpts.AllowSmallRewriteLaneCoalesce = false
+		staleOnlyOpts.precomputedAudit = nil
+		staleOnlyOpts.runFollowUpCoalesce = nil
+		staleOnlyOpts.firstPassSelectedLiveBytes = nil
+		staleOnlyOpts.retryStaleOnlyWithoutCoalesce = nil
+		return db.valueLogRewriteOnlineOnceWithOwner(ctx, staleOnlyOpts, lockMaintenance, owner)
+	}
+	if stats.SegmentCountReductionAborted || !runFollowUpCoalesce || !allowFollowUp || (ctx != nil && ctx.Err() != nil) {
+		return stats, nil
 	}
 	followUp := opts
 	followUp.coalesceOnlyPass = true
@@ -4651,17 +4670,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		stats.BytesBefore += sz
 	}
 	var (
-		sourceIDs            map[uint32]struct{}
-		sourceChunkSet       map[valueLogChunkKey]ValueLogRewritePlanChunk
-		sourceChunkBytes     int64
-		singleSourceID       uint32
-		restrictSource       bool
-		restrictSingleID     bool
-		precomputedAuditUsed bool
-		isCoalesceOnlyPlan   bool
-		sourceSegmentCount   int
-		sourceSegmentBytes   map[uint32]int64
-		sourceLiveByID       map[uint32]int64
+		sourceIDs                              map[uint32]struct{}
+		sourceChunkSet                         map[valueLogChunkKey]ValueLogRewritePlanChunk
+		sourceChunkBytes                       int64
+		singleSourceID                         uint32
+		restrictSource                         bool
+		restrictSingleID                       bool
+		precomputedAuditUsed                   bool
+		isCoalesceOnlyPlan                     bool
+		autoRequireMultipleContributingSources bool
+		autoRequiredContributingPeerIDs        map[uint32]struct{}
+		sourceSegmentCount                     int
+		sourceSegmentBytes                     map[uint32]int64
+		sourceLiveByID                         map[uint32]int64
 	)
 	if hasExplicitRewriteChunks(opts) {
 		sourceChunkBytes = normalizeValueLogRewriteChunkBytes(opts.SourceChunkBytes)
@@ -4703,8 +4724,17 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		precomputedAuditUsed = true
 		isCoalesceOnlyPlan = precomputed.coalesceOnly
 		if !isCoalesceOnlyPlan && len(precomputed.coalescePeerIDs) > 0 {
-			opts.RequireMultipleContributingSources = true
-			opts.RequiredContributingPeerIDs = append([]uint32(nil), precomputed.coalescePeerIDs...)
+			autoRequiredContributingPeerIDs = make(map[uint32]struct{}, len(precomputed.coalescePeerIDs))
+			for _, id := range precomputed.coalescePeerIDs {
+				if id != 0 {
+					autoRequiredContributingPeerIDs[id] = struct{}{}
+				}
+			}
+			if len(autoRequiredContributingPeerIDs) > 0 {
+				autoRequireMultipleContributingSources = true
+			} else {
+				autoRequiredContributingPeerIDs = nil
+			}
 		}
 		sourceLiveByID = precomputed.liveBytesBySegment
 		if precomputed.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
@@ -4760,13 +4790,17 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if len(sourceIDs) >= 2 && len(selStats.coalesceOnlyIDs) == len(sourceIDs) {
 			isCoalesceOnlyPlan = true
 		} else if len(selStats.coalesceOnlyIDs) > 0 && len(selStats.coalescePeerIDs) > 0 {
-			peers := make([]uint32, 0, len(selStats.coalescePeerIDs))
+			autoRequiredContributingPeerIDs = make(map[uint32]struct{}, len(selStats.coalescePeerIDs))
 			for id := range selStats.coalescePeerIDs {
-				peers = append(peers, id)
+				if id != 0 {
+					autoRequiredContributingPeerIDs[id] = struct{}{}
+				}
 			}
-			sort.Slice(peers, func(i, j int) bool { return peers[i] < peers[j] })
-			opts.RequireMultipleContributingSources = true
-			opts.RequiredContributingPeerIDs = peers
+			if len(autoRequiredContributingPeerIDs) > 0 {
+				autoRequireMultipleContributingSources = true
+			} else {
+				autoRequiredContributingPeerIDs = nil
+			}
 		}
 		if selStats.skippedCoalesceForUnrelatedStale && opts.runFollowUpCoalesce != nil {
 			*opts.runFollowUpCoalesce = true
@@ -4829,7 +4863,8 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		stats.BytesAfter = stats.BytesBefore
 		return stats, nil
 	}
-	if !restrictSource && (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) {
+	callerHasContributorGuard := opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || len(opts.RequiredContributingPeerIDs) > 0
+	if !restrictSource && (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || autoRequireMultipleContributingSources) {
 		// Derive unrestricted local rewrite segment count from the eligible
 		// local segments in oldValueIDs (remote segments are already excluded
 		// when !AllowRemoteRehydration).
@@ -4847,28 +4882,37 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			requiredContributingPeers = nil
 		}
 	}
-	survivingSourceCount := sourceSegmentCount
-	if len(requiredContributingPeers) > 0 {
-		survivingSourceCount = 0
+	countSurviving := func(peerSet map[uint32]struct{}) int {
+		n := 0
 		if restrictSource {
-			for id := range requiredContributingPeers {
+			for id := range peerSet {
 				if _, ok := sourceIDs[id]; ok {
-					survivingSourceCount++
+					n++
 				}
 			}
-		} else {
-			for id := range requiredContributingPeers {
-				if _, ok := oldValueIDs[id]; ok {
-					survivingSourceCount++
-				}
+			return n
+		}
+		for id := range peerSet {
+			if _, ok := oldValueIDs[id]; ok {
+				n++
 			}
 		}
+		return n
 	}
-	if (opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && survivingSourceCount < 2 {
+	survivingSourceCount := sourceSegmentCount
+	if len(requiredContributingPeers) > 0 {
+		survivingSourceCount = countSurviving(requiredContributingPeers)
+	}
+	survivingAutoCount := sourceSegmentCount
+	if len(autoRequiredContributingPeerIDs) > 0 {
+		survivingAutoCount = countSurviving(autoRequiredContributingPeerIDs)
+	}
+	if ((opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && survivingSourceCount < 2) ||
+		(autoRequireMultipleContributingSources && survivingAutoCount < 2) {
 		// Segment-count reduction and multi-contributor coalescing require at
-		// least two surviving sources (from RequiredContributingPeerIDs when
-		// specified); do not rewrite a lone segment when a peer is missing or
-		// invalid.
+		// least two surviving sources (checked independently for caller and
+		// auto mixed-plan peer sets); do not rewrite a lone segment when a
+		// peer is missing or invalid.
 		db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 		releaseSet()
 		stats.SegmentsAfter = stats.SegmentsBefore
@@ -4876,7 +4920,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		stats.SegmentCountReductionAborted = true
 		return stats, nil
 	}
-	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources) && survivingSourceCount >= 2
+	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction || opts.RequireMultipleContributingSources || autoRequireMultipleContributingSources) && sourceSegmentCount >= 2
 	skipGroupIDs := sourceIDs
 	skipGroupSizes := sourceSegmentBytes
 	if deferPublishForSegmentReduction && len(skipGroupIDs) == 0 && !restrictSource {
@@ -5575,6 +5619,15 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 						closeRewriteSnapshot(&closeErr, snap)
 						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)
 					}
+					if autoRequireMultipleContributingSources && !isCoalesceOnlyPlan && !callerHasContributorGuard && opts.retryStaleOnlyWithoutCoalesce != nil {
+						var closeErr error
+						closeRewriteSnapshot(&closeErr, snap)
+						if cleanupErr == nil && closeErr == nil {
+							*opts.retryStaleOnlyWithoutCoalesce = true
+							return stats, nil
+						}
+						return stats, joinOriginalWriterCleanup(cleanupErr, closeErr)
+					}
 				}
 				err = joinOriginalWriterCleanup(err, cleanupErr)
 			}
@@ -5627,6 +5680,21 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				contributingPeers := 0
 				for id := range contributingSourceIDs {
 					if _, ok := requiredContributingPeers[id]; ok {
+						contributingPeers++
+					}
+				}
+				if contributingPeers < 2 {
+					shouldAbortForReduction = true
+				}
+			} else if len(contributingSourceIDs) < 2 {
+				shouldAbortForReduction = true
+			}
+		}
+		if autoRequireMultipleContributingSources {
+			if len(autoRequiredContributingPeerIDs) > 0 {
+				contributingPeers := 0
+				for id := range contributingSourceIDs {
+					if _, ok := autoRequiredContributingPeerIDs[id]; ok {
 						contributingPeers++
 					}
 				}

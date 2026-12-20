@@ -238,7 +238,12 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 				recordErr(fmt.Errorf("concurrent Get(%s): %w", lk, err))
 				return
 			}
-			if lv != nil {
+			if lv == nil {
+				if lastLiveVer[lIdx] != 0 {
+					recordErr(fmt.Errorf("concurrent Get(%s) disappeared after observing version=%d", lk, lastLiveVer[lIdx]))
+					return
+				}
+			} else {
 				ver, ok := leafPackSoakVerifyLiveValue(lIdx, lv)
 				if !ok {
 					recordErr(fmt.Errorf("concurrent Get(%s) corrupt live payload len=%d", lk, len(lv)))
@@ -409,6 +414,9 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 	}
 	if sealedGens*5 >= initialSealedGens {
 		t.Fatalf("expected >5x reduction in sealed generations: initial=%d final=%d", initialSealedGens, sealedGens)
+	}
+	if finalLeafFiles*5 >= initialLeafFiles {
+		t.Fatalf("expected >5x reduction in leaf_vlog files: initial=%d final=%d", initialLeafFiles, finalLeafFiles)
 	}
 	if initialDeadBytes > 0 && finalDeadBytes*5 >= initialDeadBytes {
 		t.Fatalf("expected >5x reduction in dead leaf bytes: initial=%d final=%d", initialDeadBytes, finalDeadBytes)

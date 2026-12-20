@@ -351,6 +351,7 @@ type vlogCompressionSelector struct {
 	dictGeneration        uint64
 	dictGenerationAuthor  bool
 	activeDictEntries     [vlogDictClassCount]dictClassMetricsEntry
+	dictClassEpochs       [vlogDictClassCount]uint64
 	lastCounters          compresspolicy.BoundedDecisionCounters
 	lastGeometry          valuelog.FrameGeometryDecision
 	lastGeometryCodec     valuelog.BlockCodec
@@ -455,6 +456,7 @@ func (s *vlogCompressionSelector) saveActiveDictMetricsLocked() {
 }
 
 func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {
+	prevGen := s.dictGeneration
 	e := s.activeDictEntries[idx]
 	s.metrics[vlogAutoCandidateDict] = e.metrics[0]
 	s.metrics[vlogAutoCandidateDictLZ4] = e.metrics[1]
@@ -462,6 +464,11 @@ func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {
 	s.seededCandidates[vlogAutoCandidateDictLZ4] = e.seeded[1]
 	s.dictGeneration = e.id
 	s.compCache = compresspolicy.CompetitionCache{}
+	if prevGen != 0 && prevGen != e.id && isDictCandidate(s.currentCandidate) {
+		// Do not transfer the previous dictionary's incumbency or dwell window
+		// onto a different active dictionary generation.
+		s.resetDictIncumbentLocked()
+	}
 }
 
 func (s *vlogCompressionSelector) clearDictViewLocked() {
@@ -504,6 +511,10 @@ func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
 }
 
 func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogDictClass, gen uint64) {
+	s.setPublishedDictGenerationForClassWithEpoch(class, gen, 0)
+}
+
+func (s *vlogCompressionSelector) setPublishedDictGenerationForClassWithEpoch(class vlogDictClass, gen, epoch uint64) {
 	if s == nil {
 		return
 	}
@@ -513,6 +524,12 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogD
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if epoch != 0 {
+		if epoch < s.dictClassEpochs[classIdx] {
+			return
+		}
+		s.dictClassEpochs[classIdx] = epoch
+	}
 	if s.dictGenerationAuthor {
 		s.saveActiveDictMetricsLocked()
 	}
@@ -545,6 +562,10 @@ func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogD
 }
 
 func (s *vlogCompressionSelector) syncPublishedDictGenerations(ids [vlogDictClassCount]uint64) {
+	s.syncPublishedDictGenerationsWithEpochs(ids, [vlogDictClassCount]uint64{})
+}
+
+func (s *vlogCompressionSelector) syncPublishedDictGenerationsWithEpochs(ids, epochs [vlogDictClassCount]uint64) {
 	if s == nil {
 		return
 	}
@@ -567,6 +588,13 @@ func (s *vlogCompressionSelector) syncPublishedDictGenerations(ids [vlogDictClas
 	prevCurrent := s.dictGeneration
 	currentSlotUpdated := false
 	for classIdx, gen := range ids {
+		epoch := epochs[classIdx]
+		if epoch != 0 {
+			if epoch < s.dictClassEpochs[classIdx] {
+				continue
+			}
+			s.dictClassEpochs[classIdx] = epoch
+		}
 		prevClass := s.activeDictEntries[classIdx].id
 		if prevClass == gen {
 			continue
@@ -600,6 +628,10 @@ func (s *vlogCompressionSelector) syncPublishedDictGenerations(ids [vlogDictClas
 }
 
 func (s *vlogCompressionSelector) syncDictGenerationForClassIfChanged(class vlogDictClass, gen uint64) {
+	s.syncDictGenerationForClassIfChangedWithEpoch(class, gen, 0)
+}
+
+func (s *vlogCompressionSelector) syncDictGenerationForClassIfChangedWithEpoch(class vlogDictClass, gen, epoch uint64) {
 	if s == nil {
 		return
 	}
@@ -609,6 +641,12 @@ func (s *vlogCompressionSelector) syncDictGenerationForClassIfChanged(class vlog
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if epoch != 0 {
+		if epoch < s.dictClassEpochs[classIdx] {
+			return
+		}
+		s.dictClassEpochs[classIdx] = epoch
+	}
 	if gen == 0 && !s.dictGenerationAuthor {
 		return
 	}
@@ -2506,12 +2544,12 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if isVlogWriteDictMode(mode) && dictID != 0 && s.dictGeneration != 0 {
+	if isVlogWriteDictMode(mode) && dictID != 0 {
 		if s.dictGenerationAuthor {
 			idx := s.findActiveDictEntryLocked(dictID)
 			if idx < 0 {
-				// Discard delayed observation from a superseded dictionary
-				// generation so it cannot repopulate active metrics.
+				// Discard delayed observation from a superseded or retired
+				// dictionary generation (even when dictGeneration == 0).
 				return
 			}
 			if dictID != s.dictGeneration {
@@ -2537,7 +2575,7 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 				}
 				return
 			}
-		} else if dictID != s.dictGeneration {
+		} else if s.dictGeneration != 0 && dictID != s.dictGeneration {
 			// Discard delayed observation from a superseded dictionary generation so
 			// it cannot repopulate the active dictionary's cleared metrics.
 			return

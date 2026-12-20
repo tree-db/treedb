@@ -777,6 +777,191 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("single_value=101 lost after outer_leaf refresh: %+v", m101AfterRefresh)
 		}
 	})
+
+	t.Run("current_dict_id_refresh_does_not_rollback_newer_publish", func(t *testing.T) {
+		runCase := func(t *testing.T, split bool) {
+			t.Helper()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			store := &blockingRefreshDictStore{
+				entered: entered,
+				release: release,
+				retID:   101,
+			}
+			sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+			sel.exploreBytes = 0
+			sel.dwellBytes = 0
+			classMode := uint8(vlogDictClassModeSingle)
+			if split {
+				classMode = uint8(vlogDictClassModeSplitOuterLeaf)
+			}
+			db := &DB{
+				valueLogDictClassMode: classMode,
+				dictStore:             store,
+				lanes:                 []lane{{vlogCompressionSelector: sel}},
+			}
+			db.dictCurrentCached.Store(101)
+			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(101)
+			db.dictCurrentOps.Store((1 << 16) - 1)
+			db.dictCurrentOpsByClass[vlogDictClassSingleValue].Store((1 << 16) - 1)
+			ep1 := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+			db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassSingleValue, 101, ep1)
+
+			done := make(chan uint64, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				id, err := db.currentDictIDForClass(context.Background(), vlogDictClassSingleValue)
+				done <- id
+				errCh <- err
+			}()
+
+			<-entered
+			// Interleave a newer publish (101 -> 202) while the refresh is in flight.
+			db.dictCurrentSyncMu.Lock()
+			ep2 := db.dictCurrentEpochByClass[vlogDictClassSingleValue].Add(1)
+			db.publishDictGenerationToSelectorsWithEpoch(vlogDictClassSingleValue, 202, ep2)
+			db.dictCurrentCachedByClass[vlogDictClassSingleValue].Store(202)
+			db.dictCurrentCached.Store(202)
+			db.dictCurrentSyncMu.Unlock()
+
+			close(release)
+			gotID := <-done
+			if err := <-errCh; err != nil {
+				t.Fatalf("currentDictIDForClass failed: %v", err)
+			}
+			if gotID != 202 {
+				t.Fatalf("delayed refresh rolled back returned dictID to %d, want 202", gotID)
+			}
+			if cached := db.dictCurrentCachedByClass[vlogDictClassSingleValue].Load(); cached != 202 {
+				t.Fatalf("delayed refresh rolled back cached dictID to %d, want 202", cached)
+			}
+			sel.mu.Lock()
+			selGen := sel.dictGeneration
+			slotID := sel.activeDictEntries[vlogDictClassSingleValue].id
+			sel.mu.Unlock()
+			if selGen != 202 || slotID != 202 {
+				t.Fatalf("delayed refresh rolled back selector state: dictGeneration=%d slotID=%d, want 202", selGen, slotID)
+			}
+		}
+
+		t.Run("split_class_refresh", func(t *testing.T) { runCase(t, true) })
+		t.Run("global_refresh", func(t *testing.T) { runCase(t, false) })
+	})
+
+	t.Run("switch_active_dict_view_does_not_transfer_dwell", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = defaultVlogModeDwellBytes
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 800, 2000, false)  // strong dict winner
+		sel.observeWithDictID(vlogWriteBlock, valuelog.BlockCodecMinLZ, 0, 4<<10, 2048, 4000, false) // decent block fallback
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 202)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 3900, 8000, false) // weak dict loser
+
+		// Establish dict incumbency on 101 once initial MinLZ dwell is satisfied,
+		// then reset modeBytes=0 to simulate an in-progress dict dwell window on 101.
+		sel.mu.Lock()
+		sel.modeBytes = sel.dwellBytes
+		sel.mu.Unlock()
+		m1, _, _ := sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		if !isVlogWriteDictMode(m1) {
+			t.Fatalf("expected dict winner on 101, got %v", m1)
+		}
+		sel.mu.Lock()
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.modeBytes = 0
+		sel.mu.Unlock()
+
+		// Switching to 202 must NOT carry 101's dict incumbency or dwell window;
+		// 202 should immediately choose measured MinLZ over its losing dict.
+		m2, c2, _ := sel.chooseWithDictID(true, 202, 4<<10, 4<<10)
+		if m2 != vlogWriteBlock || c2 != valuelog.BlockCodecMinLZ {
+			t.Fatalf("switching 101 -> 202 transferred dict dwell window: got (%v, %v), want (block, minlz)", m2, c2)
+		}
+
+		// Switching back to 101 must keep 101's winning metrics and pick dict again.
+		m3, _, _ := sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		if !isVlogWriteDictMode(m3) {
+			t.Fatalf("expected preserved dict winner on return to 101, got %v", m3)
+		}
+	})
+
+	t.Run("retired_last_dict_discards_inflight_observation", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
+
+		// Retire the last active dictionary so dictGeneration becomes 0 while
+		// dictGenerationAuthor remains true.
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 0)
+		sel.mu.Lock()
+		if !sel.dictGenerationAuthor || sel.dictGeneration != 0 {
+			gen := sel.dictGeneration
+			auth := sel.dictGenerationAuthor
+			sel.mu.Unlock()
+			t.Fatalf("expected author=true dictGeneration=0 after retire, got author=%t gen=%d", auth, gen)
+		}
+		bytesBefore := sel.bytesByCandidate[vlogAutoCandidateDict]
+		framesBefore := sel.framesByCandidate[vlogAutoCandidateDict]
+		streakBefore := sel.incompressibleStreak
+		sel.mu.Unlock()
+
+		// An in-flight incompressible observation for retired dictID=101 must be
+		// discarded without mutating cleared metrics, counters, or holdoff streak.
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 4<<10, 4000, false)
+		sel.mu.Lock()
+		defer sel.mu.Unlock()
+		if sel.metrics[vlogAutoCandidateDict].samples != 0 {
+			t.Fatalf("retired dictID=101 observation mutated cleared metrics: %+v", sel.metrics[vlogAutoCandidateDict])
+		}
+		if sel.bytesByCandidate[vlogAutoCandidateDict] != bytesBefore || sel.framesByCandidate[vlogAutoCandidateDict] != framesBefore {
+			t.Fatalf("retired dictID=101 observation mutated counters: bytes %d->%d frames %d->%d",
+				bytesBefore, sel.bytesByCandidate[vlogAutoCandidateDict],
+				framesBefore, sel.framesByCandidate[vlogAutoCandidateDict])
+		}
+		if sel.incompressibleStreak != streakBefore {
+			t.Fatalf("retired dictID=101 observation mutated incompressibleStreak: %d -> %d", streakBefore, sel.incompressibleStreak)
+		}
+	})
+}
+
+type blockingRefreshDictStore struct {
+	entered chan struct{}
+	release chan struct{}
+	retID   uint64
+}
+
+func (s *blockingRefreshDictStore) GetCurrent(context.Context) (uint64, error) {
+	close(s.entered)
+	<-s.release
+	return s.retID, nil
+}
+
+func (s *blockingRefreshDictStore) GetDictBytes(context.Context, uint64) ([]byte, error) {
+	return nil, nil
+}
+
+func (s *blockingRefreshDictStore) PutDict(context.Context, []byte) (uint64, error) {
+	return 0, nil
+}
+
+func (s *blockingRefreshDictStore) SetCurrent(context.Context, uint64) error {
+	return nil
+}
+
+func (s *blockingRefreshDictStore) GetCurrentForClass(context.Context, string) (uint64, error) {
+	close(s.entered)
+	<-s.release
+	return s.retID, nil
+}
+
+func (s *blockingRefreshDictStore) SetCurrentForClass(context.Context, string, uint64) error {
+	return nil
 }
 
 func BenchmarkAutoHotWriteRoutes(b *testing.B) {

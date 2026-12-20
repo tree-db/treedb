@@ -489,47 +489,47 @@ func (db *DB) valueLogDictIgnoreValueForSignal(value []byte) bool {
 	return false
 }
 
-func (db *DB) publishDictGenerationToSelectors(class vlogDictClass, dictID uint64) {
+func (db *DB) publishDictGenerationToSelectorsWithEpoch(class vlogDictClass, dictID, epoch uint64) {
 	if db == nil {
 		return
 	}
 	for _, l := range db.allValueLogWriterLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
-			l.vlogCompressionSelector.setPublishedDictGenerationForClass(class, dictID)
+			l.vlogCompressionSelector.setPublishedDictGenerationForClassWithEpoch(class, dictID, epoch)
 		}
 	}
 }
 
-func (db *DB) cachedDictIDsByClass() [vlogDictClassCount]uint64 {
-	var ids [vlogDictClassCount]uint64
+func (db *DB) cachedDictIDsAndEpochsByClass() ([vlogDictClassCount]uint64, [vlogDictClassCount]uint64) {
+	var ids, epochs [vlogDictClassCount]uint64
 	if db == nil {
-		return ids
+		return ids, epochs
 	}
 	for i := 0; i < vlogDictClassCount; i++ {
 		ids[i] = db.dictCurrentCachedByClass[i].Load()
+		epochs[i] = db.dictCurrentEpochByClass[i].Load()
 	}
-	return ids
+	return ids, epochs
 }
 
-func (db *DB) syncPublishedDictGenerationsToSelectors() {
+func (db *DB) syncPublishedDictGenerationsToSelectorsWithEpochs(ids, epochs [vlogDictClassCount]uint64) {
 	if db == nil {
 		return
 	}
-	ids := db.cachedDictIDsByClass()
 	for _, l := range db.allValueLogWriterLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
-			l.vlogCompressionSelector.syncPublishedDictGenerations(ids)
+			l.vlogCompressionSelector.syncPublishedDictGenerationsWithEpochs(ids, epochs)
 		}
 	}
 }
 
-func (db *DB) syncDictGenerationForClassToSelectors(class vlogDictClass, dictID uint64) {
+func (db *DB) syncDictGenerationForClassToSelectorsWithEpoch(class vlogDictClass, dictID, epoch uint64) {
 	if db == nil {
 		return
 	}
 	for _, l := range db.allValueLogWriterLanesSnapshot() {
 		if l != nil && l.vlogCompressionSelector != nil {
-			l.vlogCompressionSelector.syncDictGenerationForClassIfChanged(class, dictID)
+			l.vlogCompressionSelector.syncDictGenerationForClassIfChangedWithEpoch(class, dictID, epoch)
 		}
 	}
 }
@@ -1605,24 +1605,33 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// Seed compression selectors and K cache before exposing the new
 		// dictID via dictCurrentCached / last_applied_dict_id so callers that
 		// immediately write after observing publication see the seeded dict.
+		// Serialize epoch advance, selector update, and cached ID update under
+		// dictCurrentSyncMu so a delayed currentDictIDForClass refresh cannot
+		// roll back a newer published generation.
 		selectorClass := class
 		if classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
 			selectorClass = vlogDictClassSingleValue
 		}
-		db.publishDictGenerationToSelectors(selectorClass, dictID)
-		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
-		db.valueLogDictKMu.Lock()
-		if db.valueLogDictKCache == nil {
-			db.valueLogDictKCache = make(map[uint64]int)
+		db.dictCurrentSyncMu.Lock()
+		epoch := db.dictCurrentEpochByClass[selectorClass].Add(1)
+		if classIdx != int(selectorClass) {
+			db.dictCurrentEpochByClass[classIdx].Add(1)
 		}
-		db.valueLogDictKCache[dictID] = selectedK
-		db.valueLogDictKMu.Unlock()
+		db.publishDictGenerationToSelectorsWithEpoch(selectorClass, dictID, epoch)
+		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
 		db.dictCurrentCachedByClass[classIdx].Store(dictID)
 		db.dictCurrentOpsByClass[classIdx].Store(0)
 		if class == vlogDictClassSingleValue || classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
 			db.dictCurrentCached.Store(dictID)
 			db.dictCurrentOps.Store(0)
 		}
+		db.dictCurrentSyncMu.Unlock()
+		db.valueLogDictKMu.Lock()
+		if db.valueLogDictKCache == nil {
+			db.valueLogDictKCache = make(map[uint64]int)
+		}
+		db.valueLogDictKCache[dictID] = selectedK
+		db.valueLogDictKMu.Unlock()
 		db.valueLogDictLastAppliedDictHashByClass[class].Store(profile.DictHash)
 		db.valueLogDictLastRejectedDictHashByClass[class].Store(0)
 		db.valueLogDictLastAppliedDictIDByClass[class].Store(dictID)

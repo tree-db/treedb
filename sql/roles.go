@@ -401,6 +401,9 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		if err := reservedRoleName(name); err != nil {
 			return err
 		}
+		if name == pgDefaultRoleName {
+			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
+		}
 		if _, ok := r.roles[name]; ok {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", name)
 		}
@@ -423,6 +426,9 @@ func (r *roleRegistry) exec(s *RoleStmt) error {
 		info, ok := r.roles[name]
 		if !ok {
 			return roleErr(sqlStateUndefinedObject, "role %q does not exist", name)
+		}
+		if s.NewName == pgDefaultRoleName {
+			return roleErr(sqlStateDuplicateObject, "role %q already exists", s.NewName)
 		}
 		if _, exists := r.roles[s.NewName]; exists {
 			return roleErr(sqlStateDuplicateObject, "role %q already exists", s.NewName)

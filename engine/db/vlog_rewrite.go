@@ -500,12 +500,49 @@ func (db *DB) snapshotRewriteCoalesceSkipState() (map[string]struct{}, bool) {
 	return out, saturated
 }
 
+func rewriteCoalesceSwapCapGroupKey(targetSegBytes int64, batchSize int, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) string {
+	base := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
+	if base == "" {
+		return ""
+	}
+	return fmt.Sprintf("b=%d,%s", batchSize, base)
+}
+
+func rewriteCoalesceGroupSkipped(skipGroups map[string]struct{}, targetSegBytes int64, batchSize int, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) bool {
+	if len(skipGroups) == 0 {
+		return false
+	}
+	base := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
+	if base == "" {
+		return false
+	}
+	if _, skip := skipGroups[base]; skip {
+		return true
+	}
+	if batchSize > 0 {
+		if _, skip := skipGroups[fmt.Sprintf("b=%d,%s", batchSize, base)]; skip {
+			return true
+		}
+	}
+	return false
+}
+
 func (db *DB) recordNonReducibleCoalesceGroup(targetSegBytes int64, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) {
 	if db == nil {
 		return
 	}
-	key := rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID)
-	if key == "" {
+	db.recordCoalesceSkipKey(rewriteCoalesceGroupKey(targetSegBytes, ids, sizes, liveByID))
+}
+
+func (db *DB) recordSwapCapCoalesceGroup(targetSegBytes int64, batchSize int, ids map[uint32]struct{}, sizes map[uint32]int64, liveByID map[uint32]int64) {
+	if db == nil {
+		return
+	}
+	db.recordCoalesceSkipKey(rewriteCoalesceSwapCapGroupKey(targetSegBytes, batchSize, ids, sizes, liveByID))
+}
+
+func (db *DB) recordCoalesceSkipKey(key string) {
+	if db == nil || key == "" {
 		return
 	}
 	now := time.Now()
@@ -3892,7 +3929,8 @@ func pickRewriteCoalesceGroup(
 	allowSkewedStandalone bool,
 ) []uint32 {
 	if maxCopiedBytes <= 0 || alreadyCount > 0 {
-		return pickRewriteCoalesceGroupOnce(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone)
+		picked, _, _ := pickRewriteCoalesceGroupOnce(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone)
+		return picked
 	}
 	n := len(unselected)
 	if n < rewriteCoalesceMinCount {
@@ -3962,10 +4000,13 @@ func pickRewriteCoalesceGroup(
 		if hasTried && copyBytes >= minTriedCopyBytes {
 			continue
 		}
-		hasTried = true
-		minTriedCopyBytes = copyBytes
-		if picked := pickRewriteCoalesceGroupOnce(unselected[start:], 0, 0, 0, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone); len(picked) > 0 {
+		picked, seedCopy, hasSeed := pickRewriteCoalesceGroupOnce(unselected[start:], 0, 0, 0, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone)
+		if len(picked) > 0 {
 			return picked
+		}
+		if hasSeed && (!hasTried || seedCopy < minTriedCopyBytes) {
+			hasTried = true
+			minTriedCopyBytes = seedCopy
 		}
 	}
 	return nil
@@ -3982,8 +4023,10 @@ func pickRewriteCoalesceGroupOnce(
 	remainingSlots int,
 	targetSegBytes int64,
 	allowSkewedStandalone bool,
-) []uint32 {
+) ([]uint32, int64, bool) {
 	var picked []uint32
+	var seedCopyBytes int64
+	hasSeed := false
 	curSelectedBytes := selectedBytes
 	curCopyBytes := alreadyCopyBytes
 	curOutputBytes := alreadyBytes
@@ -4019,10 +4062,15 @@ func pickRewriteCoalesceGroupOnce(
 					curOutputBytes = 0
 					groupLiveSum = 0
 					groupCount = 0
+					hasSeed = false
 				} else {
 					break
 				}
 			}
+		}
+		if len(picked) == 0 && alreadyCount == 0 {
+			seedCopyBytes = c.copyBytes
+			hasSeed = true
 		}
 		picked = append(picked, c.fileID)
 		curSelectedBytes += c.liveBytes
@@ -4032,9 +4080,9 @@ func pickRewriteCoalesceGroupOnce(
 		groupCount++
 	}
 	if len(picked) == 0 || groupCount < rewriteCoalesceMinCount {
-		return nil
+		return nil, seedCopyBytes, hasSeed
 	}
-	return picked
+	return picked, seedCopyBytes, hasSeed
 }
 
 func selectRewriteSourceSegments(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByID map[uint32]int64) map[uint32]struct{} {
@@ -4378,11 +4426,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				for _, id := range cand {
 					addSet[id] = struct{}{}
 				}
-				key := rewriteCoalesceGroupKey(targetSegBytes, addSet, coalesceSizes, liveByID)
-				if key == "" {
-					return cand
-				}
-				if _, skip := opts.coalesceSkipGroups[key]; !skip {
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), addSet, coalesceSizes, liveByID) {
 					return cand
 				}
 				if len(cand) == rewriteCoalesceMinCount {
@@ -4428,12 +4472,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				for _, id := range cand {
 					combinedSet[id] = struct{}{}
 				}
-				key := rewriteCoalesceGroupKey(targetSegBytes, combinedSet, coalesceSizes, liveByID)
-				if key == "" {
-					additions = cand
-					break
-				}
-				if _, skip := opts.coalesceSkipGroups[key]; !skip {
+				if !rewriteCoalesceGroupSkipped(opts.coalesceSkipGroups, targetSegBytes, normalizeValueLogRewriteBatchSize(opts.BatchSize), combinedSet, coalesceSizes, liveByID) {
 					additions = cand
 					break
 				}
@@ -5460,15 +5499,13 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			if liveForKey == nil {
 				liveForKey, _ = db.estimateValueLogLiveBytesBySegment(ctx)
 			}
-			if key := rewriteCoalesceGroupKey(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey); key != "" {
-				if _, skip := skipGroups[key]; skip {
-					db.populateNoSourceOnlineRewriteCounters(opts, &stats)
-					releaseSet()
-					stats.SegmentsAfter = stats.SegmentsBefore
-					stats.BytesAfter = stats.BytesBefore
-					stats.SegmentCountReductionAborted = true
-					return stats, nil
-				}
+			if rewriteCoalesceGroupSkipped(skipGroups, db.effectiveValueLogRewriteMaxSegmentBytes(opts), normalizeValueLogRewriteBatchSize(opts.BatchSize), skipGroupIDs, skipGroupSizes, liveForKey) {
+				db.populateNoSourceOnlineRewriteCounters(opts, &stats)
+				releaseSet()
+				stats.SegmentsAfter = stats.SegmentsBefore
+				stats.BytesAfter = stats.BytesBefore
+				stats.SegmentCountReductionAborted = true
+				return stats, nil
 			}
 		}
 	}
@@ -6170,7 +6207,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 							liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
 						}
 						if estErr == nil && liveForKey != nil {
-							db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+							db.recordSwapCapCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), batchSize, skipGroupIDs, skipGroupSizes, liveForKey)
 						}
 					}
 					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {

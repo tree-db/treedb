@@ -4381,6 +4381,21 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 	if got := selectRewriteCoalesceAdditions(conflictPool, map[uint32]struct{}{}, 0, 0, 2_000_000, 1_940_000, 4<<20); len(got) != 0 {
 		t.Fatalf("expected nil under conflicting source/copy budgets, got=%v", got)
 	}
+
+	// Peer-ratio reset inside pickRewriteCoalesceGroupOnce must update
+	// minTriedCopyBytes from the actual retained seed (4092), NOT the
+	// discarded tiny outlier (96), so the balanced final pair (4088, 4088)
+	// is still selected under MaxCopiedBytes=8176.
+	id0 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 10)
+	resetPool := []rewriteCoalesceCandidate{
+		{fileID: id0, liveBytes: 100, copyBytes: 96},
+		{fileID: id1, liveBytes: 4096, copyBytes: 4092},
+		{fileID: id2, liveBytes: 4096, copyBytes: 4088},
+		{fileID: id3, liveBytes: 4096, copyBytes: 4088},
+	}
+	if got := selectRewriteCoalesceAdditions(resetPool, map[uint32]struct{}{}, 0, 0, 0, 8176, 1<<20); len(got) != 2 || got[0] != id2 || got[1] != id3 {
+		t.Fatalf("expected balanced pair [%d %d] after peer-ratio reset, got=%v", id2, id3, got)
+	}
 }
 
 func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {
@@ -5288,5 +5303,87 @@ func TestValueLogRewriteOnline_MixedSwapCapRetryPropagatesCancellation(t *testin
 	}
 	if stats.DiscardedValueBytesCopied <= 0 {
 		t.Fatalf("expected DiscardedValueBytesCopied preserved on canceled retry, got=%+v", stats)
+	}
+}
+
+func TestValueLogRewriteOnline_SwapCapCacheIsScopedByBatchSize(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const recsPerSeg = 6
+	for seq := uint32(1); seq <= 2; seq++ {
+		ptrs := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, seq, uint64(84_100_000+seq*100), recsPerSeg, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x60 + seq*10 + uint32(i))}, 128)
+		})
+		b := d.NewBatch().(*Batch)
+		for i, p := range ptrs {
+			if err := b.SetPointer([]byte(fmt.Sprintf("sc-%d-%02d", seq, i)), p); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	var batchMeta struct {
+		root            maintenanceRoot
+		collectionState *collectionRewriteRootState
+		swaps           []rewriteSwap
+	}
+	batchMetaSize := int64(unsafe.Sizeof(batchMeta))
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	const totalSwaps = recsPerSeg * 2
+	// Enough for 1 batch descriptor (BatchSize=16), too small for 12 (BatchSize=1).
+	prevCap := deferredRewriteSwapMaxBytes
+	deferredRewriteSwapMaxBytes = int64(16<<10) + totalSwaps*deferredRewriteSwapStructSize + 2*batchMetaSize
+	defer func() { deferredRewriteSwapMaxBytes = prevCap }()
+
+	_, err = d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if !errors.Is(err, ErrDeferredRewriteSwapCapExceeded) {
+		t.Fatalf("expected BatchSize=1 metadata cap failure, got=%v", err)
+	}
+
+	// Identical BatchSize=1 retry hits the batch-scoped skip cache.
+	statsSame, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("expected cached abort on identical BatchSize=1 retry, got=%v", err)
+	}
+	if !statsSame.SegmentCountReductionAborted || statsSame.RecordsCopied != 0 {
+		t.Fatalf("expected skip-cache abort on identical BatchSize=1 retry, got=%+v", statsSame)
+	}
+
+	// Larger BatchSize=16 must NOT be blocked by BatchSize=1's metadata cap failure.
+	statsLarger, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    16,
+		SourceFileIDs:                []uint32{id1, id2},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("expected BatchSize=16 retry to succeed after BatchSize=1 cap failure, got=%v", err)
+	}
+	if statsLarger.SegmentCountReductionAborted || statsLarger.RecordsCopied != totalSwaps {
+		t.Fatalf("expected BatchSize=16 to copy all %d records, got=%+v", totalSwaps, statsLarger)
 	}
 }

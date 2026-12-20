@@ -9357,7 +9357,10 @@ func (it *rewriteIterator) frameViolatesHardTargetPolicy(frameHeader valuelog.Fr
 }
 
 func intentHasExplicitBlockCodecPin(intent compresspolicy.Intent) bool {
-	return intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeBlock && intent.Override.HasBlockCodec
+	return intent.Goal == compresspolicy.GoalAuto &&
+		intent.Override.HasMode &&
+		intent.Override.Mode == compresspolicy.ModeBlock &&
+		intent.Override.HasBlockCodec
 }
 
 func (it *rewriteIterator) hasExplicitBlockCodecPin() bool {

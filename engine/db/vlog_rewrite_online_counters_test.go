@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -292,6 +293,154 @@ func TestOnlineRewrite_ExplicitBlockPinStillHoldoutChecksDict(t *testing.T) {
 				scanned++
 				if hdr.DictID == badDictID {
 					t.Fatalf("explicit block pin installed unsuitable dictID=%d without holdout rejection", badDictID)
+				}
+			}
+			off = end
+		}
+	}
+	if scanned == 0 {
+		t.Fatalf("expected at least one rewritten frame scanned in %s", vlogDir)
+	}
+}
+
+func TestOnlineRewrite_SemanticGoalIgnoresConflictingLegacyBlockPinOnIncompressible(t *testing.T) {
+	// Legacy Override.Mode=ModeBlock + HasBlockCodec only applies under GoalAuto.
+	autoPin := compresspolicy.Intent{
+		Goal: compresspolicy.GoalAuto,
+		Override: compresspolicy.ExplicitOverride{
+			HasMode:       true,
+			Mode:          compresspolicy.ModeBlock,
+			HasBlockCodec: true,
+			BlockCodec:    valuelog.BlockCodecMinLZ,
+		},
+	}
+	if !intentHasExplicitBlockCodecPin(autoPin) {
+		t.Fatal("expected GoalAuto+ModeBlock+MinLZ to be treated as an explicit block codec pin")
+	}
+	semanticOverride := autoPin
+	semanticOverride.Goal = compresspolicy.GoalStorageDense
+	if intentHasExplicitBlockCodecPin(semanticOverride) {
+		t.Fatal("expected GoalStorageDense+ModeBlock+MinLZ not to bypass promotion probing")
+	}
+
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:        dir,
+		Durability: DurabilityWALOffRelaxed,
+		ValueLog: ValueLogOptions{
+			Compression:      ValueLogCompressionBlock,
+			BlockCodec:       ValueLogBlockMinLZ,
+			CompressionGoal:  CompressionGoalStorageDense,
+			PointerThreshold: 64,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlogDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(vlogDir, "value-l0-000001.log")
+	w, err := valuelog.NewWriter(segPath, fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetBlockCompression(valuelog.BlockCodecMinLZ, true)
+	rng := rand.New(rand.NewSource(42))
+	const numKeys = 64
+	keys := make([][]byte, numKeys)
+	recs := make([]valuelog.Record, numKeys)
+	for i := 0; i < numKeys; i++ {
+		val := make([]byte, 1024)
+		_, _ = rng.Read(val)
+		keys[i] = []byte(fmt.Sprintf("incomp-k-%04d", i))
+		recs[i] = valuelog.Record{RID: uint64(i + 1), Value: val}
+	}
+	ptrs := make([]page.ValuePtr, 0, numKeys)
+	for s := 0; s < numKeys; s += 8 {
+		p, err := w.AppendFrame(0, nil, recs[s:s+8])
+		if err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+		ptrs = append(ptrs, p...)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.valueLogManager.Refresh(); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	b := d.NewBatch()
+	pb := b.(interface {
+		SetPointer([]byte, page.ValuePtr) error
+	})
+	for i := range keys {
+		if err := pb.SetPointer(keys[i], ptrs[i]); err != nil {
+			_ = b.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatal(err)
+	}
+	_ = b.Close()
+
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{fileID},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied == 0 {
+		t.Fatalf("expected records copied during rewrite, got %+v", stats)
+	}
+	if !stats.CompressionCounters.HoldoffActive {
+		t.Fatalf("expected HoldoffActive=true for incompressible source under StorageDense+ModeBlock+MinLZ, got %+v", stats.CompressionCounters)
+	}
+	if stats.CompressionCounters.WinnerCodec != "raw" {
+		t.Fatalf("expected WinnerCodec=raw for incompressible source, got %+v", stats.CompressionCounters)
+	}
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+	}
+	scanned := 0
+	for _, ent := range entries {
+		if ent.IsDir() || filepath.Ext(ent.Name()) != ".log" {
+			continue
+		}
+		p := filepath.Join(vlogDir, ent.Name())
+		if p == segPath {
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", ent.Name(), err)
+		}
+		off := 0
+		for off+valuelog.HeaderSize <= len(data) {
+			valLen := int(uint32(data[off+16]) | uint32(data[off+17])<<8 | uint32(data[off+18])<<16 | uint32(data[off+19])<<24)
+			end := off + valuelog.HeaderSize + valLen
+			if valLen <= 0 || end > len(data) {
+				break
+			}
+			if data[off+5]&1 != 0 {
+				hdr, _, _, _, decErr := valuelog.DecodeFrame(data[off+valuelog.HeaderSize : end])
+				if decErr != nil {
+					t.Fatalf("DecodeFrame(%s@%d): %v", ent.Name(), off, decErr)
+				}
+				scanned++
+				if hdr.Flags&valuelog.FrameFlagCompressed != 0 || hdr.DictID != 0 {
+					t.Fatalf("expected incompressible source rewritten raw under StorageDense+ModeBlock+MinLZ, got hdr=%+v", hdr)
 				}
 			}
 			off = end

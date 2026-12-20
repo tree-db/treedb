@@ -25960,9 +25960,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					shouldRewrite = false
 					haveRewriteChunkPlan = false
-				}
-				if !isVlogGenerationPlannerCancellationBenign(err, opts) {
+				} else {
 					updatePlanTimestamp = true
+					if stagePending {
+						shouldRewrite = false
+						reason = vlogGenerationReasonNone
+						stagePending = false
+						haveRewriteChunkPlan = false
+					}
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: generational rewrite chunk plan: %w", err))
 				}
 			} else if len(chunkPlan.SourceChunks) > 0 {
@@ -26170,9 +26175,14 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
 					shouldRewrite = false
 					haveRewritePlan = false
-				}
-				if !isVlogGenerationPlannerCancellationBenign(err, opts) {
+				} else {
 					updatePlanTimestamp = true
+					if stagePending {
+						shouldRewrite = false
+						reason = vlogGenerationReasonNone
+						stagePending = false
+						haveRewritePlan = false
+					}
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: generational rewrite plan: %w", err))
 				}
 			} else if len(plan.SourceFileIDs) > 0 {

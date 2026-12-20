@@ -270,10 +270,12 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 	chunkCalls      int
 	chunkAgeBlocks  bool
 	chunkNoFallback bool
+	chunkPlanErr    error
 	chunkPlanFn     func(chunkBytes int64) backenddb.ValueLogRewriteChunkPlan
 	segmentCalls    int
 	lastSegCtxHasDL bool
 	lastSegOpts     backenddb.ValueLogRewriteOnlineOptions
+	segPlanErr      error
 	segPlan         backenddb.ValueLogRewritePlan
 	segPlanFn       func() backenddb.ValueLogRewritePlan
 	rewriteCalls    int
@@ -286,6 +288,9 @@ type chunkEmptyThenSegmentCoalesceBackend struct {
 
 func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, _ backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
 	b.chunkCalls++
+	if b.chunkPlanErr != nil {
+		return backenddb.ValueLogRewriteChunkPlan{}, b.chunkPlanErr
+	}
 	if b.chunkPlanFn != nil {
 		return b.chunkPlanFn(chunkBytes), nil
 	}
@@ -304,6 +309,9 @@ func (b *chunkEmptyThenSegmentCoalesceBackend) ValueLogRewritePlan(ctx context.C
 	b.segmentCalls++
 	b.lastSegOpts = opts
 	_, b.lastSegCtxHasDL = ctx.Deadline()
+	if b.segPlanErr != nil {
+		return backenddb.ValueLogRewritePlan{}, b.segPlanErr
+	}
 	if b.segPlanFn != nil {
 		return b.segPlanFn(), nil
 	}
@@ -3647,4 +3655,107 @@ func TestVlogGenerationRewrite_MixedLedgerForwardsCoalesceOnlySourceFileIDs(t *t
 	if len(got) != 2 || got[0] != peerB || got[1] != peerC {
 		t.Fatalf("expected CoalesceOnlySourceFileIDs=[%d %d], got=%v", peerB, peerC, got)
 	}
+}
+
+func TestVlogGenerationRewrite_FailedStageConfirmationSuppressesGenericRewrite(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	pairPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{idA, idB},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	boom := errors.New("synthetic planner failure")
+
+	runCase := func(name string, failChunk bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			stub := &chunkEmptyThenSegmentCoalesceBackend{
+				DB:      backend,
+				segPlan: pairPlan,
+			}
+			db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+			defer cleanup()
+
+			db.valueLogGenerationWarmTarget = 4 << 20
+			db.valueLogRewriteMinSegmentAge = 0
+			db.valueLogRewriteTriggerBytes = 0
+			db.valueLogGenerationHotTarget = 0
+			db.valueLogRewriteTriggerRatioPPM = 300_000
+			db.valueLogRewriteBudgetBytes = 64 << 20
+			db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+			// Pass 1: stage the coalescing pair via chunk->segment fallback.
+			db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				bypassQuiet:    true,
+				skipCheckpoint: true,
+			})
+			if stub.rewriteCalls != 0 {
+				t.Fatalf("pass 1 expected staging without rewrite, got rewriteCalls=%d", stub.rewriteCalls)
+			}
+			staged, err := db.currentVlogGenerationRewriteLedger()
+			if err != nil {
+				t.Fatalf("currentVlogGenerationRewriteLedger(pass 1): %v", err)
+			}
+			if len(staged) != 2 {
+				t.Fatalf("pass 1 expected 2 staged segments, got=%+v", staged)
+			}
+
+			// Pass 2: non-benign planner error during stage confirmation while
+			// global byte trigger is active must suppress rewrite execution AND
+			// preserve the staged ledger on disk for retry.
+			if failChunk {
+				stub.chunkPlanErr = boom
+			} else {
+				stub.segPlanErr = boom
+			}
+			chunkBefore := stub.chunkCalls
+			segBefore := stub.segmentCalls
+			db.valueLogRewriteTriggerBytes = 1
+			db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+			db.vlogGenerationLastRewriteUnixNano.Store(0)
+			db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				bypassQuiet:    true,
+				skipCheckpoint: true,
+				debugSource:    "rewrite_stage_confirm",
+			})
+			if failChunk && stub.chunkCalls <= chunkBefore {
+				t.Fatalf("pass 2 expected chunk confirmation call, before=%d after=%d", chunkBefore, stub.chunkCalls)
+			}
+			if !failChunk && stub.segmentCalls <= segBefore {
+				t.Fatalf("pass 2 expected segment confirmation call, before=%d after=%d", segBefore, stub.segmentCalls)
+			}
+			if stub.rewriteCalls != 0 {
+				t.Fatalf("pass 2 expected 0 rewrite calls after %s error, got=%d (ids=%v)",
+					name, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+			}
+			after, err := db.currentVlogGenerationRewriteLedger()
+			if err != nil {
+				t.Fatalf("currentVlogGenerationRewriteLedger(pass 2): %v", err)
+			}
+			if len(after) != 2 {
+				t.Fatalf("pass 2 expected staged ledger preserved for retry, got=%+v", after)
+			}
+		})
+	}
+
+	runCase("chunk_confirmation_error", true)
+	runCase("segment_confirmation_error", false)
 }

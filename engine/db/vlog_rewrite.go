@@ -5004,24 +5004,6 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			sourceSegmentCount = len(sourceIDs)
 		}
 		stats.SourceSegmentsRequested = sourceSegmentCount
-		if len(opts.CoalesceOnlySourceFileIDs) > 0 {
-			coalesceOnlySourceIDs = make(map[uint32]struct{}, len(opts.CoalesceOnlySourceFileIDs))
-			for _, id := range opts.CoalesceOnlySourceFileIDs {
-				if id == 0 {
-					continue
-				}
-				if restrictSingleID {
-					if id == singleSourceID {
-						coalesceOnlySourceIDs[id] = struct{}{}
-					}
-				} else if _, ok := sourceIDs[id]; ok {
-					coalesceOnlySourceIDs[id] = struct{}{}
-				}
-			}
-			if len(coalesceOnlySourceIDs) == 0 {
-				coalesceOnlySourceIDs = nil
-			}
-		}
 	} else if precomputed := opts.precomputedAudit; precomputed != nil &&
 		!opts.AllowRemoteRehydration &&
 		len(opts.SourceFileIDs) == 0 &&
@@ -5174,6 +5156,30 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		}
 		sourceSegmentCount = len(sourceIDs)
 		stats.SourceSegmentsRequested = sourceSegmentCount
+	}
+	if len(opts.CoalesceOnlySourceFileIDs) > 0 {
+		for _, id := range opts.CoalesceOnlySourceFileIDs {
+			if id == 0 {
+				continue
+			}
+			inSources := false
+			if restrictSingleID {
+				inSources = id == singleSourceID
+			} else if restrictSource {
+				_, inSources = sourceIDs[id]
+			} else if len(sourceIDs) > 0 {
+				_, inSources = sourceIDs[id]
+			} else {
+				_, inSources = oldValueIDs[id]
+			}
+			if !inSources {
+				continue
+			}
+			if coalesceOnlySourceIDs == nil {
+				coalesceOnlySourceIDs = make(map[uint32]struct{}, len(opts.CoalesceOnlySourceFileIDs))
+			}
+			coalesceOnlySourceIDs[id] = struct{}{}
+		}
 	}
 	if sourceSegmentCount > 0 && stats.SourceBytesRequested == 0 {
 		if restrictSingleID {

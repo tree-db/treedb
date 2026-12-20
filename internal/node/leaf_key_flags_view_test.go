@@ -156,6 +156,41 @@ func TestPlainLeafFastPath_RoundTripAndCorruption(t *testing.T) {
 			if _, _, _, _, _, err := trunc.GetLeafEntryViewWithRevision(0); err != ErrCorruptedNode {
 				t.Fatalf("truncated GetLeafEntryViewWithRevision err=%v want ErrCorruptedNode", err)
 			}
+			if v.opts.EntryRevisions {
+				valPtrSize := page.ValuePtrSize
+				if v.opts.PackedValuePtr {
+					valPtrSize = page.PackedValuePtrSize
+				}
+				cases := []struct {
+					name    string
+					idx     uint16
+					valSize int
+				}{
+					{name: "inline", idx: 0, valSize: 4},
+					{name: "pointer", idx: 1, valSize: valPtrSize},
+					{name: "tombstone", idx: 2, valSize: 0},
+				}
+				for _, tc := range cases {
+					t.Run("truncated_rev_"+tc.name, func(t *testing.T) {
+						entryOff, err := n.getOffset(tc.idx)
+						if err != nil {
+							t.Fatalf("getOffset(%d): %v", tc.idx, err)
+						}
+						// Keep header, key, and full payload intact, but cut off 1 byte of the revision.
+						cut := int(entryOff) + 7 + len(keys[tc.idx]) + tc.valSize + page.EntryRevisionSize - 1
+						tn := NewNode(append([]byte(nil), n.data[:cut]...))
+						if _, _, err := tn.GetLeafKeyFlagsView(tc.idx); err != ErrCorruptedNode {
+							t.Fatalf("GetLeafKeyFlagsView(%d) err=%v want ErrCorruptedNode", tc.idx, err)
+						}
+						if _, _, _, err := tn.GetLeafValueView(tc.idx); err != ErrCorruptedNode {
+							t.Fatalf("GetLeafValueView(%d) err=%v want ErrCorruptedNode", tc.idx, err)
+						}
+						if _, _, _, _, _, err := tn.GetLeafEntryViewWithRevision(tc.idx); err != ErrCorruptedNode {
+							t.Fatalf("GetLeafEntryViewWithRevision(%d) err=%v want ErrCorruptedNode", tc.idx, err)
+						}
+					})
+				}
+			}
 		})
 	}
 }

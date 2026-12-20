@@ -691,9 +691,6 @@ func (n *Node) GetLeafKeyFlagsView(index uint16) (key []byte, flags byte, err er
 		if err != nil {
 			return nil, 0, err
 		}
-		if int(offset) >= len(n.data) {
-			return nil, 0, ErrCorruptedNode
-		}
 		ptr := int(offset)
 		if ptr < NodeHeaderSize || ptr+7 > len(n.data) {
 			return nil, 0, ErrCorruptedNode
@@ -702,8 +699,24 @@ func (n *Node) GetLeafKeyFlagsView(index uint16) (key []byte, flags byte, err er
 		flags = n.data[ptr+6]
 		keyStart := ptr + 7
 		keyEnd := keyStart + keyLen
-		if keyStart < NodeHeaderSize || keyEnd > len(n.data) {
+		if keyEnd > len(n.data) {
 			return nil, 0, ErrCorruptedNode
+		}
+		if n.leafEntryRevisions() {
+			var valSize uint64
+			if flags&FlagPointer != 0 {
+				if n.leafPackedValuePtr() {
+					valSize = uint64(page.PackedValuePtrSize)
+				} else {
+					valSize = uint64(page.ValuePtrSize)
+				}
+			} else if flags&FlagTombstone == 0 {
+				valSize = uint64(binary.LittleEndian.Uint32(n.data[ptr+2 : ptr+6]))
+			}
+			rem := uint64(len(n.data) - keyEnd)
+			if valSize > rem || rem-valSize < uint64(page.EntryRevisionSize) {
+				return nil, 0, ErrCorruptedNode
+			}
 		}
 		return n.data[keyStart:keyEnd], flags, nil
 	}
@@ -764,6 +777,9 @@ func (n *Node) GetLeafValueView(index uint16) (val []byte, valPtr page.ValuePtr,
 		}
 
 		if flags&FlagTombstone != 0 {
+			if n.leafEntryRevisions() && len(n.data)-valueStart < page.EntryRevisionSize {
+				return nil, page.ValuePtr{}, 0, ErrCorruptedNode
+			}
 			return nil, page.ValuePtr{}, flags, nil
 		}
 		if flags&FlagPointer != 0 {
@@ -772,21 +788,28 @@ func (n *Node) GetLeafValueView(index uint16) (val []byte, valPtr page.ValuePtr,
 			if packed {
 				valPtrSize = page.PackedValuePtrSize
 			}
-			if valueStart+valPtrSize > len(n.data) {
+			valEnd := valueStart + valPtrSize
+			if valEnd > len(n.data) {
+				return nil, page.ValuePtr{}, 0, ErrCorruptedNode
+			}
+			if n.leafEntryRevisions() && len(n.data)-valEnd < page.EntryRevisionSize {
 				return nil, page.ValuePtr{}, 0, ErrCorruptedNode
 			}
 			if packed {
-				return nil, page.DecodePackedValuePtr(n.data[valueStart : valueStart+valPtrSize]), flags, nil
+				return nil, page.DecodePackedValuePtr(n.data[valueStart:valEnd]), flags, nil
 			}
-			return nil, page.DecodeValuePtr(n.data[valueStart : valueStart+valPtrSize]), flags, nil
+			return nil, page.DecodeValuePtr(n.data[valueStart:valEnd]), flags, nil
 		}
 
 		valLenU32 := binary.LittleEndian.Uint32(n.data[entryStart+2 : entryStart+6])
 		if uint64(valLenU32) > uint64(len(n.data)-valueStart) {
 			return nil, page.ValuePtr{}, 0, ErrCorruptedNode
 		}
-		valLen := int(valLenU32)
-		return n.data[valueStart : valueStart+valLen], page.ValuePtr{}, flags, nil
+		valEnd := valueStart + int(valLenU32)
+		if n.leafEntryRevisions() && len(n.data)-valEnd < page.EntryRevisionSize {
+			return nil, page.ValuePtr{}, 0, ErrCorruptedNode
+		}
+		return n.data[valueStart:valEnd], page.ValuePtr{}, flags, nil
 	}
 
 	offset, err := n.getOffset(index)

@@ -9033,6 +9033,11 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 		if ok {
 			newPtr = reencoded
 		}
+	} else if it.enforceFrameRawCap && it.frameExceedsRawCap(frameHeader, offsets) {
+		newPtr, ok, err = it.rewriteFrameRecords(ptr, len(raw)-4, frameHeader, rids, offsets, true)
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
 	}
 	if !ok {
 		newPtr, err = it.writer.appendRaw(raw, ptr.Length)
@@ -9331,7 +9336,21 @@ func (it *rewriteIterator) reencodeFrameForTargetPolicy(ptr page.ValuePtr, recor
 	if err != nil {
 		return page.ValuePtr{}, false, err
 	}
-	var values [][]byte
+	return it.rewriteFrameRecords(ptr, recordLen, frameHeader, rids, offsets, emitRaw)
+}
+
+func (it *rewriteIterator) rewriteFrameRecords(ptr page.ValuePtr, recordLen int, frameHeader valuelog.FrameHeader, rids []uint64, offsets []uint32, emitRaw bool) (page.ValuePtr, bool, error) {
+	if it == nil || it.writer == nil || it.readValue == nil {
+		return page.ValuePtr{}, false, nil
+	}
+	k := int(frameHeader.K)
+	if k <= 0 || k > valuelog.MaxFrameK || k > len(rids) || k > 255 {
+		return page.ValuePtr{}, false, nil
+	}
+	var (
+		values [][]byte
+		err    error
+	)
 	if k > 1 && it.readValueBatch != nil && len(offsets) == k+1 && offsets[k] <= rewriteBlockBatchMaxRawBytes {
 		if it.policyFrame == nil {
 			it.policyFrame = &rewritePolicyFrameScratch{}

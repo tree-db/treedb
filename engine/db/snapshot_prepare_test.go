@@ -510,6 +510,126 @@ func TestPrepareSnapshot_CapsOversizedUncompressedGroupedFrameWhenCompressionOff
 	}
 }
 
+func TestPrepareSnapshot_SplitsOversizedFrameForSystemOnlyPointer(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		valSize = 8 << 10 // 8 KiB
+		rows    = 64      // 512 KiB raw (> 256 KiB cap) in one LZ4 grouped frame
+	)
+
+	opts := Options{
+		Dir:                    dir,
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+		ValueLog: ValueLogOptions{
+			CompressionGoal: CompressionGoalAuto,
+			Compression:     ValueLogCompressionBlock,
+			BlockCodec:      ValueLogBlockLZ4,
+			ForcePointers:   true,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	vals := make([][]byte, rows)
+	for i := 0; i < rows; i++ {
+		vals[i] = makeSnapshotCompressibleValue(i, valSize)
+	}
+	ptrs := writeGroupedFrameSegment(t, dir, 0, 1, valuelog.BlockCodecLZ4, 1, vals)
+
+	// Reference the oversized ordinary-segment frame exclusively from system entries,
+	// covering multiple sub-indices to verify pointer-mapping preservation when split.
+	sysExpected := make(map[string][]byte, 3)
+	sysOps := make([]SystemKVOp, 0, 3)
+	for _, idx := range []int{0, 17, rows - 1} {
+		k := fmt.Sprintf("meta/sys-ptr-%02d", idx)
+		sysExpected[k] = vals[idx]
+		sysOps = append(sysOps, SystemKVOp{
+			Key:       []byte(k),
+			ValuePtr:  ptrs[idx],
+			IsPointer: true,
+		})
+	}
+	if err := d.ApplySystemOps(sysOps, true); err != nil {
+		t.Fatalf("ApplySystemOps: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("db Close: %v", err)
+	}
+
+	beforeFrames := scanSnapshotValueLogFrames(t, dir)
+	if beforeFrames.maxGroupedRaw <= rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("expected pre-existing grouped frame > %d bytes, got %+v", rewriteBlockBatchZSTDMaxRawBytes, beforeFrames)
+	}
+
+	prep, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("PrepareSnapshot: %v", err)
+	}
+	if !prep.NeedsRewrite || !prep.Rewritten {
+		t.Fatalf("expected rewrite for system-only oversized frame, got %+v", prep)
+	}
+
+	afterFrames := scanSnapshotValueLogFrames(t, dir)
+	if afterFrames.maxGroupedRaw > rewriteBlockBatchZSTDMaxRawBytes {
+		t.Fatalf("PrepareSnapshot left oversized grouped frame raw=%d > %d (codecs=%v)", afterFrames.maxGroupedRaw, rewriteBlockBatchZSTDMaxRawBytes, afterFrames.codecs)
+	}
+	if afterFrames.groupedFrames != 0 {
+		t.Fatalf("expected system-only oversized grouped frame to be split into individual records, got %+v", afterFrames)
+	}
+	if afterFrames.totalRecords != rows {
+		t.Fatalf("expected %d individual records after split, got %+v", rows, afterFrames)
+	}
+
+	ro := opts
+	ro.ReadOnly = true
+	rd, err := Open(ro)
+	if err != nil {
+		t.Fatalf("Open read-only: %v", err)
+	}
+	for k, want := range sysExpected {
+		got, err := rd.GetSystem([]byte(k))
+		if err != nil {
+			rd.Close()
+			t.Fatalf("GetSystem %s: %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			rd.Close()
+			t.Fatalf("system value mismatch for %s: got len=%d want len=%d", k, len(got), len(want))
+		}
+	}
+	if err := rd.Close(); err != nil {
+		t.Fatalf("read-only Close: %v", err)
+	}
+
+	paths, err := filepath.Glob(filepath.Join(resolveStorageLayout(dir).valueVLogDir, "*.log"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected 1 segment after rewrite, got %v err=%v", paths, err)
+	}
+	beforeInfo, err := os.Stat(paths[0])
+	if err != nil {
+		t.Fatalf("Stat before retry: %v", err)
+	}
+
+	noop, err := PrepareSnapshot(context.Background(), dir, SnapshotPolicy{SegmentTargetBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("second PrepareSnapshot: %v", err)
+	}
+	if noop.NeedsRewrite || noop.Rewritten || noop.After != prep.After {
+		t.Fatalf("expected idempotent no-op on second PrepareSnapshot, got %+v (prev=%+v)", noop, prep)
+	}
+	afterInfo, err := os.Stat(paths[0])
+	if err != nil {
+		t.Fatalf("Stat after retry: %v", err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("idempotent PrepareSnapshot replaced segment %s", paths[0])
+	}
+}
+
 func TestValueLogRewriteOffline_KeepsDefaultFrameCap(t *testing.T) {
 	dir := t.TempDir()
 	const (

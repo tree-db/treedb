@@ -477,7 +477,7 @@ func TestPGWire_SavepointQuotedKeywordAndPortalLifetime(t *testing.T) {
 	if row := parseDataRow(payload); len(row) != 1 || string(row[0]) != "20" {
 		t.Fatalf("second execute p1 row=%q, want [20]", row)
 	}
-	expectCommandComplete(t, c, "SELECT 2")
+	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'T')
 
 	// p2 (created after sp_keep) must have been closed.

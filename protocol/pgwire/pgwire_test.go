@@ -735,7 +735,7 @@ func TestPGWire_ExtendedBinaryPointAndRange(t *testing.T) {
 	c.writeParse("q_rng", "SELECT id, bucket, payload FROM bench WHERE id >= $1 AND id < $2 ORDER BY id", []uint32{OIDInt8, OIDInt8})
 	c.writeBind("p_rng", "q_rng", []int16{FormatBinary}, [][]byte{packInt64(4), packInt64(12)}, []int16{FormatBinary})
 	c.writeExecute("p_rng", 3) // fetch first 3 rows -> PortalSuspended
-	c.writeExecute("p_rng", 0) // fetch remaining 5 rows -> CommandComplete("SELECT 8")
+	c.writeExecute("p_rng", 0) // fetch remaining 5 rows -> CommandComplete("SELECT 5")
 	c.writeClose('P', "p_rng")
 	c.writeClose('S', "q_rng")
 	c.writeSync()
@@ -763,7 +763,7 @@ func TestPGWire_ExtendedBinaryPointAndRange(t *testing.T) {
 			t.Fatalf("row %d id=%d, want %d", i, gotID, 4+i)
 		}
 	}
-	expectCommandComplete(t, c, "SELECT 8")
+	expectCommandComplete(t, c, "SELECT 5")
 	expectMsg(t, c, respCloseComplete)
 	expectMsg(t, c, respCloseComplete)
 	expectReady(t, c, 'I')

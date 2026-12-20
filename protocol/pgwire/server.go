@@ -4279,27 +4279,50 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 		return 0
 	case *tdbsql.CaseExpr:
-		var out uint32
+		n := len(x.Whens)
+		if x.Else != nil {
+			n++
+		}
+		branchOIDs := make([]uint32, n)
 		hasTextArray := false
-		for _, w := range x.Whens {
-			if oid := inferExprOID(w.Result, scope); oid == OIDTextArray || oid == OIDVarcharArray {
+		for i, w := range x.Whens {
+			if isNullLiteralExpr(w.Result) {
+				continue
+			}
+			if isStringArrayExpr(w.Result, scope) {
+				branchOIDs[i] = OIDTextArray
 				hasTextArray = true
-				break
+				continue
+			}
+			oid := inferExprOID(w.Result, scope)
+			branchOIDs[i] = oid
+			if oid == OIDTextArray || oid == OIDVarcharArray {
+				hasTextArray = true
 			}
 		}
-		if !hasTextArray && x.Else != nil {
-			if oid := inferExprOID(x.Else, scope); oid == OIDTextArray || oid == OIDVarcharArray {
-				hasTextArray = true
+		if x.Else != nil {
+			idx := len(x.Whens)
+			if !isNullLiteralExpr(x.Else) {
+				if isStringArrayExpr(x.Else, scope) {
+					branchOIDs[idx] = OIDTextArray
+					hasTextArray = true
+				} else {
+					oid := inferExprOID(x.Else, scope)
+					branchOIDs[idx] = oid
+					if oid == OIDTextArray || oid == OIDVarcharArray {
+						hasTextArray = true
+					}
+				}
 			}
 		}
-		merge := func(branch tdbsql.Expr) bool {
+		var out uint32
+		merge := func(branch tdbsql.Expr, oid uint32) bool {
 			if isNullLiteralExpr(branch) {
 				return true
 			}
 			if hasTextArray && isUntypedTextArrayCandidate(branch) {
 				return true
 			}
-			oid := inferExprOID(branch, scope)
 			if oid == 0 {
 				return false
 			}
@@ -4320,13 +4343,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			}
 			return false
 		}
-		for _, w := range x.Whens {
-			if !merge(w.Result) {
+		for i, w := range x.Whens {
+			if !merge(w.Result, branchOIDs[i]) {
 				return 0
 			}
 		}
 		if x.Else != nil {
-			if !merge(x.Else) {
+			if !merge(x.Else, branchOIDs[len(x.Whens)]) {
 				return 0
 			}
 		}

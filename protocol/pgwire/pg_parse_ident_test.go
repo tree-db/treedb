@@ -34,7 +34,10 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (COALESCE(COALESCE(parse_ident(NULL), NULL), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') END, '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(CASE WHEN false THEN parse_ident('a') ELSE '{fallback}' END, '{other}'))[1]`, OIDText, `fallback`},
+		{`SELECT CASE WHEN true THEN parse_ident('a') ELSE '{fallback}' END`, OIDTextArray, `{a}`},
 		{`SELECT CASE WHEN false THEN parse_ident('a') ELSE '{fallback}' END`, OIDTextArray, `{fallback}`},
+		{`SELECT CASE WHEN true THEN parse_ident('a.b') ELSE ARRAY['fallback'] END`, OIDTextArray, `{a,b}`},
+		{`SELECT CASE WHEN false THEN parse_ident('a.b') ELSE ARRAY['fallback'] END`, OIDTextArray, `{fallback}`},
 		{`SELECT (COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT (COALESCE(NULLIF('{a}', parse_ident('a')), '{fallback}'))[1]`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
@@ -274,6 +277,24 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 		t.Fatalf("COALESCE literal with ARRAY[text_col]: unexpected err: %v", res.err)
 	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != "fallback" {
 		t.Fatalf("COALESCE literal with ARRAY[text_col] = %q, want fallback", res.rows)
+	}
+
+	if res := c.simpleQuery(`CREATE TABLE tr_pi_bad (id INT PRIMARY KEY, n INT, flag BOOL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE tr_pi_bad: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO tr_pi_bad VALUES (1, 42, true)`); res.err != nil {
+		t.Fatalf("INSERT tr_pi_bad: %v", res.err)
+	}
+	for _, q := range []string{
+		`SELECT COALESCE(parse_ident(NULL), n) FROM tr_pi_bad`,
+		`SELECT COALESCE(parse_ident(NULL), flag) FROM tr_pi_bad`,
+		`SELECT CASE WHEN false THEN parse_ident('a') ELSE n END FROM tr_pi_bad`,
+		`SELECT CASE WHEN false THEN parse_ident('a') ELSE flag END FROM tr_pi_bad`,
+	} {
+		res := c.simpleQuery(q)
+		if res.err == nil || res.err.Code != "42804" {
+			t.Fatalf("%s: got %v, want SQLSTATE 42804", q, res.err)
+		}
 	}
 
 	c.writeParse("pi_coalesce_param", `SELECT (COALESCE(parse_ident(NULL), $1))[1]`, nil)

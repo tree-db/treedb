@@ -1419,7 +1419,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			args = append(args, el)
 		}
-		if err := coerceCaseTextArrayBranches(n, args, c.isTextScalarIdent); err != nil {
+		if err := coerceCaseTextArrayBranches(n, args, c.classifyTextCoalesceIdent); err != nil {
 			return nil, err
 		}
 		return query.Call("CASE", args...), nil
@@ -1580,7 +1580,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
 		}
-		if err := coerceCoalesceParseIdentLiteralsWithCols(fn, args, c.isTextScalarIdent); err != nil {
+		if err := coerceCoalesceParseIdentLiteralsWithCols(fn, args, c.classifyTextCoalesceIdent); err != nil {
 			return nil, err
 		}
 		return query.Call(fn.Name, args...), nil
@@ -2196,9 +2196,28 @@ func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, b
 	return arrayToStringColumnScalarType(*col), false
 }
 
-func (c *selectCompiler) isTextScalarIdent(id *IdentExpr) bool {
+func (c *selectCompiler) classifyTextCoalesceIdent(id *IdentExpr) textCoalesceColClass {
 	col := c.lookupRowColumn(id)
-	return col != nil && col.ArrayElementType == "" && col.Type == collections.RowColString
+	if col == nil {
+		return textCoalesceColUnknown
+	}
+	if col.ArrayElementType != "" {
+		switch strings.ToUpper(strings.TrimSpace(col.ArrayElementType)) {
+		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
+			return textCoalesceColTextArray
+		default:
+			return textCoalesceColIncompatible
+		}
+	}
+	switch col.Type {
+	case collections.RowColString:
+		return textCoalesceColTextScalar
+	case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64,
+		collections.RowColBool, collections.RowColBytes, collections.RowColJSON:
+		return textCoalesceColIncompatible
+	default:
+		return textCoalesceColUnknown
+	}
 }
 
 func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {

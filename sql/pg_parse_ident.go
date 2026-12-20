@@ -150,15 +150,24 @@ func asciiToLower(b byte) byte {
 	return b
 }
 
-type textScalarColLookup func(*IdentExpr) bool
+type textCoalesceColClass uint8
 
-func exprIsTextScalarForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
+const (
+	textCoalesceColUnknown textCoalesceColClass = iota
+	textCoalesceColTextScalar
+	textCoalesceColTextArray
+	textCoalesceColIncompatible
+)
+
+type textCoalesceColLookup func(*IdentExpr) textCoalesceColClass
+
+func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	if e == nil {
 		return false
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return isTextCol != nil && isTextCol(n)
+		return lookupCol != nil && lookupCol(n) == textCoalesceColTextScalar
 	case *LiteralExpr:
 		return n.Val.Kind == query.KindString
 	case *CastExpr:
@@ -178,14 +187,14 @@ func exprIsTextScalarForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
 				continue
 			}
-			if !exprIsTextScalarForCoalesce(w.Result, isTextCol) {
+			if !exprIsTextScalarForCoalesce(w.Result, lookupCol) {
 				return false
 			}
 			hasText = true
 		}
 		if n.Else != nil {
 			if lit, ok := n.Else.(*LiteralExpr); !ok || !lit.Val.IsNullOrMissing() {
-				if !exprIsTextScalarForCoalesce(n.Else, isTextCol) {
+				if !exprIsTextScalarForCoalesce(n.Else, lookupCol) {
 					return false
 				}
 				hasText = true
@@ -201,14 +210,14 @@ func exprIsTextScalarForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
 			return true
 		case "MIN", "MAX":
-			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0], isTextCol)
+			return len(n.Args) > 0 && exprIsTextScalarForCoalesce(n.Args[0], lookupCol)
 		case "COALESCE":
 			hasText := false
 			for _, arg := range n.Args {
 				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
 					continue
 				}
-				if !exprIsTextScalarForCoalesce(arg, isTextCol) {
+				if !exprIsTextScalarForCoalesce(arg, lookupCol) {
 					return false
 				}
 				hasText = true
@@ -240,11 +249,13 @@ func queryArrayIsTextOnly(elems []query.Value) bool {
 	return hasString
 }
 
-func exprIsTextArrayForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
+func exprIsTextArrayForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	if e == nil {
 		return false
 	}
 	switch n := e.(type) {
+	case *IdentExpr:
+		return lookupCol != nil && lookupCol(n) == textCoalesceColTextArray
 	case *LiteralExpr:
 		if n.Val.Kind == query.KindArray {
 			return queryArrayIsTextOnly(n.Val.Elems)
@@ -281,10 +292,10 @@ func exprIsTextArrayForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 			if lit, ok := elem.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
 				continue
 			}
-			if exprIsTextScalarForCoalesce(elem, isTextCol) {
+			if exprIsTextScalarForCoalesce(elem, lookupCol) {
 				continue
 			}
-			if exprIsTextArrayForCoalesce(elem, isTextCol) {
+			if exprIsTextArrayForCoalesce(elem, lookupCol) {
 				continue
 			}
 			return false
@@ -292,28 +303,28 @@ func exprIsTextArrayForCoalesce(e Expr, isTextCol textScalarColLookup) bool {
 		return true
 	case *CaseExpr:
 		for _, w := range n.Whens {
-			if exprIsTextArrayForCoalesce(w.Result, isTextCol) {
+			if exprIsTextArrayForCoalesce(w.Result, lookupCol) {
 				return true
 			}
 		}
-		return exprIsTextArrayForCoalesce(n.Else, isTextCol)
+		return exprIsTextArrayForCoalesce(n.Else, lookupCol)
 	case *FuncExpr:
 		upper := strings.ToUpper(strings.TrimSpace(n.Name))
 		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
 			return true
 		}
 		if upper == "NULLIF" && len(n.Args) > 0 {
-			if exprIsTextArrayForCoalesce(n.Args[0], isTextCol) {
+			if exprIsTextArrayForCoalesce(n.Args[0], lookupCol) {
 				return true
 			}
-			if len(n.Args) >= 2 && isUntypedTextArrayCandidateSQL(n.Args[0]) && exprIsTextArrayForCoalesce(n.Args[1], isTextCol) {
+			if len(n.Args) >= 2 && isUntypedTextArrayCandidateSQL(n.Args[0]) && exprIsTextArrayForCoalesce(n.Args[1], lookupCol) {
 				return true
 			}
 			return false
 		}
 		if upper == "COALESCE" {
 			for _, arg := range n.Args {
-				if exprIsTextArrayForCoalesce(arg, isTextCol) {
+				if exprIsTextArrayForCoalesce(arg, lookupCol) {
 					return true
 				}
 			}
@@ -409,8 +420,17 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr) bool {
 	return false
 }
 
-func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, isTextCol textScalarColLookup) error {
+func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol textCoalesceColLookup) error {
 	switch x := a.(type) {
+	case *IdentExpr:
+		if lookupCol != nil {
+			switch lookupCol(x) {
+			case textCoalesceColIncompatible:
+				return schemaErr("42804", "%s types text[] and column %s cannot be matched", ctxName, x.Path())
+			case textCoalesceColTextScalar:
+				return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
+			}
+		}
 	case *LiteralExpr:
 		if x.Val.IsNullOrMissing() || x.Val.Kind == query.KindArray || x.AsPGArray {
 			return nil
@@ -434,7 +454,7 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, isTextCol t
 	case *ParamExpr:
 		*target = query.CallCustom("COALESCE_TEXT_ARRAY_PARAM", evalCoerceTextArrayParam, *target)
 	default:
-		if exprIsTextScalarForCoalesce(a, isTextCol) {
+		if exprIsTextScalarForCoalesce(a, lookupCol) {
 			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
 		}
 		if bin, ok := a.(*BinaryExpr); ok {
@@ -450,14 +470,14 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, isTextCol t
 	return nil
 }
 
-func coerceCaseTextArrayBranches(n *CaseExpr, args []*query.Expr, isTextCol textScalarColLookup) error {
-	if n == nil || !exprIsTextArrayForCoalesce(n, isTextCol) {
+func coerceCaseTextArrayBranches(n *CaseExpr, args []*query.Expr, lookupCol textCoalesceColLookup) error {
+	if n == nil || !exprIsTextArrayForCoalesce(n, lookupCol) {
 		return nil
 	}
 	for i, w := range n.Whens {
 		idx := 2*i + 1
 		if idx < len(args) {
-			if err := coerceTextArrayArg(w.Result, &args[idx], "CASE", isTextCol); err != nil {
+			if err := coerceTextArrayArg(w.Result, &args[idx], "CASE", lookupCol); err != nil {
 				return err
 			}
 		}
@@ -465,7 +485,7 @@ func coerceCaseTextArrayBranches(n *CaseExpr, args []*query.Expr, isTextCol text
 	if n.Else != nil {
 		idx := 2 * len(n.Whens)
 		if idx < len(args) {
-			if err := coerceTextArrayArg(n.Else, &args[idx], "CASE", isTextCol); err != nil {
+			if err := coerceTextArrayArg(n.Else, &args[idx], "CASE", lookupCol); err != nil {
 				return err
 			}
 		}
@@ -483,7 +503,7 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 // COALESCE, CASE, NULLIF, and typed text column arrays) into native text[]
 // query.Values. Malformed literals fail with SQLSTATE 22P02 and proven
 // incompatible typed arguments fail with SQLSTATE 42804.
-func coerceCoalesceParseIdentLiteralsWithCols(fn *FuncExpr, args []*query.Expr, isTextCol textScalarColLookup) error {
+func coerceCoalesceParseIdentLiteralsWithCols(fn *FuncExpr, args []*query.Expr, lookupCol textCoalesceColLookup) error {
 	if fn == nil || len(fn.Args) != len(args) {
 		return nil
 	}
@@ -493,7 +513,7 @@ func coerceCoalesceParseIdentLiteralsWithCols(fn *FuncExpr, args []*query.Expr, 
 	}
 	hasTextArray := false
 	for _, a := range fn.Args {
-		if exprIsTextArrayForCoalesce(a, isTextCol) {
+		if exprIsTextArrayForCoalesce(a, lookupCol) {
 			hasTextArray = true
 			break
 		}
@@ -502,7 +522,7 @@ func coerceCoalesceParseIdentLiteralsWithCols(fn *FuncExpr, args []*query.Expr, 
 		return nil
 	}
 	for i, a := range fn.Args {
-		if err := coerceTextArrayArg(a, &args[i], upperFn, isTextCol); err != nil {
+		if err := coerceTextArrayArg(a, &args[i], upperFn, lookupCol); err != nil {
 			return err
 		}
 	}

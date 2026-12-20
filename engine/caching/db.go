@@ -25538,12 +25538,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			goto planned
 		}
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
-			MaxSegmentBytes:      db.valueLogGenerationWarmTarget,
-			MaxSourceSegments:    0,
-			MaxSourceBytes:       maxSourceBytes,
-			MinSegmentStaleRatio: minStaleRatio,
-			MinSegmentStaleBytes: 1,
-			MinSegmentAge:        db.valueLogRewriteMinSegmentAge,
+			MaxSegmentBytes:               db.valueLogGenerationWarmTarget,
+			MaxSourceSegments:             0,
+			MaxSourceBytes:                maxSourceBytes,
+			MinSegmentStaleRatio:          minStaleRatio,
+			MinSegmentStaleBytes:          1,
+			AllowSmallRewriteLaneCoalesce: true,
+			MinSegmentAge:                 db.valueLogRewriteMinSegmentAge,
 		}
 		planStart := time.Now()
 		runSegmentPlan := !hasChunkPlanner
@@ -25924,12 +25925,13 @@ planned:
 				planStart := time.Now()
 				minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				plan, err := planner.ValueLogRewritePlan(ctx, backenddb.ValueLogRewriteOnlineOptions{
-					MaxSegmentBytes:      db.valueLogGenerationWarmTarget,
-					MaxSourceSegments:    0,
-					MaxSourceBytes:       maxSourceBytes,
-					MinSegmentStaleRatio: minStaleRatio,
-					MinSegmentStaleBytes: vlogGenerationRewriteMinSegmentStaleBytes,
-					MinSegmentAge:        db.valueLogRewriteMinSegmentAge,
+					MaxSegmentBytes:               db.valueLogGenerationWarmTarget,
+					MaxSourceSegments:             0,
+					MaxSourceBytes:                maxSourceBytes,
+					MinSegmentStaleRatio:          minStaleRatio,
+					MinSegmentStaleBytes:          vlogGenerationRewriteMinSegmentStaleBytes,
+					MinSegmentAge:                 db.valueLogRewriteMinSegmentAge,
+					AllowSmallRewriteLaneCoalesce: true,
 				})
 				cancel()
 				planDur := time.Since(planStart)
@@ -26444,6 +26446,9 @@ planned:
 				}
 				processedLedgerTotalBytes, processedLedgerLiveBytes, processedLedgerStaleBytes, processedLedgerOK = sumVlogRewritePlanBytes(ledger, processedRewriteIDs)
 				rewriteOpts.SourceFileIDs = processedRewriteIDs
+				if vlogGenerationIDsAreCoalesceOnly(ledger, processedRewriteIDs) {
+					rewriteOpts.RequireSegmentCountReduction = true
+				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {
 					rewriteOpts.MaxCopiedBytes = budgetTokens
 				}
@@ -26453,6 +26458,7 @@ planned:
 				rewriteOpts.MinSegmentStaleRatio = db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				rewriteOpts.MinSegmentStaleBytes = vlogGenerationRewriteMinSegmentStaleBytes
 				rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
+				rewriteOpts.AllowSmallRewriteLaneCoalesce = true
 			}
 			var ctx context.Context
 			var cancel context.CancelFunc

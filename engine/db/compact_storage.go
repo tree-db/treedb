@@ -2309,17 +2309,17 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	ratio := float64(0)
 	staleBytes := int64(1)
 	staleBytesCapRatio := float64(0)
-	skipCoalesce := false
+	allowCoalesce := true
 	if opts.Mode != CompactStorageExhaustive {
 		ratio = compactStoragePolicyValueLogRewriteMinStaleRatio
 		staleBytes = compactStoragePolicyValueLogRewriteMinStaleBytes
 		if opts.ValueLogRewriteMinSegmentStaleRatio > 0 {
 			ratio = opts.ValueLogRewriteMinSegmentStaleRatio
-			skipCoalesce = true
+			allowCoalesce = false
 		}
 		if opts.ValueLogRewriteMinSegmentStaleBytes > 0 {
 			staleBytes = opts.ValueLogRewriteMinSegmentStaleBytes
-			skipCoalesce = true
+			allowCoalesce = false
 		} else {
 			// Keep the 8 MiB default meaningful for normal segments without
 			// permanently excluding a small segment that meets the ratio policy.
@@ -2327,14 +2327,14 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 		}
 	}
 	return ValueLogRewriteOnlineOptions{
-		MaxSegmentBytes:              opts.ValueLogRewriteMaxSegmentBytes,
-		MaxCopiedBytes:               opts.ValueLogRewriteMaxCopiedBytes,
-		MinSegmentStaleRatio:         ratio,
-		MinSegmentStaleBytes:         staleBytes,
-		MinSegmentStaleBytesCapRatio: staleBytesCapRatio,
-		ProtectedPaths:               protectedPaths,
-		CodecUpgradeToZSTD:           opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
-		skipCoalesce:                 skipCoalesce,
+		MaxSegmentBytes:               opts.ValueLogRewriteMaxSegmentBytes,
+		MaxCopiedBytes:                opts.ValueLogRewriteMaxCopiedBytes,
+		MinSegmentStaleRatio:          ratio,
+		MinSegmentStaleBytes:          staleBytes,
+		MinSegmentStaleBytesCapRatio:  staleBytesCapRatio,
+		ProtectedPaths:                protectedPaths,
+		CodecUpgradeToZSTD:            opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
+		AllowSmallRewriteLaneCoalesce: allowCoalesce,
 	}
 }
 

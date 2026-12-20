@@ -349,9 +349,18 @@ type ValueLogRewriteOnlineOptions struct {
 	// coalesceTargetSegmentBytes carries the effective target segment size
 	// (including cold-tier caps) into small rewrite-lane coalescing.
 	coalesceTargetSegmentBytes int64
-	// skipCoalesce disables zero-stale small rewrite-lane coalescing when a
-	// caller configured an explicit non-exhaustive stale admission policy.
-	skipCoalesce bool
+	// AllowSmallRewriteLaneCoalesce opts sparse selection into coalescing
+	// multiple small sealed rewrite-lane (253) segments even when their stale
+	// ratio/bytes fall below MinSegmentStaleRatio/MinSegmentStaleBytes. When
+	// false, coalescing is disabled whenever MinSegmentStaleRatio > 0 or
+	// MinSegmentStaleBytes > 0 so direct callers' explicit stale thresholds
+	// remain exact conjunctive admission gates.
+	AllowSmallRewriteLaneCoalesce bool
+	// RequireSegmentCountReduction aborts without publishing when a rewrite
+	// pass emits at least as many output segments as input segments (used for
+	// CoalesceOnly passes so compressed segments whose decoded payloads exceed
+	// target/2 cannot churn endlessly).
+	RequireSegmentCountReduction bool
 }
 
 type precomputedValueLogRewriteAudit struct {
@@ -3599,6 +3608,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
 	explicitSources := len(opts.SourceFileIDs) > 0
 	explicitChunks := len(opts.SourceChunks) > 0
+	coalesceAllowed := opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0)
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	smallCoalesceMaxBytes := rewriteCoalesceMaxSegmentBytesForTarget(targetSegBytes)
 	defaultRewriteLaneReserved := isRewriteLaneReserved(defaultRewriteLaneID, opts.reservedRewriteLanes)
@@ -3744,7 +3754,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 			}
 		}
-		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && !opts.skipCoalesce && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
+		if !explicitSources && !explicitChunks && !defaultRewriteLaneReserved && coalesceAllowed && !f.IsRemote() && smallCoalesceMaxBytes > 0 && size <= smallCoalesceMaxBytes && liveBytes > 0 {
 			if segLane, _ := valuelog.DecodeFileID(id); segLane == defaultRewriteLaneID {
 				coalescePool = append(coalescePool, rewriteCoalesceCandidate{
 					fileID:    id,
@@ -4160,6 +4170,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		restrictSource       bool
 		restrictSingleID     bool
 		precomputedAuditUsed bool
+		isCoalesceOnlyPlan   bool
 		sourceSegmentCount   int
 		sourceSegmentBytes   map[uint32]int64
 	)
@@ -4237,10 +4248,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 		opts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
-		sourceIDs, _, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
+		var selStats rewriteSourceSelectionStats
+		sourceIDs, selStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), beforeFileSizes)
 		if err != nil {
 			releaseSet()
 			return stats, err
+		}
+		if len(sourceIDs) >= 2 && len(selStats.coalesceOnlyIDs) == len(sourceIDs) {
+			isCoalesceOnlyPlan = true
 		}
 		restrictSource = true
 		sourceSegmentCount = len(sourceIDs)
@@ -4285,6 +4300,14 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		stats.BytesAfter = stats.BytesBefore
 		return stats, nil
 	}
+	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction) && sourceSegmentCount >= 2
+	type pendingRewriteSwapBatch struct {
+		root            maintenanceRoot
+		collectionState *collectionRewriteRootState
+		swaps           []rewriteSwap
+	}
+	var pendingCoalesceBatches []pendingRewriteSwapBatch
+	coalesceSegmentsRegistered := false
 
 	nextRID := uint64(0)
 	var (
@@ -4716,6 +4739,16 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				newPtr: newPtr,
 			})
 		}
+		if deferPublishForSegmentReduction {
+			pendingCoalesceBatches = append(pendingCoalesceBatches, pendingRewriteSwapBatch{
+				root:            root,
+				collectionState: collectionState,
+				swaps:           append([]rewriteSwap(nil), swaps...),
+			})
+			candidates = candidates[:0]
+			candidateKeyArena = nil
+			return nil
+		}
 		if opts.SyncEachBatch {
 			if err := writer.Sync(); err != nil {
 				return err
@@ -4864,13 +4897,80 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			}
 		}
 		if err := scanRoot(root); err != nil {
+			if deferPublishForSegmentReduction {
+				cleanupUnpublishedRewriteWriter(writer)
+				writer = nil
+			}
 			closeRewriteSnapshot(&err, snap)
 			return stats, err
 		}
 	}
 	closeRewriteSnapshot(&err, snap)
 	if err != nil {
+		if deferPublishForSegmentReduction {
+			cleanupUnpublishedRewriteWriter(writer)
+			writer = nil
+		}
 		return stats, err
+	}
+	if deferPublishForSegmentReduction {
+		if canceledErr != nil {
+			cleanupUnpublishedRewriteWriter(writer)
+			writer = nil
+			stats.RecordsCopied = 0
+			stats.ValueRecordsCopied = 0
+			stats.ValueBytesCopied = 0
+			stats.SourceBytesProcessed = 0
+			stats.SegmentsAfter = stats.SegmentsBefore
+			stats.BytesAfter = stats.BytesBefore
+			return stats, nil
+		}
+		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
+		if snapErr != nil {
+			cleanupUnpublishedRewriteWriter(writer)
+			writer = nil
+			return stats, snapErr
+		}
+		if len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount {
+			// Coalescing failed to reduce physical segment count (e.g.
+			// compressed segments whose decoded payload exceeded target/2).
+			// Abort without publishing or mutating pointers so repeated
+			// passes do not churn.
+			cleanupUnpublishedRewriteWriter(writer)
+			writer = nil
+			stats.RecordsCopied = 0
+			stats.ValueRecordsCopied = 0
+			stats.ValueBytesCopied = 0
+			stats.SourceBytesProcessed = 0
+			stats.SegmentsAfter = stats.SegmentsBefore
+			stats.BytesAfter = stats.BytesBefore
+			return stats, nil
+		}
+		if opts.SyncEachBatch {
+			if err := writer.Sync(); err != nil {
+				cleanupUnpublishedRewriteWriter(writer)
+				writer = nil
+				return stats, err
+			}
+		} else {
+			if err := writer.Flush(); err != nil {
+				cleanupUnpublishedRewriteWriter(writer)
+				writer = nil
+				return stats, err
+			}
+		}
+		for _, seg := range createdForCheck {
+			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
+				return stats, err
+			}
+		}
+		coalesceSegmentsRegistered = true
+		for _, batch := range pendingCoalesceBatches {
+			if err := db.applyRewriteSwapBatchToMaintenanceRootWithOwner(batch.root, batch.collectionState, batch.swaps, opts.SyncEachBatch, owner); err != nil {
+				return stats, err
+			}
+		}
+		pendingCoalesceBatches = nil
 	}
 	if err := writer.Sync(); err != nil {
 		return stats, err
@@ -4883,7 +4983,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	if err != nil {
 		return stats, err
 	}
-	if len(createdSegments) > 0 {
+	if len(createdSegments) > 0 && !coalesceSegmentsRegistered {
 		// Avoid scanning the filesystem after rewrite creates new segments; we
 		// already know their IDs and paths deterministically.
 		for _, seg := range createdSegments {
@@ -9452,6 +9552,19 @@ func (w *rewriteWriter) createdFileIDs() ([]uint32, error) {
 		return nil, nil
 	}
 	return w.createdIDs[:len(w.createdIDs):len(w.createdIDs)], nil
+}
+
+func cleanupUnpublishedRewriteWriter(w *rewriteWriter) {
+	if w == nil {
+		return
+	}
+	created, _ := w.createdSegmentsSnapshot()
+	_ = w.Close()
+	for _, seg := range created {
+		if seg.path != "" {
+			_ = os.Remove(seg.path)
+		}
+	}
 }
 
 func (w *rewriteWriter) createdSegmentsSnapshot() ([]rewriteCreatedSegment, error) {

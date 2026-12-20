@@ -1262,7 +1262,7 @@ func evaluateReaderAtRewriteCompetition(
 func isMultiCandidatePromotionIntent(intent compresspolicy.Intent) bool {
 	return intent.Goal == compresspolicy.GoalStorageDense &&
 		intent.Tier == compresspolicy.TierColdCompact &&
-		!(intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeBlock && intent.Override.HasBlockCodec)
+		!intentHasExplicitBlockCodecPin(intent)
 }
 
 func evaluateReaderAtPromotion(ctx context.Context, r io.ReaderAt, size int64, intent compresspolicy.Intent) (compresspolicy.PromotionDecision, bool, bool, error) {

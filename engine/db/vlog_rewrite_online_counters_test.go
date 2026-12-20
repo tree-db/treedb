@@ -450,3 +450,49 @@ func TestOnlineRewrite_SemanticGoalIgnoresConflictingLegacyBlockPinOnIncompressi
 		t.Fatalf("expected at least one rewritten frame scanned in %s", vlogDir)
 	}
 }
+
+func TestOnlineRewrite_StorageDenseMultiCandidateIgnoresConflictingLegacyBlockPin(t *testing.T) {
+	ctx := context.Background()
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segPath, size := writeTypedSampleSegment(t, t.TempDir(), "value-l0-000001.log", fileID, valuelog.BlockCodecMinLZ, makeVectorVal, 128)
+	f, err := os.Open(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	plainIntent := compresspolicy.Intent{
+		Goal: compresspolicy.GoalStorageDense,
+		Tier: compresspolicy.TierColdCompact,
+	}
+	legacyConflictIntent := plainIntent
+	legacyConflictIntent.Override = compresspolicy.ExplicitOverride{
+		HasMode:       true,
+		Mode:          compresspolicy.ModeBlock,
+		HasBlockCodec: true,
+		BlockCodec:    valuelog.BlockCodecMinLZ,
+	}
+	if !isMultiCandidatePromotionIntent(plainIntent) {
+		t.Fatal("expected plain cold StorageDense intent to enable multi-candidate promotion")
+	}
+	if !isMultiCandidatePromotionIntent(legacyConflictIntent) {
+		t.Fatal("expected cold StorageDense with conflicting legacy ModeBlock+MinLZ to keep multi-candidate promotion enabled")
+	}
+	plainDec, plainProbed, _, err := evaluateReaderAtPromotion(ctx, f, size, plainIntent)
+	if err != nil || !plainProbed {
+		t.Fatalf("evaluateReaderAtPromotion(plain): probed=%t err=%v", plainProbed, err)
+	}
+	conflictDec, conflictProbed, _, err := evaluateReaderAtPromotion(ctx, f, size, legacyConflictIntent)
+	if err != nil || !conflictProbed {
+		t.Fatalf("evaluateReaderAtPromotion(legacy conflict): probed=%t err=%v", conflictProbed, err)
+	}
+	if plainDec.TargetCodec != valuelog.BlockCodecZSTDByteSplit4 {
+		t.Fatalf("expected plain cold StorageDense winner ZSTDByteSplit4, got %+v", plainDec)
+	}
+	if conflictDec.Action != plainDec.Action || conflictDec.TargetCodec != plainDec.TargetCodec || conflictDec.TargetZSTDLevel != plainDec.TargetZSTDLevel {
+		t.Fatalf("conflicting legacy block setting altered cold StorageDense candidate selection: got %+v want %+v", conflictDec, plainDec)
+	}
+}

@@ -24089,9 +24089,22 @@ func filterVlogGenerationRewriteLedgerByQuality(segments []backenddb.ValueLogRew
 	if minStaleRatio <= 0 && minStaleBytes <= 0 {
 		return append([]backenddb.ValueLogRewritePlanSegment(nil), segments...)
 	}
+	coalesceCount := 0
+	for _, seg := range segments {
+		if seg.FileID != 0 && seg.CoalesceOnly {
+			coalesceCount++
+		}
+	}
+	keepCoalesce := coalesceCount >= 2
 	filtered := make([]backenddb.ValueLogRewritePlanSegment, 0, len(segments))
 	for _, seg := range segments {
 		if seg.FileID == 0 {
+			continue
+		}
+		if seg.CoalesceOnly {
+			if keepCoalesce {
+				filtered = append(filtered, seg)
+			}
 			continue
 		}
 		if minStaleBytes > 0 && seg.BytesStale < minStaleBytes {
@@ -25475,6 +25488,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			goto planned
 		}
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
+			MaxSegmentBytes:      db.valueLogGenerationWarmTarget,
 			MaxSourceSegments:    0,
 			MaxSourceBytes:       maxSourceBytes,
 			MinSegmentStaleRatio: minStaleRatio,
@@ -25763,6 +25777,7 @@ planned:
 				planStart := time.Now()
 				minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				plan, err := planner.ValueLogRewritePlan(ctx, backenddb.ValueLogRewriteOnlineOptions{
+					MaxSegmentBytes:      db.valueLogGenerationWarmTarget,
 					MaxSourceSegments:    0,
 					MaxSourceBytes:       maxSourceBytes,
 					MinSegmentStaleRatio: minStaleRatio,

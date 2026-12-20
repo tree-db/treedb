@@ -3436,7 +3436,28 @@ func selectRewriteCoalesceAdditions(
 		}
 		return unselected[i].fileID < unselected[j].fileID
 	})
-	standalone := len(unselected) >= rewriteCoalesceStandaloneCount
+	// Always try the peer-ratio-guarded pass first so a viable small group
+	// never drags in a much larger outlier solely because >=4 segments exist.
+	// Only fall back to standalone mode when the guarded pass finds no group.
+	if picked := pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, selectedBytes, remainingSlots, budgetBytes, targetSegBytes, false); len(picked) > 0 {
+		return picked
+	}
+	if len(unselected) >= rewriteCoalesceStandaloneCount {
+		return pickRewriteCoalesceGroup(unselected, alreadyCount, alreadyBytes, selectedBytes, remainingSlots, budgetBytes, targetSegBytes, true)
+	}
+	return nil
+}
+
+func pickRewriteCoalesceGroup(
+	unselected []rewriteCoalesceCandidate,
+	alreadyCount int,
+	alreadyBytes int64,
+	selectedBytes int64,
+	remainingSlots int,
+	budgetBytes int64,
+	targetSegBytes int64,
+	allowSkewedStandalone bool,
+) []uint32 {
 	var picked []uint32
 	curSelectedBytes := selectedBytes
 	curOutputBytes := alreadyBytes
@@ -3455,7 +3476,7 @@ func selectRewriteCoalesceAdditions(
 			}
 			continue
 		}
-		if !standalone && groupCount > 0 && c.liveBytes > 0 {
+		if !allowSkewedStandalone && groupCount > 0 && c.liveBytes > 0 {
 			// Overflow-safe check for groupLiveSum * denom < c.liveBytes.
 			minPeerSum := (c.liveBytes + rewriteCoalesceMinPeerRatioDenom - 1) / rewriteCoalesceMinPeerRatioDenom
 			if groupLiveSum < minPeerSum {

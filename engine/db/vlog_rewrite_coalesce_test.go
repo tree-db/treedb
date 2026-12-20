@@ -186,17 +186,35 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("expected 7.5M segment left untouched, got=%v", sel)
 		}
 
-		// At the standalone count cap (4 skewed segments), progress is forced.
+		// When 3 small segments already form a viable group, a 4th large outlier
+		// ([100 KiB, 100 KiB, 100 KiB, 7.5 MiB]) must remain untouched.
+		threePlusLargeFiles := map[uint32]*valuelog.File{
+			f1: mk("tl253-1.log", 100<<10),
+			f2: mk("tl253-2.log", 100<<10),
+			f3: mk("tl253-3.log", 100<<10),
+			f4: mk("tl253-4.log", 7500<<10),
+		}
+		threePlusLargeLive := map[uint32]int64{f1: 100 << 10, f2: 100 << 10, f3: 100 << 10, f4: 7500 << 10}
+		tlSel := selectRewriteSourceSegments(sparseOpts, threePlusLargeFiles, map[uint32]struct{}{}, threePlusLargeLive)
+		if len(tlSel) != 3 {
+			t.Fatalf("expected only the three 100 KiB peers selected, got=%v", tlSel)
+		}
+		if _, ok := tlSel[f4]; ok {
+			t.Fatalf("expected 7.5 MiB outlier untouched when 3 small peers already coalesce, got=%v", tlSel)
+		}
+
+		// When ratio-aware selection cannot form any group across 4 skewed
+		// segments (all <= 8 MiB), the standalone fallback forces progress.
 		quadFiles := map[uint32]*valuelog.File{
 			f1: mk("q253-1.log", 100<<10),
-			f2: mk("q253-2.log", 500<<10),
-			f3: mk("q253-3.log", 2000<<10),
-			f4: mk("q253-4.log", 7500<<10),
+			f2: mk("q253-2.log", 450<<10),
+			f3: mk("q253-3.log", 1900<<10),
+			f4: mk("q253-4.log", 7700<<10),
 		}
-		quadLive := map[uint32]int64{f1: 100 << 10, f2: 500 << 10, f3: 2000 << 10, f4: 7500 << 10}
+		quadLive := map[uint32]int64{f1: 100 << 10, f2: 450 << 10, f3: 1900 << 10, f4: 7700 << 10}
 		quadSel := selectRewriteSourceSegments(sparseOpts, quadFiles, map[uint32]struct{}{}, quadLive)
 		if len(quadSel) < 2 {
-			t.Fatalf("expected standalone cap to coalesce >=2 skewed segments, got=%v", quadSel)
+			t.Fatalf("expected standalone fallback to coalesce >=2 skewed segments, got=%v", quadSel)
 		}
 
 		// Outlier singleton [100 KiB, 1 MiB, 1 MiB] must skip 100 KiB and coalesce the two 1 MiB peers.

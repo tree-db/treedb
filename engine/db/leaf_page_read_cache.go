@@ -38,6 +38,10 @@ const (
 	leafPageReadCacheWriteAdmissionSampleMask      = 63
 	leafPageReadCacheWriteAdmissionMinReadCount    = 1024
 	leafPageReadCacheWriteAdmissionHitMissRatioDiv = 32
+	// Cap adaptive cold-write warmup so large read-cache capacities (e.g. 32768
+	// entries = 128 MiB) do not eagerly retain tens or hundreds of MiB of
+	// unverified write-origin leaves before reads justify them.
+	leafPageReadCacheAdaptiveWriteWarmupMax = 256
 )
 
 var LeafPageReadCacheEntries = defaultLeafPageReadCacheEntries
@@ -52,9 +56,10 @@ const (
 	// LeafPageReadCacheWriteAdmissionImmediate preserves the historical behavior:
 	// every valid write-side outer-leaf append is copied into the read cache.
 	LeafPageReadCacheWriteAdmissionImmediate LeafPageReadCacheWriteAdmissionPolicy = iota
-	// LeafPageReadCacheWriteAdmissionAdaptive is an opt-in write-heavy policy that
-	// warms the cache, samples cold write streams, re-admits when reads prove the
-	// cache is hot, and skips rather than blocking on cache locks.
+	// LeafPageReadCacheWriteAdmissionAdaptive is a write-heavy policy that
+	// warms a bounded prefix of the cache, samples cold write streams, re-admits
+	// when read volume and hit ratio prove the cache is hot, and skips rather
+	// than blocking on cache locks.
 	LeafPageReadCacheWriteAdmissionAdaptive
 )
 
@@ -489,13 +494,17 @@ func (c *leafPageReadCache) shouldAdmitWriteStoreAdaptive() bool {
 	if capacity == 0 {
 		return false
 	}
-	if attempt <= capacity {
+	warmup := capacity
+	if warmup > leafPageReadCacheAdaptiveWriteWarmupMax {
+		warmup = leafPageReadCacheAdaptiveWriteWarmupMax
+	}
+	if attempt <= warmup {
 		return true
 	}
 	hits := c.totalHits()
 	misses := c.totalMisses()
 	reads := hits + misses
-	if reads >= leafPageReadCacheWriteAdmissionMinReadCount && hits > 0 {
+	if reads >= leafPageReadCacheWriteAdmissionMinReadCount && reads >= attempt && hits > 0 {
 		if misses == 0 || hits >= (misses+leafPageReadCacheWriteAdmissionHitMissRatioDiv-1)/leafPageReadCacheWriteAdmissionHitMissRatioDiv {
 			return true
 		}

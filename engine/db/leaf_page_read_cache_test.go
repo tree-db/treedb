@@ -1221,6 +1221,78 @@ func TestLeafPageReadCacheAdaptiveWriteAdmissionSmallCapacitySkipsColdWrites(t *
 	}
 }
 
+func TestLeafPageReadCacheAdaptiveWriteAdmissionCapsColdWriteWarmup(t *testing.T) {
+	cache := newLeafPageReadCacheWithWriteAdmission(defaultLeafPageReadCacheEntries, LeafPageReadCacheWriteAdmissionAdaptive)
+	leaf := bytes.Repeat([]byte{0x42}, page.PageSize)
+
+	const totalWrites = 4096
+	for i := 0; i < totalWrites; i++ {
+		cache.storeWrite(page.LeafLogPtr{FileID: 7, Offset: uint64((i + 1) * page.PageSize)}, leaf)
+	}
+
+	// Warmup admits the first 256 writes; the remaining 3840 writes are sampled at 1/64 (60 stores).
+	const wantSampled = (totalWrites - leafPageReadCacheAdaptiveWriteWarmupMax) / (leafPageReadCacheWriteAdmissionSampleMask + 1)
+	const wantStores = leafPageReadCacheAdaptiveWriteWarmupMax + wantSampled
+	stats := cache.stats()
+	if stats.WriteAdmissionAttempts != totalWrites {
+		t.Fatalf("WriteAdmissionAttempts=%d, want %d; stats=%+v", stats.WriteAdmissionAttempts, totalWrites, stats)
+	}
+	if stats.WriteAdmissionStores != wantStores || stats.Stores != wantStores {
+		t.Fatalf("WriteAdmissionStores=%d Stores=%d, want %d (must not fill 32768-entry cache on cold writes); stats=%+v",
+			stats.WriteAdmissionStores, stats.Stores, wantStores, stats)
+	}
+	if stats.WriteAdmissionSkips != totalWrites-wantStores {
+		t.Fatalf("WriteAdmissionSkips=%d, want %d; stats=%+v", stats.WriteAdmissionSkips, totalWrites-wantStores, stats)
+	}
+	const maxExpectedBacking = uint64(wantStores) * page.PageSize
+	if stats.BackingBytes > maxExpectedBacking {
+		t.Fatalf("BackingBytes=%d exceeded expected upper bound %d", stats.BackingBytes, maxExpectedBacking)
+	}
+}
+
+func TestLeafPageReadCacheAdaptiveWriteAdmissionRequiresReadVolumeBeforeFlooding(t *testing.T) {
+	cache := newLeafPageReadCacheWithWriteAdmission(defaultLeafPageReadCacheEntries, LeafPageReadCacheWriteAdmissionAdaptive)
+	leaf := bytes.Repeat([]byte{0x55}, page.PageSize)
+	hotPtr := page.LeafLogPtr{FileID: 7, Offset: page.PageSize}
+	cache.storeWrite(hotPtr, leaf)
+
+	// Simulate a write-heavy stream (2000 writes) with >1024 internal hits and 0 misses,
+	// mimicking zipper flush hits during batch_write_steady. Because reads < attempts,
+	// cold writes must remain sampled rather than reopening unconditional admission.
+	for i := 0; i < leafPageReadCacheWriteAdmissionMinReadCount+100; i++ {
+		if _, ok := cache.get(hotPtr); !ok {
+			t.Fatalf("hot read %d missed", i)
+		}
+	}
+	const writeStream = 2000
+	for i := 1; i < writeStream; i++ {
+		cache.storeWrite(page.LeafLogPtr{FileID: 7, Offset: uint64((i + 1) * page.PageSize)}, leaf)
+	}
+	mid := cache.stats()
+	if mid.WriteAdmissionSkips == 0 {
+		t.Fatalf("expected low read-to-write ratio stream to skip cold writes; stats=%+v", mid)
+	}
+	if mid.WriteAdmissionStores > leafPageReadCacheWriteAdmissionMinReadCount+100+leafPageReadCacheAdaptiveWriteWarmupMax {
+		t.Fatalf("write-heavy stream reopened too aggressively: stores=%d stats=%+v", mid.WriteAdmissionStores, mid)
+	}
+
+	// Once total reads catch up to write attempts with a hot hit ratio, admission reopens.
+	for i := 0; i < writeStream; i++ {
+		if _, ok := cache.get(hotPtr); !ok {
+			t.Fatalf("follow-up hot read %d missed", i)
+		}
+	}
+	beforeStores := cache.stats().WriteAdmissionStores
+	for i := 0; i < 4; i++ {
+		cache.storeWrite(page.LeafLogPtr{FileID: 9, Offset: uint64((i + 1) * page.PageSize)}, leaf)
+	}
+	after := cache.stats()
+	if after.WriteAdmissionStores-beforeStores != 4 {
+		t.Fatalf("expected hot read-dominant phase to admit all 4 writes, got %d; stats=%+v",
+			after.WriteAdmissionStores-beforeStores, after)
+	}
+}
+
 func TestLeafPageReadCacheAdaptiveWriteAdmissionInvalidPageSizeIsNoop(t *testing.T) {
 	cache := newLeafPageReadCacheWithWriteAdmission(2, LeafPageReadCacheWriteAdmissionAdaptive)
 	ptr := page.LeafLogPtr{FileID: 7, Offset: 128, RecordLengthHint: 4096}

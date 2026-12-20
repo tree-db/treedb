@@ -3844,15 +3844,36 @@ func pickRewriteCoalesceGroup(
 	if maxCopiedBytes <= 0 || alreadyCount > 0 {
 		return pickRewriteCoalesceGroupOnce(unselected, alreadyCount, alreadyBytes, alreadyCopyBytes, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone)
 	}
+	n := len(unselected)
+	if n < rewriteCoalesceMinCount {
+		return nil
+	}
+	// Precompute suffix minimum copyBytes in O(n) so tight budgets return nil
+	// immediately without rescanning every suffix quadratically.
+	suffixMinCopy := make([]int64, n)
+	suffixMinCopy[n-1] = unselected[n-1].copyBytes
+	for i := n - 2; i >= 0; i-- {
+		minCopy := unselected[i].copyBytes
+		if suffixMinCopy[i+1] < minCopy {
+			minCopy = suffixMinCopy[i+1]
+		}
+		suffixMinCopy[i] = minCopy
+	}
+	hasTried := false
 	var minTriedCopyBytes int64
-	for start := 0; start < len(unselected); start++ {
-		if len(unselected)-start < rewriteCoalesceMinCount {
+	for start := 0; start < n-1; start++ {
+		if n-start < rewriteCoalesceMinCount {
 			break
 		}
-		if start > 0 && unselected[start].copyBytes >= minTriedCopyBytes {
+		copyBytes := unselected[start].copyBytes
+		if copyBytes > maxCopiedBytes || suffixMinCopy[start+1] > maxCopiedBytes-copyBytes {
 			continue
 		}
-		minTriedCopyBytes = unselected[start].copyBytes
+		if hasTried && copyBytes >= minTriedCopyBytes {
+			continue
+		}
+		hasTried = true
+		minTriedCopyBytes = copyBytes
 		if picked := pickRewriteCoalesceGroupOnce(unselected[start:], 0, 0, 0, selectedBytes, maxSourceBytes, maxCopiedBytes, remainingSlots, targetSegBytes, allowSkewedStandalone); len(picked) > 0 {
 			return picked
 		}

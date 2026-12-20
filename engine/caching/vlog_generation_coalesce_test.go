@@ -3485,3 +3485,101 @@ func TestVlogGenerationRewrite_ReopenWithHigherMinSegmentAgeDefersPersistedCoale
 			idA, idB, stub2.rewriteCalls, stub2.lastRewrite.SourceFileIDs)
 	}
 }
+
+func TestVlogGenerationRewrite_StagedEmptyOrAgeBlockedClearsGlobalTrigger(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	idA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	idB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	pairPlan := backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{idA, idB},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: idA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: idB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+
+	runCase := func(name string, minAge time.Duration, confirmPlan backenddb.ValueLogRewritePlan) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open backend: %v", err)
+			}
+			stub := &chunkEmptyThenSegmentCoalesceBackend{
+				DB:      backend,
+				segPlan: pairPlan,
+			}
+			db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+			defer cleanup()
+
+			db.valueLogGenerationWarmTarget = 4 << 20
+			db.valueLogRewriteMinSegmentAge = minAge
+			db.valueLogRewriteTriggerBytes = 0
+			db.valueLogGenerationHotTarget = 0
+			db.valueLogRewriteTriggerRatioPPM = 300_000
+			db.valueLogRewriteBudgetBytes = 64 << 20
+			db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+			// Pass 1: stage the coalescing segment pair via chunk->segment fallback.
+			db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				bypassQuiet:    true,
+				skipCheckpoint: true,
+			})
+			if stub.rewriteCalls != 0 {
+				t.Fatalf("pass 1 expected staging without rewrite, got rewriteCalls=%d", stub.rewriteCalls)
+			}
+			staged, err := db.currentVlogGenerationRewriteLedger()
+			if err != nil {
+				t.Fatalf("currentVlogGenerationRewriteLedger(pass 1): %v", err)
+			}
+			if len(staged) != 2 {
+				t.Fatalf("pass 1 expected 2 staged segments, got=%+v", staged)
+			}
+
+			// Pass 2: confirmation returns empty or age-blocked while global
+			// total-byte trigger is active; must clear staged state and
+			// suppress any queued/generic rewrite execution.
+			stub.segPlan = confirmPlan
+			segCallsBefore := stub.segmentCalls
+			db.valueLogRewriteTriggerBytes = 1
+			db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+			db.vlogGenerationLastRewriteUnixNano.Store(0)
+			db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+				bypassQuiet:    true,
+				skipCheckpoint: true,
+				debugSource:    "rewrite_stage_confirm",
+			})
+			if stub.segmentCalls <= segCallsBefore {
+				t.Fatalf("pass 2 expected segment confirmation fallback call, before=%d after=%d", segCallsBefore, stub.segmentCalls)
+			}
+			if stub.rewriteCalls != 0 {
+				t.Fatalf("pass 2 expected 0 rewrite calls after %s confirmation under active global trigger, got=%d (ids=%v)",
+					name, stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+			}
+			after, err := db.currentVlogGenerationRewriteLedger()
+			if err != nil {
+				t.Fatalf("currentVlogGenerationRewriteLedger(pass 2): %v", err)
+			}
+			if len(after) != 0 {
+				t.Fatalf("pass 2 expected staged ledger cleared after %s confirmation, got=%+v", name, after)
+			}
+		})
+	}
+
+	runCase("empty_confirmation", 0, backenddb.ValueLogRewritePlan{})
+	runCase("age_blocked_confirmation", time.Minute, backenddb.ValueLogRewritePlan{
+		AgeBlockedSegments:        2,
+		AgeBlockedBytesStale:      100 << 10,
+		AgeBlockedMinRemainingAge: 30 * time.Second,
+	})
+}

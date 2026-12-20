@@ -4337,6 +4337,27 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 	if len(picked2) != 2 || picked2[0] != id2 || picked2[1] != id3 {
 		t.Fatalf("expected [%d %d] selected by retrying past copy-budget singleton %d, got=%v", id2, id3, id1, picked2)
 	}
+
+	// Large decreasing copy-cost slice where no pair fits maxCopiedBytes must
+	// return nil promptly via the suffix-minimum precheck (O(N), no quadratic
+	// suffix rescanning).
+	const bigN = 2000
+	bigPool := make([]rewriteCoalesceCandidate, bigN)
+	for i := 0; i < bigN; i++ {
+		bigPool[i] = rewriteCoalesceCandidate{
+			fileID:    mustRewriteLaneFileID(t, defaultRewriteLaneID, uint32(i+1)),
+			liveBytes: 10_000,
+			copyBytes: int64(9000 - i),
+		}
+	}
+	minPairCopy := bigPool[bigN-1].copyBytes + bigPool[bigN-2].copyBytes
+	if got := selectRewriteCoalesceAdditions(bigPool, map[uint32]struct{}{}, 0, 0, 0, minPairCopy-1, 1<<20); len(got) != 0 {
+		t.Fatalf("expected nil when no pair fits tight budget %d across %d decreasing candidates, got=%v", minPairCopy-1, bigN, got)
+	}
+	// Exact-fit smallest final pair must still be found when the budget allows it.
+	if got := selectRewriteCoalesceAdditions(bigPool, map[uint32]struct{}{}, 0, 0, 0, minPairCopy, 1<<20); len(got) != 2 || got[0] != bigPool[bigN-2].fileID || got[1] != bigPool[bigN-1].fileID {
+		t.Fatalf("expected final exact-fit pair [%d %d] under budget %d, got=%v", bigPool[bigN-2].fileID, bigPool[bigN-1].fileID, minPairCopy, got)
+	}
 }
 
 func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {

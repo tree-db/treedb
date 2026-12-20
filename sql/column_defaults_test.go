@@ -1682,3 +1682,43 @@ func TestColumnDefaultsShowCreateCurrentDateTimestampAndUnknownFunc(t *testing.T
 		t.Fatalf("expected DEFAULT-labeled error for unknown_fn(), got: %v", err)
 	}
 }
+
+func TestColumnDefaultsNestedIntrinsicTemporalAndVolatileArity(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Nested NOW() and CURRENT_DATE retain intrinsic types inside CASE on a DATE column.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_intrinsic (id INT PRIMARY KEY, d DATE NOT NULL DEFAULT CASE WHEN NOW()::TEXT = CURRENT_DATE::TEXT THEN '2000-01-01' ELSE '2001-01-01' END)`); err != nil {
+		t.Fatalf("CREATE TABLE nested_intrinsic: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nested_intrinsic (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT nested_intrinsic: %v", err)
+	}
+	var gotDate string
+	if err := db.QueryRowContext(ctx, `SELECT d FROM nested_intrinsic WHERE id = 1`).Scan(&gotDate); err != nil {
+		t.Fatalf("SELECT nested_intrinsic: %v", err)
+	}
+	if gotDate != "2001-01-01" {
+		t.Fatalf("nested NOW() vs CURRENT_DATE CASE got %q, want '2001-01-01'", gotDate)
+	}
+
+	// 2. Malformed volatile function arity rejected at CREATE TABLE time.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"nextval_0_args", `CREATE TABLE bad_nv0 (id INT PRIMARY KEY, v INT DEFAULT nextval())`},
+		{"setval_0_args", `CREATE TABLE bad_sv0 (id INT PRIMARY KEY, v INT DEFAULT setval())`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, tc.ddl)
+			if err == nil {
+				t.Fatalf("expected %s to be rejected at CREATE TABLE time", tc.ddl)
+			}
+			if !strings.Contains(err.Error(), "DEFAULT") {
+				t.Fatalf("expected DEFAULT-labeled error for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}

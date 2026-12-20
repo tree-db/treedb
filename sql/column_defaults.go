@@ -131,15 +131,13 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 				return err
 			}
 		}
-		if !isVolatileDefaultFuncName(upperFn) {
-			stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
-			resolved, err := resolveColumnDefaultTemporalExpr(stubCtx, col, n)
-			if err != nil {
-				return err
-			}
-			if _, err := compileMemExpr(resolved, &memTable{}, nil); err != nil {
-				return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
-			}
+		stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
+		resolved, err := resolveColumnDefaultTemporalExpr(stubCtx, col, n)
+		if err != nil {
+			return err
+		}
+		if _, err := compileMemExpr(resolved, &memTable{}, nil); err != nil {
+			return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
 		}
 		return nil
 	case *CastExpr:
@@ -527,14 +525,14 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(formatColumnDefaultTimestamp(t, sc))}, nil
+		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))}, nil
 	}
 	if isCurrentDateExpr(e) {
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(formatColumnDefaultCurrentDate(t, sc))}, nil
+		return &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))}, nil
 	}
 	switch n := e.(type) {
 	case *BinaryExpr:

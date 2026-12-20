@@ -230,15 +230,14 @@ func (t *sqlTx) Rollback() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
-	var unlock func()
 	if t.conn != nil {
+		unlock := t.conn.detachTxDDLUnlock()
+		t.conn.clearActiveTx(tx)
+		releaseTxDDLUnlock(unlock)
 		if t.conn.connector != nil {
 			cleanupRolledBackSerialSequences(t.conn.connector.mgr, tx)
 		}
-		unlock = t.conn.detachTxDDLUnlock()
-		t.conn.clearActiveTx(tx)
 	}
-	defer releaseTxDDLUnlock(unlock)
 	return tx.Abort()
 }
 
@@ -263,12 +262,12 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 
 func (c *sqlConn) abortActiveTx() error {
 	unlock := c.detachTxDDLUnlock()
-	defer releaseTxDDLUnlock(unlock)
 	tx := c.activeTx
+	c.clearActiveTx(tx)
+	releaseTxDDLUnlock(unlock)
 	if tx != nil && c.connector != nil {
 		cleanupRolledBackSerialSequences(c.connector.mgr, tx)
 	}
-	c.clearActiveTx(tx)
 	if tx == nil {
 		return nil
 	}
@@ -995,12 +994,12 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
-		if c.connector != nil {
-			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
-		}
 		unlock := c.detachTxDDLUnlock()
-		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
+		releaseTxDDLUnlock(unlock)
+		if c.connector != nil {
+			cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
+		}
 		if err := tx.Abort(); err != nil {
 			return nil, err
 		}

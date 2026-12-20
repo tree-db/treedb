@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -552,5 +554,59 @@ func TestIndexGhostManager_ConcurrentScavengeAndAdmissionCallbackNoDeadlock(t *t
 	}
 	if retiredGen.refs.Load() != 0 {
 		t.Fatalf("expected retired generation refs=0, got %d", retiredGen.refs.Load())
+	}
+}
+
+func TestIndexGhostManager_ExplicitDrainWaitsForInFlightDisposalError(t *testing.T) {
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	lease, err := d.AcquireStableResourceCaptureLease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	// Simulate a scavenger that already removed the last ghost from m.ghosts
+	// and is mid-way through closeOriginalGeneration while holding retirementMu.
+	d.ghostManager.retirementMu.Lock()
+	released := false
+	defer func() {
+		if !released {
+			d.ghostManager.retirementMu.Unlock()
+		}
+	}()
+
+	drainErrCh := make(chan error, 1)
+	go func() {
+		drainErrCh <- d.DrainRetiredIndexGenerations(lease)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	select {
+	case err := <-drainErrCh:
+		t.Fatalf("DrainRetiredIndexGenerations returned before in-flight disposal finished: %v", err)
+	default:
+	}
+
+	d.retainOriginalCleanupError(os.ErrClosed)
+	released = true
+	d.ghostManager.retirementMu.Unlock()
+
+	select {
+	case err := <-drainErrCh:
+		if !errors.Is(err, os.ErrClosed) || !errors.Is(err, ErrRecoveryRequired) {
+			t.Fatalf("DrainRetiredIndexGenerations err=%v, want os.ErrClosed + ErrRecoveryRequired", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for DrainRetiredIndexGenerations after disposal completed")
 	}
 }

@@ -722,14 +722,25 @@ func countUnpinnedGhostsLocked(ghosts []ghostIndex) (int, uint64) {
 }
 
 func (m *indexGhostManager) scavengeWithCapsMode(maxAge time.Duration, maxCount int, maxBytes uint64, allowWait bool) {
+	explicitDrain := maxAge <= 0
 	m.mu.Lock()
 	if m.stopped || len(m.ghosts) == 0 {
 		m.mu.Unlock()
+		if explicitDrain {
+			// Wait for any in-flight disposal batch holding retirementMu so
+			// DrainRetiredIndexGenerations observes its completion and errors.
+			m.retirementMu.Lock()
+			m.retirementMu.Unlock()
+		}
 		return
 	}
 	now := time.Now()
 	if !m.needsScavengeLocked(now, maxAge, maxCount, maxBytes) {
 		m.mu.Unlock()
+		if explicitDrain {
+			m.retirementMu.Lock()
+			m.retirementMu.Unlock()
+		}
 		return
 	}
 	ownerDB := m.db

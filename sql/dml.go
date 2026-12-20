@@ -706,11 +706,19 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
 						defaultStmtTimeInit = true
 					}
-					rv, err := evalColumnDefaultRowValue(defaultCtx, *rowCol, mgr)
+					valCol := *rowCol
+					valCol.Nullable = true
+					rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
 					if err != nil {
 						return nil, err
 					}
-					op.Val = defaultRowValueToUpdateQueryValue(*rowCol, rv)
+					isJSONNull := rowCol.Type == collections.RowColJSON && rowCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+					if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
+						defCopy := *rowCol
+						op.DefaultCol = &defCopy
+					} else {
+						op.Val = defaultRowValueToUpdateQueryValue(*rowCol, rv)
+					}
 				}
 			} else {
 				op.Val = query.NullValue()

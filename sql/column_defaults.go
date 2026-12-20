@@ -45,6 +45,14 @@ func validateColumnDefaultExpr(col collections.RowColumnDef, expr Expr) error {
 	if err := validateColumnDefaultExprAST(col, expr); err != nil {
 		return err
 	}
+	if !columnDefaultIsVolatile(expr) {
+		stubCtx := context.WithValue(context.Background(), insertStatementTimestampKey{}, int64(0))
+		valCol := col
+		valCol.Nullable = true
+		if _, err := evalColumnDefaultRowValue(stubCtx, valCol, nil); err != nil {
+			return fmt.Errorf("treedb/sql: invalid DEFAULT expression for column %q: %w", col.Name, err)
+		}
+	}
 	return nil
 }
 
@@ -769,23 +777,30 @@ func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.Row
 	}
 	t, hasTZ, ok := query.ParsePGTimestampW7(rv.String)
 	if !ok {
-		return rv, nil
-	}
-	loc, err := columnDefaultLocation(ctx)
-	if err != nil {
-		return collections.RowValue{}, err
+		return collections.RowValue{}, fmt.Errorf("treedb/sql: invalid %s DEFAULT value %q for column %q", strings.ToUpper(strings.TrimSpace(sc.DeclaredType)), rv.String, sc.Name)
 	}
 	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
 	if declared == "DATE" {
 		if hasTZ {
+			loc, err := columnDefaultLocation(ctx)
+			if err != nil {
+				return collections.RowValue{}, err
+			}
 			t = t.In(loc)
 		}
 		return collections.RowString(t.Format("2006-01-02")), nil
 	}
-	if !hasTZ {
-		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
-	} else {
-		t = t.In(loc)
+	isWithTZ := columnDefaultNowWithTZ(sc)
+	if hasTZ || isWithTZ {
+		loc, err := columnDefaultLocation(ctx)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if hasTZ {
+			t = t.In(loc)
+		} else {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+		}
 	}
 	return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
 }

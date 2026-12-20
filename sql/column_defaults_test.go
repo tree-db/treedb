@@ -1929,3 +1929,115 @@ func TestColumnDefaultsCommentTokensDollarQuoteAndReplay(t *testing.T) {
 		t.Fatalf("replayed tstz0_col = %q, want YYYY-MM-DD HH:MM:SS±TZ", tstz0Col)
 	}
 }
+
+func TestColumnDefaultsDSTWallClockInvalidTemporalCompoundTypeAndZeroMatchNotNull(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// 1. Naive TIMESTAMP preserves wall-clock time during America/New_York DST gap.
+	nyCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return "America/New_York", key == "timezone"
+	})
+	if _, err := db.ExecContext(ctx, `CREATE TABLE dst_ts (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL DEFAULT '2024-03-10 02:30:00')`); err != nil {
+		t.Fatalf("CREATE TABLE dst_ts: %v", err)
+	}
+	if _, err := db.ExecContext(nyCtx, `INSERT INTO dst_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT dst_ts: %v", err)
+	}
+	var gotTS string
+	if err := db.QueryRowContext(ctx, `SELECT ts FROM dst_ts WHERE id = 1`).Scan(&gotTS); err != nil {
+		t.Fatalf("SELECT dst_ts: %v", err)
+	}
+	if gotTS != "2024-03-10 02:30:00" {
+		t.Fatalf("DST wall-clock shifted: got %q, want %q", gotTS, "2024-03-10 02:30:00")
+	}
+	if _, err := db.ExecContext(nyCtx, `UPDATE dst_ts SET ts = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE dst_ts SET DEFAULT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ts FROM dst_ts WHERE id = 1`).Scan(&gotTS); err != nil {
+		t.Fatalf("SELECT dst_ts after update: %v", err)
+	}
+	if gotTS != "2024-03-10 02:30:00" {
+		t.Fatalf("DST wall-clock shifted after UPDATE: got %q, want %q", gotTS, "2024-03-10 02:30:00")
+	}
+
+	// 2. Malformed temporal default rejected at CREATE TABLE time.
+	for _, ddl := range []string{
+		`CREATE TABLE bad_date_def (id INT PRIMARY KEY, d DATE DEFAULT 'bad')`,
+		`CREATE TABLE bad_ts_def (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT 'not-a-timestamp')`,
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected %s to fail at CREATE TABLE time", ddl)
+		} else if !strings.Contains(err.Error(), "DEFAULT") {
+			t.Fatalf("expected DEFAULT-labeled error for %s, got: %v", ddl, err)
+		}
+	}
+
+	// 3. Incompatible deterministic compound default rejected at CREATE TABLE time.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_compound_type (id INT PRIMARY KEY, n INT DEFAULT (TRUE AND FALSE))`); err == nil {
+		t.Fatal("expected INT DEFAULT (TRUE AND FALSE) to fail at CREATE TABLE time")
+	} else if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected DEFAULT-labeled error, got: %v", err)
+	}
+
+	// 4. Zero-match UPDATE ... SET n = DEFAULT on NOT NULL DEFAULT NULL succeeds with 0 rows affected;
+	//    matching UPDATE still rejects with NOT NULL error.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nn_null_upd (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE nn_null_upd: %v", err)
+	}
+	res, err := db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("zero-match point UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	res, err = db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id > 0`)
+	if err != nil {
+		t.Fatalf("zero-match scan UPDATE on NOT NULL DEFAULT NULL failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", n)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nn_null_upd (id, n) VALUES (1, 42)`); err != nil {
+		t.Fatalf("INSERT nn_null_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE nn_null_upd SET n = DEFAULT WHERE id = 1`); err == nil {
+		t.Fatal("expected matching UPDATE on NOT NULL DEFAULT NULL to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error, got: %v", err)
+	}
+
+	// 5. Partitioned UPDATE ... FROM rejects parent column DEFAULT even when child has no default.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_parent (id INT PRIMARY KEY, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_child (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE part_upd_from_parent ATTACH PARTITION part_upd_from_child FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("ATTACH PARTITION part_upd_from_child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_upd_from_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_from_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_parent (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT part_upd_from_parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT part_upd_from_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err == nil {
+		t.Fatal("expected partitioned UPDATE ... FROM with parent DEFAULT to fail closed")
+	} else if !strings.Contains(err.Error(), "DEFAULT in UPDATE FROM") {
+		t.Fatalf("expected DEFAULT in UPDATE FROM error, got: %v", err)
+	}
+	var gotV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_upd_from_parent WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT part_upd_from_parent: %v", err)
+	}
+	if gotV != 10 {
+		t.Fatalf("rejected partitioned UPDATE ... FROM mutated row: got v=%d, want 10", gotV)
+	}
+}

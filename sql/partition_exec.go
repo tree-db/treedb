@@ -1315,7 +1315,19 @@ func rewritePartitionedUpdateDefaults(
 	parentSchema *collections.RowSchema,
 	stmt *UpdateStmt,
 ) (*UpdateStmt, error) {
-	if parentSchema == nil || stmt == nil || stmt.From != nil {
+	if parentSchema == nil || stmt == nil {
+		return stmt, nil
+	}
+	if stmt.From != nil {
+		for _, a := range stmt.Assignments {
+			if !isDefaultKeywordExpr(a.Value) {
+				continue
+			}
+			sc, ok := rowSchemaColumnByName(parentSchema, a.Column)
+			if ok && sc.GeneratedExpr == "" && sc.DefaultExpr != "" {
+				return nil, fmt.Errorf("%w: DEFAULT in UPDATE FROM is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
+			}
+		}
 		return stmt, nil
 	}
 	hasDefault := false

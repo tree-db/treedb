@@ -767,7 +767,7 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 	if workers <= 0 {
 		workers = 1
 	}
-	if spanCount == 1 && workers > 1 && !z.outerLeavesInValueLog && !prepared.Maintenance && (z.outputPageLimit == nil || z.outputPageLimit.max == 0) && len(ops) >= spanNativeSingleSpanParallelMinOps {
+	if spanCount == 1 && workers > 1 && !prepared.Maintenance && (z.outputPageLimit == nil || z.outputPageLimit.max == 0) && len(ops) >= spanNativeSingleSpanParallelMinOps {
 		if res, handled, err := z.applySpanNativeSingleSpanParallel(rootID, ops, prepared, opts, workers, workerPool, applyStart, coordinatorScratch); handled {
 			return res, true, err
 		}
@@ -1103,9 +1103,6 @@ type singleSpanChunkResult struct {
 }
 
 func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.Entry, prepared ReadOnlyPrepareResult, opts ApplyOptions, workers int, workerPool *ApplyWorkerPool, applyStart time.Time, coordinatorScratch *mergeScratch) (ApplyResult, bool, error) {
-	if z.outerLeavesInValueLog {
-		return ApplyResult{}, false, nil
-	}
 	span := prepared.LeafSpans[0]
 	if span.PointOpStart != 0 || span.PointOpEnd != len(ops) {
 		return ApplyResult{}, false, nil
@@ -1205,11 +1202,16 @@ func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.En
 			return ApplyResult{}, true, errors.New("zipper: outer leaves in value log enabled without leaf page log")
 		}
 		// Keep single-span parallel leaf builds on the primary leaf-page log
-		// (lane 0) rather than fanning out across worker lanes. Workers still
-		// build leaf pages and compact payloads in parallel before serializing
-		// appends to z.leafPageLog, preserving primary lane segment creation
-		// and dictionary-training sample collection.
-		leafLogOutput = newSpanNativeLeafLogOutputGate(1)
+		// (lane 0) rather than fanning out across worker lanes, preserving
+		// primary lane segment creation and dictionary-training sample
+		// collection. When the log supports concurrent appends, allow workers
+		// to overlap off-lock frame preparation before the log's own append
+		// mutex serializes segment ownership.
+		appendLimit := 1
+		if concurrent, ok := z.leafPageLog.(LeafPageConcurrentAppendLog); ok && concurrent.ConcurrentLeafPageAppends() {
+			appendLimit = scheduledWorkers
+		}
+		leafLogOutput = newSpanNativeLeafLogOutputGate(appendLimit)
 	}
 
 	workerScratches := coordinatorScratch.acquireSpanWorkerScratchSlots(chunks)

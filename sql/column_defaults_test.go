@@ -1793,3 +1793,139 @@ func TestColumnDefaultsLiteralMismatchCommentAndTxReturning(t *testing.T) {
 		t.Fatalf("tx partitioned UPDATE RETURNING got %d, want parent default 7", retV)
 	}
 }
+
+func TestColumnDefaultsCommentTokensDollarQuoteAndReplay(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// 1. Block comment token separation (10-/**/-2 == 12) and dollar-quoted string preservation ($$a/*b*/c$$),
+	//    persisted across database reopen.
+	db1 := colDefOpenDB(t, dir)
+	const ddl = `CREATE TABLE tok_def (
+		id INT PRIMARY KEY,
+		n INT NOT NULL DEFAULT 10-/**/-2,
+		s TEXT NOT NULL DEFAULT $$a/*b*/c$$
+	);`
+	if _, err := db1.ExecContext(ctx, ddl); err != nil {
+		db1.Close()
+		t.Fatalf("CREATE TABLE tok_def: %v", err)
+	}
+	if _, err := db1.ExecContext(ctx, `INSERT INTO tok_def (id) VALUES (1)`); err != nil {
+		db1.Close()
+		t.Fatalf("INSERT tok_def 1: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	db2 := colDefOpenDB(t, dir)
+	defer db2.Close()
+	if _, err := db2.ExecContext(ctx, `INSERT INTO tok_def (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT tok_def 2 after reopen: %v", err)
+	}
+	for _, id := range []int{1, 2} {
+		var n int64
+		var s string
+		if err := db2.QueryRowContext(ctx, `SELECT n, s FROM tok_def WHERE id = $1`, id).Scan(&n, &s); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if n != 12 {
+			t.Fatalf("id=%d n = %d, want 12 (10-/**/-2 must not collapse to 10--2)", id, n)
+		}
+		if s != "a/*b*/c" {
+			t.Fatalf("id=%d s = %q, want %q", id, s, "a/*b*/c")
+		}
+	}
+
+	// 2. Compound temporal defaults coerce final result to destination column type and precision
+	//    on both INSERT and UPDATE SET DEFAULT.
+	const compDDL = `CREATE TABLE comp_temp_coerce (
+		id INT PRIMARY KEY,
+		d_now DATE NOT NULL DEFAULT COALESCE(NOW(), NOW()),
+		d_cd DATE NOT NULL DEFAULT COALESCE(CURRENT_DATE, CURRENT_DATE),
+		ts_cd TIMESTAMP NOT NULL DEFAULT COALESCE(CURRENT_DATE, CURRENT_DATE),
+		ts0_now TIMESTAMP(0) NOT NULL DEFAULT COALESCE(NOW(), NOW()),
+		tstz0_ct TIMESTAMPTZ(0) NOT NULL DEFAULT COALESCE(CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+	);`
+	if _, err := db2.ExecContext(ctx, compDDL); err != nil {
+		t.Fatalf("CREATE TABLE comp_temp_coerce: %v", err)
+	}
+	if _, err := db2.ExecContext(ctx, `INSERT INTO comp_temp_coerce (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT comp_temp_coerce: %v", err)
+	}
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	tsMidnightRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} 00:00:00$`)
+	ts0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
+	tstz0Re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(:\d{2})?$`)
+	checkCompRow := func(label string) {
+		t.Helper()
+		var dNow, dCD, tsCD, ts0Now, tstz0CT string
+		if err := db2.QueryRowContext(ctx, `SELECT d_now, d_cd, ts_cd, ts0_now, tstz0_ct FROM comp_temp_coerce WHERE id = 1`).Scan(&dNow, &dCD, &tsCD, &ts0Now, &tstz0CT); err != nil {
+			t.Fatalf("%s SELECT: %v", label, err)
+		}
+		if !dateRe.MatchString(dNow) {
+			t.Fatalf("%s d_now = %q, want YYYY-MM-DD", label, dNow)
+		}
+		if !dateRe.MatchString(dCD) {
+			t.Fatalf("%s d_cd = %q, want YYYY-MM-DD", label, dCD)
+		}
+		if !tsMidnightRe.MatchString(tsCD) {
+			t.Fatalf("%s ts_cd = %q, want YYYY-MM-DD 00:00:00", label, tsCD)
+		}
+		if !ts0Re.MatchString(ts0Now) {
+			t.Fatalf("%s ts0_now = %q, want YYYY-MM-DD HH:MM:SS", label, ts0Now)
+		}
+		if !tstz0Re.MatchString(tstz0CT) {
+			t.Fatalf("%s tstz0_ct = %q, want YYYY-MM-DD HH:MM:SS±TZ", label, tstz0CT)
+		}
+	}
+	checkCompRow("INSERT")
+	if _, err := db2.ExecContext(ctx, `UPDATE comp_temp_coerce SET d_now = DEFAULT, d_cd = DEFAULT, ts_cd = DEFAULT, ts0_now = DEFAULT, tstz0_ct = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE comp_temp_coerce SET DEFAULT: %v", err)
+	}
+	checkCompRow("UPDATE")
+
+	// 3. SHOW CREATE TABLE preserves declared temporal types and precision across replay.
+	const srcDDL = `CREATE TABLE show_temp_src (
+		id INT PRIMARY KEY,
+		d_col DATE NOT NULL DEFAULT NOW(),
+		ts_col TIMESTAMP NOT NULL DEFAULT CURRENT_DATE,
+		ts0_col TIMESTAMP(0) NOT NULL DEFAULT NOW(),
+		tstz0_col TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()
+	);`
+	if _, err := db2.ExecContext(ctx, srcDDL); err != nil {
+		t.Fatalf("CREATE TABLE show_temp_src: %v", err)
+	}
+	var tbl, showDDL string
+	if err := db2.QueryRowContext(ctx, `SHOW CREATE TABLE show_temp_src`).Scan(&tbl, &showDDL); err != nil {
+		t.Fatalf("SHOW CREATE TABLE show_temp_src: %v", err)
+	}
+	for _, want := range []string{"DATE NOT NULL DEFAULT NOW()", "TIMESTAMP NOT NULL DEFAULT CURRENT_DATE", "TIMESTAMP(0) NOT NULL DEFAULT NOW()", "TIMESTAMPTZ(0) NOT NULL DEFAULT NOW()"} {
+		if !strings.Contains(showDDL, want) {
+			t.Fatalf("SHOW CREATE TABLE %q missing %q", showDDL, want)
+		}
+	}
+	replayDDL := strings.Replace(showDDL, "CREATE TABLE show_temp_src ", "CREATE TABLE show_temp_dst ", 1)
+	if _, err := db2.ExecContext(ctx, replayDDL); err != nil {
+		t.Fatalf("replay %q failed: %v", replayDDL, err)
+	}
+	if _, err := db2.ExecContext(ctx, `INSERT INTO show_temp_dst (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT show_temp_dst: %v", err)
+	}
+	var dCol, tsCol, ts0Col, tstz0Col string
+	if err := db2.QueryRowContext(ctx, `SELECT d_col, ts_col, ts0_col, tstz0_col FROM show_temp_dst WHERE id = 1`).Scan(&dCol, &tsCol, &ts0Col, &tstz0Col); err != nil {
+		t.Fatalf("SELECT show_temp_dst: %v", err)
+	}
+	if !dateRe.MatchString(dCol) {
+		t.Fatalf("replayed d_col = %q, want YYYY-MM-DD", dCol)
+	}
+	if !tsMidnightRe.MatchString(tsCol) {
+		t.Fatalf("replayed ts_col = %q, want YYYY-MM-DD 00:00:00", tsCol)
+	}
+	if !ts0Re.MatchString(ts0Col) {
+		t.Fatalf("replayed ts0_col = %q, want YYYY-MM-DD HH:MM:SS", ts0Col)
+	}
+	if !tstz0Re.MatchString(tstz0Col) {
+		t.Fatalf("replayed tstz0_col = %q, want YYYY-MM-DD HH:MM:SS±TZ", tstz0Col)
+	}
+}

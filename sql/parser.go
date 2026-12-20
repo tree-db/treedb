@@ -4756,61 +4756,127 @@ func isSerialSQLType(typeName string) bool {
 func trimDefaultExprSource(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inSingle {
-			b.WriteByte(ch)
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					b.WriteByte(s[i+1])
-					i++
-				} else {
-					inSingle = false
-				}
-			}
-			continue
+	lastByte := byte(0)
+	writeSpace := func() {
+		if b.Len() == 0 {
+			return
 		}
-		if inDouble {
-			b.WriteByte(ch)
-			if ch == '"' {
-				if i+1 < len(s) && s[i+1] == '"' {
-					b.WriteByte(s[i+1])
-					i++
-				} else {
-					inDouble = false
-				}
-			}
-			continue
+		if lastByte == ' ' || lastByte == '\t' || lastByte == '\n' || lastByte == '\r' {
+			return
 		}
-		if ch == '\'' {
-			inSingle = true
-			b.WriteByte(ch)
-			continue
-		}
-		if ch == '"' {
-			inDouble = true
-			b.WriteByte(ch)
-			continue
-		}
-		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
-			i += 2
-			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
-				i++
-			}
-			if i+1 < len(s) {
-				i++
-			}
-			continue
-		}
+		b.WriteByte(' ')
+		lastByte = ' '
+	}
+	writeByte := func(ch byte) {
 		b.WriteByte(ch)
+		lastByte = ch
+	}
+	n := len(s)
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		// Escape string literal: E'...' or e'...'
+		if (ch == 'E' || ch == 'e') && i+1 < n && s[i+1] == '\'' {
+			writeByte(ch)
+			i++
+			writeByte(s[i])
+			for i+1 < n {
+				i++
+				c := s[i]
+				writeByte(c)
+				if c == '\\' && i+1 < n {
+					i++
+					writeByte(s[i])
+					continue
+				}
+				if c == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i++
+						writeByte(s[i])
+						continue
+					}
+					break
+				}
+			}
+			continue
+		}
+		// Single-quoted string literal: '...'
+		if ch == '\'' {
+			writeByte(ch)
+			for i+1 < n {
+				i++
+				c := s[i]
+				writeByte(c)
+				if c == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i++
+						writeByte(s[i])
+						continue
+					}
+					break
+				}
+			}
+			continue
+		}
+		// Double-quoted or backtick-quoted identifier: "..." or `...`
+		if ch == '"' || ch == '`' {
+			quote := ch
+			writeByte(ch)
+			for i+1 < n {
+				i++
+				c := s[i]
+				writeByte(c)
+				if c == quote {
+					if i+1 < n && s[i+1] == quote {
+						i++
+						writeByte(s[i])
+						continue
+					}
+					break
+				}
+			}
+			continue
+		}
+		// Dollar-quoted string literal: $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tagEnd, ok := scanDollarQuoteTag(s, i); ok {
+				tag := s[i:tagEnd]
+				bodyStart := tagEnd
+				closeIdx := strings.Index(s[bodyStart:], tag)
+				if closeIdx >= 0 {
+					end := bodyStart + closeIdx + len(tag)
+					b.WriteString(s[i:end])
+					if end > i {
+						lastByte = s[end-1]
+					}
+					i = end - 1
+					continue
+				}
+			}
+			writeByte(ch)
+			continue
+		}
+		// SQL line comment: -- ... \n
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			writeSpace()
+			continue
+		}
+		// SQL block comment: /* ... */
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i++
+			}
+			writeSpace()
+			continue
+		}
+		writeByte(ch)
 	}
 	return strings.TrimSpace(b.String())
 }

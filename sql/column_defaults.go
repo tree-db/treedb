@@ -196,6 +196,20 @@ func ensureColumnDefaultStatementCtx(ctx context.Context) context.Context {
 	return context.WithValue(ctx, insertStatementTimestampKey{}, time.Now().UnixMicro())
 }
 
+func columnDefaultLocation(ctx context.Context) (*time.Location, error) {
+	loc := time.UTC
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if zone, ok := lookup("timezone"); ok {
+			var err error
+			loc, err = loadPGTimeZoneW7(zone)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return loc, nil
+}
+
 func columnDefaultTimestampTime(ctx context.Context) (time.Time, error) {
 	var micros int64
 	if c := catalogConn(ctx); c != nil {
@@ -207,15 +221,9 @@ func columnDefaultTimestampTime(ctx context.Context) (time.Time, error) {
 			micros = time.Now().UnixMicro()
 		}
 	}
-	loc := time.UTC
-	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
-		if zone, ok := lookup("timezone"); ok {
-			var err error
-			loc, err = loadPGTimeZoneW7(zone)
-			if err != nil {
-				return time.Time{}, err
-			}
-		}
+	loc, err := columnDefaultLocation(ctx)
+	if err != nil {
+		return time.Time{}, err
 	}
 	return time.UnixMicro(micros).In(loc), nil
 }
@@ -745,6 +753,43 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 	}
 }
 
+func isTemporalDeclaredType(sc collections.RowColumnDef) bool {
+	if sc.Type != collections.RowColString {
+		return false
+	}
+	d := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	return d == "DATE" ||
+		d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
+		d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(")
+}
+
+func coerceColumnDefaultTemporalRowValue(ctx context.Context, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
+	if rv.IsNull || !isTemporalDeclaredType(sc) {
+		return rv, nil
+	}
+	t, hasTZ, ok := query.ParsePGTimestampW7(rv.String)
+	if !ok {
+		return rv, nil
+	}
+	loc, err := columnDefaultLocation(ctx)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	declared := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+	if declared == "DATE" {
+		if hasTZ {
+			t = t.In(loc)
+		}
+		return collections.RowString(t.Format("2006-01-02")), nil
+	}
+	if !hasTZ {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+	} else {
+		t = t.In(loc)
+	}
+	return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
+}
+
 func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
 	if err != nil {
@@ -771,7 +816,11 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	return evalExprToRowValueContext(ctx, resolved, nil, sc, mgr)
+	rv, err := evalExprToRowValueContext(ctx, resolved, nil, sc, mgr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv)
 }
 
 func isNowOrCurrentTimestampExpr(expr Expr) bool {

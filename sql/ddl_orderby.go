@@ -293,6 +293,13 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 				if dim := vectorDimsByCol[col.Name]; dim > 0 {
 					typeStr = fmt.Sprintf("VECTOR(%d)", dim)
 				}
+			} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
+				d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
+				if d == "DATE" ||
+					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
+					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
+					typeStr = d
+				}
 			}
 			def := quoteShowCreateIdent(col.Name) + " " + typeStr
 			if !col.Nullable && !col.AutoIncrement {

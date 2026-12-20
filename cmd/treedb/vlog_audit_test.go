@@ -525,7 +525,10 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		t.Fatalf("timed out waiting for dict publish before phase2: stats=%v", stats)
 	}
 
-	writeBatch("phase2-", 16384)
+	// Write ~8MiB (matching defaultVlogExploreBytes and vlog_gc_dict_lookup_test.go)
+	// so auto mode reliably probes and emits dict frames even if phase1 flushed
+	// entirely as block_zstd before dictionary publication.
+	writeBatch("phase2-", 32768)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase2): %v", err)

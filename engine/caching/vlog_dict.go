@@ -1552,6 +1552,16 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		if classIdx < 0 || classIdx >= vlogDictClassCount {
 			classIdx = int(vlogDictClassSingleValue)
 		}
+		// Seed compression selectors and K cache before exposing the new
+		// dictID via dictCurrentCached / last_applied_dict_id so callers that
+		// immediately write after observing publication see the seeded dict.
+		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		db.valueLogDictKMu.Lock()
+		if db.valueLogDictKCache == nil {
+			db.valueLogDictKCache = make(map[uint64]int)
+		}
+		db.valueLogDictKCache[dictID] = selectedK
+		db.valueLogDictKMu.Unlock()
 		db.dictCurrentCachedByClass[classIdx].Store(dictID)
 		db.dictCurrentOpsByClass[classIdx].Store(0)
 		if class == vlogDictClassSingleValue || classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
@@ -1567,13 +1577,6 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 			db.valueLogDictLastAppliedDictID.Store(dictID)
 			db.valueLogDictCurrentK.Store(uint32(selectedK))
 		}
-		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
-		db.valueLogDictKMu.Lock()
-		if db.valueLogDictKCache == nil {
-			db.valueLogDictKCache = make(map[uint64]int)
-		}
-		db.valueLogDictKCache[dictID] = selectedK
-		db.valueLogDictKMu.Unlock()
 		db.valueLogDictLastPublishUnixNano.Store(time.Now().UnixNano())
 
 		// Reset shared ratio tracking only when the publish updates the global current.

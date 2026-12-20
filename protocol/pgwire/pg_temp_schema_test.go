@@ -387,3 +387,74 @@ described:
 		t.Fatalf("execExtended(%q, '-1') = (rows=%v, err=%v), want ([[1]], nil)", q, r.rows, r.err)
 	}
 }
+
+func TestPGTempSchemaCastOIDResultDescription(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	cases := []struct {
+		name     string
+		sql      string
+		params   [][]byte
+		paramFmt []int16
+		wantBin  []byte
+	}{
+		{
+			name:     "param_cast_oid",
+			sql:      `SELECT $1::oid`,
+			params:   [][]byte{binary.BigEndian.AppendUint32(nil, 3000000000)},
+			paramFmt: []int16{FormatBinary},
+			wantBin:  binary.BigEndian.AppendUint32(nil, 3000000000),
+		},
+		{
+			name:     "func_cast_oid",
+			sql:      `SELECT pg_my_temp_schema()::oid`,
+			params:   nil,
+			paramFmt: nil,
+			wantBin:  binary.BigEndian.AppendUint32(nil, 0),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c.parseStmt(t, tc.name, tc.sql, nil)
+			descPayload := append(append([]byte{'S'}, tc.name...), 0)
+			if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+				t.Fatalf("write Describe: %v", err)
+			}
+			if err := c.writeMsg(msgSync, nil); err != nil {
+				t.Fatalf("write Sync: %v", err)
+			}
+			if err := c.w.Flush(); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			var gotCols []colDesc
+			for {
+				typ, payload, err := c.readMsg()
+				if err != nil {
+					t.Fatalf("readMsg: %v", err)
+				}
+				switch typ {
+				case respRowDescription:
+					gotCols = parseRowDescription(payload)
+				case respReadyForQuery:
+					goto described
+				case respError:
+					t.Fatalf("Describe(%q) error: %v", tc.sql, parseErrorPayload(payload))
+				}
+			}
+		described:
+			if len(gotCols) != 1 || gotCols[0].OID != OIDOID {
+				t.Fatalf("Describe(%q) cols = %+v, want OIDOID(%d)", tc.sql, gotCols, OIDOID)
+			}
+			r := c.execExtended(t, tc.name, tc.paramFmt, tc.params, []int16{FormatBinary}, 0)
+			if r.err != nil {
+				t.Fatalf("execExtended(%q) err: %v", tc.sql, r.err)
+			}
+			if len(r.rows) != 1 || len(r.rows[0]) != 1 || len(r.rows[0][0]) != 4 || !bytes.Equal(r.rows[0][0], tc.wantBin) {
+				t.Fatalf("execExtended(%q) rows = %x, want %x (len 4)", tc.sql, r.rows, tc.wantBin)
+			}
+		})
+	}
+}

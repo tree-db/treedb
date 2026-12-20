@@ -4381,6 +4381,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDInt8
 		case "INT4":
 			return OIDInt4
+		case "OID", "PG_CATALOG.OID":
+			return OIDOID
 		case "FLOAT", "DOUBLE", "FLOAT8", "FLOAT64":
 			return OIDFloat8
 		case "BOOL", "BOOLEAN":

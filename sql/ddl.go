@@ -190,6 +190,7 @@ func (m *ctxRWMutex) runlock() {
 type tableLockEntry struct {
 	mu              ctxRWMutex
 	refs            int
+	stagedCreates   int
 	pendingSeqReset bool
 }
 
@@ -202,12 +203,71 @@ var (
 	nextTempOwnerSeq atomic.Uint64
 )
 
+func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) {
+	if mgr == nil || table == "" || isReservedInternalCollection(table) {
+		return
+	}
+	key := makeTableLockKey(mgr, table)
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	if entry == nil {
+		entry = &tableLockEntry{}
+		sqlTableLocks[key] = entry
+	}
+	entry.refs++
+	entry.stagedCreates++
+	// Cancel any deferred reset queued by an earlier aborted creator so it
+	// cannot wipe sequence allocations made by this newer staged table.
+	entry.pendingSeqReset = false
+	sqlTableLockMu.Unlock()
+}
+
+func releaseStagedCreateRefs(mgr *collections.CollectionManager, refs map[string]struct{}) {
+	if mgr == nil || len(refs) == 0 {
+		return
+	}
+	sqlTableLockMu.Lock()
+	for table := range refs {
+		if table == "" || isReservedInternalCollection(table) {
+			continue
+		}
+		key := makeTableLockKey(mgr, table)
+		entry := sqlTableLocks[key]
+		if entry == nil {
+			continue
+		}
+		if entry.stagedCreates > 0 {
+			entry.stagedCreates--
+		}
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+	}
+	sqlTableLockMu.Unlock()
+}
+
+func tableHasActiveStagedCreate(mgr *collections.CollectionManager, table string) bool {
+	if mgr == nil || table == "" {
+		return false
+	}
+	key := makeTableLockKey(mgr, table)
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	has := entry != nil && entry.stagedCreates > 0
+	sqlTableLockMu.Unlock()
+	return has
+}
+
 func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bool, mgr *collections.CollectionManager, table string) {
 	sqlTableLockMu.Lock()
 	if !exclusive {
-		if entry.pendingSeqReset && entry.mu.tryUpgradeLastReader() {
+		if entry.pendingSeqReset && entry.stagedCreates == 0 && entry.mu.tryUpgradeLastReader() {
 			exclusive = true
 		} else {
+			if entry.stagedCreates > 0 {
+				entry.pendingSeqReset = false
+			}
 			entry.mu.runlock()
 			entry.refs--
 			if entry.refs == 0 {
@@ -219,6 +279,9 @@ func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bo
 	}
 	for entry.pendingSeqReset {
 		entry.pendingSeqReset = false
+		if entry.stagedCreates > 0 {
+			break
+		}
 		sqlTableLockMu.Unlock()
 		resetAbortedTableSequenceLocked(mgr, table)
 		sqlTableLockMu.Lock()
@@ -232,7 +295,8 @@ func releaseTableLockEntry(key tableLockKey, entry *tableLockEntry, exclusive bo
 }
 
 // tryResetOrDeferAbortedTableSequence performs resetAbortedTableSequenceLocked
-// immediately if the table write lock is uncontested. Otherwise it attaches the
+// immediately if the table write lock is uncontested and no other live
+// transaction has staged CREATE TABLE for this name. Otherwise it attaches the
 // reset to the active tableLockEntry so the current lock holder (or last
 // concurrent reader) drains it under the exclusive write lock before unlocking.
 // This avoids blocking canceled COMMITs, avoids leaking background goroutines,
@@ -247,6 +311,14 @@ func tryResetOrDeferAbortedTableSequence(mgr *collections.CollectionManager, tab
 	if entry == nil {
 		entry = &tableLockEntry{}
 		sqlTableLocks[key] = entry
+	}
+	if entry.stagedCreates > 0 {
+		entry.pendingSeqReset = false
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+		sqlTableLockMu.Unlock()
+		return
 	}
 	entry.refs++
 	if entry.mu.tryLock() {

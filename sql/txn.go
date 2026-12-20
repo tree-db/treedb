@@ -231,14 +231,43 @@ func (t *sqlTx) Rollback() error {
 	tx := t.tx
 	t.tx = nil
 	if t.conn != nil {
+		var mgr *collections.CollectionManager
+		if t.conn.connector != nil {
+			mgr = t.conn.connector.mgr
+		}
+		stagedRefs := t.conn.detachTxStagedCreateRefs(tx)
 		unlock := t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 		releaseTxDDLUnlock(unlock)
-		if t.conn.connector != nil {
-			cleanupRolledBackSerialSequences(t.conn.connector.mgr, tx)
+		releaseStagedCreateRefs(mgr, stagedRefs)
+		if mgr != nil {
+			cleanupRolledBackSerialSequences(mgr, tx)
 		}
 	}
 	return tx.Abort()
+}
+
+func (c *sqlConn) trackStagedCreate(table string) {
+	if c.connector == nil || table == "" || isReservedInternalCollection(table) {
+		return
+	}
+	if c.txStagedCreateRefs == nil {
+		c.txStagedCreateRefs = make(map[string]struct{})
+	}
+	if _, exists := c.txStagedCreateRefs[table]; exists {
+		return
+	}
+	c.txStagedCreateRefs[table] = struct{}{}
+	acquireTableStagedCreate(c.connector.mgr, table)
+}
+
+func (c *sqlConn) detachTxStagedCreateRefs(tx *collections.Transaction) map[string]struct{} {
+	if c.activeTx != tx || len(c.txStagedCreateRefs) == 0 {
+		return nil
+	}
+	refs := c.txStagedCreateRefs
+	c.txStagedCreateRefs = nil
+	return refs
 }
 
 func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
@@ -252,6 +281,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txStagedCreateRefs = nil
 		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
@@ -265,10 +295,14 @@ func (c *sqlConn) abortActiveTx() error {
 }
 
 func (c *sqlConn) abortActiveTxWithContext(ctx context.Context) error {
-	unlock := c.detachTxDDLUnlock()
 	tx := c.activeTx
+	stagedRefs := c.detachTxStagedCreateRefs(tx)
+	unlock := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
 	releaseTxDDLUnlock(unlock)
+	if c.connector != nil {
+		releaseStagedCreateRefs(c.connector.mgr, stagedRefs)
+	}
 	if tx != nil && c.connector != nil {
 		cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
 	}
@@ -998,10 +1032,12 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		stagedRefs := c.detachTxStagedCreateRefs(tx)
 		unlock := c.detachTxDDLUnlock()
 		c.clearActiveTx(tx)
 		releaseTxDDLUnlock(unlock)
 		if c.connector != nil {
+			releaseStagedCreateRefs(c.connector.mgr, stagedRefs)
 			cleanupRolledBackSerialSequencesWithContext(ctx, c.connector.mgr, tx)
 		}
 		if err := tx.Abort(); err != nil {

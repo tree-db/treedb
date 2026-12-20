@@ -805,6 +805,7 @@ type sqlConn struct {
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
+	txStagedCreateRefs        map[string]struct{}
 	txTypeBindings            map[string]map[string]string
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool

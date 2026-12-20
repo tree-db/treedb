@@ -927,3 +927,168 @@ func TestDuplicateCreateTableBatchAndResetSessionCancelReleaseBarrier(t *testing
 		}
 	})
 }
+
+func TestDuplicateCreateTableDeferredResetPreservesNewerStagedTx(t *testing.T) {
+	t.Run("deferred_reset_before_competing_unlock", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		ctx := context.Background()
+
+		const tbl = "deferred_staged_race"
+		key := makeTableLockKey(mgr, tbl)
+
+		// Competing holder retains the destination write lock without creating the table.
+		unlockTbl, err := acquireTableWriteLock(ctx, mgr, tbl)
+		if err != nil {
+			cleanup()
+			t.Fatalf("acquireTableWriteLock: %v", err)
+		}
+		tblUnlocked := false
+		defer func() {
+			if !tblUnlocked {
+				unlockTbl()
+			}
+			cleanup()
+		}()
+
+		// tx1 stages CREATE TABLE + INSERT (allocates id=1), then COMMIT times out and defers reset.
+		c1 := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c1.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("c1 BeginTx: %v", err)
+		}
+		if _, err := c1.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			t.Fatalf("c1 CREATE TABLE: %v", err)
+		}
+		if _, err := c1.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('tx1')`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			t.Fatalf("c1 INSERT: %v", err)
+		}
+		commitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if err := c1.commitActiveTx(commitCtx, c1.activeTx); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("c1 commitActiveTx err = %v, want context cancellation", err)
+		}
+
+		// BEFORE unlockTbl() is released, tx2 stages replacement CREATE TABLE + inserts row 1.
+		c2 := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c2.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("c2 BeginTx: %v", err)
+		}
+		if _, err := c2.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 CREATE TABLE: %v", err)
+		}
+		if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row1')`, nil); err != nil {
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 INSERT row1: %v", err)
+		}
+
+		// Release competing lock without publishing any table; must NOT wipe tx2's sequence.
+		unlockTbl()
+		tblUnlocked = true
+
+		// Insert row 2 in tx2 and commit; must receive the next distinct ID (not duplicate row 1's ID).
+		if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row2')`, nil); err != nil {
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 INSERT row2: %v", err)
+		}
+		if err := c2.commitActiveTx(ctx, c2.activeTx); err != nil {
+			t.Fatalf("c2 commitActiveTx: %v", err)
+		}
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		rows, err := db.Query(`SELECT id, name FROM ` + tbl + ` ORDER BY id`)
+		if err != nil {
+			t.Fatalf("SELECT rows: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rowRec struct {
+			id   int64
+			name string
+		}
+		var got []rowRec
+		for rows.Next() {
+			var r rowRec
+			if err := rows.Scan(&r.id, &r.name); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		if len(got) != 2 || got[0].name != "row1" || got[1].name != "row2" || got[1].id != got[0].id+1 {
+			t.Fatalf("got rows %+v, want 2 rows with distinct consecutive IDs (row1, row2)", got)
+		}
+
+		// Lock entry must be reclaimed once tx2 commits.
+		sqlTableLockMu.Lock()
+		_, leaked := sqlTableLocks[key]
+		sqlTableLockMu.Unlock()
+		if leaked {
+			t.Fatalf("table lock entry for key %+v leaked after commit", key)
+		}
+	})
+
+	t.Run("tx2_staged_before_tx1_cancels", func(t *testing.T) {
+		mgr, cleanup := dupTblOpenNativeManager(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		const tbl = "overlap_staged_race"
+		c1 := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c1.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			t.Fatalf("c1 BeginTx: %v", err)
+		}
+		if _, err := c1.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			t.Fatalf("c1 CREATE TABLE: %v", err)
+		}
+		if _, err := c1.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('tx1')`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			t.Fatalf("c1 INSERT: %v", err)
+		}
+
+		c2 := &sqlConn{connector: NewConnector(mgr)}
+		if _, err := c2.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			_ = c1.abortActiveTx()
+			t.Fatalf("c2 BeginTx: %v", err)
+		}
+		if _, err := c2.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 CREATE TABLE: %v", err)
+		}
+		if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row1')`, nil); err != nil {
+			_ = c1.abortActiveTx()
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 INSERT row1: %v", err)
+		}
+
+		// tx1 aborts while tx2 is live; must NOT wipe tx2's sequence even without lock contention.
+		if err := c1.abortActiveTx(); err != nil {
+			_ = c2.abortActiveTx()
+			t.Fatalf("c1 abortActiveTx: %v", err)
+		}
+
+		if _, err := c2.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('row2')`, nil); err != nil {
+			_ = c2.abortActiveTx()
+			t.Fatalf("c2 INSERT row2: %v", err)
+		}
+		if err := c2.commitActiveTx(ctx, c2.activeTx); err != nil {
+			t.Fatalf("c2 commitActiveTx: %v", err)
+		}
+
+		db := OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		var cnt int64
+		var minID, maxID int64
+		if err := db.QueryRow(`SELECT COUNT(*), MIN(id), MAX(id) FROM `+tbl).Scan(&cnt, &minID, &maxID); err != nil {
+			t.Fatalf("SELECT summary: %v", err)
+		}
+		if cnt != 2 || maxID != minID+1 {
+			t.Fatalf("got count=%d min=%d max=%d, want 2 rows with consecutive distinct IDs", cnt, minID, maxID)
+		}
+	})
+}

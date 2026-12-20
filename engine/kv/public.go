@@ -3260,8 +3260,48 @@ func (db *DB) compactIndex(allowClosing bool) error {
 // snapshots/iterators drain. If this open initialized the database and it is
 // still at its initial publication after checkpointing, vacuum succeeds without
 // replacing the index. VacuumOnlineStats reports WorkCompleted false in that case.
+//
+// Callers that want an O(1) freelist/chunk-slack skip gate on dense post-write
+// indexes should use VacuumIndexOnlineIfNeeded. Background index vacuum runs
+// IndexVacuumTriggerReportContext first to detect span debt and therefore
+// continues calling VacuumIndexOnlineWithStats unconditionally.
 func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 	return db.vacuumIndexOnline(ctx, false)
+}
+
+// VacuumIndexOnlineIfNeeded runs an online user-index vacuum only when the
+// index has meaningful O(1)-detectable reclaimable freelist debt (>= 64 pages /
+// 256 KiB and >= 25% of total pages) or chunk/file slack (>= 1.25x expected
+// allocated chunks). Dense post-write indexes skip cleanly with
+// WorkCompleted=false and Phase="below-threshold", increment
+// treedb.vacuum.noop_skips, and record lastVacuumedRoot so repeated calls hit
+// the fast "noop" path.
+func (db *DB) VacuumIndexOnlineIfNeeded(ctx context.Context) (VacuumOnlineStats, error) {
+	if db == nil {
+		return VacuumOnlineStats{}, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return VacuumOnlineStats{}, err
+	}
+	if runtime.GOOS == "windows" {
+		return VacuumOnlineStats{}, errVacuumUnsupported
+	}
+	if err := lockFullScanMaintenanceContext(ctx, &db.bgVac.runMu); err != nil {
+		return VacuumOnlineStats{}, err
+	}
+	defer db.bgVac.runMu.Unlock()
+	if db.bgVac.deferredVectorBuildClosed.Load() {
+		return VacuumOnlineStats{}, ErrClosed
+	}
+	db.endDeferredVectorBuild()
+	stats, err := db.vacuumIndexOnlineStatsWithSkipGate(ctx, true)
+	if err == nil {
+		db.bgVac.deferredVectorBuildDebt.Store(false)
+	}
+	return stats, err
 }
 
 func (db *DB) vacuumIndexOnline(ctx context.Context, allowClosing bool) error {
@@ -3293,6 +3333,10 @@ func (db *DB) vacuumIndexOnline(ctx context.Context, allowClosing bool) error {
 }
 
 func (db *DB) vacuumIndexOnlineStats(ctx context.Context) (VacuumOnlineStats, error) {
+	return db.vacuumIndexOnlineStatsWithSkipGate(ctx, false)
+}
+
+func (db *DB) vacuumIndexOnlineStatsWithSkipGate(ctx context.Context, skipBelowThreshold bool) (VacuumOnlineStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3359,7 +3403,13 @@ func (db *DB) vacuumIndexOnlineStats(ctx context.Context) (VacuumOnlineStats, er
 		}
 		var runErr error
 		if postMaintenanceGuard != nil {
-			onlineStats, runErr = db.backend.VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx, postMaintenanceGuard)
+			if skipBelowThreshold {
+				onlineStats, runErr = db.backend.VacuumIndexOnlineIfNeededWithPostMaintenanceHook(ctx, postMaintenanceGuard)
+			} else {
+				onlineStats, runErr = db.backend.VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx, postMaintenanceGuard)
+			}
+		} else if skipBelowThreshold {
+			onlineStats, runErr = db.backend.VacuumIndexOnlineIfNeeded(ctx)
 		} else {
 			onlineStats, runErr = db.backend.VacuumIndexOnlineWithStats(ctx)
 		}

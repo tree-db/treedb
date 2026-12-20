@@ -557,17 +557,28 @@ func TestTypedColumnAdapterComputeBlockMask_StringRangeAndPredicates(t *testing.
 	}
 }
 
-func openPrewhereTestCollection(t testing.TB, name string, numParts, rowsPerPart int) (*Collection, func()) {
+func openPrewhereManager(t testing.TB) *CollectionManager {
 	t.Helper()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
 	}
-	done := func() {
-		_ = d.Close()
-		cleanup()
-	}
 	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		if err := mgr.Close(); err != nil {
+			t.Errorf("close collection manager: %v", err)
+		}
+		// The owner stops cached services before closing the backend.
+		if err := cleanup(); err != nil {
+			t.Errorf("close cached backend: %v", err)
+		}
+	})
+	return mgr
+}
+
+func openPrewhereTestCollection(t testing.TB, name string, numParts, rowsPerPart int) *Collection {
+	t.Helper()
+	mgr := openPrewhereManager(t)
 	var colOpts CollectionOptions
 	if err := json.Unmarshal([]byte(`{
 		"document_format": "json",
@@ -589,16 +600,13 @@ func openPrewhereTestCollection(t testing.TB, name string, numParts, rowsPerPart
 			]
 		}
 	}`), &colOpts); err != nil {
-		done()
 		t.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
-		done()
 		t.Fatalf("CreateCollection: %v", err)
 	}
 	col, err := mgr.OpenCollection(name)
 	if err != nil {
-		done()
 		t.Fatalf("OpenCollection: %v", err)
 	}
 
@@ -630,19 +638,17 @@ func openPrewhereTestCollection(t testing.TB, name string, numParts, rowsPerPart
 			))
 		}
 		if _, err := col.InsertBatch(ids, docs); err != nil {
-			done()
 			t.Fatalf("InsertBatch part %d: %v", p, err)
 		}
 	}
-	return col, done
+	return col
 }
 
 func TestScanProjectedColumnsParallel_PreFilterPartAndGranulePruning(t *testing.T) {
 	// 12 parts, 24576 rows/part (3 granules of 8192 rows per part).
 	// counter_id == 999999 exists ONLY in part 0, rows [6144, 6160) -> granule 0 of part 0!
 	// Also test keeping 2 non-adjacent granules (granules 0 and 2) in every part.
-	col, cleanup := openPrewhereTestCollection(t, "prewhere_part_granule", 12, 24576)
-	defer cleanup()
+	col := openPrewhereTestCollection(t, "prewhere_part_granule", 12, 24576)
 
 	for _, useCache := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache=%v", useCache), func(t *testing.T) {
@@ -898,15 +904,7 @@ func TestScanProjectedColumnsParallel_PreFilterPartAndGranulePruning(t *testing.
 }
 
 func TestScanProjectedColumnsParallel_PreFilterVisibilityReadIntegrityAndErrors(t *testing.T) {
-	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: t.TempDir()})
-	if err != nil {
-		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
-	}
-	defer func() {
-		_ = d.Close()
-		cleanup()
-	}()
-	mgr := NewCollectionManager(d)
+	mgr := openPrewhereManager(t)
 	// Unsorted typed_column_part so mutation visibility (updates/deletes) is supported.
 	var colOpts CollectionOptions
 	if err := json.Unmarshal([]byte(`{
@@ -1110,8 +1108,7 @@ func TestScanProjectedColumnsParallel_PreFilterVisibilityReadIntegrityAndErrors(
 func BenchmarkScanProjectedColumnsParallel_PreFilterSelective(b *testing.B) {
 	// 20 parts x 16384 rows (2 granules/part = 40 granules total).
 	// counter_id == 999999 matches only 16 rows in granule 0 of part 0 (1/20 parts, 1/40 granules -> 97.5% skip!).
-	col, cleanup := openPrewhereTestCollection(b, "bench_prewhere_selective", 20, 16384)
-	defer cleanup()
+	col := openPrewhereTestCollection(b, "bench_prewhere_selective", 20, 16384)
 
 	projected := []string{"counter_id", "user_id", "url", "referer", "title", "score", "flag"}
 

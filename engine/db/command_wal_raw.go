@@ -913,13 +913,22 @@ func (db *DB) CommandWALActiveBytes() int64 {
 }
 
 func (db *DB) commandWALActiveSegmentSnapshot() (path string, bytes int64) {
-	if db == nil || !db.commandWAL || db.commandJournal == nil {
+	if db == nil || !db.commandWAL {
 		return "", 0
 	}
-	if db.commandJournalPool != nil {
-		return db.commandJournalPool.LanePath(0), db.commandJournalPool.ActiveBytes()
+	// Close detaches both pointers under db.mu. Capture them together,
+	// then drop the DB lock before taking any journal locks. The journal
+	// serializes its own active segment snapshot with writer shutdown.
+	db.mu.RLock()
+	journal, pool := db.commandJournal, db.commandJournalPool
+	db.mu.RUnlock()
+	if journal == nil {
+		return "", 0
 	}
-	return db.commandJournal.ActiveSegmentSnapshot()
+	if pool != nil {
+		return pool.LanePath(0), pool.ActiveBytes()
+	}
+	return journal.ActiveSegmentSnapshot()
 }
 
 // CommandWALBytes reports logical command-stream bytes, including any active

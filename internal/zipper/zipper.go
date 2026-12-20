@@ -5374,6 +5374,22 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		}
 		return nil
 	}
+	checkPrevBounds := func(prev normalizedInternalEntry, idx int) (prevMax []byte, hasPrevMax bool, err error) {
+		prevMin, prevMax, hasPrevMax, err := z.internalLeafKeyBounds(prev.child, metrics, scratch)
+		if err != nil {
+			return nil, false, err
+		}
+		if !hasPrevMax {
+			return nil, false, nil
+		}
+		if len(low) > 0 && bytes.Compare(prevMin, low) < 0 {
+			return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, idx)
+		}
+		if len(prev.key) > 0 && bytes.Compare(prevMin, prev.key) < 0 {
+			return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes lower bound", ErrSpanNativeReducerValidation, idx)
+		}
+		return prevMax, true, nil
+	}
 	for i, e := range raw {
 		if i == 0 {
 			if len(e.key) > 0 {
@@ -5398,6 +5414,25 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if len(prev.key) > 0 && bytes.Compare(e.key, prev.key) <= 0 {
 				return nil, nil, fmt.Errorf("%w: non-monotonic internal separator at child %d", ErrSpanNativeReducerValidation, i)
 			}
+			if len(low) > 0 && bytes.Equal(e.key, low) {
+				_, hasPrevMax, maxErr := checkPrevBounds(prev, i)
+				if maxErr != nil {
+					return nil, nil, maxErr
+				}
+				if len(out) == 1 && len(prev.key) == 0 && !hasPrevMax {
+					// Preceding sibling is a redundant empty left-edge leaf; drop
+					// it so we never emit a zero-width [low, low) span.
+					dropped = append(dropped, prev.child)
+					out[0] = normalizedInternalEntry{
+						key:         []byte{},
+						child:       e.child,
+						sourceIndex: e.sourceIndex,
+						repaired:    true,
+					}
+					continue
+				}
+				return nil, nil, fmt.Errorf("%w: internal separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
+			}
 			out = append(out, e)
 			continue
 		}
@@ -5415,22 +5450,6 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 				releaseLeafPageScratch(scratch, leafScratch)
 			}
 			return nil, nil, fmt.Errorf("%w: ambiguous empty separator on non-leaf child %d", ErrSpanNativeReducerValidation, i)
-		}
-		checkPrevBounds := func(prev normalizedInternalEntry, idx int) (prevMax []byte, hasPrevMax bool, err error) {
-			prevMin, prevMax, hasPrevMax, err := z.internalLeafKeyBounds(prev.child, metrics, scratch)
-			if err != nil {
-				return nil, false, err
-			}
-			if !hasPrevMax {
-				return nil, false, nil
-			}
-			if len(low) > 0 && bytes.Compare(prevMin, low) < 0 {
-				return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, idx)
-			}
-			if len(prev.key) > 0 && bytes.Compare(prevMin, prev.key) < 0 {
-				return nil, false, fmt.Errorf("%w: predecessor leaf min key at child %d precedes lower bound", ErrSpanNativeReducerValidation, idx)
-			}
-			return prevMax, true, nil
 		}
 		if nCount == 0 {
 			if leafScratchRef {

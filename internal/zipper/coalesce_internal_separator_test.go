@@ -1033,6 +1033,70 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit-equal-lower-fence-after-dropped-empty-with-delete-range", func(t *testing.T) {
+		p, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		emptyFirst := buildLeaf(nil)
+		emptySecond := buildLeaf(nil)
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(emptyFirst)},
+			{key: []byte{}, child: page.PageChildRef(emptySecond)},
+			{key: []byte("m"), child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"n", "3"}}))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.DeleteRange([]byte("a"), []byte("z")); err != nil {
+			t.Fatal(err)
+		}
+		res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true})
+		if err != nil {
+			t.Fatalf("ApplyWithOptions with DeleteRange failed: %v", err)
+		}
+		retired := make(map[uint64]int)
+		for _, id := range res.PendingRetiredPages {
+			retired[id]++
+		}
+		if retired[emptyFirst] != 1 || retired[emptySecond] != 1 {
+			t.Fatalf("expected both empty leaves retired once, got emptyFirst=%d emptySecond=%d (all=%v)", retired[emptyFirst], retired[emptySecond], res.PendingRetiredPages)
+		}
+		got := collectLeafEntriesForTest(t, p, res.RootID)
+		if len(got) != 0 {
+			t.Fatalf("expected all entries deleted, got %v", got)
+		}
+	})
+
+	t.Run("explicit-equal-lower-fence-with-populated-predecessor", func(t *testing.T) {
+		_, _, z, buildLeaf, buildInternal := setup(t)
+		leftSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+		})
+		rightSub := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "1"}}))},
+			{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+			{key: []byte("m"), child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"n", "3"}}))},
+		})
+		rootID := buildInternal([]internalEntry{
+			{key: []byte{}, child: page.PageChildRef(leftSub)},
+			{key: []byte("m"), child: page.PageChildRef(rightSub)},
+		})
+
+		wb := batch.New(nil, 1024)
+		defer wb.Close()
+		if err := wb.DeleteRange([]byte("a"), []byte("z")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+			t.Fatalf("expected ErrSpanNativeReducerValidation for explicit equal lower fence with populated predecessor, got %v", err)
+		}
+	})
+
 	t.Run("ancestor-upper-fence-tighter-than-explicit-sibling", func(t *testing.T) {
 		_, _, z, buildLeaf, buildInternal := setup(t)
 		leftSub := buildInternal([]internalEntry{

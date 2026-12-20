@@ -4303,3 +4303,155 @@ func TestPickRewriteCoalesceGroup_ContinuesPastOverCopyBudgetCandidate(t *testin
 		t.Fatalf("expected [%d %d] selected by skipping over-copy-budget middle candidate %d, got=%v", id1, id3, id2, picked)
 	}
 }
+
+func TestValueLogRewriteOnline_MixedSwapCapChargesDiscardedCopyBytesOnRetry(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*DB, uint32, uint32, int64, int64) {
+		t.Helper()
+		dir := t.TempDir()
+		d, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+
+		// seq 1: stale lane-253 peer (1 live 1024B record + 1 dead 2048B record -> >50% stale).
+		ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 51_100_000, 2, func(i int) []byte {
+			if i == 0 {
+				return bytes.Repeat([]byte{0x71}, 1024)
+			}
+			return bytes.Repeat([]byte{0x72}, 2048)
+		})
+		// seq 2: fully-live lane-253 peer (2 live 1024B records).
+		ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 51_200_000, 2, func(i int) []byte {
+			return bytes.Repeat([]byte{byte(0x81 + i)}, 1024)
+		})
+		// seq 3: active lane-253 segment so seq 1 and seq 2 are sealed.
+		ptrs3 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 3, 51_300_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte{0x91}, 512)
+		})
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte("s1-live"), ptrs1[0]); err != nil {
+			t.Fatalf("SetPointer s1-live: %v", err)
+		}
+		if err := b.SetPointer([]byte("s2-0"), ptrs2[0]); err != nil {
+			t.Fatalf("SetPointer s2-0: %v", err)
+		}
+		if err := b.SetPointer([]byte("s2-1"), ptrs2[1]); err != nil {
+			t.Fatalf("SetPointer s2-1: %v", err)
+		}
+		if err := b.SetPointer([]byte("s3-act"), ptrs3[0]); err != nil {
+			t.Fatalf("SetPointer s3-act: %v", err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		closeNoErr(t, b)
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+		id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+		id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+		staleCopy := int64(ptrs1[0].Length)
+		totalLiveCopy := int64(ptrs1[0].Length) + int64(ptrs2[0].Length) + int64(ptrs2[1].Length)
+		return d, id1, id2, staleCopy, totalLiveCopy
+	}
+
+	prevMaxCount := deferredRewriteSwapMaxCount
+	deferredRewriteSwapMaxCount = 2
+	defer func() { deferredRewriteSwapMaxCount = prevMaxCount }()
+
+	// Case 1: measure discarded bytes on a mixed swap-cap abort when MaxCopiedBytes
+	// fits the mixed group but swap cap triggers after 2 completed batches.
+	d1, id1, _, _, _ := setup(t)
+	statsUnbounded, err := d1.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+	})
+	if err != nil {
+		t.Fatalf("unbounded mixed cap retry: %v", err)
+	}
+	if statsUnbounded.DiscardedValueBytesCopied <= 0 {
+		t.Fatalf("expected DiscardedValueBytesCopied > 0 after swap-cap abort, got=%+v", statsUnbounded)
+	}
+	if statsUnbounded.RecordsCopied != 1 || statsUnbounded.SourceSegmentsUnreferenced != 1 || statsUnbounded.SourceFileIDsUnreferenced[0] != id1 {
+		t.Fatalf("expected stale peer [%d] reclaimed on retry, got=%+v", id1, statsUnbounded)
+	}
+
+	// Case 2: stale peer has 2 live records (1024B each + 4096B dead) and
+	// livePeer has 1 live record (1024B). Under MaxCopiedBytes equal to the
+	// combined live copy bytes, pass 1 selects both, copies 2 records before
+	// hitting deferredRewriteSwapMaxCount=2, discards them, and the stale-only
+	// retry MUST run with the reduced budget (enough for only 1 of stalePeer's
+	// 2 live records, NOT both!).
+	dir2 := t.TempDir()
+	d2, err := Open(Options{Dir: dir2})
+	if err != nil {
+		t.Fatalf("Open d2: %v", err)
+	}
+	t.Cleanup(func() { _ = d2.Close() })
+	p1 := appendPointersInNewSegment(t, dir2, defaultRewriteLaneID, 1, 52_100_000, 3, func(i int) []byte {
+		if i < 2 {
+			return bytes.Repeat([]byte{byte(0x71 + i)}, 1024)
+		}
+		return bytes.Repeat([]byte{0x73}, 4096)
+	})
+	p2 := appendPointersInNewSegment(t, dir2, defaultRewriteLaneID, 2, 52_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0x81}, 1024)
+	})
+	p3 := appendPointersInNewSegment(t, dir2, defaultRewriteLaneID, 3, 52_300_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte{0x91}, 512)
+	})
+	b2 := d2.NewBatch().(*Batch)
+	for k, p := range map[string]page.ValuePtr{"r1-0": p1[0], "r1-1": p1[1], "r2-0": p2[0], "r3-act": p3[0]} {
+		if err := b2.SetPointer([]byte(k), p); err != nil {
+			t.Fatalf("SetPointer %s: %v", k, err)
+		}
+	}
+	if err := b2.Write(); err != nil {
+		t.Fatalf("Write d2: %v", err)
+	}
+	closeNoErr(t, b2)
+	if err := d2.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet d2: %v", err)
+	}
+	// Exact copy bytes per record (header + payload, excluding 4-byte CRC).
+	id2_1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2_2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	d2Set := d2.valueLogManager.CurrentSetNoRefresh()
+	if d2Set == nil {
+		t.Fatalf("CurrentSetNoRefresh d2 returned nil")
+	}
+	_, copyByFile2, err := d2.estimateValueLogLiveAndCopyBytesBySegment(ctx)
+	_ = d2.valueLogManager.Release(d2Set)
+	if err != nil {
+		t.Fatalf("estimateValueLogLiveAndCopyBytesBySegment d2: %v", err)
+	}
+	exactMixedBudget := copyByFile2[id2_1] + copyByFile2[id2_2]
+	if exactMixedBudget <= 0 {
+		t.Fatalf("expected positive exactMixedBudget, got=%d (copyByFile=%v)", exactMixedBudget, copyByFile2)
+	}
+	statsTight, err := d2.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		MinSegmentStaleRatio:          0.30,
+		MinSegmentStaleBytes:          1,
+		AllowSmallRewriteLaneCoalesce: true,
+		BatchSize:                     1,
+		MaxCopiedBytes:                exactMixedBudget,
+	})
+	if err != nil {
+		t.Fatalf("tight mixed cap retry: %v", err)
+	}
+	if statsTight.DiscardedValueBytesCopied <= 0 {
+		t.Fatalf("expected DiscardedValueBytesCopied > 0 after mixed swap-cap abort, got=%+v", statsTight)
+	}
+	if statsTight.RecordsCopied != 1 {
+		t.Fatalf("expected retry budget reduced by discarded=%d (totalBudget=%d) to copy only 1 of 2 stale records, got RecordsCopied=%d stats=%+v",
+			statsTight.DiscardedValueBytesCopied, exactMixedBudget, statsTight.RecordsCopied, statsTight)
+	}
+	if statsTight.DiscardedValueBytesCopied+statsTight.SourceBytesProcessed > exactMixedBudget {
+		t.Fatalf("expected discarded (%d) + retry processed (%d) <= MaxCopiedBytes (%d)",
+			statsTight.DiscardedValueBytesCopied, statsTight.SourceBytesProcessed, exactMixedBudget)
+	}
+}

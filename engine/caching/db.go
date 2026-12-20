@@ -23360,7 +23360,11 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	followPlan, planErr := planner.ValueLogRewritePlan(planCtx, followPlanOpts)
 	planCancel()
 	if planErr != nil {
-		return nil
+		if isVlogGenerationPlannerCancellationBenign(planErr, opts) {
+			return nil
+		}
+		db.debugVlogMaintf("rewrite_followup_coalesce_plan_err err=%v", planErr)
+		return fmt.Errorf("generational follow-up coalesce plan: %w", planErr)
 	}
 	now := time.Now()
 	if len(followPlan.SelectedSegments) < 2 {
@@ -23368,7 +23372,11 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		return nil
 	}
 	followPlan, planErr = db.filterVlogGenerationRewritePlanPenalties(followPlan, now)
-	if planErr != nil || len(followPlan.SelectedSegments) < 2 {
+	if planErr != nil {
+		db.debugVlogMaintf("rewrite_followup_coalesce_penalty_err err=%v", planErr)
+		return fmt.Errorf("filter generational follow-up coalesce penalties: %w", planErr)
+	}
+	if len(followPlan.SelectedSegments) < 2 {
 		clearPending()
 		return nil
 	}
@@ -23432,11 +23440,12 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		ReserveRIDs:                          db.ReserveValueLogRIDs,
 	})
 	execCancel()
-	// Charge any completed copy work before returning, including error paths.
+	// Charge any completed or discarded copy work before returning, including error paths.
 	followConsumed := followStats.ValueBytesCopied
 	if followConsumed <= 0 && followStats.SourceBytesProcessed > 0 {
 		followConsumed = followStats.SourceBytesProcessed
 	}
+	followConsumed += followStats.DiscardedValueBytesCopied
 	if followConsumed > 0 {
 		db.vlogGenerationConsumeRewriteBudgetBytes(followConsumed, activeSourceIdx)
 	}

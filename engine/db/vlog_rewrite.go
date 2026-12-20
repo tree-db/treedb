@@ -107,6 +107,10 @@ type ValueLogRewriteStats struct {
 	// pointer swap path.
 	ValueRecordsCopied int
 	ValueBytesCopied   int64
+	// DiscardedValueBytesCopied tracks copied bytes (preferring
+	// SourceBytesProcessed, falling back to ValueBytesCopied) discarded when a
+	// deferred rewrite aborts before publishing.
+	DiscardedValueBytesCopied int64
 	// SourceSegmentsRequested is the number of source segments selected for this
 	// rewrite run after applying selection filters.
 	SourceSegmentsRequested int
@@ -4583,10 +4587,25 @@ func mergeUniqueUint32s(a, b []uint32) []uint32 {
 	return out
 }
 
+func resetUnpublishedRewriteCopyStats(stats *ValueLogRewriteStats) {
+	discarded := stats.SourceBytesProcessed
+	if discarded <= 0 && stats.ValueBytesCopied > 0 {
+		discarded = stats.ValueBytesCopied
+	}
+	stats.DiscardedValueBytesCopied += discarded
+	stats.RecordsCopied = 0
+	stats.ValueRecordsCopied = 0
+	stats.ValueBytesCopied = 0
+	stats.SourceBytesProcessed = 0
+	stats.SegmentsAfter = stats.SegmentsBefore
+	stats.BytesAfter = stats.BytesBefore
+}
+
 func mergeValueLogRewriteFollowUpStats(dst *ValueLogRewriteStats, src ValueLogRewriteStats) {
 	if src.SegmentCountReductionAborted {
 		dst.SegmentCountReductionAborted = true
 	}
+	dst.DiscardedValueBytesCopied += src.DiscardedValueBytesCopied
 	dst.SourceSegmentsRetainedRecoverableRootStale += src.SourceSegmentsRetainedRecoverableRootStale
 	dst.SourceBytesRetainedRecoverableRootStale += src.SourceBytesRetainedRecoverableRootStale
 	if src.LeafGenerationCleanupRetainedRecoverableRootStale {
@@ -4631,7 +4650,16 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, err
 	}
 	if retryStaleOnlyWithoutCoalesce && allowFollowUp && (ctx == nil || ctx.Err() == nil) {
+		discarded := stats.DiscardedValueBytesCopied
 		staleOnlyOpts := opts
+		if staleOnlyOpts.MaxCopiedBytes > 0 {
+			rem := staleOnlyOpts.MaxCopiedBytes - discarded
+			if rem <= 0 {
+				stats.SegmentCountReductionAborted = true
+				return stats, nil
+			}
+			staleOnlyOpts.MaxCopiedBytes = rem
+		}
 		staleOnlyOpts.AllowSmallRewriteLaneCoalesce = false
 		staleOnlyOpts.disableSmallRewriteLaneCoalesce = true
 		if staleOnlyOpts.MinSegmentStaleBytes <= 0 && staleOnlyOpts.MinSegmentStaleRatio <= 0 {
@@ -4641,7 +4669,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		staleOnlyOpts.runFollowUpCoalesce = nil
 		staleOnlyOpts.firstPassSelectedLiveBytes = nil
 		staleOnlyOpts.retryStaleOnlyWithoutCoalesce = nil
-		return db.valueLogRewriteOnlineOnceWithOwner(ctx, staleOnlyOpts, lockMaintenance, owner)
+		retryStats, retryErr := db.valueLogRewriteOnlineOnceWithOwner(ctx, staleOnlyOpts, lockMaintenance, owner)
+		retryStats.DiscardedValueBytesCopied += discarded
+		return retryStats, retryErr
 	}
 	if stats.SegmentCountReductionAborted || !runFollowUpCoalesce || !allowFollowUp || (ctx != nil && ctx.Err() != nil) {
 		return stats, nil
@@ -5752,12 +5782,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				writer = nil
 				pendingCoalesceBatches = nil
 				if capErr {
-					stats.RecordsCopied = 0
-					stats.ValueRecordsCopied = 0
-					stats.ValueBytesCopied = 0
-					stats.SourceBytesProcessed = 0
-					stats.SegmentsAfter = stats.SegmentsBefore
-					stats.BytesAfter = stats.BytesBefore
+					resetUnpublishedRewriteCopyStats(&stats)
 					if isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs))) {
 						liveForKey := sourceLiveByID
 						var estErr error
@@ -5802,12 +5827,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if canceledErr != nil {
 			canceledErr = joinNonNilErrors(canceledErr, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
-			stats.RecordsCopied = 0
-			stats.ValueRecordsCopied = 0
-			stats.ValueBytesCopied = 0
-			stats.SourceBytesProcessed = 0
-			stats.SegmentsAfter = stats.SegmentsBefore
-			stats.BytesAfter = stats.BytesBefore
+			resetUnpublishedRewriteCopyStats(&stats)
 			return stats, canceledErr
 		}
 		createdForCheck, snapErr := writer.createdSegmentsSnapshot()
@@ -5883,12 +5903,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 			writer = nil
-			stats.RecordsCopied = 0
-			stats.ValueRecordsCopied = 0
-			stats.ValueBytesCopied = 0
-			stats.SourceBytesProcessed = 0
-			stats.SegmentsAfter = stats.SegmentsBefore
-			stats.BytesAfter = stats.BytesBefore
+			resetUnpublishedRewriteCopyStats(&stats)
 			stats.SegmentCountReductionAborted = true
 			return stats, cleanupErr
 		}
@@ -5908,12 +5923,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		if err := ctx.Err(); err != nil {
 			err = joinNonNilErrors(err, cleanupUnpublishedRewriteWriter(writer))
 			writer = nil
-			stats.RecordsCopied = 0
-			stats.ValueRecordsCopied = 0
-			stats.ValueBytesCopied = 0
-			stats.SourceBytesProcessed = 0
-			stats.SegmentsAfter = stats.SegmentsBefore
-			stats.BytesAfter = stats.BytesBefore
+			resetUnpublishedRewriteCopyStats(&stats)
 			return stats, err
 		}
 		var registeredCreated []rewriteCreatedSegment
@@ -5931,12 +5941,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 					}
 				}
 				err = joinNonNilErrors(err, rollbackErr)
-				stats.RecordsCopied = 0
-				stats.ValueRecordsCopied = 0
-				stats.ValueBytesCopied = 0
-				stats.SourceBytesProcessed = 0
-				stats.SegmentsAfter = stats.SegmentsBefore
-				stats.BytesAfter = stats.BytesBefore
+				resetUnpublishedRewriteCopyStats(&stats)
 				return stats, err
 			}
 			registeredCreated = append(registeredCreated, seg)

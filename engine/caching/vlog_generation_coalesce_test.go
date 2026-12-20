@@ -2580,6 +2580,7 @@ func TestVlogGenerationRewrite_FollowUpCoalesceProtectsQueuedCachedPaths(t *test
 
 type followUpErrorSpyBackend struct {
 	*backenddb.DB
+	planErr    error
 	execErr    error
 	execStats  backenddb.ValueLogRewriteStats
 	gcErr      error
@@ -2590,6 +2591,9 @@ type followUpErrorSpyBackend struct {
 
 func (s *followUpErrorSpyBackend) ValueLogRewritePlan(ctx context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
 	s.planCalled++
+	if s.planErr != nil {
+		return backenddb.ValueLogRewritePlan{}, s.planErr
+	}
 	return s.DB.ValueLogRewritePlan(ctx, opts)
 }
 
@@ -2658,10 +2662,76 @@ func TestVlogGenerationRewrite_FollowUpCoalescePropagatesErrorsAndChargesPartial
 		t.Fatalf("expected budget charged for partial copied work (%d), got=%d (want %d)", partialCopied, got, startTokens-partialCopied)
 	}
 
-	// Case 2: follow-up rewrite succeeds but observed-source ValueLogGC fails ->
-	// gcErr propagates cleanly.
+	// Case 2: DiscardedValueBytesCopied from an aborted follow-up rewrite is
+	// charged against the budget bucket too.
+	const discardedCopy = int64(2048)
+	spy.execErr = backenddb.ErrDeferredRewriteSwapCapExceeded
+	spy.execStats = backenddb.ValueLogRewriteStats{DiscardedValueBytesCopied: discardedCopy}
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("pass 1 (discarded staging) expected nil, got=%v", err)
+	}
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("expected swap-cap sentinel suppressed, got=%v", err)
+	}
+	if got := db.vlogGenerationRewriteBudgetTokensBytes.Load(); got != startTokens-discardedCopy {
+		t.Fatalf("expected discarded copy bytes (%d) charged, got=%d (want %d)", discardedCopy, got, startTokens-discardedCopy)
+	}
+
+	// Case 3: non-benign planner error propagates; benign cancellation returns nil.
 	spy.execErr = nil
 	spy.execStats = backenddb.ValueLogRewriteStats{}
+	injectedPlanErr := errors.New("injected follow-up plan failure")
+	spy.planErr = injectedPlanErr
+	err = db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil)
+	if !errors.Is(err, injectedPlanErr) {
+		t.Fatalf("expected injected plan error propagated, got=%v", err)
+	}
+	spy.planErr = context.Canceled
+	if err := db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil); err != nil {
+		t.Fatalf("expected benign context.Canceled plan error suppressed, got=%v", err)
+	}
+	// Under deferredVectorFinalize, planner cancellation is NOT benign.
+	err = db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{deferredVectorFinalize: true}, 0, startTokens, 0, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected non-benign context.Canceled propagated under deferredVectorFinalize, got=%v", err)
+	}
+
+	// Case 4: filterVlogGenerationRewritePlanPenalties failure propagates cleanly.
+	// Replace the state file with a directory so os.ReadFile fails (corrupt JSON
+	// is intentionally tolerated by loadValueLogGenerationState).
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	db.vlogGenerationCoalesceRejected = nil
+	db.vlogGenerationFollowUpCoalescePending = nil
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
+	spy.planErr = nil
+	statePath := db.valueLogGenerationStatePath()
+	origState, origReadErr := os.ReadFile(statePath)
+	_ = os.Remove(statePath)
+	if err := os.MkdirAll(statePath, 0o755); err != nil {
+		t.Fatalf("mkdir statePath: %v", err)
+	}
+	db.vlogGenerationRewriteQueueMu.Lock()
+	db.vlogGenerationRewriteQueueLoaded = false
+	db.vlogGenerationRewriteQueueMu.Unlock()
+	err = db.runVlogGenerationFollowUpCoalesce(spy, spy, vlogGenerationMaintenanceOptions{}, 0, startTokens, 0, nil)
+	if err == nil || !strings.Contains(err.Error(), "penalties") {
+		t.Fatalf("expected penalty-filter error propagated from follow-up coalesce, got=%v", err)
+	}
+	_ = os.RemoveAll(statePath)
+	if origReadErr == nil && len(origState) > 0 {
+		_ = os.WriteFile(statePath, origState, 0o600)
+	}
+	db.vlogGenerationRewriteQueueMu.Lock()
+	db.vlogGenerationRewriteQueueLoaded = false
+	db.vlogGenerationRewriteQueueMu.Unlock()
+
+	// Case 5: follow-up rewrite succeeds but observed-source ValueLogGC fails ->
+	// gcErr propagates cleanly.
+	db.vlogGenerationCoalesceRejectedMu.Lock()
+	db.vlogGenerationCoalesceRejected = nil
+	db.vlogGenerationFollowUpCoalescePending = nil
+	db.vlogGenerationCoalesceRejectedMu.Unlock()
 	injectedGC := errors.New("injected follow-up gc failure")
 	spy.gcErr = injectedGC
 	db.vlogGenerationRewriteBudgetTokensBytes.Store(startTokens)

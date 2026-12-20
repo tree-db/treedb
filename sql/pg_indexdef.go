@@ -33,12 +33,16 @@ type resolvedPGIndexDef struct {
 	cols                []resolvedPGIndexCol
 	partialFilter       *collections.IndexPartialFilter
 	hasNonDefaultWeight bool
+	formatErr           error
 	btreeOptions        []string
 	textOptions         []string
 	vectorOptions       []string
 }
 
 func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
+	if d.formatErr != nil {
+		return "", d.formatErr
+	}
 	if d.kind == pgIndexKindText && d.hasNonDefaultWeight {
 		return "", schemaErr("0A000", "pg_get_indexdef does not support text index with non-default field weights")
 	}
@@ -55,11 +59,11 @@ func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
 		}
 		b.WriteString("INDEX ")
 	}
-	b.WriteString(viewIdent(d.name))
+	b.WriteString(formatPGIndexIdent(d.name))
 	b.WriteString(" ON ")
-	b.WriteString(viewIdent(d.schema))
+	b.WriteString(formatPGIndexIdent(d.schema))
 	b.WriteByte('.')
-	b.WriteString(viewIdent(d.table))
+	b.WriteString(formatPGIndexIdent(d.table))
 	if d.kind == pgIndexKindBtree {
 		b.WriteString(" USING btree (")
 	} else {
@@ -100,6 +104,14 @@ func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+func formatPGIndexIdent(name string) string {
+	switch name {
+	case "if", "on", "unique", "btree", "text", "vector", "exists", "not", "where", "using", "with":
+		return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+	}
+	return viewIdent(name)
 }
 
 func formatPGSQLStringLiteral(s string) string {
@@ -245,7 +257,7 @@ func buildBtreeIndexOptions(meta collections.CollectionMeta, idx collections.Ind
 	return opts
 }
 
-func buildTextIndexOptions(idx collections.TextIndexDefinition) []string {
+func buildTextIndexOptions(idx collections.TextIndexDefinition) ([]string, error) {
 	var opts []string
 	if idx.Analyzer != "" {
 		opts = append(opts, "analyzer = "+formatPGSQLStringLiteral(string(idx.Analyzer)))
@@ -256,16 +268,21 @@ func buildTextIndexOptions(idx collections.TextIndexDefinition) []string {
 	if idx.StoreOffsets {
 		opts = append(opts, "store_offsets = true")
 	}
-	if idx.AnalyzerOptions != nil && idx.AnalyzerOptions.MaxTokenBytes > 0 {
-		opts = append(opts, "max_token_bytes = "+strconv.Itoa(idx.AnalyzerOptions.MaxTokenBytes))
+	if ao := idx.AnalyzerOptions; ao != nil {
+		if len(ao.StopWords) > 0 || ao.Stemmer != "" || len(ao.Synonyms) > 0 {
+			return nil, schemaErr("0A000", "pg_get_indexdef does not support text index analyzer options beyond max_token_bytes")
+		}
+		if ao.MaxTokenBytes > 0 {
+			opts = append(opts, "max_token_bytes = "+strconv.Itoa(ao.MaxTokenBytes))
+		}
 	}
 	if idx.Version != "" && idx.Version != "v2" {
 		opts = append(opts, "version = "+formatPGSQLStringLiteral(string(idx.Version)))
 	}
-	return opts
+	return opts, nil
 }
 
-func buildVectorIndexOptions(idx collections.VectorIndexDefinition) []string {
+func buildVectorIndexOptions(idx collections.VectorIndexDefinition) ([]string, error) {
 	var opts []string
 	if idx.Dimensions > 0 {
 		opts = append(opts, "dimensions = "+strconv.Itoa(idx.Dimensions))
@@ -288,16 +305,31 @@ func buildVectorIndexOptions(idx collections.VectorIndexDefinition) []string {
 	if idx.OnlineDeltaMaxVectors > 0 {
 		opts = append(opts, "online_delta_max_vectors = "+strconv.Itoa(idx.OnlineDeltaMaxVectors))
 	}
-	if len(idx.QuantizedIndexes) == 1 {
-		opts = append(opts, "quantization = "+formatPGSQLStringLiteral(idx.QuantizedIndexes[0].Codec))
-	} else if len(idx.QuantizedIndexes) > 1 {
-		codecs := make([]string, len(idx.QuantizedIndexes))
-		for i, q := range idx.QuantizedIndexes {
-			codecs[i] = formatPGSQLStringLiteral(q.Codec)
+	if len(idx.QuantizedIndexes) > 0 {
+		seen := make(map[string]struct{}, len(idx.QuantizedIndexes))
+		for _, q := range idx.QuantizedIndexes {
+			if q.Name != "" && q.Name != q.Codec {
+				return nil, schemaErr("0A000", "pg_get_indexdef does not support custom quantized vector index name %q", q.Name)
+			}
+			if _, dup := seen[q.Codec]; dup {
+				return nil, schemaErr("0A000", "pg_get_indexdef does not support duplicate quantized vector codec %q", q.Codec)
+			}
+			if q.ScalarU8Calibration != nil && *q.ScalarU8Calibration != *collections.DefaultScalarU8CalibrationConfig() {
+				return nil, schemaErr("0A000", "pg_get_indexdef does not support non-default scalar_u8 calibration on quantized vector index %q", q.Name)
+			}
+			seen[q.Codec] = struct{}{}
 		}
-		opts = append(opts, "quantization = ("+strings.Join(codecs, ", ")+")")
+		if len(idx.QuantizedIndexes) == 1 {
+			opts = append(opts, "quantization = "+formatPGSQLStringLiteral(idx.QuantizedIndexes[0].Codec))
+		} else {
+			codecs := make([]string, len(idx.QuantizedIndexes))
+			for i, q := range idx.QuantizedIndexes {
+				codecs[i] = formatPGSQLStringLiteral(q.Codec)
+			}
+			opts = append(opts, "quantization = ("+strings.Join(codecs, ", ")+")")
+		}
 	}
-	return opts
+	return opts, nil
 }
 
 type pgIndexDefCache struct {
@@ -370,6 +402,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 						hasNonDefaultWeight = true
 					}
 				}
+				textOpts, textErr := buildTextIndexOptions(idx)
 				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
 					kind:                pgIndexKindText,
 					schema:              schema,
@@ -377,7 +410,8 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					name:                idx.Name,
 					cols:                idxCols,
 					hasNonDefaultWeight: hasNonDefaultWeight,
-					textOptions:         buildTextIndexOptions(idx),
+					formatErr:           textErr,
+					textOptions:         textOpts,
 				}
 			}
 			for _, idx := range meta.VectorIndexes {
@@ -385,13 +419,15 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 				if idx.Field != "" {
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
+				vecOpts, vecErr := buildVectorIndexOptions(idx)
 				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
 					kind:          pgIndexKindVector,
 					schema:        schema,
 					table:         relName,
 					name:          idx.Name,
 					cols:          idxCols,
-					vectorOptions: buildVectorIndexOptions(idx),
+					formatErr:     vecErr,
+					vectorOptions: vecOpts,
 				}
 			}
 		}

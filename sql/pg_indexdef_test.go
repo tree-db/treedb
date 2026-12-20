@@ -678,3 +678,125 @@ func TestPGIndexDef_PartialInequalityAndDottedFieldPath(t *testing.T) {
 		}
 	})
 }
+
+func TestPGIndexDef_FailClosedQuantizedTextOptsAndContextualKeywords(t *testing.T) {
+	t.Run("custom_quantized_vector_index_name_fails_closed", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "vecs_custom",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("vecs_custom")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.CreateVectorIndex(collections.VectorIndexDefinition{
+			Name:       "idx_vecs_custom",
+			Field:      "emb",
+			Metric:     collections.VectorMetricCosine,
+			Dimensions: 4,
+			Strategy:   collections.VectorIndexStrategyColumnGraph,
+			QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{
+				{Name: "my_custom_sq8", Codec: collections.QuantizedVectorCodecScalarU8},
+			},
+		}); err != nil {
+			t.Fatalf("CreateVectorIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_vecs_custom' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var got string
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "custom quantized vector index name") {
+			t.Fatalf("expected custom quantized name error, got (%q, %v)", got, err)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "emb" {
+			t.Fatalf("col 1 got %q, want %q", got, "emb")
+		}
+	})
+
+	t.Run("text_index_stop_words_fails_closed", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "notes",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("notes")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+			Name:     "idx_notes_sw",
+			Fields:   []collections.TextIndexField{{Field: "body", Weight: 1.0}},
+			Analyzer: collections.TextAnalyzerSimple,
+			AnalyzerOptions: &collections.TextAnalyzerOptions{
+				StopWords: []string{"the", "and"},
+			},
+		}); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_notes_sw' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var got string
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "analyzer options") {
+			t.Fatalf("expected analyzer options error, got (%q, %v)", got, err)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "body" {
+			t.Fatalf("col 1 got %q, want %q", got, "body")
+		}
+	})
+
+	t.Run("contextual_keyword_index_name_round_trip", func(t *testing.T) {
+		db := openPGCatalogFuncsTestDB(t)
+		if _, err := db.Exec(`CREATE TABLE kw_items (id BIGINT PRIMARY KEY, sku TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX "if" ON kw_items (sku)`); err != nil {
+			t.Fatalf("CREATE INDEX \"if\": %v", err)
+		}
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'if' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var ddl string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX "if" ON public.kw_items USING btree (sku)`
+		if ddl != want {
+			t.Fatalf("got %q, want %q", ddl, want)
+		}
+		if _, err := db.Exec(`DROP INDEX "if"`); err != nil {
+			t.Fatalf("DROP INDEX: %v", err)
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+	})
+}

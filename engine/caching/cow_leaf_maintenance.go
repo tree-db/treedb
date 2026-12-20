@@ -85,21 +85,64 @@ type backendLeafGenerationDeletedPruner interface {
 }
 
 type privateCOWLeafPackBackoffState struct {
-	timeoutShift atomic.Int32
-	singleGenCap atomic.Bool
+	timeoutShift         atomic.Int32
+	singleGenCap         atomic.Bool
+	codecUpgradeDeferred atomic.Bool
 }
 
 var privateCOWLeafPackBackoffs sync.Map // map[weak.Pointer[DB]]*privateCOWLeafPackBackoffState
 
-func (db *DB) privateCOWLeafPackBackoff() (timeoutShift int, singleGenCap bool) {
+func (db *DB) privateCOWLeafPackBackoffState() *privateCOWLeafPackBackoffState {
 	if db == nil {
-		return 0, false
+		return nil
 	}
 	if v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db)); ok {
-		st := v.(*privateCOWLeafPackBackoffState)
-		return int(st.timeoutShift.Load()), st.singleGenCap.Load()
+		return v.(*privateCOWLeafPackBackoffState)
 	}
-	return 0, false
+	return nil
+}
+
+func (db *DB) privateCOWLeafPackBackoff() (timeoutShift int, singleGenCap bool) {
+	st := db.privateCOWLeafPackBackoffState()
+	if st == nil {
+		return 0, false
+	}
+	return int(st.timeoutShift.Load()), st.singleGenCap.Load()
+}
+
+func (db *DB) privateCOWLeafPackCodecUpgradeDeferred() bool {
+	st := db.privateCOWLeafPackBackoffState()
+	return st != nil && st.codecUpgradeDeferred.Load()
+}
+
+func (db *DB) ensurePrivateCOWLeafPackBackoffState() *privateCOWLeafPackBackoffState {
+	if db == nil {
+		return nil
+	}
+	key := weak.Make(db)
+	if v, ok := privateCOWLeafPackBackoffs.Load(key); ok {
+		return v.(*privateCOWLeafPackBackoffState)
+	}
+	st := &privateCOWLeafPackBackoffState{}
+	v, existed := privateCOWLeafPackBackoffs.LoadOrStore(key, st)
+	if !existed {
+		runtime.AddCleanup(db, func(k weak.Pointer[DB]) {
+			privateCOWLeafPackBackoffs.Delete(k)
+		}, key)
+	}
+	return v.(*privateCOWLeafPackBackoffState)
+}
+
+func (db *DB) setPrivateCOWLeafPackCodecUpgradeDeferred(deferred bool) {
+	if deferred {
+		if st := db.ensurePrivateCOWLeafPackBackoffState(); st != nil {
+			st.codecUpgradeDeferred.Store(true)
+		}
+		return
+	}
+	if st := db.privateCOWLeafPackBackoffState(); st != nil {
+		st.codecUpgradeDeferred.Store(false)
+	}
 }
 
 func (db *DB) privateCOWLeafPackTimeoutShift() int {
@@ -108,22 +151,13 @@ func (db *DB) privateCOWLeafPackTimeoutShift() int {
 }
 
 func (db *DB) recordPrivateCOWLeafPackDebtTimeout() (alreadyAtFloor bool) {
-	if db == nil {
+	st := db.ensurePrivateCOWLeafPackBackoffState()
+	if st == nil {
 		return false
 	}
-	key := weak.Make(db)
-	v, loaded := privateCOWLeafPackBackoffs.Load(key)
-	if !loaded {
-		st := &privateCOWLeafPackBackoffState{}
-		var existed bool
-		v, existed = privateCOWLeafPackBackoffs.LoadOrStore(key, st)
-		if !existed {
-			runtime.AddCleanup(db, func(k weak.Pointer[DB]) {
-				privateCOWLeafPackBackoffs.Delete(k)
-			}, key)
-		}
+	if st.singleGenCap.Load() {
+		return true
 	}
-	st := v.(*privateCOWLeafPackBackoffState)
 	for {
 		cur := st.timeoutShift.Load()
 		if cur >= privateCOWLeafPackMaxTimeoutShift {
@@ -136,13 +170,10 @@ func (db *DB) recordPrivateCOWLeafPackDebtTimeout() (alreadyAtFloor bool) {
 }
 
 func (db *DB) resetPrivateCOWLeafPackDebtTimeout() {
-	if db == nil {
-		return
-	}
-	if v, ok := privateCOWLeafPackBackoffs.Load(weak.Make(db)); ok {
-		st := v.(*privateCOWLeafPackBackoffState)
+	if st := db.privateCOWLeafPackBackoffState(); st != nil {
 		st.timeoutShift.Store(0)
 		st.singleGenCap.Store(false)
+		st.codecUpgradeDeferred.Store(false)
 	}
 }
 
@@ -207,14 +238,21 @@ func (db *DB) privateCOWLeafPackPolicy() (interval time.Duration, maxGenerations
 	if singleGenCap {
 		maxGenerations = privateCOWLeafPackDebtMinGenerations
 	}
-	// Preserve existing backoff after no-progress selection skips or hard errors,
-	// while keeping the tighter debt cadence when draining active debt,
-	// recovering from a debt-mode slice deadline timeout (with shrunk AIMD
-	// limits), or transitioning out of an idle/no-candidate state.
+	codecUpgradeDeferred := db.privateCOWLeafPackCodecUpgradeDeferred()
+	if codecUpgradeDeferred && db.privateCOWLeafPackAllowCodecUpgrade(time.Now()) {
+		db.setPrivateCOWLeafPackCodecUpgradeDeferred(false)
+		codecUpgradeDeferred = false
+	}
+	// Preserve existing backoff after no-progress selection skips, hard errors,
+	// or deferred codec-upgrade-only skips while reads stay active, while
+	// keeping the tighter debt cadence when draining active debt, recovering
+	// from a debt-mode slice deadline timeout (with shrunk AIMD limits), or
+	// transitioning out of an idle/no-candidate state.
 	lastAttempt := db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
 	lastSkipReason := atomicValueString(&db.vlogGenerationLeafPackLastSkipReason)
 	lastDeleted := db.vlogGenerationLeafPackGCLastDeletedGenerations.Load()
-	if !db.vlogGenerationLeafPackLastAttemptErrored.Load() && (lastAttempt == 0 ||
+	if !db.vlogGenerationLeafPackLastAttemptErrored.Load() &&
+		!codecUpgradeDeferred && (lastAttempt == 0 ||
 		lastSkipReason == "" ||
 		lastDeleted > 0 ||
 		lastSkipReason == "plan_admission:no_candidates" ||
@@ -826,6 +864,12 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			preserveCodecUpgradeDrain := (skipReason == "plan_admission:no_candidates" || skipReason == "plan_admission:too_few_generations") &&
 				!allowCodecUpgrade && db.privateCOWLeafPackTargetCodecIsZSTD() &&
 				hasSealedDebt && sealedGenerations > 0
+			if adaptiveDebtBackoff && allowCodecUpgrade {
+				db.setPrivateCOWLeafPackCodecUpgradeDeferred(false)
+			}
+			if preserveCodecUpgradeDrain {
+				db.setPrivateCOWLeafPackCodecUpgradeDeferred(true)
+			}
 			if adaptiveDebtBackoff {
 				if strings.Contains(skipReason, privateCOWLeafPackCopyBudgetSkipSubstring) {
 					steppedDown = db.stepDownPrivateCOWLeafPackDebtTimeout()

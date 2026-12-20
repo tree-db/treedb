@@ -239,15 +239,15 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 		maxGenerations = len(plan.Candidates)
 	}
 	if maxGenerations == 1 {
-		return selectLeafGenerationPackCandidatesMaxOne(plan, opts)
+		return selectLeafGenerationPackCandidatesMaxOne(ctx, plan, opts)
 	}
 	if opts.MaxBytesToCopy <= 0 && (opts.Force || (opts.MinExpectedReclaimRatioPPM <= 0 && opts.MinReclaimPerByteCopiedPPM <= 0)) {
-		return selectLeafGenerationPackCandidatesTopK(plan, opts, maxGenerations)
+		return selectLeafGenerationPackCandidatesTopK(ctx, plan, opts, maxGenerations)
 	}
 	return selectLeafGenerationPackCandidatesBoundedDP(ctx, plan, opts, maxGenerations)
 }
 
-func selectLeafGenerationPackCandidatesMaxOne(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+func selectLeafGenerationPackCandidatesMaxOne(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
 	var (
 		bestIdx                    = -1
 		bestDead                   int64
@@ -256,6 +256,9 @@ func selectLeafGenerationPackCandidatesMaxOne(plan LeafGenerationPlan, opts Leaf
 		rejected                   leafGenerationPackSelectionThresholdRejections
 	)
 	for idx := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
 		gen := &plan.Candidates[idx]
 		if opts.MaxBytesToCopy > 0 && gen.BytesToCopy > opts.MaxBytesToCopy {
 			if ok, flags := leafGenerationPackSelectionThresholdsOK(gen.BytesDead, gen.BytesToCopy, opts); ok {
@@ -281,9 +284,12 @@ func selectLeafGenerationPackCandidatesMaxOne(plan LeafGenerationPlan, opts Leaf
 	return finalizeLeafGenerationPackBoundedSelection(plan, opts, 1, []int{bestIdx}, bestDead, bestCopy, rejectedOversizeActionable, rejected)
 }
 
-func selectLeafGenerationPackCandidatesTopK(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int) (LeafGenerationPackSelection, error) {
+func selectLeafGenerationPackCandidatesTopK(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions, maxGenerations int) (LeafGenerationPackSelection, error) {
 	hasPositiveDead := false
 	for idx := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
 		if plan.Candidates[idx].BytesDead > 0 {
 			hasPositiveDead = true
 			break
@@ -338,6 +344,9 @@ func selectLeafGenerationPackCandidatesTopK(plan LeafGenerationPlan, opts LeafGe
 			}
 		}
 		for idx := range cands {
+			if err := ctx.Err(); err != nil {
+				return LeafGenerationPackSelection{}, err
+			}
 			if cands[idx].BytesDead <= 0 {
 				continue
 			}
@@ -362,6 +371,9 @@ func selectLeafGenerationPackCandidatesTopK(plan LeafGenerationPlan, opts LeafGe
 	} else {
 		bestIdx := -1
 		for idx := range plan.Candidates {
+			if err := ctx.Err(); err != nil {
+				return LeafGenerationPackSelection{}, err
+			}
 			gen := &plan.Candidates[idx]
 			if bestIdx < 0 || gen.BytesToCopy < bestCopy {
 				bestIdx = idx

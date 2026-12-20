@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -344,6 +345,82 @@ func TestSelectLeafGenerationPackCandidates_BoundedTieBreakMatchesReference(t *t
 		if got.BytesDead != want.BytesDead || got.BytesToCopy != want.BytesToCopy {
 			t.Fatalf("trial %d totals mismatch: got=(%d,%d) want=(%d,%d)", trial, got.BytesDead, got.BytesToCopy, want.BytesDead, want.BytesToCopy)
 		}
+	}
+}
+
+type cancelAfterErrCallsContext struct {
+	context.Context
+	remaining int
+	calls     int
+}
+
+func (c *cancelAfterErrCallsContext) Err() error {
+	c.calls++
+	if c.remaining > 0 {
+		c.remaining--
+		return nil
+	}
+	return context.Canceled
+}
+
+func TestSelectLeafGenerationPackCandidatesWithContext_FastPathsCancelMidScan(t *testing.T) {
+	positivePlan := buildScaleLeafGenerationPlan(64, 17, false)
+	allZeroCandidates := make([]LeafGenerationPlanGeneration, 64)
+	for i := range allZeroCandidates {
+		allZeroCandidates[i] = LeafGenerationPlanGeneration{
+			GenerationID: uint64(i + 1),
+			State:        leafGenerationStateSealed,
+			BytesTotal:   16 << 20,
+			BytesLive:    16 << 20,
+			BytesToCopy:  16 << 20,
+			Eligible:     true,
+		}
+	}
+	allZeroPlan := LeafGenerationPlan{
+		Admission:  leafGenerationPlanAdmissionEligible,
+		Candidates: allZeroCandidates,
+	}
+
+	cases := []struct {
+		name      string
+		plan      LeafGenerationPlan
+		opts      LeafGenerationPackSelectOptions
+		remaining int
+	}{
+		{
+			name:      "max_one",
+			plan:      positivePlan,
+			opts:      LeafGenerationPackSelectOptions{MaxGenerations: 1, MaxBytesToCopy: 64 << 20},
+			remaining: 5,
+		},
+		{
+			name:      "top_k_positive_dead",
+			plan:      positivePlan,
+			opts:      LeafGenerationPackSelectOptions{MaxGenerations: 8, MaxBytesToCopy: 0},
+			remaining: 5,
+		},
+		{
+			name:      "top_k_has_positive_scan",
+			plan:      allZeroPlan,
+			opts:      LeafGenerationPackSelectOptions{MaxGenerations: 8, MaxBytesToCopy: 0},
+			remaining: 5, // cancels inside initial hasPositiveDead scan
+		},
+		{
+			name:      "top_k_all_zero_dead",
+			plan:      allZeroPlan,
+			opts:      LeafGenerationPackSelectOptions{MaxGenerations: 8, MaxBytesToCopy: 0},
+			remaining: 70, // passes initial hasPositiveDead scan (64 calls), cancels inside zero-dead loop
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &cancelAfterErrCallsContext{Context: context.Background(), remaining: tc.remaining}
+			_, err := SelectLeafGenerationPackCandidatesWithContext(ctx, tc.plan, tc.opts)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err=%v, want context.Canceled (ctx.Err calls=%d)", err, ctx.calls)
+			}
+		})
 	}
 }
 

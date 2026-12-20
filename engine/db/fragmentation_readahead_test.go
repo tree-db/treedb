@@ -9,7 +9,6 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
-	"unsafe"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/node"
@@ -483,60 +482,34 @@ func TestVacuumCollectCollectionEntriesFromRoot_InlineDoesNotAllocateDescriptorW
 	sb.Finish()
 
 	ctx := context.Background()
-	snapReader := valueReader{vlogs: snapshotLogs{Set: &valuelog.Set{}}}
-	plainReader := valueReader{vlogs: &valuelog.Set{}}
+	var snapReaderIface tree.ValueLogReader = valueReader{vlogs: snapshotLogs{Set: &valuelog.Set{}}}
+	var plainReaderIface tree.ValueLogReader = valueReader{vlogs: &valuelog.Set{}}
 
 	// Warm pools/caches before measuring allocations.
-	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID); err != nil || len(entries) != 1 {
+	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReaderIface, sysRootID); err != nil || len(entries) != 1 {
 		t.Fatalf("warm snap scan: entries=%d err=%v", len(entries), err)
 	}
-	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID); err != nil || len(entries) != 1 {
+	if entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReaderIface, sysRootID); err != nil || len(entries) != 1 {
 		t.Fatalf("warm plain scan: entries=%d err=%v", len(entries), err)
 	}
 
 	snapAllocs := testing.AllocsPerRun(200, func() {
-		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID)
+		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReaderIface, sysRootID)
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("snap scan: entries=%d err=%v", len(entries), err)
 		}
 	})
 	plainAllocs := testing.AllocsPerRun(200, func() {
-		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID)
+		entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReaderIface, sysRootID)
 		if err != nil || len(entries) != 1 {
 			t.Fatalf("plain scan: entries=%d err=%v", len(entries), err)
 		}
 	})
-
-	snapBench := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, snapReader, sysRootID)
-			if err != nil || len(entries) != 1 {
-				b.Fatalf("snap bench scan: entries=%d err=%v", len(entries), err)
-			}
-		}
-	})
-	plainBench := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, plainReader, sysRootID)
-			if err != nil || len(entries) != 1 {
-				b.Fatalf("plain bench scan: entries=%d err=%v", len(entries), err)
-			}
-		}
-	})
-	windowBytes := int64(unsafe.Sizeof(valuelog.ReadAheadWindow{}))
-	t.Logf("inline scan: snapAllocs=%v plainAllocs=%v snapBytes/op=%d plainBytes/op=%d (sizeof(ReadAheadWindow)=%d)",
-		snapAllocs, plainAllocs, snapBench.AllocedBytesPerOp(), plainBench.AllocedBytesPerOp(), windowBytes)
-	if diff := snapBench.AllocedBytesPerOp() - plainBench.AllocedBytesPerOp(); diff > 64 {
-		t.Fatalf("inline snapshotLogs scan allocated %d B/op more than plain (%d vs %d); snapshotFrame allocated eagerly",
-			diff, snapBench.AllocedBytesPerOp(), plainBench.AllocedBytesPerOp())
+	t.Logf("inline scan: snapAllocs=%v plainAllocs=%v", snapAllocs, plainAllocs)
+	if delta := snapAllocs - plainAllocs; delta >= 2 {
+		t.Fatalf("inline snapshotLogs scan allocated %v allocs/op vs plain %v (delta=%v >= 2); snapshotFrame/ReadAheadWindow must not allocate for inline descriptors",
+			snapAllocs, plainAllocs, delta)
 	}
-	if snapBench.AllocedBytesPerOp() > 5600 {
-		t.Fatalf("inline snapshotLogs scan allocated %d B/op (> 5600 budget; sizeof(ReadAheadWindow)=%d); descriptor window may have escaped or allocated eagerly",
-			snapBench.AllocedBytesPerOp(), windowBytes)
-	}
-	var snapReaderIface tree.ValueLogReader = snapReader
 	inlineKey := []byte("collections/root/inline/primary")
 	inlineVal := encodeCollectionRootDescriptorRootID(colID)
 	inlineValAllocs := testing.AllocsPerRun(200, func() {

@@ -849,6 +849,10 @@ func validateDomainIncOpsOnRows(ctx context.Context, mgr *collections.Collection
 }
 
 func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {
+	return evalDomainDefaultQueryValueAndValidateContext(context.Background(), ut, mgr)
+}
+
+func evalDomainDefaultQueryValueAndValidateContext(ctx context.Context, ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {
 	defSQL := effectiveDomainDefaultExpr(ut)
 	var v query.Value
 	if defSQL == "" {
@@ -858,7 +862,7 @@ func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collecti
 		if err != nil {
 			return query.Value{}, err
 		}
-		v, err = evalDMLExprWithMgr(expr, nil, mgr)
+		v, err = evalDMLExprContext(ctx, expr, nil, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -867,6 +871,10 @@ func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collecti
 }
 
 func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
+	return evalDomainDefaultAndValidateContext(context.Background(), ut, sc, mgr)
+}
+
+func evalDomainDefaultAndValidateContext(ctx context.Context, ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	defSQL := effectiveDomainDefaultExpr(ut)
 	if defSQL == "" {
 		rv := collections.RowNull()
@@ -879,7 +887,7 @@ func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColum
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	rv, err := evalExprToRowValueWithMgr(expr, nil, sc, mgr)
+	rv, err := evalExprToRowValueContext(ctx, expr, nil, sc, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
 	}

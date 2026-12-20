@@ -228,3 +228,49 @@ func TestPGRegRoleErrors(t *testing.T) {
 		t.Fatalf("t_def_regrole.r = (%+v, %v), want (10, nil)", oid, err)
 	}
 }
+
+func TestPGRegRoleTxAndDomainDefault(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE ROLE alice_tx`); err != nil {
+		t.Fatalf("CREATE ROLE alice_tx: %v", err)
+	}
+	var aliceOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_tx')`).Scan(&aliceOID); err != nil || !aliceOID.Valid || aliceOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_tx') = (%+v, %v), want positive OID", aliceOID, err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE t_regrole_tx (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE t_regrole_tx: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_regrole_tx (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT t_regrole_tx: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	var txOID stdsql.NullInt64
+	if err := tx.QueryRow(`SELECT to_regrole('alice_tx') FROM t_regrole_tx WHERE id = 1`).Scan(&txOID); err != nil || !txOID.Valid || txOID.Int64 != aliceOID.Int64 {
+		_ = tx.Rollback()
+		t.Fatalf("tx SELECT to_regrole('alice_tx') FROM t_regrole_tx = (%+v, %v), want (%d, nil)", txOID, err, aliceOID.Int64)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if _, err := db.Exec(`CREATE DOMAIN role_oid_dom AS BIGINT DEFAULT to_regrole('alice_tx')`); err != nil {
+		t.Fatalf("CREATE DOMAIN role_oid_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_regrole_dom (id INT PRIMARY KEY, r role_oid_dom)`); err != nil {
+		t.Fatalf("CREATE TABLE t_regrole_dom: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_regrole_dom (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT t_regrole_dom: %v", err)
+	}
+	var domOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r FROM t_regrole_dom WHERE id = 1`).Scan(&domOID); err != nil || !domOID.Valid || domOID.Int64 != aliceOID.Int64 {
+		t.Fatalf("t_regrole_dom.r = (%+v, %v), want (%d, nil)", domOID, err, aliceOID.Int64)
+	}
+}

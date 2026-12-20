@@ -2672,7 +2672,7 @@ func prepareInsertDocsWithMgr(
 				if ut.Kind != UserTypeDomain || providedCols[colName] {
 					continue
 				}
-				v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+				v, err := evalDomainDefaultQueryValueAndValidateContext(ctx, ut, mgr)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -3250,7 +3250,7 @@ func prepareInsertRowSchema(
 					cells[si] = rv
 					assigned[si] = true
 				} else if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
-					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
+					rv, err := evalDomainDefaultAndValidateContext(ctx, ut, sc, mgr)
 					if err != nil {
 						return nil, nil, err
 					}

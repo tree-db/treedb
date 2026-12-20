@@ -1228,3 +1228,26 @@ func TestIsCandidateLegalForStream_ExhaustivePolicyParity(t *testing.T) {
 		}
 	})
 }
+
+func TestCompeteCandidates_BalancedNeverLessSizeWeightedThanThroughputHot(t *testing.T) {
+	cands := []CandidateObservation{
+		{ID: CandidateID{Codec: valuelog.BlockCodecNone}, RawBytes: 10000, StoredPayloadBytes: 10000, EncodeNs: 1953, DecodeNs: 1953, SampleCount: 1},
+		{ID: CandidateID{Codec: valuelog.BlockCodecMinLZ}, RawBytes: 10000, StoredPayloadBytes: 6500, EncodeNs: 2149, DecodeNs: 1953, SampleCount: 1},
+	}
+	for _, dur := range []DurabilitySensitivity{DurabilityNoFsync, DurabilityRelaxed, DurabilityStrictFsync} {
+		rlIntent := Intent{Goal: GoalReadLatency, Tier: TierGen1ColumnL1, Durability: dur}
+		wsIntent := Intent{Goal: GoalWriteSpeed, Tier: TierGen1ColumnL1, Durability: dur}
+		rlRes, err := CompeteCandidates(rlIntent, StreamColumn, ObjectiveThroughputHot, CompetitionLimits{}, 0, cands)
+		if err != nil {
+			t.Fatalf("dur=%s read_latency: %v", dur, err)
+		}
+		wsRes, err := CompeteCandidates(wsIntent, StreamColumn, ObjectiveBalanced, CompetitionLimits{}, 0, cands)
+		if err != nil {
+			t.Fatalf("dur=%s write_speed: %v", dur, err)
+		}
+		if wsRes.NetStoredBytes > rlRes.NetStoredBytes {
+			t.Fatalf("dur=%s non-monotonic: write_speed balanced (%s, %dB) > read_latency hot (%s, %dB)",
+				dur, wsRes.Winner.Name(), wsRes.NetStoredBytes, rlRes.Winner.Name(), rlRes.NetStoredBytes)
+		}
+	}
+}

@@ -1441,6 +1441,12 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			keyNonEmpty := len(key) != 0
 			if i > 0 && !keyNonEmpty {
+				if result.countTouchedOldEntries {
+					// Pre-WAL point profiling must not count or bound output
+					// against malformed empty separator boundaries that apply
+					// will drop or repair.
+					return fmt.Errorf("%w: malformed empty internal separator at child %d", ErrReadOnlyPrepareProfileLimit, i)
+				}
 				// Pre-fix coalesceInternalChildren could leave an empty
 				// separator on a non-first internal child. Fall back to
 				// recursive apply so span-native does not stitch against a

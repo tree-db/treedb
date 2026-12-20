@@ -2,6 +2,7 @@ package zipper
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -658,5 +659,221 @@ func TestPrepareReadOnlyAndApply_RejectsAmbiguousEmptyNonFirstInternalKey(t *tes
 	}
 	if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); err == nil {
 		t.Fatalf("expected error on ambiguous empty separator on non-leaf child")
+	}
+}
+
+func TestPrepareReadOnly_CountTouchedOldEntriesRejectsMalformedEmptyNonFirstKey(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	leaf0 := buildLeaf([][2]string{{"a1", "v1"}, {"a2", "v2"}})
+	leaf1Empty := buildLeaf(nil)
+	rootID, err := alloc.Alloc(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := p.GetForWrite(rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+	b.SetPageID(rootID)
+	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddInternalChildRef([]byte{}, page.PageChildRef(leaf1Empty)); err != nil {
+		t.Fatal(err)
+	}
+	b.FinishNoNode()
+
+	wb := batch.New(nil, 1024)
+	defer wb.Close()
+	if err := wb.Set([]byte("z1"), []byte("vz1")); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{CountTouchedOldEntries: true})
+	if !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("PrepareReadOnly(CountTouchedOldEntries) err=%v want ErrReadOnlyPrepareProfileLimit", err)
+	}
+}
+
+func TestPrepareReadOnlyAndApply_RejectsOverlappingRepairedLeafMaxKey(t *testing.T) {
+	for _, tc := range []string{"sibling", "ancestor"} {
+		t.Run(tc, func(t *testing.T) {
+			dir := t.TempDir()
+			p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			alloc := &MockAllocator{p: p}
+			z := New(p, alloc)
+
+			buildLeaf := func(kvs [][2]string) uint64 {
+				id, err := alloc.Alloc(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := p.GetForWrite(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := z.newLeafBuilder(data, nil)
+				b.SetPageID(id)
+				for _, kv := range kvs {
+					if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				b.FinishNoNode()
+				return id
+			}
+			buildInternal := func(entries []internalEntry) uint64 {
+				id, err := alloc.Alloc(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := p.GetForWrite(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+				b.SetPageID(id)
+				for _, e := range entries {
+					if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+						t.Fatal(err)
+					}
+				}
+				b.FinishNoNode()
+				return id
+			}
+
+			var rootID uint64
+			if tc == "sibling" {
+				// Repaired child[1] has min="m" (< "t") but max="z" (>= "t").
+				rootID = buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "3"}}))},
+					{key: []byte("t"), child: page.PageChildRef(buildLeaf([][2]string{{"t", "4"}}))},
+				})
+			} else {
+				// Subtree under root[0] has inherited upper fence "t"; child[1] has min="m", max="z" (>= "t").
+				leftSub := buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"z", "3"}}))},
+				})
+				rightSub := buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"t", "4"}}))},
+				})
+				rootID = buildInternal([]internalEntry{
+					{key: []byte{}, child: page.PageChildRef(leftSub)},
+					{key: []byte("t"), child: page.PageChildRef(rightSub)},
+				})
+			}
+
+			wb := batch.New(nil, 1024)
+			defer wb.Close()
+			if err := wb.Set([]byte("b"), []byte("new")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); err == nil {
+				t.Fatalf("expected error for overlapping repaired leaf max key (%s boundary)", tc)
+			}
+		})
+	}
+}
+
+func TestCoalesceInternalChildren_NearCapacityMergeWithExplicitRightKey(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatalf("AddInternalChildRef(len=%d): %v", len(e.key), err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	makeKey := func(prefix string, n int) []byte {
+		buf := make([]byte, n)
+		copy(buf, prefix)
+		return buf
+	}
+
+	// Build left and right so leftBytes + rightBytes fits inside pageCap, while
+	// leftBytes + rightBytes + len(rightParentKey) exceeds pageCap. Because
+	// right[0] already has an explicit key, buildMergedInternal does not copy
+	// rightParentKey and must merge into 1 page without double-counting it.
+	leftID := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(10)},
+		{key: makeKey("b", 1200), child: page.PageChildRef(11)},
+		{key: makeKey("c", 1200), child: page.PageChildRef(12)},
+	})
+	rightKey := makeKey("m", 1200)
+	rightID := buildInternal([]internalEntry{
+		{key: rightKey, child: page.PageChildRef(20)},
+	})
+
+	got, retired, err := z.coalesceInternalChildren([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(leftID)},
+		{key: rightKey, child: page.PageChildRef(rightID)},
+	}, nil, &adaptive.Metrics{})
+	if err != nil {
+		t.Fatalf("coalesceInternalChildren: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(got)=%d want 1 (should merge without double-counting explicit right[0].key)", len(got))
+	}
+	if len(retired) != 2 {
+		t.Fatalf("retired=%v want 2", retired)
 	}
 }

@@ -3447,7 +3447,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 	// pre-fix coalesceInternalChildren) before partitioning ops or delete
 	// ranges so writes can never be routed into the wrong child or dropped.
 	if count > 1 {
-		normalizedEntries, droppedEmpty, normErr := z.normalizeMalformedInternalChildren(oldNode, metrics, scratch)
+		normalizedEntries, droppedEmpty, normErr := z.normalizeMalformedInternalChildren(oldNode, high, metrics, scratch)
 		if normErr != nil {
 			return page.ChildRef{}, nil, normErr
 		}
@@ -5204,7 +5204,17 @@ func (z *Zipper) coalesceInternalChildren(entries []internalEntry, budget *maint
 		// Attempt a full sibling merge when the combined entries should fit in one page
 		// while still respecting the configured soft-full reserve (if any).
 		rightParentKey := entries[i+1].key
-		if leftBytes+rightBytes+len(rightParentKey) <= pageCap-z.internalReserveBytes {
+		rightExtraBytes := 0
+		if left.Count() > 0 && right.Count() > 0 {
+			rk, _, rerr := right.GetInternalEntryRefView(0)
+			if rerr != nil {
+				return nil, nil, rerr
+			}
+			if len(rk) == 0 {
+				rightExtraBytes = len(rightParentKey)
+			}
+		}
+		if leftBytes+rightBytes+rightExtraBytes <= pageCap-z.internalReserveBytes {
 			mergedID, ok, err := buildMergedInternal(left, right, rightParentKey)
 			if err != nil {
 				return nil, nil, err
@@ -5307,7 +5317,7 @@ func (z *Zipper) internalSubtreeMaxKey(ref page.ChildRef, metrics *adaptive.Metr
 // and repairs populated non-first leaf children using their verified first key
 // before ops or delete ranges are partitioned. Ambiguous non-leaf or
 // out-of-order boundaries fail closed with an error.
-func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, metrics *adaptive.Metrics, scratch *mergeScratch) ([]normalizedInternalEntry, []page.ChildRef, error) {
+func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, high []byte, metrics *adaptive.Metrics, scratch *mergeScratch) ([]normalizedInternalEntry, []page.ChildRef, error) {
 	count := oldNode.Count()
 	if count <= 1 {
 		return nil, nil, nil
@@ -5391,6 +5401,17 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, metrics 
 			return nil, nil, keyErr
 		}
 		firstKey := append([]byte(nil), firstKeyView...)
+		lastKey := firstKey
+		if nCount > 1 {
+			lastKeyView, _, lastErr := n.GetLeafKeyFlagsView(nCount - 1)
+			if lastErr != nil {
+				if leafScratchRef {
+					releaseLeafPageScratch(scratch, leafScratch)
+				}
+				return nil, nil, lastErr
+			}
+			lastKey = append([]byte(nil), lastKeyView...)
+		}
 		if leafScratchRef {
 			releaseLeafPageScratch(scratch, leafScratch)
 		}
@@ -5407,14 +5428,18 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, metrics 
 		if hasPrevMax && bytes.Compare(firstKey, prevMax) <= 0 {
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d overlaps previous child", ErrSpanNativeReducerValidation, i)
 		}
+		var upperBound []byte
 		for j := i + 1; j < len(raw); j++ {
-			if len(raw[j].key) == 0 {
-				continue
+			if len(raw[j].key) > 0 {
+				upperBound = raw[j].key
+				break
 			}
-			if bytes.Compare(firstKey, raw[j].key) >= 0 {
-				return nil, nil, fmt.Errorf("%w: repaired separator at child %d does not precede next separator", ErrSpanNativeReducerValidation, i)
-			}
-			break
+		}
+		if upperBound == nil {
+			upperBound = high
+		}
+		if upperBound != nil && bytes.Compare(lastKey, upperBound) >= 0 {
+			return nil, nil, fmt.Errorf("%w: repaired child %d max key exceeds upper boundary", ErrSpanNativeReducerValidation, i)
 		}
 		e.key = firstKey
 		e.repaired = true

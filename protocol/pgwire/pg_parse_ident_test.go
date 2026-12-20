@@ -37,6 +37,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('a.b'), '{}'::varchar[])`, OIDTextArray, `{a,b}`},
 		{`SELECT COALESCE((SELECT ARRAY['a']::text[]), '{}'::text[])`, OIDText, `["a"]`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
+		{`SELECT NULLIF(parse_ident('a'), '{b}')`, OIDTextArray, `{a}`},
 		{`SELECT COALESCE(NULLIF(parse_ident('a'), parse_ident('a')), '{fallback}')`, OIDTextArray, `{fallback}`},
 		{`SELECT ARRAY['{}'::text[], '{}'::text[]]::text[]`, OIDTextArray, `{}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY['{}'::text[], '{}'::text[]])`, OIDTextArray, `{}`},
@@ -221,6 +222,30 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1]::int[])`)
 	if res.err == nil || res.err.Code != "42804" {
 		t.Fatalf("COALESCE incompatible int[] cast: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), LOWER('abc'))`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible LOWER(): got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 1 + 2)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible int binary expr: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT NULLIF(parse_ident('a'), '{a}')`)
+	if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || res.rows[0][0] != nil {
+		t.Fatalf("NULLIF(parse_ident('a'), '{a}') = (%q, %v), want (NULL, nil)", res.rows, res.err)
+	}
+
+	if res := c.simpleQuery(`CREATE TABLE arrtest_pi (id INT PRIMARY KEY, vals INT[])`); res.err != nil {
+		t.Fatalf("CREATE TABLE arrtest_pi: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO arrtest_pi VALUES (1, '{1,2}')`); res.err != nil {
+		t.Fatalf("INSERT arrtest_pi: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE((SELECT vals FROM arrtest_pi), ARRAY[3,4]::int[])`); res.err != nil {
+		t.Fatalf("COALESCE INT[] scalar subquery: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != "{1,2}" {
+		t.Fatalf("COALESCE INT[] scalar subquery = %q, want {1,2}", res.rows)
 	}
 
 	if res := c.simpleQuery(`CREATE TABLE tr_pi (id INT PRIMARY KEY, name TEXT)`); res.err != nil {

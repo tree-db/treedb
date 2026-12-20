@@ -215,13 +215,37 @@ func exprIsTextScalarForCoalesce(e Expr) bool {
 	return false
 }
 
+func queryArrayIsTextOnly(elems []query.Value) bool {
+	hasString := false
+	for _, e := range elems {
+		if e.IsNullOrMissing() {
+			continue
+		}
+		if e.Kind == query.KindArray {
+			if !queryArrayIsTextOnly(e.Elems) {
+				return false
+			}
+			hasString = true
+			continue
+		}
+		if e.Kind != query.KindString {
+			return false
+		}
+		hasString = true
+	}
+	return hasString
+}
+
 func exprIsTextArrayForCoalesce(e Expr) bool {
 	if e == nil {
 		return false
 	}
 	switch n := e.(type) {
 	case *LiteralExpr:
-		return n.AsPGArray
+		if n.Val.Kind == query.KindArray {
+			return queryArrayIsTextOnly(n.Val.Elems)
+		}
+		return false
 	case *CastExpr:
 		norm := strings.ToUpper(strings.TrimSpace(n.TargetType))
 		hadArray := false
@@ -364,11 +388,15 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr) bool {
 
 // coerceCoalesceParseIdentLiterals converts untyped string literal fallbacks
 // (e.g. '{fallback}') and string-valued parameter fallbacks inside COALESCE
-// expressions with text[] arguments (including nested COALESCE, CASE, and
-// NULLIF) into native text[] query.Values. Malformed literals fail with
+// and NULLIF expressions with text[] arguments (including nested COALESCE, CASE,
+// and NULLIF) into native text[] query.Values. Malformed literals fail with
 // SQLSTATE 22P02 and proven incompatible typed arguments fail with SQLSTATE 42804.
 func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
-	if fn == nil || !strings.EqualFold(fn.Name, "COALESCE") || len(fn.Args) != len(args) {
+	if fn == nil || len(fn.Args) != len(args) {
+		return nil
+	}
+	upperFn := strings.ToUpper(strings.TrimSpace(fn.Name))
+	if upperFn != "COALESCE" && upperFn != "NULLIF" {
 		return nil
 	}
 	hasTextArray := false
@@ -388,7 +416,7 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 				continue
 			}
 			if x.Val.Kind != query.KindString {
-				return schemaErr("42804", "COALESCE types text[] and %s cannot be matched", x.Val.Kind)
+				return schemaErr("42804", "%s types text[] and %s cannot be matched", upperFn, x.Val.Kind)
 			}
 			parsed, err := query.EvalCastValue(x.Val, "TEXT[]", nil)
 			if err != nil {
@@ -397,14 +425,27 @@ func coerceCoalesceParseIdentLiterals(fn *FuncExpr, args []*query.Expr) error {
 			args[i] = query.Lit(parsed)
 		case *CastExpr:
 			if !isCompatibleTextArrayCastTarget(x.TargetType) {
-				return schemaErr("42804", "COALESCE types text[] and %s cannot be matched", x.TargetType)
+				return schemaErr("42804", "%s types text[] and %s cannot be matched", upperFn, x.TargetType)
 			}
 		case *ArrayExpr:
 			if hasProvenIncompatibleArrayElem(x) {
-				return schemaErr("42804", "COALESCE types text[] and non-text array cannot be matched")
+				return schemaErr("42804", "%s types text[] and non-text array cannot be matched", upperFn)
 			}
 		case *ParamExpr:
 			args[i] = query.CallCustom("COALESCE_TEXT_ARRAY_PARAM", evalCoerceTextArrayParam, args[i])
+		default:
+			if exprIsTextScalarForCoalesce(a) {
+				return schemaErr("42804", "%s types text[] and text cannot be matched", upperFn)
+			}
+			if bin, ok := a.(*BinaryExpr); ok {
+				switch bin.Op {
+				case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow,
+					query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight,
+					query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+					query.OpAnd, query.OpOr, query.OpConcat:
+					return schemaErr("42804", "%s types text[] and scalar expression cannot be matched", upperFn)
+				}
+			}
 		}
 	}
 	return nil

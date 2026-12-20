@@ -504,6 +504,60 @@ func TestIndexGhostManager_QuiescesGrowthBeforeCachingMappingCapacity(t *testing
 	}
 }
 
+func TestIndexGhostManager_QuiesceRetiredGenerationGrowthConcurrentSwapRace(t *testing.T) {
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	m, err := newIndexGhostManager(&owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{
+		ghostManager: m,
+		idxAll:       make(map[uint64]*indexGen),
+	}
+	m.db = db
+
+	for i := 0; i < 64; i++ {
+		cur, err := newIndexGenWithMetadata(uint64(i*2+1), nil, nil, nil, &owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retired, err := newIndexGenWithMetadata(uint64(i*2+2), nil, nil, nil, &owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = retired.release()
+		db.trackIndex(cur)
+		db.idx.Store(cur)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			quiesceRetiredGenerationGrowth(db, retired)
+		}()
+		// Concurrently swap away cur and immediately retire/detach it.
+		next, err := newIndexGenWithMetadata(uint64(i*2+1000), nil, nil, nil, &owner)
+		if err != nil {
+			<-done
+			t.Fatal(err)
+		}
+		db.idxMu.Lock()
+		db.idx.Store(next)
+		db.idxMu.Unlock()
+		db.releaseIndex(cur)
+		m.scavenge(0)
+		<-done
+
+		db.idxMu.Lock()
+		db.idx.Store(nil)
+		db.idxMu.Unlock()
+		db.releaseIndex(next)
+		_, _, _ = retired.closeWithCompletionV6()
+		m.scavenge(0)
+	}
+	db.closeGhostManagerCompletionV6(true)
+}
+
 func TestIndexGhostManager_ConcurrentScavengeAndAdmissionCallbackNoDeadlock(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum unsupported on windows")

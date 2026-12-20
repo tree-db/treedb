@@ -630,17 +630,35 @@ func quiesceRetiredGenerationGrowth(db *DB, gen *indexGen) {
 	if gen == nil {
 		return
 	}
-	var current *indexGen
+	var dataPager, primaryPager *pager.Pager
 	if db != nil {
-		current = db.idx.Load()
-	}
-	if gen.pager != nil && (current == nil || current.pager != gen.pager) {
-		gen.pager.QuiesceBackgroundGrowth()
-	}
-	if gen.primary != nil {
-		if primaryPager := gen.primary.Pager(); primaryPager != nil && primaryPager != gen.pager && (current == nil || current.primary == nil || current.primary.Pager() != primaryPager) {
-			primaryPager.QuiesceBackgroundGrowth()
+		// Mirror quiesceFailedRetiredGeneration: read db.idx and inspect
+		// current.pager/current.primary under db.idxMu so a concurrent vacuum
+		// cannot retire and detach current before we finish reading its fields.
+		db.idxMu.Lock()
+		current := db.idx.Load()
+		if gen.pager != nil && (current == nil || current.pager != gen.pager) {
+			dataPager = gen.pager
 		}
+		if gen.primary != nil {
+			if p := gen.primary.Pager(); p != nil && p != gen.pager && (current == nil || current.primary == nil || current.primary.Pager() != p) {
+				primaryPager = p
+			}
+		}
+		db.idxMu.Unlock()
+	} else {
+		dataPager = gen.pager
+		if gen.primary != nil {
+			if p := gen.primary.Pager(); p != nil && p != gen.pager {
+				primaryPager = p
+			}
+		}
+	}
+	if dataPager != nil {
+		dataPager.QuiesceBackgroundGrowth()
+	}
+	if primaryPager != nil {
+		primaryPager.QuiesceBackgroundGrowth()
 	}
 }
 

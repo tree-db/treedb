@@ -496,7 +496,7 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 		if c.GeneratedExpr != "" {
 			genExpr = rebindCheckExprSQL(c.GeneratedExpr, stmt.PartitionOf.Parent)
 		}
-		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement, GeneratedExpr: genExpr}
+		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement, GeneratedExpr: genExpr, DefaultExpr: c.DefaultExpr}
 	}
 	eff := *stmt
 	eff.Columns = inherited

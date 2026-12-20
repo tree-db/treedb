@@ -202,6 +202,230 @@ func columnDefaultNowWithTZ(sc collections.RowColumnDef) bool {
 	return true
 }
 
+func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowColumnDef, e Expr) (Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if isNowOrCurrentTimestampExpr(e) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, columnDefaultNowWithTZ(sc)))}, nil
+	}
+	if isCurrentDateExpr(e) {
+		t, err := columnDefaultTimestampTime(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))}, nil
+	}
+	switch n := e.(type) {
+	case *BinaryExpr:
+		left, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Left)
+		if err != nil {
+			return nil, err
+		}
+		right, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Right)
+		if err != nil {
+			return nil, err
+		}
+		if left == n.Left && right == n.Right {
+			return n, nil
+		}
+		cp := *n
+		cp.Left = left
+		cp.Right = right
+		return &cp, nil
+	case *UnaryExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		return &cp, nil
+	case *InExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		changed := child != n.Child
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, item)
+			if err != nil {
+				return nil, err
+			}
+			if r != item {
+				changed = true
+			}
+			list[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.List = list
+		return &cp, nil
+	case *BetweenExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		low, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Low)
+		if err != nil {
+			return nil, err
+		}
+		high, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.High)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child && low == n.Low && high == n.High {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.Low = low
+		cp.High = high
+		return &cp, nil
+	case *LikeExpr:
+		child, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Child)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Pattern)
+		if err != nil {
+			return nil, err
+		}
+		if child == n.Child && pat == n.Pattern {
+			return n, nil
+		}
+		cp := *n
+		cp.Child = child
+		cp.Pattern = pat
+		return &cp, nil
+	case *JSONPathExpr:
+		target, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Target)
+		if err != nil {
+			return nil, err
+		}
+		if target == n.Target {
+			return n, nil
+		}
+		cp := *n
+		cp.Target = target
+		return &cp, nil
+	case *FuncExpr:
+		changed := false
+		args := make([]Expr, len(n.Args))
+		for i, arg := range n.Args {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, arg)
+			if err != nil {
+				return nil, err
+			}
+			if r != arg {
+				changed = true
+			}
+			args[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Args = args
+		return &cp, nil
+	case *CastExpr:
+		inner, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Expr)
+		if err != nil {
+			return nil, err
+		}
+		if inner == n.Expr {
+			return n, nil
+		}
+		cp := *n
+		cp.Expr = inner
+		return &cp, nil
+	case *ArrayExpr:
+		changed := false
+		elems := make([]Expr, len(n.Elements))
+		for i, el := range n.Elements {
+			r, err := resolveColumnDefaultTemporalExpr(ctx, sc, el)
+			if err != nil {
+				return nil, err
+			}
+			if r != el {
+				changed = true
+			}
+			elems[i] = r
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Elements = elems
+		return &cp, nil
+	case *SubscriptExpr:
+		target, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Target)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Index)
+		if err != nil {
+			return nil, err
+		}
+		if target == n.Target && idx == n.Index {
+			return n, nil
+		}
+		cp := *n
+		cp.Target = target
+		cp.Index = idx
+		return &cp, nil
+	case *CaseExpr:
+		operand, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Operand)
+		if err != nil {
+			return nil, err
+		}
+		changed := operand != n.Operand
+		whens := make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			cond, err := resolveColumnDefaultTemporalExpr(ctx, sc, w.Cond)
+			if err != nil {
+				return nil, err
+			}
+			res, err := resolveColumnDefaultTemporalExpr(ctx, sc, w.Result)
+			if err != nil {
+				return nil, err
+			}
+			if cond != w.Cond || res != w.Result {
+				changed = true
+			}
+			whens[i] = CaseWhen{Cond: cond, Result: res}
+		}
+		elseExpr, err := resolveColumnDefaultTemporalExpr(ctx, sc, n.Else)
+		if err != nil {
+			return nil, err
+		}
+		if elseExpr != n.Else {
+			changed = true
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Operand = operand
+		cp.Whens = whens
+		cp.Else = elseExpr
+		return &cp, nil
+	default:
+		return e, nil
+	}
+}
+
 func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
 	if err != nil {
@@ -224,7 +448,11 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 		}
 		return collections.RowString(t.Format("2006-01-02")), nil
 	}
-	return evalExprToRowValueContext(ctx, expr, nil, sc, mgr)
+	resolved, err := resolveColumnDefaultTemporalExpr(ctx, sc, expr)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	return evalExprToRowValueContext(ctx, resolved, nil, sc, mgr)
 }
 
 func isNowOrCurrentTimestampExpr(expr Expr) bool {

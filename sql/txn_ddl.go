@@ -516,6 +516,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, err
 	}
 	colDef := stmt.Column
+	if colDef.DefaultExpr != "" {
+		return nil, fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
+	}
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return nil, fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
 	}

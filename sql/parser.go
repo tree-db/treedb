@@ -4298,6 +4298,9 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if col.PrimaryKey {
 		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN does not support PRIMARY KEY", ErrUnsupportedSQL)
 	}
+	if col.DefaultExpr != "" {
+		return nil, fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
+	}
 	if p.cur.Kind == TokComma {
 		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN cannot be combined with other actions", ErrUnsupportedSQL)
 	}

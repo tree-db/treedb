@@ -354,3 +354,182 @@ func TestColumnDefaultsDomainAndEnumValidation(t *testing.T) {
 		t.Fatal("expected NOT NULL error on INSERT with DEFAULT NULL, got nil")
 	}
 }
+
+func TestColumnDefaultsAlterAddColumnRejected(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE alter_def_tbl (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	_, err := db.ExecContext(ctx, `ALTER TABLE alter_def_tbl ADD COLUMN status TEXT DEFAULT 'new'`)
+	if err == nil {
+		t.Fatal("expected ALTER TABLE ... ADD COLUMN ... DEFAULT to be rejected, got nil")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "DEFAULT") {
+		t.Fatalf("expected error mentioning DEFAULT, got: %v", err)
+	}
+}
+
+func TestColumnDefaultsLikeIncludingDefaults(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_def_src (id SERIAL PRIMARY KEY, tag TEXT NOT NULL DEFAULT 'general', score INT NOT NULL DEFAULT 7)`); err != nil {
+		t.Fatalf("CREATE TABLE like_def_src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_def_copy (LIKE like_def_src INCLUDING DEFAULTS)`); err != nil {
+		t.Fatalf("CREATE TABLE like_def_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_def_copy (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitting defaulted columns on LIKE copy: %v", err)
+	}
+	var tag string
+	var score int64
+	if err := db.QueryRowContext(ctx, `SELECT tag, score FROM like_def_copy WHERE id = 1`).Scan(&tag, &score); err != nil {
+		t.Fatalf("SELECT like_def_copy: %v", err)
+	}
+	if tag != "general" || score != 7 {
+		t.Fatalf("LIKE INCLUDING DEFAULTS got tag=%q score=%d, want 'general', 7", tag, score)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_all_copy (LIKE like_def_src INCLUDING ALL)`); err != nil {
+		t.Fatalf("CREATE TABLE like_all_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_all_copy (id) VALUES (2)`); err != nil {
+		t.Fatalf("INSERT omitting defaulted columns on LIKE INCLUDING ALL copy: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT tag, score FROM like_all_copy WHERE id = 2`).Scan(&tag, &score); err != nil {
+		t.Fatalf("SELECT like_all_copy: %v", err)
+	}
+	if tag != "general" || score != 7 {
+		t.Fatalf("LIKE INCLUDING ALL got tag=%q score=%d, want 'general', 7", tag, score)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE like_plain_copy (LIKE like_def_src)`); err != nil {
+		t.Fatalf("CREATE TABLE like_plain_copy: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO like_plain_copy (id) VALUES (3)`); err == nil {
+		t.Fatal("expected plain LIKE copy without INCLUDING DEFAULTS to reject omitted NOT NULL column")
+	}
+}
+
+func TestColumnDefaultsPartitionInheritance(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_def_parent (id INT NOT NULL, tag TEXT NOT NULL DEFAULT 'general', score INT NOT NULL DEFAULT 11) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_def_child PARTITION OF part_def_parent FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE child: %v", err)
+	}
+	// Through parent: omitted and explicit DEFAULT.
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_parent (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT parent omitted: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_parent (id, tag, score) VALUES (2, DEFAULT, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT parent explicit DEFAULT: %v", err)
+	}
+	// Directly into child: omitted and explicit DEFAULT.
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_child (id) VALUES (3)`); err != nil {
+		t.Fatalf("INSERT child omitted: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_def_child (id, tag, score) VALUES (4, DEFAULT, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT child explicit DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 2, 3, 4} {
+		var tag string
+		var score int64
+		if err := db.QueryRowContext(ctx, `SELECT tag, score FROM part_def_parent WHERE id = $1`, id).Scan(&tag, &score); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if tag != "general" || score != 11 {
+			t.Fatalf("id=%d got tag=%q score=%d, want 'general', 11", id, tag, score)
+		}
+	}
+}
+
+func TestColumnDefaultsCompoundTemporalExpressions(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	const ddl = `CREATE TABLE compound_ts (
+		id INT PRIMARY KEY,
+		date_cast TEXT NOT NULL DEFAULT CURRENT_DATE::TEXT,
+		ts_cast TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP::TEXT,
+		date_coal TEXT NOT NULL DEFAULT COALESCE(CURRENT_DATE, 'fallback')
+	);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE compound_ts: %v", err)
+	}
+	before := time.Now().UTC()
+	if _, err := db.ExecContext(ctx, `INSERT INTO compound_ts (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT compound_ts: %v", err)
+	}
+	after := time.Now().UTC()
+
+	var dateCast, tsCast, dateCoal string
+	if err := db.QueryRowContext(ctx, `SELECT date_cast, ts_cast, date_coal FROM compound_ts WHERE id = 1`).Scan(&dateCast, &tsCast, &dateCoal); err != nil {
+		t.Fatalf("SELECT compound_ts: %v", err)
+	}
+	wantDateBefore := before.Format("2006-01-02")
+	wantDateAfter := after.Format("2006-01-02")
+	if dateCast != wantDateBefore && dateCast != wantDateAfter {
+		t.Fatalf("CURRENT_DATE::TEXT = %q, want %q or %q", dateCast, wantDateBefore, wantDateAfter)
+	}
+	if dateCoal != dateCast {
+		t.Fatalf("COALESCE(CURRENT_DATE, 'fallback') = %q, want %q", dateCoal, dateCast)
+	}
+	tzSuffixRe := regexp.MustCompile(`[+-]\d{2}(:\d{2})?$`)
+	if !tzSuffixRe.MatchString(tsCast) {
+		t.Fatalf("CURRENT_TIMESTAMP::TEXT missing timezone offset: %q", tsCast)
+	}
+}
+
+func TestColumnDefaultsInformationSchemaColumns(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE info_defs (id INT PRIMARY KEY, score INT DEFAULT 42, plain TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE info_defs: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'info_defs' ORDER BY ordinal_position`)
+	if err != nil {
+		t.Fatalf("SELECT information_schema.columns: %v", err)
+	}
+	defer rows.Close()
+
+	got := map[string]stdsql.NullString{}
+	for rows.Next() {
+		var name string
+		var def stdsql.NullString
+		if err := rows.Scan(&name, &def); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got[name] = def
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d columns, want 3: %+v", len(got), got)
+	}
+	if got["id"].Valid {
+		t.Fatalf("id column_default = %+v, want NULL", got["id"])
+	}
+	if !got["score"].Valid || got["score"].String != "42" {
+		t.Fatalf("score column_default = %+v, want '42'", got["score"])
+	}
+	if got["plain"].Valid {
+		t.Fatalf("plain column_default = %+v, want NULL", got["plain"])
+	}
+}

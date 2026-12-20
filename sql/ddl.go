@@ -1641,6 +1641,10 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
 				genExpr = rebindCheckExprSQL(rc.GeneratedExpr, lc.SourceTable)
 			}
+			var defaultExpr string
+			if lc.IncludeDefaults {
+				defaultExpr = rc.DefaultExpr
+			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
@@ -1651,6 +1655,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
 				AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
 				GeneratedExpr: genExpr,
+				DefaultExpr:   defaultExpr,
 			})
 		}
 		return cols, nil
@@ -4764,6 +4769,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	colDef := stmt.Column
+	if colDef.DefaultExpr != "" {
+		return fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
+	}
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
 	}

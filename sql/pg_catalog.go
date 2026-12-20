@@ -502,13 +502,14 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 }
 
 type catalogColumnInfo struct {
-	name     string
-	populate bool
-	oid      int64
-	typlen   int64
-	notNull  bool
-	dataType string
-	udtName  string
+	name        string
+	populate    bool
+	oid         int64
+	typlen      int64
+	notNull     bool
+	dataType    string
+	udtName     string
+	defaultExpr string
 }
 
 func typedColumnTypeToCatalogMeta(t collections.ColumnStoreValueType) (oid int64, typlen int64, dataType, udtName string) {
@@ -550,12 +551,13 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 				}
 			}
 			out = append(out, catalogColumnInfo{
-				name:     sc.Name,
-				oid:      oid,
-				typlen:   typlen,
-				notNull:  !sc.Nullable || sc.PrimaryKey,
-				dataType: dataType,
-				udtName:  udtName,
+				name:        sc.Name,
+				oid:         oid,
+				typlen:      typlen,
+				notNull:     !sc.Nullable || sc.PrimaryKey,
+				dataType:    dataType,
+				udtName:     udtName,
+				defaultExpr: sc.DefaultExpr,
 			})
 		}
 		return out
@@ -1483,13 +1485,17 @@ func buildInfoSchemaColumns(ec *extendedExecCtx, dbName string) (*memTable, erro
 			if cc.notNull {
 				nullable = "NO"
 			}
+			colDefault := query.NullValue()
+			if cc.defaultExpr != "" {
+				colDefault = query.StringValue(cc.defaultExpr)
+			}
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.StringValue(dbName),
 				query.StringValue(schema),
 				query.StringValue(relName),
 				query.StringValue(cc.name),
 				query.Int64Value(int64(i + 1)),
-				query.NullValue(),
+				colDefault,
 				query.StringValue(nullable),
 				query.StringValue(cc.dataType),
 				query.StringValue(cc.udtName),
@@ -1508,13 +1514,17 @@ func buildInfoSchemaColumns(ec *extendedExecCtx, dbName string) (*memTable, erro
 			if cc.notNull {
 				nullable = "NO"
 			}
+			colDefault := query.NullValue()
+			if cc.defaultExpr != "" {
+				colDefault = query.StringValue(cc.defaultExpr)
+			}
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.StringValue(dbName),
 				query.StringValue(schema),
 				query.StringValue(relName),
 				query.StringValue(cc.name),
 				query.Int64Value(int64(i + 1)),
-				query.NullValue(),
+				colDefault,
 				query.StringValue(nullable),
 				query.StringValue(cc.dataType),
 				query.StringValue(cc.udtName),

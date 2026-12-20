@@ -453,3 +453,87 @@ func TestPGRegRoleFKCascadeAndDomainCheck(t *testing.T) {
 		t.Fatalf("expected generated domain column matching alice_dom (%d) to succeed: %v", domWantOID.Int64, err)
 	}
 }
+
+func TestPGRegRolePartitionOnConflictDocAlterAndUpdateDelta(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE ROLE alice_r7`); err != nil {
+		t.Fatalf("CREATE ROLE alice_r7: %v", err)
+	}
+	var aliceOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_r7')`).Scan(&aliceOID); err != nil || !aliceOID.Valid || aliceOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_r7') = (%+v, %v), want positive OID", aliceOID, err)
+	}
+
+	// 1. Partition pruning must not drop matching rows when WHERE uses to_regrole('alice_r7').
+	if _, err := db.Exec(`CREATE TABLE p_regrole (id BIGINT PRIMARY KEY, v TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE p_regrole: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE p_regrole_lo PARTITION OF p_regrole FOR VALUES FROM (0) TO (1000)`); err != nil {
+		t.Fatalf("CREATE TABLE p_regrole_lo: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE p_regrole_hi PARTITION OF p_regrole FOR VALUES FROM (1000) TO (100000)`); err != nil {
+		t.Fatalf("CREATE TABLE p_regrole_hi: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO p_regrole (id, v) VALUES (0, 'zero'), ($1, 'alice')`, aliceOID.Int64); err != nil {
+		t.Fatalf("INSERT p_regrole: %v", err)
+	}
+	var pID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT id FROM p_regrole WHERE id = COALESCE(to_regrole('alice_r7'), 0)`).Scan(&pID); err != nil || !pID.Valid || pID.Int64 != aliceOID.Int64 {
+		t.Fatalf("partitioned SELECT id = (%+v, %v), want (%d, nil)", pID, err, aliceOID.Int64)
+	}
+
+	// 2. ON CONFLICT DO UPDATE SET and WHERE must see session ctx for to_regrole('alice_r7').
+	if _, err := db.Exec(`CREATE TABLE t_oc_regrole (id INT PRIMARY KEY, owner_oid BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_oc_regrole: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_oc_regrole (id, owner_oid) VALUES (1, $1)`, aliceOID.Int64); err != nil {
+		t.Fatalf("INSERT t_oc_regrole: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_oc_regrole (id, owner_oid) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET owner_oid = to_regrole('alice_r7') + 1 WHERE t_oc_regrole.owner_oid = to_regrole('alice_r7')`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE: %v", err)
+	}
+	var ocOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT owner_oid FROM t_oc_regrole WHERE id = 1`).Scan(&ocOID); err != nil || !ocOID.Valid || ocOID.Int64 != aliceOID.Int64+1 {
+		t.Fatalf("after ON CONFLICT DO UPDATE, owner_oid = (%+v, %v), want (%d, nil)", ocOID, err, aliceOID.Int64+1)
+	}
+
+	// 3. Populated document table ALTER TABLE ADD COLUMN with domain DEFAULT to_regrole('alice_r7').
+	if _, err := db.Exec(`CREATE DOMAIN role_doc_dom AS BIGINT DEFAULT to_regrole('alice_r7') CHECK (VALUE = to_regrole('alice_r7'))`); err != nil {
+		t.Fatalf("CREATE DOMAIN role_doc_dom: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_doc_regrole ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE t_doc_regrole: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_doc_regrole (_id, name) VALUES ('d1', 'first')`); err != nil {
+		t.Fatalf("INSERT t_doc_regrole: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE t_doc_regrole ADD COLUMN r role_doc_dom`); err != nil {
+		t.Fatalf("ALTER TABLE t_doc_regrole ADD COLUMN r role_doc_dom: %v", err)
+	}
+	var docOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r FROM t_doc_regrole WHERE _id = 'd1'`).Scan(&docOID); err != nil || !docOID.Valid || docOID.Int64 != aliceOID.Int64 {
+		t.Fatalf("t_doc_regrole.r = (%+v, %v), want (%d, nil)", docOID, err, aliceOID.Int64)
+	}
+
+	// 4. UPDATE col = col + to_regrole('alice_r7') and col = col - to_regrole('alice_r7').
+	if _, err := db.Exec(`CREATE TABLE t_upd_delta (id INT PRIMARY KEY, v BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_upd_delta: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_upd_delta (id, v) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT t_upd_delta: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE t_upd_delta SET v = v + to_regrole('alice_r7') WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE +: %v", err)
+	}
+	var updV stdsql.NullInt64
+	if err := db.QueryRow(`SELECT v FROM t_upd_delta WHERE id = 1`).Scan(&updV); err != nil || !updV.Valid || updV.Int64 != 100+aliceOID.Int64 {
+		t.Fatalf("after UPDATE +, v = (%+v, %v), want (%d, nil)", updV, err, 100+aliceOID.Int64)
+	}
+	if _, err := db.Exec(`UPDATE t_upd_delta SET v = v - to_regrole('alice_r7') WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE -: %v", err)
+	}
+	if err := db.QueryRow(`SELECT v FROM t_upd_delta WHERE id = 1`).Scan(&updV); err != nil || !updV.Valid || updV.Int64 != 100 {
+		t.Fatalf("after UPDATE -, v = (%+v, %v), want (100, nil)", updV, err)
+	}
+}

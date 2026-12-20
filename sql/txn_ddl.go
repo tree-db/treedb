@@ -741,7 +741,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					return nil, sErr
 				}
 				if docNonEmpty {
-					if _, dErr := evalDomainDefaultQueryValueAndValidate(colUT, c.connector.mgr); dErr != nil {
+					if _, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, c.connector.mgr); dErr != nil {
 						return nil, dErr
 					}
 				}

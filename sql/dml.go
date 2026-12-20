@@ -603,7 +603,7 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
 			if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == a.Column {
-				dv, err := evalDMLExpr(bin.Right, params)
+				dv, err := evalDMLExprContext(ctx, bin.Right, params, mgr)
 				if err != nil {
 					return nil, err
 				}

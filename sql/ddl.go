@@ -5044,7 +5044,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 					return sErr
 				}
 				if docNonEmpty {
-					dv, dErr := evalDomainDefaultQueryValueAndValidate(colUT, mgr)
+					dv, dErr := evalDomainDefaultQueryValueAndValidateContext(ctx, colUT, mgr)
 					if dErr != nil {
 						return dErr
 					}

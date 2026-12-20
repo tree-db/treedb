@@ -272,11 +272,14 @@ func cleanupRolledBackSerialSequencesWithLock(ctx context.Context, mgr *collecti
 
 var testBeforeStageCreateInTx func(table string)
 
-func (c *sqlConn) stageCreateTableInTx(stmt *CreateTableStmt, meta collections.CollectionMeta) (driver.Result, bool, error) {
+func (c *sqlConn) stageCreateTableInTx(ctx context.Context, stmt *CreateTableStmt, meta collections.CollectionMeta) (driver.Result, bool, error) {
 	if testBeforeStageCreateInTx != nil {
 		testBeforeStageCreateInTx(stmt.Name)
 	}
-	addedRef := c.trackStagedCreate(stmt.Name)
+	addedRef, err := c.trackStagedCreateCtx(ctx, stmt.Name)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		if addedRef {
 			if !c.savepointsRetainStagedCreate(stmt.Name) {
@@ -344,7 +347,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		return nil, schemaErr("42P07", "relation %q already exists", stmt.Name)
 	}
 
-	if res, noop, err := c.stageCreateTableInTx(stmt, meta); err != nil || noop {
+	if res, noop, err := c.stageCreateTableInTx(ctx, stmt, meta); err != nil || noop {
 		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
@@ -435,7 +438,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err != nil {
 		return nil, err
 	}
-	if res, noop, err := c.stageCreateTableInTx(stmt, meta); err != nil || noop {
+	if res, noop, err := c.stageCreateTableInTx(ctx, stmt, meta); err != nil || noop {
 		return res, err
 	}
 	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)

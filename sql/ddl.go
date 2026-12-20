@@ -205,8 +205,18 @@ var (
 )
 
 func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) {
+	_ = acquireTableStagedCreateCtx(context.Background(), mgr, table)
+}
+
+func acquireTableStagedCreateCtx(ctx context.Context, mgr *collections.CollectionManager, table string) error {
 	if mgr == nil || table == "" || isReservedInternalCollection(table) {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
@@ -219,13 +229,30 @@ func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) 
 		if ch := entry.seqResetDone; ch != nil {
 			entry.refs++
 			sqlTableLockMu.Unlock()
-			<-ch
-			sqlTableLockMu.Lock()
-			entry.refs--
+			select {
+			case <-ch:
+				sqlTableLockMu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(sqlTableLocks, key)
+				}
+				continue
+			case <-ctx.Done():
+				sqlTableLockMu.Lock()
+				entry.refs--
+				if entry.refs == 0 {
+					delete(sqlTableLocks, key)
+				}
+				sqlTableLockMu.Unlock()
+				return ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
 			if entry.refs == 0 {
 				delete(sqlTableLocks, key)
 			}
-			continue
+			sqlTableLockMu.Unlock()
+			return err
 		}
 		entry.refs++
 		entry.stagedCreates++
@@ -233,7 +260,7 @@ func acquireTableStagedCreate(mgr *collections.CollectionManager, table string) 
 		// or drops the table before committing, the deferred reset still drains
 		// once stagedCreates returns to 0 and no committed table exists.
 		sqlTableLockMu.Unlock()
-		return
+		return nil
 	}
 }
 

@@ -258,19 +258,21 @@ func cloneStringSet(src map[string]struct{}) map[string]struct{} {
 	return dst
 }
 
-func (c *sqlConn) trackStagedCreate(table string) bool {
+func (c *sqlConn) trackStagedCreateCtx(ctx context.Context, table string) (bool, error) {
 	if c.connector == nil || table == "" || isReservedInternalCollection(table) {
-		return false
+		return false, nil
 	}
 	if c.txStagedCreateRefs == nil {
 		c.txStagedCreateRefs = make(map[string]struct{})
 	}
 	if _, exists := c.txStagedCreateRefs[table]; exists {
-		return false
+		return false, nil
+	}
+	if err := acquireTableStagedCreateCtx(ctx, c.connector.mgr, table); err != nil {
+		return false, err
 	}
 	c.txStagedCreateRefs[table] = struct{}{}
-	acquireTableStagedCreate(c.connector.mgr, table)
-	return true
+	return true, nil
 }
 
 func (c *sqlConn) savepointsRetainStagedCreate(table string) bool {
@@ -601,6 +603,18 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			if c.savepoints[i].name == name {
 				c.savepoints = c.savepoints[:i]
 				break
+			}
+		}
+		for tbl := range c.txStagedCreateRefs {
+			if c.savepointsRetainStagedCreate(tbl) {
+				continue
+			}
+			exists, err := c.activeTx.CollectionExistsInTx(tbl)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				c.untrackStagedCreate(tbl)
 			}
 		}
 		return driver.RowsAffected(0), nil

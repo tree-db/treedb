@@ -1635,6 +1635,129 @@ func TestDuplicateCreateTableSavepointProtectsAgainstCompetingReset(t *testing.T
 	}
 }
 
+func TestDuplicateCreateTableReleaseSavepointReleasesDroppedRef(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	tbl := "release_sp_drop_seq"
+	key := makeTableLockKey(mgr, tbl)
+
+	// txA creates t and allocates SERIAL id=1.
+	cA := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cA.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cA BEGIN: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA CREATE TABLE: %v", err)
+	}
+	if _, err := cA.ExecContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a')`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cA INSERT: %v", err)
+	}
+
+	// txB stages t, takes savepoint, drops t (ref kept), then releases savepoint
+	// (ref must be released immediately since neither tx nor savepoints retain t).
+	cB := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cB.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		t.Fatalf("cB BEGIN: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB CREATE TABLE: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `SAVEPOINT sp1`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB SAVEPOINT: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `DROP TABLE `+tbl, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB DROP TABLE: %v", err)
+	}
+	if _, err := cB.ExecContext(ctx, `RELEASE SAVEPOINT sp1`, nil); err != nil {
+		_ = cA.abortActiveTx()
+		_ = cB.abortActiveTx()
+		t.Fatalf("cB RELEASE SAVEPOINT: %v", err)
+	}
+
+	// txA rolls back; reset must run immediately because txB released its last retaining savepoint.
+	if _, err := cA.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		_ = cB.abortActiveTx()
+		t.Fatalf("cA ROLLBACK: %v", err)
+	}
+
+	// Recreate and insert BEFORE txB finishes; first SERIAL id must be 1.
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+		_ = cB.abortActiveTx()
+		t.Fatalf("recreate %s: %v", tbl, err)
+	}
+	var gotID int64
+	if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('fresh') RETURNING id`).Scan(&gotID); err != nil {
+		_ = cB.abortActiveTx()
+		t.Fatalf("insert recreated %s: %v", tbl, err)
+	}
+	if gotID != 1 {
+		_ = cB.abortActiveTx()
+		t.Fatalf("first generated id = %d, want 1", gotID)
+	}
+	if _, err := cB.ExecContext(ctx, `ROLLBACK`, nil); err != nil {
+		t.Fatalf("cB ROLLBACK: %v", err)
+	}
+	sqlTableLockMu.Lock()
+	_, leaked := sqlTableLocks[key]
+	sqlTableLockMu.Unlock()
+	if leaked {
+		t.Fatalf("table lock entry for key %+v leaked", key)
+	}
+}
+
+func TestDuplicateCreateTableAcquireStagedCreateRespectsContext(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	tbl := "ctx_cancel_staged_create"
+	key := makeTableLockKey(mgr, tbl)
+
+	// Hold seqResetDone open to simulate an in-flight sequence reset.
+	done := make(chan struct{})
+	sqlTableLockMu.Lock()
+	sqlTableLocks[key] = &tableLockEntry{refs: 1, seqResetDone: done}
+	sqlTableLockMu.Unlock()
+	defer func() {
+		sqlTableLockMu.Lock()
+		delete(sqlTableLocks, key)
+		sqlTableLockMu.Unlock()
+		close(done)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := acquireTableStagedCreateCtx(ctx, mgr, tbl); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("acquireTableStagedCreateCtx waited too long: %v", elapsed)
+	}
+	sqlTableLockMu.Lock()
+	e := sqlTableLocks[key]
+	refs := 0
+	if e != nil {
+		refs = e.refs
+	}
+	sqlTableLockMu.Unlock()
+	if refs != 1 {
+		t.Fatalf("entry.refs after canceled wait = %d, want 1", refs)
+	}
+}
+
 func TestDuplicateCreateTableTransactionalStageRace(t *testing.T) {
 	cases := []struct {
 		name        string

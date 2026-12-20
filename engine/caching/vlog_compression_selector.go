@@ -349,10 +349,29 @@ type vlogCompressionSelector struct {
 	// Shared #658/#661 decision cache and #652/#670 5-key bounded counters.
 	compCache             compresspolicy.CompetitionCache
 	dictGeneration        uint64
+	dictGenerationAuthor  bool
+	activeDictEntries     [vlogDictClassCount]dictClassMetricsEntry
 	lastCounters          compresspolicy.BoundedDecisionCounters
 	lastGeometry          valuelog.FrameGeometryDecision
 	lastGeometryCodec     valuelog.BlockCodec
 	lastGeometryUnitBytes int
+}
+
+type dictClassMetricsEntry struct {
+	id      uint64
+	metrics [2]vlogCandidateMetrics
+	seeded  [2]bool
+}
+
+func dictCandidateSlot(c vlogAutoCandidate) (int, bool) {
+	switch c {
+	case vlogAutoCandidateDict:
+		return 0, true
+	case vlogAutoCandidateDictLZ4:
+		return 1, true
+	default:
+		return -1, false
+	}
 }
 
 func selectorStreamClass(intent compresspolicy.Intent) compresspolicy.StreamClass {
@@ -409,6 +428,65 @@ func selectorEffectiveIntentLabel(stream compresspolicy.StreamClass, policy vlog
 	}
 }
 
+func (s *vlogCompressionSelector) findActiveDictEntryLocked(dictID uint64) int {
+	if dictID == 0 {
+		return -1
+	}
+	for i := range s.activeDictEntries {
+		if s.activeDictEntries[i].id == dictID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *vlogCompressionSelector) saveActiveDictMetricsLocked() {
+	if !s.dictGenerationAuthor || s.dictGeneration == 0 {
+		return
+	}
+	idx := s.findActiveDictEntryLocked(s.dictGeneration)
+	if idx < 0 {
+		return
+	}
+	s.activeDictEntries[idx].metrics[0] = s.metrics[vlogAutoCandidateDict]
+	s.activeDictEntries[idx].metrics[1] = s.metrics[vlogAutoCandidateDictLZ4]
+	s.activeDictEntries[idx].seeded[0] = s.seededCandidates[vlogAutoCandidateDict]
+	s.activeDictEntries[idx].seeded[1] = s.seededCandidates[vlogAutoCandidateDictLZ4]
+}
+
+func (s *vlogCompressionSelector) loadActiveDictMetricsLocked(idx int) {
+	e := s.activeDictEntries[idx]
+	s.metrics[vlogAutoCandidateDict] = e.metrics[0]
+	s.metrics[vlogAutoCandidateDictLZ4] = e.metrics[1]
+	s.seededCandidates[vlogAutoCandidateDict] = e.seeded[0]
+	s.seededCandidates[vlogAutoCandidateDictLZ4] = e.seeded[1]
+	s.dictGeneration = e.id
+	s.compCache = compresspolicy.CompetitionCache{}
+}
+
+func (s *vlogCompressionSelector) clearDictViewLocked() {
+	s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{}
+	s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
+	s.seededCandidates[vlogAutoCandidateDict] = false
+	s.seededCandidates[vlogAutoCandidateDictLZ4] = false
+	s.compCache = compresspolicy.CompetitionCache{}
+}
+
+func (s *vlogCompressionSelector) resetDictIncumbentLocked() {
+	if !isDictCandidate(s.currentCandidate) {
+		return
+	}
+	seedCand := blockCandidateFromCodec(s.seedCodec)
+	if s.candidateAllowedLocked(seedCand) {
+		s.currentCandidate = seedCand
+	} else {
+		s.currentCandidate = vlogAutoCandidateOff
+	}
+	// Make the replacement incumbent immediately eligible for switching so a
+	// rotation does not stall behind a fresh dwell window on an unmeasured seed.
+	s.modeBytes = s.dwellBytes
+}
+
 func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
 	if s.dictGeneration == gen {
 		return
@@ -420,20 +498,65 @@ func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
 		// Transitioning between two nonzero dictionary IDs invalidates the
 		// previous dictionary's measured/seeded metrics and incumbent dwell state
 		// so the new dictionary cannot inherit the old dictionary's preference.
-		s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{}
-		s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
-		s.seededCandidates[vlogAutoCandidateDict] = false
-		s.seededCandidates[vlogAutoCandidateDictLZ4] = false
-		if isDictCandidate(s.currentCandidate) {
-			seedCand := blockCandidateFromCodec(s.seedCodec)
-			if s.candidateAllowedLocked(seedCand) {
-				s.currentCandidate = seedCand
-			} else {
-				s.currentCandidate = vlogAutoCandidateOff
-			}
-			s.modeBytes = 0
+		s.clearDictViewLocked()
+		s.resetDictIncumbentLocked()
+	}
+}
+
+func (s *vlogCompressionSelector) setPublishedDictGenerationForClass(class vlogDictClass, gen uint64) {
+	if s == nil {
+		return
+	}
+	classIdx := int(class)
+	if classIdx < 0 || classIdx >= vlogDictClassCount {
+		classIdx = int(vlogDictClassSingleValue)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dictGenerationAuthor && s.dictGeneration != 0 && s.dictGeneration != gen && classIdx != int(vlogDictClassSingleValue) {
+		// Preserve an already-active non-authoritative single-value dict when
+		// the first authoritative publish happens for outer_leaf.
+		s.activeDictEntries[vlogDictClassSingleValue] = dictClassMetricsEntry{
+			id: s.dictGeneration,
+			metrics: [2]vlogCandidateMetrics{
+				s.metrics[vlogAutoCandidateDict],
+				s.metrics[vlogAutoCandidateDictLZ4],
+			},
+			seeded: [2]bool{
+				s.seededCandidates[vlogAutoCandidateDict],
+				s.seededCandidates[vlogAutoCandidateDictLZ4],
+			},
 		}
 	}
+	if s.dictGenerationAuthor {
+		s.saveActiveDictMetricsLocked()
+	}
+	s.dictGenerationAuthor = true
+	prevClass := s.activeDictEntries[classIdx].id
+	if gen == 0 {
+		s.activeDictEntries[classIdx] = dictClassMetricsEntry{}
+		if prevClass != 0 && s.dictGeneration == prevClass {
+			s.dictGeneration = 0
+			s.clearDictViewLocked()
+			s.resetDictIncumbentLocked()
+		}
+		return
+	}
+	if prevClass == gen {
+		if s.dictGeneration != gen {
+			s.loadActiveDictMetricsLocked(classIdx)
+		}
+		return
+	}
+	// New dict published for this class: invalidate only this class's slot and
+	// switch the view to the newly published generation so subsequent seeding
+	// applies directly to it without wiping a concurrently active class.
+	s.activeDictEntries[classIdx] = dictClassMetricsEntry{id: gen}
+	if prevClass != 0 && s.dictGeneration == prevClass {
+		s.resetDictIncumbentLocked()
+	}
+	s.dictGeneration = gen
+	s.clearDictViewLocked()
 }
 
 func (s *vlogCompressionSelector) setDictGeneration(gen uint64) {
@@ -941,6 +1064,10 @@ func (s *vlogCompressionSelector) tryLargePayloadFastPathForUnit(rawBytes uint64
 }
 
 func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
+	s.seedDictCandidateForDict(0, ratio)
+}
+
+func (s *vlogCompressionSelector) seedDictCandidateForDict(dictID uint64, ratio float64) {
 	if s == nil {
 		return
 	}
@@ -951,6 +1078,39 @@ func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dictGenerationAuthor && dictID != 0 {
+		idx := s.findActiveDictEntryLocked(dictID)
+		if idx < 0 {
+			// Ignore stale dict seed hints for superseded generations.
+			return
+		}
+		if s.dictGeneration != dictID {
+			e := &s.activeDictEntries[idx]
+			applySeed := func(slot int, r float64) {
+				m := e.metrics[slot]
+				if m.samples == 0 || r < normalizeMetricRatio(m.ratio) {
+					m.ratio = r
+				}
+				if m.throughput <= 0 {
+					m.throughput = 1.0
+				}
+				if m.samples == 0 {
+					m.samples = 1
+				}
+				e.metrics[slot] = m
+				e.seeded[slot] = true
+			}
+			applySeed(0, ratio)
+			if !s.disableDictLZ4 {
+				lz4Ratio := normalizeMetricRatio(ratio * 1.12)
+				if lz4Ratio > 0.97 {
+					lz4Ratio = 0.97
+				}
+				applySeed(1, lz4Ratio)
+			}
+			return
+		}
+	}
 
 	m := s.metrics[vlogAutoCandidateDict]
 	if m.samples == 0 || ratio < normalizeMetricRatio(m.ratio) {
@@ -967,27 +1127,27 @@ func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
 	s.metrics[vlogAutoCandidateDict] = m
 	s.seededCandidates[vlogAutoCandidateDict] = true
 
-	if s.disableDictLZ4 {
-		return
+	if !s.disableDictLZ4 {
+		// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
+		// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
+		lz4Ratio := normalizeMetricRatio(ratio * 1.12)
+		if lz4Ratio > 0.97 {
+			lz4Ratio = 0.97
+		}
+		ml := s.metrics[vlogAutoCandidateDictLZ4]
+		if ml.samples == 0 || lz4Ratio < normalizeMetricRatio(ml.ratio) {
+			ml.ratio = lz4Ratio
+		}
+		if ml.throughput <= 0 {
+			ml.throughput = 1.0
+		}
+		if ml.samples == 0 {
+			ml.samples = 1
+		}
+		s.metrics[vlogAutoCandidateDictLZ4] = ml
+		s.seededCandidates[vlogAutoCandidateDictLZ4] = true
 	}
-	// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
-	// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
-	lz4Ratio := normalizeMetricRatio(ratio * 1.12)
-	if lz4Ratio > 0.97 {
-		lz4Ratio = 0.97
-	}
-	ml := s.metrics[vlogAutoCandidateDictLZ4]
-	if ml.samples == 0 || lz4Ratio < normalizeMetricRatio(ml.ratio) {
-		ml.ratio = lz4Ratio
-	}
-	if ml.throughput <= 0 {
-		ml.throughput = 1.0
-	}
-	if ml.samples == 0 {
-		ml.samples = 1
-	}
-	s.metrics[vlogAutoCandidateDictLZ4] = ml
-	s.seededCandidates[vlogAutoCandidateDictLZ4] = true
+	s.saveActiveDictMetricsLocked()
 }
 
 func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandidate, unitPayloadBytes int) vlogAutoCandidate {
@@ -1868,7 +2028,7 @@ func (s *vlogCompressionSelector) maybeSwitchWithPolicy(target vlogAutoCandidate
 	if isDictCandidate(current) && !dictAvailable {
 		current = blockCandidateFromCodec(s.seedCodec)
 		s.currentCandidate = current
-		s.modeBytes = 0
+		s.modeBytes = s.dwellBytes
 	}
 	if isDictCandidate(target) && !dictAvailable {
 		target = blockCandidateFromCodec(s.seedCodec)
@@ -2006,7 +2166,16 @@ func (s *vlogCompressionSelector) chooseWithDictID(dictAvailable bool, dictID ui
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if dictID != 0 {
-		s.setDictGenerationLocked(dictID)
+		if s.dictGenerationAuthor {
+			if s.dictGeneration != dictID {
+				if idx := s.findActiveDictEntryLocked(dictID); idx >= 0 {
+					s.saveActiveDictMetricsLocked()
+					s.loadActiveDictMetricsLocked(idx)
+				}
+			}
+		} else {
+			s.setDictGenerationLocked(dictID)
+		}
 	}
 	if rawPayloadBytes <= 0 {
 		return vlogWriteOff, s.seedCodec, false
@@ -2229,10 +2398,42 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if isVlogWriteDictMode(mode) && dictID != 0 && s.dictGeneration != 0 && dictID != s.dictGeneration {
-		// Discard delayed observation from a superseded dictionary generation so
-		// it cannot repopulate the active dictionary's cleared metrics.
-		return
+	if isVlogWriteDictMode(mode) && dictID != 0 && s.dictGeneration != 0 {
+		if s.dictGenerationAuthor {
+			idx := s.findActiveDictEntryLocked(dictID)
+			if idx < 0 {
+				// Discard delayed observation from a superseded dictionary
+				// generation so it cannot repopulate active metrics.
+				return
+			}
+			if dictID != s.dictGeneration {
+				// Update the concurrently active class slot without disturbing
+				// the currently viewed class's metrics or incumbent state.
+				if slot, ok := dictCandidateSlot(candidate); ok {
+					e := &s.activeDictEntries[idx]
+					m := e.metrics[slot]
+					oldSamples := m.samples
+					ratioEWMA, ratioSamples := ewmaMetric(m.ratio, oldSamples, ratio)
+					throughputEWMA, throughputSamples := ewmaMetric(m.throughput, oldSamples, throughput)
+					m.ratio = ratioEWMA
+					m.throughput = throughputEWMA
+					if ratioSamples >= throughputSamples {
+						m.samples = ratioSamples
+					} else {
+						m.samples = throughputSamples
+					}
+					e.metrics[slot] = m
+					e.seeded[slot] = false
+					s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
+					s.framesByCandidate[candidate]++
+				}
+				return
+			}
+		} else if dictID != s.dictGeneration {
+			// Discard delayed observation from a superseded dictionary generation so
+			// it cannot repopulate the active dictionary's cleared metrics.
+			return
+		}
 	}
 
 	m := s.metrics[candidate]
@@ -2248,6 +2449,9 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 	}
 	s.metrics[candidate] = m
 	s.seededCandidates[candidate] = false
+	if isDictCandidate(candidate) {
+		s.saveActiveDictMetricsLocked()
+	}
 	s.bytesByCandidate[candidate] += uint64(rawPayloadBytes)
 	s.framesByCandidate[candidate]++
 
@@ -2257,6 +2461,9 @@ func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMod
 			// recovery probe so compression resumes immediately.
 			m.ratio = ratio
 			s.metrics[candidate] = m
+			if isDictCandidate(candidate) {
+				s.saveActiveDictMetricsLocked()
+			}
 		}
 		updated := s.metric(candidate)
 		if updated.ratio < compresspolicy.Gen0IncompressibleRatioThreshold && s.candidateLikelyBeneficial(candidate) {

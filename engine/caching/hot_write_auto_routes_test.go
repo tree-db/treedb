@@ -517,6 +517,180 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 			t.Fatalf("active dictID=202 observation was dropped: samples=%d want 1", freshSamples)
 		}
 	})
+
+	t.Run("maybe_switch_goal_write_speed_lz4_vs_minlz_unmeasured_off", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoThroughput, 64<<10, 16<<10, valuelog.BlockCodecLZ4)
+		sel.setIntent(compresspolicy.Intent{
+			Goal:       compresspolicy.GoalWriteSpeed,
+			Tier:       compresspolicy.TierGen0HotValue,
+			Durability: compresspolicy.DurabilityRelaxed,
+		})
+		sel.exploreBytes = 0
+		sel.dwellBytes = defaultVlogModeDwellBytes
+		sel.modeBytes = defaultVlogModeDwellBytes
+		sel.currentCandidate = vlogAutoCandidateBlockLZ4
+		sel.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 0, samples: 0}
+		sel.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.80, throughput: 1.0, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.8, samples: 8}
+
+		mode, codec, _ := sel.choose(false, 4<<10, 4<<10)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("GoalWriteSpeed with unmeasured Off failed to switch LZ4 -> MinLZ after dwell: got (%v, %v)", mode, codec)
+		}
+	})
+
+	t.Run("dict_rotation_avoids_fresh_seed_dwell_window", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
+		sel.exploreBytes = 0
+		sel.dwellBytes = defaultVlogModeDwellBytes
+		sel.modeBytes = 0
+		sel.setDictGeneration(101)
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.30, throughput: 1.2, samples: 8}
+		sel.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.90, throughput: 1.0, samples: 0}
+		sel.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.45, throughput: 1.3, samples: 8}
+
+		// Rotating dictionary invalidates dict incumbent; replacement seed
+		// must be immediately eligible to switch to measured MinLZ winner.
+		sel.setDictGeneration(202)
+		sel.mu.Lock()
+		if sel.modeBytes < sel.dwellBytes {
+			t.Fatalf("expected replacement incumbent to be immediately switch-eligible: modeBytes=%d dwellBytes=%d", sel.modeBytes, sel.dwellBytes)
+		}
+		sel.mu.Unlock()
+		mode, codec, _ := sel.chooseWithDictID(true, 202, 512, 512)
+		if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected immediate switch to measured MinLZ after dict rotation, got (%v, %v)", mode, codec)
+		}
+
+		// Symmetric path: dict incumbent becoming unavailable during switch check
+		// also avoids stalling behind a fresh seed dwell window.
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.modeBytes = 0
+		mode2, codec2, _ := sel.chooseWithDictID(false, 202, 512, 512)
+		if mode2 != vlogWriteBlock || codec2 != valuelog.BlockCodecMinLZ {
+			t.Fatalf("expected immediate switch to measured MinLZ when dict unavailable, got (%v, %v)", mode2, codec2)
+		}
+	})
+
+	t.Run("stale_captured_dict_id_does_not_rollback_published_generation", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false)
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 202)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 2<<10, 4000, false)
+
+		// Delayed write carrying stale captured dictID=101 must neither roll
+		// back dictGeneration nor clear dictID=202 measurements.
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.mu.Lock()
+		if sel.dictGeneration != 202 {
+			sel.mu.Unlock()
+			t.Fatalf("stale chooseWithDictID rolled back dictGeneration to %d, want 202", sel.dictGeneration)
+		}
+		if sel.metrics[vlogAutoCandidateDict].samples != 1 {
+			samples := sel.metrics[vlogAutoCandidateDict].samples
+			sel.mu.Unlock()
+			t.Fatalf("stale chooseWithDictID cleared active dictID=202 samples: got %d, want 1", samples)
+		}
+		ratioBefore := sel.metrics[vlogAutoCandidateDict].ratio
+		sel.mu.Unlock()
+
+		// Delayed observation for stale dictID=101 must be discarded.
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 3900, 4000, false)
+		sel.mu.Lock()
+		if sel.metrics[vlogAutoCandidateDict].samples != 1 || sel.metrics[vlogAutoCandidateDict].ratio != ratioBefore {
+			got := sel.metrics[vlogAutoCandidateDict]
+			sel.mu.Unlock()
+			t.Fatalf("stale observeWithDictID(101) polluted dictID=202 metrics: %+v (want samples=1 ratio=%v)", got, ratioBefore)
+		}
+		sel.mu.Unlock()
+
+		// Pending observation for authoritative dictID=202 is accepted.
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 1500, 4000, false)
+		sel.mu.Lock()
+		if sel.metrics[vlogAutoCandidateDict].samples != 2 {
+			samples := sel.metrics[vlogAutoCandidateDict].samples
+			sel.mu.Unlock()
+			t.Fatalf("authoritative dictID=202 observation dropped: samples=%d want 2", samples)
+		}
+		sel.mu.Unlock()
+	})
+
+	t.Run("split_outer_leaf_concurrent_dict_ids_preserve_metrics", func(t *testing.T) {
+		sel := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecMinLZ)
+		sel.exploreBytes = 0
+		sel.dwellBytes = 0
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassSingleValue, 101)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 101, 4<<10, 1<<10, 4000, false) // ratio 0.25
+
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 202)
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 3<<10, 4000, false) // ratio 0.75
+
+		// Alternating 101 -> 202 -> 101 must preserve each class's metrics.
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.mu.Lock()
+		m101 := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if m101.samples != 1 || m101.ratio > 0.30 {
+			t.Fatalf("single_value dictID=101 metrics lost after switch: %+v", m101)
+		}
+
+		// Observing outer_leaf=202 while single_value=101 is viewed routes to 202's slot.
+		sel.observeWithDictID(vlogWriteDict, valuelog.BlockCodecZSTD, 202, 4<<10, 3<<10, 4000, false)
+		sel.mu.Lock()
+		if sel.metrics[vlogAutoCandidateDict].samples != 1 || sel.metrics[vlogAutoCandidateDict].ratio > 0.30 {
+			got := sel.metrics[vlogAutoCandidateDict]
+			sel.mu.Unlock()
+			t.Fatalf("outer_leaf observation polluted single_value=101 view: %+v", got)
+		}
+		sel.mu.Unlock()
+
+		_, _, _ = sel.chooseWithDictID(true, 202, 4<<10, 4<<10)
+		sel.mu.Lock()
+		m202 := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if m202.samples != 2 || m202.ratio < 0.70 {
+			t.Fatalf("outer_leaf dictID=202 metrics lost or routing failed: %+v", m202)
+		}
+
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.mu.Lock()
+		m101Again := sel.metrics[vlogAutoCandidateDict]
+		sel.currentCandidate = vlogAutoCandidateDict
+		sel.mu.Unlock()
+		if m101Again.samples != 1 || m101Again.ratio > 0.30 {
+			t.Fatalf("single_value dictID=101 metrics lost on 101 -> 202 -> 101: %+v", m101Again)
+		}
+
+		// Rotating outer_leaf 202 -> 303 invalidates only outer_leaf and must
+		// preserve single_value=101 metrics and incumbent.
+		sel.setPublishedDictGenerationForClass(vlogDictClassOuterLeaf, 303)
+		sel.mu.Lock()
+		if sel.currentCandidate != vlogAutoCandidateDict {
+			cur := sel.currentCandidate
+			sel.mu.Unlock()
+			t.Fatalf("rotating outer_leaf invalidated single_value=101 incumbent: %v", cur)
+		}
+		m303 := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if m303.samples != 0 {
+			t.Fatalf("expected fresh metrics for new outer_leaf dictID=303, got %+v", m303)
+		}
+
+		_, _, _ = sel.chooseWithDictID(true, 101, 4<<10, 4<<10)
+		sel.mu.Lock()
+		m101AfterRotate := sel.metrics[vlogAutoCandidateDict]
+		sel.mu.Unlock()
+		if m101AfterRotate.samples != 1 || m101AfterRotate.ratio > 0.30 {
+			t.Fatalf("rotating outer_leaf wiped single_value=101 metrics: %+v", m101AfterRotate)
+		}
+	})
 }
 
 func BenchmarkAutoHotWriteRoutes(b *testing.B) {

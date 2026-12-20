@@ -489,7 +489,22 @@ func (db *DB) valueLogDictIgnoreValueForSignal(value []byte) bool {
 	return false
 }
 
+func (db *DB) publishDictGenerationToSelectors(class vlogDictClass, dictID uint64) {
+	if db == nil {
+		return
+	}
+	for i := range db.lanes {
+		if s := db.lanes[i].vlogCompressionSelector; s != nil {
+			s.setPublishedDictGenerationForClass(class, dictID)
+		}
+	}
+}
+
 func (db *DB) seedVlogCompressionSelectorsDictRatio(payloadRatio, totalRatio float64) {
+	db.seedVlogCompressionSelectorsDictRatioForDict(0, payloadRatio, totalRatio)
+}
+
+func (db *DB) seedVlogCompressionSelectorsDictRatioForDict(dictID uint64, payloadRatio, totalRatio float64) {
 	if db == nil {
 		return
 	}
@@ -515,7 +530,7 @@ func (db *DB) seedVlogCompressionSelectorsDictRatio(payloadRatio, totalRatio flo
 	}
 	for i := range db.lanes {
 		if s := db.lanes[i].vlogCompressionSelector; s != nil {
-			s.seedDictCandidate(seedRatio)
+			s.seedDictCandidateForDict(dictID, seedRatio)
 		}
 	}
 }
@@ -1427,7 +1442,8 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	selectedK := db.clampValueLogDictK(candidate.K)
 	prevHash := db.valueLogDictLastAppliedDictHashByClass[class].Load()
 	if prevHash == profile.DictHash {
-		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		dictID := db.valueLogDictLastAppliedDictIDByClass[class].Load()
+		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
 		// Dict bytes unchanged; allow updating K (including downgrading to K=1)
 		// for the current dict whenever it differs from current/staged K.
 		curK := int(db.valueLogDictCurrentKByClass[class].Load())
@@ -1555,7 +1571,12 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// Seed compression selectors and K cache before exposing the new
 		// dictID via dictCurrentCached / last_applied_dict_id so callers that
 		// immediately write after observing publication see the seeded dict.
-		db.seedVlogCompressionSelectorsDictRatio(profile.PayloadRatio, profile.TotalRatio)
+		selectorClass := class
+		if classMode != vlogDictClassModeSplitOuterLeaf || publishedViaGlobalCurrent {
+			selectorClass = vlogDictClassSingleValue
+		}
+		db.publishDictGenerationToSelectors(selectorClass, dictID)
+		db.seedVlogCompressionSelectorsDictRatioForDict(dictID, profile.PayloadRatio, profile.TotalRatio)
 		db.valueLogDictKMu.Lock()
 		if db.valueLogDictKCache == nil {
 			db.valueLogDictKCache = make(map[uint64]int)

@@ -2117,3 +2117,99 @@ func TestValueLogRewriteOnline_DeferredCoalesceSwapCapAbortsCleanly(t *testing.T
 		}
 	}
 }
+
+func TestValueLogRewriteOnline_UnrestrictedLocalNonReducibleCachesAndSkipsPass2(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:      dir,
+		ValueLog: ValueLogOptions{Compression: ValueLogCompressionBlock, BlockCodec: ValueLogBlockZSTD},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	rawVal1 := bytes.Repeat([]byte("P"), 1<<20)
+	rawVal2 := bytes.Repeat([]byte("Q"), 1<<20)
+	writeCompressedLane253 := func(seq uint32, rid uint64, val []byte) page.ValuePtr {
+		walDir := filepath.Join(dir, "value_vlog")
+		if err := os.MkdirAll(walDir, 0o755); err != nil {
+			t.Fatalf("mkdir value_vlog: %v", err)
+		}
+		fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+		segPath := filepath.Join(walDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%d): %v", seq, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		registerTestValueLogProducer(t, dir, segPath, fileID)
+		return ptrs[0]
+	}
+	p1 := writeCompressedLane253(1, 13_100_001, rawVal1)
+	p2 := writeCompressedLane253(2, 13_200_001, rawVal2)
+	for _, kv := range []struct {
+		k string
+		p page.ValuePtr
+	}{
+		{"u1", p1},
+		{"u2", p2},
+	} {
+		b := d.NewBatch().(*Batch)
+		if err := b.SetPointer([]byte(kv.k), kv.p); err != nil {
+			t.Fatalf("SetPointer(%s): %v", kv.k, err)
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write(%s): %v", kv.k, err)
+		}
+		closeNoErr(t, b)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	opts := ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	}
+	stats1, err := d.ValueLogRewriteOnline(ctx, opts)
+	if err != nil {
+		t.Fatalf("pass 1 ValueLogRewriteOnline: %v", err)
+	}
+	if stats1.RecordsCopied != 0 {
+		t.Fatalf("pass 1 expected 0 RecordsCopied, got=%d", stats1.RecordsCopied)
+	}
+	if len(d.snapshotRewriteCoalesceSkipGroups()) != 1 {
+		t.Fatalf("expected non-reducible unrestricted local group cached after pass 1")
+	}
+
+	// Pass 2 must short-circuit via the skip cache before entering scanRoot.
+	scanCalled := false
+	unreg := registerValueLogRewriteScanRootHook(func(uint64) {
+		scanCalled = true
+	})
+	defer unreg()
+	stats2, err := d.ValueLogRewriteOnline(ctx, opts)
+	if err != nil {
+		t.Fatalf("pass 2 ValueLogRewriteOnline: %v", err)
+	}
+	if stats2.RecordsCopied != 0 {
+		t.Fatalf("pass 2 expected 0 RecordsCopied, got=%d", stats2.RecordsCopied)
+	}
+	if scanCalled {
+		t.Fatalf("pass 2 expected skip-cache short-circuit before scanning/copying")
+	}
+}

@@ -4508,22 +4508,22 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	deferPublishForSegmentReduction := (isCoalesceOnlyPlan || opts.RequireSegmentCountReduction) && sourceSegmentCount >= 2
+	skipGroupIDs := sourceIDs
+	skipGroupSizes := sourceSegmentBytes
+	if deferPublishForSegmentReduction && len(skipGroupIDs) == 0 && !restrictSource {
+		skipGroupIDs = oldValueIDs
+		skipGroupSizes = make(map[uint32]int64, len(oldValueIDs))
+		for id := range oldValueIDs {
+			skipGroupSizes[id] = fileSize(files[id])
+		}
+	}
 	if deferPublishForSegmentReduction {
 		if skipGroups := db.snapshotRewriteCoalesceSkipGroups(); len(skipGroups) > 0 {
-			checkIDs := sourceIDs
-			checkSizes := sourceSegmentBytes
-			if len(checkIDs) == 0 && !restrictSource {
-				checkIDs = oldValueIDs
-				checkSizes = make(map[uint32]int64, len(oldValueIDs))
-				for id := range oldValueIDs {
-					checkSizes[id] = fileSize(files[id])
-				}
-			}
 			liveForKey := sourceLiveByID
 			if liveForKey == nil {
 				liveForKey, _ = db.estimateValueLogLiveBytesBySegment(ctx)
 			}
-			if key := rewriteCoalesceGroupKey(db.effectiveValueLogRewriteMaxSegmentBytes(opts), checkIDs, checkSizes, liveForKey); key != "" {
+			if key := rewriteCoalesceGroupKey(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey); key != "" {
 				if _, skip := skipGroups[key]; skip {
 					db.populateNoSourceOnlineRewriteCounters(opts, &stats)
 					releaseSet()
@@ -5162,7 +5162,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 						if liveForKey == nil {
 							liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
 						}
-						db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), sourceIDs, sourceSegmentBytes, liveForKey)
+						db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
 					}
 					if isCoalesceOnlyPlan && !opts.RequireSegmentCountReduction {
 						var closeErr error
@@ -5215,7 +5215,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				if liveForKey == nil {
 					liveForKey, _ = db.estimateValueLogLiveBytesBySegment(context.Background())
 				}
-				db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), sourceIDs, sourceSegmentBytes, liveForKey)
+				db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
 			}
 			cleanupErr := cleanupUnpublishedRewriteWriter(writer)
 			writer = nil

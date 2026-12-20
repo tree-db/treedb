@@ -2,6 +2,7 @@ package caching
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1492,5 +1493,41 @@ func TestVlogGenerationRewrite_SwapCapExceededConsumesCoalescePair(t *testing.T)
 	}
 	if state := db.vlogGenerationSchedulerState.Load(); state != vlogGenerationSchedulerIdle {
 		t.Fatalf("expected scheduler state idle after swap-cap skip, got=%d", state)
+	}
+
+	// A swap-cap error joined with a cleanup error must NOT be swallowed as a
+	// clean non-fatal skip.
+	cleanupErr := errors.New("unpublished segment remove failed")
+	stub2 := &chunkEmptyThenSegmentCoalesceBackend{
+		DB:         backend,
+		rewriteErr: errors.Join(backenddb.ErrDeferredRewriteSwapCapExceeded, cleanupErr),
+		segPlan:    stub.segPlan,
+	}
+	dir2 := t.TempDir()
+	backend2, err := backenddb.Open(backenddb.Options{Dir: dir2, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend2: %v", err)
+	}
+	stub2.DB = backend2
+	db2, cleanup2 := openRewriteCoalesceTestDB(t, dir2, stub2)
+	t.Cleanup(cleanup2)
+	db2.valueLogGenerationWarmTarget = 4 << 20
+	db2.valueLogRewriteTriggerBytes = 1
+	db2.valueLogGenerationHotTarget = 0
+	db2.valueLogRewriteTriggerRatioPPM = 0
+	db2.valueLogRewriteBudgetBytes = 64 << 20
+	db2.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	var reportedErr error
+	db2.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		resultErr:      &reportedErr,
+	})
+	if !errors.Is(reportedErr, cleanupErr) {
+		t.Fatalf("expected joined cleanup error propagated, got=%v", reportedErr)
+	}
+	if state := db2.vlogGenerationSchedulerState.Load(); state != vlogGenerationSchedulerError {
+		t.Fatalf("expected scheduler state error when cleanup error joined with swap-cap, got=%d", state)
 	}
 }

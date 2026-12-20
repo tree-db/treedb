@@ -427,6 +427,41 @@ func TestAutoLeafPackDecisions(t *testing.T) {
 		if got := reconcileLeafPackWinnerCounters([]uint32{1, 2}, map[uint32]leafPackEncodingProfile{f1: dictLZ4Prof, f2: legacyBlockLZ4Prof}, dictLZ4Prof, true, compresspolicy.BoundedDecisionCounters{}); got.WinnerCodec != "dict_zstd" {
 			t.Fatalf("two profiles both emitting dict_zstd WinnerCodec=%q, want dict_zstd", got.WinnerCodec)
 		}
+
+		// Unpinned Auto, Balanced, and StorageDense packs receiving
+		// PromotionKeepMinLZ must preserve outer-leaf ZSTD dictionary eligibility
+		// (PromotionKeepMinLZ only compares non-dict codecs; dict admission is
+		// separately holdout-checked against BestNoDictBytes).
+		for _, tc := range []struct {
+			name   string
+			intent compresspolicy.Intent
+		}{
+			{name: "unpinned_auto", intent: compresspolicy.Intent{Goal: compresspolicy.GoalAuto, Tier: compresspolicy.TierColdCompact}},
+			{name: "balanced", intent: compresspolicy.Intent{Goal: compresspolicy.GoalBalanced, Tier: compresspolicy.TierColdCompact}},
+			{name: "storage_dense", intent: compresspolicy.Intent{Goal: compresspolicy.GoalStorageDense, Tier: compresspolicy.TierColdCompact}},
+		} {
+			dec := compresspolicy.Resolve(tc.intent, compresspolicy.StreamObservation{})
+			base := baseLeafPackEncodingProfile(tc.intent, dec, valuelog.BlockCodecZSTD)
+			if !base.allowDict {
+				t.Fatalf("%s: expected base.allowDict=true, got %+v", tc.name, base)
+			}
+			keptProf, _ := resolveLeafPackEncodingProfileForIntent(tc.intent, base, compresspolicy.PromotionDecision{
+				Action:      compresspolicy.PromotionKeepMinLZ,
+				TargetCodec: valuelog.BlockCodecMinLZ,
+			}, true)
+			if keptProf.codec != valuelog.BlockCodecMinLZ || !keptProf.allowDict {
+				t.Fatalf("%s: PromotionKeepMinLZ must keep codec=minlz and allowDict=true, got %+v", tc.name, keptProf)
+			}
+		}
+		// Explicit non-ZSTD pin in GoalAuto+ModeAuto receiving PromotionKeepMinLZ
+		// must still reject the ZSTD outer-leaf dictionary.
+		pinnedMinLZProf, _ := resolveLeafPackEncodingProfileForIntent(minlzIntent, prof, compresspolicy.PromotionDecision{
+			Action:      compresspolicy.PromotionKeepMinLZ,
+			TargetCodec: valuelog.BlockCodecMinLZ,
+		}, true)
+		if pinnedMinLZProf.allowDict {
+			t.Fatalf("explicit GoalAuto+ModeAuto+MinLZ pin must reject dict on PromotionKeepMinLZ, got %+v", pinnedMinLZProf)
+		}
 	})
 
 	t.Run("mode_dict_with_lz4_fallback_uses_outer_leaf_dict", func(t *testing.T) {

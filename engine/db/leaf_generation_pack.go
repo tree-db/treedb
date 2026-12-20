@@ -43,11 +43,14 @@ func leafPackIntentForbidsZSTD(packIntent compresspolicy.Intent) bool {
 }
 
 func leafPackDictCodec(packIntent compresspolicy.Intent, blockCodec valuelog.BlockCodec) valuelog.BlockCodec {
-	// Explicit ModeDict always uses the outer-leaf ZSTD dictionary encoder
-	// independently of the fallback block codec (e.g. unset->Snappy or LZ4).
-	if packIntent.Goal == compresspolicy.GoalAuto &&
-		packIntent.Override.HasMode &&
-		packIntent.Override.Mode == compresspolicy.ModeDict {
+	// Resolve the outer-leaf ZSTD dictionary encoder independently of the
+	// non-dict fallback block codec (e.g. unset->Snappy, ModeDict+LZ4, or
+	// PromotionKeepMinLZ under unpinned Auto/Balanced/StorageDense), while
+	// still honoring explicit non-ModeDict GoalAuto block codec pins.
+	if packIntent.Goal != compresspolicy.GoalAuto ||
+		(packIntent.Override.HasMode && packIntent.Override.Mode == compresspolicy.ModeDict) ||
+		!packIntent.Override.HasBlockCodec ||
+		packIntent.Override.BlockCodec == valuelog.BlockCodecNone {
 		return valuelog.BlockCodecZSTD
 	}
 	return blockCodec

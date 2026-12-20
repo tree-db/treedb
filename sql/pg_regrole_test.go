@@ -229,6 +229,24 @@ func TestPGRegRoleErrors(t *testing.T) {
 	if err := db.QueryRow(`SELECT r FROM t_def_regrole WHERE id = 1`).Scan(&oid); err != nil || !oid.Valid || oid.Int64 != 10 {
 		t.Fatalf("t_def_regrole.r = (%+v, %v), want (10, nil)", oid, err)
 	}
+	for _, bad := range []string{
+		`CREATE TABLE t_def_bad_int (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(123))`,
+		`CREATE TABLE t_def_bad_int_qual (id INT PRIMARY KEY, v BIGINT DEFAULT pg_catalog.to_regrole(123))`,
+		`CREATE TABLE t_def_bad_bool (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(true))`,
+	} {
+		if _, err := db.Exec(bad); err == nil {
+			t.Fatalf("expected invalid DEFAULT to be rejected: %s", bad)
+		}
+	}
+	if _, err := db.Exec(`CREATE TABLE t_def_null_regrole (id INT PRIMARY KEY, r OID DEFAULT to_regrole(NULL))`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(NULL): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_null_regrole (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_null_regrole: %v", err)
+	}
+	if err := db.QueryRow(`SELECT r FROM t_def_null_regrole WHERE id = 1`).Scan(&oid); err != nil || oid.Valid {
+		t.Fatalf("t_def_null_regrole.r = (%+v, %v), want (NULL, nil)", oid, err)
+	}
 }
 
 func TestPGRegRoleTxAndDomainDefault(t *testing.T) {

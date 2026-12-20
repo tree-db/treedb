@@ -391,8 +391,12 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
 		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
-			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
-			"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID":
+			return volatileDefaultType{rowType: collections.RowColInt64}, true
+		case "TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+			if !toRegRoleArgIsTextOrNull(n.Args) {
+				return volatileDefaultType{}, false
+			}
 			return volatileDefaultType{rowType: collections.RowColInt64}, true
 		case "RANDOM":
 			return volatileDefaultType{rowType: collections.RowColFloat64}, true
@@ -498,6 +502,20 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 		return out, haveType
 	}
 	return volatileDefaultType{}, false
+}
+
+func toRegRoleArgIsTextOrNull(args []Expr) bool {
+	if len(args) != 1 || args[0] == nil {
+		return false
+	}
+	if lit, ok := args[0].(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
+		return true
+	}
+	t, ok := inferVolatileDefaultType(args[0])
+	if !ok {
+		return true
+	}
+	return t.rowType == collections.RowColString
 }
 
 func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {

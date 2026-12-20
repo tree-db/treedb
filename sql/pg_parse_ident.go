@@ -351,7 +351,16 @@ func evalCoerceTextArrayParam(vals []query.Value) (query.Value, error) {
 		return vals[0], nil
 	}
 	if vals[0].Kind == query.KindString {
-		return query.EvalCastValue(vals[0], "TEXT[]", nil)
+		parsed, err := query.EvalCastValue(vals[0], "TEXT[]", nil)
+		if err != nil {
+			return query.Value{}, err
+		}
+		if parsed.Kind == query.KindArray {
+			if _, err := validateSQLPGArrayShape(parsed.Elems); err != nil {
+				return query.Value{}, err
+			}
+		}
+		return parsed, nil
 	}
 	return query.Value{}, schemaErr("42804", "COALESCE types text[] and %s cannot be matched", vals[0].Kind)
 }
@@ -476,6 +485,11 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if err != nil {
 			return err
 		}
+		if parsed.Kind == query.KindArray {
+			if _, err := validateSQLPGArrayShape(parsed.Elems); err != nil {
+				return err
+			}
+		}
 		*target = query.Lit(parsed)
 	case *CastExpr:
 		if !isCompatibleTextArrayCastTarget(x.TargetType) {
@@ -484,6 +498,35 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 	case *ArrayExpr:
 		if hasProvenIncompatibleArrayElem(x, lookupCol) {
 			return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
+		}
+	case *SubscriptExpr:
+		if exprIsTextArrayForCoalesce(x.Target, lookupCol) {
+			return schemaErr("42804", "%s types text[] and text cannot be matched", ctxName)
+		}
+	case *CaseExpr:
+		if !exprIsTextArrayForCoalesce(x, lookupCol) {
+			checkBranch := func(branch Expr) error {
+				if branch == nil {
+					return nil
+				}
+				if lit, ok := branch.(*LiteralExpr); ok {
+					if lit.Val.IsNullOrMissing() || lit.Val.Kind == query.KindString || lit.AsPGArray {
+						return nil
+					}
+					return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, lit.Val.Kind)
+				}
+				dummy := query.NullValue()
+				dummyExpr := query.Lit(dummy)
+				return coerceTextArrayArg(branch, &dummyExpr, ctxName, lookupCol)
+			}
+			for _, w := range x.Whens {
+				if err := checkBranch(w.Result); err != nil {
+					return err
+				}
+			}
+			if err := checkBranch(x.Else); err != nil {
+				return err
+			}
 		}
 	case *ParamExpr:
 		*target = query.CallCustom("COALESCE_TEXT_ARRAY_PARAM", evalCoerceTextArrayParam, *target)

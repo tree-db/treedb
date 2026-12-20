@@ -4506,6 +4506,52 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
+func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *tdbsql.LiteralExpr:
+		return x.Val.Kind == query.KindString
+	case *tdbsql.IdentExpr:
+		return inferExprOID(x, scope) == OIDText
+	case *tdbsql.CastExpr:
+		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.TargetType)), "PG_CATALOG.")
+		if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
+			norm = strings.TrimSpace(norm[:idx])
+		}
+		switch norm {
+		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
+			return true
+		}
+	case *tdbsql.BinaryExpr:
+		return x.Op == query.OpConcat
+	case *tdbsql.SubscriptExpr:
+		return inferExprOID(x.Target, scope) == OIDTextArray
+	case *tdbsql.FuncExpr:
+		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
+		switch upper {
+		case "LOWER", "UPPER", "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING":
+			return true
+		case "MIN", "MAX":
+			return len(x.Args) > 0 && isProvenTextScalarElem(x.Args[0], scope)
+		case "COALESCE":
+			hasText := false
+			for _, arg := range x.Args {
+				if isNullLiteralExpr(arg) {
+					continue
+				}
+				if !isProvenTextScalarElem(arg, scope) {
+					return false
+				}
+				hasText = true
+			}
+			return hasText
+		}
+	}
+	return false
+}
+
 func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	arr, ok := e.(*tdbsql.ArrayExpr)
 	if !ok || len(arr.Elements) == 0 {
@@ -4515,7 +4561,10 @@ func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 		if isNullLiteralExpr(elem) {
 			continue
 		}
-		if oid := inferExprOID(elem, scope); oid == OIDText || oid == OIDTextArray {
+		if isProvenTextScalarElem(elem, scope) {
+			continue
+		}
+		if oid := inferExprOID(elem, scope); oid == OIDTextArray {
 			continue
 		}
 		if isStringArrayExpr(elem, scope) {

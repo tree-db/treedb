@@ -275,6 +275,34 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `{2026-01-01}` {
 		t.Fatalf("COALESCE DATE[] column = %q, want {2026-01-01}", res.rows)
 	}
+	if res := c.simpleQuery(`CREATE TABLE t_date_scalar (id INT PRIMARY KEY, d DATE)`); res.err != nil {
+		t.Fatalf("CREATE TABLE t_date_scalar: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO t_date_scalar VALUES (1, '2026-01-01')`); res.err != nil {
+		t.Fatalf("INSERT t_date_scalar: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(ARRAY[d], '{}'::date[]) FROM t_date_scalar`); res.err != nil {
+		t.Fatalf("COALESCE ARRAY[DATE]: unexpected err: %v", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(ARRAY[abs(1)], ARRAY[abs(2)])`)
+	if res.err != nil {
+		t.Fatalf("COALESCE ARRAY[abs()]: unexpected err: %v", res.err)
+	}
+	if len(res.cols) == 1 && res.cols[0].OID == OIDTextArray {
+		t.Fatalf("COALESCE ARRAY[abs()]: got OIDTextArray (1009), want non-text[] OID")
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), CASE WHEN true THEN 123 ELSE 0 END)`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible CASE int: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), (parse_ident('x'))[1])`)
+	if res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE incompatible subscript scalar: got %v, want SQLSTATE 42804", res.err)
+	}
+	res = c.simpleQuery(`SELECT (COALESCE(parse_ident(NULL), '{{a},{b,c}}'))[1]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("COALESCE ragged literal fallback subscript: got %v, want SQLSTATE 2202E", res.err)
+	}
 	res = c.simpleQuery(`SELECT COALESCE((SELECT '{"x":["a"]}'::jsonb -> 'x'), '[]'::jsonb)`)
 	if res.err != nil {
 		t.Fatalf("COALESCE JSONB array scalar subquery: unexpected err: %v", res.err)

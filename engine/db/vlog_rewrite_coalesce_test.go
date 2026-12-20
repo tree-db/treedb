@@ -3738,3 +3738,123 @@ func TestValueLogRewriteOnline_FollowUpCancelAfterPublishMergesStats(t *testing.
 		t.Fatalf("expected non-zero final SegmentsAfter/BytesAfter, got segs=%d bytes=%d", stats.SegmentsAfter, stats.BytesAfter)
 	}
 }
+
+func TestValueLogRewriteOnline_DeferredAbortHidesOutputFromConcurrentRefresh(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Two sealed small lane-253 peers with 1 live record each.
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 32_100_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("A"), 2048)
+	})
+	ptrs2 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 32_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("B"), 2048)
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("h1"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer(1): %v", err)
+	}
+	if err := b.SetPointer([]byte("h2"), ptrs2[0]); err != nil {
+		t.Fatalf("SetPointer(2): %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	id3 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 3)
+
+	// Simulate a concurrent RefreshValueLogSet after the deferred output file
+	// (id3) is written and before cancellation aborts the deferred rewrite.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sawOutputHidden := false
+	refreshTriggered := false
+	prevHook := registerValueLogRewriteScanRootHook(func(uint64) {
+		if refreshTriggered {
+			return
+		}
+		// Only trigger once the deferred output file exists on disk.
+		outPath := filepath.Join(dir, "value_vlog", fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, 3))
+		if _, statErr := os.Stat(outPath); statErr != nil {
+			return
+		}
+		refreshTriggered = true
+		if err := d.RefreshValueLogSet(); err != nil {
+			t.Errorf("concurrent RefreshValueLogSet: %v", err)
+			return
+		}
+		set := d.valueLogManager.CurrentSetNoRefresh()
+		_, leaked := set.Files[id3]
+		_ = d.valueLogManager.Release(set)
+		sawOutputHidden = !leaked
+		cancel()
+	})
+	defer prevHook()
+
+	// Use BatchSize=1 so batch 1 writes to id3 before scanRoot/next hook?
+	// Even cleaner: cancel after calling RefreshValueLogSet directly during
+	// the test by forcing two roots OR checking with a second batch in the
+	// same root via BatchSize=1 and hook only on root; if root hook fired once
+	// before writing id3, run a direct refresh check via hidden ID helper too.
+	_, err = d.ValueLogRewriteOnline(cancelCtx, ValueLogRewriteOnlineOptions{
+		BatchSize:                    1,
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+	})
+	if refreshTriggered && !sawOutputHidden {
+		t.Fatalf("concurrent RefreshValueLogSet discovered unpublished deferred output %d", id3)
+	}
+	if refreshTriggered && !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after abort, got=%v", err)
+	}
+
+	// Directly verify HideUnpublishedSegment/UnhideUnpublishedSegment lifecycle
+	// on rewriteWriter: create deferred output, RefreshValueLogSet must NOT
+	// register it, cleanup removes file and releases hidden mark.
+	w := newRewriteWriter(filepath.Join(dir, "value_vlog"), defaultRewriteLaneID, 2, 1<<20)
+	w.hideUnpublishedManager = d.valueLogManager
+	if _, err := w.appendRawUnencodedValue(32_900_001, bytes.Repeat([]byte("H"), 1024)); err != nil {
+		t.Fatalf("appendRawUnencodedValue: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet with hidden deferred output: %v", err)
+	}
+	set := d.valueLogManager.CurrentSetNoRefresh()
+	_, leaked := set.Files[id3]
+	_ = d.valueLogManager.Release(set)
+	if leaked {
+		_ = cleanupUnpublishedRewriteWriter(w)
+		t.Fatalf("expected unpublished deferred output %d hidden from RefreshValueLogSet", id3)
+	}
+	if err := cleanupUnpublishedRewriteWriter(w); err != nil {
+		t.Fatalf("cleanupUnpublishedRewriteWriter: %v", err)
+	}
+	if d.valueLogManager.IsUnpublishedSegment(id3) {
+		t.Fatalf("expected hidden mark released for %d after cleanupUnpublishedRewriteWriter", id3)
+	}
+
+	// Subsequent retry succeeds cleanly and consolidates id1 + id2.
+	stats, err := d.ValueLogRewriteOnline(context.Background(), ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("retry ValueLogRewriteOnline: %v", err)
+	}
+	if stats.SourceSegmentsUnreferenced != 2 {
+		t.Fatalf("expected both peers consolidated on retry, got unref=%d", stats.SourceSegmentsUnreferenced)
+	}
+}

@@ -1956,3 +1956,77 @@ func TestVlogGenerationRewrite_MixedPassesRequiredContributingPeerIDs(t *testing
 		t.Fatalf("expected RequiredContributingPeerIDs=[%d %d] (excluding unrelated %d), got=%v", peerA, peerB, unrelatedC, gotPeers)
 	}
 }
+
+func TestVlogGenerationRewrite_StagedChunkEmptyWithGlobalTriggerDoesNotExecuteGenericPlan(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	staleChunkFileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(0, 1): %v", err)
+	}
+	peerA, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 1): %v", err)
+	}
+	peerB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID(253, 2): %v", err)
+	}
+	fallbackPlan := &backenddb.ValueLogRewritePlan{
+		SourceFileIDs:      []uint32{peerA, peerB},
+		SegmentsSelected:   2,
+		SelectedBytesTotal: 200 << 10,
+		SelectedBytesLive:  200 << 10,
+		SelectedSegments: []backenddb.ValueLogRewritePlanSegment{
+			{FileID: peerA, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+			{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		},
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{
+		DB: backend,
+		chunkPlanFn: func(int64) backenddb.ValueLogRewriteChunkPlan {
+			return backenddb.ValueLogRewriteChunkPlan{
+				SegmentFallbackPossible: true,
+				SegmentFallbackPlan:     fallbackPlan,
+			}
+		},
+		segPlan: *fallbackPlan,
+	}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	t.Cleanup(cleanup)
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteTriggerBytes = 1 // active global total-byte trigger
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	// Stage a chunk ledger on pass 1 (not yet confirmed).
+	stagedChunks := []backenddb.ValueLogRewritePlanChunk{
+		{FileID: staleChunkFileID, ChunkOffset: 0, BytesTotal: 100 << 10, BytesLive: 50 << 10, BytesStale: 50 << 10, StaleRatio: 0.50},
+	}
+	if err := db.setVlogGenerationRewriteChunkLedgerWithStage(stagedChunks, 1<<20, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("setVlogGenerationRewriteChunkLedgerWithStage: %v", err)
+	}
+
+	// Pass 2: staged chunk plan becomes empty while SegmentFallbackPossible is
+	// true and a global total-byte trigger is active. The staged chunk ledger
+	// must be cleared WITHOUT falling through to execute the generic plan.
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:    true,
+		skipCheckpoint: true,
+		debugSource:    "rewrite_stage_confirm",
+	})
+	if stub.rewriteCalls != 0 {
+		t.Fatalf("expected 0 rewrite calls when staged chunk confirmation empties under active global trigger, got=%d (ids=%v)", stub.rewriteCalls, stub.lastRewrite.SourceFileIDs)
+	}
+	if remaining, _, err := db.currentVlogGenerationRewriteChunkLedger(); err != nil {
+		t.Fatalf("currentVlogGenerationRewriteChunkLedger: %v", err)
+	} else if len(remaining) != 0 {
+		t.Fatalf("expected staged chunk ledger cleared, got=%+v", remaining)
+	}
+}

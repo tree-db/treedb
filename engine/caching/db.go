@@ -25678,6 +25678,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after age-blocked confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 					db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(chunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
 					db.debugVlogMaintf(
 						"rewrite_chunk_plan stale_ratio_trigger age_blocked chunks=%d stale_bytes=%d retry_after_ms=%d min_age_ms=%d",
@@ -25692,6 +25698,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after empty confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 					db.clearVlogGenerationRewriteAgeBlockedUntil()
 					updatePlanTimestamp = true
 				}
@@ -25702,6 +25714,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after age-blocked confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.setVlogGenerationRewriteAgeBlockedUntil(now.Add(chunkPlan.AgeBlockedMinRemainingAge), opts.automatic)
 				db.debugVlogMaintf(
@@ -25718,6 +25736,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after empty confirmation: %w", err))
 						return
 					}
+					shouldRewrite = false
+					rewriteQueue = nil
+					rewriteLedger = nil
+					rewriteQueueEligible = nil
+					rewriteLedgerEligible = nil
+					hasExecutableRewriteQueue = false
 				}
 				db.clearVlogGenerationRewriteAgeBlockedUntil()
 				updatePlanTimestamp = true

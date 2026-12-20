@@ -5107,6 +5107,9 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, db.valueLogIdentityPins)
+	if deferPublishForSegmentReduction {
+		writer.hideUnpublishedManager = db.valueLogManager
+	}
 	writer.laneOverflow = newRewriteLaneOverflowFunc(db.dir, db.valueLogManager, db.indexOuterLeavesInValueLog)
 	writer.coldValueFrameCap = coldValueFrameCap
 	writer.cipher = db.frameCipher
@@ -5782,6 +5785,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			registeredCreated = append(registeredCreated, seg)
 		}
+		writer.unhideUnpublishedSegments()
 		coalesceSegmentsRegistered = true
 		for i, batch := range pendingCoalesceBatches {
 			if i > 0 {
@@ -8243,6 +8247,8 @@ type rewriteWriter struct {
 	keepSafetyMargin           float64
 	leafDictID                 uint64
 	leafDict                   []byte
+	hideUnpublishedManager     *valuelog.Manager
+	hiddenUnpublishedIDs       []uint32
 	leafDictUseRawPages        bool
 	valueDictID                uint64
 	valueDict                  []byte
@@ -9516,9 +9522,20 @@ func (w *rewriteWriter) rotate() error {
 		nextSeq = candStartSeq + 1
 	}
 	path := filepath.Join(w.walDir, fmt.Sprintf("value-l%d-%06d.log", nextLane, nextSeq))
+	hideID := func() {
+		if w.hideUnpublishedManager != nil {
+			w.hideUnpublishedManager.HideUnpublishedSegment(fileID)
+			w.hiddenUnpublishedIDs = append(w.hiddenUnpublishedIDs, fileID)
+		}
+	}
 	if w.w == nil {
+		hideID()
 		writer, err := valuelog.NewWriterWithMetadata(path, fileID, w.stableResourcePins.MetadataOwner())
 		if err != nil {
+			if w.hideUnpublishedManager != nil && len(w.hiddenUnpublishedIDs) > 0 {
+				w.hiddenUnpublishedIDs = w.hiddenUnpublishedIDs[:len(w.hiddenUnpublishedIDs)-1]
+				w.hideUnpublishedManager.UnhideUnpublishedSegment(fileID)
+			}
 			return err
 		}
 		writer.SetBlockCompression(w.blockCodec, w.blockCompression)
@@ -9539,6 +9556,7 @@ func (w *rewriteWriter) rotate() error {
 		w.currentFileID = fileID
 		return nil
 	}
+	hideID()
 	if err := w.w.RotateTo(path, fileID); err != nil {
 		return err
 	}
@@ -10419,7 +10437,18 @@ func cleanupUnpublishedRewriteWriter(w *rewriteWriter) error {
 			cleanupErr = joinOriginalWriterCleanup(cleanupErr, err)
 		}
 	}
+	w.unhideUnpublishedSegments()
 	return cleanupErr
+}
+
+func (w *rewriteWriter) unhideUnpublishedSegments() {
+	if w == nil || w.hideUnpublishedManager == nil || len(w.hiddenUnpublishedIDs) == 0 {
+		return
+	}
+	for _, id := range w.hiddenUnpublishedIDs {
+		w.hideUnpublishedManager.UnhideUnpublishedSegment(id)
+	}
+	w.hiddenUnpublishedIDs = nil
 }
 
 func (w *rewriteWriter) createdSegmentsSnapshot() ([]rewriteCreatedSegment, error) {

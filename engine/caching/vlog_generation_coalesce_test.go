@@ -3839,3 +3839,265 @@ func TestVlogGenerationRewrite_ChargesCompletedWorkOnPostRewriteGCError(t *testi
 		t.Fatalf("expected completed+discarded bytes (3072) charged despite ValueLogGC error, got=%d", got)
 	}
 }
+
+type batchSizeForwardingCoalesceBackend struct {
+	*backenddb.DB
+	idA           uint32
+	idB           uint32
+	idC           uint32
+	peerBytes     int64
+	rejectedBatch int
+	chunkCalls    int
+	lastChunkOpts backenddb.ValueLogRewriteOnlineOptions
+	planCalls     int
+	lastPlanOpts  backenddb.ValueLogRewriteOnlineOptions
+	execCalls     int
+	lastExecOpts  backenddb.ValueLogRewriteOnlineOptions
+}
+
+func (b *batchSizeForwardingCoalesceBackend) selectPair(opts backenddb.ValueLogRewriteOnlineOptions) backenddb.ValueLogRewritePlan {
+	// With a two-peer budget across three comparable peers (A, B, C), a
+	// batch-specific rejection for (A, B) should steer selection to (A, C)
+	// only when the planner receives that matching BatchSize.
+	var picked []uint32
+	if opts.MaxSourceBytes >= 2*b.peerBytes {
+		if opts.BatchSize == b.rejectedBatch {
+			picked = []uint32{b.idA, b.idC}
+		} else {
+			picked = []uint32{b.idA, b.idB}
+		}
+	}
+	if len(picked) == 0 {
+		return backenddb.ValueLogRewritePlan{SegmentsTotal: 3}
+	}
+	segs := make([]backenddb.ValueLogRewritePlanSegment, 0, len(picked))
+	for _, id := range picked {
+		segs = append(segs, backenddb.ValueLogRewritePlanSegment{
+			FileID:       id,
+			BytesTotal:   b.peerBytes,
+			BytesLive:    b.peerBytes,
+			CoalesceOnly: true,
+			CoalescePeer: true,
+		})
+	}
+	return backenddb.ValueLogRewritePlan{
+		SegmentsTotal:      3,
+		SegmentsSelected:   len(segs),
+		BytesTotal:         3 * b.peerBytes,
+		BytesLive:          3 * b.peerBytes,
+		SelectedBytesTotal: int64(len(segs)) * b.peerBytes,
+		SelectedBytesLive:  int64(len(segs)) * b.peerBytes,
+		SourceFileIDs:      picked,
+		SelectedSegments:   segs,
+	}
+}
+
+func (b *batchSizeForwardingCoalesceBackend) ValueLogRewriteChunkPlan(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions, chunkBytes int64) (backenddb.ValueLogRewriteChunkPlan, error) {
+	b.chunkCalls++
+	b.lastChunkOpts = opts
+	return backenddb.ValueLogRewriteChunkPlan{
+		ChunkBytes:              chunkBytes,
+		SegmentFallbackPossible: true,
+	}, nil
+}
+
+func (b *batchSizeForwardingCoalesceBackend) ValueLogRewritePlan(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewritePlan, error) {
+	b.planCalls++
+	b.lastPlanOpts = opts
+	return b.selectPair(opts), nil
+}
+
+func (b *batchSizeForwardingCoalesceBackend) ValueLogRewriteOnline(_ context.Context, opts backenddb.ValueLogRewriteOnlineOptions) (backenddb.ValueLogRewriteStats, error) {
+	b.execCalls++
+	b.lastExecOpts = opts
+	return backenddb.ValueLogRewriteStats{
+		RecordsCopied:             len(opts.SourceFileIDs),
+		SourceSegmentsRequested:   len(opts.SourceFileIDs),
+		SourceBytesProcessed:      int64(len(opts.SourceFileIDs)) * b.peerBytes,
+		SourceFileIDsUnreferenced: append([]uint32(nil), opts.SourceFileIDs...),
+	}, nil
+}
+
+func TestVlogGenerationRewrite_PlannersForwardBatchSizeAndSelectAlternativePair(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	const (
+		nondefaultBatch = 1
+		peerBytes       = int64(100 << 10)
+		twoPeerBudget   = 2 * peerBytes
+	)
+	newFixture := func(t *testing.T) (*DB, *batchSizeForwardingCoalesceBackend, uint32, uint32, uint32, func()) {
+		t.Helper()
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		idA, err := valuelog.EncodeFileID(253, 1)
+		if err != nil {
+			t.Fatalf("EncodeFileID(253, 1): %v", err)
+		}
+		idB, err := valuelog.EncodeFileID(253, 2)
+		if err != nil {
+			t.Fatalf("EncodeFileID(253, 2): %v", err)
+		}
+		idC, err := valuelog.EncodeFileID(253, 3)
+		if err != nil {
+			t.Fatalf("EncodeFileID(253, 3): %v", err)
+		}
+		stub := &batchSizeForwardingCoalesceBackend{
+			DB:            backend,
+			idA:           idA,
+			idB:           idB,
+			idC:           idC,
+			peerBytes:     peerBytes,
+			rejectedBatch: nondefaultBatch,
+		}
+		db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+		// Write three incompressible lane-253 files after open so
+		// valueLogProtectedPaths() does not treat them as pre-existing
+		// protected segments and totalBytes exceeds the two-peer budget.
+		payload := make([]byte, int(peerBytes))
+		var rng uint32 = 0x9e3779b9
+		for i := range payload {
+			rng ^= rng << 13
+			rng ^= rng >> 17
+			rng ^= rng << 5
+			payload[i] = byte(rng)
+		}
+		writeFollowUpTestSegment(t, dir, 253, 1, 1, payload)
+		writeFollowUpTestSegment(t, dir, 253, 2, 2, payload)
+		writeFollowUpTestSegment(t, dir, 253, 3, 3, payload)
+		// Seed retained byte accounting with a separate path so the planner
+		// does not clamp maxSourceBytes down to the empty initial lane files,
+		// while leaving the three lane-253 test files unprotected.
+		retainedAccountingPath := filepath.Join(dir, "value_vlog", "value-l0-000099.log")
+		db.valueLogMu.Lock()
+		db.valueLogRetain[retainedAccountingPath] = struct{}{}
+		if db.externalVlogClosedSizes == nil {
+			db.externalVlogClosedSizes = make(map[string]int64)
+		}
+		db.externalVlogClosedSizes[retainedAccountingPath] = 3 * peerBytes
+		db.valueLogMu.Unlock()
+		if err := backend.RefreshValueLogSet(); err != nil {
+			cleanup()
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		db.valueLogRewriteBudgetRecords = nondefaultBatch
+		if got := db.valueLogRewriteBatchSize(); got != nondefaultBatch {
+			cleanup()
+			t.Fatalf("valueLogRewriteBatchSize()=%d want=%d", got, nondefaultBatch)
+		}
+		db.valueLogGenerationWarmTarget = 4 << 20
+		db.valueLogGenerationHotTarget = 0
+		db.valueLogRewriteMinSegmentAge = 0
+		db.valueLogRewriteBudgetBytes = twoPeerBudget
+		db.vlogGenerationRewriteBudgetTokensBytes.Store(twoPeerBudget)
+		db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+		db.vlogGenerationLastRewriteUnixNano.Store(0)
+		return db, stub, idA, idB, idC, cleanup
+	}
+
+	assertPair := func(t *testing.T, label string, got []uint32, wantA, wantC uint32) {
+		t.Helper()
+		if len(got) != 2 || got[0] != wantA || got[1] != wantC {
+			t.Fatalf("%s selected %v, want alternative pair [%d %d]", label, got, wantA, wantC)
+		}
+	}
+
+	t.Run("follow_up_planner", func(t *testing.T) {
+		db, stub, idA, _, idC, cleanup := newFixture(t)
+		defer cleanup()
+
+		// Follow-up coalescing confirms the peer group across two passes before executing.
+		if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, twoPeerBudget, 0, nil); err != nil {
+			t.Fatalf("runVlogGenerationFollowUpCoalesce(pass 1): %v", err)
+		}
+		if err := db.runVlogGenerationFollowUpCoalesce(stub, stub, vlogGenerationMaintenanceOptions{}, 0, twoPeerBudget, 0, nil); err != nil {
+			t.Fatalf("runVlogGenerationFollowUpCoalesce(pass 2): %v", err)
+		}
+		if stub.planCalls != 2 {
+			t.Fatalf("expected 2 follow-up plan calls, got=%d", stub.planCalls)
+		}
+		if stub.lastPlanOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("follow-up plan BatchSize=%d want=%d", stub.lastPlanOpts.BatchSize, nondefaultBatch)
+		}
+		if stub.execCalls != 1 {
+			t.Fatalf("expected 1 follow-up exec call, got=%d (lastPlanOpts=%+v)", stub.execCalls, stub.lastPlanOpts)
+		}
+		if stub.lastExecOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("follow-up exec BatchSize=%d want=%d", stub.lastExecOpts.BatchSize, nondefaultBatch)
+		}
+		assertPair(t, "follow-up exec", stub.lastExecOpts.SourceFileIDs, idA, idC)
+	})
+
+	t.Run("stale_ratio_planner", func(t *testing.T) {
+		db, stub, idA, _, idC, cleanup := newFixture(t)
+		defer cleanup()
+
+		db.valueLogRewriteTriggerRatioPPM = 300_000
+		db.valueLogRewriteTriggerBytes = 0
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+			bypassQuiet:    true,
+			skipCheckpoint: true,
+		})
+		if stub.chunkCalls < 1 {
+			t.Fatalf("expected stale-ratio chunk plan call, got=%d", stub.chunkCalls)
+		}
+		if stub.lastChunkOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("stale-ratio chunk plan BatchSize=%d want=%d", stub.lastChunkOpts.BatchSize, nondefaultBatch)
+		}
+		if stub.planCalls < 1 {
+			t.Fatalf("expected stale-ratio segment fallback plan call, got=%d", stub.planCalls)
+		}
+		if stub.lastPlanOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("stale-ratio segment plan BatchSize=%d want=%d", stub.lastPlanOpts.BatchSize, nondefaultBatch)
+		}
+		if stub.execCalls > 0 {
+			if stub.lastExecOpts.BatchSize != nondefaultBatch {
+				t.Fatalf("stale-ratio exec BatchSize=%d want=%d", stub.lastExecOpts.BatchSize, nondefaultBatch)
+			}
+			assertPair(t, "stale-ratio exec", stub.lastExecOpts.SourceFileIDs, idA, idC)
+		} else {
+			ledger, err := db.currentVlogGenerationRewriteLedger()
+			if err != nil {
+				t.Fatalf("currentVlogGenerationRewriteLedger: %v", err)
+			}
+			got := make([]uint32, 0, len(ledger))
+			for _, seg := range ledger {
+				got = append(got, seg.FileID)
+			}
+			if len(got) != 2 || got[0] != idA || got[1] != idC {
+				t.Fatalf("stale-ratio staged ledger selected %v, want alternative pair [%d %d] (lastPlanOpts.MaxSourceBytes=%d, lastPlanOpts.BatchSize=%d)", got, idA, idC, stub.lastPlanOpts.MaxSourceBytes, stub.lastPlanOpts.BatchSize)
+			}
+		}
+	})
+
+	t.Run("generic_planner", func(t *testing.T) {
+		db, stub, idA, _, idC, cleanup := newFixture(t)
+		defer cleanup()
+
+		db.valueLogRewriteTriggerRatioPPM = 0
+		db.valueLogRewriteTriggerBytes = 1
+		db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+			bypassQuiet:    true,
+			skipCheckpoint: true,
+		})
+		if stub.chunkCalls != 0 {
+			t.Fatalf("expected 0 chunk plan calls in generic planner path, got=%d", stub.chunkCalls)
+		}
+		if stub.planCalls < 1 {
+			t.Fatalf("expected generic plan call, got=%d", stub.planCalls)
+		}
+		if stub.lastPlanOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("generic plan BatchSize=%d want=%d", stub.lastPlanOpts.BatchSize, nondefaultBatch)
+		}
+		if stub.execCalls != 1 {
+			t.Fatalf("expected 1 generic exec call, got=%d (lastPlanOpts.MaxSourceBytes=%d, lastPlanOpts.BatchSize=%d, tokens=%d)", stub.execCalls, stub.lastPlanOpts.MaxSourceBytes, stub.lastPlanOpts.BatchSize, db.vlogGenerationRewriteBudgetTokensBytes.Load())
+		}
+		if stub.lastExecOpts.BatchSize != nondefaultBatch {
+			t.Fatalf("generic exec BatchSize=%d want=%d", stub.lastExecOpts.BatchSize, nondefaultBatch)
+		}
+		assertPair(t, "generic exec", stub.lastExecOpts.SourceFileIDs, idA, idC)
+	})
+}

@@ -23341,6 +23341,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	protectedPaths := db.valueLogProtectedPaths()
 	protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 	followPlanOpts := backenddb.ValueLogRewriteOnlineOptions{
+		BatchSize:                            db.valueLogRewriteBatchSize(),
 		MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
 		MaxSourceSegments:                    0,
 		MaxSourceBytes:                       remainingBudget,
@@ -25917,6 +25918,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		}
 		protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
+			BatchSize:                            db.valueLogRewriteBatchSize(),
 			MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
 			MaxSourceSegments:                    0,
 			MaxSourceBytes:                       maxSourceBytes,
@@ -26368,6 +26370,7 @@ planned:
 				minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForGenericPass(totalBytes)
 				protectedRootIDs, protectedSystemRootIDs := db.publishedLeafGenerationProtectionIDs()
 				plan, err := planner.ValueLogRewritePlan(ctx, backenddb.ValueLogRewriteOnlineOptions{
+					BatchSize:                            db.valueLogRewriteBatchSize(),
 					MaxSegmentBytes:                      db.valueLogGenerationWarmTarget,
 					MaxSourceSegments:                    0,
 					MaxSourceBytes:                       maxSourceBytes,

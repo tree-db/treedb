@@ -537,7 +537,9 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
-	if err := validateColumnDefaultExprAST(col, expr); err != nil {
+	valCol := col
+	valCol.Nullable = true
+	if err := validateColumnDefaultExprAST(valCol, expr); err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}
 	if columnDefaultIsVolatile(expr) {
@@ -545,7 +547,7 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 		if !ok {
 			return fmt.Errorf("treedb/sql: volatile default for column %q cannot be statically validated against new type %s (use DROP DEFAULT first)", col.Name, targetType)
 		}
-		if !volatileDefaultExprCompatible(inferred, col) {
+		if !volatileDefaultExprCompatible(inferred, valCol) {
 			return fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with new type %s (use DROP DEFAULT first)", col.Name, inferred, targetType)
 		}
 		if targetUT != nil {
@@ -553,7 +555,7 @@ func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDe
 		}
 		return nil
 	}
-	rv, err := evalColumnDefaultExpr(ctx, col, expr, mgr)
+	rv, err := evalColumnDefaultExpr(ctx, valCol, expr, mgr)
 	if err != nil {
 		return fmt.Errorf("treedb/sql: default for column %q is incompatible with new type %s (use DROP DEFAULT first): %w", col.Name, targetType, err)
 	}

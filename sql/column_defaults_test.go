@@ -2331,3 +2331,163 @@ func TestColumnDefaultsUUIDVolatileTemporalRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnDefaultsExplicitDefaultEvalOrder(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE a (id INT PRIMARY KEY DEFAULT nextval('aseq'), k INT)`); err != nil {
+		t.Fatalf("CREATE TABLE a: %v", err)
+	}
+
+	// Fresh sequence: explicit DEFAULT must run before currval('aseq').
+	var id, k int64
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (DEFAULT, currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (DEFAULT, currval) on fresh sequence: %v", err)
+	}
+	if id != 1 || k != 1 {
+		t.Fatalf("row 1: got (%d, %d), want (1, 1)", id, k)
+	}
+
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (nextval('aseq'), currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (nextval, currval): %v", err)
+	}
+	if id != 2 || k != 2 {
+		t.Fatalf("row 2: got (%d, %d), want (2, 2)", id, k)
+	}
+
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (id, k) VALUES (DEFAULT, currval('aseq')) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (DEFAULT, currval) #2: %v", err)
+	}
+	if id != 3 || k != 3 {
+		t.Fatalf("row 3: got (%d, %d), want (3, 3)", id, k)
+	}
+
+	// Reverse column order: currval runs before explicit DEFAULT nextval.
+	if err := conn.QueryRowContext(ctx, `INSERT INTO a (k, id) VALUES (currval('aseq'), DEFAULT) RETURNING id, k`).Scan(&id, &k); err != nil {
+		t.Fatalf("INSERT (currval, DEFAULT): %v", err)
+	}
+	if id != 4 || k != 3 {
+		t.Fatalf("row 4: got (%d, %d), want (4, 3)", id, k)
+	}
+}
+
+func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'))`); err != nil {
+		t.Fatalf("CREATE TABLE g_tx: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_tx (id, n) VALUES (1, 100)`); err != nil {
+		t.Fatalf("INSERT g_tx: %v", err)
+	}
+
+	// Explicit transaction path.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var gotN int64
+	err = tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// Sequence must not have been consumed.
+	var nextVal int64
+	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
+		t.Fatalf("SELECT nextval after explicit tx rejection: %v", err)
+	}
+	if nextVal != 1 {
+		t.Fatalf("explicit tx rejection consumed sequence: got nextval=%d, want 1", nextVal)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM g_tx WHERE id = 1`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT g_tx: %v", err)
+	}
+	if gotN != 100 {
+		t.Fatalf("explicit tx rejection modified row: got n=%d, want 100", gotN)
+	}
+
+	// Implicit constraint transaction path (CHECK constraint forces in-tx execution).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_check (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'), CHECK (n > 0))`); err != nil {
+		t.Fatalf("CREATE TABLE g_check: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO g_check (id, n) VALUES (1, 200)`); err != nil {
+		t.Fatalf("INSERT g_check: %v", err)
+	}
+	err = db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
+		t.Fatalf("SELECT nextval after implicit constraint tx rejection: %v", err)
+	}
+	if nextVal != 2 {
+		t.Fatalf("implicit constraint tx rejection consumed sequence: got nextval=%d, want 2", nextVal)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM g_check WHERE id = 1`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT g_check: %v", err)
+	}
+	if gotN != 200 {
+		t.Fatalf("implicit constraint tx rejection modified row: got n=%d, want 200", gotN)
+	}
+}
+
+func TestColumnDefaultsAlterNotNullDefaultNullTypeChange(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	// Autocommit path.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE b_auto (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE b_auto: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE b_auto ALTER COLUMN n TYPE DOUBLE PRECISION`); err != nil {
+		t.Fatalf("autocommit ALTER TABLE b_auto TYPE DOUBLE PRECISION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_auto (id, n) VALUES (1, DEFAULT)`); err == nil {
+		t.Fatal("expected INSERT DEFAULT NULL into NOT NULL column b_auto to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error for b_auto, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_auto (id, n) VALUES (1, 1.5)`); err != nil {
+		t.Fatalf("INSERT valid double into b_auto: %v", err)
+	}
+
+	// Transactional path.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE b_tx (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE b_tx: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE b_tx ALTER COLUMN n TYPE DOUBLE PRECISION`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("transactional ALTER TABLE b_tx TYPE DOUBLE PRECISION: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_tx (id, n) VALUES (1, DEFAULT)`); err == nil {
+		t.Fatal("expected INSERT DEFAULT NULL into NOT NULL column b_tx to fail")
+	} else if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL error for b_tx, got: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO b_tx (id, n) VALUES (1, 2.5)`); err != nil {
+		t.Fatalf("INSERT valid double into b_tx: %v", err)
+	}
+}

@@ -3116,6 +3116,30 @@ func prepareInsertRowSchema(
 
 	defaultCtx := ctx
 	defaultStmtTimeInit := false
+	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
+		if !defaultStmtTimeInit {
+			defaultCtx = ensureColumnDefaultStatementCtx(ctx)
+			defaultStmtTimeInit = true
+		}
+		rv, err := evalColumnDefaultRowValue(defaultCtx, sc, mgr)
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		if ut, isEnum := enumCols[sc.Name]; isEnum {
+			if ut.Kind == UserTypeDomain {
+				rv, err = coerceRowValueForDomain(ut, sc, rv)
+				if err != nil {
+					return collections.RowValue{}, err
+				}
+			} else if err := validateRowValueForEnum(ut, rv); err != nil {
+				return collections.RowValue{}, err
+			}
+		}
+		if rv.IsNull && !sc.Nullable {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+		}
+		return rv, nil
+	}
 	var statementTimestamp string
 	for ri, row := range stmt.Rows {
 		if len(row) > len(cols) {
@@ -3161,6 +3185,12 @@ func prepareInsertRowSchema(
 					continue
 				}
 				if sc.DefaultExpr != "" {
+					rv, err := evalInsertDefault(sc)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[si] = rv
+					assigned[si] = true
 					continue
 				}
 				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
@@ -3228,26 +3258,9 @@ func prepareInsertRowSchema(
 				assigned[si] = true
 			} else if !assigned[si] && sc.GeneratedExpr == "" {
 				if sc.DefaultExpr != "" {
-					if !defaultStmtTimeInit {
-						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
-						defaultStmtTimeInit = true
-					}
-					rv, err := evalColumnDefaultRowValue(defaultCtx, sc, mgr)
+					rv, err := evalInsertDefault(sc)
 					if err != nil {
 						return nil, nil, err
-					}
-					if ut, isEnum := enumCols[sc.Name]; isEnum {
-						if ut.Kind == UserTypeDomain {
-							rv, err = coerceRowValueForDomain(ut, sc, rv)
-							if err != nil {
-								return nil, nil, err
-							}
-						} else if err := validateRowValueForEnum(ut, rv); err != nil {
-							return nil, nil, err
-						}
-					}
-					if rv.IsNull && !sc.Nullable {
-						return nil, nil, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
 					}
 					cells[si] = rv
 					assigned[si] = true

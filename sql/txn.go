@@ -1540,6 +1540,9 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err != nil {
 			return nil, err
 		}
+		if hasVolatileDefaultOps(singleOps) {
+			return nil, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
+		}
 		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 			return nil, err
 		} else if ok {

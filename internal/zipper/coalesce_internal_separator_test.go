@@ -1147,6 +1147,79 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name        string
+		explicitSep bool
+		populate    bool
+	}{
+		{name: "explicit-low-empty-predecessor-repaired-successor", explicitSep: false, populate: false},
+		{name: "explicit-low-empty-predecessor-explicit-successor", explicitSep: true, populate: false},
+		{name: "explicit-low-populated-predecessor-repaired-successor", explicitSep: false, populate: true},
+		{name: "explicit-low-populated-predecessor-explicit-successor", explicitSep: true, populate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, z, buildLeaf, buildInternal := setup(t)
+			leftSub := buildInternal([]internalEntry{
+				{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))},
+			})
+			var firstLeaf uint64
+			if tc.populate {
+				firstLeaf = buildLeaf([][2]string{{"m", "old"}})
+			} else {
+				firstLeaf = buildLeaf(nil)
+			}
+			var secondSep []byte
+			if tc.explicitSep {
+				secondSep = []byte("m")
+			} else {
+				secondSep = []byte{}
+			}
+			rightEntries := []internalEntry{
+				{key: []byte("m"), child: page.PageChildRef(firstLeaf)},
+				{key: secondSep, child: page.PageChildRef(buildLeaf([][2]string{{"m", "2"}, {"n", "3"}}))},
+			}
+			if tc.explicitSep {
+				rightEntries = append(rightEntries, internalEntry{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))})
+			}
+			rightSub := buildInternal(rightEntries)
+			rootID := buildInternal([]internalEntry{
+				{key: []byte{}, child: page.PageChildRef(leftSub)},
+				{key: []byte("m"), child: page.PageChildRef(rightSub)},
+			})
+			wb := batch.New(nil, 1024)
+			defer wb.Close()
+			if err := wb.DeleteRange([]byte("a"), []byte("z")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.populate {
+				if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+					t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation, got %v", err)
+				}
+				if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+					t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation, got %v", err)
+				}
+				return
+			}
+			res, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true})
+			if err != nil {
+				t.Fatalf("ApplyWithOptions failed: %v", err)
+			}
+			if got := collectLeafEntriesForTest(t, p, res.RootID); len(got) != 0 {
+				t.Fatalf("expected all entries deleted, got %v", got)
+			}
+			retired := false
+			for _, id := range res.PendingRetiredPages {
+				if id == firstLeaf {
+					retired = true
+					break
+				}
+			}
+			if !retired {
+				t.Fatalf("expected empty firstLeaf %d to be retired, got %v", firstLeaf, res.PendingRetiredPages)
+			}
+		})
+	}
+
 	t.Run("ancestor-upper-fence-tighter-than-explicit-sibling", func(t *testing.T) {
 		_, _, z, buildLeaf, buildInternal := setup(t)
 		leftSub := buildInternal([]internalEntry{

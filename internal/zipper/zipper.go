@@ -5405,6 +5405,9 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		}
 		return b.maxKey, true, nil
 	}
+	canDropEmptyLeftEdge := func(prev normalizedInternalEntry, sep []byte) bool {
+		return len(out) == 1 && len(low) > 0 && bytes.Equal(sep, low) && (len(prev.key) == 0 || bytes.Equal(prev.key, low))
+	}
 	for i, e := range raw {
 		if i == 0 {
 			if len(e.key) > 0 {
@@ -5426,15 +5429,12 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 			if high != nil && bytes.Compare(e.key, high) >= 0 {
 				return nil, nil, fmt.Errorf("%w: internal separator at child %d exceeds inherited upper bound", ErrSpanNativeReducerValidation, i)
 			}
-			if len(prev.key) > 0 && bytes.Compare(e.key, prev.key) <= 0 {
-				return nil, nil, fmt.Errorf("%w: non-monotonic internal separator at child %d", ErrSpanNativeReducerValidation, i)
-			}
 			if len(low) > 0 && bytes.Equal(e.key, low) {
 				_, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 				if maxErr != nil {
 					return nil, nil, maxErr
 				}
-				if len(out) == 1 && len(prev.key) == 0 && !hasPrevMax {
+				if canDropEmptyLeftEdge(prev, e.key) && !hasPrevMax {
 					// Preceding sibling is a redundant empty left-edge leaf; drop
 					// it so we never emit a zero-width [low, low) span.
 					dropped = append(dropped, prev.child)
@@ -5447,6 +5447,9 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 					continue
 				}
 				return nil, nil, fmt.Errorf("%w: internal separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
+			}
+			if len(prev.key) > 0 && bytes.Compare(e.key, prev.key) <= 0 {
+				return nil, nil, fmt.Errorf("%w: non-monotonic internal separator at child %d", ErrSpanNativeReducerValidation, i)
 			}
 			out = append(out, e)
 			continue
@@ -5479,21 +5482,12 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 		if len(low) > 0 && bytes.Compare(firstKey, low) < 0 {
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d precedes inherited lower bound", ErrSpanNativeReducerValidation, i)
 		}
-		if len(prev.key) > 0 && bytes.Compare(firstKey, prev.key) <= 0 {
-			return nil, nil, fmt.Errorf("%w: repaired separator at child %d does not exceed previous separator", ErrSpanNativeReducerValidation, i)
-		}
 		prevMax, hasPrevMax, maxErr := checkPrevBounds(prev, i)
 		if maxErr != nil {
 			return nil, nil, maxErr
 		}
-		if hasPrevMax && bytes.Compare(firstKey, prevMax) <= 0 {
-			return nil, nil, fmt.Errorf("%w: repaired separator at child %d overlaps previous child", ErrSpanNativeReducerValidation, i)
-		}
-		if err := checkUpperBounds(eb.maxKey, i); err != nil {
-			return nil, nil, err
-		}
 		if len(low) > 0 && bytes.Equal(firstKey, low) {
-			if len(out) == 1 && len(prev.key) == 0 && !hasPrevMax {
+			if canDropEmptyLeftEdge(prev, firstKey) && !hasPrevMax {
 				// Preceding sibling is a redundant empty left-edge leaf; drop
 				// it so we never emit a zero-width [low, low) span.
 				dropped = append(dropped, prev.child)
@@ -5506,6 +5500,15 @@ func (z *Zipper) normalizeMalformedInternalChildren(oldNode *node.Node, low, hig
 				continue
 			}
 			return nil, nil, fmt.Errorf("%w: repaired separator at child %d equals inherited lower bound with non-empty predecessor", ErrSpanNativeReducerValidation, i)
+		}
+		if len(prev.key) > 0 && bytes.Compare(firstKey, prev.key) <= 0 {
+			return nil, nil, fmt.Errorf("%w: repaired separator at child %d does not exceed previous separator", ErrSpanNativeReducerValidation, i)
+		}
+		if hasPrevMax && bytes.Compare(firstKey, prevMax) <= 0 {
+			return nil, nil, fmt.Errorf("%w: repaired separator at child %d overlaps previous child", ErrSpanNativeReducerValidation, i)
+		}
+		if err := checkUpperBounds(eb.maxKey, i); err != nil {
+			return nil, nil, err
 		}
 		e.key = firstKey
 		e.repaired = true

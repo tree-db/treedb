@@ -1430,7 +1430,17 @@ func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bo
 		if isDictCandidate(c) && s.seededCandidates[c] {
 			samples = 0
 		}
-		score := s.candidateScore(c)
+		var score float64
+		if samples == 0 {
+			// Unmeasured candidates (including seeded dictionaries) carry
+			// throughput priors relative to a unit baseline. Dividing those
+			// priors by a slow observed codec's bytes/ns can make tiny prior
+			// differences outweigh even a strong dictionary ratio.
+			baseline := compresspolicy.Gen0CandidateStats{ThroughputBytesPerNs: 1}
+			score = compresspolicy.ScoreGen0Candidate(s.effectiveIntent(), baseline, candidateToGen0Stats(c, m))
+		} else {
+			score = s.candidateScore(c)
+		}
 		if !found || samples < bestSamples || (samples == bestSamples && score > bestScore) {
 			best = c
 			bestSamples = samples

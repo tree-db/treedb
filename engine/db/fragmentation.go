@@ -362,6 +362,18 @@ func (db *DB) IndexVacuumTriggerReportContext(ctx context.Context) (IndexVacuumT
 // FragmentationReport returns best-effort structural stats about the user index
 // that help diagnose scan regressions after churn.
 func (db *DB) FragmentationReport() (map[string]string, error) {
+	return db.fragmentationReport(0, nil)
+}
+
+// CheckpointSparseDecision returns no report when the observed DATA prefix
+// already rules out vacuum. Never expose a partial report as a public census.
+func (db *DB) CheckpointSparseDecision(size uint64) (map[string]string, bool, error) {
+	var stopped bool
+	m, err := db.fragmentationReport(size, &stopped)
+	return m, stopped, err
+}
+
+func (db *DB) fragmentationReport(size uint64, stopped *bool) (map[string]string, error) {
 	emitFragmentationProbeEvent(FragmentationProbeEventFullReport)
 	snap := db.AcquireSnapshot()
 	if snap == nil || snap.idx == nil || snap.state == nil {
@@ -533,7 +545,20 @@ func (db *DB) FragmentationReport() (map[string]string, error) {
 	out["treedb.graveyard.max_seq"] = fmt.Sprintf("%d", graveyard.MaxSeq)
 
 	emitFragmentationProbeEvent(FragmentationProbeEventFullCollectionRootWalk)
-	if collection, err := collectionRootFragmentationStats(idx, snap.state); err != nil {
+	// Collection traversal errors inhibit vacuum, just like a proven
+	// non-trigger. Conversion errors propagate, so require extents small
+	// enough for every possible unique physical span to fit in ppm.
+	var target uint64
+	const safeSpan = ^uint64(0) / 1000000
+	if stopped != nil && size != 0 && totalPages <= safeSpan && idx.pager.PrimaryBankPageCount() <= safeSpan {
+		target = 1 + (size-1)/(3*page.PageSize)
+	}
+	collection, err := collectionPrefix(context.Background(), idx, snap.state, snap.reader, target)
+	if err == errDensePrefix {
+		*stopped = true
+		return nil, nil
+	}
+	if err != nil {
 		out["treedb.collection_roots.error"] = err.Error()
 	} else {
 		if err := collection.into(out); err != nil {
@@ -623,6 +648,16 @@ func collectionRootFragmentationStatsWithContext(ctx context.Context, idx *index
 }
 
 func collectionRootFragmentationStatsWithReader(ctx context.Context, idx *indexGen, state *DBState, reader tree.ValueLogReader) (collectionRootFragmentation, error) {
+	return collectionPrefix(ctx, idx, state, reader, 0)
+}
+
+var errDensePrefix = fmt.Errorf("checkpoint DATA prefix rules out vacuum")
+
+func collectionPrefix(ctx context.Context, idx *indexGen, state *DBState, reader tree.ValueLogReader, target uint64) (collectionRootFragmentation, error) {
+	return collectionPrefixObserved(ctx, idx, state, reader, target, nil)
+}
+
+func collectionPrefixObserved(ctx context.Context, idx *indexGen, state *DBState, reader tree.ValueLogReader, target uint64, onDataPage func()) (collectionRootFragmentation, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -699,6 +734,13 @@ func collectionRootFragmentationStatsWithReader(ctx context.Context, idx *indexG
 				return nil
 			}
 			out.pages++
+			if onDataPage != nil {
+				onDataPage()
+			}
+			// Ignore system, user and both meta pages for a conservative lower bound.
+			if target != 0 && out.pages >= target {
+				return errDensePrefix
+			}
 			if !out.hasPagerBackedID {
 				out.minPageID = pageID
 				out.maxPageID = pageID

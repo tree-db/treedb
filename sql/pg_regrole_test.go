@@ -233,10 +233,29 @@ func TestPGRegRoleErrors(t *testing.T) {
 		`CREATE TABLE t_def_bad_int (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(123))`,
 		`CREATE TABLE t_def_bad_int_qual (id INT PRIMARY KEY, v BIGINT DEFAULT pg_catalog.to_regrole(123))`,
 		`CREATE TABLE t_def_bad_bool (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(true))`,
+		`CREATE TABLE t_def_bad_len (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(length('abc')))`,
+		`CREATE TABLE t_def_bad_cast (id INT PRIMARY KEY, v BIGINT DEFAULT to_regrole(123)::bigint)`,
 	} {
 		if _, err := db.Exec(bad); err == nil {
 			t.Fatalf("expected invalid DEFAULT to be rejected: %s", bad)
 		}
+	}
+	if _, err := db.Exec(`CREATE ROLE alice_def_oid`); err != nil {
+		t.Fatalf("CREATE ROLE alice_def_oid: %v", err)
+	}
+	var defAliceOID stdsql.NullInt64
+	if err := db.QueryRow(`SELECT to_regrole('alice_def_oid')`).Scan(&defAliceOID); err != nil || !defAliceOID.Valid || defAliceOID.Int64 <= 0 {
+		t.Fatalf("to_regrole('alice_def_oid') = (%+v, %v), want positive OID", defAliceOID, err)
+	}
+	if _, err := db.Exec(`CREATE TABLE t_def_oid_cast (id INT PRIMARY KEY, r OID DEFAULT to_regrole('alice_def_oid')::oid, rq OID DEFAULT pg_catalog.to_regrole('alice_def_oid')::oid)`); err != nil {
+		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(...)::oid: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_def_oid_cast (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into t_def_oid_cast: %v", err)
+	}
+	var rCast, rqCast stdsql.NullInt64
+	if err := db.QueryRow(`SELECT r, rq FROM t_def_oid_cast WHERE id = 1`).Scan(&rCast, &rqCast); err != nil || !rCast.Valid || rCast.Int64 != defAliceOID.Int64 || !rqCast.Valid || rqCast.Int64 != defAliceOID.Int64 {
+		t.Fatalf("t_def_oid_cast = (%+v, %+v, %v), want (%d, %d, nil)", rCast, rqCast, err, defAliceOID.Int64, defAliceOID.Int64)
 	}
 	if _, err := db.Exec(`CREATE TABLE t_def_null_regrole (id INT PRIMARY KEY, r OID DEFAULT to_regrole(NULL))`); err != nil {
 		t.Fatalf("CREATE TABLE with DEFAULT to_regrole(NULL): %v", err)

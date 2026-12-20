@@ -19274,7 +19274,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForRecords(segment)
 				recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, rawForSelector, storedForSelector)
 			}
-			db.observeVlogWriteMode(l, plan.writeMode, codec, rawForSelector, unitForSelector, storedForSelector, plan.probe, plan.wallNs)
+			db.observeVlogWriteModeWithDictID(l, plan.writeMode, codec, plan.dictID, rawForSelector, unitForSelector, storedForSelector, plan.probe, plan.wallNs)
 		}
 	}
 
@@ -20976,7 +20976,7 @@ func (db *DB) appendValueLogInternalObservedWithWorkerOptionsPinned(l *lane, dic
 		outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForRecords(records)
 		recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, rawForSelector, storedForSelector)
 	}
-	db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, rawForSelector, unitForSelector, storedForSelector, probeCompression, selectorWallNs)
+	db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, rawForSelector, unitForSelector, storedForSelector, probeCompression, selectorWallNs)
 
 	if bytesWrittenLive > 0 {
 		l.vlogLiveBytes.Add(bytesWrittenLive)
@@ -21424,7 +21424,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 				outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForValue(value)
 				recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, len(value), storedForSelector)
 			}
-			db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
+			db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
 			return ptr, retainPath, nil
 		}
 
@@ -21726,7 +21726,7 @@ func (db *DB) appendValueLogOneInternalPinned(l *lane, dictID uint64, dict []byt
 		outerLeafCodecKind := db.classifyVlogOuterLeafCodecKindForValue(value)
 		recordLaneVlogOuterLeafCodecObservation(l, outerLeafCodecKind, len(value), storedForSelector)
 	}
-	db.observeVlogWriteMode(l, finalWriteMode, finalBlockCodec, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
+	db.observeVlogWriteModeWithDictID(l, finalWriteMode, finalBlockCodec, dictID, len(value), len(value), storedForSelector, probeCompression, selectorWallNs)
 	if totalBytes > 0 {
 		l.vlogLiveBytes.Add(totalBytes)
 	}

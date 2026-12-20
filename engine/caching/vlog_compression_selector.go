@@ -418,12 +418,21 @@ func (s *vlogCompressionSelector) setDictGenerationLocked(gen uint64) {
 	s.compCache = compresspolicy.CompetitionCache{}
 	if prev != 0 && gen != 0 {
 		// Transitioning between two nonzero dictionary IDs invalidates the
-		// previous dictionary's measured/seeded metrics so the new dictionary is
-		// evaluated cleanly while preserving seed hints on 0 -> first dictID.
+		// previous dictionary's measured/seeded metrics and incumbent dwell state
+		// so the new dictionary cannot inherit the old dictionary's preference.
 		s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{}
 		s.metrics[vlogAutoCandidateDictLZ4] = vlogCandidateMetrics{}
 		s.seededCandidates[vlogAutoCandidateDict] = false
 		s.seededCandidates[vlogAutoCandidateDictLZ4] = false
+		if isDictCandidate(s.currentCandidate) {
+			seedCand := blockCandidateFromCodec(s.seedCodec)
+			if s.candidateAllowedLocked(seedCand) {
+				s.currentCandidate = seedCand
+			} else {
+				s.currentCandidate = vlogAutoCandidateOff
+			}
+			s.modeBytes = 0
+		}
 	}
 }
 
@@ -534,6 +543,12 @@ func computeSelectorGeometry(intent compresspolicy.Intent, rawPayloadBytes, unit
 func (s *vlogCompressionSelector) competeGen0Locked(dictAvailable bool, rawPayloadBytes, unitPayloadBytes int) (compresspolicy.CompetitionResult, valuelog.FrameGeometryDecision, bool) {
 	intent := s.effectiveIntent()
 	stream := selectorStreamClass(intent)
+	if intent.Goal == compresspolicy.GoalAuto && intent.Override.HasMode && intent.Override.Mode == compresspolicy.ModeDict {
+		// Aggressive dictionary mode explicitly enables the selector to adapt
+		// between dictionary and block codecs; do not activate CompeteCandidates'
+		// preferDictOnly filter that would suppress better/faster block codecs.
+		intent.Override.Mode = compresspolicy.ModeAuto
+	}
 	obj := compresspolicy.ObjectiveAuto
 	if unitPayloadBytes <= 0 {
 		unitPayloadBytes = rawPayloadBytes
@@ -2163,6 +2178,10 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 }
 
 func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, rawPayloadBytes, storedPayloadBytes int, wallNs int64, probe bool) {
+	s.observeWithDictID(mode, blockCodec, 0, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
+}
+
+func (s *vlogCompressionSelector) observeWithDictID(mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, dictID uint64, rawPayloadBytes, storedPayloadBytes int, wallNs int64, probe bool) {
 	if s == nil || rawPayloadBytes <= 0 {
 		return
 	}
@@ -2180,6 +2199,11 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if isVlogWriteDictMode(mode) && dictID != 0 && s.dictGeneration != 0 && dictID != s.dictGeneration {
+		// Discard delayed observation from a superseded dictionary generation so
+		// it cannot repopulate the active dictionary's cleared metrics.
+		return
+	}
 
 	m := s.metrics[candidate]
 	oldSamples := m.samples
@@ -2997,6 +3021,10 @@ func valueLogPayloadLooksRetainedJSONLike(value []byte) bool {
 }
 
 func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes int, probe bool, wallNs int64) {
+	db.observeVlogWriteModeWithDictID(l, mode, blockCodec, 0, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes, probe, wallNs)
+}
+
+func (db *DB) observeVlogWriteModeWithDictID(l *lane, mode vlogCompressionWriteMode, blockCodec valuelog.BlockCodec, dictID uint64, rawPayloadBytes, unitPayloadBytes, storedPayloadBytes int, probe bool, wallNs int64) {
 	if db == nil || l == nil {
 		return
 	}
@@ -3041,7 +3069,7 @@ func (db *DB) observeVlogWriteMode(l *lane, mode vlogCompressionWriteMode, block
 	if mode == vlogWriteOff && !probe && l.vlogCompressionSelector.shouldSkipBypassOffObserve() {
 		return
 	}
-	l.vlogCompressionSelector.observe(mode, blockCodec, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
+	l.vlogCompressionSelector.observeWithDictID(mode, blockCodec, dictID, rawPayloadBytes, storedPayloadBytes, wallNs, probe)
 }
 
 func (db *DB) isLiveLeafLogLane(l *lane) bool {

@@ -1431,7 +1431,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			result.TouchedOldInternalChildren += uint64(count)
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
-		if !result.countTouchedOldEntries && count > 1 && (result.discardLeafSpans || result.leafSpanCallback != nil) {
+		if !result.countTouchedOldEntries && count > 1 {
 			normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
 			if normErr != nil {
 				return normErr
@@ -1441,9 +1441,6 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
 			}
 		}
-		savedSpanLen := len(result.LeafSpans)
-		savedArenaLen := len(result.keyArena)
-		savedAbsence := result.primaryAbsenceCount
 		opIdx := 0
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)
@@ -1458,28 +1455,10 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			keyNonEmpty := len(key) != 0
 			if i > 0 && !keyNonEmpty {
-				if result.countTouchedOldEntries {
-					// Pre-WAL point profiling must not count or bound output
-					// against malformed empty separator boundaries that apply
-					// will drop or repair.
-					return fmt.Errorf("%w: malformed empty internal separator at child %d", ErrReadOnlyPrepareProfileLimit, i)
-				}
-				// Roll back any spans emitted from earlier siblings of this
-				// malformed node, normalize boundaries, and force recursive
-				// apply so mergeInternal repairs the page.
-				clear(result.LeafSpans[savedSpanLen:])
-				result.LeafSpans = result.LeafSpans[:savedSpanLen]
-				result.keyArena = result.keyArena[:savedArenaLen]
-				result.primaryAbsenceCount = savedAbsence
-				normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
-				if normErr != nil {
-					return normErr
-				}
-				if normalized != nil {
-					result.ExactLeafSpans = false
-					return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
-				}
-				result.ExactLeafSpans = false
+				// Pre-WAL point profiling must not count or bound output
+				// against malformed empty separator boundaries that apply
+				// will drop or repair.
+				return fmt.Errorf("%w: malformed empty internal separator at child %d", ErrReadOnlyPrepareProfileLimit, i)
 			}
 			firstOpBeforeKey := false
 			if keyNonEmpty && opIdx < len(ops) && bytes.Compare(ops[opIdx].Key, key) < 0 {

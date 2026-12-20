@@ -1283,6 +1283,39 @@ func TestPrepareReadOnlyAndApply_Round5BoundaryGuards(t *testing.T) {
 				}
 			})
 		}
+		t.Run("intervening-separator-before-empty", func(t *testing.T) {
+			p, alloc, z, buildLeaf, buildInternal := setup(t)
+			cycID, err := alloc.Alloc(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cycData, err := p.GetForWrite(cycID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cb := z.newBuilderForType(cycData, page.PageTypeInternal, nil)
+			cb.SetPageID(cycID)
+			if err := cb.AddInternalChildRef([]byte{}, page.PageChildRef(cycID)); err != nil {
+				t.Fatal(err)
+			}
+			cb.FinishNoNode()
+			rootID := buildInternal([]internalEntry{
+				{key: []byte{}, child: page.PageChildRef(cycID)},
+				{key: []byte("g"), child: page.PageChildRef(buildLeaf([][2]string{{"g", "1"}}))},
+				{key: []byte{}, child: page.PageChildRef(buildLeaf(nil))},
+			})
+			wb := batch.New(nil, 1024)
+			defer wb.Close()
+			if err := wb.Set([]byte("a"), []byte("2")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := z.PrepareReadOnly(rootID, wb, ReadOnlyPrepareOptions{}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+				t.Fatalf("expected PrepareReadOnly ErrSpanNativeReducerValidation for cyclic predecessor before intervening separator, got %v", err)
+			}
+			if _, err := z.ApplyWithOptions(rootID, wb, ApplyOptions{SpanNativeApply: true}); !errors.Is(err, ErrSpanNativeReducerValidation) {
+				t.Fatalf("expected ApplyWithOptions ErrSpanNativeReducerValidation for cyclic predecessor before intervening separator, got %v", err)
+			}
+		})
 	})
 
 	t.Run("duplicate-empty-child-ref-rejected", func(t *testing.T) {

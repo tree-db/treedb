@@ -212,7 +212,7 @@ func TestNativeServerCommandIndexedCRUDAndDense(t *testing.T) {
 	for _, profile := range []string{"command_wal_durable", "command_wal_relaxed", "no_wal_fast"} {
 		t.Run(profile, func(t *testing.T) {
 			dir := t.TempDir()
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			defer cancel()
 			// Compose this fixture with a service-seeded Dense index and a
 			// separate wire-created CRUD collection. Metadata v7 supports

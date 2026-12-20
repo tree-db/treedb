@@ -62,6 +62,11 @@ class Publication(unittest.TestCase):
         # Missing immutable rule still fails even when bypass_actors is redacted.
         with self.assertRaises(ValueError):
             r.protected([create_rule], 10)
+        # Single combined ruleset with redacted bypass_actors fails closed.
+        combined_rule = {"target": "tag", "enforcement": "active", "conditions": cond,
+                         "rules": [{"type": "creation"}, {"type": "deletion"}, {"type": "update"}]}
+        with self.assertRaises(ValueError):
+            r.protected([combined_rule], 10)
         # Present bypass_actors with wrong actor or unexpected bypass still fails.
         with self.assertRaises(ValueError):
             r.protected([

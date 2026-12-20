@@ -1,9 +1,12 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
+	"strings"
 	"testing"
 
+	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -325,7 +328,7 @@ func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
 			`CREATE INDEX idx_docs_sparse ON docs (opt_field) WITH (sparse = true)`,
 			`CREATE INDEX idx_docs_ttl ON docs (expires_at) WITH (expire_after_seconds = 3600, value_type = 'int64')`,
 			`CREATE TEXT INDEX idx_docs_fts ON docs (body) WITH (analyzer = 'code', store_positions = true, store_offsets = true, max_token_bytes = 64)`,
-			`CREATE VECTOR INDEX idx_docs_vec ON docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph')`,
+			`CREATE VECTOR INDEX idx_docs_vec ON docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph', quantization = ('sq8', 'fp16', 'bf16'))`,
 		}
 		for _, stmt := range ddl {
 			if _, err := optDB.Exec(stmt); err != nil {
@@ -355,7 +358,7 @@ func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
 			},
 			{
 				name: "idx_docs_vec",
-				want: `CREATE VECTOR INDEX idx_docs_vec ON public.docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph', m = 16, ef_construction = 128, ef_search = 64)`,
+				want: `CREATE VECTOR INDEX idx_docs_vec ON public.docs (emb) WITH (dimensions = 4, metric = 'l2', strategy = 'column_graph', m = 16, ef_construction = 128, ef_search = 64, quantization = ('scalar_u8', 'float16', 'bfloat16'))`,
 			},
 		}
 		for _, tc := range cases {
@@ -372,4 +375,95 @@ func TestPGIndexDef_PartialDescTextAndVector(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPGIndexDef_InTransactionTableScan(t *testing.T) {
+	db := openPGCatalogFuncsTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE items (id BIGINT PRIMARY KEY, sku TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_items_sku ON items (sku)`); err != nil {
+		t.Fatalf("CREATE INDEX idx_items_sku: %v", err)
+	}
+	var skuOID int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_items_sku' AND relkind = 'i'`).Scan(&skuOID); err != nil {
+		t.Fatalf("lookup idx_items_sku oid: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE oid_refs (id BIGINT PRIMARY KEY, idx_oid BIGINT)`); err != nil {
+		t.Fatalf("CREATE TABLE oid_refs: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO oid_refs (id, idx_oid) VALUES (1, $1)`, skuOID); err != nil {
+		t.Fatalf("INSERT oid_refs: %v", err)
+	}
+
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var got string
+	if err := tx.QueryRow(`SELECT pg_catalog.pg_get_indexdef(idx_oid, 0, false) FROM oid_refs WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("tx SELECT pg_get_indexdef: %v", err)
+	}
+	want := `CREATE INDEX idx_items_sku ON public.items USING btree (sku)`
+	if got != want {
+		t.Fatalf("tx got %q, want %q", got, want)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
+
+func TestPGIndexDef_PartialExistsFailsClosed(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	t.Cleanup(cleanup)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "events",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.CreateIndex(collections.IndexDefinition{
+		Name:      "idx_events_exists",
+		Field:     "payload",
+		ValueType: collections.IndexValueBSONOrderedV2,
+		Components: []collections.IndexComponent{
+			{Field: "payload", Direction: collections.IndexDirectionAscending},
+		},
+		PartialFilter: &collections.IndexPartialFilter{
+			Conditions: []collections.IndexPartialCondition{
+				{Field: "payload", Op: collections.IndexPartialOpExists, Value: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	t.Cleanup(func() { _ = db.Close() })
+
+	var oid int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_events_exists' AND relkind = 'i'`).Scan(&oid); err != nil {
+		t.Fatalf("lookup oid: %v", err)
+	}
+	var got string
+	err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+	if err == nil || !strings.Contains(err.Error(), "exists") {
+		t.Fatalf("expected unsupported exists error, got (%q, %v)", got, err)
+	}
+	if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+		t.Fatalf("col 1: %v", err)
+	}
+	if got != "payload" {
+		t.Fatalf("col 1 got %q, want %q", got, "payload")
+	}
 }

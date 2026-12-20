@@ -37,7 +37,7 @@ type resolvedPGIndexDef struct {
 	vectorOptions []string
 }
 
-func (d resolvedPGIndexDef) formatCreateDDL() string {
+func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
 	var b strings.Builder
 	b.WriteString("CREATE ")
 	switch d.kind {
@@ -86,12 +86,16 @@ func (d resolvedPGIndexDef) formatCreateDDL() string {
 		b.WriteByte(')')
 	}
 	if d.kind == pgIndexKindBtree {
-		if where := formatPGIndexPartialFilter(d.partialFilter); where != "" {
+		where, err := formatPGIndexPartialFilter(d.partialFilter)
+		if err != nil {
+			return "", err
+		}
+		if where != "" {
 			b.WriteString(" WHERE ")
 			b.WriteString(where)
 		}
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func formatPGSQLStringLiteral(s string) string {
@@ -134,9 +138,9 @@ func formatPGIndexScalarLiteral(v any) string {
 	}
 }
 
-func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter) string {
+func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter) (string, error) {
 	if pf == nil || len(pf.Conditions) == 0 {
-		return ""
+		return "", nil
 	}
 	parts := make([]string, 0, len(pf.Conditions))
 	for _, cond := range pf.Conditions {
@@ -166,17 +170,11 @@ func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter) string {
 			} else {
 				parts = append(parts, col+" IS NULL")
 			}
-		case collections.IndexPartialOpExists:
-			if b, ok := cond.Value.(bool); ok && !b {
-				parts = append(parts, col+" IS NULL")
-			} else {
-				parts = append(parts, col+" IS NOT NULL")
-			}
 		default:
-			parts = append(parts, fmt.Sprintf("%s %s %s", col, cond.Op, formatPGIndexScalarLiteral(cond.Value)))
+			return "", schemaErr("0A000", "pg_get_indexdef does not support partial index operator %q", cond.Op)
 		}
 	}
-	return strings.Join(parts, " AND ")
+	return strings.Join(parts, " AND "), nil
 }
 
 func defaultBtreeIndexValueType(meta collections.CollectionMeta, cols []resolvedPGIndexCol) collections.IndexValueType {
@@ -259,6 +257,15 @@ func buildVectorIndexOptions(idx collections.VectorIndexDefinition) []string {
 	}
 	if idx.OnlineDeltaMaxVectors > 0 {
 		opts = append(opts, "online_delta_max_vectors = "+strconv.Itoa(idx.OnlineDeltaMaxVectors))
+	}
+	if len(idx.QuantizedIndexes) == 1 {
+		opts = append(opts, "quantization = "+formatPGSQLStringLiteral(idx.QuantizedIndexes[0].Codec))
+	} else if len(idx.QuantizedIndexes) > 1 {
+		codecs := make([]string, len(idx.QuantizedIndexes))
+		for i, q := range idx.QuantizedIndexes {
+			codecs[i] = formatPGSQLStringLiteral(q.Codec)
+		}
+		opts = append(opts, "quantization = ("+strings.Join(codecs, ", ")+")")
 	}
 	return opts
 }
@@ -402,7 +409,11 @@ func evalPGGetIndexDefCached(ctx context.Context, cache *pgIndexDefCache, args [
 		return query.NullValue(), nil
 	}
 	if colNo == 0 {
-		return query.StringValue(found.formatCreateDDL()), nil
+		ddl, err := found.formatCreateDDL()
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringValue(ddl), nil
 	}
 	if colNo < 1 || colNo > int64(len(found.cols)) {
 		return query.NullValue(), nil

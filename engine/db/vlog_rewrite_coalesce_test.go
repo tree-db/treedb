@@ -4756,6 +4756,121 @@ func TestValueLogRewriteOnline_FollowUpCoalesceSkipsLiveEstimateWithoutTwoEligib
 	}
 }
 
+func TestValueLogRewriteOnline_MixedPlanEnforcesReductionWhenOnlyCoalescePeersContribute(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:      dir,
+		ValueLog: ValueLogOptions{Compression: ValueLogCompressionBlock, BlockCodec: ValueLogBlockZSTD},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	vlogDir := filepath.Join(dir, "value_vlog")
+	if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	writeSeg := func(seq uint32, rid uint64, val []byte, compressed bool) (uint32, page.ValuePtr) {
+		fileID := mustRewriteLaneFileID(t, defaultRewriteLaneID, seq)
+		segPath := filepath.Join(vlogDir, fmt.Sprintf("value-l%d-%06d.log", defaultRewriteLaneID, seq))
+		w, err := valuelog.NewWriter(segPath, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", seq, err)
+		}
+		if compressed {
+			w.SetBlockCompression(valuelog.BlockCodecZSTD, true)
+		}
+		ptrs, err := w.AppendFrame(0, nil, []valuelog.Record{{RID: rid, Value: val}})
+		if err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendFrame(%d): %v", seq, err)
+		}
+		if err := w.Sync(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Sync(%d): %v", seq, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", seq, err)
+		}
+		registerTestValueLogProducer(t, dir, segPath, fileID)
+		return fileID, ptrs[0]
+	}
+
+	// seg 1 (stale A): unreferenced on disk.
+	idA, _ := writeSeg(1, 91_100_001, bytes.Repeat([]byte("A"), 4096), false)
+	// seg 2 & 3 (CoalesceOnly B & C): compressed 1 MiB decoded each -> rewriting
+	// them together under a 1 MiB output target emits 2 segments (no reduction).
+	idB, pB := writeSeg(2, 91_200_001, bytes.Repeat([]byte("B"), 1<<20), true)
+	idC, pC := writeSeg(3, 91_300_001, bytes.Repeat([]byte("C"), 1<<20), true)
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("mp-b"), pB); err != nil {
+		t.Fatalf("SetPointer mp-b: %v", err)
+	}
+	if err := b.SetPointer([]byte("mp-c"), pC); err != nil {
+		t.Fatalf("SetPointer mp-c: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                      []uint32{idA, idB, idC},
+		MaxSegmentBytes:                    1 << 20,
+		RequireMultipleContributingSources: true,
+		RequiredContributingPeerIDs:        []uint32{idA, idB, idC},
+		CoalesceOnlySourceFileIDs:          []uint32{idB, idC},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(mixed only-peers-contribute): %v", err)
+	}
+	if !stats.SegmentCountReductionAborted || stats.RecordsCopied != 0 {
+		t.Fatalf("expected non-reducing abort when only CoalesceOnly peers [B, C] contributed, got=%+v", stats)
+	}
+	if stats.DiscardedValueBytesCopied <= 0 || stats.DiscardedValueBytesCopied >= 64<<10 {
+		t.Fatalf("expected encoded discarded bytes (0 < x < 64KiB), got=%d", stats.DiscardedValueBytesCopied)
+	}
+	if got := len(d.snapshotRewriteCoalesceSkipGroups()); got != 1 {
+		t.Fatalf("expected non-reducible [B, C] subset cached in skip groups, got=%d", got)
+	}
+	// Original pointers must remain on [idB, idC].
+	snap := d.AcquireSnapshot()
+	defer func() { _ = snap.Close() }()
+	for _, tc := range []struct {
+		key    string
+		wantID uint32
+	}{
+		{"mp-b", idB},
+		{"mp-c", idC},
+	} {
+		val, err := snap.Get([]byte(tc.key))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", tc.key, err)
+		}
+		if len(val) != 1<<20 {
+			t.Fatalf("Get(%s): len=%d want=%d", tc.key, len(val), 1<<20)
+		}
+	}
+	// Second pass on [idB, idC] directly hits the skip cache recorded from the
+	// mixed-plan abort without recopying.
+	stats2, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{idB, idC},
+		MaxSegmentBytes:              1 << 20,
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(pass2 [B, C]): %v", err)
+	}
+	if !stats2.SegmentCountReductionAborted || stats2.RecordsCopied != 0 || stats2.DiscardedValueBytesCopied != 0 {
+		t.Fatalf("expected immediate skip-cache hit on [B, C], got=%+v", stats2)
+	}
+}
+
 func TestMergeValueLogRewriteFollowUpStats_ClearsPartialSourceBytes(t *testing.T) {
 	// Pass 1 copied records without tracking SourceBytesProcessed (e.g.
 	// MaxCopiedBytes == 0); follow-up tracked SourceBytesProcessed. Merge must

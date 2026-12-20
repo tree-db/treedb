@@ -382,6 +382,13 @@ type ValueLogRewriteOnlineOptions struct {
 	// before publishing (preventing an unrelated stale segment from
 	// satisfying a CoalesceOnly segment's peer requirement).
 	RequiredContributingPeerIDs []uint32
+	// CoalesceOnlySourceFileIDs optionally identifies which source segments
+	// in a mixed plan were admitted solely to coalesce. If every contributing
+	// source segment at publish time belongs to this set (i.e. no ordinary
+	// stale source contributed live swaps), segment-count reduction is enforced
+	// before publishing so vanished stale references cannot publish
+	// non-reducing compressed churn.
+	CoalesceOnlySourceFileIDs []uint32
 	// coalesceSkipGroups carries exact (target, sorted fileID:size:live) keys
 	// of standalone CoalesceOnly groups previously observed to produce no
 	// segment-count reduction.
@@ -539,6 +546,7 @@ type precomputedValueLogRewriteAudit struct {
 	sourceFileIDs                    []uint32
 	coalesceOnly                     bool
 	coalescePeerIDs                  []uint32
+	coalesceOnlyIDs                  []uint32
 	skippedCoalesceForUnrelatedStale bool
 	selectedLiveBytes                int64
 	liveBytesBySegment               map[uint32]int64
@@ -605,11 +613,15 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 	coalesceOnly := false
 	hasCoalesceOnly := false
 	var coalescePeerIDs []uint32
+	var coalesceOnlyIDs []uint32
 	if len(plan.SelectedSegments) >= 2 && len(plan.SelectedSegments) == len(plan.SourceFileIDs) {
 		coalesceOnly = true
 		for _, seg := range plan.SelectedSegments {
 			if seg.CoalesceOnly {
 				hasCoalesceOnly = true
+				if seg.FileID != 0 {
+					coalesceOnlyIDs = append(coalesceOnlyIDs, seg.FileID)
+				}
 			} else {
 				coalesceOnly = false
 			}
@@ -620,6 +632,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 	}
 	if coalesceOnly || !hasCoalesceOnly {
 		coalescePeerIDs = nil
+		coalesceOnlyIDs = nil
 	}
 	return &precomputedValueLogRewriteAudit{
 		stateToken:                       token,
@@ -630,6 +643,7 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		sourceFileIDs:                    append([]uint32(nil), plan.SourceFileIDs...),
 		coalesceOnly:                     coalesceOnly,
 		coalescePeerIDs:                  coalescePeerIDs,
+		coalesceOnlyIDs:                  coalesceOnlyIDs,
 		skippedCoalesceForUnrelatedStale: plan.skippedCoalesceForUnrelatedStale,
 		selectedLiveBytes:                plan.SelectedBytesLive,
 		liveBytesBySegment:               auditSession.raw.valueLogLiveBytesBySegment,
@@ -4953,6 +4967,7 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 		isCoalesceOnlyPlan                     bool
 		autoRequireMultipleContributingSources bool
 		autoRequiredContributingPeerIDs        map[uint32]struct{}
+		coalesceOnlySourceIDs                  map[uint32]struct{}
 		sourceSegmentCount                     int
 		sourceSegmentBytes                     map[uint32]int64
 		sourceLiveByID                         map[uint32]int64
@@ -4989,6 +5004,24 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			sourceSegmentCount = len(sourceIDs)
 		}
 		stats.SourceSegmentsRequested = sourceSegmentCount
+		if len(opts.CoalesceOnlySourceFileIDs) > 0 {
+			coalesceOnlySourceIDs = make(map[uint32]struct{}, len(opts.CoalesceOnlySourceFileIDs))
+			for _, id := range opts.CoalesceOnlySourceFileIDs {
+				if id == 0 {
+					continue
+				}
+				if restrictSingleID {
+					if id == singleSourceID {
+						coalesceOnlySourceIDs[id] = struct{}{}
+					}
+				} else if _, ok := sourceIDs[id]; ok {
+					coalesceOnlySourceIDs[id] = struct{}{}
+				}
+			}
+			if len(coalesceOnlySourceIDs) == 0 {
+				coalesceOnlySourceIDs = nil
+			}
+		}
 	} else if precomputed := opts.precomputedAudit; precomputed != nil &&
 		!opts.AllowRemoteRehydration &&
 		len(opts.SourceFileIDs) == 0 &&
@@ -5005,6 +5038,14 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			if len(autoRequiredContributingPeerIDs) > 0 {
 				autoRequireMultipleContributingSources = true
+				if len(precomputed.coalesceOnlyIDs) > 0 {
+					coalesceOnlySourceIDs = make(map[uint32]struct{}, len(precomputed.coalesceOnlyIDs))
+					for _, id := range precomputed.coalesceOnlyIDs {
+						if id != 0 {
+							coalesceOnlySourceIDs[id] = struct{}{}
+						}
+					}
+				}
 			} else {
 				autoRequiredContributingPeerIDs = nil
 			}
@@ -5073,6 +5114,12 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			}
 			if len(autoRequiredContributingPeerIDs) > 0 {
 				autoRequireMultipleContributingSources = true
+				coalesceOnlySourceIDs = make(map[uint32]struct{}, len(selStats.coalesceOnlyIDs))
+				for id := range selStats.coalesceOnlyIDs {
+					if id != 0 {
+						coalesceOnlySourceIDs[id] = struct{}{}
+					}
+				}
 			} else {
 				autoRequiredContributingPeerIDs = nil
 			}
@@ -5958,8 +6005,18 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 			effectiveSourceCount = len(contributingSourceIDs)
 		}
 		needReductionCheck := isCoalesceOnlyPlan || opts.RequireSegmentCountReduction
+		onlyCoalesceOnlyContributors := false
+		if !needReductionCheck && len(coalesceOnlySourceIDs) > 0 && len(contributingSourceIDs) > 0 {
+			onlyCoalesceOnlyContributors = true
+			for id := range contributingSourceIDs {
+				if _, ok := coalesceOnlySourceIDs[id]; !ok {
+					onlyCoalesceOnlyContributors = false
+					break
+				}
+			}
+		}
 		shouldAbortForReduction := false
-		if needReductionCheck {
+		if needReductionCheck || onlyCoalesceOnlyContributors {
 			shouldAbortForReduction = budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount)
 		}
 		if opts.RequireMultipleContributingSources {
@@ -6016,6 +6073,19 @@ func (db *DB) valueLogRewriteOnlineOnceWithOwner(ctx context.Context, opts Value
 				}
 				if estErr == nil && liveForKey != nil {
 					db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), skipGroupIDs, skipGroupSizes, liveForKey)
+				}
+			} else if onlyCoalesceOnlyContributors && !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= len(contributingSourceIDs) {
+				liveForKey := sourceLiveByID
+				var estErr error
+				if liveForKey == nil && ctx.Err() == nil {
+					liveForKey, estErr = db.estimateValueLogLiveBytesBySegment(ctx)
+				}
+				if estErr == nil && liveForKey != nil {
+					contribSizes := make(map[uint32]int64, len(contributingSourceIDs))
+					for id := range contributingSourceIDs {
+						contribSizes[id] = skipGroupSizes[id]
+					}
+					db.recordNonReducibleCoalesceGroup(db.effectiveValueLogRewriteMaxSegmentBytes(opts), contributingSourceIDs, contribSizes, liveForKey)
 				}
 			}
 			cleanupErr := abortUnpublishedDeferred(writer)

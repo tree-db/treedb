@@ -26932,6 +26932,7 @@ planned:
 				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireMultipleContributingSources = true
 					rewriteOpts.RequiredContributingPeerIDs = vlogGenerationCoalescePeerIDs(ledger, processedRewriteIDs)
+					rewriteOpts.CoalesceOnlySourceFileIDs = vlogGenerationCoalesceOnlyIDs(ledger, processedRewriteIDs)
 					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
 				}
 				if hadRewriteQueue && processedLedgerOK && budgetTokens > 0 && processedLedgerLiveBytes > budgetTokens {

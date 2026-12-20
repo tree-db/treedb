@@ -3583,3 +3583,68 @@ func TestVlogGenerationRewrite_StagedEmptyOrAgeBlockedClearsGlobalTrigger(t *tes
 		AgeBlockedMinRemainingAge: 30 * time.Second,
 	})
 }
+
+func TestVlogGenerationRewrite_MixedLedgerForwardsCoalesceOnlySourceFileIDs(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	stub := &chunkEmptyThenSegmentCoalesceBackend{DB: backend}
+	db, cleanup := openRewriteCoalesceTestDB(t, dir, stub)
+	defer cleanup()
+
+	staleID, err := valuelog.EncodeFileID(253, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID stale: %v", err)
+	}
+	peerB, err := valuelog.EncodeFileID(253, 2)
+	if err != nil {
+		t.Fatalf("EncodeFileID peerB: %v", err)
+	}
+	peerC, err := valuelog.EncodeFileID(253, 3)
+	if err != nil {
+		t.Fatalf("EncodeFileID peerC: %v", err)
+	}
+	prevResume := vlogGenerationRewriteResumeMaxSegmentsLimit
+	vlogGenerationRewriteResumeMaxSegmentsLimit = 3
+	defer func() { vlogGenerationRewriteResumeMaxSegmentsLimit = prevResume }()
+	prevCap := vlogGenerationRewriteDebtDrainMaxSegmentsLimit
+	vlogGenerationRewriteDebtDrainMaxSegmentsLimit = 3
+	defer func() { vlogGenerationRewriteDebtDrainMaxSegmentsLimit = prevCap }()
+
+	db.valueLogGenerationWarmTarget = 4 << 20
+	db.valueLogRewriteMinSegmentAge = 0
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogGenerationHotTarget = 0
+	db.valueLogRewriteTriggerRatioPPM = 300_000
+	db.valueLogRewriteBudgetBytes = 64 << 20
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(64 << 20)
+
+	mixed := []backenddb.ValueLogRewritePlanSegment{
+		{FileID: staleID, BytesTotal: 100 << 10, BytesLive: 40 << 10, BytesStale: 60 << 10, StaleRatio: 0.60, CoalescePeer: true},
+		{FileID: peerB, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+		{FileID: peerC, BytesTotal: 100 << 10, BytesLive: 100 << 10, CoalesceOnly: true, CoalescePeer: true},
+	}
+	if err := db.setVlogGenerationRewriteLedger(mixed); err != nil {
+		t.Fatalf("setVlogGenerationRewriteLedger: %v", err)
+	}
+	db.maybeRunVlogGenerationMaintenanceWithOptions(false, vlogGenerationMaintenanceOptions{
+		bypassQuiet:           true,
+		skipRetainedPruneWait: true,
+		skipCheckpoint:        true,
+		rewriteDebtDrain:      true,
+		debugSource:           "rewrite_queue_pending",
+	})
+	if stub.rewriteCalls != 1 {
+		t.Fatalf("expected 1 rewrite call, got=%d", stub.rewriteCalls)
+	}
+	if !stub.lastRewrite.RequireMultipleContributingSources {
+		t.Fatalf("expected RequireMultipleContributingSources=true on mixed plan")
+	}
+	got := stub.lastRewrite.CoalesceOnlySourceFileIDs
+	if len(got) != 2 || got[0] != peerB || got[1] != peerC {
+		t.Fatalf("expected CoalesceOnlySourceFileIDs=[%d %d], got=%v", peerB, peerC, got)
+	}
+}

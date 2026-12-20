@@ -935,6 +935,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 		if err != nil {
 			return nil, nil, err
 		}
+		inlineAppender.enableFrameCreatedTracking()
 		if pendingMaterializedRIDHighWater >= inlineAppender.nextRID {
 			if pendingMaterializedRIDHighWater == ^uint64(0) {
 				_ = inlineAppender.close()
@@ -978,8 +979,13 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 		if frame.env.LSN != applied+1 {
 			return replayed, fmt.Errorf("%w: current=%d next=%d", ErrPITRCorruptWAL, applied, frame.env.LSN)
 		}
+		frameGuard := captureReplayFrameSegmentGuard(database, inlineAppender)
 		if err := applyCommandWALFrame(database, frame.env, ridMap, inlineAppender, ensureReplayRIDMap, ensureReplayLogSupport); err != nil {
-			return replayed, fmt.Errorf("treedb: pitr replay frame lsn=%d: %w", frame.env.LSN, err)
+			replayErr := fmt.Errorf("treedb: pitr replay frame lsn=%d: %w", frame.env.LSN, err)
+			if cleanupErr := database.reclaimFailedReplayFrameSegments(frameGuard, &inlineAppender, restoreValueLogAppender, restoreLeafPageLog); cleanupErr != nil {
+				return replayed, errors.Join(replayErr, cleanupErr)
+			}
+			return replayed, replayErr
 		}
 		applied = frame.env.LSN
 		replayed++

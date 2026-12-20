@@ -429,6 +429,31 @@ func (db *DB) queueLeafGenerationWritableFileIDAtCommit(fileID uint32, commitSeq
 	db.leafGenerationPendingMu.Unlock()
 }
 
+func (db *DB) dropPendingLeafGenerationWritableFileID(fileID uint32) {
+	if db == nil {
+		return
+	}
+	rawFileID, ok := rawLeafGenerationFileID(fileID)
+	if !ok {
+		return
+	}
+	db.leafGenerationPendingMu.Lock()
+	defer db.leafGenerationPendingMu.Unlock()
+	if _, exists := db.leafGenerationPendingSet[rawFileID]; !exists {
+		return
+	}
+	delete(db.leafGenerationPendingSet, rawFileID)
+	delete(db.leafGenerationPendingCommitSeq, rawFileID)
+	kept := db.leafGenerationPendingFileIDs[:0]
+	for _, id := range db.leafGenerationPendingFileIDs {
+		if id != rawFileID {
+			kept = append(kept, id)
+		}
+	}
+	clear(db.leafGenerationPendingFileIDs[len(kept):])
+	db.leafGenerationPendingFileIDs = kept
+}
+
 func (db *DB) snapshotLeafGenerationPendingFileIDs(currentFileID uint32) []leafGenerationPendingFile {
 	pending, _ := db.snapshotLeafGenerationPendingFileIDsWithLimit(currentFileID, -1)
 	return pending

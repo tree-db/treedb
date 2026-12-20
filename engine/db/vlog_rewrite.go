@@ -7015,7 +7015,8 @@ type rewriteCreatedSegment struct {
 	// identity is captured from the writer's exact active handle at creation or
 	// rotation time. Packed promotion must match it after flush and relative
 	// reopen; zero is retained only for legacy test fixtures.
-	identity rootpublication.StableIdentity
+	identity           rootpublication.StableIdentity
+	exclusivelyCreated bool
 }
 
 type rewriteWriter struct {
@@ -7306,7 +7307,12 @@ func (w *rewriteWriter) noteCreatedSegment(path string, fileID uint32, writer *v
 		return err
 	}
 	w.createdIDs = append(w.createdIDs, fileID)
-	w.createdSegments = append(w.createdSegments, rewriteCreatedSegment{path: path, fileID: fileID, identity: identity})
+	w.createdSegments = append(w.createdSegments, rewriteCreatedSegment{
+		path:               path,
+		fileID:             fileID,
+		identity:           identity,
+		exclusivelyCreated: writer.ExclusivelyCreated(),
+	})
 	return nil
 }
 

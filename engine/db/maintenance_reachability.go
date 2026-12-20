@@ -331,7 +331,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		result.rootUsesAllOuterLeafRefs = make(map[uint64]bool, baseRootCount)
 		if sharedSubtrees {
 			visitedPages = make(map[uint64]struct{}, 64)
-			if collectLeafTotals {
+			if leafScan != nil {
 				var multPages, multBytes uint64
 				var multErr error
 				protLeafMult, multPages, multBytes, multErr = computeProtectedLeafMult(ctx, snap, roots[baseRootCount:], verifyAlways)
@@ -513,7 +513,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
 	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
 		if visitedPages != nil {
-			if isExtraProtectedRoot || (!collectValueLog && !collectLeafTotals) {
+			if isExtraProtectedRoot || (!collectValueLog && leafScan == nil) {
 				if _, seen := visitedPages[pageID]; seen {
 					result.counters.MemoHits++
 					activeRootSkippedShared = true

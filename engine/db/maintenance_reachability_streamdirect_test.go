@@ -446,3 +446,97 @@ func TestMaintenanceReachabilityScan_StreamDirectMultiRootWithProtectedRootsMatc
 		t.Fatalf("overlapping base root c03=%d that skipped shared pages must not record rootUsesAllOuterLeafRefs", overlapColRootID)
 	}
 }
+
+func TestMaintenanceReachabilityScan_SkipsProtectedLeafMultWithoutLeafScan(t *testing.T) {
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	valPad := bytes.Repeat([]byte("nolg-pad-"), 12)
+	b1 := d.NewBatch()
+	for i := 0; i < 600; i++ {
+		if err := b1.Set([]byte(fmt.Sprintf("k/%05d", i)), valPad); err != nil {
+			_ = b1.Close()
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := b1.WriteSync(); err != nil {
+		_ = b1.Close()
+		t.Fatalf("WriteSync 1: %v", err)
+	}
+	closeNoErr(t, b1)
+
+	protSnap := d.AcquireSnapshot()
+	if protSnap == nil {
+		t.Fatal("AcquireSnapshot(prot) returned nil")
+	}
+	protRootID := protSnap.state.RootPageID
+	defer closeNoErr(t, protSnap)
+
+	b2 := d.NewBatch()
+	if err := b2.Set([]byte("k/00599"), bytes.Repeat([]byte("updated-"), 16)); err != nil {
+		_ = b2.Close()
+		t.Fatalf("Set update: %v", err)
+	}
+	if err := b2.WriteSync(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("WriteSync 2: %v", err)
+	}
+	closeNoErr(t, b2)
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot(current) returned nil")
+	}
+	defer closeNoErr(t, snap)
+	if snap.state.LeafGenerations != nil {
+		t.Fatalf("expected nil LeafGenerations on plain DB fixture")
+	}
+	if protRootID == snap.state.RootPageID {
+		t.Fatalf("expected distinct protected root != current root (%d)", snap.state.RootPageID)
+	}
+
+	ctx := context.Background()
+	streamRes, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:         []uint64{protRootID},
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("streamDirect scan without LeafGenerations: %v", err)
+	}
+	memoRes, err := d.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+		Collectors:               maintenanceReachabilityLeafGenerationTotals,
+		ProtectedRootIDs:         []uint64{protRootID},
+		ProjectProtectedValueLog: false,
+		DisableLeafSubtreeCache:  true,
+		disableStreamDirect:      true,
+	})
+	if err != nil {
+		t.Fatalf("memo scan without LeafGenerations: %v", err)
+	}
+	if streamRes.rootUsesAllOuterLeafRefs == nil || streamRes.counters.MemoHits == 0 {
+		t.Fatalf("expected streamDirect + MemoHits>0 when leafScan is nil, got rootUsesAll=%v memoHits=%d",
+			streamRes.rootUsesAllOuterLeafRefs != nil, streamRes.counters.MemoHits)
+	}
+	// Without leafScan, computeProtectedLeafMult must not run, so streamDirect
+	// must read no more pages or bytes than the single-pass memoized scan.
+	if streamRes.counters.PagesVisited != memoRes.counters.PagesVisited {
+		t.Fatalf("unexpected extra multiplicity pass when leafScan is nil: stream PagesVisited=%d memo=%d",
+			streamRes.counters.PagesVisited, memoRes.counters.PagesVisited)
+	}
+	if streamRes.counters.PhysicalBytesRead != memoRes.counters.PhysicalBytesRead {
+		t.Fatalf("unexpected extra multiplicity bytes when leafScan is nil: stream=%d memo=%d",
+			streamRes.counters.PhysicalBytesRead, memoRes.counters.PhysicalBytesRead)
+	}
+	if len(streamRes.leafGenerationLive.Generations) != 0 {
+		t.Fatalf("expected empty leafGenerationLive when leafScan is nil, got %+v", streamRes.leafGenerationLive.Generations)
+	}
+}

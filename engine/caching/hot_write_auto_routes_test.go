@@ -455,13 +455,14 @@ func TestAutoHotWriteRoutes(t *testing.T) {
 		sel2 := newVlogCompressionSelectorWithSeed(vlogAutoBalanced, 64<<10, 16<<10, valuelog.BlockCodecSnappy)
 		sel2.exploreBytes = 0
 		sel2.dwellBytes = 0
-		sel2.currentCandidate = vlogAutoCandidateBlockSnappy
-		sel2.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.30, throughput: 2.0, samples: 8}
+		sel2.currentCandidate = vlogAutoCandidateBlockLZ4
+		sel2.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.04, throughput: 10.0, samples: 8}
+		sel2.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.05, throughput: 0.5, samples: 8}
 		nm, nc, nprobe := sel2.choose(false, 16<<10, 16<<10)
-		if nprobe || nm != vlogWriteBlock || nc == valuelog.BlockCodecSnappy {
-			t.Fatalf("expected Snappy normalized away for 16KiB unit, got (%v, %v, probe=%t)", nm, nc, nprobe)
+		if nprobe || nm != vlogWriteBlock || nc != valuelog.BlockCodecLZ4 {
+			t.Fatalf("expected Snappy normalized to LZ4 for 16KiB unit, got (%v, %v, probe=%t)", nm, nc, nprobe)
 		}
-		if cnt := sel2.decisionCounters(); cnt.WinnerCodec != selectorWinnerCodecLabel(nm, nc) {
+		if cnt := sel2.decisionCounters(); cnt.WinnerCodec != selectorWinnerCodecLabel(nm, nc) || cnt.SkipReason != "large_payload_normalized" {
 			t.Fatalf("normalized replacement counters mismatch: got %+v for codec=%v", cnt, nc)
 		}
 		if _, geomCodec := sel2.frameGeometryWithCodec(); geomCodec != nc {

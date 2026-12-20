@@ -447,7 +447,7 @@ func inferVolatileDefaultRowType(e Expr) (collections.RowColumnType, bool) {
 }
 
 func volatileDefaultExprCompatible(inferred volatileDefaultType, target collections.RowColumnDef) bool {
-	if inferred.declaredType == "UUID" && isTemporalDeclaredType(target) {
+	if inferred.declaredType == "UUID" && (isTemporalDeclaredType(target) || (target.Type == collections.RowColJSON && target.ArrayElementType == "")) {
 		return false
 	}
 	return volatileDefaultTypeCompatible(inferred.rowType, target)

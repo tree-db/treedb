@@ -2265,6 +2265,54 @@ func TestColumnDefaultsVolatileUpdateChunkAtomicity(t *testing.T) {
 	}
 }
 
+func TestColumnDefaultsVolatileUpdateUniqueConflictAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr, tdbsql.WithDMLChunkSize(1)))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('vol_uniq_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	const ddl = `CREATE TABLE vol_uniq_tbl (
+		id INT PRIMARY KEY,
+		n INT NOT NULL DEFAULT CASE WHEN nextval('vol_uniq_s') > 0 THEN 7 ELSE 9 END
+	);`
+	if _, err := conn.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE vol_uniq_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX vol_uniq_tbl_n_idx ON vol_uniq_tbl (n)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_uniq_tbl (id, n) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT vol_uniq_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	var n1, n2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
+}
+
 func TestColumnDefaultsTimestampLiteralPreservesWallClock(t *testing.T) {
 	ctx := context.Background()
 	db := colDefOpenDB(t, t.TempDir())
@@ -2313,7 +2361,7 @@ func TestColumnDefaultsUUIDVolatileTemporalRejected(t *testing.T) {
 	db := colDefOpenDB(t, t.TempDir())
 	defer db.Close()
 
-	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ"} {
+	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ", "JSON", "JSONB"} {
 		ddl := `CREATE TABLE uuid_bad_` + strings.ToLower(colType) + ` (id INT PRIMARY KEY, d ` + colType + ` DEFAULT gen_random_uuid())`
 		if _, err := db.ExecContext(ctx, ddl); err == nil {
 			t.Fatalf("expected CREATE TABLE with %s DEFAULT gen_random_uuid() to fail", colType)
@@ -2326,6 +2374,14 @@ func TestColumnDefaultsUUIDVolatileTemporalRejected(t *testing.T) {
 	for _, colType := range []string{"DATE", "TIMESTAMP", "TIMESTAMPTZ"} {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE uuid_alter_tbl ALTER COLUMN s TYPE `+colType); err == nil {
 			t.Fatalf("expected ALTER TABLE ... TYPE %s on gen_random_uuid() default to fail", colType)
+		} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
+			t.Fatalf("expected DROP DEFAULT hint for ALTER TYPE %s, got: %v", colType, err)
+		}
+	}
+	for _, colType := range []string{"JSON", "JSONB"} {
+		stmt := `ALTER TABLE uuid_alter_tbl ALTER COLUMN s TYPE ` + colType + ` USING to_jsonb(s)`
+		if _, err := db.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected %s on gen_random_uuid() default to fail", stmt)
 		} else if !strings.Contains(err.Error(), "DROP DEFAULT") {
 			t.Fatalf("expected DROP DEFAULT hint for ALTER TYPE %s, got: %v", colType, err)
 		}

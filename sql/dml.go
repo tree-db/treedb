@@ -366,7 +366,7 @@ func execUpdateCore(
 	}
 
 	if format == collections.DocumentFormatTemplateV1 && hasVolatileDefaultOps(ops) {
-		affected, st, err := applyUpdateTemplateV1VolatileDefaults(ctx, mgr, col, ids, ops, chunkSize)
+		affected, st, err := applyUpdateTemplateV1VolatileDefaults(ctx, mgr, col, ids, ops)
 		stats.add(st)
 		return affected, stats, err
 	}
@@ -1144,7 +1144,6 @@ func applyUpdateTemplateV1VolatileDefaults(
 	col *collections.Collection,
 	ids [][]byte,
 	ops []compiledUpdateOp,
-	chunkSize int,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
 	items, noopMatched, err := buildTemplateV1UpdateItems(ctx, mgr, col, ids, ops)
@@ -1154,31 +1153,19 @@ func applyUpdateTemplateV1VolatileDefaults(
 	if len(items) == 0 {
 		return noopMatched, stats, nil
 	}
-	if chunkSize <= 0 {
-		chunkSize = defaultDMLChunkSize
+	if err := ctx.Err(); err != nil {
+		return 0, stats, err
+	}
+	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	stats.TemplateV1PatchStats = pstats
+	stats.ChunksExecuted = 1
+	if err != nil {
+		return 0, stats, err
 	}
 	matched := noopMatched
-	for start := 0; start < len(items); start += chunkSize {
-		if err := ctx.Err(); err != nil {
-			return matched, stats, err
-		}
-		end := start + chunkSize
-		if end > len(items) {
-			end = len(items)
-		}
-		results, pstats, err := col.UpdateTemplateV1PatchBatch(items[start:end])
-		stats.TemplateV1PatchStats.FastPathSpliced += pstats.FastPathSpliced
-		stats.TemplateV1PatchStats.TemplateReusedWithoutJSON += pstats.TemplateReusedWithoutJSON
-		stats.TemplateV1PatchStats.NewTemplatePrepared += pstats.NewTemplatePrepared
-		stats.TemplateV1PatchStats.UnchangedNoOp += pstats.UnchangedNoOp
-		stats.ChunksExecuted++
-		if err != nil {
-			return matched, stats, err
-		}
-		for _, r := range results {
-			if r.Matched {
-				matched++
-			}
+	for _, r := range results {
+		if r.Matched {
+			matched++
 		}
 	}
 	return matched, stats, nil

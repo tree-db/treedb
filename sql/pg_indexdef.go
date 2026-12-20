@@ -90,7 +90,7 @@ func (d resolvedPGIndexDef) formatCreateDDL() (string, error) {
 		b.WriteByte(')')
 	}
 	if d.kind == pgIndexKindBtree {
-		where, err := formatPGIndexPartialFilter(d.partialFilter)
+		where, err := formatPGIndexPartialFilter(d.partialFilter, d.table)
 		if err != nil {
 			return "", err
 		}
@@ -106,8 +106,11 @@ func formatPGSQLStringLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func formatPGIndexFieldPath(field string) string {
+func formatPGIndexFieldPath(field, tableName string) string {
 	parts := strings.Split(field, ".")
+	if len(parts) > 1 && tableName != "" && strings.EqualFold(parts[0], tableName) {
+		return viewIdent(field)
+	}
 	for i, p := range parts {
 		parts[i] = viewIdent(p)
 	}
@@ -142,13 +145,36 @@ func formatPGIndexScalarLiteral(v any) string {
 	}
 }
 
-func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter) (string, error) {
+func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter, tableName string) (string, error) {
 	if pf == nil || len(pf.Conditions) == 0 {
 		return "", nil
 	}
-	parts := make([]string, 0, len(pf.Conditions))
+	notNullByField := make(map[string][]int)
+	for i, cond := range pf.Conditions {
+		if cond.Op == collections.IndexPartialOpIsNull {
+			if b, ok := cond.Value.(bool); ok && !b {
+				notNullByField[cond.Field] = append(notNullByField[cond.Field], i)
+			}
+		}
+	}
+	consumed := make([]bool, len(pf.Conditions))
 	for _, cond := range pf.Conditions {
-		col := formatPGIndexFieldPath(cond.Field)
+		if cond.Op != collections.IndexPartialOpNe {
+			continue
+		}
+		guards := notNullByField[cond.Field]
+		if len(guards) == 0 {
+			return "", schemaErr("0A000", "pg_get_indexdef does not support nullable partial inequality predicate on %q", cond.Field)
+		}
+		consumed[guards[0]] = true
+		notNullByField[cond.Field] = guards[1:]
+	}
+	parts := make([]string, 0, len(pf.Conditions))
+	for i, cond := range pf.Conditions {
+		if consumed[i] {
+			continue
+		}
+		col := formatPGIndexFieldPath(cond.Field, tableName)
 		switch cond.Op {
 		case collections.IndexPartialOpEq:
 			parts = append(parts, col+" = "+formatPGIndexScalarLiteral(cond.Value))

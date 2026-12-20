@@ -551,3 +551,130 @@ func TestPGIndexDef_RoundTripCreateIndex(t *testing.T) {
 		t.Fatalf("round-trip mismatch:\ngot:  %q\nwant: %q", ddl2, ddl)
 	}
 }
+
+func TestPGIndexDef_PartialInequalityAndDottedFieldPath(t *testing.T) {
+	t.Run("sql_ne_round_trip_no_duplicate_not_null", func(t *testing.T) {
+		db := openPGCatalogFuncsTestDB(t)
+		if _, err := db.Exec(`CREATE TABLE orders (id BIGINT PRIMARY KEY, status TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX idx_orders_not_void ON orders (status) WHERE status <> 'void'`); err != nil {
+			t.Fatalf("CREATE INDEX: %v", err)
+		}
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_orders_not_void' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var ddl string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX idx_orders_not_void ON public.orders USING btree (status) WHERE status <> 'void'`
+		if ddl != want {
+			t.Fatalf("got %q, want %q", ddl, want)
+		}
+		if _, err := db.Exec(`DROP INDEX idx_orders_not_void`); err != nil {
+			t.Fatalf("DROP INDEX: %v", err)
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+	})
+
+	t.Run("unguarded_native_ne_fails_closed", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "raw_orders",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("raw_orders")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_raw_ne",
+			Field:     "status",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "status", Direction: collections.IndexDirectionAscending},
+			},
+			PartialFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{
+					{Field: "status", Op: collections.IndexPartialOpNe, Value: "void"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_raw_ne' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var got string
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "nullable partial inequality") {
+			t.Fatalf("expected nullable inequality error, got (%q, %v)", got, err)
+		}
+	})
+
+	t.Run("dotted_field_matching_table_prefix_quoted", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_docs_prefixed",
+			Field:     "title",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "title", Direction: collections.IndexDirectionAscending},
+			},
+			PartialFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{
+					{Field: "docs.active", Op: collections.IndexPartialOpEq, Value: true},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_docs_prefixed' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var ddl string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX idx_docs_prefixed ON public.docs USING btree (title) WHERE "docs.active" = true`
+		if ddl != want {
+			t.Fatalf("got %q, want %q", ddl, want)
+		}
+		if _, err := db.Exec(`DROP INDEX idx_docs_prefixed`); err != nil {
+			t.Fatalf("DROP INDEX: %v", err)
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+	})
+}

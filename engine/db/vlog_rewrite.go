@@ -3984,17 +3984,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	}
 	if len(coalescePool) >= rewriteCoalesceMinCount {
 		var additions []uint32
-		remainingPool := coalescePool
-		for len(remainingPool) >= rewriteCoalesceMinCount {
-			cand := selectRewriteCoalesceAdditions(remainingPool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes)
-			if len(cand) == 0 {
-				break
-			}
-			if len(selected) > 0 || len(opts.coalesceSkipGroups) == 0 {
-				additions = cand
-				break
-			}
-			origCand := cand
+		checkCandWithShrink := func(cand []uint32) []uint32 {
 			for len(cand) >= rewriteCoalesceMinCount {
 				addSet := make(map[uint32]struct{}, len(cand))
 				for _, id := range cand {
@@ -4002,15 +3992,13 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				}
 				key := rewriteCoalesceGroupKey(targetSegBytes, addSet, coalesceSizes, liveByID)
 				if key == "" {
-					additions = cand
-					break
+					return cand
 				}
 				if _, skip := opts.coalesceSkipGroups[key]; !skip {
-					additions = cand
-					break
+					return cand
 				}
 				if len(cand) == rewriteCoalesceMinCount {
-					break
+					return nil
 				}
 				// Drop the largest member (by liveBytes, tie-break fileID) so
 				// a smaller viable subset (e.g. [A, B] after [A, B, C] hit the
@@ -4027,9 +4015,27 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				shrunk = append(shrunk, cand[dropIdx+1:]...)
 				cand = shrunk
 			}
-			if len(additions) > 0 {
+			return nil
+		}
+		// Phase 1: prefer disjoint alternative groups (and shrunk prefixes of
+		// a cached oversized group) before reusing any member of a rejected pair.
+		var rejectedCands [][]uint32
+		remainingPool := coalescePool
+		for len(remainingPool) >= rewriteCoalesceMinCount {
+			cand := selectRewriteCoalesceAdditions(remainingPool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes)
+			if len(cand) == 0 {
 				break
 			}
+			if len(selected) > 0 || len(opts.coalesceSkipGroups) == 0 {
+				additions = cand
+				break
+			}
+			origCand := append([]uint32(nil), cand...)
+			if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
+				additions = okCand
+				break
+			}
+			rejectedCands = append(rejectedCands, origCand)
 			excludeSet := make(map[uint32]struct{}, len(origCand))
 			for _, id := range origCand {
 				excludeSet[id] = struct{}{}
@@ -4042,6 +4048,74 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 				next = append(next, c)
 			}
 			remainingPool = next
+		}
+		// Phase 2: if no disjoint group remained (e.g. 3 candidates [A, B, C]
+		// with MaxSourceSegments=2 and [A, B] cached), search bounded
+		// overlapping combinations by excluding individual members of rejected
+		// groups.
+		if len(additions) == 0 && len(selected) == 0 && len(opts.coalesceSkipGroups) > 0 && len(rejectedCands) > 0 {
+			const maxCoalesceAltAttempts = 16
+			type poolEntry struct {
+				pool     []rewriteCoalesceCandidate
+				rejected []uint32
+			}
+			seenPools := make(map[string]struct{}, maxCoalesceAltAttempts)
+			poolKey := func(pool []rewriteCoalesceCandidate) string {
+				ids := make([]uint32, 0, len(pool))
+				for _, c := range pool {
+					ids = append(ids, c.fileID)
+				}
+				sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+				var b strings.Builder
+				for i, id := range ids {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					fmt.Fprintf(&b, "%d", id)
+				}
+				return b.String()
+			}
+			queue := make([]poolEntry, 0, maxCoalesceAltAttempts)
+			enqueue := func(pool []rewriteCoalesceCandidate, rejected []uint32) {
+				if len(pool) < rewriteCoalesceMinCount || len(rejected) == 0 || len(seenPools) >= maxCoalesceAltAttempts {
+					return
+				}
+				for _, dropID := range rejected {
+					if len(seenPools) >= maxCoalesceAltAttempts {
+						return
+					}
+					next := make([]rewriteCoalesceCandidate, 0, len(pool)-1)
+					for _, c := range pool {
+						if c.fileID == dropID {
+							continue
+						}
+						next = append(next, c)
+					}
+					if len(next) < rewriteCoalesceMinCount {
+						continue
+					}
+					k := poolKey(next)
+					if _, dup := seenPools[k]; dup {
+						continue
+					}
+					seenPools[k] = struct{}{}
+					queue = append(queue, poolEntry{pool: next})
+				}
+			}
+			enqueue(coalescePool, rejectedCands[0])
+			for qi := 0; qi < len(queue) && len(additions) == 0; qi++ {
+				entry := queue[qi]
+				cand := selectRewriteCoalesceAdditions(entry.pool, selected, selectedBytes, maxSourceSegments, maxSourceBytes, opts.MaxCopiedBytes, targetSegBytes)
+				if len(cand) == 0 {
+					continue
+				}
+				origCand := append([]uint32(nil), cand...)
+				if okCand := checkCandWithShrink(cand); len(okCand) > 0 {
+					additions = okCand
+					break
+				}
+				enqueue(entry.pool, origCand)
+			}
 		}
 		if len(additions) > 0 {
 			for _, id := range additions {
@@ -4570,7 +4644,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		pendingCoalesceBatches   []pendingRewriteSwapBatch
 		pendingCoalesceSwapCount int
 		pendingCoalesceSwapBytes int64
+		contributingSourceIDs    map[uint32]struct{}
 	)
+	if deferPublishForSegmentReduction {
+		contributingSourceIDs = make(map[uint32]struct{}, sourceSegmentCount)
+	}
 	coalesceSegmentsRegistered := false
 
 	nextRID := uint64(0)
@@ -5002,6 +5080,9 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				oldPtr: candidate.oldPtr,
 				newPtr: newPtr,
 			})
+			if contributingSourceIDs != nil {
+				contributingSourceIDs[candidate.oldPtr.FileID] = struct{}{}
+			}
 		}
 		if deferPublishForSegmentReduction {
 			batchCount := len(swaps)
@@ -5232,14 +5313,21 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			writer = nil
 			return stats, snapErr
 		}
-		if budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount) {
+		effectiveSourceCount := sourceSegmentCount
+		if len(contributingSourceIDs) < effectiveSourceCount {
+			effectiveSourceCount = len(contributingSourceIDs)
+		}
+		if budgetSkippedRecord || (len(createdForCheck) > 0 && len(createdForCheck) >= effectiveSourceCount) {
 			// Coalescing either skipped an eligible record because copying it
 			// would exceed MaxCopiedBytes (which would leave sources
 			// referenced and increase segment count) or failed to reduce
-			// physical segment count (e.g. compressed segments whose decoded
-			// payload exceeded target/2). Abort without publishing or mutating
-			// pointers so repeated passes do not churn.
+			// physical segment count relative to the source segments that
+			// actually contributed live swaps (e.g. compressed segments whose
+			// decoded payload exceeded target/2, or an explicit pair where one
+			// existing peer had become completely unreferenced). Abort without
+			// publishing or mutating pointers so repeated passes do not churn.
 			if !budgetSkippedRecord && len(createdForCheck) > 0 && len(createdForCheck) >= sourceSegmentCount &&
+				len(contributingSourceIDs) == sourceSegmentCount &&
 				(isCoalesceOnlyPlan || (opts.RequireSegmentCountReduction && (len(opts.SourceFileIDs) == 0 || sourceSegmentCount == len(opts.SourceFileIDs)))) {
 				liveForKey := sourceLiveByID
 				var estErr error

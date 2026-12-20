@@ -387,6 +387,49 @@ func TestSelectRewriteSourceSegments_CoalescesSmallRewriteLaneSegments(t *testin
 			t.Fatalf("expected B selected, got=%v", got)
 		}
 	})
+
+	t.Run("ThreeCandidatesWithCachedFirstPairSelectsAlternativePair", func(t *testing.T) {
+		fA := id(defaultRewriteLaneID, 1)
+		fB := id(defaultRewriteLaneID, 2)
+		fC := id(defaultRewriteLaneID, 3)
+		fActive := id(defaultRewriteLaneID, 4)
+		files := map[uint32]*valuelog.File{
+			fA:      mk("alt-a.log", 100<<10),
+			fB:      mk("alt-b.log", 100<<10),
+			fC:      mk("alt-c.log", 100<<10),
+			fActive: mk("alt-active.log", 100<<10),
+		}
+		live := map[uint32]int64{
+			fA:      100 << 10,
+			fB:      100 << 10,
+			fC:      100 << 10,
+			fActive: 100 << 10,
+		}
+		sizes := map[uint32]int64{
+			fA: 100 << 10,
+			fB: 100 << 10,
+			fC: 100 << 10,
+		}
+		targetBytes := effectiveRewriteCoalesceTargetBytes(sparseOpts)
+		skipAB := rewriteCoalesceGroupKey(targetBytes, map[uint32]struct{}{fA: {}, fB: {}}, sizes, live)
+		opts := sparseOpts
+		opts.MaxSourceSegments = 2
+		opts.coalesceTargetSegmentBytes = targetBytes
+		opts.coalesceSkipGroups = map[string]struct{}{skipAB: {}}
+		got := selectRewriteSourceSegments(opts, files, map[uint32]struct{}{fActive: {}}, live)
+		if len(got) != 2 {
+			t.Fatalf("expected viable alternative pair from [A B C] when [A B] is cached, got=%v", got)
+		}
+		_, hasA := got[fA]
+		_, hasB := got[fB]
+		_, hasC := got[fC]
+		if hasA && hasB {
+			t.Fatalf("expected cached pair [A B] skipped, got=%v", got)
+		}
+		if !hasC || (!hasA && !hasB) {
+			t.Fatalf("expected alternative pair including C, got=%v", got)
+		}
+	})
 }
 
 func TestValueLogRewriteOnline_CoalescesSmallLane253SegmentsAcrossIncrementalCycles(t *testing.T) {
@@ -2250,5 +2293,64 @@ func TestValueLogRewriteOnline_UnrestrictedLocalNonReducibleCachesAndSkipsPass2(
 	}
 	if scanCalled {
 		t.Fatalf("pass 2 expected skip-cache short-circuit before scanning/copying")
+	}
+}
+
+func TestValueLogRewriteOnline_DeferredCoalesceSkipsWhenOneExistingSourceUnreferenced(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	liveVal := bytes.Repeat([]byte("L"), 2048)
+	ptrs1 := appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 1, 14_100_000, 1, func(int) []byte { return liveVal })
+	// Segment 2 exists on disk and is registered in the manager, but no live
+	// key references it (fully dead — GC can reclaim it without copying).
+	_ = appendPointersInNewSegment(t, dir, defaultRewriteLaneID, 2, 14_200_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("D"), 2048)
+	})
+	b := d.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("only-live"), ptrs1[0]); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.Write(); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	closeNoErr(t, b)
+	if err := d.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	id1 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 1)
+	id2 := mustRewriteLaneFileID(t, defaultRewriteLaneID, 2)
+	stats, err := d.ValueLogRewriteOnline(ctx, ValueLogRewriteOnlineOptions{
+		SourceFileIDs:                []uint32{id1, id2},
+		RequireSegmentCountReduction: true,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline: %v", err)
+	}
+	if stats.RecordsCopied != 0 {
+		t.Fatalf("expected rewrite aborted when only 1 of 2 existing sources contributes live swaps, got RecordsCopied=%d", stats.RecordsCopied)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "value_vlog"))
+	if err != nil {
+		t.Fatalf("ReadDir value_vlog: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected no temp output segment created (2 files), got=%d", len(entries))
+	}
+	if got := len(d.snapshotRewriteCoalesceSkipGroups()); got != 0 {
+		t.Fatalf("expected dead-peer abort not cached as non-reducible group, got=%d entries", got)
+	}
+	got, err := d.Get([]byte("only-live"))
+	if err != nil {
+		t.Fatalf("Get(only-live): %v", err)
+	}
+	if !bytes.Equal(got, liveVal) {
+		t.Fatalf("Get(only-live) mismatch")
 	}
 }

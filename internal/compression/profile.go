@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/pierrec/lz4/v4"
 	"github.com/tree-db/compress/zstd"
+	"github.com/tree-db/minlz"
 )
 
 type ActiveProfile struct {
@@ -22,6 +24,31 @@ type ActiveProfile struct {
 	AvgSampleBytes    int
 	Samples           int
 	Timestamp         time.Time
+
+	// Holdout evidence comparing this dictionary against raw bytes and the
+	// strongest eligible non-dictionary block codec on the same held-out groups.
+	HoldoutRawBytes            int64
+	HoldoutDictStoredBytes     int64
+	HoldoutBestNoDictBytes     int64
+	HoldoutBestNoDictCodec     string
+	HoldoutBestNoDictEncodeNs  int64
+	HoldoutBestNoDictDecodeNs  int64
+	HoldoutAmortizedDictBytes  int64
+	HoldoutBuildNs             int64
+	HoldoutExpectedUsefulBytes uint64
+	HoldoutLegacyRatio         float64
+	HoldoutNetMarginBytes      int64
+	HoldoutMinSavingsRatio     float64
+}
+
+// NoDictHoldoutBaseline holds the best legal non-dictionary block codec result
+// measured on the exact same held-out groups as a candidate dictionary.
+type NoDictHoldoutBaseline struct {
+	Codec       string
+	StoredBytes int64
+	RawBytes    int64
+	EncodeNs    int64
+	DecodeNs    int64
 }
 
 type ChooseKOptions struct {
@@ -31,6 +58,9 @@ type ChooseKOptions struct {
 	EncodeNsPerRawByte float64
 	DecodeNsPerRawByte float64
 	EncoderWorkspace   *zstd.DictEncodeWorkspace
+	// PreboundedEval indicates samples were already bounded by
+	// chooseKEvalSamples so repeated calls share the exact same record slice.
+	PreboundedEval bool
 }
 
 type kScore struct {
@@ -72,7 +102,16 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 		return nil
 	}
 	ks := resolveCandidateK(opts.CandidateK)
-	eval, rawTotal := chooseKEvalSamples(samples, ks)
+	var eval [][]byte
+	var rawTotal int64
+	if opts.PreboundedEval {
+		eval = samples
+		for _, v := range eval {
+			rawTotal += int64(len(v))
+		}
+	} else {
+		eval, rawTotal = chooseKEvalSamples(samples, ks)
+	}
 	if rawTotal == 0 {
 		return nil
 	}
@@ -178,20 +217,446 @@ func ChooseKForDictOptions(dict []byte, samples [][]byte, opts ChooseKOptions) (
 	if best.records > 0 {
 		encodeNsEstimate = best.encodeNs / int64(best.records)
 	}
-	return &ActiveProfile{
-		DictHash:          xxhash.Sum64(dict),
-		DictBytes:         len(dict),
-		Dict:              dict,
-		K:                 best.K,
-		PayloadRatio:      best.payloadRatio,
-		TotalRatio:        best.totalRatio,
-		SingleSampleRatio: baseline.payloadRatio,
-		DecodeNsEstimate:  int64(nsPerByte * float64(best.K) * avgRaw),
-		EncodeNsEstimate:  encodeNsEstimate,
-		AvgSampleBytes:    int(avgRaw),
-		Samples:           len(eval),
-		Timestamp:         time.Now(),
+	var holdoutBase NoDictHoldoutBaseline
+	if best.K > 0 && best.records > 0 && best.records <= len(eval) {
+		holdoutBase = evaluateBestNoDictHoldout(
+			eval[:best.records],
+			best.K,
+			opts.EncodeNsPerRawByte,
+			opts.DecodeNsPerRawByte,
+			&concatScratch,
+			&encodedScratch,
+		)
 	}
+	evalSamplesCount := best.records
+	if evalSamplesCount <= 0 {
+		evalSamplesCount = len(eval)
+	}
+	holdoutAvgRaw := avgRaw
+	if best.records > 0 && best.raw > 0 {
+		holdoutAvgRaw = float64(best.raw) / float64(best.records)
+	}
+	return &ActiveProfile{
+		DictHash:                  xxhash.Sum64(dict),
+		DictBytes:                 len(dict),
+		Dict:                      dict,
+		K:                         best.K,
+		PayloadRatio:              best.payloadRatio,
+		TotalRatio:                best.totalRatio,
+		SingleSampleRatio:         baseline.payloadRatio,
+		DecodeNsEstimate:          int64(nsPerByte * float64(best.K) * holdoutAvgRaw),
+		EncodeNsEstimate:          encodeNsEstimate,
+		AvgSampleBytes:            int(holdoutAvgRaw),
+		Samples:                   evalSamplesCount,
+		Timestamp:                 time.Now(),
+		HoldoutRawBytes:           int64(best.raw),
+		HoldoutDictStoredBytes:    int64(best.totalBytes),
+		HoldoutBestNoDictBytes:    holdoutBase.StoredBytes,
+		HoldoutBestNoDictCodec:    holdoutBase.Codec,
+		HoldoutBestNoDictEncodeNs: holdoutBase.EncodeNs,
+		HoldoutBestNoDictDecodeNs: holdoutBase.DecodeNs,
+		HoldoutLegacyRatio:        best.totalRatio,
+	}
+}
+
+const (
+	// Keep in sync with `internal/valuelog/valuelog.go`.
+	valueLogHoldoutRecordHeaderBytes = 20 // valuelog.HeaderSize
+	valueLogHoldoutFrameHeaderBytes  = 12 // valuelog.FrameHeaderSize
+)
+
+func valueLogFrameMetaBytes(k int) int64 {
+	return int64(valueLogHoldoutRecordHeaderBytes + valueLogHoldoutFrameHeaderBytes + (k * 8) + ((k + 1) * 4))
+}
+
+// evaluateBestNoDictHoldout encodes the exact same held-out groups
+// (samples[:used], k) with every non-dictionary block codec available in this
+// package (MinLZ, LZ4, ZSTD) plus raw uncompressed bytes, charging the exact
+// same per-frame framing metadata used by batchTotals*.
+func evaluateBestNoDictHoldout(samples [][]byte, k int, encodeNsPerRawByte, decodeNsPerRawByte float64, concatScratch, encodedScratch *[]byte) NoDictHoldoutBaseline {
+	if k <= 0 {
+		return NoDictHoldoutBaseline{Codec: "raw"}
+	}
+	n := (len(samples) / k) * k
+	if n == 0 {
+		return NoDictHoldoutBaseline{Codec: "raw"}
+	}
+	samples = samples[:n]
+	batches := n / k
+	metaPerBatch := valueLogFrameMetaBytes(k)
+
+	var (
+		rawTotal   int64
+		minlzTotal int64
+		lz4Total   int64
+		zstdTotal  int64
+		minlzEncNs int64
+		lz4EncNs   int64
+		zstdEncNs  int64
+	)
+	zEnc, zErr := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderCRC(false),
+	)
+	if zErr == nil && zEnc != nil {
+		defer zEnc.Close()
+	}
+
+	buf := *concatScratch
+	enc := *encodedScratch
+	for b := 0; b < batches; b++ {
+		start := b * k
+		end := start + k
+		total := 0
+		for i := start; i < end; i++ {
+			total += len(samples[i])
+		}
+		rawTotal += int64(total)
+		if cap(buf) < total {
+			buf = make([]byte, total)
+		} else {
+			buf = buf[:total]
+		}
+		pos := 0
+		for i := start; i < end; i++ {
+			copy(buf[pos:], samples[i])
+			pos += len(samples[i])
+		}
+
+		// MinLZ (scalar below 64 KiB, SIMD at/above 64 KiB, matching valuelog).
+		level := minlz.LevelFastest
+		if total >= 64<<10 {
+			level = minlz.LevelFastestSIMD
+		}
+		if need := minlz.MaxEncodedLen(total); need >= 0 {
+			if cap(enc) < need {
+				enc = make([]byte, need)
+			}
+			t0 := time.Now()
+			out, err := minlz.Encode(enc[:need], buf, level)
+			if encodeNsPerRawByte <= 0 {
+				minlzEncNs += time.Since(t0).Nanoseconds()
+			}
+			if err == nil {
+				minlzTotal += int64(len(out)) + metaPerBatch
+			} else {
+				minlzTotal += int64(total) + metaPerBatch
+			}
+		} else {
+			minlzTotal += int64(total) + metaPerBatch
+		}
+
+		// LZ4 block.
+		bound := lz4.CompressBlockBound(total)
+		if cap(enc) < bound {
+			enc = make([]byte, bound)
+		}
+		t0 := time.Now()
+		sz, err := lz4.CompressBlock(buf, enc[:bound], nil)
+		if encodeNsPerRawByte <= 0 {
+			lz4EncNs += time.Since(t0).Nanoseconds()
+		}
+		if err == nil && sz > 0 {
+			lz4Total += int64(sz) + metaPerBatch
+		} else {
+			lz4Total += int64(total) + metaPerBatch
+		}
+
+		// ZSTD without dictionary.
+		if zEnc != nil {
+			t0 := time.Now()
+			zOut := zEnc.EncodeAll(buf, enc[:0])
+			if encodeNsPerRawByte <= 0 {
+				zstdEncNs += time.Since(t0).Nanoseconds()
+			}
+			zstdTotal += int64(len(zOut)) + metaPerBatch
+		} else {
+			zstdTotal += int64(total) + metaPerBatch
+		}
+	}
+	*concatScratch = buf[:0]
+	*encodedScratch = enc[:0]
+
+	if encodeNsPerRawByte > 0 {
+		est := int64(float64(rawTotal) * encodeNsPerRawByte)
+		minlzEncNs, lz4EncNs, zstdEncNs = est, est, est
+	}
+	best := NoDictHoldoutBaseline{
+		Codec:       "raw",
+		StoredBytes: rawTotal,
+		RawBytes:    rawTotal,
+	}
+	if minlzTotal < best.StoredBytes {
+		best = NoDictHoldoutBaseline{
+			Codec:       "minlz",
+			StoredBytes: minlzTotal,
+			RawBytes:    rawTotal,
+			EncodeNs:    minlzEncNs,
+		}
+	}
+	if lz4Total < best.StoredBytes {
+		best = NoDictHoldoutBaseline{
+			Codec:       "lz4",
+			StoredBytes: lz4Total,
+			RawBytes:    rawTotal,
+			EncodeNs:    lz4EncNs,
+		}
+	}
+	if zstdTotal < best.StoredBytes {
+		best = NoDictHoldoutBaseline{
+			Codec:       "zstd",
+			StoredBytes: zstdTotal,
+			RawBytes:    rawTotal,
+			EncodeNs:    zstdEncNs,
+		}
+	}
+	if best.Codec != "raw" {
+		nsPerByte := decodeNsPerRawByte
+		if nsPerByte <= 0 {
+			nsPerByte = noDictDecodeCostEstimate(best.Codec, samples, k, concatScratch, encodedScratch)
+		}
+		if nsPerByte > 0 {
+			// Match the dictionary candidate's random-access decode model:
+			// reading a record from a K-record frame decodes the entire frame.
+			best.DecodeNs = int64(nsPerByte * float64(k) * float64(rawTotal))
+		}
+	}
+	return best
+}
+
+func noDictDecodeCostEstimate(codec string, samples [][]byte, k int, concatScratch, encodedScratch *[]byte) float64 {
+	if k <= 0 || len(samples) == 0 || codec == "" || codec == "raw" {
+		return 0
+	}
+	n := (len(samples) / k) * k
+	if n == 0 {
+		return 0
+	}
+	batches := n / k
+	buf := *concatScratch
+	enc := *encodedScratch
+
+	var zEnc *zstd.Encoder
+	var zDec *zstd.Decoder
+	if codec == "zstd" {
+		var err error
+		zEnc, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false),
+		)
+		if err != nil || zEnc == nil {
+			return 0
+		}
+		defer zEnc.Close()
+		zDec, err = zstd.NewReader(nil)
+		if err != nil || zDec == nil {
+			return 0
+		}
+		defer zDec.Close()
+	}
+
+	type encodedBatch struct {
+		data   []byte
+		rawLen int
+	}
+	encodedBatches := make([]encodedBatch, 0, batches)
+	totalRaw := 0
+	maxRawLen := 0
+	for b := 0; b < batches; b++ {
+		if totalRaw >= maxDecodeCostBytes && len(encodedBatches) > 0 {
+			break
+		}
+		start := b * k
+		end := start + k
+		total := 0
+		for i := start; i < end; i++ {
+			total += len(samples[i])
+		}
+		if total == 0 {
+			continue
+		}
+		if cap(buf) < total {
+			buf = make([]byte, total)
+		} else {
+			buf = buf[:total]
+		}
+		pos := 0
+		for i := start; i < end; i++ {
+			copy(buf[pos:], samples[i])
+			pos += len(samples[i])
+		}
+
+		var out []byte
+		ok := false
+		switch codec {
+		case "minlz":
+			level := minlz.LevelFastest
+			if total >= 64<<10 {
+				level = minlz.LevelFastestSIMD
+			}
+			if need := minlz.MaxEncodedLen(total); need >= 0 {
+				if cap(enc) < need {
+					enc = make([]byte, need)
+				}
+				var err error
+				out, err = minlz.Encode(enc[:need], buf, level)
+				ok = err == nil && len(out) > 0
+			}
+		case "lz4":
+			bound := lz4.CompressBlockBound(total)
+			if cap(enc) < bound {
+				enc = make([]byte, bound)
+			}
+			sz, err := lz4.CompressBlock(buf, enc[:bound], nil)
+			if err == nil && sz > 0 {
+				out = enc[:sz]
+				ok = true
+			}
+		case "zstd":
+			out = zEnc.EncodeAll(buf, enc[:0])
+			ok = len(out) > 0
+		}
+		if !ok {
+			continue
+		}
+		encodedBatches = append(encodedBatches, encodedBatch{
+			data:   append([]byte(nil), out...),
+			rawLen: total,
+		})
+		totalRaw += total
+		if total > maxRawLen {
+			maxRawLen = total
+		}
+	}
+	*concatScratch = buf[:0]
+	*encodedScratch = enc[:0]
+	if totalRaw == 0 || len(encodedBatches) == 0 {
+		return 0
+	}
+
+	outBuf := make([]byte, maxRawLen)
+	decodedRaw := 0
+	started := time.Now()
+	for _, eb := range encodedBatches {
+		dst := outBuf[:eb.rawLen]
+		switch codec {
+		case "minlz":
+			if dec, err := minlz.Decode(dst, eb.data); err == nil && len(dec) > 0 {
+				_ = dec[0]
+				decodedRaw += eb.rawLen
+			}
+		case "lz4":
+			if decN, err := lz4.UncompressBlock(eb.data, dst); err == nil && decN > 0 {
+				_ = dst[0]
+				decodedRaw += eb.rawLen
+			}
+		case "zstd":
+			if dec, err := zDec.DecodeAll(eb.data, dst[:0]); err == nil && len(dec) > 0 {
+				_ = dec[0]
+				decodedRaw += eb.rawLen
+			}
+		}
+	}
+	elapsed := time.Since(started).Nanoseconds()
+	if decodedRaw == 0 {
+		return 0
+	}
+	if elapsed <= 0 {
+		return 1.0 / float64(decodedRaw)
+	}
+	return float64(elapsed) / float64(decodedRaw)
+}
+
+func gcdInt(a, b int) int {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func lcmInt(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	g := gcdInt(a, b)
+	if g == 0 {
+		return 0
+	}
+	q := a / g
+	if q > math.MaxInt/b {
+		return 0
+	}
+	return q * b
+}
+
+// evalDictOnHoldout evaluates an existing dictionary (e.g. the current active
+// incumbent) on the exact same held-out corpus used for a candidate profile.
+func evalDictOnHoldout(dict []byte, k int, samples [][]byte, encodeWS *zstd.DictEncodeWorkspace, encodeNsPerRawByte float64, concatScratch, encodedScratch *[]byte) (storedBytes, rawBytes, encodeNs int64, ok bool) {
+	if len(dict) == 0 || len(samples) == 0 {
+		return 0, 0, 0, false
+	}
+	if k <= 0 {
+		k = 1
+	}
+	used := (len(samples) / k) * k
+	if used == 0 {
+		k = 1
+		used = len(samples)
+	}
+	var payload, meta, raw int
+	if encodeWS != nil {
+		payload, meta, raw, encodeNs = batchTotalsWithEncodeWorkspace(encodeWS, dict, samples[:used], k, encodeNsPerRawByte, concatScratch, encodedScratch)
+	} else {
+		payload, meta, raw, encodeNs = batchTotals(dict, samples[:used], k, encodeNsPerRawByte)
+	}
+	if raw <= 0 || payload <= 0 {
+		return 0, 0, 0, false
+	}
+	return int64(payload + meta), int64(raw), encodeNs, true
+}
+
+// evalDictOnHoldoutExact evaluates dict over every record in samples using
+// complete groups of k plus one trailing partial group for any remainder so
+// incumbent and candidate comparisons always cover identical records.
+func evalDictOnHoldoutExact(dict []byte, k int, samples [][]byte, encodeWS *zstd.DictEncodeWorkspace, encodeNsPerRawByte float64, concatScratch, encodedScratch *[]byte) (storedBytes, rawBytes, encodeNs int64, ok bool) {
+	if len(dict) == 0 || len(samples) == 0 {
+		return 0, 0, 0, false
+	}
+	if k <= 0 {
+		k = 1
+	}
+	full := (len(samples) / k) * k
+	var totalStored, totalRaw, totalEnc int64
+	if full > 0 {
+		s, r, e, okFull := evalDictOnHoldout(dict, k, samples[:full], encodeWS, encodeNsPerRawByte, concatScratch, encodedScratch)
+		if !okFull {
+			return 0, 0, 0, false
+		}
+		totalStored += s
+		totalRaw += r
+		totalEnc += e
+	}
+	if rem := len(samples) - full; rem > 0 {
+		s, r, e, okRem := evalDictOnHoldout(dict, rem, samples[full:], encodeWS, encodeNsPerRawByte, concatScratch, encodedScratch)
+		if !okRem {
+			return 0, 0, 0, false
+		}
+		totalStored += s
+		totalRaw += r
+		totalEnc += e
+	}
+	if totalRaw <= 0 {
+		return 0, 0, 0, false
+	}
+	return totalStored, totalRaw, totalEnc, true
 }
 
 func resolveCandidateK(candidateK []int) []int {

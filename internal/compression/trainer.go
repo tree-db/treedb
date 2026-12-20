@@ -48,31 +48,70 @@ const (
 	MinProfileBytesDegraded    = 1 << 20 // 1 MiB
 	MinProfileRecordsDegraded  = 8_000   // records
 	MinProfileIntervalDegraded = 5 * time.Second
+
+	// Bounded default holdout-competition and resource limits (calibrated in
+	// treedb-bench#67 prior to #671).
+	DefaultTrainMinSavingsRatio        = 0.05
+	DefaultTrainMaxCopiedSampleBytes   = 8 << 20
+	DefaultTrainMaxDictBytes           = DefaultTrainMaxHistoryBytes
+	DefaultTrainMaxActiveTrainers      = 4
+	DefaultTrainMaxConsecutiveLosses   = 4
+	DefaultTrainLossCooldown           = 30 * time.Second
+	DefaultTrainMaxExpectedUsefulBytes = 16 << 20
+
+	minTrainSampleBytes   = 4096
+	minTrainSampleRecords = 8
 )
 
-type Trainer struct {
-	enabled             atomic.Bool
-	collecting          atomic.Bool
-	training            atomic.Bool
-	targetBytes         uint64
-	minRecords          uint64
-	maxRecord           int
-	dictBytes           int
-	bootstrapBytes      uint64
-	bootstrapMinRecords uint64
-	bootstrapDictBytes  int
-	upgradePending      atomic.Bool
-	forceNextTrain      atomic.Bool
-	level               zstd.EncoderLevel
-	logged              atomic.Bool
-	buildDictWS         zstd.BuildDictWorkspace
-	dictEncodeWS        zstd.DictEncodeWorkspace
+// activeTrainSlots caps simultaneous dictionary training goroutines across all
+// lanes/handles so background training cannot starve foreground writes.
+var activeTrainSlots = make(chan struct{}, DefaultTrainMaxActiveTrainers)
 
-	mu            sync.Mutex
-	sampleBytes   uint64
-	sampleRecords uint64
-	samples       [][]byte
-	lastSlabID    uint32
+// isNestedEncodedPayload detects well-known already-compressed container magics
+// (ZSTD frame, Snappy/S2 framed stream) so training excludes nested encoded
+// payloads without risking false positives on structured text.
+func isNestedEncodedPayload(v []byte) bool {
+	if len(v) >= 4 && v[0] == 0x28 && v[1] == 0xB5 && v[2] == 0x2F && v[3] == 0xFD {
+		return true
+	}
+	if len(v) >= 10 &&
+		v[0] == 0xFF && v[1] == 0x06 && v[2] == 0x00 && v[3] == 0x00 &&
+		v[4] == 's' && v[5] == 'N' && v[6] == 'a' && v[7] == 'P' && v[8] == 'p' && v[9] == 'Y' {
+		return true
+	}
+	return false
+}
+
+type Trainer struct {
+	enabled              atomic.Bool
+	collecting           atomic.Bool
+	training             atomic.Bool
+	targetBytes          uint64
+	minRecords           uint64
+	maxRecord            int
+	dictBytes            int
+	bootstrapBytes       uint64
+	bootstrapMinRecords  uint64
+	bootstrapDictBytes   int
+	minSavingsRatio      float64
+	expectedUsefulBytes  uint64
+	maxCopiedSampleBytes uint64
+	maxDictBytes         int
+	lossCooldown         time.Duration
+	upgradePending       atomic.Bool
+	forceNextTrain       atomic.Bool
+	level                zstd.EncoderLevel
+	logged               atomic.Bool
+	buildDictWS          zstd.BuildDictWorkspace
+	dictEncodeWS         zstd.DictEncodeWorkspace
+
+	mu                  sync.Mutex
+	sendMu              sync.RWMutex
+	sampleBytes         uint64
+	sampleRecords       uint64
+	copiedBytesInFlight atomic.Uint64
+	samples             [][]byte
+	lastSlabID          uint32
 
 	sampleGen           atomic.Uint64
 	sampleStride        uint64
@@ -109,24 +148,35 @@ type Trainer struct {
 	collectCount         atomic.Uint64
 	collectMaxNanos      atomic.Uint64
 
-	lastProfile atomic.Value // *ActiveProfile
-	onAccept    atomic.Value // func(*ActiveProfile)
+	lastProfile  atomic.Value // *ActiveProfile
+	onAccept     atomic.Value // func(*ActiveProfile)
+	admitProfile atomic.Value // func(*ActiveProfile) bool
 
 	// workload counters
 	totalBytesSeen   atomic.Uint64
 	totalRecordsSeen atomic.Uint64
 
 	// anti-thrash gating
-	lastAcceptTime    atomic.Value // time.Time
-	lastAcceptBytes   atomic.Uint64
-	lastAcceptRecords atomic.Uint64
-	rollingRatioBase  atomic.Uint64 // math.Float64bits(last_profile_total_ratio)
-	rollingRatioCur   atomic.Uint64 // math.Float64bits(observed_total_ratio)
-	degraded          atomic.Bool
-	attempts          atomic.Uint64
-	accepts           atomic.Uint64
-	rejects           atomic.Uint64
-	lastRejectReason  atomic.Value // string
+	lastAcceptTime            atomic.Value // time.Time
+	lastAcceptBytes           atomic.Uint64
+	lastAcceptRecords         atomic.Uint64
+	rollingRatioBase          atomic.Uint64 // math.Float64bits(last_profile_total_ratio)
+	rollingRatioCur           atomic.Uint64 // math.Float64bits(observed_total_ratio)
+	degraded                  atomic.Bool
+	attempts                  atomic.Uint64
+	accepts                   atomic.Uint64
+	rejects                   atomic.Uint64
+	consecutiveLosses         atomic.Uint64
+	lastRejectTime            atomic.Value // time.Time
+	lastRejectBytes           atomic.Uint64
+	lastRejectReason          atomic.Value // string
+	bootstrapResumeAtUnixNano atomic.Int64
+	bootstrapResumeBytes      atomic.Uint64
+	bootstrapResuming         atomic.Bool
+	lastHoldoutNetMargin      atomic.Int64
+	lastHoldoutLegacyRatio    atomic.Uint64
+	lastHoldoutBestNoDict     atomic.Value // string
+	lastHoldoutBuildNs        atomic.Int64
 
 	dictDedupWindow     int
 	dictHashes          []uint64
@@ -154,47 +204,53 @@ type trainerSample struct {
 }
 
 type TrainerStats struct {
-	Enabled              bool
-	Collecting           bool
-	Training             bool
-	QueueLen             int
-	QueueCap             int
-	Enqueued             uint64
-	Dropped              uint64
-	MaxQueueLen          uint64
-	TrainCount           uint64
-	LastTrainRatio       float64
-	LastTrainSamples     uint64
-	LastTrainDict        uint64
-	LastTrainDictHash    uint64
-	LastTrainDedupMode   string
-	LastTrainDedupFlag   string
-	LastTrainDedupRef    uint64
-	DictDedupLookups     uint64
-	DictDedupHits        uint64
-	DictDedupGlobal      uint64
-	DictDedupRef         uint64
-	DictDedupCache       uint64
-	DictDedupBytes       uint64
-	DictDedupBytesGlobal uint64
-	DictDedupBytesRef    uint64
-	DictDedupBytesCache  uint64
-	CollectCount         uint64
-	CollectNanos         uint64
-	CollectMaxNanos      uint64
-	ProfileK             int
-	ProfileTotalRatio    float64
-	ProfilePayloadRatio  float64
-	ProfileTimestamp     time.Time
-	ProfileAttempts      uint64
-	ProfileAccepts       uint64
-	ProfileRejects       uint64
-	ProfileRejectReason  string
-	RollingRatioBaseline float64
-	RollingRatioCurrent  float64
-	LastAcceptBytes      uint64
-	LastAcceptRecords    uint64
-	LastAcceptTimestamp  time.Time
+	Enabled                bool
+	Collecting             bool
+	Training               bool
+	QueueLen               int
+	QueueCap               int
+	Enqueued               uint64
+	Dropped                uint64
+	MaxQueueLen            uint64
+	TrainCount             uint64
+	LastTrainRatio         float64
+	LastTrainSamples       uint64
+	LastTrainDict          uint64
+	LastTrainDictHash      uint64
+	LastTrainDedupMode     string
+	LastTrainDedupFlag     string
+	LastTrainDedupRef      uint64
+	DictDedupLookups       uint64
+	DictDedupHits          uint64
+	DictDedupGlobal        uint64
+	DictDedupRef           uint64
+	DictDedupCache         uint64
+	DictDedupBytes         uint64
+	DictDedupBytesGlobal   uint64
+	DictDedupBytesRef      uint64
+	DictDedupBytesCache    uint64
+	CollectCount           uint64
+	CollectNanos           uint64
+	CollectMaxNanos        uint64
+	ProfileK               int
+	ProfileTotalRatio      float64
+	ProfilePayloadRatio    float64
+	ProfileTimestamp       time.Time
+	ProfileAttempts        uint64
+	ProfileAccepts         uint64
+	ProfileRejects         uint64
+	ProfileRejectReason    string
+	ConsecutiveLosses      uint64
+	LastRejectTimestamp    time.Time
+	HoldoutNetMarginBytes  int64
+	HoldoutLegacyRatio     float64
+	HoldoutBestNoDictCodec string
+	LastBuildNs            int64
+	RollingRatioBaseline   float64
+	RollingRatioCurrent    float64
+	LastAcceptBytes        uint64
+	LastAcceptRecords      uint64
+	LastAcceptTimestamp    time.Time
 }
 
 type dictDedupMode uint8
@@ -225,6 +281,31 @@ func NewTrainer(opts TrainConfig, cfg Config, readOnly bool, metricsEnabled bool
 	dictBytes := opts.DictBytes
 	if dictBytes <= 0 {
 		dictBytes = DefaultTrainDictBytes
+	}
+	maxDictBytes := opts.MaxDictBytes
+	if maxDictBytes <= 0 {
+		maxDictBytes = DefaultTrainMaxDictBytes
+	}
+	if dictBytes > maxDictBytes {
+		dictBytes = maxDictBytes
+	}
+	minSavingsRatio := opts.MinSavingsRatio
+	if minSavingsRatio <= 0 || minSavingsRatio >= 1.0 || math.IsNaN(minSavingsRatio) || math.IsInf(minSavingsRatio, 0) {
+		minSavingsRatio = DefaultTrainMinSavingsRatio
+	}
+	maxCopiedSampleBytes := opts.MaxCopiedSampleBytes
+	if maxCopiedSampleBytes == 0 {
+		maxCopiedSampleBytes = DefaultTrainMaxCopiedSampleBytes
+	}
+	// Reconcile training target against the copied-sample budget so an
+	// oversized TrainBytes or smaller copy cap cannot make thresholds
+	// permanently unreachable.
+	if uint64(target) > maxCopiedSampleBytes {
+		target = int(maxCopiedSampleBytes)
+	}
+	lossCooldown := opts.LossCooldown
+	if lossCooldown <= 0 {
+		lossCooldown = DefaultTrainLossCooldown
 	}
 	minRecords := opts.MinRecords
 	if minRecords <= 0 {
@@ -257,21 +338,26 @@ func NewTrainer(opts TrainConfig, cfg Config, readOnly bool, metricsEnabled bool
 	}
 
 	trainer := &Trainer{
-		targetBytes:         uint64(target),
-		minRecords:          uint64(minRecords),
-		maxRecord:           maxRecord,
-		dictBytes:           dictBytes,
-		bootstrapBytes:      bootstrapBytes,
-		bootstrapMinRecords: bootstrapMinRecords,
-		bootstrapDictBytes:  bootstrapDictBytes,
-		level:               cfg.Level,
-		sampleStride:        uint64(sampleStride),
-		sampleCh:            make(chan trainerSample, DefaultTrainQueue),
-		doneCh:              make(chan struct{}),
-		measureCollect:      metricsEnabled,
-		dictDedupWindow:     dedupWindow,
-		encodeNsPerRawByte:  opts.EncodeNsPerRawByte,
-		decodeNsPerRawByte:  opts.DecodeNsPerRawByte,
+		targetBytes:          uint64(target),
+		minRecords:           uint64(minRecords),
+		maxRecord:            maxRecord,
+		dictBytes:            dictBytes,
+		bootstrapBytes:       bootstrapBytes,
+		bootstrapMinRecords:  bootstrapMinRecords,
+		bootstrapDictBytes:   bootstrapDictBytes,
+		minSavingsRatio:      minSavingsRatio,
+		expectedUsefulBytes:  opts.ExpectedUsefulBytes,
+		maxCopiedSampleBytes: maxCopiedSampleBytes,
+		maxDictBytes:         maxDictBytes,
+		lossCooldown:         lossCooldown,
+		level:                cfg.Level,
+		sampleStride:         uint64(sampleStride),
+		sampleCh:             make(chan trainerSample, DefaultTrainQueue),
+		doneCh:               make(chan struct{}),
+		measureCollect:       metricsEnabled,
+		dictDedupWindow:      dedupWindow,
+		encodeNsPerRawByte:   opts.EncodeNsPerRawByte,
+		decodeNsPerRawByte:   opts.DecodeNsPerRawByte,
 	}
 	trainer.enabled.Store(true)
 	trainer.collecting.Store(true)
@@ -304,6 +390,16 @@ func (t *Trainer) SetOnAccept(fn func(*ActiveProfile)) {
 	t.onAccept.Store(fn)
 }
 
+// SetAdmitProfile installs an optional policy admission predicate invoked
+// before committing a candidate profile into active trainer state. Returning
+// false records a holdout rejection and preserves the previous usable profile.
+func (t *Trainer) SetAdmitProfile(fn func(*ActiveProfile) bool) {
+	if t == nil || fn == nil {
+		return
+	}
+	t.admitProfile.Store(fn)
+}
+
 func (t *Trainer) SetAutotuneIOCost(ioNsPerStoredByte float64) {
 	if t == nil {
 		return
@@ -319,8 +415,12 @@ func (t *Trainer) Close() {
 		return
 	}
 	t.closeOnce.Do(func() {
+		// Serialize closing sampleCh against concurrent Collect senders so
+		// quiesce/close can never panic on a send-on-closed-channel.
+		t.sendMu.Lock()
 		t.closed.Store(true)
 		close(t.sampleCh)
+		t.sendMu.Unlock()
 	})
 }
 
@@ -337,11 +437,179 @@ func (t *Trainer) ShouldCollect() bool {
 	if t == nil || t.closed.Load() || t.targetBytes == 0 {
 		return false
 	}
-	return t.collecting.Load()
+	if t.collecting.Load() {
+		return true
+	}
+	return t.maybeResumeBootstrapCollecting()
+}
+
+// BootstrapPaused reports whether bootstrap sampling is paused awaiting
+// cooldown or workload growth. Callers that gate Collect on ShouldCollect can
+// check this single atomic load before calling RecordPausedObservation.
+func (t *Trainer) BootstrapPaused() bool {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.targetBytes == 0 {
+		return false
+	}
+	return !t.collecting.Load() && t.bootstrapResumeAtUnixNano.Load() != 0
+}
+
+// RecordPausedObservation records eligible payload bytes and records observed
+// while bootstrap sampling is paused after hitting the consecutive-loss
+// budget, allowing workload growth to resume sampling through callers that gate
+// Collect on ShouldCollect. Returns true if sampling resumed.
+func (t *Trainer) RecordPausedObservation(bytes, records uint64) bool {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.targetBytes == 0 {
+		return false
+	}
+	if t.collecting.Load() {
+		return true
+	}
+	if t.bootstrapResumeAtUnixNano.Load() == 0 {
+		return false
+	}
+	if bytes > 0 {
+		t.totalBytesSeen.Add(bytes)
+	}
+	if records > 0 {
+		t.totalRecordsSeen.Add(records)
+	}
+	return t.maybeResumeBootstrapCollecting()
+}
+
+func (t *Trainer) reserveCopiedBytes(n uint64) bool {
+	maxCopied := t.maxCopiedSampleBytes
+	if maxCopied == 0 {
+		maxCopied = DefaultTrainMaxCopiedSampleBytes
+	}
+	if n == 0 || n > maxCopied {
+		return false
+	}
+	for {
+		cur := t.copiedBytesInFlight.Load()
+		if cur > maxCopied || n > maxCopied-cur {
+			return false
+		}
+		if t.copiedBytesInFlight.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (t *Trainer) releaseCopiedBytes(n uint64) {
+	if t == nil || n == 0 {
+		return
+	}
+	for {
+		cur := t.copiedBytesInFlight.Load()
+		next := uint64(0)
+		if cur > n {
+			next = cur - n
+		}
+		if t.copiedBytesInFlight.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (t *Trainer) bootstrapResumeThreshold(lastReject time.Time, lastRejBytes uint64) (int64, uint64) {
+	cooldown := t.lossCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultTrainLossCooldown
+	}
+	base := lastReject
+	if base.IsZero() {
+		base = time.Now()
+	}
+	resumeAt := base.Add(cooldown).UnixNano()
+	resumeBytes := lastRejBytes * 4
+	if floor := lastRejBytes + (128 << 10); floor > resumeBytes {
+		resumeBytes = floor
+	}
+	return resumeAt, resumeBytes
+}
+
+func (t *Trainer) armBootstrapResume() {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.hasActiveProfile() {
+		return
+	}
+	lastReject, _ := t.lastRejectTime.Load().(time.Time)
+	resumeAt, resumeBytes := t.bootstrapResumeThreshold(lastReject, t.lastRejectBytes.Load())
+	t.bootstrapResumeBytes.Store(resumeBytes)
+	t.bootstrapResumeAtUnixNano.Store(resumeAt)
+}
+
+func (t *Trainer) clearBootstrapResume() {
+	if t == nil {
+		return
+	}
+	t.bootstrapResumeAtUnixNano.Store(0)
+	t.bootstrapResumeBytes.Store(0)
+}
+
+func (t *Trainer) maybeResumeBootstrapCollecting() bool {
+	if t == nil || t.closed.Load() || !t.enabled.Load() || t.targetBytes == 0 {
+		return false
+	}
+	resumeAt := t.bootstrapResumeAtUnixNano.Load()
+	if resumeAt == 0 {
+		return false
+	}
+	if t.training.Load() || t.hasActiveProfile() {
+		return false
+	}
+	resumeBytes := t.bootstrapResumeBytes.Load()
+	bytesSeen := t.totalBytesSeen.Load()
+	if time.Now().UnixNano() < resumeAt && (resumeBytes == 0 || bytesSeen < resumeBytes) {
+		return false
+	}
+	if !t.bootstrapResuming.CompareAndSwap(false, true) {
+		return t.collecting.Load()
+	}
+	defer t.bootstrapResuming.Store(false)
+	if t.closed.Load() || !t.enabled.Load() || t.training.Load() || t.hasActiveProfile() {
+		return false
+	}
+	if t.collecting.Load() {
+		return true
+	}
+	// Re-check under the guard in case another caller already cleared or re-armed it.
+	resumeAt = t.bootstrapResumeAtUnixNano.Load()
+	if resumeAt == 0 {
+		return false
+	}
+	resumeBytes = t.bootstrapResumeBytes.Load()
+	bytesSeen = t.totalBytesSeen.Load()
+	if time.Now().UnixNano() < resumeAt && (resumeBytes == 0 || bytesSeen < resumeBytes) {
+		return false
+	}
+	t.mu.Lock()
+	if t.closed.Load() || !t.enabled.Load() || t.training.Load() || t.hasActiveProfile() {
+		t.mu.Unlock()
+		return false
+	}
+	if len(t.samples) > 0 {
+		t.releaseSamples(t.samples)
+		t.samples = nil
+	}
+	t.sampleBytes = 0
+	t.sampleRecords = 0
+	t.sampleGen.Add(1)
+	t.sampleStrideCounter.Store(0)
+	t.clearBootstrapResume()
+	// Allow one bounded probe cohort before re-entering cooldown if the
+	// workload is still unsuitable.
+	if DefaultTrainMaxConsecutiveLosses > 1 {
+		t.consecutiveLosses.Store(DefaultTrainMaxConsecutiveLosses - 1)
+	} else {
+		t.consecutiveLosses.Store(0)
+	}
+	t.collecting.Store(true)
+	t.mu.Unlock()
+	return true
 }
 
 func (t *Trainer) ForceCollecting() {
-	if t == nil || !t.enabled.Load() {
+	if t == nil || t.closed.Load() || !t.enabled.Load() {
 		return
 	}
 	t.collecting.Store(true)
@@ -373,20 +641,23 @@ func (t *Trainer) restartCollecting(slabID uint32) {
 	t.lastSlabID = slabID
 	t.sampleGen.Add(1)
 	t.sampleStrideCounter.Store(0)
+	t.clearBootstrapResume()
 	t.collecting.Store(true)
 }
 
 func (t *Trainer) SignalDegraded(slabID uint32) {
-	if t == nil || !t.enabled.Load() {
+	if t == nil || t.closed.Load() || !t.enabled.Load() {
 		return
 	}
 	t.degraded.Store(true)
+	t.consecutiveLosses.Store(0)
+	t.clearBootstrapResume()
 	if t.training.Load() || t.collecting.Load() {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.training.Load() || t.collecting.Load() {
+	if t.closed.Load() || t.training.Load() || t.collecting.Load() {
 		return
 	}
 	if len(t.samples) > 0 {
@@ -418,11 +689,25 @@ func (t *Trainer) SignalDegraded(slabID uint32) {
 
 func (t *Trainer) Collect(value []byte) {
 	var started time.Time
-	if t == nil || t.closed.Load() || !t.collecting.Load() || len(value) == 0 {
+	if t == nil || t.closed.Load() || len(value) == 0 {
 		return
 	}
-	t.totalBytesSeen.Add(uint64(len(value)))
-	t.totalRecordsSeen.Add(1)
+	if !t.collecting.Load() {
+		if t.bootstrapResumeAtUnixNano.Load() == 0 || isNestedEncodedPayload(value) {
+			return
+		}
+		t.totalBytesSeen.Add(uint64(len(value)))
+		t.totalRecordsSeen.Add(1)
+		if !t.maybeResumeBootstrapCollecting() {
+			return
+		}
+	} else {
+		if isNestedEncodedPayload(value) {
+			return
+		}
+		t.totalBytesSeen.Add(uint64(len(value)))
+		t.totalRecordsSeen.Add(1)
+	}
 	if t.measureCollect {
 		started = time.Now()
 	}
@@ -453,9 +738,39 @@ func (t *Trainer) Collect(value []byte) {
 	if len(sample) > t.maxRecord {
 		sample = sample[:t.maxRecord]
 	}
+	sampleLen := uint64(len(sample))
+	maxCopied := t.maxCopiedSampleBytes
+	if maxCopied == 0 {
+		maxCopied = DefaultTrainMaxCopiedSampleBytes
+	}
+	if !t.reserveCopiedBytes(sampleLen) {
+		t.dropped.Add(1)
+		// If this record could fit in an empty buffer, notify appendSample with
+		// a zero-byte sentinel so a full partial cohort can launch training or
+		// reset instead of stalling when producers drop before queueing.
+		if sampleLen > 0 && sampleLen <= maxCopied && t.collecting.Load() {
+			gen := t.sampleGen.Load()
+			t.sendMu.RLock()
+			if !t.closed.Load() {
+				select {
+				case t.sampleCh <- trainerSample{gen: gen}:
+				default:
+				}
+			}
+			t.sendMu.RUnlock()
+		}
+		t.recordCollect(started)
+		return
+	}
 	cp := t.getSampleBuf(len(sample))
 	copy(cp, sample)
 	gen := t.sampleGen.Load()
+	t.sendMu.RLock()
+	if t.closed.Load() {
+		t.sendMu.RUnlock()
+		t.putSampleBuf(cp)
+		return
+	}
 	select {
 	case t.sampleCh <- trainerSample{gen: gen, sample: cp}:
 		t.enqueued.Add(1)
@@ -463,6 +778,7 @@ func (t *Trainer) Collect(value []byte) {
 		t.dropped.Add(1)
 		t.putSampleBuf(cp)
 	}
+	t.sendMu.RUnlock()
 	t.updateMaxQueueLen()
 	t.recordCollect(started)
 }
@@ -495,9 +811,37 @@ func (t *Trainer) appendSample(sample trainerSample) {
 		t.putSampleBuf(sample.sample)
 		return
 	}
-	t.samples = append(t.samples, sample.sample)
-	t.sampleBytes += uint64(len(sample.sample))
-	t.sampleRecords++
+	maxCopied := t.maxCopiedSampleBytes
+	if maxCopied == 0 {
+		maxCopied = DefaultTrainMaxCopiedSampleBytes
+	}
+	sampleLen := uint64(len(sample.sample))
+	bufferFull := false
+	if sampleLen == 0 {
+		// Zero-byte sentinel from Collect indicating the copied-sample budget
+		// could not admit another record; flush/reset only if records exist.
+		if t.sampleRecords == 0 {
+			return
+		}
+		bufferFull = true
+	} else if sampleLen > maxCopied {
+		// Enforce the copied-sample budget on the first record as well: a
+		// single record larger than the cap can never fit in an empty buffer.
+		t.dropped.Add(1)
+		t.putSampleBuf(sample.sample)
+		return
+	} else if t.sampleBytes+sampleLen > maxCopied {
+		t.dropped.Add(1)
+		t.putSampleBuf(sample.sample)
+		if t.sampleRecords == 0 {
+			return
+		}
+		bufferFull = true
+	} else {
+		t.samples = append(t.samples, sample.sample)
+		t.sampleBytes += sampleLen
+		t.sampleRecords++
+	}
 
 	hasProfile := t.hasActiveProfile()
 	targetBytes := t.targetBytes
@@ -514,15 +858,43 @@ func (t *Trainer) appendSample(sample trainerSample) {
 			dictBytes = t.bootstrapDictBytes
 		}
 	}
+	if targetBytes > maxCopied {
+		targetBytes = maxCopied
+	}
 
 	if t.sampleBytes < targetBytes || t.sampleRecords < minRecords {
-		return
+		if !bufferFull {
+			return
+		}
+		// Buffer is full and cannot accept another record of this size.
+		// Launch training if the cohort meets minimum viability; otherwise
+		// release and reset so future smaller records can form a cohort.
+		if t.sampleBytes < minTrainSampleBytes || t.sampleRecords < minTrainSampleRecords {
+			t.releaseSamples(t.samples)
+			t.samples = nil
+			t.sampleBytes = 0
+			t.sampleRecords = 0
+			return
+		}
 	}
 	samples := t.samples
 	slabID := t.lastSlabID
 	level := t.level
 	t.samples = nil
+	t.sampleBytes = 0
+	t.sampleRecords = 0
 	force := hasProfile && t.upgradePending.CompareAndSwap(true, false)
+	select {
+	case activeTrainSlots <- struct{}{}:
+	default:
+		// Respect bounded cross-lane trainer concurrency: release buffered
+		// samples cleanly and retry after cooldown.
+		t.releaseSamples(samples)
+		t.lastRejectReason.Store("trainer_budget_exhausted")
+		t.lastRejectTime.Store(time.Now())
+		t.lastRejectBytes.Store(t.totalBytesSeen.Load())
+		return
+	}
 	t.collecting.Store(false)
 	t.training.Store(true)
 	if force {
@@ -530,28 +902,36 @@ func (t *Trainer) appendSample(sample trainerSample) {
 	}
 	t.trainWG.Add(1)
 	go func() {
-		defer t.trainWG.Done()
+		defer func() {
+			<-activeTrainSlots
+			t.trainWG.Done()
+		}()
 		t.train(samples, dictBytes, level, slabID)
 	}()
 }
 
 func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel, slabID uint32) {
 	defer func() {
-		if t != nil {
-			t.training.Store(false)
-		}
 		if r := recover(); r != nil {
 			// Suppress panic from zstd or internal logic, treat as failed training.
 			// Log as warning instead of PANIC.
 			log.Printf("treedb: dict training skipped stream=%d err=%v\n%s", slabID, r, debug.Stack())
 		}
-		// Continue collecting if we don't have a usable profile yet, or if the
-		// stream is degraded and we want to converge to a better dict/K.
-		if t == nil || t.closed.Load() || !t.enabled.Load() {
-			return
+		// Continue collecting if we don't have a usable profile yet (and have
+		// not hit the consecutive loss budget), or if the stream is degraded.
+		// When hitting the consecutive loss budget during bootstrap, arm a
+		// bounded resume threshold so cooldown or workload growth can retry.
+		if t != nil && !t.closed.Load() && t.enabled.Load() {
+			if t.degraded.Load() || (!t.hasActiveProfile() && t.consecutiveLosses.Load() < DefaultTrainMaxConsecutiveLosses) {
+				t.restartCollecting(slabID)
+			} else if !t.hasActiveProfile() && t.consecutiveLosses.Load() >= DefaultTrainMaxConsecutiveLosses {
+				t.armBootstrapResume()
+			} else {
+				t.clearBootstrapResume()
+			}
 		}
-		if t.degraded.Load() || !t.hasActiveProfile() {
-			t.restartCollecting(slabID)
+		if t != nil {
+			t.training.Store(false)
 		}
 	}()
 	if len(samples) == 0 {
@@ -571,12 +951,12 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	var validSamples [][]byte
 	rawTotal := 0
 	for _, sample := range samples {
-		if len(sample) > 0 {
+		if len(sample) > 0 && !isNestedEncodedPayload(sample) {
 			validSamples = append(validSamples, sample)
 			rawTotal += len(sample)
 		}
 	}
-	if rawTotal < 4096 || len(validSamples) < 8 {
+	if rawTotal < minTrainSampleBytes || len(validSamples) < minTrainSampleRecords {
 		return
 	}
 
@@ -632,8 +1012,12 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	if maxHistoryBytes < minHistoryBytes {
 		maxHistoryBytes = minHistoryBytes
 	}
-	if maxHistoryBytes > DefaultTrainMaxHistoryBytes {
-		maxHistoryBytes = DefaultTrainMaxHistoryBytes
+	maxAllowedDict := t.maxDictBytes
+	if maxAllowedDict <= 0 {
+		maxAllowedDict = DefaultTrainMaxDictBytes
+	}
+	if maxHistoryBytes > maxAllowedDict {
+		maxHistoryBytes = maxAllowedDict
 	}
 
 	historyCandidates := make([]int, 0, 8)
@@ -713,6 +1097,7 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		return
 	}
 
+	trainStarted := time.Now()
 	samplesHash := hashSamples(trainSamples)
 	seenHistory := make(map[int]struct{}, len(historyCandidates))
 	prepared := make([]preparedDictCandidate, 0, len(historyCandidates)*len(dictCandidates))
@@ -744,6 +1129,9 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		}
 		seenShapedLen := make(map[int]struct{}, len(dictCandidates))
 		for _, dictCandidateBytes := range dictCandidates {
+			if dictCandidateBytes > maxAllowedDict {
+				dictCandidateBytes = maxAllowedDict
+			}
 			shaped, err := shapeAndValidateDict(dict, dictCandidateBytes, level, &t.dictEncodeWS)
 			if err != nil || len(shaped) == 0 {
 				continue
@@ -762,15 +1150,26 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	if len(prepared) == 0 {
 		return
 	}
+	buildNs := time.Since(trainStarted).Nanoseconds()
+	if buildNs < 0 {
+		buildNs = 0
+	}
 
 	const ratioSlack = 0.01
 	ioNsPerStoredByte := math.Float64frombits(t.ioNsPerStoredByte.Load())
 	ks := resolveCandidateK(t.candidateK)
+	// Build a single bounded holdout slice shared by probing, candidate K/dict
+	// selection, and incumbent comparison in maybeAcceptProfile so every score
+	// reflects the exact same records within the evaluation byte budget.
+	sharedEval, sharedEvalRaw := chooseKEvalSamples(evalSamples, ks)
+	if sharedEvalRaw == 0 {
+		return
+	}
 	evalCandidates := prepared
 	if len(prepared) > 1 && len(ks) > 1 {
-		if probeEval, probeRawTotal := chooseKEvalSamples(evalSamples, ks); probeRawTotal > 0 {
-			probeK := selectProbeK(ks, len(probeEval))
-			used := (len(probeEval) / probeK) * probeK
+		if len(sharedEval) > 0 {
+			probeK := selectProbeK(ks, len(sharedEval))
+			used := (len(sharedEval) / probeK) * probeK
 			if used > 0 {
 				var concatScratch []byte
 				var encodedScratch []byte
@@ -779,7 +1178,7 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 					payload, meta, raw, encodeNs := batchTotalsWithEncodeWorkspace(
 						&t.dictEncodeWS,
 						cand.shaped,
-						probeEval[:used],
+						sharedEval[:used],
 						probeK,
 						t.encodeNsPerRawByte,
 						&concatScratch,
@@ -817,12 +1216,13 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	}
 	candProfiles := make([]dictCandidate, 0, len(evalCandidates))
 	for _, cand := range evalCandidates {
-		profile := ChooseKForDictOptions(cand.shaped, evalSamples, ChooseKOptions{
+		profile := ChooseKForDictOptions(cand.shaped, sharedEval, ChooseKOptions{
 			CandidateK:         t.candidateK,
 			IoNsPerStoredByte:  ioNsPerStoredByte,
 			EncodeNsPerRawByte: t.encodeNsPerRawByte,
 			DecodeNsPerRawByte: t.decodeNsPerRawByte,
 			EncoderWorkspace:   &t.dictEncodeWS,
+			PreboundedEval:     true,
 		})
 		if profile == nil || len(profile.Dict) == 0 {
 			continue
@@ -835,26 +1235,59 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		return
 	}
 
-	// Select best dict bytes using throughput when IO cost is known; otherwise
-	// fall back to ratio-first, speed-second policy.
+	effectiveUseful := t.effectiveUsefulBytes(uint64(rawTotal))
+	minSavings := t.minSavingsRatio
+	if minSavings <= 0 || minSavings >= 1.0 {
+		minSavings = DefaultTrainMinSavingsRatio
+	}
+	for i := range candProfiles {
+		p := candProfiles[i].profile
+		if p == nil || p.HoldoutRawBytes <= 0 {
+			continue
+		}
+		denom := int64(effectiveUseful)
+		if denom < p.HoldoutRawBytes {
+			denom = p.HoldoutRawBytes
+		}
+		p.HoldoutExpectedUsefulBytes = uint64(denom)
+		p.HoldoutAmortizedDictBytes = ceilMulDivInt64(int64(len(p.Dict)), p.HoldoutRawBytes, denom)
+		p.HoldoutBuildNs = ceilMulDivInt64(buildNs, p.HoldoutRawBytes, denom)
+		p.HoldoutMinSavingsRatio = minSavings
+		netBytes := p.HoldoutDictStoredBytes + p.HoldoutAmortizedDictBytes
+		p.HoldoutNetMarginBytes = p.HoldoutBestNoDictBytes - netBytes
+	}
+
+	// Select best dict bytes using throughput (with net ratio including
+	// amortized retained dictionary bytes) when IO cost is known; otherwise
+	// fall back to net-ratio-first, speed-second policy.
 	bestIdx := -1
 	bestProfile := candProfiles[0].profile
 	bestFromCache := candProfiles[0].fromCache
 	bestScore := -1.0
 	bestEncCost := math.Inf(1)
+	profileNetRatio := func(p *ActiveProfile) float64 {
+		if p == nil {
+			return 1.0
+		}
+		if p.HoldoutRawBytes > 0 {
+			return float64(p.HoldoutDictStoredBytes+p.HoldoutAmortizedDictBytes) / float64(p.HoldoutRawBytes)
+		}
+		return p.TotalRatio
+	}
 	if ioNsPerStoredByte > 0 {
 		scores := make([]float64, len(candProfiles))
 		encCosts := make([]float64, len(candProfiles))
 		for i := range candProfiles {
 			p := candProfiles[i].profile
-			if p == nil || p.TotalRatio <= 0 {
+			nr := profileNetRatio(p)
+			if p == nil || nr <= 0 {
 				continue
 			}
 			encodeNsPerRaw := 0.0
 			if p.EncodeNsEstimate > 0 && p.AvgSampleBytes > 0 {
 				encodeNsPerRaw = float64(p.EncodeNsEstimate) / float64(p.AvgSampleBytes)
 			}
-			denom := encodeNsPerRaw + ioNsPerStoredByte*p.TotalRatio
+			denom := encodeNsPerRaw + ioNsPerStoredByte*nr
 			if denom <= 0 {
 				continue
 			}
@@ -895,16 +1328,16 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		}
 	}
 	if bestIdx < 0 {
-		bestTotal := candProfiles[0].profile.TotalRatio
+		bestNet := profileNetRatio(candProfiles[0].profile)
 		for i := 1; i < len(candProfiles); i++ {
-			if candProfiles[i].profile.TotalRatio < bestTotal {
-				bestTotal = candProfiles[i].profile.TotalRatio
+			if nr := profileNetRatio(candProfiles[i].profile); nr < bestNet {
+				bestNet = nr
 			}
 		}
-		bestCut := bestTotal * (1.0 + ratioSlack)
+		bestCut := bestNet * (1.0 + ratioSlack)
 		for i := range candProfiles {
 			p := candProfiles[i].profile
-			if p.TotalRatio > bestCut {
+			if profileNetRatio(p) > bestCut {
 				continue
 			}
 			if bestIdx < 0 {
@@ -927,6 +1360,11 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	}
 	bestProfile = candProfiles[bestIdx].profile
 	bestFromCache = candProfiles[bestIdx].fromCache
+
+	t.lastHoldoutNetMargin.Store(bestProfile.HoldoutNetMarginBytes)
+	t.lastHoldoutLegacyRatio.Store(math.Float64bits(bestProfile.HoldoutLegacyRatio))
+	t.lastHoldoutBestNoDict.Store(bestProfile.HoldoutBestNoDictCodec)
+	t.lastHoldoutBuildNs.Store(buildNs)
 
 	t.lastTrainDictHash.Store(bestProfile.DictHash)
 	mode, ref := t.recordDictHash(bestProfile.DictHash)
@@ -986,7 +1424,35 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		)
 	}
 	t.rollingRatioCur.Store(math.Float64bits(ratio))
-	t.maybeAcceptProfile(bestProfile)
+	t.maybeAcceptProfile(bestProfile, sharedEval)
+}
+
+func ceilMulDivInt64(a, b, denom int64) int64 {
+	if a <= 0 || b <= 0 || denom <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return int64(math.Ceil((float64(a) * float64(b)) / float64(denom)))
+	}
+	prod := a * b
+	return (prod + denom - 1) / denom
+}
+
+func (t *Trainer) effectiveUsefulBytes(fallback uint64) uint64 {
+	if t != nil && t.expectedUsefulBytes > 0 {
+		return t.expectedUsefulBytes
+	}
+	var observed uint64
+	if t != nil {
+		observed = t.totalBytesSeen.Load()
+	}
+	if observed < fallback {
+		observed = fallback
+	}
+	if observed > DefaultTrainMaxExpectedUsefulBytes {
+		observed = DefaultTrainMaxExpectedUsefulBytes
+	}
+	return observed
 }
 
 // buildStridedHistory collects up to maxBytes of dictionary history by taking
@@ -1339,6 +1805,7 @@ func (t *Trainer) putSampleBuf(buf []byte) {
 	if t == nil || len(buf) == 0 {
 		return
 	}
+	t.releaseCopiedBytes(uint64(len(buf)))
 	if t.maxRecord > 0 && cap(buf) > t.maxRecord {
 		return
 	}
@@ -1391,6 +1858,31 @@ func (t *Trainer) recordCollect(started time.Time) {
 func (t *Trainer) allowRetrain(now time.Time) bool {
 	if t == nil {
 		return false
+	}
+	bytesSeen := t.totalBytesSeen.Load()
+	if lastReject, _ := t.lastRejectTime.Load().(time.Time); !lastReject.IsZero() {
+		cooldown := t.lossCooldown
+		if cooldown <= 0 {
+			cooldown = DefaultTrainLossCooldown
+		}
+		if now.Sub(lastReject) < cooldown {
+			// When bootstrapping without a usable incumbent, allow retrying
+			// after significant cohort growth (4x observed bytes, at least
+			// +128 KiB) so a small initial sample rejection cannot stall a
+			// growing stable stream for the full wall-clock cooldown while
+			// still preventing spin loops on small/no-benefit streams.
+			if t.hasActiveProfile() {
+				return false
+			}
+			lastRejBytes := t.lastRejectBytes.Load()
+			minRetryBytes := lastRejBytes * 4
+			if floor := lastRejBytes + (128 << 10); floor > minRetryBytes {
+				minRetryBytes = floor
+			}
+			if lastRejBytes == 0 || bytesSeen < minRetryBytes {
+				return false
+			}
+		}
 	}
 	lastTime, _ := t.lastAcceptTime.Load().(time.Time)
 	degraded := t.degraded.Load()
@@ -1445,7 +1937,6 @@ func (t *Trainer) allowRetrain(now time.Time) bool {
 	if !lastTime.IsZero() && now.Sub(lastTime) < minInterval {
 		return false
 	}
-	bytesSeen := t.totalBytesSeen.Load()
 	recordsSeen := t.totalRecordsSeen.Load()
 	lastBytes := t.lastAcceptBytes.Load()
 	lastRecords := t.lastAcceptRecords.Load()
@@ -1469,7 +1960,15 @@ func (t *Trainer) allowRetrain(now time.Time) bool {
 	return true
 }
 
-func (t *Trainer) maybeAcceptProfile(profile *ActiveProfile) {
+func (t *Trainer) recordHoldoutReject(reason string) {
+	t.rejects.Add(1)
+	t.consecutiveLosses.Add(1)
+	t.lastRejectTime.Store(time.Now())
+	t.lastRejectBytes.Store(t.totalBytesSeen.Load())
+	t.lastRejectReason.Store(reason)
+}
+
+func (t *Trainer) maybeAcceptProfile(profile *ActiveProfile, evalSamples [][]byte) {
 	if t == nil || profile == nil {
 		return
 	}
@@ -1479,13 +1978,106 @@ func (t *Trainer) maybeAcceptProfile(profile *ActiveProfile) {
 		t.rollingRatioBase.Store(math.Float64bits(old.TotalRatio))
 	}
 	t.rollingRatioCur.Store(math.Float64bits(profile.TotalRatio))
-	if old != nil {
-		if profile.TotalRatio > old.TotalRatio*(1.0-ProfileImproveThresh) {
-			t.rejects.Add(1)
-			t.lastRejectReason.Store("not_better")
+
+	// Holdout admission gate: compare candidate net bytes (compressed frame +
+	// framing metadata + amortized retained dict bytes) against both raw bytes
+	// and the strongest legal non-dict block codec on the exact same holdout
+	// groups.
+	if profile.HoldoutRawBytes > 0 {
+		minSavings := profile.HoldoutMinSavingsRatio
+		if minSavings <= 0 || minSavings >= 1.0 {
+			minSavings = DefaultTrainMinSavingsRatio
+		}
+		netBytes := profile.HoldoutDictStoredBytes + profile.HoldoutAmortizedDictBytes
+		if float64(netBytes) >= float64(profile.HoldoutRawBytes)*(1.0-minSavings) {
+			t.recordHoldoutReject("insufficient_raw_savings")
+			return
+		}
+		if profile.HoldoutBestNoDictBytes > 0 && float64(netBytes) > float64(profile.HoldoutBestNoDictBytes)*(1.0-minSavings)+1e-9 {
+			t.recordHoldoutReject("no_dict_codec_competitive")
 			return
 		}
 	}
+
+	if old != nil {
+		// Re-evaluate the usable incumbent on the exact same bounded holdout
+		// records used for the candidate so a candidate only replaces it on a
+		// genuine improvement over the same distribution.
+		if len(old.Dict) > 0 && len(evalSamples) > 0 && profile.HoldoutRawBytes > 0 {
+			candK := profile.K
+			if candK <= 0 {
+				candK = 1
+			}
+			oldK := old.K
+			if oldK <= 0 {
+				oldK = 1
+			}
+			candUsed := (len(evalSamples) / candK) * candK
+			if candUsed == 0 {
+				candUsed = len(evalSamples)
+			}
+			var concatScratch, encodedScratch []byte
+			var (
+				incStored, incRaw   int64
+				candStored, candRaw int64
+				compared            bool
+			)
+			candStored = profile.HoldoutDictStoredBytes
+			candRaw = profile.HoldoutRawBytes
+			if candUsed%oldK == 0 {
+				var ok bool
+				incStored, incRaw, _, ok = evalDictOnHoldout(old.Dict, oldK, evalSamples[:candUsed], &t.dictEncodeWS, t.encodeNsPerRawByte, &concatScratch, &encodedScratch)
+				compared = ok && incRaw > 0
+			} else if step := lcmInt(candK, oldK); step > 0 {
+				aligned := (len(evalSamples) / step) * step
+				if aligned > 0 && aligned*2 >= len(evalSamples) {
+					var incOK, candOK bool
+					incStored, incRaw, _, incOK = evalDictOnHoldout(old.Dict, oldK, evalSamples[:aligned], &t.dictEncodeWS, t.encodeNsPerRawByte, &concatScratch, &encodedScratch)
+					candStored, candRaw, _, candOK = evalDictOnHoldout(profile.Dict, candK, evalSamples[:aligned], &t.dictEncodeWS, t.encodeNsPerRawByte, &concatScratch, &encodedScratch)
+					compared = incOK && candOK && incRaw > 0 && candRaw > 0
+				}
+			}
+			if !compared {
+				// Fallback when lcm(candK, oldK) leaves less than half the
+				// bounded holdout: score incumbent over the exact candUsed
+				// records with a trailing partial group.
+				var ok bool
+				incStored, incRaw, _, ok = evalDictOnHoldoutExact(old.Dict, oldK, evalSamples[:candUsed], &t.dictEncodeWS, t.encodeNsPerRawByte, &concatScratch, &encodedScratch)
+				candStored = profile.HoldoutDictStoredBytes
+				candRaw = profile.HoldoutRawBytes
+				compared = ok && incRaw > 0 && candRaw > 0
+			}
+			if compared {
+				denom := int64(profile.HoldoutExpectedUsefulBytes)
+				if denom < incRaw {
+					denom = incRaw
+				}
+				if denom < candRaw {
+					denom = candRaw
+				}
+				incAmort := ceilMulDivInt64(int64(len(old.Dict)), incRaw, denom)
+				candAmort := ceilMulDivInt64(int64(len(profile.Dict)), candRaw, denom)
+				incNetRatio := float64(incStored+incAmort) / float64(incRaw)
+				candNetRatio := float64(candStored+candAmort) / float64(candRaw)
+				if candNetRatio > incNetRatio*(1.0-ProfileImproveThresh) {
+					t.recordHoldoutReject("not_better")
+					return
+				}
+			}
+		} else if profile.TotalRatio > old.TotalRatio*(1.0-ProfileImproveThresh) {
+			t.recordHoldoutReject("not_better")
+			return
+		}
+	}
+	if v := t.admitProfile.Load(); v != nil {
+		if fn, ok := v.(func(*ActiveProfile) bool); ok && fn != nil && !fn(profile) {
+			t.recordHoldoutReject("policy_rejected")
+			return
+		}
+	}
+	t.consecutiveLosses.Store(0)
+	t.lastRejectTime.Store(time.Time{})
+	t.clearBootstrapResume()
 	t.acceptProfile(profile)
 }
 
@@ -1507,7 +2099,8 @@ func (t *Trainer) acceptProfile(profile *ActiveProfile) {
 	t.rollingRatioBase.Store(math.Float64bits(profile.TotalRatio))
 	t.rollingRatioCur.Store(math.Float64bits(profile.TotalRatio))
 	t.lastRejectReason.Store("")
-	if first && (t.bootstrapBytes < t.targetBytes || t.bootstrapMinRecords < t.minRecords || t.bootstrapDictBytes < t.dictBytes) {
+	t.clearBootstrapResume()
+	if first && !t.closed.Load() && (t.bootstrapBytes < t.targetBytes || t.bootstrapMinRecords < t.minRecords || t.bootstrapDictBytes < t.dictBytes) {
 		t.upgradePending.Store(true)
 		// Bootstrap training uses a small sample window to get an initial dict
 		// quickly. Once the first profile is accepted, continue collecting so the
@@ -1540,51 +2133,59 @@ func (t *Trainer) Stats() TrainerStats {
 		profileTS = p.Timestamp
 	}
 	lastAcceptTime, _ := t.lastAcceptTime.Load().(time.Time)
+	lastRejectTime, _ := t.lastRejectTime.Load().(time.Time)
 	if r, ok := t.lastRejectReason.Load().(string); ok {
 		profileReject = r
 	}
+	bestNoDictCodec, _ := t.lastHoldoutBestNoDict.Load().(string)
 	return TrainerStats{
-		Enabled:              t.enabled.Load(),
-		Collecting:           t.collecting.Load(),
-		Training:             t.training.Load(),
-		QueueLen:             len(t.sampleCh),
-		QueueCap:             cap(t.sampleCh),
-		Enqueued:             t.enqueued.Load(),
-		Dropped:              t.dropped.Load(),
-		MaxQueueLen:          t.maxQueueLen.Load(),
-		TrainCount:           t.trainCount.Load(),
-		LastTrainRatio:       math.Float64frombits(t.lastTrainRatio.Load()),
-		LastTrainSamples:     t.lastTrainSamples.Load(),
-		LastTrainDict:        t.lastTrainDict.Load(),
-		LastTrainDictHash:    t.lastTrainDictHash.Load(),
-		LastTrainDedupMode:   dedupModeString(dedupMode),
-		LastTrainDedupFlag:   dedupFlagString(dedupFlag),
-		LastTrainDedupRef:    t.lastTrainDedupRef.Load(),
-		DictDedupLookups:     t.dictDedupLookups.Load(),
-		DictDedupHits:        t.dictDedupHits.Load(),
-		DictDedupGlobal:      t.dictDedupGlobal.Load(),
-		DictDedupRef:         t.dictDedupRef.Load(),
-		DictDedupCache:       t.dictDedupCache.Load(),
-		DictDedupBytes:       t.dictDedupBytes.Load(),
-		DictDedupBytesGlobal: t.dictDedupBytesGlobal.Add(0),
-		DictDedupBytesRef:    t.dictDedupBytesRef.Add(0),
-		DictDedupBytesCache:  t.dictDedupBytesCache.Add(0),
-		CollectCount:         t.collectCount.Load(),
-		CollectNanos:         t.collectNanos.Load(),
-		CollectMaxNanos:      t.collectMaxNanos.Load(),
-		ProfileK:             profileK,
-		ProfileTotalRatio:    profileTotal,
-		ProfilePayloadRatio:  profilePayload,
-		ProfileTimestamp:     profileTS,
-		ProfileAttempts:      t.attempts.Load(),
-		ProfileAccepts:       t.accepts.Load(),
-		ProfileRejects:       t.rejects.Load(),
-		ProfileRejectReason:  profileReject,
-		RollingRatioBaseline: math.Float64frombits(t.rollingRatioBase.Load()),
-		RollingRatioCurrent:  math.Float64frombits(t.rollingRatioCur.Load()),
-		LastAcceptBytes:      t.lastAcceptBytes.Load(),
-		LastAcceptRecords:    t.lastAcceptRecords.Load(),
-		LastAcceptTimestamp:  lastAcceptTime,
+		Enabled:                t.enabled.Load(),
+		Collecting:             t.collecting.Load(),
+		Training:               t.training.Load(),
+		QueueLen:               len(t.sampleCh),
+		QueueCap:               cap(t.sampleCh),
+		Enqueued:               t.enqueued.Load(),
+		Dropped:                t.dropped.Load(),
+		MaxQueueLen:            t.maxQueueLen.Load(),
+		TrainCount:             t.trainCount.Load(),
+		LastTrainRatio:         math.Float64frombits(t.lastTrainRatio.Load()),
+		LastTrainSamples:       t.lastTrainSamples.Load(),
+		LastTrainDict:          t.lastTrainDict.Load(),
+		LastTrainDictHash:      t.lastTrainDictHash.Load(),
+		LastTrainDedupMode:     dedupModeString(dedupMode),
+		LastTrainDedupFlag:     dedupFlagString(dedupFlag),
+		LastTrainDedupRef:      t.lastTrainDedupRef.Load(),
+		DictDedupLookups:       t.dictDedupLookups.Load(),
+		DictDedupHits:          t.dictDedupHits.Load(),
+		DictDedupGlobal:        t.dictDedupGlobal.Load(),
+		DictDedupRef:           t.dictDedupRef.Load(),
+		DictDedupCache:         t.dictDedupCache.Load(),
+		DictDedupBytes:         t.dictDedupBytes.Load(),
+		DictDedupBytesGlobal:   t.dictDedupBytesGlobal.Add(0),
+		DictDedupBytesRef:      t.dictDedupBytesRef.Add(0),
+		DictDedupBytesCache:    t.dictDedupBytesCache.Add(0),
+		CollectCount:           t.collectCount.Load(),
+		CollectNanos:           t.collectNanos.Load(),
+		CollectMaxNanos:        t.collectMaxNanos.Load(),
+		ProfileK:               profileK,
+		ProfileTotalRatio:      profileTotal,
+		ProfilePayloadRatio:    profilePayload,
+		ProfileTimestamp:       profileTS,
+		ProfileAttempts:        t.attempts.Load(),
+		ProfileAccepts:         t.accepts.Load(),
+		ProfileRejects:         t.rejects.Load(),
+		ProfileRejectReason:    profileReject,
+		ConsecutiveLosses:      t.consecutiveLosses.Load(),
+		LastRejectTimestamp:    lastRejectTime,
+		HoldoutNetMarginBytes:  t.lastHoldoutNetMargin.Load(),
+		HoldoutLegacyRatio:     math.Float64frombits(t.lastHoldoutLegacyRatio.Load()),
+		HoldoutBestNoDictCodec: bestNoDictCodec,
+		LastBuildNs:            t.lastHoldoutBuildNs.Load(),
+		RollingRatioBaseline:   math.Float64frombits(t.rollingRatioBase.Load()),
+		RollingRatioCurrent:    math.Float64frombits(t.rollingRatioCur.Load()),
+		LastAcceptBytes:        t.lastAcceptBytes.Load(),
+		LastAcceptRecords:      t.lastAcceptRecords.Load(),
+		LastAcceptTimestamp:    lastAcceptTime,
 	}
 }
 

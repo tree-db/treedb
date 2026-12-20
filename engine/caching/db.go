@@ -10546,6 +10546,7 @@ type DB struct {
 	valueLogDictPausedSampleCounter          atomic.Uint64
 	valueLogDictLastAppliedDictHash          atomic.Uint64
 	valueLogDictLastAppliedDictHashByClass   [vlogDictClassCount]atomic.Uint64
+	valueLogDictLastRejectedDictHashByClass  [vlogDictClassCount]atomic.Uint64
 	valueLogDictLastAppliedDictID            atomic.Uint64
 	valueLogDictLastPublishUnixNano          atomic.Int64
 	valueLogDictLastKUpdateUnixNano          atomic.Int64

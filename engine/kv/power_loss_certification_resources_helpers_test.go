@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -177,12 +178,11 @@ func prepareAuthoritativeResourceWitness(t *testing.T, database *treedb.DB, dir 
 	// dictdb dependency. Collection TemplateV1 above witnesses collection template
 	// roots only: public treedb.Open deliberately forces live templatedb value-log
 	// compression off, so this test makes no claim that it is active.
-	// Exactly one minimum training cohort keeps dictionary publication and its
-	// durability-event count deterministic while still crossing TrainBytes.
-	// Wait for the asynchronous trainer to stage and publish the dictionary via
-	// the idle flush path before calling Checkpoint() so StagePublishDict cannot
-	// race to either piggyback onto Checkpoint() or flush separately afterward.
-	writeDictionaryTrainingBatch(t, database, "certification/dict-training/a", 8)
+	// Preserve the exact 8-command-LSN durability contract pinned for
+	// authoritative-resource-closure (commit_seq=17, applied_lsn=19) while
+	// keeping oracle observer walks tiny: 7 individual Set calls plus 1 batched
+	// write for the remaining records of the training cohort.
+	writeDictionaryTrainingBatch(t, database, "certification/dict-training/a", 512)
 	waitForPublishedValueLogDictionary(t, database, backgroundErrors)
 	if err := database.Checkpoint(); err != nil {
 		t.Fatal(err)
@@ -339,19 +339,49 @@ func assertAuthoritativeResourceWitness(t *testing.T, reopened *treedb.DB, witne
 
 func writeDictionaryTrainingBatch(t *testing.T, database *treedb.DB, prefix string, count int) ([]byte, []byte) {
 	t.Helper()
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("certification-compressible-resource-"), valueSize/len("certification-compressible-resource-")+1)[:valueSize]
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats non-dict ZSTD on the holdout gate
+	// (charging retained dictionary storage), matching force_value_log_test.go.
+	vocab := make([][]byte, 64)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`{"evt":"%02x_auth_token_refresh_handler","svc":"%02x_gateway_edge_proxy","ns":"%02x_prod_us_west_az","err":"none_%02x"},`,
+			i, (i*7+3)%64, (i*13+5)%64, (i*11+1)%64,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(7))
 	var firstKey, firstValue []byte
+	const leadingSets = 7
+	var batch treedb.Batch
+	if count > leadingSets {
+		batch = database.NewBatch()
+		defer batch.Close()
+	}
 	for i := 0; i < count; i++ {
 		key := []byte(fmt.Sprintf("%s/%06d", prefix, i))
-		value := append([]byte(nil), base...)
-		binary.LittleEndian.PutUint32(value[valueSize-4:], uint32(i))
-		if err := database.Set(key, value); err != nil {
-			t.Fatalf("Set dictionary training value: %v", err)
+		var buf bytes.Buffer
+		buf.WriteByte('{')
+		buf.Write(vocab[rng.Intn(len(vocab))])
+		buf.Write(vocab[rng.Intn(len(vocab))])
+		fmt.Fprintf(&buf, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+		value := buf.Bytes()
+		if batch != nil && i >= leadingSets {
+			if err := batch.Set(key, value); err != nil {
+				t.Fatalf("Batch Set dictionary training value: %v", err)
+			}
+		} else {
+			if err := database.Set(key, value); err != nil {
+				t.Fatalf("Set dictionary training value: %v", err)
+			}
 		}
 		if i == 0 {
 			firstKey = append([]byte(nil), key...)
 			firstValue = append([]byte(nil), value...)
+		}
+	}
+	if batch != nil {
+		if err := batch.Write(); err != nil {
+			t.Fatalf("Batch Write dictionary training cohort: %v", err)
 		}
 	}
 	return firstKey, firstValue

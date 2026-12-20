@@ -46,15 +46,20 @@ func TestPowerLossCertificationAuthoritativeResourcesPublicReopen(t *testing.T) 
 	opts.ValueLog.PointerThreshold = 1
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	opts.ValueLog.Compression = treedb.ValueLogCompressionDict
-	opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: treedb.AutotuneOff}
+	opts.ValueLog.AutoPolicy = treedb.ValueLogAutoSize
+	opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{
+		Mode:       treedb.AutotuneOff,
+		CandidateK: []int{1, 2, 4, 8},
+	}
 	opts.ValueLog.DictAdaptiveRatio = -1
 	opts.ValueLog.DictTrain = treedb.TrainConfig{
-		TrainBytes:     64 << 10,
-		DictBytes:      8 << 10,
-		MinRecords:     8,
-		MaxRecordBytes: 16 << 10,
-		SampleStride:   1,
-		DedupWindow:    16,
+		TrainBytes:          64 << 10,
+		DictBytes:           8 << 10,
+		MinRecords:          8,
+		MaxRecordBytes:      16 << 10,
+		SampleStride:        1,
+		DedupWindow:         16,
+		ExpectedUsefulBytes: 8 << 20,
 	}
 	opts.NotifyError = func(err error) {
 		select {

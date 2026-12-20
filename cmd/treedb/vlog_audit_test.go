@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -261,6 +263,34 @@ func TestCollectValueLogAudit_FrameScanIncludesModeAndLengthBreakdown(t *testing
 	dir := t.TempDir()
 	buildDictCompressedDBForAudit(t, dir)
 
+	// Append a few 16KiB records so the frame scan verifies both grouped_dict
+	// frames (from the shared-vocabulary corpus) and the 16KiB top-length breakdown.
+	reopenOpts := treedb.Options{
+		Dir:            dir,
+		FlushThreshold: 1 << 20,
+		ValueLog: treedb.ValueLogOptions{
+			PointerThreshold: 1,
+		},
+	}
+	db, err := treedb.Open(reopenOpts)
+	if err != nil {
+		t.Fatalf("Open(16KiB append): %v", err)
+	}
+	bigVal := bytes.Repeat([]byte("audit-16k-"), (16<<10)/len("audit-16k-")+1)[:16<<10]
+	for i := 0; i < 4; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("big16k-%02d", i)), bigVal); err != nil {
+			_ = db.Close()
+			t.Fatalf("Set(big16k-%02d): %v", i, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
+		t.Fatalf("Checkpoint(16KiB append): %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(16KiB append): %v", err)
+	}
+
 	report, err := collectValueLogAudit(dir, true, treedbdb.ValueLogRewriteOnlineOptions{}, valueLogRIDAuditOptions{}, valueLogFrameScanAuditOptions{
 		Enabled:    true,
 		TopLengths: 8,
@@ -420,9 +450,13 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 			Compression:      treedb.ValueLogCompressionAuto,
 			AutoPolicy:       treedb.ValueLogAutoSize,
 			CompressionAutotune: treedb.AutotuneOptions{
-				Mode: treedb.AutotuneOff,
+				Mode:       treedb.AutotuneOff,
+				CandidateK: []int{1, 2, 4, 8},
 			},
 			DictAdaptiveRatio: -1,
+			DictTrain: treedb.TrainConfig{
+				ExpectedUsefulBytes: 8 << 20,
+			},
 		},
 		NotifyError: func(err error) {
 			select {
@@ -438,26 +472,38 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	const valueSize = 16 << 10
-	base := bytes.Repeat([]byte("compressible-"), valueSize/len("compressible-")+1)[:valueSize]
+	// Use realistic short structured records drawn from a shared vocabulary so
+	// a trained dictionary genuinely beats non-dict ZSTD on the holdout gate
+	// (charging retained dictionary storage), matching dict_mode_dx_test.go.
+	vocab := make([][]byte, 128)
+	for i := range vocab {
+		vocab[i] = []byte(fmt.Sprintf(
+			`"acct_field_%03d":{"region":"cluster-%02d","owner":"svc-%02d","tier":"gold-%02d","schema":"v%02d-metrics-envelope"},`,
+			i, i%16, i%24, i%8, i%5,
+		))
+	}
+	rng := mrand.New(mrand.NewSource(42))
 	writeBatch := func(prefix string, n int) {
 		for i := 0; i < n; i++ {
 			key := []byte(prefix + strconv.Itoa(i))
-			val := make([]byte, valueSize)
-			copy(val, base)
-			binary.LittleEndian.PutUint32(val[valueSize-4:], uint32(i))
-			if err := db.Set(key, val); err != nil {
+			var val bytes.Buffer
+			val.WriteByte('{')
+			val.Write(vocab[rng.Intn(len(vocab))])
+			val.Write(vocab[rng.Intn(len(vocab))])
+			fmt.Fprintf(&val, `"id":%08d,"ts":%d}`, i, 1700000000+i*13)
+			if err := db.Set(key, val.Bytes()); err != nil {
 				t.Fatalf("Set(%q): %v", key, err)
 			}
 		}
 	}
 
-	writeBatch("phase1-", 128)
+	writeBatch("phase1-", 4096)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase1): %v", err)
 	}
 
+	published := false
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -468,12 +514,21 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		}
 		stats := db.Stats()
 		if stats != nil && stats["treedb.cache.vlog_dict.last_applied_dict_id"] != "0" {
+			published = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if !published {
+		stats := db.Stats()
+		_ = db.Close()
+		t.Fatalf("timed out waiting for dict publish before phase2: stats=%v", stats)
+	}
 
-	writeBatch("phase2-", 512)
+	// Write ~8MiB (matching defaultVlogExploreBytes and vlog_gc_dict_lookup_test.go)
+	// so auto mode reliably probes and emits dict frames even if phase1 flushed
+	// entirely as block_zstd before dictionary publication.
+	writeBatch("phase2-", 32768)
 	if err := db.Checkpoint(); err != nil {
 		_ = db.Close()
 		t.Fatalf("Checkpoint(phase2): %v", err)
@@ -483,7 +538,7 @@ func buildDictCompressedDBForAudit(t *testing.T, dir string) {
 		_ = db.Close()
 		t.Fatalf("Stats: nil")
 	}
-	if stats["treedb.cache.vlog_auto.frames.dict"] == "0" {
+	if stats["treedb.cache.vlog_auto.frames.dict"] == "0" && stats["treedb.cache.vlog_auto.frames.dict_lz4"] == "0" {
 		_ = db.Close()
 		t.Fatalf("expected dict frames, got stats=%v", stats)
 	}

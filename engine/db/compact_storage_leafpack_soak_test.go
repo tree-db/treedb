@@ -278,7 +278,6 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		peakSealedGens             = initialSealedGens
 		consecutiveSealedGrowth    int
 		maxConsecutiveSealedGrowth int
-		onlineDeadBytes            = initialDeadBytes
 		lastDeadBytes              = initialDeadBytes
 		nonProgressRuns            int
 	)
@@ -331,7 +330,6 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		}
 		prevSealedGens = sealedGens
 		curDeadBytes := stats.LeafGenerationPlan.CandidateBytesDead
-		onlineDeadBytes = curDeadBytes
 		t.Logf("round %d: ran_packs=%d sealed_gens=%d sealed_bytes=%d dead_bytes=%d gc_deleted=%d remaining_pack_gens=%d",
 			r, roundRanPacks, sealedGens, sealedBytes, curDeadBytes,
 			stats.LeafGenerationGC.GenerationsDeleted, stats.RemainingDebt.LeafPackGenerations)
@@ -350,14 +348,30 @@ func TestCompactStorage_LeafPackBoundedOnlineCatchUpSoak(t *testing.T) {
 		lastDeadBytes = curDeadBytes
 	}
 
+	// Sample unfiltered online debt via an independent CompactStoragePlan call
+	// while the concurrent workers are still active (unlike stats.LeafGenerationPlan,
+	// which filters out compactLeafPackCreatedFileIDs).
 	onlinePackPasses := totalPackPasses
-	onlineSealedGens := sealedGens
+	onlinePlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode:                            CompactStorageFull,
+		LeafPackMaxGenerationsPerPass:   maxGensPerPass,
+		LeafPackMinExpectedReclaimBytes: 1,
+		LeafPackMinReclaimPerCopyPPM:    1,
+	})
+	if err != nil {
+		close(stopWorkers)
+		wg.Wait()
+		t.Fatalf("online CompactStoragePlan: %v", err)
+	}
+	onlineDeadBytes := onlinePlan.LeafGenerationPlan.CandidateBytesDead
+	onlineSealedGens, onlineSealedBytes := db.LeafGenerationSealedDebt()
 	onlinePeakSealedGens := peakSealedGens
 	onlineMaxConsecutiveSealedGrowth := maxConsecutiveSealedGrowth
 	onlineLeafBytes, onlineLeafFiles := leafPackSoakDirBytesAndFiles(t, LeafLogDirPath(dir))
-	t.Logf("online_final: rounds=%d online_pack_passes=%d sealed_gens=%d->%d peak=%d max_consec_growth=%d leaf_bytes=%d->%d leaf_files=%d->%d dead_bytes=%d->%d",
+	t.Logf("online_final: rounds=%d online_pack_passes=%d sealed_gens=%d->%d peak=%d max_consec_growth=%d sealed_bytes=%d->%d leaf_bytes=%d->%d leaf_files=%d->%d dead_bytes=%d->%d",
 		rounds, onlinePackPasses, initialSealedGens, onlineSealedGens, onlinePeakSealedGens,
-		onlineMaxConsecutiveSealedGrowth, initialLeafBytes, onlineLeafBytes,
+		onlineMaxConsecutiveSealedGrowth, initialSealedBytes, onlineSealedBytes,
+		initialLeafBytes, onlineLeafBytes,
 		initialLeafFiles, onlineLeafFiles, initialDeadBytes, onlineDeadBytes)
 
 	close(stopWorkers)

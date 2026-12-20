@@ -4707,14 +4707,16 @@ func TestCompactStorageLeafPackMadeNoProgress(t *testing.T) {
 	if !compactStorageLeafPackMadeNoProgress(LeafGenerationPackRunOnceStats{Ran: true}) {
 		t.Fatal("expected zeroed pack stats to report no progress")
 	}
+	if !compactStorageLeafPackMadeNoProgress(LeafGenerationPackRunOnceStats{
+		Ran:  true,
+		Pack: LeafGenerationPackStats{GenerationsMatched: 1},
+	}) {
+		t.Fatal("expected matched generation with zero rewrite/publication work to report no progress")
+	}
 	cases := []struct {
 		name  string
 		stats LeafGenerationPackRunOnceStats
 	}{
-		{
-			name:  "matched_generation",
-			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{GenerationsMatched: 1}},
-		},
 		{
 			name:  "created_file",
 			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{CreatedFileIDs: []uint32{7}}},
@@ -4726,6 +4728,10 @@ func TestCompactStorageLeafPackMadeNoProgress(t *testing.T) {
 		{
 			name:  "copied_bytes",
 			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{BytesCopied: 64}},
+		},
+		{
+			name:  "written_frames",
+			stats: LeafGenerationPackRunOnceStats{Ran: true, Pack: LeafGenerationPackStats{LeafFramesWritten: 1}},
 		},
 	}
 	for _, tc := range cases {

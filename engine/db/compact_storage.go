@@ -2660,10 +2660,10 @@ func compactStorageLeafGenerationFilesIgnored(gen LeafGenerationPlanGeneration, 
 }
 
 func compactStorageLeafPackMadeNoProgress(pack LeafGenerationPackRunOnceStats) bool {
-	return pack.Pack.GenerationsMatched == 0 &&
-		len(pack.Pack.CreatedFileIDs) == 0 &&
+	return len(pack.Pack.CreatedFileIDs) == 0 &&
 		pack.Pack.LeafPagesCopied == 0 &&
-		pack.Pack.BytesCopied == 0
+		pack.Pack.BytesCopied == 0 &&
+		pack.Pack.LeafFramesWritten == 0
 }
 
 func compactStorageRememberLeafPackCreatedFileIDs(ignoredRawFileIDs map[uint32]struct{}, pack LeafGenerationPackRunOnceStats) {

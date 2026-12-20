@@ -33,6 +33,7 @@ type resolvedPGIndexDef struct {
 	cols                []resolvedPGIndexCol
 	partialFilter       *collections.IndexPartialFilter
 	hasNonDefaultWeight bool
+	lookupErr           error
 	formatErr           error
 	btreeOptions        []string
 	textOptions         []string
@@ -161,25 +162,32 @@ func formatPGIndexPartialFilter(pf *collections.IndexPartialFilter, tableName st
 	if pf == nil || len(pf.Conditions) == 0 {
 		return "", nil
 	}
-	notNullByField := make(map[string][]int)
-	for i, cond := range pf.Conditions {
+	hasNotNull := make(map[string]bool)
+	for _, cond := range pf.Conditions {
 		if cond.Op == collections.IndexPartialOpIsNull {
 			if b, ok := cond.Value.(bool); ok && !b {
-				notNullByField[cond.Field] = append(notNullByField[cond.Field], i)
+				hasNotNull[cond.Field] = true
 			}
 		}
 	}
-	consumed := make([]bool, len(pf.Conditions))
+	notNullToConsume := make(map[string]bool)
 	for _, cond := range pf.Conditions {
 		if cond.Op != collections.IndexPartialOpNe {
 			continue
 		}
-		guards := notNullByField[cond.Field]
-		if len(guards) == 0 {
+		if !hasNotNull[cond.Field] {
 			return "", schemaErr("0A000", "pg_get_indexdef does not support nullable partial inequality predicate on %q", cond.Field)
 		}
-		consumed[guards[0]] = true
-		notNullByField[cond.Field] = guards[1:]
+		notNullToConsume[cond.Field] = true
+	}
+	consumed := make([]bool, len(pf.Conditions))
+	for i, cond := range pf.Conditions {
+		if cond.Op == collections.IndexPartialOpIsNull && notNullToConsume[cond.Field] {
+			if b, ok := cond.Value.(bool); ok && !b {
+				consumed[i] = true
+				notNullToConsume[cond.Field] = false
+			}
+		}
 	}
 	parts := make([]string, 0, len(pf.Conditions))
 	for i, cond := range pf.Conditions {
@@ -305,6 +313,9 @@ func buildVectorIndexOptions(idx collections.VectorIndexDefinition) ([]string, e
 	if idx.OnlineDeltaMaxVectors > 0 {
 		opts = append(opts, "online_delta_max_vectors = "+strconv.Itoa(idx.OnlineDeltaMaxVectors))
 	}
+	if idx.Representation != "" {
+		return nil, schemaErr("0A000", "pg_get_indexdef does not support vector index representation %q", idx.Representation)
+	}
 	if len(idx.QuantizedIndexes) > 0 {
 		seen := make(map[string]struct{}, len(idx.QuantizedIndexes))
 		for _, q := range idx.QuantizedIndexes {
@@ -332,6 +343,21 @@ func buildVectorIndexOptions(idx collections.VectorIndexDefinition) ([]string, e
 	return opts, nil
 }
 
+func putPGIndexDef(m map[int64]resolvedPGIndexDef, oid int64, def resolvedPGIndexDef) {
+	if existing, exists := m[oid]; exists {
+		if existing.lookupErr != nil {
+			return
+		}
+		err := schemaErr("0A000", "pg_get_indexdef index OID %d collides between %q and %q", oid, existing.name, def.name)
+		m[oid] = resolvedPGIndexDef{
+			lookupErr: err,
+			formatErr: err,
+		}
+		return
+	}
+	m[oid] = def
+}
+
 type pgIndexDefCache struct {
 	once  sync.Once
 	index map[int64]resolvedPGIndexDef
@@ -357,14 +383,14 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 			if meta.Options.RowSchema != nil {
 				for _, sc := range meta.Options.RowSchema.Columns {
 					if sc.PrimaryKey {
-						m[oids.get("pkey", meta.Name)] = resolvedPGIndexDef{
+						putPGIndexDef(m, oids.get("pkey", meta.Name), resolvedPGIndexDef{
 							kind:   pgIndexKindBtree,
 							schema: schema,
 							table:  relName,
 							name:   relName + "_pkey",
 							unique: true,
 							cols:   []resolvedPGIndexCol{{name: sc.Name}},
-						}
+						})
 						break
 					}
 				}
@@ -382,7 +408,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 				} else if idx.Field != "" {
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
-				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
 					kind:          pgIndexKindBtree,
 					schema:        schema,
 					table:         relName,
@@ -391,7 +417,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					cols:          idxCols,
 					partialFilter: idx.PartialFilter,
 					btreeOptions:  buildBtreeIndexOptions(meta, idx, idxCols),
-				}
+				})
 			}
 			for _, idx := range meta.TextIndexes {
 				idxCols := make([]resolvedPGIndexCol, 0, len(idx.Fields))
@@ -403,7 +429,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					}
 				}
 				textOpts, textErr := buildTextIndexOptions(idx)
-				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
 					kind:                pgIndexKindText,
 					schema:              schema,
 					table:               relName,
@@ -412,7 +438,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					hasNonDefaultWeight: hasNonDefaultWeight,
 					formatErr:           textErr,
 					textOptions:         textOpts,
-				}
+				})
 			}
 			for _, idx := range meta.VectorIndexes {
 				var idxCols []resolvedPGIndexCol
@@ -420,7 +446,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					idxCols = []resolvedPGIndexCol{{name: idx.Field}}
 				}
 				vecOpts, vecErr := buildVectorIndexOptions(idx)
-				m[oids.get("index", meta.Name+"."+idx.Name)] = resolvedPGIndexDef{
+				putPGIndexDef(m, oids.get("index", meta.Name+"."+idx.Name), resolvedPGIndexDef{
 					kind:          pgIndexKindVector,
 					schema:        schema,
 					table:         relName,
@@ -428,7 +454,7 @@ func (cache *pgIndexDefCache) load(ctx context.Context) (map[int64]resolvedPGInd
 					cols:          idxCols,
 					formatErr:     vecErr,
 					vectorOptions: vecOpts,
-				}
+				})
 			}
 		}
 		cache.index = m
@@ -478,6 +504,9 @@ func evalPGGetIndexDefCached(ctx context.Context, cache *pgIndexDefCache, args [
 	found, ok := defs[indexOID]
 	if !ok {
 		return query.NullValue(), nil
+	}
+	if found.lookupErr != nil {
+		return query.Value{}, found.lookupErr
 	}
 	if colNo == 0 {
 		ddl, err := found.formatCreateDDL()

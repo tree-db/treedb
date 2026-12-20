@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -797,6 +798,163 @@ func TestPGIndexDef_FailClosedQuantizedTextOptsAndContextualKeywords(t *testing.
 		}
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+	})
+}
+
+func TestPGIndexDef_MultiNeGuardVectorReprAndOIDCollision(t *testing.T) {
+	t.Run("multiple_ne_conditions_share_single_not_null_guard", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "multi_ne_orders",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineDocument,
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("multi_ne_orders")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.CreateIndex(collections.IndexDefinition{
+			Name:      "idx_multi_ne",
+			Field:     "status",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "status", Direction: collections.IndexDirectionAscending},
+			},
+			PartialFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{
+					{Field: "status", Op: collections.IndexPartialOpNe, Value: "void"},
+					{Field: "status", Op: collections.IndexPartialOpNe, Value: "cancelled"},
+					{Field: "status", Op: collections.IndexPartialOpIsNull, Value: false},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'idx_multi_ne' AND relkind = 'i'`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var ddl string
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&ddl); err != nil {
+			t.Fatalf("pg_get_indexdef: %v", err)
+		}
+		want := `CREATE INDEX idx_multi_ne ON public.multi_ne_orders USING btree (status) WHERE status <> 'void' AND status <> 'cancelled'`
+		if ddl != want {
+			t.Fatalf("got %q, want %q", ddl, want)
+		}
+		if _, err := db.Exec(`DROP INDEX idx_multi_ne`); err != nil {
+			t.Fatalf("DROP INDEX: %v", err)
+		}
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("re-exec %q: %v", ddl, err)
+		}
+	})
+
+	t.Run("vector_representation_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			t.Fatalf("SaveFormatConfig: %v", err)
+		}
+		owner, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityDurable,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = owner.Close() })
+		mgr := collections.NewCollectionManager(owner)
+		t.Cleanup(func() { _ = mgr.Close() })
+		db := tdbsql.OpenDB(mgr)
+		db.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = db.Close() })
+		ddl := `CREATE TABLE vecs_repr (id INT NOT NULL, emb VECTOR(4) NOT NULL) ENGINE = vector WITH (metric = 'cosine', vector_representation = 'cosine_normalized_f32_v1')`
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatalf("CREATE TABLE vecs_repr: %v", err)
+		}
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relkind = 'i' LIMIT 1`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var got string
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "representation") {
+			t.Fatalf("expected representation error, got (%q, %v)", got, err)
+		}
+		if err := db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got); err != nil {
+			t.Fatalf("col 1: %v", err)
+		}
+		if got != "emb" {
+			t.Fatalf("col 1 got %q, want %q", got, "emb")
+		}
+	})
+
+	t.Run("duplicate_index_oid_collision_fails_closed", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		t.Cleanup(cleanup)
+		for _, name := range []string{"coltbl", "coltbl.sub"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: name,
+				Options: collections.CollectionOptions{
+					Engine:         collections.EngineDocument,
+					DocumentFormat: collections.DocumentFormatJSON,
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", name, err)
+			}
+		}
+		colA, err := mgr.OpenCollection("coltbl")
+		if err != nil {
+			t.Fatalf("OpenCollection(coltbl): %v", err)
+		}
+		if _, err := colA.CreateIndex(collections.IndexDefinition{
+			Name:      "sub.idx",
+			Field:     "a",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "a", Direction: collections.IndexDirectionAscending},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex(coltbl, sub.idx): %v", err)
+		}
+		colB, err := mgr.OpenCollection("coltbl.sub")
+		if err != nil {
+			t.Fatalf("OpenCollection(coltbl.sub): %v", err)
+		}
+		if _, err := colB.CreateIndex(collections.IndexDefinition{
+			Name:      "idx",
+			Field:     "b",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Components: []collections.IndexComponent{
+				{Field: "b", Direction: collections.IndexDirectionAscending},
+			},
+		}); err != nil {
+			t.Fatalf("CreateIndex(coltbl.sub, idx): %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		t.Cleanup(func() { _ = db.Close() })
+		var oid int64
+		if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'sub.idx' AND relkind = 'i' LIMIT 1`).Scan(&oid); err != nil {
+			t.Fatalf("lookup oid: %v", err)
+		}
+		var got string
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 0, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("expected OID collision error, got (%q, %v)", got, err)
+		}
+		err = db.QueryRow(`SELECT pg_get_indexdef($1, 1, false)`, oid).Scan(&got)
+		if err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("expected OID collision error on col 1, got (%q, %v)", got, err)
 		}
 	})
 }

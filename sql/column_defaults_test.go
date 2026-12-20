@@ -1447,3 +1447,112 @@ func TestColumnDefaultsUpdateReturningVolatileRejected(t *testing.T) {
 		t.Fatalf("rejected UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
 	}
 }
+
+func TestColumnDefaultsPartitionTimezoneDateBoundary(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	now := time.Now().UTC()
+	utcDate := now.Format("2006-01-02")
+	tzName := "Pacific/Honolulu"
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if now.In(loc).Format("2006-01-02") == utcDate {
+		tzName = "Pacific/Kiritimati"
+		loc, err = time.LoadLocation(tzName)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tzDate := now.In(loc).Format("2006-01-02")
+	if tzDate == utcDate {
+		t.Fatalf("expected %s date %q to differ from UTC date %q", tzName, tzDate, utcDate)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_tz_p (d TEXT NOT NULL DEFAULT CURRENT_DATE, v INT) PARTITION BY LIST (d)`); err != nil {
+		t.Fatalf("CREATE TABLE part_tz_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_tz_c PARTITION OF part_tz_p FOR VALUES IN ('`+utcDate+`')`); err != nil {
+		t.Fatalf("CREATE TABLE part_tz_c: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_tz_p (d, v) VALUES ('`+utcDate+`', 1)`); err != nil {
+		t.Fatalf("INSERT part_tz_p: %v", err)
+	}
+
+	zoneCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+		return tzName, key == "timezone"
+	})
+	if _, err := db.ExecContext(zoneCtx, `UPDATE part_tz_p SET d = DEFAULT WHERE v = 1`); err == nil {
+		t.Fatalf("expected UPDATE with session tz %s (date %s) into LIST partition (%s) to fail preflight", tzName, tzDate, utcDate)
+	}
+	var gotDate string
+	if err := db.QueryRowContext(ctx, `SELECT d FROM part_tz_p WHERE v = 1`).Scan(&gotDate); err != nil {
+		t.Fatalf("SELECT part_tz_p: %v", err)
+	}
+	if gotDate != utcDate {
+		t.Fatalf("row date mutated to %q despite failed preflight, want %q", gotDate, utcDate)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateParentSchemaWins(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('att_vol_s', 99)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_parent (id INT NOT NULL, v INT DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_diff (id INT NOT NULL, v INT DEFAULT 8)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_diff: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_none (id INT NOT NULL, v INT)`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_none: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ps_c_vol (id INT NOT NULL, v INT DEFAULT nextval('att_vol_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE ps_c_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_diff FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("ATTACH ps_c_diff: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_none FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("ATTACH ps_c_none: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE ps_parent ATTACH PARTITION ps_c_vol FOR VALUES FROM (20) TO (30)`); err != nil {
+		t.Fatalf("ATTACH ps_c_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ps_parent (id, v) VALUES (1, 100), (11, 200), (21, 300)`); err != nil {
+		t.Fatalf("INSERT ps_parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE ps_parent SET v = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE ps_parent SET v = DEFAULT: %v", err)
+	}
+	for _, id := range []int{1, 11, 21} {
+		var v int64
+		if err := conn.QueryRowContext(ctx, `SELECT v FROM ps_parent WHERE id = $1`, id).Scan(&v); err != nil {
+			t.Fatalf("SELECT id=%d: %v", id, err)
+		}
+		if v != 7 {
+			t.Fatalf("id=%d got v=%d, want parent default 7", id, v)
+		}
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('att_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 99 {
+		t.Fatalf("child volatile default ran despite parent default: currval=%d, want 99", cur)
+	}
+}

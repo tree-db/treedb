@@ -1158,7 +1158,7 @@ func preflightPartitionedUpdateNoMove(
 			}
 			matchedIDs = joinRes.matchedIDs
 		} else {
-			sharedOps, err = compileUpdateOps(childStmt.Assignments, params, schema)
+			sharedOps, err = compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, childStmt.Table)
 			if err != nil {
 				return err
 			}
@@ -1309,6 +1309,58 @@ func validatePartitionedUpdateStmt(parentMeta collections.CollectionMeta, stmt *
 	return err
 }
 
+func rewritePartitionedUpdateDefaults(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	parentSchema *collections.RowSchema,
+	stmt *UpdateStmt,
+) (*UpdateStmt, error) {
+	if parentSchema == nil || stmt == nil || stmt.From != nil {
+		return stmt, nil
+	}
+	hasDefault := false
+	for _, a := range stmt.Assignments {
+		if isDefaultKeywordExpr(a.Value) {
+			hasDefault = true
+			break
+		}
+	}
+	if !hasDefault {
+		return stmt, nil
+	}
+	cp := *stmt
+	cp.Assignments = append([]Assignment(nil), stmt.Assignments...)
+	for i, a := range cp.Assignments {
+		if !isDefaultKeywordExpr(a.Value) {
+			continue
+		}
+		sc, ok := rowSchemaColumnByName(parentSchema, a.Column)
+		if !ok || sc.GeneratedExpr != "" {
+			continue
+		}
+		if sc.DefaultExpr == "" {
+			cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
+			continue
+		}
+		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateColumnDefaultExprAST(sc, expr); err != nil {
+			return nil, err
+		}
+		if columnDefaultIsVolatile(expr) {
+			return nil, fmt.Errorf("%w: partitioned UPDATE with volatile column DEFAULT on %q is not supported yet (see #766)", ErrUnsupportedSQL, a.Column)
+		}
+		rv, err := evalColumnDefaultRowValue(ctx, sc, mgr)
+		if err != nil {
+			return nil, err
+		}
+		cp.Assignments[i].Value = &LiteralExpr{Val: defaultRowValueToUpdateQueryValue(sc, rv)}
+	}
+	return &cp, nil
+}
+
 func execPartitionedUpdate(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1325,6 +1377,10 @@ func execPartitionedUpdate(
 		return 0, stats, err
 	}
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return 0, stats, err
+	}
+	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
+	if err != nil {
 		return 0, stats, err
 	}
 	if len(children) == 0 {
@@ -1364,6 +1420,10 @@ func execPartitionedUpdateReturning(
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
 		return nil, stats, err
 	}
+	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
+	if err != nil {
+		return nil, stats, err
+	}
 	if err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, nil, nil, nil); err != nil {
 		return nil, stats, err
 	}
@@ -1393,6 +1453,10 @@ func execPartitionedUpdateInTx(
 		return 0, err
 	}
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return 0, err
+	}
+	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
+	if err != nil {
 		return 0, err
 	}
 	if len(children) == 0 {

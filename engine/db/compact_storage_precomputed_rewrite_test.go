@@ -818,6 +818,145 @@ func TestCompactStoragePrecomputedRewrite_MismatchedStateTokenFallsBackSafely(t 
 		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
 	})
 
+	t.Run("size-changed-between-selection-and-capture-same-state-token", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		// Three segments in lane 0:
+		// - seg1 is 75% stale (selected, keeping initial plan non-empty)
+		// - seg2 is 0% stale initially (excluded by audit until it grows)
+		// - seg3 is highest sequence (active)
+		seg1Ptrs := appendPointersInNewSegment(t, dir, 0, 1, 360_000, 64, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('a' + i%23)}, 256)
+		})
+		seg2Ptrs := appendPointersInNewSegment(t, dir, 0, 2, 460_000, 16, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('b' + i%23)}, 256)
+		})
+		seg3Ptrs := appendPointersInNewSegment(t, dir, 0, 3, 560_000, 1, func(int) []byte {
+			return bytes.Repeat([]byte("z"), 256)
+		})
+		b := db.NewBatch().(*Batch)
+		for i := 0; i < 16; i++ {
+			if err := b.SetPointer([]byte(fmt.Sprintf("seg1-live-%02d", i)), seg1Ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				closeNoErr(t, db)
+				t.Fatalf("SetPointer seg1 %d: %v", i, err)
+			}
+			if err := b.SetPointer([]byte(fmt.Sprintf("seg2-live-%02d", i)), seg2Ptrs[i]); err != nil {
+				closeNoErr(t, b)
+				closeNoErr(t, db)
+				t.Fatalf("SetPointer seg2 %d: %v", i, err)
+			}
+		}
+		if err := b.SetPointer([]byte("seg3-live"), seg3Ptrs[0]); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("SetPointer seg3: %v", err)
+		}
+		if err := b.WriteSync(); err != nil {
+			closeNoErr(t, b)
+			closeNoErr(t, db)
+			t.Fatalf("WriteSync: %v", err)
+		}
+		closeNoErr(t, b)
+		if err := db.RefreshValueLogSet(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("RefreshValueLogSet: %v", err)
+		}
+
+		seg1ID := seg1Ptrs[0].FileID
+		opts := normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull})
+		session := &compactStorageAuditSession{}
+		var auditStats CompactStorageStats
+		if _, err := db.populateCompactStorageAudit(context.Background(), opts, &auditStats, true, nil, nil, session); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("populateCompactStorageAudit: %v", err)
+		}
+		if len(auditStats.ValueLogRewritePlan.SourceFileIDs) != 1 || auditStats.ValueLogRewritePlan.SourceFileIDs[0] != seg1ID {
+			closeNoErr(t, db)
+			t.Fatalf("expected initial plan to select only seg1 (%d), got %+v", seg1ID, auditStats.ValueLogRewritePlan)
+		}
+		token, ok := db.StateToken()
+		if !ok {
+			closeNoErr(t, db)
+			t.Fatal("StateToken unavailable")
+		}
+
+		// Grow seg2 AFTER populateCompactStorageAudit and BEFORE
+		// capturePrecomputedValueLogRewriteAudit by appending 48 stale valid
+		// framed records (making seg2 ~75% stale) without changing StateToken,
+		// file pointers, active IDs, or protected paths.
+		_, extraPath, _ := appendPointersInUnregisteredNewSegment(t, t.TempDir(), 0, 2, 700_000, 48, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('c' + i%23)}, 256)
+		})
+		extraBytes, err := os.ReadFile(extraPath)
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("read extra records: %v", err)
+		}
+		seg2Path := filepath.Join(ValueLogDirPath(dir), "value-l0-000002.log")
+		f, err := os.OpenFile(seg2Path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("open seg2 for append: %v", err)
+		}
+		if _, err := f.Write(extraBytes); err != nil {
+			_ = f.Close()
+			closeNoErr(t, db)
+			t.Fatalf("append seg2: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("close seg2: %v", err)
+		}
+
+		precomputed := db.capturePrecomputedValueLogRewriteAudit(session, auditStats.ValueLogRewritePlan, token)
+		if precomputed == nil {
+			closeNoErr(t, db)
+			t.Fatal("expected non-nil precomputed audit")
+		}
+		afterToken, ok := db.StateToken()
+		if !ok || afterToken != token {
+			closeNoErr(t, db)
+			t.Fatalf("expected StateToken unchanged after seg2 growth: before=%+v after=%+v ok=%v", token, afterToken, ok)
+		}
+
+		wantKV := readAllLiveKVForParity(t, db)
+		clearRewritePlanLiveBytesCacheForTest(db)
+
+		var liveScans atomic.Uint64
+		unregLive := registerRewritePlanLiveEstimateHook(func() { liveScans.Add(1) })
+		rewriteOpts := compactStorageRewritePlanOptions(opts, compactStorageOnlineRewriteProtectedPaths(opts))
+		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+		rewriteOpts.compressionTier = compresspolicy.TierColdCompact
+		rewriteOpts.precomputedAudit = precomputed
+
+		rwStats, err := db.valueLogRewriteOnlineWithOwner(context.Background(), rewriteOpts, true, nil)
+		unregLive()
+		if err != nil {
+			closeNoErr(t, db)
+			t.Fatalf("valueLogRewriteOnlineWithOwner: %v", err)
+		}
+		if liveScans.Load() != 1 {
+			closeNoErr(t, db)
+			t.Fatalf("live-estimate scans=%d want 1 (size change between selection and capture must fall back)", liveScans.Load())
+		}
+		if rwStats.SourceSegmentsRequested != 2 || rwStats.RecordsCopied != 32 {
+			closeNoErr(t, db)
+			t.Fatalf("expected fresh selection to rewrite both seg1 and seg2 (2 segs, 32 records), got %+v", rwStats)
+		}
+		closeNoErr(t, db)
+
+		reopened, err := Open(Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer closeNoErr(t, reopened)
+		assertKVParity(t, readAllLiveKVForParity(t, reopened), wantKV)
+	})
+
 	t.Run("protected-path-mismatch", func(t *testing.T) {
 		db := openCompactStorageRewritePolicyFixture(t, 16, 48, 256)
 		dir := db.dir

@@ -396,7 +396,11 @@ func (db *DB) capturePrecomputedValueLogRewriteAudit(auditSession *compactStorag
 		sizes = make(map[uint32]int64, len(state.ValueLogSet.Files))
 		for id, f := range state.ValueLogSet.Files {
 			files[id] = f
-			sizes[id] = precomputedAuditFileSize(id, f)
+			if sz, ok := auditSession.selectionFileSizes[id]; ok {
+				sizes[id] = sz
+			} else {
+				sizes[id] = precomputedAuditFileSize(id, f)
+			}
 		}
 	}
 	if len(auditSession.selectionActiveIDs) > 0 {

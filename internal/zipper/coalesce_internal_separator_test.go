@@ -493,6 +493,48 @@ func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyNonFirstInternalKey(t *testin
 	if !res2.SpanNativeUsed {
 		t.Fatalf("expected follow-up apply on repaired root to use span-native (reason=%q)", res2.SpanNativeFallbackReason)
 	}
+
+	// Case 2: Multi-leaf batch touching BOTH leaf0 ("a1") and leaf1 ("m1") on
+	// the corrupt [empty, "b1", empty] fixture must pass ValidateLeafSpans,
+	// repair the tree, and let a follow-up apply run span-native.
+	rootIDMulti := buildCorruptRoot()
+	wbMulti := batch.New(nil, 1024)
+	defer wbMulti.Close()
+	if err := wbMulti.Set([]byte("a1"), []byte("v1-updated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wbMulti.Set([]byte("m1"), []byte("vm1")); err != nil {
+		t.Fatal(err)
+	}
+	resMulti, err := z.ApplyWithOptions(rootIDMulti, wbMulti, ApplyOptions{SpanNativeApply: true})
+	if err != nil {
+		t.Fatalf("multi-leaf ApplyWithOptions failed: %v", err)
+	}
+	if resMulti.SpanNativeUsed {
+		t.Fatalf("expected span-native fallback on corrupted multi-leaf apply")
+	}
+	gotMulti := collectLeafEntriesForTest(t, p, resMulti.RootID)
+	wantMulti := [][2]string{{"a1", "v1-updated"}, {"a2", "v2"}, {"b1", "vb1"}, {"b2", "vb2"}, {"m1", "vm1"}}
+	if len(gotMulti) != len(wantMulti) {
+		t.Fatalf("multi scan=%v want %v", gotMulti, wantMulti)
+	}
+	for i := range wantMulti {
+		if gotMulti[i] != wantMulti[i] {
+			t.Fatalf("multi scan[%d]=%v want %v (full=%v)", i, gotMulti[i], wantMulti[i], gotMulti)
+		}
+	}
+	wbMulti2 := batch.New(nil, 1024)
+	defer wbMulti2.Close()
+	if err := wbMulti2.Set([]byte("m2"), []byte("vm2")); err != nil {
+		t.Fatal(err)
+	}
+	resMulti2, err := z.ApplyWithOptions(resMulti.RootID, wbMulti2, ApplyOptions{SpanNativeApply: true})
+	if err != nil {
+		t.Fatalf("multi-leaf follow-up ApplyWithOptions failed: %v", err)
+	}
+	if !resMulti2.SpanNativeUsed {
+		t.Fatalf("expected follow-up apply on multi-leaf repaired root to use span-native (reason=%q)", resMulti2.SpanNativeFallbackReason)
+	}
 }
 
 func TestPrepareReadOnlyAndApply_RepairsEmptyLeftEdgePair(t *testing.T) {

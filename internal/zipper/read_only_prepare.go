@@ -1427,6 +1427,20 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			result.TouchedOldInternalChildren += uint64(count)
 		}
 		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
+		if !result.countTouchedOldEntries && count > 1 {
+			normalized, _, normErr := z.normalizeMalformedInternalChildren(&oldNode, low, high, &result.Metrics, scratch)
+			if normErr != nil {
+				return normErr
+			}
+			if normalized != nil {
+				// Pre-fix coalesceInternalChildren could leave an empty
+				// separator on a non-first internal child. Emit spans strictly
+				// from the normalized boundaries so ValidateLeafSpans passes,
+				// and force recursive apply so mergeInternal repairs the page.
+				result.ExactLeafSpans = false
+				return z.prepareReadOnlyNormalizedInternal(normalized, ops, opBase, ranges, rangeBase, low, high, result, scratch, depth, absencePoint)
+			}
+		}
 		opIdx := 0
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)
@@ -1576,4 +1590,53 @@ func deleteRangeIndexSpan(ranges []batch.DeleteRange, low, high []byte) (int, in
 		return 0, 0
 	}
 	return start, end
+}
+
+func (z *Zipper) prepareReadOnlyNormalizedInternal(normalized []normalizedInternalEntry, ops []batch.Entry, opBase int, ranges []batch.DeleteRange, rangeBase int, low, high []byte, result *ReadOnlyPrepareResult, scratch *mergeScratch, depth uint32, absencePoint func(int)) error {
+	opIdx := 0
+	for i := range normalized {
+		e := normalized[i]
+		key := e.key
+		keyNonEmpty := len(key) != 0
+		firstOpBeforeKey := keyNonEmpty && opIdx < len(ops) && bytes.Compare(ops[opIdx].Key, key) < 0
+
+		var endKey []byte
+		if i+1 < len(normalized) {
+			endKey = normalized[i+1].key
+		}
+		startOpIdx := opIdx
+		for opIdx < len(ops) {
+			if endKey == nil || bytes.Compare(ops[opIdx].Key, endKey) < 0 {
+				opIdx++
+				continue
+			}
+			break
+		}
+		childOps := ops[startOpIdx:opIdx]
+
+		childLow := low
+		if keyNonEmpty {
+			if len(childOps) > 0 && firstOpBeforeKey {
+				childLow = childOps[0].Key
+			} else {
+				childLow = key
+			}
+		}
+		childHigh := high
+		if endKey != nil {
+			childHigh = endKey
+		}
+
+		rangeStart, rangeEnd := 0, 0
+		if len(ranges) > 0 {
+			rangeStart, rangeEnd = deleteRangeIndexSpan(ranges, childLow, childHigh)
+		}
+		if len(childOps) == 0 && rangeStart == rangeEnd {
+			continue
+		}
+		if err := z.prepareReadOnlyRecursive(e.child, childOps, opBase+startOpIdx, ranges[rangeStart:rangeEnd], rangeBase+rangeStart, childLow, childHigh, result, scratch, depth+1, absencePoint); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -1026,6 +1026,24 @@ func vacuumSnapshotTestOptions(dir string) Options {
 }
 
 func publishVacuumSnapshotCollectionVersion(db *DB, baseRoot uint64, version, initialEntries int) (uint64, error) {
+	return publishVacuumVersionChecked(db, baseRoot, version, initialEntries, nil)
+}
+
+// A page number alone can name a valid, unrelated page after online cutover.
+// These tests have one logical writer. Validate its sampled generation under
+// write serialization before applying any delta to that page.
+func vacuumGenerationCheck(db *DB, sampled *indexGen) OrderedRootGroupPreflight {
+	return func() error {
+		if db.idx.Load() != sampled {
+			return errVacuumGenerationChanged
+		}
+		return nil
+	}
+}
+
+var errVacuumGenerationChanged = errors.New("vacuum fixture: sampled index generation changed")
+
+func publishVacuumVersionChecked(db *DB, baseRoot uint64, version, initialEntries int, check OrderedRootGroupPreflight) (uint64, error) {
 	if baseRoot != 0 {
 		delta := batchpkg.New(nil, vacuumInlineThresholdMax)
 		defer func() { _ = delta.Close() }()
@@ -1038,11 +1056,11 @@ func publishVacuumSnapshotCollectionVersion(db *DB, baseRoot uint64, version, in
 		if err := delta.Delete([]byte("doc/000001")); err != nil {
 			return 0, err
 		}
-		_, rootIDs, err := db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder([]OrderedRootDeltaBatchPublishInput{{
+		_, rootIDs, err := db.PublishOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder([]OrderedRootDeltaBatchPublishInput{{
 			BaseRoot:      baseRoot,
 			Delta:         delta,
 			StoragePolicy: OrderedRootStoragePagerLeaves,
-		}}, vacuumSnapshotCatalogBuilder)
+		}}, check, nil, vacuumSnapshotCatalogBuilder)
 		if err != nil {
 			return 0, err
 		}

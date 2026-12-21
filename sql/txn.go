@@ -1342,13 +1342,20 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
 			var capPartTotal int64
-			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+			partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table)
+			if pErr == nil && isPart {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
 				var capErr error
 				capPartMap, capPartTotal, capErr = capturePartitionedUpdateForParentBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
 				if capErr != nil {
 					return capErr
 				}
 			} else if pErr == nil {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
 				var capErr error
 				capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
 				if capErr != nil {
@@ -1357,12 +1364,12 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			}
 			if capPartMap != nil {
 				stmtCtx = withPreflightedChildUpdateMap(ctx, s.Table, capPartMap)
-				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
 					return err
 				}
 			} else if capPF != nil {
 				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
-				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
 			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
@@ -3143,13 +3150,20 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 			var capPF *preflightedChildUpdate
 			var capPartMap map[string]*preflightedChildUpdate
 			var capPartTotal int64
-			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+			partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table)
+			if pErr == nil && isPart {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
 				var capErr error
 				capPartMap, capPartTotal, capErr = capturePartitionedUpdateForParentBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
 				if capErr != nil {
 					return capErr
 				}
 			} else if pErr == nil {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
 				var capErr error
 				capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
 				if capErr != nil {
@@ -3158,12 +3172,12 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 			}
 			if capPartMap != nil {
 				stmtCtx = withPreflightedChildUpdateMap(ctx, s.Table, capPartMap)
-				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
 					return err
 				}
 			} else if capPF != nil {
 				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
-				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
 			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {

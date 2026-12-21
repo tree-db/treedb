@@ -2170,6 +2170,11 @@ func execPartitionedUpdateInTx(
 			childCtx := ctx
 			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
 			var childPF *preflightedChildUpdate
+			if conn != nil {
+				if err := conn.fireStmtOnlyTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
+			}
 			if pfMap != nil {
 				childPF = pfMap[child.Name]
 			} else if conn != nil {
@@ -2184,7 +2189,7 @@ func execPartitionedUpdateInTx(
 			}
 			if conn != nil {
 				if childPF != nil {
-					if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
+					if err := conn.fireRowOnlyTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
 						return err
 					}
 				} else {
@@ -2269,6 +2274,9 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 			childCtx := ctx
 			childStmt := rewriteChildUpdateStmt(stmt, childName)
 			var childPF *preflightedChildUpdate
+			if err := c.fireStmtOnlyTriggersInTx(ctx, childName, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+				return nil, err
+			}
 			if pfMap != nil {
 				childPF = pfMap[childName]
 			} else {
@@ -2280,7 +2288,7 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 			}
 			if childPF != nil {
 				childCtx = withPreflightedChildUpdate(ctx, childPF)
-				if err := c.fireTriggersInTx(ctx, childName, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
+				if err := c.fireRowOnlyTriggersInTx(ctx, childName, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
 					return nil, err
 				}
 			} else {

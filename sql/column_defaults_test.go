@@ -5292,3 +5292,62 @@ func TestColumnDefaultsParentBeforeTriggerBoundsAndOnConflictSameIndexUnique(t *
 		t.Fatalf("parent AFTER UPDATE trigger expected rollback to k=4, got k=%d err=%v", gotK, err)
 	}
 }
+
+func TestColumnDefaultsStmtBeforeTriggerSeesSrcMutationInUpdateFrom(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_t (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_s (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_src_mut() RETURNS TRIGGER AS $$ UPDATE stmt_src_s SET v = 99 WHERE id = 1; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_src_row() RETURNS TRIGGER AS $$ INSERT INTO stmt_src_log (msg) VALUES ('r'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_src_tb_stmt BEFORE UPDATE ON stmt_src_t FOR EACH STATEMENT EXECUTE FUNCTION stmt_src_mut()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_src_tb_row BEFORE UPDATE ON stmt_src_t FOR EACH ROW EXECUTE FUNCTION stmt_src_row()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_src_t (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_src_s (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE stmt_src_t SET v = stmt_src_s.v FROM stmt_src_s WHERE stmt_src_t.id = stmt_src_s.id`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE FROM with stmt+row BEFORE triggers: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var gotV, logCnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM stmt_src_t WHERE id = 1`).Scan(&gotV); err != nil || gotV != 99 {
+		t.Fatalf("expected UPDATE FROM to observe statement trigger mutation src.v=99, got %d (err=%v)", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM stmt_src_log`).Scan(&logCnt); err != nil || logCnt != 1 {
+		t.Fatalf("expected row BEFORE trigger to fire once, got %d (err=%v)", logCnt, err)
+	}
+}

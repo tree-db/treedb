@@ -733,6 +733,48 @@ func (c *sqlConn) fireInsertAfterTriggersInTx(ctx context.Context, s *InsertStmt
 	return c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventInsert, nil, totalAffected)
 }
 
+func (c *sqlConn) fireStmtOnlyTriggersInTx(ctx context.Context, table, timing, event string, updateCols []string) error {
+	trigs, err := matchingTriggers(c.connector.mgr, table, timing, event, updateCols)
+	if err != nil || len(trigs) == 0 {
+		return err
+	}
+	depth, _ := ctx.Value(triggerDepthKey{}).(int)
+	for _, trig := range trigs {
+		if trig.ForEachRow {
+			continue
+		}
+		fn, err := lookupTriggerFunction(c.connector.mgr, trig.FuncSchema, trig.FuncName)
+		if err != nil {
+			return err
+		}
+		if depth >= maxTriggerRecursionDepth {
+			return triggerErr(sqlStateTriggerRecursion, "trigger recursion depth limit (%d) exceeded for trigger %q on table %q", maxTriggerRecursionDepth, trig.Name, trig.Table)
+		}
+		childCtx := context.WithValue(ctx, triggerDepthKey{}, depth+1)
+		for _, st := range fn.triggerStmts {
+			expanded, err := expandUserFunctionsInStmt(childCtx, c.connector.mgr, st)
+			if err != nil {
+				return err
+			}
+			switch s := expanded.(type) {
+			case *InsertStmt, *UpdateStmt, *DeleteStmt:
+				if _, err := c.execDMLASTInTx(childCtx, s, nil); err != nil {
+					return err
+				}
+			case *SelectStmt:
+				rows, err := c.execQueryASTInTx(childCtx, s, nil)
+				if err != nil {
+					return err
+				}
+				if err := rows.Close(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (c *sqlConn) fireRowOnlyTriggersInTx(ctx context.Context, table, timing, event string, updateCols []string, rowCount int64) error {
 	if rowCount <= 0 {
 		return nil

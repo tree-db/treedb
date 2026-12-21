@@ -620,6 +620,14 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if caseDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
 		t.Fatalf("jsonb_build_object from CASE JSONB[] = %q, want %q", caseDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
 	}
+
+	// Differently sized CASE JSONB array literal arms both embed elements as raw JSON.
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', CASE WHEN false THEN ARRAY[pg_catalog.jsonb_build_object('x', 0)] ELSE ARRAY[pg_catalog.jsonb_build_object('a', 1), pg_catalog.jsonb_build_object('b', 2)] END)`).Scan(&caseDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from differently sized CASE JSONB array literals: %v", err)
+	}
+	if caseDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
+		t.Fatalf("jsonb_build_object from differently sized CASE JSONB array literals = %q, want %q", caseDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

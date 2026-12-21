@@ -186,19 +186,27 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	if err := c.w.Flush(); err != nil {
 		t.Fatalf("flush ext failing cycle: %v", err)
 	}
+	sawSetData := false
 	sawSetComplete := false
 	sawExtErr := false
 	for {
-		typ, _, err := c.readMsg()
+		typ, payload, err := c.readMsg()
 		if err != nil {
 			t.Fatalf("readMsg ext failing cycle: %v", err)
+		}
+		if typ == respDataRow && !sawExtErr {
+			row := parseDataRow(payload)
+			if len(row) != 1 || string(row[0]) != "ext-leaked" {
+				t.Fatalf("unexpected s_ext_set DataRow: %q", row)
+			}
+			sawSetData = true
 		}
 		if typ == respCommandComplete && !sawExtErr {
 			sawSetComplete = true
 		}
 		if typ == respError {
-			if !sawSetComplete {
-				t.Fatalf("expected s_ext_set CommandComplete before ErrorResponse")
+			if !sawSetData || !sawSetComplete {
+				t.Fatalf("expected s_ext_set DataRow and CommandComplete before ErrorResponse (data=%v complete=%v)", sawSetData, sawSetComplete)
 			}
 			sawExtErr = true
 		}
@@ -206,8 +214,8 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 			break
 		}
 	}
-	if !sawSetComplete || !sawExtErr {
-		t.Fatalf("expected s_ext_set completion and subsequent error (complete=%v err=%v)", sawSetComplete, sawExtErr)
+	if !sawSetData || !sawSetComplete || !sawExtErr {
+		t.Fatalf("expected s_ext_set DataRow, completion, and subsequent error (data=%v complete=%v err=%v)", sawSetData, sawSetComplete, sawExtErr)
 	}
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
 
@@ -219,7 +227,31 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	// set_config('application_name', NULL, false) keeps empty-string default available to SHOW.
 	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'temp-name', false)`, "temp-name")
 	mustExecOK(t, c, `SELECT pg_catalog.set_config('application_name', NULL, false)`, 'I')
-	mustExecOK(t, c, `SHOW application_name`, 'I')
+	if err := c.writeMsg(msgQuery, append([]byte(`SHOW application_name`), 0)); err != nil {
+		t.Fatalf("SHOW application_name write: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("SHOW application_name flush: %v", err)
+	}
+	var appNameLen int32 = -2
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("SHOW application_name readMsg: %v", err)
+		}
+		if typ == respDataRow {
+			appNameLen = int32(binary.BigEndian.Uint32(payload[2:6]))
+		}
+		if typ == respError {
+			t.Fatalf("SHOW application_name error: %v", parseErrorPayload(payload))
+		}
+		if typ == respReadyForQuery {
+			break
+		}
+	}
+	if appNameLen != 0 {
+		t.Fatalf("SHOW application_name wire length = %d, want 0 (empty string)", appNameLen)
+	}
 
 	// Validation runs before the pgwire setter, and lookupSessionParam canonicalizes aliases.
 	if badMemRes := c.simpleQuery(`SELECT pg_catalog.set_config('max_memory_bytes', 'garbage', false)`); badMemRes.err == nil {

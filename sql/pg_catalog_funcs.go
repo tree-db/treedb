@@ -767,29 +767,27 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 		return jsonbValueShape{elems: elems}
 	}
 	if cs, ok := e.(*CaseExpr); ok {
+		var branchShapes []jsonbValueShape
 		for _, w := range cs.Whens {
 			if isNullLiteralExpr(w.Result) {
 				continue
 			}
-			if s := classifyJSONBValueShape(w.Result, lookupCol, isJSONArrCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
-				return s
-			}
+			branchShapes = append(branchShapes, classifyJSONBValueShape(w.Result, lookupCol, isJSONArrCol))
 		}
 		if cs.Else != nil && !isNullLiteralExpr(cs.Else) {
-			if s := classifyJSONBValueShape(cs.Else, lookupCol, isJSONArrCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
-				return s
-			}
+			branchShapes = append(branchShapes, classifyJSONBValueShape(cs.Else, lookupCol, isJSONArrCol))
 		}
+		return mergeJSONBValueShapes(branchShapes)
 	}
 	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "COALESCE") {
+		var branchShapes []jsonbValueShape
 		for _, a := range fn.Args {
 			if isNullLiteralExpr(a) {
 				continue
 			}
-			if s := classifyJSONBValueShape(a, lookupCol, isJSONArrCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
-				return s
-			}
+			branchShapes = append(branchShapes, classifyJSONBValueShape(a, lookupCol, isJSONArrCol))
 		}
+		return mergeJSONBValueShapes(branchShapes)
 	}
 	if c, ok := e.(*CastExpr); ok {
 		if elem, isArr := parseArrayColumnTypeName(c.TargetType); isArr && (strings.EqualFold(elem, "JSON") || strings.EqualFold(elem, "JSONB")) {
@@ -811,6 +809,52 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 		return jsonbValueShape{isJSON: classifySQLJSONBExpr(e, lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(e)}
 	}
 	return jsonbValueShape{isJSON: isSQLJSONTypedExpr(e)}
+}
+
+func shapeIsAllJSONElems(s jsonbValueShape) bool {
+	if s.allJSONElems {
+		return true
+	}
+	if len(s.elems) == 0 {
+		return false
+	}
+	for _, e := range s.elems {
+		if !e.isJSON && !shapeIsAllJSONElems(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
+	hasJSON := false
+	hasElems := false
+	allElemsJSON := true
+	var firstElems jsonbValueShape
+	for _, s := range shapes {
+		if s.allJSONElems {
+			return jsonbValueShape{isJSON: true, allJSONElems: true}
+		}
+		if s.isJSON {
+			hasJSON = true
+		}
+		if len(s.elems) > 0 {
+			if !hasElems {
+				hasElems = true
+				firstElems = s
+			}
+			if !shapeIsAllJSONElems(s) {
+				allElemsJSON = false
+			}
+		}
+	}
+	if hasElems {
+		if allElemsJSON {
+			return jsonbValueShape{isJSON: true, allJSONElems: true}
+		}
+		return firstElems
+	}
+	return jsonbValueShape{isJSON: hasJSON}
 }
 
 func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape) (query.Value, error) {

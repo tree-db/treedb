@@ -264,8 +264,12 @@ func (c *sqlConn) effectiveQueryOptsWithCtx(ctx context.Context) query.QueryOpti
 	qopts := c.connector.cfg.queryOpts
 	if c.sessionParams != nil {
 		if raw, ok := c.sessionParams["max_memory_bytes"]; ok {
-			if n, err := parseMemoryBytesValue(raw); err == nil && n > 0 {
-				qopts.MaxMemoryBytes = n
+			if n, err := parseMemoryBytesValue(raw); err == nil && n >= 0 {
+				if n == 0 {
+					qopts.MaxMemoryBytes = query.DefaultMaxMemoryBytes
+				} else {
+					qopts.MaxMemoryBytes = n
+				}
 				goto gotMaxMem
 			}
 		}

@@ -4915,3 +4915,47 @@ func TestColumnDefaultsPointMissingBeforeTriggerAndOrdinaryTxFromTrigger(t *test
 		t.Fatalf("ordinary tx 0-match fired BEFORE trigger: count=%d (err=%v), want 0", cnt, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedZeroMatchStatementTrigger(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_c1 PARTITION OF part_stmt_trg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_stmt_trg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_stmt_trg_log (msg) VALUES ('stmt'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_stmt_trg_after AFTER UPDATE ON part_stmt_trg_c1 FOR EACH STATEMENT EXECUTE FUNCTION part_stmt_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_stmt_trg (id, v) VALUES (10, 1)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_stmt_trg_src (id) VALUES (99)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_stmt_trg SET id = id, v = DEFAULT FROM part_stmt_trg_src WHERE part_stmt_trg.id = part_stmt_trg_src.id`); err != nil {
+		t.Fatalf("0-match UPDATE FROM with statement trigger: %v", err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_stmt_trg_log`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected 0-match FOR EACH STATEMENT AFTER UPDATE trigger to fire once, got %d (err=%v)", cnt, err)
+	}
+}

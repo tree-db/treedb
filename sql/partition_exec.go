@@ -1283,6 +1283,15 @@ func preflightPartitionedUpdateNoMove(
 			}
 		}
 		if len(matchedIDs) == 0 {
+			if capturePreflight {
+				captured = append(captured, preflightedPartitionChild{
+					name: child.Name,
+					pf: &preflightedChildUpdate{
+						targetTable: child.Name,
+						joinRes:     joinRes,
+					},
+				})
+			}
 			continue
 		}
 
@@ -1345,6 +1354,15 @@ func preflightPartitionedUpdateNoMove(
 			}
 		}
 		if len(postIDs) == 0 {
+			if capturePreflight {
+				captured = append(captured, preflightedPartitionChild{
+					name: child.Name,
+					pf: &preflightedChildUpdate{
+						targetTable: child.Name,
+						joinRes:     joinRes,
+					},
+				})
+			}
 			continue
 		}
 		postTbl, err := buildReturningMemTableFromStoredDocs(ctx, childCol, meta, child.Name, postIDs, postDocs, format, budget)

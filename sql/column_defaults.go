@@ -441,22 +441,39 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		}
 		switch upper {
 		case "MOD", "ROUND", "SQRT", "DIV", "GCD", "LCM", "WIDTH_BUCKET":
-			if len(n.Args) == 0 {
-				return SQLType{Kind: SQLTypeUnknown}
+			switch upper {
+			case "MOD", "DIV", "GCD", "LCM":
+				if len(n.Args) != 2 {
+					return SQLType{Kind: SQLTypeUnknown}
+				}
+			case "WIDTH_BUCKET":
+				if len(n.Args) != 4 {
+					return SQLType{Kind: SQLTypeUnknown}
+				}
+			case "ROUND":
+				if len(n.Args) != 1 && len(n.Args) != 2 {
+					return SQLType{Kind: SQLTypeUnknown}
+				}
+			case "SQRT":
+				if len(n.Args) != 1 {
+					return SQLType{Kind: SQLTypeUnknown}
+				}
 			}
 			hasFloat := false
 			hasNumeric := false
-			var arg0Type SQLType
+			var arg0Type, arg1Type SQLType
 			for i, a := range n.Args {
 				at := inferDefaultSQLType(a, scope)
 				if i == 0 {
 					arg0Type = at
+				} else if i == 1 {
+					arg1Type = at
 				}
 				switch {
 				case at.Kind == SQLTypeNull:
 					continue
 				case isFloatOrNumericKind(at.Kind):
-					if upper == "GCD" || upper == "LCM" {
+					if upper == "GCD" || upper == "LCM" || (upper == "WIDTH_BUCKET" && i == 3) {
 						return SQLType{Kind: SQLTypeUnknown}
 					}
 					hasFloat = true
@@ -477,7 +494,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":
-				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isIntLiteralExpr(n.Args[1])) {
+				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isIntLikeKind(arg1Type.Kind) || arg1Type.Kind == SQLTypeNull) {
 					return SQLType{Kind: SQLTypeInt8}
 				}
 				return SQLType{Kind: SQLTypeFloat8}
@@ -666,17 +683,6 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 		return SQLType{Kind: SQLTypeUnknown}
 	}
 	return merged
-}
-
-func isIntLiteralExpr(e Expr) bool {
-	if u, ok := e.(*UnaryExpr); ok && u.Op == query.OpNeg {
-		e = u.Child
-	}
-	lit, ok := e.(*LiteralExpr)
-	if !ok {
-		return false
-	}
-	return lit.Val.Kind == query.KindInt64 || lit.Val.Kind == query.KindUint64
 }
 
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {

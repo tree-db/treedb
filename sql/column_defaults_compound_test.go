@@ -475,4 +475,38 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if rndNegN != 0 {
 		t.Fatalf("ok_round_neg_bitand.n: got %d, want 0", rndNegN)
 	}
+
+	// Math function arity, computed integer ROUND precision, and WIDTH_BUCKET count validation.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_mod_arity (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT MOD(RANDOM()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_mod_arity to fail for wrong MOD arity")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_expr_prec (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(NEXTVAL('seq_rnd_expr'), 1 + 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_round_expr_prec failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_expr_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_round_expr_prec failed: %v", err)
+	}
+	var rndExprN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_expr_prec WHERE id = 1`).Scan(&rndExprN); err != nil {
+		t.Fatalf("SELECT from ok_round_expr_prec failed: %v", err)
+	}
+	if rndExprN != 1 {
+		t.Fatalf("ok_round_expr_prec.n: got %d, want 1", rndExprN)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_width_bucket_float (id INT PRIMARY KEY, n BIGINT DEFAULT WIDTH_BUCKET(1, 0, 10, RANDOM()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_width_bucket_float to fail for float WIDTH_BUCKET count")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_width_bucket (id INT PRIMARY KEY, n BIGINT DEFAULT WIDTH_BUCKET(NEXTVAL('seq_wb'), 0, 10, 5))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_width_bucket failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_width_bucket (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_width_bucket failed: %v", err)
+	}
+	var wbN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_width_bucket WHERE id = 1`).Scan(&wbN); err != nil {
+		t.Fatalf("SELECT from ok_width_bucket failed: %v", err)
+	}
+	if wbN != 1 {
+		t.Fatalf("ok_width_bucket.n: got %d, want 1", wbN)
+	}
 }

@@ -5221,7 +5221,18 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				rowVals[cIdx] = rv
 			}
 			if colDef.Name == "_id" {
-				rowVals[len(oldCols)] = collections.RowString(idStr)
+				idVal := idStr
+				if isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+					norm, ok := query.NormalizeUUID(idVal)
+					if !ok {
+						return &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", idVal),
+						}
+					}
+					idVal = norm
+				}
+				rowVals[len(oldCols)] = collections.RowString(idVal)
 			} else if colDef.AutoIncrement {
 				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
 			} else if colDef.GeneratedExpr != "" {
@@ -6277,6 +6288,16 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)
+			}
+			if c.def.Type == collections.RowColString && !rv.IsNull && isUUIDDeclaredType(c.def.DeclaredType) {
+				norm, ok := query.NormalizeUUID(rv.String)
+				if !ok {
+					return &SQLStateError{
+						Code:    sqlStateInvalidTextRepr,
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+					}
+				}
+				rv.String = norm
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)

@@ -652,5 +652,8 @@ func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int6
 			return 1009, -1, "ARRAY", "_text"
 		}
 	}
+	if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
+		return 2950, 16, "uuid", "uuid"
+	}
 	return rowColTypeToCatalogMeta(sc.Type)
 }

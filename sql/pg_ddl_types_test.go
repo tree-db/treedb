@@ -775,4 +775,100 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 			t.Fatalf("expected error for %s", ddl)
 		}
 	}
+
+	// Regression 4: pg_attribute & information_schema.columns report UUID (OID 2950).
+	var attrTypID int64
+	if err := db.QueryRowContext(ctx, `SELECT a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 't_auto_uuid' AND a.attname = '_id'`).Scan(&attrTypID); err != nil {
+		t.Fatalf("pg_attribute atttypid for UUID col: %v", err)
+	}
+	if attrTypID != 2950 {
+		t.Fatalf("pg_attribute.atttypid = %d, want 2950", attrTypID)
+	}
+	var dataType, udtName string
+	if err := db.QueryRowContext(ctx, `SELECT data_type, udt_name FROM information_schema.columns WHERE table_name = 't_auto_uuid' AND column_name = '_id'`).Scan(&dataType, &udtName); err != nil {
+		t.Fatalf("information_schema.columns for UUID col: %v", err)
+	}
+	if dataType != "uuid" || udtName != "uuid" {
+		t.Fatalf("information_schema = (%q, %q), want (uuid, uuid)", dataType, udtName)
+	}
+
+	// Regression 5: invalid UUID literal in comparisons (<>, <, >) returns 22P02
+	// instead of silently passing through (which would match every row on <>).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_uuid_cmp" ("id" INT PRIMARY KEY, "u" UUID NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE t_uuid_cmp: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_uuid_cmp" ("id", "u") VALUES (1, '`+lowerID+`')`); err != nil {
+		t.Fatalf("INSERT t_uuid_cmp: %v", err)
+	}
+	for _, op := range []string{"<>", "<", ">"} {
+		_, err := db.ExecContext(ctx, `DELETE FROM "t_uuid_cmp" WHERE "u" `+op+` 'bad'`)
+		assertInvalidUUID("DELETE with "+op+" invalid uuid", err)
+	}
+	var cmpCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp"`).Scan(&cmpCount); err != nil {
+		t.Fatalf("COUNT t_uuid_cmp: %v", err)
+	}
+	if cmpCount != 1 {
+		t.Fatalf("t_uuid_cmp count after rejected DELETEs = %d, want 1", cmpCount)
+	}
+
+	// Regression 6: IN / NOT IN normalize uppercase, compact, and braced UUID literals.
+	for _, spelling := range []string{upperID, compactID, bracedID} {
+		var cnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE "u" IN ('`+spelling+`')`).Scan(&cnt); err != nil {
+			t.Fatalf("SELECT IN %q: %v", spelling, err)
+		}
+		if cnt != 1 {
+			t.Fatalf("SELECT IN %q count = %d, want 1", spelling, cnt)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE "u" NOT IN ('`+spelling+`')`).Scan(&cnt); err != nil {
+			t.Fatalf("SELECT NOT IN %q: %v", spelling, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("SELECT NOT IN %q count = %d, want 0", spelling, cnt)
+		}
+	}
+	var badInCnt int64
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE "u" IN ('bad')`).Scan(&badInCnt)
+	assertInvalidUUID("SELECT IN invalid uuid", err)
+
+	// Regression 7: ALTER TABLE ... ALTER COLUMN ... TYPE UUID validates & canonicalizes
+	// both implicit casts and USING expressions (rejecting malformed values with 22P02).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_alter_uuid_ok" ("id" INT PRIMARY KEY, "u" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_alter_uuid_ok: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_alter_uuid_ok" ("id", "u") VALUES (1, '`+upperID+`')`); err != nil {
+		t.Fatalf("INSERT t_alter_uuid_ok: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_alter_uuid_ok" ALTER COLUMN "u" TYPE UUID`); err != nil {
+		t.Fatalf("ALTER COLUMN u TYPE UUID (valid uppercase): %v", err)
+	}
+	var alteredUUID string
+	if err := db.QueryRowContext(ctx, `SELECT "u" FROM "t_alter_uuid_ok" WHERE "id" = 1`).Scan(&alteredUUID); err != nil {
+		t.Fatalf("SELECT t_alter_uuid_ok: %v", err)
+	}
+	if alteredUUID != lowerID {
+		t.Fatalf("altered uuid = %q, want %q", alteredUUID, lowerID)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_alter_uuid_bad" ("id" INT PRIMARY KEY, "u" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_alter_uuid_bad: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_alter_uuid_bad" ("id", "u") VALUES (1, 'bad')`); err != nil {
+		t.Fatalf("INSERT t_alter_uuid_bad: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_alter_uuid_bad" ALTER COLUMN "u" TYPE UUID`)
+	assertInvalidUUID("ALTER COLUMN TYPE UUID implicit invalid", err)
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_alter_uuid_bad" ALTER COLUMN "u" TYPE UUID USING "u"`)
+	assertInvalidUUID("ALTER COLUMN TYPE UUID USING invalid", err)
+
+	// Regression 8: ALTER TABLE ... ADD COLUMN _id UUID rejects non-UUID existing IDs (22P02).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_add_bad_id" ("email" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_add_bad_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_add_bad_id" ("email") VALUES ('a@example.com')`); err != nil {
+		t.Fatalf("INSERT t_add_bad_id: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_add_bad_id" ADD COLUMN "_id" UUID`)
+	assertInvalidUUID("ALTER TABLE ADD COLUMN _id UUID with non-UUID row", err)
 }

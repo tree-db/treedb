@@ -435,18 +435,77 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		}
 		return mergeDefaultBranches(branches, scope)
 	case *UnaryExpr:
-		if n.Op == query.OpNot {
+		switch n.Op {
+		case query.OpNot:
 			child := inferDefaultSQLType(n.Child, scope)
 			if child.Kind != SQLTypeBool && child.Kind != SQLTypeNull {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
 			return SQLType{Kind: SQLTypeBool}
+		case query.OpNeg:
+			child := inferDefaultSQLType(n.Child, scope)
+			switch {
+			case child.Kind == SQLTypeNull:
+				return SQLType{Kind: SQLTypeNull}
+			case isSignedIntKind(child.Kind) || child.Kind == SQLTypeUint64 || child.Kind == SQLTypeOID:
+				return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: child.Kind != SQLTypeOID}
+			case isFloatOrNumericKind(child.Kind):
+				return SQLType{Kind: SQLTypeFloat8}
+			default:
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+		case query.OpBitNot:
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if isSignedIntKind(child.Kind) || child.Kind == SQLTypeUint64 || child.Kind == SQLTypeOID {
+				return SQLType{Kind: SQLTypeInt8}
+			}
+			return SQLType{Kind: SQLTypeUnknown}
+		default:
+			return InferExprType(e, scope)
 		}
-		return InferExprType(e, scope)
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := inferDefaultSQLType(n.Left, scope)
+			r := inferDefaultSQLType(n.Right, scope)
+			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if l.Kind == SQLTypeNull && r.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if !isNumericKind(l.Kind) && l.Kind != SQLTypeNull || !isNumericKind(r.Kind) && r.Kind != SQLTypeNull {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if isFloatOrNumericKind(l.Kind) || isFloatOrNumericKind(r.Kind) {
+				return SQLType{Kind: SQLTypeFloat8}
+			}
+			return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: n.Op != query.OpMod}
+		case query.OpDiv, query.OpPow:
+			l := inferDefaultSQLType(n.Left, scope)
+			r := inferDefaultSQLType(n.Right, scope)
+			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if l.Kind == SQLTypeNull && r.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if !isNumericKind(l.Kind) && l.Kind != SQLTypeNull || !isNumericKind(r.Kind) && r.Kind != SQLTypeNull {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeFloat8}
+		default:
+			// Concat (||), comparisons, logical ops, JSONB ops, etc. delegate
+			// directly to InferExprType without propagating nested mixed-branch
+			// rejection.
+			return InferExprType(e, scope)
+		}
 	default:
-		// Casts, binary operators (including ||), literals, identifiers, etc.
-		// delegate directly to InferExprType without propagating nested
-		// mixed-branch rejection.
+		// Casts, literals, identifiers, etc. delegate directly to InferExprType
+		// without propagating nested mixed-branch rejection.
 		return InferExprType(e, scope)
 	}
 }
@@ -454,44 +513,63 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	types := make([]SQLType, 0, len(branches))
 	hasUntypedLit := false
-	hasUUID := false
-	hasTextFamily := false
-	hasNonTextNonUUID := false
+	hasStringRow := false
+	hasNonStringRow := false
+	hasNonTemporalString := false
+	var firstTypedKind SQLTypeKind
+	allSameTypedKind := true
 	for _, b := range branches {
 		if b == nil {
 			continue
 		}
 		t := inferDefaultSQLType(b, scope)
 		switch t.Kind {
-		case SQLTypeNull:
+		case SQLTypeNull, SQLTypeUntypedParam:
 			continue
 		case SQLTypeUnknown:
 			return SQLType{Kind: SQLTypeUnknown}
-		case SQLTypeUntypedParam:
-			continue
 		case SQLTypeUntypedLiteral:
 			hasUntypedLit = true
-		case SQLTypeUUID:
-			hasUUID = true
-		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName:
-			hasTextFamily = true
+			types = append(types, t)
+			continue
+		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
+			hasStringRow = true
+			hasNonTemporalString = true
+		case SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestamptz:
+			hasStringRow = true
 		default:
-			hasNonTextNonUUID = true
+			hasNonStringRow = true
+		}
+		if firstTypedKind == SQLTypeUnknown {
+			firstTypedKind = t.Kind
+		} else if firstTypedKind != t.Kind {
+			allSameTypedKind = false
 		}
 		types = append(types, t)
 	}
 	if len(types) == 0 {
 		return SQLType{Kind: SQLTypeNull}
 	}
-	if hasUntypedLit && hasNonTextNonUUID {
+	if hasUntypedLit && hasNonStringRow {
 		return SQLType{Kind: SQLTypeUnknown}
 	}
-	// UUID and text-family / untyped string literals both store as RowColString.
-	if hasUUID && !hasNonTextNonUUID {
-		if hasTextFamily {
-			return SQLType{Kind: SQLTypeText}
+	// All RowColString-backed kinds (UUID, DATE, TIMESTAMP, TIMESTAMPTZ, TEXT,
+	// VARCHAR, BPCHAR, NAME) and untyped string literals share RowColString
+	// storage: preserve a single uniform kind when paired only with NULL or
+	// untyped literals, merge pure temporal branches via MergeBranchTypes, and
+	// widen mixed string-row kinds (e.g. DATE + TEXT, UUID + TEXT) to TEXT.
+	if hasStringRow && !hasNonStringRow {
+		if allSameTypedKind {
+			return SQLType{Kind: firstTypedKind}
 		}
-		return SQLType{Kind: SQLTypeUUID}
+		if !hasNonTemporalString {
+			merged, err := MergeBranchTypes(types)
+			if err != nil {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return merged
+		}
+		return SQLType{Kind: SQLTypeText}
 	}
 	merged, err := MergeBranchTypes(types)
 	if err != nil {

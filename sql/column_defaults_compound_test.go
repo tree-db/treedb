@@ -280,4 +280,53 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_top_case_mixed (id INT PRIMARY KEY, n INT DEFAULT CASE WHEN RANDOM() > 0.5 THEN 'x' ELSE 1 END)`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_top_case_mixed to fail for mixed CASE branches")
 	}
+
+	// Unary negation of mixed untyped string literal + numeric CASE must be rejected.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_neg_case_mixed (id INT PRIMARY KEY, n INT DEFAULT (-(CASE WHEN RANDOM() >= 0 THEN 'x' ELSE 1 END)))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_neg_case_mixed to fail for mixed CASE branches under unary negation")
+	}
+
+	// Unary negation and binary arithmetic must preserve NULLIF's arg0 type.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_neg_nullif_bigint (id INT PRIMARY KEY, n BIGINT DEFAULT (-NULLIF(NEXTVAL('seq_neg'), 0.5)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_neg_nullif_bigint failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_neg_nullif_bigint (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_neg_nullif_bigint failed: %v", err)
+	}
+	var negN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_neg_nullif_bigint WHERE id = 1`).Scan(&negN); err != nil {
+		t.Fatalf("SELECT from ok_neg_nullif_bigint failed: %v", err)
+	}
+	if negN != -1 {
+		t.Fatalf("ok_neg_nullif_bigint.n: got %d, want -1", negN)
+	}
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_add_nullif_bigint (id INT PRIMARY KEY, n BIGINT DEFAULT (NULLIF(NEXTVAL('seq_add'), 0.5) + 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_add_nullif_bigint failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_add_nullif_bigint (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_add_nullif_bigint failed: %v", err)
+	}
+	var addN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_add_nullif_bigint WHERE id = 1`).Scan(&addN); err != nil {
+		t.Fatalf("SELECT from ok_add_nullif_bigint failed: %v", err)
+	}
+	if addN != 2 {
+		t.Fatalf("ok_add_nullif_bigint.n: got %d, want 2", addN)
+	}
+
+	// RowColString-backed temporal + TEXT branches widen cleanly to TEXT.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_date_text_case (id INT PRIMARY KEY, t TEXT DEFAULT CASE WHEN RANDOM() > 0.5 THEN CAST('2026-01-01' AS DATE) ELSE CAST('fallback' AS TEXT) END)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_date_text_case failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_date_text_case (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_date_text_case failed: %v", err)
+	}
+	var dt string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT t FROM ok_date_text_case WHERE id = 1`).Scan(&dt); err != nil {
+		t.Fatalf("SELECT from ok_date_text_case failed: %v", err)
+	}
+	if dt != "2026-01-01" && dt != "fallback" {
+		t.Fatalf("ok_date_text_case.t: got %q, want \"2026-01-01\" or \"fallback\"", dt)
+	}
 }

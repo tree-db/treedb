@@ -240,6 +240,9 @@ type leafRefRewriteCtx struct {
 	hasSingleID          bool
 	sourceGenerationIDs  map[uint64]struct{}
 	useSubtreeStatsPrune bool
+	absorbableGenByFile  map[uint32]uint64 // value-log file ID -> sealed sibling generation ID eligible for sparse cross-gen coalescing
+	absorbedCrossGenIDs  map[uint64]struct{}
+	absorbedCrossGen     bool
 
 	leafPtrMap          map[page.LeafLogPtr]page.ChildRef
 	emittedMaxPtrByFile map[uint32]page.LeafLogPtr
@@ -528,6 +531,7 @@ type leafRefRewriteRunStats struct {
 	publishedState                         *DBState
 	protectedRootsOverlapSourceMaintenance bool
 	sourceLiveMovedByGeneration            map[uint64]leafGenerationLiveTotals
+	absorbedCrossGen                       bool
 	sourceLeafProfileByFile                map[uint32]leafPackEncodingProfile
 	defaultLeafProfile                     leafPackEncodingProfile
 	autoRawSinglePage                      bool
@@ -832,6 +836,51 @@ func (c *leafRefRewriteCtx) storeLeafPtrRemap(old page.LeafLogPtr, next page.Chi
 		c.leafPtrMap = make(map[page.LeafLogPtr]page.ChildRef, leafRefRewriteMapInitCap)
 	}
 	c.leafPtrMap[old] = next
+}
+
+func (c *leafRefRewriteCtx) canAbsorbCrossGenLeafRef(ptr page.LeafLogPtr) bool {
+	if c == nil || len(c.absorbableGenByFile) == 0 {
+		return false
+	}
+	_, ok := c.absorbableGenByFile[ptr.ValueLogFileID()]
+	return ok
+}
+
+func (c *leafRefRewriteCtx) noteCrossGenSourceAbsorbed(ptr page.LeafLogPtr) {
+	if c == nil || len(c.absorbableGenByFile) == 0 {
+		return
+	}
+	genID := c.absorbableGenByFile[ptr.ValueLogFileID()]
+	if genID == 0 {
+		return
+	}
+	c.absorbedCrossGen = true
+	if c.absorbedCrossGenIDs == nil {
+		c.absorbedCrossGenIDs = make(map[uint64]struct{}, 4)
+	}
+	c.absorbedCrossGenIDs[genID] = struct{}{}
+}
+
+func (c *leafRefRewriteCtx) mergeAbsorbedCrossGenIntoBasis(state *DBState, basis *leafGenerationPackCopyBasis) {
+	if c == nil || len(c.absorbedCrossGenIDs) == 0 || state == nil || state.LeafGenerations == nil || basis == nil {
+		return
+	}
+	if basis.sourceGenerations == nil {
+		basis.sourceGenerations = make(map[uint64]leafGenerationPackSourceGeneration, len(c.absorbedCrossGenIDs))
+	}
+	for genID := range c.absorbedCrossGenIDs {
+		if _, exists := basis.sourceGenerations[genID]; exists {
+			continue
+		}
+		gen, ok := state.LeafGenerations.Generations[genID]
+		if !ok {
+			continue
+		}
+		basis.sourceGenerations[genID] = leafGenerationPackSourceGeneration{
+			state:   gen.State,
+			fileIDs: append([]uint32(nil), gen.FileIDs...),
+		}
+	}
 }
 
 func (c *leafRefRewriteCtx) shouldRewriteLeafRef(ptr page.LeafLogPtr) (bool, error) {
@@ -3138,6 +3187,50 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		}
 	}
 
+	var absorbableGenByFile map[uint32]uint64
+	if !leafGenerationPackCoalesceDisabled.Load() &&
+		sourceChunks == nil &&
+		maxCopiedBytes == 0 &&
+		(runStats == nil || runStats.privateCOWOwner == nil) &&
+		snap.state.LeafGenerations != nil {
+		db.writeMu.RLock()
+		activeLeafLogRawIDs, activeErr := db.currentLeafPageLogRawFileIDSet()
+		db.writeMu.RUnlock()
+		if activeErr == nil {
+			for genID, gen := range snap.state.LeafGenerations.Generations {
+				if gen.State != leafGenerationStateSealed || len(gen.FileIDs) == 0 {
+					continue
+				}
+				rec := leafGenerationRecord{GenerationID: genID, State: gen.State, FileIDs: gen.FileIDs}
+				if leafGenerationRecordIntersectsFileIDSet(rec, activeLeafLogRawIDs) {
+					continue
+				}
+				if db.leafGenerationHasRemoteSegment(snap.state.ValueLogSet, rec) {
+					continue
+				}
+				for _, rawID := range gen.FileIDs {
+					if rawID == 0 {
+						continue
+					}
+					valueID := page.ValueLogFileID(rawID)
+					if hasSingleSourceID {
+						if valueID == singleSourceID {
+							continue
+						}
+					} else if sourceIDs != nil {
+						if _, ok := sourceIDs[valueID]; ok {
+							continue
+						}
+					}
+					if absorbableGenByFile == nil {
+						absorbableGenByFile = make(map[uint32]uint64)
+					}
+					absorbableGenByFile[valueID] = genID
+				}
+			}
+		}
+	}
+
 	if runStats != nil {
 		runStats.ApplyStages.SetupTimeNanos += time.Since(applyStarted).Nanoseconds()
 	}
@@ -3157,6 +3250,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		hasSingleID:          hasSingleSourceID,
 		sourceGenerationIDs:  sourceGenerationIDs,
 		useSubtreeStatsPrune: len(sourceGenerationIDs) > 0,
+		absorbableGenByFile:  absorbableGenByFile,
 		maxCopiedBytes:       maxCopiedBytes,
 		leafFrameK:           leafFrameK,
 	}
@@ -3347,6 +3441,8 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		return 0, 0, err
 	}
 	curBasis := basis
+	leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &basis)
+	leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &curBasis)
 	rebaseAllowed := (runStats == nil || runStats.privateCOWOwner == nil) && !leafGenerationPackDisableRebaseForTest.Load()
 	rebased := false
 	if rebaseAllowed && (sysChanged || userChanged || len(collectionRootReplacements) > 0) {
@@ -3377,6 +3473,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			nextBasis := captureLeafGenerationPackCopyBasis(nextSnap, sourceIDs, singleSourceID, hasSingleSourceID)
 			if nextSnap.state.RootPageID == curSnap.state.RootPageID &&
 				nextSnap.state.SystemRootPageID == curSnap.state.SystemRootPageID {
+				leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &nextBasis)
 				curSnap = nextSnap
 				curBasis = nextBasis
 				rebased = true
@@ -3390,6 +3487,8 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			if err != nil {
 				return 0, 0, err
 			}
+			leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &basis)
+			leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &nextBasis)
 			curSnap = nextSnap
 			curBasis = nextBasis
 			descriptors = nextDescriptors
@@ -3655,6 +3754,8 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// and publication. If concurrent normal writes advanced the basis while
 	// preserving the packed source generations and index generation, rebase only
 	// the dirty COW paths onto the live snapshot under the publish fence.
+	leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &basis)
+	leafCtx.mergeAbsorbedCrossGenIntoBasis(snap.state, &curBasis)
 	if !db.leafGenerationPackCopyBasisMatches(curBasis) {
 		if !rebaseAllowed || !db.leafGenerationPackCanRebase(curBasis) {
 			if runStats != nil {
@@ -4016,6 +4117,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	db.invalidateLeafGenerationSubtreeStats(publishAlloc.Pages())
 	if runStats != nil && runStats.trackCarry && !rebased {
 		runStats.publishedState = db.state.Load()
+		runStats.absorbedCrossGen = leafCtx.absorbedCrossGen
 		if runStats.trackSourceLiveMoved {
 			runStats.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(leafCtx.sourceLiveMovedByGeneration)
 		}

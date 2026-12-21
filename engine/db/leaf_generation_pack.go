@@ -1012,6 +1012,12 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		if carry != nil {
 			carry.sourceStateKey = rewriteStats.sourceStateKey
 			carry.publishedState = rewriteStats.publishedState
+			if rewriteStats.absorbedCrossGen && !rewriteStats.trackSourceLiveMoved {
+				// Cross-gen coalescing moved leaves out of sealed sibling
+				// generations outside SourceGenerationIDs; invalidate carry so
+				// the next plan rescans exact per-generation totals.
+				carry.publishedState = nil
+			}
 			carry.trackSourceLiveMoved = rewriteStats.trackSourceLiveMoved
 			carry.protectedRootsOverlapSourceMaintenance = rewriteStats.protectedRootsOverlapSourceMaintenance
 			carry.sourceLiveMovedByGeneration = cloneLeafGenerationLiveTotalsMap(rewriteStats.sourceLiveMovedByGeneration)

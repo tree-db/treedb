@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"treedb.dev/engine/page"
+	"treedb.dev/internal/adaptive"
 	"treedb.dev/internal/node"
 	"treedb.dev/internal/zipper"
 )
@@ -772,5 +773,707 @@ func TestMarkSourceLeafMoved_CompactBitmaskAndOverflow(t *testing.T) {
 	}
 	if got := len(ctx.movedSourceOverflow); got != 2 {
 		t.Fatalf("expected 2 overflow entries, got %d", got)
+	}
+}
+
+func collectHeight1LeafPtrsByFileID(t *testing.T, db *DB) (total int, byFile map[uint32]int, ptrsByFile map[uint32][]page.LeafLogPtr, h1Nodes int) {
+	t.Helper()
+	byFile = make(map[uint32]int)
+	ptrsByFile = make(map[uint32][]page.LeafLogPtr)
+	snap := db.AcquireSnapshot()
+	if snap == nil || snap.idx == nil || snap.state == nil {
+		t.Fatal("missing snapshot")
+	}
+	defer func() { _ = snap.Close() }()
+
+	visited := make(map[uint64]struct{})
+	var walk func(id uint64)
+	walk = func(id uint64) {
+		if id == 0 {
+			return
+		}
+		if _, ok := visited[id]; ok {
+			return
+		}
+		visited[id] = struct{}{}
+		data, err := snap.idx.pager.Get(id)
+		if err != nil {
+			t.Fatalf("pager.Get(%d): %v", id, err)
+		}
+		n := node.NewNodeView(data)
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			dir, err := node.DecodePrimaryDirectory(data)
+			if err != nil {
+				t.Fatalf("DecodePrimaryDirectory(%d): %v", id, err)
+			}
+			base, _ := dir.Base()
+			walk(base.Ref.Page)
+		case page.PageTypeInternal:
+			hasLeafLog := false
+			for i := uint16(0); i < n.Count(); i++ {
+				_, ref, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					t.Fatalf("GetInternalEntryRefView(%d,%d): %v", id, i, err)
+				}
+				if ref.Kind == page.ChildRefLeafLog {
+					hasLeafLog = true
+					total++
+					byFile[ref.Log.FileID]++
+					ptrsByFile[ref.Log.FileID] = append(ptrsByFile[ref.Log.FileID], ref.Log)
+				} else {
+					walk(ref.Page)
+				}
+			}
+			if hasLeafLog {
+				h1Nodes++
+			}
+		}
+	}
+	walk(snap.state.RootPageID)
+	return total, byFile, ptrsByFile, h1Nodes
+}
+
+func makeCoalesceTestValue(tag byte, size int) []byte {
+	v := bytes.Repeat([]byte{tag}, size)
+	return v
+}
+
+type interleavedLeafSpec struct {
+	genIndex int // 0..len(genCount)-1; last gen remains writable if includeWritableAnchor
+	entries  []struct {
+		key string
+		val []byte
+	}
+}
+
+func buildInterleavedOuterLeafFixture(t *testing.T, opts Options, numSealedGens int, specs []interleavedLeafSpec) (
+	db *DB,
+	leafLog *rewriteWriter,
+	rawFileIDs []uint32,
+	segPaths []string,
+	gens []leafGenerationRecord,
+	expected map[string][]byte,
+) {
+	t.Helper()
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog = newRewriteWriter(ValueLogDirPath(opts.Dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(opts.Dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+
+	totalGens := numSealedGens + 1 // +1 trailing writable anchor generation
+	rawFileIDs = make([]uint32, totalGens)
+	segPaths = make([]string, totalGens)
+	leafPtrs := make([]page.LeafLogPtr, len(specs))
+	leafSeps := make([][]byte, len(specs))
+	expected = make(map[string][]byte)
+
+	builderOpts := node.BuilderOptions{
+		LeafPrefixCompression: opts.LeafPrefixCompression,
+		LeafColumnar:          opts.IndexColumnarLeaves,
+		PackedValuePtr:        opts.IndexPackedValuePtr,
+	}
+
+	buildLeafPage := func(spec interleavedLeafSpec) []byte {
+		buf := make([]byte, page.PageSize)
+		b := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, builderOpts)
+		b.SetPageID(0)
+		for _, kv := range spec.entries {
+			if err := b.TryAddLeafEntryWithRevisionReserve([]byte(kv.key), kv.val, node.FlagInline, page.ValuePtr{}, 0, 0); err != nil {
+				t.Fatalf("TryAddLeafEntry(%q): %v", kv.key, err)
+			}
+			expected[kv.key] = append([]byte(nil), kv.val...)
+		}
+		b.FinishNoNode()
+		return buf
+	}
+
+	for g := 0; g < totalGens; g++ {
+		if g > 0 {
+			if err := leafLog.rotateLeaf(); err != nil {
+				t.Fatalf("rotateLeaf gen %d: %v", g, err)
+			}
+		}
+		if g < numSealedGens {
+			for i, spec := range specs {
+				if spec.genIndex != g {
+					continue
+				}
+				raw := buildLeafPage(spec)
+				ptr, err := leafLog.AppendLeafPage(raw)
+				if err != nil {
+					t.Fatalf("AppendLeafPage(gen=%d, idx=%d): %v", g, i, err)
+				}
+				leafPtrs[i] = ptr
+				leafSeps[i] = []byte(spec.entries[0].key)
+			}
+		} else {
+			// Trailing writable anchor leaf.
+			anchorSpec := interleavedLeafSpec{
+				genIndex: g,
+				entries: []struct {
+					key string
+					val []byte
+				}{{key: "zzz/writable-anchor", val: makeCoalesceTestValue('w', 128)}},
+			}
+			raw := buildLeafPage(anchorSpec)
+			ptr, err := leafLog.AppendLeafPage(raw)
+			if err != nil {
+				t.Fatalf("AppendLeafPage(writable anchor): %v", err)
+			}
+			leafPtrs = append(leafPtrs, ptr)
+			leafSeps = append(leafSeps, []byte("zzz/writable-anchor"))
+		}
+		if err := leafLog.Flush(); err != nil {
+			t.Fatalf("Flush gen %d: %v", g, err)
+		}
+		p, fid := currentLeafSegmentOrFatal(t, leafLog)
+		segPaths[g] = p
+		rawFileIDs[g] = page.ValueLogSegmentID(fid)
+		// Register this generation's segment via a minimal manifest registration
+		// so each generation seals cleanly in order.
+		db.writeMu.Lock()
+		state := db.State()
+		commitSeq := uint64(1)
+		if state != nil {
+			commitSeq = state.CommitSeq + 1
+		}
+		if err := db.noteCreatedLeafGenerationFileIDs(commitSeq, []uint32{fid}); err != nil {
+			db.writeMu.Unlock()
+			t.Fatalf("noteCreatedLeafGenerationFileIDs(gen=%d): %v", g, err)
+		}
+		db.writeMu.Unlock()
+	}
+
+	if err := leafLog.Sync(); err != nil {
+		t.Fatalf("leafLog.Sync: %v", err)
+	}
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+
+	// Build a single height-1 internal root page pointing to all interleaved leaves.
+	db.writeMu.Lock()
+	idx := db.idx.Load()
+	oldState := db.State()
+	rootID, err := idx.allocator.AllocAppend()
+	if err != nil {
+		db.writeMu.Unlock()
+		t.Fatalf("AllocAppend root: %v", err)
+	}
+	buf, err := idx.pager.GetForWrite(rootID)
+	if err != nil {
+		db.writeMu.Unlock()
+		t.Fatalf("GetForWrite root: %v", err)
+	}
+	ibOpts := node.BuilderOptions{
+		InternalPrefixCompression: opts.IndexInternalPrefixCompression,
+		InternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
+	}
+	ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, ibOpts)
+	ib.SetPageID(rootID)
+	for i := range leafPtrs {
+		var key []byte
+		if i > 0 {
+			key = leafSeps[i]
+		}
+		if err := ib.AddInternalChildRef(key, page.LeafLogChildRef(leafPtrs[i])); err != nil {
+			db.writeMu.Unlock()
+			t.Fatalf("AddInternalChildRef(%d): %v", i, err)
+		}
+	}
+	ib.FinishNoNode()
+	var retired []uint64
+	if oldState.RootPageID != 0 {
+		retired = []uint64{oldState.RootPageID}
+	}
+	post, err := db.finalizeCommitLockedWithOptions(rootID, oldState.SystemRootPageID, retired, true, adaptive.Metrics{}, nil, false, nil, nil, nil, finalizeCommitOptions{
+		durableIndex:             idx,
+		expectedBaseCommitSeq:    oldState.CommitSeq,
+		hasExpectedBaseCommitSeq: true,
+	})
+	db.writeMu.Unlock()
+	if err != nil {
+		t.Fatalf("finalizeCommitLockedWithOptions: %v", err)
+	}
+	db.finalizeCommitPostWork(post)
+
+	manifest := loadLeafGenerationManifestOrFatal(t, opts.Dir)
+	gens = make([]leafGenerationRecord, totalGens)
+	for g := 0; g < totalGens; g++ {
+		gens[g] = findLeafGenerationByFileID(t, manifest, rawFileIDs[g])
+		if g < numSealedGens && gens[g].State != leafGenerationStateSealed {
+			t.Fatalf("expected gen%d sealed, got %s", g+1, gens[g].State)
+		}
+		if g == numSealedGens && gens[g].State != leafGenerationStateWritable {
+			t.Fatalf("expected trailing anchor gen%d writable, got %s", g+1, gens[g].State)
+		}
+	}
+	return db, leafLog, rawFileIDs, segPaths, gens, expected
+}
+
+func TestOuterLeafCoalesce_CrossGenInterleavedSparsePages(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	const numGroups = 60
+	specs := make([]interleavedLeafSpec, numGroups)
+	for g := 0; g < numGroups; g++ {
+		tag := byte('1' + (g % 3))
+		specs[g] = interleavedLeafSpec{
+			genIndex: g % 3,
+			entries: []struct {
+				key string
+				val []byte
+			}{{key: fmt.Sprintf("grp/%04d/00", g), val: makeCoalesceTestValue(tag, 200)}},
+		}
+	}
+
+	db, leafLog, rawIDs, segPaths, gens, expected := buildInterleavedOuterLeafFixture(t, opts, 3, specs)
+	defer func() {
+		if leafLog != nil {
+			_ = leafLog.Close()
+		}
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	raw1, raw2, raw3, raw4 := rawIDs[0], rawIDs[1], rawIDs[2], rawIDs[3]
+	path1, path2, path3 := segPaths[0], segPaths[1], segPaths[2]
+	gen1, gen2, gen3, gen4 := gens[0], gens[1], gens[2], gens[3]
+
+	preTotal, preByFile, _, preH1 := collectHeight1LeafPtrsByFileID(t, db)
+	if preH1 != 1 || preByFile[raw1] != 20 || preByFile[raw2] != 20 || preByFile[raw3] != 20 || preByFile[raw4] != 1 {
+		t.Fatalf("unexpected fixture layout: total=%d h1=%d byFile=%v", preTotal, preH1, preByFile)
+	}
+
+	planBefore, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan before: %v", err)
+	}
+	g2Before := findLeafGenerationPlanEntry(t, planBefore, gen2.GenerationID)
+	g3Before := findLeafGenerationPlanEntry(t, planBefore, gen3.GenerationID)
+	g4Before := findLeafGenerationPlanEntry(t, planBefore, gen4.GenerationID)
+
+	// Hold an older snapshot pinning gen1, gen2, gen3 across pack + GC.
+	snapPinned := db.AcquireSnapshot()
+	if snapPinned == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	pinnedExpected := make(map[string][]byte, len(expected))
+	for k, v := range expected {
+		pinnedExpected[k] = v
+	}
+
+	// Pack ONLY gen1 — cross-gen coalescing must absorb adjacent sparse leaves
+	// from sealed gen2 and gen3 while leaving writable gen4 untouched.
+	stats, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	})
+	if err != nil {
+		_ = snapPinned.Close()
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+	if len(stats.SourceGenerationIDs) != 1 || stats.SourceGenerationIDs[0] != gen1.GenerationID {
+		_ = snapPinned.Close()
+		t.Fatalf("SourceGenerationIDs=%v, want strictly [%d]", stats.SourceGenerationIDs, gen1.GenerationID)
+	}
+
+	postTotal, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	t.Logf("cross-gen coalesce: leaves %d -> %d | byFile %v -> %v", preTotal, postTotal, preByFile, postByFile)
+	if postTotal >= preTotal/4 {
+		_ = snapPinned.Close()
+		t.Fatalf("expected cross-gen sparse coalescing to cut 61 leaves down cleanly (<15): pre=%d post=%d (byFile=%v)", preTotal, postTotal, postByFile)
+	}
+	if postByFile[raw1] != 0 || postByFile[raw2] != 0 || postByFile[raw3] != 0 {
+		_ = snapPinned.Close()
+		t.Fatalf("expected all sealed sparse interleaved gens to coalesce to 0 live leaves: pre=%v post=%v", preByFile, postByFile)
+	}
+	if postByFile[raw4] != preByFile[raw4] {
+		_ = snapPinned.Close()
+		t.Fatalf("expected writable gen4 (raw=%d) to stay untouched: pre=%d post=%d", raw4, preByFile[raw4], postByFile[raw4])
+	}
+
+	// Verify live plan totals reflect exact cross-gen retirement.
+	planAfter, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		_ = snapPinned.Close()
+		t.Fatalf("LeafGenerationPlan after: %v", err)
+	}
+	g1After := findLeafGenerationPlanEntry(t, planAfter, gen1.GenerationID)
+	g2After := findLeafGenerationPlanEntry(t, planAfter, gen2.GenerationID)
+	g3After := findLeafGenerationPlanEntry(t, planAfter, gen3.GenerationID)
+	g4After := findLeafGenerationPlanEntry(t, planAfter, gen4.GenerationID)
+	if g1After.BytesLive != 0 || g1After.LivePages != 0 || g2After.BytesLive != 0 || g2After.LivePages != 0 || g3After.BytesLive != 0 || g3After.LivePages != 0 {
+		_ = snapPinned.Close()
+		t.Fatalf("expected gen1/gen2/gen3 to have 0 live after pack: g1=%+v g2=%+v (was %d) g3=%+v (was %d)", g1After, g2After, g2Before.LivePages, g3After, g3Before.LivePages)
+	}
+	if g4After.LivePages != g4Before.LivePages || g4After.BytesLive != g4Before.BytesLive {
+		_ = snapPinned.Close()
+		t.Fatalf("writable gen4 live totals changed: %+v -> %+v", g4Before, g4After)
+	}
+
+	// While snapPinned is open, GC must NOT delete gen1/gen2/gen3 files, and
+	// snapPinned must remain 100% readable.
+	advanceLeafGenerationPackDurableRootHorizon(t, db, "cross-gen-pinned")
+	if _, err := db.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); err != nil {
+		_ = snapPinned.Close()
+		t.Fatalf("LeafGenerationGC while pinned: %v", err)
+	}
+	for _, p := range []string{path1, path2, path3} {
+		if _, statErr := os.Stat(p); statErr != nil {
+			_ = snapPinned.Close()
+			t.Fatalf("pinned generation file %s disappeared prematurely: %v", p, statErr)
+		}
+	}
+	for k, want := range pinnedExpected {
+		got, err := snapPinned.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			_ = snapPinned.Close()
+			t.Fatalf("snapPinned.Get(%q) mismatch: err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
+	}
+	if err := snapPinned.Close(); err != nil {
+		t.Fatalf("snapPinned.Close: %v", err)
+	}
+
+	// Verify live DB reads match expected map.
+	it, err := db.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	gotCount := 0
+	for ; it.Valid(); it.Next() {
+		want, ok := expected[string(it.Key())]
+		if !ok {
+			t.Fatalf("unexpected key %q after cross-gen pack", string(it.Key()))
+		}
+		if !bytes.Equal(it.Value(), want) {
+			t.Fatalf("value mismatch for key %q after cross-gen pack", string(it.Key()))
+		}
+		gotCount++
+	}
+	_ = it.Close()
+	if gotCount != len(expected) {
+		t.Fatalf("key count mismatch: got=%d want=%d", gotCount, len(expected))
+	}
+
+	// Release writer, reopen, advance horizon, GC, and confirm all 3 unreferenced
+	// sealed files are reclaimed cleanly while all data stays intact across reopen.
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close db: %v", err)
+	}
+	db = nil
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("Close leafLog: %v", err)
+	}
+	leafLog = nil
+
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen 1: %v", err)
+	}
+	advanceLeafGenerationPackDurableRootHorizon(t, reopened, "cross-gen-after-unpin")
+	if _, err := reopened.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{}); err != nil {
+		_ = reopened.Close()
+		t.Fatalf("LeafGenerationGC after unpin: %v", err)
+	}
+	for _, p := range []string{path1, path2, path3} {
+		if err := waitForPathRemoval(p, 5*time.Second); err != nil {
+			_ = reopened.Close()
+			t.Fatalf("waitForPathRemoval(%s): %v", p, err)
+		}
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close reopened 1: %v", err)
+	}
+
+	reopened2, err := Open(opts)
+	if err != nil {
+		t.Fatalf("reopen 2: %v", err)
+	}
+	defer closeNoErr(t, reopened2)
+	for k, want := range expected {
+		got, err := reopened2.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reopen2.Get(%q) mismatch: err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
+	}
+}
+
+func TestOuterLeafCoalesce_CrossGenDenseNeighborsUntouched(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	const numGroups = 24
+	specs := make([]interleavedLeafSpec, numGroups)
+	for g := 0; g < numGroups; g++ {
+		if g%2 == 0 {
+			// Sparse gen1 leaf (~400 B used).
+			specs[g] = interleavedLeafSpec{
+				genIndex: 0,
+				entries: []struct {
+					key string
+					val []byte
+				}{{key: fmt.Sprintf("dgrp/%04d/00", g), val: makeCoalesceTestValue('1', 390)}},
+			}
+		} else {
+			// Dense gen2 leaf (~3600 B used; 3600+390=3990 > PageSize-256=3840).
+			var ents []struct {
+				key string
+				val []byte
+			}
+			v2 := makeCoalesceTestValue('2', 390)
+			for j := 0; j < 9; j++ {
+				ents = append(ents, struct {
+					key string
+					val []byte
+				}{key: fmt.Sprintf("dgrp/%04d/%02d", g, j), val: v2})
+			}
+			specs[g] = interleavedLeafSpec{genIndex: 1, entries: ents}
+		}
+	}
+
+	db, leafLog, rawIDs, _, gens, _ := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1, gen2 := gens[0], gens[1]
+
+	_, preByFile, prePtrsByFile, preH1 := collectHeight1LeafPtrsByFileID(t, db)
+	if preH1 != 1 || preByFile[raw1] != 12 || preByFile[raw2] != 12 {
+		t.Fatalf("unexpected fixture layout: h1=%d byFile=%v", preH1, preByFile)
+	}
+	planBefore, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan before: %v", err)
+	}
+	g2Before := findLeafGenerationPlanEntry(t, planBefore, gen2.GenerationID)
+
+	// Verify every gen2 leaf is genuinely dense.
+	snap := db.AcquireSnapshot()
+	for _, ptr := range prePtrsByFile[raw2] {
+		raw, err := snap.reader.ReadUnsafe(ptr.ValuePtr())
+		if err != nil {
+			_ = snap.Close()
+			t.Fatalf("ReadUnsafe gen2 leaf: %v", err)
+		}
+		ln := node.NewNodeView(raw)
+		if ln.FreeSpace() > outerLeafCoalesceSparseFreeSpaceThreshold {
+			_ = snap.Close()
+			t.Fatalf("fixture error: gen2 leaf unexpectedly sparse (free=%d)", ln.FreeSpace())
+		}
+	}
+	_ = snap.Close()
+
+	// Pack ONLY gen1. Dense gen2 leaves must remain untouched at their exact
+	// original LeafLogPtrs.
+	if _, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}); err != nil {
+		t.Fatalf("LeafGenerationPack(gen1): %v", err)
+	}
+
+	_, postByFile, postPtrsByFile, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw1] != 0 {
+		t.Fatalf("expected gen1 to have 0 live leaves after pack, got %d", postByFile[raw1])
+	}
+	if postByFile[raw2] != preByFile[raw2] {
+		t.Fatalf("dense gen2 leaves were rewritten: pre=%d post=%d", preByFile[raw2], postByFile[raw2])
+	}
+	for i := range prePtrsByFile[raw2] {
+		if prePtrsByFile[raw2][i] != postPtrsByFile[raw2][i] {
+			t.Fatalf("dense gen2 leaf pointer %d changed: %+v -> %+v", i, prePtrsByFile[raw2][i], postPtrsByFile[raw2][i])
+		}
+	}
+	planAfter, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan after: %v", err)
+	}
+	g2After := findLeafGenerationPlanEntry(t, planAfter, gen2.GenerationID)
+	if g2After.LivePages != g2Before.LivePages || g2After.BytesLive != g2Before.BytesLive {
+		t.Fatalf("dense gen2 live totals changed: %+v -> %+v", g2Before, g2After)
+	}
+}
+
+func TestOuterLeafCoalesce_CrossGenCarryAccountingInvalidatesOrSubtracts(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	restore04A := zipper.SetBalancedInteriorSplitDisabledForTest(true)
+	defer restore04A()
+	restore499 := SetLeafGenerationPackCoalesceDisabledForTest(false)
+	defer restore499()
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                            dir,
+		Durability:                     DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:         true,
+		IndexOuterLeavesInValueLog:     true,
+		IndexColumnarLeaves:            true,
+		IndexPackedValuePtr:            true,
+		LeafPrefixCompression:          true,
+		IndexInternalPrefixCompression: true,
+		IndexInternalCompactChildRefs:  true,
+		IndexShortestSeparators:        true,
+		ValueLog:                       ValueLogOptions{PointerThreshold: 1024},
+	}
+
+	const numGroups = 36
+	specs := make([]interleavedLeafSpec, numGroups)
+	for g := 0; g < numGroups; g++ {
+		tag := byte('1' + (g % 2))
+		specs[g] = interleavedLeafSpec{
+			genIndex: g % 2,
+			entries: []struct {
+				key string
+				val []byte
+			}{{key: fmt.Sprintf("cgrp/%04d/00", g), val: makeCoalesceTestValue(tag, 200)}},
+		}
+	}
+
+	db, leafLog, rawIDs, _, gens, _ := buildInterleavedOuterLeafFixture(t, opts, 2, specs)
+	defer func() {
+		_ = leafLog.Close()
+		_ = db.Close()
+	}()
+	raw1, raw2 := rawIDs[0], rawIDs[1]
+	gen1, gen2 := gens[0], gens[1]
+
+	_, preByFile, _, preH1 := collectHeight1LeafPtrsByFileID(t, db)
+	if preH1 != 1 || preByFile[raw1] != 18 || preByFile[raw2] != 18 {
+		t.Fatalf("unexpected fixture layout: h1=%d byFile=%v", preH1, preByFile)
+	}
+
+	// Without protected roots (trackSourceLiveMoved == false), carry.publishedState
+	// must be cleared so compactStorageLeafPackPlanState invalidates stale totals
+	// for absorbed sibling gen2 instead of leaving it overestimated.
+	planBefore, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var carry compactStorageLeafPackPlanState
+	carry.resetFromPlan(planBefore)
+	var carryRes leafGenerationPackCarryResult
+	selected := selectedLeafGenerationPackPlan(LeafGenerationPackSelection{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Generations:   []LeafGenerationPlanGeneration{findLeafGenerationPlanEntry(t, planBefore, gen1.GenerationID)},
+	})
+	packStats, err := db.leafGenerationPackSelectedWithCarry(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+		LeafFrameK:    8,
+	}, selected, true, &carryRes)
+	if err != nil {
+		t.Fatalf("leafGenerationPackSelectedWithCarry: %v", err)
+	}
+	if packStats.CopyAborts != 0 {
+		t.Fatalf("unexpected CopyAborts=%d", packStats.CopyAborts)
+	}
+	_, postByFile, _, _ := collectHeight1LeafPtrsByFileID(t, db)
+	if postByFile[raw2] != 0 {
+		t.Fatalf("expected gen2 to be absorbed to 0 leaves, got %d", postByFile[raw2])
+	}
+	if err := carry.advance(db, packStats, carryRes); err != nil {
+		t.Fatalf("carry.advance: %v", err)
+	}
+	if carry.valid {
+		t.Fatalf("expected carry to be invalidated after untracked cross-gen coalesce absorbed gen2 (%d)", gen2.GenerationID)
+	}
+}
+
+func TestOuterLeafCoalesce_CrossGenBasisMergeProtectsAbsorbedSibling(t *testing.T) {
+	state := &DBState{
+		LeafGenerations: &leafGenerationView{
+			Generations: map[uint64]leafGenerationViewGeneration{
+				1: {State: leafGenerationStateSealed, FileIDs: []uint32{101}},
+				2: {State: leafGenerationStateSealed, FileIDs: []uint32{202}},
+			},
+			FileToGeneration: map[uint32]uint64{101: 1, 202: 2},
+		},
+	}
+	ctx := &leafRefRewriteCtx{
+		absorbableGenByFile: map[uint32]uint64{
+			page.ValueLogFileID(202): 2,
+		},
+	}
+	ptr2 := page.LeafLogPtr{FileID: 202, Offset: 64, RecordLengthHint: 128}
+	if !ctx.canAbsorbCrossGenLeafRef(ptr2) {
+		t.Fatal("expected sealed sibling ptr2 to be absorbable")
+	}
+	ctx.noteCrossGenSourceAbsorbed(ptr2)
+	if !ctx.absorbedCrossGen {
+		t.Fatal("expected absorbedCrossGen=true")
+	}
+	basis := leafGenerationPackCopyBasis{
+		sourceGenerations: map[uint64]leafGenerationPackSourceGeneration{
+			1: {state: leafGenerationStateSealed, fileIDs: []uint32{101}},
+		},
+	}
+	ctx.mergeAbsorbedCrossGenIntoBasis(state, &basis)
+	if got, ok := basis.sourceGenerations[2]; !ok || got.state != leafGenerationStateSealed || len(got.fileIDs) != 1 || got.fileIDs[0] != 202 {
+		t.Fatalf("expected gen2 merged into basis.sourceGenerations, got %+v", basis.sourceGenerations)
+	}
+	if !leafGenerationPackSourceGenerationsMatch(state, basis) {
+		t.Fatal("expected matching state to pass leafGenerationPackSourceGenerationsMatch")
+	}
+	mutated := &DBState{
+		LeafGenerations: &leafGenerationView{
+			Generations: map[uint64]leafGenerationViewGeneration{
+				1: {State: leafGenerationStateSealed, FileIDs: []uint32{101}},
+				2: {State: leafGenerationStateRetiring, FileIDs: []uint32{202}},
+			},
+			FileToGeneration: map[uint32]uint64{101: 1, 202: 2},
+		},
+	}
+	if leafGenerationPackSourceGenerationsMatch(mutated, basis) {
+		t.Fatal("expected retiring absorbed sibling gen2 to fail leafGenerationPackSourceGenerationsMatch")
 	}
 }

@@ -307,6 +307,23 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	alterMustExec(t, db, `CREATE TABLE pk_owner (id INT PRIMARY KEY)`)
 	if _, err := db.Exec(`CREATE TABLE pk_thief (id INT, email TEXT CONSTRAINT pk_owner_pkey UNIQUE)`); err == nil {
 		t.Fatalf("expected collision with existing table pk_owner_pkey")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("pk_owner_pkey collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+
+	// 24. Unquoted CONSTRAINT names fold to lowercase consistently across
+	// CREATE TABLE and ALTER TABLE DROP CONSTRAINT.
+	alterMustExec(t, db, `CREATE TABLE fold_cname (id INT PRIMARY KEY, email TEXT CONSTRAINT MixName UNIQUE)`)
+	fcMeta := createTableLikeMeta(t, mgr, "fold_cname")
+	if len(fcMeta.Indexes) != 1 || fcMeta.Indexes[0].Name != "mixname" {
+		t.Fatalf("expected folded constraint name 'mixname', got %+v", fcMeta.Indexes)
+	}
+	alterMustExec(t, db, `ALTER TABLE fold_cname DROP CONSTRAINT mixname`)
+	if after := createTableLikeMeta(t, mgr, "fold_cname"); len(after.Indexes) != 0 {
+		t.Fatalf("expected mixname dropped, got %+v", after.Indexes)
 	}
 }
 
@@ -506,4 +523,48 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	if err := txRecreate.Commit(); err != nil {
 		t.Fatalf("COMMIT txRecreate: %v", err)
 	}
+
+	// Staged-created table name colliding with a staged UNIQUE constraint name
+	// in the same transaction fails with SQLSTATE 42P07 at COMMIT.
+	txSameName, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txSameName: %v", err)
+	}
+	if _, err := txSameName.Exec(`CREATE TABLE tx_u_holder (id INT PRIMARY KEY, a INT CONSTRAINT txnname UNIQUE)`); err != nil {
+		t.Fatalf("txSameName CREATE TABLE tx_u_holder: %v", err)
+	}
+	if _, err := txSameName.Exec(`CREATE TABLE txnname (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("txSameName CREATE TABLE txnname: %v", err)
+	}
+	if err := txSameName.Commit(); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 on txSameName COMMIT")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("txSameName COMMIT error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+
+	// Duplicate INSERT into a table with a UNIQUE constraint inside a transaction
+	// fails immediately on the conflicting INSERT (preserving NULLS DISTINCT).
+	txDup, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txDup: %v", err)
+	}
+	if _, err := txDup.Exec(`CREATE TABLE tx_dup_imm (id SERIAL PRIMARY KEY, email TEXT UNIQUE)`); err != nil {
+		t.Fatalf("txDup CREATE TABLE: %v", err)
+	}
+	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES (NULL)`); err != nil {
+		t.Fatalf("txDup first NULL INSERT: %v", err)
+	}
+	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES (NULL)`); err != nil {
+		t.Fatalf("txDup second NULL INSERT: %v", err)
+	}
+	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES ('dup@example.com')`); err != nil {
+		t.Fatalf("txDup first INSERT: %v", err)
+	}
+	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES ('dup@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("txDup conflicting INSERT: got %v, want ErrUniqueIndexConflict", err)
+	}
+	_ = txDup.Rollback()
 }

@@ -1721,7 +1721,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					return schemaErr("42710", "constraint %q for relation %q already exists", uc.Name, stmt.Name)
 				}
 				if _, dup := taken[uc.Name]; dup {
-					return fmt.Errorf("treedb/sql: index %q already exists on table %q", uc.Name, stmt.Name)
+					return schemaErr("42P07", "relation %q already exists", uc.Name)
 				}
 				taken[uc.Name] = struct{}{}
 				constraintNames[uc.Name] = struct{}{}

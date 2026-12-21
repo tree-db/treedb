@@ -622,6 +622,28 @@ func validateUniqueIndexInTx(
 	return err
 }
 
+func validateConstraintUniqueIndexesInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	table string,
+) error {
+	meta, err := tx.Meta(table)
+	if err != nil {
+		return err
+	}
+	for _, idx := range meta.Indexes {
+		if !idx.Constraint || !idx.Unique {
+			continue
+		}
+		if err := validateUniqueIndexInTx(ctx, mgr, tx, stagedTemplateJSON, table, meta, idx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1666,6 +1688,10 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 			addLive(m)
 		}
+		// First reserve staged-created table names, synthesized <table>_pkey
+		// names, and ordinary (non-constraint) indexes before checking staged
+		// constraint-backed UNIQUE index names against liveTakenBySchema.
+		stagedMetas := make(map[string]collections.CollectionMeta)
 		for _, st := range stagedList {
 			if !st.StagedCreated {
 				continue
@@ -1677,12 +1703,41 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				_ = tx.Abort()
 				return mErr
 			}
+			stagedMetas[st.Name] = stMeta
 			sc := relationSchemaQualifier(st.Name)
 			taken := liveTakenBySchema[sc]
 			if taken == nil {
 				taken = make(map[string]struct{})
 				liveTakenBySchema[sc] = taken
 			}
+			taken[bareTableQualifier(stMeta.Name)] = struct{}{}
+			if stMeta.Options.RowSchema != nil {
+				for _, col := range stMeta.Options.RowSchema.Columns {
+					if col.PrimaryKey {
+						taken[bareTableQualifier(stMeta.Name)+"_pkey"] = struct{}{}
+						break
+					}
+				}
+			}
+			for _, idx := range stMeta.Indexes {
+				if !idx.Constraint {
+					taken[idx.Name] = struct{}{}
+				}
+			}
+			for _, idx := range stMeta.TextIndexes {
+				taken[idx.Name] = struct{}{}
+			}
+			for _, idx := range stMeta.VectorIndexes {
+				taken[idx.Name] = struct{}{}
+			}
+		}
+		for _, st := range stagedList {
+			if !st.StagedCreated {
+				continue
+			}
+			stMeta := stagedMetas[st.Name]
+			sc := relationSchemaQualifier(st.Name)
+			taken := liveTakenBySchema[sc]
 			for _, idx := range stMeta.Indexes {
 				if !idx.Constraint {
 					continue

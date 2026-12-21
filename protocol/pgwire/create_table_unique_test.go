@@ -67,4 +67,8 @@ func TestPGWire_CreateTableUniqueConstraints(t *testing.T) {
 	// 9. UNIQUE/CHECK constraint name collision and ENGINE = document rejection.
 	mustCode(`CREATE TABLE chk_collide (id SERIAL PRIMARY KEY, a INT, CONSTRAINT c_dup UNIQUE (a), CONSTRAINT c_dup CHECK (a > 0))`, "42710")
 	mustCode(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`, "0A000")
+
+	// 10. Explicit UNIQUE name colliding with existing relation returns 42P07.
+	mustTag(`CREATE TABLE rel_owner (id INT PRIMARY KEY)`, "CREATE TABLE")
+	mustCode(`CREATE TABLE rel_collide (id INT, email TEXT CONSTRAINT rel_owner_pkey UNIQUE)`, "42P07")
 }

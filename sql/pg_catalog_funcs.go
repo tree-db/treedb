@@ -950,11 +950,9 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		keyBytes, err := json.Marshal(p.key)
-		if err != nil {
+		if err := writeJSONBStringBounded(&buf, p.key, maxBytes); err != nil {
 			return query.Value{}, err
 		}
-		buf.Write(keyBytes)
 		buf.WriteByte(':')
 		if err := writeJSONBValueWithShape(&buf, p.val, p.shape, maxBytes); err != nil {
 			return query.Value{}, err
@@ -1008,12 +1006,27 @@ func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValue
 		buf.WriteByte(']')
 		return nil
 	}
-	if err := writeJSONBValue(buf, v); err != nil {
+	if err := writeJSONBValue(buf, v, maxBytes); err != nil {
 		return err
 	}
-	if int64(buf.Len()) > maxBytes {
+	if maxBytes > 0 && int64(buf.Len()) > maxBytes {
 		return query.ErrMemoryLimitExceeded
 	}
+	return nil
+}
+
+func writeJSONBStringBounded(buf *bytes.Buffer, s string, maxBytes int64) error {
+	if maxBytes > 0 && int64(buf.Len())+int64(len(s))+2 > maxBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if maxBytes > 0 && int64(buf.Len())+int64(len(b)) > maxBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	buf.Write(b)
 	return nil
 }
 
@@ -1037,7 +1050,7 @@ func jsonbObjectKeyString(v query.Value) string {
 	}
 }
 
-func writeJSONBValue(buf *bytes.Buffer, v query.Value) error {
+func writeJSONBValue(buf *bytes.Buffer, v query.Value, maxBytes int64) error {
 	switch {
 	case v.IsNullOrMissing():
 		buf.WriteString("null")
@@ -1067,7 +1080,10 @@ func writeJSONBValue(buf *bytes.Buffer, v query.Value) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			if err := writeJSONBValue(buf, elem); err != nil {
+			if maxBytes > 0 && int64(buf.Len()) >= maxBytes {
+				return query.ErrMemoryLimitExceeded
+			}
+			if err := writeJSONBValue(buf, elem, maxBytes); err != nil {
 				return err
 			}
 		}
@@ -1079,25 +1095,21 @@ func writeJSONBValue(buf *bytes.Buffer, v query.Value) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			kb, err := json.Marshal(jsonbObjectKeyString(v.Elems[i]))
-			if err != nil {
+			if maxBytes > 0 && int64(buf.Len()) >= maxBytes {
+				return query.ErrMemoryLimitExceeded
+			}
+			if err := writeJSONBStringBounded(buf, jsonbObjectKeyString(v.Elems[i]), maxBytes); err != nil {
 				return err
 			}
-			buf.Write(kb)
 			buf.WriteByte(':')
-			if err := writeJSONBValue(buf, v.Elems[i+1]); err != nil {
+			if err := writeJSONBValue(buf, v.Elems[i+1], maxBytes); err != nil {
 				return err
 			}
 		}
 		buf.WriteByte('}')
 		return nil
 	default:
-		b, err := json.Marshal(v.AsString())
-		if err != nil {
-			return err
-		}
-		buf.Write(b)
-		return nil
+		return writeJSONBStringBounded(buf, v.AsString(), maxBytes)
 	}
 }
 

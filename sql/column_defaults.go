@@ -520,7 +520,13 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			return SQLType{Kind: SQLTypeFloat8}
 		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
 			l := inferDefaultSQLType(n.Left, scope)
+			if l.Kind == SQLTypeUnknown {
+				l = InferExprType(n.Left, scope)
+			}
 			r := inferDefaultSQLType(n.Right, scope)
+			if r.Kind == SQLTypeUnknown {
+				r = InferExprType(n.Right, scope)
+			}
 			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
 				return SQLType{Kind: SQLTypeUnknown}
 			}

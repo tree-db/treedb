@@ -533,4 +533,20 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gotDivF < 0 || gotDivF >= 0.5 {
 		t.Fatalf("ok_random_div_abs.f: got %v, want in [0, 0.5)", gotDivF)
 	}
+
+	// Binary bitwise ops fall back to InferExprType for non-allowlisted integer
+	// operands (like ABS(1)), while keeping top-level ABS fail-closed.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_bitand_abs (id INT PRIMARY KEY, n BIGINT DEFAULT (NEXTVAL('seq_bit_abs') & ABS(1)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_bitand_abs failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_bitand_abs (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_bitand_abs failed: %v", err)
+	}
+	var gotBitAbs int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_bitand_abs WHERE id = 1`).Scan(&gotBitAbs); err != nil {
+		t.Fatalf("SELECT from ok_bitand_abs failed: %v", err)
+	}
+	if gotBitAbs != 1 {
+		t.Fatalf("ok_bitand_abs.n: got %d, want 1", gotBitAbs)
+	}
 }

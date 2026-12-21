@@ -394,6 +394,14 @@ func isQuantifiedArrayFunc(e Expr) (string, Expr, bool) {
 	return upper, fn.Args[0], true
 }
 
+func stripCastTypeModifier(target string) string {
+	base := strings.ToUpper(strings.TrimSpace(target))
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	return base
+}
+
 func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 	switch x := lhs.(type) {
 	case *IdentExpr:
@@ -429,9 +437,51 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			return "BYTEA[]"
 		}
 	case *CastExpr:
-		base := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		base := stripCastTypeModifier(x.TargetType)
 		if !strings.HasSuffix(base, "[]") && base != "" {
 			return base + "[]"
+		}
+	case *BinaryExpr:
+		switch x.Op {
+		case query.OpDiv, query.OpPow:
+			return "FLOAT8[]"
+		case query.OpConcat:
+			return "TEXT[]"
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			return "INT8[]"
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := quantifiedArrayParamCastTarget(x.Left, lookup)
+			r := quantifiedArrayParamCastTarget(x.Right, lookup)
+			if l == "FLOAT8[]" || r == "FLOAT8[]" {
+				return "FLOAT8[]"
+			}
+			if l == "INT8[]" || r == "INT8[]" {
+				return "INT8[]"
+			}
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch:
+			return "BOOL[]"
+		}
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNeg:
+			return quantifiedArrayParamCastTarget(x.Child, lookup)
+		case query.OpBitNot:
+			return "INT8[]"
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return "BOOL[]"
+		}
+	case *FuncExpr:
+		switch strings.ToUpper(strings.TrimSpace(x.Name)) {
+		case "ABS":
+			if len(x.Args) == 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
+		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
+			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":
+			return "TEXT[]"
 		}
 	}
 	return ""
@@ -473,40 +523,58 @@ func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *
 			return query.NullValue(), nil
 		}
 		hasNull := false
-		for _, elem := range rv.Elems {
-			if elem.IsNullOrMissing() {
-				hasNull = true
-				continue
-			}
-			cmp, ok := query.CompareValues(lv, elem, query.NullSemanticsSQL)
-			if !ok {
-				hasNull = true
-				continue
-			}
-			var match bool
-			switch op {
-			case query.OpEq:
-				match = cmp == 0
-			case query.OpNeq:
-				match = cmp != 0
-			case query.OpLt:
-				match = cmp < 0
-			case query.OpLte:
-				match = cmp <= 0
-			case query.OpGt:
-				match = cmp > 0
-			case query.OpGte:
-				match = cmp >= 0
-			}
-			if isAll {
-				if !match {
-					return query.BoolValue(false), nil
+		sawLeaf := false
+		var visit func(elems []query.Value) (done bool, result bool)
+		visit = func(elems []query.Value) (bool, bool) {
+			for _, elem := range elems {
+				if elem.Kind == query.KindArray {
+					if done, res := visit(elem.Elems); done {
+						return true, res
+					}
+					continue
 				}
-			} else {
-				if match {
-					return query.BoolValue(true), nil
+				sawLeaf = true
+				if elem.IsNullOrMissing() {
+					hasNull = true
+					continue
+				}
+				cmp, ok := query.CompareValues(lv, elem, query.NullSemanticsSQL)
+				if !ok {
+					hasNull = true
+					continue
+				}
+				var match bool
+				switch op {
+				case query.OpEq:
+					match = cmp == 0
+				case query.OpNeq:
+					match = cmp != 0
+				case query.OpLt:
+					match = cmp < 0
+				case query.OpLte:
+					match = cmp <= 0
+				case query.OpGt:
+					match = cmp > 0
+				case query.OpGte:
+					match = cmp >= 0
+				}
+				if isAll {
+					if !match {
+						return true, false
+					}
+				} else {
+					if match {
+						return true, true
+					}
 				}
 			}
+			return false, false
+		}
+		if done, res := visit(rv.Elems); done {
+			return query.BoolValue(res), nil
+		}
+		if !sawLeaf {
+			return query.BoolValue(isAll), nil
 		}
 		if hasNull {
 			return query.NullValue(), nil

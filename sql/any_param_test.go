@@ -76,4 +76,83 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qAll, "{}"); !slices.Equal(got, []int64{1, 2, 3}) {
 		t.Fatalf("BIGINT != ALL {} = %v, want [1 2 3]", got)
 	}
+
+	// Arithmetic / unary / function LHS expressions (PR #836 review finding 1).
+	const qExprAdd = `SELECT id FROM notes WHERE (notebook_id + 1) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprAdd, "{2,4}"); !slices.Equal(got, []int64{1, 3}) {
+		t.Fatalf("(notebook_id + 1) = ANY('{2,4}') = %v, want [1 3]", got)
+	}
+	const qExprUnary = `SELECT id FROM notes WHERE (-notebook_id) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprUnary, "{-2}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("(-notebook_id) = ANY('{-2}') = %v, want [2]", got)
+	}
+	const qExprFunc = `SELECT id FROM notes WHERE LOWER(title) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprFunc, "{beta}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("LOWER(title) = ANY('{beta}') = %v, want [2]", got)
+	}
+
+	// Nested multidimensional arrays (PR #836 review finding 2).
+	var gotBool stdsql.NullBool
+	if err := db.QueryRow(`SELECT 1 = ANY($1)`, "{{1,2},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ANY 1: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("1 = ANY('{{1,2},{3,4}}') = %+v, want true", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 9 = ANY($1)`, "{{1,2},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ANY 9: %v", err)
+	}
+	if !gotBool.Valid || gotBool.Bool {
+		t.Fatalf("9 = ANY('{{1,2},{3,4}}') = %+v, want false", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 9 = ANY($1)`, "{{1,NULL},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ANY 9 with NULL: %v", err)
+	}
+	if gotBool.Valid {
+		t.Fatalf("9 = ANY('{{1,NULL},{3,4}}') = %+v, want NULL", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 1 = ANY($1)`, "{{1,NULL},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ANY 1 short-circuit with NULL: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("1 = ANY('{{1,NULL},{3,4}}') = %+v, want true", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 5 > ALL($1)`, "{{1,2},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ALL 5 >: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("5 > ALL('{{1,2},{3,4}}') = %+v, want true", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 3 > ALL($1)`, "{{1,2},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ALL 3 >: %v", err)
+	}
+	if !gotBool.Valid || gotBool.Bool {
+		t.Fatalf("3 > ALL('{{1,2},{3,4}}') = %+v, want false", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 5 > ALL($1)`, "{{1,NULL},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ALL 5 > with NULL: %v", err)
+	}
+	if gotBool.Valid {
+		t.Fatalf("5 > ALL('{{1,NULL},{3,4}}') = %+v, want NULL", gotBool)
+	}
+	if err := db.QueryRow(`SELECT 2 > ALL($1)`, "{{1,NULL},{3,4}}").Scan(&gotBool); err != nil {
+		t.Fatalf("nested ALL 2 > short-circuit with NULL: %v", err)
+	}
+	if !gotBool.Valid || gotBool.Bool {
+		t.Fatalf("2 > ALL('{{1,NULL},{3,4}}') = %+v, want false", gotBool)
+	}
+
+	// CastExpr type modifiers stripped before appending [] (PR #836 review finding 3).
+	if err := db.QueryRow(`SELECT CAST('a' AS VARCHAR(1)) = ANY($1)`, "{ab}").Scan(&gotBool); err != nil {
+		t.Fatalf("VARCHAR(1) cast ANY: %v", err)
+	}
+	if !gotBool.Valid || gotBool.Bool {
+		t.Fatalf("CAST('a' AS VARCHAR(1)) = ANY('{ab}') = %+v, want false", gotBool)
+	}
+	if err := db.QueryRow(`SELECT CAST('a' AS VARCHAR(1)) = ANY($1)`, "{a,ab}").Scan(&gotBool); err != nil {
+		t.Fatalf("VARCHAR(1) cast ANY match: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("CAST('a' AS VARCHAR(1)) = ANY('{a,ab}') = %+v, want true", gotBool)
+	}
 }

@@ -195,6 +195,45 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatalf("binary empty text[] rows = %v, want empty", rows)
 	}
+
+	// 4. Arithmetic LHS: (notebook_id + 1) = ANY($1) with binary and text binds.
+	const qExprAdd = `SELECT id FROM notes WHERE (notebook_id + 1) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_add", qExprAdd)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("(notebook_id + 1) ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "notes_any_add", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{2, 4})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary (notebook_id + 1) = ANY({2,4}) rows = %v, want ids=1,3", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_add", []int16{FormatText}, [][]byte{[]byte("{3}")})
+	if len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("text (notebook_id + 1) = ANY({3}) rows = %v, want id=2", rows)
+	}
+
+	// 5. 2D binary array bind: {{1,2},{3,4}} with notebook_id = ANY($1).
+	buf2D := make([]byte, 12+16+4*(4+8))
+	binary.BigEndian.PutUint32(buf2D[0:4], 2) // ndim
+	binary.BigEndian.PutUint32(buf2D[4:8], 0)
+	binary.BigEndian.PutUint32(buf2D[8:12], OIDInt8)
+	binary.BigEndian.PutUint32(buf2D[12:16], 2) // dim0
+	binary.BigEndian.PutUint32(buf2D[16:20], 1)
+	binary.BigEndian.PutUint32(buf2D[20:24], 2) // dim1
+	binary.BigEndian.PutUint32(buf2D[24:28], 1)
+	off2D := 28
+	for _, v := range []int64{1, 3, 9, 10} {
+		binary.BigEndian.PutUint32(buf2D[off2D:off2D+4], 8)
+		binary.BigEndian.PutUint64(buf2D[off2D+4:off2D+12], uint64(v))
+		off2D += 12
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatBinary}, [][]byte{buf2D})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("2D binary {{1,3},{9,10}} rows = %v, want ids=1,3", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatText}, [][]byte{[]byte("{{1,3},{9,10}}")})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("2D text {{1,3},{9,10}} rows = %v, want ids=1,3", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

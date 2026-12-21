@@ -792,6 +792,13 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if subqDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
 		t.Fatalf("jsonb_build_object from computed subquery JSONB[] = %q, want %q", subqDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
 	}
+	// Subscripted JSONB[] element projected from a subquery is classified as scalar JSONB, not JSONB[].
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('doc', d.doc) FROM (SELECT docs[1] AS doc FROM jdocs_arr WHERE id = 1) d`).Scan(&subqDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from subquery docs[1]: %v", err)
+	}
+	if subqDocsJSON != `{"doc":{"a":1}}` {
+		t.Fatalf("jsonb_build_object from subquery docs[1] = %q, want %q", subqDocsJSON, `{"doc":{"a":1}}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

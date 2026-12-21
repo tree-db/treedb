@@ -277,7 +277,7 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	if !ok || subPath != "" {
 		return "", false, false
 	}
-	if t.isJSONB(slot) {
+	if t.isJSONB(slot) || (slot < len(t.scalarTypes) && (strings.EqualFold(t.scalarTypes[slot], "JSONB") || strings.EqualFold(t.scalarTypes[slot], "JSON"))) {
 		return collections.RowColJSON, false, true
 	}
 	if t.isPGArray(slot) || t.isJSONArrayColumn(id) {
@@ -1757,8 +1757,18 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
 			st := projectedScalarTypeWith(item.Expr, isUUID)
-			if st == "" && shapeIsAllJSONElems(classifyJSONBValueShape(item.Expr, lookupCol, isJSONArr)) {
-				st = "JSONB[]"
+			if st == "" {
+				shape := classifyJSONBValueShape(item.Expr, lookupCol, isJSONArr)
+				_, isSub := item.Expr.(*SubscriptExpr)
+				if t.isPGArray(slot) {
+					if shapeIsAllJSONElems(shape) {
+						st = "JSONB[]"
+					}
+				} else if !isSub && shapeIsAllJSONElems(shape) {
+					st = "JSONB[]"
+				} else if shape.isJSON {
+					st = "JSONB"
+				}
 			}
 			setMemScalarType(&t.scalarTypes, slot, st)
 			continue

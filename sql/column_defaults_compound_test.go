@@ -364,4 +364,31 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if absN != 1 || absF < 0 {
 		t.Fatalf("ok_abs_numeric: got (n=%d, f=%v), want (n=1, f>=0)", absN, absF)
 	}
+
+	// MOD (and other numeric-operand catalog functions) must reject non-numeric operands.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_mod_uuid (id INT PRIMARY KEY, n BIGINT DEFAULT MOD(GEN_RANDOM_UUID(), 2))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_mod_uuid to fail for non-numeric MOD operand")
+	}
+
+	// Temporal + invalid untyped string literal branches must widen to TEXT so
+	// DATE/TIMESTAMP/TIMESTAMPTZ columns reject them, while valid date literals pass.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_date_case_lit (id INT PRIMARY KEY, d DATE DEFAULT CASE WHEN RANDOM() >= 0 THEN 'not-a-date' ELSE NOW() END)`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_date_case_lit to fail for invalid date literal branch")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_date_coalesce_lit (id INT PRIMARY KEY, d DATE DEFAULT COALESCE('not-a-date', NOW()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_date_coalesce_lit to fail for invalid date literal branch")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_date_coalesce_lit (id INT PRIMARY KEY, d DATE DEFAULT COALESCE('2026-01-01', NOW()))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_date_coalesce_lit failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_date_coalesce_lit (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_date_coalesce_lit failed: %v", err)
+	}
+	var gotDate string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT d FROM ok_date_coalesce_lit WHERE id = 1`).Scan(&gotDate); err != nil {
+		t.Fatalf("SELECT from ok_date_coalesce_lit failed: %v", err)
+	}
+	if gotDate != "2026-01-01" {
+		t.Fatalf("ok_date_coalesce_lit.d: got %q, want %q", gotDate, "2026-01-01")
+	}
 }

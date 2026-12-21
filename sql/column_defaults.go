@@ -439,6 +439,42 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
 		}
+		switch upper {
+		case "MOD", "ROUND", "DIV", "GCD", "LCM", "WIDTH_BUCKET":
+			if len(n.Args) == 0 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			hasFloat := false
+			hasNumeric := false
+			for _, a := range n.Args {
+				at := inferDefaultSQLType(a, scope)
+				switch {
+				case at.Kind == SQLTypeNull:
+					continue
+				case isFloatOrNumericKind(at.Kind):
+					hasFloat = true
+					hasNumeric = true
+				case isNumericKind(at.Kind):
+					hasNumeric = true
+				default:
+					return SQLType{Kind: SQLTypeUnknown}
+				}
+			}
+			if !hasNumeric {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			switch upper {
+			case "MOD":
+				if hasFloat {
+					return SQLType{Kind: SQLTypeFloat8}
+				}
+				return SQLType{Kind: SQLTypeInt8}
+			case "ROUND":
+				return SQLType{Kind: SQLTypeFloat8}
+			default:
+				return SQLType{Kind: SQLTypeInt8}
+			}
+		}
 		// Fixed-return functions (e.g., CONCAT, CONCAT_WS) determine their own
 		// output type independent of any nested branch mismatch.
 		return InferExprType(e, scope)
@@ -589,15 +625,21 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	// untyped literals, merge pure temporal branches via MergeBranchTypes, and
 	// widen mixed string-row kinds (e.g. DATE + TEXT, UUID + TEXT) to TEXT.
 	if hasStringRow && !hasNonStringRow {
-		if allSameTypedKind {
-			return SQLType{Kind: firstTypedKind}
-		}
 		if !hasNonTemporalString {
+			if hasUntypedLit && !defaultTemporalUntypedLiteralsValid(branches, scope) {
+				return SQLType{Kind: SQLTypeText}
+			}
+			if allSameTypedKind {
+				return SQLType{Kind: firstTypedKind}
+			}
 			merged, err := MergeBranchTypes(types)
 			if err != nil {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
 			return merged
+		}
+		if allSameTypedKind {
+			return SQLType{Kind: firstTypedKind}
 		}
 		return SQLType{Kind: SQLTypeText}
 	}
@@ -606,6 +648,25 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 		return SQLType{Kind: SQLTypeUnknown}
 	}
 	return merged
+}
+
+func defaultTemporalUntypedLiteralsValid(branches []Expr, scope ExprTypeScope) bool {
+	for _, b := range branches {
+		if b == nil {
+			continue
+		}
+		if inferDefaultSQLType(b, scope).Kind != SQLTypeUntypedLiteral {
+			continue
+		}
+		lit, ok := b.(*LiteralExpr)
+		if !ok || lit.Val.Kind != query.KindString {
+			return false
+		}
+		if _, _, ok := query.ParsePGTimestampW7(string(lit.Val.Bytes)); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {

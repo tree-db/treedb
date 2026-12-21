@@ -4682,6 +4682,22 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 }
 
 func inferExprOIDWithParams(e tdbsql.Expr, scope *selectSchemaScope, params []uint32) uint32 {
+	if pe, ok := e.(*tdbsql.ParamExpr); ok {
+		var oid uint32
+		if params != nil && pe.Index >= 0 && pe.Index < len(params) && params[pe.Index] != 0 {
+			oid = params[pe.Index]
+		} else if scope != nil && pe.Index >= 0 && pe.Index < len(scope.paramOIDs) {
+			oid = scope.paramOIDs[pe.Index]
+		}
+		if oid != 0 {
+			return oid
+		}
+	}
+	if fn, ok := e.(*tdbsql.FuncExpr); ok && strings.EqualFold(fn.Name, "NULLIF") && len(fn.Args) == 2 {
+		if oid := inferExprOIDWithParams(fn.Args[0], scope, params); oid != 0 {
+			return oid
+		}
+	}
 	return sqlTypeToWireOID(tdbsql.InferExprType(e, scope.exprTypeScope(params)))
 }
 

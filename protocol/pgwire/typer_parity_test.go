@@ -1220,4 +1220,40 @@ func TestPGWire_TyperParity(t *testing.T) {
 			t.Fatalf("f4 %s underflow = (err=%+v), want SQLSTATE 22003", mode.name, r.err)
 		}
 	}
+
+	// 24. Preserve known client-supplied scalar OIDs when projecting parameters (PR #889 PRRT_kwDOWSOVKs7HO7Nb).
+	for _, tc := range []struct {
+		name string
+		oid  uint32
+	}{
+		{"param_varchar", OIDVarchar},
+		{"param_name", OIDName},
+		{"param_bpchar", 1042},
+	} {
+		gotParams, gotCols := describeStmtOIDs(t, c, "tp_"+tc.name, `SELECT $1`, []uint32{tc.oid})
+		if len(gotParams) != 1 || gotParams[0] != tc.oid {
+			t.Fatalf("%s params = %v, want [%d]", tc.name, gotParams, tc.oid)
+		}
+		if len(gotCols) != 1 || gotCols[0].OID != tc.oid {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, tc.oid)
+		}
+	}
+
+	// 25. NULLIF preserves the first argument's wire OID (PR #889 PRRT_kwDOWSOVKs7HO7Nk).
+	_, gotCols = describeStmtOIDs(t, c, "tp_nullif_name_arr", `SELECT NULLIF(current_schemas(true), ARRAY['__absent_schema__'])`, nil)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDNameArray {
+		t.Fatalf("nullif_name_arr cols = %+v, want OID %d", gotCols, OIDNameArray)
+	}
+	c.writeBind("", "tp_nullif_name_arr", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err != nil || len(r.rows) != 1 || len(r.rows[0][0]) == 0 {
+		t.Fatalf("nullif_name_arr text = (rows=%q, err=%v)", r.rows, r.err)
+	}
+	c.writeBind("", "tp_nullif_name_arr", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err != nil || len(r.rows) != 1 || len(r.rows[0][0]) < 12 || binary.BigEndian.Uint32(r.rows[0][0][8:12]) != OIDName {
+		t.Fatalf("nullif_name_arr binary = (rows=%x, err=%v), want elemOID=%d", r.rows, r.err, OIDName)
+	}
 }

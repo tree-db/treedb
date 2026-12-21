@@ -1362,34 +1362,36 @@ func rewritePartitionedUpdateDefaults(
 			cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
 			continue
 		}
-		expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+		ut := parentUserTypes[sc.Name]
+		defCol := resolveColumnDefaultDomainType(sc, ut)
+		expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
 		if err != nil {
 			return nil, err
 		}
-		if err := validateColumnDefaultExprASTWithMgr(sc, expr, mgr); err != nil {
+		if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
 			return nil, err
 		}
 		if columnDefaultIsVolatile(expr) {
 			return nil, fmt.Errorf("%w: partitioned UPDATE with volatile column DEFAULT on %q is not supported yet (see #766)", ErrUnsupportedSQL, a.Column)
 		}
-		valCol := sc
+		valCol := defCol
 		valCol.Nullable = true
 		rv, err := evalColumnDefaultRowValue(ctx, valCol, mgr)
 		if err != nil {
 			return nil, err
 		}
-		isJSONNull := sc.Type == collections.RowColJSON && sc.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+		isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
 		if (rv.IsNull || isJSONNull) && !sc.Nullable {
 			cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
 			cp.Assignments[i].deferredNullDefault = true
 			continue
 		}
-		if ut := parentUserTypes[sc.Name]; ut != nil {
+		if ut != nil {
 			if err := validateRowValueForEnumContext(ctx, ut, rv); err != nil {
 				return nil, err
 			}
 		}
-		cp.Assignments[i].Value = &LiteralExpr{Val: defaultRowValueToUpdateQueryValue(sc, rv)}
+		cp.Assignments[i].Value = &LiteralExpr{Val: defaultRowValueToUpdateQueryValue(defCol, rv)}
 	}
 	return &cp, nil
 }

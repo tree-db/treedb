@@ -545,6 +545,9 @@ func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
 		}
 		if sc.ArrayElementType != "" {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
+			if strings.EqualFold(sc.ArrayElementType, "JSON") || strings.EqualFold(sc.ArrayElementType, "JSONB") {
+				setMemScalarType(&tbl.scalarTypes, i, "JSONB[]")
+			}
 		}
 		if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
 			setMemScalarType(&tbl.scalarTypes, i, "UUID")

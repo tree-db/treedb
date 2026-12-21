@@ -297,6 +297,17 @@ func (t *memTable) isUUIDColumn(id *IdentExpr) bool {
 	return isUUIDDeclaredType(t.scalarTypes[slot])
 }
 
+func (t *memTable) isJSONArrayColumn(id *IdentExpr) bool {
+	if t == nil || id == nil {
+		return false
+	}
+	slot, subPath, ok := t.resolveIdent(id)
+	if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+		return false
+	}
+	return strings.EqualFold(t.scalarTypes[slot], "JSONB[]") || strings.EqualFold(t.scalarTypes[slot], "JSON[]")
+}
+
 func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 	if t == nil || id == nil {
 		return "", false
@@ -6743,12 +6754,14 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		var sessionLookup func(string) (string, bool)
 		var catalogCtx context.Context
 		var lookupCol sqlColTypeLookup
+		var isJSONArr func(*IdentExpr) bool
 		if tbl != nil {
 			catalogCtx = tbl.catalogCtx
 			sessionLookup = tbl.sessionLookup
 			lookupCol = tbl.lookupColumnType
+			isJSONArr = tbl.isJSONArrayColumn
 		}
-		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx, lookupCol); ok {
+		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx, lookupCol, isJSONArr); ok {
 			return qe, err
 		}
 		return query.Call(n.Name, args...), nil

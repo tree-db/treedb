@@ -176,20 +176,25 @@ func (db *DB) acquireRootPublicationBuilderV1() (*rootpublication.BuilderToken, 
 	return builder, err
 }
 
-func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
+func (db *DB) loadRootPublicationRuntimeV1() (*rootPublicationRuntimeV1, *rootpublication.Coordinator) {
 	if db == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	db.mu.RLock()
 	runtime := db.rootPublication
 	db.mu.RUnlock()
 	if runtime == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	runtime.mu.Lock()
 	coordinator := runtime.coordinator
 	runtime.mu.Unlock()
-	if coordinator == nil {
+	return runtime, coordinator
+}
+
+func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
+	runtime, coordinator := db.loadRootPublicationRuntimeV1()
+	if runtime == nil || coordinator == nil {
 		return runtime, nil, nil
 	}
 	builder, err := coordinator.AcquireBuilder(context.Background())

@@ -1423,14 +1423,22 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return appendEncodedBinary(dst, v.F64, oid)
 	case query.KindBool:
 		return appendEncodedBinary(dst, v.Bool, oid)
-	case query.KindBytes, query.KindString:
+	case query.KindBytes:
 		if oid == OIDNameArray {
 			return dst, &PGError{
 				Code:    SQLStateFeatureNotSupported,
 				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
 			}
 		}
-		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid)
+		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid, false)
+	case query.KindString:
+		if oid == OIDNameArray {
+			return dst, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
+			}
+		}
+		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid, true)
 	case query.KindArray:
 		if oid == OIDNameArray {
 			elems := make([]string, len(v.Elems))
@@ -1585,6 +1593,18 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 			x = int64(n)
 		case int32:
 			x = int64(n)
+		case string:
+			parsed, err := parseOIDOIDText(n)
+			if err != nil {
+				return dst, err
+			}
+			x = parsed
+		case []byte:
+			parsed, err := parseOIDOIDText(string(n))
+			if err != nil {
+				return dst, err
+			}
+			x = parsed
 		default:
 			return dst, &PGError{
 				Code:    SQLStateInvalidTextRepr,
@@ -1641,15 +1661,15 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		}
 		return append(dst, 0), nil
 	case []byte:
-		return appendEncodedBinaryTextCoerced(dst, x, oid)
+		return appendEncodedBinaryTextCoerced(dst, x, oid, false)
 	case string:
-		return appendEncodedBinaryTextCoerced(dst, []byte(x), oid)
+		return appendEncodedBinaryTextCoerced(dst, []byte(x), oid, true)
 	default:
 		return append(dst, fmt.Sprint(x)...), nil
 	}
 }
 
-func appendEncodedBinaryTextCoerced(dst []byte, raw []byte, oid uint32) ([]byte, error) {
+func appendEncodedBinaryTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) ([]byte, error) {
 	switch oid {
 	case OIDInt2, OIDInt4, OIDInt8, OIDOID, OIDFloat4, OIDFloat8, OIDBool:
 		decoded, err := decodeParamText(raw, oid)
@@ -1657,6 +1677,18 @@ func appendEncodedBinaryTextCoerced(dst []byte, raw []byte, oid uint32) ([]byte,
 			return dst, err
 		}
 		return appendEncodedBinary(dst, decoded, oid)
+	case OIDBytea:
+		if isText {
+			decoded, err := decodePGByteaText(raw)
+			if err != nil {
+				return dst, &PGError{
+					Code:    SQLStateInvalidTextRepr,
+					Message: err.Error(),
+				}
+			}
+			return append(dst, decoded...), nil
+		}
+		return append(dst, raw...), nil
 	default:
 		return append(dst, raw...), nil
 	}

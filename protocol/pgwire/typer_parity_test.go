@@ -429,6 +429,10 @@ func TestPGWire_TyperParity(t *testing.T) {
 		{"case_str_bool_true", `SELECT CASE WHEN true THEN 'true' ELSE false END`, OIDBool, []byte{1}},
 		{"case_str_bool_false", `SELECT CASE WHEN false THEN 'true' ELSE false END`, OIDBool, []byte{0}},
 		{"case_str_float_true", `SELECT CASE WHEN true THEN '3.5' ELSE 1.0 END`, OIDFloat8, binary.BigEndian.AppendUint64(nil, math.Float64bits(3.5))},
+		{"case_str_bytea_true", `SELECT CASE WHEN true THEN '\x4142' ELSE 'fallback'::bytea END`, OIDBytea, []byte{0x41, 0x42}},
+		{"case_str_bytea_false", `SELECT CASE WHEN false THEN '\x4142' ELSE 'fallback'::bytea END`, OIDBytea, []byte("fallback")},
+		{"case_str_oid_true", `SELECT CASE WHEN true THEN '42' ELSE 1::oid END`, OIDOID, binary.BigEndian.AppendUint32(nil, 42)},
+		{"case_str_oid_false", `SELECT CASE WHEN false THEN '42' ELSE 1::oid END`, OIDOID, binary.BigEndian.AppendUint32(nil, 1)},
 	} {
 		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
 		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
@@ -448,5 +452,21 @@ func TestPGWire_TyperParity(t *testing.T) {
 	c.writeSync()
 	if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
 		t.Fatalf("case_str_int_bad binary = %+v, want SQLSTATE %s", res, SQLStateInvalidTextRepr)
+	}
+	// Invalid bytea hex string and invalid oid string in CASE fail cleanly with 22P02.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"case_str_bytea_bad", `SELECT CASE WHEN true THEN '\xzz' ELSE 'fallback'::bytea END`},
+		{"case_str_oid_bad", `SELECT CASE WHEN true THEN 'bad_oid' ELSE 1::oid END`},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("%s binary = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		}
 	}
 }

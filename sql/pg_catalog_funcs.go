@@ -822,7 +822,7 @@ func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValue
 			}
 			var es jsonbValueShape
 			if shape.allJSONElems {
-				es = jsonbValueShape{isJSON: true}
+				es = jsonbValueShape{isJSON: true, allJSONElems: true}
 			} else if i < len(shape.elems) {
 				es = shape.elems[i]
 			}

@@ -392,6 +392,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("current_setting timezone after reset = (%q, %v), want ('UTC', nil)", tz, err)
 	}
 
+	// sessionParams overrides built-in connection settings like treedb.aggregate_metadata.
+	var aggMeta string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('treedb.aggregate_metadata', 'off', false)`).Scan(&aggMeta); err != nil || aggMeta != "off" {
+		t.Fatalf("set_config treedb.aggregate_metadata = (%q, %v), want ('off', nil)", aggMeta, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.aggregate_metadata')`).Scan(&aggMeta); err != nil || aggMeta != "off" {
+		t.Fatalf("current_setting treedb.aggregate_metadata = (%q, %v), want ('off', nil)", aggMeta, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,
@@ -476,6 +485,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if docsArrJSON != `{"docs":[{"a":1},{"b":2}]}` {
 		t.Fatalf("jsonb_build_object from JSONB[] = %q, want %q", docsArrJSON, `{"docs":[{"a":1},{"b":2}]}`)
+	}
+	if _, err := db.Exec(`INSERT INTO jdocs_arr (id, docs) VALUES (2, ARRAY[ARRAY['{"a":1}'::jsonb]])`); err != nil {
+		t.Fatalf("INSERT jdocs_arr 2D: %v", err)
+	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', docs) FROM jdocs_arr WHERE id = 2`).Scan(&docsArrJSON); err != nil {
+		t.Fatalf("jsonb_build_object from 2D JSONB[]: %v", err)
+	}
+	if docsArrJSON != `{"docs":[[{"a":1}]]}` {
+		t.Fatalf("jsonb_build_object from 2D JSONB[] = %q, want %q", docsArrJSON, `{"docs":[[{"a":1}]]}`)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

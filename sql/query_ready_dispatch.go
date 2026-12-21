@@ -320,7 +320,13 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 	}
 	prev := SessionParamLookupFromContext(ctx)
 	return WithSessionParamLookup(ctx, func(key string) (string, bool) {
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		if lower != "search_path" && c.sessionParams != nil {
+			if v, ok := c.sessionParams[lower]; ok {
+				return v, true
+			}
+		}
+		switch lower {
 		case "search_path":
 			if c.searchPathSet {
 				return c.formatSearchPath(), true
@@ -353,11 +359,6 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 				mem = query.DefaultMaxMemoryBytes
 			}
 			return strconv.FormatInt(mem, 10), true
-		}
-		if c.sessionParams != nil {
-			if v, ok := c.sessionParams[strings.ToLower(strings.TrimSpace(key))]; ok {
-				return v, true
-			}
 		}
 		if prev != nil {
 			return prev(key)

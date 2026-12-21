@@ -57,12 +57,17 @@ var pgCatalogBuiltinTypes = []pgCatalogTypeDef{
 	{oid: 1005, name: "_int2", typlen: -1, category: "A", typelem: 21},
 	{oid: 1007, name: "_int4", typlen: -1, category: "A", typelem: 23},
 	{oid: 1009, name: "_text", typlen: -1, category: "A", typelem: 25},
+	{oid: 1014, name: "_bpchar", typlen: -1, category: "A", typelem: 1042},
 	{oid: 1015, name: "_varchar", typlen: -1, category: "A", typelem: 1043},
 	{oid: 1016, name: "_int8", typlen: -1, category: "A", typelem: 20},
 	{oid: 1021, name: "_float4", typlen: -1, category: "A", typelem: 700},
 	{oid: 1022, name: "_float8", typlen: -1, category: "A", typelem: 701},
 	{oid: 1028, name: "_oid", typlen: -1, category: "A", typelem: 26},
+	{oid: 1115, name: "_timestamp", typlen: -1, category: "A", typelem: 1114},
+	{oid: 1182, name: "_date", typlen: -1, category: "A", typelem: 1082},
+	{oid: 1185, name: "_timestamptz", typlen: -1, category: "A", typelem: 1184},
 	{oid: 1231, name: "_numeric", typlen: -1, category: "A", typelem: 1700},
+	{oid: 2951, name: "_uuid", typlen: -1, category: "A", typelem: 2950},
 	{oid: 3807, name: "_jsonb", typlen: -1, category: "A", typelem: 3802},
 }
 

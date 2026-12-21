@@ -652,8 +652,8 @@ func (db *DB) vacuumIndexOnlineProductionV1WithHookAndOptions(ctx context.Contex
 	}
 	if lockMaintenance {
 		db.vacuumOnlinePhase.Store("publication-drain")
-		if publication := db.rootPublication; publication != nil && publication.coordinator != nil {
-			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
+		if _, coordinator := db.loadRootPublicationRuntimeV1(); coordinator != nil {
+			if err := drainVacuumPublicationOutsideWriteMu(ctx, coordinator); err != nil {
 				return publicRootPublicationErrorV1(err)
 			}
 		}
@@ -1571,9 +1571,9 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		// livelock an unbounded Drain(PendingCommits == 0); the capability check
 		// below forces a recapture when the frontier advances, and the fenced
 		// final catch-up drains completely under writeMu.
-		publication := db.rootPublication
-		if publication != nil && publication.coordinator != nil {
-			if err := drainVacuumPublicationOutsideWriteMu(ctx, publication.coordinator); err != nil {
+		_, coordinator := db.loadRootPublicationRuntimeV1()
+		if coordinator != nil {
+			if err := drainVacuumPublicationOutsideWriteMu(ctx, coordinator); err != nil {
 				cleanupNewPager()
 				return publicRootPublicationErrorV1(err)
 			}

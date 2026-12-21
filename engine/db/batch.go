@@ -97,8 +97,8 @@ func (b *Batch) SetRootPublicationBuildGroup(group *RootPublicationBuildGroup, f
 	if b.rootPublicationBuildGroup != nil {
 		return errors.New("root publication build group already attached")
 	}
-	runtime := b.db.rootPublication
-	if runtime == nil || runtime.coordinator == nil || group.coordinator != runtime.coordinator {
+	runtime, coordinator := b.db.loadRootPublicationRuntimeV1()
+	if runtime == nil || coordinator == nil || group.coordinator != coordinator {
 		return errors.New("root publication build group belongs to another database")
 	}
 	b.rootPublicationBuildGroup = group

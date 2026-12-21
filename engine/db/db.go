@@ -4438,19 +4438,22 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 		rootRuntime *rootPublicationRuntimeV1
 		rootHandoff *rootpublication.RecoveryResourceHandoff
 	)
-	if rootRuntime = db.rootPublication; rootRuntime != nil && rootRuntime.coordinator != nil {
-		if err := rootRuntime.coordinator.Drain(context.Background()); err != nil {
+	var rootCoordinator *rootpublication.Coordinator
+	if rootRuntime, rootCoordinator = db.loadRootPublicationRuntimeV1(); rootRuntime != nil && rootCoordinator != nil {
+		if err := rootCoordinator.Drain(context.Background()); err != nil {
 			errs = append(errs, fmt.Errorf("drain root publication: %w", publicRootPublicationErrorV1(err)))
 		}
-		if err := rootRuntime.coordinator.Stop(context.Background()); err != nil {
+		if err := rootCoordinator.Stop(context.Background()); err != nil {
 			errs = append(errs, fmt.Errorf("stop root publication: %w", publicRootPublicationErrorV1(err)))
 		}
 		var err error
-		rootHandoff, err = rootRuntime.coordinator.TakeRecoveryHandoff()
+		rootHandoff, err = rootCoordinator.TakeRecoveryHandoff()
 		if err != nil {
 			cleanupFailed(rootRuntime.retainFailedRecoveryHandoff(err))
 		} else {
+			db.mu.Lock()
 			db.rootPublication = nil
+			db.mu.Unlock()
 		}
 	}
 	// Writers and durable-root publication are now drained, while the command

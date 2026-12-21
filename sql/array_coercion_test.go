@@ -422,6 +422,36 @@ func TestArrayCoercion_MixedNumericElementWidening(t *testing.T) {
 			t.Fatalf("%s: got %#v (%T), want float64(0)", q, got, got)
 		}
 	}
+
+	// Bound numeric parameters in both positions + static IN-list evaluation (PRRT_kwDOWSOVKs7HLSsZ).
+	paramMixed := []struct {
+		query string
+		args  []any
+	}{
+		{`SELECT (ARRAY[$1, 0.5])[1] - 9007199254740992`, []any{int64(9007199254740993)}},
+		{`SELECT (ARRAY[9007199254740993, $1])[1] - 9007199254740992`, []any{float64(0.5)}},
+		{`SELECT (ARRAY[$1, $2])[1] - 9007199254740992`, []any{int64(9007199254740993), float64(0.5)}},
+	}
+	for _, tc := range paramMixed {
+		var got any
+		if err := db.QueryRow(tc.query, tc.args...).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		f, ok := got.(float64)
+		if !ok || f != 0 {
+			t.Fatalf("%s: got %#v (%T), want float64(0)", tc.query, got, got)
+		}
+	}
+	// Static IN-list must also widen bound int param when paired with float8 sibling:
+	// 9007199254740993 rounds to float64(9007199254740992), matching the RHS.
+	var inWidened bool
+	if err := db.QueryRow(`SELECT (ARRAY[$1, 0.5])[1] IN (ARRAY[$1, 0.5][1])`, int64(9007199254740993)).Scan(&inWidened); err != nil || !inWidened {
+		t.Fatalf("static IN widened param match = (%v, %v), want (true, nil)", inWidened, err)
+	}
+	var inExact bool
+	if err := db.QueryRow(`SELECT 9007199254740992 IN (ARRAY[$1, 0.5][1])`, int64(9007199254740993)).Scan(&inExact); err != nil || !inExact {
+		t.Fatalf("static IN widened float equality = (%v, %v), want (true, nil)", inExact, err)
+	}
 }
 
 func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) {
@@ -455,6 +485,40 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 
 	err = db.QueryRow(`SELECT COALESCE(ARRAY[$1], 1)`, "x").Scan(&ns)
 	assertArrayCoercionSQLState(t, "COALESCE(ARRAY[$1], 1)", err, "42804")
+
+	// Nested branch propagation through CASE/COALESCE/NULLIF (PRRT_kwDOWSOVKs7HLSsQ).
+	nestedBad := []struct {
+		query string
+		args  []any
+		state string
+	}{
+		{`SELECT COALESCE(CASE WHEN true THEN ARRAY[$1] ELSE NULL END, 'bad')`, []any{"x"}, "22P02"},
+		{`SELECT COALESCE(CASE WHEN true THEN ARRAY[$1] ELSE NULL END, 1)`, []any{"x"}, "42804"},
+		{`SELECT COALESCE(COALESCE(NULL, ARRAY[$1]), 'bad')`, []any{"x"}, "22P02"},
+		{`SELECT COALESCE(NULLIF(ARRAY[$1], '{x}'), 'bad')`, []any{"x"}, "22P02"},
+	}
+	for _, tc := range nestedBad {
+		err = db.QueryRow(tc.query, tc.args...).Scan(&ns)
+		assertArrayCoercionSQLState(t, tc.query, err, tc.state)
+	}
+	nestedFallback := []struct {
+		query string
+		args  []any
+		want  string
+	}{
+		{`SELECT (COALESCE(CASE WHEN false THEN ARRAY[$1] ELSE NULL END, '{a,b}'))[2]`, []any{"x"}, "b"},
+		{`SELECT (COALESCE(NULLIF(ARRAY[$1], '{x}'), '{a,b}'))[2]`, []any{"x"}, "b"},
+		{`SELECT (CASE WHEN false THEN COALESCE(NULL, ARRAY[$1]) ELSE '{a,b}' END)[2]`, []any{"x"}, "b"},
+	}
+	for _, tc := range nestedFallback {
+		var got string
+		if err := db.QueryRow(tc.query, tc.args...).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
 
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string

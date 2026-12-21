@@ -544,75 +544,182 @@ func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, err
 	return casted, nil
 }
 
-// inferArrayBranchType returns InferExprType(e, scope), and when an *ArrayExpr
-// cannot be typed statically (e.g. ARRAY[$1]), preserves its array identity by
-// resolving untyped elements via available runtime parameter values or
+func withRuntimeParamScope(scope ExprTypeScope, params []ParamValue) ExprTypeScope {
+	if len(params) == 0 {
+		return scope
+	}
+	baseLookup := scope.LookupParam
+	scope.LookupParam = func(idx int) (SQLType, bool) {
+		if baseLookup != nil {
+			if t, ok := baseLookup(idx); ok && t.Kind != SQLTypeUnknown && t.Kind != SQLTypeUntypedParam {
+				return t, true
+			}
+		}
+		if idx >= 0 && idx < len(params) {
+			pv := params[idx]
+			if pv.IsVec {
+				return SQLType{Kind: SQLTypeFloat32Vector}, true
+			}
+			if !pv.Val.IsNullOrMissing() {
+				return inferQueryValueType(pv.Val), true
+			}
+		}
+		return SQLType{}, false
+	}
+	return scope
+}
+
+// inferArrayBranchType returns InferExprType(e, scope), and when an expression
+// cannot be typed statically (e.g. ARRAY[$1] or CASE/COALESCE/NULLIF wrapping
+// it), preserves its array identity by recursively resolving untyped elements
+// via available runtime parameter values (while respecting LookupParam) and
 // defaulting untyped-only constructors to null[] so sibling coercion and
 // scalar/array mismatch checks still fire.
 func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLType {
+	if e == nil {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
 	t := InferExprType(e, scope)
 	if t.Kind != SQLTypeUnknown {
 		return t
 	}
-	arr, ok := e.(*ArrayExpr)
-	if !ok {
-		return t
-	}
-	if len(arr.Elements) == 0 {
-		return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeNull, ArrayDims: 1}
-	}
-	var stack [8]SQLType
-	var elemTypes []SQLType
-	if len(arr.Elements) <= len(stack) {
-		elemTypes = stack[:len(arr.Elements)]
-	} else {
-		elemTypes = make([]SQLType, len(arr.Elements))
-	}
-	allUntyped := true
-	for i, elem := range arr.Elements {
-		et := inferArrayBranchType(elem, scope, params)
-		if pe, isParam := elem.(*ParamExpr); isParam && et.Kind == SQLTypeUntypedParam {
-			if pe.Index >= 0 && pe.Index < len(params) {
-				pv := params[pe.Index]
-				if pv.IsVec {
-					et = SQLType{Kind: SQLTypeFloat32Vector}
-				} else if !pv.Val.IsNullOrMissing() {
-					et = inferQueryValueType(pv.Val)
+	switch x := e.(type) {
+	case *ArrayExpr:
+		if len(x.Elements) == 0 {
+			return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeNull, ArrayDims: 1}
+		}
+		var stack [8]SQLType
+		var elemTypes []SQLType
+		if len(x.Elements) <= len(stack) {
+			elemTypes = stack[:len(x.Elements)]
+		} else {
+			elemTypes = make([]SQLType, len(x.Elements))
+		}
+		allUntyped := true
+		for i, elem := range x.Elements {
+			et := inferArrayBranchType(elem, scope, params)
+			if pe, isParam := elem.(*ParamExpr); isParam && et.Kind == SQLTypeUntypedParam {
+				if pe.Index >= 0 && pe.Index < len(params) {
+					pv := params[pe.Index]
+					if pv.IsVec {
+						et = SQLType{Kind: SQLTypeFloat32Vector}
+					} else if !pv.Val.IsNullOrMissing() {
+						et = inferQueryValueType(pv.Val)
+					}
 				}
 			}
+			elemTypes[i] = et
+			if et.Kind != SQLTypeUntypedParam && et.Kind != SQLTypeUntypedLiteral && et.Kind != SQLTypeNull {
+				allUntyped = false
+			}
 		}
-		elemTypes[i] = et
-		if et.Kind != SQLTypeUntypedParam && et.Kind != SQLTypeUntypedLiteral && et.Kind != SQLTypeNull {
-			allUntyped = false
+		merged, err := MergeBranchTypes(elemTypes)
+		if err != nil {
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		if merged.Kind == SQLTypeUnknown && allUntyped {
+			merged = SQLType{Kind: SQLTypeNull}
+		}
+		if merged.Kind == SQLTypeArray {
+			dims := merged.ArrayDims
+			if dims <= 0 {
+				dims = 1
+			}
+			return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1}
+		}
+		if merged.Kind == SQLTypeUnknown {
+			return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeUnknown, ArrayDims: 1}
+		}
+		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+	case *CaseExpr:
+		count := len(x.Whens)
+		if x.Else != nil {
+			count++
+		}
+		if count == 0 {
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		var stack [8]SQLType
+		var branches []SQLType
+		if count <= len(stack) {
+			branches = stack[:0]
+		} else {
+			branches = make([]SQLType, 0, count)
+		}
+		for _, w := range x.Whens {
+			if isNullLiteralExpr(w.Result) {
+				continue
+			}
+			branches = append(branches, inferArrayBranchType(w.Result, scope, params))
+		}
+		if x.Else != nil && !isNullLiteralExpr(x.Else) {
+			branches = append(branches, inferArrayBranchType(x.Else, scope, params))
+		}
+		if len(branches) == 0 {
+			return SQLType{Kind: SQLTypeNull}
+		}
+		merged, err := MergeBranchTypes(branches)
+		if err != nil {
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		return merged
+	case *FuncExpr:
+		switch strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.") {
+		case "COALESCE":
+			if len(x.Args) == 0 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			var stack [8]SQLType
+			var argTypes []SQLType
+			if len(x.Args) <= len(stack) {
+				argTypes = stack[:len(x.Args)]
+			} else {
+				argTypes = make([]SQLType, len(x.Args))
+			}
+			for i, a := range x.Args {
+				argTypes[i] = inferArrayBranchType(a, scope, params)
+			}
+			merged, err := MergeBranchTypes(argTypes)
+			if err != nil {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return merged
+		case "NULLIF":
+			if len(x.Args) == 0 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			first := inferArrayBranchType(x.Args[0], scope, params)
+			if len(x.Args) == 1 {
+				return first
+			}
+			second := inferArrayBranchType(x.Args[1], scope, params)
+			if second.Kind == SQLTypeNull || second.Kind == SQLTypeUntypedLiteral || second.Kind == SQLTypeUntypedParam {
+				return first
+			}
+			pair := [2]SQLType{first, second}
+			merged, err := MergeBranchTypes(pair[:])
+			if err != nil {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return merged
+		}
+	case *WindowExpr:
+		if x.Func != nil {
+			return inferArrayBranchType(x.Func, scope, params)
 		}
 	}
-	merged, err := MergeBranchTypes(elemTypes)
-	if err != nil {
-		return SQLType{Kind: SQLTypeUnknown}
-	}
-	if merged.Kind == SQLTypeUnknown && allUntyped {
-		merged = SQLType{Kind: SQLTypeNull}
-	}
-	if merged.Kind == SQLTypeArray {
-		dims := merged.ArrayDims
-		if dims <= 0 {
-			dims = 1
-		}
-		return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1}
-	}
-	if merged.Kind == SQLTypeUnknown {
-		return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeUnknown, ArrayDims: 1}
-	}
-	return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+	return t
 }
 
 // coerceNumericArrayElements converts integer elements of a scalar ARRAY[...]
 // constructor to FLOAT8/NUMERIC when mixed with floating-point/numeric siblings
-// so the materialized element ValueKinds match InferExprType's widened array type.
-func coerceNumericArrayElements(scope ExprTypeScope, astArgs []Expr, args []*query.Expr) error {
+// (including bound runtime parameters) so the materialized element ValueKinds
+// match the widened array type.
+func coerceNumericArrayElements(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
 	if len(astArgs) < 2 || len(args) < 2 {
 		return nil
 	}
+	pScope := withRuntimeParamScope(scope, params)
 	var stack [8]SQLType
 	var elemTypes []SQLType
 	if len(astArgs) <= len(stack) {
@@ -623,7 +730,7 @@ func coerceNumericArrayElements(scope ExprTypeScope, astArgs []Expr, args []*que
 	hasFloatOrNumeric := false
 	hasInt := false
 	for i, a := range astArgs {
-		t := InferExprType(a, scope)
+		t := InferExprType(a, pScope)
 		elemTypes[i] = t
 		if t.Kind == SQLTypeArray {
 			return nil
@@ -869,7 +976,7 @@ func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []Pa
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
-		if err := coerceNumericArrayElements(scope, n.Elements, args); err != nil {
+		if err := coerceNumericArrayElements(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
 	}
@@ -910,7 +1017,7 @@ func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params [
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return nil, err
 		}
-		if err := coerceNumericArrayElements(scope, n.Elements, args); err != nil {
+		if err := coerceNumericArrayElements(scope, params, n.Elements, args); err != nil {
 			return nil, err
 		}
 	}

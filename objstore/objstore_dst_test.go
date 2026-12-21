@@ -331,11 +331,24 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 			// the same manifest ETag (after any stranded lease expires) to guarantee
 			// HTTP 412 CAS conflict fencing is exercised on every seed.
 			store.setEnabled(false)
+			rawPreRace, _, err := store.inner.GetWithETag(ctx, manifestKey)
+			if err != nil {
+				h.Failf("pre-race GetWithETag(manifest): %v", err)
+				return
+			}
+			var preRaceManifest objstore.SnapshotManifest
+			if err := json.Unmarshal(rawPreRace, &preRaceManifest); err != nil {
+				h.Failf("unmarshal pre-race manifest: %v", err)
+				return
+			}
+			preRaceGen := preRaceManifest.GCGeneration
+
 			raceTime := w.Now().UTC().Add(6 * time.Minute)
 			raceStart412 := store.conflicts412.Load()
 			var (
 				gcGetCount atomic.Int32
 				gcBarrier  = dst.MakeChan[struct{}](w, 0)
+				raceErrs   [2]error
 			)
 			store.onManifestGet = func(key string) {
 				if key != manifestKey {
@@ -350,9 +363,10 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 			}
 			raceDone := dst.MakeChan[struct{}](w, 2)
 			for i := 0; i < 2; i++ {
+				idx := i
 				w.Go(func() {
 					defer raceDone.Send(struct{}{})
-					_, _ = objstore.GarbageCollectRemote(ctx, store, prefix, objstore.GCOptions{
+					_, raceErrs[idx] = objstore.GarbageCollectRemote(ctx, store, prefix, objstore.GCOptions{
 						KeepRecentSnapshots: 1,
 						MinRetentionAge:     30 * time.Minute,
 						MinObjectAge:        30 * time.Minute,
@@ -365,8 +379,43 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 			raceDone.Recv()
 			raceDone.Recv()
 			store.onManifestGet = nil
+
+			var nilCount, precondCount int
+			for i, rerr := range raceErrs {
+				switch {
+				case rerr == nil:
+					nilCount++
+				case errors.Is(rerr, objstore.ErrPreconditionFailed):
+					precondCount++
+				default:
+					h.Failf("aligned GC collector %d returned unexpected error: %v", i, rerr)
+					return
+				}
+			}
+			if nilCount != 1 || precondCount != 1 {
+				h.Failf("aligned GC race expected 1 nil and 1 ErrPreconditionFailed, got nil=%d precond=%d errs=%v", nilCount, precondCount, raceErrs)
+				return
+			}
 			if store.conflicts412.Load() <= raceStart412 {
 				h.Failf("expected HTTP 412 CAS conflict between aligned concurrent GC collectors")
+				return
+			}
+			rawPostRace, _, err := store.inner.GetWithETag(ctx, manifestKey)
+			if err != nil {
+				h.Failf("post-race GetWithETag(manifest): %v", err)
+				return
+			}
+			var postRaceManifest objstore.SnapshotManifest
+			if err := json.Unmarshal(rawPostRace, &postRaceManifest); err != nil {
+				h.Failf("unmarshal post-race manifest: %v", err)
+				return
+			}
+			if postRaceManifest.GCGeneration != preRaceGen+1 {
+				h.Failf("post-race GCGeneration=%d, want preRaceGen+1=%d", postRaceManifest.GCGeneration, preRaceGen+1)
+				return
+			}
+			if postRaceManifest.GCLeaseID != "" || postRaceManifest.GCLeaseExpiresAtUTC != "" {
+				h.Failf("post-race GC lease not cleared: id=%q exp=%q", postRaceManifest.GCLeaseID, postRaceManifest.GCLeaseExpiresAtUTC)
 				return
 			}
 			h.Mark("gc_cas_conflict_412")

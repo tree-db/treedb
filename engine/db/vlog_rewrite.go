@@ -342,6 +342,13 @@ type ValueLogRewriteOnlineOptions struct {
 	// met. Real stale candidates always rank ahead of 0%-stale codec-upgrade
 	// candidates.
 	CodecUpgradeToZSTD bool
+	// consolidateSmallPrimarySegmentsMaxBytes enables consolidation of sealed,
+	// non-active, non-protected local lane-0 value-log segments with
+	// 0 < size <= this threshold (mirroring CompactStorageFull's small
+	// leaf-generation consolidation). Zero disables consolidation.
+	consolidateSmallPrimarySegmentsMaxBytes        int64
+	consolidateSmallPrimarySegmentsMinCount        int
+	consolidateSmallPrimarySegmentsStandaloneCount int
 	// compressionTier selects the compresspolicy lifecycle tier for online
 	// rewrite. Zero defaults to TierGen1WarmRewrite; CompactStorage sets
 	// TierColdCompact so cold compaction resolves cold ZSTD levels.
@@ -2984,7 +2991,7 @@ func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {
 	if opts.CodecUpgradeToZSTD {
 		return true
 	}
-	if opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce {
+	if (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.consolidateSmallPrimarySegmentsMaxBytes > 0 {
 		return true
 	}
 	return false
@@ -3081,7 +3088,7 @@ func rewritePlanNeedsLiveEstimate(opts ValueLogRewriteOnlineOptions) bool {
 		return false
 	}
 	if len(opts.SourceFileIDs) == 0 {
-		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD || (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce)
+		return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0 || opts.MaxSourceSegments > 0 || opts.MaxSourceBytes > 0 || opts.CodecUpgradeToZSTD || (opts.AllowSmallRewriteLaneCoalesce && !opts.disableSmallRewriteLaneCoalesce) || opts.consolidateSmallPrimarySegmentsMaxBytes > 0
 	}
 	return opts.MinSegmentStaleRatio > 0 || opts.MinSegmentStaleBytes > 0
 }
@@ -3741,6 +3748,7 @@ type rewriteSourceSegment struct {
 	staleRatio    float64
 	staleEligible bool
 	codecUpgrade  bool
+	consolidation bool
 }
 
 type rewriteCoalesceCandidate struct {
@@ -4208,6 +4216,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	}
 
 	candidates := make([]rewriteSourceSegment, 0, len(candidateFileIDs))
+	var smallPrimaryCandidates []rewriteSourceSegment
 	explicitSources := len(opts.SourceFileIDs) > 0
 	explicitChunks := len(opts.SourceChunks) > 0
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
@@ -4377,6 +4386,17 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 			}
 		}
 		if opts.coalesceOnlyPass || (!staleEligible && !codecUpgrade) {
+			if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && !f.IsRemote() && liveBytes > 0 && size <= opts.consolidateSmallPrimarySegmentsMaxBytes {
+				if lane, _ := valuelog.DecodeFileID(id); lane == 0 {
+					smallPrimaryCandidates = append(smallPrimaryCandidates, rewriteSourceSegment{
+						fileID:        id,
+						liveBytes:     liveBytes,
+						staleBytes:    staleBytes,
+						staleRatio:    staleRatio,
+						consolidation: true,
+					})
+				}
+			}
 			continue
 		}
 		candidates = append(candidates, rewriteSourceSegment{
@@ -4389,6 +4409,21 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		})
 	}
 
+	if !opts.coalesceOnlyPass && !explicitSources && !explicitChunks && opts.consolidateSmallPrimarySegmentsMaxBytes > 0 && len(smallPrimaryCandidates) > 0 {
+		minCount := opts.consolidateSmallPrimarySegmentsMinCount
+		if minCount <= 0 {
+			minCount = 2
+		}
+		standaloneCount := opts.consolidateSmallPrimarySegmentsStandaloneCount
+		if standaloneCount < minCount {
+			standaloneCount = minCount
+		}
+		if (len(candidates) > 0 && len(smallPrimaryCandidates) >= minCount) ||
+			(len(candidates) == 0 && len(smallPrimaryCandidates) >= standaloneCount) {
+			candidates = append(candidates, smallPrimaryCandidates...)
+		}
+	}
+
 	if len(candidates) == 0 && len(coalescePool) < rewriteCoalesceMinCount {
 		return map[uint32]struct{}{}, stats, nil
 	}
@@ -4398,6 +4433,9 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 		b := candidates[j]
 		if a.staleEligible != b.staleEligible {
 			return a.staleEligible
+		}
+		if !a.staleEligible && a.consolidation != b.consolidation {
+			return !a.consolidation
 		}
 		if a.staleRatio != b.staleRatio {
 			return a.staleRatio > b.staleRatio

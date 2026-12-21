@@ -2021,7 +2021,7 @@ func capturePartitionedUpdateForParentBeforeTriggers(
 	return pfMap, totalMatched, nil
 }
 
-func validateChildPartitionBoundsAfterBeforeTrigger(
+func validateChildPartitionBoundsAfterTrigger(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
@@ -2029,15 +2029,16 @@ func validateChildPartitionBoundsAfterBeforeTrigger(
 	partMeta *TablePartitionMeta,
 	colTypes []collections.RowColumnType,
 	childName string,
+	timing string,
 	updCols []string,
 	qOpts query.QueryOptions,
 ) error {
-	trigs, err := matchingTriggers(mgr, childName, triggerTimingBefore, triggerEventUpdate, updCols)
+	trigs, err := matchingTriggers(mgr, childName, timing, triggerEventUpdate, updCols)
 	if err != nil {
 		return err
 	}
 	if len(trigs) == 0 {
-		parentTrigs, pErr := matchingTriggers(mgr, partMeta.Table, triggerTimingBefore, triggerEventUpdate, updCols)
+		parentTrigs, pErr := matchingTriggers(mgr, partMeta.Table, timing, triggerEventUpdate, updCols)
 		if pErr != nil || len(parentTrigs) == 0 {
 			return pErr
 		}
@@ -2174,10 +2175,16 @@ func execPartitionedUpdateInTx(
 				if stagedTemplateJSON != nil {
 					curStaged = *stagedTemplateJSON
 				}
-				if err := validateChildPartitionBoundsAfterBeforeTrigger(ctx, mgr, tx, curStaged, partMeta, colTypes, child.Name, updCols, qOpts); err != nil {
+				if err := validateChildPartitionBoundsAfterTrigger(ctx, mgr, tx, curStaged, partMeta, colTypes, child.Name, triggerTimingBefore, updCols, qOpts); err != nil {
 					return err
 				}
 				if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
+					return err
+				}
+				if stagedTemplateJSON != nil {
+					curStaged = *stagedTemplateJSON
+				}
+				if err := validateChildPartitionBoundsAfterTrigger(ctx, mgr, tx, curStaged, partMeta, colTypes, child.Name, triggerTimingAfter, updCols, qOpts); err != nil {
 					return err
 				}
 			}
@@ -2258,10 +2265,13 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 			if err != nil {
 				return nil, err
 			}
-			if err := validateChildPartitionBoundsAfterBeforeTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, colTypes, childName, updCols, c.connector.cfg.queryOpts); err != nil {
+			if err := validateChildPartitionBoundsAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, colTypes, childName, triggerTimingBefore, updCols, c.connector.cfg.queryOpts); err != nil {
 				return nil, err
 			}
 			if err := c.fireTriggersInTx(ctx, childName, triggerTimingAfter, triggerEventUpdate, updCols, returningRowCount(r)); err != nil {
+				return nil, err
+			}
+			if err := validateChildPartitionBoundsAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, colTypes, childName, triggerTimingAfter, updCols, c.connector.cfg.queryOpts); err != nil {
 				return nil, err
 			}
 			return r, nil

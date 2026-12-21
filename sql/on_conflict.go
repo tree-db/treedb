@@ -27,7 +27,6 @@ type uniqueIndexTarget struct {
 type onConflictTarget struct {
 	matchPK          bool
 	uniqueIndexNames []string
-	updatedCount     int64
 }
 
 func indexDefinitionFields(idx collections.IndexDefinition) []string {
@@ -729,7 +728,7 @@ func execInsertOnConflictAutocommitCore(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && target.updatedCount == 0 && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
@@ -1400,6 +1399,18 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 		}
 
+		if len(target.uniqueIndexNames) > 0 {
+			dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
+			if dErr != nil {
+				rollbackStmt()
+				return 0, target, nil, dErr
+			}
+			if dupFound && !bytes.Equal(dupID, conflictID) {
+				rollbackStmt()
+				return 0, target, nil, fmt.Errorf("%w: duplicate key value violates unique constraint in ON CONFLICT DO UPDATE", collections.ErrUniqueIndexConflict)
+			}
+		}
+
 		prevDocCopy := append([]byte(nil), existingDoc...)
 		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
 			rollbackStmt()
@@ -1451,7 +1462,6 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 	}
 
-	target.updatedCount = updatedCount
 	if conn != nil {
 		conn.lastOnConflictInserted = insertedCount
 		conn.lastOnConflictUpdated = updatedCount

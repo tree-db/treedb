@@ -36,6 +36,9 @@ func TestProviderConfigValidate(t *testing.T) {
 		{"invalid scheme ftp", func(c *objstore.S3CompatConfig) { c.EndpointURL = "ftp://s3.example.com" }},
 		{"invalid scheme s3", func(c *objstore.S3CompatConfig) { c.EndpointURL = "s3://my-bucket" }},
 		{"missing host", func(c *objstore.S3CompatConfig) { c.EndpointURL = "https:///my-bucket" }},
+		{"endpoint with query string", func(c *objstore.S3CompatConfig) { c.EndpointURL = "https://s3.us-east-1.amazonaws.com?foo=bar" }},
+		{"endpoint with bare query", func(c *objstore.S3CompatConfig) { c.EndpointURL = "https://s3.us-east-1.amazonaws.com?" }},
+		{"endpoint with fragment", func(c *objstore.S3CompatConfig) { c.EndpointURL = "https://s3.us-east-1.amazonaws.com#frag" }},
 		{"empty bucket", func(c *objstore.S3CompatConfig) { c.Bucket = "" }},
 		{"bucket with slash", func(c *objstore.S3CompatConfig) { c.Bucket = "a/b" }},
 		{"bucket dotdot", func(c *objstore.S3CompatConfig) { c.Bucket = ".." }},
@@ -103,6 +106,62 @@ func TestNewS3Backend_URLConstruction(t *testing.T) {
 	if want := "https://my-bucket.s3.us-east-1.amazonaws.com"; bNoDupHost.BaseURL != want {
 		t.Fatalf("already-prefixed host BaseURL = %q, want %q", bNoDupHost.BaseURL, want)
 	}
+
+	// A bucket literally named "s3" must not mistake service hostnames like
+	// "s3.us-east-1.amazonaws.com" or "s3.amazonaws.com" for virtual-host URLs.
+	bNamedS3, err := objstore.NewS3Backend("us-east-1", "s3", "AKIA", "SECRET")
+	if err != nil {
+		t.Fatalf("NewS3Backend bucket named s3: %v", err)
+	}
+	if want := "https://s3.s3.us-east-1.amazonaws.com"; bNamedS3.BaseURL != want {
+		t.Fatalf("bucket named s3 BaseURL = %q, want %q", bNamedS3.BaseURL, want)
+	}
+
+	bNamedS3Global, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://s3.amazonaws.com",
+		Bucket:          "s3",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend bucket named s3 on s3.amazonaws.com: %v", err)
+	}
+	if want := "https://s3.s3.amazonaws.com"; bNamedS3Global.BaseURL != want {
+		t.Fatalf("bucket named s3 global BaseURL = %q, want %q", bNamedS3Global.BaseURL, want)
+	}
+
+	bNamedS3Prefixed, err := objstore.NewS3Backend(
+		"us-east-1",
+		"s3",
+		"AKIA",
+		"SECRET",
+		objstore.WithEndpointURL("https://s3.s3.us-east-1.amazonaws.com"),
+	)
+	if err != nil {
+		t.Fatalf("NewS3Backend bucket named s3 already prefixed: %v", err)
+	}
+	if want := "https://s3.s3.us-east-1.amazonaws.com"; bNamedS3Prefixed.BaseURL != want {
+		t.Fatalf("bucket named s3 already prefixed BaseURL = %q, want %q", bNamedS3Prefixed.BaseURL, want)
+	}
+
+	// Short custom host where bucket label leaves only one domain label must not
+	// be mistaken for an already-prefixed virtual-host bucket.
+	bShortHost, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "http://s3.local:9000",
+		Bucket:          "s3",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend bucket named s3 on s3.local: %v", err)
+	}
+	if want := "http://s3.s3.local:9000"; bShortHost.BaseURL != want {
+		t.Fatalf("bucket named s3 on s3.local BaseURL = %q, want %q", bShortHost.BaseURL, want)
+	}
 }
 
 func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {
@@ -116,6 +175,14 @@ func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {
 	}
 	if want := "https://acct123.r2.cloudflarestorage.com/my-bucket"; b.BaseURL != want {
 		t.Fatalf("R2 BaseURL = %q, want %q", b.BaseURL, want)
+	}
+
+	bVHost, err := objstore.NewR2Backend("acct123", "my-bucket", "AKIA", "SECRET", objstore.WithUsePathStyle(false))
+	if err != nil {
+		t.Fatalf("NewR2Backend virtual-host: %v", err)
+	}
+	if want := "https://my-bucket.acct123.r2.cloudflarestorage.com"; bVHost.BaseURL != want {
+		t.Fatalf("R2 virtual-host BaseURL = %q, want %q", bVHost.BaseURL, want)
 	}
 
 	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

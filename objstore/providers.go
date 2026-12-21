@@ -58,6 +58,12 @@ func (c S3CompatConfig) Validate() error {
 	if u.Hostname() == "" {
 		return fmt.Errorf("objstore: S3CompatConfig EndpointURL %q is missing host", c.EndpointURL)
 	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("objstore: S3CompatConfig EndpointURL %q must not contain query parameters", c.EndpointURL)
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("objstore: S3CompatConfig EndpointURL %q must not contain a fragment", c.EndpointURL)
+	}
 	bucket := strings.TrimSpace(c.Bucket)
 	if bucket == "" {
 		return errors.New("objstore: S3CompatConfig Bucket is empty")
@@ -145,7 +151,7 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 	// Virtual-host style: if the endpoint already targets the bucket via host
 	// prefix or path suffix, keep it as-is to avoid duplicating the bucket.
 	host := u.Hostname()
-	if strings.HasPrefix(strings.ToLower(host), strings.ToLower(bucket)+".") ||
+	if hostHasBucketPrefix(host, bucket) ||
 		trimmedPath == "/"+bucket || trimmedPath == "/"+escapedBucket ||
 		strings.HasSuffix(trimmedPath, "/"+bucket) || strings.HasSuffix(trimmedPath, "/"+escapedBucket) {
 		u.Path = trimmedPath
@@ -159,6 +165,47 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 	}
 	u.Path = trimmedPath
 	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// hostHasBucketPrefix reports whether host already begins with a virtual-host
+// bucket label "<bucket>." followed by a service domain (at least two labels),
+// without mistaking an S3 service hostname such as "s3.amazonaws.com" or
+// "s3.us-east-1.amazonaws.com" for a bucket named "s3".
+func hostHasBucketPrefix(host, bucket string) bool {
+	lh := strings.ToLower(host)
+	lb := strings.ToLower(bucket)
+	prefix := lb + "."
+	if !strings.HasPrefix(lh, prefix) {
+		return false
+	}
+	rest := lh[len(prefix):]
+	if !strings.Contains(rest, ".") {
+		return false
+	}
+	if isAWSServiceHost(lh) {
+		return false
+	}
+	return true
+}
+
+func isAWSServiceHost(lowerHost string) bool {
+	if lowerHost == "s3.amazonaws.com" {
+		return true
+	}
+	if !strings.HasSuffix(lowerHost, ".amazonaws.com") {
+		return false
+	}
+	// Strip ".amazonaws.com" and check service-only prefixes:
+	// "s3.<region>" or "s3.dualstack.<region>".
+	sub := strings.TrimSuffix(lowerHost, ".amazonaws.com")
+	parts := strings.Split(sub, ".")
+	if len(parts) == 2 && parts[0] == "s3" {
+		return true
+	}
+	if len(parts) == 3 && parts[0] == "s3" && parts[1] == "dualstack" {
+		return true
+	}
+	return false
 }
 
 // NewS3CompatBackend constructs a zero-dependency HTTPBackend signed with AWS
@@ -187,7 +234,9 @@ func NewS3CompatBackend(cfg S3CompatConfig) (*HTTPBackend, error) {
 
 // NewR2Backend constructs an HTTPBackend configured for Cloudflare R2.
 // By default it targets "https://<accountID>.r2.cloudflarestorage.com/<bucket>"
-// with SigV4 region "auto" and path-style addressing.
+// with SigV4 region "auto" and path-style addressing. Passing
+// WithUsePathStyle(false) selects virtual-host style
+// "https://<bucket>.<accountID>.r2.cloudflarestorage.com".
 func NewR2Backend(accountID, bucket, accessKeyID, secretAccessKey string, opts ...ProviderOption) (*HTTPBackend, error) {
 	cfg := S3CompatConfig{
 		Bucket:          bucket,
@@ -196,18 +245,22 @@ func NewR2Backend(accountID, bucket, accessKeyID, secretAccessKey string, opts .
 		SecretAccessKey: secretAccessKey,
 		UsePathStyle:    true,
 	}
-	acct := strings.TrimSpace(accountID)
-	bkt := strings.TrimSpace(bucket)
-	if acct != "" && bkt != "" {
-		cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com/%s", acct, url.PathEscape(bkt))
-	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	if strings.TrimSpace(cfg.EndpointURL) == "" && acct == "" {
-		return nil, errors.New("objstore: R2 accountID is empty")
+	acct := strings.TrimSpace(accountID)
+	bkt := strings.TrimSpace(cfg.Bucket)
+	if strings.TrimSpace(cfg.EndpointURL) == "" {
+		if acct == "" {
+			return nil, errors.New("objstore: R2 accountID is empty")
+		}
+		if cfg.UsePathStyle && bkt != "" {
+			cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com/%s", acct, url.PathEscape(bkt))
+		} else {
+			cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
+		}
 	}
 	return NewS3CompatBackend(cfg)
 }

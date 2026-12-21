@@ -783,6 +783,20 @@ func isASCIIAlpha(b byte) bool {
 
 // --- Connection ---
 
+type sqlLocalSessionUndo struct {
+	key                string
+	prevVal            string
+	hadPrev            bool
+	local              bool
+	isSearchPath       bool
+	prevSearchPath     []string
+	prevSearchPathSet  bool
+	isBuiltin          bool
+	prevAggMetaMode    aggregateMetadataMode
+	prevAggMetaModeSet bool
+	prevMaxMemBytes    int64
+}
+
 type sqlSavepoint struct {
 	name                    string
 	stagedTemplateJSON      map[string]map[string][]byte
@@ -794,9 +808,9 @@ type sqlSavepoint struct {
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
+	txLocalSessionUndoLen   int
 	searchPath              []string
 	searchPathSet           bool
-	hasLocalSearchPath      bool
 	xactAdvLocks            map[advisoryHoldKey]int
 }
 
@@ -834,9 +848,9 @@ type sqlConn struct {
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
 	searchPathSet             bool
-	txSavedSearchPath         []string
-	txSavedSearchPathSet      bool
-	txHasLocalSearchPath      bool
+	sessionParams             map[string]string
+	txLocalSessionUndo        []sqlLocalSessionUndo
+	inStmtSessionUndo         bool
 	lastOnConflictInserted    int64
 	lastOnConflictUpdated     int64
 	aggMetaMode               aggregateMetadataMode
@@ -977,13 +991,210 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 	return plan
 }
 
+func canonicalSessionParamKey(key string) string {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "treedb.max_memory_bytes" {
+		return "max_memory_bytes"
+	}
+	return lower
+}
+
+func isUnsupportedDirectTxnSetting(key string) bool {
+	switch key {
+	case "default_transaction_isolation",
+		"transaction_isolation",
+		"default_transaction_read_only",
+		"transaction_read_only",
+		"default_transaction_deferrable",
+		"transaction_deferrable":
+		return true
+	}
+	return false
+}
+
+func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
+	key = canonicalSessionParamKey(key)
+	if isUnsupportedDirectTxnSetting(key) {
+		return schemaErr("0A000", "set_config(%q, NULL, ...) is not supported on direct database/sql connections", key)
+	}
+	if isLocal && c.activeTx == nil && !c.inStmtSessionUndo {
+		return nil
+	}
+	isBuiltin := key == "treedb.aggregate_metadata" || key == "max_memory_bytes"
+	if c.activeTx != nil || c.inStmtSessionUndo {
+		prevVal, hadPrev := c.sessionParams[key]
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:                key,
+			prevVal:            prevVal,
+			hadPrev:            hadPrev,
+			local:              isLocal,
+			isBuiltin:          isBuiltin,
+			prevAggMetaMode:    c.aggMetaMode,
+			prevAggMetaModeSet: c.aggMetaModeSet,
+			prevMaxMemBytes:    c.sessionMaxMemBytes,
+		})
+	}
+	if c.sessionParams != nil {
+		delete(c.sessionParams, key)
+	}
+	switch key {
+	case "treedb.aggregate_metadata":
+		c.aggMetaMode = aggMetaAuto
+		c.aggMetaModeSet = false
+	case "max_memory_bytes":
+		c.sessionMaxMemBytes = 0
+	}
+	return nil
+}
+
+func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
+	key = canonicalSessionParamKey(key)
+	switch key {
+	case "max_memory_bytes":
+		if _, err := parseMemoryBytesValue(value); err != nil {
+			return "", err
+		}
+	case "treedb.aggregate_metadata":
+		if _, err := parseAggMetaMode(value); err != nil {
+			return "", err
+		}
+	default:
+		if isUnsupportedDirectTxnSetting(key) {
+			return "", schemaErr("0A000", "set_config(%q, ...) is not supported on direct database/sql connections", key)
+		}
+	}
+	if isLocal && c.activeTx == nil && !c.inStmtSessionUndo {
+		return value, nil
+	}
+	if c.activeTx != nil || c.inStmtSessionUndo {
+		prevVal, hadPrev := c.sessionParams[key]
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:     key,
+			prevVal: prevVal,
+			hadPrev: hadPrev,
+			local:   isLocal,
+		})
+	}
+	if c.sessionParams == nil {
+		c.sessionParams = make(map[string]string)
+	}
+	c.sessionParams[key] = value
+	return value, nil
+}
+
+func (c *sqlConn) detachTxLocalSessionUndo() []sqlLocalSessionUndo {
+	undo := c.txLocalSessionUndo
+	c.txLocalSessionUndo = nil
+	return undo
+}
+
+func (c *sqlConn) restoreLocalSessionParams() {
+	c.rollbackLocalSessionParamsTo(0)
+}
+
+func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt, allowLocal bool) {
+	if stmt.Local && c.activeTx == nil && !allowLocal && !c.inStmtSessionUndo {
+		return
+	}
+	if c.activeTx != nil || c.inStmtSessionUndo {
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:               "search_path",
+			local:             stmt.Local,
+			isSearchPath:      true,
+			prevSearchPath:    append([]string(nil), c.searchPath...),
+			prevSearchPathSet: c.searchPathSet,
+		})
+	}
+	if stmt.ResetToDefault {
+		c.searchPath, c.searchPathSet = nil, false
+		return
+	}
+	c.searchPath = append([]string(nil), stmt.Schemas...)
+	c.searchPathSet = true
+}
+
+func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bool) {
+	if len(undo) == 0 {
+		return
+	}
+	var nonLocalSeen map[string]struct{}
+	for i := len(undo) - 1; i >= 0; i-- {
+		u := undo[i]
+		if committed {
+			if !u.local {
+				if nonLocalSeen == nil {
+					nonLocalSeen = make(map[string]struct{})
+				}
+				nonLocalSeen[u.key] = struct{}{}
+				continue
+			}
+			if _, skip := nonLocalSeen[u.key]; skip {
+				continue
+			}
+		}
+		if u.isSearchPath {
+			c.searchPath = append([]string(nil), u.prevSearchPath...)
+			c.searchPathSet = u.prevSearchPathSet
+			continue
+		}
+		if u.isBuiltin {
+			switch u.key {
+			case "treedb.aggregate_metadata":
+				c.aggMetaMode = u.prevAggMetaMode
+				c.aggMetaModeSet = u.prevAggMetaModeSet
+			case "max_memory_bytes":
+				c.sessionMaxMemBytes = u.prevMaxMemBytes
+			}
+		}
+		if u.hadPrev {
+			if c.sessionParams == nil {
+				c.sessionParams = make(map[string]string)
+			}
+			c.sessionParams[u.key] = u.prevVal
+		} else {
+			delete(c.sessionParams, u.key)
+		}
+	}
+}
+
+func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
+	if undoLen < 0 || undoLen > len(c.txLocalSessionUndo) {
+		return
+	}
+	for i := len(c.txLocalSessionUndo) - 1; i >= undoLen; i-- {
+		u := c.txLocalSessionUndo[i]
+		if u.isSearchPath {
+			c.searchPath = append([]string(nil), u.prevSearchPath...)
+			c.searchPathSet = u.prevSearchPathSet
+			continue
+		}
+		if u.isBuiltin {
+			switch u.key {
+			case "treedb.aggregate_metadata":
+				c.aggMetaMode = u.prevAggMetaMode
+				c.aggMetaModeSet = u.prevAggMetaModeSet
+			case "max_memory_bytes":
+				c.sessionMaxMemBytes = u.prevMaxMemBytes
+			}
+		}
+		if u.hadPrev {
+			if c.sessionParams == nil {
+				c.sessionParams = make(map[string]string)
+			}
+			c.sessionParams[u.key] = u.prevVal
+		} else {
+			delete(c.sessionParams, u.key)
+		}
+	}
+	c.txLocalSessionUndo = c.txLocalSessionUndo[:undoLen]
+}
+
 func (c *sqlConn) Close() error {
 	c.seqSess = nil
 	c.searchPath = nil
 	c.searchPathSet = false
-	c.txSavedSearchPath = nil
-	c.txSavedSearchPathSet = false
-	c.txHasLocalSearchPath = false
+	c.sessionParams = nil
+	c.txLocalSessionUndo = nil
 	c.prepared = nil
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
@@ -1006,9 +1217,8 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.prepared = nil
 	c.searchPath = nil
 	c.searchPathSet = false
-	c.txSavedSearchPath = nil
-	c.txSavedSearchPathSet = false
-	c.txHasLocalSearchPath = false
+	c.sessionParams = nil
+	c.txLocalSessionUndo = nil
 	c.aggMetaMode = aggMetaAuto
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
@@ -1078,7 +1288,42 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 	if err != nil {
 		return nil, err
 	}
-	return c.execQueryAST(ctx, stmt, args)
+	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+	rows, err := c.execQueryAST(ctx, stmt, args)
+	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return rows, err
+}
+
+func (c *sqlConn) beginAutocommitSessionUndo(ctx context.Context) (active, prevInStmt bool, undoStart int) {
+	if ImplicitBatchFromContext(ctx) {
+		return false, false, 0
+	}
+	prev := c.inStmtSessionUndo
+	start := len(c.txLocalSessionUndo)
+	if c.activeTx == nil {
+		c.inStmtSessionUndo = true
+	}
+	return true, prev, start
+}
+
+func (c *sqlConn) finishAutocommitSessionUndo(active, prevInStmt bool, undoStart int, err error) {
+	if !active {
+		return
+	}
+	c.inStmtSessionUndo = prevInStmt
+	if c.activeTx == nil {
+		if undoStart <= len(c.txLocalSessionUndo) {
+			undo := append([]sqlLocalSessionUndo(nil), c.txLocalSessionUndo[undoStart:]...)
+			c.txLocalSessionUndo = c.txLocalSessionUndo[:undoStart]
+			if len(undo) > 0 {
+				c.applySessionUndoSlice(undo, err == nil)
+			}
+		}
+		return
+	}
+	if err != nil {
+		c.rollbackLocalSessionParamsTo(undoStart)
+	}
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
@@ -1203,7 +1448,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 				stmtArgs = args[argOff : argOff+p.nParams]
 				argOff += p.nParams
 			}
+			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
+			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 			if err != nil {
 				rollbackBatchTx()
 				return nil, err
@@ -1238,7 +1485,10 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	if err != nil {
 		return nil, err
 	}
-	return c.execDMLAST(ctx, stmt, args)
+	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
+	res, err := c.execDMLAST(ctx, stmt, args)
+	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return res, err
 }
 
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
@@ -1944,11 +2194,17 @@ func (s *sqlStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	return s.conn.execDMLAST(ctx, s.ast, args)
+	undoActive, prevInStmt, undoStart := s.conn.beginAutocommitSessionUndo(ctx)
+	res, err := s.conn.execDMLAST(ctx, s.ast, args)
+	s.conn.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return res, err
 }
 
 func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	return s.conn.execQueryAST(ctx, s.ast, args)
+	undoActive, prevInStmt, undoStart := s.conn.beginAutocommitSessionUndo(ctx)
+	rows, err := s.conn.execQueryAST(ctx, s.ast, args)
+	s.conn.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return rows, err
 }
 
 func valuesToNamed(args []driver.Value) []driver.NamedValue {

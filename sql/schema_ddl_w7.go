@@ -588,35 +588,8 @@ func (c *sqlConn) hasCustomSearchPath() bool {
 }
 
 func (c *sqlConn) execSetSearchPath(_ context.Context, stmt *SetSearchPathStmt) (driver.Result, error) {
-	if stmt.Local {
-		if c.activeTx == nil {
-			// Outside an active transaction, SET LOCAL is a no-op per PostgreSQL semantics.
-			return driver.RowsAffected(0), nil
-		}
-		if !c.txHasLocalSearchPath {
-			c.txSavedSearchPath = append([]string(nil), c.searchPath...)
-			c.txSavedSearchPathSet = c.searchPathSet
-			c.txHasLocalSearchPath = true
-		}
-	}
-	if stmt.ResetToDefault {
-		c.searchPath, c.searchPathSet = nil, false
-		return driver.RowsAffected(0), nil
-	}
-	c.searchPath = append([]string(nil), stmt.Schemas...)
-	c.searchPathSet = true
+	c.setSearchPathWithUndo(stmt, false)
 	return driver.RowsAffected(0), nil
-}
-
-func (c *sqlConn) restoreLocalSearchPath() {
-	if !c.txHasLocalSearchPath {
-		return
-	}
-	c.searchPath = c.txSavedSearchPath
-	c.searchPathSet = c.txSavedSearchPathSet
-	c.txSavedSearchPath = nil
-	c.txSavedSearchPathSet = false
-	c.txHasLocalSearchPath = false
 }
 
 // dropSchemaTablesCascade drops all tables belonging to a schema in child-before-parent

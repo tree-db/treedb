@@ -70,7 +70,7 @@ func isSQLJSONTypedExpr(e Expr) bool {
 		}
 		return hasJSON
 	case *FuncExpr:
-		switch n.Name {
+		switch strings.ToUpper(n.Name) {
 		case "JSON_QUERY", "JSON_VALUE":
 			if len(n.Args) >= 3 {
 				if lit, ok := n.Args[2].(*LiteralExpr); ok {
@@ -95,7 +95,7 @@ func isSQLJSONTypedExpr(e Expr) bool {
 			return hasJSON
 		case "NULLIF":
 			return len(n.Args) >= 1 && isSQLJSONTypedExpr(n.Args[0])
-		case "JSONB_BUILD_OBJECT", "JSON_BUILD_OBJECT",
+		case "JSONB_BUILD_OBJECT", "PG_CATALOG.JSONB_BUILD_OBJECT", "JSON_BUILD_OBJECT",
 			"JSONB_BUILD_ARRAY", "JSON_BUILD_ARRAY", "TO_JSON", "TO_JSONB",
 			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_ARRAY",
 			"JSONB_SET", "JSONB_INSERT":

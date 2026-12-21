@@ -1642,6 +1642,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
+	sessionUndo := c.detachTxLocalSessionUndo()
 	c.clearActiveTx(tx)
 	if c.beforeCommitTestHook != nil {
 		c.beforeCommitTestHook()
@@ -1653,20 +1654,25 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 		}
 		defer releaseTxDDLUnlock(unlockRead)
 		if err := ctx.Err(); err != nil {
+			c.applySessionUndoSlice(sessionUndo, false)
 			_ = tx.Abort()
 			return err
 		}
 		if err := tx.Commit(ctx); err != nil {
+			c.applySessionUndoSlice(sessionUndo, false)
 			_ = tx.Abort()
 			return err
 		}
+		c.applySessionUndoSlice(sessionUndo, true)
 		return nil
 	}
 
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, stagedTemplateJSON)
+	err := c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, stagedTemplateJSON)
+	c.applySessionUndoSlice(sessionUndo, err == nil)
+	return err
 }
 
 func (c *sqlConn) commitActiveTxWithDDL(

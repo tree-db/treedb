@@ -333,7 +333,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
-		c.restoreLocalSearchPath()
+		c.restoreLocalSessionParams()
 	}
 }
 
@@ -552,9 +552,9 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
 			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
+			txLocalSessionUndoLen:   len(c.txLocalSessionUndo),
 			searchPath:              append([]string(nil), c.searchPath...),
 			searchPathSet:           c.searchPathSet,
-			hasLocalSearchPath:      c.txHasLocalSearchPath,
 			xactAdvLocks:            c.snapshotXactAdvisoryLocks(),
 		})
 		return driver.RowsAffected(0), nil
@@ -605,7 +605,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				}
 				c.searchPath = append([]string(nil), c.savepoints[i].searchPath...)
 				c.searchPathSet = c.savepoints[i].searchPathSet
-				c.txHasLocalSearchPath = c.savepoints[i].hasLocalSearchPath
+				c.rollbackLocalSessionParamsTo(c.savepoints[i].txLocalSessionUndoLen)
 				c.rollbackXactAdvisoryLocksTo(c.savepoints[i].xactAdvLocks)
 				break
 			}

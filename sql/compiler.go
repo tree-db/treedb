@@ -1643,7 +1643,10 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if err := normalizeUUIDFuncArgs(c.isUUIDColumn, fn.Name, fn.Args, args); err != nil {
 			return nil, err
 		}
-		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
+		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx, c.lookupColumnType, func(id *IdentExpr) bool {
+			col := c.lookupRowColumn(id)
+			return col != nil && (strings.EqualFold(col.ArrayElementType, "JSON") || strings.EqualFold(col.ArrayElementType, "JSONB"))
+		}); ok {
 			return qe, err
 		}
 		return query.Call(fn.Name, args...), nil
@@ -2515,7 +2518,7 @@ func classifySQLJSONBExpr(e Expr, lookupCol sqlColTypeLookup) sqlJSONBClass {
 		return sqlJSONBUnknown
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
-		case "TO_JSONB", "JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY", "JSONB_OBJECT",
+		case "TO_JSONB", "JSONB_BUILD_OBJECT", "PG_CATALOG.JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY", "JSONB_OBJECT",
 			"JSONB_SET", "JSONB_SET_LAX", "JSONB_INSERT", "JSONB_STRIP_NULLS",
 			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
 			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ",

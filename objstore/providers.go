@@ -137,11 +137,13 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 	bucket := strings.TrimSpace(cfg.Bucket)
 	trimmedPath := strings.TrimRight(u.Path, "/")
 	host := u.Hostname()
+	isBucketHost := trimmedPath == "" && hostHasBucketPrefix(host, bucket)
 
 	if cfg.UsePathStyle {
 		// If the caller supplied an endpoint that already targets the bucket
-		// (via path suffix or virtual-host prefix), keep it as-is.
-		if hostHasBucketPrefix(host, bucket) ||
+		// (via path suffix or recognized cloud virtual-host prefix with empty
+		// path), keep it as-is.
+		if isBucketHost ||
 			trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
 			u.Path = trimmedPath
 		} else {
@@ -150,9 +152,10 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 		return strings.TrimRight(u.String(), "/"), nil
 	}
 
-	// Virtual-host style: if the endpoint already targets the bucket via host
-	// prefix or path suffix, keep it as-is to avoid duplicating the bucket.
-	if hostHasBucketPrefix(host, bucket) ||
+	// Virtual-host style: if the endpoint already targets the bucket via a
+	// recognized cloud virtual-host prefix (with empty path) or path suffix,
+	// keep it as-is to avoid duplicating the bucket.
+	if isBucketHost ||
 		trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
 		u.Path = trimmedPath
 		return strings.TrimRight(u.String(), "/"), nil
@@ -250,14 +253,27 @@ func NewR2Backend(accountID, bucket, accessKeyID, secretAccessKey string, opts .
 			opt(&cfg)
 		}
 	}
-	acct := strings.TrimSpace(accountID)
 	if strings.TrimSpace(cfg.EndpointURL) == "" {
-		if acct == "" {
-			return nil, errors.New("objstore: R2 accountID is empty")
+		if !isValidR2AccountID(accountID) {
+			return nil, fmt.Errorf("objstore: invalid R2 accountID %q", accountID)
 		}
-		cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
+		cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
 	}
 	return NewS3CompatBackend(cfg)
+}
+
+func isValidR2AccountID(accountID string) bool {
+	if accountID == "" {
+		return false
+	}
+	for i := 0; i < len(accountID); i++ {
+		c := accountID[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // NewS3Backend constructs an HTTPBackend configured for AWS S3.

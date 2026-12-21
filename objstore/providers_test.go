@@ -246,11 +246,45 @@ func TestNewS3Backend_URLConstruction(t *testing.T) {
 	if want := "https://minio.minio.example.com"; bMinioVHost.BaseURL != want {
 		t.Fatalf("minio.example.com virtual-host BaseURL = %q, want %q", bMinioVHost.BaseURL, want)
 	}
+
+	// A recognized cloud virtual-host hostname with a non-empty arbitrary path
+	// must not be treated as already bucket-qualified without applying rules.
+	bVHostWithPath, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://demo.s3.us-east-1.amazonaws.com/prefix",
+		Bucket:          "demo",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend virtual-host with path in path-style mode: %v", err)
+	}
+	if want := "https://demo.s3.us-east-1.amazonaws.com/prefix/demo"; bVHostWithPath.BaseURL != want {
+		t.Fatalf("virtual-host with path BaseURL = %q, want %q", bVHostWithPath.BaseURL, want)
+	}
+
+	bVHostWithPathVH, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://demo.s3.us-east-1.amazonaws.com/prefix",
+		Bucket:          "demo",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend virtual-host with path: %v", err)
+	}
+	if want := "https://demo.demo.s3.us-east-1.amazonaws.com/prefix"; bVHostWithPathVH.BaseURL != want {
+		t.Fatalf("virtual-host with path (vhost mode) BaseURL = %q, want %q", bVHostWithPathVH.BaseURL, want)
+	}
 }
 
 func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {
-	if _, err := objstore.NewR2Backend("", "my-bucket", "AKIA", "SECRET"); err == nil {
-		t.Fatal("expected error for empty R2 accountID")
+	for _, bad := range []string{"", "   ", "acct 1", "acct/1", "acct\\1", "acct?x", "acct#f", "user@acct", "acct:443", "acct.sub"} {
+		if _, err := objstore.NewR2Backend(bad, "my-bucket", "AKIA", "SECRET"); err == nil {
+			t.Fatalf("expected error for invalid R2 accountID %q", bad)
+		}
 	}
 
 	b, err := objstore.NewR2Backend("acct123", "my-bucket", "AKIA", "SECRET")

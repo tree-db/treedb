@@ -607,6 +607,7 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 		for _, k := range keys {
 			_ = c.resetConnSessionParam(k, false)
 		}
+		c.setSearchPathWithUndo(&SetSearchPathStmt{ResetToDefault: true}, false)
 		c.aggMetaMode = aggMetaAuto
 		c.aggMetaModeSet = false
 		c.sessionMaxMemBytes = 0

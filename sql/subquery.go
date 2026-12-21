@@ -1749,8 +1749,12 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		}
 		name := id.Parts[len(id.Parts)-1]
 		for _, column := range schema.Columns {
-			if column.Name == name && column.ArrayElementType == "" {
-				setMemScalarType(&t.scalarTypes, slot, arrayToStringColumnScalarType(column))
+			if column.Name == name {
+				if column.ArrayElementType == "" {
+					setMemScalarType(&t.scalarTypes, slot, arrayToStringColumnScalarType(column))
+				} else if strings.EqualFold(column.ArrayElementType, "JSON") || strings.EqualFold(column.ArrayElementType, "JSONB") {
+					setMemScalarType(&t.scalarTypes, slot, strings.ToUpper(strings.TrimSpace(column.ArrayElementType))+"[]")
+				}
 				break
 			}
 		}
@@ -2137,8 +2141,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
 		if schema := meta.Options.RowSchema; schema != nil {
 			for _, column := range schema.Columns {
-				if slot, ok := tbl.colIndex[column.Name]; ok && column.ArrayElementType == "" {
-					setMemScalarType(&tbl.scalarTypes, slot, arrayToStringColumnScalarType(column))
+				if slot, ok := tbl.colIndex[column.Name]; ok {
+					if column.ArrayElementType == "" {
+						setMemScalarType(&tbl.scalarTypes, slot, arrayToStringColumnScalarType(column))
+					} else if strings.EqualFold(column.ArrayElementType, "JSON") || strings.EqualFold(column.ArrayElementType, "JSONB") {
+						setMemScalarType(&tbl.scalarTypes, slot, strings.ToUpper(strings.TrimSpace(column.ArrayElementType))+"[]")
+					}
 				}
 			}
 		}

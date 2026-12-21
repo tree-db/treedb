@@ -979,15 +979,15 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 
 func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValueShape, maxBytes int64) error {
 	if shape.isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
-		raw := []byte(v.AsString())
-		if int64(len(raw)) > maxBytes || int64(buf.Len())+int64(len(raw)) > maxBytes {
+		raw := v.Bytes
+		if maxBytes > 0 && (int64(len(raw)) > maxBytes || int64(buf.Len())+int64(len(raw)) > maxBytes) {
 			return query.ErrMemoryLimitExceeded
 		}
 		if json.Valid(raw) {
 			if err := json.Compact(buf, raw); err != nil {
 				return err
 			}
-			if int64(buf.Len()) > maxBytes {
+			if maxBytes > 0 && int64(buf.Len()) > maxBytes {
 				return query.ErrMemoryLimitExceeded
 			}
 			return nil

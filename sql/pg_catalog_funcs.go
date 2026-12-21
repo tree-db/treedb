@@ -499,8 +499,17 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			if len(x.Args) == 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
 			}
-		case "ROUND":
+		case "AVG", "ROUND":
 			return "FLOAT8[]"
+		case "SUM":
+			if len(x.Args) == 1 && isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(x.Args[0], lookup)) {
+				return "FLOAT8[]"
+			}
+			return "INT8[]"
+		case "MIN", "MAX":
+			if len(x.Args) >= 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
 		case "NULLIF":
 			if len(x.Args) >= 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)

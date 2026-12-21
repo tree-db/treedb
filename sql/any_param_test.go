@@ -203,4 +203,10 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qHavingCount, "{1}"); !slices.Equal(got, []int64{1, 2, 3}) {
 		t.Fatalf("HAVING COUNT(*) = ANY('{1}') = %v, want [1 2 3]", got)
 	}
+
+	// AVG(id) = ANY($1) in HAVING (PR #836 round-6 finding 2).
+	const qHavingAvg = `SELECT notebook_id FROM notes GROUP BY notebook_id HAVING AVG(id) = ANY($1) ORDER BY notebook_id`
+	if got := queryIDs(qHavingAvg, "{1.0,2.5}"); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("HAVING AVG(id) = ANY('{1.0,2.5}') = %v, want [1]", got)
+	}
 }

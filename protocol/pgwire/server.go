@@ -1350,11 +1350,24 @@ func (c *connHandler) handleParse(payload []byte) error {
 			}
 		}
 		var explicitQuantTypes map[int]string
+		var quantCounts []int
+		if len(ps.anyArrayParams) > 0 {
+			quantCounts = countQuantifiedArrayParamUses(ps.ast, len(ps.anyArrayParams))
+		}
 		for i, isQuant := range ps.anyArrayParams {
-			if !isQuant || i >= len(clientOIDs) || clientOIDs[i] == 0 {
+			if !isQuant {
 				continue
 			}
-			if sqlType := pgArrayOIDToSQLType(clientOIDs[i]); sqlType != "" {
+			var targetOID uint32
+			if i < len(clientOIDs) && clientOIDs[i] != 0 {
+				targetOID = clientOIDs[i]
+			} else if i < len(quantCounts) && quantCounts[i] > 1 && i < len(ps.paramOIDs) && ps.paramOIDs[i] != 0 {
+				targetOID = ps.paramOIDs[i]
+			}
+			if targetOID == 0 {
+				continue
+			}
+			if sqlType := pgArrayOIDToSQLType(targetOID); sqlType != "" {
 				if explicitQuantTypes == nil {
 					explicitQuantTypes = make(map[int]string)
 				}
@@ -4896,7 +4909,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		if pe, ok := quantifiedArrayParamExpr(x.Right); ok && pe.Index >= 0 && pe.Index < len(out) {
 			if arrOID := scalarOIDToArrayOID(inferQuantifiedArrayLHSOID(x.Left, scope)); arrOID != 0 {
-				out[pe.Index] = arrOID
+				out[pe.Index] = reconcileQuantifiedArrayOID(out[pe.Index], arrOID)
 			}
 		}
 		collectExprParamOIDs(x.Left, scope, out)
@@ -5012,6 +5025,167 @@ func advisoryLockParamOID(upper string, argCount int) uint32 {
 		}
 	}
 	return 0
+}
+
+func reconcileQuantifiedArrayOID(existing, candidate uint32) uint32 {
+	if existing == 0 {
+		return candidate
+	}
+	if candidate == 0 || existing == candidate {
+		return existing
+	}
+	isIntArr := func(oid uint32) bool {
+		return oid == OIDInt2Array || oid == OIDInt4Array || oid == OIDInt8Array
+	}
+	isFloatArr := func(oid uint32) bool {
+		return oid == OIDFloat4Array || oid == OIDFloat8Array
+	}
+	if (isIntArr(existing) && isFloatArr(candidate)) || (isFloatArr(existing) && isIntArr(candidate)) {
+		return OIDFloat8Array
+	}
+	if isFloatArr(existing) && isFloatArr(candidate) {
+		return OIDFloat8Array
+	}
+	if isIntArr(existing) && isIntArr(candidate) {
+		if existing == OIDInt8Array || candidate == OIDInt8Array {
+			return OIDInt8Array
+		}
+		if existing == OIDInt4Array || candidate == OIDInt4Array {
+			return OIDInt4Array
+		}
+		return OIDInt2Array
+	}
+	return existing
+}
+
+func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
+	if ast == nil || nParams <= 0 {
+		return nil
+	}
+	var counts []int
+	inc := func(idx int) {
+		if idx < 0 || idx >= nParams {
+			return
+		}
+		if counts == nil {
+			counts = make([]int, nParams)
+		}
+		counts[idx]++
+	}
+	var walkExpr func(e tdbsql.Expr)
+	walkExpr = func(e tdbsql.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *tdbsql.BinaryExpr:
+			if pe, ok := quantifiedArrayParamExpr(x.Right); ok {
+				inc(pe.Index)
+			}
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *tdbsql.UnaryExpr:
+			walkExpr(x.Child)
+		case *tdbsql.BetweenExpr:
+			walkExpr(x.Child)
+			walkExpr(x.Low)
+			walkExpr(x.High)
+		case *tdbsql.InExpr:
+			walkExpr(x.Child)
+			for _, item := range x.List {
+				walkExpr(item)
+			}
+		case *tdbsql.FuncExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
+		case *tdbsql.ArrayExpr:
+			for _, elem := range x.Elements {
+				walkExpr(elem)
+			}
+		case *tdbsql.SubscriptExpr:
+			walkExpr(x.Target)
+			walkExpr(x.Index)
+		case *tdbsql.CastExpr:
+			walkExpr(x.Expr)
+		case *tdbsql.CaseExpr:
+			walkExpr(x.Operand)
+			for _, w := range x.Whens {
+				walkExpr(w.Cond)
+				walkExpr(w.Result)
+			}
+			walkExpr(x.Else)
+		}
+	}
+	var walkSelect func(s *tdbsql.SelectStmt)
+	walkSelect = func(s *tdbsql.SelectStmt) {
+		if s == nil {
+			return
+		}
+		for _, cte := range s.With {
+			if cte != nil {
+				walkSelect(cte.Query)
+			}
+		}
+		walkSelect(s.From.Subquery)
+		if s.Join != nil {
+			walkSelect(s.Join.Subquery)
+		}
+		for _, ej := range s.ExtraJoins {
+			if ej != nil {
+				walkSelect(ej.Subquery)
+			}
+		}
+		for _, item := range s.Select {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+		walkExpr(s.Where)
+		for _, ge := range s.GroupBy {
+			walkExpr(ge)
+		}
+		walkExpr(s.Having)
+		for _, ob := range s.OrderBy {
+			walkExpr(ob.Expr)
+		}
+	}
+	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return countQuantifiedArrayParamUses(s.Target, nParams)
+	case *tdbsql.SelectStmt:
+		walkSelect(s)
+	case *tdbsql.DeleteStmt:
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.UpdateStmt:
+		for _, a := range s.Assignments {
+			walkExpr(a.Value)
+		}
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.InsertStmt:
+		walkSelect(s.Select)
+		for _, row := range s.Rows {
+			for _, expr := range row {
+				walkExpr(expr)
+			}
+		}
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	}
+	return counts
 }
 
 func inferQuantifiedArrayLHSOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
@@ -5272,6 +5446,7 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 	n := len(sqlText)
 	i := 0
 	inSingle := false
+	inEscapeSingle := false
 	inDouble := false
 	inLineComment := false
 	blockCommentDepth := 0
@@ -5305,12 +5480,18 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 		if inSingle {
 			b.WriteByte(ch)
 			i++
+			if inEscapeSingle && ch == '\\' && i < n {
+				b.WriteByte(sqlText[i])
+				i++
+				continue
+			}
 			if ch == '\'' {
 				if i < n && sqlText[i] == '\'' {
 					b.WriteByte(sqlText[i])
 					i++
 				} else {
 					inSingle = false
+					inEscapeSingle = false
 				}
 			}
 			continue
@@ -5340,8 +5521,17 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 			i += 2
 			continue
 		}
+		if (ch == 'E' || ch == 'e') && i+1 < n && sqlText[i+1] == '\'' && (i == 0 || !isIdentChar(sqlText[i-1])) {
+			inSingle = true
+			inEscapeSingle = true
+			b.WriteByte(ch)
+			b.WriteByte('\'')
+			i += 2
+			continue
+		}
 		if ch == '\'' {
 			inSingle = true
+			inEscapeSingle = false
 			b.WriteByte(ch)
 			i++
 			continue

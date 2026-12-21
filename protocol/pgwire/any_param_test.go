@@ -351,6 +351,40 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if !slices.Equal(gotOIDs, []uint32{OIDJSONBArray}) {
 		t.Fatalf("JSONB cast ANY param OIDs = %v, want [%d]", gotOIDs, OIDJSONBArray)
 	}
+
+	// 13. Reconciled OID when same $1 appears in multiple quantified comparisons (PR #836 round-6 finding 1).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"reconcile_int_then_float", `SELECT 1 = ANY($1), 1.4 = ANY($1)`},
+		{"reconcile_float_then_int", `SELECT 1.4 = ANY($1), 1 = ANY($1)`},
+	} {
+		gotOIDs = describeParamOIDs(t, c, tc.name, tc.sql)
+		if !slices.Equal(gotOIDs, []uint32{OIDFloat8Array}) {
+			t.Fatalf("%s param OIDs = %v, want [%d]", tc.name, gotOIDs, OIDFloat8Array)
+		}
+		rows = execBoundRows(t, c, tc.name, []int16{FormatBinary}, [][]byte{bufF8})
+		if len(rows) != 1 {
+			t.Fatalf("%s binary {1.4} rows = %v, want 1 row", tc.name, rows)
+		}
+		if tc.name == "reconcile_int_then_float" && (rows[0][0] != "f" || rows[0][1] != "t") {
+			t.Fatalf("%s binary {1.4} = %v, want [[f t]]", tc.name, rows)
+		}
+		if tc.name == "reconcile_float_then_int" && (rows[0][0] != "t" || rows[0][1] != "f") {
+			t.Fatalf("%s binary {1.4} = %v, want [[t f]]", tc.name, rows)
+		}
+	}
+
+	// 14. E'...' backslash escapes preserved in annotateExplicitQuantifiedArrayParams (PR #836 round-6 finding 3).
+	c.writeParse("escape_str_any", `SELECT E'it\'s ANY($1)', 1 = ANY($1)`, []uint32{OIDFloat8Array})
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respReadyForQuery)
+	rows = execBoundRows(t, c, "escape_str_any", []int16{FormatText}, [][]byte{[]byte("{1.4}")})
+	if len(rows) != 1 || rows[0][0] != "it's ANY($1)" || rows[0][1] != "f" {
+		t.Fatalf("escape_str_any = %v, want [[it's ANY($1) f]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

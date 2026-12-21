@@ -3467,15 +3467,18 @@ func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchema
 	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil, false)
 }
 
-func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	var ctes map[string][]colDesc
+func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt, inheritedCTEs map[string][]colDesc) (*selectSchemaScope, map[string][]colDesc) {
+	ctes := inheritedCTEs
 	if s != nil && len(s.With) > 0 {
-		ctes = make(map[string][]colDesc, len(s.With))
+		merged := make(map[string][]colDesc, len(inheritedCTEs)+len(s.With))
+		for k, v := range inheritedCTEs {
+			merged[k] = v
+		}
 		for _, cte := range s.With {
 			if cte == nil || cte.Query == nil {
 				continue
 			}
-			cols := c.describeSelectASTWithContext(cte.Query, nil, false, ctes, nil, nil)
+			cols := c.describeSelectASTWithContext(cte.Query, nil, false, merged, nil, nil)
 			if len(cte.Columns) > 0 && len(cols) > 0 {
 				aliased := make([]colDesc, len(cols))
 				copy(aliased, cols)
@@ -3484,10 +3487,11 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 				}
 				cols = aliased
 			}
-			ctes[cte.Name] = cols
+			merged[cte.Name] = cols
 		}
+		ctes = merged
 	}
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, ctes, nil, nil, false)
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, ctes, nil, nil, false), ctes
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
@@ -4688,34 +4692,38 @@ func collectReturningParamOIDs(items []tdbsql.SelectItem, scope *selectSchemaSco
 }
 
 func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32) {
+	c.collectSelectParamOIDsWithCTEs(s, oids, nil)
+}
+
+func (c *connHandler) collectSelectParamOIDsWithCTEs(s *tdbsql.SelectStmt, oids []uint32, inheritedCTEs map[string][]colDesc) {
 	if s == nil {
 		return
 	}
+	scope, ctes := c.buildSelectParamSchemaScope(s, inheritedCTEs)
 	for _, cte := range s.With {
 		if cte != nil && cte.Query != nil {
-			c.collectSelectParamOIDs(cte.Query, oids)
+			c.collectSelectParamOIDsWithCTEs(cte.Query, oids, ctes)
 		}
 	}
 	if s.From.Subquery != nil {
-		c.collectSelectParamOIDs(s.From.Subquery, oids)
+		c.collectSelectParamOIDsWithCTEs(s.From.Subquery, oids, ctes)
 	}
 	if s.Join != nil && s.Join.Subquery != nil {
-		c.collectSelectParamOIDs(s.Join.Subquery, oids)
+		c.collectSelectParamOIDsWithCTEs(s.Join.Subquery, oids, ctes)
 	}
 	for _, ej := range s.ExtraJoins {
 		if ej != nil && ej.Subquery != nil {
-			c.collectSelectParamOIDs(ej.Subquery, oids)
+			c.collectSelectParamOIDsWithCTEs(ej.Subquery, oids, ctes)
 		}
 	}
-	scope := c.buildSelectParamSchemaScope(s)
 	if s.Join != nil && s.Join.OnExpr != nil {
 		collectExprParamOIDs(s.Join.OnExpr, scope, oids)
-		c.collectExprSubqueryParamOIDs(s.Join.OnExpr, oids)
+		c.collectExprSubqueryParamOIDs(s.Join.OnExpr, oids, ctes)
 	}
 	for _, ej := range s.ExtraJoins {
 		if ej != nil && ej.OnExpr != nil {
 			collectExprParamOIDs(ej.OnExpr, scope, oids)
-			c.collectExprSubqueryParamOIDs(ej.OnExpr, oids)
+			c.collectExprSubqueryParamOIDs(ej.OnExpr, oids, ctes)
 		}
 	}
 	collectTableFuncParamOIDs := func(tf *tdbsql.TableFunc) {
@@ -4774,20 +4782,20 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 	for _, item := range s.Select {
 		if !item.Star {
 			collectExprParamOIDs(item.Expr, scope, oids)
-			c.collectExprSubqueryParamOIDs(item.Expr, oids)
+			c.collectExprSubqueryParamOIDs(item.Expr, oids, ctes)
 		}
 	}
 	collectExprParamOIDs(s.Where, scope, oids)
-	c.collectExprSubqueryParamOIDs(s.Where, oids)
+	c.collectExprSubqueryParamOIDs(s.Where, oids, ctes)
 	for _, ge := range s.GroupBy {
 		collectExprParamOIDs(ge, scope, oids)
-		c.collectExprSubqueryParamOIDs(ge, oids)
+		c.collectExprSubqueryParamOIDs(ge, oids, ctes)
 	}
 	collectExprParamOIDs(s.Having, scope, oids)
-	c.collectExprSubqueryParamOIDs(s.Having, oids)
+	c.collectExprSubqueryParamOIDs(s.Having, oids, ctes)
 	for _, ob := range s.OrderBy {
 		collectExprParamOIDs(ob.Expr, scope, oids)
-		c.collectExprSubqueryParamOIDs(ob.Expr, oids)
+		c.collectExprSubqueryParamOIDs(ob.Expr, oids, ctes)
 	}
 	if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 		oids[pe.Index] = OIDInt8
@@ -4796,56 +4804,56 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 		oids[pe.Index] = OIDInt8
 	}
 	for _, rhs := range s.SetOpQueries() {
-		c.collectSelectParamOIDs(rhs, oids)
+		c.collectSelectParamOIDsWithCTEs(rhs, oids, ctes)
 	}
 }
 
-func (c *connHandler) collectExprSubqueryParamOIDs(e tdbsql.Expr, oids []uint32) {
+func (c *connHandler) collectExprSubqueryParamOIDs(e tdbsql.Expr, oids []uint32, ctes map[string][]colDesc) {
 	if e == nil {
 		return
 	}
 	switch x := e.(type) {
 	case *tdbsql.InSubqueryExpr:
-		c.collectExprSubqueryParamOIDs(x.Child, oids)
-		c.collectSelectParamOIDs(x.Query, oids)
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
 	case *tdbsql.ExistsExpr:
-		c.collectSelectParamOIDs(x.Query, oids)
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
 	case *tdbsql.SubqueryExpr:
-		c.collectSelectParamOIDs(x.Query, oids)
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
 	case *tdbsql.BinaryExpr:
-		c.collectExprSubqueryParamOIDs(x.Left, oids)
-		c.collectExprSubqueryParamOIDs(x.Right, oids)
+		c.collectExprSubqueryParamOIDs(x.Left, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Right, oids, ctes)
 	case *tdbsql.UnaryExpr:
-		c.collectExprSubqueryParamOIDs(x.Child, oids)
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
 	case *tdbsql.BetweenExpr:
-		c.collectExprSubqueryParamOIDs(x.Child, oids)
-		c.collectExprSubqueryParamOIDs(x.Low, oids)
-		c.collectExprSubqueryParamOIDs(x.High, oids)
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Low, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.High, oids, ctes)
 	case *tdbsql.InExpr:
-		c.collectExprSubqueryParamOIDs(x.Child, oids)
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
 		for _, item := range x.List {
-			c.collectExprSubqueryParamOIDs(item, oids)
+			c.collectExprSubqueryParamOIDs(item, oids, ctes)
 		}
 	case *tdbsql.FuncExpr:
 		for _, arg := range x.Args {
-			c.collectExprSubqueryParamOIDs(arg, oids)
+			c.collectExprSubqueryParamOIDs(arg, oids, ctes)
 		}
 	case *tdbsql.ArrayExpr:
 		for _, elem := range x.Elements {
-			c.collectExprSubqueryParamOIDs(elem, oids)
+			c.collectExprSubqueryParamOIDs(elem, oids, ctes)
 		}
 	case *tdbsql.SubscriptExpr:
-		c.collectExprSubqueryParamOIDs(x.Target, oids)
-		c.collectExprSubqueryParamOIDs(x.Index, oids)
+		c.collectExprSubqueryParamOIDs(x.Target, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Index, oids, ctes)
 	case *tdbsql.CastExpr:
-		c.collectExprSubqueryParamOIDs(x.Expr, oids)
+		c.collectExprSubqueryParamOIDs(x.Expr, oids, ctes)
 	case *tdbsql.CaseExpr:
-		c.collectExprSubqueryParamOIDs(x.Operand, oids)
+		c.collectExprSubqueryParamOIDs(x.Operand, oids, ctes)
 		for _, w := range x.Whens {
-			c.collectExprSubqueryParamOIDs(w.Cond, oids)
-			c.collectExprSubqueryParamOIDs(w.Result, oids)
+			c.collectExprSubqueryParamOIDs(w.Cond, oids, ctes)
+			c.collectExprSubqueryParamOIDs(w.Result, oids, ctes)
 		}
-		c.collectExprSubqueryParamOIDs(x.Else, oids)
+		c.collectExprSubqueryParamOIDs(x.Else, oids, ctes)
 	}
 }
 

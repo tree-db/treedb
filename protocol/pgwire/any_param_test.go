@@ -490,6 +490,17 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
 		t.Fatalf("binary CTE alias ANY = %v, want ids=1,3", rows)
 	}
+
+	// 23. Enclosing CTE visible inside derived subquery (PR #836 codex P2).
+	const qEnclosingCTE = `WITH n AS (SELECT id FROM notes) SELECT id FROM (SELECT id FROM n WHERE id = ANY($1)) AS q ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "enclosing_cte_any", qEnclosingCTE)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("enclosing CTE subquery ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "enclosing_cte_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{2, 3})})
+	if len(rows) != 2 || rows[0][0] != "2" || rows[1][0] != "3" {
+		t.Fatalf("binary enclosing CTE subquery ANY = %v, want ids=2,3", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {
@@ -534,5 +545,18 @@ func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {
 	// Truncated header
 	if _, err := decodePGArrayBinaryToText([]byte{0, 0, 0}, OIDInt8Array); err == nil {
 		t.Fatalf("expected error on truncated header")
+	}
+
+	// Unsupported binary element OID (e.g. numeric=1700) fails closed with 0A000 (PR #836 codex P2).
+	numBuf := make([]byte, 12+8+4+8)
+	binary.BigEndian.PutUint32(numBuf[0:4], 1)
+	binary.BigEndian.PutUint32(numBuf[8:12], 1700) // OID numeric
+	binary.BigEndian.PutUint32(numBuf[12:16], 1)
+	binary.BigEndian.PutUint32(numBuf[16:20], 1)
+	binary.BigEndian.PutUint32(numBuf[20:24], 8)
+	if _, err := decodePGArrayBinaryToText(numBuf, OIDNumericArray); err == nil {
+		t.Fatalf("expected error on unsupported binary numeric array element")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("numeric binary array error = %v, want SQLSTATE %s", err, SQLStateFeatureNotSupported)
 	}
 }

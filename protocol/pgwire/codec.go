@@ -542,8 +542,10 @@ func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
 				buf[23] = '-'
 				hex.Encode(buf[24:36], raw[10:16])
 				out = append(out, buf[:]...)
-			default:
+			case OIDText, OIDVarchar, OIDName, OIDJSON, 1042:
 				out = appendPGTextArrayElem(out, string(raw))
+			default:
+				return &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("unsupported binary array element OID %d", elemOID)}
 			}
 		}
 		out = append(out, '}')

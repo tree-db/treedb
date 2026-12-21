@@ -541,12 +541,24 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			return InferExprType(e, scope)
 		}
 	case *InExpr:
+		lhsUUID := inferDefaultSQLType(n.Child, scope).Kind == SQLTypeUUID
 		for _, item := range n.List {
-			if _, ok := item.(*LiteralExpr); ok {
+			if lit, ok := item.(*LiteralExpr); ok {
+				if lhsUUID && !lit.Val.IsNullOrMissing() {
+					if lit.Val.Kind != query.KindString {
+						return SQLType{Kind: SQLTypeUnknown}
+					}
+					if _, ok := query.NormalizeUUID(string(lit.Val.Bytes)); !ok {
+						return SQLType{Kind: SQLTypeUnknown}
+					}
+				}
 				continue
 			}
 			if u, ok := item.(*UnaryExpr); ok && u.Op == query.OpNeg {
-				if _, ok := u.Child.(*LiteralExpr); ok {
+				if lit, ok := u.Child.(*LiteralExpr); ok {
+					if lhsUUID && !lit.Val.IsNullOrMissing() {
+						return SQLType{Kind: SQLTypeUnknown}
+					}
 					continue
 				}
 			}

@@ -581,6 +581,18 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_expr_item (id INT PRIMARY KEY, b BOOLEAN DEFAULT (RANDOM() IN (1 + 2)))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_in_expr_item to fail for non-literal IN list item")
 	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_uuid_invalid (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN ('not-a-uuid')))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_in_uuid_invalid to fail for invalid UUID IN list item")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_uuid_int (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN (123)))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_in_uuid_int to fail for non-string UUID IN list item")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_in_uuid_valid (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN ('00000000-0000-0000-0000-000000000000')))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_in_uuid_valid failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_in_uuid_valid (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_in_uuid_valid failed: %v", err)
+	}
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_like_func_pat (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE LOWER('%a%')))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_like_func_pat to fail for non-literal LIKE pattern")
 	}

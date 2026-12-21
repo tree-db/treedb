@@ -2,10 +2,11 @@ package sql_test
 
 import (
 	stdsql "database/sql"
+	"errors"
 	"slices"
 	"testing"
 
-	_ "treedb.dev/sql"
+	tdbsql "treedb.dev/sql"
 )
 
 func TestSQLUntypedAnyParamArray(t *testing.T) {
@@ -264,5 +265,50 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	}
 	if b1 || !b2 {
 		t.Fatalf("SELECT 1 = ANY($1), 1.5 = ANY($1) with {1.5} = (%v, %v), want (false, true)", b1, b2)
+	}
+
+	// Table-backed compiler reconciliation of repeated $1 (deferred from PR #836 / #839).
+	if got := queryIDs(`SELECT id FROM notes WHERE id = ANY($1) OR 1.5 = ANY($1) ORDER BY id`, "{1.5}"); !slices.Equal(got, []int64{1, 2, 3}) {
+		t.Fatalf("reconciled table-backed id = ANY($1) OR 1.5 = ANY($1) with {1.5} = %v, want [1 2 3]", got)
+	}
+	if got := queryIDs(`SELECT id FROM notes WHERE id = ANY($1) OR 1.5 = ANY($1) ORDER BY id`, "{2}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("reconciled table-backed id = ANY($1) OR 1.5 = ANY($1) with {2} = %v, want [2]", got)
+	}
+	if got := queryIDs(`SELECT id FROM notes WHERE id = ANY($1) OR '2' = ANY($1) ORDER BY id`, "{2}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("reconciled table-backed id = ANY($1) OR '2' = ANY($1) with {2} = %v, want [2]", got)
+	}
+
+	// Incompatible repeated $1 targets fail closed with SQLSTATE 42804.
+	for _, q := range []string{
+		`SELECT id FROM notes WHERE id = ANY($1) OR title = ANY($1)`,
+		`SELECT id FROM notes WHERE id = ANY($1) OR (id IN (1, 2)) = ANY($1)`,
+		`SELECT 1 = ANY($1), 'a'::text = ANY($1)`,
+	} {
+		rows, err := db.Query(q, "{1}")
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("%s: expected SQLSTATE 42804, got nil", q)
+		}
+		var sqlErr *tdbsql.SQLStateError
+		if !errors.As(err, &sqlErr) || sqlErr.Code != "42804" {
+			t.Fatalf("%s: expected SQLSTATE 42804, got %v", q, err)
+		}
+	}
+
+	// Additional #839/#870 LHS expressions: COALESCE(1+0, 0), LPAD/RPAD, ASCII, DOUBLE PRECISION.
+	if err := db.QueryRow(`SELECT COALESCE(1 + 0, 0) = ANY($1)`, "{1}").Scan(&gotBool); err != nil || !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("COALESCE(1 + 0, 0) = ANY('{1}') = (%+v, %v), want (true, nil)", gotBool, err)
+	}
+	if err := db.QueryRow(`SELECT LPAD('a', 3, '0') = ANY($1)`, "{00a}").Scan(&gotBool); err != nil || !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("LPAD ANY = (%+v, %v), want (true, nil)", gotBool, err)
+	}
+	if err := db.QueryRow(`SELECT RPAD('a', 3, '0') = ANY($1)`, "{a00}").Scan(&gotBool); err != nil || !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("RPAD ANY = (%+v, %v), want (true, nil)", gotBool, err)
+	}
+	if err := db.QueryRow(`SELECT ASCII('A') = ANY($1)`, "{65}").Scan(&gotBool); err != nil || !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("ASCII('A') ANY = (%+v, %v), want (true, nil)", gotBool, err)
+	}
+	if err := db.QueryRow(`SELECT CAST(1 AS DOUBLE PRECISION) = ANY($1)`, "{1.0}").Scan(&gotBool); err != nil || !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("DOUBLE PRECISION cast ANY = (%+v, %v), want (true, nil)", gotBool, err)
 	}
 }

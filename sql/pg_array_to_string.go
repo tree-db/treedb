@@ -336,93 +336,164 @@ func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) strin
 				return "INT4"
 			}
 			return "INT64"
-		case query.KindUint64, query.KindFloat64:
+		case query.KindUint64:
 			return "FLOAT64"
-		case query.KindBool:
-			return "BOOL"
-		case query.KindBytes:
-			return "BYTEA"
 		}
 	case *CastExpr:
+		if t, ok := ResolveCastTarget(x.TargetType); ok {
+			if t.Kind == SQLTypeFloat4 {
+				return "FLOAT4"
+			}
+			if t.Kind == SQLTypeNumeric {
+				if norm, err := normalizeCastTargetType(x.TargetType); err == nil {
+					return norm
+				}
+				return "NUMERIC"
+			}
+			return sqlTypeToArrayToStringElem(t)
+		}
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if isTextOrVarcharNormTarget(typ) {
 			return "TEXT"
 		}
 		return typ
 	case *IdentExpr:
-		if typ, isArray := lookup(x); !isArray {
-			return typ
-		}
-	case *UnaryExpr:
-		return arrayToStringElementType(x.Child, lookup)
-	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr, *resolvedInSubqueryExpr, *resolvedExistsExpr:
-		return "BOOL"
-	}
-	return ""
-}
-
-func projectedScalarTypeWith(expr Expr, isUUID func(*IdentExpr) bool) string {
-	if isUUIDExprAST(isUUID, expr) {
-		return "UUID"
-	}
-	return arrayToStringProjectedType(expr)
-}
-
-// Projected casts and typed literals have a known type after materialization,
-// including on empty inputs. An uncast parameter still has no type here.
-func arrayToStringProjectedType(expr Expr) string {
-	switch x := expr.(type) {
-	case *CastExpr:
-		typ, _ := normalizeCastTargetType(x.TargetType)
-		if elem, _, array := strings.Cut(typ, "[]"); array {
-			return elem + "[]"
-		}
-		if typ == "TEXT" {
-			// Cast normalization also maps types backed by strings to TEXT.
-			// Only SQL character types supply text overload information.
-			switch strings.ToUpper(strings.TrimSpace(x.TargetType)) {
-			case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "BPCHAR":
-				return "TEXT"
-			default:
-				return ""
+		if lookup != nil {
+			if typ, isArray := lookup(x); !isArray {
+				return typ
 			}
 		}
-		if isTextOrVarcharNormTarget(typ) {
-			return "TEXT"
-		}
-		return typ
-	case *LiteralExpr:
-		if x.Val.Kind == query.KindString {
-			return "TEXT"
-		}
-		return arrayToStringElementType(x, nil)
+		return ""
+	case *UnaryExpr:
+		return arrayToStringElementType(x.Child, lookup)
+	case *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		return "BOOL"
 	}
-	return ""
+	var scope ExprTypeScope
+	if lookup != nil {
+		scope.LookupIdent = func(id *IdentExpr) (SQLType, bool) {
+			typ, isArray := lookup(id)
+			if isArray || typ == "" {
+				return SQLType{}, false
+			}
+			return ResolveCastTarget(typ)
+		}
+	}
+	return sqlTypeToArrayToStringElem(InferExprType(expr, scope))
+}
+
+// sqlTypeToArrayToStringElem maps a SQLType to the canonical element type name
+// expected by ARRAY_TO_STRING constructors and overload checks. Untyped string
+// literals map to "" so ARRAY['1', 2] keeps literal coercion semantics.
+func sqlTypeToArrayToStringElem(t SQLType) string {
+	if t.Kind == SQLTypeArray {
+		if t.ElemKind == SQLTypeUnknown || t.ElemKind == SQLTypeNull {
+			return ""
+		}
+		elem := sqlTypeToArrayToStringElem(SQLType{Kind: t.ElemKind})
+		if elem == "" {
+			return ""
+		}
+		dims := t.ArrayDims
+		if dims <= 0 {
+			dims = 1
+		}
+		return elem + strings.Repeat("[]", dims)
+	}
+	switch t.Kind {
+	case SQLTypeBool:
+		return "BOOL"
+	case SQLTypeInt2:
+		return "INT2"
+	case SQLTypeInt4:
+		return "INT4"
+	case SQLTypeInt8, SQLTypeUint64, SQLTypeOID:
+		return "INT64"
+	case SQLTypeFloat4, SQLTypeFloat8, SQLTypeNumeric:
+		return "FLOAT64"
+	case SQLTypeBytea:
+		return "BYTEA"
+	case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName:
+		return "TEXT"
+	case SQLTypeDate:
+		return "DATE"
+	case SQLTypeTimestamp:
+		return "TIMESTAMP"
+	case SQLTypeTimestamptz:
+		return "TIMESTAMPTZ"
+	case SQLTypeUUID:
+		return "UUID"
+	case SQLTypeJSON:
+		return "JSON"
+	case SQLTypeJSONB:
+		return "JSONB"
+	default:
+		return ""
+	}
+}
+
+// sqlTypeToMemScalarString formats a SQLType for storage in memTable.scalarTypes,
+// preserving declared non-text scalar and array types across CTEs, derived
+// tables, joins, and window projections. Untyped string literals become "TEXT"
+// once projected.
+func sqlTypeToMemScalarString(t SQLType) string {
+	if t.Kind == SQLTypeArray {
+		if t.ElemKind == SQLTypeUnknown || t.ElemKind == SQLTypeNull {
+			return ""
+		}
+		elem := sqlTypeToMemScalarString(SQLType{Kind: t.ElemKind})
+		if elem == "" {
+			return ""
+		}
+		dims := t.ArrayDims
+		if dims <= 0 {
+			dims = 1
+		}
+		return elem + strings.Repeat("[]", dims)
+	}
+	switch t.Kind {
+	case SQLTypeBool:
+		return "BOOL"
+	case SQLTypeInt2:
+		return "INT2"
+	case SQLTypeInt4:
+		return "INT4"
+	case SQLTypeInt8, SQLTypeUint64, SQLTypeOID:
+		return "INT64"
+	case SQLTypeFloat4:
+		return "FLOAT4"
+	case SQLTypeFloat8, SQLTypeNumeric:
+		return "FLOAT64"
+	case SQLTypeBytea:
+		return "BYTEA"
+	case SQLTypeText, SQLTypeUntypedLiteral:
+		return "TEXT"
+	case SQLTypeVarchar:
+		return "VARCHAR"
+	case SQLTypeBPChar:
+		return "BPCHAR"
+	case SQLTypeName:
+		return "NAME"
+	case SQLTypeDate:
+		return "DATE"
+	case SQLTypeTimestamp:
+		return "TIMESTAMP"
+	case SQLTypeTimestamptz:
+		return "TIMESTAMPTZ"
+	case SQLTypeUUID:
+		return "UUID"
+	case SQLTypeJSON:
+		return "JSON"
+	case SQLTypeJSONB:
+		return "JSONB"
+	default:
+		return ""
+	}
 }
 
 func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
-	switch col.Type {
-	case collections.RowColInt64:
-		switch rowDeclaredSQLType(col) {
-		case "SMALLINT":
-			return "INT2"
-		case "INTEGER":
-			return "INT4"
-		}
-		return "INT64"
-	case collections.RowColUint64:
-		return "INT64"
-	case collections.RowColFloat64:
-		return "FLOAT64"
-	case collections.RowColBool:
-		return "BOOL"
-	case collections.RowColString:
-		if isUUIDDeclaredType(col.DeclaredType) {
-			return "UUID"
-		}
-		return "TEXT"
-	case collections.RowColBytes:
-		return "BYTEA"
+	if col.ArrayElementType != "" {
+		return ""
 	}
-	return ""
+	return sqlTypeToArrayToStringElem(TypeFromRowColumn(col))
 }

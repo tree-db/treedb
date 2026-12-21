@@ -201,9 +201,10 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if len(isJSONArrCol) > 0 {
 			jsonArrFn = isJSONArrCol[0]
 		}
-		shapes := make([]jsonbValueShape, len(args)/2)
+		scope := exprTypeScopeForJSONB(lookupCol, jsonArrFn)
+		shapes := make([]jsonbBuildValShape, len(args)/2)
 		for i := 1; i < len(fn.Args); i += 2 {
-			shapes[i/2] = classifyJSONBValueShape(fn.Args[i], lookupCol, jsonArrFn)
+			shapes[i/2] = classifyJSONBBuildValShape(fn.Args[i], scope, lookupCol)
 		}
 		var maxBytes int64
 		if conn := catalogConn(ctx); conn != nil {
@@ -766,42 +767,80 @@ func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathSt
 	return spStmt, nil
 }
 
-type jsonbValueShape struct {
-	isJSON       bool
-	isNull       bool
-	allJSONElems bool
-	elems        []jsonbValueShape
+// jsonbBuildValShape carries the inferred SQLType of a jsonb_build_object value.
+// elems is populated only for heterogeneous literal ArrayExpr nodes such as
+// ARRAY['123', '{}'::jsonb] where MergeBranchTypes would skip the untyped literal.
+type jsonbBuildValShape struct {
+	typ   SQLType
+	elems []jsonbBuildValShape
 }
 
-func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol func(*IdentExpr) bool) jsonbValueShape {
-	if arr, ok := e.(*ArrayExpr); ok {
-		elems := make([]jsonbValueShape, len(arr.Elements))
-		for i, elem := range arr.Elements {
-			elems[i] = classifyJSONBValueShape(elem, lookupCol, isJSONArrCol)
+func exprTypeScopeForJSONB(lookupCol sqlColTypeLookup, isJSONArrCol func(*IdentExpr) bool) ExprTypeScope {
+	if lookupCol == nil && isJSONArrCol == nil {
+		return ExprTypeScope{}
+	}
+	return ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			if isJSONArrCol != nil && isJSONArrCol(id) {
+				return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: 1}, true
+			}
+			if lookupCol != nil {
+				if typ, isArr, found := lookupCol(id); found {
+					if typ == collections.RowColJSON {
+						if isArr {
+							return SQLType{}, false
+						}
+						return SQLType{Kind: SQLTypeJSONB}, true
+					}
+					if !isArr {
+						return TypeFromRowColumn(collections.RowColumnDef{Type: typ}), true
+					}
+				}
+			}
+			return SQLType{}, false
+		},
+	}
+}
+
+func hasNestedJSONShape(elems []jsonbBuildValShape) bool {
+	for _, es := range elems {
+		if es.typ.IsJSONScalar() || es.typ.IsJSONArray() || hasNestedJSONShape(es.elems) {
+			return true
 		}
-		return jsonbValueShape{elems: elems}
 	}
-	if isNullLiteralExpr(e) {
-		return jsonbValueShape{isNull: true}
-	}
-	if cs, ok := e.(*CaseExpr); ok {
-		var branchShapes []jsonbValueShape
-		for _, w := range cs.Whens {
-			if isNullLiteralExpr(w.Result) {
+	return false
+}
+
+func classifyJSONBBuildValShape(e Expr, scope ExprTypeScope, lookupCol sqlColTypeLookup) jsonbBuildValShape {
+	if arr, ok := e.(*ArrayExpr); ok {
+		if len(arr.Elements) == 0 {
+			return jsonbBuildValShape{}
+		}
+		elems := make([]jsonbBuildValShape, len(arr.Elements))
+		allJSON := true
+		anyJSON := false
+		for i, elem := range arr.Elements {
+			es := classifyJSONBBuildValShape(elem, scope, lookupCol)
+			elems[i] = es
+			if es.typ.Kind == SQLTypeNull {
 				continue
 			}
-			branchShapes = append(branchShapes, classifyJSONBValueShape(w.Result, lookupCol, isJSONArrCol))
+			if es.typ.IsJSONScalar() || es.typ.IsJSONArray() {
+				anyJSON = true
+			} else {
+				allJSON = false
+			}
 		}
-		if cs.Else != nil && !isNullLiteralExpr(cs.Else) {
-			branchShapes = append(branchShapes, classifyJSONBValueShape(cs.Else, lookupCol, isJSONArrCol))
+		if allJSON && anyJSON {
+			return jsonbBuildValShape{typ: SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: 1}}
 		}
-		return mergeJSONBValueShapes(branchShapes)
+		if anyJSON || hasNestedJSONShape(elems) {
+			return jsonbBuildValShape{elems: elems}
+		}
+		return jsonbBuildValShape{}
 	}
 	if sub, ok := e.(*SubscriptExpr); ok {
-		ts := classifyJSONBValueShape(sub.Target, lookupCol, isJSONArrCol)
-		if ts.allJSONElems {
-			return jsonbValueShape{isJSON: true}
-		}
+		ts := classifyJSONBBuildValShape(sub.Target, scope, lookupCol)
 		if len(ts.elems) > 0 {
 			if lit, ok := sub.Index.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 				idx := int(lit.Val.I64)
@@ -809,120 +848,44 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 					return ts.elems[idx-1]
 				}
 			}
-			if shapeIsAllJSONElems(ts) {
-				return jsonbValueShape{isJSON: true}
-			}
 		}
-	}
-	if fn, ok := e.(*FuncExpr); ok && (strings.EqualFold(fn.Name, "NULLIF") || strings.EqualFold(fn.Name, "MIN") || strings.EqualFold(fn.Name, "MAX")) && len(fn.Args) >= 1 {
-		return classifyJSONBValueShape(fn.Args[0], lookupCol, isJSONArrCol)
+		if ts.typ.IsJSONArray() {
+			if ts.typ.ArrayDims > 1 {
+				return jsonbBuildValShape{typ: SQLType{Kind: SQLTypeArray, ElemKind: ts.typ.ElemKind, ArrayDims: ts.typ.ArrayDims - 1}}
+			}
+			return jsonbBuildValShape{typ: SQLType{Kind: ts.typ.ElemKind}}
+		}
 	}
 	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "ARRAY_AGG") && len(fn.Args) == 1 {
-		elemShape := classifyJSONBValueShape(fn.Args[0], lookupCol, isJSONArrCol)
-		if elemShape.isJSON || elemShape.allJSONElems || shapeIsAllJSONElems(elemShape) {
-			return jsonbValueShape{allJSONElems: true}
-		}
-		return jsonbValueShape{}
-	}
-	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "COALESCE") {
-		var branchShapes []jsonbValueShape
-		for _, a := range fn.Args {
-			if isNullLiteralExpr(a) {
-				continue
-			}
-			branchShapes = append(branchShapes, classifyJSONBValueShape(a, lookupCol, isJSONArrCol))
-		}
-		return mergeJSONBValueShapes(branchShapes)
-	}
-	if c, ok := e.(*CastExpr); ok {
-		if elem, isArr := parseArrayColumnTypeName(c.TargetType); isArr && (strings.EqualFold(elem, "JSON") || strings.EqualFold(elem, "JSONB")) {
-			return jsonbValueShape{allJSONElems: true}
-		}
-	}
-	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
-		if typ, isArr, found := lookupCol(id); found && typ == collections.RowColJSON {
-			if isArr {
-				if isJSONArrCol != nil && isJSONArrCol(id) {
-					return jsonbValueShape{allJSONElems: true}
+		es := classifyJSONBBuildValShape(fn.Args[0], scope, lookupCol)
+		if es.typ.IsJSONScalar() || es.typ.IsJSONArray() {
+			dims := 1
+			if es.typ.IsJSONArray() {
+				dims = es.typ.ArrayDims
+				if dims <= 0 {
+					dims = 1
 				}
-				return jsonbValueShape{}
+				dims++
 			}
-			return jsonbValueShape{isJSON: true}
+			return jsonbBuildValShape{typ: SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: dims}}
+		}
+		if len(es.elems) == 0 {
+			return jsonbBuildValShape{}
 		}
 	}
-	if lookupCol != nil {
-		return jsonbValueShape{isJSON: classifySQLJSONBExpr(e, lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(e)}
+	t := InferExprType(e, scope)
+	if t.IsJSONScalar() || t.IsJSONArray() {
+		return jsonbBuildValShape{typ: t}
 	}
-	return jsonbValueShape{isJSON: isSQLJSONTypedExpr(e)}
+	if t.Kind == SQLTypeUnknown || t.Kind == SQLTypeText {
+		if (lookupCol != nil && classifySQLJSONBExpr(e, lookupCol) == sqlJSONBYes) || isSQLJSONTypedExpr(e) {
+			return jsonbBuildValShape{typ: SQLType{Kind: SQLTypeJSONB}}
+		}
+	}
+	return jsonbBuildValShape{typ: t}
 }
 
-func shapeIsAllJSONElems(s jsonbValueShape) bool {
-	if s.allJSONElems {
-		return true
-	}
-	if len(s.elems) == 0 {
-		return false
-	}
-	hasJSON := false
-	for _, e := range s.elems {
-		if e.isNull {
-			continue
-		}
-		if !e.isJSON && !shapeIsAllJSONElems(e) {
-			return false
-		}
-		hasJSON = true
-	}
-	return hasJSON
-}
-
-func shapeIsAllNullElems(s jsonbValueShape) bool {
-	if len(s.elems) == 0 {
-		return false
-	}
-	for _, e := range s.elems {
-		if !e.isNull && !shapeIsAllNullElems(e) {
-			return false
-		}
-	}
-	return true
-}
-
-func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
-	hasJSON := false
-	hasElems := false
-	allElemsJSON := true
-	var firstElems jsonbValueShape
-	for _, s := range shapes {
-		if s.allJSONElems {
-			return jsonbValueShape{allJSONElems: true}
-		}
-		if s.isJSON {
-			hasJSON = true
-		}
-		if len(s.elems) > 0 {
-			if shapeIsAllNullElems(s) {
-				continue
-			}
-			if !hasElems {
-				hasElems = true
-				firstElems = s
-			}
-			if !shapeIsAllJSONElems(s) {
-				allElemsJSON = false
-			}
-		}
-	}
-	if hasElems {
-		if allElemsJSON {
-			return jsonbValueShape{allJSONElems: true}
-		}
-		return firstElems
-	}
-	return jsonbValueShape{isJSON: hasJSON}
-}
-
-func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, maxBytes int64) (query.Value, error) {
+func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbBuildValShape, maxBytes int64) (query.Value, error) {
 	if maxBytes <= 0 {
 		maxBytes = query.DefaultMaxMemoryBytes
 	}
@@ -932,7 +895,7 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 	type jsonbPair struct {
 		key   string
 		val   query.Value
-		shape jsonbValueShape
+		shape jsonbBuildValShape
 	}
 	pairs := make([]jsonbPair, 0, len(args)/2)
 	indexByKey := make(map[string]int, len(args)/2)
@@ -945,7 +908,7 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 			return query.Value{}, schemaErr("22023", "key value must be scalar, not array, composite, or json object")
 		}
 		keyStr := jsonbObjectKeyString(k)
-		var shape jsonbValueShape
+		var shape jsonbBuildValShape
 		if shapes != nil && i/2 < len(shapes) {
 			shape = shapes[i/2]
 		}
@@ -980,8 +943,8 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 	return query.StringValue(buf.String()), nil
 }
 
-func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValueShape, maxBytes int64) error {
-	if shape.isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
+func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbBuildValShape, maxBytes int64) error {
+	if shape.typ.IsJSONScalar() && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
 		raw := v.Bytes
 		if maxBytes > 0 && (int64(len(raw)) > maxBytes || int64(buf.Len())+int64(len(raw)) > maxBytes) {
 			return query.ErrMemoryLimitExceeded
@@ -996,15 +959,19 @@ func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValue
 			return nil
 		}
 	}
-	if (shape.allJSONElems || len(shape.elems) > 0) && v.Kind == query.KindArray {
+	if (shape.typ.IsJSONArray() || len(shape.elems) > 0) && v.Kind == query.KindArray {
 		buf.WriteByte('[')
 		for i, elem := range v.Elems {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			var es jsonbValueShape
-			if shape.allJSONElems {
-				es = jsonbValueShape{isJSON: true, allJSONElems: true}
+			var es jsonbBuildValShape
+			if shape.typ.IsJSONArray() {
+				if elem.Kind == query.KindArray {
+					es = jsonbBuildValShape{typ: shape.typ}
+				} else {
+					es = jsonbBuildValShape{typ: SQLType{Kind: shape.typ.ElemKind}}
+				}
 			} else if i < len(shape.elems) {
 				es = shape.elems[i]
 			}
@@ -1163,224 +1130,98 @@ func stripCastTypeModifier(target string) string {
 	return base
 }
 
-func isQuantifiedIntCastTarget(target string) bool {
-	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
-	case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT":
-		return true
-	default:
-		return false
+func exprTypeScopeForQuantified(lookup sqlColTypeLookup) ExprTypeScope {
+	if lookup == nil {
+		return ExprTypeScope{}
+	}
+	return ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			colType, isArr, ok := lookup(id)
+			if !ok || isArr {
+				return SQLType{}, false
+			}
+			return TypeFromRowColumn(collections.RowColumnDef{Type: colType}), true
+		},
 	}
 }
 
-func isQuantifiedFloatCastTarget(target string) bool {
-	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
-	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
-		return true
-	default:
-		return false
+func quantifiedArrayElemType(lhs Expr, scope ExprTypeScope) SQLType {
+	// Keep existing widening behavior for explicit INT/INTEGER casts while
+	// preserving strict INT2[]/INT4[] overflow checks.
+	if c, ok := lhs.(*CastExpr); ok {
+		base := stripCastTypeModifier(c.TargetType)
+		if base == "INT" || base == "INTEGER" {
+			return SQLType{Kind: SQLTypeInt8}
+		}
 	}
+	return InferExprType(lhs, scope)
 }
 
-func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
-	switch x := lhs.(type) {
-	case *IdentExpr:
-		if lookup != nil {
-			if colType, isArr, ok := lookup(x); ok && !isArr {
-				switch colType {
-				case collections.RowColInt64, collections.RowColUint64:
-					return "INT8[]"
-				case collections.RowColFloat64:
-					return "FLOAT8[]"
-				case collections.RowColBool:
-					return "BOOL[]"
-				case collections.RowColString:
-					return "TEXT[]"
-				case collections.RowColBytes:
-					return "BYTEA[]"
-				case collections.RowColJSON:
-					return "JSON[]"
-				}
-			}
-		}
-	case *LiteralExpr:
-		switch x.Val.Kind {
-		case query.KindInt64, query.KindUint64:
-			return "INT8[]"
-		case query.KindFloat64:
-			return "FLOAT8[]"
-		case query.KindBool:
-			return "BOOL[]"
-		case query.KindString:
-			return "TEXT[]"
-		case query.KindBytes:
-			return "BYTEA[]"
-		}
-	case *CastExpr:
-		base := stripCastTypeModifier(x.TargetType)
-		if !strings.HasSuffix(base, "[]") && base != "" {
-			switch base {
-			case "INT2", "SMALLINT":
-				return "INT2[]"
-			case "INT4":
-				return "INT4[]"
-			}
-			if isQuantifiedIntCastTarget(base) {
-				return "INT8[]"
-			}
-			return base + "[]"
-		}
-	case *BinaryExpr:
-		switch x.Op {
-		case query.OpDiv, query.OpPow:
-			return "FLOAT8[]"
-		case query.OpConcat:
-			return "TEXT[]"
-		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
-			return "INT8[]"
-		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
-			l := quantifiedArrayParamCastTarget(x.Left, lookup)
-			r := quantifiedArrayParamCastTarget(x.Right, lookup)
-			if isQuantifiedFloatCastTarget(l) || isQuantifiedFloatCastTarget(r) {
-				return "FLOAT8[]"
-			}
-			if isQuantifiedIntCastTarget(l) || isQuantifiedIntCastTarget(r) {
-				return "INT8[]"
-			}
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
-			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
-			query.OpTextSearchMatch:
-			return "BOOL[]"
-		}
-	case *InExpr, *BetweenExpr, *LikeExpr:
-		return "BOOL[]"
-	case *UnaryExpr:
-		switch x.Op {
-		case query.OpNeg:
-			return quantifiedArrayParamCastTarget(x.Child, lookup)
-		case query.OpBitNot:
-			return "INT8[]"
-		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
-			return "BOOL[]"
-		}
-	case *FuncExpr:
-		switch strings.ToUpper(strings.TrimSpace(x.Name)) {
-		case "ABS":
-			if len(x.Args) == 1 {
-				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
-			}
-		case "AVG", "ROUND", "RANDOM":
-			return "FLOAT8[]"
-		case "SUM":
-			if len(x.Args) == 1 && isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(x.Args[0], lookup)) {
-				return "FLOAT8[]"
-			}
-			return "INT8[]"
-		case "MIN", "MAX":
-			if len(x.Args) >= 1 {
-				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
-			}
-		case "NULLIF":
-			if len(x.Args) >= 1 {
-				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
-			}
-		case "COALESCE":
-			var out string
-			for _, arg := range x.Args {
-				t := quantifiedArrayParamCastTarget(arg, lookup)
-				if t == "" {
-					continue
-				}
-				if out == "" {
-					out = t
-					continue
-				}
-				if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
-					out = "FLOAT8[]"
-				}
-			}
-			return out
-		case "MOD":
-			for _, arg := range x.Args {
-				if isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(arg, lookup)) {
-					return "FLOAT8[]"
-				}
-			}
-			return "INT8[]"
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "DIV", "ASCII", "WIDTH_BUCKET":
-			return "INT8[]"
-		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
-			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT",
-			"QUOTE_LITERAL", "QUOTE_IDENT", "QUOTE_NULLABLE":
-			return "TEXT[]"
-		}
-	case *CaseExpr:
-		var out string
-		merge := func(expr Expr) {
-			t := quantifiedArrayParamCastTarget(expr, lookup)
-			if t == "" {
-				return
-			}
-			if out == "" {
-				out = t
-				return
-			}
-			if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
-				out = "FLOAT8[]"
-			}
-		}
-		for _, w := range x.Whens {
-			merge(w.Result)
-		}
-		merge(x.Else)
-		return out
-	}
-	return ""
-}
-
-func reconcileQuantifiedCastTarget(existing, candidate string) string {
-	if existing == "" {
-		return candidate
-	}
-	if candidate == "" || existing == candidate {
-		return existing
-	}
-	if (isQuantifiedIntCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) ||
-		(isQuantifiedFloatCastTarget(existing) && isQuantifiedIntCastTarget(candidate)) ||
-		(isQuantifiedFloatCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) {
-		return "FLOAT8[]"
-	}
-	if isQuantifiedIntCastTarget(existing) && isQuantifiedIntCastTarget(candidate) {
-		if existing == "INT8[]" || candidate == "INT8[]" {
-			return "INT8[]"
-		}
-		if existing == "INT4[]" || candidate == "INT4[]" {
-			return "INT4[]"
-		}
+func sqlTypeToQuantifiedArrayTarget(t SQLType) string {
+	switch t.Kind {
+	case SQLTypeInt2:
 		return "INT2[]"
+	case SQLTypeInt4:
+		return "INT4[]"
+	case SQLTypeInt8, SQLTypeUint64, SQLTypeOID:
+		return "INT8[]"
+	case SQLTypeFloat4, SQLTypeFloat8, SQLTypeNumeric:
+		return "FLOAT8[]"
+	case SQLTypeBool:
+		return "BOOL[]"
+	case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUntypedLiteral:
+		return "TEXT[]"
+	case SQLTypeBytea:
+		return "BYTEA[]"
+	case SQLTypeUUID:
+		return "UUID[]"
+	case SQLTypeDate:
+		return "DATE[]"
+	case SQLTypeTimestamp:
+		return "TIMESTAMP[]"
+	case SQLTypeTimestamptz:
+		return "TIMESTAMPTZ[]"
+	case SQLTypeJSON, SQLTypeJSONB:
+		return "JSON[]"
+	default:
+		return ""
 	}
-	return existing
 }
 
-func collectSelectQuantifiedParamTargets(stmt *SelectStmt, lookup sqlColTypeLookup) map[int]string {
+func collectSelectQuantifiedParamTargets(stmt *SelectStmt, scope ExprTypeScope) (map[int]string, error) {
 	if stmt == nil {
-		return nil
+		return nil, nil
 	}
-	var out map[int]string
+	var typesByParam map[int]SQLType
+	var firstErr error
 	var walkExpr func(e Expr)
 	walkExpr = func(e Expr) {
-		if e == nil {
+		if e == nil || firstErr != nil {
 			return
 		}
 		switch x := e.(type) {
 		case *BinaryExpr:
 			if _, arrArg, ok := isQuantifiedArrayFunc(x.Right); ok {
 				if pe, ok := arrArg.(*ParamExpr); ok {
-					if target := quantifiedArrayParamCastTarget(x.Left, lookup); target != "" {
-						if out == nil {
-							out = make(map[int]string)
+					cand := quantifiedArrayElemType(x.Left, scope)
+					if cand.Kind != SQLTypeUnknown && cand.Kind != SQLTypeNull &&
+						cand.Kind != SQLTypeUntypedParam && cand.Kind != SQLTypeArray {
+						if typesByParam == nil {
+							typesByParam = make(map[int]SQLType)
 						}
-						out[pe.Index] = reconcileQuantifiedCastTarget(out[pe.Index], target)
+						if existing, exists := typesByParam[pe.Index]; exists {
+							merged, err := MergeBranchTypes([]SQLType{existing, cand})
+							if err != nil {
+								firstErr = &SQLStateError{
+									Code:    "42804",
+									Message: fmt.Sprintf("conflicting types for parameter $%d: %s vs %s", pe.Index+1, existing, cand),
+								}
+								return
+							}
+							typesByParam[pe.Index] = merged
+						} else {
+							typesByParam[pe.Index] = cand
+						}
 					}
 				}
 			}
@@ -1432,17 +1273,36 @@ func collectSelectQuantifiedParamTargets(stmt *SelectStmt, lookup sqlColTypeLook
 	for _, ob := range stmt.OrderBy {
 		walkExpr(ob.Expr)
 	}
-	return out
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if len(typesByParam) == 0 {
+		return nil, nil
+	}
+	out := make(map[int]string, len(typesByParam))
+	for idx, typ := range typesByParam {
+		if target := sqlTypeToQuantifiedArrayTarget(typ); target != "" {
+			out[idx] = target
+		}
+	}
+	return out, nil
 }
 
 func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, lookup sqlColTypeLookup, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
+	return lowerQuantifiedArrayParamExprWithTarget(ctx, lhs, arrArg, arrExpr, "", exprTypeScopeForQuantified(lookup), sessionLookup)
+}
+
+func lowerQuantifiedArrayParamExprWithTarget(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, reconciledTarget string, scope ExprTypeScope, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
 	if _, ok := arrArg.(*ParamExpr); !ok {
 		return arrExpr, nil
 	}
 	if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
 		return arrExpr, nil
 	}
-	target := quantifiedArrayParamCastTarget(lhs, lookup)
+	target := reconciledTarget
+	if target == "" {
+		target = sqlTypeToQuantifiedArrayTarget(quantifiedArrayElemType(lhs, scope))
+	}
 	if target == "" {
 		return arrExpr, nil
 	}

@@ -440,7 +440,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			}
 		}
 		switch upper {
-		case "MOD", "ROUND", "DIV", "GCD", "LCM", "WIDTH_BUCKET":
+		case "MOD", "ROUND", "SQRT", "DIV", "GCD", "LCM", "WIDTH_BUCKET":
 			if len(n.Args) == 0 {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
@@ -477,9 +477,11 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":
-				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isNonNegativeIntLiteral(n.Args[1])) {
+				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isIntLiteralExpr(n.Args[1])) {
 					return SQLType{Kind: SQLTypeInt8}
 				}
+				return SQLType{Kind: SQLTypeFloat8}
+			case "SQRT":
 				return SQLType{Kind: SQLTypeFloat8}
 			default:
 				return SQLType{Kind: SQLTypeInt8}
@@ -666,19 +668,15 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	return merged
 }
 
-func isNonNegativeIntLiteral(e Expr) bool {
+func isIntLiteralExpr(e Expr) bool {
+	if u, ok := e.(*UnaryExpr); ok && u.Op == query.OpNeg {
+		e = u.Child
+	}
 	lit, ok := e.(*LiteralExpr)
 	if !ok {
 		return false
 	}
-	switch lit.Val.Kind {
-	case query.KindInt64:
-		return lit.Val.I64 >= 0
-	case query.KindUint64:
-		return true
-	default:
-		return false
-	}
+	return lit.Val.Kind == query.KindInt64 || lit.Val.Kind == query.KindUint64
 }
 
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {

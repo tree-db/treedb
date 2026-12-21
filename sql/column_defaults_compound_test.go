@@ -445,4 +445,34 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gVal != 1 || lVal != 6 {
 		t.Fatalf("ok_gcd_lcm_int: got (g=%d, l=%d), want (1, 6)", gVal, lVal)
 	}
+
+	// SQRT(RANDOM()) / 2 returns FLOAT8 cleanly.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_sqrt_div (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT (SQRT(RANDOM()) / 2))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_sqrt_div failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_sqrt_div (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_sqrt_div failed: %v", err)
+	}
+	var sqrtF float64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT f FROM ok_sqrt_div WHERE id = 1`).Scan(&sqrtF); err != nil {
+		t.Fatalf("SELECT from ok_sqrt_div failed: %v", err)
+	}
+	if sqrtF < 0 || sqrtF > 0.5 {
+		t.Fatalf("ok_sqrt_div.f: got %v, want in [0, 0.5]", sqrtF)
+	}
+
+	// ROUND on integer arg0 with negative integer precision also preserves integer type.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_neg_bitand (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd_neg'), -1) & 15))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_round_neg_bitand failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_neg_bitand (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_round_neg_bitand failed: %v", err)
+	}
+	var rndNegN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_neg_bitand WHERE id = 1`).Scan(&rndNegN); err != nil {
+		t.Fatalf("SELECT from ok_round_neg_bitand failed: %v", err)
+	}
+	if rndNegN != 0 {
+		t.Fatalf("ok_round_neg_bitand.n: got %d, want 0", rndNegN)
+	}
 }

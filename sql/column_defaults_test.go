@@ -1020,17 +1020,88 @@ func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_tbl (id, n) VALUES (1, 1), (11, 2)`); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err == nil {
-		t.Fatal("expected partitioned UPDATE with volatile DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	// Zero-row match must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT WHERE id = 999`); err != nil {
+		t.Fatalf("partitioned UPDATE 0-row match: %v", err)
 	}
 	var cur int64
 	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
-		t.Fatalf("currval: %v", err)
+		t.Fatalf("currval after 0-row match: %v", err)
 	}
 	if cur != 10 {
-		t.Fatalf("rejected partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
+		t.Fatalf("0-row partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
+	}
+
+	// Two-row match across two partitions advances sequence exactly twice (11, 12).
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err != nil {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 12 {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT currval=%d, want 12", cur)
+	}
+	var n1, n11 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 11`).Scan(&n11); err != nil {
+		t.Fatal(err)
+	}
+	if !((n1 == 11 && n11 == 12) || (n1 == 12 && n11 == 11)) {
+		t.Fatalf("partitioned rows got n1=%d n11=%d, want {11,12}", n1, n11)
+	}
+
+	// Partitioned UPDATE ... FROM with volatile DEFAULT evaluates once per matched row.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT part_upd_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT FROM part_upd_src WHERE part_upd_tbl.id = part_upd_src.id`); err != nil {
+		t.Fatalf("partitioned UPDATE FROM volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after UPDATE FROM: %v", err)
+	}
+	if cur != 13 {
+		t.Fatalf("partitioned UPDATE FROM currval=%d, want 13", cur)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 1`).Scan(&n1); err != nil || n1 != 13 {
+		t.Fatalf("part_upd_tbl id=1 after UPDATE FROM: n=%d err=%v, want 13", n1, err)
+	}
+
+	// Partitioned UPDATE with volatile DEFAULT on partition key evaluates once during preflight routing.
+	var sv2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_pk_s', 0)`).Scan(&sv2); err != nil {
+		t.Fatalf("setval part_pk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pk_tbl (id INT NOT NULL DEFAULT nextval('part_pk_s'), v TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pk_c1 PARTITION OF part_pk_tbl FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pk_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pk_tbl (id, v) VALUES (50, 'a')`); err != nil {
+		t.Fatalf("INSERT part_pk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_pk_tbl SET id = DEFAULT WHERE v = 'a'`); err != nil {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT on partition key: %v", err)
+	}
+	var gotID int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM part_pk_tbl WHERE v = 'a'`).Scan(&gotID); err != nil {
+		t.Fatalf("SELECT part_pk_tbl: %v", err)
+	}
+	if gotID != 1 {
+		t.Fatalf("part_pk_tbl id=%d, want 1 (single evaluation)", gotID)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_pk_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval part_pk_s: %v", err)
+	}
+	if cur != 1 {
+		t.Fatalf("partitioned UPDATE on partition key double-evaluated sequence: currval=%d, want 1", cur)
 	}
 }
 
@@ -1111,14 +1182,19 @@ func TestColumnDefaultsPartitionKeyVolatileDefaultUpdateRejected(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO pk_vol_p (id, v) VALUES (1, 100)`); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err == nil {
-		t.Fatal("expected UPDATE of partition key to volatile DEFAULT to fail closed")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE of partition key to volatile DEFAULT within same partition failed: %v", err)
 	}
-	var v int64
-	if err := conn.QueryRowContext(ctx, `SELECT v FROM pk_vol_p WHERE id = 1`).Scan(&v); err != nil || v != 100 {
-		t.Fatalf("row should remain unchanged at id=1 v=100, got v=%d err=%v", v, err)
+	var gotID, v int64
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM pk_vol_p WHERE id = 9`).Scan(&gotID, &v); err != nil || gotID != 9 || v != 100 {
+		t.Fatalf("expected row at id=9 v=100 (single eval), got id=%d v=%d err=%v", gotID, v, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('pk_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval pk_vol_s: %v", err)
+	}
+	if cur != 9 {
+		t.Fatalf("partition key volatile DEFAULT double-evaluated sequence: currval=%d, want 9", cur)
 	}
 }
 
@@ -2165,17 +2241,15 @@ func TestColumnDefaultsDSTWallClockInvalidTemporalCompoundTypeAndZeroMatchNotNul
 	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_src (id) VALUES (1)`); err != nil {
 		t.Fatalf("INSERT part_upd_from_src: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err == nil {
-		t.Fatal("expected partitioned UPDATE ... FROM with parent DEFAULT to fail closed")
-	} else if !strings.Contains(err.Error(), "DEFAULT in UPDATE FROM") {
-		t.Fatalf("expected DEFAULT in UPDATE FROM error, got: %v", err)
+	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err != nil {
+		t.Fatalf("partitioned UPDATE ... FROM with parent DEFAULT failed: %v", err)
 	}
 	var gotV int64
 	if err := db.QueryRowContext(ctx, `SELECT v FROM part_upd_from_parent WHERE id = 1`).Scan(&gotV); err != nil {
 		t.Fatalf("SELECT part_upd_from_parent: %v", err)
 	}
-	if gotV != 10 {
-		t.Fatalf("rejected partitioned UPDATE ... FROM mutated row: got v=%d, want 10", gotV)
+	if gotV != 7 {
+		t.Fatalf("partitioned UPDATE ... FROM with parent DEFAULT: got v=%d, want 7", gotV)
 	}
 }
 

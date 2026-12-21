@@ -1156,7 +1156,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 	case query.KindUint64:
 		return strconv.AppendUint(dst, v.U64, 10), nil
 	case query.KindFloat64:
-		return strconv.AppendFloat(dst, v.F64, 'g', -1, 64), nil
+		return appendEncodedText(dst, v.F64, oid)
 	case query.KindString:
 		return appendEncodedTextCoerced(dst, v.Bytes, oid, true)
 	case query.KindBytes:
@@ -1165,13 +1165,6 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 		}
 		return append(dst, v.Bytes...), nil
 	case query.KindArray:
-		if oid == OIDNameArray {
-			elems := make([]string, len(v.Elems))
-			for i, e := range v.Elems {
-				elems[i] = e.AsString()
-			}
-			return appendPGArrayText(dst, elems), nil
-		}
 		if isPGArrayOID(oid) {
 			return appendPGQueryValueArrayText(dst, v.Elems, oid)
 		}
@@ -1429,11 +1422,15 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid, true)
 	case query.KindArray:
 		if oid == OIDNameArray {
-			elems := make([]string, len(v.Elems))
+			elems := make([]*string, len(v.Elems))
 			for i, e := range v.Elems {
-				elems[i] = e.AsString()
+				if e.IsNullOrMissing() {
+					continue
+				}
+				s := e.AsString()
+				elems[i] = &s
 			}
-			return appendPGNameArrayBinary(dst, elems), nil
+			return appendPGNullableNameArrayBinary(dst, elems), nil
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
@@ -1607,8 +1604,8 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		}
 		return binary.BigEndian.AppendUint32(dst, uint32(x)), nil
 	case OIDNameArray:
-		if elems, ok := decodeStringArrayValue(v); ok {
-			return appendPGNameArrayBinary(dst, elems), nil
+		if elems, ok := decodeNullableStringArrayValue(v); ok {
+			return appendPGNullableNameArrayBinary(dst, elems), nil
 		}
 		return dst, &PGError{
 			Code:    SQLStateFeatureNotSupported,
@@ -1635,7 +1632,14 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		return appendEncodedBinary(dst, int64(x), oid)
 	case float64:
 		if oid == OIDFloat4 {
-			return binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(x))), nil
+			f32 := float32(x)
+			if !math.IsInf(x, 0) && math.IsInf(float64(f32), 0) {
+				return dst, &PGError{
+					Code:    "22003",
+					Message: fmt.Sprintf("value %g is out of range for type real", x),
+				}
+			}
+			return binary.BigEndian.AppendUint32(dst, math.Float32bits(f32)), nil
 		}
 		return binary.BigEndian.AppendUint64(dst, math.Float64bits(x)), nil
 	case float32:
@@ -1742,6 +1746,18 @@ func isValidPGNumericText(s string) bool {
 }
 
 func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) ([]byte, error) {
+	if isPGArrayOID(oid) {
+		parsed, err := query.EvalPGArrayToStringCast(query.StringValue(string(raw)), "TEXT[]", nil)
+		if err != nil {
+			code := SQLStateInvalidTextRepr
+			var stater interface{ SQLState() string }
+			if errors.As(err, &stater) && stater.SQLState() != "" {
+				code = stater.SQLState()
+			}
+			return dst, &PGError{Code: code, Message: err.Error()}
+		}
+		return appendPGQueryValueArrayText(dst, parsed.Elems, oid)
+	}
 	switch oid {
 	case OIDInt2, OIDInt4, OIDInt8, OIDOID, OIDFloat4, OIDFloat8, OIDBool:
 		decoded, err := decodeParamText(raw, oid)
@@ -1841,11 +1857,6 @@ func appendPGArrayCoercedElem(dst []byte, raw []byte, elemOID uint32, isText boo
 }
 
 func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
-	if oid == OIDNameArray {
-		if elems, ok := decodeStringArrayValue(v); ok {
-			return appendPGArrayText(dst, elems), nil
-		}
-	}
 	if isPGArrayOID(oid) {
 		if elems, ok := decodeAnyArrayValue(v); ok {
 			return appendPGAnyArrayText(dst, elems, oid)
@@ -1859,6 +1870,16 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	case int32:
 		return strconv.AppendInt(dst, int64(x), 10), nil
 	case float64:
+		if oid == OIDFloat4 {
+			f32 := float32(x)
+			if !math.IsInf(x, 0) && math.IsInf(float64(f32), 0) {
+				return dst, &PGError{
+					Code:    "22003",
+					Message: fmt.Sprintf("value %g is out of range for type real", x),
+				}
+			}
+			return strconv.AppendFloat(dst, float64(f32), 'g', -1, 32), nil
+		}
 		return strconv.AppendFloat(dst, x, 'g', -1, 64), nil
 	case float32:
 		return strconv.AppendFloat(dst, float64(x), 'g', -1, 32), nil
@@ -1879,17 +1900,24 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	}
 }
 
-func decodeStringArrayValue(v any) ([]string, bool) {
+func decodeNullableStringArrayValue(v any) ([]*string, bool) {
 	switch x := v.(type) {
-	case []string:
+	case []*string:
 		return x, true
+	case []string:
+		out := make([]*string, len(x))
+		for i := range x {
+			s := x[i]
+			out[i] = &s
+		}
+		return out, true
 	case []byte:
-		var elems []string
+		var elems []*string
 		if err := json.Unmarshal(x, &elems); err == nil {
 			return elems, true
 		}
 	case string:
-		var elems []string
+		var elems []*string
 		if err := json.Unmarshal([]byte(x), &elems); err == nil {
 			return elems, true
 		}
@@ -1967,7 +1995,11 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value, oid uint32) ([
 		case query.KindUint64:
 			dst = strconv.AppendUint(dst, e.U64, 10)
 		case query.KindFloat64:
-			dst = strconv.AppendFloat(dst, e.F64, 'g', -1, 64)
+			var err error
+			dst, err = appendEncodedText(dst, e.F64, elemOID)
+			if err != nil {
+				return dst, err
+			}
 		case query.KindString:
 			var err error
 			dst, err = appendPGArrayCoercedElem(dst, e.Bytes, elemOID, true)
@@ -2187,20 +2219,40 @@ func appendPGArrayText(dst []byte, elems []string) []byte {
 }
 
 func appendPGNameArrayBinary(dst []byte, elems []string) []byte {
+	nullable := make([]*string, len(elems))
+	for i := range elems {
+		s := elems[i]
+		nullable[i] = &s
+	}
+	return appendPGNullableNameArrayBinary(dst, nullable)
+}
+
+func appendPGNullableNameArrayBinary(dst []byte, elems []*string) []byte {
 	if len(elems) == 0 {
 		dst = binary.BigEndian.AppendUint32(dst, 0)       // ndim = 0
 		dst = binary.BigEndian.AppendUint32(dst, 0)       // has_null = 0
 		dst = binary.BigEndian.AppendUint32(dst, OIDName) // element OID = name (19)
 		return dst
 	}
+	var hasNull uint32
+	for _, e := range elems {
+		if e == nil {
+			hasNull = 1
+			break
+		}
+	}
 	dst = binary.BigEndian.AppendUint32(dst, 1)                  // ndim = 1
-	dst = binary.BigEndian.AppendUint32(dst, 0)                  // has_null = 0
+	dst = binary.BigEndian.AppendUint32(dst, hasNull)            // has_null
 	dst = binary.BigEndian.AppendUint32(dst, OIDName)            // element OID = name (19)
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(elems))) // dim length
 	dst = binary.BigEndian.AppendUint32(dst, 1)                  // lower bound = 1
 	for _, e := range elems {
-		dst = binary.BigEndian.AppendUint32(dst, uint32(len(e)))
-		dst = append(dst, e...)
+		if e == nil {
+			dst = binary.BigEndian.AppendUint32(dst, 0xffffffff) // length -1 = NULL
+			continue
+		}
+		dst = binary.BigEndian.AppendUint32(dst, uint32(len(*e)))
+		dst = append(dst, (*e)...)
 	}
 	return dst
 }
@@ -2569,11 +2621,29 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
 		}
 		return v, nil
-	case OIDFloat8, OIDFloat4:
+	case OIDFloat4:
+		s := string(data)
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 32)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				if math.IsInf(v, 0) {
+					return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type real", s)}
+				}
+				return v, nil
+			}
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type real: %q", s)}
+		}
+		return v, nil
+	case OIDFloat8:
 		s := string(data)
 		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 		if err != nil {
-			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
+			if errors.Is(err, strconv.ErrRange) && math.IsInf(v, 0) {
+				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type double precision", s)}
+			}
+			if !errors.Is(err, strconv.ErrRange) {
+				return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
+			}
 		}
 		return v, nil
 	case OIDBool:

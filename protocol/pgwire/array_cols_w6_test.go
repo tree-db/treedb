@@ -169,15 +169,27 @@ func TestPGWire_ArrayColumnsOIDsAndCopyFailClosedW6(t *testing.T) {
 
 	// Binary result format for array OIDs must fail closed (0A000) rather than
 	// emitting ASCII PG array text tagged as binary.
-	for _, oid := range []uint32{OIDInt4Array, OIDTextArray, OIDByteaArray, OIDFloat8Array, OIDBoolArray, OIDJSONArray} {
-		if _, err := appendEncodedValue(nil, `{1,2}`, oid, FormatBinary); err == nil {
-			t.Fatalf("expected binary format error for array OID %d, got nil", oid)
+	for _, tc := range []struct {
+		oid  uint32
+		in   string
+		want string
+	}{
+		{OIDInt4Array, `{1,2}`, `{1,2}`},
+		{OIDTextArray, `{1,2}`, `{1,2}`},
+		// PG bytea_output=hex canonicalizes escape-format bytea elements "1"/"2" to \x31/\x32.
+		{OIDByteaArray, `{1,2}`, `{"\\x31","\\x32"}`},
+		{OIDFloat8Array, `{1,2}`, `{1,2}`},
+		{OIDBoolArray, `{true,false}`, `{true,false}`},
+		{OIDJSONArray, `{1,2}`, `{1,2}`},
+	} {
+		if _, err := appendEncodedValue(nil, tc.in, tc.oid, FormatBinary); err == nil {
+			t.Fatalf("expected binary format error for array OID %d, got nil", tc.oid)
 		} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
-			t.Fatalf("binary format error for array OID %d = %v, want PGError %s", oid, err, SQLStateFeatureNotSupported)
+			t.Fatalf("binary format error for array OID %d = %v, want PGError %s", tc.oid, err, SQLStateFeatureNotSupported)
 		}
-		got, err := appendEncodedValue(nil, `{1,2}`, oid, FormatText)
-		if err != nil || string(got) != `{1,2}` {
-			t.Fatalf("text format for array OID %d = (%q, %v), want ({1,2}, nil)", oid, string(got), err)
+		got, err := appendEncodedValue(nil, tc.in, tc.oid, FormatText)
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("text format for array OID %d = (%q, %v), want (%q, nil)", tc.oid, string(got), err, tc.want)
 		}
 	}
 }

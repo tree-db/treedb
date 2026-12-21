@@ -666,4 +666,214 @@ func TestPGWire_TyperParity(t *testing.T) {
 	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateInvalidTextRepr {
 		t.Fatalf("invalid numeric err = %v, want PGError %s", err, SQLStateInvalidTextRepr)
 	}
+
+	// 13. String fallbacks for typed array results (PR #889 PRRT_kwDOWSOVKs7HNBmu).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		want    string
+	}{
+		{"coalesce_arr_valid", `SELECT COALESCE('{1,2}', ARRAY[3])`, OIDInt8Array, "{1,2}"},
+		{"coalesce_arr_null_elem", `SELECT COALESCE('{1,NULL}', ARRAY[3])`, OIDInt8Array, "{1,NULL}"},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, tc.wantOID)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		res := c.readUntilReady(t)
+		if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != tc.want {
+			t.Fatalf("%s text = (rows=%q, err=%v), want [[%q]]", tc.name, res.rows, res.err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"case_arr_bad_str", `SELECT CASE WHEN true THEN 'bad' ELSE ARRAY[1] END`},
+		{"coalesce_arr_bad_lit", `SELECT COALESCE('{bad}', ARRAY[1])`},
+		{"coalesce_arr_quoted_null", `SELECT COALESCE('{"NULL"}', ARRAY[1])`},
+		{"case_name_arr_bad_str", `SELECT CASE WHEN true THEN 'bad' ELSE ARRAY['a'::name, NULL] END`},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("%s text = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		}
+	}
+	if got, err := appendEncodedQueryValueText(nil, query.StringValue("{1,2}"), OIDInt8Array); err != nil || string(got) != "{1,2}" {
+		t.Fatalf("direct query.Value array literal valid = (%q, %v), want ({1,2}, nil)", got, err)
+	}
+	for _, bad := range []string{"{bad}", `{"NULL"}`} {
+		if _, err := appendEncodedQueryValueText(nil, query.StringValue(bad), OIDInt8Array); err == nil {
+			t.Fatalf("expected 22P02 for direct query.Value %q under OIDInt8Array", bad)
+		} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("direct query.Value %q err = %v, want PGError %s", bad, err, SQLStateInvalidTextRepr)
+		}
+	}
+
+	// 14. NAME[] NULL element preservation in text and binary formats (PR #889 PRRT_kwDOWSOVKs7HNBmz).
+	_, gotCols = describeStmtOIDs(t, c, "tp_name_arr_null", `SELECT ARRAY['a'::name, NULL]`, nil)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDNameArray {
+		t.Fatalf("name_arr_null cols = %+v, want OID %d", gotCols, OIDNameArray)
+	}
+	c.writeBind("", "tp_name_arr_null", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "{a,NULL}" {
+		t.Fatalf("name_arr_null text = (rows=%q, err=%v), want {a,NULL}", res.rows, res.err)
+	}
+	c.writeBind("", "tp_name_arr_null", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	binRes := c.readUntilReady(t)
+	if binRes.err != nil || len(binRes.rows) != 1 || len(binRes.rows[0]) != 1 {
+		t.Fatalf("name_arr_null binary = (rows=%v, err=%v)", binRes.rows, binRes.err)
+	}
+	rawBin := binRes.rows[0][0]
+	wantBin := []byte{
+		0, 0, 0, 1, // ndim = 1
+		0, 0, 0, 1, // has_null = 1
+		0, 0, 0, 19, // elemOID = name (19)
+		0, 0, 0, 2, // dim length = 2
+		0, 0, 0, 1, // lower bound = 1
+		0, 0, 0, 1, 'a', // elem 0 = "a"
+		0xff, 0xff, 0xff, 0xff, // elem 1 = NULL
+	}
+	if !slices.Equal(rawBin, wantBin) {
+		t.Fatalf("name_arr_null binary = %x, want %x", rawBin, wantBin)
+	}
+	// Empty string must stay distinct from NULL.
+	_, gotCols = describeStmtOIDs(t, c, "tp_name_arr_empty", `SELECT ARRAY['a'::name, '']`, nil)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDNameArray {
+		t.Fatalf("name_arr_empty cols = %+v, want OID %d", gotCols, OIDNameArray)
+	}
+	c.writeBind("", "tp_name_arr_empty", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != `{a,""}` {
+		t.Fatalf("name_arr_empty text = (rows=%q, err=%v), want {a,\"\"}", res.rows, res.err)
+	}
+	c.writeBind("", "tp_name_arr_empty", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	binRes = c.readUntilReady(t)
+	if binRes.err != nil || len(binRes.rows) != 1 {
+		t.Fatalf("name_arr_empty binary = (rows=%v, err=%v)", binRes.rows, binRes.err)
+	}
+	wantEmptyBin := []byte{
+		0, 0, 0, 1, // ndim = 1
+		0, 0, 0, 0, // has_null = 0
+		0, 0, 0, 19, // elemOID = name (19)
+		0, 0, 0, 2, // dim length = 2
+		0, 0, 0, 1, // lower bound = 1
+		0, 0, 0, 1, 'a', // elem 0 = "a"
+		0, 0, 0, 0, // elem 1 = ""
+	}
+	if !slices.Equal(binRes.rows[0][0], wantEmptyBin) {
+		t.Fatalf("name_arr_empty binary = %x, want %x", binRes.rows[0][0], wantEmptyBin)
+	}
+	nameNullQV := query.ArrayValue([]query.Value{query.StringValue("a"), query.NullValue()})
+	if got, err := appendEncodedQueryValueText(nil, nameNullQV, OIDNameArray); err != nil || string(got) != "{a,NULL}" {
+		t.Fatalf("direct query.Value name[] text = (%q, %v), want ({a,NULL}, nil)", got, err)
+	}
+	if got, err := appendEncodedQueryValueBinary(nil, nameNullQV, OIDNameArray); err != nil || !slices.Equal(got, wantBin) {
+		t.Fatalf("direct query.Value name[] binary = (%x, %v), want (%x, nil)", got, err, wantBin)
+	}
+	// Non-JSON string under OIDNameArray still fails closed in binary mode.
+	if _, err := appendEncodedBinary(nil, "bad", OIDNameArray); err == nil {
+		t.Fatalf("expected 0A000 for string fallback under OIDNameArray binary")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("OIDNameArray binary string err = %v, want PGError %s", err, SQLStateFeatureNotSupported)
+	}
+
+	// 15. FLOAT4 range validation, explicit infinity/NaN, and underflow (PR #889 PRRT_kwDOWSOVKs7HNBm1).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"float4_pos_overflow", `SELECT CASE WHEN true THEN '1e50' ELSE 1::float4 END`},
+		{"float4_neg_overflow", `SELECT CASE WHEN true THEN '-1e50' ELSE 1::float4 END`},
+	} {
+		for _, fm := range []struct {
+			label string
+			code  int16
+		}{
+			{"text", FormatText},
+			{"binary", FormatBinary},
+		} {
+			c.parseStmt(t, "tp_"+tc.name+"_"+fm.label, tc.sql, nil)
+			c.writeBind("", "tp_"+tc.name+"_"+fm.label, nil, nil, []int16{fm.code})
+			c.writeExecute("", 0)
+			c.writeSync()
+			if res := c.readUntilReady(t); res.err == nil || res.err.Code != "22003" {
+				t.Fatalf("%s (%s) = %+v, want SQLSTATE 22003", tc.name, fm.label, res)
+			}
+		}
+	}
+	c.parseStmt(t, "tp_float4_arr_overflow", `SELECT ARRAY[1::float4, '1e50']`, nil)
+	c.writeBind("", "tp_float4_arr_overflow", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err == nil || res.err.Code != "22003" {
+		t.Fatalf("float4_arr_overflow = %+v, want SQLSTATE 22003", res)
+	}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantText string
+		wantBits uint32
+		checkNaN bool
+	}{
+		{"float4_pos_inf", `SELECT CASE WHEN true THEN 'Infinity' ELSE 1::float4 END`, "+Inf", 0x7f800000, false},
+		{"float4_neg_inf", `SELECT CASE WHEN true THEN '-Infinity' ELSE 1::float4 END`, "-Inf", 0xff800000, false},
+		{"float4_nan", `SELECT CASE WHEN true THEN 'NaN' ELSE 1::float4 END`, "NaN", 0, true},
+		{"float4_underflow", `SELECT CASE WHEN true THEN '1e-50' ELSE 1::float4 END`, "0", 0x00000000, false},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != OIDFloat4 {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, OIDFloat4)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != tc.wantText {
+			t.Fatalf("%s text = (rows=%q, err=%v), want %q", tc.name, res.rows, res.err, tc.wantText)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		binRes := c.readUntilReady(t)
+		if binRes.err != nil || len(binRes.rows) != 1 || len(binRes.rows[0][0]) != 4 {
+			t.Fatalf("%s binary = (rows=%v, err=%v)", tc.name, binRes.rows, binRes.err)
+		}
+		gotBits := binary.BigEndian.Uint32(binRes.rows[0][0])
+		if tc.checkNaN {
+			if !math.IsNaN(float64(math.Float32frombits(gotBits))) {
+				t.Fatalf("%s binary = 0x%08x, want NaN", tc.name, gotBits)
+			}
+		} else if gotBits != tc.wantBits {
+			t.Fatalf("%s binary = 0x%08x, want 0x%08x", tc.name, gotBits, tc.wantBits)
+		}
+	}
+	for _, fn := range []struct {
+		name string
+		call func() ([]byte, error)
+	}{
+		{"binary_float64_overflow", func() ([]byte, error) { return appendEncodedBinary(nil, float64(1e50), OIDFloat4) }},
+		{"text_float64_overflow", func() ([]byte, error) { return appendEncodedText(nil, float64(1e50), OIDFloat4) }},
+		{"qv_text_float64_overflow", func() ([]byte, error) { return appendEncodedQueryValueText(nil, query.Float64Value(1e50), OIDFloat4) }},
+		{"qv_arr_float64_overflow", func() ([]byte, error) { return appendPGQueryValueArrayText(nil, []query.Value{query.Float64Value(1e50)}, OIDFloat4Array) }},
+	} {
+		if _, err := fn.call(); err == nil {
+			t.Fatalf("expected 22003 for %s", fn.name)
+		} else if pe, ok := err.(*PGError); !ok || pe.Code != "22003" {
+			t.Fatalf("%s err = %v, want PGError 22003", fn.name, err)
+		}
+	}
 }

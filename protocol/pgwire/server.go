@@ -1361,16 +1361,24 @@ func (c *connHandler) handleParse(payload []byte) error {
 				explicitQuantTypes[i] = sqlType
 			}
 		}
+		disableStreamSelect := false
 		if len(explicitQuantTypes) > 0 {
 			execSQL = annotateExplicitQuantifiedArrayParams(execSQL, explicitQuantTypes)
 			ps.rewrittenSQL = execSQL
+			if reparsed, err := tdbsql.Parse(execSQL); err == nil {
+				ps.ast = reparsed
+			} else {
+				disableStreamSelect = true
+			}
 		}
 
 		if ps.returnsRows {
 			var views populateViewDescription
 			ps.cols = c.describeSelectASTWithContext(classifyAST, ps.paramOIDs, false, nil, nil, &views)
 			ps.checkColumnNames = views.hasPopulate || tdbsql.UsesPGPopulateRecord(classifyAST)
-			initStreamSelectMeta(ps)
+			if !disableStreamSelect {
+				initStreamSelectMeta(ps)
+			}
 		}
 
 		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
@@ -4803,15 +4811,6 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		default:
 			return 0
 		}
-	case *tdbsql.CastExpr:
-		target := strings.ToUpper(strings.TrimSpace(x.TargetType))
-		if idx := strings.IndexByte(target, '('); idx >= 0 {
-			target = strings.TrimSpace(target[:idx])
-		}
-		if target == "UUID" {
-			return OIDUUID
-		}
-		return inferExprOID(x, scope)
 	case *tdbsql.FuncExpr:
 		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
 			if inner := inferParamExprOID(x.Args[0], scope); inner == OIDOID {
@@ -4896,7 +4895,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			}
 		}
 		if pe, ok := quantifiedArrayParamExpr(x.Right); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if arrOID := scalarOIDToArrayOID(inferParamExprOID(x.Left, scope)); arrOID != 0 {
+			if arrOID := scalarOIDToArrayOID(inferQuantifiedArrayLHSOID(x.Left, scope)); arrOID != 0 {
 				out[pe.Index] = arrOID
 			}
 		}
@@ -5013,6 +5012,24 @@ func advisoryLockParamOID(upper string, argCount int) uint32 {
 		}
 	}
 	return 0
+}
+
+func inferQuantifiedArrayLHSOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	if cast, ok := e.(*tdbsql.CastExpr); ok {
+		target := strings.ToUpper(strings.TrimSpace(cast.TargetType))
+		if idx := strings.IndexByte(target, '('); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		switch target {
+		case "UUID":
+			return OIDUUID
+		case "JSON":
+			return OIDJSON
+		case "JSONB":
+			return OIDJSONB
+		}
+	}
+	return inferParamExprOID(e, scope)
 }
 
 func quantifiedArrayParamExpr(e tdbsql.Expr) (*tdbsql.ParamExpr, bool) {
@@ -5334,6 +5351,24 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 			b.WriteByte(ch)
 			i++
 			continue
+		}
+		if ch == '$' {
+			// Skip dollar-quoted strings ($$...$$ and $tag$...$tag$).
+			tagEnd := i + 1
+			for tagEnd < n && isIdentChar(sqlText[tagEnd]) {
+				tagEnd++
+			}
+			if tagEnd < n && sqlText[tagEnd] == '$' && (tagEnd == i+1 || !(sqlText[i+1] >= '0' && sqlText[i+1] <= '9')) {
+				delim := sqlText[i : tagEnd+1]
+				if closeIdx := strings.Index(sqlText[tagEnd+1:], delim); closeIdx >= 0 {
+					end := tagEnd + 1 + closeIdx + len(delim)
+					b.WriteString(sqlText[i:end])
+					i = end
+					continue
+				}
+				b.WriteString(sqlText[i:])
+				break
+			}
 		}
 		if isIdentChar(ch) && (i == 0 || !isIdentChar(sqlText[i-1])) {
 			start := i

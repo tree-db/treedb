@@ -521,7 +521,7 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 				}
 			}
 			return out
-		case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
 			return "INT8[]"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
 			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":

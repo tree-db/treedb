@@ -311,6 +311,46 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 			t.Fatalf("%s text {1.4} = %v, want [[f]]", tc.name, rows)
 		}
 	}
+
+	// 10. Dollar-quoted strings containing ANY($1) are preserved verbatim (PR #836 round-5 finding 2).
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"dollar_untagged", `SELECT $$ANY($1)$$, 1 = ANY($1)`, "ANY($1)"},
+		{"dollar_tagged", `SELECT $tag$ANY($1)$tag$, 1 = ANY($1)`, "ANY($1)"},
+	} {
+		c.writeParse(tc.name, tc.sql, []uint32{OIDFloat8Array})
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respReadyForQuery)
+		rows = execBoundRows(t, c, tc.name, []int16{FormatText}, [][]byte{[]byte("{1.4}")})
+		if len(rows) != 1 || rows[0][0] != tc.want || rows[0][1] != "f" {
+			t.Fatalf("%s = %v, want [[%s f]]", tc.name, rows, tc.want)
+		}
+	}
+
+	// 11. Explicit INT2[] overflow on streaming SELECT (PR #836 round-5 finding 1).
+	c.writeParse("explicit_i2_stream", `SELECT id FROM notes WHERE id = ANY($1)`, []uint32{OIDInt2Array})
+	c.writeBind("", "explicit_i2_stream", []int16{FormatText}, [][]byte{[]byte("{40000}")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	resOverflow := c.readUntilReady(t)
+	if resOverflow.err == nil {
+		t.Fatalf("expected INT2[] overflow error for {40000} on streaming SELECT, got rows=%v", resOverflow.rows)
+	}
+
+	// 12. Scalar UUID comparison does NOT advertise OIDUUID (PR #836 round-5 finding 3),
+	// and JSONB cast in ANY($1) infers OIDJSONBArray (PR #836 round-5 finding 5).
+	gotOIDs = describeParamOIDs(t, c, "uuid_scalar_eq", `SELECT CAST('01234567-89ab-cdef-0123-456789abcdef' AS UUID) = $1`)
+	if gotOIDs[0] == OIDUUID {
+		t.Fatalf("scalar UUID = $1 advertised OIDUUID (%d), want non-UUID OID", OIDUUID)
+	}
+	gotOIDs = describeParamOIDs(t, c, "jsonb_any", `SELECT id FROM notes WHERE CAST('1' AS JSONB) = ANY($1)`)
+	if !slices.Equal(gotOIDs, []uint32{OIDJSONBArray}) {
+		t.Fatalf("JSONB cast ANY param OIDs = %v, want [%d]", gotOIDs, OIDJSONBArray)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

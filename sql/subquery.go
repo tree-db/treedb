@@ -280,7 +280,7 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	if t.isJSONB(slot) {
 		return collections.RowColJSON, false, true
 	}
-	if t.isPGArray(slot) {
+	if t.isPGArray(slot) || t.isJSONArrayColumn(id) {
 		return collections.RowColJSON, true, true
 	}
 	return "", false, false
@@ -5588,6 +5588,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			continue
 		}
 		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, projectedScalarTypeWith(a.fn, src.isUUIDColumn))
+		if strings.EqualFold(a.fn.Name, "ARRAY_AGG") && len(a.fn.Args) == 1 {
+			if isSQLJSONTypedExpr(a.fn.Args[0]) || classifySQLJSONBExpr(a.fn.Args[0], src.lookupColumnType) == sqlJSONBYes {
+				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
+			}
+		}
 		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)

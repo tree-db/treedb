@@ -706,6 +706,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if tsJSON != `{"ts":"2026-01-02T03:04:05.123Z"}` {
 		t.Fatalf("jsonb_build_object from timestamptz = %q, want %q", tsJSON, `{"ts":"2026-01-02T03:04:05.123Z"}`)
 	}
+
+	// ARRAY_AGG over JSON-typed expressions preserves JSON element typing in jsonb_build_object.
+	var aggDocsJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', array_agg(pg_catalog.jsonb_build_object('a', id))) FROM jdocs_arr`).Scan(&aggDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from array_agg(jsonb_build_object): %v", err)
+	}
+	if aggDocsJSON != `{"docs":[{"a":1},{"a":2}]}` {
+		t.Fatalf("jsonb_build_object from array_agg(jsonb_build_object) = %q, want %q", aggDocsJSON, `{"docs":[{"a":1},{"a":2}]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

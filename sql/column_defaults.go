@@ -422,6 +422,23 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		if upper == "COALESCE" || upper == "IFNULL" {
 			return mergeDefaultBranches(n.Args, scope)
 		}
+		if upper == "ABS" && len(n.Args) == 1 {
+			argT := inferDefaultSQLType(n.Args[0], scope)
+			switch {
+			case argT.Kind == SQLTypeNull:
+				return SQLType{Kind: SQLTypeNull}
+			case argT.Kind == SQLTypeOID:
+				return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: false}
+			case isSignedIntKind(argT.Kind):
+				return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: true}
+			case argT.Kind == SQLTypeUint64:
+				return SQLType{Kind: SQLTypeUint64, MayOverflowInt64: true}
+			case isFloatOrNumericKind(argT.Kind):
+				return SQLType{Kind: SQLTypeFloat8}
+			default:
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+		}
 		// Fixed-return functions (e.g., CONCAT, CONCAT_WS) determine their own
 		// output type independent of any nested branch mismatch.
 		return InferExprType(e, scope)
@@ -497,6 +514,19 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
 			return SQLType{Kind: SQLTypeFloat8}
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			l := inferDefaultSQLType(n.Left, scope)
+			r := inferDefaultSQLType(n.Right, scope)
+			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if l.Kind == SQLTypeNull && r.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if (!isIntLikeKind(l.Kind) && l.Kind != SQLTypeNull) || (!isIntLikeKind(r.Kind) && r.Kind != SQLTypeNull) {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeInt8}
 		default:
 			// Concat (||), comparisons, logical ops, JSONB ops, etc. delegate
 			// directly to InferExprType without propagating nested mixed-branch

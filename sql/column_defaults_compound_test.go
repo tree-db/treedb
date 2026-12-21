@@ -329,4 +329,39 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if dt != "2026-01-01" && dt != "fallback" {
 		t.Fatalf("ok_date_text_case.t: got %q, want \"2026-01-01\" or \"fallback\"", dt)
 	}
+
+	// Binary bitwise ops must recurse through inferDefaultSQLType so NULLIF's arg0
+	// type is preserved.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_bitand_nullif_bigint (id INT PRIMARY KEY, n BIGINT DEFAULT (NULLIF(NEXTVAL('seq_bit'), 0.5) & 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_bitand_nullif_bigint failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_bitand_nullif_bigint (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_bitand_nullif_bigint failed: %v", err)
+	}
+	var bitN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_bitand_nullif_bigint WHERE id = 1`).Scan(&bitN); err != nil {
+		t.Fatalf("SELECT from ok_bitand_nullif_bigint failed: %v", err)
+	}
+	if bitN != 1 {
+		t.Fatalf("ok_bitand_nullif_bigint.n: got %d, want 1", bitN)
+	}
+
+	// ABS must require numeric/NULL operands; ABS(GEN_RANDOM_UUID()) must be rejected.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_uuid (id INT PRIMARY KEY, t TEXT NOT NULL DEFAULT ABS(GEN_RANDOM_UUID()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_abs_uuid to fail for non-numeric ABS operand")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_abs_numeric (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs')), f DOUBLE PRECISION DEFAULT ABS(RANDOM()))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_abs_numeric failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_abs_numeric (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_abs_numeric failed: %v", err)
+	}
+	var absN int64
+	var absF float64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n, f FROM ok_abs_numeric WHERE id = 1`).Scan(&absN, &absF); err != nil {
+		t.Fatalf("SELECT from ok_abs_numeric failed: %v", err)
+	}
+	if absN != 1 || absF < 0 {
+		t.Fatalf("ok_abs_numeric: got (n=%d, f=%v), want (n=1, f>=0)", absN, absF)
+	}
 }

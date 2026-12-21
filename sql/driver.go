@@ -1273,14 +1273,14 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 	if err != nil {
 		return nil, err
 	}
-	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo()
+	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 	rows, err := c.execQueryAST(ctx, stmt, args)
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return rows, err
 }
 
-func (c *sqlConn) beginAutocommitSessionUndo() (active, prevInStmt bool, undoStart int) {
-	if c.activeTx != nil {
+func (c *sqlConn) beginAutocommitSessionUndo(ctx context.Context) (active, prevInStmt bool, undoStart int) {
+	if c.activeTx != nil || ImplicitBatchFromContext(ctx) {
 		return false, false, 0
 	}
 	prev := c.inStmtSessionUndo
@@ -1460,7 +1460,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	if err != nil {
 		return nil, err
 	}
-	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo()
+	undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 	res, err := c.execDMLAST(ctx, stmt, args)
 	c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 	return res, err

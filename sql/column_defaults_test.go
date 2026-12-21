@@ -3224,3 +3224,104 @@ func TestColumnDefaultsTemporalDomains(t *testing.T) {
 	}
 	checkRow(1, "update-default")
 }
+
+func TestColumnDefaultsTemporalDomainsPartitionedUpdate(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	tsNoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$`)
+	ts3NoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$`)
+	tsMidnightNoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} 00:00:00$`)
+	tsWithTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:\d{2})?|Z)$`)
+
+	stmts := []string{
+		`CREATE DOMAIN p_mydate AS DATE`,
+		`CREATE DOMAIN p_mydate2 AS p_mydate`,
+		`CREATE DOMAIN p_myts AS TIMESTAMP`,
+		`CREATE DOMAIN p_myts3 AS TIMESTAMP(3)`,
+		`CREATE DOMAIN p_mytstz AS TIMESTAMPTZ`,
+		`CREATE TABLE p_dom_temporal (
+			id INT NOT NULL,
+			d_now p_mydate DEFAULT NOW(),
+			d_ct p_mydate DEFAULT CURRENT_TIMESTAMP,
+			d_chain p_mydate2 DEFAULT NOW(),
+			ts_now p_myts DEFAULT NOW(),
+			ts_cd p_myts DEFAULT CURRENT_DATE,
+			ts3_now p_myts3 DEFAULT NOW(),
+			tstz_now p_mytstz DEFAULT NOW()
+		) PARTITION BY RANGE (id)`,
+		`CREATE TABLE p_dom_temporal_c (
+			id INT NOT NULL,
+			d_now p_mydate DEFAULT '1998-01-01',
+			d_ct p_mydate DEFAULT '1998-01-01',
+			d_chain p_mydate2 DEFAULT '1998-01-01',
+			ts_now p_myts DEFAULT '1998-01-01 00:00:00',
+			ts_cd p_myts DEFAULT '1998-01-01 00:00:00',
+			ts3_now p_myts3 DEFAULT '1998-01-01 00:00:00',
+			tstz_now p_mytstz DEFAULT '1998-01-01 00:00:00+00'
+		)`,
+		`ALTER TABLE p_dom_temporal ATTACH PARTITION p_dom_temporal_c FOR VALUES FROM (1) TO (10)`,
+		`INSERT INTO p_dom_temporal (id, d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now)
+			VALUES (1, '1999-01-01', '1999-01-01', '1999-01-01', '1999-01-01 01:02:03', '1999-01-01 01:02:03', '1999-01-01 01:02:03', '1999-01-01 01:02:03+00')`,
+		`INSERT INTO p_dom_temporal (id, d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now)
+			VALUES (2, '1999-01-01', '1999-01-01', '1999-01-01', '1999-01-01 01:02:03', '1999-01-01 01:02:03', '1999-01-01 01:02:03', '1999-01-01 01:02:03+00')`,
+	}
+	for _, s := range stmts {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+
+	assertRow := func(phase, dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow string) {
+		t.Helper()
+		for name, val := range map[string]string{
+			"d_now":   dNow,
+			"d_ct":    dCT,
+			"d_chain": dChain,
+		} {
+			if !dateRe.MatchString(val) || val == "1998-01-01" || val == "1999-01-01" {
+				t.Fatalf("%s %s = %q, want resolved parent DATE YYYY-MM-DD", phase, name, val)
+			}
+		}
+		if !tsNoTZRe.MatchString(tsNow) || strings.HasPrefix(tsNow, "1998-") || strings.HasPrefix(tsNow, "1999-") {
+			t.Fatalf("%s ts_now = %q, want resolved parent TIMESTAMP without TZ", phase, tsNow)
+		}
+		if !tsMidnightNoTZRe.MatchString(tsCD) || strings.HasPrefix(tsCD, "1998-") || strings.HasPrefix(tsCD, "1999-") {
+			t.Fatalf("%s ts_cd = %q, want resolved parent midnight TIMESTAMP without TZ", phase, tsCD)
+		}
+		if !ts3NoTZRe.MatchString(ts3Now) || strings.HasPrefix(ts3Now, "1998-") || strings.HasPrefix(ts3Now, "1999-") {
+			t.Fatalf("%s ts3_now = %q, want resolved parent TIMESTAMP(3) without TZ", phase, ts3Now)
+		}
+		if !tsWithTZRe.MatchString(tstzNow) || strings.HasPrefix(tstzNow, "1998-") || strings.HasPrefix(tstzNow, "1999-") {
+			t.Fatalf("%s tstz_now = %q, want resolved parent TIMESTAMPTZ with TZ offset", phase, tstzNow)
+		}
+	}
+
+	// Non-transactional partitioned UPDATE ... SET col = DEFAULT.
+	if _, err := db.ExecContext(ctx, `UPDATE p_dom_temporal SET d_now = DEFAULT, d_ct = DEFAULT, d_chain = DEFAULT, ts_now = DEFAULT, ts_cd = DEFAULT, ts3_now = DEFAULT, tstz_now = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("partitioned UPDATE = DEFAULT: %v", err)
+	}
+	var dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow string
+	if err := db.QueryRowContext(ctx, `SELECT d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now FROM p_dom_temporal WHERE id = 1`).
+		Scan(&dNow, &dCT, &dChain, &tsNow, &tsCD, &ts3Now, &tstzNow); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	assertRow("update-default", dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow)
+
+	// Transactional partitioned UPDATE ... SET col = DEFAULT ... RETURNING.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `UPDATE p_dom_temporal SET d_now = DEFAULT, d_ct = DEFAULT, d_chain = DEFAULT, ts_now = DEFAULT, ts_cd = DEFAULT, ts3_now = DEFAULT, tstz_now = DEFAULT WHERE id = 2 RETURNING d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now`).
+		Scan(&dNow, &dCT, &dChain, &tsNow, &tsCD, &ts3Now, &tstzNow); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx partitioned UPDATE = DEFAULT RETURNING: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	assertRow("tx-update-default-returning", dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow)
+}

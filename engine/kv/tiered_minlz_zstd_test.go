@@ -169,8 +169,8 @@ func TestTieredHotMinLZ_OptionsForSemanticAndOptOuts(t *testing.T) {
 		if !opts.ValueLog.Generational.HotBlockCodecMinLZ {
 			t.Fatalf("expected OptionsForSemantic(ProfileNoWALFast) to enable HotBlockCodecMinLZ")
 		}
-		if opts.ValueLog.Compression != ValueLogCompressionAuto || opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-			t.Fatalf("expected OptionsForSemantic to keep Auto+ZSTD, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+		if opts.ValueLog.Compression != ValueLogCompressionAuto || opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+			t.Fatalf("expected OptionsForSemantic to keep Auto+Auto, got compression=%v codec=%v", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
 		}
 		opts.ValueLog.PointerThreshold = 64
 		db, err := Open(opts)

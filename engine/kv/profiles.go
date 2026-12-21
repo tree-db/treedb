@@ -68,25 +68,29 @@ const (
 	// The four canonical profile strings are the only accepted parser tokens.
 	//
 	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
-	// verified read integrity, and ZSTD block compression with
-	// AllowOuterLeafZSTD=false and HotLeafBlockCodecMinLZ=true so live
-	// leaf_vlog flushes use fast MinLZ (falling back to LZ4 when
-	// HotLeafBlockCodecMinLZ=false or TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet
-	// background leaf-pack and CompactStorage (CompactStorageFull) seal/repack
-	// outer leaves with ZSTD.
-	ProfileCommandWALDurable = db.ProfileCommandWALDurable
-	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
-	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
-	// block compression with AllowOuterLeafZSTD=false and
+	// verified read integrity, and automatic value-log compression
+	// (ValueLogCompressionAuto, ValueLogBlockAuto, dictionary training eligible
+	// when TrainBytes == 0) with AllowOuterLeafZSTD=false and
 	// HotLeafBlockCodecMinLZ=true so live leaf_vlog flushes use fast MinLZ
 	// (falling back to LZ4 when HotLeafBlockCodecMinLZ=false or
 	// TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet background leaf-pack and
 	// CompactStorage (CompactStorageFull) seal/repack outer leaves with ZSTD.
+	ProfileCommandWALDurable = db.ProfileCommandWALDurable
+	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
+	// (explicit *Sync calls remain durable), verified read integrity, and
+	// automatic value-log compression (ValueLogCompressionAuto,
+	// ValueLogBlockAuto, dictionary training eligible when TrainBytes == 0)
+	// with AllowOuterLeafZSTD=false and HotLeafBlockCodecMinLZ=true so live
+	// leaf_vlog flushes use fast MinLZ (falling back to LZ4 when
+	// HotLeafBlockCodecMinLZ=false or TREEDB_LEAF_VLOG_HOT_MINLZ=0) while quiet
+	// background leaf-pack and CompactStorage (CompactStorageFull) seal/repack
+	// outer leaves with ZSTD.
 	ProfileCommandWALRelaxed = db.ProfileCommandWALRelaxed
 	// ProfileNoWALFast supports authoritative data without command WAL and uses
-	// LZ4 block compression with verified read integrity. Ordinary ACKs are
-	// volatile until a seal; explicit Sync, Checkpoint, and clean Close remain
-	// durable.
+	// automatic value-log compression (ValueLogCompressionAuto,
+	// ValueLogBlockAuto, dictionary training eligible when TrainBytes == 0)
+	// with verified read integrity. Ordinary ACKs are volatile until a seal;
+	// explicit Sync, Checkpoint, and clean Close remain durable.
 	ProfileNoWALFast = db.ProfileNoWALFast
 	// ProfileBenchUnsafe is the benchmark/test-only ceiling with no durability
 	// promise; select it only via OptionsForBenchmark or ApplyBenchmarkProfile.
@@ -379,21 +383,18 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	opts := OptionsFor(profile, dir)
 	opts.MemtableWorkload = MemtableWorkloadSemantic
 	// Semantic document/collection workloads store structured BSON/JSON
-	// payloads with repeated field names and prefixes. Use dictionary-free
-	// ValueLogCompressionAuto with CompressionGoalAuto and Zstd as the settled
-	// target codec so the durability-aware Gen 0 auto-selector empirically
-	// competes Off vs MinLZ vs Zstd and bypasses incompressible streams cleanly.
+	// payloads with repeated field names and prefixes. Keep automatic
+	// value-log compression (ValueLogCompressionAuto, CompressionGoalAuto,
+	// ValueLogBlockAuto, dictionary training eligible when TrainBytes == 0) so
+	// the selector can choose among raw, block codecs, and eligible
+	// dictionaries without an inherited fixed-codec or TrainBytes=-1 veto.
 	// Tiered hot MinLZ writes (upgraded to Zstd in quiet windows and
 	// CompactStorageFull) are enabled by default only on ProfileNoWALFast
 	// (no fsync penalty for larger temporary MinLZ segments); fsync-backed
-	// durable/relaxed profiles keep settled Zstd by default and support opt-in
-	// via ValueLog.Generational.HotBlockCodecMinLZ=true or TREEDB_VLOG_HOT_MINLZ=1.
+	// durable/relaxed profiles support opt-in via
+	// ValueLog.Generational.HotBlockCodecMinLZ=true or TREEDB_VLOG_HOT_MINLZ=1.
 	opts.ValueLog.CompressionGoal = CompressionGoalAuto
 	opts.ValueLog.Compression = ValueLogCompressionAuto
-	if opts.ValueLog.DictTrain.TrainBytes == 0 {
-		opts.ValueLog.DictTrain.TrainBytes = -1
-	}
-	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	resolved, _, _ := resolveProfile(profile)
 	opts.ValueLog.Generational.HotBlockCodecMinLZ = resolved == ProfileNoWALFast
 	opts.ValueLog.Generational.HotLeafBlockCodecMinLZ = true
@@ -609,15 +610,9 @@ func applyIndexOptimizationsProfile(opts *Options) {
 	}
 }
 
-func applyRunCelestiaVLogCompressionProfile(opts *Options) {
+func applyAutoVLogCompressionProfile(opts *Options) {
 	if opts.ValueLog.Compression == 0 {
 		opts.ValueLog.Compression = ValueLogCompressionAuto
-		if opts.ValueLog.DictTrain.TrainBytes == 0 {
-			opts.ValueLog.DictTrain.TrainBytes = -1
-		}
-	}
-	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockLZ4); err == nil {
-		opts.ValueLog.BlockCodec = resolved
 	}
 	if opts.ValueLog.AutoPolicy == 0 {
 		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
@@ -627,22 +622,12 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 	}
 }
 
+func applyRunCelestiaVLogCompressionProfile(opts *Options) {
+	applyAutoVLogCompressionProfile(opts)
+}
+
 func applyBlockZSTDVLogCompressionProfile(opts *Options) {
-	if opts.ValueLog.Compression == 0 {
-		opts.ValueLog.Compression = ValueLogCompressionAuto
-		if opts.ValueLog.DictTrain.TrainBytes == 0 {
-			opts.ValueLog.DictTrain.TrainBytes = -1
-		}
-	}
-	if resolved, err := db.ResolveValueLogBlockCodec(opts.ValueLog.BlockCodec, ValueLogBlockZSTD); err == nil {
-		opts.ValueLog.BlockCodec = resolved
-	}
-	if opts.ValueLog.AutoPolicy == 0 {
-		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
-	}
-	if opts.ValueLog.CompressionAutotune.Mode == AutotuneUnset {
-		opts.ValueLog.CompressionAutotune.Mode = AutotuneMedium
-	}
+	applyAutoVLogCompressionProfile(opts)
 }
 
 func applyFastPagerSyncProfile(opts *Options) {

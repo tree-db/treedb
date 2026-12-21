@@ -24,16 +24,16 @@ func TestAutoIntentCompatibility_ProfilesAndOpen(t *testing.T) {
 		}
 	}
 
-	// 2) Unset ValueLogBlockAuto (0) inherits profile default.
-	noWAL := Options{Dir: t.TempDir()}
-	applyResolvedProfile(&noWAL, ProfileNoWALFast, false)
-	if noWAL.ValueLog.BlockCodec != ValueLogBlockLZ4 {
-		t.Fatalf("ProfileNoWALFast inherited codec=%d, want LZ4 (%d)", noWAL.ValueLog.BlockCodec, ValueLogBlockLZ4)
-	}
-	durable := Options{Dir: t.TempDir()}
-	applyResolvedProfile(&durable, ProfileCommandWALDurable, false)
-	if durable.ValueLog.BlockCodec != ValueLogBlockZSTD {
-		t.Fatalf("ProfileCommandWALDurable inherited codec=%d, want ZSTD (%d)", durable.ValueLog.BlockCodec, ValueLogBlockZSTD)
+	// 2) Unset ValueLogBlockAuto (0) stays Auto across profiles (no implicit fixed codec).
+	for _, profile := range []Profile{ProfileNoWALFast, ProfileCommandWALDurable, ProfileCommandWALRelaxed} {
+		o := Options{Dir: t.TempDir()}
+		applyResolvedProfile(&o, profile, false)
+		if o.ValueLog.BlockCodec != ValueLogBlockAuto {
+			t.Fatalf("%s inherited codec=%d, want Auto (%d)", profile, o.ValueLog.BlockCodec, ValueLogBlockAuto)
+		}
+		if o.ValueLog.DictTrain.TrainBytes != 0 {
+			t.Fatalf("%s inherited DictTrain.TrainBytes=%d, want 0 (dict training eligible)", profile, o.ValueLog.DictTrain.TrainBytes)
+		}
 	}
 
 	// 3) Invalid enum values fail closed BEFORE creating dir, lock, or writer.

@@ -4225,6 +4225,15 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		return Value{}, err
 	}
 	switch base {
+	case "UUID":
+		if v.Kind != KindString {
+			return Value{}, pgCastErr("22P02", "invalid input syntax for type uuid: %q", v.AsString())
+		}
+		norm, ok := NormalizeUUID(v.AsString())
+		if !ok {
+			return Value{}, pgCastErr("22P02", "invalid input syntax for type uuid: %q", v.AsString())
+		}
+		return StringValue(norm), nil
 	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT":
 		bitSize := 64
 		typeName := "bigint"

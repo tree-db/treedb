@@ -951,4 +951,69 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if !errors.As(err, &dupErr) || dupErr.Code != "23505" {
 		t.Fatalf("expected SQLSTATE 23505 on duplicate canonical UUID, got %T: %v", err, err)
 	}
+
+	// Regression 13: CHECK (u <> '<UPPER>') normalizes the UUID literal in memTable evaluation.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_chk_uuid" ("id" INT PRIMARY KEY, "u" UUID NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE t_chk_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_chk_uuid" ("id", "u") VALUES (1, '`+lowerID+`')`); err != nil {
+		t.Fatalf("INSERT t_chk_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_chk_uuid" ADD CONSTRAINT chk_not_id CHECK ("u" <> '`+upperID+`')`); err == nil {
+		t.Fatalf("expected CHECK violation for u <> uppercase identical UUID")
+	}
+
+	// Regression 14: explicit ::uuid cast validates & normalizes in INSERT and DEFAULT.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_cast_uuid" ("id" INT PRIMARY KEY, "u" UUID DEFAULT '`+upperOwner+`'::uuid)`); err != nil {
+		t.Fatalf("CREATE TABLE t_cast_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_cast_uuid" ("id") VALUES (1)`); err != nil {
+		t.Fatalf("INSERT t_cast_uuid default cast: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_cast_uuid" ("id", "u") VALUES (2, $1::uuid)`, upperID); err != nil {
+		t.Fatalf("INSERT t_cast_uuid param cast: %v", err)
+	}
+	var defCast, paramCast string
+	if err := db.QueryRowContext(ctx, `SELECT "u" FROM "t_cast_uuid" WHERE "id" = 1`).Scan(&defCast); err != nil || defCast != lowerOwner {
+		t.Fatalf("default ::uuid = %q err=%v, want %q", defCast, err, lowerOwner)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT "u" FROM "t_cast_uuid" WHERE "id" = 2`).Scan(&paramCast); err != nil || paramCast != lowerID {
+		t.Fatalf("param ::uuid = %q err=%v, want %q", paramCast, err, lowerID)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_cast_uuid" ("id", "u") VALUES (3, $1::uuid)`, "bad"); err == nil {
+		t.Fatalf("expected 22P02 for invalid ::uuid cast")
+	}
+
+	// Regression 15: DELETE ... USING and UPDATE ... FROM normalize UUID predicates & RHS values.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_src_uuid" ("id" INT PRIMARY KEY, "val" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_src_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_src_uuid" ("id", "val") VALUES (1, '`+upperID+`'), (2, 'bad')`); err != nil {
+		t.Fatalf("INSERT t_src_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM "t_chk_uuid" USING "t_src_uuid" WHERE "t_chk_uuid"."id" = "t_src_uuid"."id" AND "t_chk_uuid"."u" <> 'bad'`); err == nil {
+		t.Fatalf("expected 22P02 for DELETE ... USING with invalid UUID literal")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE "t_chk_uuid" SET "u" = "t_src_uuid"."val" FROM "t_src_uuid" WHERE "t_chk_uuid"."id" = "t_src_uuid"."id" AND "t_src_uuid"."id" = 1`); err != nil {
+		t.Fatalf("UPDATE ... FROM valid uppercase UUID: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE "t_chk_uuid" SET "u" = "t_src_uuid"."val" FROM "t_src_uuid" WHERE "t_src_uuid"."id" = 2`); err == nil {
+		t.Fatalf("expected 22P02 for UPDATE ... FROM invalid UUID value")
+	}
+
+	// Regression 16: point _id UUID lookup/mutation normalizes literal and param values.
+	if _, err := db.ExecContext(ctx, `UPDATE "t_add_canon_id" SET "email" = 'pt-lit@example.com' WHERE "_id" = '`+upperID+`'`); err != nil {
+		t.Fatalf("UPDATE point _id uppercase literal: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE "t_add_canon_id" SET "email" = 'pt-param@example.com' WHERE "_id" = $1`, compactID); err != nil {
+		t.Fatalf("UPDATE point _id compact param: %v", err)
+	}
+	var ptEmail string
+	if err := db.QueryRowContext(ctx, `SELECT "email" FROM "t_add_canon_id" WHERE "_id" = '`+lowerID+`'`).Scan(&ptEmail); err != nil || ptEmail != "pt-param@example.com" {
+		t.Fatalf("point _id email = %q err=%v, want pt-param@example.com", ptEmail, err)
+	}
+	_, err = db.ExecContext(ctx, `UPDATE "t_add_canon_id" SET "email" = 'bad' WHERE "_id" = 'bad'`)
+	assertInvalidUUID("UPDATE point _id invalid literal", err)
+	_, err = db.ExecContext(ctx, `UPDATE "t_add_canon_id" SET "email" = 'bad' WHERE "_id" = $1`, "bad")
+	assertInvalidUUID("UPDATE point _id invalid param", err)
 }

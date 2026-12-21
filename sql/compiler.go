@@ -2055,11 +2055,16 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "DATE", "JSON", "JSONB", "UUID":
+	case "TEXT", "STRING", "DATE", "JSON", "JSONB":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "TEXT", nil
+	case "UUID":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "UUID", nil
 	case "NAME":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
@@ -2214,17 +2219,23 @@ func (c *selectCompiler) isUUIDColumn(id *IdentExpr) bool {
 }
 
 func (c *selectCompiler) normalizeUUIDComparisonOperands(leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
+	return normalizeUUIDComparisonOperandsWith(c.isUUIDColumn, leftAST, rightAST, l, r)
+}
+
+func normalizeUUIDComparisonOperandsWith(isUUID func(*IdentExpr) bool, leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
 	var err error
-	if id, ok := leftAST.(*IdentExpr); ok && c.isUUIDColumn(id) {
-		r, err = normalizeUUIDLitExpr(r)
-		if err != nil {
-			return nil, nil, err
+	if isUUID != nil {
+		if id, ok := leftAST.(*IdentExpr); ok && isUUID(id) {
+			r, err = normalizeUUIDLitExpr(r)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
-	}
-	if id, ok := rightAST.(*IdentExpr); ok && c.isUUIDColumn(id) {
-		l, err = normalizeUUIDLitExpr(l)
-		if err != nil {
-			return nil, nil, err
+		if id, ok := rightAST.(*IdentExpr); ok && isUUID(id) {
+			l, err = normalizeUUIDLitExpr(l)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	return l, r, nil

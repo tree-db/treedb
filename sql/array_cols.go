@@ -538,6 +538,9 @@ func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
 		if rowSchemaHasArrayCol(schema, cn) {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
 		}
+		if sc, ok := rowSchemaColumnByName(schema, cn); ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
+			setMemScalarType(&tbl.scalarTypes, i, "UUID")
+		}
 	}
 }
 

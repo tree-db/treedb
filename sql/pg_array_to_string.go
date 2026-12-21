@@ -410,6 +410,9 @@ func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	case collections.RowColBool:
 		return "BOOL"
 	case collections.RowColString:
+		if isUUIDDeclaredType(col.DeclaredType) {
+			return "UUID"
+		}
 		return "TEXT"
 	case collections.RowColBytes:
 		return "BYTEA"

@@ -584,6 +584,7 @@ func validateCheckConstraintsOnTupleContext(ctx context.Context, tableName strin
 		catalogCtx:    ctx,
 		sessionLookup: SessionParamLookupFromContext(ctx),
 	}
+	markMemTablePGArrayCols(tbl, schema)
 
 	for _, cc := range schema.CheckConstraints {
 		expr, err := parseCheckExprCached(cc.Expr)

@@ -286,6 +286,17 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	return "", false, false
 }
 
+func (t *memTable) isUUIDColumn(id *IdentExpr) bool {
+	if t == nil || id == nil {
+		return false
+	}
+	slot, subPath, ok := t.resolveIdent(id)
+	if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+		return false
+	}
+	return isUUIDDeclaredType(t.scalarTypes[slot])
+}
+
 func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 	if t == nil || id == nil {
 		return "", false
@@ -6305,8 +6316,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			return nil, err
 		}
 		var colLookup sqlColTypeLookup
+		var isUUID func(*IdentExpr) bool
 		if tbl != nil {
 			colLookup = tbl.lookupColumnType
+			isUUID = tbl.isUUIDColumn
+		}
+		if isComparisonBinaryOp(n.Op) {
+			l, r, err = normalizeUUIDComparisonOperandsWith(isUUID, n.Left, n.Right, l, r)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, colLookup)
 	case *UnaryExpr:
@@ -6328,7 +6347,19 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		chLo, lo, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Child, n.Low, ch, lo)
+		if err != nil {
+			return nil, err
+		}
+		chHi, hi, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Child, n.High, ch, hi)
+		if err != nil {
+			return nil, err
+		}
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, chLo, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, chHi, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -6338,6 +6369,10 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
+		isUUIDIn := tbl != nil && func() bool {
+			id, ok := n.Child.(*IdentExpr)
+			return ok && tbl.isUUIDColumn(id)
+		}()
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			var lookup func(string) (string, bool)
@@ -6353,6 +6388,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 					return nil, err
 				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
+			}
+			if isUUIDIn && !v.IsNullOrMissing() && v.Kind == query.KindString {
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, &SQLStateError{
+						Code:    sqlStateInvalidTextRepr,
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+					}
+				}
+				v = query.StringValue(norm)
 			}
 			vals[i] = v
 		}

@@ -1752,6 +1752,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 		rowOps := singleOps
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
+			if len(rowOps) > 0 {
+				if err := validateDomainIncOpsOnRows(ctx, c.connector.mgr, col, stmt.Table, [][]byte{id}, rowOps); err != nil {
+					return nil, err
+				}
+			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
@@ -2463,6 +2468,9 @@ func execUpdateInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
+				if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, singleOps); err != nil {
+					return 0, err
+				}
 				var newRawJSON []byte
 				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
@@ -2494,6 +2502,11 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
+		if len(ids) > 0 && len(singleOps) > 0 {
+			if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, singleOps); err != nil {
+				return 0, err
+			}
+		}
 	}
 	// Precompute all patched documents before staging any mutation so a
 	// mid-statement error never leaves earlier rows partially updated.
@@ -2522,6 +2535,11 @@ func execUpdateInTx(
 		rowOps := singleOps
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
+			if len(rowOps) > 0 {
+				if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{id}, rowOps); err != nil {
+					return 0, err
+				}
+			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)

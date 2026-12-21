@@ -1177,6 +1177,9 @@ func preflightPartitionedUpdateNoMove(
 	}
 	capturePreflight := partitionedUpdateHasVolatileDefault(parentSchema, stmt)
 	var captured []preflightedPartitionChild
+	if capturePreflight {
+		captured = make([]preflightedPartitionChild, 0)
+	}
 	budget := newMemBudget(qOpts)
 	for _, child := range children {
 		if err := ctx.Err(); err != nil {

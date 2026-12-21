@@ -4347,3 +4347,88 @@ func TestColumnDefaultsPartitionedDirectExecUpdateSingleChildCheckAndBeforeTrigg
 		t.Fatalf("3-match BEFORE trigger count=%d (err=%v), want 3", cnt, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedDomainIncAndZeroMatchNoReeval(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Direct tdbsql.ExecUpdate on partitioned table with domain CHECK (VALUE > 0)
+	// and SET v = DEFAULT, bal = bal - 1 must fail and leave bal unchanged.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_dominc_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN part_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_dominc (id INT NOT NULL, v INT NOT NULL DEFAULT 1, bal part_pos_bal NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_dominc_c1 PARTITION OF part_dominc FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_dominc (id, v, bal) VALUES (1, 10, 1)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed.(*tdbsql.UpdateStmt), nil, query.QueryOptions{}, 1); err == nil {
+		t.Fatal("expected domain CHECK violation on direct partitioned DEFAULT ExecUpdate")
+	}
+	var gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM part_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("part_dominc bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 2. Zero-row preflight with volatile predicate in UPDATE ... FROM ... RETURNING
+	// must NOT re-evaluate the predicate a second time in the child executor.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_cond_s: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_cond_pk_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_cond_pk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond (id INT NOT NULL DEFAULT nextval('part_cond_pk_s'), v INT NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cond: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond_c1 PARTITION OF part_cond FOR VALUES FROM (10) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond_src (v INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond (id, v) VALUES (50, 7)`); err != nil {
+		t.Fatalf("INSERT part_cond: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond_src (v) VALUES (7)`); err != nil {
+		t.Fatalf("INSERT part_cond_src: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `UPDATE part_cond SET id = DEFAULT FROM part_cond_src WHERE part_cond.v = part_cond_src.v AND nextval('part_cond_s') = 2 RETURNING part_cond.id`)
+	if err != nil {
+		t.Fatalf("UPDATE FROM volatile predicate RETURNING: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("expected 0 rows from volatile predicate matching 0 rows on first evaluation")
+	}
+	rows.Close()
+	var gotID, condCur int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM part_cond WHERE v = 7`).Scan(&gotID); err != nil || gotID != 50 {
+		t.Fatalf("part_cond id=%d (err=%v), want 50 (untouched)", gotID, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_cond_s')`).Scan(&condCur); err != nil || condCur != 1 {
+		t.Fatalf("volatile predicate re-evaluated: currval('part_cond_s')=%d (err=%v), want 1", condCur, err)
+	}
+}

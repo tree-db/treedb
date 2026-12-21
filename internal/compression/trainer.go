@@ -1,13 +1,16 @@
 package compression
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1101,6 +1104,8 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	samplesHash := hashSamples(trainSamples)
 	seenHistory := make(map[int]struct{}, len(historyCandidates))
 	prepared := make([]preparedDictCandidate, 0, len(historyCandidates)*len(dictCandidates))
+	sawZeroLiterals := false
+	zeroLitHistoryMin := 0
 	for _, historyBytes := range historyCandidates {
 		if historyBytes <= 0 {
 			continue
@@ -1115,6 +1120,9 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			continue
 		}
 		seenHistory[historyBytes] = struct{}{}
+		if zeroLitHistoryMin > 0 && historyBytes >= zeroLitHistoryMin {
+			continue
+		}
 		cacheKey := dictCacheKey(samplesHash, historyBytes)
 		dict, dictHash, ok := t.lookupCachedDict(cacheKey)
 		fromCache := ok
@@ -1122,6 +1130,12 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			var err error
 			dict, err = buildAndValidateDict(dictID, trainSamples, historyMax[:historyBytes], level, &t.buildDictWS, &t.dictEncodeWS)
 			if err != nil || len(dict) == 0 {
+				if isZeroLiteralsErr(err) {
+					sawZeroLiterals = true
+					if zeroLitHistoryMin == 0 || historyBytes < zeroLitHistoryMin {
+						zeroLitHistoryMin = historyBytes
+					}
+				}
 				continue
 			}
 			dictHash = xxhash.Sum64(dict)
@@ -1148,6 +1162,9 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		}
 	}
 	if len(prepared) == 0 {
+		if sawZeroLiterals {
+			t.recordHoldoutReject("dict_build_no_literals")
+		}
 		return
 	}
 	buildNs := time.Since(trainStarted).Nanoseconds()
@@ -1634,7 +1651,55 @@ func shortlistProbedCandidates(probed []probedDictCandidate, ioNsPerStoredByte, 
 	return []preparedDictCandidate{probed[bestIdx].cand}
 }
 
+const zstdMaxCompressedBlockSize = 128 << 10
+
+var errDictZeroLiterals = errors.New("0 literals found")
+
+func isZeroLiteralsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errDictZeroLiterals) || strings.Contains(err.Error(), "0 literals found")
+}
+
+// samplesIdenticalInHistory reports whether every sample eligible for
+// zstd.BuildDict (len >= 8, truncated to zstdMaxCompressedBlockSize) is
+// byte-for-byte identical and already contained verbatim within a single
+// zstd block window of history. Such degenerate batches have zero distinct
+// samples to train a dictionary from and produce 0 literals in BuildDict.
+func samplesIdenticalInHistory(samples [][]byte, history []byte) bool {
+	if len(history) < 8 || len(history) > zstdMaxCompressedBlockSize || len(samples) == 0 {
+		return false
+	}
+	var first []byte
+	for _, s := range samples {
+		if len(s) < 8 {
+			continue
+		}
+		if len(s) > zstdMaxCompressedBlockSize {
+			s = s[:zstdMaxCompressedBlockSize]
+		}
+		if first == nil {
+			if len(s) > len(history) || !bytes.Contains(history, s) {
+				return false
+			}
+			first = s
+			continue
+		}
+		if !bytes.Equal(s, first) {
+			return false
+		}
+	}
+	return first != nil
+}
+
 func buildAndValidateDict(dictID uint32, samples [][]byte, history []byte, level zstd.EncoderLevel, buildWS *zstd.BuildDictWorkspace, encodeWS *zstd.DictEncodeWorkspace) (dict []byte, err error) {
+	if len(history) < 8 || len(samples) == 0 {
+		return nil, fmt.Errorf("invalid dict training input (history=%d samples=%d)", len(history), len(samples))
+	}
+	if samplesIdenticalInHistory(samples, history) {
+		return nil, errDictZeroLiterals
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			dict = nil
@@ -1654,7 +1719,7 @@ func buildAndValidateDict(dictID uint32, samples [][]byte, history []byte, level
 		Workspace: buildWS,
 	})
 	if err != nil || len(dict) == 0 {
-		if err != nil {
+		if err != nil && !isZeroLiteralsErr(err) {
 			log.Printf("treedb: dict training failed stream=%d err=%v", dictID-1, err)
 		}
 		return nil, err

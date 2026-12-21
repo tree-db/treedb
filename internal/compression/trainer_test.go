@@ -3,8 +3,11 @@ package compression
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"log"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,5 +296,124 @@ func TestTrainerTrain_AlternatingSampleSizesBalancePartitions(t *testing.T) {
 	}
 	if st.HoldoutLegacyRatio >= 0.5 {
 		t.Fatalf("expected strong holdout compression on structured alternating corpus, got HoldoutLegacyRatio=%.4f", st.HoldoutLegacyRatio)
+	}
+}
+
+func TestBuildAndValidateDict_ZeroLiteralsEarlyGuard(t *testing.T) {
+	hist := bytes.Repeat([]byte("abcd"), (8<<10)/4)
+	sample := bytes.Repeat([]byte("abcd"), 1024/4)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	var buildWS zstd.BuildDictWorkspace
+	var encWS zstd.DictEncodeWorkspace
+	dict, err := buildAndValidateDict(1, [][]byte{sample}, hist, zstd.SpeedFastest, &buildWS, &encWS)
+	if len(dict) != 0 {
+		t.Fatalf("expected nil dict, got len=%d", len(dict))
+	}
+	if !errors.Is(err, errDictZeroLiterals) {
+		t.Fatalf("expected errDictZeroLiterals, got %v", err)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no log spam on zero literals, got %q", logBuf.String())
+	}
+
+	// Verify the early guard allocates no ZSTD build buffers (0 allocs/op).
+	samples := [][]byte{sample}
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _ = buildAndValidateDict(1, samples, hist, zstd.SpeedFastest, nil, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on zero-literals early guard, got %.2f", allocs)
+	}
+}
+
+func TestTrainerTrain_ZeroLiteralsRecordsRejectAndSkipsRetry(t *testing.T) {
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:     32 << 10,
+		DictBytes:      16 << 10,
+		MinRecords:     8,
+		MaxRecordBytes: 4 << 10,
+		SampleStride:   1,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatalf("expected non-nil trainer")
+	}
+	defer tr.Close()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	// All samples are identical repeated text fully covered by history.
+	pattern := bytes.Repeat([]byte("repeated-payload-chunk/"), 90)
+	samples := make([][]byte, 32)
+	for i := range samples {
+		samples[i] = pattern
+	}
+
+	tr.train(samples, 16<<10, zstd.SpeedFastest, 1)
+
+	st := tr.Stats()
+	if st.TrainCount != 1 {
+		t.Fatalf("expected TrainCount=1, got %d", st.TrainCount)
+	}
+	if st.ProfileRejects != 1 || st.ConsecutiveLosses != 1 {
+		t.Fatalf("expected ProfileRejects=1 ConsecutiveLosses=1, got rejects=%d losses=%d", st.ProfileRejects, st.ConsecutiveLosses)
+	}
+	if st.ProfileRejectReason != "dict_build_no_literals" {
+		t.Fatalf("expected reject reason dict_build_no_literals, got %q", st.ProfileRejectReason)
+	}
+	if strings.Contains(logBuf.String(), "dict training failed") {
+		t.Fatalf("unexpected dict training failed log spam: %q", logBuf.String())
+	}
+
+	// An immediate retry before cooldown/growth must be skipped.
+	tr.train(samples, 16<<10, zstd.SpeedFastest, 1)
+	st2 := tr.Stats()
+	if st2.TrainCount != 1 {
+		t.Fatalf("expected retry to be suppressed by cooldown (TrainCount=1), got %d", st2.TrainCount)
+	}
+	if st2.ProfileRejects != 1 {
+		t.Fatalf("expected ProfileRejects=1 after suppressed retry, got %d", st2.ProfileRejects)
+	}
+}
+
+func TestTrainerTrain_ZeroLiteralsGuardPreservesValidDictTraining(t *testing.T) {
+	tr := NewTrainer(TrainConfig{
+		TrainBytes:     32 << 10,
+		DictBytes:      16 << 10,
+		MinRecords:     8,
+		MaxRecordBytes: 4 << 10,
+		SampleStride:   1,
+	}, Config{Kind: KindZSTD, Level: zstd.SpeedFastest}, false, false)
+	if tr == nil {
+		t.Fatalf("expected non-nil trainer")
+	}
+	defer tr.Close()
+
+	samples := make([][]byte, 32)
+	for i := range samples {
+		samples[i] = []byte(fmt.Sprintf(
+			`{"tenant":"acme-%02d","region":"us-west-2","status":"confirmed","kind":"order.created","id":"ord_%06d","payload":"%s"}`,
+			i%7, i, strings.Repeat("structured-field-value-", 40),
+		))
+	}
+
+	tr.train(samples, 16<<10, zstd.SpeedFastest, 1)
+
+	st := tr.Stats()
+	if st.TrainCount != 1 {
+		t.Fatalf("expected TrainCount=1, got %d", st.TrainCount)
+	}
+	if st.LastTrainDict == 0 {
+		t.Fatalf("expected valid dictionary to be trained for varied compressible samples")
+	}
+	if st.ProfileRejectReason == "dict_build_no_literals" {
+		t.Fatalf("did not expect zero-literals rejection for varied compressible samples")
 	}
 }

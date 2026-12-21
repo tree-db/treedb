@@ -453,6 +453,17 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "2" {
 		t.Fatalf("binary ASCII ANY = %v, want [[2]]", rows)
 	}
+
+	// 20. JOIN ... ON ... AND b.id = ANY($1) (PR #836 round-10 fix).
+	const qJoinOnAny = `SELECT a.id FROM notes a JOIN notes b ON a.id = b.id AND b.id = ANY($1) ORDER BY a.id`
+	gotOIDs = describeParamOIDs(t, c, "join_on_any", qJoinOnAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("JOIN ON ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "join_on_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 3})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary JOIN ON ANY = %v, want ids=1,3", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

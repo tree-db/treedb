@@ -4699,6 +4699,16 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 		}
 	}
 	scope := c.buildSelectParamSchemaScope(s)
+	if s.Join != nil && s.Join.OnExpr != nil {
+		collectExprParamOIDs(s.Join.OnExpr, scope, oids)
+		c.collectExprSubqueryParamOIDs(s.Join.OnExpr, oids)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej != nil && ej.OnExpr != nil {
+			collectExprParamOIDs(ej.OnExpr, scope, oids)
+			c.collectExprSubqueryParamOIDs(ej.OnExpr, oids)
+		}
+	}
 	collectTableFuncParamOIDs := func(tf *tdbsql.TableFunc) {
 		if tf == nil {
 			return
@@ -5204,10 +5214,12 @@ func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
 		walkSelect(s.From.Subquery)
 		if s.Join != nil {
 			walkSelect(s.Join.Subquery)
+			walkExpr(s.Join.OnExpr)
 		}
 		for _, ej := range s.ExtraJoins {
 			if ej != nil {
 				walkSelect(ej.Subquery)
+				walkExpr(ej.OnExpr)
 			}
 		}
 		for _, item := range s.Select {
@@ -5392,10 +5404,12 @@ func collectQuantifiedArrayParams(ast tdbsql.Stmt, nParams int) []bool {
 		walkSelect(s.From.Subquery)
 		if s.Join != nil {
 			walkSelect(s.Join.Subquery)
+			walkExpr(s.Join.OnExpr)
 		}
 		for _, ej := range s.ExtraJoins {
 			if ej != nil {
 				walkSelect(ej.Subquery)
+				walkExpr(ej.OnExpr)
 			}
 		}
 		for _, item := range s.Select {

@@ -330,7 +330,7 @@ func TestDuplicateCreateIndex(t *testing.T) {
 	defer cleanup()
 
 	dupTblMustExec(t, db, `CREATE TABLE accounts (id BIGINT PRIMARY KEY, email TEXT)`)
-	dupTblMustExec(t, db, `CREATE TABLE notes (id BIGINT PRIMARY KEY, owner_id BIGINT)`)
+	dupTblMustExec(t, db, `CREATE TABLE notes (id BIGINT PRIMARY KEY, owner_id BIGINT, body TEXT)`)
 
 	// Autocommit duplicate CREATE UNIQUE INDEX -> 42P07.
 	dupTblMustExec(t, db, `CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`)
@@ -370,7 +370,25 @@ func TestDuplicateCreateIndex(t *testing.T) {
 	}
 	_, err = tx.Exec(`CREATE INDEX "idx_notes_tx_dup" ON "notes" ("owner_id")`)
 	dupTblWant42P07(t, err, "idx_notes_tx_dup")
+
+	// Cross-kind index-name collision in a transaction (text index then B-tree index).
+	if _, err := tx.Exec(`CREATE TEXT INDEX "idx_cross_tx" ON "notes" ("body")`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("stage text idx_cross_tx: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS "idx_cross_tx" ON "notes" ("owner_id")`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("cross-kind IF NOT EXISTS idx_cross_tx in tx: %v", err)
+	}
+	_, err = tx.Exec(`CREATE INDEX "idx_cross_tx" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_cross_tx")
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
+
+	// Cross-kind index-name collision in autocommit (text index then B-tree index).
+	dupTblMustExec(t, db, `CREATE TEXT INDEX "idx_cross_auto" ON "notes" ("body")`)
+	dupTblMustExec(t, db, `CREATE INDEX IF NOT EXISTS "idx_cross_auto" ON "notes" ("owner_id")`)
+	_, err = db.Exec(`CREATE INDEX "idx_cross_auto" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_cross_auto")
 }

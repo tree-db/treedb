@@ -1184,7 +1184,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			}
 			return appendPGArrayText(dst, elems), nil
 		}
-		if oid == OIDTextArray || oid == OIDVarcharArray {
+		if isPGArrayOID(oid) {
 			return appendPGQueryValueArrayText(dst, v.Elems)
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
@@ -1430,7 +1430,7 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
 			}
 		}
-		return append(dst, v.Bytes...), nil
+		return appendEncodedBinaryTextCoerced(dst, v.Bytes, oid)
 	case query.KindArray:
 		if oid == OIDNameArray {
 			elems := make([]string, len(v.Elems))
@@ -1641,11 +1641,24 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 		}
 		return append(dst, 0), nil
 	case []byte:
-		return append(dst, x...), nil
+		return appendEncodedBinaryTextCoerced(dst, x, oid)
 	case string:
-		return append(dst, x...), nil
+		return appendEncodedBinaryTextCoerced(dst, []byte(x), oid)
 	default:
 		return append(dst, fmt.Sprint(x)...), nil
+	}
+}
+
+func appendEncodedBinaryTextCoerced(dst []byte, raw []byte, oid uint32) ([]byte, error) {
+	switch oid {
+	case OIDInt2, OIDInt4, OIDInt8, OIDOID, OIDFloat4, OIDFloat8, OIDBool:
+		decoded, err := decodeParamText(raw, oid)
+		if err != nil {
+			return dst, err
+		}
+		return appendEncodedBinary(dst, decoded, oid)
+	default:
+		return append(dst, raw...), nil
 	}
 }
 
@@ -1655,7 +1668,7 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 			return appendPGArrayText(dst, elems), nil
 		}
 	}
-	if oid == OIDTextArray || oid == OIDVarcharArray {
+	if isPGArrayOID(oid) {
 		if elems, ok := decodeAnyArrayValue(v); ok {
 			return appendPGAnyArrayText(dst, elems)
 		}
@@ -1914,6 +1927,12 @@ func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
 				dst = append(dst, "true"...)
 			} else {
 				dst = append(dst, "false"...)
+			}
+		case map[string]any:
+			if raw, err := json.Marshal(x); err == nil {
+				dst = appendPGTextArrayElem(dst, string(raw))
+			} else {
+				dst = appendPGTextArrayElem(dst, fmt.Sprint(x))
 			}
 		default:
 			dst = appendPGTextArrayElem(dst, fmt.Sprint(x))

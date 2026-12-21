@@ -394,4 +394,59 @@ func TestPGWire_TyperParity(t *testing.T) {
 	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
 		t.Fatalf("OIDNameArray string binary err = %v, want PGError %s", err, SQLStateFeatureNotSupported)
 	}
+
+	// 6. Array text encoding emits PG array syntax {...} for all PG array OIDs (PR #889 PRRT_kwDOWSOVKs7HL2B6).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		wantVal string
+	}{
+		{"array_int8", `SELECT ARRAY[1,2]`, OIDInt8Array, "{1,2}"},
+		{"array_nested_int8", `SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]]`, OIDInt8Array, "{{1,2},{3,4}}"},
+		{"array_bool", `SELECT ARRAY[true,false]`, OIDBoolArray, "{true,false}"},
+		{"array_jsonb", `SELECT ARRAY[jsonb_build_object('a',1)]`, OIDJSONBArray, `{"{\"a\":1}"}`},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s (%s) cols = %+v, want OID %d", tc.name, tc.sql, gotCols, tc.wantOID)
+		}
+		rows = execBoundRows(t, c, "tp_"+tc.name, nil, nil)
+		if len(rows) != 1 || rows[0][0] != tc.wantVal {
+			t.Fatalf("%s (%s) rows = %v, want [[%q]]", tc.name, tc.sql, rows, tc.wantVal)
+		}
+	}
+
+	// 7. CASE mixing untyped string literal and typed numeric/bool branch encodes binary cleanly (PR #889 PRRT_kwDOWSOVKs7HL2B-).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		wantBin []byte
+	}{
+		{"case_str_int_true", `SELECT CASE WHEN true THEN '42' ELSE 1 END`, OIDInt8, binary.BigEndian.AppendUint64(nil, 42)},
+		{"case_str_int_false", `SELECT CASE WHEN false THEN '42' ELSE 1 END`, OIDInt8, binary.BigEndian.AppendUint64(nil, 1)},
+		{"case_str_bool_true", `SELECT CASE WHEN true THEN 'true' ELSE false END`, OIDBool, []byte{1}},
+		{"case_str_bool_false", `SELECT CASE WHEN false THEN 'true' ELSE false END`, OIDBool, []byte{0}},
+		{"case_str_float_true", `SELECT CASE WHEN true THEN '3.5' ELSE 1.0 END`, OIDFloat8, binary.BigEndian.AppendUint64(nil, math.Float64bits(3.5))},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s (%s) cols = %+v, want OID %d", tc.name, tc.sql, gotCols, tc.wantOID)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		res := c.readUntilReady(t)
+		if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || !slices.Equal(res.rows[0][0], tc.wantBin) {
+			t.Fatalf("%s (%s) binary = (rows=%x, err=%v), want %x", tc.name, tc.sql, res.rows, res.err, tc.wantBin)
+		}
+	}
+	c.parseStmt(t, "tp_case_str_int_bad", `SELECT CASE WHEN true THEN 'not_an_int' ELSE 1 END`, nil)
+	c.writeBind("", "tp_case_str_int_bad", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("case_str_int_bad binary = %+v, want SQLSTATE %s", res, SQLStateInvalidTextRepr)
+	}
 }

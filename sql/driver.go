@@ -807,7 +807,6 @@ type sqlSavepoint struct {
 	txLocalSessionUndoLen   int
 	searchPath              []string
 	searchPathSet           bool
-	hasLocalSearchPath      bool
 	xactAdvLocks            map[advisoryHoldKey]int
 }
 
@@ -845,9 +844,6 @@ type sqlConn struct {
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
 	searchPathSet             bool
-	txSavedSearchPath         []string
-	txSavedSearchPathSet      bool
-	txHasLocalSearchPath      bool
 	sessionParams             map[string]string
 	txLocalSessionUndo        []sqlLocalSessionUndo
 	lastOnConflictInserted    int64
@@ -1103,9 +1099,6 @@ func (c *sqlConn) Close() error {
 	c.seqSess = nil
 	c.searchPath = nil
 	c.searchPathSet = false
-	c.txSavedSearchPath = nil
-	c.txSavedSearchPathSet = false
-	c.txHasLocalSearchPath = false
 	c.sessionParams = nil
 	c.txLocalSessionUndo = nil
 	c.prepared = nil
@@ -1130,9 +1123,6 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.prepared = nil
 	c.searchPath = nil
 	c.searchPathSet = false
-	c.txSavedSearchPath = nil
-	c.txSavedSearchPathSet = false
-	c.txHasLocalSearchPath = false
 	c.sessionParams = nil
 	c.txLocalSessionUndo = nil
 	c.aggMetaMode = aggMetaAuto

@@ -328,6 +328,26 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-rollback current_setting search_path = (%q, %v), want ('app, public', nil)", curSP, err)
 	}
 
+	// SET LOCAL search_path combined with set_config('search_path', ..., true) restores pre-tx value.
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx unified search_path: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `SET LOCAL search_path TO public`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SET LOCAL search_path: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('search_path', 'other', true)`).Scan(&curSP); err != nil || curSP != "other" {
+		_ = tx.Rollback()
+		t.Fatalf("tx set_config search_path other = (%q, %v), want ('other', nil)", curSP, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit unified search_path: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('search_path')`).Scan(&curSP); err != nil || curSP != "app, public" {
+		t.Fatalf("post-commit unified search_path = (%q, %v), want ('app, public', nil)", curSP, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

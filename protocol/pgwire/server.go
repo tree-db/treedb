@@ -2082,6 +2082,11 @@ func (c *connHandler) commitImplicitTx() error {
 	c.implicitTx = nil
 	err := tx.Commit()
 	c.finishIsolation(err == nil)
+	if err != nil {
+		c.restoreLocalSessionAll()
+	} else {
+		c.restoreLocalSessionOnCommit()
+	}
 	return err
 }
 
@@ -2089,6 +2094,7 @@ func (c *connHandler) rollbackImplicitTx() {
 	defer c.releaseImplicitAdvScope()
 	if c.tx == nil {
 		c.finishIsolation(false)
+		c.restoreLocalSessionAll()
 	}
 	c.rollbackStorageAttempt()
 }
@@ -3062,10 +3068,11 @@ func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string,
 		c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
 	}
 	actualKey, _, _ := c.findSessionKey(lower)
-	if isLocal && c.tx == nil {
+	inTx := c.tx != nil || c.implicitTx != nil
+	if isLocal && !inTx {
 		return value, nil
 	}
-	if c.tx != nil {
+	if inTx {
 		c.recordSessionParam(actualKey, value, isLocal)
 		return value, nil
 	}

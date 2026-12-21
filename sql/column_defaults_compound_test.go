@@ -563,4 +563,26 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if rndFltN != 1 {
 		t.Fatalf("ok_round_float_prec.n: got %d, want 1", rndFltN)
 	}
+
+	// UUID columns reject widened COALESCE/CASE expressions that contain any temporal branch,
+	// while TEXT columns still accept them.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_uuid_coalesce_now (id INT PRIMARY KEY, u UUID DEFAULT COALESCE(NOW(), GEN_RANDOM_UUID()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_uuid_coalesce_now to fail for temporal branch in UUID default")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_uuid_case_now (id INT PRIMARY KEY, u UUID DEFAULT CASE WHEN RANDOM() >= 0 THEN NOW() ELSE GEN_RANDOM_UUID() END)`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_uuid_case_now to fail for temporal branch in UUID default")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_text_coalesce_now_uuid (id INT PRIMARY KEY, t TEXT DEFAULT COALESCE(NOW(), GEN_RANDOM_UUID()))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_text_coalesce_now_uuid failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_text_coalesce_now_uuid (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_text_coalesce_now_uuid failed: %v", err)
+	}
+	var gotTextNowUUID string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT t FROM ok_text_coalesce_now_uuid WHERE id = 1`).Scan(&gotTextNowUUID); err != nil {
+		t.Fatalf("SELECT from ok_text_coalesce_now_uuid failed: %v", err)
+	}
+	if gotTextNowUUID == "" {
+		t.Fatal("ok_text_coalesce_now_uuid.t: got empty string")
+	}
 }

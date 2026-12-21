@@ -373,9 +373,12 @@ func columnDefaultIsVolatile(e Expr) bool {
 	}
 }
 
+const mixedTemporalTextTag = "__treedb_mixed_temporal_text__"
+
 type volatileDefaultType struct {
-	rowType      collections.RowColumnType
-	declaredType string
+	rowType           collections.RowColumnType
+	declaredType      string
+	hasTemporalBranch bool
 }
 
 func (v volatileDefaultType) String() string {
@@ -630,6 +633,7 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	hasStringRow := false
 	hasNonStringRow := false
 	hasNonTemporalString := false
+	hasTemporalBranch := false
 	var firstTypedKind SQLTypeKind
 	allSameTypedKind := true
 	for _, b := range branches {
@@ -654,8 +658,12 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
 			hasStringRow = true
 			hasNonTemporalString = true
+			if t.RawDeclared == mixedTemporalTextTag {
+				hasTemporalBranch = true
+			}
 		case SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestamptz:
 			hasStringRow = true
+			hasTemporalBranch = true
 		default:
 			hasNonStringRow = true
 		}
@@ -692,7 +700,13 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 			return merged
 		}
 		if allSameTypedKind {
+			if t := (SQLType{Kind: firstTypedKind}); t.Kind == SQLTypeText && hasTemporalBranch {
+				return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
+			}
 			return SQLType{Kind: firstTypedKind}
+		}
+		if hasTemporalBranch {
+			return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
 		}
 		return SQLType{Kind: SQLTypeText}
 	}
@@ -725,7 +739,11 @@ func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {
 	case SQLTypeTimestamptz:
 		declared = "TIMESTAMPTZ"
 	}
-	return volatileDefaultType{rowType: rt, declaredType: declared}, true
+	return volatileDefaultType{
+		rowType:           rt,
+		declaredType:      declared,
+		hasTemporalBranch: t.RawDeclared == mixedTemporalTextTag,
+	}, true
 }
 
 func validateToRegRoleArgsInDefault(e Expr) error {
@@ -841,7 +859,7 @@ func volatileDefaultExprCompatible(inferred volatileDefaultType, target collecti
 	if isTemporalDeclaredType(target) {
 		return isTemporalLogicalType(inferred.declaredType)
 	}
-	if isUUIDDeclaredType(target.DeclaredType) && isTemporalLogicalType(inferred.declaredType) {
+	if isUUIDDeclaredType(target.DeclaredType) && (isTemporalLogicalType(inferred.declaredType) || inferred.hasTemporalBranch) {
 		return false
 	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" && inferred.rowType == collections.RowColString {

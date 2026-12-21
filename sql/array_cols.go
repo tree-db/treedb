@@ -666,8 +666,32 @@ func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int6
 			return 1009, -1, "ARRAY", "_text"
 		}
 	}
-	if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
-		return 2950, 16, "uuid", "uuid"
+	if sc.Type == collections.RowColString && sc.DeclaredType != "" {
+		if isUUIDDeclaredType(sc.DeclaredType) {
+			return 2950, 16, "uuid", "uuid"
+		}
+		decl := strings.ToUpper(strings.TrimSpace(sc.DeclaredType))
+		if idx := strings.IndexByte(decl, '('); idx >= 0 {
+			prefix := strings.TrimSpace(decl[:idx])
+			if end := strings.IndexByte(decl[idx+1:], ')'); end >= 0 {
+				suffix := strings.TrimSpace(decl[idx+1+end+1:])
+				if suffix != "" {
+					decl = prefix + " " + suffix
+				} else {
+					decl = prefix
+				}
+			} else {
+				decl = prefix
+			}
+		}
+		switch decl {
+		case "DATE":
+			return 1082, 4, "date", "date"
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+			return 1114, 8, "timestamp without time zone", "timestamp"
+		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+			return 1184, 8, "timestamp with time zone", "timestamptz"
+		}
 	}
 	return rowColTypeToCatalogMeta(sc.Type)
 }

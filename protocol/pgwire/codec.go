@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -62,8 +63,11 @@ const (
 	OIDFloat8Array      uint32 = 1022
 	OIDArrayOID         uint32 = 1028
 	OIDVarchar          uint32 = 1043
+	OIDDate             uint32 = 1082
+	OIDTimestamp        uint32 = 1114
 	OIDTimestampArray   uint32 = 1115
 	OIDDateArray        uint32 = 1182
+	OIDTimestamptz      uint32 = 1184
 	OIDTimestamptzArray uint32 = 1185
 	OIDNumericArray     uint32 = 1231
 	OIDUUID             uint32 = 2950
@@ -275,9 +279,9 @@ func oidTypeSize(oid uint32) int16 {
 		return 1
 	case OIDInt2:
 		return 2
-	case OIDInt4, OIDOID, OIDFloat4, OIDVoid:
+	case OIDInt4, OIDOID, OIDFloat4, OIDVoid, OIDDate:
 		return 4
-	case OIDInt8, OIDFloat8:
+	case OIDInt8, OIDFloat8, OIDTimestamp, OIDTimestamptz:
 		return 8
 	case OIDUUID:
 		return 16
@@ -359,6 +363,12 @@ func scalarOIDToArrayOID(oid uint32) uint32 {
 		return OIDTextArray
 	case OIDVarchar:
 		return OIDVarcharArray
+	case OIDDate:
+		return OIDDateArray
+	case OIDTimestamp:
+		return OIDTimestampArray
+	case OIDTimestamptz:
+		return OIDTimestamptzArray
 	case OIDInt8:
 		return OIDInt8Array
 	case OIDFloat4:
@@ -566,12 +576,44 @@ func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
 	return out, nil
 }
 
+func declaredTemporalOID(declared string) (uint32, bool) {
+	s := strings.ToUpper(strings.TrimSpace(declared))
+	if idx := strings.IndexByte(s, '('); idx >= 0 {
+		prefix := strings.TrimSpace(s[:idx])
+		if end := strings.IndexByte(s[idx+1:], ')'); end >= 0 {
+			suffix := strings.TrimSpace(s[idx+1+end+1:])
+			if suffix != "" {
+				s = prefix + " " + suffix
+			} else {
+				s = prefix
+			}
+		} else {
+			s = prefix
+		}
+	}
+	switch s {
+	case "DATE":
+		return OIDDate, true
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+		return OIDTimestamp, true
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return OIDTimestamptz, true
+	default:
+		return 0, false
+	}
+}
+
 func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		return arrayElementTypeToOID(sc.ArrayElementType)
 	}
-	if sc.Type == collections.RowColString && strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
-		return OIDUUID
+	if sc.Type == collections.RowColString && sc.DeclaredType != "" {
+		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+			return OIDUUID
+		}
+		if oid, ok := declaredTemporalOID(sc.DeclaredType); ok {
+			return oid
+		}
 	}
 	return rowColTypeToOID(sc.Type)
 }
@@ -580,8 +622,13 @@ func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		return OIDText
 	}
-	if sc.Type == collections.RowColString && strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
-		return OIDUUID
+	if sc.Type == collections.RowColString && sc.DeclaredType != "" {
+		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+			return OIDUUID
+		}
+		if oid, ok := declaredTemporalOID(sc.DeclaredType); ok {
+			return oid
+		}
 	}
 	return rowColTypeToParamOID(sc.Type)
 }
@@ -1132,6 +1179,182 @@ func isUnsupportedBinaryArrayOID(oid uint32) bool {
 	}
 }
 
+const (
+	pgEpochUnixSec  int64 = 946684800 // 2000-01-01T00:00:00Z
+	pgEpochUnixDays int64 = 10957     // days from 1970-01-01 to 2000-01-01
+)
+
+func isPGInfinityLiteral(s string) bool {
+	lower := strings.ToLower(s)
+	return lower == "infinity" || lower == "-infinity" || lower == "+infinity"
+}
+
+func appendEncodedTimestampBinary(dst []byte, raw string, oid uint32) ([]byte, error) {
+	typeName := "timestamp"
+	if oid == OIDTimestamptz {
+		typeName = "timestamptz"
+	}
+	trimmed := strings.TrimSpace(raw)
+	if isPGInfinityLiteral(trimmed) {
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary format is not supported for %s value %q", typeName, raw),
+		}
+	}
+	t, _, ok := query.ParsePGTimestampW7(trimmed)
+	if !ok {
+		return dst, &PGError{
+			Code:    SQLStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, raw),
+		}
+	}
+	if oid == OIDTimestamp {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	} else {
+		t = t.UTC()
+	}
+	t = t.Round(time.Microsecond)
+	sec := t.Unix() - pgEpochUnixSec
+	usec := int64(t.Nanosecond() / 1000)
+	// Reject int64 overflow and PG infinity sentinels (math.MinInt64 / math.MaxInt64).
+	if sec > (math.MaxInt64-1-usec)/1_000_000 ||
+		sec < -9223372036855 ||
+		(sec == -9223372036855 && usec <= 224192) {
+		return dst, &PGError{
+			Code:    "22003",
+			Message: fmt.Sprintf("%s out of range: %q", typeName, raw),
+		}
+	}
+	micros := sec*1_000_000 + usec
+	return binary.BigEndian.AppendUint64(dst, uint64(micros)), nil
+}
+
+func isLeapYearGregorian(y int64) bool {
+	return (y%4 == 0 && y%100 != 0) || y%400 == 0
+}
+
+func daysInMonthGregorian(y int64, m int) int {
+	switch m {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if isLeapYearGregorian(y) {
+			return 29
+		}
+		return 28
+	default:
+		return 0
+	}
+}
+
+// daysFromCivil returns days since 1970-01-01 for a proleptic Gregorian date.
+func daysFromCivil(y int64, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
+	yoe := y - era*400
+	mp := int64(m)
+	if mp > 2 {
+		mp -= 3
+	} else {
+		mp += 9
+	}
+	doy := (153*mp+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+func appendEncodedDateBinary(dst []byte, raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if isPGInfinityLiteral(trimmed) {
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary format is not supported for date value %q", raw),
+		}
+	}
+	if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+		days := (t.Unix() - pgEpochUnixSec) / 86400
+		if days <= math.MinInt32 || days >= math.MaxInt32 {
+			return dst, &PGError{
+				Code:    "22003",
+				Message: fmt.Sprintf("date out of range: %q", raw),
+			}
+		}
+		return binary.BigEndian.AppendUint32(dst, uint32(int32(days))), nil
+	}
+	// Handle extended ISO years (e.g. "6000000-01-01" or "-6000000-01-01")
+	// to report SQLSTATE 22003 for day counts outside int32 range.
+	neg := false
+	rest := trimmed
+	if strings.HasPrefix(rest, "-") {
+		neg = true
+		rest = rest[1:]
+	}
+	parts := strings.Split(rest, "-")
+	if len(parts) != 3 || len(parts[0]) < 4 || len(parts[1]) != 2 || len(parts[2]) != 2 {
+		return dst, &PGError{
+			Code:    SQLStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type date: %q", raw),
+		}
+	}
+	for _, p := range parts {
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return dst, &PGError{
+					Code:    SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for type date: %q", raw),
+				}
+			}
+		}
+	}
+	m, merr := strconv.Atoi(parts[1])
+	d, derr := strconv.Atoi(parts[2])
+	if merr != nil || derr != nil || m < 1 || m > 12 {
+		return dst, &PGError{
+			Code:    SQLStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type date: %q", raw),
+		}
+	}
+	y, yerr := strconv.ParseInt(parts[0], 10, 64)
+	if yerr != nil {
+		return dst, &PGError{
+			Code:    "22003",
+			Message: fmt.Sprintf("date out of range: %q", raw),
+		}
+	}
+	if neg {
+		y = -y
+	}
+	if d < 1 || d > daysInMonthGregorian(y, m) {
+		return dst, &PGError{
+			Code:    SQLStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type date: %q", raw),
+		}
+	}
+	const maxPGDateYear int64 = 5881580
+	const minPGDateYear int64 = -5877641
+	if y > maxPGDateYear || y < minPGDateYear {
+		return dst, &PGError{
+			Code:    "22003",
+			Message: fmt.Sprintf("date out of range: %q", raw),
+		}
+	}
+	days := daysFromCivil(y, m, d) - pgEpochUnixDays
+	if days <= math.MinInt32 || days >= math.MaxInt32 {
+		return dst, &PGError{
+			Code:    "22003",
+			Message: fmt.Sprintf("date out of range: %q", raw),
+		}
+	}
+	return binary.BigEndian.AppendUint32(dst, uint32(int32(days))), nil
+}
+
 func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byte, error) {
 	if isUnsupportedBinaryArrayOID(oid) {
 		return dst, &PGError{
@@ -1142,6 +1365,10 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 	switch oid {
 	case OIDText, OIDVarchar, OIDJSON:
 		return appendEncodedQueryValueText(dst, v, oid)
+	case OIDTimestamp, OIDTimestamptz:
+		return appendEncodedTimestampBinary(dst, v.AsString(), oid)
+	case OIDDate:
+		return appendEncodedDateBinary(dst, v.AsString())
 	case OIDUUID:
 		s := v.AsString()
 		b, ok := query.ParseUUIDBytes(s)
@@ -1261,6 +1488,38 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	switch oid {
 	case OIDText, OIDVarchar, OIDJSON:
 		return appendEncodedText(dst, v, oid)
+	case OIDTimestamp, OIDTimestamptz:
+		var s string
+		switch x := v.(type) {
+		case string:
+			s = x
+		case []byte:
+			s = string(x)
+		default:
+			typeName := "timestamp"
+			if oid == OIDTimestamptz {
+				typeName = "timestamptz"
+			}
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type %s: %T", typeName, v),
+			}
+		}
+		return appendEncodedTimestampBinary(dst, s, oid)
+	case OIDDate:
+		var s string
+		switch x := v.(type) {
+		case string:
+			s = x
+		case []byte:
+			s = string(x)
+		default:
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type date: %T", v),
+			}
+		}
+		return appendEncodedDateBinary(dst, s)
 	case OIDUUID:
 		var s string
 		switch x := v.(type) {
@@ -1764,6 +2023,10 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 		return string(data), nil
 	case OIDText, OIDVarchar, OIDJSON:
 		return string(data), nil
+	case OIDTimestamp, OIDTimestamptz:
+		return decodePGTimestampBinary(data, oid)
+	case OIDDate:
+		return decodePGDateBinary(data)
 	case OIDUUID:
 		if len(data) != 16 {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid binary uuid length %d", len(data))}
@@ -1777,6 +2040,40 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 		copy(cp, data)
 		return cp, nil
 	}
+}
+
+func decodePGTimestampBinary(data []byte, oid uint32) (string, error) {
+	typeName := "timestamp"
+	if oid == OIDTimestamptz {
+		typeName = "timestamptz"
+	}
+	if len(data) != 8 {
+		return "", &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary %s length %d", typeName, len(data))}
+	}
+	micros := int64(binary.BigEndian.Uint64(data))
+	if micros == math.MinInt64 || micros == math.MaxInt64 {
+		return "", &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("binary %s infinity is not supported", typeName)}
+	}
+	sec := micros / 1_000_000
+	rem := micros % 1_000_000
+	if rem < 0 {
+		sec--
+		rem += 1_000_000
+	}
+	t := time.Unix(pgEpochUnixSec+sec, rem*1000).UTC()
+	return query.FormatPGTimestampW7(t, oid == OIDTimestamptz), nil
+}
+
+func decodePGDateBinary(data []byte) (string, error) {
+	if len(data) != 4 {
+		return "", &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary date length %d", len(data))}
+	}
+	days := int32(binary.BigEndian.Uint32(data))
+	if days == math.MinInt32 || days == math.MaxInt32 {
+		return "", &PGError{Code: SQLStateFeatureNotSupported, Message: "binary date infinity is not supported"}
+	}
+	t := time.Unix((pgEpochUnixDays+int64(days))*86400, 0).UTC()
+	return t.Format("2006-01-02"), nil
 }
 
 var emptyNonNilBytes = []byte{}
@@ -1858,6 +2155,22 @@ func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.Param
 	case OIDText, OIDVarchar, OIDJSON:
 		var cp []byte
 		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	case OIDTimestamp, OIDTimestamptz:
+		s, err := decodePGTimestampBinary(data, oid)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, err
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, []byte(s))
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	case OIDDate:
+		s, err := decodePGDateBinary(data)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, err
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, []byte(s))
 		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
 	case OIDUUID:
 		if len(data) != 16 {

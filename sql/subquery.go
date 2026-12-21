@@ -1925,7 +1925,8 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 	emptyTbl.catalogCtx = ec.ctx
 	name := strings.ToLower(tf.Name)
 	validateArg := func(expr Expr, errPrefix string) error {
-		if exprHasSubquery(expr) {
+		hasSub := exprHasSubquery(expr)
+		if hasSub {
 			if err := ec.validateSubqueriesZeroRow(expr, outer); err != nil {
 				return err
 			}
@@ -1933,8 +1934,8 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 		if exprHasIdent(expr) {
 			return fmt.Errorf("%w: %s", ErrUnsupportedSQL, errPrefix)
 		}
-		if exprHasSubquery(expr) {
-			return nil
+		if hasSub {
+			expr = replaceDeferredSubqueriesWithNull(expr)
 		}
 		_, err := compileMemExpr(expr, emptyTbl, ec.params)
 		return err
@@ -4028,9 +4029,24 @@ func replaceDeferredSubqueriesWithNull(e Expr) Expr {
 		return nil
 	}
 	out, _, _ := transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
-		switch cur.(type) {
+		switch n := cur.(type) {
 		case *SubqueryExpr, *ExistsExpr:
 			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
+		case *WindowExpr:
+			if n.Over != nil && n.Over.Frame != nil && (n.Over.Frame.Start.Offset != nil || n.Over.Frame.End.Offset != nil) {
+				startOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.Start.Offset)
+				endOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.End.Offset)
+				if startOff != n.Over.Frame.Start.Offset || endOff != n.Over.Frame.End.Offset {
+					frameCopy := *n.Over.Frame
+					frameCopy.Start.Offset = startOff
+					frameCopy.End.Offset = endOff
+					overCopy := *n.Over
+					overCopy.Frame = &frameCopy
+					winCopy := *n
+					winCopy.Over = &overCopy
+					return &winCopy, true, true, nil
+				}
+			}
 		}
 		return cur, false, true, nil
 	})
@@ -4064,6 +4080,21 @@ func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) 
 				}
 			}
 			return cur, false, false, nil
+		case *WindowExpr:
+			if s.Over != nil && s.Over.Frame != nil {
+				if s.Over.Frame.Start.Offset != nil {
+					if err := ec.validateSubqueriesZeroRow(s.Over.Frame.Start.Offset, outer); err != nil {
+						firstErr = err
+						return cur, false, false, nil
+					}
+				}
+				if s.Over.Frame.End.Offset != nil {
+					if err := ec.validateSubqueriesZeroRow(s.Over.Frame.End.Offset, outer); err != nil {
+						firstErr = err
+						return cur, false, false, nil
+					}
+				}
+			}
 		}
 		return cur, false, true, nil
 	})

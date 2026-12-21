@@ -3126,6 +3126,7 @@ func TestPGAdvisoryLock_LimitZeroTableFuncDoesNotExecuteArgs(t *testing.T) {
 		`SELECT * FROM unnest(ARRAY[pg_advisory_lock()]) LIMIT 0`,
 		`SELECT * FROM unnest(ARRAY[1]) AS u(a, b) LIMIT 0`,
 		`SELECT * FROM unnest(ARRAY[(SELECT 1, 2)]) LIMIT 0`,
+		`SELECT * FROM unnest(ARRAY[(SELECT 1), pg_advisory_lock()]) LIMIT 0`,
 		`SELECT * FROM generate_series(1) LIMIT 0`,
 		`SELECT * FROM generate_series(1, 2) AS g(a, b) LIMIT 0`,
 	} {
@@ -3153,6 +3154,7 @@ func TestPGAdvisoryLock_ZeroRowGroupByDeferredSubquery(t *testing.T) {
 		`SELECT i FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY i HAVING (SELECT true)`,
 		`SELECT sum((SELECT 1)) FROM generate_series(1,0) AS g(i) GROUP BY i`,
 		`SELECT sum((SELECT 1)) OVER () FROM generate_series(1,0) AS g(i)`,
+		`SELECT sum(i) OVER (ORDER BY i ROWS (SELECT 1) PRECEDING) FROM generate_series(1,0) AS g(i)`,
 	} {
 		rows, err := c1.QueryContext(ctx, q)
 		if err != nil {

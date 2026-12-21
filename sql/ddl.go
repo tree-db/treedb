@@ -784,25 +784,6 @@ func dropConstraintAction(
 			return true
 		}
 	}
-	if act.ConstraintQuoted {
-		return false
-	}
-	// Pass 2: case-insensitive fallback for unquoted DROP CONSTRAINT matching
-	// legacy/mixed-case generated CHECK/FK constraint names. UNIQUE constraint
-	// names are already folded by parseConstraintIdent and require exact match
-	// so unquoted DROP CONSTRAINT emailkey cannot drop quoted "EmailKey".
-	for ci, existing := range *newChecks {
-		if strings.EqualFold(existing.Name, act.ConstraintName) {
-			*newChecks = append((*newChecks)[:ci], (*newChecks)[ci+1:]...)
-			return true
-		}
-	}
-	for fi, existing := range *newFKs {
-		if strings.EqualFold(existing.Name, act.ConstraintName) {
-			*newFKs = append((*newFKs)[:fi], (*newFKs)[fi+1:]...)
-			return true
-		}
-	}
 	return false
 }
 
@@ -2514,9 +2495,15 @@ func execCreateTableAsSelect(
 	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
 	}
-	// Serialize destination creation, population, and failure rollback under a
-	// single exclusive table lock so concurrent DDL cannot drop/replace the
-	// table between creation and rollback.
+	// Serialize destination creation, population, and failure rollback under the
+	// DDL barrier + exclusive table lock so concurrent DDL cannot collide with
+	// constraint-backed UNIQUE index names or drop/replace the table between
+	// creation and rollback.
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return 0, err
+	}
+	defer unlockBarrier()
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
 		return 0, err

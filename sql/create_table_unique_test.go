@@ -471,6 +471,44 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if qeMeta := createTableLikeMeta(t, mgr, "q_email"); len(qeMeta.Indexes) != 1 || qeMeta.Indexes[0].Name != "EmailKey" {
 		t.Fatalf("expected quoted \"EmailKey\" preserved, got %+v", qeMeta.Indexes)
 	}
+
+	// 35. Concurrent CTAS vs CREATE TABLE claiming the same name as a UNIQUE
+	// constraint: serialized under txDDLBarrierLockKey so exactly one succeeds.
+	var (
+		wg3      sync.WaitGroup
+		startCh3 = make(chan struct{})
+		errs3    = make([]error, 2)
+		stmts3   = []string{
+			`CREATE TABLE ctas_u_holder (id INT PRIMARY KEY, a INT CONSTRAINT ctas_occupied UNIQUE)`,
+			`CREATE TABLE ctas_occupied AS SELECT 1 AS id`,
+		}
+	)
+	for i := range stmts3 {
+		wg3.Add(1)
+		go func(idx int, q string) {
+			defer wg3.Done()
+			<-startCh3
+			_, errs3[idx] = db.Exec(q)
+		}(i, stmts3[i])
+	}
+	close(startCh3)
+	wg3.Wait()
+	okCount, dupCount = 0, 0
+	for _, err := range errs3 {
+		if err == nil {
+			okCount++
+			continue
+		}
+		var se *tdbsql.SQLStateError
+		if errors.As(err, &se) && se.Code == "42P07" {
+			dupCount++
+		} else {
+			t.Fatalf("unexpected concurrent CTAS/UNIQUE error: %v", err)
+		}
+	}
+	if okCount != 1 || dupCount != 1 {
+		t.Fatalf("concurrent CTAS/UNIQUE collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs3)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -751,4 +789,12 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	if tqeMeta := createTableLikeMeta(t, mgr, "tx_q_email"); len(tqeMeta.Indexes) != 1 || tqeMeta.Indexes[0].Name != "EmailKey" {
 		t.Fatalf("expected tx quoted \"EmailKey\" preserved, got %+v", tqeMeta.Indexes)
 	}
+
+	// ON CONFLICT ON CONSTRAINT requires exact match for constraint-backed UNIQUE
+	// indexes (unquoted ocemailkey must NOT match quoted "OcEmailKey").
+	alterMustExec(t, db, `CREATE TABLE oc_q (id INT PRIMARY KEY, email TEXT CONSTRAINT "OcEmailKey" UNIQUE)`)
+	if _, err := db.Exec(`INSERT INTO oc_q (id, email) VALUES (1, 'a@b.com') ON CONFLICT ON CONSTRAINT ocemailkey DO NOTHING`); err == nil {
+		t.Fatalf("expected invalid ON CONFLICT target error for folded ocemailkey vs quoted \"OcEmailKey\"")
+	}
+	alterMustExec(t, db, `INSERT INTO oc_q (id, email) VALUES (1, 'a@b.com') ON CONFLICT ON CONSTRAINT "OcEmailKey" DO NOTHING`)
 }

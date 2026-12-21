@@ -379,7 +379,11 @@ func resolveCreateTableConstraints(
 		if name == "" {
 			base := fmt.Sprintf("%s_check", stmt.Name)
 			if colName != "" {
-				base = fmt.Sprintf("%s_%s_check", stmt.Name, colName)
+				nameCol := colName
+				if ci, ok := colByName[colName]; ok && ci >= 0 && ci < len(stmt.Columns) && stmt.Columns[ci].foldName {
+					nameCol = strings.ToLower(stmt.Columns[ci].Name)
+				}
+				base = fmt.Sprintf("%s_%s_check", stmt.Name, nameCol)
 			}
 			name = allocateConstraintName(usedNames, base)
 		}

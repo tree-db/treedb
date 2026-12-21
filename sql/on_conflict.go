@@ -20,6 +20,7 @@ import (
 type uniqueIndexTarget struct {
 	name          string
 	fields        []string
+	constraint    bool
 	partialFilter *collections.IndexPartialFilter
 }
 
@@ -77,6 +78,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 			allUnique = append(allUnique, uniqueIndexTarget{
 				name:          idx.Name,
 				fields:        fields,
+				constraint:    idx.Constraint,
 				partialFilter: idx.PartialFilter,
 			})
 		}
@@ -94,6 +96,9 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 			return onConflictTarget{matchPK: true}, nil
 		}
 		for _, ui := range allUnique {
+			if ui.constraint {
+				continue
+			}
 			if strings.EqualFold(ui.name, oc.ConstraintName) {
 				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 			}

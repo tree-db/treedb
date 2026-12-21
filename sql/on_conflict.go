@@ -681,6 +681,19 @@ func execInsertOnConflictReturningAutocommit(
 	return rows, err
 }
 
+func uniqueIndexConflictMatchesTarget(err error, targetNames []string) bool {
+	if err == nil || len(targetNames) == 0 {
+		return false
+	}
+	msg := err.Error()
+	for _, name := range targetNames {
+		if strings.Contains(msg, fmt.Sprintf("%q", name)) {
+			return true
+		}
+	}
+	return false
+}
+
 func execInsertOnConflictAutocommitCore(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -715,7 +728,7 @@ func execInsertOnConflictAutocommitCore(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexNames) > 0 {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh

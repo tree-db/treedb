@@ -5097,3 +5097,79 @@ func TestColumnDefaultsFinalBeforeTriggerEdgeCases(t *testing.T) {
 		t.Fatalf("expected row rolled back to k=10, got k=%d err=%v", gotK, err)
 	}
 }
+
+func TestColumnDefaultsPostTriggerBoundsAndOnConflictUntargetedUnique(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Partition [1,10) with k=4, BEFORE UPDATE OF v trigger setting k=9,
+	// UPDATE pt SET k=k+1, v=DEFAULT -> final k=10 violates [1,10) and must roll back.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_inc_oob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_inc_oob_c1 PARTITION OF pt_inc_oob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_inc_oob_fn() RETURNS TRIGGER AS $$ UPDATE pt_inc_oob_c1 SET k = 9 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_inc_oob_t1 BEFORE UPDATE OF v ON pt_inc_oob_c1 FOR EACH ROW EXECUTE FUNCTION pt_inc_oob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_inc_oob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_inc_oob SET k = k + 1, v = DEFAULT`); err == nil {
+		t.Fatal("expected post-update k=10 out-of-bounds error (Exec)")
+	}
+	var gotK int64
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_inc_oob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("Exec expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+	rows, err := conn.QueryContext(ctx, `UPDATE pt_inc_oob SET k = k + 1, v = DEFAULT RETURNING k`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected post-update k=10 out-of-bounds error (RETURNING)")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_inc_oob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("RETURNING expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+
+	// 2. ON CONFLICT DO UPDATE hitting a unique violation on a DIFFERENT unique index
+	// than the conflict arbiter must NOT retry (so volatile nextval does not advance twice).
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('oc_untarget_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE oc_untarget (id INT PRIMARY KEY, u INT NOT NULL, n INT NOT NULL DEFAULT nextval('oc_untarget_s'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX oc_untarget_u_idx ON oc_untarget (u)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX oc_untarget_n_idx ON oc_untarget (n)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO oc_untarget (id, u, n) VALUES (1, 10, 1), (2, 20, 20)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO oc_untarget (id, u, n) VALUES (3, 20, 99) ON CONFLICT (u) DO UPDATE SET n = DEFAULT`); err == nil {
+		t.Fatal("expected unique violation on untargeted index oc_untarget_n_idx")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique error, got: %v", err)
+	}
+	var cur, n2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('oc_untarget_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("ON CONFLICT retried untargeted unique violation: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM oc_untarget WHERE id = 2`).Scan(&n2); err != nil || n2 != 20 {
+		t.Fatalf("row id=2 mutated: n=%d (err=%v), want 20", n2, err)
+	}
+}

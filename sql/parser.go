@@ -4291,9 +4291,13 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.cur.Kind == TokColumn {
 		p.advance()
 	}
-	ifNotExists, err := p.parseIfNotExists()
-	if err != nil {
-		return nil, err
+	ifNotExists := false
+	if p.isIdentWord("IF") && p.peekToken().Kind == TokNot {
+		var err error
+		ifNotExists, err = p.parseIfNotExists()
+		if err != nil {
+			return nil, err
+		}
 	}
 	col, err := p.parseColumnDef()
 	if err != nil {

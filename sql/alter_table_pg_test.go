@@ -320,11 +320,14 @@ func TestAlterTablePG_AddColumnIfNotExists(t *testing.T) {
 	for _, tc := range []struct {
 		query string
 		want  bool
+		col   string
 	}{
-		{`ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT`, true},
-		{`ALTER TABLE t ADD IF NOT EXISTS c TEXT`, true},
-		{`ALTER TABLE t ADD COLUMN c TEXT`, false},
-		{`ALTER TABLE t ADD c TEXT`, false},
+		{`ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT`, true, "c"},
+		{`ALTER TABLE t ADD IF NOT EXISTS c TEXT`, true, "c"},
+		{`ALTER TABLE t ADD COLUMN c TEXT`, false, "c"},
+		{`ALTER TABLE t ADD c TEXT`, false, "c"},
+		{`ALTER TABLE t ADD COLUMN if TEXT`, false, "if"},
+		{`ALTER TABLE t ADD if TEXT`, false, "if"},
 	} {
 		st, err := tdbsql.ParseUncached(tc.query)
 		if err != nil {
@@ -337,9 +340,12 @@ func TestAlterTablePG_AddColumnIfNotExists(t *testing.T) {
 		if as.IfNotExists != tc.want {
 			t.Fatalf("ParseUncached(%q): IfNotExists=%v, want %v", tc.query, as.IfNotExists, tc.want)
 		}
+		if as.Column.Name != tc.col {
+			t.Fatalf("ParseUncached(%q): Column.Name=%q, want %q", tc.query, as.Column.Name, tc.col)
+		}
 	}
-	if _, err := tdbsql.ParseUncached(`ALTER TABLE t ADD COLUMN IF c TEXT`); !errors.Is(err, tdbsql.ErrSyntax) {
-		t.Fatalf("malformed IF clause err=%v, want ErrSyntax", err)
+	if _, err := tdbsql.ParseUncached(`ALTER TABLE t ADD COLUMN IF NOT c TEXT`); !errors.Is(err, tdbsql.ErrSyntax) {
+		t.Fatalf("malformed IF NOT clause err=%v, want ErrSyntax", err)
 	}
 
 	db, cleanup := openAlterNonWALDB(t, t.TempDir())

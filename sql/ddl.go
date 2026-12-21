@@ -1612,6 +1612,71 @@ func buildCreateTableMetaWithTxAndCatalog(
 			TextIndexes:   copiedTextIndexes,
 			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
 		}
+
+		// Materialize inline column-level and table-level UNIQUE constraints
+		// as unique B-tree indexes using the existing CREATE UNIQUE INDEX helper.
+		var uniqueConstraints []UniqueConstraintDef
+		for _, col := range stmt.Columns {
+			uniqueConstraints = append(uniqueConstraints, col.UniqueConstraints...)
+		}
+		uniqueConstraints = append(uniqueConstraints, stmt.UniqueConstraints...)
+		if len(uniqueConstraints) > 0 {
+			var (
+				metas []collections.CollectionMeta
+				lErr  error
+			)
+			if listCatalogMetas != nil {
+				metas, lErr = listCatalogMetas()
+			} else if mgr != nil {
+				metas, lErr = mgr.ListCollections()
+			}
+			if lErr != nil {
+				return lErr
+			}
+			taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints))
+			for _, m := range metas {
+				if isReservedInternalCollection(m.Name) {
+					continue
+				}
+				addMetaRelationNames(taken, m)
+			}
+			addMetaRelationNames(taken, outMeta)
+			for _, uc := range uniqueConstraints {
+				if len(uc.Columns) == 0 {
+					return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
+				}
+				idxCols := make([]IndexColumnSpec, len(uc.Columns))
+				for i, colName := range uc.Columns {
+					if _, ok := colIdxByName[colName]; !ok {
+						return &SQLStateError{
+							Code:    "42703",
+							Message: fmt.Sprintf("column %q named in key does not exist", colName),
+						}
+					}
+					idxCols[i] = IndexColumnSpec{Column: colName}
+				}
+				idxName := uc.Name
+				if idxName == "" {
+					idxName = pgDefaultUniqueConstraintName(stmt.Name, idxCols, func(n string) bool {
+						_, ok := taken[n]
+						return ok
+					})
+				}
+				taken[idxName] = struct{}{}
+				nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
+					Name:    idxName,
+					Table:   stmt.Name,
+					Kind:    IndexKindBTree,
+					Unique:  true,
+					Columns: idxCols,
+				})
+				if idxErr != nil {
+					return idxErr
+				}
+				outMeta = nextMeta
+			}
+		}
+
 		outEng = engine
 		return nil
 	}()
@@ -1660,6 +1725,7 @@ func expandCreateTableLikes(
 	expanded := *stmt
 	expanded.Columns = make([]ColumnDef, 0, len(stmt.Columns))
 	expanded.Checks = append([]CheckConstraintDef(nil), stmt.Checks...)
+	expanded.UniqueConstraints = append([]UniqueConstraintDef(nil), stmt.UniqueConstraints...)
 	expanded.Likes = nil
 
 	var (

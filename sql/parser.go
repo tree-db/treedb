@@ -5041,6 +5041,14 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			}
 			continue
 		}
+		if p.isIdentWord("UNIQUE") {
+			p.advance()
+			col.UniqueConstraints = append(col.UniqueConstraints, UniqueConstraintDef{
+				Name:    constraintName,
+				Columns: []string{name},
+			})
+			continue
+		}
 		if p.isIdentWord("REFERENCES") {
 			fk, err := p.parseReferencesClause(constraintName, []string{name})
 			if err != nil {
@@ -5050,7 +5058,7 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			continue
 		}
 		if constraintName != "" {
-			return ColumnDef{}, fmt.Errorf("%w: expected CHECK, REFERENCES, NOT NULL, or PRIMARY KEY after CONSTRAINT %q, got %q at offset %d", ErrSyntax, constraintName, p.cur.Raw, p.cur.Pos)
+			return ColumnDef{}, fmt.Errorf("%w: expected CHECK, REFERENCES, NOT NULL, UNIQUE, or PRIMARY KEY after CONSTRAINT %q, got %q at offset %d", ErrSyntax, constraintName, p.cur.Raw, p.cur.Pos)
 		}
 		break
 	}
@@ -5118,6 +5126,9 @@ func (p *parser) isTableConstraintStart() bool {
 	if p.isIdentWord("PRIMARY") && p.peekToken().Kind == TokIdent && eqFoldASCII(p.peekToken().Raw, "KEY") {
 		return true
 	}
+	if p.isIdentWord("UNIQUE") && p.peekToken().Kind == TokLParen {
+		return true
+	}
 	return false
 }
 
@@ -5172,7 +5183,34 @@ func (p *parser) parseTableConstraint(stmt *CreateTableStmt, tablePKCol *string)
 		*tablePKCol = colName
 		return nil
 	}
-	return fmt.Errorf("%w: expected CHECK, FOREIGN KEY, or PRIMARY KEY in table constraint, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	if p.isIdentWord("UNIQUE") {
+		p.advance()
+		if _, err := p.expect(TokLParen); err != nil {
+			return err
+		}
+		var cols []string
+		for {
+			colName, err := p.expectIdent()
+			if err != nil {
+				return err
+			}
+			cols = append(cols, colName)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return err
+		}
+		stmt.UniqueConstraints = append(stmt.UniqueConstraints, UniqueConstraintDef{
+			Name:    name,
+			Columns: cols,
+		})
+		return nil
+	}
+	return fmt.Errorf("%w: expected CHECK, FOREIGN KEY, PRIMARY KEY, or UNIQUE in table constraint, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 }
 
 func (p *parser) parseAlterAddConstraint() (AlterTableAction, error) {

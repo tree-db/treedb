@@ -156,15 +156,26 @@ func pgIndexNameAddition(cols []IndexColumnSpec) string {
 // collision. PostgreSQL uses _idx for CREATE UNIQUE INDEX too (_key is only
 // for UNIQUE constraints).
 func pgDefaultIndexName(table string, cols []IndexColumnSpec, taken func(string) bool) string {
+	return pgDefaultIndexNameWithLabel(table, cols, "idx", taken)
+}
+
+// pgDefaultUniqueConstraintName mirrors PostgreSQL's default naming for
+// unnamed UNIQUE constraints: <table>_<cols>_key, then _key1, _key2, ... on
+// collision.
+func pgDefaultUniqueConstraintName(table string, cols []IndexColumnSpec, taken func(string) bool) string {
+	return pgDefaultIndexNameWithLabel(table, cols, "key", taken)
+}
+
+func pgDefaultIndexNameWithLabel(table string, cols []IndexColumnSpec, baseLabel string, taken func(string) bool) string {
 	name1 := bareTableQualifier(table)
 	name2 := pgIndexNameAddition(cols)
-	label := "idx"
+	label := baseLabel
 	for pass := 1; ; pass++ {
 		name := pgMakeObjectName(name1, name2, label)
 		if !taken(name) {
 			return name
 		}
-		label = "idx" + strconv.Itoa(pass)
+		label = baseLabel + strconv.Itoa(pass)
 	}
 }
 

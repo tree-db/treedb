@@ -456,10 +456,58 @@ func evalValidatedMakeArray(vals []query.Value) (query.Value, error) {
 	return buildValidatedArrayValue(vals)
 }
 
+func isTemporalCoercionElemType(elemType string) bool {
+	switch strings.ToUpper(strings.TrimSpace(elemType)) {
+	case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateTemporalArrayLeaves(v query.Value, elemType string) error {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindArray:
+		for _, elem := range v.Elems {
+			if err := validateTemporalArrayLeaves(elem, elemType); err != nil {
+				return err
+			}
+		}
+		return nil
+	case query.KindString:
+		return validateDeclaredScalarType(v.AsString(), elemType)
+	default:
+		return validateDeclaredScalarType(string(v.Bytes), elemType)
+	}
+}
+
+// arrayCoercionElemTarget maps a merged SQLTypeArray to its coercion element
+// target, preserving temporal types (DATE, TIMESTAMP, TIMESTAMPTZ) rather than
+// collapsing them to TEXT storage as PGArrayElement does.
+func arrayCoercionElemTarget(t SQLType) (string, bool) {
+	if t.Kind != SQLTypeArray {
+		return "", false
+	}
+	switch t.ElemKind {
+	case SQLTypeDate:
+		return "DATE", true
+	case SQLTypeTimestamp:
+		return "TIMESTAMP", true
+	case SQLTypeTimestamptz:
+		return "TIMESTAMPTZ", true
+	default:
+		return t.PGArrayElement()
+	}
+}
+
 // coerceUntypedPGArrayValue parses and validates an untyped string literal or
 // untyped string parameter into an array query.Value with element type elemType,
-// reusing evalArrayColQueryValue and validateSQLPGArrayShape. Non-string values
-// fail with SQLSTATE 42804; malformed array literals fail with SQLSTATE 22P02.
+// reusing evalArrayColQueryValue, validateSQLPGArrayShape, and
+// validateDeclaredScalarType (for temporal element types). Non-string values
+// fail with SQLSTATE 42804; malformed array literals fail with SQLSTATE 22P02;
+// invalid temporal elements fail with SQLSTATE 22007/22008.
 func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, error) {
 	if v.IsNullOrMissing() {
 		return query.NullValue(), nil
@@ -467,10 +515,15 @@ func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, err
 	if v.Kind != query.KindString {
 		return query.Value{}, schemaErr("42804", "cannot coerce %s to %s[]", v.Kind, strings.ToLower(elemType))
 	}
+	isTemporal := isTemporalCoercionElemType(elemType)
+	parseElem := elemType
+	if isTemporal {
+		parseElem = "TEXT"
+	}
 	col := collections.RowColumnDef{
 		Type:             collections.RowColJSON,
 		Nullable:         true,
-		ArrayElementType: elemType,
+		ArrayElementType: parseElem,
 	}
 	casted, err := evalArrayColQueryValue(v, col)
 	if err != nil {
@@ -483,7 +536,133 @@ func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, err
 	if _, err := validateSQLPGArrayShape(casted.Elems); err != nil {
 		return query.Value{}, err
 	}
+	if isTemporal {
+		if err := validateTemporalArrayLeaves(casted, elemType); err != nil {
+			return query.Value{}, err
+		}
+	}
 	return casted, nil
+}
+
+// inferArrayBranchType returns InferExprType(e, scope), and when an *ArrayExpr
+// cannot be typed statically (e.g. ARRAY[$1]), preserves its array identity by
+// resolving untyped elements via available runtime parameter values or
+// defaulting untyped-only constructors to null[] so sibling coercion and
+// scalar/array mismatch checks still fire.
+func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLType {
+	t := InferExprType(e, scope)
+	if t.Kind != SQLTypeUnknown {
+		return t
+	}
+	arr, ok := e.(*ArrayExpr)
+	if !ok {
+		return t
+	}
+	if len(arr.Elements) == 0 {
+		return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeNull, ArrayDims: 1}
+	}
+	var stack [8]SQLType
+	var elemTypes []SQLType
+	if len(arr.Elements) <= len(stack) {
+		elemTypes = stack[:len(arr.Elements)]
+	} else {
+		elemTypes = make([]SQLType, len(arr.Elements))
+	}
+	allUntyped := true
+	for i, elem := range arr.Elements {
+		et := inferArrayBranchType(elem, scope, params)
+		if pe, isParam := elem.(*ParamExpr); isParam && et.Kind == SQLTypeUntypedParam {
+			if pe.Index >= 0 && pe.Index < len(params) {
+				pv := params[pe.Index]
+				if pv.IsVec {
+					et = SQLType{Kind: SQLTypeFloat32Vector}
+				} else if !pv.Val.IsNullOrMissing() {
+					et = inferQueryValueType(pv.Val)
+				}
+			}
+		}
+		elemTypes[i] = et
+		if et.Kind != SQLTypeUntypedParam && et.Kind != SQLTypeUntypedLiteral && et.Kind != SQLTypeNull {
+			allUntyped = false
+		}
+	}
+	merged, err := MergeBranchTypes(elemTypes)
+	if err != nil {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	if merged.Kind == SQLTypeUnknown && allUntyped {
+		merged = SQLType{Kind: SQLTypeNull}
+	}
+	if merged.Kind == SQLTypeArray {
+		dims := merged.ArrayDims
+		if dims <= 0 {
+			dims = 1
+		}
+		return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1}
+	}
+	if merged.Kind == SQLTypeUnknown {
+		return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeUnknown, ArrayDims: 1}
+	}
+	return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+}
+
+// coerceNumericArrayElements converts integer elements of a scalar ARRAY[...]
+// constructor to FLOAT8/NUMERIC when mixed with floating-point/numeric siblings
+// so the materialized element ValueKinds match InferExprType's widened array type.
+func coerceNumericArrayElements(scope ExprTypeScope, astArgs []Expr, args []*query.Expr) error {
+	if len(astArgs) < 2 || len(args) < 2 {
+		return nil
+	}
+	var stack [8]SQLType
+	var elemTypes []SQLType
+	if len(astArgs) <= len(stack) {
+		elemTypes = stack[:len(astArgs)]
+	} else {
+		elemTypes = make([]SQLType, len(astArgs))
+	}
+	hasFloatOrNumeric := false
+	hasInt := false
+	for i, a := range astArgs {
+		t := InferExprType(a, scope)
+		elemTypes[i] = t
+		if t.Kind == SQLTypeArray {
+			return nil
+		}
+		if isFloatOrNumericKind(t.Kind) {
+			hasFloatOrNumeric = true
+		} else if isIntLikeKind(t.Kind) {
+			hasInt = true
+		}
+	}
+	if !hasFloatOrNumeric || !hasInt {
+		return nil
+	}
+	merged, err := MergeBranchTypes(elemTypes)
+	if err != nil || !isFloatOrNumericKind(merged.Kind) {
+		return nil
+	}
+	target := "FLOAT8"
+	if merged.Kind == SQLTypeNumeric {
+		target = "NUMERIC"
+	}
+	for i, t := range elemTypes {
+		if i >= len(args) || args[i] == nil || !isIntLikeKind(t.Kind) {
+			continue
+		}
+		if args[i].Kind == query.ExprLiteral {
+			if args[i].Lit.IsNullOrMissing() {
+				continue
+			}
+			casted, err := query.EvalCastValue(args[i].Lit, target, nil)
+			if err != nil {
+				return err
+			}
+			args[i] = query.Lit(casted)
+		} else {
+			args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+		}
+	}
+	return nil
 }
 
 func arrayBranchNeedsElementCast(branch, merged SQLType) (target string, ok bool) {
@@ -532,7 +711,7 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 	}
 	hasArray := false
 	for i, a := range astArgs {
-		t := InferExprType(a, scope)
+		t := inferArrayBranchType(a, scope, params)
 		branchTypes[i] = t
 		if t.Kind == SQLTypeArray {
 			hasArray = true
@@ -548,7 +727,7 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 	if merged.Kind != SQLTypeArray {
 		return nil
 	}
-	elemType, ok := merged.PGArrayElement()
+	elemType, ok := arrayCoercionElemTarget(merged)
 	if !ok {
 		elemType = "TEXT"
 	}
@@ -690,6 +869,9 @@ func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []Pa
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
+		if err := coerceNumericArrayElements(scope, n.Elements, args); err != nil {
+			return query.Value{}, err
+		}
 	}
 	vals := make([]query.Value, len(args))
 	for i, a := range args {
@@ -726,6 +908,9 @@ func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params [
 	}
 	if coerceBranches && len(n.Elements) > 0 {
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
+			return nil, err
+		}
+		if err := coerceNumericArrayElements(scope, n.Elements, args); err != nil {
 			return nil, err
 		}
 	}

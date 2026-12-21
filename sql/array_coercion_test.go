@@ -403,4 +403,77 @@ func TestArrayCoercion_MixedNumericElementWidening(t *testing.T) {
 	if f, ok := cteGot.(float64); !ok || f != 0 {
 		t.Fatalf("CTE COALESCE mixed numeric arrays: got %#v (%T), want float64(0)", cteGot, cteGot)
 	}
+
+	// Implicitly mixed numeric constructor (PRRT_kwDOWSOVKs7HLKEi):
+	// ARRAY[9007199254740993, 0.5] must normalize element 0 to float8 so
+	// subtracting 9007199254740992 returns float64(0), not int64(1).
+	implicitQueries := []string{
+		`SELECT (COALESCE(ARRAY[9007199254740993, 0.5], ARRAY[0]::float8[]))[1] - 9007199254740992`,
+		`SELECT (ARRAY[9007199254740993, 0.5])[1] - 9007199254740992`,
+		`SELECT (CASE WHEN true THEN ARRAY[9007199254740993, 0.5] ELSE ARRAY[0]::float8[] END)[1] - 9007199254740992`,
+	}
+	for _, q := range implicitQueries {
+		var got any
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		f, ok := got.(float64)
+		if !ok || f != 0 {
+			t.Fatalf("%s: got %#v (%T), want float64(0)", q, got, got)
+		}
+	}
+}
+
+func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) {
+	db := openArrayCoercionTestDB(t)
+
+	// ARRAY[$1] preserves array identity for sibling coercion (PRRT_kwDOWSOVKs7HLKEY).
+	var s string
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[$1] ELSE '{a,b}' END)[2]`, "x").Scan(&s); err != nil {
+		t.Fatalf("ARRAY[$1] text CASE fallback: %v", err)
+	}
+	if s != "b" {
+		t.Fatalf("ARRAY[$1] text CASE fallback = %q, want b", s)
+	}
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[$1] ELSE '{a,b}' END)[2]`, nil).Scan(&s); err != nil {
+		t.Fatalf("ARRAY[NULL $1] text CASE fallback: %v", err)
+	}
+	if s != "b" {
+		t.Fatalf("ARRAY[NULL $1] text CASE fallback = %q, want b", s)
+	}
+	var n int64
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[$1] ELSE '{10,20}' END)[2]`, int64(5)).Scan(&n); err != nil {
+		t.Fatalf("ARRAY[$1 int] CASE fallback: %v", err)
+	}
+	if n != 20 {
+		t.Fatalf("ARRAY[$1 int] CASE fallback = %d, want 20", n)
+	}
+
+	var ns stdsql.NullString
+	err := db.QueryRow(`SELECT COALESCE(ARRAY[$1], 'bad')`, "x").Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(ARRAY[$1], 'bad')", err, "22P02")
+
+	err = db.QueryRow(`SELECT COALESCE(ARRAY[$1], 1)`, "x").Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(ARRAY[$1], 1)", err, "42804")
+
+	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
+	var d string
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE '{2024-01-02}' END)[1]`).Scan(&d); err != nil {
+		t.Fatalf("valid DATE[] fallback: %v", err)
+	}
+	if d != "2024-01-02" {
+		t.Fatalf("valid DATE[] fallback = %q, want 2024-01-02", d)
+	}
+	for _, tc := range []struct {
+		query string
+		state string
+	}{
+		{`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE '{bad}' END)[1]`, "22007"},
+		{`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::timestamp] ELSE '{bad}' END)[1]`, "22007"},
+		{`SELECT (CASE WHEN false THEN ARRAY['2024-01-01T00:00:00Z'::timestamptz] ELSE '{bad}' END)[1]`, "22007"},
+		{`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE 'not-an-array' END)[1]`, "22P02"},
+	} {
+		err = db.QueryRow(tc.query).Scan(&ns)
+		assertArrayCoercionSQLState(t, tc.query, err, tc.state)
+	}
 }

@@ -404,10 +404,107 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			return SQLType{}, false
 		},
 	}
+	// query/expr.go returns NULLIF's first argument unchanged when operands
+	// differ (without coercing to a merged type). Unwrap NULLIF to arg0 so
+	// default validation matches the evaluator's actual return type.
+	e = unwrapDefaultNullIf(e)
 	if defaultExprHasMixedUntypedBranch(e, scope) {
 		return volatileDefaultType{}, false
 	}
 	return sqlTypeToVolatileDefaultType(InferExprType(e, scope))
+}
+
+func unwrapDefaultNullIf(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if strings.EqualFold(n.Name, "NULLIF") && len(n.Args) == 2 {
+			return unwrapDefaultNullIf(n.Args[0])
+		}
+		if len(n.Args) == 0 {
+			return e
+		}
+		var args []Expr
+		changed := false
+		for i, a := range n.Args {
+			u := unwrapDefaultNullIf(a)
+			if u != a {
+				changed = true
+			}
+			if changed && args == nil {
+				args = make([]Expr, len(n.Args))
+				copy(args[:i], n.Args[:i])
+			}
+			if args != nil {
+				args[i] = u
+			}
+		}
+		if !changed {
+			return e
+		}
+		cp := *n
+		cp.Args = args
+		return &cp
+	case *BinaryExpr:
+		l := unwrapDefaultNullIf(n.Left)
+		r := unwrapDefaultNullIf(n.Right)
+		if l == n.Left && r == n.Right {
+			return e
+		}
+		cp := *n
+		cp.Left = l
+		cp.Right = r
+		return &cp
+	case *UnaryExpr:
+		c := unwrapDefaultNullIf(n.Child)
+		if c == n.Child {
+			return e
+		}
+		cp := *n
+		cp.Child = c
+		return &cp
+	case *CastExpr:
+		inner := unwrapDefaultNullIf(n.Expr)
+		if inner == n.Expr {
+			return e
+		}
+		cp := *n
+		cp.Expr = inner
+		return &cp
+	case *CaseExpr:
+		op := unwrapDefaultNullIf(n.Operand)
+		el := unwrapDefaultNullIf(n.Else)
+		changed := op != n.Operand || el != n.Else
+		var whens []CaseWhen
+		for i, w := range n.Whens {
+			c := unwrapDefaultNullIf(w.Cond)
+			res := unwrapDefaultNullIf(w.Result)
+			if c != w.Cond || res != w.Result {
+				changed = true
+			}
+			if changed && whens == nil {
+				whens = make([]CaseWhen, len(n.Whens))
+				copy(whens[:i], n.Whens[:i])
+			}
+			if whens != nil {
+				whens[i] = CaseWhen{Cond: c, Result: res}
+			}
+		}
+		if !changed {
+			return e
+		}
+		cp := *n
+		cp.Operand = op
+		cp.Else = el
+		if whens != nil {
+			cp.Whens = whens
+		}
+		return &cp
+	default:
+		return e
+	}
 }
 
 func defaultExprHasMixedUntypedBranch(e Expr, scope ExprTypeScope) bool {

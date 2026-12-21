@@ -138,3 +138,48 @@ func TestColumnDefaultsUpdateZeroMatchNotNullDefaultNull(t *testing.T) {
 		t.Fatalf("expected NOT NULL in error, got: %v", err)
 	}
 }
+
+func TestColumnDefaultsNullIfPreservesFirstArgType(t *testing.T) {
+	sqlDB := openColDefCompoundTestDB(t)
+	ctx := context.Background()
+
+	// NULLIF returns arg0 unchanged when operands differ; a string arg0 must
+	// still be rejected for a FLOAT column even when arg1 is RANDOM().
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_nullif_float (id INT PRIMARY KEY, f FLOAT DEFAULT NULLIF('not-a-number', RANDOM()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_nullif_float to fail because NULLIF returns string arg0")
+	}
+
+	// Conversely, an int64 arg0 must remain accepted for BIGINT even when arg1 is float.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_nullif_bigint (id INT PRIMARY KEY, n BIGINT DEFAULT NULLIF(NEXTVAL('nullif_seq'), 0.5))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_nullif_bigint failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_nullif_bigint (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_nullif_bigint failed: %v", err)
+	}
+	var n int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_nullif_bigint WHERE id = 1`).Scan(&n); err != nil {
+		t.Fatalf("SELECT from ok_nullif_bigint failed: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("ok_nullif_bigint.n: got %d, want 1", n)
+	}
+
+	// Also verify inferVolatileDefaultType directly (including nested inside COALESCE).
+	for _, tc := range []struct {
+		expr    string
+		wantRow collections.RowColumnType
+	}{
+		{"NULLIF('not-a-number', RANDOM())", collections.RowColString},
+		{"NULLIF(NEXTVAL('nullif_seq'), 0.5)", collections.RowColInt64},
+		{"COALESCE(NULLIF(NEXTVAL('nullif_seq'), 0.5), 0)", collections.RowColInt64},
+	} {
+		parsed, err := parseColumnDefaultExpr(tc.expr)
+		if err != nil {
+			t.Fatalf("parseColumnDefaultExpr(%q): %v", tc.expr, err)
+		}
+		got, ok := inferVolatileDefaultType(parsed)
+		if !ok || got.rowType != tc.wantRow {
+			t.Fatalf("inferVolatileDefaultType(%q): got (%+v, ok=%v), want rowType=%q", tc.expr, got, ok, tc.wantRow)
+		}
+	}
+}

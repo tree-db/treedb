@@ -136,6 +136,20 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `COMMIT`, 'I')
 	mustScalarEq(t, c, `SELECT id FROM scoped_tbl`, "10")
 
+	// Ordinary SET search_path survives BEGIN/COMMIT without losing hasCustomSearchPath.
+	mustExecOK(t, c, `SET search_path TO app832, public`, 'I')
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SELECT id FROM scoped_tbl`, "10")
+
+	// Failed multi-statement simple query batch reverts set_config even without a storage tx.
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'pre-batch', false)`, "pre-batch")
+	batchRes := c.simpleQuery(`SELECT pg_catalog.set_config('application_name', 'leaked-batch', false); SELECT * FROM missing_batch_tbl`)
+	if batchRes.err == nil {
+		t.Fatalf("expected error from failing multi-statement batch")
+	}
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
+
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.
 	mustExecOK(t, c, `SET search_path TO DEFAULT`, 'I')
 	mustScalarEq(t, c, `SHOW search_path`, "public")

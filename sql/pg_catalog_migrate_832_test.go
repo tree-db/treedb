@@ -368,6 +368,17 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.to_regclass('user_items')`).Scan(&gotUserOID); err != nil || gotUserOID != wantPGUserOID {
 		t.Fatalf("to_regclass('user_items') with $user = (%d, %v), want postgres.user_items (%d, nil)", gotUserOID, err, wantPGUserOID)
 	}
+	// Under DEFAULT search_path, currentSearchPath() is ["public"], matching SQL table resolution.
+	var wantPubUserOID int64
+	if err := db.QueryRow(`SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'user_items'`).Scan(&wantPubUserOID); err != nil {
+		t.Fatalf("public.user_items oid: %v", err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `SET search_path TO DEFAULT`); err != nil {
+		t.Fatalf("SET search_path TO DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.to_regclass('user_items')`).Scan(&gotUserOID); err != nil || gotUserOID != wantPubUserOID {
+		t.Fatalf("to_regclass('user_items') under DEFAULT = (%d, %v), want public.user_items (%d, nil)", gotUserOID, err, wantPubUserOID)
+	}
 
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
@@ -429,6 +440,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if dedup != `{"a":2,"b":"keep"}` {
 		t.Fatalf("duplicate key jsonb_build_object = %q, want %q", dedup, `{"a":2,"b":"keep"}`)
+	}
+
+	// JSON-typed array elements inside jsonb_build_object remain raw JSON.
+	var arrJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('arr', ARRAY[pg_catalog.jsonb_build_object('a', 1)])`).Scan(&arrJSON); err != nil {
+		t.Fatalf("array of jsonb_build_object: %v", err)
+	}
+	if arrJSON != `{"arr":[{"a":1}]}` {
+		t.Fatalf("array of jsonb_build_object = %q, want %q", arrJSON, `{"arr":[{"a":1}]}`)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

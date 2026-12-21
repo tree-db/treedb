@@ -174,16 +174,12 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if len(args)%2 != 0 {
 			return nil, true, schemaErr("22023", "argument list must have even number of elements")
 		}
-		jsonValMask := make([]bool, len(args)/2)
+		shapes := make([]jsonbValueShape, len(args)/2)
 		for i := 1; i < len(fn.Args); i += 2 {
-			if lookupCol != nil {
-				jsonValMask[i/2] = classifySQLJSONBExpr(fn.Args[i], lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(fn.Args[i])
-			} else {
-				jsonValMask[i/2] = isSQLJSONTypedExpr(fn.Args[i])
-			}
+			shapes[i/2] = classifyJSONBValueShape(fn.Args[i], lookupCol)
 		}
 		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
-			return evalJSONBBuildObjectTyped(v, jsonValMask)
+			return evalJSONBBuildObjectShaped(v, shapes)
 		}, args...), true, nil
 
 	case "CURRENT_SETTING", "PG_CATALOG.CURRENT_SETTING":
@@ -568,24 +564,7 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 		}
 		return query.NullValue(), nil
 	}
-	searchSchemas := []string{"public"}
-	if conn.searchPathSet {
-		searchSchemas = conn.currentSearchPath()
-	} else if sessionLookup != nil {
-		if sp, ok := sessionLookup("search_path"); ok {
-			if strings.TrimSpace(sp) == "" {
-				return query.NullValue(), nil
-			}
-			searchSchemas = searchSchemas[:0]
-			for _, raw := range strings.Split(sp, ",") {
-				name, ok := parseRegRoleName(raw)
-				if !ok {
-					continue
-				}
-				searchSchemas = append(searchSchemas, name)
-			}
-		}
-	}
+	searchSchemas := conn.currentSearchPath()
 	for _, s := range searchSchemas {
 		if oid, ok := lookupInSchema(expandSearchPathEntry(s)); ok {
 			return query.Int64Value(oid), nil
@@ -675,14 +654,33 @@ func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathSt
 	return spStmt, nil
 }
 
-func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Value, error) {
+type jsonbValueShape struct {
+	isJSON bool
+	elems  []jsonbValueShape
+}
+
+func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape {
+	if arr, ok := e.(*ArrayExpr); ok {
+		elems := make([]jsonbValueShape, len(arr.Elements))
+		for i, elem := range arr.Elements {
+			elems[i] = classifyJSONBValueShape(elem, lookupCol)
+		}
+		return jsonbValueShape{elems: elems}
+	}
+	if lookupCol != nil {
+		return jsonbValueShape{isJSON: classifySQLJSONBExpr(e, lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(e)}
+	}
+	return jsonbValueShape{isJSON: isSQLJSONTypedExpr(e)}
+}
+
+func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape) (query.Value, error) {
 	if len(args)%2 != 0 {
 		return query.Value{}, schemaErr("22023", "argument list must have even number of elements")
 	}
 	type jsonbPair struct {
-		key    string
-		val    query.Value
-		isJSON bool
+		key   string
+		val   query.Value
+		shape jsonbValueShape
 	}
 	pairs := make([]jsonbPair, 0, len(args)/2)
 	indexByKey := make(map[string]int, len(args)/2)
@@ -692,13 +690,16 @@ func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Va
 			return query.Value{}, schemaErr("22004", "argument 1: null value not allowed")
 		}
 		keyStr := jsonbObjectKeyString(k)
-		isJSON := jsonValMask != nil && i/2 < len(jsonValMask) && jsonValMask[i/2]
+		var shape jsonbValueShape
+		if shapes != nil && i/2 < len(shapes) {
+			shape = shapes[i/2]
+		}
 		if idx, exists := indexByKey[keyStr]; exists {
-			pairs[idx] = jsonbPair{key: keyStr, val: v, isJSON: isJSON}
+			pairs[idx] = jsonbPair{key: keyStr, val: v, shape: shape}
 			continue
 		}
 		indexByKey[keyStr] = len(pairs)
-		pairs = append(pairs, jsonbPair{key: keyStr, val: v, isJSON: isJSON})
+		pairs = append(pairs, jsonbPair{key: keyStr, val: v, shape: shape})
 	}
 	var buf bytes.Buffer
 	buf.WriteByte('{')
@@ -712,21 +713,39 @@ func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Va
 		}
 		buf.Write(keyBytes)
 		buf.WriteByte(':')
-		if p.isJSON && !p.val.IsNullOrMissing() && (p.val.Kind == query.KindString || p.val.Kind == query.KindBytes) {
-			raw := []byte(p.val.AsString())
-			if json.Valid(raw) {
-				if err := json.Compact(&buf, raw); err != nil {
-					return query.Value{}, err
-				}
-				continue
-			}
-		}
-		if err := writeJSONBValue(&buf, p.val); err != nil {
+		if err := writeJSONBValueWithShape(&buf, p.val, p.shape); err != nil {
 			return query.Value{}, err
 		}
 	}
 	buf.WriteByte('}')
 	return query.StringValue(buf.String()), nil
+}
+
+func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValueShape) error {
+	if shape.isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
+		raw := []byte(v.AsString())
+		if json.Valid(raw) {
+			return json.Compact(buf, raw)
+		}
+	}
+	if len(shape.elems) > 0 && v.Kind == query.KindArray {
+		buf.WriteByte('[')
+		for i, elem := range v.Elems {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			var es jsonbValueShape
+			if i < len(shape.elems) {
+				es = shape.elems[i]
+			}
+			if err := writeJSONBValueWithShape(buf, elem, es); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	}
+	return writeJSONBValue(buf, v)
 }
 
 func jsonbObjectKeyString(v query.Value) string {

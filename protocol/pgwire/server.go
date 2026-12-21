@@ -656,6 +656,7 @@ type connHandler struct {
 	session             map[string]string
 	hasCustomSearchPath bool
 	searchPathTouched   bool
+	inImplicitBatch     bool
 	localSessionUndo    []localSessionUndoEntry
 	dbName              string
 	dbCtx               context.Context
@@ -1075,7 +1076,7 @@ func (c *connHandler) failExtended(err error) error {
 }
 
 func (c *connHandler) failSimple(err error) error {
-	if c.tx == nil && (c.implicitTx != nil || c.implicitAdvExit != nil || len(c.isolation.changes) != 0) {
+	if c.tx == nil && (c.implicitTx != nil || c.implicitAdvExit != nil || len(c.isolation.changes) != 0 || len(c.localSessionUndo) != 0) {
 		c.closeAllPortals()
 		c.rollbackImplicitTx()
 	}
@@ -1124,6 +1125,11 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	}
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)
+	prevBatch := c.inImplicitBatch
+	if c.tx == nil {
+		c.inImplicitBatch = true
+	}
+	defer func() { c.inImplicitBatch = prevBatch }()
 
 	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
 		return wireErr
@@ -2073,8 +2079,13 @@ func (c *connHandler) ensureImplicitTx() error {
 func (c *connHandler) commitImplicitTx() error {
 	defer c.releaseImplicitAdvScope()
 	if c.implicitTx == nil {
-		if c.tx == nil && len(c.isolation.changes) > 0 {
-			c.finishIsolation(true)
+		if c.tx == nil {
+			if len(c.isolation.changes) > 0 {
+				c.finishIsolation(true)
+			}
+			if len(c.localSessionUndo) > 0 {
+				c.restoreLocalSessionOnCommit()
+			}
 		}
 		return nil
 	}
@@ -2884,21 +2895,32 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
 				c.searchPathTouched = true
 				trimmed := strings.TrimSpace(val)
-				if strings.EqualFold(trimmed, "default") && c.tx == nil && c.implicitTx == nil {
-					actualKey, _, found := c.findSessionKey("search_path")
-					if found {
+				isDefault := strings.EqualFold(trimmed, "default")
+				inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
+				if isLocal {
+					if inTx {
+						c.recordSessionParam("search_path", val, true)
+					}
+				} else if inTx {
+					c.recordSessionParam("search_path", val, false)
+				} else if isDefault {
+					if actualKey, _, found := c.findSessionKey("search_path"); found {
 						delete(c.session, actualKey)
 					}
+				} else {
+					actualKey, _, _ := c.findSessionKey("search_path")
+					c.session[actualKey] = val
 				}
-				c.hasCustomSearchPath = !strings.EqualFold(trimmed, "default") && !strings.EqualFold(trimmed, "public")
+				c.hasCustomSearchPath = !isDefault && !strings.EqualFold(trimmed, "public")
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
+			inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 			if isLocal {
-				if c.tx != nil && c.txState == 'T' {
-					c.setLocalSessionParam(key, val)
+				if inTx {
+					c.recordSessionParam(key, val, true)
 				}
 				// Outside an active transaction, SET LOCAL is a no-op per PG semantics.
-			} else if c.tx != nil || c.implicitTx != nil {
+			} else if inTx {
 				c.recordSessionParam(key, val, false)
 			} else {
 				actualKey, _, _ := c.findSessionKey(key)
@@ -3077,7 +3099,7 @@ func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string,
 		c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
 	}
 	actualKey, _, _ := c.findSessionKey(lower)
-	inTx := c.tx != nil || c.implicitTx != nil
+	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 	if isLocal && !inTx {
 		return value, nil
 	}

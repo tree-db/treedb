@@ -4144,7 +4144,7 @@ func TestCollectionCommandWALCreateCollectionExistingNoop(t *testing.T) {
 	}
 }
 
-func TestCollectionCommandWALRejectsCatalogIndexMutations(t *testing.T) {
+func TestCollectionCommandWALCatalogIndexMutations(t *testing.T) {
 	dir := prepareCollectionCommandWALDir(t, CollectionMeta{
 		Name: "users",
 		Options: CollectionOptions{
@@ -4153,31 +4153,197 @@ func TestCollectionCommandWALRejectsCatalogIndexMutations(t *testing.T) {
 		Indexes: []IndexDefinition{{Name: "city", Field: "city", ValueType: IndexValueString}},
 	})
 	d := openCollectionCommandWALDB(t, dir)
-	defer func() { _ = d.Close() }()
 	col, err := NewCollectionManager(d).OpenCollection("users")
 	if err != nil {
+		_ = d.Close()
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	if _, err := col.CreateIndex(IndexDefinition{Name: "email", Field: "email", ValueType: IndexValueString}); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("CreateIndex error=%v, want ErrCommandWALRejected", err)
+	if _, err := col.Insert([]byte("u1"), []byte(`{"city":"sf","email":"a@example.com","tenant":"t1","createdAt":10,"latency_ms":25}`)); err != nil {
+		_ = d.Close()
+		t.Fatalf("Insert u1: %v", err)
 	}
-	if _, err := col.CreateIndex(IndexDefinition{Name: "tenant_created", Components: []IndexComponent{{Field: "tenant", Direction: IndexDirectionAscending}, {Field: "createdAt", Direction: IndexDirectionDescending}}, ValueType: IndexValueBSONOrderedV2}); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("CreateIndex compound error=%v, want ErrCommandWALRejected", err)
+	if _, err := col.Insert([]byte("u2"), []byte(`{"city":"nyc","email":"b@example.com","tenant":"t1","createdAt":20,"latency_ms":150}`)); err != nil {
+		_ = d.Close()
+		t.Fatalf("Insert u2: %v", err)
 	}
-	if _, err := col.DropIndex("city"); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("DropIndex error=%v, want ErrCommandWALRejected", err)
+	if _, err := col.Insert([]byte("u3"), []byte(`{"city":"sf","email":"c@example.com","tenant":"t2","createdAt":30,"latency_ms":300}`)); err != nil {
+		_ = d.Close()
+		t.Fatalf("Insert u3: %v", err)
 	}
-	if _, err := col.DropIndexes([]string{"city"}); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("DropIndexes error=%v, want ErrCommandWALRejected", err)
+	if _, err := col.CreateIndex(IndexDefinition{Name: "email", Field: "email", ValueType: IndexValueString}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateIndex email: %v", err)
 	}
-	if _, err := col.DropAllIndexes(); !errors.Is(err, backenddb.ErrCommandWALRejected) {
-		t.Fatalf("DropAllIndexes error=%v, want ErrCommandWALRejected", err)
+	if _, err := col.CreateIndex(IndexDefinition{Name: "es_idx_latency_ms", Field: "latency_ms", ValueType: IndexValueInt64}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateIndex es_idx_latency_ms: %v", err)
 	}
-	if got := d.State().AppliedCommandLSN; got != 0 {
-		t.Fatalf("AppliedCommandLSN after rejected index DDL=%d, want 0", got)
+	if _, err := col.CreateIndex(IndexDefinition{Name: "tenant_created", Components: []IndexComponent{{Field: "tenant", Direction: IndexDirectionAscending}, {Field: "createdAt", Direction: IndexDirectionDescending}}, ValueType: IndexValueBSONOrderedV2}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateIndex compound: %v", err)
 	}
-	if got := countCollectionCommandWALFrames(t, dir); got != 0 {
-		t.Fatalf("command WAL frames after rejected index DDL=%d, want 0", got)
+	if got := countCollectionCommandWALFrames(t, dir); got < 6 {
+		_ = d.Close()
+		t.Fatalf("command WAL frames=%d, want >=6", got)
+	}
+	assertRange := func(c *Collection, label string) {
+		t.Helper()
+		ids, truncated, err := c.FindByIndexRange("es_idx_latency_ms", IndexRangeOptions{
+			Lower: IndexRangeBound{Value: int64(100), Inclusive: true},
+			Upper: IndexRangeBound{Value: int64(250), Inclusive: true},
+		})
+		if err != nil {
+			t.Fatalf("%s FindByIndexRange: %v", label, err)
+		}
+		if truncated || len(ids) != 1 || string(ids[0]) != "u2" {
+			t.Fatalf("%s FindByIndexRange got=%q truncated=%v, want [u2]", label, ids, truncated)
+		}
+		emailIDs, err := c.FindByIndex("email", "a@example.com")
+		if err != nil {
+			t.Fatalf("%s FindByIndex email: %v", label, err)
+		}
+		if len(emailIDs) != 1 || string(emailIDs[0]) != "u1" {
+			t.Fatalf("%s FindByIndex email got=%q, want [u1]", label, emailIDs)
+		}
+	}
+	assertRange(col, "live")
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen after clean close.
+	d2 := openCollectionCommandWALDB(t, dir)
+	col2, err := NewCollectionManager(d2).OpenCollection("users")
+	if err != nil {
+		_ = d2.Close()
+		t.Fatalf("reopen OpenCollection: %v", err)
+	}
+	assertRange(col2, "reopen")
+	meta := col2.Meta()
+	if len(meta.Indexes) != 4 {
+		_ = d2.Close()
+		t.Fatalf("reopen indexes=%d, want 4", len(meta.Indexes))
+	}
+	if _, err := col2.DropIndex("city"); err != nil {
+		_ = d2.Close()
+		t.Fatalf("DropIndex: %v", err)
+	}
+	if _, err := col2.DropIndexes([]string{"email"}); err != nil {
+		_ = d2.Close()
+		t.Fatalf("DropIndexes: %v", err)
+	}
+	if got := len(col2.Meta().Indexes); got != 2 {
+		_ = d2.Close()
+		t.Fatalf("indexes after DropIndex+DropIndexes=%d, want 2", got)
+	}
+	if _, err := col2.DropAllIndexes(); err != nil {
+		_ = d2.Close()
+		t.Fatalf("DropAllIndexes: %v", err)
+	}
+	if got := len(col2.Meta().Indexes); got != 0 {
+		_ = d2.Close()
+		t.Fatalf("indexes after DropAllIndexes=%d, want 0", got)
+	}
+	if err := d2.Close(); err != nil {
+		t.Fatalf("Close after drop: %v", err)
+	}
+}
+
+func TestCollectionCommandWALCatalogIndexCreateQueryReplay(t *testing.T) {
+	dir := prepareCollectionCommandWALDir(t, CollectionMeta{
+		Name: "events",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	})
+	d := openCollectionCommandWALDB(t, dir)
+	col, err := NewCollectionManager(d).OpenCollection("events")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("e1"), []byte(`{"service":"api","latency_ms":42}`)); err != nil {
+		_ = d.Close()
+		t.Fatalf("Insert e1: %v", err)
+	}
+	if _, err := col.Insert([]byte("e2"), []byte(`{"service":"worker","latency_ms":180}`)); err != nil {
+		_ = d.Close()
+		t.Fatalf("Insert e2: %v", err)
+	}
+	if _, err := col.CreateIndex(IndexDefinition{Name: "es_idx_latency_ms", Field: "latency_ms", ValueType: IndexValueInt64}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateIndex es_idx_latency_ms: %v", err)
+	}
+	if _, err := col.CreateIndex(IndexDefinition{Name: "service", Field: "service", ValueType: IndexValueString}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateIndex service: %v", err)
+	}
+
+	// Snapshot before close so reopening exercises real WAL replay.
+	createCrashDir := t.TempDir()
+	copyDirExcludingLocks(t, dir, createCrashDir)
+
+	if _, err := col.DropIndex("service"); err != nil {
+		_ = d.Close()
+		t.Fatalf("DropIndex service: %v", err)
+	}
+	dropCrashDir := t.TempDir()
+	copyDirExcludingLocks(t, dir, dropCrashDir)
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Replay snapshot after CreateIndex.
+	replayedCreate := openCollectionCommandWALDB(t, createCrashDir)
+	colCreate, err := NewCollectionManager(replayedCreate).OpenCollection("events")
+	if err != nil {
+		_ = replayedCreate.Close()
+		t.Fatalf("replayedCreate OpenCollection: %v", err)
+	}
+	if got := len(colCreate.Meta().Indexes); got != 2 {
+		_ = replayedCreate.Close()
+		t.Fatalf("replayedCreate indexes=%d, want 2", got)
+	}
+	ids, truncated, err := colCreate.FindByIndexRange("es_idx_latency_ms", IndexRangeOptions{
+		Lower: IndexRangeBound{Value: int64(100), Inclusive: true},
+		Upper: IndexRangeBound{Value: int64(300), Inclusive: true},
+	})
+	if err != nil || truncated || len(ids) != 1 || string(ids[0]) != "e2" {
+		_ = replayedCreate.Close()
+		t.Fatalf("replayedCreate FindByIndexRange got=%q truncated=%v err=%v, want [e2]", ids, truncated, err)
+	}
+	svcIDs, err := colCreate.FindByIndex("service", "api")
+	if err != nil || len(svcIDs) != 1 || string(svcIDs[0]) != "e1" {
+		_ = replayedCreate.Close()
+		t.Fatalf("replayedCreate FindByIndex service got=%q err=%v, want [e1]", svcIDs, err)
+	}
+	if err := replayedCreate.Close(); err != nil {
+		t.Fatalf("replayedCreate Close: %v", err)
+	}
+
+	// Replay snapshot after DropIndex.
+	replayedDrop := openCollectionCommandWALDB(t, dropCrashDir)
+	colDrop, err := NewCollectionManager(replayedDrop).OpenCollection("events")
+	if err != nil {
+		_ = replayedDrop.Close()
+		t.Fatalf("replayedDrop OpenCollection: %v", err)
+	}
+	metaDrop := colDrop.Meta()
+	if len(metaDrop.Indexes) != 1 || metaDrop.Indexes[0].Name != "es_idx_latency_ms" {
+		_ = replayedDrop.Close()
+		t.Fatalf("replayedDrop indexes=%+v, want [es_idx_latency_ms]", metaDrop.Indexes)
+	}
+	ids, truncated, err = colDrop.FindByIndexRange("es_idx_latency_ms", IndexRangeOptions{
+		Lower: IndexRangeBound{Value: int64(1), Inclusive: true},
+		Upper: IndexRangeBound{Value: int64(100), Inclusive: true},
+	})
+	if err != nil || truncated || len(ids) != 1 || string(ids[0]) != "e1" {
+		_ = replayedDrop.Close()
+		t.Fatalf("replayedDrop FindByIndexRange got=%q truncated=%v err=%v, want [e1]", ids, truncated, err)
+	}
+	if err := replayedDrop.Close(); err != nil {
+		t.Fatalf("replayedDrop Close: %v", err)
 	}
 }
 

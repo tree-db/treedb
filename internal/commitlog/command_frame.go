@@ -319,6 +319,7 @@ const (
 	CommandKindCatalogIndexMutation           CommandKind = 201
 	CommandKindCatalogDropCollection          CommandKind = 202
 	CommandKindCatalogRenameCollection        CommandKind = 203
+	CommandKindCatalogCollectionIndexMutation CommandKind = 204
 	CommandKindCatalogMutationPlaceholder     CommandKind = CommandKindCatalogCreateCollection
 	CommandKindDurablePrefixBarrier           CommandKind = 300
 )
@@ -337,26 +338,27 @@ const (
 type PayloadFormat uint16
 
 const (
-	PayloadFormatRawKVBatchV1                   PayloadFormat = 1
-	PayloadFormatNativeWireDeterministic        PayloadFormat = 2
-	PayloadFormatCollectionInsertBatchByIDV1    PayloadFormat = 3
-	PayloadFormatCollectionDeleteBatchByIDV1    PayloadFormat = 4
-	PayloadFormatCollectionUpdateBatchByIDV1    PayloadFormat = 5
-	PayloadFormatCatalogCreateCollectionV1      PayloadFormat = 6
-	PayloadFormatCollectionRebuildVectorIndexV1 PayloadFormat = 7
-	PayloadFormatDurablePrefixBarrierV1         PayloadFormat = 8
-	PayloadFormatRawKVBatchV2                   PayloadFormat = 9
-	PayloadFormatCollectionReplaceSourceByIDV1  PayloadFormat = 10
-	PayloadFormatCollectionTypedBatchByIDV1     PayloadFormat = 11
-	PayloadFormatCollectionTypedSourceByIDV1    PayloadFormat = 12
-	PayloadFormatCollectionTypedMetadataByIDV1  PayloadFormat = 13
-	PayloadFormatCollectionSourceImportV2       PayloadFormat = 14
-	PayloadFormatCollectionSplitVectorInsertV1  PayloadFormat = 15
-	PayloadFormatCollectionVectorPrepareV1      PayloadFormat = 16
-	PayloadFormatCatalogIndexMutationV1         PayloadFormat = 17
-	PayloadFormatCollectionRewriteTextIndexV1   PayloadFormat = 18
-	PayloadFormatCatalogDropCollectionV1        PayloadFormat = 19
-	PayloadFormatCatalogRenameCollectionV1      PayloadFormat = 20
+	PayloadFormatRawKVBatchV1                     PayloadFormat = 1
+	PayloadFormatNativeWireDeterministic          PayloadFormat = 2
+	PayloadFormatCollectionInsertBatchByIDV1      PayloadFormat = 3
+	PayloadFormatCollectionDeleteBatchByIDV1      PayloadFormat = 4
+	PayloadFormatCollectionUpdateBatchByIDV1      PayloadFormat = 5
+	PayloadFormatCatalogCreateCollectionV1        PayloadFormat = 6
+	PayloadFormatCollectionRebuildVectorIndexV1   PayloadFormat = 7
+	PayloadFormatDurablePrefixBarrierV1           PayloadFormat = 8
+	PayloadFormatRawKVBatchV2                     PayloadFormat = 9
+	PayloadFormatCollectionReplaceSourceByIDV1    PayloadFormat = 10
+	PayloadFormatCollectionTypedBatchByIDV1       PayloadFormat = 11
+	PayloadFormatCollectionTypedSourceByIDV1      PayloadFormat = 12
+	PayloadFormatCollectionTypedMetadataByIDV1    PayloadFormat = 13
+	PayloadFormatCollectionSourceImportV2         PayloadFormat = 14
+	PayloadFormatCollectionSplitVectorInsertV1    PayloadFormat = 15
+	PayloadFormatCollectionVectorPrepareV1        PayloadFormat = 16
+	PayloadFormatCatalogIndexMutationV1           PayloadFormat = 17
+	PayloadFormatCollectionRewriteTextIndexV1     PayloadFormat = 18
+	PayloadFormatCatalogDropCollectionV1          PayloadFormat = 19
+	PayloadFormatCatalogRenameCollectionV1        PayloadFormat = 20
+	PayloadFormatCatalogCollectionIndexMutationV1 PayloadFormat = 21
 )
 
 // RawKVOp is a deterministic raw key/value mutation inside a RawKVBatch
@@ -2566,6 +2568,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogRenameCollectionV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCatalogCollectionIndexMutation:
+		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogCollectionIndexMutationV1 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCommandWALUnsupportedKind
 	}
@@ -2633,6 +2639,9 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 		return nil
 	case CommandKindCatalogRenameCollection:
 		_, err := DecodeCatalogRenameCollectionPayload(env.Payload)
+		return err
+	case CommandKindCatalogCollectionIndexMutation:
+		_, err := DecodeCatalogCollectionIndexMutationPayload(env.Payload)
 		return err
 	default:
 		return nil

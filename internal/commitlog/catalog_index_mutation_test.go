@@ -70,3 +70,72 @@ func TestCatalogIndexMutationRejectsMalformedPayload(t *testing.T) {
 		t.Fatalf("trailing bytes: %v", err)
 	}
 }
+
+func TestCatalogCollectionIndexMutationPayloadAndFrame(t *testing.T) {
+	cases := []CatalogCollectionIndexMutationPayload{
+		{
+			Op:         CatalogCollectionIndexMutationCreate,
+			Collection: "logs",
+			IndexJSON:  []byte(`{"name":"es_idx_latency_ms","field":"latency_ms","value_type":"int64"}`),
+		},
+		{
+			Op:         CatalogCollectionIndexMutationDrop,
+			Collection: "logs",
+			Names:      []string{"alpha", "beta"},
+		},
+		{
+			Op:         CatalogCollectionIndexMutationDropAll,
+			Collection: "logs",
+		},
+	}
+	for _, want := range cases {
+		raw, err := EncodeCatalogCollectionIndexMutationPayload(want)
+		if err != nil {
+			t.Fatalf("encode %+v: %v", want, err)
+		}
+		got, err := DecodeCatalogCollectionIndexMutationPayload(raw)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("round trip %+v: got=%+v err=%v", want, got, err)
+		}
+		frame, err := EncodeCommandFrameV2(CommandEnvelope{
+			LSN:             12,
+			DurabilityClass: CommandDurabilityDurable,
+			Kind:            CommandKindCatalogCollectionIndexMutation,
+			Scope:           CommandScopeCatalog,
+			PayloadFormat:   PayloadFormatCatalogCollectionIndexMutationV1,
+			Payload:         raw,
+		})
+		if err != nil {
+			t.Fatalf("encode frame %+v: %v", want, err)
+		}
+		env, err := DecodeCommandFrameV2(frame)
+		if err != nil || env.Kind != CommandKindCatalogCollectionIndexMutation || !bytes.Equal(env.Payload, raw) {
+			t.Fatalf("decode frame: env=%+v err=%v", env, err)
+		}
+		if len(want.IndexJSON) > 0 {
+			for i := range raw {
+				raw[i] = 0
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatal("decoded payload aliases input buffer")
+			}
+		}
+	}
+	badInputs := []CatalogCollectionIndexMutationPayload{
+		{Op: CatalogCollectionIndexMutationCreate, Collection: "", IndexJSON: []byte(`{}`)},
+		{Op: CatalogCollectionIndexMutationCreate, Collection: "c"},
+		{Op: CatalogCollectionIndexMutationCreate, Collection: "c", IndexJSON: []byte(`{}`), Names: []string{"a"}},
+		{Op: CatalogCollectionIndexMutationDrop, Collection: "c"},
+		{Op: CatalogCollectionIndexMutationDrop, Collection: "c", Names: []string{"b", "a"}},
+		{Op: CatalogCollectionIndexMutationDrop, Collection: "c", Names: []string{"a", "a"}},
+		{Op: CatalogCollectionIndexMutationDrop, Collection: "c", Names: []string{" "}},
+		{Op: CatalogCollectionIndexMutationDropAll, Collection: "c", Names: []string{"a"}},
+		{Op: CatalogCollectionIndexMutationDropAll, Collection: "c", IndexJSON: []byte(`{}`)},
+		{Op: 99, Collection: "c"},
+	}
+	for _, bad := range badInputs {
+		if _, err := EncodeCatalogCollectionIndexMutationPayload(bad); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("expected ErrCorrupt for %+v, got %v", bad, err)
+		}
+	}
+}

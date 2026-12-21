@@ -229,9 +229,6 @@ func (owner *CollectionIndexDDL) CreateIndex(def IndexDefinition) (*CollectionMe
 	if c.nativeJSON != nil {
 		meta, err = c.nativeJSON.mutateIndexFamiliesLocked(c, c.name, &def, nil, false, nil, "", nil)
 	} else {
-		if c.db.CommandWALEnabled() {
-			return nil, fmt.Errorf("%w: collection catalog index mutation is rejected under command_wal_v2 until catalog index commands are supported", backenddb.ErrCommandWALRejected)
-		}
 		for attempt := range maxCollectionMutationRetries {
 			meta, err = c.createIndexOnceSchemaLocked(def)
 			if err == nil || !isRetriableTextIndexMutationError(err) {

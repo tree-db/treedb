@@ -5259,9 +5259,6 @@ func (c *Collection) CreateIndex(def IndexDefinition) (*CollectionMeta, error) {
 	if c.db == nil {
 		return nil, errCollectionDBNil
 	}
-	if c.db.CommandWALEnabled() {
-		return nil, fmt.Errorf("%w: collection catalog index mutation is rejected under command_wal_v2 until catalog index commands are supported", backenddb.ErrCommandWALRejected)
-	}
 	var lastErr error
 	for attempt := range maxCollectionMutationRetries {
 		meta, err := c.createIndexOnce(def)
@@ -5284,10 +5281,16 @@ func (c *Collection) createIndexOnce(def IndexDefinition) (*CollectionMeta, erro
 }
 
 func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*CollectionMeta, error) {
+	return c.createIndexOnceSchemaLockedWithReplay(def, nil)
+}
+
+func (c *Collection) createIndexOnceSchemaLockedWithReplay(def IndexDefinition, replay *backenddb.CommandWALIntent) (*CollectionMeta, error) {
 	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
-	if err := c.flushBufferedWrites(); err != nil {
-		return nil, err
+	if replay == nil {
+		if err := c.flushBufferedWrites(); err != nil {
+			return nil, err
+		}
 	}
 
 	snap := c.db.AcquireSnapshot()
@@ -5374,9 +5377,35 @@ func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*Collecti
 	preflight := func() error {
 		return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), snapshotSystemRoot(snap), snapshotCommitSeq(snap))
 	}
-	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, plan.rootNames, plan.baseRootIDs, rootIDs)
-	})
+	var (
+		newSystemRoot uint64
+		rootIDs       []uint64
+	)
+	if c.db.CommandWALEnabled() || replay != nil {
+		intent := replay
+		if intent == nil {
+			intent, err = c.newCatalogCreateIndexCommandWALIntent(baseMeta.Name, normalizedDef)
+			if err != nil {
+				return nil, err
+			}
+		}
+		err = c.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			var publishErr error
+			newSystemRoot, rootIDs, publishErr = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+				ordered,
+				preflight,
+				intent,
+				func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, plan.rootNames, plan.baseRootIDs, rootIDs)
+				},
+			)
+			return publishErr
+		})
+	} else {
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return c.buildSchemaAndRootDescriptorSystemIterator(baseMeta, newMeta, plan.rootNames, plan.baseRootIDs, rootIDs)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -5641,6 +5670,10 @@ func (c *Collection) DropAllIndexes() (*CollectionMeta, error) {
 }
 
 func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*CollectionMeta, error) {
+	return c.dropIndexesWithReplay(names, all, nil)
+}
+
+func (c *Collection) dropIndexesWithReplay(names map[string]struct{}, all bool, replay *backenddb.CommandWALIntent) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -5653,15 +5686,14 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 	if c.db == nil {
 		return nil, errCollectionDBNil
 	}
-	if c.db.CommandWALEnabled() {
-		return nil, fmt.Errorf("%w: collection catalog index mutation is rejected under command_wal_v2 until catalog index commands are supported", backenddb.ErrCommandWALRejected)
-	}
 	unlockSchema := c.lockCollectionSchemaWrite()
 	defer unlockSchema()
 	unlockMutation := c.lockMutation()
 	defer unlockMutation.Unlock()
-	if err := c.flushBufferedWrites(); err != nil {
-		return nil, err
+	if replay == nil {
+		if err := c.flushBufferedWrites(); err != nil {
+			return nil, err
+		}
 	}
 
 	snap := c.db.AcquireSnapshot()
@@ -5706,6 +5738,13 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 		return nil, ErrIndexNotFound
 	}
 	if dropped == 0 {
+		if replay != nil {
+			if err := c.withCommandWALPublishCoordinatorForIntent(replay, func() error {
+				return c.db.PublishStagedCommandWALNoop(replay, false)
+			}); err != nil {
+				return nil, err
+			}
+		}
 		c.setMeta(baseMeta)
 		c.rememberCatalogAtSystemRoot(baseSystemRoot, catalog)
 		return baseMeta.copy(), nil
@@ -5728,9 +5767,32 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 	if err != nil {
 		return nil, err
 	}
-	newSystemRoot, _, err := c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
-		return c.buildSchemaOnlySystemDeltaIterator(baseMeta, encodedMeta, clearedRootNames)
-	})
+	var newSystemRoot uint64
+	if c.db.CommandWALEnabled() || replay != nil {
+		intent := replay
+		if intent == nil {
+			intent, err = c.newCatalogDropIndexesCommandWALIntent(baseMeta.Name, names, all)
+			if err != nil {
+				return nil, err
+			}
+		}
+		err = c.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			var publishErr error
+			newSystemRoot, _, publishErr = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+				nil,
+				nil,
+				intent,
+				func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildSchemaOnlySystemDeltaIterator(baseMeta, encodedMeta, clearedRootNames)
+				},
+			)
+			return publishErr
+		})
+	} else {
+		newSystemRoot, _, err = c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+			return c.buildSchemaOnlySystemDeltaIterator(baseMeta, encodedMeta, clearedRootNames)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}

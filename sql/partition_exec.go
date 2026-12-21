@@ -1209,7 +1209,7 @@ func preflightPartitionedUpdateNoMove(
 	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
 		return nil, nil
 	}
-	capturePreflight := partitionedUpdateHasVolatileDefault(parentSchema, stmt) || partitionedUpdateHasVolatileExpr(stmt)
+	capturePreflight := stmt.From != nil || partitionedUpdateHasVolatileDefault(parentSchema, stmt) || partitionedUpdateHasVolatileExpr(stmt)
 	var captured []preflightedPartitionChild
 	if capturePreflight {
 		captured = make([]preflightedPartitionChild, 0)

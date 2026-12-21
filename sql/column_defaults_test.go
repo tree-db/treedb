@@ -4687,4 +4687,28 @@ func TestColumnDefaultsVolatileWhereAndPreflightedDomainInc(t *testing.T) {
 	if err := conn.QueryRowContext(ctx, `SELECT bal FROM part_pf_dom WHERE k = 10`).Scan(&gotBal); err != nil || gotBal != 1 {
 		t.Fatalf("expected row untouched with bal=1, got bal=%d err=%v", gotBal, err)
 	}
+
+	// 3. Partitioned UPDATE ... FROM with volatile derived FROM subquery must
+	// evaluate the subquery exactly once during preflight routing.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('from_subq_s', 98)`).Scan(&sv); err != nil {
+		t.Fatalf("setval from_subq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_subq (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_subq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_subq_c1 PARTITION OF part_subq FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_subq (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_subq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_subq SET k = s.n, v = DEFAULT FROM (SELECT nextval('from_subq_s') AS n) s`); err != nil {
+		t.Fatalf("UPDATE FROM volatile derived subquery failed: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_subq`).Scan(&gotK, &gotV); err != nil || gotK != 99 || gotV != 7 {
+		t.Fatalf("expected (k=99, v=7) from single eval, got (k=%d, v=%d) err=%v", gotK, gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('from_subq_s')`).Scan(&cur); err != nil || cur != 99 {
+		t.Fatalf("from_subq_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
+	}
 }

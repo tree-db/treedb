@@ -540,6 +540,18 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			// rejection.
 			return InferExprType(e, scope)
 		}
+	case *InExpr:
+		for _, item := range n.List {
+			if columnDefaultIsVolatile(item) {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+		}
+		return SQLType{Kind: SQLTypeBool}
+	case *LikeExpr:
+		if columnDefaultIsVolatile(n.Pattern) {
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		return SQLType{Kind: SQLTypeBool}
 	case *ArrayExpr, *SubscriptExpr:
 		return SQLType{Kind: SQLTypeUnknown}
 	default:

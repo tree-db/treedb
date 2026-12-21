@@ -569,4 +569,26 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gotBitRound != 1 {
 		t.Fatalf("ok_bitand_round.n: got %d, want 1", gotBitRound)
 	}
+
+	// IN list items and LIKE patterns must be static (reject volatile RHS),
+	// while volatile LHS with static LIKE pattern remains accepted.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_like_volatile_pat (id INT PRIMARY KEY, b BOOLEAN DEFAULT ('abc' LIKE GEN_RANDOM_UUID()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_like_volatile_pat to fail for volatile LIKE pattern")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_volatile_item (id INT PRIMARY KEY, b BOOLEAN DEFAULT (1 IN (NEXTVAL('ss'))))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_in_volatile_item to fail for volatile IN list item")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_like_volatile_lhs (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE '%-%'))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_like_volatile_lhs failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_like_volatile_lhs (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_like_volatile_lhs failed: %v", err)
+	}
+	var gotLike bool
+	if err := sqlDB.QueryRowContext(ctx, `SELECT b FROM ok_like_volatile_lhs WHERE id = 1`).Scan(&gotLike); err != nil {
+		t.Fatalf("SELECT from ok_like_volatile_lhs failed: %v", err)
+	}
+	if !gotLike {
+		t.Fatal("ok_like_volatile_lhs.b: got false, want true")
+	}
 }

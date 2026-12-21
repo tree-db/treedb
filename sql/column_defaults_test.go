@@ -1323,15 +1323,24 @@ func TestColumnDefaultsUnaryNullPredicateRejected(t *testing.T) {
 		{"is_not_null", `CREATE TABLE unary_is_not_null (b BOOLEAN DEFAULT (NULL IS NOT NULL))`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := db.ExecContext(ctx, tc.ddl)
-			if err == nil {
-				t.Fatalf("expected error for %s", tc.ddl)
+			if _, err := db.ExecContext(ctx, tc.ddl); err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.ddl, err)
 			}
-			if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-				t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+			tbl := "unary_is_null"
+			want := true
+			if tc.name == "is_not_null" {
+				tbl = "unary_is_not_null"
+				want = false
 			}
-			if !strings.Contains(err.Error(), "DEFAULT") || !strings.Contains(err.Error(), "#766") {
-				t.Fatalf("expected DEFAULT and #766 in error, got: %v", err)
+			if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` DEFAULT VALUES`); err != nil {
+				t.Fatalf("insert default into %s failed: %v", tbl, err)
+			}
+			var got bool
+			if err := db.QueryRowContext(ctx, `SELECT b FROM `+tbl).Scan(&got); err != nil {
+				t.Fatalf("select from %s failed: %v", tbl, err)
+			}
+			if got != want {
+				t.Fatalf("%s: got %v, want %v", tbl, got, want)
 			}
 		})
 	}

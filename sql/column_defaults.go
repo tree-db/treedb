@@ -150,9 +150,9 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 		return validateColumnDefaultExprASTAt(col, n.Right, false, mgr)
 	case *UnaryExpr:
 		switch n.Op {
-		case query.OpNeg, query.OpNot, query.OpBitNot:
+		case query.OpNeg, query.OpNot, query.OpBitNot, query.OpIsNull, query.OpIsNotNull:
 		default:
-			return fmt.Errorf("%w: unsupported unary operator in DEFAULT clause for column %q (see #766)", ErrUnsupportedSQL, col.Name)
+			return fmt.Errorf("%w: unsupported unary operator in DEFAULT clause for column %q", ErrUnsupportedSQL, col.Name)
 		}
 		return validateColumnDefaultExprASTAt(col, n.Child, false, mgr)
 	case *InExpr:
@@ -373,9 +373,12 @@ func columnDefaultIsVolatile(e Expr) bool {
 	}
 }
 
+const mixedTemporalTextTag = "__treedb_mixed_temporal_text__"
+
 type volatileDefaultType struct {
-	rowType      collections.RowColumnType
-	declaredType string
+	rowType           collections.RowColumnType
+	declaredType      string
+	hasTemporalBranch bool
 }
 
 func (v volatileDefaultType) String() string {
@@ -386,168 +389,285 @@ func (v volatileDefaultType) String() string {
 }
 
 func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
-	switch n := e.(type) {
-	case *LiteralExpr:
-		switch n.Val.Kind {
-		case query.KindInt64, query.KindUint64:
-			return volatileDefaultType{rowType: collections.RowColInt64}, true
-		case query.KindFloat64:
-			return volatileDefaultType{rowType: collections.RowColFloat64}, true
-		case query.KindString:
-			return volatileDefaultType{rowType: collections.RowColString}, true
-		case query.KindBool:
-			return volatileDefaultType{rowType: collections.RowColBool}, true
-		}
-	case *FuncExpr:
-		switch strings.ToUpper(n.Name) {
-		case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
-			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
-			"LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
-			return volatileDefaultType{rowType: collections.RowColInt64}, true
-		case "TO_REGROLE", "PG_CATALOG.TO_REGROLE":
-			if !toRegRoleArgIsTextOrNull(n.Args) {
-				return volatileDefaultType{}, false
+	if e == nil {
+		return volatileDefaultType{}, false
+	}
+	scope := ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			if isInsertCurrentTimestamp(id) {
+				return SQLType{Kind: SQLTypeTimestamptz}, true
 			}
-			return volatileDefaultType{rowType: collections.RowColInt64}, true
-		case "RANDOM":
-			return volatileDefaultType{rowType: collections.RowColFloat64}, true
-		case "GEN_RANDOM_UUID", "UUID_GENERATE_V4":
-			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
-		case "CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
+			if isCurrentDateExpr(id) {
+				return SQLType{Kind: SQLTypeDate}, true
+			}
+			return SQLType{}, false
+		},
+	}
+	return sqlTypeToVolatileDefaultType(inferDefaultSQLType(e, scope))
+}
+
+func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
+	if e == nil {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		upper := strings.ToUpper(n.Name)
+		// query/expr.go returns NULLIF's first argument unchanged when operands
+		// differ (without coercing to a merged type).
+		if upper == "NULLIF" {
+			if len(n.Args) != 2 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return inferDefaultSQLType(n.Args[0], scope)
+		}
+		if upper == "COALESCE" || upper == "IFNULL" {
+			return mergeDefaultBranches(n.Args, scope)
+		}
+		if upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE" {
+			if len(n.Args) != 1 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			arg0 := inferDefaultSQLType(n.Args[0], scope)
+			if isToRegRoleTextOrNullKind(arg0.Kind) || arg0.RowColType() == collections.RowColString {
+				return SQLType{Kind: SQLTypeOID}
+			}
+			// Preserve origin/main's constant-expression fallback (e.g.
+			// TO_REGROLE(SPLIT_PART('postgres-x', '-', 1))) without recursing
+			// back through toRegRoleArgIsTextOrNull -> inferVolatileDefaultType.
+			if !columnDefaultIsVolatile(n.Args[0]) && !exprNeedsSession(true, n.Args[0]) {
+				if v, err := evalDMLExpr(n.Args[0], nil); err == nil && (v.IsNullOrMissing() || v.Kind == query.KindString) {
+					return SQLType{Kind: SQLTypeOID}
+				}
+			}
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		// Only delegate to InferExprType for the explicit allowlist of
+		// functions already supported in volatile DEFAULT expressions (plus
+		// temporal clock functions); fail closed for all other catalog functions.
+		switch upper {
+		case "NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE",
+			"NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
+			"LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS",
+			"RANDOM",
+			"GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+			"CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
 			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY",
 			"LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
 			"SUBSTR", "SUBSTRING", "REPLACE", "CONCAT", "CONCAT_WS",
 			"QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
 			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP",
 			"REPEAT", "REVERSE", "MD5", "FORMAT":
-			return volatileDefaultType{rowType: collections.RowColString}, true
-		case "NULLIF":
-			if len(n.Args) == 2 {
-				return inferVolatileDefaultType(n.Args[0])
-			}
-		case "COALESCE":
-			var out volatileDefaultType
-			have := false
-			for _, a := range n.Args {
-				if lit, ok := a.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
-					continue
-				}
-				at, ok := inferVolatileDefaultType(a)
-				if !ok {
-					return volatileDefaultType{}, false
-				}
-				if !have {
-					out = at
-					have = true
-				} else if out.rowType != at.rowType {
-					if (out.rowType == collections.RowColInt64 && at.rowType == collections.RowColFloat64) ||
-						(out.rowType == collections.RowColFloat64 && at.rowType == collections.RowColInt64) {
-						out = volatileDefaultType{rowType: collections.RowColFloat64}
-					} else {
-						return volatileDefaultType{}, false
-					}
-				}
-			}
-			if have {
-				return out, true
-			}
-		}
-	case *CastExpr:
-		base, _ := splitCastTargetTypeModifier(n.TargetType)
-		switch base {
-		case "UUID":
-			return volatileDefaultType{rowType: collections.RowColString, declaredType: "UUID"}, true
-		case "DATE":
-			return volatileDefaultType{rowType: collections.RowColString, declaredType: "DATE"}, true
-		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
-			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMP"}, true
-		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
-			return volatileDefaultType{rowType: collections.RowColString, declaredType: "TIMESTAMPTZ"}, true
-		case "TEXT", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
-			return volatileDefaultType{rowType: collections.RowColString}, true
-		case "SMALLINT", "INT2", "INTEGER", "INT", "INT4", "BIGINT", "INT8", "OID":
-			return volatileDefaultType{rowType: collections.RowColInt64}, true
-		case "REAL", "FLOAT4", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
-			return volatileDefaultType{rowType: collections.RowColFloat64}, true
-		case "BOOL", "BOOLEAN":
-			return volatileDefaultType{rowType: collections.RowColBool}, true
-		case "BYTEA":
-			return volatileDefaultType{rowType: collections.RowColBytes}, true
-		case "JSON", "JSONB":
-			return volatileDefaultType{rowType: collections.RowColJSON}, true
-		}
-	case *UnaryExpr:
-		return inferVolatileDefaultType(n.Child)
-	case *BinaryExpr:
-		switch n.Op {
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
-			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
-			query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
-			query.OpTextSearchMatch:
-			return volatileDefaultType{rowType: collections.RowColBool}, true
-		case query.OpConcat:
-			return volatileDefaultType{rowType: collections.RowColString}, true
-		case query.OpDiv, query.OpPow:
-			return volatileDefaultType{rowType: collections.RowColFloat64}, true
-		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
-			lt, lok := inferVolatileDefaultType(n.Left)
-			rt, rok := inferVolatileDefaultType(n.Right)
-			if lok && rok {
-				if lt.rowType == collections.RowColFloat64 || rt.rowType == collections.RowColFloat64 {
-					return volatileDefaultType{rowType: collections.RowColFloat64}, true
-				}
-				if lt.rowType == collections.RowColInt64 && rt.rowType == collections.RowColInt64 {
-					return volatileDefaultType{rowType: collections.RowColInt64}, true
-				}
-			}
-			return volatileDefaultType{}, false
-		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
-			return volatileDefaultType{rowType: collections.RowColInt64}, true
+			return InferExprType(e, scope)
+		default:
+			return SQLType{Kind: SQLTypeUnknown}
 		}
 	case *CaseExpr:
-		var out volatileDefaultType
-		haveType := false
-		mergeBranch := func(branch Expr) bool {
-			if branch == nil {
-				return true
-			}
-			if lit, ok := branch.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
-				return true
-			}
-			bt, ok := inferVolatileDefaultType(branch)
-			if !ok {
-				return false
-			}
-			if !haveType {
-				out = bt
-				haveType = true
-				return true
-			}
-			if out.rowType == bt.rowType {
-				if out.declaredType != bt.declaredType {
-					out.declaredType = ""
-				}
-				return true
-			}
-			if (out.rowType == collections.RowColInt64 && bt.rowType == collections.RowColFloat64) ||
-				(out.rowType == collections.RowColFloat64 && bt.rowType == collections.RowColInt64) {
-				out = volatileDefaultType{rowType: collections.RowColFloat64}
-				return true
-			}
-			return false
-		}
+		branches := make([]Expr, 0, len(n.Whens)+1)
 		for _, w := range n.Whens {
-			if !mergeBranch(w.Result) {
-				return volatileDefaultType{}, false
+			branches = append(branches, w.Result)
+		}
+		if n.Else != nil {
+			branches = append(branches, n.Else)
+		}
+		return mergeDefaultBranches(branches, scope)
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNot:
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind != SQLTypeBool && child.Kind != SQLTypeNull {
+				return SQLType{Kind: SQLTypeUnknown}
 			}
+			return SQLType{Kind: SQLTypeBool}
+		case query.OpNeg:
+			child := inferDefaultSQLType(n.Child, scope)
+			switch {
+			case child.Kind == SQLTypeNull:
+				return SQLType{Kind: SQLTypeNull}
+			case isSignedIntKind(child.Kind) || child.Kind == SQLTypeUint64 || child.Kind == SQLTypeOID:
+				return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: child.Kind != SQLTypeOID}
+			case isFloatOrNumericKind(child.Kind):
+				return SQLType{Kind: SQLTypeFloat8}
+			default:
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+		case query.OpBitNot:
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if isSignedIntKind(child.Kind) || child.Kind == SQLTypeUint64 || child.Kind == SQLTypeOID {
+				return SQLType{Kind: SQLTypeInt8}
+			}
+			return SQLType{Kind: SQLTypeUnknown}
+		case query.OpIsNull, query.OpIsNotNull:
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeBool}
+		default:
+			return InferExprType(e, scope)
 		}
-		if !mergeBranch(n.Else) {
-			return volatileDefaultType{}, false
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := inferDefaultSQLType(n.Left, scope)
+			r := inferDefaultSQLType(n.Right, scope)
+			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if l.Kind == SQLTypeNull && r.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeNull}
+			}
+			if !isNumericKind(l.Kind) && l.Kind != SQLTypeNull || !isNumericKind(r.Kind) && r.Kind != SQLTypeNull {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			if isFloatOrNumericKind(l.Kind) || isFloatOrNumericKind(r.Kind) {
+				return SQLType{Kind: SQLTypeFloat8}
+			}
+			return SQLType{Kind: SQLTypeInt8, MayOverflowInt64: n.Op != query.OpMod}
+		case query.OpDiv, query.OpPow:
+			return SQLType{Kind: SQLTypeFloat8}
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			// Match origin/main: bitwise ops always produce int8 regardless of
+			// whether an operand uses a function outside the default allowlist
+			// (e.g. ABS(1), ROUND(1), SIGN(2)).
+			return SQLType{Kind: SQLTypeInt8}
+		default:
+			// Concat (||), comparisons, logical ops, JSONB ops, etc. delegate
+			// directly to InferExprType without propagating nested mixed-branch
+			// rejection.
+			return InferExprType(e, scope)
 		}
-		return out, haveType
+	case *InExpr, *BetweenExpr, *LikeExpr, *ArrayExpr, *SubscriptExpr:
+		return SQLType{Kind: SQLTypeUnknown}
+	default:
+		// Casts, literals, identifiers, etc. delegate directly to InferExprType
+		// without propagating nested mixed-branch rejection.
+		return InferExprType(e, scope)
 	}
-	return volatileDefaultType{}, false
+}
+
+func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
+	types := make([]SQLType, 0, len(branches))
+	hasUntypedLit := false
+	invalidUntypedTemporalLit := false
+	hasStringRow := false
+	hasNonStringRow := false
+	hasNonTemporalString := false
+	hasTemporalBranch := false
+	var firstTypedKind SQLTypeKind
+	allSameTypedKind := true
+	for _, b := range branches {
+		if b == nil {
+			continue
+		}
+		t := inferDefaultSQLType(b, scope)
+		switch t.Kind {
+		case SQLTypeNull, SQLTypeUntypedParam:
+			continue
+		case SQLTypeUnknown:
+			return SQLType{Kind: SQLTypeUnknown}
+		case SQLTypeUntypedLiteral:
+			hasUntypedLit = true
+			if lit, ok := b.(*LiteralExpr); !ok || lit.Val.Kind != query.KindString {
+				invalidUntypedTemporalLit = true
+			} else if _, _, ok := query.ParsePGTimestampW7(string(lit.Val.Bytes)); !ok {
+				invalidUntypedTemporalLit = true
+			}
+			types = append(types, t)
+			continue
+		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
+			hasStringRow = true
+			hasNonTemporalString = true
+			if t.RawDeclared == mixedTemporalTextTag {
+				hasTemporalBranch = true
+			}
+		case SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestamptz:
+			hasStringRow = true
+			hasTemporalBranch = true
+		default:
+			hasNonStringRow = true
+		}
+		if firstTypedKind == SQLTypeUnknown {
+			firstTypedKind = t.Kind
+		} else if firstTypedKind != t.Kind {
+			allSameTypedKind = false
+		}
+		types = append(types, t)
+	}
+	if len(types) == 0 {
+		return SQLType{Kind: SQLTypeNull}
+	}
+	if hasUntypedLit && hasNonStringRow {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	// All RowColString-backed kinds (UUID, DATE, TIMESTAMP, TIMESTAMPTZ, TEXT,
+	// VARCHAR, BPCHAR, NAME) and untyped string literals share RowColString
+	// storage: preserve a single uniform kind when paired only with NULL or
+	// untyped literals, merge pure temporal branches via MergeBranchTypes, and
+	// widen mixed string-row kinds (e.g. DATE + TEXT, UUID + TEXT) to TEXT.
+	if hasStringRow && !hasNonStringRow {
+		if !hasNonTemporalString {
+			if invalidUntypedTemporalLit {
+				return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
+			}
+			if allSameTypedKind {
+				return SQLType{Kind: firstTypedKind}
+			}
+			merged, err := MergeBranchTypes(types)
+			if err != nil {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return merged
+		}
+		if allSameTypedKind {
+			if t := (SQLType{Kind: firstTypedKind}); t.Kind == SQLTypeText && hasTemporalBranch {
+				return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
+			}
+			return SQLType{Kind: firstTypedKind}
+		}
+		if hasTemporalBranch {
+			return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
+		}
+		return SQLType{Kind: SQLTypeText}
+	}
+	merged, err := MergeBranchTypes(types)
+	if err != nil {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	return merged
+}
+
+func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {
+	if t.Kind == SQLTypeUntypedLiteral {
+		return volatileDefaultType{rowType: collections.RowColString}, true
+	}
+	if t.Kind == SQLTypeArray {
+		return volatileDefaultType{}, false
+	}
+	rt := t.RowColType()
+	if rt == "" {
+		return volatileDefaultType{}, false
+	}
+	var declared string
+	switch t.Kind {
+	case SQLTypeUUID:
+		declared = "UUID"
+	case SQLTypeDate:
+		declared = "DATE"
+	case SQLTypeTimestamp:
+		declared = "TIMESTAMP"
+	case SQLTypeTimestamptz:
+		declared = "TIMESTAMPTZ"
+	}
+	return volatileDefaultType{
+		rowType:           rt,
+		declaredType:      declared,
+		hasTemporalBranch: t.RawDeclared == mixedTemporalTextTag,
+	}, true
 }
 
 func validateToRegRoleArgsInDefault(e Expr) error {
@@ -663,6 +783,9 @@ func volatileDefaultExprCompatible(inferred volatileDefaultType, target collecti
 	if isTemporalDeclaredType(target) {
 		return isTemporalLogicalType(inferred.declaredType)
 	}
+	if isUUIDDeclaredType(target.DeclaredType) && (isTemporalLogicalType(inferred.declaredType) || inferred.hasTemporalBranch) {
+		return false
+	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" && inferred.rowType == collections.RowColString {
 		return false
 	}
@@ -676,9 +799,12 @@ func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target co
 	if inferred == collections.RowColInt64 && (target.Type == collections.RowColUint64 || target.Type == collections.RowColFloat64) {
 		return true
 	}
+	if inferred == collections.RowColUint64 && target.Type == collections.RowColFloat64 {
+		return true
+	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" {
 		switch inferred {
-		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool:
+		case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64, collections.RowColBool:
 			return true
 		}
 	}
@@ -843,14 +969,20 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))}, nil
+		return &CastExpr{
+			TargetType: "TIMESTAMPTZ",
+			Expr:       &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))},
+		}, nil
 	}
 	if isCurrentDateExpr(e) {
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))}, nil
+		return &CastExpr{
+			TargetType: "DATE",
+			Expr:       &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))},
+		}, nil
 	}
 	switch n := e.(type) {
 	case *BinaryExpr:

@@ -555,16 +555,25 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 	}
 	switch cmd.kind {
 	case sqlSessionSettingSetAggMeta:
+		_ = c.resetConnSessionParam("treedb.aggregate_metadata", false)
 		c.aggMetaMode = cmd.aggMode
 		c.aggMetaModeSet = true
 	case sqlSessionSettingSetMaxMem:
+		_ = c.resetConnSessionParam("max_memory_bytes", false)
+		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
 		c.sessionMaxMemBytes = cmd.memVal
 	case sqlSessionSettingResetAggMeta:
+		_ = c.resetConnSessionParam("treedb.aggregate_metadata", false)
 		c.aggMetaMode = aggMetaAuto
 		c.aggMetaModeSet = false
 	case sqlSessionSettingResetMaxMem:
+		_ = c.resetConnSessionParam("max_memory_bytes", false)
+		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
 		c.sessionMaxMemBytes = 0
 	case sqlSessionSettingResetAll:
+		_ = c.resetConnSessionParam("treedb.aggregate_metadata", false)
+		_ = c.resetConnSessionParam("max_memory_bytes", false)
+		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
 		c.aggMetaMode = aggMetaAuto
 		c.aggMetaModeSet = false
 		c.sessionMaxMemBytes = 0

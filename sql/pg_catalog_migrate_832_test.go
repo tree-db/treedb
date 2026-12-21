@@ -400,6 +400,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.aggregate_metadata')`).Scan(&aggMeta); err != nil || aggMeta != "off" {
 		t.Fatalf("current_setting treedb.aggregate_metadata = (%q, %v), want ('off', nil)", aggMeta, err)
 	}
+	if _, err := conn.ExecContext(context.Background(), `RESET treedb.aggregate_metadata`); err != nil {
+		t.Fatalf("RESET treedb.aggregate_metadata: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.aggregate_metadata')`).Scan(&aggMeta); err != nil || aggMeta != "auto" {
+		t.Fatalf("post-RESET current_setting treedb.aggregate_metadata = (%q, %v), want ('auto', nil)", aggMeta, err)
+	}
 
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{

@@ -1548,10 +1548,6 @@ func (c *sqlConn) execInsertReturningInTx(
 					setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
 				}
 			}
-			if err := validateConstraintUniqueIndexesInTx(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table); err != nil {
-				rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids)
-				return err
-			}
 			if len(meta.Options.RowSchema.ForeignKeys) > 0 {
 				for _, rv := range rowValues {
 					tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rv)
@@ -1624,10 +1620,6 @@ func (c *sqlConn) execInsertReturningInTx(
 		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
 			setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
 		}
-	}
-	if err := validateConstraintUniqueIndexesInTx(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table); err != nil {
-		rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids)
-		return nil, err
 	}
 	return rows, nil
 }
@@ -2214,10 +2206,6 @@ func execInsertInTx(
 				}
 				inserted++
 			}
-			if err := validateConstraintUniqueIndexesInTx(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table); err != nil {
-				rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids)
-				return err
-			}
 			if conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
 				for _, rv := range rowValues {
 					tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rv)
@@ -2283,10 +2271,6 @@ func execInsertInTx(
 			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
 		}
 		inserted++
-	}
-	if err := validateConstraintUniqueIndexesInTx(ctx, mgr, tx, *stagedTemplateJSON, stmt.Table); err != nil {
-		rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids)
-		return 0, err
 	}
 	return inserted, nil
 }

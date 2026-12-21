@@ -622,28 +622,6 @@ func validateUniqueIndexInTx(
 	return err
 }
 
-func validateConstraintUniqueIndexesInTx(
-	ctx context.Context,
-	mgr *collections.CollectionManager,
-	tx *collections.Transaction,
-	stagedTemplateJSON map[string]map[string][]byte,
-	table string,
-) error {
-	meta, err := tx.Meta(table)
-	if err != nil {
-		return err
-	}
-	for _, idx := range meta.Indexes {
-		if !idx.Constraint || !idx.Unique {
-			continue
-		}
-		if err := validateUniqueIndexInTx(ctx, mgr, tx, stagedTemplateJSON, table, meta, idx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

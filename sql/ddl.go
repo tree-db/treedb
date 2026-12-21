@@ -1740,28 +1740,35 @@ func buildCreateTableMetaWithTxAndCatalog(
 					return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
 				}
 				idxCols := make([]IndexColumnSpec, len(uc.Columns))
+				nameCols := make([]IndexColumnSpec, len(uc.Columns))
 				for i, colName := range uc.Columns {
-					resolved := ""
+					resolvedIdx := -1
 					if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
 						// Unquoted table-level column reference: fold first so
 						// UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
 						if idx, ok := colIdxByFold[strings.ToLower(colName)]; ok {
-							resolved = stmt.Columns[idx].Name
+							resolvedIdx = idx
 						}
 					} else if idx, ok := colIdxByName[colName]; ok {
-						resolved = stmt.Columns[idx].Name
+						resolvedIdx = idx
 					}
-					if resolved == "" {
+					if resolvedIdx < 0 {
 						return &SQLStateError{
 							Code:    "42703",
 							Message: fmt.Sprintf("column %q named in key does not exist", colName),
 						}
 					}
-					idxCols[i] = IndexColumnSpec{Column: resolved}
+					col := stmt.Columns[resolvedIdx]
+					idxCols[i] = IndexColumnSpec{Column: col.Name}
+					nameCol := col.Name
+					if col.foldName {
+						nameCol = strings.ToLower(col.Name)
+					}
+					nameCols[i] = IndexColumnSpec{Column: nameCol}
 				}
 				idxName := uc.Name
 				if idxName == "" {
-					idxName = pgDefaultUniqueConstraintName(stmt.Name, idxCols, func(n string) bool {
+					idxName = pgDefaultUniqueConstraintName(stmt.Name, nameCols, func(n string) bool {
 						_, ok := taken[n]
 						return ok
 					})

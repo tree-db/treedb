@@ -325,6 +325,22 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if after := createTableLikeMeta(t, mgr, "fold_cname"); len(after.Indexes) != 0 {
 		t.Fatalf("expected mixname dropped, got %+v", after.Indexes)
 	}
+
+	// 25. ALTER TABLE ADD CONSTRAINT folds unquoted names to match DROP CONSTRAINT.
+	alterMustExec(t, db, `ALTER TABLE fold_cname ADD CONSTRAINT Positive CHECK (id > 0)`)
+	alterMustExec(t, db, `ALTER TABLE fold_cname DROP CONSTRAINT Positive`)
+
+	// 26. Default UNIQUE constraint name uses folded column spelling while
+	// keeping physical column name in IndexDefinition.Field.
+	alterMustExec(t, db, `CREATE TABLE mixed_def (id INT PRIMARY KEY, Email TEXT UNIQUE)`)
+	mdMeta := createTableLikeMeta(t, mgr, "mixed_def")
+	if len(mdMeta.Indexes) != 1 || mdMeta.Indexes[0].Name != "mixed_def_email_key" || mdMeta.Indexes[0].Field != "Email" {
+		t.Fatalf("unexpected mixed_def indexes: %+v", mdMeta.Indexes)
+	}
+	alterMustExec(t, db, `ALTER TABLE mixed_def DROP CONSTRAINT mixed_def_Email_key`)
+	if after := createTableLikeMeta(t, mgr, "mixed_def"); len(after.Indexes) != 0 {
+		t.Fatalf("expected mixed_def_email_key dropped, got %+v", after.Indexes)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -546,25 +562,36 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 
 	// Duplicate INSERT into a table with a UNIQUE constraint inside a transaction
-	// fails immediately on the conflicting INSERT (preserving NULLS DISTINCT).
+	// is rejected at COMMIT time (consistent with CREATE UNIQUE INDEX), while
+	// repeated NULLs commit cleanly (NULLS DISTINCT).
+	txNull, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txNull: %v", err)
+	}
+	if _, err := txNull.Exec(`CREATE TABLE tx_null_u (id SERIAL PRIMARY KEY, email TEXT UNIQUE)`); err != nil {
+		t.Fatalf("txNull CREATE TABLE: %v", err)
+	}
+	if _, err := txNull.Exec(`INSERT INTO tx_null_u (email) VALUES (NULL)`); err != nil {
+		t.Fatalf("txNull first NULL INSERT: %v", err)
+	}
+	if _, err := txNull.Exec(`INSERT INTO tx_null_u (email) VALUES (NULL)`); err != nil {
+		t.Fatalf("txNull second NULL INSERT: %v", err)
+	}
+	if err := txNull.Commit(); err != nil {
+		t.Fatalf("txNull COMMIT: %v", err)
+	}
+
 	txDup, err := db.Begin()
 	if err != nil {
 		t.Fatalf("BEGIN txDup: %v", err)
 	}
-	if _, err := txDup.Exec(`CREATE TABLE tx_dup_imm (id SERIAL PRIMARY KEY, email TEXT UNIQUE)`); err != nil {
-		t.Fatalf("txDup CREATE TABLE: %v", err)
-	}
-	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES (NULL)`); err != nil {
-		t.Fatalf("txDup first NULL INSERT: %v", err)
-	}
-	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES (NULL)`); err != nil {
-		t.Fatalf("txDup second NULL INSERT: %v", err)
-	}
-	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES ('dup@example.com')`); err != nil {
+	if _, err := txDup.Exec(`INSERT INTO tx_null_u (email) VALUES ('dup@example.com')`); err != nil {
 		t.Fatalf("txDup first INSERT: %v", err)
 	}
-	if _, err := txDup.Exec(`INSERT INTO tx_dup_imm (email) VALUES ('dup@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-		t.Fatalf("txDup conflicting INSERT: got %v, want ErrUniqueIndexConflict", err)
+	if _, err := txDup.Exec(`INSERT INTO tx_null_u (email) VALUES ('dup@example.com')`); err != nil {
+		t.Fatalf("txDup second INSERT: %v", err)
 	}
-	_ = txDup.Rollback()
+	if err := txDup.Commit(); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("txDup COMMIT: got %v, want ErrUniqueIndexConflict", err)
+	}
 }

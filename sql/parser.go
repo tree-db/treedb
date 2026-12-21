@@ -4347,6 +4347,18 @@ func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 	}
 }
 
+func (p *parser) parseConstraintIdent() (string, error) {
+	quoted := p.cur.Kind == TokQuotedIdent
+	name, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	if !quoted {
+		name = strings.ToLower(name)
+	}
+	return name, nil
+}
+
 func (p *parser) parseAlterDropColumn() (AlterTableAction, error) {
 	p.advance() // DROP
 	if p.isIdentWord("CONSTRAINT") {
@@ -4360,13 +4372,9 @@ func (p *parser) parseAlterDropColumn() (AlterTableAction, error) {
 			p.advance()
 			act.IfExists = true
 		}
-		quotedCName := p.cur.Kind == TokQuotedIdent
-		name, err := p.expectIdent()
+		name, err := p.parseConstraintIdent()
 		if err != nil {
 			return act, err
-		}
-		if !quotedCName {
-			name = strings.ToLower(name)
 		}
 		act.ConstraintName = name
 		if p.isIdentWord("CASCADE") {
@@ -4929,13 +4937,9 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 		var constraintName string
 		if p.isIdentWord("CONSTRAINT") {
 			p.advance()
-			quotedCName := p.cur.Kind == TokQuotedIdent
-			cname, err := p.expectIdent()
+			cname, err := p.parseConstraintIdent()
 			if err != nil {
 				return ColumnDef{}, err
-			}
-			if !quotedCName {
-				cname = strings.ToLower(cname)
 			}
 			constraintName = cname
 		}
@@ -5147,13 +5151,9 @@ func (p *parser) parseTableConstraint(stmt *CreateTableStmt, tablePKCol *string)
 	var name string
 	if p.isIdentWord("CONSTRAINT") {
 		p.advance()
-		quotedCName := p.cur.Kind == TokQuotedIdent
-		cname, err := p.expectIdent()
+		cname, err := p.parseConstraintIdent()
 		if err != nil {
 			return err
-		}
-		if !quotedCName {
-			cname = strings.ToLower(cname)
 		}
 		name = cname
 	}
@@ -5236,7 +5236,7 @@ func (p *parser) parseAlterAddConstraint() (AlterTableAction, error) {
 	var name string
 	if p.isIdentWord("CONSTRAINT") {
 		p.advance()
-		cname, err := p.expectIdent()
+		cname, err := p.parseConstraintIdent()
 		if err != nil {
 			return AlterTableAction{}, err
 		}

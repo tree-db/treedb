@@ -346,31 +346,26 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 		t.Fatalf("ok_bitand_nullif_bigint.n: got %d, want 1", bitN)
 	}
 
-	// ABS must require numeric/NULL operands and exact arity 1.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_uuid (id INT PRIMARY KEY, t TEXT NOT NULL DEFAULT ABS(GEN_RANDOM_UUID()))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_abs_uuid to fail for non-numeric ABS operand")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_arity (id INT PRIMARY KEY, f DOUBLE PRECISION NOT NULL DEFAULT ABS(RANDOM(), 1))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_abs_arity to fail for wrong ABS arity")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_abs_numeric (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs')), f DOUBLE PRECISION DEFAULT ABS(RANDOM()))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_abs_numeric failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_abs_numeric (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_abs_numeric failed: %v", err)
-	}
-	var absN int64
-	var absF float64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n, f FROM ok_abs_numeric WHERE id = 1`).Scan(&absN, &absF); err != nil {
-		t.Fatalf("SELECT from ok_abs_numeric failed: %v", err)
-	}
-	if absN != 1 || absF < 0 {
-		t.Fatalf("ok_abs_numeric: got (n=%d, f=%v), want (n=1, f>=0)", absN, absF)
-	}
-
-	// MOD (and other numeric-operand catalog functions) must reject non-numeric operands.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_mod_uuid (id INT PRIMARY KEY, n BIGINT DEFAULT MOD(GEN_RANDOM_UUID(), 2))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_mod_uuid to fail for non-numeric MOD operand")
+	// Non-allowlisted volatile math functions (ABS, MOD, DIV, GCD, LCM,
+	// WIDTH_BUCKET, ROUND, SQRT) fail closed (matching origin/main).
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"abs", `CREATE TABLE bad_abs_default (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs')))`},
+		{"mod", `CREATE TABLE bad_mod_default (id INT PRIMARY KEY, n BIGINT DEFAULT MOD(NEXTVAL('seq_mod'), 2))`},
+		{"div", `CREATE TABLE bad_div_default (id INT PRIMARY KEY, n BIGINT DEFAULT DIV(NEXTVAL('seq_div'), 2))`},
+		{"gcd", `CREATE TABLE bad_gcd_default (id INT PRIMARY KEY, n BIGINT DEFAULT GCD(NEXTVAL('seq_gcd'), 6))`},
+		{"lcm", `CREATE TABLE bad_lcm_default (id INT PRIMARY KEY, n BIGINT DEFAULT LCM(NEXTVAL('seq_lcm'), 6))`},
+		{"width_bucket", `CREATE TABLE bad_wb_default (id INT PRIMARY KEY, n BIGINT DEFAULT WIDTH_BUCKET(NEXTVAL('seq_wb'), 0, 10, 5))`},
+		{"round", `CREATE TABLE bad_round_default (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(NEXTVAL('seq_rnd')))`},
+		{"sqrt", `CREATE TABLE bad_sqrt_default (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT SQRT(RANDOM()))`},
+	} {
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			if _, err := sqlDB.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail closed", tc.ddl)
+			}
+		})
 	}
 
 	// Temporal + invalid untyped string literal branches must widen to TEXT so
@@ -395,25 +390,6 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 		t.Fatalf("ok_date_coalesce_lit.d: got %q, want %q", gotDate, "2026-01-01")
 	}
 
-	// ROUND on integer arg0 with omitted/non-negative int precision preserves
-	// integer type; non-numeric ROUND operand is rejected.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_round_uuid (id INT PRIMARY KEY, f DOUBLE PRECISION NOT NULL DEFAULT ROUND(GEN_RANDOM_UUID()))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_round_uuid to fail for non-numeric ROUND operand")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_bitand (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd')) & 1))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_round_bitand failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_bitand (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_round_bitand failed: %v", err)
-	}
-	var rndN int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_bitand WHERE id = 1`).Scan(&rndN); err != nil {
-		t.Fatalf("SELECT from ok_round_bitand failed: %v", err)
-	}
-	if rndN != 1 {
-		t.Fatalf("ok_round_bitand.n: got %d, want 1", rndN)
-	}
-
 	// Deeply nested COALESCE(..., '2026-01-01') must infer in linear time.
 	expr := "NOW()"
 	for i := 0; i < 20; i++ {
@@ -426,91 +402,6 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	gotDeep, ok := inferVolatileDefaultType(parsedDeep)
 	if !ok || gotDeep.rowType != collections.RowColString || gotDeep.declaredType != "TIMESTAMPTZ" {
 		t.Fatalf("inferVolatileDefaultType(deep COALESCE): got (%+v, ok=%v), want (string, TIMESTAMPTZ)", gotDeep, ok)
-	}
-
-	// GCD and LCM require integer-like/NULL operands (reject floating-point args).
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_gcd_float (id INT PRIMARY KEY, n BIGINT DEFAULT GCD(RANDOM(), 2))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_gcd_float to fail for float GCD operand")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_lcm_float (id INT PRIMARY KEY, n BIGINT DEFAULT LCM(RANDOM(), 2))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_lcm_float to fail for float LCM operand")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_gcd_lcm_int (id INT PRIMARY KEY, g BIGINT DEFAULT GCD(NEXTVAL('seq_gcd'), 6), l BIGINT DEFAULT LCM(NEXTVAL('seq_lcm'), 6))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_gcd_lcm_int failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_gcd_lcm_int (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_gcd_lcm_int failed: %v", err)
-	}
-	var gVal, lVal int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT g, l FROM ok_gcd_lcm_int WHERE id = 1`).Scan(&gVal, &lVal); err != nil {
-		t.Fatalf("SELECT from ok_gcd_lcm_int failed: %v", err)
-	}
-	if gVal != 1 || lVal != 6 {
-		t.Fatalf("ok_gcd_lcm_int: got (g=%d, l=%d), want (1, 6)", gVal, lVal)
-	}
-
-	// SQRT(RANDOM()) / 2 returns FLOAT8 cleanly.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_sqrt_div (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT (SQRT(RANDOM()) / 2))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_sqrt_div failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_sqrt_div (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_sqrt_div failed: %v", err)
-	}
-	var sqrtF float64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT f FROM ok_sqrt_div WHERE id = 1`).Scan(&sqrtF); err != nil {
-		t.Fatalf("SELECT from ok_sqrt_div failed: %v", err)
-	}
-	if sqrtF < 0 || sqrtF > 0.5 {
-		t.Fatalf("ok_sqrt_div.f: got %v, want in [0, 0.5]", sqrtF)
-	}
-
-	// ROUND on integer arg0 with negative integer precision also preserves integer type.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_neg_bitand (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd_neg'), -1) & 15))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_round_neg_bitand failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_neg_bitand (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_round_neg_bitand failed: %v", err)
-	}
-	var rndNegN int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_neg_bitand WHERE id = 1`).Scan(&rndNegN); err != nil {
-		t.Fatalf("SELECT from ok_round_neg_bitand failed: %v", err)
-	}
-	if rndNegN != 0 {
-		t.Fatalf("ok_round_neg_bitand.n: got %d, want 0", rndNegN)
-	}
-
-	// Math function arity, computed integer ROUND precision, and WIDTH_BUCKET count validation.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_mod_arity (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT MOD(RANDOM()))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_mod_arity to fail for wrong MOD arity")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_expr_prec (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(NEXTVAL('seq_rnd_expr'), 1 + 1))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_round_expr_prec failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_expr_prec (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_round_expr_prec failed: %v", err)
-	}
-	var rndExprN int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_expr_prec WHERE id = 1`).Scan(&rndExprN); err != nil {
-		t.Fatalf("SELECT from ok_round_expr_prec failed: %v", err)
-	}
-	if rndExprN != 1 {
-		t.Fatalf("ok_round_expr_prec.n: got %d, want 1", rndExprN)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_width_bucket_float (id INT PRIMARY KEY, n BIGINT DEFAULT WIDTH_BUCKET(1, 0, 10, RANDOM()))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_width_bucket_float to fail for float WIDTH_BUCKET count")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_width_bucket (id INT PRIMARY KEY, n BIGINT DEFAULT WIDTH_BUCKET(NEXTVAL('seq_wb'), 0, 10, 5))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_width_bucket failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_width_bucket (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_width_bucket failed: %v", err)
-	}
-	var wbN int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_width_bucket WHERE id = 1`).Scan(&wbN); err != nil {
-		t.Fatalf("SELECT from ok_width_bucket failed: %v", err)
-	}
-	if wbN != 1 {
-		t.Fatalf("ok_width_bucket.n: got %d, want 1", wbN)
 	}
 
 	// TO_REGROLE validates its operand via inferDefaultSQLType (preserving NULLIF arg0).
@@ -536,10 +427,7 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 		t.Fatal("expected CREATE TABLE bad_subscript_default to fail for volatile SubscriptExpr default")
 	}
 
-	// ABS and NULLIF enforce exact arity (including volatile operands).
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_nextval_arity (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs_arity'), 1))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_abs_nextval_arity to fail for wrong ABS arity")
-	}
+	// NULLIF enforces exact arity (including volatile operands).
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_nullif_arity (id INT PRIMARY KEY, n BIGINT DEFAULT NULLIF(NEXTVAL('seq_nullif_arity')))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_nullif_arity to fail for wrong NULLIF arity")
 	}
@@ -547,21 +435,6 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	// IS NULL / IS NOT NULL propagate unknown operand type (fail closed).
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_is_null_unknown (id INT PRIMARY KEY, b BOOLEAN DEFAULT (ABS(GEN_RANDOM_UUID()) IS NULL))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_is_null_unknown to fail when operand type is unknown")
-	}
-
-	// ROUND on integer arg0 with float precision (e.g. 1.0) still preserves integer type.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_float_prec (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd_flt'), 1.0) & 1))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_round_float_prec failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_float_prec (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_round_float_prec failed: %v", err)
-	}
-	var rndFltN int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_float_prec WHERE id = 1`).Scan(&rndFltN); err != nil {
-		t.Fatalf("SELECT from ok_round_float_prec failed: %v", err)
-	}
-	if rndFltN != 1 {
-		t.Fatalf("ok_round_float_prec.n: got %d, want 1", rndFltN)
 	}
 
 	// UUID columns reject widened COALESCE/CASE expressions that contain any temporal branch,
@@ -643,17 +516,5 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	}
 	if strings.TrimSpace(gotJSON) != "9223372036854775808" {
 		t.Fatalf("ok_jsonb_uint64_default.j: got %q, want %q", gotJSON, "9223372036854775808")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_round_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_bigint_round_uint64 to fail for uint64 ROUND result on BIGINT column")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_div_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT DIV(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 1))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_bigint_div_uint64 to fail for uint64 DIV dividend on BIGINT column")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_float_div_uint64 (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT DIV(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 1))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_float_div_uint64 failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_mod_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT MOD(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 18446744073709551615))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_bigint_mod_uint64 to fail for uint64 MOD result on BIGINT column")
 	}
 }

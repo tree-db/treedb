@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"math"
 	"slices"
 	"testing"
 )
@@ -501,6 +502,107 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	rows = execBoundRows(t, c, "enclosing_cte_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{2, 3})})
 	if len(rows) != 2 || rows[0][0] != "2" || rows[1][0] != "3" {
 		t.Fatalf("binary enclosing CTE subquery ANY = %v, want ids=2,3", rows)
+	}
+
+	// 24. Wrapped ANY($1) LHS expressions via shared tdbsql.InferExprType (#839).
+	encodeBinaryFloat8Array := func(vals []float64) []byte {
+		if len(vals) == 0 {
+			buf := make([]byte, 12)
+			binary.BigEndian.PutUint32(buf[8:12], OIDFloat8)
+			return buf
+		}
+		buf := make([]byte, 12+8+len(vals)*12)
+		binary.BigEndian.PutUint32(buf[0:4], 1)
+		binary.BigEndian.PutUint32(buf[4:8], 0)
+		binary.BigEndian.PutUint32(buf[8:12], OIDFloat8)
+		binary.BigEndian.PutUint32(buf[12:16], uint32(len(vals)))
+		binary.BigEndian.PutUint32(buf[16:20], 1)
+		off := 20
+		for _, v := range vals {
+			binary.BigEndian.PutUint32(buf[off:off+4], 8)
+			binary.BigEndian.PutUint64(buf[off+4:off+12], uint64(math.Float64bits(v)))
+			off += 12
+		}
+		return buf
+	}
+
+	// 24a. COALESCE(1+0, 0) = ANY($1) -> OIDInt8Array in param mode (overflow flag ignored).
+	const qCoalesceAddAny = `SELECT COALESCE(1+0, 0) = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "coalesce_add_any", qCoalesceAddAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("COALESCE(1+0, 0) ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "coalesce_add_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 2})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary COALESCE(1+0, 0) = ANY({1,2}) = %v, want [[t]]", rows)
+	}
+
+	// 24b. MOD(1.5, 1) = ANY($1) -> OIDFloat8Array with binary float8[] bind.
+	const qModFloatAny = `SELECT MOD(1.5, 1) = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "mod_float_any", qModFloatAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDFloat8Array}) {
+		t.Fatalf("MOD(1.5, 1) ANY param OIDs = %v, want [%d]", gotOIDs, OIDFloat8Array)
+	}
+	rows = execBoundRows(t, c, "mod_float_any", []int16{FormatBinary}, [][]byte{encodeBinaryFloat8Array([]float64{0.5})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary MOD(1.5, 1) = ANY({0.5}) = %v, want [[t]]", rows)
+	}
+	rows = execBoundRows(t, c, "mod_float_any", []int16{FormatBinary}, [][]byte{encodeBinaryFloat8Array([]float64{0.25})})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary MOD(1.5, 1) = ANY({0.25}) = %v, want [[f]]", rows)
+	}
+
+	// 24c. LPAD / RPAD = ANY($1) -> OIDTextArray with binary text[] bind.
+	const qLPadAny = `SELECT id FROM notes WHERE LPAD(title, 4, '0') = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "lpad_any", qLPadAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("LPAD ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "lpad_any", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"alph", "gamm"})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary LPAD ANY = %v, want ids=1,3", rows)
+	}
+	const qRPadAny = `SELECT RPAD('hi', 4, '0') = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "rpad_any", qRPadAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("RPAD ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "rpad_any", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"hi00"})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary RPAD ANY = %v, want [[t]]", rows)
+	}
+
+	// 24d. WIDTH_BUCKET(...) = ANY($1) -> OIDInt8Array with binary int8[] bind.
+	const qWidthBucketAny = `SELECT id FROM notes WHERE WIDTH_BUCKET(notebook_id, 1, 4, 3) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "width_bucket_any", qWidthBucketAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("WIDTH_BUCKET ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "width_bucket_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{2})})
+	if len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("binary WIDTH_BUCKET ANY = %v, want [[2]]", rows)
+	}
+
+	// 24e. DOUBLE PRECISION cast alias = ANY($1) -> OIDFloat8Array with binary float8[] bind.
+	const qDoublePrecAny = `SELECT id FROM notes WHERE CAST(notebook_id AS DOUBLE PRECISION) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "double_prec_any", qDoublePrecAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDFloat8Array}) {
+		t.Fatalf("DOUBLE PRECISION cast ANY param OIDs = %v, want [%d]", gotOIDs, OIDFloat8Array)
+	}
+	rows = execBoundRows(t, c, "double_prec_any", []int16{FormatBinary}, [][]byte{encodeBinaryFloat8Array([]float64{2.0, 3.0})})
+	if len(rows) != 2 || rows[0][0] != "2" || rows[1][0] != "3" {
+		t.Fatalf("binary DOUBLE PRECISION cast ANY = %v, want ids=2,3", rows)
+	}
+
+	// 24f. Repeated $1 param reconciled across COALESCE(1+0, 0) and float literal.
+	const qRepeatedWrapped = `SELECT COALESCE(1+0, 0) = ANY($1), 1.5 = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "repeated_wrapped_any", qRepeatedWrapped)
+	if !slices.Equal(gotOIDs, []uint32{OIDFloat8Array}) {
+		t.Fatalf("repeated wrapped ANY param OIDs = %v, want [%d]", gotOIDs, OIDFloat8Array)
+	}
+	rows = execBoundRows(t, c, "repeated_wrapped_any", []int16{FormatBinary}, [][]byte{encodeBinaryFloat8Array([]float64{1.5})})
+	if len(rows) != 1 || rows[0][0] != "f" || rows[0][1] != "t" {
+		t.Fatalf("binary repeated wrapped ANY = %v, want [[f t]]", rows)
 	}
 }
 

@@ -605,7 +605,15 @@ func declaredTemporalOID(declared string) (uint32, bool) {
 
 func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
+		if t := tdbsql.TypeFromRowColumn(sc); t.Kind == tdbsql.SQLTypeArray {
+			if oid := sqlTypeToWireOID(t); oid != 0 {
+				return oid
+			}
+		}
 		return arrayElementTypeToOID(sc.ArrayElementType)
+	}
+	if sc.Type == collections.RowColJSON {
+		return sqlTypeToWireOID(tdbsql.TypeFromRowColumn(sc))
 	}
 	if sc.Type == collections.RowColString && sc.DeclaredType != "" {
 		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
@@ -620,7 +628,15 @@ func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 
 func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
+		if t := tdbsql.TypeFromRowColumn(sc); t.Kind == tdbsql.SQLTypeArray {
+			if oid := sqlTypeToParamOID(t); oid != 0 {
+				return oid
+			}
+		}
 		return OIDText
+	}
+	if sc.Type == collections.RowColJSON {
+		return sqlTypeToParamOID(tdbsql.TypeFromRowColumn(sc))
 	}
 	if sc.Type == collections.RowColString && sc.DeclaredType != "" {
 		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {

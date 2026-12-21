@@ -1,0 +1,229 @@
+package pgwire
+
+import (
+	"encoding/binary"
+	"math"
+	"slices"
+	"testing"
+
+	"treedb.dev/query"
+	tdbsql "treedb.dev/sql"
+)
+
+func describeStmtOIDs(t *testing.T, c *pgClient, name, sql string, clientOIDs []uint32) ([]uint32, []colDesc) {
+	t.Helper()
+	c.writeParse(name, sql, clientOIDs)
+	c.writeDescribe('S', name)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) < 2 {
+		t.Fatalf("Describe(%s) param desc = %q %v %v", name, typ, payload, err)
+	}
+	n := int(binary.BigEndian.Uint16(payload[0:2]))
+	if len(payload) != 2+4*n {
+		t.Fatalf("Describe(%s) param payload len = %d, want %d", name, len(payload), 2+4*n)
+	}
+	paramOIDs := make([]uint32, n)
+	for i := range paramOIDs {
+		paramOIDs[i] = binary.BigEndian.Uint32(payload[2+4*i:])
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("Describe(%s) row desc = %q %v %v", name, typ, payload, err)
+	}
+	cols := parseRowDescription(payload)
+	expectMsg(t, c, respReadyForQuery)
+	return paramOIDs, cols
+}
+
+func TestPGWire_TyperParity(t *testing.T) {
+	// Unit-level overflow flag checks: MayOverflowInt64 -> OIDText in wire mode, OIDInt8 in param mode.
+	addExpr := &tdbsql.BinaryExpr{
+		Op:    query.OpAdd,
+		Left:  &tdbsql.LiteralExpr{Val: query.Int64Value(1)},
+		Right: &tdbsql.LiteralExpr{Val: query.Int64Value(0)},
+	}
+	if got := inferExprOID(addExpr, nil); got != OIDText {
+		t.Fatalf("inferExprOID(1+0) = %d, want OIDText(%d)", got, OIDText)
+	}
+	if got := inferParamExprOID(addExpr, nil); got != OIDInt8 {
+		t.Fatalf("inferParamExprOID(1+0) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+	coalesceAdd := &tdbsql.FuncExpr{
+		Name: "COALESCE",
+		Args: []tdbsql.Expr{addExpr, &tdbsql.LiteralExpr{Val: query.Int64Value(0)}},
+	}
+	if got := inferExprOID(coalesceAdd, nil); got != OIDText {
+		t.Fatalf("inferExprOID(COALESCE(1+0, 0)) = %d, want OIDText(%d)", got, OIDText)
+	}
+	if got := inferParamExprOID(coalesceAdd, nil); got != OIDInt8 {
+		t.Fatalf("inferParamExprOID(COALESCE(1+0, 0)) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+	bigU64 := &tdbsql.LiteralExpr{Val: query.Uint64Value(math.MaxInt64 + 1)}
+	if got := inferExprOID(bigU64, nil); got != OIDText {
+		t.Fatalf("inferExprOID(uint64 > MaxInt64) = %d, want OIDText(%d)", got, OIDText)
+	}
+	if got := inferParamExprOID(bigU64, nil); got != OIDInt8 {
+		t.Fatalf("inferParamExprOID(uint64 > MaxInt64) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+	negOID := &tdbsql.UnaryExpr{Op: query.OpNeg, Child: &tdbsql.FuncExpr{Name: "pg_my_temp_schema"}}
+	if got := inferExprOID(negOID, nil); got != OIDInt8 {
+		t.Fatalf("inferExprOID(-pg_my_temp_schema()) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+	absOID := &tdbsql.FuncExpr{Name: "ABS", Args: []tdbsql.Expr{&tdbsql.ParamExpr{Index: 0}}}
+	if got := inferExprOID(absOID, &selectSchemaScope{paramOIDs: []uint32{OIDOID}}); got != OIDInt8 {
+		t.Fatalf("inferExprOID(ABS($1::oid)) = %d, want OIDInt8(%d)", got, OIDInt8)
+	}
+
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	for _, q := range []string{
+		`CREATE TABLE tp_items (
+			id BIGINT PRIMARY KEY,
+			vc_arr VARCHAR[],
+			d DATE,
+			ts TIMESTAMP,
+			tstz TIMESTAMPTZ,
+			u UUID,
+			docs JSONB[],
+			doc JSONB
+		)`,
+		`INSERT INTO tp_items (id, vc_arr, d, ts, tstz, u, docs, doc) VALUES (
+			1,
+			'{"a","b"}',
+			'2026-12-21',
+			'2026-12-21 12:34:56',
+			'2026-12-21 12:34:56+00',
+			'01234567-89ab-cdef-0123-456789abcdef',
+			ARRAY['{"a":1}'::jsonb, '{"b":2}'::jsonb],
+			'{"k":"v"}'::jsonb
+		)`,
+	} {
+		if res := c.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %+v", q, res.err)
+		}
+	}
+
+	// 1. Describe result OIDs: _text/_varchar aliases, varchar[] + '{}', version()/split_part(),
+	//    temporal expressions (incl. COALESCE/CASE/NULLIF/MIN/MAX/window), and JSON/JSONB[] window parity (#840).
+	descCases := []struct {
+		name    string
+		sql     string
+		wantOID uint32
+	}{
+		{"text_underscore_alias", `SELECT CAST('{a,b}' AS _text)`, OIDTextArray},
+		{"pg_catalog_text_alias", `SELECT CAST('{a,b}' AS pg_catalog._text)`, OIDTextArray},
+		{"varchar_underscore_alias", `SELECT CAST('{a,b}' AS _varchar)`, OIDVarcharArray},
+		{"pg_catalog_varchar_alias", `SELECT CAST('{a,b}' AS pg_catalog._varchar)`, OIDVarcharArray},
+		{"case_varchar_alias", `SELECT CASE WHEN true THEN CAST('{a}' AS _varchar) ELSE '{}' END`, OIDVarcharArray},
+		{"coalesce_varchar_alias", `SELECT COALESCE(CAST('{a}' AS _varchar), '{}')`, OIDVarcharArray},
+		{"nullif_varchar_alias", `SELECT NULLIF(CAST('{a}' AS _varchar), '{}')`, OIDVarcharArray},
+		{"case_mixed_varchar_text_alias", `SELECT CASE WHEN true THEN CAST('{a}' AS _varchar) ELSE CAST('{b}' AS _text) END`, OIDTextArray},
+		{"coalesce_vc_arr_empty", `SELECT COALESCE(vc_arr, '{}') FROM tp_items`, OIDVarcharArray},
+		{"case_vc_arr_empty", `SELECT CASE WHEN id = 1 THEN vc_arr ELSE '{}' END FROM tp_items`, OIDVarcharArray},
+		{"version_text", `SELECT version()`, OIDText},
+		{"split_part_text", `SELECT split_part('a,b,c', ',', 2)`, OIDText},
+		{"coalesce_add_overflow_wire", `SELECT COALESCE(1+0, 0)`, OIDText},
+		{"date_cast", `SELECT '2026-12-21'::date`, OIDDate},
+		{"timestamp_cast", `SELECT '2026-12-21 12:34:56'::timestamp`, OIDTimestamp},
+		{"timestamptz_cast", `SELECT '2026-12-21 12:34:56+00'::timestamptz`, OIDTimestamptz},
+		{"date_coalesce", `SELECT COALESCE(d, NULL) FROM tp_items`, OIDDate},
+		{"timestamp_case", `SELECT CASE WHEN id = 1 THEN ts ELSE NULL END FROM tp_items`, OIDTimestamp},
+		{"timestamptz_nullif", `SELECT NULLIF(tstz, NULL) FROM tp_items`, OIDTimestamptz},
+		{"date_min", `SELECT MIN(d) FROM tp_items`, OIDDate},
+		{"timestamp_max", `SELECT MAX(ts) FROM tp_items`, OIDTimestamp},
+		{"timestamptz_window", `SELECT FIRST_VALUE(tstz) OVER (ORDER BY id) FROM tp_items`, OIDTimestamptz},
+		{"jsonb_array_window", `SELECT FIRST_VALUE(docs) OVER (ORDER BY id) FROM tp_items`, OIDJSONBArray},
+		{"jsonb_scalar_window", `SELECT FIRST_VALUE(doc) OVER (ORDER BY id) FROM tp_items`, OIDJSONB},
+	}
+	for _, tc := range descCases {
+		_, cols := describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(cols) != 1 || cols[0].OID != tc.wantOID {
+			t.Fatalf("%s (%s): RowDescription = %+v, want single col OID %d", tc.name, tc.sql, cols, tc.wantOID)
+		}
+	}
+
+	// 2. ParameterDescription OID inference for migrated #825 items.
+	paramCases := []struct {
+		name       string
+		sql        string
+		clientOIDs []uint32
+		wantParams []uint32
+		wantCols   []uint32
+	}{
+		{
+			name:       "array_parse_ident_param",
+			sql:        `SELECT ARRAY[parse_ident($1)]`,
+			wantParams: []uint32{OIDText},
+			wantCols:   []uint32{OIDTextArray},
+		},
+		{
+			name:       "array_parse_ident_strict_param",
+			sql:        `SELECT ARRAY[parse_ident($1, $2)]`,
+			wantParams: []uint32{OIDText, OIDBool},
+			wantCols:   []uint32{OIDTextArray},
+		},
+		{
+			name:       "coalesce_typed_int4",
+			sql:        `SELECT COALESCE($1::int4, $2)`,
+			wantParams: []uint32{0, OIDInt4},
+			wantCols:   []uint32{OIDInt4},
+		},
+		{
+			name:       "coalesce_typed_uuid",
+			sql:        `SELECT COALESCE($1::uuid, $2)`,
+			wantParams: []uint32{OIDUUID, OIDUUID},
+			wantCols:   []uint32{OIDUUID},
+		},
+		{
+			name:       "coalesce_typed_timestamptz",
+			sql:        `SELECT COALESCE($1::timestamptz, $2)`,
+			wantParams: []uint32{0, OIDTimestamptz},
+			wantCols:   []uint32{OIDTimestamptz},
+		},
+		{
+			name:       "coalesce_vc_arr_param",
+			sql:        `SELECT COALESCE(vc_arr, $1) FROM tp_items`,
+			wantParams: []uint32{OIDVarcharArray},
+			wantCols:   []uint32{OIDVarcharArray},
+		},
+		{
+			name:       "coalesce_untyped_param_and_lit",
+			sql:        `SELECT COALESCE($1, 'fallback')`,
+			wantParams: []uint32{0},
+			wantCols:   []uint32{OIDText},
+		},
+		{
+			name:       "client_oid_immutable",
+			sql:        `SELECT COALESCE(u, $1) FROM tp_items`,
+			clientOIDs: []uint32{OIDText},
+			wantParams: []uint32{OIDText},
+			wantCols:   []uint32{OIDText},
+		},
+	}
+	for _, tc := range paramCases {
+		gotParams, gotCols := describeStmtOIDs(t, c, "tpp_"+tc.name, tc.sql, tc.clientOIDs)
+		if !slices.Equal(gotParams, tc.wantParams) {
+			t.Fatalf("%s (%s): paramOIDs = %v, want %v", tc.name, tc.sql, gotParams, tc.wantParams)
+		}
+		if len(gotCols) != len(tc.wantCols) {
+			t.Fatalf("%s (%s): cols = %+v, want OIDs %v", tc.name, tc.sql, gotCols, tc.wantCols)
+		}
+		for i, wantOID := range tc.wantCols {
+			if gotCols[i].OID != wantOID {
+				t.Fatalf("%s (%s): col[%d].OID = %d, want %d", tc.name, tc.sql, i, gotCols[i].OID, wantOID)
+			}
+		}
+	}
+
+	// Verify ARRAY[parse_ident($1)] executes cleanly with binary bind.
+	rows := execBoundRows(t, c, "tpp_array_parse_ident_param", []int16{FormatBinary}, [][]byte{[]byte("public.tp_items")})
+	if len(rows) != 1 || rows[0][0] != "{{public,tp_items}}" {
+		t.Fatalf("ARRAY[parse_ident($1)] binary bind = %v, want [[{{public,tp_items}}]]", rows)
+	}
+}

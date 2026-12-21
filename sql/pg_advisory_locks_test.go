@@ -2878,3 +2878,261 @@ func TestPGAdvisoryLock_LimitZeroValidatesSubqueries(t *testing.T) {
 		t.Fatal("LIMIT 0 advisory-lock subquery unexpectedly acquired lock 91")
 	}
 }
+
+func TestPGAdvisoryLock_WindowLimitDefersLockProjection(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Window + LIMIT 1 without ORDER BY: must acquire lock 91 exactly ONCE.
+	var ok bool
+	var rn int64
+	if err := c1.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(91), row_number() OVER () FROM generate_series(1,3) AS g(i) LIMIT 1`).Scan(&ok, &rn); err != nil {
+		t.Fatalf("window LIMIT 1 query failed: %v", err)
+	}
+	if !ok || rn != 1 {
+		t.Fatalf("got (%v, %d), want (true, 1)", ok, rn)
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(91)`) {
+		t.Fatal("expected lock 91 to be held once")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(91)`) {
+		t.Fatal("window LIMIT 1 acquired advisory lock 91 more than once")
+	}
+
+	// Window + OFFSET 1 LIMIT 1: row 2 must keep rn=2 and lock ONLY key 2.
+	if err := c1.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(i), row_number() OVER () FROM generate_series(1,3) AS g(i) OFFSET 1 LIMIT 1`).Scan(&ok, &rn); err != nil {
+		t.Fatalf("window OFFSET 1 LIMIT 1 query failed: %v", err)
+	}
+	if !ok || rn != 2 {
+		t.Fatalf("OFFSET 1 LIMIT 1 got (%v, %d), want (true, 2)", ok, rn)
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(1)`) {
+		t.Fatal("window OFFSET 1 LIMIT 1 acquired excluded lock 1")
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(3)`) {
+		t.Fatal("window OFFSET 1 LIMIT 1 acquired excluded lock 3")
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2)`) {
+		t.Fatal("expected lock 2 to be held by c1")
+	}
+
+	// Window + ORDER BY window alias DESC LIMIT 1: must acquire ONLY key 3.
+	if err := c1.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(i), row_number() OVER (ORDER BY i) AS rn FROM generate_series(1,3) AS g(i) ORDER BY rn DESC LIMIT 1`).Scan(&ok, &rn); err != nil {
+		t.Fatalf("window ORDER BY rn DESC LIMIT 1 failed: %v", err)
+	}
+	if !ok || rn != 3 {
+		t.Fatalf("ORDER BY rn DESC LIMIT 1 got (%v, %d), want (true, 3)", ok, rn)
+	}
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(1)`) || advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2)`) {
+		t.Fatal("window ORDER BY rn DESC LIMIT 1 acquired excluded lock 1 or 2")
+	}
+	if !advLockQueryBool(t, ctx, c2, `SELECT pg_try_advisory_lock(1)`) {
+		t.Fatal("c2 could not acquire excluded lock 1")
+	}
+	_ = advLockQueryBool(t, ctx, c2, `SELECT pg_advisory_unlock(1)`)
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(3)`) {
+		t.Fatal("expected lock 3 to be held by c1")
+	}
+
+	// Window + DISTINCT must NOT defer independent projection before dedup.
+	rows, err := c1.QueryContext(ctx, `SELECT DISTINCT pg_try_advisory_lock(i), count(*) OVER () FROM generate_series(1,3) AS g(i) LIMIT 1`)
+	if err != nil {
+		t.Fatalf("window DISTINCT LIMIT 1 failed: %v", err)
+	}
+	rows.Close()
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(1)`) ||
+		!advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(2)`) ||
+		!advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(3)`) {
+		t.Fatal("window DISTINCT LIMIT 1 should have evaluated all rows before DISTINCT")
+	}
+}
+
+func TestPGAdvisoryLock_ZeroRowWhereDefersScalarSubquery(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	// WHERE eliminates all outer rows: scalar projection subquery must NOT execute.
+	for _, q := range []string{
+		`SELECT (SELECT pg_try_advisory_lock(91)) FROM generate_series(1,1) AS g(i) WHERE i = 2`,
+		`SELECT (SELECT pg_try_advisory_lock(91)), i FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY i`,
+		`SELECT (SELECT pg_try_advisory_lock(91)) FROM generate_series(1,0) AS g(i)`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("%s unexpectedly returned a row", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
+		if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(91)`) {
+			t.Fatalf("%s unexpectedly acquired advisory lock 91", q)
+		}
+	}
+
+	// WHERE eliminates all outer rows, but scalar subquery has 2 columns: must error.
+	if rows, err := c1.QueryContext(ctx, `SELECT (SELECT 1, 2) FROM generate_series(1,1) AS g(i) WHERE i = 2`); err == nil {
+		rows.Close()
+		t.Fatal("expected syntax error for 2-column scalar subquery with empty WHERE")
+	}
+
+	// WHERE eliminates all outer rows with ungrouped aggregate: MUST return 1 row and execute subquery.
+	var ok bool
+	var cnt int64
+	if err := c1.QueryRowContext(ctx, `SELECT (SELECT pg_try_advisory_lock(91)), count(*) FROM generate_series(1,1) AS g(i) WHERE i = 2`).Scan(&ok, &cnt); err != nil {
+		t.Fatalf("ungrouped agg with empty WHERE failed: %v", err)
+	}
+	if !ok || cnt != 0 {
+		t.Fatalf("ungrouped agg got (%v, %d), want (true, 0)", ok, cnt)
+	}
+	if !advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(91)`) {
+		t.Fatal("expected ungrouped agg scalar subquery to acquire lock 91")
+	}
+
+	// Existing IN (SELECT ...) semantics on empty WHERE must continue working.
+	rows, err := c1.QueryContext(ctx, `SELECT i IN (SELECT 1) FROM generate_series(1,1) AS g(i) WHERE i = 2`)
+	if err != nil {
+		t.Fatalf("IN subquery with empty WHERE failed: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("IN subquery with empty WHERE unexpectedly returned a row")
+	}
+	rows.Close()
+}
+
+func TestPGAdvisoryLock_LimitZeroScalarSubqueryColumnCount(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	// Scalar subqueries returning != 1 column must fail even under LIMIT 0.
+	for _, q := range []string{
+		`SELECT (SELECT 1, 2) LIMIT 0`,
+		`SELECT 1 + (SELECT 1, 2) LIMIT 0`,
+		`SELECT 1 ORDER BY (SELECT 1, 2) LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err == nil {
+			rows.Close()
+			t.Fatalf("%s: expected syntax error for multi-column scalar subquery, got nil", q)
+		}
+		if !errors.Is(err, ErrSyntax) {
+			t.Fatalf("%s: got err %v, want ErrSyntax", q, err)
+		}
+	}
+
+	// EXISTS allows multi-column subqueries under LIMIT 0.
+	for _, q := range []string{
+		`SELECT EXISTS (SELECT 1, 2) LIMIT 0`,
+		`SELECT 1 WHERE EXISTS (SELECT 1, 2) LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("%s unexpectedly returned a row", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
+	}
+}
+
+func TestPGAdvisoryLock_LimitZeroTableFuncDoesNotExecuteArgs(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	// Hold lock 42 on c2 so executing pg_advisory_lock(42) on c1 would block.
+	advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_lock(42)`)
+	defer advLockQueryVoid(t, ctx, c2, `SELECT pg_advisory_unlock_all()`)
+
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	for _, q := range []string{
+		`SELECT * FROM unnest(ARRAY[pg_advisory_lock(42)]) LIMIT 0`,
+		`SELECT * FROM generate_series(1, 2) AS g(i) JOIN unnest(ARRAY[pg_advisory_lock(42)]) AS u(x) ON true LIMIT 0`,
+		`SELECT * FROM unnest(ARRAY[pg_try_advisory_lock(43)]) LIMIT 0`,
+		`SELECT * FROM generate_series(1, 2) AS g(i) JOIN generate_series(1, 2) AS h(j) ON true LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(qCtx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("%s unexpectedly returned a row", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
+	}
+
+	if advLockQueryBool(t, ctx, c1, `SELECT pg_advisory_unlock(43)`) {
+		t.Fatal("LIMIT 0 unnest unexpectedly acquired advisory lock 43")
+	}
+
+	// Still validates table-function arity, column aliases, and nested subqueries.
+	for _, q := range []string{
+		`SELECT * FROM unnest(ARRAY[pg_advisory_lock()]) LIMIT 0`,
+		`SELECT * FROM unnest(ARRAY[1]) AS u(a, b) LIMIT 0`,
+		`SELECT * FROM unnest(ARRAY[(SELECT 1, 2)]) LIMIT 0`,
+		`SELECT * FROM generate_series(1) LIMIT 0`,
+		`SELECT * FROM generate_series(1, 2) AS g(a, b) LIMIT 0`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err == nil {
+			rows.Close()
+			t.Fatalf("%s: expected validation error under LIMIT 0, got nil", q)
+		}
+	}
+}

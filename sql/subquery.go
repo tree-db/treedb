@@ -1759,14 +1759,10 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 			st := projectedScalarTypeWith(item.Expr, isUUID)
 			if st == "" {
 				shape := classifyJSONBValueShape(item.Expr, lookupCol, isJSONArr)
-				if t.isPGArray(slot) {
-					if shapeIsAllJSONElems(shape) {
-						st = "JSONB[]"
-					}
+				if shapeIsAllJSONElems(shape) {
+					st = "JSONB[]"
 				} else if shape.isJSON {
 					st = "JSONB"
-				} else if shapeIsAllJSONElems(shape) {
-					st = "JSONB[]"
 				}
 			}
 			setMemScalarType(&t.scalarTypes, slot, st)

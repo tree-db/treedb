@@ -800,7 +800,7 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 	if sub, ok := e.(*SubscriptExpr); ok {
 		ts := classifyJSONBValueShape(sub.Target, lookupCol, isJSONArrCol)
 		if ts.allJSONElems {
-			return jsonbValueShape{isJSON: true, allJSONElems: true}
+			return jsonbValueShape{isJSON: true}
 		}
 		if len(ts.elems) > 0 {
 			if lit, ok := sub.Index.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
@@ -810,7 +810,7 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 				}
 			}
 			if shapeIsAllJSONElems(ts) {
-				return jsonbValueShape{isJSON: true, allJSONElems: true}
+				return jsonbValueShape{isJSON: true}
 			}
 		}
 	}
@@ -836,7 +836,7 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 	}
 	if c, ok := e.(*CastExpr); ok {
 		if elem, isArr := parseArrayColumnTypeName(c.TargetType); isArr && (strings.EqualFold(elem, "JSON") || strings.EqualFold(elem, "JSONB")) {
-			return jsonbValueShape{isJSON: true, allJSONElems: true}
+			return jsonbValueShape{allJSONElems: true}
 		}
 	}
 	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
@@ -895,7 +895,7 @@ func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
 	var firstElems jsonbValueShape
 	for _, s := range shapes {
 		if s.allJSONElems {
-			return jsonbValueShape{isJSON: true, allJSONElems: true}
+			return jsonbValueShape{allJSONElems: true}
 		}
 		if s.isJSON {
 			hasJSON = true
@@ -915,7 +915,7 @@ func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
 	}
 	if hasElems {
 		if allElemsJSON {
-			return jsonbValueShape{isJSON: true, allJSONElems: true}
+			return jsonbValueShape{allJSONElems: true}
 		}
 		return firstElems
 	}

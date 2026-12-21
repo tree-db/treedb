@@ -1198,21 +1198,15 @@ func isPGInfinityLiteral(s string) bool {
 	return lower == "infinity" || lower == "-infinity" || lower == "+infinity"
 }
 
-func appendEncodedTimestampBinary(dst []byte, raw string, oid uint32) ([]byte, error) {
+func parsePGTimestampForOID(raw string, oid uint32) (time.Time, int64, error) {
 	typeName := "timestamp"
 	if oid == OIDTimestamptz {
 		typeName = "timestamptz"
 	}
 	trimmed := strings.TrimSpace(raw)
-	if isPGInfinityLiteral(trimmed) {
-		return dst, &PGError{
-			Code:    SQLStateFeatureNotSupported,
-			Message: fmt.Sprintf("binary format is not supported for %s value %q", typeName, raw),
-		}
-	}
 	t, _, ok := query.ParsePGTimestampW7(trimmed)
 	if !ok {
-		return dst, &PGError{
+		return time.Time{}, 0, &PGError{
 			Code:    SQLStateInvalidTextRepr,
 			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, raw),
 		}
@@ -1229,12 +1223,30 @@ func appendEncodedTimestampBinary(dst []byte, raw string, oid uint32) ([]byte, e
 	if sec > (math.MaxInt64-1-usec)/1_000_000 ||
 		sec < -9223372036855 ||
 		(sec == -9223372036855 && usec <= 224192) {
-		return dst, &PGError{
+		return time.Time{}, 0, &PGError{
 			Code:    "22003",
 			Message: fmt.Sprintf("%s out of range: %q", typeName, raw),
 		}
 	}
-	micros := sec*1_000_000 + usec
+	return t, sec*1_000_000 + usec, nil
+}
+
+func appendEncodedTimestampBinary(dst []byte, raw string, oid uint32) ([]byte, error) {
+	typeName := "timestamp"
+	if oid == OIDTimestamptz {
+		typeName = "timestamptz"
+	}
+	trimmed := strings.TrimSpace(raw)
+	if isPGInfinityLiteral(trimmed) {
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary format is not supported for %s value %q", typeName, raw),
+		}
+	}
+	_, micros, err := parsePGTimestampForOID(raw, oid)
+	if err != nil {
+		return dst, err
+	}
 	return binary.BigEndian.AppendUint64(dst, uint64(micros)), nil
 }
 
@@ -1426,6 +1438,12 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 			for i, e := range v.Elems {
 				if e.IsNullOrMissing() {
 					continue
+				}
+				if e.Kind == query.KindArray {
+					return dst, &PGError{
+						Code:    SQLStateFeatureNotSupported,
+						Message: fmt.Sprintf("binary result format is not supported for multidimensional array type OID %d", oid),
+					}
 				}
 				s := e.AsString()
 				elems[i] = &s
@@ -1809,13 +1827,28 @@ func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) (
 	case OIDTimestamp, OIDTimestamptz:
 		s := string(raw)
 		trimmed := strings.TrimSpace(s)
-		if !isPGInfinityLiteral(trimmed) {
-			var scratch [16]byte
-			if _, err := appendEncodedTimestampBinary(scratch[:0], s, oid); err != nil {
-				return dst, err
+		if isPGInfinityLiteral(trimmed) {
+			return append(dst, trimmed...), nil
+		}
+		t, _, err := parsePGTimestampForOID(s, oid)
+		if err != nil {
+			return dst, err
+		}
+		var layout string
+		if oid == OIDTimestamp {
+			if t.Nanosecond() == 0 {
+				layout = "2006-01-02 15:04:05"
+			} else {
+				layout = "2006-01-02 15:04:05.999999"
+			}
+		} else {
+			if t.Nanosecond() == 0 {
+				layout = "2006-01-02 15:04:05+00"
+			} else {
+				layout = "2006-01-02 15:04:05.999999+00"
 			}
 		}
-		return append(dst, trimmed...), nil
+		return t.AppendFormat(dst, layout), nil
 	case OIDJSON, OIDJSONB:
 		if !json.Valid(raw) {
 			typeName := "json"
@@ -2071,13 +2104,20 @@ func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
 
 func decodeAnyArrayValue(v any) ([]any, bool) {
 	decodeJSON := func(b []byte) ([]any, bool) {
-		dec := json.NewDecoder(bytes.NewReader(b))
+		trimmed := bytes.TrimSpace(b)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			return nil, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		dec.UseNumber()
 		var elems []any
-		if err := dec.Decode(&elems); err == nil {
-			return elems, true
+		if err := dec.Decode(&elems); err != nil {
+			return nil, false
 		}
-		return nil, false
+		if _, err := dec.Token(); err != io.EOF {
+			return nil, false
+		}
+		return elems, true
 	}
 	switch x := v.(type) {
 	case []any:
@@ -2524,10 +2564,9 @@ func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamVa
 		}
 		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
 	case OIDFloat8, OIDFloat4:
-		s := string(data)
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		v, err := parsePGFloatText(data, oid)
 		if err != nil {
-			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
+			return tdbsql.ParamValue{}, arena, err
 		}
 		return tdbsql.ParamValue{Val: query.Float64Value(v)}, arena, nil
 	case OIDBool:
@@ -2581,6 +2620,27 @@ func parseOIDOIDText(s string) (int64, error) {
 	return v, nil
 }
 
+func parsePGFloatText(data []byte, oid uint32) (float64, error) {
+	s := string(data)
+	bitSize := 64
+	typeName := "double precision"
+	if oid == OIDFloat4 {
+		bitSize = 32
+		typeName = "real"
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), bitSize)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			if math.IsInf(v, 0) {
+				return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type %s", s, typeName)}
+			}
+			return v, nil
+		}
+		return 0, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+	}
+	return v, nil
+}
+
 func decodeParamText(data []byte, oid uint32) (any, error) {
 	switch oid {
 	case OIDInt2:
@@ -2621,31 +2681,8 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
 		}
 		return v, nil
-	case OIDFloat4:
-		s := string(data)
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 32)
-		if err != nil {
-			if errors.Is(err, strconv.ErrRange) {
-				if math.IsInf(v, 0) {
-					return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type real", s)}
-				}
-				return v, nil
-			}
-			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type real: %q", s)}
-		}
-		return v, nil
-	case OIDFloat8:
-		s := string(data)
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		if err != nil {
-			if errors.Is(err, strconv.ErrRange) && math.IsInf(v, 0) {
-				return nil, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type double precision", s)}
-			}
-			if !errors.Is(err, strconv.ErrRange) {
-				return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
-			}
-		}
-		return v, nil
+	case OIDFloat4, OIDFloat8:
+		return parsePGFloatText(data, oid)
 	case OIDBool:
 		if b, ok := parsePGBoolBytes(data); ok {
 			return b, nil

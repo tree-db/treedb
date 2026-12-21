@@ -877,4 +877,120 @@ func TestPGWire_TyperParity(t *testing.T) {
 			t.Fatalf("%s err = %v, want PGError 22003", fn.name, err)
 		}
 	}
+
+	// 16. Shared FLOAT4/FLOAT8 text parsing between streaming and buffered Bind paths (PR #889 PRRT_kwDOWSOVKs7HNhtF / PRRT_kwDOWSOVKs7HNy7e).
+	if pv, _, err := decodeParamValueText([]byte("16777217"), OIDFloat4, nil); err != nil || pv.Val.F64 != 16777216 {
+		t.Fatalf("decodeParamValueText(16777217, float4) = (%v, %v), want 16777216", pv.Val.F64, err)
+	}
+	if _, _, err := decodeParamValueText([]byte("1e50"), OIDFloat4, nil); err == nil {
+		t.Fatalf("expected 22003 from decodeParamValueText(1e50, float4)")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != "22003" {
+		t.Fatalf("decodeParamValueText(1e50, float4) err = %v, want PGError 22003", err)
+	}
+	if r := c.simpleQuery(`CREATE TABLE tp_f4_stream (id INT PRIMARY KEY, v REAL)`); r.err != nil {
+		t.Fatalf("CREATE TABLE tp_f4_stream: %+v", r.err)
+	}
+	if r := c.simpleQuery(`INSERT INTO tp_f4_stream VALUES (1, 1.0)`); r.err != nil {
+		t.Fatalf("INSERT tp_f4_stream: %+v", r.err)
+	}
+	// Streaming path has FROM table (ps.streamSel != nil); buffered path is FROM-less.
+	for _, mode := range []struct {
+		name string
+		sql  string
+	}{
+		{"streaming", `SELECT $1 FROM tp_f4_stream WHERE id = 1`},
+		{"buffered", `SELECT $1`},
+	} {
+		stmtName := "tp_f4_param_" + mode.name
+		c.parseStmt(t, stmtName, mode.sql, []uint32{OIDFloat4})
+		c.writeBind("", stmtName, []int16{FormatText}, [][]byte{[]byte("16777217")}, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		r := c.readUntilReady(t)
+		if r.err != nil || len(r.rows) != 1 || len(r.rows[0][0]) != 4 {
+			t.Fatalf("f4 %s rounding = (rows=%v, err=%v)", mode.name, r.rows, r.err)
+		}
+		if gotBits, wantBits := binary.BigEndian.Uint32(r.rows[0][0]), math.Float32bits(16777216); gotBits != wantBits {
+			t.Fatalf("f4 %s rounding bits = 0x%08x, want 0x%08x (16777216)", mode.name, gotBits, wantBits)
+		}
+		c.writeBind("", stmtName, []int16{FormatText}, [][]byte{[]byte("1e50")}, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if r := c.readUntilReady(t); r.err == nil || r.err.Code != "22003" {
+			t.Fatalf("f4 %s overflow = %+v, want SQLSTATE 22003", mode.name, r)
+		}
+	}
+
+	// 17. decodeAnyArrayValue rejects JSON null and trailing garbage (PR #889 PRRT_kwDOWSOVKs7HNhtS).
+	// Note: query.parsePGArrayLiteral (query/expr.go:4987) rejects any leading '[' with 0A000
+	// ("explicit array bounds are unsupported") rather than 22P02.
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantCode string
+	}{
+		{"coalesce_arr_json_null", `SELECT COALESCE('null', ARRAY[1])`, SQLStateInvalidTextRepr},
+		{"coalesce_arr_trailing_garbage", `SELECT COALESCE('[1]garbage', ARRAY[1])`, SQLStateFeatureNotSupported},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if r := c.readUntilReady(t); r.err == nil || r.err.Code != tc.wantCode {
+			t.Fatalf("%s = (err=%+v), want SQLSTATE %s", tc.name, r.err, tc.wantCode)
+		}
+	}
+	if _, ok := decodeAnyArrayValue("null"); ok {
+		t.Fatalf("decodeAnyArrayValue(\"null\") = true, want false")
+	}
+	if _, ok := decodeAnyArrayValue("[1]garbage"); ok {
+		t.Fatalf("decodeAnyArrayValue(\"[1]garbage\") = true, want false")
+	}
+	if elems, ok := decodeAnyArrayValue("[1, 2]  "); !ok || len(elems) != 2 {
+		t.Fatalf("decodeAnyArrayValue(\"[1, 2]  \") = (%v, %v), want len 2, true", elems, ok)
+	}
+
+	// 18. Canonical temporal text normalization matching binary encoding (PR #889 PRRT_kwDOWSOVKs7HNy7m).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		want    string
+	}{
+		{"ts_strip_tz", `SELECT CASE WHEN true THEN '2025-01-01 12:00:00+02' ELSE '2025-01-01 00:00:00'::timestamp END`, OIDTimestamp, "2025-01-01 12:00:00"},
+		{"date_to_ts", `SELECT CASE WHEN true THEN '2025-01-01' ELSE '2025-01-01 00:00:00'::timestamp END`, OIDTimestamp, "2025-01-01 00:00:00"},
+		{"tstz_to_utc", `SELECT CASE WHEN true THEN '2025-01-01 12:00:00+02' ELSE '2025-01-01 00:00:00+00'::timestamptz END`, OIDTimestamptz, "2025-01-01 10:00:00+00"},
+		{"date_to_tstz", `SELECT CASE WHEN true THEN '2025-01-01' ELSE '2025-01-01 00:00:00+00'::timestamptz END`, OIDTimestamptz, "2025-01-01 00:00:00+00"},
+		{"ts_pos_inf", `SELECT CASE WHEN true THEN 'infinity' ELSE '2025-01-01 00:00:00'::timestamp END`, OIDTimestamp, "infinity"},
+		{"tstz_neg_inf", `SELECT CASE WHEN true THEN '-infinity' ELSE '2025-01-01 00:00:00+00'::timestamptz END`, OIDTimestamptz, "-infinity"},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, tc.wantOID)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		r := c.readUntilReady(t)
+		if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != tc.want {
+			t.Fatalf("%s text = (rows=%q, err=%v), want %q", tc.name, r.rows, r.err, tc.want)
+		}
+	}
+
+	// 19. Multidimensional NAME[] binary fails closed with 0A000 (review 6448350817 cross-file finding).
+	nestedNameQV := query.ArrayValue([]query.Value{
+		query.ArrayValue([]query.Value{query.StringValue("public")}),
+	})
+	if _, err := appendEncodedQueryValueBinary(nil, nestedNameQV, OIDNameArray); err == nil {
+		t.Fatalf("expected 0A000 for nested NAME[] query.Value binary encoding")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("nested NAME[] query.Value binary err = %v, want PGError %s", err, SQLStateFeatureNotSupported)
+	}
+	c.parseStmt(t, "tp_nested_name_arr_bin", `SELECT ARRAY[current_schemas(true)]`, nil)
+	c.writeBind("", "tp_nested_name_arr_bin", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err == nil || r.err.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("nested NAME[] binary = %+v, want SQLSTATE %s", r, SQLStateFeatureNotSupported)
+	}
 }

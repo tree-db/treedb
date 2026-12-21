@@ -1075,9 +1075,10 @@ func rewriteChildDeleteStmt(stmt *DeleteStmt, childName string) DeleteStmt {
 type preflightedUpdateOpsKey struct{}
 
 type preflightedChildUpdate struct {
-	matchedIDs [][]byte
-	perRowOps  [][]compiledUpdateOp
-	joinRes    *multiDMLJoinResult
+	targetTable string
+	matchedIDs  [][]byte
+	perRowOps   [][]compiledUpdateOp
+	joinRes     *multiDMLJoinResult
 }
 
 func withPreflightedChildUpdate(ctx context.Context, pf *preflightedChildUpdate) context.Context {
@@ -1087,11 +1088,21 @@ func withPreflightedChildUpdate(ctx context.Context, pf *preflightedChildUpdate)
 	return context.WithValue(ctx, preflightedUpdateOpsKey{}, pf)
 }
 
-func preflightedChildUpdateFromCtx(ctx context.Context) *preflightedChildUpdate {
+func withoutPreflightedChildUpdate(ctx context.Context) context.Context {
+	if ctx == nil || ctx.Value(preflightedUpdateOpsKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preflightedUpdateOpsKey{}, (*preflightedChildUpdate)(nil))
+}
+
+func preflightedChildUpdateFromCtx(ctx context.Context, table string) *preflightedChildUpdate {
 	if ctx == nil {
 		return nil
 	}
 	pf, _ := ctx.Value(preflightedUpdateOpsKey{}).(*preflightedChildUpdate)
+	if pf == nil || !strings.EqualFold(pf.targetTable, table) {
+		return nil
+	}
 	return pf
 }
 
@@ -1319,9 +1330,10 @@ func preflightPartitionedUpdateNoMove(
 			captured = append(captured, preflightedPartitionChild{
 				name: child.Name,
 				pf: &preflightedChildUpdate{
-					matchedIDs: capturedIDs,
-					perRowOps:  capturedOps,
-					joinRes:    joinRes,
+					targetTable: child.Name,
+					matchedIDs:  capturedIDs,
+					perRowOps:   capturedOps,
+					joinRes:     joinRes,
 				},
 			})
 		}
@@ -1558,6 +1570,23 @@ func execPartitionedUpdate(
 	if len(children) == 0 {
 		return 0, stats, nil
 	}
+	if len(children) > 1 && partitionedUpdateHasVolatileDefault(parentMeta.Options.RowSchema, stmt) {
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			return 0, stats, err
+		}
+		var staged map[string]map[string][]byte
+		n, err := execPartitionedUpdateInTx(ctx, nil, mgr, tx, &staged, partMeta, stmt, params, qOpts)
+		if err != nil {
+			_ = tx.Abort()
+			return 0, stats, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			return 0, stats, err
+		}
+		return n, stats, nil
+	}
 	pfChildren, err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, nil, nil, nil)
 	if err != nil {
 		return 0, stats, err
@@ -1610,6 +1639,26 @@ func execPartitionedUpdateReturning(
 	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
 	if err != nil {
 		return nil, stats, err
+	}
+	if len(children) > 1 && partitionedUpdateHasVolatileDefault(parentMeta.Options.RowSchema, stmt) {
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			return nil, stats, err
+		}
+		tmpConn := &sqlConn{
+			connector: &Connector{mgr: mgr, cfg: connectorConfig{queryOpts: qOpts}},
+			activeTx:  tx,
+		}
+		rows, err := tmpConn.execPartitionedUpdateReturningInTx(ctx, partMeta, stmt, params)
+		if err != nil {
+			_ = tx.Abort()
+			return nil, stats, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			return nil, stats, err
+		}
+		return rows, stats, nil
 	}
 	pfChildren, err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, nil, nil, nil)
 	if err != nil {

@@ -1790,7 +1790,8 @@ func execUpdateReturning(
 			allOps  [][]compiledUpdateOp
 			err     error
 		)
-		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
 			joinRes = pf.joinRes
 			allOps = pf.perRowOps
 		} else {
@@ -1861,7 +1862,8 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
-	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+		ctx = withoutPreflightedChildUpdate(ctx)
 		matchedIDs := make([][]byte, 0, len(pf.matchedIDs))
 		postDocs := make([][]byte, 0, len(pf.matchedIDs))
 		rowOpsList := make([][]compiledUpdateOp, 0, len(pf.matchedIDs))

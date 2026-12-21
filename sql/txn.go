@@ -1669,7 +1669,8 @@ func (c *sqlConn) execUpdateReturningInTx(
 		rowIndices []int
 	)
 	if stmt.From != nil {
-		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
 			joinRes = pf.joinRes
 			perRowOps = pf.perRowOps
 			ids = pf.matchedIDs
@@ -1697,7 +1698,8 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
-		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
 			perRowOps = pf.perRowOps
 			ids = pf.matchedIDs
 		} else {
@@ -2420,7 +2422,8 @@ func execUpdateInTx(
 		singleOps []compiledUpdateOp
 		perRowOps [][]compiledUpdateOp
 	)
-	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+		ctx = withoutPreflightedChildUpdate(ctx)
 		perRowOps = pf.perRowOps
 		ids = pf.matchedIDs
 		for _, rowOps := range perRowOps {

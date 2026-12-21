@@ -3959,3 +3959,98 @@ func TestColumnDefaultsPartitionedUpdateFromAbsentParentDefault(t *testing.T) {
 		t.Fatalf("expected NULL from absent parent default (not child default 42), got %d", gotV.Int64)
 	}
 }
+
+func TestColumnDefaultsPartitionedDirectExecUpdateCrossPartitionAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_atom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom (id INT NOT NULL, v INT NOT NULL DEFAULT CASE WHEN nextval('part_atom_s') > 0 THEN 1 ELSE 2 END) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom_c1 PARTITION OF part_atom FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom_c2 PARTITION OF part_atom FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX part_atom_c2_v_idx ON part_atom_c2 (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_atom (id, v) VALUES (1, 10), (11, 20), (12, 30)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Autocommit UPDATE across 2 partitions must roll back child 1 when child 2 fails unique index.
+	if _, err := db.ExecContext(ctx, `UPDATE part_atom SET v = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE across partitions with unique conflict to fail")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	var v1, v11, v12 int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatalf("SELECT id=11: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 12`).Scan(&v12); err != nil {
+		t.Fatalf("SELECT id=12: %v", err)
+	}
+	if v1 != 10 || v11 != 20 || v12 != 30 {
+		t.Fatalf("cross-partition partial update leaked: got (v1=%d, v11=%d, v12=%d), want (10, 20, 30)", v1, v11, v12)
+	}
+}
+
+func TestColumnDefaultsPartitionedVolatileKeyTriggerContextIsolation(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_trg_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg (id INT NOT NULL DEFAULT nextval('part_trg_s'), v INT NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg_c1 PARTITION OF part_trg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg_audit (id INT NOT NULL, val INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg_audit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION part_trg_fn() RETURNS TRIGGER AS $$ UPDATE part_trg_audit SET val = 99 WHERE id = 1; $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_trg_after AFTER UPDATE ON part_trg FOR EACH ROW EXECUTE FUNCTION part_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_trg (id, v) VALUES (50, 7)`); err != nil {
+		t.Fatalf("INSERT part_trg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_trg_audit (id, val) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT part_trg_audit: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `UPDATE part_trg SET id = DEFAULT WHERE id = 50`); err != nil {
+		t.Fatalf("UPDATE with AFTER UPDATE trigger failed: %v", err)
+	}
+	var gotID, gotAudit int64
+	if err := db.QueryRowContext(ctx, `SELECT id FROM part_trg WHERE v = 7`).Scan(&gotID); err != nil || gotID != 1 {
+		t.Fatalf("parent row id=%d (err=%v), want 1", gotID, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT val FROM part_trg_audit WHERE id = 1`).Scan(&gotAudit); err != nil || gotAudit != 99 {
+		t.Fatalf("audit row val=%d (err=%v), want 99", gotAudit, err)
+	}
+}

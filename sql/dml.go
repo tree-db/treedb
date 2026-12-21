@@ -300,7 +300,8 @@ func execUpdateCore(
 			allOps  [][]compiledUpdateOp
 			err     error
 		)
-		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
 			joinRes = pf.joinRes
 			allOps = pf.perRowOps
 		} else {
@@ -327,7 +328,8 @@ func execUpdateCore(
 		return applyUpdateMultiRowAtomic(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
 	}
 
-	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+		ctx = withoutPreflightedChildUpdate(ctx)
 		if len(pf.matchedIDs) == 0 {
 			return 0, stats, nil
 		}

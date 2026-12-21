@@ -63,4 +63,8 @@ func TestPGWire_CreateTableUniqueConstraints(t *testing.T) {
 	mustTag(`CREATE TABLE mixed (id SERIAL PRIMARY KEY, Email TEXT, UNIQUE(email))`, "CREATE TABLE")
 	mustTag(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, "INSERT 0 1")
 	mustCode(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, SQLStateUniqueViolation)
+
+	// 9. UNIQUE/CHECK constraint name collision and ENGINE = document rejection.
+	mustCode(`CREATE TABLE chk_collide (id SERIAL PRIMARY KEY, a INT, CONSTRAINT c_dup UNIQUE (a), CONSTRAINT c_dup CHECK (a > 0))`, "42710")
+	mustCode(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`, "0A000")
 }

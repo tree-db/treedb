@@ -991,6 +991,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			cname := cc.Name
 			if cname != "" {
 				if _, dup := usedNames[cname]; dup {
@@ -1018,6 +1023,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			for _, existing := range newFKs {
 				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
 					usedNames[existing.Name] = struct{}{}
 				}
 			}

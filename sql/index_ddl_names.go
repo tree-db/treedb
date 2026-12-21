@@ -348,6 +348,28 @@ func resolveDropIndexTargets(stmt *DropIndexStmt, metas []collections.Collection
 	return out, nil
 }
 
+func preflightDropIndexConstraintOwnership(targets []*DropIndexStmt, metas []collections.CollectionMeta) error {
+	metaByName := make(map[string]collections.CollectionMeta, len(metas))
+	for _, m := range metas {
+		metaByName[m.Name] = m
+	}
+	for _, t := range targets {
+		m, ok := metaByName[t.Table]
+		if !ok {
+			continue
+		}
+		for _, idx := range m.Indexes {
+			if idx.Name == t.Name && idx.Constraint {
+				return &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, t.Table),
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // execDropIndexStmt is the autocommit entry point for DROP INDEX.
 func (c *sqlConn) execDropIndexStmt(ctx context.Context, s *DropIndexStmt) (driver.Result, error) {
 	mgr := c.connector.mgr
@@ -374,6 +396,9 @@ func (c *sqlConn) execDropIndexStmt(ctx context.Context, s *DropIndexStmt) (driv
 	if err != nil {
 		return nil, err
 	}
+	if err := preflightDropIndexConstraintOwnership(targets, metas); err != nil {
+		return nil, err
+	}
 	for _, t := range targets {
 		if err := execDropIndexWithBarrier(ctx, mgr, t, false); err != nil {
 			return nil, err
@@ -396,6 +421,9 @@ func (c *sqlConn) execDropIndexByNameInTx(ctx context.Context, stmt *DropIndexSt
 	}
 	targets, err := resolveDropIndexTargets(stmt, metas)
 	if err != nil {
+		return nil, err
+	}
+	if err := preflightDropIndexConstraintOwnership(targets, metas); err != nil {
 		return nil, err
 	}
 	for _, t := range targets {

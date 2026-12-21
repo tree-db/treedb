@@ -198,6 +198,40 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			t.Fatalf("quoted case-mismatch error = %v, want SQLSTATE 42703", err)
 		}
 	}
+
+	// 13. UNIQUE constraint name colliding with CHECK constraint name fails with 42710.
+	if _, err := db.Exec(`CREATE TABLE chk_collide (id SERIAL PRIMARY KEY, a INT, CONSTRAINT c_dup UNIQUE (a), CONSTRAINT c_dup CHECK (a > 0))`); err == nil {
+		t.Fatalf("expected SQLSTATE 42710 for UNIQUE/CHECK name collision")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42710" {
+			t.Fatalf("UNIQUE/CHECK collision error = %v, want SQLSTATE 42710", err)
+		}
+	}
+	// ALTER TABLE ADD CONSTRAINT colliding with an existing UNIQUE constraint name fails.
+	if _, err := db.Exec(`ALTER TABLE inline_named ADD CONSTRAINT inline_named_code_uniq CHECK (code <> '')`); err == nil {
+		t.Fatalf("expected duplicate constraint error on ALTER TABLE ADD CONSTRAINT")
+	}
+
+	// 14. Partitioned table copying a UNIQUE constraint via LIKE ... INCLUDING INDEXES fails with 0A000.
+	if _, err := db.Exec(`CREATE TABLE part_like_u (LIKE inline_named INCLUDING INDEXES) PARTITION BY RANGE (id)`); err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for LIKE INCLUDING INDEXES with UNIQUE constraint on partitioned table")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("partitioned LIKE UNIQUE error = %v, want SQLSTATE 0A000", err)
+		}
+	}
+
+	// 15. UNIQUE constraints on ENGINE = document fail closed with 0A000.
+	if _, err := db.Exec(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`); err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for UNIQUE on ENGINE = document")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("doc UNIQUE error = %v, want SQLSTATE 0A000", err)
+		}
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -267,5 +301,27 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if _, err := db.Exec(`INSERT INTO tx_uniq (email, tag) VALUES ('u@example.com', 'two')`); err != nil {
 		t.Fatalf("duplicate tx_uniq.email after DROP CONSTRAINT: %v", err)
+	}
+
+	// Multi-index DROP INDEX preflights constraint ownership so ordinary_idx stays intact.
+	alterMustExec(t, db, `CREATE INDEX ordinary_idx ON tx_uniq (id)`)
+	if _, err := db.Exec(`DROP INDEX ordinary_idx, tx_uniq_pair_key`); err == nil {
+		t.Fatalf("expected SQLSTATE 2BP01 on multi-index DROP INDEX containing UNIQUE constraint")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "2BP01" {
+			t.Fatalf("multi-index DROP INDEX error = %v, want SQLSTATE 2BP01", err)
+		}
+	}
+	afterDropFail := createTableLikeMeta(t, mgr, "tx_uniq")
+	foundOrdinary := false
+	for _, ix := range afterDropFail.Indexes {
+		if ix.Name == "ordinary_idx" {
+			foundOrdinary = true
+			break
+		}
+	}
+	if !foundOrdinary {
+		t.Fatalf("ordinary_idx must remain intact after failed multi-index DROP INDEX; indexes=%+v", afterDropFail.Indexes)
 	}
 }

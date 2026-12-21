@@ -1620,11 +1620,24 @@ func buildCreateTableMetaWithTxAndCatalog(
 			uniqueConstraints = append(uniqueConstraints, col.UniqueConstraints...)
 		}
 		uniqueConstraints = append(uniqueConstraints, stmt.UniqueConstraints...)
+		hasCopiedUniqueConstraint := false
+		for _, idx := range outMeta.Indexes {
+			if idx.Constraint {
+				hasCopiedUniqueConstraint = true
+				break
+			}
+		}
+		if stmt.PartitionBy != nil && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
+			}
+		}
 		if len(uniqueConstraints) > 0 {
-			if stmt.PartitionBy != nil {
+			if engine == collections.EngineDocument {
 				return &SQLStateError{
 					Code:    "0A000",
-					Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
+					Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
 				}
 			}
 			var (
@@ -1647,6 +1660,47 @@ func buildCreateTableMetaWithTxAndCatalog(
 				addMetaRelationNames(taken, m)
 			}
 			addMetaRelationNames(taken, outMeta)
+			constraintNames := make(map[string]struct{})
+			if outMeta.Options.RowSchema != nil {
+				for _, cc := range outMeta.Options.RowSchema.CheckConstraints {
+					if cc.Name != "" {
+						constraintNames[cc.Name] = struct{}{}
+						taken[cc.Name] = struct{}{}
+					}
+				}
+				for _, fk := range outMeta.Options.RowSchema.ForeignKeys {
+					if fk.Name != "" {
+						constraintNames[fk.Name] = struct{}{}
+						taken[fk.Name] = struct{}{}
+					}
+				}
+			}
+			for _, cc := range stmt.Checks {
+				if cc.Name != "" {
+					constraintNames[cc.Name] = struct{}{}
+					taken[cc.Name] = struct{}{}
+				}
+			}
+			for _, fk := range stmt.ForeignKeys {
+				if fk.Name != "" {
+					constraintNames[fk.Name] = struct{}{}
+					taken[fk.Name] = struct{}{}
+				}
+			}
+			for _, col := range stmt.Columns {
+				for _, cc := range col.Checks {
+					if cc.Name != "" {
+						constraintNames[cc.Name] = struct{}{}
+						taken[cc.Name] = struct{}{}
+					}
+				}
+				for _, fk := range col.ForeignKeys {
+					if fk.Name != "" {
+						constraintNames[fk.Name] = struct{}{}
+						taken[fk.Name] = struct{}{}
+					}
+				}
+			}
 			var pkConstraintName string
 			if hasPrimaryKey {
 				pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
@@ -1690,8 +1744,11 @@ func buildCreateTableMetaWithTxAndCatalog(
 					})
 				} else if pkConstraintName != "" && idxName == pkConstraintName {
 					return schemaErr("42P07", "relation %q already exists", idxName)
+				} else if _, dup := constraintNames[idxName]; dup {
+					return schemaErr("42710", "constraint %q for relation %q already exists", idxName, stmt.Name)
 				}
 				taken[idxName] = struct{}{}
+				constraintNames[idxName] = struct{}{}
 				nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
 					Name:    idxName,
 					Table:   stmt.Name,
@@ -6110,6 +6167,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			cname := cc.Name
 			if cname != "" {
 				if _, dup := usedNames[cname]; dup {
@@ -6137,6 +6199,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			for _, existing := range newFKs {
 				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
 					usedNames[existing.Name] = struct{}{}
 				}
 			}

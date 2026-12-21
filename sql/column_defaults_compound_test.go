@@ -424,4 +424,25 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if !ok || gotDeep.rowType != collections.RowColString || gotDeep.declaredType != "TIMESTAMPTZ" {
 		t.Fatalf("inferVolatileDefaultType(deep COALESCE): got (%+v, ok=%v), want (string, TIMESTAMPTZ)", gotDeep, ok)
 	}
+
+	// GCD and LCM require integer-like/NULL operands (reject floating-point args).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_gcd_float (id INT PRIMARY KEY, n BIGINT DEFAULT GCD(RANDOM(), 2))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_gcd_float to fail for float GCD operand")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_lcm_float (id INT PRIMARY KEY, n BIGINT DEFAULT LCM(RANDOM(), 2))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_lcm_float to fail for float LCM operand")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_gcd_lcm_int (id INT PRIMARY KEY, g BIGINT DEFAULT GCD(NEXTVAL('seq_gcd'), 6), l BIGINT DEFAULT LCM(NEXTVAL('seq_lcm'), 6))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_gcd_lcm_int failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_gcd_lcm_int (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_gcd_lcm_int failed: %v", err)
+	}
+	var gVal, lVal int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT g, l FROM ok_gcd_lcm_int WHERE id = 1`).Scan(&gVal, &lVal); err != nil {
+		t.Fatalf("SELECT from ok_gcd_lcm_int failed: %v", err)
+	}
+	if gVal != 1 || lVal != 6 {
+		t.Fatalf("ok_gcd_lcm_int: got (g=%d, l=%d), want (1, 6)", gVal, lVal)
+	}
 }

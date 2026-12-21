@@ -456,6 +456,9 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				case at.Kind == SQLTypeNull:
 					continue
 				case isFloatOrNumericKind(at.Kind):
+					if upper == "GCD" || upper == "LCM" {
+						return SQLType{Kind: SQLTypeUnknown}
+					}
 					hasFloat = true
 					hasNumeric = true
 				case isNumericKind(at.Kind):

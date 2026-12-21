@@ -457,6 +457,12 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 	case *CastExpr:
 		base := stripCastTypeModifier(x.TargetType)
 		if !strings.HasSuffix(base, "[]") && base != "" {
+			switch base {
+			case "INT2", "SMALLINT":
+				return "INT2[]"
+			case "INT4":
+				return "INT4[]"
+			}
 			if isQuantifiedIntCastTarget(base) {
 				return "INT8[]"
 			}
@@ -502,7 +508,7 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			if len(x.Args) == 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
 			}
-		case "AVG", "ROUND":
+		case "AVG", "ROUND", "RANDOM":
 			return "FLOAT8[]"
 		case "SUM":
 			if len(x.Args) == 1 && isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(x.Args[0], lookup)) {
@@ -536,7 +542,8 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "MOD", "DIV", "ASCII":
 			return "INT8[]"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
-			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":
+			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT",
+			"QUOTE_LITERAL", "QUOTE_IDENT", "QUOTE_NULLABLE":
 			return "TEXT[]"
 		}
 	case *CaseExpr:

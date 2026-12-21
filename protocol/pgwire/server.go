@@ -5270,6 +5270,19 @@ func inferQuantifiedArrayLHSOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 
 			return OIDJSONB
 		}
 	}
+	if fn, ok := e.(*tdbsql.FuncExpr); ok {
+		switch strings.ToUpper(strings.TrimSpace(fn.Name)) {
+		case "SUM":
+			if len(fn.Args) == 1 && isFloatOID(inferQuantifiedArrayLHSOID(fn.Args[0], scope)) {
+				return OIDFloat8
+			}
+			return OIDInt8
+		case "CONCAT", "CONCAT_WS", "QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "REPLACE", "SUBSTR", "SUBSTRING",
+			"TRIM", "BTRIM", "LTRIM", "RTRIM":
+			return OIDText
+		}
+	}
 	return inferParamExprOID(e, scope)
 }
 

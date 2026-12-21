@@ -409,6 +409,28 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("binary UNION ALL ANY = %v, want 2 rows", rows)
 	}
+
+	// 16. Repeated SUM(id) = ANY($1) infers OIDInt8Array and matches (PR #836 round-8 finding 1).
+	const qSumRepeated = `SELECT SUM(id) = ANY($1), SUM(id) = ANY($1) FROM notes`
+	gotOIDs = describeParamOIDs(t, c, "sum_repeated_any", qSumRepeated)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("repeated SUM(id) ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "sum_repeated_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{6})})
+	if len(rows) != 1 || rows[0][0] != "t" || rows[0][1] != "t" {
+		t.Fatalf("binary repeated SUM(id) = ANY({6}) = %v, want [[t t]]", rows)
+	}
+
+	// 17. CONCAT(title, title) = ANY($1) infers OIDTextArray (PR #836 round-8 finding 4).
+	const qConcatAny = `SELECT id FROM notes WHERE CONCAT(title, title) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "concat_any", qConcatAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("CONCAT ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "concat_any", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"alpha notealpha note"})})
+	if len(rows) != 1 || rows[0][0] != "1" {
+		t.Fatalf("binary CONCAT ANY = %v, want [[1]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

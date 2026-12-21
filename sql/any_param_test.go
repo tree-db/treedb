@@ -221,4 +221,23 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qCastIntWide, "{4294967296,2}"); !slices.Equal(got, []int64{2}) {
 		t.Fatalf("CAST(id AS INT) = ANY('{4294967296,2}') = %v, want [2]", got)
 	}
+
+	// QUOTE_LITERAL and RANDOM (PR #836 round-8 finding 2).
+	if err := db.QueryRow(`SELECT QUOTE_LITERAL('a') = ANY($1)`, `{"'a'"}`).Scan(&gotBool); err != nil {
+		t.Fatalf("QUOTE_LITERAL ANY: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("QUOTE_LITERAL('a') = ANY(...) = %+v, want true", gotBool)
+	}
+	if err := db.QueryRow(`SELECT RANDOM() = ANY($1)`, "{2.5}").Scan(&gotBool); err != nil {
+		t.Fatalf("RANDOM() ANY: %v", err)
+	}
+	if !gotBool.Valid || gotBool.Bool {
+		t.Fatalf("RANDOM() = ANY('{2.5}') = %+v, want false", gotBool)
+	}
+
+	// CAST(1 AS INT2) = ANY('{40000,1}') rejects int2 overflow (PR #836 round-8 finding 3).
+	if err := db.QueryRow(`SELECT CAST(1 AS INT2) = ANY($1)`, "{40000,1}").Scan(&gotBool); err == nil {
+		t.Fatalf("expected INT2 overflow error for CAST(1 AS INT2) = ANY('{40000,1}')")
+	}
 }

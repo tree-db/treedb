@@ -649,7 +649,7 @@ func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		if t := tdbsql.TypeFromRowColumn(sc); t.Kind == tdbsql.SQLTypeArray {
-			if oid := sqlTypeToParamOID(t); oid != 0 {
+			if oid := sqlTypeToParamOID(t); oid != 0 && oid != OIDNumericArray {
 				return oid
 			}
 		}

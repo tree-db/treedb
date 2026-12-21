@@ -658,6 +658,32 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if !slices.Equal(gotOIDs, []uint32{OIDInt8, OIDInt8}) {
 		t.Fatalf("(1 + $1) = $2 param OIDs = %v, want [%d %d]", gotOIDs, OIDInt8, OIDInt8)
 	}
+
+	// 27. Client-supplied FLOAT8 OID on ($1 + 1) = ANY($2) propagates to OIDFloat8Array (PR #889 PRRT_kwDOWSOVKs7HLYCs).
+	c.writeParse("client_f8_add_any", `SELECT ($1 + 1) = ANY($2)`, []uint32{OIDFloat8, 0})
+	c.writeDescribe('S', "client_f8_add_any")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 10 {
+		t.Fatalf("client_f8_add_any Describe param desc = %q %v %v", typ, payload, err)
+	}
+	clientF8OIDs := []uint32{binary.BigEndian.Uint32(payload[2:6]), binary.BigEndian.Uint32(payload[6:10])}
+	if !slices.Equal(clientF8OIDs, []uint32{OIDFloat8, OIDFloat8Array}) {
+		t.Fatalf("client_f8_add_any param OIDs = %v, want [%d %d]", clientF8OIDs, OIDFloat8, OIDFloat8Array)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+	var binFloat25 [8]byte
+	binary.BigEndian.PutUint64(binFloat25[:], math.Float64bits(2.5))
+	rows = execBoundRows(t, c, "client_f8_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binFloat25[:], encodeBinaryFloat8Array([]float64{3.5})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary client_f8_add_any (2.5 + 1) = ANY({3.5}) = %v, want [[t]]", rows)
+	}
+	rows = execBoundRows(t, c, "client_f8_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binFloat25[:], encodeBinaryFloat8Array([]float64{3.0})})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary client_f8_add_any (2.5 + 1) = ANY({3.0}) = %v, want [[f]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

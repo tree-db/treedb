@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
@@ -316,5 +317,39 @@ func TestPGWire_TyperParity(t *testing.T) {
 	}
 	if txt, err := decodePGArrayBinaryToText(tsArr[:], OIDTimestamptzArray); err != nil || string(txt) != `{"2000-01-01 00:00:00+00"}` {
 		t.Fatalf("decodePGArrayBinaryToText(OIDTimestamptzArray) = (%q, %v), want ({\"2000-01-01 00:00:00+00\"}, nil)", txt, err)
+	}
+
+	// 4. NUMERIC[] retains OIDText parameter fallback until binary numeric decoding exists (PR #889 PRRT_kwDOWSOVKs7HLYCh).
+	numArrDef := collections.RowColumnDef{Name: "num_arr", Type: collections.RowColJSON, DeclaredType: "NUMERIC[]", ArrayElementType: "NUMERIC"}
+	if got := rowColDefToOID(numArrDef); got != OIDNumericArray {
+		t.Fatalf("rowColDefToOID(NUMERIC[]) = %d, want OIDNumericArray(%d)", got, OIDNumericArray)
+	}
+	if got := rowColDefToParamOID(numArrDef); got != OIDText {
+		t.Fatalf("rowColDefToParamOID(NUMERIC[]) = %d, want OIDText(%d)", got, OIDText)
+	}
+	if res := c.simpleQuery(`CREATE TABLE tp_num_arr (id BIGINT PRIMARY KEY, num_arr NUMERIC[])`); res.err != nil {
+		t.Fatalf("CREATE TABLE tp_num_arr: %+v", res.err)
+	}
+	c.writeParse("tp_ins_num_arr", `INSERT INTO tp_num_arr (id, num_arr) VALUES ($1, $2)`, nil)
+	c.writeDescribe('S', "tp_ins_num_arr")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 10 {
+		t.Fatalf("Describe(tp_ins_num_arr) param desc = %q %v %v", typ, payload, err)
+	}
+	numInsOIDs := []uint32{binary.BigEndian.Uint32(payload[2:6]), binary.BigEndian.Uint32(payload[6:10])}
+	if !slices.Equal(numInsOIDs, []uint32{OIDInt8, OIDText}) {
+		t.Fatalf("tp_ins_num_arr param OIDs = %v, want [%d %d]", numInsOIDs, OIDInt8, OIDText)
+	}
+	expectMsg(t, c, respNoData)
+	expectMsg(t, c, respReadyForQuery)
+	gotParams, gotCols = describeStmtOIDs(t, c, "tp_coalesce_num_arr", `SELECT COALESCE(num_arr, $1) FROM tp_num_arr`, nil)
+	if !slices.Equal(gotParams, []uint32{OIDText}) {
+		t.Fatalf("COALESCE(num_arr, $1) paramOIDs = %v, want [%d]", gotParams, OIDText)
+	}
+	_, gotCols = describeStmtOIDs(t, c, "tp_coalesce_num_arr_lit", `SELECT COALESCE(num_arr, '{}') FROM tp_num_arr`, nil)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDNumericArray {
+		t.Fatalf("COALESCE(num_arr, '{}') cols = %+v, want colOID=%d", gotCols, OIDNumericArray)
 	}
 }

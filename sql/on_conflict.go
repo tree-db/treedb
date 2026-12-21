@@ -1143,6 +1143,11 @@ func execInsertOnConflictInTxWithTargetInner(
 
 		// Evaluate all SET assignments.
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
+		var (
+			defEnumCols       map[string]*persistedUserType
+			defEnumColsLoaded bool
+			defStmtCtx        context.Context
+		)
 		for aIdx, assign := range stmt.OnConflict.Assignments {
 			if meta.Options.RowSchema != nil {
 				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok {
@@ -1154,8 +1159,48 @@ func execInsertOnConflictInTxWithTargetInner(
 						return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
 					}
 					if sc.DefaultExpr != "" && isDefaultKeywordExpr(assign.Value) {
-						rollbackStmt()
-						return 0, target, nil, fmt.Errorf("%w: DEFAULT in ON CONFLICT DO UPDATE is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
+						defCol := sc
+						if !defEnumColsLoaded {
+							var eErr error
+							defEnumCols, eErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+							if eErr != nil {
+								rollbackStmt()
+								return 0, target, nil, eErr
+							}
+							defEnumColsLoaded = true
+						}
+						if ut, isUT := defEnumCols[defCol.Name]; isUT {
+							defCol = resolveColumnDefaultDomainType(defCol, ut)
+						}
+						expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
+						if pErr != nil {
+							rollbackStmt()
+							return 0, target, nil, pErr
+						}
+						if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
+							rollbackStmt()
+							return 0, target, nil, vErr
+						}
+						if columnDefaultIsVolatile(expr) {
+							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+								targetType := rowDeclaredSQLType(defCol)
+								if targetType == "" {
+									targetType = string(defCol.Type)
+								}
+								rollbackStmt()
+								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+							}
+						}
+						if defStmtCtx == nil {
+							defStmtCtx = ensureColumnDefaultStatementCtx(ctx)
+						}
+						rv, dErr := evalColumnDefaultRowValue(defStmtCtx, defCol, mgr)
+						if dErr != nil {
+							rollbackStmt()
+							return 0, target, nil, dErr
+						}
+						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+						continue
 					}
 				}
 			}

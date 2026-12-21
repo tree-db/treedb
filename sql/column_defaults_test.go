@@ -1285,28 +1285,139 @@ func TestColumnDefaultsUpdateFromAndOnConflictRejected(t *testing.T) {
 	db := colDefOpenDB(t, t.TempDir())
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
+	conn, err := db.Conn(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10)`); err != nil {
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10), (2, 20)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err == nil {
-		t.Fatal("expected UPDATE ... FROM SET col = DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("UPDATE FROM expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	// Non-volatile DEFAULT in UPDATE ... FROM.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM non-volatile DEFAULT: %v", err)
+	}
+	var n int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 1`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("uf_dst id=1 after UPDATE FROM DEFAULT: n=%d err=%v, want 7", n, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 2`).Scan(&n); err != nil || n != 20 {
+		t.Fatalf("uf_dst id=2 should be untouched: n=%d err=%v, want 20", n, err)
 	}
 
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err == nil {
-		t.Fatal("expected ON CONFLICT DO UPDATE SET col = DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("ON CONFLICT expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	// Non-volatile DEFAULT in ON CONFLICT DO UPDATE.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_dst SET n = 99 WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE non-volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 1`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("uf_dst id=1 after ON CONFLICT DO UPDATE DEFAULT: n=%d err=%v, want 7", n, err)
+	}
+
+	// Volatile DEFAULT in UPDATE ... FROM and ON CONFLICT DO UPDATE.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('uf_vol_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_vol (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('uf_vol_s'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (1, 1), (2, 2), (3, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_vol_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol_src (id) VALUES (1), (3)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-row match in UPDATE ... FROM must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id AND uf_vol.id = 999`); err != nil {
+		t.Fatalf("UPDATE FROM 0-row match: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 0-row match: %v", err)
+	}
+	if cur != 100 {
+		t.Fatalf("0-row UPDATE FROM consumed sequence: currval=%d, want 100", cur)
+	}
+
+	// Two-row match advances sequence exactly twice (101, 102).
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 2-row UPDATE FROM: %v", err)
+	}
+	if cur != 102 {
+		t.Fatalf("2-row UPDATE FROM currval=%d, want 102", cur)
+	}
+	var n1, n2, n3 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 3`).Scan(&n3); err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 2 {
+		t.Fatalf("unmatched row id=2 changed: n=%d, want 2", n2)
+	}
+	if !((n1 == 101 && n3 == 102) || (n1 == 102 && n3 == 101)) {
+		t.Fatalf("matched rows got n1=%d n3=%d, want {101,102}", n1, n3)
+	}
+
+	// UPDATE ... FROM ... RETURNING with volatile DEFAULT returns exact stored value.
+	var retID, retN int64
+	if err := conn.QueryRowContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id AND uf_vol.id = 1 RETURNING uf_vol.id, uf_vol.n`).Scan(&retID, &retN); err != nil {
+		t.Fatalf("UPDATE FROM RETURNING volatile DEFAULT: %v", err)
+	}
+	if retID != 1 || retN != 103 {
+		t.Fatalf("UPDATE FROM RETURNING got (%d, %d), want (1, 103)", retID, retN)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 1`).Scan(&n1); err != nil || n1 != retN {
+		t.Fatalf("stored n=%d != returned n=%d (err=%v)", n1, retN, err)
+	}
+
+	// ON CONFLICT DO UPDATE with no conflict must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (10, 10) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT non-conflicting insert: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after non-conflicting insert: %v", err)
+	}
+	if cur != 103 {
+		t.Fatalf("non-conflicting ON CONFLICT insert consumed sequence: currval=%d, want 103", cur)
+	}
+
+	// ON CONFLICT DO UPDATE on conflict advances sequence exactly once.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (10, 999) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT volatile DO UPDATE: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after conflicting ON CONFLICT DO UPDATE: %v", err)
+	}
+	if cur != 104 {
+		t.Fatalf("conflicting ON CONFLICT DO UPDATE currval=%d, want 104", cur)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 10`).Scan(&n); err != nil || n != 104 {
+		t.Fatalf("uf_vol id=10 after ON CONFLICT DO UPDATE DEFAULT: n=%d err=%v, want 104", n, err)
 	}
 }
 
@@ -1434,20 +1545,43 @@ func TestColumnDefaultsUpdateReturningVolatileRejected(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO ret_vol (id, n) VALUES (1, 5)`); err != nil {
 		t.Fatalf("INSERT ret_vol: %v", err)
 	}
-	var g int64
-	err = conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING g`).Scan(&g)
-	if err == nil {
-		t.Fatal("expected UPDATE ... RETURNING with volatile DEFAULT to fail closed (#766)")
+	// Zero-row match must not advance sequence.
+	rows, err := conn.QueryContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 999 RETURNING id, n, g`)
+	if err != nil {
+		t.Fatalf("UPDATE RETURNING 0-row: %v", err)
 	}
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	if rows.Next() {
+		t.Fatal("expected 0 rows from non-matching UPDATE RETURNING")
 	}
+	rows.Close()
 	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 0-row: %v", err)
+	}
+	if cur != 20 {
+		t.Fatalf("0-row UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	}
+
+	// Single-row match evaluates volatile default once and returns exact persisted values.
+	var retID, retN, retG int64
+	if err := conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING id, n, g`).Scan(&retID, &retN, &retG); err != nil {
+		t.Fatalf("UPDATE RETURNING volatile DEFAULT: %v", err)
+	}
+	if retID != 1 || retN != 21 || retG != 42 {
+		t.Fatalf("UPDATE RETURNING got (%d, %d, %d), want (1, 21, 42)", retID, retN, retG)
+	}
+	var storedN, storedG int64
+	if err := conn.QueryRowContext(ctx, `SELECT n, g FROM ret_vol WHERE id = 1`).Scan(&storedN, &storedG); err != nil {
+		t.Fatalf("SELECT ret_vol: %v", err)
+	}
+	if storedN != retN || storedG != retG {
+		t.Fatalf("stored (%d, %d) != returned (%d, %d)", storedN, storedG, retN, retG)
+	}
 	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
 		t.Fatalf("currval: %v", err)
 	}
-	if cur != 20 {
-		t.Fatalf("rejected UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	if cur != 21 {
+		t.Fatalf("UPDATE RETURNING volatile DEFAULT currval=%d, want 21", cur)
 	}
 }
 
@@ -2443,7 +2577,7 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	db := colDefOpenDB(t, t.TempDir())
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'))`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'), g INT GENERATED ALWAYS AS (n * 2) STORED)`); err != nil {
 		t.Fatalf("CREATE TABLE g_tx: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO g_tx (id, n) VALUES (1, 100)`); err != nil {
@@ -2455,29 +2589,54 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	var gotN int64
-	err = tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+	// Zero-row match in tx must not advance sequence.
+	rows, err := tx.QueryContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 999 RETURNING n, g`)
+	if err != nil {
 		_ = tx.Rollback()
-		t.Fatalf("explicit tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+		t.Fatalf("explicit tx UPDATE RETURNING 0-row: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		_ = tx.Rollback()
+		t.Fatal("expected 0 rows for non-matching explicit tx UPDATE RETURNING")
+	}
+	rows.Close()
+
+	var gotN, gotG int64
+	if err := tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n, g`).Scan(&gotN, &gotG); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING volatile default: %v", err)
+	}
+	if gotN != 1 || gotG != 2 {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING got (%d, %d), want (1, 2)", gotN, gotG)
+	}
+	var storedN, storedG int64
+	if err := tx.QueryRowContext(ctx, `SELECT n, g FROM g_tx WHERE id = 1`).Scan(&storedN, &storedG); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT g_tx in tx: %v", err)
+	}
+	if storedN != gotN || storedG != gotG {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx stored (%d, %d) != returned (%d, %d)", storedN, storedG, gotN, gotG)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
 
-	// Sequence must not have been consumed.
+	// Sequence advanced exactly once; rolled-back row remains 100.
 	var nextVal int64
 	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
-		t.Fatalf("SELECT nextval after explicit tx rejection: %v", err)
+		t.Fatalf("SELECT nextval after explicit tx rollback: %v", err)
 	}
-	if nextVal != 1 {
-		t.Fatalf("explicit tx rejection consumed sequence: got nextval=%d, want 1", nextVal)
+	if nextVal != 2 {
+		t.Fatalf("explicit tx UPDATE RETURNING sequence mismatch: got nextval=%d, want 2", nextVal)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT n FROM g_tx WHERE id = 1`).Scan(&gotN); err != nil {
 		t.Fatalf("SELECT g_tx: %v", err)
 	}
 	if gotN != 100 {
-		t.Fatalf("explicit tx rejection modified row: got n=%d, want 100", gotN)
+		t.Fatalf("explicit tx rollback did not restore row: got n=%d, want 100", gotN)
 	}
 
 	// Implicit constraint transaction path (CHECK constraint forces in-tx execution).
@@ -2487,21 +2646,23 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO g_check (id, n) VALUES (1, 200)`); err != nil {
 		t.Fatalf("INSERT g_check: %v", err)
 	}
-	err = db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	if err := db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN); err != nil {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: %v", err)
+	}
+	if gotN != 3 {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING got n=%d, want 3", gotN)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
-		t.Fatalf("SELECT nextval after implicit constraint tx rejection: %v", err)
+		t.Fatalf("SELECT nextval after implicit constraint tx: %v", err)
 	}
-	if nextVal != 2 {
-		t.Fatalf("implicit constraint tx rejection consumed sequence: got nextval=%d, want 2", nextVal)
+	if nextVal != 4 {
+		t.Fatalf("implicit constraint tx sequence mismatch: got nextval=%d, want 4", nextVal)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT n FROM g_check WHERE id = 1`).Scan(&gotN); err != nil {
 		t.Fatalf("SELECT g_check: %v", err)
 	}
-	if gotN != 200 {
-		t.Fatalf("implicit constraint tx rejection modified row: got n=%d, want 200", gotN)
+	if gotN != 3 {
+		t.Fatalf("implicit constraint tx stored n=%d, want 3", gotN)
 	}
 }
 

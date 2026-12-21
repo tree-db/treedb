@@ -1691,13 +1691,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
+		ctx = ensureColumnDefaultStatementCtx(ctx)
 		var err error
 		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 		if err != nil {
 			return nil, err
-		}
-		if hasVolatileDefaultOps(singleOps) {
-			return nil, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
 		}
 		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 			return nil, err
@@ -2431,6 +2429,7 @@ func execUpdateInTx(
 		}
 		ids = joinRes.matchedIDs
 	} else {
+		ctx = ensureColumnDefaultStatementCtx(ctx)
 		var err error
 		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {

@@ -3848,12 +3848,13 @@ func dmlTargetAlias(table, alias string) string {
 }
 
 type multiDMLJoinResult struct {
-	ec         *extendedExecCtx
-	curScope   *outerScope
-	joinedTbl  *memTable
-	fromTbl    *memTable
-	nTarget    int
-	matchedIDs [][]byte
+	ec          *extendedExecCtx
+	curScope    *outerScope
+	joinedTbl   *memTable
+	fromTbl     *memTable
+	targetTable string
+	nTarget     int
+	matchedIDs  [][]byte
 }
 
 // evalMultiDMLJoin evaluates the target table cross-joined with the FROM/USING
@@ -4163,12 +4164,13 @@ func evalMultiDMLJoin(
 	}
 
 	return &multiDMLJoinResult{
-		ec:         ec,
-		curScope:   curScope,
-		joinedTbl:  joinedTbl,
-		fromTbl:    fromTbl,
-		nTarget:    nTarget,
-		matchedIDs: matchedIDs,
+		ec:          ec,
+		curScope:    curScope,
+		joinedTbl:   joinedTbl,
+		fromTbl:     fromTbl,
+		targetTable: targetTable,
+		nTarget:     nTarget,
+		matchedIDs:  matchedIDs,
 	}, nil
 }
 
@@ -4185,6 +4187,17 @@ func evalMultiUpdateOps(
 	compiledExprs := make([]*compiledMemExpr, len(assignments))
 	vecParamIdx := make([]int, len(assignments))
 	skipAssign := make([]bool, len(assignments))
+
+	var (
+		enumCols            map[string]*persistedUserType
+		enumColsLoaded      bool
+		defaultCtx          context.Context
+		defaultStmtTimeInit bool
+		defaultCols         []*collections.RowColumnDef
+		defaultVolatile     []bool
+		defaultVals         []query.Value
+		hasDefaultVal       []bool
+	)
 
 	for i, a := range assignments {
 		vecParamIdx[i] = -1
@@ -4222,11 +4235,67 @@ func evalMultiUpdateOps(
 					}
 					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
-				if sc.DefaultExpr != "" && isDefaultKeywordExpr(a.Value) {
-					return nil, fmt.Errorf("%w: DEFAULT in UPDATE FROM is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
-				}
 				scCopy := sc
 				rowCols[i] = &scCopy
+				if sc.DefaultExpr != "" && isDefaultKeywordExpr(a.Value) {
+					defCol := sc
+					if !enumColsLoaded && res.ec != nil && res.ec.mgr != nil && res.targetTable != "" {
+						var eErr error
+						enumCols, eErr = loadTableEnumColumnsCtx(res.ec.ctx, res.ec.mgr, res.targetTable)
+						if eErr != nil {
+							return nil, eErr
+						}
+						enumColsLoaded = true
+					}
+					if ut, isUT := enumCols[defCol.Name]; isUT {
+						defCol = resolveColumnDefaultDomainType(defCol, ut)
+					}
+					expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
+					if err != nil {
+						return nil, err
+					}
+					if err := validateColumnDefaultExprASTWithMgr(defCol, expr, res.ec.mgr); err != nil {
+						return nil, err
+					}
+					if defaultCols == nil {
+						defaultCols = make([]*collections.RowColumnDef, len(assignments))
+						defaultVolatile = make([]bool, len(assignments))
+						defaultVals = make([]query.Value, len(assignments))
+						hasDefaultVal = make([]bool, len(assignments))
+					}
+					if columnDefaultIsVolatile(expr) {
+						if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+							targetType := rowDeclaredSQLType(defCol)
+							if targetType == "" {
+								targetType = string(defCol.Type)
+							}
+							return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+						}
+						defCopy := defCol
+						defaultCols[i] = &defCopy
+						defaultVolatile[i] = true
+					} else {
+						if !defaultStmtTimeInit {
+							defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
+							defaultStmtTimeInit = true
+						}
+						valCol := defCol
+						valCol.Nullable = true
+						rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, res.ec.mgr)
+						if err != nil {
+							return nil, err
+						}
+						isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+						if (rv.IsNull || isJSONNull) && !sc.Nullable {
+							defCopy := defCol
+							defaultCols[i] = &defCopy
+						} else {
+							defaultVals[i] = defaultRowValueToUpdateQueryValue(defCol, rv)
+							hasDefaultVal[i] = true
+						}
+					}
+					continue
+				}
 			}
 		}
 
@@ -4281,6 +4350,23 @@ func evalMultiUpdateOps(
 					}
 					op.Val = v
 				}
+			} else if defaultCols != nil && defaultCols[i] != nil {
+				if defaultVolatile[i] {
+					if !defaultStmtTimeInit {
+						defaultCtx = ensureColumnDefaultStatementCtx(res.ec.ctx)
+						defaultStmtTimeInit = true
+					}
+					defCol := *defaultCols[i]
+					rv, err := evalColumnDefaultRowValue(defaultCtx, defCol, res.ec.mgr)
+					if err != nil {
+						return nil, err
+					}
+					op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
+				} else {
+					op.DefaultCol = defaultCols[i]
+				}
+			} else if hasDefaultVal != nil && hasDefaultVal[i] {
+				op.Val = defaultVals[i]
 			} else {
 				v, err := compiledExprs[i].eval(row)
 				if err != nil {

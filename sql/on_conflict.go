@@ -20,6 +20,7 @@ import (
 type uniqueIndexTarget struct {
 	name          string
 	fields        []string
+	constraint    bool
 	partialFilter *collections.IndexPartialFilter
 }
 
@@ -77,24 +78,43 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 			allUnique = append(allUnique, uniqueIndexTarget{
 				name:          idx.Name,
 				fields:        fields,
+				constraint:    idx.Constraint,
 				partialFilter: idx.PartialFilter,
 			})
 		}
 	}
 	if oc.ConstraintName != "" {
-		if strings.EqualFold(oc.ConstraintName, table+"_pkey") ||
-			(meta.Name != "" && strings.EqualFold(oc.ConstraintName, meta.Name+"_pkey")) {
-			return onConflictTarget{matchPK: true}, nil
-		}
+		// 1. Exact-match constraint-backed UNIQUE index first so e.g.
+		// CONSTRAINT "T_PKEY" UNIQUE is not shadowed by synthesized <table>_pkey.
 		for _, ui := range allUnique {
-			if ui.name == oc.ConstraintName {
+			if ui.constraint && ui.name == oc.ConstraintName {
 				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 			}
 		}
+		// 2. Exact-match synthesized primary key constraint name.
+		if oc.ConstraintName == table+"_pkey" ||
+			(meta.Name != "" && (oc.ConstraintName == meta.Name+"_pkey" || oc.ConstraintName == bareTableQualifier(meta.Name)+"_pkey")) {
+			return onConflictTarget{matchPK: true}, nil
+		}
+		// 3. Exact-match ordinary (non-constraint) UNIQUE index.
 		for _, ui := range allUnique {
+			if !ui.constraint && ui.name == oc.ConstraintName {
+				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
+			}
+		}
+		// 4. Case-insensitive fallback for ordinary UNIQUE indexes.
+		for _, ui := range allUnique {
+			if ui.constraint {
+				continue
+			}
 			if strings.EqualFold(ui.name, oc.ConstraintName) {
 				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 			}
+		}
+		// 5. Case-insensitive fallback for synthesized primary key constraint name.
+		if strings.EqualFold(oc.ConstraintName, table+"_pkey") ||
+			(meta.Name != "" && strings.EqualFold(oc.ConstraintName, meta.Name+"_pkey")) {
+			return onConflictTarget{matchPK: true}, nil
 		}
 		return onConflictTarget{}, fmt.Errorf("%w: constraint %q", ErrInvalidOnConflictTarget, oc.ConstraintName)
 	}

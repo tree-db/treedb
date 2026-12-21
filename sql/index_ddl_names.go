@@ -156,16 +156,34 @@ func pgIndexNameAddition(cols []IndexColumnSpec) string {
 // collision. PostgreSQL uses _idx for CREATE UNIQUE INDEX too (_key is only
 // for UNIQUE constraints).
 func pgDefaultIndexName(table string, cols []IndexColumnSpec, taken func(string) bool) string {
+	return pgDefaultIndexNameWithLabel(table, cols, "idx", taken)
+}
+
+// pgDefaultUniqueConstraintName mirrors PostgreSQL's default naming for
+// unnamed UNIQUE constraints: <table>_<cols>_key, then _key1, _key2, ... on
+// collision.
+func pgDefaultUniqueConstraintName(table string, cols []IndexColumnSpec, taken func(string) bool) string {
+	return pgDefaultIndexNameWithLabel(table, cols, "key", taken)
+}
+
+func pgDefaultIndexNameWithLabel(table string, cols []IndexColumnSpec, baseLabel string, taken func(string) bool) string {
 	name1 := bareTableQualifier(table)
 	name2 := pgIndexNameAddition(cols)
-	label := "idx"
+	label := baseLabel
 	for pass := 1; ; pass++ {
 		name := pgMakeObjectName(name1, name2, label)
 		if !taken(name) {
 			return name
 		}
-		label = "idx" + strconv.Itoa(pass)
+		label = baseLabel + strconv.Itoa(pass)
 	}
+}
+
+func relationSchemaQualifier(tableName string) string {
+	if dot := strings.LastIndexByte(tableName, '.'); dot > 0 {
+		return tableName[:dot]
+	}
+	return "public"
 }
 
 func addMetaRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
@@ -178,6 +196,39 @@ func addMetaRelationNames(set map[string]struct{}, meta collections.CollectionMe
 	}
 	for _, idx := range meta.VectorIndexes {
 		set[idx.Name] = struct{}{}
+	}
+}
+
+func checkIndexNameNotConstraint(stmt *CreateIndexStmt, metas []collections.CollectionMeta) error {
+	if stmt == nil || stmt.Name == "" {
+		return nil
+	}
+	targetSchema := relationSchemaQualifier(stmt.Table)
+	for _, m := range metas {
+		if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+			continue
+		}
+		for _, idx := range m.Indexes {
+			if idx.Constraint && idx.Name == stmt.Name {
+				if stmt.IfNotExists && m.Name == stmt.Table {
+					continue
+				}
+				return schemaErr("42P07", "relation %q already exists", stmt.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
+	addMetaRelationNames(set, meta)
+	if meta.Options.RowSchema != nil {
+		for _, col := range meta.Options.RowSchema.Columns {
+			if col.PrimaryKey {
+				set[bareTableQualifier(meta.Name)+"_pkey"] = struct{}{}
+				break
+			}
+		}
 	}
 }
 
@@ -337,6 +388,28 @@ func resolveDropIndexTargets(stmt *DropIndexStmt, metas []collections.Collection
 	return out, nil
 }
 
+func preflightDropIndexConstraintOwnership(targets []*DropIndexStmt, metas []collections.CollectionMeta) error {
+	metaByName := make(map[string]collections.CollectionMeta, len(metas))
+	for _, m := range metas {
+		metaByName[m.Name] = m
+	}
+	for _, t := range targets {
+		m, ok := metaByName[t.Table]
+		if !ok {
+			continue
+		}
+		for _, idx := range m.Indexes {
+			if idx.Name == t.Name && idx.Constraint {
+				return &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, t.Table),
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // execDropIndexStmt is the autocommit entry point for DROP INDEX.
 func (c *sqlConn) execDropIndexStmt(ctx context.Context, s *DropIndexStmt) (driver.Result, error) {
 	mgr := c.connector.mgr
@@ -363,6 +436,9 @@ func (c *sqlConn) execDropIndexStmt(ctx context.Context, s *DropIndexStmt) (driv
 	if err != nil {
 		return nil, err
 	}
+	if err := preflightDropIndexConstraintOwnership(targets, metas); err != nil {
+		return nil, err
+	}
 	for _, t := range targets {
 		if err := execDropIndexWithBarrier(ctx, mgr, t, false); err != nil {
 			return nil, err
@@ -385,6 +461,9 @@ func (c *sqlConn) execDropIndexByNameInTx(ctx context.Context, stmt *DropIndexSt
 	}
 	targets, err := resolveDropIndexTargets(stmt, metas)
 	if err != nil {
+		return nil, err
+	}
+	if err := preflightDropIndexConstraintOwnership(targets, metas); err != nil {
 		return nil, err
 	}
 	for _, t := range targets {

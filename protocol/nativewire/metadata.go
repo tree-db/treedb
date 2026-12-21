@@ -305,7 +305,7 @@ func decodeCollectionMetaForPurpose(src []byte, create bool) (collections.Collec
 }
 
 func indexDefinitionHasExtendedOptions(def collections.IndexDefinition) bool {
-	return def.Sparse || def.ExpireAfterSeconds != nil || def.PartialFilter != nil || len(def.Components) > 0
+	return def.Sparse || def.Constraint || def.ExpireAfterSeconds != nil || def.PartialFilter != nil || len(def.Components) > 0
 }
 
 func encodeIndexDefinition(def collections.IndexDefinition) ([]byte, error) {
@@ -349,6 +349,9 @@ func appendIndexDefinition(dst []byte, def collections.IndexDefinition, withVers
 		for _, comp := range def.Components {
 			dst = appendString(dst, comp.Field)
 			dst = binary.AppendVarint(dst, int64(comp.Direction))
+		}
+		if def.Constraint {
+			dst = appendBool(dst, true)
 		}
 	}
 	return dst, nil
@@ -473,6 +476,13 @@ func decodeIndexDefinitionAt(src []byte, off int, withVersion bool) (collections
 					})
 				}
 				def.Components = comps
+			}
+			if off < len(src) {
+				constraint, err := readBool(src, &off)
+				if err != nil {
+					return collections.IndexDefinition{}, 0, err
+				}
+				def.Constraint = constraint
 			}
 		}
 	}

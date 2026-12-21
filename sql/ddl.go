@@ -758,6 +758,35 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	return execCreateTableWithCreated(ctx, mgr, stmt, tempOwnerOut, nil)
 }
 
+func dropConstraintAction(
+	act AlterTableAction,
+	newChecks *[]collections.RowCheckConstraint,
+	newFKs *[]collections.RowForeignKeyConstraint,
+	indexes []collections.IndexDefinition,
+	dropIdx map[string]bool,
+) bool {
+	// Pass 1: exact match across all constraint kinds.
+	for ci, existing := range *newChecks {
+		if existing.Name == act.ConstraintName {
+			*newChecks = append((*newChecks)[:ci], (*newChecks)[ci+1:]...)
+			return true
+		}
+	}
+	for fi, existing := range *newFKs {
+		if existing.Name == act.ConstraintName {
+			*newFKs = append((*newFKs)[:fi], (*newFKs)[fi+1:]...)
+			return true
+		}
+	}
+	for _, existing := range indexes {
+		if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
+			dropIdx[existing.Name] = true
+			return true
+		}
+	}
+	return false
+}
+
 func execCreateTableWithCreated(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -774,6 +803,11 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
 	}
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
+	}
+	defer unlockBarrier()
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
 		return err
@@ -799,10 +833,10 @@ func createTableCollectionWithStatus(mgr *collections.CollectionManager, meta co
 }
 
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
-	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
-	// expanding LIKE sources if the destination table already exists (e.g.
-	// when the original LIKE source has since been dropped).
-	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+	// For CREATE TABLE IF NOT EXISTS, short-circuit before expanding LIKE
+	// sources or validating constraint/index name collisions if the destination
+	// table already exists.
+	if stmt.IfNotExists {
 		exists, err := tableExists(mgr, stmt.Name)
 		if err != nil {
 			return err
@@ -1612,6 +1646,228 @@ func buildCreateTableMetaWithTxAndCatalog(
 			TextIndexes:   copiedTextIndexes,
 			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
 		}
+
+		// Materialize inline column-level and table-level UNIQUE constraints
+		// as unique B-tree indexes using the existing CREATE UNIQUE INDEX helper.
+		var uniqueConstraints []UniqueConstraintDef
+		for _, col := range stmt.Columns {
+			uniqueConstraints = append(uniqueConstraints, col.UniqueConstraints...)
+		}
+		uniqueConstraints = append(uniqueConstraints, stmt.UniqueConstraints...)
+		hasCopiedUniqueConstraint := false
+		for _, idx := range outMeta.Indexes {
+			if idx.Constraint {
+				hasCopiedUniqueConstraint = true
+				break
+			}
+		}
+		if stmt.PartitionBy != nil && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
+			}
+		}
+		if engine == collections.EngineDocument && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
+			}
+		}
+		if outMeta.Options.RowSchema == nil && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints require a row schema on table %q", stmt.Name),
+			}
+		}
+		if len(uniqueConstraints) > 0 || stmt.Name != reservedViewsCollection {
+			var (
+				metas []collections.CollectionMeta
+				lErr  error
+			)
+			if listCatalogMetas != nil {
+				metas, lErr = listCatalogMetas()
+			} else if mgr != nil {
+				metas, lErr = mgr.ListCollections()
+			}
+			if lErr != nil {
+				return lErr
+			}
+			targetSchema := relationSchemaQualifier(stmt.Name)
+			targetBare := bareTableQualifier(stmt.Name)
+			targetPKName := ""
+			if hasPrimaryKey {
+				targetPKName = targetBare + "_pkey"
+			}
+			for _, m := range metas {
+				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+					continue
+				}
+				for _, idx := range m.Indexes {
+					if !idx.Constraint {
+						continue
+					}
+					if idx.Name == targetBare {
+						return schemaErr("42P07", "relation %q already exists", targetBare)
+					}
+					if targetPKName != "" && idx.Name == targetPKName {
+						return schemaErr("42P07", "relation %q already exists", targetPKName)
+					}
+				}
+			}
+			if len(uniqueConstraints) > 0 {
+				taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints)+1)
+				for _, m := range metas {
+					if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+						continue
+					}
+					addMetaConstraintRelationNames(taken, m)
+				}
+				addMetaConstraintRelationNames(taken, outMeta)
+				constraintNames := make(map[string]struct{})
+				if outMeta.Options.RowSchema != nil {
+					for _, cc := range outMeta.Options.RowSchema.CheckConstraints {
+						if cc.Name != "" {
+							constraintNames[cc.Name] = struct{}{}
+							taken[cc.Name] = struct{}{}
+						}
+					}
+					for _, fk := range outMeta.Options.RowSchema.ForeignKeys {
+						if fk.Name != "" {
+							constraintNames[fk.Name] = struct{}{}
+							taken[fk.Name] = struct{}{}
+						}
+					}
+				}
+				for _, cc := range stmt.Checks {
+					if cc.Name != "" {
+						constraintNames[cc.Name] = struct{}{}
+						taken[cc.Name] = struct{}{}
+					}
+				}
+				for _, fk := range stmt.ForeignKeys {
+					if fk.Name != "" {
+						constraintNames[fk.Name] = struct{}{}
+						taken[fk.Name] = struct{}{}
+					}
+				}
+				for _, col := range stmt.Columns {
+					for _, cc := range col.Checks {
+						if cc.Name != "" {
+							constraintNames[cc.Name] = struct{}{}
+							taken[cc.Name] = struct{}{}
+						}
+					}
+					for _, fk := range col.ForeignKeys {
+						if fk.Name != "" {
+							constraintNames[fk.Name] = struct{}{}
+							taken[fk.Name] = struct{}{}
+						}
+					}
+				}
+				var pkConstraintName string
+				if hasPrimaryKey {
+					pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
+					taken[pkConstraintName] = struct{}{}
+				}
+				// Pre-register all explicit UNIQUE constraint names before allocating
+				// default names for unnamed constraints so an unnamed constraint never
+				// steals a name explicitly requested by a later constraint.
+				for _, uc := range uniqueConstraints {
+					if uc.Name == "" {
+						continue
+					}
+					if pkConstraintName != "" && uc.Name == pkConstraintName {
+						return schemaErr("42P07", "relation %q already exists", uc.Name)
+					}
+					if _, dup := constraintNames[uc.Name]; dup {
+						return schemaErr("42710", "constraint %q for relation %q already exists", uc.Name, stmt.Name)
+					}
+					if _, dup := taken[uc.Name]; dup {
+						return schemaErr("42P07", "relation %q already exists", uc.Name)
+					}
+					taken[uc.Name] = struct{}{}
+					constraintNames[uc.Name] = struct{}{}
+				}
+				colIdxByFold := make(map[string]int, len(stmt.Columns))
+				for i, col := range stmt.Columns {
+					if col.Name == strings.ToLower(col.Name) || col.foldName {
+						folded := strings.ToLower(col.Name)
+						if _, exists := colIdxByFold[folded]; !exists {
+							colIdxByFold[folded] = i
+						}
+					}
+				}
+				for _, uc := range uniqueConstraints {
+					if len(uc.Columns) == 0 {
+						return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
+					}
+					idxCols := make([]IndexColumnSpec, len(uc.Columns))
+					nameCols := make([]IndexColumnSpec, len(uc.Columns))
+					hasNullableCol := false
+					for i, colName := range uc.Columns {
+						resolvedIdx := -1
+						if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
+							// Unquoted table-level column reference: fold first so
+							// UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
+							if idx, ok := colIdxByFold[strings.ToLower(colName)]; ok {
+								resolvedIdx = idx
+							}
+						} else if idx, ok := colIdxByName[colName]; ok {
+							resolvedIdx = idx
+						}
+						if resolvedIdx < 0 {
+							return &SQLStateError{
+								Code:    "42703",
+								Message: fmt.Sprintf("column %q named in key does not exist", colName),
+							}
+						}
+						col := stmt.Columns[resolvedIdx]
+						if col.Nullable {
+							hasNullableCol = true
+						}
+						idxCols[i] = IndexColumnSpec{Column: col.Name}
+						nameCol := col.Name
+						if col.foldName {
+							nameCol = strings.ToLower(col.Name)
+						}
+						nameCols[i] = IndexColumnSpec{Column: nameCol}
+					}
+					idxName := uc.Name
+					if idxName == "" {
+						idxName = pgDefaultUniqueConstraintName(stmt.Name, nameCols, func(n string) bool {
+							_, ok := taken[n]
+							return ok
+						})
+						taken[idxName] = struct{}{}
+						constraintNames[idxName] = struct{}{}
+					}
+					var idxOpts []DDLOption
+					if hasNullableCol {
+						// PostgreSQL UNIQUE defaults to NULLS DISTINCT; only mark
+						// the index sparse when at least one key column is nullable
+						// so all-NOT-NULL UNIQUE indexes stay eligible for planner
+						// index lookups.
+						idxOpts = []DDLOption{{Key: "sparse", Value: "true"}}
+					}
+					nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
+						Name:    idxName,
+						Table:   stmt.Name,
+						Kind:    IndexKindBTree,
+						Unique:  true,
+						Columns: idxCols,
+						Options: idxOpts,
+					})
+					if idxErr != nil {
+						return idxErr
+					}
+					if len(nextMeta.Indexes) > 0 {
+						nextMeta.Indexes[len(nextMeta.Indexes)-1].Constraint = true
+					}
+					outMeta = nextMeta
+				}
+			}
+		}
+
 		outEng = engine
 		return nil
 	}()
@@ -1654,12 +1910,61 @@ func expandCreateTableLikes(
 			}
 			addMetaRelationNames(takenNames, m)
 		}
+		for _, cc := range stmt.Checks {
+			if cc.Name != "" {
+				takenNames[cc.Name] = struct{}{}
+			}
+		}
+		for _, fk := range stmt.ForeignKeys {
+			if fk.Name != "" {
+				takenNames[fk.Name] = struct{}{}
+			}
+		}
+		for _, uc := range stmt.UniqueConstraints {
+			if uc.Name != "" {
+				takenNames[uc.Name] = struct{}{}
+			}
+		}
+		for _, col := range stmt.Columns {
+			for _, cc := range col.Checks {
+				if cc.Name != "" {
+					takenNames[cc.Name] = struct{}{}
+				}
+			}
+			for _, fk := range col.ForeignKeys {
+				if fk.Name != "" {
+					takenNames[fk.Name] = struct{}{}
+				}
+			}
+			for _, uc := range col.UniqueConstraints {
+				if uc.Name != "" {
+					takenNames[uc.Name] = struct{}{}
+				}
+			}
+		}
+		for _, lc := range stmt.Likes {
+			if !lc.IncludeConstraints {
+				continue
+			}
+			srcMeta, err := lookupLikeSourceMeta(ctx, mgr, tx, lc.SourceTable)
+			if err != nil {
+				return err
+			}
+			if srcMeta.Options.RowSchema != nil {
+				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
+					if cc.Name != "" {
+						takenNames[cc.Name] = struct{}{}
+					}
+				}
+			}
+		}
 		return nil
 	}
 
 	expanded := *stmt
 	expanded.Columns = make([]ColumnDef, 0, len(stmt.Columns))
 	expanded.Checks = append([]CheckConstraintDef(nil), stmt.Checks...)
+	expanded.UniqueConstraints = append([]UniqueConstraintDef(nil), stmt.UniqueConstraints...)
 	expanded.Likes = nil
 
 	var (
@@ -2205,9 +2510,15 @@ func execCreateTableAsSelect(
 	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
 	}
-	// Serialize destination creation, population, and failure rollback under a
-	// single exclusive table lock so concurrent DDL cannot drop/replace the
-	// table between creation and rollback.
+	// Serialize destination creation, population, and failure rollback under the
+	// DDL barrier + exclusive table lock so concurrent DDL cannot collide with
+	// constraint-backed UNIQUE index names or drop/replace the table between
+	// creation and rollback.
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return 0, err
+	}
+	defer unlockBarrier()
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
 		return 0, err
@@ -4380,6 +4691,10 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 }
 
 func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier bool) error {
+	return execCreateIndexWithBarrierAndCheck(ctx, mgr, stmt, acquireBarrier, true)
+}
+
+func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier, checkConstraintNames bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -4410,6 +4725,13 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	meta := col.Meta()
+	if checkConstraintNames && stmt.Name != "" {
+		if metas, lErr := mgr.ListCollections(); lErr != nil {
+			return lErr
+		} else if err := checkIndexNameNotConstraint(stmt, metas); err != nil {
+			return err
+		}
+	}
 	if stmt, err = withDefaultIndexName(mgr, stmt, meta); err != nil {
 		return err
 	}
@@ -4864,6 +5186,12 @@ func execDropIndexWithBarrier(ctx context.Context, mgr *collections.CollectionMa
 	meta := col.Meta()
 	for _, idx := range meta.Indexes {
 		if idx.Name == stmt.Name {
+			if idx.Constraint {
+				return &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, stmt.Table),
+				}
+			}
 			_, err := col.DropIndex(stmt.Name)
 			return err
 		}
@@ -6029,6 +6357,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			cname := cc.Name
 			if cname != "" {
 				if _, dup := usedNames[cname]; dup {
@@ -6059,6 +6392,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			selfSchema := &collections.RowSchema{Columns: curCols, OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs}
 			rfk, err := resolveForeignKeyDef(mgr, nil, stmt.Table, selfSchema, colByName, usedNames, *act.ForeignKey)
 			if err != nil {
@@ -6068,23 +6406,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			addedFKs = append(addedFKs, rfk)
 			continue
 		case AlterActionDropConstraint:
-			found := false
-			for ci, existing := range newChecks {
-				if existing.Name == act.ConstraintName {
-					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
-					found = true
-					break
-				}
-			}
-			if !found {
-				for fi, existing := range newFKs {
-					if existing.Name == act.ConstraintName {
-						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
-						found = true
-						break
-					}
-				}
-			}
+			found := dropConstraintAction(act, &newChecks, &newFKs, meta.Indexes, dropIdx)
 			if !found && !act.IfExists {
 				return fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}
@@ -6113,6 +6435,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix)
 			}
 			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
+				if dropIdx[ix] {
+					continue
+				}
 				if !act.Cascade {
 					return fmt.Errorf("treedb/sql: cannot drop column %q because index %q depends on it (use CASCADE)", c.def.Name, ix)
 				}
@@ -6155,8 +6480,10 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.retyped {
 				return fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, c.def.Name)
 			}
-			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
-				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
+			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
+				if !dropIdx[ix] {
+					return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
+				}
 			}
 			colDef := ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims}
 			mc, mErr := mapSQLColumnTypeWithMgr(mgr, colDef)
@@ -6380,6 +6707,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	tempMeta.Indexes = nil
 	for _, ix := range meta.Indexes {
 		if !dropIdx[ix.Name] {
+			if ix.Constraint && ix.Unique && !ix.Sparse && indexHasNullableColumn(ix, newCols) {
+				ix.Sparse = true
+			}
 			tempMeta.Indexes = append(tempMeta.Indexes, ix)
 		}
 	}
@@ -6393,6 +6723,22 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		return err
 	}
 	return nil
+}
+
+func indexHasNullableColumn(idx collections.IndexDefinition, cols []collections.RowColumnDef) bool {
+	nullable := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		nullable[c.Name] = c.Nullable
+	}
+	if len(idx.Components) > 0 {
+		for _, comp := range idx.Components {
+			if nullable[comp.Field] {
+				return true
+			}
+		}
+		return false
+	}
+	return nullable[idx.Field]
 }
 
 // alterFieldMatches reports whether an index field is the column or a dotted subpath of it.
@@ -7025,6 +7371,12 @@ func stageDropIndexOnMeta(meta collections.CollectionMeta, stmt *DropIndexStmt) 
 	}
 	for i, idx := range meta.Indexes {
 		if idx.Name == stmt.Name {
+			if idx.Constraint {
+				return meta, false, &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, stmt.Table),
+				}
+			}
 			next := make([]collections.IndexDefinition, 0, len(meta.Indexes)-1)
 			next = append(next, meta.Indexes[:i]...)
 			next = append(next, meta.Indexes[i+1:]...)

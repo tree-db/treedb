@@ -326,22 +326,31 @@ type ForeignKeyConstraintDef struct {
 	InitiallyDeferred bool
 }
 
+// UniqueConstraintDef represents an inline column-level or table-level UNIQUE
+// constraint declared inside CREATE TABLE.
+type UniqueConstraintDef struct {
+	Name       string
+	Columns    []string
+	QuotedCols []bool
+}
+
 // ColumnDef declares one typed column in a CREATE TABLE statement.
 type ColumnDef struct {
-	Name          string
-	TypeName      string // normalized uppercase SQL type name
-	declaredType  string // SQL type spelling with a retained modifier
-	foldName      bool   // unquoted identifier with a distinct folded spelling
-	VectorDims    int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
-	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
-	PrimaryKey    bool
-	AutoIncrement bool   // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
-	GeneratedExpr string // non-empty for GENERATED ALWAYS AS (expr) STORED columns
-	GeneratedAST  Expr   // parsed AST for GeneratedExpr
-	DefaultExpr   string // non-empty for DEFAULT <expr> columns
-	DefaultAST    Expr   // parsed AST for DefaultExpr
-	Checks        []CheckConstraintDef
-	ForeignKeys   []ForeignKeyConstraintDef
+	Name              string
+	TypeName          string // normalized uppercase SQL type name
+	declaredType      string // SQL type spelling with a retained modifier
+	foldName          bool   // unquoted identifier with a distinct folded spelling
+	VectorDims        int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
+	Nullable          bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
+	PrimaryKey        bool
+	AutoIncrement     bool   // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
+	GeneratedExpr     string // non-empty for GENERATED ALWAYS AS (expr) STORED columns
+	GeneratedAST      Expr   // parsed AST for GeneratedExpr
+	DefaultExpr       string // non-empty for DEFAULT <expr> columns
+	DefaultAST        Expr   // parsed AST for DefaultExpr
+	Checks            []CheckConstraintDef
+	ForeignKeys       []ForeignKeyConstraintDef
+	UniqueConstraints []UniqueConstraintDef
 }
 
 // DDLListDirection records the optional sort direction attached to an item in a
@@ -381,25 +390,26 @@ type CreateTableLikeClause struct {
 //	[ENGINE = document|row|column|hybrid|vector]
 //	[WITH (key = val, ...)]
 type CreateTableStmt struct {
-	Name            string
-	Temporary       bool
-	Unlogged        bool
-	IfNotExists     bool
-	Columns         []ColumnDef
-	HasColumnList   bool // true when (...) was explicitly written, including empty ()
-	Likes           []CreateTableLikeClause
-	TablePrimaryKey string // deferred table-level PRIMARY KEY column resolved after LIKE expansion
-	Checks          []CheckConstraintDef
-	ForeignKeys     []ForeignKeyConstraintDef
-	Engine          string
-	HasEngine       bool
-	OrderBy         []string
-	Options         []DDLOption
-	AsSelect        *SelectStmt
-	WithNoData      bool
-	PartitionBy     *PartitionSpec
-	PartitionOf     *PartitionOfSpec
-	NumParam        int
+	Name              string
+	Temporary         bool
+	Unlogged          bool
+	IfNotExists       bool
+	Columns           []ColumnDef
+	HasColumnList     bool // true when (...) was explicitly written, including empty ()
+	Likes             []CreateTableLikeClause
+	TablePrimaryKey   string // deferred table-level PRIMARY KEY column resolved after LIKE expansion
+	Checks            []CheckConstraintDef
+	ForeignKeys       []ForeignKeyConstraintDef
+	UniqueConstraints []UniqueConstraintDef
+	Engine            string
+	HasEngine         bool
+	OrderBy           []string
+	Options           []DDLOption
+	AsSelect          *SelectStmt
+	WithNoData        bool
+	PartitionBy       *PartitionSpec
+	PartitionOf       *PartitionOfSpec
+	NumParam          int
 }
 
 func (*CreateTableStmt) stmtNode() {}
@@ -524,6 +534,7 @@ type AlterTableAction struct {
 	VectorDims         int
 	Using              Expr // optional TYPE ... USING expression
 	ConstraintName     string
+	ConstraintQuoted   bool
 	Check              *CheckConstraintDef
 	ForeignKey         *ForeignKeyConstraintDef
 	PartitionName      string

@@ -313,7 +313,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if stmt.AsSelect != nil {
 		return c.execCreateTableAsSelectInTx(ctx, stmt, params)
 	}
-	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+	if stmt.IfNotExists {
 		exists, err := c.activeTx.CollectionExistsInTx(stmt.Name)
 		if err != nil {
 			return nil, err
@@ -534,6 +534,13 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
+	}
+	if stmt.Name != "" {
+		if metas, lErr := c.txIndexCatalogMetas(); lErr != nil {
+			return nil, lErr
+		} else if err := checkIndexNameNotConstraint(stmt, metas); err != nil {
+			return nil, err
+		}
 	}
 	if stmt, err = c.withDefaultIndexNameInTx(stmt, meta); err != nil {
 		return nil, err
@@ -991,6 +998,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			cname := cc.Name
 			if cname != "" {
 				if _, dup := usedNames[cname]; dup {
@@ -1021,6 +1033,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					usedNames[existing.Name] = struct{}{}
 				}
 			}
+			for _, existing := range meta.Indexes {
+				if existing.Constraint && !dropIdx[existing.Name] && existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
 			selfSchema := &collections.RowSchema{Columns: curCols, OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs}
 			rfk, err := resolveForeignKeyDef(c.connector.mgr, c.activeTx, stmt.Table, selfSchema, colByName, usedNames, *act.ForeignKey)
 			if err != nil {
@@ -1030,23 +1047,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			addedFKs = append(addedFKs, rfk)
 			continue
 		case AlterActionDropConstraint:
-			found := false
-			for ci, existing := range newChecks {
-				if existing.Name == act.ConstraintName {
-					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
-					found = true
-					break
-				}
-			}
-			if !found {
-				for fi, existing := range newFKs {
-					if existing.Name == act.ConstraintName {
-						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
-						found = true
-						break
-					}
-				}
-			}
+			found := dropConstraintAction(act, &newChecks, &newFKs, meta.Indexes, dropIdx)
 			if !found && !act.IfExists {
 				return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}
@@ -1075,6 +1076,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 				return nil, fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, colPlan.def.Name, tix)
 			}
 			for _, ix := range alterIndexesOnColumn(meta, colPlan.def.Name) {
+				if dropIdx[ix] {
+					continue
+				}
 				if !act.Cascade {
 					return nil, fmt.Errorf("treedb/sql: cannot drop column %q because index %q depends on it (use CASCADE)", colPlan.def.Name, ix)
 				}
@@ -1111,8 +1115,10 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if colPlan.retyped {
 				return nil, fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, colPlan.def.Name)
 			}
-			if len(alterIndexesOnColumn(meta, colPlan.def.Name)) > 0 {
-				return nil, fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, colPlan.def.Name)
+			for _, ix := range alterIndexesOnColumn(meta, colPlan.def.Name) {
+				if !dropIdx[ix] {
+					return nil, fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, colPlan.def.Name)
+				}
 			}
 			mc, mErr := mapSQLColumnType(ColumnDef{Name: colPlan.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
 			if mErr != nil {
@@ -1322,6 +1328,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	newMeta.Indexes = nil
 	for _, ix := range meta.Indexes {
 		if !dropIdx[ix.Name] {
+			if ix.Constraint && ix.Unique && !ix.Sparse && indexHasNullableColumn(ix, newCols) {
+				ix.Sparse = true
+			}
 			newMeta.Indexes = append(newMeta.Indexes, ix)
 		}
 	}
@@ -1588,6 +1597,249 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		return err
 	}
 
+	// 2b. Re-check constraint-backed UNIQUE index names on newly staged CREATE
+	// TABLEs (including dropped-and-recreated tables) against the live catalog
+	// overlaid with this transaction's final metadata for altered/dropped tables,
+	// scoped to each table's schema, before publishing any table.
+	stagedCreatedSet := make(map[string]bool)
+	stagedOverlaySet := make(map[string]bool)
+	hasStagedUniqueConstraint := false
+	for _, st := range stagedList {
+		if st.StagedCreated {
+			stagedCreatedSet[st.Name] = true
+			if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
+				for _, idx := range stMeta.Indexes {
+					if idx.Constraint {
+						hasStagedUniqueConstraint = true
+					}
+				}
+			}
+		} else if st.SchemaAltered {
+			stagedOverlaySet[st.Name] = true
+		}
+	}
+	hasPendingCreateIndex := false
+	for _, op := range ddlOps {
+		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex {
+			stagedOverlaySet[op.table] = true
+		}
+		if op.kind == txDDLOpCreateIndex && op.createIdx != nil && op.createIdx.Name != "" {
+			hasPendingCreateIndex = true
+		}
+	}
+	if hasStagedUniqueConstraint || len(stagedCreatedSet) > 0 || hasPendingCreateIndex {
+		liveMetas, lErr := mgr.ListCollections()
+		if lErr != nil {
+			releaseStagedRefs()
+			cleanupRolledBackSerialSequencesLocked(mgr, tx)
+			_ = tx.Abort()
+			return lErr
+		}
+		liveTakenBySchema := make(map[string]map[string]struct{})
+		liveConstraintIdxBySchema := make(map[string]map[string]struct{})
+		addLive := func(m collections.CollectionMeta) {
+			sc := relationSchemaQualifier(m.Name)
+			set := liveTakenBySchema[sc]
+			if set == nil {
+				set = make(map[string]struct{})
+				liveTakenBySchema[sc] = set
+			}
+			addMetaConstraintRelationNames(set, m)
+			cset := liveConstraintIdxBySchema[sc]
+			if cset == nil {
+				cset = make(map[string]struct{})
+				liveConstraintIdxBySchema[sc] = cset
+			}
+			for _, idx := range m.Indexes {
+				if idx.Constraint {
+					cset[idx.Name] = struct{}{}
+				}
+			}
+		}
+		for _, m := range liveMetas {
+			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] || stagedCreatedSet[m.Name] {
+				continue
+			}
+			if stagedOverlaySet[m.Name] {
+				if eff, mErr := tx.Meta(m.Name); mErr == nil {
+					addLive(eff)
+					continue
+				}
+			}
+			addLive(m)
+		}
+		// Reject staged CREATE TABLE whose own name or synthesized <table>_pkey
+		// collides with an existing constraint-backed UNIQUE index name in the
+		// same schema.
+		for _, st := range stagedList {
+			if !st.StagedCreated || st.Name == reservedViewsCollection {
+				continue
+			}
+			sc := relationSchemaQualifier(st.Name)
+			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+				bare := bareTableQualifier(st.Name)
+				if _, dup := cset[bare]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", bare)
+				}
+				if stMeta, mErr := tx.Meta(st.Name); mErr == nil && stMeta.Options.RowSchema != nil {
+					for _, col := range stMeta.Options.RowSchema.Columns {
+						if col.PrimaryKey {
+							pkName := bare + "_pkey"
+							if _, dup := cset[pkName]; dup {
+								releaseStagedRefs()
+								cleanupRolledBackSerialSequencesLocked(mgr, tx)
+								_ = tx.Abort()
+								return schemaErr("42P07", "relation %q already exists", pkName)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+		// First reserve staged-created table names, synthesized <table>_pkey
+		// names, and ordinary (non-constraint) indexes before checking staged
+		// constraint-backed UNIQUE index names against liveTakenBySchema.
+		stagedMetas := make(map[string]collections.CollectionMeta)
+		for _, st := range stagedList {
+			if !st.StagedCreated {
+				continue
+			}
+			stMeta, mErr := tx.Meta(st.Name)
+			if mErr != nil {
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
+				_ = tx.Abort()
+				return mErr
+			}
+			stagedMetas[st.Name] = stMeta
+			sc := relationSchemaQualifier(st.Name)
+			taken := liveTakenBySchema[sc]
+			if taken == nil {
+				taken = make(map[string]struct{})
+				liveTakenBySchema[sc] = taken
+			}
+			taken[bareTableQualifier(stMeta.Name)] = struct{}{}
+			if stMeta.Options.RowSchema != nil {
+				for _, col := range stMeta.Options.RowSchema.Columns {
+					if col.PrimaryKey {
+						taken[bareTableQualifier(stMeta.Name)+"_pkey"] = struct{}{}
+						break
+					}
+				}
+			}
+			for _, idx := range stMeta.Indexes {
+				if !idx.Constraint {
+					if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+						if _, dup := cset[idx.Name]; dup {
+							releaseStagedRefs()
+							cleanupRolledBackSerialSequencesLocked(mgr, tx)
+							_ = tx.Abort()
+							return schemaErr("42P07", "relation %q already exists", idx.Name)
+						}
+					}
+					taken[idx.Name] = struct{}{}
+				}
+			}
+			for _, idx := range stMeta.TextIndexes {
+				if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+					if _, dup := cset[idx.Name]; dup {
+						releaseStagedRefs()
+						cleanupRolledBackSerialSequencesLocked(mgr, tx)
+						_ = tx.Abort()
+						return schemaErr("42P07", "relation %q already exists", idx.Name)
+					}
+				}
+				taken[idx.Name] = struct{}{}
+			}
+			for _, idx := range stMeta.VectorIndexes {
+				if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+					if _, dup := cset[idx.Name]; dup {
+						releaseStagedRefs()
+						cleanupRolledBackSerialSequencesLocked(mgr, tx)
+						_ = tx.Abort()
+						return schemaErr("42P07", "relation %q already exists", idx.Name)
+					}
+				}
+				taken[idx.Name] = struct{}{}
+			}
+		}
+		for _, st := range stagedList {
+			if !st.StagedCreated {
+				continue
+			}
+			stMeta := stagedMetas[st.Name]
+			sc := relationSchemaQualifier(st.Name)
+			taken := liveTakenBySchema[sc]
+			for _, idx := range stMeta.Indexes {
+				if !idx.Constraint {
+					continue
+				}
+				if _, dup := taken[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+				taken[idx.Name] = struct{}{}
+				cset := liveConstraintIdxBySchema[sc]
+				if cset == nil {
+					cset = make(map[string]struct{})
+					liveConstraintIdxBySchema[sc] = cset
+				}
+				cset[idx.Name] = struct{}{}
+			}
+		}
+		// Reject final non-constraint indexes on altered/existing tables whose
+		// name collides with a constraint-backed UNIQUE index in the same schema.
+		// Using final tx.Meta skips indexes created and subsequently dropped
+		// within the same transaction.
+		for tblName := range stagedOverlaySet {
+			if droppedSet[tblName] || stagedCreatedSet[tblName] {
+				continue
+			}
+			effMeta, mErr := tx.Meta(tblName)
+			if mErr != nil {
+				continue
+			}
+			sc := relationSchemaQualifier(tblName)
+			cset := liveConstraintIdxBySchema[sc]
+			if cset == nil {
+				continue
+			}
+			for _, idx := range effMeta.Indexes {
+				if idx.Constraint {
+					continue
+				}
+				if _, dup := cset[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+			for _, idx := range effMeta.TextIndexes {
+				if _, dup := cset[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+			for _, idx := range effMeta.VectorIndexes {
+				if _, dup := cset[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+		}
+	}
+
 	// 3. Re-validate pending UNIQUE B-tree indexes on existing non-dropped,
 	// non-early-phase tables against final RYOW state before Phase 1/4 so
 	// duplicates inserted after CREATE UNIQUE INDEX cannot commit partially.
@@ -1761,7 +2013,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		switch op.kind {
 		case txDDLOpCreateIndex:
-			if err := execCreateIndexWithBarrier(ctx, mgr, op.createIdx, false); err != nil {
+			if err := execCreateIndexWithBarrierAndCheck(ctx, mgr, op.createIdx, false, false); err != nil {
 				return err
 			}
 		case txDDLOpDropIndex:

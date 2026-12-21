@@ -252,6 +252,35 @@ func quoteShowCreateIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// quotePGUniqueIdent double-quotes name when it is not a plain lowercase
+// ASCII identifier (preserving case-sensitive quoted names in SHOW CREATE TABLE).
+func quotePGUniqueIdent(name string) string {
+	if name == "" {
+		return `""`
+	}
+	needsQuote := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z' || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLower {
+			needsQuote = true
+			break
+		}
+		if !isLower && !isDigit {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote && lookupKeyword(strings.ToUpper(name)) != TokIdent {
+		needsQuote = true
+	}
+	if !needsQuote {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 func quoteShowCreateTableName(name string) string {
 	if !strings.Contains(name, ".") {
 		return quoteShowCreateIdent(name)
@@ -317,7 +346,7 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			var cb strings.Builder
 			if cc.Name != "" {
 				cb.WriteString("CONSTRAINT ")
-				cb.WriteString(quoteShowCreateIdent(cc.Name))
+				cb.WriteString(quotePGUniqueIdent(cc.Name))
 				cb.WriteByte(' ')
 			}
 			cb.WriteString("CHECK (")
@@ -329,7 +358,7 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			var fb strings.Builder
 			if fk.Name != "" {
 				fb.WriteString("CONSTRAINT ")
-				fb.WriteString(quoteShowCreateIdent(fk.Name))
+				fb.WriteString(quotePGUniqueIdent(fk.Name))
 				fb.WriteByte(' ')
 			}
 			qCols := make([]string, len(fk.Columns))
@@ -362,6 +391,29 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 				}
 			}
 			colDefs = append(colDefs, fb.String())
+		}
+		for _, idx := range meta.Indexes {
+			if !idx.Constraint {
+				continue
+			}
+			var ub strings.Builder
+			if idx.Name != "" {
+				ub.WriteString("CONSTRAINT ")
+				ub.WriteString(quotePGUniqueIdent(idx.Name))
+				ub.WriteByte(' ')
+			}
+			ub.WriteString("UNIQUE (")
+			if len(idx.Components) > 0 {
+				qCols := make([]string, len(idx.Components))
+				for i, c := range idx.Components {
+					qCols[i] = quotePGUniqueIdent(c.Field)
+				}
+				ub.WriteString(strings.Join(qCols, ", "))
+			} else {
+				ub.WriteString(quotePGUniqueIdent(idx.Field))
+			}
+			ub.WriteByte(')')
+			colDefs = append(colDefs, ub.String())
 		}
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {

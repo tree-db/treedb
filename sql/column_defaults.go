@@ -1301,7 +1301,8 @@ func columnDefaultUsesStatementClock(e Expr) bool {
 
 // HasInsertTemporalDefault reports whether stmt is an INSERT that leaves any
 // column whose DEFAULT uses the statement clock (NOW, CURRENT_TIMESTAMP,
-// CURRENT_DATE) omitted or explicitly assigned DEFAULT.
+// CURRENT_DATE) omitted or explicitly assigned DEFAULT, or assigns DEFAULT to
+// such a column in ON CONFLICT DO UPDATE.
 func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
 	if schema == nil {
 		return false
@@ -1339,6 +1340,31 @@ func HasInsertTemporalDefault(stmt Stmt, schema *collections.RowSchema) bool {
 		}
 		for _, row := range ins.Rows {
 			if idx < len(row) && isDefaultKeywordExpr(row[idx]) {
+				return true
+			}
+		}
+	}
+	if ins.OnConflict != nil && ins.OnConflict.Action == OnConflictDoUpdate {
+		for _, a := range ins.OnConflict.Assignments {
+			if !isDefaultKeywordExpr(a.Value) {
+				continue
+			}
+			var (
+				sc collections.RowColumnDef
+				ok bool
+			)
+			for _, c := range schema.Columns {
+				if strings.EqualFold(c.Name, a.Column) {
+					sc = c
+					ok = true
+					break
+				}
+			}
+			if !ok || sc.DefaultExpr == "" || sc.GeneratedExpr != "" {
+				continue
+			}
+			expr, err := parseColumnDefaultExprCached(sc.DefaultExpr)
+			if err == nil && columnDefaultUsesStatementClock(expr) {
 				return true
 			}
 		}

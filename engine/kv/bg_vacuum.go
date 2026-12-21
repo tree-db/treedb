@@ -38,6 +38,7 @@ const (
 	backgroundIndexVacuumDebtReasonUser                            = "user"
 	backgroundIndexVacuumDebtReasonFreelist                        = "freelist"
 	backgroundIndexVacuumDebtReasonCollectionRoots                 = "collection_roots"
+	backgroundIndexVacuumDebtReasonWholeFileSlack                  = "whole_file_slack"
 	backgroundIndexVacuumRetryReasonNone                           = "none"
 	backgroundIndexVacuumRetryReasonConcurrentMutation             = "concurrent_mutation"
 	backgroundIndexVacuumRetryReasonRecoverableRootSet             = "recoverable_root_set"
@@ -649,6 +650,16 @@ func backgroundIndexVacuumTriggerReport(db *DB, ctx context.Context) (backenddb.
 	return db.backend.IndexVacuumTriggerReportContext(ctx)
 }
 
+func backgroundIndexVacuumSlotCopies(db *DB) uint64 {
+	if db == nil || db.backend == nil {
+		return 1
+	}
+	if slotCopies := db.backend.ExpectedIndexVacuumSlotCopies(); slotCopies > 0 {
+		return slotCopies
+	}
+	return 1
+}
+
 func backgroundIndexVacuumRun(db *DB, ctx context.Context) (backenddb.VacuumOnlineStats, error) {
 	bgIndexVacuumRunHook.mu.RLock()
 	hook := bgIndexVacuumRunHook.fn
@@ -899,7 +910,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 	w.lastProbeValid = true
 	w.recordLastTriggerReport(rep)
 
-	reason := w.triggerReason(rep)
+	reason := w.triggerReasonWithSlotCopies(rep, backgroundIndexVacuumSlotCopies(db))
 	w.lastDebtReason.Store(reason)
 	if reason == backgroundIndexVacuumDebtReasonNone {
 		w.deferredVectorBuildDebt.Store(false)
@@ -1043,6 +1054,10 @@ func (w *bgIndexVacuumWorker) recordLastTriggerReport(rep backenddb.IndexVacuumT
 }
 
 func (w *bgIndexVacuumWorker) triggerReason(rep backenddb.IndexVacuumTriggerReport) string {
+	return w.triggerReasonWithSlotCopies(rep, 1)
+}
+
+func (w *bgIndexVacuumWorker) triggerReasonWithSlotCopies(rep backenddb.IndexVacuumTriggerReport, slotCopies uint64) string {
 	if rep.UserPages > 0 && rep.UserSpanRatioPPM >= uint64(w.userSpanRatioThreshold()) {
 		return backgroundIndexVacuumDebtReasonUser
 	}
@@ -1055,6 +1070,9 @@ func (w *bgIndexVacuumWorker) triggerReason(rep backenddb.IndexVacuumTriggerRepo
 		rep.CollectionRootPages >= w.collectionRootPagesThreshold() &&
 		rep.CollectionRootSpanRatioPPM >= uint64(w.collectionRootSpanRatioThreshold()) {
 		return backgroundIndexVacuumDebtReasonCollectionRoots
+	}
+	if backenddb.IndexVacuumWholeFileSlackDebt(rep, slotCopies) {
+		return backgroundIndexVacuumDebtReasonWholeFileSlack
 	}
 	return backgroundIndexVacuumDebtReasonNone
 }

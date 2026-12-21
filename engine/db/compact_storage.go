@@ -2873,6 +2873,29 @@ func compactStorageRatioAtLeastPPM(num, denom, ratioPPM uint64) bool {
 	return hiL > hiR || (hiL == hiR && loL >= loR)
 }
 
+func compactStorageWholeFileSlackDebt(totalPages, expectedPostVacuumPages uint64) bool {
+	return expectedPostVacuumPages > 0 &&
+		totalPages >= compactStorageIndexWholeFileMinTotalPages &&
+		totalPages >= expectedPostVacuumPages &&
+		totalPages-expectedPostVacuumPages >= compactStorageIndexWholeFileMinExcessPages &&
+		compactStorageRatioAtLeastPPM(totalPages, expectedPostVacuumPages, compactStorageIndexWholeFileSlackRatioPPM)
+}
+
+// IndexVacuumWholeFileSlackDebt reports whether report.TotalPages exceeds the
+// expected post-vacuum file size (accounting for slotCopies) by both the
+// minimum excess-page floor and the whole-file slack ratio threshold used by
+// CompactStorageFull.
+func IndexVacuumWholeFileSlackDebt(report IndexVacuumTriggerReport, slotCopies uint64) bool {
+	return compactStorageWholeFileSlackDebt(report.TotalPages, compactStorageExpectedPostVacuumPages(report, slotCopies))
+}
+
+// ExpectedIndexVacuumSlotCopies returns the number of durable root copies an
+// online vacuum is expected to retain (2 for PRIMARY-bank or diverged 2-slot
+// non-command-WAL indexes, 1 otherwise).
+func (db *DB) ExpectedIndexVacuumSlotCopies() uint64 {
+	return db.compactStorageExpectedVacuumSlotCopies()
+}
+
 func compactStorageCollectionLeafFillUnderfullDebt(report IndexVacuumTriggerReport) bool {
 	if report.CollectionRootLeafPages < compactStorageIndexCollectionLeafFillMinLeaves {
 		return false
@@ -2943,10 +2966,7 @@ func populateCompactStorageIndexDebtWithSlotCopies(opts CompactStorageOptions, r
 		report.CollectionRootSpanRatioPPM >= compactStorageIndexCollectionRootSpanRatioPPM:
 		debt.IndexVacuumRequired = true
 		debt.IndexVacuumReason = "collection_roots"
-	case expectedPostVacuumPages > 0 &&
-		report.TotalPages >= compactStorageIndexWholeFileMinTotalPages &&
-		report.TotalPages >= expectedPostVacuumPages+compactStorageIndexWholeFileMinExcessPages &&
-		compactStorageRatioAtLeastPPM(report.TotalPages, expectedPostVacuumPages, compactStorageIndexWholeFileSlackRatioPPM):
+	case compactStorageWholeFileSlackDebt(report.TotalPages, expectedPostVacuumPages):
 		debt.IndexVacuumRequired = true
 		debt.IndexVacuumReason = "whole_file_slack"
 	case compactStorageCollectionLeafFillUnderfullDebt(report):

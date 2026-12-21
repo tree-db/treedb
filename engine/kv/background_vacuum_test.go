@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -1433,6 +1434,47 @@ func TestBackgroundIndexVacuumTriggerPredicatesIndependentDebt(t *testing.T) {
 			},
 			want: backgroundIndexVacuumDebtReasonCollectionRoots,
 		},
+		{
+			name: "whole file slack debt with low span ratio and low freelist",
+			rep: backenddb.IndexVacuumTriggerReport{
+				TotalPages:                   1_200,
+				UserPages:                    4,
+				UserSpanRatioPPM:             1_050_000,
+				SystemPages:                  6,
+				CollectionRootSpanRatioValid: true,
+				CollectionRootPages:          700,
+				CollectionRootSpanRatioPPM:   1_050_000,
+				FreelistReclaimableValid:     true,
+				FreelistReclaimablePages:     5,
+				FreelistReclaimableRatioPPM:  5_000,
+				ReplacementChunkPages:        64,
+			},
+			want: backgroundIndexVacuumDebtReasonWholeFileSlack,
+		},
+		{
+			name: "whole file slack below min total pages",
+			rep: backenddb.IndexVacuumTriggerReport{
+				TotalPages:            255,
+				UserPages:             1,
+				UserSpanRatioPPM:      1_000_000,
+				SystemPages:           2,
+				CollectionRootPages:   100,
+				ReplacementChunkPages: 16,
+			},
+			want: backgroundIndexVacuumDebtReasonNone,
+		},
+		{
+			name: "whole file slack below min excess pages",
+			rep: backenddb.IndexVacuumTriggerReport{
+				TotalPages:            300,
+				UserPages:             1,
+				UserSpanRatioPPM:      1_000_000,
+				SystemPages:           2,
+				CollectionRootPages:   180,
+				ReplacementChunkPages: 16,
+			},
+			want: backgroundIndexVacuumDebtReasonNone,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1440,6 +1482,132 @@ func TestBackgroundIndexVacuumTriggerPredicatesIndependentDebt(t *testing.T) {
 				t.Fatalf("triggerReason=%q want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBackgroundIndexVacuumWholeFileSlackRespectsSlotCopies(t *testing.T) {
+	w := bgIndexVacuumWorker{
+		spanRatioPPM:                1_200_000,
+		freelistReclaimableRatioPPM: 250_000,
+		freelistReclaimablePages:    64,
+		collectionRootSpanRatioPPM:  1_200_000,
+		collectionRootPages:         16,
+	}
+
+	// livePages = 35,622 -> 1-slot target ~= 35,686 (rounded to 64-page chunks: 35,712),
+	// 2-slot target ~= 71,308 (rounded: 71,360).
+	healthy2Slot := backenddb.IndexVacuumTriggerReport{
+		TotalPages:                   55_892,
+		UserPages:                    1,
+		UserSpanRatioPPM:             1_000_000,
+		SystemPages:                  10,
+		CollectionRootSpanRatioValid: true,
+		CollectionRootPages:          35_611,
+		CollectionRootSpanRatioPPM:   1_050_000,
+		FreelistReclaimableValid:     true,
+		FreelistReclaimablePages:     20,
+		FreelistReclaimableRatioPPM:  357,
+		ReplacementChunkPages:        64,
+	}
+	if got := w.triggerReasonWithSlotCopies(healthy2Slot, 1); got != backgroundIndexVacuumDebtReasonWholeFileSlack {
+		t.Fatalf("1-slot triggerReason=%q want %q", got, backgroundIndexVacuumDebtReasonWholeFileSlack)
+	}
+	if got := w.triggerReasonWithSlotCopies(healthy2Slot, 2); got != backgroundIndexVacuumDebtReasonNone {
+		t.Fatalf("2-slot triggerReason=%q want %q", got, backgroundIndexVacuumDebtReasonNone)
+	}
+
+	bloated2Slot := healthy2Slot
+	bloated2Slot.TotalPages = 94_490 // ~369.1 MiB vs ~293 MiB 2-slot target (> 1.25x)
+	if got := w.triggerReasonWithSlotCopies(bloated2Slot, 2); got != backgroundIndexVacuumDebtReasonWholeFileSlack {
+		t.Fatalf("bloated 2-slot triggerReason=%q want %q", got, backgroundIndexVacuumDebtReasonWholeFileSlack)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	d := openBackgroundVacuumTestDB(t, Options{
+		ResolvedProfile:               backenddb.ProfileNoWALFast,
+		Durability:                    DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog:    false,
+		DisableBackgroundPrune:        true,
+		LeafPrefixCompression:         true,
+		ChunkSize:                     64 * 1024,
+		BackgroundIndexVacuumInterval: -1,
+	})
+	payload := bytes.Repeat([]byte("S"), 240)
+	b := d.NewBatch()
+	for i := 0; i < 4200; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("k-%06d", i)), payload); err != nil {
+			_ = b.Close()
+			t.Fatalf("b.Set: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("b.WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := d.SetSync([]byte("k-000000"), bytes.Repeat([]byte("T"), 240)); err != nil {
+		t.Fatalf("SetSync diverge: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if got := d.backend.ExpectedIndexVacuumSlotCopies(); got != 2 {
+		t.Fatalf("ExpectedIndexVacuumSlotCopies=%d want 2", got)
+	}
+	if _, err := d.backend.VacuumIndexOnlineWithStats(context.Background()); err != nil {
+		t.Fatalf("VacuumIndexOnlineWithStats: %v", err)
+	}
+	if got := d.backend.ExpectedIndexVacuumSlotCopies(); got != 2 {
+		t.Fatalf("ExpectedIndexVacuumSlotCopies after vacuum=%d want 2", got)
+	}
+
+	// Real probe on freshly vacuumed diverged 2-slot no_wal_fast DB must not trigger or thrash.
+	d.bgVac.runOnce(d)
+	if got := d.bgVac.vacuums.Load(); got != 0 {
+		t.Fatalf("healthy 2-slot vacuums=%d want 0 (lastDebtReason=%q)", got, lastBackgroundVacuumDebtReason(t, &d.bgVac))
+	}
+	if got := lastBackgroundVacuumDebtReason(t, &d.bgVac); got != backgroundIndexVacuumDebtReasonNone {
+		t.Fatalf("healthy 2-slot lastDebtReason=%q want %q", got, backgroundIndexVacuumDebtReasonNone)
+	}
+
+	// Verify runOnceContextLocked propagates slotCopies=2 into triggerReasonWithSlotCopies.
+	var hookedRuns atomic.Uint64
+	restoreRun := setBackgroundIndexVacuumRunHookForTest(func(*DB, context.Context) (backenddb.VacuumOnlineStats, error) {
+		hookedRuns.Add(1)
+		return backenddb.VacuumOnlineStats{AttemptID: 1, WorkCompleted: true}, nil
+	})
+	defer restoreRun()
+
+	var currentReport backenddb.IndexVacuumTriggerReport
+	restoreReport := setBackgroundIndexVacuumTriggerReportHookForTest(func(*DB, context.Context) (backenddb.IndexVacuumTriggerReport, error) {
+		return currentReport, nil
+	})
+	defer restoreReport()
+
+	d.bgVac.runMu.Lock()
+	d.bgVac.lastProbeValid = false
+	d.bgVac.runMu.Unlock()
+	currentReport = healthy2Slot
+	d.bgVac.runOnce(d)
+	if got := hookedRuns.Load(); got != 0 {
+		t.Fatalf("healthy2Slot hookedRuns=%d want 0 (lastDebtReason=%q)", got, lastBackgroundVacuumDebtReason(t, &d.bgVac))
+	}
+	if got := lastBackgroundVacuumDebtReason(t, &d.bgVac); got != backgroundIndexVacuumDebtReasonNone {
+		t.Fatalf("healthy2Slot lastDebtReason=%q want %q", got, backgroundIndexVacuumDebtReasonNone)
+	}
+
+	d.bgVac.runMu.Lock()
+	d.bgVac.lastProbeValid = false
+	d.bgVac.runMu.Unlock()
+	currentReport = bloated2Slot
+	d.bgVac.runOnce(d)
+	if got := hookedRuns.Load(); got != 1 {
+		t.Fatalf("bloated2Slot hookedRuns=%d want 1", got)
+	}
+	if got := lastBackgroundVacuumDebtReason(t, &d.bgVac); got != backgroundIndexVacuumDebtReasonWholeFileSlack {
+		t.Fatalf("bloated2Slot lastDebtReason=%q want %q", got, backgroundIndexVacuumDebtReasonWholeFileSlack)
 	}
 }
 

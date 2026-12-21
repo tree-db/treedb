@@ -1372,7 +1372,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
@@ -3180,7 +3180,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
 					return err
 				}
-			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			var rErr error

@@ -833,6 +833,35 @@ func (c *sqlConn) fireBeforeMutationTriggersInTx(
 	args []driver.NamedValue,
 	insertRows int64,
 ) error {
+	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, args, insertRows, false)
+}
+
+func (c *sqlConn) fireBeforeRowOnlyMutationTriggersInTx(
+	ctx context.Context,
+	table, alias, event string,
+	updateCols []string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+	where Expr,
+	params []ParamValue,
+	args []driver.NamedValue,
+	insertRows int64,
+) error {
+	return c.fireBeforeMutationTriggersInTxFiltered(ctx, table, alias, event, updateCols, fromRef, fromJoins, where, params, args, insertRows, true)
+}
+
+func (c *sqlConn) fireBeforeMutationTriggersInTxFiltered(
+	ctx context.Context,
+	table, alias, event string,
+	updateCols []string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+	where Expr,
+	params []ParamValue,
+	args []driver.NamedValue,
+	insertRows int64,
+	rowOnly bool,
+) error {
 	trigs, err := matchingTriggers(c.connector.mgr, table, triggerTimingBefore, event, updateCols)
 	if err != nil || len(trigs) == 0 {
 		return err
@@ -882,6 +911,9 @@ func (c *sqlConn) fireBeforeMutationTriggersInTx(
 				_ = rows.Close()
 			}
 		}
+	}
+	if rowOnly {
+		return c.fireRowOnlyTriggersInTx(ctx, table, triggerTimingBefore, event, updateCols, rowCount)
 	}
 	return c.fireTriggersInTx(ctx, table, triggerTimingBefore, event, updateCols, rowCount)
 }

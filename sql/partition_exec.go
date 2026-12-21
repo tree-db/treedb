@@ -2193,7 +2193,7 @@ func execPartitionedUpdateInTx(
 						return err
 					}
 				} else {
-					if err := conn.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
+					if err := conn.fireBeforeRowOnlyMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 						return err
 					}
 				}
@@ -2292,7 +2292,7 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 					return nil, err
 				}
 			} else {
-				if err := c.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
+				if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 					return nil, err
 				}
 			}

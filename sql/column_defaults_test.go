@@ -5350,4 +5350,36 @@ func TestColumnDefaultsStmtBeforeTriggerSeesSrcMutationInUpdateFrom(t *testing.T
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM stmt_src_log`).Scan(&logCnt); err != nil || logCnt != 1 {
 		t.Fatalf("expected row BEFORE trigger to fire once, got %d (err=%v)", logCnt, err)
 	}
+
+	// Ordinary non-FROM non-volatile UPDATE in explicit tx with statement-level
+	// BEFORE UPDATE counter trigger must fire exactly once (not twice).
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_once_t (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_once_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_once_fn() RETURNS TRIGGER AS $$ INSERT INTO stmt_once_log (msg) VALUES ('s'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_once_tb BEFORE UPDATE ON stmt_once_t FOR EACH STATEMENT EXECUTE FUNCTION stmt_once_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_once_t (id, v) VALUES (1, 0), (2, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE stmt_once_t SET v = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE stmt_once_t: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM stmt_once_log`).Scan(&logCnt); err != nil || logCnt != 1 {
+		t.Fatalf("expected statement BEFORE UPDATE trigger to fire once, got %d (err=%v)", logCnt, err)
+	}
 }

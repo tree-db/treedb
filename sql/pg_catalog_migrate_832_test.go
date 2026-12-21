@@ -867,3 +867,80 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		}
 	}
 }
+
+func TestPGCatalogJSONBBuildObject_WindowJSONBArray(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+
+	for _, q := range []string{
+		`CREATE TABLE jdocs_arr (id BIGINT PRIMARY KEY, docs JSONB[], doc JSONB)`,
+		`INSERT INTO jdocs_arr (id, docs, doc) VALUES (1, ARRAY['{"a":1}'::jsonb, '{"b":2}'::jsonb], '{"k":"v"}'::jsonb)`,
+		`INSERT INTO jdocs_arr (id, docs, doc) VALUES (2, ARRAY['{"c":3}'::jsonb], '{"m":9}'::jsonb)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	// Deferred PRRT_kwDOWSOVKs7HESv5 from PR #840: window functions preserve JSONB[] and JSONB metadata.
+	cases := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{
+			name: "FIRST_VALUE jsonb[]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('docs', FIRST_VALUE(docs) OVER (ORDER BY id)) FROM jdocs_arr ORDER BY id LIMIT 1`,
+			want: `{"docs":[{"a":1},{"b":2}]}`,
+		},
+		{
+			name: "LAST_VALUE jsonb[]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('docs', LAST_VALUE(docs) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) FROM jdocs_arr ORDER BY id LIMIT 1`,
+			want: `{"docs":[{"c":3}]}`,
+		},
+		{
+			name: "NTH_VALUE jsonb[]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('docs', NTH_VALUE(docs, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) FROM jdocs_arr ORDER BY id LIMIT 1`,
+			want: `{"docs":[{"c":3}]}`,
+		},
+		{
+			name: "LAG jsonb[]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('docs', LAG(docs) OVER (ORDER BY id)) FROM jdocs_arr ORDER BY id DESC LIMIT 1`,
+			want: `{"docs":[{"a":1},{"b":2}]}`,
+		},
+		{
+			name: "LEAD jsonb[]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('docs', LEAD(docs) OVER (ORDER BY id)) FROM jdocs_arr ORDER BY id LIMIT 1`,
+			want: `{"docs":[{"c":3}]}`,
+		},
+		{
+			name: "FIRST_VALUE scalar jsonb",
+			sql:  `SELECT pg_catalog.jsonb_build_object('doc', FIRST_VALUE(doc) OVER (ORDER BY id)) FROM jdocs_arr ORDER BY id LIMIT 1`,
+			want: `{"doc":{"k":"v"}}`,
+		},
+		{
+			name: "heterogeneous literal array",
+			sql:  `SELECT pg_catalog.jsonb_build_object('a', ARRAY['123', '{}'::jsonb])`,
+			want: `{"a":["123",{}]}`,
+		},
+		{
+			name: "subscript heterogeneous literal array [1]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('v', (ARRAY['123', '{}'::jsonb])[1])`,
+			want: `{"v":"123"}`,
+		},
+		{
+			name: "subscript heterogeneous literal array [2]",
+			sql:  `SELECT pg_catalog.jsonb_build_object('v', (ARRAY['123', '{}'::jsonb])[2])`,
+			want: `{"v":{}}`,
+		},
+	}
+	for _, tc := range cases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s (%s): %v", tc.name, tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}

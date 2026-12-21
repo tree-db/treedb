@@ -232,40 +232,29 @@ func joinColumnMetadata[T any](left, right []T, nLeft, nRight int) []T {
 	return out
 }
 
-func memTableQuantifiedColLookup(t *memTable) sqlColTypeLookup {
+func (t *memTable) exprTypeScope() ExprTypeScope {
 	if t == nil {
-		return nil
+		return ExprTypeScope{}
 	}
-	return func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
-		if ct, isArr, ok := t.lookupColumnType(id); ok {
-			return ct, isArr, true
-		}
-		slot, subPath, ok := t.resolveIdent(id)
-		if !ok || subPath != "" || slot >= len(t.scalarTypes) {
-			return "", false, false
-		}
-		typ := strings.ToUpper(strings.TrimSpace(t.scalarTypes[slot]))
-		if typ == "" {
-			return "", false, false
-		}
-		isArr := strings.HasSuffix(typ, "[]")
-		base := stripCastTypeModifier(strings.TrimSuffix(typ, "[]"))
-		switch base {
-		case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT", "OID":
-			return collections.RowColInt64, isArr, true
-		case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
-			return collections.RowColFloat64, isArr, true
-		case "BOOL", "BOOLEAN":
-			return collections.RowColBool, isArr, true
-		case "BYTEA", "BYTES":
-			return collections.RowColBytes, isArr, true
-		case "JSON", "JSONB":
-			return collections.RowColJSON, isArr, true
-		case "TEXT", "STRING", "VARCHAR", "CHAR", "BPCHAR", "UUID", "NAME":
-			return collections.RowColString, isArr, true
-		default:
-			return "", false, false
-		}
+	return ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			slot, subPath, ok := t.resolveIdent(id)
+			if !ok || subPath != "" {
+				return SQLType{}, false
+			}
+			if slot < len(t.scalarTypes) && t.scalarTypes[slot] != "" {
+				if st, ok := ResolveCastTarget(t.scalarTypes[slot]); ok {
+					return st, true
+				}
+			}
+			if t.isJSONB(slot) {
+				return SQLType{Kind: SQLTypeJSONB}, true
+			}
+			if t.isPGArray(slot) {
+				return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeUnknown, ArrayDims: 1}, true
+			}
+			return SQLType{}, false
+		},
 	}
 }
 
@@ -277,10 +266,20 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	if !ok || subPath != "" {
 		return "", false, false
 	}
-	if t.isJSONB(slot) || (slot < len(t.scalarTypes) && (strings.EqualFold(t.scalarTypes[slot], "JSONB") || strings.EqualFold(t.scalarTypes[slot], "JSON"))) {
+	if t.isJSONB(slot) {
 		return collections.RowColJSON, false, true
 	}
-	if t.isPGArray(slot) || t.isJSONArrayColumn(id) {
+	if slot < len(t.scalarTypes) && t.scalarTypes[slot] != "" {
+		if st, ok := ResolveCastTarget(t.scalarTypes[slot]); ok {
+			if st.IsJSONScalar() {
+				return collections.RowColJSON, false, true
+			}
+			if st.IsJSONArray() {
+				return collections.RowColJSON, true, true
+			}
+		}
+	}
+	if t.isPGArray(slot) {
 		return collections.RowColJSON, true, true
 	}
 	return "", false, false
@@ -302,10 +301,11 @@ func (t *memTable) isJSONArrayColumn(id *IdentExpr) bool {
 		return false
 	}
 	slot, subPath, ok := t.resolveIdent(id)
-	if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+	if !ok || subPath != "" || slot >= len(t.scalarTypes) || t.scalarTypes[slot] == "" {
 		return false
 	}
-	return strings.EqualFold(t.scalarTypes[slot], "JSONB[]") || strings.EqualFold(t.scalarTypes[slot], "JSON[]")
+	st, ok := ResolveCastTarget(t.scalarTypes[slot])
+	return ok && st.IsJSONArray()
 }
 
 func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
@@ -323,8 +323,14 @@ func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 		return "JSONB", false
 	}
 	if slot < len(t.scalarTypes) {
-		typ := t.scalarTypes[slot]
-		return typ, strings.HasSuffix(typ, "[]")
+		raw := t.scalarTypes[slot]
+		if st, ok := ResolveCastTarget(raw); ok {
+			if st.Kind == SQLTypeArray {
+				return "", true
+			}
+			return sqlTypeToArrayToStringElem(st), false
+		}
+		return raw, strings.HasSuffix(raw, "[]")
 	}
 	return "", false
 }
@@ -1320,6 +1326,30 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if err := evalWindows(src, winPlan, ec.params, ec.budget); err != nil {
 			return nil, err
 		}
+		// Propagate inferred SQLType (incl. JSONB[], JSONB, UUID, DATE, etc.)
+		// onto synthetic window output slots without mutating shared CTE slices.
+		if len(src.scalarTypes) > 0 {
+			newTypes := make([]string, len(src.scalarTypes), len(src.columns))
+			copy(newTypes, src.scalarTypes)
+			src.scalarTypes = newTypes
+		}
+		if len(src.asJSONBCols) > 0 {
+			newJSONB := make([]bool, len(src.asJSONBCols), len(src.columns))
+			copy(newJSONB, src.asJSONBCols)
+			src.asJSONBCols = newJSONB
+		}
+		winScope := src.exprTypeScope()
+		for wIdx, we := range winPlan.exprs {
+			colIdx, ok := src.colIndex[winPlan.names[wIdx]]
+			if !ok {
+				continue
+			}
+			wt := projectedScalarTypeForMem(we, winScope, src.lookupColumnType)
+			setMemScalarType(&src.scalarTypes, colIdx, sqlTypeToMemScalarString(wt))
+			if wt.IsJSONScalar() {
+				markAsPGArrayCol(&src.asJSONBCols, colIdx)
+			}
+		}
 	}
 
 	// 8. ORDER BY (computed against pre-projection + projected aliases).
@@ -1333,7 +1363,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var outScalarTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
 	if src != nil {
-		if qt := collectSelectQuantifiedParamTargets(stmt, memTableQuantifiedColLookup(src)); len(qt) > 0 {
+		qt, err := collectSelectQuantifiedParamTargets(stmt, src.exprTypeScope())
+		if err != nil {
+			return nil, err
+		}
+		if len(qt) > 0 {
 			src.quantifiedTargets = qt
 		}
 	}
@@ -1390,7 +1424,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) && src.scalarTypes[ce.slotIdx] != "" {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
-			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWithJSON(item.Expr, src.isUUIDColumn, src.lookupColumnType, src.isJSONArrayColumn))
+			setMemScalarType(&outScalarTypes, outIdx, sqlTypeToMemScalarString(projectedScalarTypeForMem(item.Expr, src.exprTypeScope(), src.lookupColumnType)))
 		}
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
@@ -1789,14 +1823,6 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 	if stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
 		return
 	}
-	isUUID := func(id *IdentExpr) bool {
-		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
-			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
-			return false
-		}
-		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
-		return ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType)
-	}
 	lookupCol := func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
 			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
@@ -1808,18 +1834,23 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		}
 		return sc.Type, sc.ArrayElementType != "", true
 	}
-	isJSONArr := func(id *IdentExpr) bool {
-		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
-			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
-			return false
-		}
-		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
-		return ok && (strings.EqualFold(sc.ArrayElementType, "JSON") || strings.EqualFold(sc.ArrayElementType, "JSONB"))
+	scope := ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
+				(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+				return SQLType{}, false
+			}
+			sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+			if !ok {
+				return SQLType{}, false
+			}
+			return TypeFromRowColumn(sc), true
+		},
 	}
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
-			setMemScalarType(&t.scalarTypes, slot, projectedScalarTypeWithJSON(item.Expr, isUUID, lookupCol, isJSONArr))
+			setMemScalarType(&t.scalarTypes, slot, sqlTypeToMemScalarString(projectedScalarTypeForMem(item.Expr, scope, lookupCol)))
 			continue
 		}
 		if schema == nil {
@@ -1832,29 +1863,30 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		name := id.Parts[len(id.Parts)-1]
 		for _, column := range schema.Columns {
 			if column.Name == name {
-				if column.ArrayElementType == "" {
-					setMemScalarType(&t.scalarTypes, slot, arrayToStringColumnScalarType(column))
-				} else if strings.EqualFold(column.ArrayElementType, "JSON") || strings.EqualFold(column.ArrayElementType, "JSONB") {
-					setMemScalarType(&t.scalarTypes, slot, strings.ToUpper(strings.TrimSpace(column.ArrayElementType))+"[]")
-				}
+				setMemScalarType(&t.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
 				break
 			}
 		}
 	}
 }
 
-func projectedScalarTypeWithJSON(expr Expr, isUUID func(*IdentExpr) bool, lookupCol sqlColTypeLookup, isJSONArr func(*IdentExpr) bool) string {
-	st := projectedScalarTypeWith(expr, isUUID)
-	if st == "" {
-		shape := classifyJSONBValueShape(expr, lookupCol, isJSONArr)
-		if shapeIsAllJSONElems(shape) {
-			return "JSONB[]"
+func projectedScalarTypeForMem(expr Expr, scope ExprTypeScope, lookupCol sqlColTypeLookup) SQLType {
+	if _, isArr := expr.(*ArrayExpr); isArr {
+		shape := classifyJSONBBuildValShape(expr, scope, lookupCol)
+		if len(shape.elems) > 0 && shape.typ.Kind == SQLTypeUnknown {
+			return SQLType{}
 		}
-		if shape.isJSON {
-			return "JSONB"
+		if shape.typ.IsJSONArray() {
+			return shape.typ
 		}
 	}
-	return st
+	t := InferExprType(expr, scope)
+	if !t.IsJSONScalar() && !t.IsJSONArray() && (t.Kind == SQLTypeUnknown || t.Kind == SQLTypeText) {
+		if shape := classifyJSONBBuildValShape(expr, scope, lookupCol); len(shape.elems) == 0 && (shape.typ.IsJSONScalar() || shape.typ.IsJSONArray()) {
+			return shape.typ
+		}
+	}
+	return t
 }
 
 func exprHasIdent(e Expr) bool {
@@ -2396,11 +2428,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		if schema := meta.Options.RowSchema; schema != nil {
 			for _, column := range schema.Columns {
 				if slot, ok := tbl.colIndex[column.Name]; ok {
-					if column.ArrayElementType == "" {
-						setMemScalarType(&tbl.scalarTypes, slot, arrayToStringColumnScalarType(column))
-					} else if strings.EqualFold(column.ArrayElementType, "JSON") || strings.EqualFold(column.ArrayElementType, "JSONB") {
-						setMemScalarType(&tbl.scalarTypes, slot, strings.ToUpper(strings.TrimSpace(column.ArrayElementType))+"[]")
-					}
+					setMemScalarType(&tbl.scalarTypes, slot, sqlTypeToMemScalarString(TypeFromRowColumn(column)))
 				}
 			}
 		}
@@ -4331,7 +4359,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if outerTbl != nil {
 			outerIsUUID = outerTbl.isUUIDColumn
 		}
-		lhsIsUUID := isUUIDExprAST(outerIsUUID, ch)
+		lhsIsUUID := isUUIDExpr(outerIsUUID, ch)
 		isUUIDIn := subIsUUID || lhsIsUUID
 		if isUUIDIn && !lhsIsUUID {
 			ch = &CastExpr{Expr: ch, TargetType: "UUID"}
@@ -6005,7 +6033,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				markAsPGArrayCol(&grpTbl.asJSONBCols, i)
 			}
 		} else {
-			setMemScalarType(&grpTbl.scalarTypes, i, arrayToStringProjectedType(key.expr))
+			setMemScalarType(&grpTbl.scalarTypes, i, sqlTypeToMemScalarString(InferExprType(key.expr, src.exprTypeScope())))
 		}
 		if (key.compiled != nil && key.compiled.slotOnly && src.isPGArray(key.compiled.slotIdx)) ||
 			exprProducesPGArray(key.expr, func(id *IdentExpr) bool {
@@ -6015,22 +6043,34 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
 		}
 	}
+	srcScope := src.exprTypeScope()
 	for i, a := range aggs {
 		if a.fn == nil {
 			continue
 		}
-		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, projectedScalarTypeWith(a.fn, src.isUUIDColumn))
-		if strings.EqualFold(a.fn.Name, "ARRAY_AGG") && len(a.fn.Args) == 1 {
-			if shape := classifyJSONBValueShape(a.fn.Args[0], src.lookupColumnType, src.isJSONArrayColumn); shape.isJSON || shapeIsAllJSONElems(shape) {
-				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
+		t := InferExprType(a.fn, srcScope)
+		if !t.IsJSONScalar() && !t.IsJSONArray() && t.Kind == SQLTypeUnknown && len(a.fn.Args) == 1 {
+			if strings.EqualFold(a.fn.Name, "ARRAY_AGG") {
+				if shape := classifyJSONBBuildValShape(a.fn.Args[0], srcScope, src.lookupColumnType); shape.typ.IsJSONScalar() || shape.typ.IsJSONArray() {
+					dims := 1
+					if shape.typ.IsJSONArray() {
+						dims = shape.typ.ArrayDims
+						if dims <= 0 {
+							dims = 1
+						}
+						dims++
+					}
+					t = SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeJSONB, ArrayDims: dims}
+				}
+			} else if strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX") {
+				if shape := classifyJSONBBuildValShape(a.fn.Args[0], srcScope, src.lookupColumnType); shape.typ.IsJSONScalar() || shape.typ.IsJSONArray() {
+					t = shape.typ
+				}
 			}
-		} else if (strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX")) && len(a.fn.Args) == 1 {
-			shape := classifyJSONBValueShape(a.fn.Args[0], src.lookupColumnType, src.isJSONArrayColumn)
-			if shapeIsAllJSONElems(shape) {
-				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
-			} else if shape.isJSON {
-				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB")
-			}
+		}
+		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, sqlTypeToMemScalarString(t))
+		if t.IsJSONScalar() {
+			markAsPGArrayCol(&grpTbl.asJSONBCols, len(grpKeys)+i)
 		}
 		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
@@ -6790,25 +6830,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			var colLookup sqlColTypeLookup
-			if tbl != nil {
-				colLookup = memTableQuantifiedColLookup(tbl)
-			}
+			var reconciledTarget string
 			if tbl != nil && len(tbl.quantifiedTargets) > 0 {
 				if pe, ok := arrArg.(*ParamExpr); ok {
-					if target := tbl.quantifiedTargets[pe.Index]; target != "" {
-						if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
-							return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
-						}
-						arrExpr, err = lowerSQLCastExprWithLookupContext(context.Background(), arrArg, arrExpr, target, nil)
-						if err != nil {
-							return nil, err
-						}
-						return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
-					}
+					reconciledTarget = tbl.quantifiedTargets[pe.Index]
 				}
 			}
-			arrExpr, err = lowerQuantifiedArrayParamExpr(context.Background(), n.Left, arrArg, arrExpr, colLookup, nil)
+			arrExpr, err = lowerQuantifiedArrayParamExprWithTarget(context.Background(), n.Left, arrArg, arrExpr, reconciledTarget, tbl.exprTypeScope(), nil)
 			if err != nil {
 				return nil, err
 			}
@@ -6876,11 +6904,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil {
 			isUUID = tbl.isUUIDColumn
 		}
-		lhsIsUUID := isUUIDExprAST(isUUID, n.Child)
+		lhsIsUUID := isUUIDExpr(isUUID, n.Child)
 		isUUIDIn := lhsIsUUID
 		if !isUUIDIn {
 			for _, item := range n.List {
-				if isUUIDExprAST(isUUID, item) {
+				if isUUIDExpr(isUUID, item) {
 					isUUIDIn = true
 					break
 				}
@@ -7084,7 +7112,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
+			if tbl != nil && isUUIDExpr(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
 				res, err = normalizeUUIDLitExpr(res)
 				if err != nil {
 					return nil, err
@@ -7097,7 +7125,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
+			if tbl != nil && isUUIDExpr(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
 				el, err = normalizeUUIDLitExpr(el)
 				if err != nil {
 					return nil, err

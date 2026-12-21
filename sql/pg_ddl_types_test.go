@@ -1273,4 +1273,10 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT m = '`+upperID+`' FROM (SELECT MIN("u") AS m FROM "t_uuid_cmp") s`).Scan(&minSlotEq); err != nil || !minSlotEq {
 		t.Fatalf("subquery MIN(u) slot = uppercase got %v err=%v, want true", minSlotEq, err)
 	}
+
+	// Regression 38: window function FIRST_VALUE(u) OVER () preserves UUID typing.
+	var winUUIDEq bool
+	if err := db.QueryRowContext(ctx, `SELECT FIRST_VALUE("u") OVER (ORDER BY "id") = '`+upperID+`' FROM "t_uuid_cmp" ORDER BY "id" LIMIT 1`).Scan(&winUUIDEq); err != nil || !winUUIDEq {
+		t.Fatalf("FIRST_VALUE(u) OVER () = uppercase got %v err=%v, want true", winUUIDEq, err)
+	}
 }

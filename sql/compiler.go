@@ -167,6 +167,12 @@ func compileSelectWithContext(
 		c.unnestDecodeTarget = decodeTarget
 	}
 
+	if qt, err := collectSelectQuantifiedParamTargets(stmt, c.exprTypeScope()); err != nil {
+		return nil, err
+	} else if len(qt) > 0 {
+		c.quantifiedTargets = qt
+	}
+
 	plan, err := c.buildPlan()
 	if err != nil {
 		return nil, err
@@ -225,6 +231,7 @@ type selectCompiler struct {
 	joinTable          string
 	joinAlias          string
 	joinSchema         *collections.RowSchema
+	quantifiedTargets  map[int]string
 
 	textSearch            *query.TextSearchSpec
 	vectorSearch          *query.VectorSearchSpec
@@ -1260,7 +1267,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
-			arrExpr, err = lowerQuantifiedArrayParamExpr(c.catalogCtx, n.Left, arrArg, arrExpr, c.lookupColumnType, c.sessionLookup)
+			var reconciledTarget string
+			if pe, ok := arrArg.(*ParamExpr); ok && len(c.quantifiedTargets) > 0 {
+				reconciledTarget = c.quantifiedTargets[pe.Index]
+			}
+			arrExpr, err = lowerQuantifiedArrayParamExprWithTarget(c.catalogCtx, n.Left, arrArg, arrExpr, reconciledTarget, c.exprTypeScope(), c.sessionLookup)
 			if err != nil {
 				return nil, err
 			}
@@ -1317,11 +1328,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		lhsIsUUID := isUUIDExprAST(c.isUUIDColumn, n.Child)
+		lhsIsUUID := isUUIDExpr(c.isUUIDColumn, n.Child)
 		isUUIDIn := lhsIsUUID
 		if !isUUIDIn {
 			for _, item := range n.List {
-				if isUUIDExprAST(c.isUUIDColumn, item) {
+				if isUUIDExpr(c.isUUIDColumn, item) {
 					isUUIDIn = true
 					break
 				}
@@ -1464,7 +1475,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
-			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
+			if isUUIDExpr(c.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
 				res, err = normalizeUUIDLitExpr(res)
 				if err != nil {
 					return nil, err
@@ -1477,7 +1488,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
-			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
+			if isUUIDExpr(c.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
 				el, err = normalizeUUIDLitExpr(el)
 				if err != nil {
 					return nil, err
@@ -2246,6 +2257,17 @@ func (c *selectCompiler) hasRowSchemaColumn(colName string) bool {
 	return false
 }
 
+func (c *selectCompiler) exprTypeScope() ExprTypeScope {
+	return ExprTypeScope{
+		LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+			if col := c.lookupRowColumn(id); col != nil {
+				return TypeFromRowColumn(*col), true
+			}
+			return SQLType{}, false
+		},
+	}
+}
+
 func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if col := c.lookupRowColumn(id); col != nil {
 		return col.Type, col.ArrayElementType != "", true
@@ -2291,7 +2313,7 @@ func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs 
 			args[0], args[1] = l, r
 		}
 	case "COALESCE":
-		if isUUIDExprAST(isUUID, &FuncExpr{Name: "COALESCE", Args: astArgs}) {
+		if isUUIDExpr(isUUID, &FuncExpr{Name: "COALESCE", Args: astArgs}) {
 			for i := range astArgs {
 				if i < len(args) && isUUIDFallbackExpr(astArgs[i]) {
 					norm, err := normalizeUUIDLitExpr(args[i])
@@ -2306,70 +2328,28 @@ func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs 
 	return nil
 }
 
-func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
-	switch n := e.(type) {
-	case *IdentExpr:
-		return isUUID != nil && isUUID(n)
-	case *CastExpr:
-		return isUUIDCastTarget(n.TargetType)
-	case *FuncExpr:
-		switch strings.ToUpper(strings.TrimSpace(n.Name)) {
-		case "COALESCE":
-			sawUUID := false
-			for _, arg := range n.Args {
-				if isNullLiteralExpr(arg) || isUUIDFallbackExpr(arg) {
-					continue
-				}
-				if !isUUIDExprAST(isUUID, arg) {
-					return false
-				}
-				sawUUID = true
+func isUUIDExpr(isUUID func(*IdentExpr) bool, e Expr) bool {
+	var scope ExprTypeScope
+	if isUUID != nil {
+		scope.LookupIdent = func(id *IdentExpr) (SQLType, bool) {
+			if isUUID(id) {
+				return SQLType{Kind: SQLTypeUUID}, true
 			}
-			return sawUUID
-		case "NULLIF":
-			if len(n.Args) != 2 {
-				return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
-			}
-			a0NullOrFallback := isNullLiteralExpr(n.Args[0]) || isUUIDFallbackExpr(n.Args[0])
-			a1NullOrFallback := isNullLiteralExpr(n.Args[1]) || isUUIDFallbackExpr(n.Args[1])
-			return (isUUIDExprAST(isUUID, n.Args[0]) && (a1NullOrFallback || isUUIDExprAST(isUUID, n.Args[1]))) ||
-				(isUUIDExprAST(isUUID, n.Args[1]) && a0NullOrFallback)
-		case "MIN", "MAX":
-			return len(n.Args) == 1 && isUUIDExprAST(isUUID, n.Args[0])
+			return SQLType{}, false
 		}
-		return false
-	case *CaseExpr:
-		sawUUID := false
-		for _, w := range n.Whens {
-			if isNullLiteralExpr(w.Result) || isUUIDFallbackExpr(w.Result) {
-				continue
-			}
-			if !isUUIDExprAST(isUUID, w.Result) {
-				return false
-			}
-			sawUUID = true
-		}
-		if n.Else != nil && !isNullLiteralExpr(n.Else) && !isUUIDFallbackExpr(n.Else) {
-			if !isUUIDExprAST(isUUID, n.Else) {
-				return false
-			}
-			sawUUID = true
-		}
-		return sawUUID
-	default:
-		return false
 	}
+	return InferExprType(e, scope).IsUUID()
 }
 
 func normalizeUUIDComparisonOperandsWith(isUUID func(*IdentExpr) bool, leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
 	var err error
-	if isUUIDExprAST(isUUID, leftAST) {
+	if isUUIDExpr(isUUID, leftAST) {
 		r, err = normalizeUUIDLitExpr(r)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	if isUUIDExprAST(isUUID, rightAST) {
+	if isUUIDExpr(isUUID, rightAST) {
 		l, err = normalizeUUIDLitExpr(l)
 		if err != nil {
 			return nil, nil, err
@@ -2415,7 +2395,7 @@ func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, b
 	if col.Type == collections.RowColJSON {
 		return "JSONB", false
 	}
-	return arrayToStringColumnScalarType(*col), false
+	return sqlTypeToArrayToStringElem(TypeFromRowColumn(*col)), false
 }
 
 func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {

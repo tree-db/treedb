@@ -1449,12 +1449,24 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
+			if isUUIDExprAST(c.isUUIDColumn, n) && isStringLiteralExpr(w.Result) {
+				res, err = normalizeUUIDLitExpr(res)
+				if err != nil {
+					return nil, err
+				}
+			}
 			args = append(args, cond, res)
 		}
 		if n.Else != nil {
 			el, err := c.lowerExprWithGroup(n.Else, inPostGroup, groupKeyNames)
 			if err != nil {
 				return nil, err
+			}
+			if isUUIDExprAST(c.isUUIDColumn, n) && isStringLiteralExpr(n.Else) {
+				el, err = normalizeUUIDLitExpr(el)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, el)
 		}
@@ -1612,6 +1624,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				return nil, err
 			}
 			args[i] = qa
+		}
+		if err := normalizeUUIDFuncArgs(c.isUUIDColumn, fn.Name, fn.Args, args); err != nil {
+			return nil, err
 		}
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
@@ -2234,6 +2249,37 @@ func isUUIDCastTarget(target string) bool {
 	return upper == "UUID" || upper == "PG_CATALOG.UUID"
 }
 
+func isStringLiteralExpr(e Expr) bool {
+	lit, ok := e.(*LiteralExpr)
+	return ok && !lit.Val.IsNullOrMissing() && lit.Val.Kind == query.KindString
+}
+
+func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs []Expr, args []*query.Expr) error {
+	switch strings.ToUpper(strings.TrimSpace(fnName)) {
+	case "NULLIF":
+		if len(astArgs) == 2 && len(args) == 2 {
+			l, r, err := normalizeUUIDComparisonOperandsWith(isUUID, astArgs[0], astArgs[1], args[0], args[1])
+			if err != nil {
+				return err
+			}
+			args[0], args[1] = l, r
+		}
+	case "COALESCE":
+		if isUUIDExprAST(isUUID, &FuncExpr{Name: "COALESCE", Args: astArgs}) {
+			for i := range astArgs {
+				if i < len(args) && isStringLiteralExpr(astArgs[i]) {
+					norm, err := normalizeUUIDLitExpr(args[i])
+					if err != nil {
+						return err
+					}
+					args[i] = norm
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 	switch n := e.(type) {
 	case *IdentExpr:
@@ -2245,7 +2291,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 		case "COALESCE":
 			sawUUID := false
 			for _, arg := range n.Args {
-				if isNullLiteralExpr(arg) {
+				if isNullLiteralExpr(arg) || isStringLiteralExpr(arg) {
 					continue
 				}
 				if !isUUIDExprAST(isUUID, arg) {
@@ -2261,7 +2307,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 	case *CaseExpr:
 		sawUUID := false
 		for _, w := range n.Whens {
-			if isNullLiteralExpr(w.Result) {
+			if isNullLiteralExpr(w.Result) || isStringLiteralExpr(w.Result) {
 				continue
 			}
 			if !isUUIDExprAST(isUUID, w.Result) {
@@ -2269,7 +2315,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 			}
 			sawUUID = true
 		}
-		if n.Else != nil && !isNullLiteralExpr(n.Else) {
+		if n.Else != nil && !isNullLiteralExpr(n.Else) && !isStringLiteralExpr(n.Else) {
 			if !isUUIDExprAST(isUUID, n.Else) {
 				return false
 			}

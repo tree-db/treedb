@@ -6566,12 +6566,24 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isStringLiteralExpr(w.Result) {
+				res, err = normalizeUUIDLitExpr(res)
+				if err != nil {
+					return nil, err
+				}
+			}
 			args = append(args, cond, res)
 		}
 		if n.Else != nil {
 			el, err := lowerExprForMem(n.Else, tbl, params)
 			if err != nil {
 				return nil, err
+			}
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isStringLiteralExpr(n.Else) {
+				el, err = normalizeUUIDLitExpr(el)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, el)
 		}
@@ -6657,6 +6669,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, err
 			}
 			args[i] = qa
+		}
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		if err := normalizeUUIDFuncArgs(isUUID, n.Name, n.Args, args); err != nil {
+			return nil, err
 		}
 		var sessionLookup func(string) (string, bool)
 		var catalogCtx context.Context

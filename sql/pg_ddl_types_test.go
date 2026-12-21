@@ -1125,4 +1125,31 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT "is_match" FROM "t_gen_uuid" WHERE "id" = 1`).Scan(&isMatch); err != nil || !isMatch {
 		t.Fatalf("generated is_match = %v err=%v, want true", isMatch, err)
 	}
+
+	// Regression 25: COALESCE(u, '<lit>') normalizes both fallback literal and comparison operand.
+	var coalLitCnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE COALESCE("u", '00000000-0000-0000-0000-000000000000') <> '`+upperID+`'`).Scan(&coalLitCnt); err != nil {
+		t.Fatalf("SELECT COALESCE(u, zero) <> uppercase: %v", err)
+	}
+	if coalLitCnt != 0 {
+		t.Fatalf("COALESCE(u, zero) <> uppercase count = %d, want 0", coalLitCnt)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM "t_uuid_cmp" WHERE COALESCE("u", '00000000-0000-0000-0000-000000000000') <> '`+upperID+`'`); err != nil {
+		t.Fatalf("DELETE COALESCE(u, zero) <> uppercase: %v", err)
+	}
+	var afterCoalDel int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp"`).Scan(&afterCoalDel); err != nil || afterCoalDel != 1 {
+		t.Fatalf("t_uuid_cmp count after non-matching COALESCE DELETE = %d err=%v, want 1", afterCoalDel, err)
+	}
+
+	// Regression 26: NULLIF(u, '<UPPER>') -> NULL and NULLIF(u, 'bad') -> 22P02.
+	var nullifRes stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT NULLIF("u", '`+upperID+`') FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&nullifRes); err != nil {
+		t.Fatalf("SELECT NULLIF(u, uppercase): %v", err)
+	}
+	if nullifRes.Valid {
+		t.Fatalf("NULLIF(u, uppercase) = %q, want NULL", nullifRes.String)
+	}
+	err = db.QueryRowContext(ctx, `SELECT NULLIF("u", 'bad') FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&nullifRes)
+	assertInvalidUUID("SELECT NULLIF(u, 'bad')", err)
 }

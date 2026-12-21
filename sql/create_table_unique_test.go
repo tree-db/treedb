@@ -295,6 +295,19 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if len(liMeta.Indexes) != 1 || liMeta.Indexes[0].Name == "like_inh_dst_a_idx" || !liMeta.Indexes[0].Constraint {
 		t.Fatalf("expected copied UNIQUE index name distinct from inherited CHECK name, got %+v", liMeta.Indexes)
 	}
+
+	// 22. UNIQUE constraint names are scoped per schema.
+	alterMustExec(t, db, `CREATE SCHEMA tenant_a`)
+	alterMustExec(t, db, `CREATE SCHEMA tenant_b`)
+	alterMustExec(t, db, `CREATE TABLE tenant_a.users (id INT PRIMARY KEY, email TEXT CONSTRAINT email_key UNIQUE)`)
+	alterMustExec(t, db, `CREATE TABLE tenant_b.users (id INT PRIMARY KEY, email TEXT CONSTRAINT email_key UNIQUE)`)
+
+	// 23. Existing table's synthesized <table>_pkey name is reserved against
+	// explicit UNIQUE constraint names on other tables in the same schema.
+	alterMustExec(t, db, `CREATE TABLE pk_owner (id INT PRIMARY KEY)`)
+	if _, err := db.Exec(`CREATE TABLE pk_thief (id INT, email TEXT CONSTRAINT pk_owner_pkey UNIQUE)`); err == nil {
+		t.Fatalf("expected collision with existing table pk_owner_pkey")
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -460,5 +473,37 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 		if !errors.As(err, &se) || se.Code != "42P07" {
 			t.Fatalf("c2 COMMIT error = %v, want SQLSTATE 42P07", err)
 		}
+	}
+
+	// Dropping a constraint in a tx and reusing its name in a new table in the
+	// same tx succeeds.
+	txReuse, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txReuse: %v", err)
+	}
+	if _, err := txReuse.Exec(`ALTER TABLE race_u1 DROP CONSTRAINT shared_u_name`); err != nil {
+		t.Fatalf("DROP CONSTRAINT in txReuse: %v", err)
+	}
+	if _, err := txReuse.Exec(`CREATE TABLE race_u_reused (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_u_name UNIQUE)`); err != nil {
+		t.Fatalf("CREATE TABLE reusing constraint name in txReuse: %v", err)
+	}
+	if err := txReuse.Commit(); err != nil {
+		t.Fatalf("COMMIT txReuse: %v", err)
+	}
+
+	// Drop-and-recreate table with explicit UNIQUE constraint name checks commit-time
+	// collisions against live catalog (excluding its own dropped catalog entry).
+	txRecreate, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txRecreate: %v", err)
+	}
+	if _, err := txRecreate.Exec(`DROP TABLE race_u_reused`); err != nil {
+		t.Fatalf("DROP TABLE in txRecreate: %v", err)
+	}
+	if _, err := txRecreate.Exec(`CREATE TABLE race_u_reused (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_u_name UNIQUE)`); err != nil {
+		t.Fatalf("recreate table in txRecreate: %v", err)
+	}
+	if err := txRecreate.Commit(); err != nil {
+		t.Fatalf("COMMIT txRecreate: %v", err)
 	}
 }

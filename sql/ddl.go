@@ -1652,14 +1652,15 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if lErr != nil {
 				return lErr
 			}
+			targetSchema := relationSchemaQualifier(stmt.Name)
 			taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints)+1)
 			for _, m := range metas {
-				if isReservedInternalCollection(m.Name) {
+				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
 					continue
 				}
-				addMetaRelationNames(taken, m)
+				addMetaConstraintRelationNames(taken, m)
 			}
-			addMetaRelationNames(taken, outMeta)
+			addMetaConstraintRelationNames(taken, outMeta)
 			constraintNames := make(map[string]struct{})
 			if outMeta.Options.RowSchema != nil {
 				for _, cc := range outMeta.Options.RowSchema.CheckConstraints {

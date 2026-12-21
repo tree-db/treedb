@@ -179,6 +179,13 @@ func pgDefaultIndexNameWithLabel(table string, cols []IndexColumnSpec, baseLabel
 	}
 }
 
+func relationSchemaQualifier(tableName string) string {
+	if dot := strings.LastIndexByte(tableName, '.'); dot > 0 {
+		return tableName[:dot]
+	}
+	return "public"
+}
+
 func addMetaRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
 	set[bareTableQualifier(meta.Name)] = struct{}{}
 	for _, idx := range meta.Indexes {
@@ -189,6 +196,18 @@ func addMetaRelationNames(set map[string]struct{}, meta collections.CollectionMe
 	}
 	for _, idx := range meta.VectorIndexes {
 		set[idx.Name] = struct{}{}
+	}
+}
+
+func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
+	addMetaRelationNames(set, meta)
+	if meta.Options.RowSchema != nil {
+		for _, col := range meta.Options.RowSchema.Columns {
+			if col.PrimaryKey {
+				set[bareTableQualifier(meta.Name)+"_pkey"] = struct{}{}
+				break
+			}
+		}
 	}
 }
 

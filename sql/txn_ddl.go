@@ -1611,23 +1611,29 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	}
 
 	// 2b. Re-check constraint-backed UNIQUE index names on newly staged CREATE
-	// TABLEs against the live catalog (excluding tables dropped in this commit)
-	// and against each other before publishing any table.
+	// TABLEs (including dropped-and-recreated tables) against the live catalog
+	// overlaid with this transaction's final metadata for altered/dropped tables,
+	// scoped to each table's schema, before publishing any table.
+	stagedCreatedSet := make(map[string]bool)
+	stagedOverlaySet := make(map[string]bool)
 	hasStagedUniqueConstraint := false
 	for _, st := range stagedList {
-		if !st.StagedCreated || st.ExistedInSnap {
-			continue
-		}
-		if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
-			for _, idx := range stMeta.Indexes {
-				if idx.Constraint {
-					hasStagedUniqueConstraint = true
-					break
+		if st.StagedCreated {
+			stagedCreatedSet[st.Name] = true
+			if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
+				for _, idx := range stMeta.Indexes {
+					if idx.Constraint {
+						hasStagedUniqueConstraint = true
+					}
 				}
 			}
+		} else if st.SchemaAltered {
+			stagedOverlaySet[st.Name] = true
 		}
-		if hasStagedUniqueConstraint {
-			break
+	}
+	for _, op := range ddlOps {
+		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex {
+			stagedOverlaySet[op.table] = true
 		}
 	}
 	if hasStagedUniqueConstraint {
@@ -1638,15 +1644,30 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			_ = tx.Abort()
 			return lErr
 		}
-		liveTaken := make(map[string]struct{}, len(liveMetas)*2)
+		liveTakenBySchema := make(map[string]map[string]struct{})
+		addLive := func(m collections.CollectionMeta) {
+			sc := relationSchemaQualifier(m.Name)
+			set := liveTakenBySchema[sc]
+			if set == nil {
+				set = make(map[string]struct{})
+				liveTakenBySchema[sc] = set
+			}
+			addMetaConstraintRelationNames(set, m)
+		}
 		for _, m := range liveMetas {
-			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] {
+			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] || stagedCreatedSet[m.Name] {
 				continue
 			}
-			addMetaRelationNames(liveTaken, m)
+			if stagedOverlaySet[m.Name] {
+				if eff, mErr := tx.Meta(m.Name); mErr == nil {
+					addLive(eff)
+					continue
+				}
+			}
+			addLive(m)
 		}
 		for _, st := range stagedList {
-			if !st.StagedCreated || st.ExistedInSnap {
+			if !st.StagedCreated {
 				continue
 			}
 			stMeta, mErr := tx.Meta(st.Name)
@@ -1656,17 +1677,23 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				_ = tx.Abort()
 				return mErr
 			}
+			sc := relationSchemaQualifier(st.Name)
+			taken := liveTakenBySchema[sc]
+			if taken == nil {
+				taken = make(map[string]struct{})
+				liveTakenBySchema[sc] = taken
+			}
 			for _, idx := range stMeta.Indexes {
 				if !idx.Constraint {
 					continue
 				}
-				if _, dup := liveTaken[idx.Name]; dup {
+				if _, dup := taken[idx.Name]; dup {
 					releaseStagedRefs()
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)
 					_ = tx.Abort()
 					return schemaErr("42P07", "relation %q already exists", idx.Name)
 				}
-				liveTaken[idx.Name] = struct{}{}
+				taken[idx.Name] = struct{}{}
 			}
 		}
 	}

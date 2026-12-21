@@ -1734,10 +1734,33 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
 		return ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType)
 	}
+	lookupCol := func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
+			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+			return "", false, false
+		}
+		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+		if !ok {
+			return "", false, false
+		}
+		return sc.Type, sc.ArrayElementType != "", true
+	}
+	isJSONArr := func(id *IdentExpr) bool {
+		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
+			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+			return false
+		}
+		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+		return ok && (strings.EqualFold(sc.ArrayElementType, "JSON") || strings.EqualFold(sc.ArrayElementType, "JSONB"))
+	}
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
-			setMemScalarType(&t.scalarTypes, slot, projectedScalarTypeWith(item.Expr, isUUID))
+			st := projectedScalarTypeWith(item.Expr, isUUID)
+			if st == "" && shapeIsAllJSONElems(classifyJSONBValueShape(item.Expr, lookupCol, isJSONArr)) {
+				st = "JSONB[]"
+			}
+			setMemScalarType(&t.scalarTypes, slot, st)
 			continue
 		}
 		if schema == nil {

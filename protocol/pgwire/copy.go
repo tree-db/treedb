@@ -560,11 +560,14 @@ func execCopyRowBatchInTx(
 }
 
 type rowCopyMapping struct {
-	schema          *collections.RowSchema
-	copyToSchemaIdx []int
-	pkSchemaIdx     int
-	idSchemaIdx     int
-	copyIDIdx       int // index in COPY columns for undeclared _id, or -1
+	schema            *collections.RowSchema
+	copyToSchemaIdx   []int
+	pkSchemaIdx       int
+	idSchemaIdx       int
+	copyIDIdx         int // index in COPY columns for undeclared _id, or -1
+	hasOmittedDefault bool
+	pkOmittedDefault  bool
+	idOmittedDefault  bool
 }
 
 func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCols []string) (*rowCopyMapping, error) {
@@ -618,10 +621,14 @@ func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCo
 	for si, sc := range schema.Columns {
 		if !provided[si] {
 			if sc.DefaultExpr != "" {
-				return nil, &PGError{
-					Code:    SQLStateFeatureNotSupported,
-					Message: fmt.Sprintf("COPY omitting column %q with DEFAULT expression is not supported yet (see #766)", sc.Name),
+				m.hasOmittedDefault = true
+				if si == pkIdx {
+					m.pkOmittedDefault = true
 				}
+				if si == idSchemaIdx {
+					m.idOmittedDefault = true
+				}
+				continue
 			}
 			if !sc.Nullable {
 				return nil, &PGError{Code: SQLStateNotNullViolation, Message: fmt.Sprintf("missing required NOT NULL column %q in COPY into %q", sc.Name, table)}
@@ -708,6 +715,21 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, co
 	if len(rows) > 0 {
 		if tx != nil {
 			if err := execCopyRowBatchInTx(ctx, tx, spec.table, schema, mapping, spec.columns, ids, rows); err != nil {
+				return 0, MapError(err)
+			}
+		} else if mapping.hasOmittedDefault {
+			db := tdbsql.OpenDB(c.srv.mgr)
+			defer db.Close()
+			localTx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				return 0, MapError(err)
+			}
+			if err := execCopyRowBatchInTx(ctx, localTx, spec.table, schema, mapping, spec.columns, ids, rows); err != nil {
+				_ = localTx.Rollback()
+				return 0, MapError(err)
+			}
+			if err := localTx.Commit(); err != nil {
+				_ = localTx.Rollback()
 				return 0, MapError(err)
 			}
 		} else {
@@ -1801,6 +1823,9 @@ func decodeCopyTextCell(raw []byte, sc collections.RowColumnDef) (collections.Ro
 
 func resolveCopyRowID(m *rowCopyMapping, cells []collections.RowValue, explicitID []byte) ([]byte, error) {
 	if m.pkSchemaIdx >= 0 {
+		if m.pkOmittedDefault {
+			return explicitID, nil
+		}
 		pkID, err := copyRowValueToIDBytes(m.schema.Columns[m.pkSchemaIdx], cells[m.pkSchemaIdx])
 		if err != nil {
 			return nil, err
@@ -1811,6 +1836,9 @@ func resolveCopyRowID(m *rowCopyMapping, cells []collections.RowValue, explicitI
 		return pkID, nil
 	}
 	if m.idSchemaIdx >= 0 {
+		if m.idOmittedDefault {
+			return explicitID, nil
+		}
 		return copyRowValueToIDBytes(m.schema.Columns[m.idSchemaIdx], cells[m.idSchemaIdx])
 	}
 	if len(explicitID) > 0 {

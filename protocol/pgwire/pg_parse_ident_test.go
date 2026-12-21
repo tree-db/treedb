@@ -384,6 +384,11 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
 		t.Fatalf("CASE ARRAY[DATE[]] fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
 	}
+	if res := c.simpleQuery(`SELECT CASE WHEN false THEN NULLIF(a, NULL) ELSE 'fallback' END FROM t_date_arr2`); res.err != nil {
+		t.Fatalf("CASE NULLIF(DATE[], NULL) fallback: unexpected err: %v", res.err)
+	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("CASE NULLIF(DATE[], NULL) fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
+	}
 	if res := c.simpleQuery(`SELECT COALESCE(ARRAY['{"a":1}'::jsonb || '{"b":2}'::jsonb], ARRAY['{}'::jsonb])`); res.err != nil {
 		t.Fatalf("COALESCE ARRAY[jsonb || jsonb]: unexpected err: %v", res.err)
 	}

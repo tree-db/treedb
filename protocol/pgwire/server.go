@@ -3542,8 +3542,33 @@ func nonTextRowSchemaMap(rs *collections.RowSchema) map[string]bool {
 }
 
 func isNonTextDeclaredArrayIdent(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	id, ok := e.(*tdbsql.IdentExpr)
-	return ok && scope != nil && scope.isNonTextDeclaredIdent(id)
+	if e == nil || scope == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		return scope.isNonTextDeclaredIdent(x)
+	case *tdbsql.FuncExpr:
+		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
+		if upper == "NULLIF" && len(x.Args) > 0 {
+			return isNonTextDeclaredArrayIdent(x.Args[0], scope)
+		}
+		if upper == "COALESCE" {
+			for _, arg := range x.Args {
+				if isNonTextDeclaredArrayIdent(arg, scope) {
+					return true
+				}
+			}
+		}
+	case *tdbsql.CaseExpr:
+		for _, w := range x.Whens {
+			if isNonTextDeclaredArrayIdent(w.Result, scope) {
+				return true
+			}
+		}
+		return isNonTextDeclaredArrayIdent(x.Else, scope)
+	}
+	return false
 }
 
 func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {

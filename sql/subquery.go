@@ -1253,6 +1253,26 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 
+	// On zero-row paths, deferred scalar/EXISTS subqueries have already been
+	// validated by validateSubqueriesZeroRow and will never be evaluated on a row.
+	// Replace them with NULL after capturing display names and ORDER BY aliases so
+	// GROUP BY, HAVING, aggregate, window, and ORDER BY compilers never see
+	// unresolved subquery AST nodes.
+	if zeroRowMode || zeroRowOutput {
+		for i := range selItems {
+			if !selItems[i].Star && selItems[i].Expr != nil {
+				selItems[i].Expr = replaceDeferredSubqueriesWithNull(selItems[i].Expr)
+			}
+		}
+		for i := range groupBy {
+			groupBy[i] = replaceDeferredSubqueriesWithNull(groupBy[i])
+		}
+		having = replaceDeferredSubqueriesWithNull(having)
+		for i := range orderBy {
+			orderBy[i].Expr = replaceDeferredSubqueriesWithNull(orderBy[i].Expr)
+		}
+	}
+
 	if hasAgg {
 		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, groupByPositional, having, orderBy, orderByPositional)
 		if err != nil {
@@ -4003,20 +4023,18 @@ func exprHasInSubquery(e Expr) bool {
 	return found
 }
 
-func exprHasDeferredSubquery(e Expr) bool {
-	found := false
-	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
-		if found {
-			return cur, false, false, nil
-		}
+func replaceDeferredSubqueriesWithNull(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	out, _, _ := transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
 		switch cur.(type) {
 		case *SubqueryExpr, *ExistsExpr:
-			found = true
-			return cur, false, false, nil
+			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
 		}
 		return cur, false, true, nil
 	})
-	return found
+	return out
 }
 
 func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {
@@ -5486,14 +5504,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	// Compile each key once with its consumers known, so any custom nodes are
 	// lifted normally and array casts run before hashing the group key.
-	// When no input rows exist, no groups are built, so skip compiling deferred
-	// subquery grouping expressions that were already validated in zero-row mode.
 	for i := range grpKeys {
 		key := &grpKeys[i]
 		expr := key.expr
-		if len(src.rows) == 0 && exprHasDeferredSubquery(expr) {
-			continue
-		}
 		if key.arrayToStringOperand {
 			var err error
 			expr, err = prepareArrayToStringOperand(expr, src.lookupArrayToStringColumnType)
@@ -5840,8 +5853,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpTbl.rows = append(grpTbl.rows, row)
 	}
 
-	// Apply HAVING filter (skip compiling deferred subqueries when no groups exist).
-	if newHaving != nil && !(len(grpTbl.rows) == 0 && exprHasDeferredSubquery(newHaving)) {
+	// Apply HAVING filter.
+	if newHaving != nil {
 		hCE, err := compileMemExpr(newHaving, grpTbl, ec.params)
 		if err != nil {
 			return nil, nil, nil, err

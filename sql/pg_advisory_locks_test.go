@@ -3151,6 +3151,8 @@ func TestPGAdvisoryLock_ZeroRowGroupByDeferredSubquery(t *testing.T) {
 	for _, q := range []string{
 		`SELECT count(*) FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY (SELECT 99)`,
 		`SELECT i FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY i HAVING (SELECT true)`,
+		`SELECT sum((SELECT 1)) FROM generate_series(1,0) AS g(i) GROUP BY i`,
+		`SELECT sum((SELECT 1)) OVER () FROM generate_series(1,0) AS g(i)`,
 	} {
 		rows, err := c1.QueryContext(ctx, q)
 		if err != nil {

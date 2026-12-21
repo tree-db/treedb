@@ -31,6 +31,10 @@ type faultingMemoryBackend struct {
 
 	conflicts412 atomic.Int64
 	injected503  atomic.Int64
+
+	// Optional barrier hook triggered once per manifest GetWithETag so DST can
+	// deterministically align multiple GC collectors on the same ETag.
+	onManifestGet func(key string)
 }
 
 func newFaultingMemoryBackend(failBefore, failAfter float64) *faultingMemoryBackend {
@@ -96,7 +100,11 @@ func (f *faultingMemoryBackend) GetWithETag(ctx context.Context, key string) ([]
 		f.injected503.Add(1)
 		return nil, "", errObjStoreDST503
 	}
-	return f.inner.GetWithETag(ctx, key)
+	data, etag, err := f.inner.GetWithETag(ctx, key)
+	if err == nil && f.onManifestGet != nil {
+		f.onManifestGet(key)
+	}
+	return data, etag, err
 }
 
 func (f *faultingMemoryBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
@@ -301,7 +309,11 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 							if json.Unmarshal(raw, &cur) == nil {
 								for {
 									prev := maxGCGen.Load()
-									if cur.GCGeneration <= prev || maxGCGen.CompareAndSwap(prev, cur.GCGeneration) {
+									if cur.GCGeneration < prev {
+										h.Failf("intermediate GCGeneration regressed: %d < %d", cur.GCGeneration, prev)
+										return
+									}
+									if cur.GCGeneration == prev || maxGCGen.CompareAndSwap(prev, cur.GCGeneration) {
 										break
 									}
 								}
@@ -316,9 +328,49 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				done.Recv()
 			}
 
-			// Heal faults and verify strict invariants:
-			// 1. WAL object survived every GC pass untouched.
+			// Heal faults and run a deterministically aligned 2-collector GC race on
+			// the same manifest ETag (after any stranded lease expires) to guarantee
+			// HTTP 412 CAS conflict fencing is exercised on every seed.
 			store.setEnabled(false)
+			raceTime := w.Now().UTC().Add(6 * time.Minute)
+			raceStart412 := store.conflicts412.Load()
+			var (
+				gcGetCount atomic.Int32
+				gcBarrier  = dst.MakeChan[struct{}](w, 0)
+			)
+			store.onManifestGet = func(key string) {
+				if key != manifestKey {
+					return
+				}
+				n := gcGetCount.Add(1)
+				if n == 2 {
+					gcBarrier.Close()
+				} else if n == 1 {
+					_, _ = gcBarrier.Recv()
+				}
+			}
+			raceDone := dst.MakeChan[struct{}](w, 2)
+			for i := 0; i < 2; i++ {
+				w.Go(func() {
+					defer raceDone.Send(struct{}{})
+					_, _ = objstore.GarbageCollectRemote(ctx, store, prefix, objstore.GCOptions{
+						KeepRecentSnapshots: 1,
+						MinRetentionAge:     30 * time.Minute,
+						MinObjectAge:        30 * time.Minute,
+						LeaseTTL:            5 * time.Minute,
+						Now:                 func() time.Time { return raceTime },
+						World:               w,
+					})
+				})
+			}
+			raceDone.Recv()
+			raceDone.Recv()
+			store.onManifestGet = nil
+			if store.conflicts412.Load() <= raceStart412 {
+				h.Failf("expected HTTP 412 CAS conflict between aligned concurrent GC collectors")
+				return
+			}
+			h.Mark("gc_cas_conflict_412")
 			gotWAL, err := store.inner.Get(ctx, walKey)
 			if err != nil || string(gotWAL) != string(walPayload) {
 				h.Failf("WAL object corrupted or deleted by GC: err=%v got=%q", err, string(gotWAL))
@@ -339,6 +391,23 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 					return
 				}
 			}
+			// Read beforeGen immediately before the fault-free final GC pass.
+			rawBefore, _, err := store.inner.GetWithETag(ctx, manifestKey)
+			if err != nil {
+				h.Failf("pre-final GetWithETag(manifest): %v", err)
+				return
+			}
+			var beforeManifest objstore.SnapshotManifest
+			if err := json.Unmarshal(rawBefore, &beforeManifest); err != nil {
+				h.Failf("unmarshal pre-final manifest: %v", err)
+				return
+			}
+			beforeGen := beforeManifest.GCGeneration
+			if beforeGen < maxGCGen.Load() {
+				h.Failf("GCGeneration regressed before final GC: %d < %d", beforeGen, maxGCGen.Load())
+				return
+			}
+
 			// Advance past any stranded GC lease TTL and run one clean GC pass.
 			afterLease := w.Now().UTC().Add(10 * time.Minute)
 			stats, finalErr := objstore.GarbageCollectRemote(ctx, store.inner, prefix, objstore.GCOptions{
@@ -372,7 +441,7 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				h.Failf("manifest metadata object missing after final GC: %v", err)
 				return
 			}
-			// Reread manifest: GCGeneration must have advanced (> 0) and lease fields must be cleared.
+			// Reread manifest: GCGeneration must equal beforeGen + 1 and lease fields must be cleared.
 			rawAfter, _, err := store.inner.GetWithETag(ctx, manifestKey)
 			if err != nil {
 				h.Failf("final GetWithETag(manifest): %v", err)
@@ -383,8 +452,8 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				h.Failf("unmarshal final manifest: %v", err)
 				return
 			}
-			if afterManifest.GCGeneration == 0 || afterManifest.GCGeneration < maxGCGen.Load() {
-				h.Failf("invalid final GCGeneration=%d (maxObserved=%d)", afterManifest.GCGeneration, maxGCGen.Load())
+			if afterManifest.GCGeneration != beforeGen+1 {
+				h.Failf("expected final GCGeneration=%d (beforeGen+1), got %d", beforeGen+1, afterManifest.GCGeneration)
 				return
 			}
 			if afterManifest.GCLeaseID != "" || afterManifest.GCLeaseExpiresAtUTC != "" {

@@ -1824,8 +1824,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
-			return nil, err
+		if changed {
+			if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+				return nil, err
+			}
 		}
 		newID := id
 		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
@@ -2603,8 +2605,10 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
-		if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
-			return 0, err
+		if changed {
+			if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+				return 0, err
+			}
 		}
 		newID := id
 		if touchesPK && changed && meta.Options.RowSchema != nil {

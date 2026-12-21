@@ -1137,6 +1137,18 @@ func partitionedUpdateHasDefault(stmt *UpdateStmt) bool {
 	return false
 }
 
+func partitionedUpdateHasVolatileExpr(stmt *UpdateStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	for _, a := range stmt.Assignments {
+		if a.Value != nil && columnDefaultIsVolatile(a.Value) {
+			return true
+		}
+	}
+	return false
+}
+
 func partitionedUpdateHasVolatileDefault(schema *collections.RowSchema, stmt *UpdateStmt) bool {
 	if schema == nil || stmt == nil {
 		return false
@@ -1189,7 +1201,7 @@ func preflightPartitionedUpdateNoMove(
 	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
 		return nil, nil
 	}
-	capturePreflight := partitionedUpdateHasVolatileDefault(parentSchema, stmt)
+	capturePreflight := partitionedUpdateHasVolatileDefault(parentSchema, stmt) || partitionedUpdateHasVolatileExpr(stmt)
 	var captured []preflightedPartitionChild
 	if capturePreflight {
 		captured = make([]preflightedPartitionChild, 0)

@@ -4550,3 +4550,78 @@ func TestColumnDefaultsTxVisibleDomainIncAndParameterizedBeforeTrigger(t *testin
 		t.Fatalf("parameterized BEFORE trigger count=%d (err=%v), want 1", cnt, err)
 	}
 }
+
+func TestColumnDefaultsDomainIncNoopAndVolatileNonDefaultPreflight(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. No-op UPDATE t SET bal = bal + 0 RETURNING bal on a numeric domain column
+	// must succeed without crashing on empty patched template-v1 document.
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN noop_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE noop_dom (id INT PRIMARY KEY, bal noop_pos_bal NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO noop_dom (id, bal) VALUES (1, 5)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE noop_dom SET bal = bal + 0 WHERE id = 1 RETURNING bal`).Scan(&gotBal); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("no-op UPDATE bal+0 RETURNING failed: %v", err)
+	}
+	if gotBal != 5 {
+		_ = tx.Rollback()
+		t.Fatalf("no-op UPDATE bal+0 RETURNING got %d, want 5", gotBal)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// 2. Partitioned UPDATE ... FROM with volatile non-DEFAULT expression on partition key
+	// must evaluate nextval('move_s') exactly once during preflight routing.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('move_s', 98)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_move_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol_c1 PARTITION OF part_move_vol FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol_src (k INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_move_vol (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_move_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_move_vol_src (k) VALUES (50)`); err != nil {
+		t.Fatalf("INSERT part_move_vol_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_move_vol SET k = nextval('move_s'), v = DEFAULT FROM part_move_vol_src WHERE part_move_vol.k = part_move_vol_src.k`); err != nil {
+		t.Fatalf("UPDATE FROM volatile non-DEFAULT on partition key failed: %v", err)
+	}
+	var gotK, gotV, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_move_vol`).Scan(&gotK, &gotV); err != nil {
+		t.Fatalf("SELECT part_move_vol: %v", err)
+	}
+	if gotK != 99 || gotV != 7 {
+		t.Fatalf("expected (k=99, v=7) from single eval, got (k=%d, v=%d)", gotK, gotV)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('move_s')`).Scan(&cur); err != nil || cur != 99 {
+		t.Fatalf("move_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
+	}
+}

@@ -6607,6 +6607,16 @@ func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, tx *collec
 				}
 			}
 		}
+		if fk.RefTable == table {
+			for _, cn := range fk.RefColumns {
+				if changedUUIDCols[cn] {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it is referenced by foreign key %q on table %q and existing values would change", cn, table, fk.Name, table),
+					}
+				}
+			}
+		}
 	}
 	if mgr == nil {
 		return nil

@@ -543,7 +543,7 @@ func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
 		if !ok {
 			continue
 		}
-		if _, isArr := parseArrayColumnTypeName(sc.DeclaredType); isArr {
+		if sc.ArrayElementType != "" {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
 		}
 		if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {

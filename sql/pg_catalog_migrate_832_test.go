@@ -697,6 +697,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if byteaJSON != `{"b":"\\xff"}` {
 		t.Fatalf("jsonb_build_object from bytea = %q, want %q", byteaJSON, `{"b":"\\xff"}`)
 	}
+
+	// TIMESTAMP/TIMESTAMPTZ (query.KindDateTime) values serialize as UTC RFC3339Nano strings.
+	var tsJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('ts', '2026-01-02T03:04:05.123Z'::timestamptz)`).Scan(&tsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from timestamptz: %v", err)
+	}
+	if tsJSON != `{"ts":"2026-01-02T03:04:05.123Z"}` {
+		t.Fatalf("jsonb_build_object from timestamptz = %q, want %q", tsJSON, `{"ts":"2026-01-02T03:04:05.123Z"}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

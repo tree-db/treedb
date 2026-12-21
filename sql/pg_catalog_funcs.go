@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"treedb.dev/collections"
 	"treedb.dev/query"
@@ -1109,6 +1110,13 @@ func writeJSONBValue(buf *bytes.Buffer, v query.Value, maxBytes int64) error {
 		}
 		buf.WriteByte('}')
 		return nil
+	case v.Kind == query.KindDateTime:
+		return writeJSONBStringBounded(buf, time.UnixMilli(v.I64).UTC().Format(time.RFC3339Nano), maxBytes)
+	case v.Kind == query.KindObjectID:
+		if maxBytes > 0 && int64(buf.Len())+int64(len(v.Bytes))*2+2 > maxBytes {
+			return query.ErrMemoryLimitExceeded
+		}
+		return writeJSONBStringBounded(buf, hex.EncodeToString(v.Bytes), maxBytes)
 	case v.Kind == query.KindBytes:
 		if maxBytes > 0 && int64(buf.Len())+int64(len(v.Bytes))*2+4 > maxBytes {
 			return query.ErrMemoryLimitExceeded

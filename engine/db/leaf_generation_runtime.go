@@ -104,6 +104,9 @@ func (db *DB) leafGenerationViewForManifest(manifest *leafGenerationManifest) *l
 	if view != nil && len(view.GenerationOrder) > 0 {
 		view.PinRefs = db.leafGenerationPins.refsForGenerationIDs(view.GenerationOrder)
 		view.PinSet = newLeafGenerationPinSet(view.PinRefs)
+		if view.PinSet != nil {
+			view.PinSet.manifestRev = manifest.ManifestRevision
+		}
 	}
 	return view
 }
@@ -114,7 +117,8 @@ type leafGenerationPinRef struct {
 }
 
 type leafGenerationPinSet struct {
-	refs []*leafGenerationPinRef
+	refs        []*leafGenerationPinRef
+	manifestRev uint64
 
 	mu            sync.Mutex
 	holders       int64
@@ -149,6 +153,7 @@ func (s *leafGenerationPinSet) retain(tracker *leafGenerationPinTracker) bool {
 		repaired := s.repairUnpinPrefixLocked()
 		if s.stale && !s.pinned {
 			tracker.pinRefs(s.refs)
+			tracker.pinManifestRev(s.manifestRev)
 			s.pinned = true
 			return true
 		}
@@ -160,6 +165,7 @@ func (s *leafGenerationPinSet) retain(tracker *leafGenerationPinTracker) bool {
 	atomic.AddInt64(&s.holders, 1)
 	if s.stale && !s.pinned {
 		tracker.pinRefs(s.refs)
+		tracker.pinManifestRev(s.manifestRev)
 		s.pinned = true
 		return true
 	}
@@ -227,13 +233,60 @@ func (s *leafGenerationPinSet) markStale(tracker *leafGenerationPinTracker) {
 	s.slowPath.Store(true)
 	if atomic.LoadInt64(&s.holders) > 0 && !s.pinned {
 		tracker.pinRefs(s.refs)
+		tracker.pinManifestRev(s.manifestRev)
 		s.pinned = true
 	}
 }
 
 type leafGenerationPinTracker struct {
-	mu   sync.RWMutex
-	refs map[uint64]*leafGenerationPinRef
+	mu           sync.RWMutex
+	refs         map[uint64]*leafGenerationPinRef
+	manifestRevs map[uint64]int64
+}
+
+func (t *leafGenerationPinTracker) pinManifestRev(rev uint64) {
+	if t == nil || rev == 0 {
+		return
+	}
+	t.mu.Lock()
+	if t.manifestRevs == nil {
+		t.manifestRevs = make(map[uint64]int64)
+	}
+	t.manifestRevs[rev]++
+	t.mu.Unlock()
+}
+
+func (t *leafGenerationPinTracker) unpinManifestRev(rev uint64) {
+	if t == nil || rev == 0 {
+		return
+	}
+	t.mu.Lock()
+	if n := t.manifestRevs[rev]; n <= 1 {
+		delete(t.manifestRevs, rev)
+	} else {
+		t.manifestRevs[rev] = n - 1
+	}
+	t.mu.Unlock()
+}
+
+func (t *leafGenerationPinTracker) manifestRevCount(rev uint64) int64 {
+	if t == nil || rev == 0 {
+		return 0
+	}
+	t.mu.RLock()
+	n := t.manifestRevs[rev]
+	t.mu.RUnlock()
+	return n
+}
+
+func (t *leafGenerationPinTracker) hasManifestRevPins() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	has := len(t.manifestRevs) > 0
+	t.mu.RUnlock()
+	return has
 }
 
 func (t *leafGenerationPinTracker) refsForGenerationIDs(ids []uint64) []*leafGenerationPinRef {

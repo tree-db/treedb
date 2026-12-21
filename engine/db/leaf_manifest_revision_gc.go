@@ -68,6 +68,12 @@ func (db *DB) gcLeafManifestRevisions(ctx context.Context, opts LeafGenerationGC
 		if activeRevision != 0 && m.ManifestRevision == activeRevision {
 			return true
 		}
+		if db.leafGenerationPins.manifestRevCount(m.ManifestRevision) > 0 {
+			return true
+		}
+		if db.leafGenerationPins.hasManifestRevPins() {
+			return false
+		}
 		for _, gen := range m.Generations {
 			if db.leafGenerationPins.count(gen.GenerationID) > 0 {
 				return true

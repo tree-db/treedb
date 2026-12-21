@@ -95,6 +95,7 @@ func (s *leafGenerationPinSet) releasePinWork(tracker *leafGenerationPinTracker,
 	s.pinned = false
 	s.unpinning = false
 	s.unpinPosition = 0
+	tracker.unpinManifestRev(s.manifestRev)
 	state.done = true
 	return true, nil
 }

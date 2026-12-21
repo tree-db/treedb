@@ -288,9 +288,10 @@ func (db *DB) PublishSystemRootIterator(iter iterator.UnsafeIterator) (uint64, e
 		return 0, errors.New("concurrent modification detected during system root publish")
 	}
 
+	negativeCoverage := db.prepareNegativeCoverage(db.idx.Load(), baseSeq, userRoot, userRoot, nil)
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		userRoot, newSystemRoot, retired, false, metrics, touchedValueLogSegments,
-		true, vlogRefDelta, nil, nil, finalizeCommitOptions{},
+		true, vlogRefDelta, nil, nil, finalizeCommitOptions{negativeCoverage: negativeCoverage},
 		baseSeq,
 		func() {
 			db.writeMu.Unlock()

@@ -77,7 +77,7 @@ TreeDB exposes three explicit maintenance verbs with distinct responsibilities:
 | Verb | Scope | When to use |
 | --- | --- | --- |
 | `DB.Checkpoint()` | Durability boundary | Flush buffered memtables and advance the durable root without repacking logs or defragmenting the index. |
-| `DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})` | Full storage cleanup (`value_vlog` + `leaf_vlog` + `index.db`) | Canonical reclamation: rewrites/GCs `value_vlog`, seals active `leaf_vlog` lanes, upgrades LZ4 outer-leaf frames to ZSTD under ZSTD profiles, GCs dead generations, and vacuums `index.db`. Use `CompactStorageQuick` for bounded passes without sealing active lanes or codec-upgrade repack. |
+| `DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})` | Full storage cleanup (`value_vlog` + `leaf_vlog` + `index.db`) | Canonical reclamation: rewrites/GCs `value_vlog`, seals active `leaf_vlog` lanes, upgrades hot outer-leaf frames to ZSTD under automatic/ZSTD profiles, GCs dead generations, and vacuums `index.db`. Use `CompactStorageQuick` for bounded passes without sealing active lanes or codec-upgrade repack. |
 | `DB.VacuumIndexOnline(ctx)` | Low-level `index.db` B-tree only | Online B-tree defragmentation (`< 1ms` no-op when the published root has not changed since the last vacuum). |
 
 ## Formal Verification & Power-Loss Durability

@@ -214,8 +214,11 @@ func TestOptionsForSemanticValueLogCompressionDefaults(t *testing.T) {
 		if opts.ValueLog.CompressionGoal != CompressionGoalAuto {
 			t.Fatalf("OptionsForSemantic(%s).ValueLog.CompressionGoal=%v want %v", profile, opts.ValueLog.CompressionGoal, CompressionGoalAuto)
 		}
-		if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-			t.Fatalf("OptionsForSemantic(%s).ValueLog.BlockCodec=%v want %v", profile, opts.ValueLog.BlockCodec, ValueLogBlockZSTD)
+		if opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.BlockCodec=%v want %v", profile, opts.ValueLog.BlockCodec, ValueLogBlockAuto)
+		}
+		if opts.ValueLog.DictTrain.TrainBytes != 0 {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.DictTrain.TrainBytes=%d want 0", profile, opts.ValueLog.DictTrain.TrainBytes)
 		}
 	}
 }

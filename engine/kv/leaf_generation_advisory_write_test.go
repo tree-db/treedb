@@ -51,7 +51,19 @@ func TestLeafGenerationAdvisoryWriteDoesNotFailPublishedStore(t *testing.T) {
 			})
 			db.SetMaintenancePhase(treedb.MaintenancePhaseRestore)
 			key := func(i int) []byte { return []byte(fmt.Sprintf("advisory-%06d", i)) }
-			value := func(i int) []byte { return bytes.Repeat([]byte{byte(1 + i%251)}, 96) }
+			value := func(i int) []byte {
+				// Deterministic non-repetitive payload so Auto/dict/ZSTD
+				// compression still crosses the 32 KiB leaf_vlog rollover target.
+				buf := make([]byte, 96)
+				x := uint64(i)*0x9e3779b97f4a7c15 + 0x517cc1b727220a95
+				for j := range buf {
+					x ^= x << 13
+					x ^= x >> 7
+					x ^= x << 17
+					buf[j] = byte(x)
+				}
+				return buf
+			}
 			before := readMainMeta(t, dir)
 			leafDir := filepath.Join(dir, "leaf_vlog")
 			restore := sync.OnceFunc(durabilitycut.Install(func(event durabilitycut.Event) error {

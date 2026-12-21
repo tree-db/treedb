@@ -51,8 +51,8 @@ func TestWALOnFast256B_LiveOuterLeafUsesMinLZWithLZ4FallbackAndOptInUsesZSTD(t *
 		if opts.ValueLog.AllowOuterLeafZSTD {
 			t.Fatalf("ProfileCommandWALRelaxed AllowOuterLeafZSTD=true, want false")
 		}
-		if opts.ValueLog.BlockCodec != treedb.ValueLogBlockZSTD {
-			t.Fatalf("ProfileCommandWALRelaxed BlockCodec=%v, want ValueLogBlockZSTD", opts.ValueLog.BlockCodec)
+		if opts.ValueLog.BlockCodec != treedb.ValueLogBlockAuto {
+			t.Fatalf("ProfileCommandWALRelaxed BlockCodec=%v, want ValueLogBlockAuto", opts.ValueLog.BlockCodec)
 		}
 		if opts.ValueLog.ReadIntegrity != treedb.IntegrityVerify {
 			t.Fatalf("ProfileCommandWALRelaxed ReadIntegrity=%v, want IntegrityVerify", opts.ValueLog.ReadIntegrity)

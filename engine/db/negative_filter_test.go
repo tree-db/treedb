@@ -451,6 +451,38 @@ func TestNegativeFilterCoverageCoordinates(t *testing.T) {
 	}
 }
 
+func TestNegativeFilterPreservedAcrossSystemRootPublish(t *testing.T) {
+	d := openNegativeTestDB(t, Options{NegativeLookupFilterBytes: 1024})
+	present := []byte("user/present")
+	absent := []byte("user/absent")
+	if err := d.SetSync(present, []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	before := d.snapshotViewRO.Load()
+	if before == nil || before.negativeFilter == nil {
+		t.Fatal("expected active negative filter before system root publish")
+	}
+	if err := d.ApplySystemOps([]SystemKVOp{{Key: []byte("dict/meta/test"), Value: []byte("payload")}}, true); err != nil {
+		t.Fatal(err)
+	}
+	after := d.snapshotViewRO.Load()
+	if after == nil || after.state.CommitSeq <= before.state.CommitSeq {
+		t.Fatalf("expected CommitSeq to advance across system root publish: before=%d after=%v", before.state.CommitSeq, after)
+	}
+	if after.negativeFilter != before.negativeFilter {
+		t.Fatal("negative filter was dropped across system root publish")
+	}
+	if got := d.Stats()["treedb.negative_lookup_filter.active_bytes"]; got != "1024" {
+		t.Fatalf("active_bytes=%q, want 1024", got)
+	}
+	if got, err := d.Get(present); err != nil || string(got) != "value" {
+		t.Fatalf("Get(present): got=%q err=%v", got, err)
+	}
+	if got, err := d.Get(absent); err != nil || got != nil {
+		t.Fatalf("Get(absent): got=%q err=%v", got, err)
+	}
+}
+
 func TestNegativeFilterQueuedAcceptedErrorRetainsMembership(t *testing.T) {
 	for _, grouped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("grouped=%v", grouped), func(t *testing.T) {

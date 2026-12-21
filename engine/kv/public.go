@@ -1103,6 +1103,13 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			return nil, err
 		}
 	}
+	cachedBlockCodec := opts.ValueLog.BlockCodec
+	if cachedBlockCodec == ValueLogBlockAuto && opts.ValueLog.Compression == ValueLogCompressionAuto {
+		// Keep public Options and format.json at ValueLogBlockAuto (0), while
+		// giving caching's selector ZSTD as its settled/Gen-1 target instead
+		// of the legacy Snappy fallback so tiered hot MinLZ -> ZSTD stays live.
+		cachedBlockCodec = ValueLogBlockZSTD
+	}
 	cached, err := caching.Open(opts.Dir, backend, caching.Options{
 		FlushThreshold:                             opts.FlushThreshold,
 		MemtableMode:                               cacheMode,
@@ -1158,7 +1165,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogMaxSegmentBytes:                    valueLogMaxSegmentBytes,
 		ValueLogCompressionGoal:                    uint8(opts.ValueLog.CompressionGoal),
 		ValueLogCompression:                        uint8(opts.ValueLog.Compression),
-		ValueLogBlockCodec:                         uint8(opts.ValueLog.BlockCodec),
+		ValueLogBlockCodec:                         uint8(cachedBlockCodec),
 		ValueLogAllowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
 		ValueLogBlockTargetCompressedBytes:         opts.ValueLog.BlockTargetCompressedBytes,
 		ValueLogIncompressibleHoldBytes:            opts.ValueLog.IncompressibleHoldBytes,

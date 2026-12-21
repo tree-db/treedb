@@ -243,8 +243,11 @@ func TestApplyProfile_FastSetsPolicyBools(t *testing.T) {
 	if opts.ValueLog.Compression != ValueLogCompressionAuto {
 		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for fast profile, got %v", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != ValueLogBlockLZ4 {
-		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockLZ4 for fast profile, got %v", opts.ValueLog.BlockCodec)
+	if opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockAuto for fast profile, got %v", opts.ValueLog.BlockCodec)
+	}
+	if opts.ValueLog.DictTrain.TrainBytes != 0 {
+		t.Fatalf("expected ValueLog.DictTrain.TrainBytes=0 for fast profile, got %d", opts.ValueLog.DictTrain.TrainBytes)
 	}
 	if opts.ValueLog.AutoPolicy != ValueLogAutoBalanced {
 		t.Fatalf("expected ValueLog.AutoPolicy=ValueLogAutoBalanced for fast profile, got %v", opts.ValueLog.AutoPolicy)
@@ -306,8 +309,11 @@ func TestApplyProfile_WALOnFastKeepsWALOn(t *testing.T) {
 	if opts.ValueLog.Compression != ValueLogCompressionAuto {
 		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for wal_on_fast profile, got %v", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
+	if opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockAuto for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
+	}
+	if opts.ValueLog.DictTrain.TrainBytes != 0 {
+		t.Fatalf("expected ValueLog.DictTrain.TrainBytes=0 for wal_on_fast profile, got %d", opts.ValueLog.DictTrain.TrainBytes)
 	}
 	if opts.ValueLog.AllowOuterLeafZSTD {
 		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for wal_on_fast profile so live leaf_vlog flushes use fast LZ4")
@@ -479,8 +485,11 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if opts.ValueLog.Compression != ValueLogCompressionAuto {
 		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_durable profile, got %v", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
+	if opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockAuto for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
+	}
+	if opts.ValueLog.DictTrain.TrainBytes != 0 {
+		t.Fatalf("expected ValueLog.DictTrain.TrainBytes=0 for command_wal_durable profile, got %d", opts.ValueLog.DictTrain.TrainBytes)
 	}
 	if opts.ValueLog.AllowOuterLeafZSTD {
 		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for command_wal_durable profile so live leaf_vlog flushes use fast MinLZ")
@@ -528,8 +537,11 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	if opts.ValueLog.Compression != ValueLogCompressionAuto {
 		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_relaxed profile, got %v", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
-		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_relaxed profile, got %v", opts.ValueLog.BlockCodec)
+	if opts.ValueLog.BlockCodec != ValueLogBlockAuto {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockAuto for command_wal_relaxed profile, got %v", opts.ValueLog.BlockCodec)
+	}
+	if opts.ValueLog.DictTrain.TrainBytes != 0 {
+		t.Fatalf("expected ValueLog.DictTrain.TrainBytes=0 for command_wal_relaxed profile, got %d", opts.ValueLog.DictTrain.TrainBytes)
 	}
 	if opts.WALMaxSegmentBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("WALMaxSegmentBytes=%d want %d", opts.WALMaxSegmentBytes, commandWALProfileSegmentBytes)

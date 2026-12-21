@@ -701,9 +701,20 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-failed-prepared application_name = (%q, %v), want ('stable-app', nil)", appName, err)
 	}
 
-	// Direct database/sql rejects isolation mutation via set_config with SQLSTATE 0A000.
-	for _, isoKey := range []string{"default_transaction_isolation", "transaction_isolation"} {
-		if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('`+isoKey+`', 'serializable', false)`).Scan(&tightOut); err == nil {
+	// Direct database/sql rejects isolation and unsupported txn mode mutation via set_config with SQLSTATE 0A000.
+	for _, isoKey := range []string{
+		"default_transaction_isolation",
+		"transaction_isolation",
+		"default_transaction_read_only",
+		"transaction_read_only",
+		"default_transaction_deferrable",
+		"transaction_deferrable",
+	} {
+		val := "serializable"
+		if isoKey != "default_transaction_isolation" && isoKey != "transaction_isolation" {
+			val = "on"
+		}
+		if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('`+isoKey+`', '`+val+`', false)`).Scan(&tightOut); err == nil {
 			t.Fatalf("expected 0A000 error for set_config(%q, ...)", isoKey)
 		} else {
 			var sqlErr *tdbsql.SQLStateError

@@ -999,9 +999,22 @@ func canonicalSessionParamKey(key string) string {
 	return lower
 }
 
+func isUnsupportedDirectTxnSetting(key string) bool {
+	switch key {
+	case "default_transaction_isolation",
+		"transaction_isolation",
+		"default_transaction_read_only",
+		"transaction_read_only",
+		"default_transaction_deferrable",
+		"transaction_deferrable":
+		return true
+	}
+	return false
+}
+
 func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 	key = canonicalSessionParamKey(key)
-	if key == "default_transaction_isolation" || key == "transaction_isolation" {
+	if isUnsupportedDirectTxnSetting(key) {
 		return schemaErr("0A000", "set_config(%q, NULL, ...) is not supported on direct database/sql connections", key)
 	}
 	if isLocal && c.activeTx == nil {
@@ -1045,8 +1058,10 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 		if _, err := parseAggMetaMode(value); err != nil {
 			return "", err
 		}
-	case "default_transaction_isolation", "transaction_isolation":
-		return "", schemaErr("0A000", "set_config(%q, ...) is not supported on direct database/sql connections", key)
+	default:
+		if isUnsupportedDirectTxnSetting(key) {
+			return "", schemaErr("0A000", "set_config(%q, ...) is not supported on direct database/sql connections", key)
+		}
 	}
 	if isLocal && c.activeTx == nil {
 		return value, nil

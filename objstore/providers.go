@@ -135,25 +135,25 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 		return "", fmt.Errorf("objstore: invalid S3CompatConfig EndpointURL %q: %w", cfg.EndpointURL, err)
 	}
 	bucket := strings.TrimSpace(cfg.Bucket)
-	escapedBucket := url.PathEscape(bucket)
 	trimmedPath := strings.TrimRight(u.Path, "/")
+	host := u.Hostname()
 
 	if cfg.UsePathStyle {
-		if trimmedPath == "/"+bucket || trimmedPath == "/"+escapedBucket ||
-			strings.HasSuffix(trimmedPath, "/"+bucket) || strings.HasSuffix(trimmedPath, "/"+escapedBucket) {
+		// If the caller supplied an endpoint that already targets the bucket
+		// (via path suffix or virtual-host prefix), keep it as-is.
+		if hostHasBucketPrefix(host, bucket) ||
+			trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
 			u.Path = trimmedPath
 		} else {
-			u.Path = trimmedPath + "/" + escapedBucket
+			u.Path = trimmedPath + "/" + bucket
 		}
 		return strings.TrimRight(u.String(), "/"), nil
 	}
 
 	// Virtual-host style: if the endpoint already targets the bucket via host
 	// prefix or path suffix, keep it as-is to avoid duplicating the bucket.
-	host := u.Hostname()
 	if hostHasBucketPrefix(host, bucket) ||
-		trimmedPath == "/"+bucket || trimmedPath == "/"+escapedBucket ||
-		strings.HasSuffix(trimmedPath, "/"+bucket) || strings.HasSuffix(trimmedPath, "/"+escapedBucket) {
+		trimmedPath == "/"+bucket || strings.HasSuffix(trimmedPath, "/"+bucket) {
 		u.Path = trimmedPath
 		return strings.TrimRight(u.String(), "/"), nil
 	}
@@ -169,8 +169,9 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 
 // hostHasBucketPrefix reports whether host already begins with a virtual-host
 // bucket label "<bucket>." followed by a service domain (at least two labels),
-// without mistaking an S3 service hostname such as "s3.amazonaws.com" or
-// "s3.us-east-1.amazonaws.com" for a bucket named "s3".
+// without mistaking a known S3-compatible service hostname (such as
+// "s3.amazonaws.com", "s3.us-east-1.amazonaws.com", "storage.googleapis.com",
+// or "<account>.r2.cloudflarestorage.com") for a bucket prefix.
 func hostHasBucketPrefix(host, bucket string) bool {
 	lh := strings.ToLower(host)
 	lb := strings.ToLower(bucket)
@@ -182,15 +183,21 @@ func hostHasBucketPrefix(host, bucket string) bool {
 	if !strings.Contains(rest, ".") {
 		return false
 	}
-	if isAWSServiceHost(lh) {
+	if isS3ServiceHost(lh) {
 		return false
 	}
 	return true
 }
 
-func isAWSServiceHost(lowerHost string) bool {
-	if lowerHost == "s3.amazonaws.com" {
+func isS3ServiceHost(lowerHost string) bool {
+	if lowerHost == "s3.amazonaws.com" || lowerHost == "storage.googleapis.com" {
 		return true
+	}
+	if strings.HasSuffix(lowerHost, ".r2.cloudflarestorage.com") {
+		sub := strings.TrimSuffix(lowerHost, ".r2.cloudflarestorage.com")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return true
+		}
 	}
 	if !strings.HasSuffix(lowerHost, ".amazonaws.com") {
 		return false
@@ -251,16 +258,11 @@ func NewR2Backend(accountID, bucket, accessKeyID, secretAccessKey string, opts .
 		}
 	}
 	acct := strings.TrimSpace(accountID)
-	bkt := strings.TrimSpace(cfg.Bucket)
 	if strings.TrimSpace(cfg.EndpointURL) == "" {
 		if acct == "" {
 			return nil, errors.New("objstore: R2 accountID is empty")
 		}
-		if cfg.UsePathStyle && bkt != "" {
-			cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com/%s", acct, url.PathEscape(bkt))
-		} else {
-			cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
-		}
+		cfg.EndpointURL = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", acct)
 	}
 	return NewS3CompatBackend(cfg)
 }

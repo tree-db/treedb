@@ -162,6 +162,58 @@ func TestNewS3Backend_URLConstruction(t *testing.T) {
 	if want := "http://s3.s3.local:9000"; bShortHost.BaseURL != want {
 		t.Fatalf("bucket named s3 on s3.local BaseURL = %q, want %q", bShortHost.BaseURL, want)
 	}
+
+	// Path-style bucket names must be escaped at most once (no %2520 double escaping).
+	bSpacePath, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "http://127.0.0.1:9000",
+		Bucket:          "my bucket",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend path-style bucket with space: %v", err)
+	}
+	if want := "http://127.0.0.1:9000/my%20bucket"; bSpacePath.BaseURL != want {
+		t.Fatalf("path-style bucket with space BaseURL = %q, want %q", bSpacePath.BaseURL, want)
+	}
+	if strings.Contains(bSpacePath.BaseURL, "%2520") {
+		t.Fatalf("path-style bucket URL was double-escaped: %q", bSpacePath.BaseURL)
+	}
+
+	// Path-style mode with an already-prefixed virtual-host bucket endpoint must
+	// preserve the endpoint instead of appending /<bucket>.
+	bVHostInPathStyle, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://demo.s3.us-east-1.amazonaws.com",
+		Bucket:          "demo",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend virtual-host endpoint in path-style mode: %v", err)
+	}
+	if want := "https://demo.s3.us-east-1.amazonaws.com"; bVHostInPathStyle.BaseURL != want {
+		t.Fatalf("virtual-host endpoint in path-style mode BaseURL = %q, want %q", bVHostInPathStyle.BaseURL, want)
+	}
+
+	// GCS XML API service host must not be mistaken for a bucket named "storage".
+	bGCSStorage, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://storage.googleapis.com",
+		Bucket:          "storage",
+		Region:          "auto",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend GCS bucket named storage: %v", err)
+	}
+	if want := "https://storage.storage.googleapis.com"; bGCSStorage.BaseURL != want {
+		t.Fatalf("GCS bucket named storage BaseURL = %q, want %q", bGCSStorage.BaseURL, want)
+	}
 }
 
 func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {
@@ -183,6 +235,25 @@ func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {
 	}
 	if want := "https://my-bucket.acct123.r2.cloudflarestorage.com"; bVHost.BaseURL != want {
 		t.Fatalf("R2 virtual-host BaseURL = %q, want %q", bVHost.BaseURL, want)
+	}
+
+	// R2 service host with a bucket matching the account ID must not be mistaken
+	// for an already-prefixed virtual-host bucket endpoint.
+	bR2MatchAcct, err := objstore.NewR2Backend("acct123", "acct123", "AKIA", "SECRET", objstore.WithUsePathStyle(false))
+	if err != nil {
+		t.Fatalf("NewR2Backend matching account/bucket: %v", err)
+	}
+	if want := "https://acct123.acct123.r2.cloudflarestorage.com"; bR2MatchAcct.BaseURL != want {
+		t.Fatalf("R2 matching account/bucket BaseURL = %q, want %q", bR2MatchAcct.BaseURL, want)
+	}
+
+	// R2 path-style bucket with spaces must not be double-escaped.
+	bR2Space, err := objstore.NewR2Backend("acct123", "my bucket", "AKIA", "SECRET")
+	if err != nil {
+		t.Fatalf("NewR2Backend bucket with space: %v", err)
+	}
+	if want := "https://acct123.r2.cloudflarestorage.com/my%20bucket"; bR2Space.BaseURL != want {
+		t.Fatalf("R2 bucket with space BaseURL = %q, want %q", bR2Space.BaseURL, want)
 	}
 
 	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

@@ -6417,7 +6417,22 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if tbl != nil {
 			isUUID = tbl.isUUIDColumn
 		}
-		isUUIDIn := isUUIDExprAST(isUUID, n.Child)
+		lhsIsUUID := isUUIDExprAST(isUUID, n.Child)
+		isUUIDIn := lhsIsUUID
+		if !isUUIDIn {
+			for _, item := range n.List {
+				if isUUIDExprAST(isUUID, item) {
+					isUUIDIn = true
+					break
+				}
+			}
+		}
+		if isUUIDIn && !lhsIsUUID {
+			ch, err = normalizeUUIDLitExpr(ch)
+			if err != nil {
+				return nil, err
+			}
+		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			var lookup func(string) (string, bool)

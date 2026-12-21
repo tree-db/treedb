@@ -1317,7 +1317,22 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		isUUIDIn := isUUIDExprAST(c.isUUIDColumn, n.Child)
+		lhsIsUUID := isUUIDExprAST(c.isUUIDColumn, n.Child)
+		isUUIDIn := lhsIsUUID
+		if !isUUIDIn {
+			for _, item := range n.List {
+				if isUUIDExprAST(c.isUUIDColumn, item) {
+					isUUIDIn = true
+					break
+				}
+			}
+		}
+		if isUUIDIn && !lhsIsUUID {
+			ch, err = normalizeUUIDLitExpr(ch)
+			if err != nil {
+				return nil, err
+			}
+		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
@@ -2310,6 +2325,8 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 			return sawUUID
 		case "NULLIF":
 			return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
+		case "MIN", "MAX":
+			return len(n.Args) == 1 && isUUIDExprAST(isUUID, n.Args[0])
 		}
 		return false
 	case *CaseExpr:

@@ -1239,4 +1239,22 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT '`+upperID+`' NOT IN (SELECT "u" FROM "t_uuid_cmp")`).Scan(&notInSubq); err != nil || notInSubq {
 		t.Fatalf("uppercase NOT IN (SELECT u ...) = %v err=%v, want false", notInSubq, err)
 	}
+
+	// Regression 34: IN / NOT IN list with ::uuid element normalizes the probe literal.
+	var inListUUID, notInListUUID bool
+	if err := db.QueryRowContext(ctx, `SELECT '`+upperID+`' IN ('`+lowerID+`'::uuid)`).Scan(&inListUUID); err != nil || !inListUUID {
+		t.Fatalf("uppercase IN (lower::uuid) = %v err=%v, want true", inListUUID, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT '`+upperID+`' NOT IN ('`+lowerID+`'::uuid)`).Scan(&notInListUUID); err != nil || notInListUUID {
+		t.Fatalf("uppercase NOT IN (lower::uuid) = %v err=%v, want false", notInListUUID, err)
+	}
+
+	// Regression 35: MIN(u) and MAX(u) preserve UUID typing for outer comparisons.
+	var minEq, maxEq bool
+	if err := db.QueryRowContext(ctx, `SELECT MIN("u") = '`+upperID+`' FROM "t_uuid_cmp"`).Scan(&minEq); err != nil || !minEq {
+		t.Fatalf("MIN(u) = uppercase got %v err=%v, want true", minEq, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT MAX("u") = '`+upperID+`' FROM "t_uuid_cmp"`).Scan(&maxEq); err != nil || !maxEq {
+		t.Fatalf("MAX(u) = uppercase got %v err=%v, want true", maxEq, err)
+	}
 }

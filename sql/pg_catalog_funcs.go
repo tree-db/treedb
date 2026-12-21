@@ -203,8 +203,17 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		for i := 1; i < len(fn.Args); i += 2 {
 			shapes[i/2] = classifyJSONBValueShape(fn.Args[i], lookupCol, jsonArrFn)
 		}
+		var maxBytes int64
+		if conn := catalogConn(ctx); conn != nil {
+			maxBytes = conn.effectiveQueryOptsWithCtx(ctx).MaxMemoryBytes
+		} else {
+			maxBytes = effectiveMaxMemBytesFromCtx(ctx, query.DefaultMaxMemoryBytes)
+		}
+		if maxBytes <= 0 {
+			maxBytes = query.DefaultMaxMemoryBytes
+		}
 		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
-			return evalJSONBBuildObjectShaped(v, shapes)
+			return evalJSONBBuildObjectShaped(v, shapes, maxBytes)
 		}, args...), true, nil
 
 	case "CURRENT_SETTING", "PG_CATALOG.CURRENT_SETTING":
@@ -757,6 +766,7 @@ func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathSt
 
 type jsonbValueShape struct {
 	isJSON       bool
+	isNull       bool
 	allJSONElems bool
 	elems        []jsonbValueShape
 }
@@ -768,6 +778,9 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 			elems[i] = classifyJSONBValueShape(elem, lookupCol, isJSONArrCol)
 		}
 		return jsonbValueShape{elems: elems}
+	}
+	if isNullLiteralExpr(e) {
+		return jsonbValueShape{isNull: true}
 	}
 	if cs, ok := e.(*CaseExpr); ok {
 		var branchShapes []jsonbValueShape
@@ -841,8 +854,25 @@ func shapeIsAllJSONElems(s jsonbValueShape) bool {
 	if len(s.elems) == 0 {
 		return false
 	}
+	hasJSON := false
 	for _, e := range s.elems {
+		if e.isNull {
+			continue
+		}
 		if !e.isJSON && !shapeIsAllJSONElems(e) {
+			return false
+		}
+		hasJSON = true
+	}
+	return hasJSON
+}
+
+func shapeIsAllNullElems(s jsonbValueShape) bool {
+	if len(s.elems) == 0 {
+		return false
+	}
+	for _, e := range s.elems {
+		if !e.isNull && !shapeIsAllNullElems(e) {
 			return false
 		}
 	}
@@ -862,6 +892,9 @@ func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
 			hasJSON = true
 		}
 		if len(s.elems) > 0 {
+			if shapeIsAllNullElems(s) {
+				continue
+			}
 			if !hasElems {
 				hasElems = true
 				firstElems = s
@@ -880,7 +913,10 @@ func mergeJSONBValueShapes(shapes []jsonbValueShape) jsonbValueShape {
 	return jsonbValueShape{isJSON: hasJSON}
 }
 
-func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape) (query.Value, error) {
+func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, maxBytes int64) (query.Value, error) {
+	if maxBytes <= 0 {
+		maxBytes = query.DefaultMaxMemoryBytes
+	}
 	if len(args)%2 != 0 {
 		return query.Value{}, schemaErr("22023", "argument list must have even number of elements")
 	}
@@ -920,19 +956,34 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape) (q
 		}
 		buf.Write(keyBytes)
 		buf.WriteByte(':')
-		if err := writeJSONBValueWithShape(&buf, p.val, p.shape); err != nil {
+		if err := writeJSONBValueWithShape(&buf, p.val, p.shape, maxBytes); err != nil {
 			return query.Value{}, err
+		}
+		if int64(buf.Len()) > maxBytes {
+			return query.Value{}, query.ErrMemoryLimitExceeded
 		}
 	}
 	buf.WriteByte('}')
+	if int64(buf.Len()) > maxBytes {
+		return query.Value{}, query.ErrMemoryLimitExceeded
+	}
 	return query.StringValue(buf.String()), nil
 }
 
-func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValueShape) error {
+func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValueShape, maxBytes int64) error {
 	if shape.isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
 		raw := []byte(v.AsString())
+		if int64(len(raw)) > maxBytes || int64(buf.Len())+int64(len(raw)) > maxBytes {
+			return query.ErrMemoryLimitExceeded
+		}
 		if json.Valid(raw) {
-			return json.Compact(buf, raw)
+			if err := json.Compact(buf, raw); err != nil {
+				return err
+			}
+			if int64(buf.Len()) > maxBytes {
+				return query.ErrMemoryLimitExceeded
+			}
+			return nil
 		}
 	}
 	if (shape.allJSONElems || len(shape.elems) > 0) && v.Kind == query.KindArray {
@@ -947,14 +998,23 @@ func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValue
 			} else if i < len(shape.elems) {
 				es = shape.elems[i]
 			}
-			if err := writeJSONBValueWithShape(buf, elem, es); err != nil {
+			if err := writeJSONBValueWithShape(buf, elem, es, maxBytes); err != nil {
 				return err
+			}
+			if int64(buf.Len()) > maxBytes {
+				return query.ErrMemoryLimitExceeded
 			}
 		}
 		buf.WriteByte(']')
 		return nil
 	}
-	return writeJSONBValue(buf, v)
+	if err := writeJSONBValue(buf, v); err != nil {
+		return err
+	}
+	if int64(buf.Len()) > maxBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	return nil
 }
 
 func jsonbObjectKeyString(v query.Value) string {

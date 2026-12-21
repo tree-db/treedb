@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -651,6 +652,29 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if subDocJSON != `{"doc":{"b":2}}` {
 		t.Fatalf("jsonb_build_object from array literal subscript = %q, want %q", subDocJSON, `{"doc":{"b":2}}`)
+	}
+
+	// Untyped NULL array element does not suppress JSON element typing in CASE merge.
+	var nullArmJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', CASE WHEN false THEN ARRAY[NULL] ELSE ARRAY['{"a":1}'::jsonb] END)`).Scan(&nullArmJSON); err != nil {
+		t.Fatalf("jsonb_build_object from CASE with ARRAY[NULL]: %v", err)
+	}
+	if nullArmJSON != `{"docs":[{"a":1}]}` {
+		t.Fatalf("jsonb_build_object from CASE with ARRAY[NULL] = %q, want %q", nullArmJSON, `{"docs":[{"a":1}]}`)
+	}
+
+	// Enforce query memory budget during jsonb_build_object construction.
+	tightConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn tight memory: %v", err)
+	}
+	defer func() { _ = tightConn.Close() }()
+	var tightOut string
+	if err := tightConn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('max_memory_bytes', '32', false)`).Scan(&tightOut); err != nil {
+		t.Fatalf("set_config max_memory_bytes=32: %v", err)
+	}
+	if err := tightConn.QueryRowContext(context.Background(), `SELECT pg_catalog.jsonb_build_object('k', '0123456789012345678901234567890123456789')`).Scan(&tightOut); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("jsonb_build_object under tight MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

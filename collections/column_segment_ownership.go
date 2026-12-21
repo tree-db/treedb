@@ -9,6 +9,7 @@ import (
 	"math"
 	backenddb "treedb.dev/engine/db"
 
+	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -317,6 +318,32 @@ func (c *Collection) bindColumnSegmentOwnership(ctx context.Context, view column
 			return nil, errors.New("collections: segment ownership has no maximal live witness")
 		}
 	}
+	rootDir := input.rootDir
+	if rootDir == "" {
+		rootDir = c.db.ColumnAssetRootDir()
+	}
+	localMarkers := make(map[uint32]columnManifestSegmentOwnership, len(markers))
+	for id, marker := range markers {
+		ns, err := columnAssetManagerNamespaceForRoot(rootDir, marker.Ref.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		segPath := columnAssetReachabilitySegmentPath(ns.SegmentDir, columnAssetSegmentFileName(marker.Ref.FileID))
+		if _, remoteSize, isRemote := remotecolumn.Lookup(segPath); isRemote {
+			// Remote immutable column segments are verified by metadata/size
+			// and intentionally have no local StableResourceToken in the
+			// recoverable root set. Reachability planning skips them as
+			// ColumnAssetReachabilitySegmentRemoteImmutable.
+			if remoteSize < 0 || uint64(remoteSize) < marker.Frontier {
+				return nil, fmt.Errorf("collections: remote segment ownership resource size %d < frontier %d", remoteSize, marker.Frontier)
+			}
+			continue
+		}
+		localMarkers[id] = marker
+	}
+	if len(localMarkers) == 0 {
+		return func() {}, nil
+	}
 	token, ok := view.snapshot.StateToken()
 	if !ok {
 		return nil, backenddb.ErrRecoverableRootSetStale
@@ -332,8 +359,8 @@ func (c *Collection) bindColumnSegmentOwnership(ctx context.Context, view column
 		}
 	}()
 	root := backenddb.RecoverableRoot{CommitSeq: token.CommitSeq, UserRootPageID: token.RootPageID, SystemRootPageID: token.SystemRootPageID, AppliedCommandLSN: token.AppliedCommandLSN, MaxEntryRevision: uint64(token.MaxEntryRevision)}
-	input.ownedSegments = make(map[uint32]rootpublication.StableResourcePhysicalDescriptor, len(markers))
-	for id, marker := range markers {
+	input.ownedSegments = make(map[uint32]rootpublication.StableResourcePhysicalDescriptor, len(localMarkers))
+	for id, marker := range localMarkers {
 		selector, err := marker.selector()
 		if err != nil {
 			return nil, err

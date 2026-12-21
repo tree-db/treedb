@@ -11,6 +11,7 @@ import (
 
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/durabilitycut"
+	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 )
 
@@ -481,4 +482,53 @@ func TestColumnSegmentOwnershipPlanningRetriesRotatedRoot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestColumnSegmentOwnershipBindingRemoteImmutable(t *testing.T) {
+	requireStandaloneColumnProductionAuthorityTest(t)
+	_, db, col := openTypedMinimaCollection(t)
+	defer func() { _ = db.Close() }()
+	insertColumnOwnedSegmentBatch(t, col, "remote")
+	view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecarsAndBudget(context.Background(), columnManifestScanAllSidecars(), 0, 0)
+	if closeView != nil {
+		defer closeView()
+	}
+	if err != nil || len(view.SegmentOwnership) != 1 {
+		t.Fatalf("markers=%v err=%v", view.SegmentOwnership, err)
+	}
+	marker := view.SegmentOwnership[0]
+	ns, err := columnAssetManagerNamespaceForRoot(db.ColumnAssetRootDir(), marker.Ref.Namespace)
+	if err != nil {
+		t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+	}
+	segPath := columnAssetReachabilitySegmentPath(ns.SegmentDir, columnAssetSegmentFileName(marker.Ref.FileID))
+
+	t.Run("skips_valid_remote", func(t *testing.T) {
+		unreg := remotecolumn.Register(segPath, int64(marker.Frontier), bytes.NewReader(make([]byte, marker.Frontier)), nil)
+		defer unreg()
+		input := columnAssetReachabilityInputFromSnapshotView(view, columnAssetReachabilityOptionsInternal{})
+		input.rootDir = db.ColumnAssetRootDir()
+		release, err := col.bindColumnSegmentOwnership(context.Background(), view, &input)
+		if err != nil {
+			t.Fatalf("bindColumnSegmentOwnership remote valid: %v", err)
+		}
+		defer release()
+		if len(input.ownedSegments) != 0 {
+			t.Fatalf("expected remote marker skipped from local ownedSegments, got %+v", input.ownedSegments)
+		}
+	})
+
+	t.Run("rejects_truncated_remote", func(t *testing.T) {
+		unreg := remotecolumn.Register(segPath, int64(marker.Frontier-1), bytes.NewReader(make([]byte, marker.Frontier-1)), nil)
+		defer unreg()
+		input := columnAssetReachabilityInputFromSnapshotView(view, columnAssetReachabilityOptionsInternal{})
+		input.rootDir = db.ColumnAssetRootDir()
+		release, err := col.bindColumnSegmentOwnership(context.Background(), view, &input)
+		if release != nil {
+			release()
+		}
+		if err == nil {
+			t.Fatal("expected truncated remote segment ownership marker to fail closed")
+		}
+	})
 }

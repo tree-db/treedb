@@ -797,7 +797,17 @@ func TestTypedColumnInt64RawLayoutRoundTripReopenQuery(t *testing.T) {
 	if len(refs) != 1 {
 		t.Fatalf("typed-column refs=%+v want one", refs)
 	}
-	if refs[0].Offset != 0 || refs[0].FileID == columnAssetM12ASegmentFileID {
+	if ordinaryColumnStableAuthorityEnabled() {
+		// Isolated direct-view writes (#804/#851) co-locate PartImage and
+		// TypedColumnPart in a fresh non-shared low-band segment with 8-byte
+		// direct-view alignment.
+		if refs[0].FileID == 0 || refs[0].FileID == columnAssetM12ASegmentFileID || columnAssetSegmentFileIDIsDirectView(refs[0].FileID) {
+			t.Fatalf("raw direct-view typed-column ref=%+v want isolated low-band segment", refs[0])
+		}
+		if refs[0].Offset%typedColumnPartDirectViewAssetAlignment != 0 {
+			t.Fatalf("raw direct-view typed-column ref=%+v want %d-byte aligned offset", refs[0], typedColumnPartDirectViewAssetAlignment)
+		}
+	} else if refs[0].Offset != 0 || refs[0].FileID == columnAssetM12ASegmentFileID {
 		t.Fatalf("raw direct-view typed-column ref=%+v want deterministic direct-view segment at offset 0", refs[0])
 	}
 	reachability, err := col.PlanColumnAssetReachability(context.Background(), ColumnAssetReachabilityOptions{Detailed: true})

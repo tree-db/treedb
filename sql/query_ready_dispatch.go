@@ -349,6 +349,11 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 			}
 			return strconv.FormatInt(mem, 10), true
 		}
+		if c.sessionParams != nil {
+			if v, ok := c.sessionParams[strings.ToLower(strings.TrimSpace(key))]; ok {
+				return v, true
+			}
+		}
 		if prev != nil {
 			return prev(key)
 		}

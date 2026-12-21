@@ -783,6 +783,12 @@ func isASCIIAlpha(b byte) bool {
 
 // --- Connection ---
 
+type sqlLocalSessionUndo struct {
+	key     string
+	prevVal string
+	hadPrev bool
+}
+
 type sqlSavepoint struct {
 	name                    string
 	stagedTemplateJSON      map[string]map[string][]byte
@@ -837,6 +843,8 @@ type sqlConn struct {
 	txSavedSearchPath         []string
 	txSavedSearchPathSet      bool
 	txHasLocalSearchPath      bool
+	sessionParams             map[string]string
+	txLocalSessionUndo        []sqlLocalSessionUndo
 	lastOnConflictInserted    int64
 	lastOnConflictUpdated     int64
 	aggMetaMode               aggregateMetadataMode
@@ -977,6 +985,37 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 	return plan
 }
 
+func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
+	if isLocal {
+		if c.activeTx == nil {
+			return value, nil
+		}
+		prevVal, hadPrev := c.sessionParams[key]
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:     key,
+			prevVal: prevVal,
+			hadPrev: hadPrev,
+		})
+	}
+	if c.sessionParams == nil {
+		c.sessionParams = make(map[string]string)
+	}
+	c.sessionParams[key] = value
+	return value, nil
+}
+
+func (c *sqlConn) restoreLocalSessionParams() {
+	for i := len(c.txLocalSessionUndo) - 1; i >= 0; i-- {
+		u := c.txLocalSessionUndo[i]
+		if u.hadPrev {
+			c.sessionParams[u.key] = u.prevVal
+		} else {
+			delete(c.sessionParams, u.key)
+		}
+	}
+	c.txLocalSessionUndo = nil
+}
+
 func (c *sqlConn) Close() error {
 	c.seqSess = nil
 	c.searchPath = nil
@@ -984,6 +1023,8 @@ func (c *sqlConn) Close() error {
 	c.txSavedSearchPath = nil
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
+	c.sessionParams = nil
+	c.txLocalSessionUndo = nil
 	c.prepared = nil
 	c.advAutoXactDepth = 0
 	c.txAbortedByDeadlock = false
@@ -1009,6 +1050,8 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.txSavedSearchPath = nil
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
+	c.sessionParams = nil
+	c.txLocalSessionUndo = nil
 	c.aggMetaMode = aggMetaAuto
 	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0

@@ -3267,7 +3267,7 @@ func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager,
 		for i := range dummyArgs {
 			dummyArgs[i] = query.Field("_dummy")
 		}
-		if _, ok, err := lowerPGCatalogFunc(n, dummyArgs, nil, ctx); ok {
+		if _, ok, err := lowerPGCatalogFunc(n, dummyArgs, nil, ctx, nil); ok {
 			return err
 		}
 		_, err := query.CompileExpr(query.Call(n.Name, dummyArgs...), func(string) int { return 0 }, nil)

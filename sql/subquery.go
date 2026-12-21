@@ -6742,11 +6742,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		var sessionLookup func(string) (string, bool)
 		var catalogCtx context.Context
+		var lookupCol sqlColTypeLookup
 		if tbl != nil {
 			catalogCtx = tbl.catalogCtx
 			sessionLookup = tbl.sessionLookup
+			lookupCol = tbl.lookupColumnType
 		}
-		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx); ok {
+		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx, lookupCol); ok {
 			return qe, err
 		}
 		return query.Call(n.Name, args...), nil

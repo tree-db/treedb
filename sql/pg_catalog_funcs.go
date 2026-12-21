@@ -65,7 +65,7 @@ func SessionParamSetterFromContext(ctx context.Context) func(name, value string,
 // lowerPGCatalogFunc lowers PostgreSQL catalog and introspection scalar
 // functions to query.CallCustom expressions. It returns (nil, false, nil) if
 // name is not handled here.
-func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(string) (string, bool), ctx context.Context) (*query.Expr, bool, error) {
+func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(string) (string, bool), ctx context.Context, lookupCol sqlColTypeLookup) (*query.Expr, bool, error) {
 	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
 	switch upper {
 	case "PG_GET_VIEWDEF":
@@ -176,7 +176,11 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		}
 		jsonValMask := make([]bool, len(args)/2)
 		for i := 1; i < len(fn.Args); i += 2 {
-			jsonValMask[i/2] = isSQLJSONTypedExpr(fn.Args[i])
+			if lookupCol != nil {
+				jsonValMask[i/2] = classifySQLJSONBExpr(fn.Args[i], lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(fn.Args[i])
+			} else {
+				jsonValMask[i/2] = isSQLJSONTypedExpr(fn.Args[i])
+			}
 		}
 		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
 			return evalJSONBBuildObjectTyped(v, jsonValMask)
@@ -641,6 +645,13 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 		}
 		return query.StringValue(got), nil
 	}
+	if conn := catalogConn(ctx); conn != nil {
+		got, err := conn.setConnSessionParam(name, val, isLocal)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringValue(got), nil
+	}
 	return query.StringValue(val), nil
 }
 
@@ -759,6 +770,24 @@ func writeJSONBValue(buf *bytes.Buffer, v query.Value) error {
 			}
 		}
 		buf.WriteByte(']')
+		return nil
+	case v.Kind == query.KindObject:
+		buf.WriteByte('{')
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kb, err := json.Marshal(jsonbObjectKeyString(v.Elems[i]))
+			if err != nil {
+				return err
+			}
+			buf.Write(kb)
+			buf.WriteByte(':')
+			if err := writeJSONBValue(buf, v.Elems[i+1]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
 		return nil
 	default:
 		b, err := json.Marshal(v.AsString())

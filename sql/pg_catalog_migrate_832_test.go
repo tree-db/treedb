@@ -209,6 +209,33 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("to_regclass('public.items') with empty search_path = (%d, %v), want (%d, nil)", qualOID, err, wantItemsOID)
 	}
 
+	// Direct database/sql conn persists set_config settings and reverts local changes on ROLLBACK.
+	var appName string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'worker', false)`).Scan(&appName); err != nil || appName != "worker" {
+		t.Fatalf("set_config application_name = (%q, %v), want ('worker', nil)", appName, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "worker" {
+		t.Fatalf("current_setting application_name = (%q, %v), want ('worker', nil)", appName, err)
+	}
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'tx-worker', true)`).Scan(&appName); err != nil || appName != "tx-worker" {
+		_ = tx.Rollback()
+		t.Fatalf("tx set_config application_name = (%q, %v), want ('tx-worker', nil)", appName, err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "tx-worker" {
+		_ = tx.Rollback()
+		t.Fatalf("tx current_setting application_name = (%q, %v), want ('tx-worker', nil)", appName, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "worker" {
+		t.Fatalf("post-rollback current_setting application_name = (%q, %v), want ('worker', nil)", appName, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,
@@ -245,6 +272,21 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if mixedJSON != `{"doc":{"a":1},"raw":"{\"a\": 1}"}` {
 		t.Fatalf("mixed jsonb_build_object = %q, want %q", mixedJSON, `{"doc":{"a":1},"raw":"{\"a\": 1}"}`)
+	}
+
+	// JSONB column values are embedded as raw JSON while TEXT columns remain quoted.
+	if _, err := db.Exec(`CREATE TABLE jdocs (id BIGINT NOT NULL PRIMARY KEY, doc JSONB, note TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE jdocs: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO jdocs (id, doc, note) VALUES (1, '{"a":1}'::jsonb, '{"a":1}')`); err != nil {
+		t.Fatalf("INSERT jdocs: %v", err)
+	}
+	var fromCols string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('doc', doc, 'note', note) FROM jdocs WHERE id = 1`).Scan(&fromCols); err != nil {
+		t.Fatalf("jsonb_build_object from cols: %v", err)
+	}
+	if fromCols != `{"doc":{"a":1},"note":"{\"a\":1}"}` {
+		t.Fatalf("jsonb_build_object from cols = %q, want %q", fromCols, `{"doc":{"a":1},"note":"{\"a\":1}"}`)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

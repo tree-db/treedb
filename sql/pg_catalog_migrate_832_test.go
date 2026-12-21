@@ -637,6 +637,21 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if nullifDocsJSON != `{"docs":[{"a":1}]}` {
 		t.Fatalf("jsonb_build_object from NULLIF JSONB[] = %q, want %q", nullifDocsJSON, `{"docs":[{"a":1}]}`)
 	}
+
+	// Subscripting a JSONB[] column or array literal preserves element JSON typing.
+	var subDocJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('doc', docs[1]) FROM jdocs_arr WHERE id = 1`).Scan(&subDocJSON); err != nil {
+		t.Fatalf("jsonb_build_object from docs[1]: %v", err)
+	}
+	if subDocJSON != `{"doc":{"a":1}}` {
+		t.Fatalf("jsonb_build_object from docs[1] = %q, want %q", subDocJSON, `{"doc":{"a":1}}`)
+	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('doc', (ARRAY['{"a":1}'::jsonb, '{"b":2}'::jsonb])[2])`).Scan(&subDocJSON); err != nil {
+		t.Fatalf("jsonb_build_object from array literal subscript: %v", err)
+	}
+	if subDocJSON != `{"doc":{"b":2}}` {
+		t.Fatalf("jsonb_build_object from array literal subscript = %q, want %q", subDocJSON, `{"doc":{"b":2}}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

@@ -782,6 +782,23 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 		}
 		return mergeJSONBValueShapes(branchShapes)
 	}
+	if sub, ok := e.(*SubscriptExpr); ok {
+		ts := classifyJSONBValueShape(sub.Target, lookupCol, isJSONArrCol)
+		if ts.allJSONElems {
+			return jsonbValueShape{isJSON: true, allJSONElems: true}
+		}
+		if len(ts.elems) > 0 {
+			if lit, ok := sub.Index.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				idx := int(lit.Val.I64)
+				if idx >= 1 && idx <= len(ts.elems) {
+					return ts.elems[idx-1]
+				}
+			}
+			if shapeIsAllJSONElems(ts) {
+				return jsonbValueShape{isJSON: true, allJSONElems: true}
+			}
+		}
+	}
 	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "NULLIF") && len(fn.Args) >= 1 {
 		return classifyJSONBValueShape(fn.Args[0], lookupCol, isJSONArrCol)
 	}

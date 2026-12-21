@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	backenddb "treedb.dev/engine/db"
@@ -12,9 +13,11 @@ import (
 
 type guardBackend09 struct {
 	*mockDirBackend
-	real  *backenddb.DB
-	calls int
-	fail  error
+	real        *backenddb.DB
+	calls       int
+	vacuumCalls int
+	vacuumErr   error
+	fail        error
 }
 
 func (b *guardBackend09) CheckpointSparseDecision(size uint64) (map[string]string, bool, error) {
@@ -25,7 +28,10 @@ func (b *guardBackend09) CheckpointSparseDecision(size uint64) (map[string]strin
 	return b.real.CheckpointSparseDecision(size)
 }
 func (b *guardBackend09) VacuumIndexOnline(ctx context.Context) error {
-	return b.real.VacuumIndexOnline(ctx)
+	b.vacuumCalls++
+	err := b.real.VacuumIndexOnline(ctx)
+	b.vacuumErr = err
+	return err
 }
 
 func TestPrefixGuardReclaim09(t *testing.T) {
@@ -75,8 +81,15 @@ func TestPrefixGuardReclaim09(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log("bytes", before.Size(), after.Size(), "vacuum", d.checkpointAutoVacuumRuns.Load())
-	if after.Size() >= before.Size() || d.checkpointAutoVacuumRuns.Load() != 1 {
+	t.Log("bytes", before.Size(), after.Size(), "vacuum", d.checkpointAutoVacuumRuns.Load(), "vacuumCalls", b.vacuumCalls, "vacuumErr", b.vacuumErr)
+	if b.vacuumCalls != 1 {
+		t.Fatalf("expected 1 vacuum attempt, got %d", b.vacuumCalls)
+	}
+	if runtime.GOOS == "windows" {
+		if !errors.Is(b.vacuumErr, backenddb.ErrVacuumUnsupported) || d.checkpointAutoVacuumRuns.Load() != 0 || after.Size() != before.Size() {
+			t.Fatalf("unexpected windows unsupported-vacuum outcome: err=%v runs=%d before=%d after=%d", b.vacuumErr, d.checkpointAutoVacuumRuns.Load(), before.Size(), after.Size())
+		}
+	} else if b.vacuumErr != nil || after.Size() >= before.Size() || d.checkpointAutoVacuumRuns.Load() != 1 {
 		t.Fatal("did not reclaim")
 	}
 	if v, e := real.Get(key); e != nil || string(v) != "one" {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,9 @@ func TestCheckpointPrefixReclaim09(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
 	}
 	if testing.Short() {
 		t.Skip("writes 68k wide indexed rows")

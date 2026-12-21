@@ -390,7 +390,13 @@ func queryValueToDriverValue(v query.Value) (driver.Value, error) {
 		return v.AsString(), nil
 	case query.KindBytes:
 		return append([]byte(nil), v.Bytes...), nil
-	case query.KindArray, query.KindObject:
+	case query.KindArray:
+		b, err := json.Marshal(queryValueToJSONAnyArray(v))
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+	case query.KindObject:
 		b, err := json.Marshal(queryValueToJSONAny(v))
 		if err != nil {
 			return nil, err
@@ -399,6 +405,28 @@ func queryValueToDriverValue(v query.Value) (driver.Value, error) {
 	default:
 		return nil, nil
 	}
+}
+
+func arrayHasBytesLeaf(v query.Value) bool {
+	if v.Kind == query.KindBytes {
+		return true
+	}
+	if v.Kind != query.KindArray {
+		return false
+	}
+	for _, e := range v.Elems {
+		if arrayHasBytesLeaf(e) {
+			return true
+		}
+	}
+	return false
+}
+
+func queryValueToJSONAnyArray(v query.Value) any {
+	if arrayHasBytesLeaf(v) {
+		return queryValueToJSONAny(encodeByteaArrayLeavesForJSON(v))
+	}
+	return queryValueToJSONAny(v)
 }
 
 func queryValueToJSONAny(v query.Value) any {
@@ -453,7 +481,13 @@ func queryValueToTextDriverValue(v query.Value) (driver.Value, error) {
 		return v.AsString(), nil
 	case query.KindBytes:
 		return string(v.Bytes), nil
-	case query.KindArray, query.KindObject:
+	case query.KindArray:
+		b, err := json.Marshal(queryValueToJSONAnyArray(v))
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+	case query.KindObject:
 		b, err := json.Marshal(queryValueToJSONAny(v))
 		if err != nil {
 			return nil, err

@@ -832,4 +832,27 @@ func TestSQLTypeInferExprType(t *testing.T) {
 	assertSQLTypeEq(t, "ABS(o)", InferExprType(&FuncExpr{Name: "ABS", Args: []Expr{&IdentExpr{Parts: []string{"o"}}}}, scope), SQLType{Kind: SQLTypeInt8, MayOverflowInt64: false})
 	assertSQLTypeEq(t, "WindowExpr NTH_VALUE", InferExprType(&WindowExpr{Func: &FuncExpr{Name: "NTH_VALUE", Args: []Expr{&IdentExpr{Parts: []string{"i"}}, &LiteralExpr{Val: query.Int64Value(2)}}}}, scope), SQLType{Kind: SQLTypeInt4})
 	assertSQLTypeEq(t, "SubqueryExpr", InferExprType(&SubqueryExpr{Query: &SelectStmt{}}, scope), SQLType{Kind: SQLTypeInt8})
+
+	// MayOverflowInt64 propagates through ARRAY[...], nested arrays, ARRAY_AGG, and subscripting.
+	overflowAdd := &BinaryExpr{Op: query.OpAdd, Left: &LiteralExpr{Val: query.Int64Value(math.MaxInt64)}, Right: &LiteralExpr{Val: query.Int64Value(1)}}
+	arrOverflow := InferExprType(&ArrayExpr{Elements: []Expr{overflowAdd}}, scope)
+	if arrOverflow.Kind != SQLTypeArray || arrOverflow.ElemKind != SQLTypeInt8 || arrOverflow.ArrayDims != 1 || !arrOverflow.MayOverflowInt64 {
+		t.Fatalf("ARRAY[MaxInt64+1] = %+v, want int8[] MayOverflowInt64=true", arrOverflow)
+	}
+	nestedArrOverflow := InferExprType(&ArrayExpr{Elements: []Expr{&ArrayExpr{Elements: []Expr{overflowAdd}}}}, scope)
+	if nestedArrOverflow.Kind != SQLTypeArray || nestedArrOverflow.ElemKind != SQLTypeInt8 || nestedArrOverflow.ArrayDims != 2 || !nestedArrOverflow.MayOverflowInt64 {
+		t.Fatalf("ARRAY[ARRAY[MaxInt64+1]] = %+v, want int8[][] MayOverflowInt64=true", nestedArrOverflow)
+	}
+	subOverflow := InferExprType(&SubscriptExpr{Target: &ArrayExpr{Elements: []Expr{overflowAdd}}, Index: &LiteralExpr{Val: query.Int64Value(1)}}, scope)
+	if subOverflow.Kind != SQLTypeInt8 || !subOverflow.MayOverflowInt64 {
+		t.Fatalf("(ARRAY[MaxInt64+1])[1] = %+v, want int8 MayOverflowInt64=true", subOverflow)
+	}
+	aggOverflow, ok := CatalogFuncReturnType("ARRAY_AGG", []SQLType{{Kind: SQLTypeInt8, MayOverflowInt64: true}})
+	if !ok || aggOverflow.Kind != SQLTypeArray || aggOverflow.ElemKind != SQLTypeInt8 || !aggOverflow.MayOverflowInt64 {
+		t.Fatalf("ARRAY_AGG(overflow int8) = (%+v, %v), want int8[] MayOverflowInt64=true", aggOverflow, ok)
+	}
+	u64ArrOverflow := InferExprType(&LiteralExpr{Val: query.ArrayValue([]query.Value{query.Uint64Value(math.MaxInt64 + 1)})}, scope)
+	if u64ArrOverflow.Kind != SQLTypeArray || u64ArrOverflow.ElemKind != SQLTypeUint64 || !u64ArrOverflow.MayOverflowInt64 {
+		t.Fatalf("literal uint64[] overflow = %+v, want uint64[] MayOverflowInt64=true", u64ArrOverflow)
+	}
 }

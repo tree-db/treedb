@@ -2489,7 +2489,24 @@ func (r *streamedRows) appendRow(vals []query.Value) error {
 				r.byteBuf = append(r.byteBuf, v.Bytes...)
 				rowCells[i] = streamCell{kind: query.KindBytes, i64: int64(off), size: len(v.Bytes)}
 			}
-		case query.KindArray, query.KindObject:
+		case query.KindArray:
+			b, err := json.Marshal(queryValueToJSONAnyArray(*v))
+			if err != nil {
+				r.cells = r.cells[:base]
+				return err
+			}
+			if len(b) == 0 {
+				rowCells[i] = streamCell{kind: query.KindString}
+			} else {
+				used += int64(len(b))
+				if used > r.maxMemBytes {
+					r.cells = r.cells[:base]
+					return query.ErrMemoryLimitExceeded
+				}
+				off := r.writeStrBytes(b)
+				rowCells[i] = streamCell{kind: query.KindString, i64: int64(off), size: len(b)}
+			}
+		case query.KindObject:
 			b, err := json.Marshal(queryValueToJSONAny(*v))
 			if err != nil {
 				r.cells = r.cells[:base]

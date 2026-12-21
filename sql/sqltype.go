@@ -771,9 +771,9 @@ func CatalogFuncReturnType(name string, argTypes []SQLType) (SQLType, bool) {
 			if dims <= 0 {
 				dims = 1
 			}
-			return SQLType{Kind: SQLTypeArray, ElemKind: a.ElemKind, ArrayDims: dims + 1}, true
+			return SQLType{Kind: SQLTypeArray, ElemKind: a.ElemKind, ArrayDims: dims + 1, MayOverflowInt64: a.MayOverflowInt64}, true
 		}
-		return SQLType{Kind: SQLTypeArray, ElemKind: a.Kind, ArrayDims: 1}, true
+		return SQLType{Kind: SQLTypeArray, ElemKind: a.Kind, ArrayDims: 1, MayOverflowInt64: a.MayOverflowInt64}, true
 
 	case "NULLIF":
 		if len(argTypes) == 0 {
@@ -836,6 +836,10 @@ func isToRegRoleTextOrNullKind(k SQLTypeKind) bool {
 //
 // MayOverflowInt64 is excluded from compatibility checks and logically OR'd
 // across surviving numeric branches.
+func canOverflowInt64(t SQLType) bool {
+	return isNumericKind(t.Kind) || (t.Kind == SQLTypeArray && isNumericKind(t.ElemKind))
+}
+
 func MergeBranchTypes(types []SQLType) (SQLType, error) {
 	if len(types) == 0 {
 		return SQLType{Kind: SQLTypeUnknown}, nil
@@ -864,7 +868,7 @@ func MergeBranchTypes(types []SQLType) (SQLType, error) {
 			sawUnknown = true
 			continue
 		}
-		if t.MayOverflowInt64 && isNumericKind(t.Kind) {
+		if t.MayOverflowInt64 && canOverflowInt64(t) {
 			mayOverflow = true
 		}
 		if !hasTyped {
@@ -897,7 +901,7 @@ func MergeBranchTypes(types []SQLType) (SQLType, error) {
 	if cur.Kind == SQLTypeArray && cur.ElemKind == SQLTypeNull && cur.ArrayDims <= 0 {
 		cur.ArrayDims = 1
 	}
-	if isNumericKind(cur.Kind) {
+	if canOverflowInt64(cur) {
 		cur.MayOverflowInt64 = mayOverflow
 	}
 	return cur, nil
@@ -1079,9 +1083,9 @@ func InferExprType(e Expr, scope ExprTypeScope) SQLType {
 			return SQLType{Kind: SQLTypeUnknown}
 		}
 		if target.ArrayDims > 1 {
-			return SQLType{Kind: SQLTypeArray, ElemKind: target.ElemKind, ArrayDims: target.ArrayDims - 1}
+			return SQLType{Kind: SQLTypeArray, ElemKind: target.ElemKind, ArrayDims: target.ArrayDims - 1, MayOverflowInt64: target.MayOverflowInt64}
 		}
-		return SQLType{Kind: target.ElemKind}
+		return SQLType{Kind: target.ElemKind, MayOverflowInt64: target.MayOverflowInt64}
 	case *ArrayExpr:
 		if len(x.Elements) == 0 {
 			return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeNull, ArrayDims: 1}
@@ -1105,9 +1109,9 @@ func InferExprType(e Expr, scope ExprTypeScope) SQLType {
 			if dims <= 0 {
 				dims = 1
 			}
-			return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1}
+			return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1, MayOverflowInt64: merged.MayOverflowInt64}
 		}
-		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1, MayOverflowInt64: merged.MayOverflowInt64}
 	case *CaseExpr:
 		count := len(x.Whens)
 		if x.Else != nil {
@@ -1211,9 +1215,9 @@ func inferQueryValueType(v query.Value) SQLType {
 			if dims <= 0 {
 				dims = 1
 			}
-			return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1}
+			return SQLType{Kind: SQLTypeArray, ElemKind: merged.ElemKind, ArrayDims: dims + 1, MayOverflowInt64: merged.MayOverflowInt64}
 		}
-		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1, MayOverflowInt64: merged.MayOverflowInt64}
 	default:
 		return SQLType{Kind: SQLTypeUnknown}
 	}

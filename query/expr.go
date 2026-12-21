@@ -4298,7 +4298,7 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		case KindFloat64:
 			f32 := float32(v.F64)
 			if !math.IsInf(v.F64, 0) && !math.IsNaN(v.F64) && (math.IsInf(float64(f32), 0) || (v.F64 != 0 && f32 == 0)) {
-				return Value{}, fmt.Errorf("value %v is out of range for type real", v.F64)
+				return Value{}, pgCastErr("22003", "value %v is out of range for type real", v.F64)
 			}
 			return Float64Value(float64(f32)), nil
 		case KindInt64:
@@ -4315,13 +4315,13 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			f, err := strconv.ParseFloat(s, 32)
 			if err != nil {
 				if errors.Is(err, strconv.ErrRange) {
-					return Value{}, fmt.Errorf("value %q is out of range for type real", v.AsString())
+					return Value{}, pgCastErr("22003", "value %q is out of range for type real", v.AsString())
 				}
-				return Value{}, fmt.Errorf("invalid input syntax for type real: %q", v.AsString())
+				return Value{}, pgCastErr("22P02", "invalid input syntax for type real: %q", v.AsString())
 			}
 			f32 := float32(f)
 			if f32 == 0 && floatStringHasNonZeroMantissa(s) {
-				return Value{}, fmt.Errorf("value %q is out of range for type real", v.AsString())
+				return Value{}, pgCastErr("22003", "value %q is out of range for type real", v.AsString())
 			}
 			return Float64Value(float64(f32)), nil
 		default:

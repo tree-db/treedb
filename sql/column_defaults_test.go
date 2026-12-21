@@ -4432,3 +4432,121 @@ func TestColumnDefaultsPartitionedDomainIncAndZeroMatchNoReeval(t *testing.T) {
 		t.Fatalf("volatile predicate re-evaluated: currval('part_cond_s')=%d (err=%v), want 1", condCur, err)
 	}
 }
+
+func TestColumnDefaultsTxVisibleDomainIncAndParameterizedBeforeTrigger(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('tx_dominc_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN tx_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE tx_dominc (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('tx_dominc_s'), bal tx_pos_bal NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO tx_dominc (id, v, bal) VALUES (1, 10, 1), (2, 20, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// 1. Explicit tx UPDATE ... RETURNING with singleOps domain CHECK violation must fail.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1 RETURNING bal`).Scan(&gotBal); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected domain CHECK violation on explicit tx UPDATE RETURNING")
+	}
+	_ = tx.Rollback()
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("id=1 bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 2. Same tx: committed bal=1 -> update bal=2 -> update bal=bal-1 must succeed (bal=1).
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 2 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=2: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("expected tx-visible bal=2-1=1 to succeed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("id=1 post-commit bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 3. Same tx: committed bal=2 -> update bal=1 -> update bal=bal-1 must fail (bal stays 1).
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 1 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=1 on id=1: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 1 WHERE id = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=1 on id=2: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 2`); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected tx-visible bal=1-1=0 to fail domain CHECK")
+	}
+	_ = tx.Rollback()
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 2`).Scan(&gotBal); err != nil || gotBal != 2 {
+		t.Fatalf("id=2 after rollback bal=%d (err=%v), want 2", gotBal, err)
+	}
+
+	// 4. Parameterized UPDATE parent SET v = DEFAULT WHERE id = $1 with child BEFORE UPDATE trigger.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg (id INT NOT NULL, v INT NOT NULL DEFAULT 5) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_param_trg: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg_c1 PARTITION OF part_param_trg FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_param_trg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_param_trg_log (msg) VALUES ('p'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_param_trg_t1 BEFORE UPDATE ON part_param_trg_c1 FOR EACH ROW EXECUTE FUNCTION part_param_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_param_trg (id, v) VALUES (1, 1), (2, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_param_trg SET v = DEFAULT WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	params := []tdbsql.ParamValue{{Val: query.Int64Value(2)}}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed.(*tdbsql.UpdateStmt), params, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("parameterized ExecUpdate failed: %v", err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_param_trg_log`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("parameterized BEFORE trigger count=%d (err=%v), want 1", cnt, err)
+	}
+}

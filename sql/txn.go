@@ -191,6 +191,72 @@ func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
 	return nil
 }
 
+func validateDomainIncOpsOnTxDoc(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	table string,
+	id []byte,
+	format collections.DocumentFormat,
+	repl []byte,
+	patchedJSON []byte,
+	ops []compiledUpdateOp,
+) error {
+	if mgr == nil || schema == nil || len(ops) == 0 {
+		return nil
+	}
+	hasInc := false
+	for _, op := range ops {
+		if op.Kind == updateOpInc {
+			hasInc = true
+			break
+		}
+	}
+	if !hasInc {
+		return nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+	if err != nil || len(enumCols) == 0 {
+		return err
+	}
+	type txDomainCheck struct {
+		idx int
+		ut  *persistedUserType
+	}
+	var checks []txDomainCheck
+	for _, op := range ops {
+		if op.Kind != updateOpInc {
+			continue
+		}
+		ut, ok := enumCols[op.Path]
+		if !ok || ut.Kind != UserTypeDomain {
+			continue
+		}
+		for ci, sc := range schema.Columns {
+			if strings.EqualFold(sc.Name, op.Path) {
+				checks = append(checks, txDomainCheck{idx: ci, ut: ut})
+				break
+			}
+		}
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+	if err != nil {
+		return err
+	}
+	for _, ck := range checks {
+		if ck.idx < len(nt) {
+			if _, err := evalUserTypeCastValueContext(ctx, nt[ck.idx], ck.ut); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (c *sqlConn) detachTxDDLUnlock() func() {
 	if c == nil || c.txDDLUnlock == nil {
 		return nil
@@ -1752,15 +1818,13 @@ func (c *sqlConn) execUpdateReturningInTx(
 		rowOps := singleOps
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
-			if len(rowOps) > 0 {
-				if err := validateDomainIncOpsOnRows(ctx, c.connector.mgr, col, stmt.Table, [][]byte{id}, rowOps); err != nil {
-					return nil, err
-				}
-			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
+			return nil, err
+		}
+		if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 			return nil, err
 		}
 		newID := id
@@ -2468,17 +2532,20 @@ func execUpdateInTx(
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
-				if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, singleOps); err != nil {
-					return 0, err
-				}
 				var newRawJSON []byte
 				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
 					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
-					if pErr == nil && chg {
+					if pErr != nil {
+						return nil, false, pErr
+					}
+					if chg {
+						if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+							return nil, false, dErr
+						}
 						newRawJSON = patchedJSON
 					}
-					return repl, chg, pErr
+					return repl, chg, nil
 				})
 				if err != nil {
 					return 0, err
@@ -2501,11 +2568,6 @@ func execUpdateInTx(
 		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 		if err != nil {
 			return 0, err
-		}
-		if len(ids) > 0 && len(singleOps) > 0 {
-			if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, singleOps); err != nil {
-				return 0, err
-			}
 		}
 	}
 	// Precompute all patched documents before staging any mutation so a
@@ -2535,15 +2597,13 @@ func execUpdateInTx(
 		rowOps := singleOps
 		if perRowOps != nil {
 			rowOps = perRowOps[i]
-			if len(rowOps) > 0 {
-				if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{id}, rowOps); err != nil {
-					return 0, err
-				}
-			}
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
+			return 0, err
+		}
+		if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
 			return 0, err
 		}
 		newID := id

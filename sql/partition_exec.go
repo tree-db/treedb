@@ -1111,6 +1111,20 @@ type preflightedPartitionChild struct {
 	pf   *preflightedChildUpdate
 }
 
+func paramsToNamedValues(params []ParamValue) []driver.NamedValue {
+	if len(params) == 0 {
+		return nil
+	}
+	out := make([]driver.NamedValue, len(params))
+	for i, p := range params {
+		out[i] = driver.NamedValue{
+			Ordinal: i + 1,
+			Value:   queryValueToGo(p.Val),
+		}
+	}
+	return out
+}
+
 func partitionedUpdateHasDefault(stmt *UpdateStmt) bool {
 	if stmt == nil {
 		return false
@@ -1781,7 +1795,7 @@ func execPartitionedUpdateInTx(
 						return err
 					}
 				} else {
-					if err := conn.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, nil, 0); err != nil {
+					if err := conn.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 						return err
 					}
 				}

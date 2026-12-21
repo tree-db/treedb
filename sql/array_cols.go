@@ -579,7 +579,8 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 	if e == nil {
 		return SQLType{Kind: SQLTypeUnknown}
 	}
-	t := InferExprType(e, scope)
+	pScope := withRuntimeParamScope(scope, params)
+	t := InferExprType(e, pScope)
 	if t.Kind != SQLTypeUnknown {
 		return t
 	}
@@ -597,17 +598,7 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 		}
 		allUntyped := true
 		for i, elem := range x.Elements {
-			et := inferArrayBranchType(elem, scope, params)
-			if pe, isParam := elem.(*ParamExpr); isParam && et.Kind == SQLTypeUntypedParam {
-				if pe.Index >= 0 && pe.Index < len(params) {
-					pv := params[pe.Index]
-					if pv.IsVec {
-						et = SQLType{Kind: SQLTypeFloat32Vector}
-					} else if !pv.Val.IsNullOrMissing() {
-						et = inferQueryValueType(pv.Val)
-					}
-				}
-			}
+			et := inferArrayBranchType(elem, pScope, params)
 			elemTypes[i] = et
 			if et.Kind != SQLTypeUntypedParam && et.Kind != SQLTypeUntypedLiteral && et.Kind != SQLTypeNull {
 				allUntyped = false
@@ -631,6 +622,15 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 			return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeUnknown, ArrayDims: 1}
 		}
 		return SQLType{Kind: SQLTypeArray, ElemKind: merged.Kind, ArrayDims: 1}
+	case *SubscriptExpr:
+		target := inferArrayBranchType(x.Target, pScope, params)
+		if target.Kind != SQLTypeArray {
+			return SQLType{Kind: SQLTypeUnknown}
+		}
+		if target.ArrayDims > 1 {
+			return SQLType{Kind: SQLTypeArray, ElemKind: target.ElemKind, ArrayDims: target.ArrayDims - 1}
+		}
+		return SQLType{Kind: target.ElemKind}
 	case *CaseExpr:
 		count := len(x.Whens)
 		if x.Else != nil {
@@ -650,10 +650,10 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 			if isNullLiteralExpr(w.Result) {
 				continue
 			}
-			branches = append(branches, inferArrayBranchType(w.Result, scope, params))
+			branches = append(branches, inferArrayBranchType(w.Result, pScope, params))
 		}
 		if x.Else != nil && !isNullLiteralExpr(x.Else) {
-			branches = append(branches, inferArrayBranchType(x.Else, scope, params))
+			branches = append(branches, inferArrayBranchType(x.Else, pScope, params))
 		}
 		if len(branches) == 0 {
 			return SQLType{Kind: SQLTypeNull}
@@ -677,7 +677,7 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 				argTypes = make([]SQLType, len(x.Args))
 			}
 			for i, a := range x.Args {
-				argTypes[i] = inferArrayBranchType(a, scope, params)
+				argTypes[i] = inferArrayBranchType(a, pScope, params)
 			}
 			merged, err := MergeBranchTypes(argTypes)
 			if err != nil {
@@ -688,11 +688,11 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 			if len(x.Args) == 0 {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
-			first := inferArrayBranchType(x.Args[0], scope, params)
+			first := inferArrayBranchType(x.Args[0], pScope, params)
 			if len(x.Args) == 1 {
 				return first
 			}
-			second := inferArrayBranchType(x.Args[1], scope, params)
+			second := inferArrayBranchType(x.Args[1], pScope, params)
 			if second.Kind == SQLTypeNull || second.Kind == SQLTypeUntypedLiteral || second.Kind == SQLTypeUntypedParam {
 				return first
 			}
@@ -705,7 +705,7 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 		}
 	case *WindowExpr:
 		if x.Func != nil {
-			return inferArrayBranchType(x.Func, scope, params)
+			return inferArrayBranchType(x.Func, pScope, params)
 		}
 	}
 	return t
@@ -818,7 +818,10 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 	}
 	hasArray := false
 	for i, a := range astArgs {
-		t := inferArrayBranchType(a, scope, params)
+		t := InferExprType(a, scope)
+		if t.Kind != SQLTypeUntypedParam && t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeNull {
+			t = inferArrayBranchType(a, scope, params)
+		}
 		branchTypes[i] = t
 		if t.Kind == SQLTypeArray {
 			hasArray = true

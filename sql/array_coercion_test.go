@@ -520,6 +520,32 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 		}
 	}
 
+	// Mixed numeric parameter constructor with fractional array fallback (PRRT_kwDOWSOVKs7HLaKN).
+	var frac float64
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[1, $1] ELSE '{1.5}' END)[1]`, float64(0.5)).Scan(&frac); err != nil {
+		t.Fatalf("ARRAY[1, $1 float] fractional fallback: %v", err)
+	}
+	if frac != 1.5 {
+		t.Fatalf("ARRAY[1, $1 float] fractional fallback = %v, want 1.5", frac)
+	}
+	if err := db.QueryRow(`SELECT (COALESCE(CASE WHEN false THEN ARRAY[1, $1] ELSE NULL END, '{1.5}'))[1]`, float64(0.5)).Scan(&frac); err != nil {
+		t.Fatalf("nested CASE ARRAY[1, $1 float] fractional fallback: %v", err)
+	}
+	if frac != 1.5 {
+		t.Fatalf("nested CASE ARRAY[1, $1 float] fractional fallback = %v, want 1.5", frac)
+	}
+
+	// Subscripted parameterized array identity (PRRT_kwDOWSOVKs7HLaKP).
+	var subS string
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[ARRAY[$1]][1] ELSE '{a,b}' END)[2]`, "x").Scan(&subS); err != nil {
+		t.Fatalf("ARRAY[ARRAY[$1]][1] valid fallback: %v", err)
+	}
+	if subS != "b" {
+		t.Fatalf("ARRAY[ARRAY[$1]][1] valid fallback = %q, want b", subS)
+	}
+	err = db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[ARRAY[$1]][1] ELSE 'bad' END)[2]`, "x").Scan(&ns)
+	assertArrayCoercionSQLState(t, "ARRAY[ARRAY[$1]][1] malformed fallback", err, "22P02")
+
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string
 	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE '{2024-01-02}' END)[1]`).Scan(&d); err != nil {

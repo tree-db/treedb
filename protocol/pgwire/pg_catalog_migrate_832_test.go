@@ -104,6 +104,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `COMMIT`, 'I')
 	mustScalarEq(t, c, `SHOW search_path`, "app832, public")
 
+	// Explicitly empty search_path resolves no unqualified relations in to_regclass
+	// (returns NULL), while schema-qualified lookup still resolves.
+	mustExecOK(t, c, `SELECT pg_catalog.set_config('search_path', '', false)`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('mig_items')`, "<NULL>")
+	mustScalarEq(t, c, `SELECT to_regclass('mig_items')`, "<NULL>")
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('public.mig_items')`, wantRelOID)
+
 	// OID inference for extended Describe
 	for _, tc := range []struct {
 		query   string

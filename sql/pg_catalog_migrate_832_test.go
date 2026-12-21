@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
@@ -190,6 +191,22 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		if err := db.QueryRow(q).Scan(&val); err != nil || val != "app, public" {
 			t.Fatalf("%s = (%q, %v), want ('app, public', nil)", q, val, err)
 		}
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	var emptySP string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('search_path', '', false)`).Scan(&emptySP); err != nil || emptySP != "" {
+		t.Fatalf("set_config empty search_path = (%q, %v), want ('', nil)", emptySP, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.to_regclass('items')`).Scan(&nullOID); err != nil || nullOID.Valid {
+		t.Fatalf("to_regclass('items') with empty search_path = (%+v, %v), want (NULL, nil)", nullOID, err)
+	}
+	var qualOID int64
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.to_regclass('public.items')`).Scan(&qualOID); err != nil || qualOID != wantItemsOID {
+		t.Fatalf("to_regclass('public.items') with empty search_path = (%d, %v), want (%d, nil)", qualOID, err, wantItemsOID)
 	}
 
 	// jsonb_build_object (qualified and unqualified)

@@ -565,8 +565,13 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 		return query.NullValue(), nil
 	}
 	searchSchemas := []string{"public"}
-	if sessionLookup != nil {
-		if sp, ok := sessionLookup("search_path"); ok && strings.TrimSpace(sp) != "" {
+	if conn.searchPathSet {
+		searchSchemas = conn.currentSearchPath()
+	} else if sessionLookup != nil {
+		if sp, ok := sessionLookup("search_path"); ok {
+			if strings.TrimSpace(sp) == "" {
+				return query.NullValue(), nil
+			}
 			searchSchemas = searchSchemas[:0]
 			for _, raw := range strings.Split(sp, ",") {
 				name, ok := parseRegRoleName(raw)
@@ -574,9 +579,6 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 					continue
 				}
 				searchSchemas = append(searchSchemas, name)
-			}
-			if len(searchSchemas) == 0 {
-				searchSchemas = []string{"public"}
 			}
 		}
 	}

@@ -171,6 +171,39 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	}
 	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
+
+	c.writeParse("pi_arr_param", `SELECT ARRAY[parse_ident($1, $2)]`, nil)
+	c.writeDescribe('S', "pi_arr_param")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 2+4*len(wantOIDs) || int(binary.BigEndian.Uint16(payload)) != len(wantOIDs) {
+		t.Fatalf("array param description = %q %v %v", typ, payload, err)
+	}
+	gotOIDs = gotOIDs[:0]
+	for i := range wantOIDs {
+		gotOIDs = append(gotOIDs, binary.BigEndian.Uint32(payload[2+4*i:]))
+	}
+	if !slices.Equal(gotOIDs, wantOIDs) {
+		t.Fatalf("array parameter OIDs = %v, want %v", gotOIDs, wantOIDs)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	c.writeBind("", "pi_arr_param", []int16{1, 1}, [][]byte{[]byte("public.Notes"), {1}}, []int16{0})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("array binary bind result = %q %v %v", typ, payload, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != `{{public,notes}}` {
+		t.Fatalf("array binary bind returned %q, want %q", row, `{{public,notes}}`)
+	}
+	expectMsg(t, c, respCommandComplete)
+	expectMsg(t, c, respReadyForQuery)
 }
 
 func TestPGWire_TextArrayNullElements(t *testing.T) {

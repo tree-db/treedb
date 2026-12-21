@@ -4886,6 +4886,10 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			}
 			collectExprParamOIDs(arg, scope, out)
 		}
+	case *tdbsql.ArrayExpr:
+		for _, elem := range x.Elements {
+			collectExprParamOIDs(elem, scope, out)
+		}
 	case *tdbsql.SubscriptExpr:
 		collectExprParamOIDs(x.Target, scope, out)
 		if pe, ok := x.Index.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {

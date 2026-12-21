@@ -261,6 +261,7 @@ type colDesc struct {
 	OID      uint32
 	Format   int16
 	populate bool // follows SQL memTable.populateCols through derived projections
+	nonText  bool // tracks non-text DeclaredType through CTE/derived projections
 }
 
 func oidTypeSize(oid uint32) int16 {

@@ -181,7 +181,7 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 		}
 		return norm == "JSONPATH"
 	case *BinaryExpr:
-		return n.Op == query.OpConcat && !isJSONBConcatOperand(n.Left) && !isJSONBConcatOperand(n.Right)
+		return n.Op == query.OpConcat && !IsJSONBConcatOperand(n.Left) && !IsJSONBConcatOperand(n.Right)
 	case *SubscriptExpr:
 		return exprIsTextArrayForCoalesce(n.Target, lookupCol)
 	case *CaseExpr:
@@ -234,7 +234,9 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 	return false
 }
 
-func isJSONBConcatOperand(e Expr) bool {
+// IsJSONBConcatOperand reports whether e is a JSON/JSONB expression such that
+// e || other performs JSONB concatenation rather than text concatenation.
+func IsJSONBConcatOperand(e Expr) bool {
 	switch x := e.(type) {
 	case *CastExpr:
 		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.TargetType)), "PG_CATALOG.")
@@ -242,7 +244,7 @@ func isJSONBConcatOperand(e Expr) bool {
 	case *JSONPathExpr:
 		return !x.AsText
 	case *BinaryExpr:
-		return x.Op == query.OpConcat && (isJSONBConcatOperand(x.Left) || isJSONBConcatOperand(x.Right))
+		return x.Op == query.OpConcat && (IsJSONBConcatOperand(x.Left) || IsJSONBConcatOperand(x.Right))
 	case *FuncExpr:
 		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
 		switch upper {

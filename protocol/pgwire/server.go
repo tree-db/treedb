@@ -3332,6 +3332,29 @@ func colDescOIDMap(cols []colDesc) (map[string]uint32, map[string]bool) {
 	return m, populated
 }
 
+func colDescNonTextMap(cols []colDesc) map[string]bool {
+	var out map[string]bool
+	for _, col := range cols {
+		if col.nonText {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[col.Name] = true
+		}
+	}
+	return out
+}
+
+func isNonTextProjectedExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		return scope != nil && scope.isNonTextDeclaredIdent(x)
+	case *tdbsql.CastExpr:
+		return !tdbsql.IsTextFamilyDeclaredType(x.TargetType)
+	}
+	return false
+}
+
 func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
 	if tf == nil {
 		return nil
@@ -3403,7 +3426,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool, map[string]bool) {
 		if cols, ok := ctes[name]; ok {
 			oids, pop := colDescOIDMap(cols)
-			return oids, pop, nil
+			return oids, pop, colDescNonTextMap(cols)
 		}
 		name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
 		if rs := c.lookupRowSchema(name); rs != nil {
@@ -3946,7 +3969,11 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 							if oid == 0 {
 								oid = OIDText
 							}
-							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+							cols = append(cols, colDesc{
+								Name:    sc.Name,
+								OID:     oid,
+								nonText: sc.DeclaredType != "" && !tdbsql.IsTextFamilyDeclaredType(sc.DeclaredType),
+							})
 						}
 						continue
 					}
@@ -3988,7 +4015,12 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if oid == 0 {
 				oid = OIDText
 			}
-			cols = append(cols, colDesc{Name: name, OID: oid, populate: populate})
+			cols = append(cols, colDesc{
+				Name:     name,
+				OID:      oid,
+				populate: populate,
+				nonText:  isNonTextProjectedExpr(item.Expr, scope),
+			})
 		}
 		return cols
 	case *tdbsql.InsertStmt:
@@ -4587,7 +4619,7 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.CastExpr:
 		return tdbsql.IsTextScalarCastTarget(x.TargetType)
 	case *tdbsql.BinaryExpr:
-		return x.Op == query.OpConcat
+		return x.Op == query.OpConcat && !tdbsql.IsJSONBConcatOperand(x.Left) && !tdbsql.IsJSONBConcatOperand(x.Right)
 	case *tdbsql.SubscriptExpr:
 		return inferExprOID(x.Target, scope) == OIDTextArray
 	case *tdbsql.CaseExpr:

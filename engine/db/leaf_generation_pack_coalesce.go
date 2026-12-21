@@ -545,6 +545,20 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 	budgetExhausted := func() bool {
 		return c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0
 	}
+	allowCrossGen := !c.fencedRebase && c.sourceChunks == nil && c.maxCopiedBytes == 0 && len(c.absorbableGenByFile) > 0
+	classifyLeafRef := func(ptr page.LeafLogPtr) (isPrimary bool, isCrossGen bool, err error) {
+		shouldRewrite, err := c.shouldRewriteLeafRef(ptr)
+		if err != nil {
+			return false, false, err
+		}
+		if shouldRewrite {
+			return true, false, nil
+		}
+		if allowCrossGen && c.canAbsorbCrossGenLeafRef(ptr) {
+			return false, true, nil
+		}
+		return false, false, nil
+	}
 
 	for i := 0; i < len(origEntries); {
 		ent := origEntries[i]
@@ -581,11 +595,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			continue
 		}
 
-		shouldRewrite, err := c.shouldRewriteLeafRef(ent.ref.Log)
+		isPrimary, isCrossGen, err := classifyLeafRef(ent.ref.Log)
 		if err != nil {
 			return nil, true, err
 		}
-		if !shouldRewrite || budgetExhausted() {
+		if (!isPrimary && !isCrossGen) || budgetExhausted() {
 			appendOutEntry(ent)
 			i++
 			continue
@@ -593,6 +607,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 
 		runStart := i
 		runEnd := i + 1
+		hasPrimary := isPrimary
+		var runIsCrossGen []bool
+		if allowCrossGen {
+			runIsCrossGen = append(runIsCrossGen, isCrossGen)
+		}
 		for runEnd < len(origEntries) {
 			nextRef := origEntries[runEnd].ref
 			if nextRef.Kind != page.ChildRefLeafLog {
@@ -601,17 +620,33 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			if _, ok := c.lookupLeafPtrRemap(nextRef.Log); ok {
 				break
 			}
-			ok, err := c.shouldRewriteLeafRef(nextRef.Log)
+			nextPrimary, nextCrossGen, err := classifyLeafRef(nextRef.Log)
 			if err != nil {
 				return nil, true, err
 			}
-			if !ok {
+			if !nextPrimary && !nextCrossGen {
 				break
+			}
+			if nextPrimary {
+				hasPrimary = true
+			}
+			if allowCrossGen {
+				runIsCrossGen = append(runIsCrossGen, nextCrossGen)
 			}
 			runEnd++
 		}
+		if !hasPrimary {
+			for k := runStart; k < runEnd; k++ {
+				appendOutEntry(origEntries[k])
+			}
+			i = runEnd
+			continue
+		}
 
 		runLen := runEnd - runStart
+		isCrossGenAt := func(idx int) bool {
+			return allowCrossGen && runIsCrossGen[idx]
+		}
 		runPtrs := make([]page.LeafLogPtr, runLen)
 		for j := 0; j < runLen; j++ {
 			runPtrs[j] = origEntries[runStart+j].ref.Log
@@ -643,9 +678,9 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 			return false
 		}
 
-		runHasNonEmptyAfter := func(afterIdx int) bool {
+		runHasNonEmptyPrimaryAfter := func(afterIdx int) bool {
 			for m := afterIdx + 1; m < runLen; m++ {
-				if entryCounts[m] > 0 {
+				if !isCrossGenAt(m) && entryCounts[m] > 0 {
 					return true
 				}
 			}
@@ -663,7 +698,7 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				if err != nil {
 					return nil, true, err
 				}
-				canDropEmptyGroup := c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(gEnd-1)
+				canDropEmptyGroup := c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyPrimaryAfter(gEnd-1)
 				if len(packedPages) == 0 && !canDropEmptyGroup {
 					// Preserve at least one emitted leaf page in leaf_vlog so
 					// packed promotion authority always has >=1 created segment
@@ -676,14 +711,23 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					if c.hasPerSourceLeafProfiles() {
 						var counts [8]leafProfileCount
 						cSlice := counts[:0]
+						hasPrimaryInGroup := false
 						for g := j; g < gEnd; g++ {
-							cSlice = addLeafProfileCount(cSlice, c.leafProfileForFile(runPtrs[g].ValueLogFileID()), 1)
+							if !isCrossGenAt(g) {
+								hasPrimaryInGroup = true
+								cSlice = addLeafProfileCount(cSlice, c.leafProfileForFile(runPtrs[g].ValueLogFileID()), 1)
+							}
 						}
-						prof = selectMajorityLeafProfile(cSlice, c.defaultLeafProfile)
+						if hasPrimaryInGroup {
+							prof = selectMajorityLeafProfile(cSlice, c.defaultLeafProfile)
+						}
 					}
 					for g := j; g < gEnd; g++ {
 						if err := c.noteSourceLeafMoved(runPtrs[g]); err != nil {
 							return nil, true, err
+						}
+						if isCrossGenAt(g) {
+							c.noteCrossGenSourceAbsorbed(runPtrs[g])
 						}
 					}
 					c.coalescedSourceLeaves += gEnd - j
@@ -711,6 +755,10 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 					continue
 				}
 				for g := j; g < gEnd; g++ {
+					if isCrossGenAt(g) {
+						appendOutEntry(origEntries[runStart+g])
+						continue
+					}
 					prof := c.leafProfileForFile(runPtrs[g].ValueLogFileID())
 					idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+g].key})
 					rawCopy := make([]byte, len(rawPages[g]))
@@ -729,9 +777,12 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 
 			if entryCounts[j] == 0 &&
 				(len(h1.entries) > 0 || j+1 < runLen || runEnd < len(origEntries)) &&
-				(c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyAfter(j)) {
+				(c.copied > 0 || len(*pendingEmits) > 0 || runHasNonEmptyPrimaryAfter(j)) {
 				if err := c.noteSourceLeafMoved(runPtrs[j]); err != nil {
 					return nil, true, err
+				}
+				if isCrossGenAt(j) {
+					c.noteCrossGenSourceAbsorbed(runPtrs[j])
 				}
 				c.coalescedSourceLeaves++
 				if len(h1.entries) == 0 && !carryLeftSep {
@@ -742,6 +793,11 @@ func (c *leafRefRewriteCtx) planHeight1InternalCoalescing(n *node.Node, allowRec
 				continue
 			}
 
+			if isCrossGenAt(j) {
+				appendOutEntry(origEntries[runStart+j])
+				j++
+				continue
+			}
 			prof := c.leafProfileForFile(runPtrs[j].ValueLogFileID())
 			idx := appendOutEntry(internalRewriteEntry{key: origEntries[runStart+j].key})
 			rawCopy := make([]byte, len(rawPages[j]))

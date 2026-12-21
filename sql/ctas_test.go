@@ -1813,11 +1813,11 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 
 		// 4826293437: constant in-range index on ARRAY[...] infers that element's type on ENGINE = row.
-		if _, err := db.Exec(`CREATE TABLE const_idx_row ENGINE = row AS SELECT (ARRAY[42, 'other'])[1] AS n WITH NO DATA`); err != nil {
-			t.Fatalf("CTAS ENGINE=row (ARRAY[42,'other'])[1] WITH NO DATA: %v", err)
+		if _, err := db.Exec(`CREATE TABLE const_idx_row ENGINE = row AS SELECT (ARRAY[42, '99'])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row (ARRAY[42,'99'])[1] WITH NO DATA: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO const_idx_row SELECT (ARRAY[42, 'other'])[1]`); err != nil {
-			t.Fatalf("INSERT (ARRAY[42,'other'])[1]: %v", err)
+		if _, err := db.Exec(`INSERT INTO const_idx_row SELECT (ARRAY[42, '99'])[1]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[42,'99'])[1]: %v", err)
 		}
 		var ci int64
 		if err := db.QueryRow(`SELECT n FROM const_idx_row`).Scan(&ci); err != nil {

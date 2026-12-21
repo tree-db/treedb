@@ -628,6 +628,65 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 		assertArrayCoercionSQLState(t, tc.query, err, tc.state)
 	}
 
+	// Nested array sibling coercion under explicit array casts (PRRT_kwDOWSOVKs7HMH-G).
+	var castSib string
+	if err := db.QueryRow(`SELECT ARRAY[ARRAY[1], '{2}']::int8[]::text`).Scan(&castSib); err != nil {
+		t.Fatalf("ARRAY[ARRAY[1], '{2}']::int8[]: %v", err)
+	}
+	if castSib != `{{1},{2}}` {
+		t.Fatalf("ARRAY[ARRAY[1], '{2}']::int8[] = %q, want {{1},{2}}", castSib)
+	}
+	if err := db.QueryRow(`SELECT ARRAY[parse_ident('a.b'), '{c,d}']::text[]::text`).Scan(&castSib); err != nil {
+		t.Fatalf("ARRAY[parse_ident('a.b'), '{c,d}']::text[]: %v", err)
+	}
+	if castSib != `{{a,b},{c,d}}` {
+		t.Fatalf("ARRAY[parse_ident('a.b'), '{c,d}']::text[] = %q, want {{a,b},{c,d}}", castSib)
+	}
+	var castSibIn bool
+	if err := db.QueryRow(`SELECT 2 IN ((ARRAY[ARRAY[1], '{2}']::int8[])[2][1])`).Scan(&castSibIn); err != nil || !castSibIn {
+		t.Fatalf("static IN (ARRAY[ARRAY[1], '{2}']::int8[])[2][1] = (%v, %v), want (true, nil)", castSibIn, err)
+	}
+
+	// Non-literal untyped NULLIF mixed with array rejects with 42804 (PRRT_kwDOWSOVKs7HMH-O).
+	err = db.QueryRow(`SELECT COALESCE(NULLIF('abc', 'def'), ARRAY[1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(NULLIF('abc', 'def'), ARRAY[1])", err, "42804")
+	err = db.QueryRow(`SELECT COALESCE(NULLIF('abc', 'def'), ARRAY['a'])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(NULLIF('abc', 'def'), ARRAY['a'])", err, "42804")
+
+	// Untyped elements in JSON/JSONB constructors validate JSON syntax (PRRT_kwDOWSOVKs7HMH-W).
+	for _, tc := range []struct {
+		query string
+		args  []any
+	}{
+		{`SELECT ARRAY['{}'::jsonb, 'bad'][2]`, nil},
+		{`SELECT COALESCE(ARRAY['{}'::jsonb, 'bad'], '{}')[2]`, nil},
+		{`SELECT ARRAY['{}'::jsonb, $1][2]`, []any{"bad"}},
+		{`SELECT 'bad' IN (ARRAY['{}'::jsonb, 'bad'][2])`, nil},
+	} {
+		err = db.QueryRow(tc.query, tc.args...).Scan(&ns)
+		assertArrayCoercionSQLState(t, tc.query, err, "22P02")
+	}
+	var validJSON string
+	if err := db.QueryRow(`SELECT ARRAY['{}'::jsonb, '{"a":1}'][2]`).Scan(&validJSON); err != nil || validJSON != `{"a":1}` {
+		t.Fatalf("valid jsonb[] sibling = (%q, %v), want ({a:1}, nil)", validJSON, err)
+	}
+
+	// NULLIF must NOT round its first array argument to float8 before comparing (PRRT_kwDOWSOVKs7HMH-b).
+	var nifPreserved string
+	if err := db.QueryRow(`SELECT NULLIF(ARRAY[9007199254740993]::int8[], ARRAY[9007199254740992]::float8[])::text`).Scan(&nifPreserved); err != nil {
+		t.Fatalf("NULLIF int8[] vs float8[] precision boundary: %v", err)
+	}
+	if nifPreserved != `{9007199254740993}` {
+		t.Fatalf("NULLIF int8[] vs float8[] = %q, want {9007199254740993}", nifPreserved)
+	}
+	var nifDiff any
+	if err := db.QueryRow(`SELECT (NULLIF(ARRAY[9007199254740993]::int8[], ARRAY[0]::float8[]))[1] - 9007199254740992`).Scan(&nifDiff); err != nil {
+		t.Fatalf("NULLIF int8[] arithmetic: %v", err)
+	}
+	if i, ok := nifDiff.(int64); !ok || i != 1 {
+		t.Fatalf("NULLIF int8[] arithmetic = %#v (%T), want int64(1)", nifDiff, nifDiff)
+	}
+
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string
 	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE '{2024-01-02}' END)[1]`).Scan(&d); err != nil {

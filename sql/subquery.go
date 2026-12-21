@@ -7026,7 +7026,8 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		var ch *query.Expr
 		var err error
 		if arr, ok := n.Expr.(*ArrayExpr); ok {
-			ch, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+			targetElem, _ := explicitArrayCastElemTarget(n.TargetType)
+			ch, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, tbl.exprTypeScope(), params, func(elem Expr) (*query.Expr, error) {
 				return lowerExprForMem(elem, tbl, params)
 			})
 		} else {
@@ -7039,10 +7040,14 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 	case *CastExpr:
 		var ch *query.Expr
 		var err error
-		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
-			ch, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
-				return lowerExprForMem(elem, tbl, params)
-			})
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				ch, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, tbl.exprTypeScope(), params, func(elem Expr) (*query.Expr, error) {
+					return lowerExprForMem(elem, tbl, params)
+				})
+			} else {
+				ch, err = lowerExprForMem(n.Expr, tbl, params)
+			}
 		} else {
 			ch, err = lowerExprForMem(n.Expr, tbl, params)
 		}
@@ -7263,10 +7268,14 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 	case *CastExpr:
 		var v query.Value
 		var err error
-		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
-			v, err = evalValidatedStaticArrayExprShapeOnly(arr, func(elem Expr) (query.Value, error) {
-				return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
-			})
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				v, err = evalValidatedStaticArrayExprShapeOnly(arr, targetElem, ExprTypeScope{}, params, func(elem Expr) (query.Value, error) {
+					return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
+				})
+			} else {
+				v, err = evalStaticParamExprWithLookupContext(ctx, n.Expr, params, lookup)
+			}
 		} else {
 			v, err = evalStaticParamExprWithLookupContext(ctx, n.Expr, params, lookup)
 		}

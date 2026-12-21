@@ -1400,7 +1400,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		var inner *query.Expr
 		var err error
 		if arr, ok := n.Expr.(*ArrayExpr); ok {
-			inner, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+			targetElem, _ := explicitArrayCastElemTarget(n.TargetType)
+			inner, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
 				return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
 			})
 		} else {
@@ -1414,10 +1415,14 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 	case *CastExpr:
 		var inner *query.Expr
 		var err error
-		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
-			inner, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
-				return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
-			})
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				inner, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
+					return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+				})
+			} else {
+				inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+			}
 		} else {
 			inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
 		}
@@ -1891,8 +1896,12 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 	case *CastExpr:
 		var v query.Value
 		var err error
-		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
-			v, err = evalValidatedStaticArrayExprShapeOnly(arr, c.evalStaticValue)
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				v, err = evalValidatedStaticArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, c.evalStaticValue)
+			} else {
+				v, err = c.evalStaticValue(n.Expr)
+			}
 		} else {
 			v, err = c.evalStaticValue(n.Expr)
 		}

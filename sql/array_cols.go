@@ -737,9 +737,17 @@ func scalarElementCastTarget(k SQLTypeKind) string {
 		return "TIMESTAMP"
 	case SQLTypeTimestamptz:
 		return "TIMESTAMPTZ"
+	case SQLTypeJSON:
+		return "JSON"
+	case SQLTypeJSONB:
+		return "JSONB"
 	default:
 		return ""
 	}
+}
+
+func isValidatedOnlyScalarTarget(target string) bool {
+	return isTemporalCoercionElemType(target) || target == "JSON" || target == "JSONB"
 }
 
 func castScalarArrayElemValue(v query.Value, target string) (query.Value, error) {
@@ -752,6 +760,12 @@ func castScalarArrayElemValue(v query.Value, target string) (query.Value, error)
 		}
 		if err := validateDeclaredScalarType(v.AsString(), target); err != nil {
 			return query.Value{}, err
+		}
+		return v, nil
+	}
+	if target == "JSON" || target == "JSONB" {
+		if err := validateJSONArrayLeaves(query.ArrayValue([]query.Value{v})); err != nil {
+			return query.Value{}, schemaErr("22P02", "%s", err.Error())
 		}
 		return v, nil
 	}
@@ -831,13 +845,13 @@ func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs
 					return err
 				}
 				args[i] = query.Lit(casted)
-			} else if isTemporalCoercionElemType(target) {
-				// Temporal targets require explicit validation via validateDeclaredScalarType.
+			} else if isValidatedOnlyScalarTarget(target) {
+				// Temporal and JSON targets require explicit SQL-side validation.
 			} else {
 				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
 			}
 		default:
-			if !isTemporalCoercionElemType(target) {
+			if !isValidatedOnlyScalarTarget(target) {
 				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
 			}
 		}
@@ -872,6 +886,76 @@ func arrayBranchNeedsElementCast(branch, merged SQLType) (target string, ok bool
 	return arrayCastElementTarget(mergedElem) + "[]", true
 }
 
+func coerceUntypedArrayArg(t SQLType, arg *query.Expr, params []ParamValue, elemType string) (*query.Expr, error) {
+	if arg == nil || (t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeUntypedParam) {
+		return arg, nil
+	}
+	switch arg.Kind {
+	case query.ExprLiteral:
+		if arg.Lit.IsNullOrMissing() {
+			return arg, nil
+		}
+		coerced, err := coerceUntypedPGArrayValue(arg.Lit, elemType)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(coerced), nil
+	case query.ExprParamRef:
+		if t.Kind != SQLTypeUntypedParam {
+			return arg, nil
+		}
+		idx := arg.ParamIndex
+		if idx < 0 || idx >= len(params) {
+			return arg, nil
+		}
+		pv := params[idx]
+		if pv.IsVec {
+			return nil, schemaErr("42804", "cannot coerce vector parameter to %s[]", strings.ToLower(elemType))
+		}
+		if pv.Val.IsNullOrMissing() || pv.Val.Kind == query.KindArray {
+			return arg, nil
+		}
+		coerced, err := coerceUntypedPGArrayValue(pv.Val, elemType)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(coerced), nil
+	}
+	return arg, nil
+}
+
+// coerceExplicitCastArraySiblings coerces untyped array literal/parameter
+// siblings inside an explicitly cast multidimensional ARRAY[...] constructor
+// (e.g. ARRAY[ARRAY[1], '{2}']::int8[] or ARRAY[parse_ident('a.b'), '{c,d}']::text[])
+// before shape validation, while leaving scalar-element arrays untouched so
+// the outer explicit cast handles them (e.g. ARRAY[1, 'abc']::text[]).
+func coerceExplicitCastArraySiblings(targetElem string, scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
+	if targetElem == "" || len(astArgs) == 0 || len(args) == 0 {
+		return nil
+	}
+	hasArray := false
+	for _, a := range astArgs {
+		if inferArrayBranchType(a, scope, params).Kind == SQLTypeArray {
+			hasArray = true
+			break
+		}
+	}
+	if !hasArray {
+		return nil
+	}
+	for i, a := range astArgs {
+		if i >= len(args) || args[i] == nil {
+			continue
+		}
+		coerced, err := coerceUntypedArrayArg(InferExprType(a, scope), args[i], params, targetElem)
+		if err != nil {
+			return err
+		}
+		args[i] = coerced
+	}
+	return nil
+}
+
 // coerceArrayBranchArgs enforces PostgreSQL-compatible array branch typing on
 // COALESCE, CASE, NULLIF, and ARRAY[...] expressions using InferExprType and
 // MergeBranchTypes. It is a no-op when no branch is statically array-typed.
@@ -879,6 +963,10 @@ func arrayBranchNeedsElementCast(branch, merged SQLType) (target string, ok bool
 // string literals/parameters fail with SQLSTATE 22P02; compatible typed array
 // branches whose element type differs from the merged type are cast element-wise.
 func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
+	return coerceArrayBranchArgsWithMode(scope, params, astArgs, args, true)
+}
+
+func coerceArrayBranchArgsWithMode(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr, widenTyped bool) error {
 	if len(astArgs) == 0 || len(args) == 0 {
 		return nil
 	}
@@ -892,7 +980,13 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 	hasArray := false
 	for i, a := range astArgs {
 		t := InferExprType(a, scope)
-		if t.Kind != SQLTypeUntypedParam && t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeNull {
+		if (t.Kind == SQLTypeUntypedLiteral || t.Kind == SQLTypeUntypedParam) &&
+			i < len(args) && args[i] != nil &&
+			args[i].Kind != query.ExprLiteral && args[i].Kind != query.ExprParamRef {
+			// Non-literal untyped expressions (e.g. NULLIF('abc', 'def')) resolve
+			// to text when mixed with array branches, matching PostgreSQL.
+			t = SQLType{Kind: SQLTypeText}
+		} else if t.Kind != SQLTypeUntypedParam && t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeNull {
 			t = inferArrayBranchType(a, scope, params)
 		}
 		branchTypes[i] = t
@@ -918,67 +1012,42 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 		if i >= len(args) || args[i] == nil {
 			continue
 		}
-		if target, needsCast := arrayBranchNeedsElementCast(t, merged); needsCast {
-			if args[i].Kind == query.ExprLiteral {
-				if args[i].Lit.IsNullOrMissing() {
-					continue
-				}
-				casted, err := query.EvalCastValue(args[i].Lit, target, nil)
-				if err != nil {
-					var stater interface{ SQLState() string }
-					if errors.As(err, &stater) {
-						return schemaErr(stater.SQLState(), "%s", err.Error())
+		if widenTyped {
+			if target, needsCast := arrayBranchNeedsElementCast(t, merged); needsCast {
+				if args[i].Kind == query.ExprLiteral {
+					if args[i].Lit.IsNullOrMissing() {
+						continue
 					}
-					return err
+					casted, err := query.EvalCastValue(args[i].Lit, target, nil)
+					if err != nil {
+						var stater interface{ SQLState() string }
+						if errors.As(err, &stater) {
+							return schemaErr(stater.SQLState(), "%s", err.Error())
+						}
+						return err
+					}
+					args[i] = query.Lit(casted)
+				} else {
+					args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
 				}
-				args[i] = query.Lit(casted)
-			} else {
-				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+				continue
 			}
-			continue
 		}
-		if t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeUntypedParam {
-			continue
+		coerced, err := coerceUntypedArrayArg(t, args[i], params, elemType)
+		if err != nil {
+			return err
 		}
-		switch args[i].Kind {
-		case query.ExprLiteral:
-			if args[i].Lit.IsNullOrMissing() {
-				continue
-			}
-			coerced, err := coerceUntypedPGArrayValue(args[i].Lit, elemType)
-			if err != nil {
-				return err
-			}
-			args[i] = query.Lit(coerced)
-		case query.ExprParamRef:
-			if t.Kind != SQLTypeUntypedParam {
-				continue
-			}
-			idx := args[i].ParamIndex
-			if idx < 0 || idx >= len(params) {
-				continue
-			}
-			pv := params[idx]
-			if pv.IsVec {
-				return schemaErr("42804", "cannot coerce vector parameter to %s[]", strings.ToLower(elemType))
-			}
-			if pv.Val.IsNullOrMissing() || pv.Val.Kind == query.KindArray {
-				continue
-			}
-			coerced, err := coerceUntypedPGArrayValue(pv.Val, elemType)
-			if err != nil {
-				return err
-			}
-			args[i] = query.Lit(coerced)
-		}
+		args[i] = coerced
 	}
 	return nil
 }
 
 func coerceFuncArrayBranchArgs(scope ExprTypeScope, params []ParamValue, fnName string, astArgs []Expr, args []*query.Expr) error {
 	switch strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(fnName)), "PG_CATALOG.") {
-	case "COALESCE", "NULLIF":
-		return coerceArrayBranchArgs(scope, params, astArgs, args)
+	case "COALESCE":
+		return coerceArrayBranchArgsWithMode(scope, params, astArgs, args, true)
+	case "NULLIF":
+		return coerceArrayBranchArgsWithMode(scope, params, astArgs, args, false)
 	}
 	return nil
 }
@@ -1037,22 +1106,23 @@ func coerceCaseBranchArgs(scope ExprTypeScope, params []ParamValue, n *CaseExpr,
 // the same shared branch coercion (coerceArrayBranchArgs) and shape/6D
 // validation (buildValidatedArrayValue) used by lowered array constructors.
 func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, eval func(Expr) (query.Value, error)) (query.Value, error) {
-	return evalValidatedStaticArrayExprWithMode(n, scope, params, true, eval)
+	return evalValidatedStaticArrayExprWithMode(n, scope, params, true, "", eval)
 }
 
 // evalValidatedStaticArrayExprShapeOnly evaluates a static ARRAY[...] under an
 // explicit array cast target, preserving rectangularity (2202E) and 6D (54000)
-// validation at every nesting level while letting the explicit cast convert elements.
-func evalValidatedStaticArrayExprShapeOnly(n *ArrayExpr, eval func(Expr) (query.Value, error)) (query.Value, error) {
-	return evalValidatedStaticArrayExprWithMode(n, ExprTypeScope{}, nil, false, func(elem Expr) (query.Value, error) {
+// validation and coercing untyped array siblings at every nesting level while
+// letting the explicit cast convert scalar elements.
+func evalValidatedStaticArrayExprShapeOnly(n *ArrayExpr, targetElem string, scope ExprTypeScope, params []ParamValue, eval func(Expr) (query.Value, error)) (query.Value, error) {
+	return evalValidatedStaticArrayExprWithMode(n, scope, params, false, targetElem, func(elem Expr) (query.Value, error) {
 		if nested, ok := elem.(*ArrayExpr); ok {
-			return evalValidatedStaticArrayExprShapeOnly(nested, eval)
+			return evalValidatedStaticArrayExprShapeOnly(nested, targetElem, scope, params, eval)
 		}
 		return eval(elem)
 	})
 }
 
-func evalValidatedStaticArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, eval func(Expr) (query.Value, error)) (query.Value, error) {
+func evalValidatedStaticArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, explicitTargetElem string, eval func(Expr) (query.Value, error)) (query.Value, error) {
 	args := make([]*query.Expr, len(n.Elements))
 	for i, elem := range n.Elements {
 		v, err := eval(elem)
@@ -1064,12 +1134,18 @@ func evalValidatedStaticArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, par
 		}
 		args[i] = query.Lit(v)
 	}
-	if coerceBranches && len(n.Elements) > 0 {
-		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
-			return query.Value{}, err
-		}
-		if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
-			return query.Value{}, err
+	if len(n.Elements) > 0 {
+		if coerceBranches {
+			if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
+				return query.Value{}, err
+			}
+			if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
+				return query.Value{}, err
+			}
+		} else if explicitTargetElem != "" {
+			if err := coerceExplicitCastArraySiblings(explicitTargetElem, scope, params, n.Elements, args); err != nil {
+				return query.Value{}, err
+			}
 		}
 	}
 	vals := make([]query.Value, len(args))
@@ -1079,29 +1155,36 @@ func evalValidatedStaticArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, par
 	return buildValidatedArrayValue(vals)
 }
 
-func isExplicitArrayCastTarget(targetType string) bool {
+func explicitArrayCastElemTarget(targetType string) (string, bool) {
 	dt, ok := ResolveCastTarget(targetType)
-	return ok && dt.Kind == SQLTypeArray
+	if !ok || dt.Kind != SQLTypeArray {
+		return "", false
+	}
+	elem, ok := arrayCoercionElemTarget(dt)
+	if !ok {
+		return "TEXT", true
+	}
+	return elem, true
 }
 
 func lowerValidatedArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
-	return lowerValidatedArrayExprWithMode(n, scope, params, true, lower)
+	return lowerValidatedArrayExprWithMode(n, scope, params, true, "", lower)
 }
 
 // lowerValidatedArrayExprShapeOnly lowers an already type-resolved ARRAY[...]
-// constructor (e.g. from array_to_string's explicit array cast target) while
-// still enforcing rectangularity (2202E) and 6D max dimensions (54000) via
-// validateSQLPGArrayShape at every nesting level.
-func lowerValidatedArrayExprShapeOnly(n *ArrayExpr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
-	return lowerValidatedArrayExprWithMode(n, ExprTypeScope{}, nil, false, func(elem Expr) (*query.Expr, error) {
+// constructor (e.g. from an explicit array cast target or array_to_string)
+// while coercing untyped array siblings and enforcing rectangularity (2202E)
+// and 6D max dimensions (54000) via validateSQLPGArrayShape at every level.
+func lowerValidatedArrayExprShapeOnly(n *ArrayExpr, targetElem string, scope ExprTypeScope, params []ParamValue, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	return lowerValidatedArrayExprWithMode(n, scope, params, false, targetElem, func(elem Expr) (*query.Expr, error) {
 		if nested, ok := elem.(*ArrayExpr); ok {
-			return lowerValidatedArrayExprShapeOnly(nested, lower)
+			return lowerValidatedArrayExprShapeOnly(nested, targetElem, scope, params, lower)
 		}
 		return lower(elem)
 	})
 }
 
-func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, explicitTargetElem string, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	args := make([]*query.Expr, len(n.Elements))
 	for i, elem := range n.Elements {
 		le, err := lower(elem)
@@ -1110,12 +1193,18 @@ func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params [
 		}
 		args[i] = le
 	}
-	if coerceBranches && len(n.Elements) > 0 {
-		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
-			return nil, err
-		}
-		if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
-			return nil, err
+	if len(n.Elements) > 0 {
+		if coerceBranches {
+			if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
+				return nil, err
+			}
+			if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
+				return nil, err
+			}
+		} else if explicitTargetElem != "" {
+			if err := coerceExplicitCastArraySiblings(explicitTargetElem, scope, params, n.Elements, args); err != nil {
+				return nil, err
+			}
 		}
 	}
 	allLit := true

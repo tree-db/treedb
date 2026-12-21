@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -229,12 +230,14 @@ func TestVacuumIndexOnlineConvergesAndShrinksUnderSteadyCollectionWrites(t *test
 		t.Fatalf("stat index.db before: %v", err)
 	}
 
+	var check OrderedRootGroupPreflight
 	readCurrentPrimaryRoot := func() (uint64, error) {
 		snap := db.AcquireSnapshot()
 		if snap == nil {
 			return 0, ErrClosed
 		}
 		defer func() { _ = snap.Close() }()
+		check = vacuumGenerationCheck(db, snap.idx)
 		encoded, err := snap.GetAtRoot(snap.state.SystemRootPageID, []byte(vacuumSnapshotPrimaryKey))
 		if err != nil {
 			return 0, err
@@ -273,7 +276,7 @@ func TestVacuumIndexOnlineConvergesAndShrinksUnderSteadyCollectionWrites(t *test
 						pubErr = readErr
 						break
 					}
-					_, pubErr = publishVacuumSnapshotCollectionVersion(db, curRoot, curVer, 0)
+					_, pubErr = publishVacuumVersionChecked(db, curRoot, curVer, 0, check)
 					if pubErr == nil {
 						break
 					}
@@ -371,6 +374,7 @@ func TestVacuumIndexOnlineConvergesAndShrinksUnderSteadyCollectionWrites(t *test
 		t.Fatalf("expected concurrent collection commits during maintenance, got %d", commitsDuringMaintenance.Load())
 	}
 	verifyVacuumSnapshotCollectionVersion(t, db, 0, finalVersion)
+	verifySteadyVacuumRows(t, db, finalVersion)
 	closeVacuumTestLeafPageLog(t, db, leafLog)
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -381,6 +385,7 @@ func TestVacuumIndexOnlineConvergesAndShrinksUnderSteadyCollectionWrites(t *test
 	}
 	defer func() { _ = reopened.Close() }()
 	verifyVacuumSnapshotCollectionVersion(t, reopened, 0, finalVersion)
+	verifySteadyVacuumRows(t, reopened, finalVersion)
 }
 
 func TestCompactStorageAuditAllowStaleNoSpuriousStaleOnProtectedBasisDrift(t *testing.T) {
@@ -595,4 +600,69 @@ func TestCompactStorageAuditAllowStaleDriftExcludesNewRootAfterSnapshot(t *testi
 	if len(plan.Before) == 0 {
 		t.Fatalf("expected non-empty plan usage: %+v", plan)
 	}
+}
+
+// The latest update and insert can both survive a delta applied to the
+// wrong page. Check surviving seed rows and all earlier inserts as well.
+func verifySteadyVacuumRows(t *testing.T, db *DB, v int) {
+	t.Helper()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("missing snapshot")
+	}
+	defer snap.Close()
+	key := []byte(vacuumSnapshotPrimaryKey)
+	raw, err := snap.GetAtRoot(snap.state.SystemRootPageID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := decodeCollectionRootDescriptorRootIDs(key, raw, false)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("primary roots=%v err=%v", ids, err)
+	}
+	check := func(k string, want []byte) {
+		t.Helper()
+		got, err := snap.GetEntryAtRoot(ids[0], []byte(k))
+		if err != nil || !bytes.Equal(got.Value, want) {
+			t.Fatalf("version=%d key=%s value=%q want=%q err=%v", v, k, got.Value, want, err)
+		}
+	}
+	for i := 2; i < 1024; i++ {
+		check(fmt.Sprintf("doc/%06d", i), bytes.Repeat([]byte{byte(i), byte(i >> 8)}, 64))
+	}
+	for i := 1; i < v; i++ {
+		check(fmt.Sprintf("doc/inserted-%06d", i), []byte(fmt.Sprintf("inserted-%d", i)))
+	}
+}
+
+func TestVacuumWriterRejectsPreviousGeneration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+	db, err := Open(vacuumSnapshotTestOptions(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeNoErr(t, db)
+	root, err := publishVacuumSnapshotCollectionVersion(db, 0, 0, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err = publishVacuumSnapshotCollectionVersion(db, root, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := vacuumGenerationCheck(db, db.idx.Load())
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := db.VacuumIndexOnlineWithStats(context.Background())
+	if err != nil || !stats.WorkCompleted {
+		t.Fatalf("vacuum=%+v err=%v", stats, err)
+	}
+	if _, err := publishVacuumVersionChecked(db, root, 2, 0, check); !errors.Is(err, errVacuumGenerationChanged) {
+		t.Fatalf("stale publish err=%v", err)
+	}
+	verifyVacuumSnapshotCollectionVersion(t, db, 0, 1)
+	verifySteadyVacuumRows(t, db, 1)
 }

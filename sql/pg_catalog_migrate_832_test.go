@@ -798,6 +798,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if aggDocsJSON != `{"docs":[{"a":1},[{"a":1}]]}` {
 		t.Fatalf("jsonb_build_object from array_agg(docs[1]) = %q, want %q", aggDocsJSON, `{"docs":[{"a":1},[{"a":1}]]}`)
 	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', max(docs)) FROM jdocs_arr WHERE id = 1`).Scan(&aggDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from max(docs): %v", err)
+	}
+	if aggDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
+		t.Fatalf("jsonb_build_object from max(docs) = %q, want %q", aggDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
+	}
 
 	// Native subquery projection preserves JSONB[] metadata.
 	var subqDocsJSON string

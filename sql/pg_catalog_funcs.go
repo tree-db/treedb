@@ -814,7 +814,7 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 			}
 		}
 	}
-	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "NULLIF") && len(fn.Args) >= 1 {
+	if fn, ok := e.(*FuncExpr); ok && (strings.EqualFold(fn.Name, "NULLIF") || strings.EqualFold(fn.Name, "MIN") || strings.EqualFold(fn.Name, "MAX")) && len(fn.Args) >= 1 {
 		return classifyJSONBValueShape(fn.Args[0], lookupCol, isJSONArrCol)
 	}
 	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "ARRAY_AGG") && len(fn.Args) == 1 {

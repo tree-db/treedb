@@ -5633,6 +5633,13 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if shape := classifyJSONBValueShape(a.fn.Args[0], src.lookupColumnType, src.isJSONArrayColumn); shape.isJSON || shapeIsAllJSONElems(shape) {
 				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
 			}
+		} else if (strings.EqualFold(a.fn.Name, "MIN") || strings.EqualFold(a.fn.Name, "MAX")) && len(a.fn.Args) == 1 {
+			shape := classifyJSONBValueShape(a.fn.Args[0], src.lookupColumnType, src.isJSONArrayColumn)
+			if shapeIsAllJSONElems(shape) {
+				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
+			} else if shape.isJSON {
+				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB")
+			}
 		}
 		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {

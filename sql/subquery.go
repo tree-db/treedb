@@ -3847,13 +3847,22 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.columns) != 1 {
 			return nil, fmt.Errorf("%w: scalar subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
+		isUUID := len(tbl.scalarTypes) > 0 && isUUIDDeclaredType(tbl.scalarTypes[0])
 		if len(tbl.rows) == 0 {
-			return &LiteralExpr{Val: query.NullValue(), AsPGArray: tbl.isPGArray(0)}, nil
+			lit := &LiteralExpr{Val: query.NullValue(), AsPGArray: tbl.isPGArray(0)}
+			if isUUID {
+				return &CastExpr{Expr: lit, TargetType: "UUID"}, nil
+			}
+			return lit, nil
 		}
 		if len(tbl.rows) > 1 {
 			return nil, fmt.Errorf("treedb/sql: scalar subquery returned more than one row (%d rows)", len(tbl.rows))
 		}
-		return &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}, nil
+		lit := &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}
+		if isUUID {
+			return &CastExpr{Expr: lit, TargetType: "UUID"}, nil
+		}
+		return lit, nil
 
 	case *InSubqueryExpr:
 		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)

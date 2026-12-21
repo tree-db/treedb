@@ -5107,11 +5107,13 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
 		isUUIDCoalesce := upper == "COALESCE" && inferExprOID(x, scope) == OIDUUID
+		isUUIDNullIf := upper == "NULLIF" && len(x.Args) == 2 &&
+			(inferExprOID(x.Args[0], scope) == OIDUUID || inferExprOID(x.Args[1], scope) == OIDUUID)
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
 			}
-			if isUUIDCoalesce {
+			if isUUIDCoalesce || isUUIDNullIf {
 				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
 					out[pe.Index] = OIDUUID
 				}

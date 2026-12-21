@@ -199,4 +199,25 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 			t.Fatalf("%s binary row = %x, want %x", tc.name, r.rows, wantBytes)
 		}
 	}
+
+	// Describe + binary Bind for NULLIF(u, $1).
+	c.writeParse("nullif_param", `SELECT NULLIF("id", $1) FROM "t_uuid" WHERE "email" = 'alice@example.com'`, nil)
+	c.writeDescribe('S', "nullif_param")
+	c.writeBind("nullif_param_p", "nullif_param", []int16{FormatBinary}, [][]byte{wantBytes}, []int16{FormatBinary})
+	c.writeDescribe('P', "nullif_param_p")
+	c.writeExecute("nullif_param_p", 0)
+	c.writeSync()
+	nr := c.readUntilReady(t)
+	if nr.err != nil || !nr.parsed || !nr.bound {
+		t.Fatalf("nullif_param failed: %+v", nr)
+	}
+	if len(nr.paramOIDs) != 1 || nr.paramOIDs[0] != OIDUUID {
+		t.Fatalf("nullif_param paramOIDs = %v, want [%d]", nr.paramOIDs, OIDUUID)
+	}
+	if len(nr.cols) != 1 || nr.cols[0].OID != OIDUUID {
+		t.Fatalf("nullif_param cols = %+v, want [OIDUUID(%d)]", nr.cols, OIDUUID)
+	}
+	if len(nr.rows) != 1 || nr.rows[0][0] != nil {
+		t.Fatalf("nullif_param binary row = %x, want [[NULL]]", nr.rows)
+	}
 }

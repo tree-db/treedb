@@ -1224,4 +1224,10 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT x = '`+upperID+`' FROM (SELECT COALESCE("u", NULL) AS x FROM "t_uuid_cmp" WHERE "id" = 1) s`).Scan(&projEq); err != nil || !projEq {
 		t.Fatalf("projected COALESCE UUID eq uppercase = %v err=%v, want true", projEq, err)
 	}
+
+	// Regression 32: scalar subquery returning UUID preserves UUID normalization in outer comparison.
+	var subqEq bool
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT "u" FROM "t_uuid_cmp" WHERE "id" = 1) = '`+upperID+`'`).Scan(&subqEq); err != nil || !subqEq {
+		t.Fatalf("scalar subquery UUID eq uppercase = %v err=%v, want true", subqEq, err)
+	}
 }

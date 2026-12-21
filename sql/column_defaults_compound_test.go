@@ -509,4 +509,19 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if wbN != 1 {
 		t.Fatalf("ok_width_bucket.n: got %d, want 1", wbN)
 	}
+
+	// TO_REGROLE validates its operand via inferDefaultSQLType (preserving NULLIF arg0).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_to_regrole_nullif (id INT PRIMARY KEY, r BIGINT DEFAULT TO_REGROLE(NULLIF('postgres', 0.5)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_to_regrole_nullif failed: %v", err)
+	}
+
+	// UUID columns reject temporal volatile defaults (e.g. CASE/NOW()).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_uuid_temporal_case (id INT PRIMARY KEY, u UUID DEFAULT CASE WHEN RANDOM() >= 0 THEN NOW() ELSE NOW() END)`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_uuid_temporal_case to fail for temporal default on UUID column")
+	}
+
+	// Volatile ARRAY[...] defaults remain fail-closed instead of widening through RowColJSON.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_volatile_array (id INT PRIMARY KEY, b BOOLEAN[] DEFAULT ARRAY[RANDOM()])`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_volatile_array to fail for volatile ArrayExpr default")
+	}
 }

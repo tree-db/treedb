@@ -504,6 +504,12 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				return SQLType{Kind: SQLTypeInt8}
 			}
 		}
+		if upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE" {
+			if len(n.Args) != 1 || !isToRegRoleTextOrNullKind(inferDefaultSQLType(n.Args[0], scope).Kind) {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeOID}
+		}
 		// Fixed-return functions (e.g., CONCAT, CONCAT_WS) determine their own
 		// output type independent of any nested branch mismatch.
 		return InferExprType(e, scope)
@@ -598,6 +604,8 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			// rejection.
 			return InferExprType(e, scope)
 		}
+	case *ArrayExpr:
+		return SQLType{Kind: SQLTypeUnknown}
 	default:
 		// Casts, literals, identifiers, etc. delegate directly to InferExprType
 		// without propagating nested mixed-branch rejection.
@@ -819,6 +827,9 @@ func isTemporalLogicalType(declared string) bool {
 func volatileDefaultExprCompatible(inferred volatileDefaultType, target collections.RowColumnDef) bool {
 	if isTemporalDeclaredType(target) {
 		return isTemporalLogicalType(inferred.declaredType)
+	}
+	if isUUIDDeclaredType(target.DeclaredType) && isTemporalLogicalType(inferred.declaredType) {
+		return false
 	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" && inferred.rowType == collections.RowColString {
 		return false

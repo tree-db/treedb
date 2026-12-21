@@ -346,9 +346,12 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 		t.Fatalf("ok_bitand_nullif_bigint.n: got %d, want 1", bitN)
 	}
 
-	// ABS must require numeric/NULL operands; ABS(GEN_RANDOM_UUID()) must be rejected.
+	// ABS must require numeric/NULL operands and exact arity 1.
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_uuid (id INT PRIMARY KEY, t TEXT NOT NULL DEFAULT ABS(GEN_RANDOM_UUID()))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_abs_uuid to fail for non-numeric ABS operand")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_arity (id INT PRIMARY KEY, f DOUBLE PRECISION NOT NULL DEFAULT ABS(RANDOM(), 1))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_abs_arity to fail for wrong ABS arity")
 	}
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_abs_numeric (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs')), f DOUBLE PRECISION DEFAULT ABS(RANDOM()))`); err != nil {
 		t.Fatalf("CREATE TABLE ok_abs_numeric failed: %v", err)

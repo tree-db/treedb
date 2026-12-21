@@ -422,7 +422,10 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		if upper == "COALESCE" || upper == "IFNULL" {
 			return mergeDefaultBranches(n.Args, scope)
 		}
-		if upper == "ABS" && len(n.Args) == 1 {
+		if upper == "ABS" {
+			if len(n.Args) != 1 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
 			argT := inferDefaultSQLType(n.Args[0], scope)
 			switch {
 			case argT.Kind == SQLTypeNull:

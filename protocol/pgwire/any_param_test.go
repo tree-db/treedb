@@ -341,11 +341,12 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 		t.Fatalf("expected INT2[] overflow error for {40000} on streaming SELECT, got rows=%v", resOverflow.rows)
 	}
 
-	// 12. Scalar UUID comparison does NOT advertise OIDUUID (PR #836 round-5 finding 3),
-	// and JSONB cast in ANY($1) infers OIDJSONBArray (PR #836 round-5 finding 5).
+	// 12. Scalar UUID comparison advertises OIDUUID now that native UUID column support
+	// and binary codecs are present (PR #838), and JSONB cast in ANY($1) infers OIDJSONBArray
+	// (PR #836 round-5 finding 5).
 	gotOIDs = describeParamOIDs(t, c, "uuid_scalar_eq", `SELECT CAST('01234567-89ab-cdef-0123-456789abcdef' AS UUID) = $1`)
-	if gotOIDs[0] == OIDUUID {
-		t.Fatalf("scalar UUID = $1 advertised OIDUUID (%d), want non-UUID OID", OIDUUID)
+	if !slices.Equal(gotOIDs, []uint32{OIDUUID}) {
+		t.Fatalf("scalar UUID = $1 param OIDs = %v, want [%d]", gotOIDs, OIDUUID)
 	}
 	gotOIDs = describeParamOIDs(t, c, "jsonb_any", `SELECT id FROM notes WHERE CAST('1' AS JSONB) = ANY($1)`)
 	if !slices.Equal(gotOIDs, []uint32{OIDJSONBArray}) {

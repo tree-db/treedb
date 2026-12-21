@@ -1410,7 +1410,11 @@ func rewritePartitionedUpdateDefaults(
 				continue
 			}
 			sc, ok := rowSchemaColumnByName(parentSchema, a.Column)
-			if !ok || sc.GeneratedExpr != "" || sc.DefaultExpr == "" {
+			if !ok || sc.GeneratedExpr != "" {
+				continue
+			}
+			if sc.DefaultExpr == "" {
+				cp.Assignments[i].Value = &LiteralExpr{Val: query.NullValue()}
 				continue
 			}
 			ut := parentUserTypes[sc.Name]

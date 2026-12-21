@@ -1847,11 +1847,8 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
-		for i, id := range matchedIDs {
-			if err := ctx.Err(); err != nil {
-				return nil, stats, err
-			}
-			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
+		if len(matchedIDs) > 0 {
+			_, st, err := applyUpdateMultiRowAtomic(ctx, mgr, col, format, matchedIDs, rowOpsList)
 			stats.add(st)
 			if err != nil {
 				return nil, stats, err
@@ -1904,11 +1901,8 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
-		for i, id := range matchedIDs {
-			if err := ctx.Err(); err != nil {
-				return nil, stats, err
-			}
-			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
+		if len(matchedIDs) > 0 {
+			_, st, err := applyUpdateMultiRowAtomic(ctx, mgr, col, format, matchedIDs, rowOpsList)
 			stats.add(st)
 			if err != nil {
 				return nil, stats, err
@@ -1978,11 +1972,8 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
-		for i, id := range matchedIDs {
-			if err := ctx.Err(); err != nil {
-				return nil, stats, err
-			}
-			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
+		if len(matchedIDs) > 0 {
+			_, st, err := applyUpdateMultiRowAtomic(ctx, mgr, col, format, matchedIDs, rowOpsList)
 			stats.add(st)
 			if err != nil {
 				return nil, stats, err

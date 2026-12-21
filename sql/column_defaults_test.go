@@ -2522,6 +2522,45 @@ func TestColumnDefaultsVolatileUpdateUniqueConflictAtomicity(t *testing.T) {
 	if n1 != 10 || n2 != 20 {
 		t.Fatalf("partial update leaked: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
 	}
+
+	// Same atomicity check for volatile UPDATE ... RETURNING.
+	var retN int64
+	if err := conn.QueryRowContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT RETURNING n`).Scan(&retN); err == nil {
+		t.Fatal("expected UPDATE ... RETURNING with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error on UPDATE RETURNING, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1 after RETURNING: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2 after RETURNING: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked after UPDATE RETURNING: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
+
+	// Same atomicity check for autocommit UPDATE ... FROM with volatile default.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE vol_uniq_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_uniq_src (id) VALUES (1), (2)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT FROM vol_uniq_src WHERE vol_uniq_tbl.id = vol_uniq_src.id`); err == nil {
+		t.Fatal("expected UPDATE ... FROM with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error on UPDATE FROM, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1 after UPDATE FROM: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2 after UPDATE FROM: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked after UPDATE FROM: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
 }
 
 func TestColumnDefaultsTimestampLiteralPreservesWallClock(t *testing.T) {
@@ -3883,5 +3922,40 @@ func TestColumnDefaultsOnConflictSharedStatementClock(t *testing.T) {
 	}
 	if t1 == "" || t1 != t2 {
 		t.Fatalf("expected identical NOW() timestamp across conflicting rows in one statement, got t1=%q t2=%q", t1, t2)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateFromAbsentParentDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_p (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_c (id INT PRIMARY KEY, v INT DEFAULT 42)`); err != nil {
+		t.Fatalf("CREATE TABLE child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE part_nodef_p ATTACH PARTITION part_nodef_c FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("ATTACH PARTITION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_s (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nodef_p (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nodef_s (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_nodef_p SET v = DEFAULT FROM part_nodef_s WHERE part_nodef_p.id = part_nodef_s.id`); err != nil {
+		t.Fatalf("UPDATE FROM DEFAULT with absent parent default: %v", err)
+	}
+	var gotV stdsql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_nodef_p WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT parent: %v", err)
+	}
+	if gotV.Valid {
+		t.Fatalf("expected NULL from absent parent default (not child default 42), got %d", gotV.Int64)
 	}
 }

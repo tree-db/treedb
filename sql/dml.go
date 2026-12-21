@@ -324,39 +324,14 @@ func execUpdateCore(
 		if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
 			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
 		}
-
-		var totalAffected int64
-		for i, id := range joinRes.matchedIDs {
-			if err := ctx.Err(); err != nil {
-				return totalAffected, stats, err
-			}
-			affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, allOps[i])
-			stats.add(st)
-			totalAffected += affected
-			if err != nil {
-				return totalAffected, stats, err
-			}
-		}
-		return totalAffected, stats, nil
+		return applyUpdateMultiRowAtomic(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
 	}
 
 	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
 		if len(pf.matchedIDs) == 0 {
 			return 0, stats, nil
 		}
-		var totalAffected int64
-		for i, id := range pf.matchedIDs {
-			if err := ctx.Err(); err != nil {
-				return totalAffected, stats, err
-			}
-			affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, pf.perRowOps[i])
-			stats.add(st)
-			totalAffected += affected
-			if err != nil {
-				return totalAffected, stats, err
-			}
-		}
-		return totalAffected, stats, nil
+		return applyUpdateMultiRowAtomic(ctx, mgr, col, format, pf.matchedIDs, pf.perRowOps)
 	}
 
 	// Compile assignments into structured patch ops.
@@ -1192,6 +1167,89 @@ func buildTemplateV1UpdateItems(
 		})
 	}
 	return items, noopMatched, nil
+}
+
+func applyUpdateMultiRowAtomic(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	ids [][]byte,
+	allOps [][]compiledUpdateOp,
+) (int64, UpdateStats, error) {
+	if format == collections.DocumentFormatTemplateV1 && len(ids) > 1 {
+		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, ids, allOps)
+		}
+		var stats UpdateStats
+		items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+		var noopMatched int64
+		colName := col.Meta().Name
+		for i, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return 0, stats, err
+			}
+			rowOps := allOps[i]
+			if hasIncOp(rowOps) || hasDeferredDefaultOps(rowOps) {
+				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, rowOps)
+				if err != nil {
+					return 0, stats, err
+				}
+				if !found {
+					continue
+				}
+				if len(filteredOps) == 0 {
+					noopMatched++
+					continue
+				}
+				if hasDeferredDefaultOps(filteredOps) {
+					filteredOps, err = materializeDeferredDefaultOps(ctx, mgr, colName, filteredOps)
+					if err != nil {
+						return 0, stats, err
+					}
+				}
+				rowOps = filteredOps
+			}
+			patches, err := buildTemplateV1Patches(rowOps)
+			if err != nil {
+				return 0, stats, err
+			}
+			items = append(items, collections.TemplateV1PatchBatchItem{
+				DocumentID: id,
+				Patches:    patches,
+			})
+		}
+		if len(items) == 0 {
+			return noopMatched, stats, nil
+		}
+		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		stats.TemplateV1PatchStats = pstats
+		stats.ChunksExecuted = 1
+		if err != nil {
+			return 0, stats, err
+		}
+		matched := noopMatched
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+	}
+	var stats UpdateStats
+	var totalAffected int64
+	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return totalAffected, stats, err
+		}
+		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, allOps[i])
+		stats.add(st)
+		totalAffected += affected
+		if err != nil {
+			return totalAffected, stats, err
+		}
+	}
+	return totalAffected, stats, nil
 }
 
 func applyUpdateTemplateV1VolatileDefaults(

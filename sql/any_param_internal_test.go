@@ -49,4 +49,24 @@ func TestLowerQuantifiedArrayParamExpr_PreservesRuntimeParamRefArray(t *testing.
 	if got.Kind != query.ExprFunc || got.FuncName != "QUANT_ARR_PARAM" {
 		t.Fatalf("expected QUANT_ARR_PARAM wrapper for ExprParamRef, got %+v", got)
 	}
+	// Verify lazy callback does not overflow/cast native KindArray containing 1e100.
+	nativeWithHuge := query.ArrayValue([]query.Value{query.Float64Value(1), query.Float64Value(1e100)})
+	val, err := got.CustomFunc([]query.Value{nativeWithHuge})
+	if err != nil {
+		t.Fatalf("QUANT_ARR_PARAM native array with 1e100 returned unexpected error: %v", err)
+	}
+	if val.Kind != query.KindArray || len(val.Elems) != 2 || val.Elems[1].F64 != 1e100 {
+		t.Fatalf("QUANT_ARR_PARAM mutated native array: %+v", val)
+	}
+	cmpExpr, err := lowerQuantifiedArrayCompare(query.OpEq, "ANY", query.Lit(query.Int64Value(1)), got)
+	if err != nil {
+		t.Fatalf("lowerQuantifiedArrayCompare: %v", err)
+	}
+	matched, err := cmpExpr.CustomFunc([]query.Value{query.Int64Value(1), val})
+	if err != nil {
+		t.Fatalf("QUANT_ANY eval: %v", err)
+	}
+	if matched.Kind != query.KindBool || !matched.Bool {
+		t.Fatalf("1 = ANY([1, 1e100]) = %+v, want true", matched)
+	}
 }

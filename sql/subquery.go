@@ -108,11 +108,12 @@ type memTable struct {
 	colIndex      map[string]int       // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
-	scalarTypes   []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
-	databaseName  string
-	catalogCtx    context.Context
-	sessionLookup func(string) (string, bool)
-	rows          [][]query.Value
+	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
+	quantifiedTargets map[int]string
+	databaseName      string
+	catalogCtx        context.Context
+	sessionLookup     func(string) (string, bool)
+	rows              [][]query.Value
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -229,6 +230,43 @@ func joinColumnMetadata[T any](left, right []T, nLeft, nRight int) []T {
 	copy(out[:nLeft], left)
 	copy(out[nLeft:], right)
 	return out
+}
+
+func memTableQuantifiedColLookup(t *memTable) sqlColTypeLookup {
+	if t == nil {
+		return nil
+	}
+	return func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+		if ct, isArr, ok := t.lookupColumnType(id); ok {
+			return ct, isArr, true
+		}
+		slot, subPath, ok := t.resolveIdent(id)
+		if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+			return "", false, false
+		}
+		typ := strings.ToUpper(strings.TrimSpace(t.scalarTypes[slot]))
+		if typ == "" {
+			return "", false, false
+		}
+		isArr := strings.HasSuffix(typ, "[]")
+		base := stripCastTypeModifier(strings.TrimSuffix(typ, "[]"))
+		switch base {
+		case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT", "OID":
+			return collections.RowColInt64, isArr, true
+		case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
+			return collections.RowColFloat64, isArr, true
+		case "BOOL", "BOOLEAN":
+			return collections.RowColBool, isArr, true
+		case "BYTEA", "BYTES":
+			return collections.RowColBytes, isArr, true
+		case "JSON", "JSONB":
+			return collections.RowColJSON, isArr, true
+		case "TEXT", "STRING", "VARCHAR", "CHAR", "BPCHAR", "UUID", "NAME":
+			return collections.RowColString, isArr, true
+		default:
+			return "", false, false
+		}
+	}
 }
 
 func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
@@ -1210,6 +1248,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var outAsJSONBCols, outPopulateCols []bool
 	var outScalarTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
+	if src != nil {
+		if qt := collectSelectQuantifiedParamTargets(stmt, memTableQuantifiedColLookup(src)); len(qt) > 0 {
+			src.quantifiedTargets = qt
+		}
+	}
 
 	for i, item := range selItems {
 		if item.Star {
@@ -6230,6 +6273,28 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
 			arrExpr, err := lowerExprForMem(arrArg, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			var colLookup sqlColTypeLookup
+			if tbl != nil {
+				colLookup = memTableQuantifiedColLookup(tbl)
+			}
+			if tbl != nil && len(tbl.quantifiedTargets) > 0 {
+				if pe, ok := arrArg.(*ParamExpr); ok {
+					if target := tbl.quantifiedTargets[pe.Index]; target != "" {
+						if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
+							return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+						}
+						arrExpr, err = lowerSQLCastExprWithLookupContext(context.Background(), arrArg, arrExpr, target, nil)
+						if err != nil {
+							return nil, err
+						}
+						return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+					}
+				}
+			}
+			arrExpr, err = lowerQuantifiedArrayParamExpr(context.Background(), n.Left, arrArg, arrExpr, colLookup, nil)
 			if err != nil {
 				return nil, err
 			}

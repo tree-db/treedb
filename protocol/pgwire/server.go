@@ -465,6 +465,7 @@ type preparedStmt struct {
 	ast              tdbsql.Stmt
 	stmt             *stdsql.Stmt
 	paramOIDs        []uint32
+	anyArrayParams   []bool
 	cols             []colDesc
 	returnsRows      bool
 	kind             stmtKind
@@ -1322,6 +1323,9 @@ func (c *connHandler) handleParse(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
+		if nParams > 0 {
+			ps.anyArrayParams = collectQuantifiedArrayParams(parsed, nParams)
+		}
 		maxParams := len(clientOIDs)
 		if len(inferredOIDs) > maxParams {
 			maxParams = len(inferredOIDs)
@@ -1345,12 +1349,49 @@ func (c *connHandler) handleParse(payload []byte) error {
 				}
 			}
 		}
+		var explicitQuantTypes map[int]string
+		var quantCounts []int
+		if len(ps.anyArrayParams) > 0 {
+			quantCounts = countQuantifiedArrayParamUses(ps.ast, len(ps.anyArrayParams))
+		}
+		for i, isQuant := range ps.anyArrayParams {
+			if !isQuant {
+				continue
+			}
+			var targetOID uint32
+			if i < len(clientOIDs) && clientOIDs[i] != 0 {
+				targetOID = clientOIDs[i]
+			} else if i < len(quantCounts) && quantCounts[i] > 1 && i < len(ps.paramOIDs) && ps.paramOIDs[i] != 0 {
+				targetOID = ps.paramOIDs[i]
+			}
+			if targetOID == 0 {
+				continue
+			}
+			if sqlType := pgArrayOIDToSQLType(targetOID); sqlType != "" {
+				if explicitQuantTypes == nil {
+					explicitQuantTypes = make(map[int]string)
+				}
+				explicitQuantTypes[i] = sqlType
+			}
+		}
+		disableStreamSelect := false
+		if len(explicitQuantTypes) > 0 {
+			execSQL = annotateExplicitQuantifiedArrayParams(execSQL, explicitQuantTypes)
+			ps.rewrittenSQL = execSQL
+			if reparsed, err := tdbsql.Parse(execSQL); err == nil {
+				ps.ast = reparsed
+			} else {
+				disableStreamSelect = true
+			}
+		}
 
 		if ps.returnsRows {
 			var views populateViewDescription
 			ps.cols = c.describeSelectASTWithContext(classifyAST, ps.paramOIDs, false, nil, nil, &views)
 			ps.checkColumnNames = views.hasPopulate || tdbsql.UsesPGPopulateRecord(classifyAST)
-			initStreamSelectMeta(ps)
+			if !disableStreamSelect {
+				initStreamSelectMeta(ps)
+			}
 		}
 
 		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
@@ -1489,14 +1530,41 @@ func (c *connHandler) handleBind(payload []byte) error {
 			return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param value"})
 		}
 		if useStreamParams {
-			pv, arena, err := decodeParamValue(payload[off:off+pLen], false, oid, fmtCode, p.paramArena)
+			var (
+				pv    tdbsql.ParamValue
+				arena []byte
+				err   error
+			)
+			if fmtCode == FormatBinary && i < len(ps.anyArrayParams) && ps.anyArrayParams[i] && isPGArrayOID(oid) {
+				var txt []byte
+				txt, err = decodePGArrayBinaryToText(payload[off:off+pLen], oid)
+				if err == nil {
+					var cp []byte
+					arena, cp = appendArenaCopy(p.paramArena, txt)
+					pv = tdbsql.ParamValue{Val: query.StringBytesValue(cp)}
+				}
+			} else {
+				pv, arena, err = decodeParamValue(payload[off:off+pLen], false, oid, fmtCode, p.paramArena)
+			}
 			if err != nil {
 				return c.failExtended(err)
 			}
 			p.paramArena = arena
 			p.streamParams[i] = pv
 		} else {
-			val, err := decodeParam(payload[off:off+pLen], false, oid, fmtCode)
+			var (
+				val any
+				err error
+			)
+			if fmtCode == FormatBinary && i < len(ps.anyArrayParams) && ps.anyArrayParams[i] && isPGArrayOID(oid) {
+				var txt []byte
+				txt, err = decodePGArrayBinaryToText(payload[off:off+pLen], oid)
+				if err == nil {
+					val = string(txt)
+				}
+			} else {
+				val, err = decodeParam(payload[off:off+pLen], false, oid, fmtCode)
+			}
 			if err != nil {
 				return c.failExtended(err)
 			}
@@ -3399,8 +3467,31 @@ func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchema
 	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil, nil, false)
 }
 
-func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil, nil, false)
+func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt, inheritedCTEs map[string][]colDesc) (*selectSchemaScope, map[string][]colDesc) {
+	ctes := inheritedCTEs
+	if s != nil && len(s.With) > 0 {
+		merged := make(map[string][]colDesc, len(inheritedCTEs)+len(s.With))
+		for k, v := range inheritedCTEs {
+			merged[k] = v
+		}
+		for _, cte := range s.With {
+			if cte == nil || cte.Query == nil {
+				continue
+			}
+			cols := c.describeSelectASTWithContext(cte.Query, nil, false, merged, nil, nil)
+			if len(cte.Columns) > 0 && len(cols) > 0 {
+				aliased := make([]colDesc, len(cols))
+				copy(aliased, cols)
+				for i := 0; i < len(cte.Columns) && i < len(aliased); i++ {
+					aliased[i].Name = cte.Columns[i]
+				}
+				cols = aliased
+			}
+			merged[cte.Name] = cols
+		}
+		ctes = merged
+	}
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, ctes, nil, nil, false), ctes
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
@@ -4406,16 +4497,26 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return 0
 		case "LOWER", "UPPER":
 			return OIDText
+		case "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+			return OIDInt8
 		}
 		return 0
 	case *tdbsql.CastExpr:
-		switch strings.ToUpper(x.TargetType) {
+		target := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if idx := strings.IndexByte(target, '('); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		switch target {
 		case "INT", "INTEGER", "BIGINT", "INT8", "INT64":
 			return OIDInt8
+		case "SMALLINT", "INT2":
+			return OIDInt2
 		case "INT4":
 			return OIDInt4
 		case "OID", "PG_CATALOG.OID":
 			return OIDOID
+		case "REAL", "FLOAT4":
+			return OIDFloat4
 		case "FLOAT", "DOUBLE", "FLOAT8", "FLOAT64":
 			return OIDFloat8
 		case "BOOL", "BOOLEAN":
@@ -4591,26 +4692,40 @@ func collectReturningParamOIDs(items []tdbsql.SelectItem, scope *selectSchemaSco
 }
 
 func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32) {
+	c.collectSelectParamOIDsWithCTEs(s, oids, nil)
+}
+
+func (c *connHandler) collectSelectParamOIDsWithCTEs(s *tdbsql.SelectStmt, oids []uint32, inheritedCTEs map[string][]colDesc) {
 	if s == nil {
 		return
 	}
+	scope, ctes := c.buildSelectParamSchemaScope(s, inheritedCTEs)
 	for _, cte := range s.With {
 		if cte != nil && cte.Query != nil {
-			c.collectSelectParamOIDs(cte.Query, oids)
+			c.collectSelectParamOIDsWithCTEs(cte.Query, oids, ctes)
 		}
 	}
 	if s.From.Subquery != nil {
-		c.collectSelectParamOIDs(s.From.Subquery, oids)
+		c.collectSelectParamOIDsWithCTEs(s.From.Subquery, oids, ctes)
 	}
 	if s.Join != nil && s.Join.Subquery != nil {
-		c.collectSelectParamOIDs(s.Join.Subquery, oids)
+		c.collectSelectParamOIDsWithCTEs(s.Join.Subquery, oids, ctes)
 	}
 	for _, ej := range s.ExtraJoins {
 		if ej != nil && ej.Subquery != nil {
-			c.collectSelectParamOIDs(ej.Subquery, oids)
+			c.collectSelectParamOIDsWithCTEs(ej.Subquery, oids, ctes)
 		}
 	}
-	scope := c.buildSelectParamSchemaScope(s)
+	if s.Join != nil && s.Join.OnExpr != nil {
+		collectExprParamOIDs(s.Join.OnExpr, scope, oids)
+		c.collectExprSubqueryParamOIDs(s.Join.OnExpr, oids, ctes)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej != nil && ej.OnExpr != nil {
+			collectExprParamOIDs(ej.OnExpr, scope, oids)
+			c.collectExprSubqueryParamOIDs(ej.OnExpr, oids, ctes)
+		}
+	}
 	collectTableFuncParamOIDs := func(tf *tdbsql.TableFunc) {
 		if tf == nil {
 			return
@@ -4667,21 +4782,78 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 	for _, item := range s.Select {
 		if !item.Star {
 			collectExprParamOIDs(item.Expr, scope, oids)
+			c.collectExprSubqueryParamOIDs(item.Expr, oids, ctes)
 		}
 	}
 	collectExprParamOIDs(s.Where, scope, oids)
+	c.collectExprSubqueryParamOIDs(s.Where, oids, ctes)
 	for _, ge := range s.GroupBy {
 		collectExprParamOIDs(ge, scope, oids)
+		c.collectExprSubqueryParamOIDs(ge, oids, ctes)
 	}
 	collectExprParamOIDs(s.Having, scope, oids)
+	c.collectExprSubqueryParamOIDs(s.Having, oids, ctes)
 	for _, ob := range s.OrderBy {
 		collectExprParamOIDs(ob.Expr, scope, oids)
+		c.collectExprSubqueryParamOIDs(ob.Expr, oids, ctes)
 	}
 	if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 		oids[pe.Index] = OIDInt8
 	}
 	if pe, ok := s.Offset.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 		oids[pe.Index] = OIDInt8
+	}
+	for _, rhs := range s.SetOpQueries() {
+		c.collectSelectParamOIDsWithCTEs(rhs, oids, ctes)
+	}
+}
+
+func (c *connHandler) collectExprSubqueryParamOIDs(e tdbsql.Expr, oids []uint32, ctes map[string][]colDesc) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *tdbsql.InSubqueryExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
+	case *tdbsql.ExistsExpr:
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
+	case *tdbsql.SubqueryExpr:
+		c.collectSelectParamOIDsWithCTEs(x.Query, oids, ctes)
+	case *tdbsql.BinaryExpr:
+		c.collectExprSubqueryParamOIDs(x.Left, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Right, oids, ctes)
+	case *tdbsql.UnaryExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+	case *tdbsql.BetweenExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Low, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.High, oids, ctes)
+	case *tdbsql.InExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids, ctes)
+		for _, item := range x.List {
+			c.collectExprSubqueryParamOIDs(item, oids, ctes)
+		}
+	case *tdbsql.FuncExpr:
+		for _, arg := range x.Args {
+			c.collectExprSubqueryParamOIDs(arg, oids, ctes)
+		}
+	case *tdbsql.ArrayExpr:
+		for _, elem := range x.Elements {
+			c.collectExprSubqueryParamOIDs(elem, oids, ctes)
+		}
+	case *tdbsql.SubscriptExpr:
+		c.collectExprSubqueryParamOIDs(x.Target, oids, ctes)
+		c.collectExprSubqueryParamOIDs(x.Index, oids, ctes)
+	case *tdbsql.CastExpr:
+		c.collectExprSubqueryParamOIDs(x.Expr, oids, ctes)
+	case *tdbsql.CaseExpr:
+		c.collectExprSubqueryParamOIDs(x.Operand, oids, ctes)
+		for _, w := range x.Whens {
+			c.collectExprSubqueryParamOIDs(w.Cond, oids, ctes)
+			c.collectExprSubqueryParamOIDs(w.Result, oids, ctes)
+		}
+		c.collectExprSubqueryParamOIDs(x.Else, oids, ctes)
 	}
 }
 
@@ -4829,6 +5001,11 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 				out[pe.Index] = oid
 			}
 		}
+		if pe, ok := quantifiedArrayParamExpr(x.Right); ok && pe.Index >= 0 && pe.Index < len(out) {
+			if arrOID := scalarOIDToArrayOID(inferQuantifiedArrayLHSOID(x.Left, scope)); arrOID != 0 {
+				out[pe.Index] = reconcileQuantifiedArrayOID(out[pe.Index], arrOID)
+			}
+		}
 		collectExprParamOIDs(x.Left, scope, out)
 		collectExprParamOIDs(x.Right, scope, out)
 	case *tdbsql.UnaryExpr:
@@ -4944,6 +5121,369 @@ func advisoryLockParamOID(upper string, argCount int) uint32 {
 	return 0
 }
 
+func reconcileQuantifiedArrayOID(existing, candidate uint32) uint32 {
+	if existing == 0 {
+		return candidate
+	}
+	if candidate == 0 || existing == candidate {
+		return existing
+	}
+	isIntArr := func(oid uint32) bool {
+		return oid == OIDInt2Array || oid == OIDInt4Array || oid == OIDInt8Array
+	}
+	isFloatArr := func(oid uint32) bool {
+		return oid == OIDFloat4Array || oid == OIDFloat8Array
+	}
+	if (isIntArr(existing) && isFloatArr(candidate)) || (isFloatArr(existing) && isIntArr(candidate)) {
+		return OIDFloat8Array
+	}
+	if isFloatArr(existing) && isFloatArr(candidate) {
+		return OIDFloat8Array
+	}
+	if isIntArr(existing) && isIntArr(candidate) {
+		if existing == OIDInt8Array || candidate == OIDInt8Array {
+			return OIDInt8Array
+		}
+		if existing == OIDInt4Array || candidate == OIDInt4Array {
+			return OIDInt4Array
+		}
+		return OIDInt2Array
+	}
+	return existing
+}
+
+func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
+	if ast == nil || nParams <= 0 {
+		return nil
+	}
+	var counts []int
+	inc := func(idx int) {
+		if idx < 0 || idx >= nParams {
+			return
+		}
+		if counts == nil {
+			counts = make([]int, nParams)
+		}
+		counts[idx]++
+	}
+	var walkSelect func(s *tdbsql.SelectStmt)
+	var walkExpr func(e tdbsql.Expr)
+	walkExpr = func(e tdbsql.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *tdbsql.BinaryExpr:
+			if pe, ok := quantifiedArrayParamExpr(x.Right); ok {
+				inc(pe.Index)
+			}
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *tdbsql.UnaryExpr:
+			walkExpr(x.Child)
+		case *tdbsql.BetweenExpr:
+			walkExpr(x.Child)
+			walkExpr(x.Low)
+			walkExpr(x.High)
+		case *tdbsql.InExpr:
+			walkExpr(x.Child)
+			for _, item := range x.List {
+				walkExpr(item)
+			}
+		case *tdbsql.FuncExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
+		case *tdbsql.ArrayExpr:
+			for _, elem := range x.Elements {
+				walkExpr(elem)
+			}
+		case *tdbsql.SubscriptExpr:
+			walkExpr(x.Target)
+			walkExpr(x.Index)
+		case *tdbsql.CastExpr:
+			walkExpr(x.Expr)
+		case *tdbsql.CaseExpr:
+			walkExpr(x.Operand)
+			for _, w := range x.Whens {
+				walkExpr(w.Cond)
+				walkExpr(w.Result)
+			}
+			walkExpr(x.Else)
+		case *tdbsql.InSubqueryExpr:
+			walkExpr(x.Child)
+			walkSelect(x.Query)
+		case *tdbsql.ExistsExpr:
+			walkSelect(x.Query)
+		case *tdbsql.SubqueryExpr:
+			walkSelect(x.Query)
+		}
+	}
+	walkSelect = func(s *tdbsql.SelectStmt) {
+		if s == nil {
+			return
+		}
+		for _, cte := range s.With {
+			if cte != nil {
+				walkSelect(cte.Query)
+			}
+		}
+		walkSelect(s.From.Subquery)
+		if s.Join != nil {
+			walkSelect(s.Join.Subquery)
+			walkExpr(s.Join.OnExpr)
+		}
+		for _, ej := range s.ExtraJoins {
+			if ej != nil {
+				walkSelect(ej.Subquery)
+				walkExpr(ej.OnExpr)
+			}
+		}
+		for _, item := range s.Select {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+		walkExpr(s.Where)
+		for _, ge := range s.GroupBy {
+			walkExpr(ge)
+		}
+		walkExpr(s.Having)
+		for _, ob := range s.OrderBy {
+			walkExpr(ob.Expr)
+		}
+		for _, rhs := range s.SetOpQueries() {
+			walkSelect(rhs)
+		}
+	}
+	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return countQuantifiedArrayParamUses(s.Target, nParams)
+	case *tdbsql.SelectStmt:
+		walkSelect(s)
+	case *tdbsql.DeleteStmt:
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.UpdateStmt:
+		for _, a := range s.Assignments {
+			walkExpr(a.Value)
+		}
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.InsertStmt:
+		walkSelect(s.Select)
+		for _, row := range s.Rows {
+			for _, expr := range row {
+				walkExpr(expr)
+			}
+		}
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	}
+	return counts
+}
+
+func inferQuantifiedArrayLHSOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	if cast, ok := e.(*tdbsql.CastExpr); ok {
+		target := strings.ToUpper(strings.TrimSpace(cast.TargetType))
+		if idx := strings.IndexByte(target, '('); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		switch target {
+		case "UUID":
+			return OIDUUID
+		case "JSON":
+			return OIDJSON
+		case "JSONB":
+			return OIDJSONB
+		}
+	}
+	if fn, ok := e.(*tdbsql.FuncExpr); ok {
+		switch strings.ToUpper(strings.TrimSpace(fn.Name)) {
+		case "SUM":
+			if len(fn.Args) == 1 && isFloatOID(inferQuantifiedArrayLHSOID(fn.Args[0], scope)) {
+				return OIDFloat8
+			}
+			return OIDInt8
+		case "CONCAT", "CONCAT_WS", "QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "REPLACE", "SUBSTR", "SUBSTRING",
+			"TRIM", "BTRIM", "LTRIM", "RTRIM":
+			return OIDText
+		case "ASCII", "GCD", "LCM", "DIV", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH",
+			"OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "WIDTH_BUCKET":
+			return OIDInt8
+		}
+	}
+	return inferParamExprOID(e, scope)
+}
+
+func quantifiedArrayParamExpr(e tdbsql.Expr) (*tdbsql.ParamExpr, bool) {
+	fn, ok := e.(*tdbsql.FuncExpr)
+	if !ok || fn.Star || fn.Distinct || len(fn.Args) != 1 {
+		return nil, false
+	}
+	switch strings.ToUpper(strings.TrimSpace(fn.Name)) {
+	case "ANY", "SOME", "ALL":
+		pe, ok := fn.Args[0].(*tdbsql.ParamExpr)
+		return pe, ok
+	default:
+		return nil, false
+	}
+}
+
+func collectQuantifiedArrayParams(ast tdbsql.Stmt, nParams int) []bool {
+	if ast == nil || nParams <= 0 {
+		return nil
+	}
+	var flags []bool
+	mark := func(idx int) {
+		if idx < 0 || idx >= nParams {
+			return
+		}
+		if flags == nil {
+			flags = make([]bool, nParams)
+		}
+		flags[idx] = true
+	}
+	var walkSelect func(s *tdbsql.SelectStmt)
+	var walkExpr func(e tdbsql.Expr)
+	walkExpr = func(e tdbsql.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *tdbsql.BinaryExpr:
+			if pe, ok := quantifiedArrayParamExpr(x.Right); ok {
+				mark(pe.Index)
+			}
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *tdbsql.UnaryExpr:
+			walkExpr(x.Child)
+		case *tdbsql.BetweenExpr:
+			walkExpr(x.Child)
+			walkExpr(x.Low)
+			walkExpr(x.High)
+		case *tdbsql.InExpr:
+			walkExpr(x.Child)
+			for _, item := range x.List {
+				walkExpr(item)
+			}
+		case *tdbsql.FuncExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
+		case *tdbsql.ArrayExpr:
+			for _, elem := range x.Elements {
+				walkExpr(elem)
+			}
+		case *tdbsql.SubscriptExpr:
+			walkExpr(x.Target)
+			walkExpr(x.Index)
+		case *tdbsql.CastExpr:
+			walkExpr(x.Expr)
+		case *tdbsql.CaseExpr:
+			walkExpr(x.Operand)
+			for _, w := range x.Whens {
+				walkExpr(w.Cond)
+				walkExpr(w.Result)
+			}
+			walkExpr(x.Else)
+		case *tdbsql.InSubqueryExpr:
+			walkExpr(x.Child)
+			walkSelect(x.Query)
+		case *tdbsql.ExistsExpr:
+			walkSelect(x.Query)
+		case *tdbsql.SubqueryExpr:
+			walkSelect(x.Query)
+		}
+	}
+	walkSelect = func(s *tdbsql.SelectStmt) {
+		if s == nil {
+			return
+		}
+		for _, cte := range s.With {
+			if cte != nil {
+				walkSelect(cte.Query)
+			}
+		}
+		walkSelect(s.From.Subquery)
+		if s.Join != nil {
+			walkSelect(s.Join.Subquery)
+			walkExpr(s.Join.OnExpr)
+		}
+		for _, ej := range s.ExtraJoins {
+			if ej != nil {
+				walkSelect(ej.Subquery)
+				walkExpr(ej.OnExpr)
+			}
+		}
+		for _, item := range s.Select {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+		walkExpr(s.Where)
+		for _, ge := range s.GroupBy {
+			walkExpr(ge)
+		}
+		walkExpr(s.Having)
+		for _, ob := range s.OrderBy {
+			walkExpr(ob.Expr)
+		}
+		for _, rhs := range s.SetOpQueries() {
+			walkSelect(rhs)
+		}
+	}
+	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return collectQuantifiedArrayParams(s.Target, nParams)
+	case *tdbsql.SelectStmt:
+		walkSelect(s)
+	case *tdbsql.DeleteStmt:
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.UpdateStmt:
+		for _, a := range s.Assignments {
+			walkExpr(a.Value)
+		}
+		walkExpr(s.Where)
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	case *tdbsql.InsertStmt:
+		walkSelect(s.Select)
+		for _, row := range s.Rows {
+			for _, expr := range row {
+				walkExpr(expr)
+			}
+		}
+		for _, item := range s.Returning {
+			if !item.Star {
+				walkExpr(item.Expr)
+			}
+		}
+	}
+	return flags
+}
+
 func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
 	oid := OIDText
 	if index == 0 {
@@ -4958,13 +5498,296 @@ func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
 	}
 }
 
+func pgArrayOIDToSQLType(oid uint32) string {
+	switch oid {
+	case OIDBoolArray:
+		return "BOOL[]"
+	case OIDByteaArray:
+		return "BYTEA[]"
+	case OIDInt2Array:
+		return "INT2[]"
+	case OIDInt4Array:
+		return "INT4[]"
+	case OIDInt8Array:
+		return "INT8[]"
+	case OIDFloat4Array:
+		return "FLOAT4[]"
+	case OIDFloat8Array:
+		return "FLOAT8[]"
+	case OIDTextArray, OIDVarcharArray, OIDBPCharArray, OIDNameArray:
+		return "TEXT[]"
+	case OIDJSONArray:
+		return "JSON[]"
+	case OIDJSONBArray:
+		return "JSONB[]"
+	case OIDUUIDArray:
+		return "UUID[]"
+	default:
+		return ""
+	}
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func skipSQLTrivia(s string, pos int) int {
+	n := len(s)
+	for pos < n {
+		ch := s[pos]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
+			pos++
+			continue
+		}
+		if ch == '-' && pos+1 < n && s[pos+1] == '-' {
+			pos += 2
+			for pos < n && s[pos] != '\n' {
+				pos++
+			}
+			continue
+		}
+		if ch == '/' && pos+1 < n && s[pos+1] == '*' {
+			depth := 1
+			pos += 2
+			for pos < n && depth > 0 {
+				if s[pos] == '/' && pos+1 < n && s[pos+1] == '*' {
+					depth++
+					pos += 2
+					continue
+				}
+				if s[pos] == '*' && pos+1 < n && s[pos+1] == '/' {
+					depth--
+					pos += 2
+					continue
+				}
+				pos++
+			}
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+// annotateExplicitQuantifiedArrayParams inserts ::<TYPE> casts on bare $n
+// parameters inside ANY($n) / SOME($n) / ALL($n) when the client explicitly
+// supplied an array OID on Parse, skipping SQL string literals and comments.
+func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]string) string {
+	if len(explicit) == 0 {
+		return sqlText
+	}
+	var b strings.Builder
+	n := len(sqlText)
+	i := 0
+	inSingle := false
+	inEscapeSingle := false
+	inDouble := false
+	inBacktick := false
+	inLineComment := false
+	blockCommentDepth := 0
+	for i < n {
+		ch := sqlText[i]
+		if inLineComment {
+			b.WriteByte(ch)
+			i++
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if blockCommentDepth > 0 {
+			if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+				blockCommentDepth++
+				b.WriteString("/*")
+				i += 2
+				continue
+			}
+			if ch == '*' && i+1 < n && sqlText[i+1] == '/' {
+				blockCommentDepth--
+				b.WriteString("*/")
+				i += 2
+				continue
+			}
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if inSingle {
+			b.WriteByte(ch)
+			i++
+			if inEscapeSingle && ch == '\\' && i < n {
+				b.WriteByte(sqlText[i])
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if i < n && sqlText[i] == '\'' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inSingle = false
+					inEscapeSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			i++
+			if ch == '"' {
+				if i < n && sqlText[i] == '"' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(ch)
+			i++
+			if ch == '`' {
+				if i < n && sqlText[i] == '`' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inBacktick = false
+				}
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			inLineComment = true
+			b.WriteString("--")
+			i += 2
+			continue
+		}
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			blockCommentDepth = 1
+			b.WriteString("/*")
+			i += 2
+			continue
+		}
+		if (ch == 'E' || ch == 'e') && i+1 < n && sqlText[i+1] == '\'' && (i == 0 || !isIdentChar(sqlText[i-1])) {
+			inSingle = true
+			inEscapeSingle = true
+			b.WriteByte(ch)
+			b.WriteByte('\'')
+			i += 2
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			inEscapeSingle = false
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '`' {
+			inBacktick = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '$' {
+			// Skip dollar-quoted strings ($$...$$ and $tag$...$tag$).
+			tagEnd := i + 1
+			for tagEnd < n && isIdentChar(sqlText[tagEnd]) {
+				tagEnd++
+			}
+			if tagEnd < n && sqlText[tagEnd] == '$' && (tagEnd == i+1 || !(sqlText[i+1] >= '0' && sqlText[i+1] <= '9')) {
+				delim := sqlText[i : tagEnd+1]
+				if closeIdx := strings.Index(sqlText[tagEnd+1:], delim); closeIdx >= 0 {
+					end := tagEnd + 1 + closeIdx + len(delim)
+					b.WriteString(sqlText[i:end])
+					i = end
+					continue
+				}
+				b.WriteString(sqlText[i:])
+				break
+			}
+		}
+		if isIdentChar(ch) && (i == 0 || !isIdentChar(sqlText[i-1])) {
+			start := i
+			for i < n && isIdentChar(sqlText[i]) {
+				i++
+			}
+			word := sqlText[start:i]
+			b.WriteString(word)
+			upper := strings.ToUpper(word)
+			if upper == "ANY" || upper == "SOME" || upper == "ALL" {
+				j := skipSQLTrivia(sqlText, i)
+				if j < n && sqlText[j] == '(' {
+					j++
+					parens := 1
+					for {
+						j = skipSQLTrivia(sqlText, j)
+						if j < n && sqlText[j] == '(' {
+							parens++
+							j++
+							continue
+						}
+						break
+					}
+					if j < n && sqlText[j] == '$' {
+						pStart := j + 1
+						pEnd := pStart
+						for pEnd < n && sqlText[pEnd] >= '0' && sqlText[pEnd] <= '9' {
+							pEnd++
+						}
+						if pEnd > pStart {
+							var idx int
+							for k := pStart; k < pEnd; k++ {
+								idx = idx*10 + int(sqlText[k]-'0')
+							}
+							after := pEnd
+							matched := 0
+							for matched < parens {
+								after = skipSQLTrivia(sqlText, after)
+								if after < n && sqlText[after] == ')' {
+									matched++
+									after++
+									continue
+								}
+								break
+							}
+							if castType, ok := explicit[idx-1]; ok && matched == parens {
+								b.WriteString(sqlText[i:pEnd])
+								b.WriteString("::")
+								b.WriteString(castType)
+								i = pEnd
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
 func arrayCastParamOID(target string) uint32 {
-	base := target
+	trimmed := strings.ToUpper(strings.TrimSpace(target))
+	isArray := strings.HasSuffix(trimmed, "[]") || strings.HasPrefix(trimmed, "_")
+	if !isArray {
+		return 0
+	}
+	base := trimmed
 	for strings.HasSuffix(base, "[]") {
 		base = strings.TrimSuffix(base, "[]")
 	}
-	if len(base) == len(target) && !strings.HasPrefix(base, "_") {
-		return 0
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
 	}
 	switch base {
 	case "_INT2", "INT2", "SMALLINT":

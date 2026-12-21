@@ -1260,6 +1260,10 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
+			arrExpr, err = lowerQuantifiedArrayParamExpr(c.catalogCtx, n.Left, arrArg, arrExpr, c.lookupColumnType, c.sessionLookup)
+			if err != nil {
+				return nil, err
+			}
 			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
 		}
 		r, err := c.lowerExprWithGroup(n.Right, inPostGroup, groupKeyNames)

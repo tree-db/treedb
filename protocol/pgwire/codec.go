@@ -66,6 +66,8 @@ const (
 	OIDDateArray        uint32 = 1182
 	OIDTimestamptzArray uint32 = 1185
 	OIDNumericArray     uint32 = 1231
+	OIDUUID             uint32 = 2950
+	OIDUUIDArray        uint32 = 2951
 	OIDJSONB            uint32 = 3802
 	OIDJSONBArray       uint32 = 3807
 )
@@ -332,9 +334,234 @@ func arrayElementTypeToOID(elemType string) uint32 {
 		return OIDJSONArray
 	case "JSONB":
 		return OIDJSONBArray
+	case "UUID":
+		return OIDUUIDArray
 	default:
 		return OIDTextArray
 	}
+}
+
+func scalarOIDToArrayOID(oid uint32) uint32 {
+	switch oid {
+	case OIDBool:
+		return OIDBoolArray
+	case OIDBytea:
+		return OIDByteaArray
+	case OIDName:
+		return OIDNameArray
+	case OIDInt2:
+		return OIDInt2Array
+	case OIDInt4:
+		return OIDInt4Array
+	case OIDText:
+		return OIDTextArray
+	case OIDVarchar:
+		return OIDVarcharArray
+	case OIDInt8:
+		return OIDInt8Array
+	case OIDFloat4:
+		return OIDFloat4Array
+	case OIDFloat8:
+		return OIDFloat8Array
+	case OIDOID:
+		return OIDArrayOID
+	case OIDJSON:
+		return OIDJSONArray
+	case OIDJSONB:
+		return OIDJSONBArray
+	case OIDUUID:
+		return OIDUUIDArray
+	default:
+		return 0
+	}
+}
+
+func isPGArrayOID(oid uint32) bool {
+	switch oid {
+	case OIDBoolArray, OIDByteaArray, OIDNameArray, OIDInt2Array, OIDInt4Array,
+		OIDTextArray, OIDBPCharArray, OIDVarcharArray, OIDInt8Array,
+		OIDFloat4Array, OIDFloat8Array, OIDArrayOID, OIDTimestampArray,
+		OIDDateArray, OIDTimestamptzArray, OIDNumericArray, OIDJSONArray,
+		OIDJSONBArray, OIDUUIDArray:
+		return true
+	default:
+		return false
+	}
+}
+
+func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
+	if len(data) < 12 {
+		return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary array header length %d", len(data))}
+	}
+	ndim := int(int32(binary.BigEndian.Uint32(data[0:4])))
+	// data[4:8] is hasNull flag; we check per-element length == -1 directly.
+	elemOID := binary.BigEndian.Uint32(data[8:12])
+	if ndim < 0 || ndim > pgMaxArrayDimensions {
+		return nil, &PGError{Code: "2202E", Message: fmt.Sprintf("invalid binary array dimensions %d", ndim)}
+	}
+	if ndim == 0 {
+		if len(data) != 12 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("unexpected trailing bytes in empty binary array: %d", len(data)-12)}
+		}
+		return []byte("{}"), nil
+	}
+	off := 12
+	if off+ndim*8 > len(data) {
+		return nil, &PGError{Code: SQLStateInvalidParameter, Message: "truncated binary array dimension headers"}
+	}
+	dims := make([]int, ndim)
+	for i := 0; i < ndim; i++ {
+		d := int(int32(binary.BigEndian.Uint32(data[off : off+4])))
+		if d < 0 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary array dimension length %d", d)}
+		}
+		dims[i] = d
+		off += 8 // skip lower bound
+	}
+	if pgArrayHasZeroDim(dims) {
+		return []byte("{}"), nil
+	}
+	// Format elements using exact element OID from header (falling back to arrayOID if 0).
+	if elemOID == 0 {
+		switch arrayOID {
+		case OIDBoolArray:
+			elemOID = OIDBool
+		case OIDByteaArray:
+			elemOID = OIDBytea
+		case OIDNameArray:
+			elemOID = OIDName
+		case OIDInt2Array:
+			elemOID = OIDInt2
+		case OIDInt4Array:
+			elemOID = OIDInt4
+		case OIDTextArray:
+			elemOID = OIDText
+		case OIDVarcharArray:
+			elemOID = OIDVarchar
+		case OIDInt8Array:
+			elemOID = OIDInt8
+		case OIDFloat4Array:
+			elemOID = OIDFloat4
+		case OIDFloat8Array:
+			elemOID = OIDFloat8
+		case OIDArrayOID:
+			elemOID = OIDOID
+		case OIDJSONArray:
+			elemOID = OIDJSON
+		case OIDJSONBArray:
+			elemOID = OIDJSONB
+		case OIDUUIDArray:
+			elemOID = OIDUUID
+		}
+	}
+	var out []byte
+	var writeDim func(depth int) error
+	writeDim = func(depth int) error {
+		out = append(out, '{')
+		n := dims[depth]
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			if depth+1 < len(dims) {
+				if err := writeDim(depth + 1); err != nil {
+					return err
+				}
+				continue
+			}
+			if off+4 > len(data) {
+				return &PGError{Code: SQLStateInvalidParameter, Message: "truncated binary array element length"}
+			}
+			eLen := int(int32(binary.BigEndian.Uint32(data[off : off+4])))
+			off += 4
+			if eLen == -1 {
+				out = append(out, "NULL"...)
+				continue
+			}
+			if eLen < 0 || off+eLen > len(data) {
+				return &PGError{Code: SQLStateInvalidParameter, Message: "truncated binary array element payload"}
+			}
+			raw := data[off : off+eLen]
+			off += eLen
+			switch elemOID {
+			case OIDBool:
+				if len(raw) != 1 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary bool array element length %d", len(raw))}
+				}
+				if raw[0] != 0 {
+					out = append(out, "true"...)
+				} else {
+					out = append(out, "false"...)
+				}
+			case OIDInt2:
+				if len(raw) != 2 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 array element length %d", len(raw))}
+				}
+				out = strconv.AppendInt(out, int64(int16(binary.BigEndian.Uint16(raw))), 10)
+			case OIDInt4:
+				if len(raw) != 4 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 array element length %d", len(raw))}
+				}
+				out = strconv.AppendInt(out, int64(int32(binary.BigEndian.Uint32(raw))), 10)
+			case OIDOID:
+				if len(raw) != 4 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary oid array element length %d", len(raw))}
+				}
+				out = strconv.AppendUint(out, uint64(binary.BigEndian.Uint32(raw)), 10)
+			case OIDInt8:
+				if len(raw) != 8 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int8 array element length %d", len(raw))}
+				}
+				out = strconv.AppendInt(out, int64(binary.BigEndian.Uint64(raw)), 10)
+			case OIDFloat4:
+				if len(raw) != 4 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float4 array element length %d", len(raw))}
+				}
+				out = strconv.AppendFloat(out, float64(math.Float32frombits(binary.BigEndian.Uint32(raw))), 'g', -1, 32)
+			case OIDFloat8:
+				if len(raw) != 8 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float8 array element length %d", len(raw))}
+				}
+				out = strconv.AppendFloat(out, math.Float64frombits(binary.BigEndian.Uint64(raw)), 'g', -1, 64)
+			case OIDBytea:
+				hexStr := `\x` + hex.EncodeToString(raw)
+				out = appendPGTextArrayElem(out, hexStr)
+			case OIDJSONB:
+				if len(raw) > 0 && raw[0] == 1 {
+					raw = raw[1:]
+				}
+				out = appendPGTextArrayElem(out, string(raw))
+			case OIDUUID:
+				if len(raw) != 16 {
+					return &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary uuid array element length %d", len(raw))}
+				}
+				var buf [36]byte
+				hex.Encode(buf[0:8], raw[0:4])
+				buf[8] = '-'
+				hex.Encode(buf[9:13], raw[4:6])
+				buf[13] = '-'
+				hex.Encode(buf[14:18], raw[6:8])
+				buf[18] = '-'
+				hex.Encode(buf[19:23], raw[8:10])
+				buf[23] = '-'
+				hex.Encode(buf[24:36], raw[10:16])
+				out = append(out, buf[:]...)
+			case OIDText, OIDVarchar, OIDName, OIDJSON, 1042:
+				out = appendPGTextArrayElem(out, string(raw))
+			default:
+				return &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("unsupported binary array element OID %d", elemOID)}
+			}
+		}
+		out = append(out, '}')
+		return nil
+	}
+	if err := writeDim(0); err != nil {
+		return nil, err
+	}
+	if off != len(data) {
+		return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("unexpected trailing bytes in binary array: %d", len(data)-off)}
+	}
+	return out, nil
 }
 
 func rowColDefToOID(sc collections.RowColumnDef) uint32 {

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
@@ -393,6 +394,316 @@ func isQuantifiedArrayFunc(e Expr) (string, Expr, bool) {
 	return upper, fn.Args[0], true
 }
 
+func stripCastTypeModifier(target string) string {
+	base := strings.ToUpper(strings.TrimSpace(target))
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	return base
+}
+
+func isQuantifiedIntCastTarget(target string) bool {
+	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
+	case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT":
+		return true
+	default:
+		return false
+	}
+}
+
+func isQuantifiedFloatCastTarget(target string) bool {
+	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
+	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
+		return true
+	default:
+		return false
+	}
+}
+
+func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
+	switch x := lhs.(type) {
+	case *IdentExpr:
+		if lookup != nil {
+			if colType, isArr, ok := lookup(x); ok && !isArr {
+				switch colType {
+				case collections.RowColInt64, collections.RowColUint64:
+					return "INT8[]"
+				case collections.RowColFloat64:
+					return "FLOAT8[]"
+				case collections.RowColBool:
+					return "BOOL[]"
+				case collections.RowColString:
+					return "TEXT[]"
+				case collections.RowColBytes:
+					return "BYTEA[]"
+				case collections.RowColJSON:
+					return "JSON[]"
+				}
+			}
+		}
+	case *LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return "INT8[]"
+		case query.KindFloat64:
+			return "FLOAT8[]"
+		case query.KindBool:
+			return "BOOL[]"
+		case query.KindString:
+			return "TEXT[]"
+		case query.KindBytes:
+			return "BYTEA[]"
+		}
+	case *CastExpr:
+		base := stripCastTypeModifier(x.TargetType)
+		if !strings.HasSuffix(base, "[]") && base != "" {
+			switch base {
+			case "INT2", "SMALLINT":
+				return "INT2[]"
+			case "INT4":
+				return "INT4[]"
+			}
+			if isQuantifiedIntCastTarget(base) {
+				return "INT8[]"
+			}
+			return base + "[]"
+		}
+	case *BinaryExpr:
+		switch x.Op {
+		case query.OpDiv, query.OpPow:
+			return "FLOAT8[]"
+		case query.OpConcat:
+			return "TEXT[]"
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			return "INT8[]"
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := quantifiedArrayParamCastTarget(x.Left, lookup)
+			r := quantifiedArrayParamCastTarget(x.Right, lookup)
+			if isQuantifiedFloatCastTarget(l) || isQuantifiedFloatCastTarget(r) {
+				return "FLOAT8[]"
+			}
+			if isQuantifiedIntCastTarget(l) || isQuantifiedIntCastTarget(r) {
+				return "INT8[]"
+			}
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch:
+			return "BOOL[]"
+		}
+	case *InExpr, *BetweenExpr, *LikeExpr:
+		return "BOOL[]"
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNeg:
+			return quantifiedArrayParamCastTarget(x.Child, lookup)
+		case query.OpBitNot:
+			return "INT8[]"
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return "BOOL[]"
+		}
+	case *FuncExpr:
+		switch strings.ToUpper(strings.TrimSpace(x.Name)) {
+		case "ABS":
+			if len(x.Args) == 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
+		case "AVG", "ROUND", "RANDOM":
+			return "FLOAT8[]"
+		case "SUM":
+			if len(x.Args) == 1 && isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(x.Args[0], lookup)) {
+				return "FLOAT8[]"
+			}
+			return "INT8[]"
+		case "MIN", "MAX":
+			if len(x.Args) >= 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
+		case "NULLIF":
+			if len(x.Args) >= 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
+		case "COALESCE":
+			var out string
+			for _, arg := range x.Args {
+				t := quantifiedArrayParamCastTarget(arg, lookup)
+				if t == "" {
+					continue
+				}
+				if out == "" {
+					out = t
+					continue
+				}
+				if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
+					out = "FLOAT8[]"
+				}
+			}
+			return out
+		case "MOD":
+			for _, arg := range x.Args {
+				if isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(arg, lookup)) {
+					return "FLOAT8[]"
+				}
+			}
+			return "INT8[]"
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "DIV", "ASCII", "WIDTH_BUCKET":
+			return "INT8[]"
+		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
+			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT",
+			"QUOTE_LITERAL", "QUOTE_IDENT", "QUOTE_NULLABLE":
+			return "TEXT[]"
+		}
+	case *CaseExpr:
+		var out string
+		merge := func(expr Expr) {
+			t := quantifiedArrayParamCastTarget(expr, lookup)
+			if t == "" {
+				return
+			}
+			if out == "" {
+				out = t
+				return
+			}
+			if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
+				out = "FLOAT8[]"
+			}
+		}
+		for _, w := range x.Whens {
+			merge(w.Result)
+		}
+		merge(x.Else)
+		return out
+	}
+	return ""
+}
+
+func reconcileQuantifiedCastTarget(existing, candidate string) string {
+	if existing == "" {
+		return candidate
+	}
+	if candidate == "" || existing == candidate {
+		return existing
+	}
+	if (isQuantifiedIntCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) ||
+		(isQuantifiedFloatCastTarget(existing) && isQuantifiedIntCastTarget(candidate)) ||
+		(isQuantifiedFloatCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) {
+		return "FLOAT8[]"
+	}
+	if isQuantifiedIntCastTarget(existing) && isQuantifiedIntCastTarget(candidate) {
+		if existing == "INT8[]" || candidate == "INT8[]" {
+			return "INT8[]"
+		}
+		if existing == "INT4[]" || candidate == "INT4[]" {
+			return "INT4[]"
+		}
+		return "INT2[]"
+	}
+	return existing
+}
+
+func collectSelectQuantifiedParamTargets(stmt *SelectStmt, lookup sqlColTypeLookup) map[int]string {
+	if stmt == nil {
+		return nil
+	}
+	var out map[int]string
+	var walkExpr func(e Expr)
+	walkExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *BinaryExpr:
+			if _, arrArg, ok := isQuantifiedArrayFunc(x.Right); ok {
+				if pe, ok := arrArg.(*ParamExpr); ok {
+					if target := quantifiedArrayParamCastTarget(x.Left, lookup); target != "" {
+						if out == nil {
+							out = make(map[int]string)
+						}
+						out[pe.Index] = reconcileQuantifiedCastTarget(out[pe.Index], target)
+					}
+				}
+			}
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *UnaryExpr:
+			walkExpr(x.Child)
+		case *BetweenExpr:
+			walkExpr(x.Child)
+			walkExpr(x.Low)
+			walkExpr(x.High)
+		case *InExpr:
+			walkExpr(x.Child)
+			for _, item := range x.List {
+				walkExpr(item)
+			}
+		case *FuncExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
+		case *ArrayExpr:
+			for _, elem := range x.Elements {
+				walkExpr(elem)
+			}
+		case *SubscriptExpr:
+			walkExpr(x.Target)
+			walkExpr(x.Index)
+		case *CastExpr:
+			walkExpr(x.Expr)
+		case *CaseExpr:
+			walkExpr(x.Operand)
+			for _, w := range x.Whens {
+				walkExpr(w.Cond)
+				walkExpr(w.Result)
+			}
+			walkExpr(x.Else)
+		}
+	}
+	for _, item := range stmt.Select {
+		if !item.Star {
+			walkExpr(item.Expr)
+		}
+	}
+	walkExpr(stmt.Where)
+	for _, ge := range stmt.GroupBy {
+		walkExpr(ge)
+	}
+	walkExpr(stmt.Having)
+	for _, ob := range stmt.OrderBy {
+		walkExpr(ob.Expr)
+	}
+	return out
+}
+
+func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, lookup sqlColTypeLookup, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
+	if _, ok := arrArg.(*ParamExpr); !ok {
+		return arrExpr, nil
+	}
+	if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
+		return arrExpr, nil
+	}
+	target := quantifiedArrayParamCastTarget(lhs, lookup)
+	if target == "" {
+		return arrExpr, nil
+	}
+	if arrExpr != nil && arrExpr.Kind == query.ExprParamRef {
+		normTarget := target
+		if n, err := normalizeCastTargetType(target); err == nil && n != "" {
+			normTarget = n
+		}
+		return query.CallCustom("QUANT_ARR_PARAM", func(args []query.Value) (query.Value, error) {
+			if len(args) != 1 {
+				return query.NullValue(), nil
+			}
+			raw := args[0]
+			if raw.Kind == query.KindArray || raw.IsNullOrMissing() {
+				return raw, nil
+			}
+			return query.EvalCastValue(raw, normTarget, nil)
+		}, arrExpr), nil
+	}
+	return lowerSQLCastExprWithLookupContext(ctx, arrArg, arrExpr, target, sessionLookup)
+}
+
 func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *query.Expr) (*query.Expr, error) {
 	switch op {
 	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
@@ -418,40 +729,58 @@ func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *
 			return query.NullValue(), nil
 		}
 		hasNull := false
-		for _, elem := range rv.Elems {
-			if elem.IsNullOrMissing() {
-				hasNull = true
-				continue
-			}
-			cmp, ok := query.CompareValues(lv, elem, query.NullSemanticsSQL)
-			if !ok {
-				hasNull = true
-				continue
-			}
-			var match bool
-			switch op {
-			case query.OpEq:
-				match = cmp == 0
-			case query.OpNeq:
-				match = cmp != 0
-			case query.OpLt:
-				match = cmp < 0
-			case query.OpLte:
-				match = cmp <= 0
-			case query.OpGt:
-				match = cmp > 0
-			case query.OpGte:
-				match = cmp >= 0
-			}
-			if isAll {
-				if !match {
-					return query.BoolValue(false), nil
+		sawLeaf := false
+		var visit func(elems []query.Value) (done bool, result bool)
+		visit = func(elems []query.Value) (bool, bool) {
+			for _, elem := range elems {
+				if elem.Kind == query.KindArray {
+					if done, res := visit(elem.Elems); done {
+						return true, res
+					}
+					continue
 				}
-			} else {
-				if match {
-					return query.BoolValue(true), nil
+				sawLeaf = true
+				if elem.IsNullOrMissing() {
+					hasNull = true
+					continue
+				}
+				cmp, ok := query.CompareValues(lv, elem, query.NullSemanticsSQL)
+				if !ok {
+					hasNull = true
+					continue
+				}
+				var match bool
+				switch op {
+				case query.OpEq:
+					match = cmp == 0
+				case query.OpNeq:
+					match = cmp != 0
+				case query.OpLt:
+					match = cmp < 0
+				case query.OpLte:
+					match = cmp <= 0
+				case query.OpGt:
+					match = cmp > 0
+				case query.OpGte:
+					match = cmp >= 0
+				}
+				if isAll {
+					if !match {
+						return true, false
+					}
+				} else {
+					if match {
+						return true, true
+					}
 				}
 			}
+			return false, false
+		}
+		if done, res := visit(rv.Elems); done {
+			return query.BoolValue(res), nil
+		}
+		if !sawLeaf {
+			return query.BoolValue(isAll), nil
 		}
 		if hasNull {
 			return query.NullValue(), nil

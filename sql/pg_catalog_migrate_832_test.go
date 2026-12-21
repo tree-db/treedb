@@ -229,6 +229,22 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		_ = tx.Rollback()
 		t.Fatalf("tx current_setting application_name = (%q, %v), want ('tx-worker', nil)", appName, err)
 	}
+	if _, err := tx.ExecContext(context.Background(), `SAVEPOINT sp_cfg`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SAVEPOINT sp_cfg: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'sp-worker', true)`).Scan(&appName); err != nil || appName != "sp-worker" {
+		_ = tx.Rollback()
+		t.Fatalf("sp set_config application_name = (%q, %v), want ('sp-worker', nil)", appName, err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `ROLLBACK TO SAVEPOINT sp_cfg`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ROLLBACK TO SAVEPOINT sp_cfg: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "tx-worker" {
+		_ = tx.Rollback()
+		t.Fatalf("post-savepoint-rollback current_setting application_name = (%q, %v), want ('tx-worker', nil)", appName, err)
+	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
@@ -287,6 +303,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if fromCols != `{"doc":{"a":1},"note":"{\"a\":1}"}` {
 		t.Fatalf("jsonb_build_object from cols = %q, want %q", fromCols, `{"doc":{"a":1},"note":"{\"a\":1}"}`)
+	}
+
+	// Duplicate keys resolve with last-value-wins semantics.
+	var dedup string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('a', 1, 'b', 'keep', 'a', 2)`).Scan(&dedup); err != nil {
+		t.Fatalf("duplicate key jsonb_build_object: %v", err)
+	}
+	if dedup != `{"a":2,"b":"keep"}` {
+		t.Fatalf("duplicate key jsonb_build_object = %q, want %q", dedup, `{"a":2,"b":"keep"}`)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

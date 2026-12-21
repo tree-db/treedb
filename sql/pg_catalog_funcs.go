@@ -681,25 +681,41 @@ func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Va
 	if len(args)%2 != 0 {
 		return query.Value{}, schemaErr("22023", "argument list must have even number of elements")
 	}
-	var buf bytes.Buffer
-	buf.WriteByte('{')
+	type jsonbPair struct {
+		key    string
+		val    query.Value
+		isJSON bool
+	}
+	pairs := make([]jsonbPair, 0, len(args)/2)
+	indexByKey := make(map[string]int, len(args)/2)
 	for i := 0; i < len(args); i += 2 {
 		k, v := args[i], args[i+1]
 		if k.IsNullOrMissing() {
 			return query.Value{}, schemaErr("22004", "argument 1: null value not allowed")
 		}
+		keyStr := jsonbObjectKeyString(k)
+		isJSON := jsonValMask != nil && i/2 < len(jsonValMask) && jsonValMask[i/2]
+		if idx, exists := indexByKey[keyStr]; exists {
+			pairs[idx] = jsonbPair{key: keyStr, val: v, isJSON: isJSON}
+			continue
+		}
+		indexByKey[keyStr] = len(pairs)
+		pairs = append(pairs, jsonbPair{key: keyStr, val: v, isJSON: isJSON})
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, p := range pairs {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		keyBytes, err := json.Marshal(jsonbObjectKeyString(k))
+		keyBytes, err := json.Marshal(p.key)
 		if err != nil {
 			return query.Value{}, err
 		}
 		buf.Write(keyBytes)
 		buf.WriteByte(':')
-		isJSON := jsonValMask != nil && i/2 < len(jsonValMask) && jsonValMask[i/2]
-		if isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
-			raw := []byte(v.AsString())
+		if p.isJSON && !p.val.IsNullOrMissing() && (p.val.Kind == query.KindString || p.val.Kind == query.KindBytes) {
+			raw := []byte(p.val.AsString())
 			if json.Valid(raw) {
 				if err := json.Compact(&buf, raw); err != nil {
 					return query.Value{}, err
@@ -707,7 +723,7 @@ func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Va
 				continue
 			}
 		}
-		if err := writeJSONBValue(&buf, v); err != nil {
+		if err := writeJSONBValue(&buf, p.val); err != nil {
 			return query.Value{}, err
 		}
 	}

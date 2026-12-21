@@ -800,6 +800,7 @@ type sqlSavepoint struct {
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
+	txLocalSessionUndoLen   int
 	searchPath              []string
 	searchPathSet           bool
 	hasLocalSearchPath      bool
@@ -1005,15 +1006,25 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 }
 
 func (c *sqlConn) restoreLocalSessionParams() {
-	for i := len(c.txLocalSessionUndo) - 1; i >= 0; i-- {
+	c.rollbackLocalSessionParamsTo(0)
+}
+
+func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
+	if undoLen < 0 || undoLen > len(c.txLocalSessionUndo) {
+		return
+	}
+	for i := len(c.txLocalSessionUndo) - 1; i >= undoLen; i-- {
 		u := c.txLocalSessionUndo[i]
 		if u.hadPrev {
+			if c.sessionParams == nil {
+				c.sessionParams = make(map[string]string)
+			}
 			c.sessionParams[u.key] = u.prevVal
 		} else {
 			delete(c.sessionParams, u.key)
 		}
 	}
-	c.txLocalSessionUndo = nil
+	c.txLocalSessionUndo = c.txLocalSessionUndo[:undoLen]
 }
 
 func (c *sqlConn) Close() error {

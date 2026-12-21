@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -1858,4 +1860,279 @@ func TestDuplicateCreateTableTransactionalStageRace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStagedCreateTableSerialLosingMaxInt64DoesNotOverflowWinner(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const tbl = "staged_serial_loser_max"
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cLose := &sqlConn{connector: NewConnector(mgr)}
+	if _, err := cLose.ExecContext(ctx, `BEGIN`, nil); err != nil {
+		t.Fatalf("cLose BEGIN: %v", err)
+	}
+	defer func() {
+		if cLose.activeTx != nil {
+			_ = cLose.abortActiveTx()
+		}
+	}()
+	if _, err := cLose.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`, nil); err != nil {
+		t.Fatalf("cLose CREATE TABLE: %v", err)
+	}
+	if _, err := cLose.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, name) VALUES (%d, 'loser-max')`, tbl, int64(math.MaxInt64)), nil); err != nil {
+		t.Fatalf("cLose INSERT max int64: %v", err)
+	}
+
+	// Uncommitted staged table advances must NOT leak into global or persisted sequence state.
+	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+	serialSeqMu.Lock()
+	globalVal, hasGlobal := serialSeqMap[key]
+	serialSeqMu.Unlock()
+	if hasGlobal {
+		t.Fatalf("global serialSeqMap unexpectedly populated for unpublished staged table: %d", globalVal)
+	}
+	if persistedVal, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id"); err != nil {
+		t.Fatalf("loadPersistedSerialValue: %v", err)
+	} else if hasPersisted {
+		t.Fatalf("persisted SERIAL sequence unexpectedly written for unpublished staged table: %d", persistedVal)
+	}
+
+	// Winning creator publishes an empty table with the same name and schema while
+	// the losing staged creator still holds its uncommitted txDDL read lock.
+	createStmt, err := Parse(`CREATE TABLE ` + tbl + ` (id SERIAL PRIMARY KEY, name TEXT)`)
+	if err != nil {
+		t.Fatalf("Parse winning CREATE TABLE: %v", err)
+	}
+	winMeta, _, err := buildCreateTableMeta(ctx, mgr, createStmt.(*CreateTableStmt), false)
+	if err != nil {
+		t.Fatalf("buildCreateTableMeta: %v", err)
+	}
+	if _, existed, err := mgr.CreateCollectionWithStatus(winMeta); err != nil || existed {
+		t.Fatalf("winning CreateCollectionWithStatus: existed=%v err=%v", existed, err)
+	}
+
+	// Loser's COMMIT must fail with 42P07 without touching winner's sequence.
+	_, err = cLose.ExecContext(ctx, `COMMIT`, nil)
+	var se *SQLStateError
+	if !errors.As(err, &se) || se.SQLState() != "42P07" {
+		t.Fatalf("cLose COMMIT err = %v, want SQLSTATE 42P07", err)
+	}
+
+	// Winner's first generated ID must be 1 (not overflow).
+	var firstID int64
+	if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('winner-1') RETURNING id`).Scan(&firstID); err != nil {
+		t.Fatalf("winner first INSERT: %v", err)
+	}
+	if firstID != 1 {
+		t.Fatalf("winner first generated ID = %d, want 1", firstID)
+	}
+
+	var secondID int64
+	if err := db.QueryRow(`INSERT INTO ` + tbl + ` (name) VALUES ('winner-2') RETURNING id`).Scan(&secondID); err != nil {
+		t.Fatalf("winner second INSERT: %v", err)
+	}
+	if secondID != 2 {
+		t.Fatalf("winner second generated ID = %d, want 2", secondID)
+	}
+}
+
+func TestStagedCreateTableSerialWinnerMergesAdvancesOnCommit(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	const tbl = "staged_serial_winner_merge"
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	var id1, id3 int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a') RETURNING id`).Scan(&id1); err != nil {
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if id1 != 1 {
+		t.Fatalf("id1 = %d, want 1", id1)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO `+tbl+` (id, name) VALUES (10, 'b')`); err != nil {
+		t.Fatalf("INSERT explicit 10: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('c') RETURNING id`).Scan(&id3); err != nil {
+		t.Fatalf("INSERT c: %v", err)
+	}
+	if id3 != 11 {
+		t.Fatalf("id3 = %d, want 11", id3)
+	}
+
+	// Still uncommitted: global and persisted sequence state must remain untouched.
+	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+	serialSeqMu.Lock()
+	_, hasGlobal := serialSeqMap[key]
+	serialSeqMu.Unlock()
+	if hasGlobal {
+		t.Fatalf("global serialSeqMap unexpectedly populated before commit")
+	}
+	if _, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id"); err != nil {
+		t.Fatalf("loadPersistedSerialValue before commit: %v", err)
+	} else if hasPersisted {
+		t.Fatalf("persisted SERIAL sequence unexpectedly written before commit")
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	tx = nil
+
+	// After commit, both global and persisted sequence must reflect 11.
+	if persistedVal, hasPersisted, err := loadPersistedSerialValue(mgr, tbl, "id"); err != nil {
+		t.Fatalf("loadPersistedSerialValue after commit: %v", err)
+	} else if !hasPersisted || persistedVal != 11 {
+		t.Fatalf("persisted SERIAL sequence after commit = (%d, %v), want (11, true)", persistedVal, hasPersisted)
+	}
+
+	// Delete the high-water row and clear the in-memory cache to verify persistence.
+	if _, err := db.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE id = 11`); err != nil {
+		t.Fatalf("DELETE id=11: %v", err)
+	}
+	serialSeqMu.Lock()
+	delete(serialSeqMap, key)
+	serialSeqMu.Unlock()
+
+	var id4 int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('d') RETURNING id`).Scan(&id4); err != nil {
+		t.Fatalf("INSERT d after commit: %v", err)
+	}
+	if id4 != 12 {
+		t.Fatalf("id4 after commit and cache clear = %d, want 12", id4)
+	}
+}
+
+func TestStagedCreateTableSerialSavepointAndRecreate(t *testing.T) {
+	mgr, cleanup := dupTblOpenNativeManager(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	db := OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Savepoint rollback inside staged create discards rolled-back MaxInt64 advance.
+	t.Run("savepoint_rollback", func(t *testing.T) {
+		const tbl = "staged_serial_sp"
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+		}()
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		var id1, id2 int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('a') RETURNING id`).Scan(&id1); err != nil {
+			t.Fatalf("INSERT a: %v", err)
+		}
+		if id1 != 1 {
+			t.Fatalf("id1 = %d, want 1", id1)
+		}
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+			t.Fatalf("SAVEPOINT: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, name) VALUES (%d, 'rolled-back')`, tbl, int64(math.MaxInt64))); err != nil {
+			t.Fatalf("INSERT max int64: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+			t.Fatalf("ROLLBACK TO SAVEPOINT: %v", err)
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('b') RETURNING id`).Scan(&id2); err != nil {
+			t.Fatalf("INSERT b: %v", err)
+		}
+		if id2 != 2 {
+			t.Fatalf("id2 after savepoint rollback = %d, want 2", id2)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		tx = nil
+
+		var id3 int64
+		if err := db.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('c') RETURNING id`).Scan(&id3); err != nil {
+			t.Fatalf("INSERT c: %v", err)
+		}
+		if id3 != 3 {
+			t.Fatalf("id3 after commit = %d, want 3", id3)
+		}
+	})
+
+	// DROP + CREATE in the same tx isolates and resets the recreated table's sequence on commit.
+	t.Run("drop_and_recreate_in_tx", func(t *testing.T) {
+		const tbl = "staged_serial_recreate"
+		if _, err := db.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("CREATE seed table: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO `+tbl+` (id, name) VALUES (100, 'old')`); err != nil {
+			t.Fatalf("INSERT seed row: %v", err)
+		}
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+		}()
+		if _, err := tx.ExecContext(ctx, `DROP TABLE `+tbl); err != nil {
+			t.Fatalf("DROP TABLE: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE `+tbl+` (id SERIAL PRIMARY KEY, name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		var newID int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('fresh') RETURNING id`).Scan(&newID); err != nil {
+			t.Fatalf("INSERT fresh: %v", err)
+		}
+		if newID != 1 {
+			t.Fatalf("newID inside recreate tx = %d, want 1", newID)
+		}
+
+		// Live sequence for the still-published old table remains 100 until commit.
+		key := serialSeqKey{dbID: mgr.BackendIdentity(), table: tbl, column: "id"}
+		serialSeqMu.Lock()
+		liveVal := serialSeqMap[key]
+		serialSeqMu.Unlock()
+		if liveVal != 100 {
+			t.Fatalf("live sequence before recreate commit = %d, want 100", liveVal)
+		}
+
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		tx = nil
+
+		var afterID int64
+		if err := db.QueryRowContext(ctx, `INSERT INTO `+tbl+` (name) VALUES ('after') RETURNING id`).Scan(&afterID); err != nil {
+			t.Fatalf("INSERT after recreate commit: %v", err)
+		}
+		if afterID != 2 {
+			t.Fatalf("afterID after recreate commit = %d, want 2", afterID)
+		}
+	})
 }

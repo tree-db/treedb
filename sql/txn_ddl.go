@@ -42,6 +42,129 @@ func cloneStringBoolMap(src map[string]bool) map[string]bool {
 	return dst
 }
 
+type stagedSerialScopeCtxKey struct{}
+
+type stagedSerialScope struct {
+	table string
+	conn  *sqlConn
+}
+
+func (s *stagedSerialScope) next(colName string) (int64, error) {
+	if s == nil || s.conn == nil {
+		return 0, fmt.Errorf("treedb/sql: missing staged serial scope for column %q", colName)
+	}
+	var cur int64
+	if tbl := s.conn.txStagedSerial[s.table]; tbl != nil {
+		cur = tbl[colName]
+	}
+	if cur == math.MaxInt64 {
+		return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+	}
+	next := cur + 1
+	if s.conn.txStagedSerial == nil {
+		s.conn.txStagedSerial = make(map[string]map[string]int64)
+	}
+	tbl := s.conn.txStagedSerial[s.table]
+	if tbl == nil {
+		tbl = make(map[string]int64)
+		s.conn.txStagedSerial[s.table] = tbl
+	}
+	tbl[colName] = next
+	return next, nil
+}
+
+func (s *stagedSerialScope) observe(colName string, val int64) {
+	if s == nil || s.conn == nil || val <= 0 {
+		return
+	}
+	var cur int64
+	if tbl := s.conn.txStagedSerial[s.table]; tbl != nil {
+		cur = tbl[colName]
+	}
+	if val <= cur {
+		return
+	}
+	if s.conn.txStagedSerial == nil {
+		s.conn.txStagedSerial = make(map[string]map[string]int64)
+	}
+	tbl := s.conn.txStagedSerial[s.table]
+	if tbl == nil {
+		tbl = make(map[string]int64)
+		s.conn.txStagedSerial[s.table] = tbl
+	}
+	tbl[colName] = val
+}
+
+func (c *sqlConn) withStagedSerialCtx(ctx context.Context, tx *collections.Transaction, table string) context.Context {
+	if c == nil || tx == nil || table == "" || !tx.IsStagedCreated(table) {
+		return ctx
+	}
+	return context.WithValue(ctx, stagedSerialScopeCtxKey{}, &stagedSerialScope{
+		table: table,
+		conn:  c,
+	})
+}
+
+func stagedSerialScopeFromContext(ctx context.Context, table string) *stagedSerialScope {
+	if ctx == nil || table == "" {
+		return nil
+	}
+	scope, _ := ctx.Value(stagedSerialScopeCtxKey{}).(*stagedSerialScope)
+	if scope == nil || scope.table != table {
+		return nil
+	}
+	return scope
+}
+
+func cloneStagedSerialMap(src map[string]map[string]int64) map[string]map[string]int64 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]map[string]int64, len(src))
+	for tbl, cols := range src {
+		if len(cols) == 0 {
+			continue
+		}
+		cp := make(map[string]int64, len(cols))
+		for col, val := range cols {
+			cp[col] = val
+		}
+		dst[tbl] = cp
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	return dst
+}
+
+func mergeStagedSerialValues(mgr *collections.CollectionManager, table string, cols map[string]int64) error {
+	if mgr == nil || table == "" || len(cols) == 0 {
+		return nil
+	}
+	colNames := make([]string, 0, len(cols))
+	for colName := range cols {
+		colNames = append(colNames, colName)
+	}
+	slices.Sort(colNames)
+	dbID := mgr.BackendIdentity()
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	for _, colName := range colNames {
+		val := cols[colName]
+		if val <= 0 {
+			continue
+		}
+		key := serialSeqKey{dbID: dbID, table: table, column: colName}
+		if existing, exists := serialSeqMap[key]; !exists || val > existing {
+			if err := savePersistedSerialValue(mgr, table, colName, val); err != nil {
+				return err
+			}
+			serialSeqMap[key] = val
+		}
+	}
+	return nil
+}
+
 func openCollectionOptionalInTx(mgr *collections.CollectionManager, tx *collections.Transaction, name string) *collections.Collection {
 	if mgr == nil || name == "" {
 		return nil
@@ -294,6 +417,7 @@ func (c *sqlConn) stageCreateTableInTx(ctx context.Context, stmt *CreateTableStm
 		}
 		return nil, false, err
 	}
+	delete(c.txStagedSerial, stmt.Name)
 	return nil, false, nil
 }
 
@@ -467,6 +591,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err != nil {
 		_ = c.activeTx.StageDropCollection(stmt.Name)
 		delete(c.txTempTables, stmt.Name)
+		delete(c.txStagedSerial, stmt.Name)
 		return nil, err
 	}
 	return driver.RowsAffected(n), nil
@@ -508,6 +633,7 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
+	delete(c.txStagedSerial, stmt.Name)
 	if !c.savepointsRetainStagedCreate(stmt.Name) {
 		c.untrackStagedCreate(stmt.Name)
 	}
@@ -1512,6 +1638,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	ddlOps := c.txDDLOps
 	tempTables := c.txTempTables
 	stagedCreateRefs := c.detachTxStagedCreateRefs(tx)
+	stagedSerial := c.txStagedSerial
 	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
@@ -1539,7 +1666,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, typeBindings, stagedTemplateJSON)
+	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedCreateRefs, stagedSerial, typeBindings, stagedTemplateJSON)
 }
 
 func (c *sqlConn) commitActiveTxWithDDL(
@@ -1548,6 +1675,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	ddlOps []txDDLOp,
 	tempTables map[string]bool,
 	stagedCreateRefs map[string]struct{},
+	stagedSerial map[string]map[string]int64,
 	typeBindings map[string]map[string]string,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) error {
@@ -2052,11 +2180,8 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		return err
 	}
 
-	// Index DDL acquires its own table locks.
-	releaseNames()
-
 	// Phase 4 succeeded: always clean up backup collections and register
-	// committed temp table ownership even if Phase 5 or Phase 6 fails.
+	// committed temp table ownership even if sequence persistence or Phase 5/6 fails.
 	defer func() {
 		for _, bName := range cleanupBackups {
 			_, _ = mgr.DropCollection(bName)
@@ -2065,6 +2190,29 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			c.trackTempTable(nt.name, nt.token)
 		}
 	}()
+
+	// Merge tx-local SERIAL sequence advances for successfully published staged
+	// tables while table write locks and the exclusive DDL barrier are still held.
+	var mergeSeqErr error
+	for _, st := range stagedList {
+		if !st.StagedCreated || st.StagedDropped {
+			continue
+		}
+		if st.ExistedInSnap {
+			resetTableSerialSequences(mgr, st.Name)
+		}
+		if cols := stagedSerial[st.Name]; len(cols) > 0 {
+			if err := mergeStagedSerialValues(mgr, st.Name, cols); err != nil && mergeSeqErr == nil {
+				mergeSeqErr = err
+			}
+		}
+	}
+
+	// Index DDL acquires its own table locks.
+	releaseNames()
+	if mergeSeqErr != nil {
+		return mergeSeqErr
+	}
 
 	// Phase 5: Apply index-only DDL ops on existing non-altered, non-dropped tables.
 	// Because Phase 4 already committed all staged DML, CreateIndex backfills

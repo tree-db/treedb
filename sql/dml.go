@@ -2951,6 +2951,9 @@ func nextSerialValue(
 	table string,
 	colName string,
 ) (int64, error) {
+	if scope := stagedSerialScopeFromContext(ctx, table); scope != nil {
+		return scope.next(colName)
+	}
 	var dbID any
 	if mgr != nil {
 		dbID = mgr.BackendIdentity()
@@ -3009,6 +3012,10 @@ func observeSerialValue(
 	colName string,
 	val int64,
 ) error {
+	if scope := stagedSerialScopeFromContext(ctx, table); scope != nil {
+		scope.observe(colName, val)
+		return nil
+	}
 	var dbID any
 	if mgr != nil {
 		dbID = mgr.BackendIdentity()

@@ -789,6 +789,7 @@ type sqlSavepoint struct {
 	txDDLOpsLen             int
 	txTempTables            map[string]bool
 	txStagedCreateRefs      map[string]struct{}
+	txStagedSerial          map[string]map[string]int64
 	txTypeBindings          map[string]map[string]string
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
@@ -812,6 +813,7 @@ type sqlConn struct {
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
 	txStagedCreateRefs        map[string]struct{}
+	txStagedSerial            map[string]map[string]int64
 	txTypeBindings            map[string]map[string]string
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool

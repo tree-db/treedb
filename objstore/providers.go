@@ -167,11 +167,11 @@ func resolveS3CompatBaseURL(cfg S3CompatConfig) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-// hostHasBucketPrefix reports whether host already begins with a virtual-host
-// bucket label "<bucket>." followed by a service domain (at least two labels),
-// without mistaking a known S3-compatible service hostname (such as
-// "s3.amazonaws.com", "s3.us-east-1.amazonaws.com", "storage.googleapis.com",
-// or "<account>.r2.cloudflarestorage.com") for a bucket prefix.
+// hostHasBucketPrefix reports whether host is already a recognized cloud
+// virtual-host bucket endpoint ("<bucket>." followed by a known S3-compatible
+// service host such as "s3.amazonaws.com", "s3.<region>.amazonaws.com",
+// "s3.dualstack.<region>.amazonaws.com", "<account>.r2.cloudflarestorage.com",
+// or "storage.googleapis.com"). Custom endpoints are never guessed.
 func hostHasBucketPrefix(host, bucket string) bool {
 	lh := strings.ToLower(host)
 	lb := strings.ToLower(bucket)
@@ -179,14 +179,7 @@ func hostHasBucketPrefix(host, bucket string) bool {
 	if !strings.HasPrefix(lh, prefix) {
 		return false
 	}
-	rest := lh[len(prefix):]
-	if !strings.Contains(rest, ".") {
-		return false
-	}
-	if isS3ServiceHost(lh) {
-		return false
-	}
-	return true
+	return isS3ServiceHost(lh[len(prefix):])
 }
 
 func isS3ServiceHost(lowerHost string) bool {

@@ -214,6 +214,38 @@ func TestNewS3Backend_URLConstruction(t *testing.T) {
 	if want := "https://storage.storage.googleapis.com"; bGCSStorage.BaseURL != want {
 		t.Fatalf("GCS bucket named storage BaseURL = %q, want %q", bGCSStorage.BaseURL, want)
 	}
+
+	// Custom endpoints must never be guessed as already bucket-prefixed even
+	// when the first host label matches the bucket name.
+	bMinioPath, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://minio.example.com",
+		Bucket:          "minio",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend minio.example.com path-style: %v", err)
+	}
+	if want := "https://minio.example.com/minio"; bMinioPath.BaseURL != want {
+		t.Fatalf("minio.example.com path-style BaseURL = %q, want %q", bMinioPath.BaseURL, want)
+	}
+
+	bMinioVHost, err := objstore.NewS3CompatBackend(objstore.S3CompatConfig{
+		EndpointURL:     "https://minio.example.com",
+		Bucket:          "minio",
+		Region:          "us-east-1",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    false,
+	})
+	if err != nil {
+		t.Fatalf("NewS3CompatBackend minio.example.com virtual-host: %v", err)
+	}
+	if want := "https://minio.minio.example.com"; bMinioVHost.BaseURL != want {
+		t.Fatalf("minio.example.com virtual-host BaseURL = %q, want %q", bMinioVHost.BaseURL, want)
+	}
 }
 
 func TestNewR2Backend_URLConstructionAndErrors(t *testing.T) {

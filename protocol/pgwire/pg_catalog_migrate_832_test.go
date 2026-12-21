@@ -181,6 +181,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 		t.Fatalf("expected error from failing mixed-case search_path batch")
 	}
 	mustScalarEq(t, c, `SHOW search_path`, "MixedApp832, public")
+	// Ordinary SET search_path with quoted mixed-case schema also preserves quoting on rollback.
+	mustExecOK(t, c, `SET search_path TO "MixedApp832"`, 'I')
+	mixedSetFailRes := c.simpleQuery(`SET search_path TO public; SELECT * FROM missing_mixed_set_tbl`)
+	if mixedSetFailRes.err == nil {
+		t.Fatalf("expected error from failing ordinary SET search_path batch")
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "MixedApp832")
 	mustExecOK(t, c, `SET search_path TO app832, public`, 'I')
 
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.

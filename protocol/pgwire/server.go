@@ -2103,11 +2103,11 @@ func (c *connHandler) commitImplicitTx() error {
 
 func (c *connHandler) rollbackImplicitTx() {
 	defer c.releaseImplicitAdvScope()
+	c.rollbackStorageAttempt()
 	if c.tx == nil {
 		c.finishIsolation(false)
 		c.restoreLocalSessionAll()
 	}
-	c.rollbackStorageAttempt()
 }
 
 func (c *connHandler) rollbackStorageAttempt() {
@@ -2894,20 +2894,24 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 				c.searchPathTouched = true
 				trimmed := strings.TrimSpace(val)
 				isDefault := strings.EqualFold(trimmed, "default")
+				spVal := val
+				if rawRHS, ok := rawSetSearchPathRHS(s); ok {
+					spVal = rawRHS
+				}
 				inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 				if isLocal {
 					if inTx {
-						c.recordSessionParam("search_path", val, true)
+						c.recordSessionParam("search_path", spVal, true)
 					}
 				} else if inTx {
-					c.recordSessionParam("search_path", val, false)
+					c.recordSessionParam("search_path", spVal, false)
 				} else if isDefault {
 					if actualKey, _, found := c.findSessionKey("search_path"); found {
 						delete(c.session, actualKey)
 					}
 				} else {
 					actualKey, _, _ := c.findSessionKey("search_path")
-					c.session[actualKey] = val
+					c.session[actualKey] = spVal
 				}
 				c.hasCustomSearchPath = !isDefault && !strings.EqualFold(trimmed, "public")
 				return false, nil // Forward SET search_path to TreeDB/sql.
@@ -3146,6 +3150,22 @@ func (c *connHandler) findSessionKey(key string) (actualKey, val string, found b
 		}
 	}
 	return key, "", false
+}
+
+func rawSetSearchPathRHS(s string) (string, bool) {
+	upper := strings.ToUpper(s)
+	idx := strings.Index(upper, "SEARCH_PATH")
+	if idx < 0 {
+		return "", false
+	}
+	rest := strings.TrimSpace(s[idx+len("SEARCH_PATH"):])
+	if len(rest) >= 2 && strings.EqualFold(rest[:2], "TO") && (len(rest) == 2 || rest[2] == ' ' || rest[2] == '\t' || rest[2] == '\n' || rest[2] == '\r') {
+		return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[2:]), ";")), true
+	}
+	if strings.HasPrefix(rest, "=") {
+		return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[1:]), ";")), true
+	}
+	return "", false
 }
 
 func (c *connHandler) setLocalSessionParam(key, val string) {

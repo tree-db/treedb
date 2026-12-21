@@ -4809,3 +4809,284 @@ func TestCompactStorageSettleStopsRetryingLeafPackAfterSkip(t *testing.T) {
 		}
 	})
 }
+
+func TestCompactStorageHasMaterialStaleValueLogDebt(t *testing.T) {
+	const mib = int64(1 << 20)
+	for _, tt := range []struct {
+		name  string
+		total int64
+		stale int64
+		want  bool
+	}{
+		{name: "empty", total: 0, stale: 0, want: false},
+		{name: "small_fixture_high_ratio_below_byte_floor", total: 10 * mib, stale: 1 * mib, want: false},
+		{name: "large_below_ratio_floor", total: 500 * mib, stale: 20 * mib, want: false},
+		{name: "just_below_byte_floor", total: 160 * mib, stale: 8*mib - 1, want: false},
+		{name: "exact_boundary_8mib_5pct", total: 160 * mib, stale: 8 * mib, want: true},
+		{name: "traces_db_like_distributed_stale", total: 5651 * mib, stale: 400 * mib, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := compactStorageHasMaterialStaleValueLogDebt(ValueLogRewritePlan{
+				BytesTotal: tt.total,
+				BytesStale: tt.stale,
+			})
+			if got != tt.want {
+				t.Fatalf("compactStorageHasMaterialStaleValueLogDebt(total=%d, stale=%d)=%t want %t", tt.total, tt.stale, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCompactStorageFullSmallPrimaryConsolidationSelectorRules(t *testing.T) {
+	id := func(lane, seq uint32) uint32 {
+		t.Helper()
+		fid, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d,%d): %v", lane, seq, err)
+		}
+		return fid
+	}
+	l0s1 := id(0, 1)
+	l0s2 := id(0, 2)
+	l0s3 := id(0, 3)
+	l0s4 := id(0, 4)
+	l0s5 := id(0, 5)
+	l0active := id(0, 6)
+	l1s1 := id(1, 1)
+	l1active := id(1, 2)
+
+	// Explicit stale overrides and small MaxSegmentBytes must disable automatic consolidation.
+	for _, opts := range []CompactStorageOptions{
+		{Mode: CompactStorageQuick},
+		{Mode: CompactStorageFull, ValueLogRewriteMinSegmentStaleRatio: 0.30},
+		{Mode: CompactStorageFull, ValueLogRewriteMinSegmentStaleBytes: 4096},
+		{Mode: CompactStorageFull, ValueLogRewriteMaxSegmentBytes: compactStorageFullConsolidateSmallValueLogMaxBytes},
+	} {
+		got := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(opts), nil)
+		if got.consolidateSmallPrimarySegmentsMaxBytes != 0 {
+			t.Fatalf("opts=%+v unexpectedly enabled small primary consolidation: %+v", opts, got)
+		}
+	}
+
+	fullOpts := compactStorageRewritePlanOptions(normalizeCompactStorageOptions(CompactStorageOptions{Mode: CompactStorageFull}), nil)
+	if fullOpts.consolidateSmallPrimarySegmentsMaxBytes != compactStorageFullConsolidateSmallValueLogMaxBytes {
+		t.Fatalf("full consolidation max=%d want %d", fullOpts.consolidateSmallPrimarySegmentsMaxBytes, compactStorageFullConsolidateSmallValueLogMaxBytes)
+	}
+
+	files := map[uint32]*valuelog.File{
+		l0s1:     rewriteSelectorTestFile(t, "value-l0-000001.log", 200<<10),
+		l0s2:     rewriteSelectorTestFile(t, "value-l0-000002.log", 200<<10),
+		l0s3:     rewriteSelectorTestFile(t, "value-l0-000003.log", 200<<10),
+		l0s4:     rewriteSelectorTestFile(t, "value-l0-000004.log", 200<<10),
+		l0active: rewriteSelectorTestFile(t, "value-l0-000006.log", 200<<10),
+		l1s1:     rewriteSelectorTestFile(t, "value-l1-000001.log", 200<<10),
+		l1active: rewriteSelectorTestFile(t, "value-l1-000002.log", 200<<10),
+	}
+	active := map[uint32]struct{}{l0active: {}, l1active: {}}
+
+	// Standalone threshold: 3 small sealed lane-0 segments must not churn.
+	below := selectRewriteSourceSegments(fullOpts, map[uint32]*valuelog.File{
+		l0s1: files[l0s1], l0s2: files[l0s2], l0s3: files[l0s3], l0active: files[l0active],
+	}, active, map[uint32]int64{
+		l0s1: 190 << 10, l0s2: 190 << 10, l0s3: 200 << 10, l0active: 200 << 10,
+	})
+	if len(below) != 0 {
+		t.Fatalf("expected 0 selected below standalone threshold, got %v", below)
+	}
+
+	// Standalone threshold met: 4 small sealed lane-0 segments are selected;
+	// active lane-0 and non-zero rewrite-lane segments are excluded.
+	atThreshold := selectRewriteSourceSegments(fullOpts, files, active, map[uint32]int64{
+		l0s1: 190 << 10, l0s2: 190 << 10, l0s3: 200 << 10, l0s4: 200 << 10,
+		l0active: 100 << 10, l1s1: 200 << 10, l1active: 100 << 10,
+	})
+	for _, wantID := range []uint32{l0s1, l0s2, l0s3, l0s4} {
+		if _, ok := atThreshold[wantID]; !ok {
+			t.Fatalf("missing consolidated lane-0 segment %d in %v", wantID, atThreshold)
+		}
+	}
+	for _, skipID := range []uint32{l0active, l1s1, l1active} {
+		if _, ok := atThreshold[skipID]; ok {
+			t.Fatalf("unexpectedly selected active/non-lane-0 segment %d in %v", skipID, atThreshold)
+		}
+	}
+
+	// Fully-dead (0-live) small segment belongs to GC, not rewrite consolidation.
+	deadExcluded := selectRewriteSourceSegments(fullOpts, files, active, map[uint32]int64{
+		l0s1: 0, l0s2: 200 << 10, l0s3: 200 << 10, l0s4: 200 << 10,
+		l0active: 200 << 10, l1s1: 200 << 10, l1active: 200 << 10,
+	})
+	if len(deadExcluded) != 0 {
+		t.Fatalf("expected dead segment excluded leaving only 3 live (<4), got %v", deadExcluded)
+	}
+
+	// ProtectedPaths + recent guard protect the latest 2 contiguous lane-0 seqs (4 and 5).
+	l0activeRecent := id(0, 5)
+	recentFiles := map[uint32]*valuelog.File{
+		l0s1:           files[l0s1],
+		l0s2:           files[l0s2],
+		l0s3:           files[l0s3],
+		l0s4:           files[l0s4],
+		l0activeRecent: rewriteSelectorTestFile(t, "value-l0-000005-recent.log", 200<<10),
+	}
+	protOpts := fullOpts
+	protOpts.ProtectedPaths = []string{recentFiles[l0activeRecent].Path}
+	protected := selectRewriteSourceSegments(protOpts, recentFiles, map[uint32]struct{}{l0activeRecent: {}}, map[uint32]int64{
+		l0s1: 200 << 10, l0s2: 200 << 10, l0s3: 200 << 10, l0s4: 200 << 10, l0activeRecent: 200 << 10,
+	})
+	if len(protected) != 0 {
+		t.Fatalf("expected recent-protected segment to drop eligible count to 3 (<4), got %v", protected)
+	}
+
+	// With another stale-eligible candidate present, minCount=2 consolidates 2 small lane-0 segments.
+	files[l0s5] = rewriteSelectorTestFile(t, "value-l0-000005.log", 2<<20)
+	paired := selectRewriteSourceSegments(fullOpts, map[uint32]*valuelog.File{
+		l0s1: files[l0s1], l0s2: files[l0s2], l0s5: files[l0s5], l0active: files[l0active],
+	}, active, map[uint32]int64{
+		l0s1: 200 << 10, l0s2: 200 << 10, l0s5: 1 << 20, l0active: 200 << 10,
+	})
+	for _, wantID := range []uint32{l0s1, l0s2, l0s5} {
+		if _, ok := paired[wantID]; !ok {
+			t.Fatalf("expected paired consolidation segment %d in %v", wantID, paired)
+		}
+	}
+
+	// Stale-eligible candidates must rank ahead of consolidation candidates under MaxSourceSegments.
+	cappedOpts := fullOpts
+	cappedOpts.MaxSourceSegments = 1
+	ranked := selectRewriteSourceSegments(cappedOpts, map[uint32]*valuelog.File{
+		l0s1: files[l0s1], l0s2: files[l0s2], l0s5: files[l0s5], l0active: files[l0active],
+	}, active, map[uint32]int64{
+		l0s1: 190 << 10, l0s2: 190 << 10, l0s5: 1 << 20, l0active: 200 << 10,
+	})
+	if _, ok := ranked[l0s5]; !ok || len(ranked) != 1 {
+		t.Fatalf("expected stale-eligible segment %d to win MaxSourceSegments=1, got %v", l0s5, ranked)
+	}
+}
+
+func TestCompactStorageFullConsolidatesSmallSealedPrimaryValueLogSegments(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := Open(Options{Dir: dir, Durability: DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	expected := make(map[string][]byte)
+	writeSmallSeg := func(seq uint32, liveCount, staleCount int) {
+		t.Helper()
+		total := liveCount + staleCount
+		ptrs := appendPointersInNewSegment(t, db.dir, 0, seq, uint64(seq)*10_000, total, func(i int) []byte {
+			return bytes.Repeat([]byte{byte('a' + (int(seq)+i)%23)}, 1024)
+		})
+		b, ok := db.NewBatch().(*Batch)
+		if !ok {
+			t.Fatal("NewBatch type assertion failed")
+		}
+		for i := 0; i < liveCount; i++ {
+			k := fmt.Sprintf("seg-%02d-live-%03d", seq, i)
+			if err := b.SetPointer([]byte(k), ptrs[i]); err != nil {
+				_ = b.Close()
+				t.Fatalf("SetPointer: %v", err)
+			}
+			expected[k] = bytes.Repeat([]byte{byte('a' + (int(seq)+i)%23)}, 1024)
+		}
+		if err := b.Write(); err != nil {
+			_ = b.Close()
+			t.Fatalf("Write: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("Close batch: %v", err)
+		}
+	}
+
+	// 3 small sealed lane-0 segments (each < 1 MiB, <= 10% stale) + 1 active lane-0 segment.
+	writeSmallSeg(1, 9, 1)
+	writeSmallSeg(2, 10, 0)
+	writeSmallSeg(3, 9, 1)
+	writeSmallSeg(4, 1, 0) // active lane-0 sentinel
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(1): %v", err)
+	}
+
+	belowPlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(below): %v", err)
+	}
+	if belowPlan.ValueLogRewritePlan.SegmentsSelected != 0 || !belowPlan.FullyCompacted || !belowPlan.PolicyFullyCompacted {
+		t.Fatalf("<=3 small lane-0 segments must not churn: plan=%+v fully=%t policy=%t",
+			belowPlan.ValueLogRewritePlan, belowPlan.FullyCompacted, belowPlan.PolicyFullyCompacted)
+	}
+
+	// Add 2 more small sealed lane-0 segments (5 sealed total >= standalone threshold 4).
+	writeSmallSeg(5, 10, 0)
+	writeSmallSeg(6, 9, 1)
+	writeSmallSeg(7, 1, 0) // new active lane-0 sentinel
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(2): %v", err)
+	}
+
+	quickPlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageQuick})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Quick): %v", err)
+	}
+	if quickPlan.ValueLogRewritePlan.SegmentsSelected != 0 {
+		t.Fatalf("CompactStorageQuick must not consolidate small lane-0 segments: plan=%+v", quickPlan.ValueLogRewritePlan)
+	}
+
+	fullPlan, err := db.CompactStoragePlan(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full): %v", err)
+	}
+	if got := fullPlan.ValueLogRewritePlan.SegmentsSelected; got != 6 {
+		t.Fatalf("CompactStoragePlan(Full) selected=%d want 6 sealed lane-0 segments, plan=%+v", got, fullPlan.ValueLogRewritePlan)
+	}
+	if fullPlan.FullyCompacted || fullPlan.PolicyFullyCompacted || fullPlan.ByteMinimized {
+		t.Fatalf("expected unconverged flags before consolidation: fully=%t policy=%t byte=%t debt=%+v",
+			fullPlan.FullyCompacted, fullPlan.PolicyFullyCompacted, fullPlan.ByteMinimized, fullPlan.RemainingDebt)
+	}
+
+	first, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full, 1): %v", err)
+	}
+	if first.ValueLogRewrite.SourceSegmentsRequested != 6 || first.ValueLogRewrite.ValueRecordsCopied != 48 {
+		t.Fatalf("unexpected consolidation rewrite stats: %+v", first.ValueLogRewrite)
+	}
+
+	// Settle any durable-fallback-retained old lane-0 segments.
+	advancePastRetainedDurableSlotForTest(t, db)
+	second, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full, 2): %v", err)
+	}
+	if !second.FullyCompacted || !second.PolicyFullyCompacted || second.ByteMinimized {
+		t.Fatalf("expected converged flags after consolidation: fully=%t policy=%t byte=%t debt=%+v plan=%+v",
+			second.FullyCompacted, second.PolicyFullyCompacted, second.ByteMinimized, second.RemainingDebt, second.ValueLogRewritePlan)
+	}
+	if second.ValueLogRewritePlan.SegmentsSelected != 0 || second.ValueLogRewritePlan.SegmentsTotal >= 7 {
+		t.Fatalf("expected reduced segment count and 0 selected after consolidation: plan=%+v", second.ValueLogRewritePlan)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db = nil
+
+	reopened, err := Open(Options{Dir: dir, Durability: DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for k, want := range expected {
+		got, err := reopened.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reopened Get(%q): err=%v len=%d want=%d", k, err, len(got), len(want))
+		}
+	}
+}

@@ -426,12 +426,13 @@ type CompactStorageStats struct {
 
 	RemainingDebt CompactStorageDebt `json:"remaining_debt"`
 
-	// FullyCompacted is the legacy policy-oriented compacted flag and matches
-	// PolicyFullyCompacted. Non-exhaustive modes compute value-log rewrite debt
-	// against their stale-ratio/stale-byte policy, so they can be policy compacted
-	// while ByteMinimized remains false. Exhaustive mode keeps the stricter
-	// byte-minimizing rewrite policy and is the only mode that asserts
-	// ByteMinimized.
+	// FullyCompacted is false whenever policy debt remains OR non-exhaustive
+	// compaction leaves material distributed stale value-log bytes on disk
+	// (>= 8 MiB and >= 5% of total local value-log bytes). PolicyFullyCompacted
+	// strictly tracks per-segment policy debt so background schedulers do not
+	// spin on segments below per-segment rewrite thresholds. Exhaustive mode
+	// keeps the stricter byte-minimizing rewrite policy and is the only mode
+	// that asserts ByteMinimized.
 	FullyCompacted       bool `json:"fully_compacted"`
 	PolicyFullyCompacted bool `json:"policy_fully_compacted"`
 	ByteMinimized        bool `json:"byte_minimized"`
@@ -565,6 +566,9 @@ func (db *DB) RefreshCompactStorageReport(ctx context.Context, opts CompactStora
 	stats.RemainingDebt.ValueLogGCSegments = max(stats.RemainingDebt.ValueLogGCSegments, stats.ValueLogGC.SegmentsPending)
 	stats.RemainingDebt.ValueLogGCBytes = max(stats.RemainingDebt.ValueLogGCBytes, stats.ValueLogGC.BytesPending)
 	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(normalizeCompactStorageOptions(opts), stats.RemainingDebt)
+	if compactStorageHasMaterialStaleValueLogDebt(stats.ValueLogRewritePlan) {
+		stats.FullyCompacted = false
+	}
 	return nil
 }
 
@@ -914,6 +918,9 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		stats.Phases = append(stats.Phases, db.compactStorageIndexVacuumPlanPhase(initialDebt, owner))
 		stats.After = before
 		stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, initialDebt)
+		if compactStorageHasMaterialStaleValueLogDebt(stats.ValueLogRewritePlan) {
+			stats.FullyCompacted = false
+		}
 		return stats, nil
 	}
 
@@ -1556,6 +1563,9 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		return stats, err
 	}
 	stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, stats.RemainingDebt)
+	if compactStorageHasMaterialStaleValueLogDebt(stats.ValueLogRewritePlan) {
+		stats.FullyCompacted = false
+	}
 	return stats, nil
 }
 
@@ -1933,6 +1943,13 @@ func compactStorageCompactionFlags(opts CompactStorageOptions, debt CompactStora
 	fullyCompacted = policyFullyCompacted
 	byteMinimized = opts.Mode == CompactStorageExhaustive && debt.Empty()
 	return fullyCompacted, policyFullyCompacted, byteMinimized
+}
+
+func compactStorageHasMaterialStaleValueLogDebt(plan ValueLogRewritePlan) bool {
+	if plan.BytesTotal <= 0 || plan.BytesStale < compactStoragePolicyValueLogRewriteMinStaleBytes {
+		return false
+	}
+	return compactStorageRatioAtLeastPPM(uint64(plan.BytesStale), uint64(plan.BytesTotal), compactStorageMaterialStaleValueLogRatioPPM)
 }
 
 func (db *DB) sealCompactStorageCurrentLeafGeneration(compactLeafLog *rewriteWriter) (bool, error) {
@@ -2366,6 +2383,11 @@ func normalizeCompactStorageOptions(opts CompactStorageOptions) CompactStorageOp
 const (
 	compactStoragePolicyValueLogRewriteMinStaleRatio = 0.30
 	compactStoragePolicyValueLogRewriteMinStaleBytes = 8 << 20
+	compactStorageMaterialStaleValueLogRatioPPM      = uint64(50_000) // 5%
+
+	compactStorageFullConsolidateSmallValueLogMaxBytes        int64 = 1 << 20
+	compactStorageFullConsolidateSmallValueLogMinCount        int   = 2
+	compactStorageFullConsolidateSmallValueLogStandaloneCount int   = 4
 )
 
 func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths []string) ValueLogRewriteOnlineOptions {
@@ -2373,6 +2395,9 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	staleBytes := int64(1)
 	staleBytesCapRatio := float64(0)
 	allowCoalesce := true
+	consolidateSmallMaxBytes := int64(0)
+	consolidateSmallMinCount := 0
+	consolidateSmallStandaloneCount := 0
 	if opts.Mode != CompactStorageExhaustive {
 		ratio = compactStoragePolicyValueLogRewriteMinStaleRatio
 		staleBytes = compactStoragePolicyValueLogRewriteMinStaleBytes
@@ -2388,17 +2413,28 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 			// permanently excluding a small segment that meets the ratio policy.
 			staleBytesCapRatio = ratio
 		}
+		if opts.Mode == CompactStorageFull &&
+			opts.ValueLogRewriteMinSegmentStaleRatio == 0 &&
+			opts.ValueLogRewriteMinSegmentStaleBytes == 0 &&
+			(opts.ValueLogRewriteMaxSegmentBytes == 0 || opts.ValueLogRewriteMaxSegmentBytes > compactStorageFullConsolidateSmallValueLogMaxBytes) {
+			consolidateSmallMaxBytes = compactStorageFullConsolidateSmallValueLogMaxBytes
+			consolidateSmallMinCount = compactStorageFullConsolidateSmallValueLogMinCount
+			consolidateSmallStandaloneCount = compactStorageFullConsolidateSmallValueLogStandaloneCount
+		}
 	}
 	return ValueLogRewriteOnlineOptions{
-		BatchSize:                     opts.ValueLogRewriteBatchSize,
-		MaxSegmentBytes:               opts.ValueLogRewriteMaxSegmentBytes,
-		MaxCopiedBytes:                opts.ValueLogRewriteMaxCopiedBytes,
-		MinSegmentStaleRatio:          ratio,
-		MinSegmentStaleBytes:          staleBytes,
-		MinSegmentStaleBytesCapRatio:  staleBytesCapRatio,
-		ProtectedPaths:                protectedPaths,
-		CodecUpgradeToZSTD:            opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
-		AllowSmallRewriteLaneCoalesce: allowCoalesce,
+		BatchSize:                                      opts.ValueLogRewriteBatchSize,
+		MaxSegmentBytes:                                opts.ValueLogRewriteMaxSegmentBytes,
+		MaxCopiedBytes:                                 opts.ValueLogRewriteMaxCopiedBytes,
+		MinSegmentStaleRatio:                           ratio,
+		MinSegmentStaleBytes:                           staleBytes,
+		MinSegmentStaleBytesCapRatio:                   staleBytesCapRatio,
+		ProtectedPaths:                                 protectedPaths,
+		CodecUpgradeToZSTD:                             opts.Mode == CompactStorageFull || opts.Mode == CompactStorageExhaustive,
+		AllowSmallRewriteLaneCoalesce:                  allowCoalesce,
+		consolidateSmallPrimarySegmentsMaxBytes:        consolidateSmallMaxBytes,
+		consolidateSmallPrimarySegmentsMinCount:        consolidateSmallMinCount,
+		consolidateSmallPrimarySegmentsStandaloneCount: consolidateSmallStandaloneCount,
 	}
 }
 

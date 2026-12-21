@@ -3148,15 +3148,22 @@ func TestPGAdvisoryLock_ZeroRowGroupByDeferredSubquery(t *testing.T) {
 	}
 	defer c1.Close()
 
-	rows, err := c1.QueryContext(ctx, `SELECT count(*) FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY (SELECT 99)`)
-	if err != nil {
-		t.Fatalf("zero-row GROUP BY scalar subquery failed: %v", err)
-	}
-	defer rows.Close()
-	if rows.Next() {
-		t.Fatalf("expected 0 rows for zero-row GROUP BY scalar subquery")
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("rows.Err: %v", err)
+	for _, q := range []string{
+		`SELECT count(*) FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY (SELECT 99)`,
+		`SELECT i FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY i HAVING (SELECT true)`,
+	} {
+		rows, err := c1.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s failed: %v", q, err)
+		}
+		if rows.Next() {
+			rows.Close()
+			t.Fatalf("expected 0 rows for %s", q)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("%s rows.Err: %v", q, err)
+		}
+		rows.Close()
 	}
 }

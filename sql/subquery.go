@@ -5840,8 +5840,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpTbl.rows = append(grpTbl.rows, row)
 	}
 
-	// Apply HAVING filter.
-	if newHaving != nil {
+	// Apply HAVING filter (skip compiling deferred subqueries when no groups exist).
+	if newHaving != nil && !(len(grpTbl.rows) == 0 && exprHasDeferredSubquery(newHaving)) {
 		hCE, err := compileMemExpr(newHaving, grpTbl, ec.params)
 		if err != nil {
 			return nil, nil, nil, err

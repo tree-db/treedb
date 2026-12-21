@@ -191,6 +191,72 @@ func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
 	return nil
 }
 
+func validateDomainIncOpsOnTxDoc(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	schema *collections.RowSchema,
+	table string,
+	id []byte,
+	format collections.DocumentFormat,
+	repl []byte,
+	patchedJSON []byte,
+	ops []compiledUpdateOp,
+) error {
+	if mgr == nil || schema == nil || len(ops) == 0 {
+		return nil
+	}
+	hasInc := false
+	for _, op := range ops {
+		if op.Kind == updateOpInc {
+			hasInc = true
+			break
+		}
+	}
+	if !hasInc {
+		return nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+	if err != nil || len(enumCols) == 0 {
+		return err
+	}
+	type txDomainCheck struct {
+		idx int
+		ut  *persistedUserType
+	}
+	var checks []txDomainCheck
+	for _, op := range ops {
+		if op.Kind != updateOpInc {
+			continue
+		}
+		ut, ok := enumCols[op.Path]
+		if !ok || ut.Kind != UserTypeDomain {
+			continue
+		}
+		for ci, sc := range schema.Columns {
+			if strings.EqualFold(sc.Name, op.Path) {
+				checks = append(checks, txDomainCheck{idx: ci, ut: ut})
+				break
+			}
+		}
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+	if err != nil {
+		return err
+	}
+	for _, ck := range checks {
+		if ck.idx < len(nt) {
+			if _, err := evalUserTypeCastValueContext(ctx, nt[ck.idx], ck.ut); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (c *sqlConn) detachTxDDLUnlock() func() {
 	if c == nil || c.txDDLUnlock == nil {
 		return nil
@@ -1272,11 +1338,45 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		updCols := updateAssignmentColumns(s.Assignments)
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			stmtCtx := ctx
+			var capPF *preflightedChildUpdate
+			var capPartMap map[string]*preflightedChildUpdate
+			var capPartTotal int64
+			partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table)
+			if pErr == nil && isPart {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
+				var capErr error
+				capPartMap, capPartTotal, capErr = capturePartitionedUpdateForParentBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+				if capErr != nil {
+					return capErr
+				}
+			} else if pErr == nil {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
+				var capErr error
+				capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+				if capErr != nil {
+					return capErr
+				}
+			}
+			if capPartMap != nil {
+				stmtCtx = withPreflightedChildUpdateMap(ctx, s.Table, capPartMap)
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
+					return err
+				}
+			} else if capPF != nil {
+				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+					return err
+				}
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
-				rows, err := c.execUpdateReturningInTx(ctx, s, params)
+				rows, err := c.execUpdateReturningInTx(stmtCtx, s, params)
 				if err != nil {
 					return err
 				}
@@ -1287,6 +1387,11 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
 					return err
 				}
+				if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+					if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+						return err
+					}
+				}
 				res = driver.RowsAffected(n)
 				return nil
 			}
@@ -1296,12 +1401,17 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
 				return err
 			}
-			n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
+			n, err := execUpdateInTx(stmtCtx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return err
 			}
 			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
 				return err
+			}
+			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+				if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+					return err
+				}
 			}
 			res = driver.RowsAffected(n)
 			return nil
@@ -1669,44 +1779,55 @@ func (c *sqlConn) execUpdateReturningInTx(
 		rowIndices []int
 	)
 	if stmt.From != nil {
-		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-			return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
-		}
-		var err error
-		joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
-		if err != nil {
-			return nil, err
-		}
-		perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
-		if err != nil {
-			return nil, err
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
+			joinRes = pf.joinRes
+			perRowOps = pf.perRowOps
+			ids = pf.matchedIDs
+		} else {
+			txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+				return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
+			}
+			var err error
+			joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
+			if err != nil {
+				return nil, err
+			}
+			perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+			if err != nil {
+				return nil, err
+			}
+			ids = joinRes.matchedIDs
 		}
 		for _, rowOps := range perRowOps {
 			if err := validateUpdateOpsEnumColumns(ctx, c.connector.mgr, stmt.Table, rowOps); err != nil {
 				return nil, err
 			}
 		}
-		ids = joinRes.matchedIDs
 	} else {
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
-		var err error
-		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
-		if err != nil {
-			return nil, err
-		}
-		if hasVolatileDefaultOps(singleOps) {
-			return nil, fmt.Errorf("%w: UPDATE ... RETURNING with volatile column DEFAULT is not supported yet (see #766)", ErrUnsupportedSQL)
-		}
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
-			return nil, err
-		} else if ok {
-			ids = [][]byte{pointID}
+		if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+			ctx = withoutPreflightedChildUpdate(ctx)
+			perRowOps = pf.perRowOps
+			ids = pf.matchedIDs
 		} else {
-			ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+			ctx = ensureColumnDefaultStatementCtx(ctx)
+			var err error
+			singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
+			}
+			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+				return nil, err
+			} else if ok {
+				ids = [][]byte{pointID}
+			} else {
+				ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1739,13 +1860,18 @@ func (c *sqlConn) execUpdateReturningInTx(
 			continue
 		}
 		rowOps := singleOps
-		if joinRes != nil {
+		if perRowOps != nil {
 			rowOps = perRowOps[i]
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return nil, err
+		}
+		if changed {
+			if err := validateDomainIncOpsOnTxDoc(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+				return nil, err
+			}
 		}
 		newID := id
 		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
@@ -2411,7 +2537,16 @@ func execUpdateInTx(
 		singleOps []compiledUpdateOp
 		perRowOps [][]compiledUpdateOp
 	)
-	if stmt.From != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx, stmt.Table); pf != nil {
+		ctx = withoutPreflightedChildUpdate(ctx)
+		perRowOps = pf.perRowOps
+		ids = pf.matchedIDs
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+				return 0, err
+			}
+		}
+	} else if stmt.From != nil {
 		budget := newMemBudget(qOpts)
 		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
@@ -2431,6 +2566,7 @@ func execUpdateInTx(
 		}
 		ids = joinRes.matchedIDs
 	} else {
+		ctx = ensureColumnDefaultStatementCtx(ctx)
 		var err error
 		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {
@@ -2446,10 +2582,16 @@ func execUpdateInTx(
 				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
 					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
-					if pErr == nil && chg {
+					if pErr != nil {
+						return nil, false, pErr
+					}
+					if chg {
+						if dErr := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, repl, patchedJSON, singleOps); dErr != nil {
+							return nil, false, dErr
+						}
 						newRawJSON = patchedJSON
 					}
-					return repl, chg, pErr
+					return repl, chg, nil
 				})
 				if err != nil {
 					return 0, err
@@ -2506,6 +2648,11 @@ func execUpdateInTx(
 		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return 0, err
+		}
+		if changed {
+			if err := validateDomainIncOpsOnTxDoc(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, repl, patchedJSON, rowOps); err != nil {
+				return 0, err
+			}
 		}
 		newID := id
 		if touchesPK && changed && meta.Options.RowSchema != nil {
@@ -2999,11 +3146,45 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		updCols := updateAssignmentColumns(s.Assignments)
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			stmtCtx := ctx
+			var capPF *preflightedChildUpdate
+			var capPartMap map[string]*preflightedChildUpdate
+			var capPartTotal int64
+			partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table)
+			if pErr == nil && isPart {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
+				var capErr error
+				capPartMap, capPartTotal, capErr = capturePartitionedUpdateForParentBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+				if capErr != nil {
+					return capErr
+				}
+			} else if pErr == nil {
+				if err := c.fireStmtOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols); err != nil {
+					return err
+				}
+				var capErr error
+				capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+				if capErr != nil {
+					return capErr
+				}
+			}
+			if capPartMap != nil {
+				stmtCtx = withPreflightedChildUpdateMap(ctx, s.Table, capPartMap)
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, capPartTotal); err != nil {
+					return err
+				}
+			} else if capPF != nil {
+				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
+				if err := c.fireRowOnlyTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+					return err
+				}
+			} else if err := c.fireBeforeRowOnlyMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			var rErr error
-			rows, rErr = c.execUpdateReturningInTx(ctx, s, params)
+			rows, rErr = c.execUpdateReturningInTx(stmtCtx, s, params)
 			if rErr != nil {
 				return rErr
 			}
@@ -3011,6 +3192,13 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 				_ = rows.Close()
 				rows = nil
 				return err
+			}
+			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+				if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+					_ = rows.Close()
+					rows = nil
+					return err
+				}
 			}
 			return nil
 		})

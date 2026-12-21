@@ -1020,17 +1020,88 @@ func TestColumnDefaultsPartitionedUpdateSequenceDefault(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_tbl (id, n) VALUES (1, 1), (11, 2)`); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err == nil {
-		t.Fatal("expected partitioned UPDATE with volatile DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	// Zero-row match must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT WHERE id = 999`); err != nil {
+		t.Fatalf("partitioned UPDATE 0-row match: %v", err)
 	}
 	var cur int64
 	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
-		t.Fatalf("currval: %v", err)
+		t.Fatalf("currval after 0-row match: %v", err)
 	}
 	if cur != 10 {
-		t.Fatalf("rejected partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
+		t.Fatalf("0-row partitioned UPDATE consumed sequence: currval=%d, want 10", cur)
+	}
+
+	// Two-row match across two partitions advances sequence exactly twice (11, 12).
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT`); err != nil {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval: %v", err)
+	}
+	if cur != 12 {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT currval=%d, want 12", cur)
+	}
+	var n1, n11 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 11`).Scan(&n11); err != nil {
+		t.Fatal(err)
+	}
+	if !((n1 == 11 && n11 == 12) || (n1 == 12 && n11 == 11)) {
+		t.Fatalf("partitioned rows got n1=%d n11=%d, want {11,12}", n1, n11)
+	}
+
+	// Partitioned UPDATE ... FROM with volatile DEFAULT evaluates once per matched row.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_upd_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE part_upd_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_upd_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT part_upd_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_upd_tbl SET n = DEFAULT FROM part_upd_src WHERE part_upd_tbl.id = part_upd_src.id`); err != nil {
+		t.Fatalf("partitioned UPDATE FROM volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_upd_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after UPDATE FROM: %v", err)
+	}
+	if cur != 13 {
+		t.Fatalf("partitioned UPDATE FROM currval=%d, want 13", cur)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM part_upd_tbl WHERE id = 1`).Scan(&n1); err != nil || n1 != 13 {
+		t.Fatalf("part_upd_tbl id=1 after UPDATE FROM: n=%d err=%v, want 13", n1, err)
+	}
+
+	// Partitioned UPDATE with volatile DEFAULT on partition key evaluates once during preflight routing.
+	var sv2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_pk_s', 0)`).Scan(&sv2); err != nil {
+		t.Fatalf("setval part_pk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pk_tbl (id INT NOT NULL DEFAULT nextval('part_pk_s'), v TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pk_c1 PARTITION OF part_pk_tbl FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pk_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pk_tbl (id, v) VALUES (50, 'a')`); err != nil {
+		t.Fatalf("INSERT part_pk_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_pk_tbl SET id = DEFAULT WHERE v = 'a'`); err != nil {
+		t.Fatalf("partitioned UPDATE volatile DEFAULT on partition key: %v", err)
+	}
+	var gotID int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM part_pk_tbl WHERE v = 'a'`).Scan(&gotID); err != nil {
+		t.Fatalf("SELECT part_pk_tbl: %v", err)
+	}
+	if gotID != 1 {
+		t.Fatalf("part_pk_tbl id=%d, want 1 (single evaluation)", gotID)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_pk_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval part_pk_s: %v", err)
+	}
+	if cur != 1 {
+		t.Fatalf("partitioned UPDATE on partition key double-evaluated sequence: currval=%d, want 1", cur)
 	}
 }
 
@@ -1111,14 +1182,19 @@ func TestColumnDefaultsPartitionKeyVolatileDefaultUpdateRejected(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO pk_vol_p (id, v) VALUES (1, 100)`); err != nil {
 		t.Fatalf("INSERT: %v", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err == nil {
-		t.Fatal("expected UPDATE of partition key to volatile DEFAULT to fail closed")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("expected ErrUnsupportedSQL, got %T: %v", err, err)
+	if _, err := conn.ExecContext(ctx, `UPDATE pk_vol_p SET id = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE of partition key to volatile DEFAULT within same partition failed: %v", err)
 	}
-	var v int64
-	if err := conn.QueryRowContext(ctx, `SELECT v FROM pk_vol_p WHERE id = 1`).Scan(&v); err != nil || v != 100 {
-		t.Fatalf("row should remain unchanged at id=1 v=100, got v=%d err=%v", v, err)
+	var gotID, v int64
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM pk_vol_p WHERE id = 9`).Scan(&gotID, &v); err != nil || gotID != 9 || v != 100 {
+		t.Fatalf("expected row at id=9 v=100 (single eval), got id=%d v=%d err=%v", gotID, v, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('pk_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval pk_vol_s: %v", err)
+	}
+	if cur != 9 {
+		t.Fatalf("partition key volatile DEFAULT double-evaluated sequence: currval=%d, want 9", cur)
 	}
 }
 
@@ -1285,28 +1361,139 @@ func TestColumnDefaultsUpdateFromAndOnConflictRejected(t *testing.T) {
 	db := colDefOpenDB(t, t.TempDir())
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
+	conn, err := db.Conn(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_dst (id INT PRIMARY KEY, n INT NOT NULL DEFAULT 7)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10)`); err != nil {
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_src (id INT PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 10), (2, 20)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err == nil {
-		t.Fatal("expected UPDATE ... FROM SET col = DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("UPDATE FROM expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_src (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	// Non-volatile DEFAULT in UPDATE ... FROM.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_dst SET n = DEFAULT FROM uf_src WHERE uf_dst.id = uf_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM non-volatile DEFAULT: %v", err)
+	}
+	var n int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 1`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("uf_dst id=1 after UPDATE FROM DEFAULT: n=%d err=%v, want 7", n, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 2`).Scan(&n); err != nil || n != 20 {
+		t.Fatalf("uf_dst id=2 should be untouched: n=%d err=%v, want 20", n, err)
 	}
 
-	if _, err := db.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err == nil {
-		t.Fatal("expected ON CONFLICT DO UPDATE SET col = DEFAULT to fail closed (#766)")
-	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("ON CONFLICT expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	// Non-volatile DEFAULT in ON CONFLICT DO UPDATE.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_dst SET n = 99 WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_dst (id, n) VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE non-volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_dst WHERE id = 1`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("uf_dst id=1 after ON CONFLICT DO UPDATE DEFAULT: n=%d err=%v, want 7", n, err)
+	}
+
+	// Volatile DEFAULT in UPDATE ... FROM and ON CONFLICT DO UPDATE.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('uf_vol_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_vol (id INT PRIMARY KEY, n INT NOT NULL DEFAULT nextval('uf_vol_s'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (1, 1), (2, 2), (3, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE uf_vol_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol_src (id) VALUES (1), (3)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-row match in UPDATE ... FROM must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id AND uf_vol.id = 999`); err != nil {
+		t.Fatalf("UPDATE FROM 0-row match: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 0-row match: %v", err)
+	}
+	if cur != 100 {
+		t.Fatalf("0-row UPDATE FROM consumed sequence: currval=%d, want 100", cur)
+	}
+
+	// Two-row match advances sequence exactly twice (101, 102).
+	if _, err := conn.ExecContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id`); err != nil {
+		t.Fatalf("UPDATE FROM volatile DEFAULT: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 2-row UPDATE FROM: %v", err)
+	}
+	if cur != 102 {
+		t.Fatalf("2-row UPDATE FROM currval=%d, want 102", cur)
+	}
+	var n1, n2, n3 int64
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 3`).Scan(&n3); err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 2 {
+		t.Fatalf("unmatched row id=2 changed: n=%d, want 2", n2)
+	}
+	if !((n1 == 101 && n3 == 102) || (n1 == 102 && n3 == 101)) {
+		t.Fatalf("matched rows got n1=%d n3=%d, want {101,102}", n1, n3)
+	}
+
+	// UPDATE ... FROM ... RETURNING with volatile DEFAULT returns exact stored value.
+	var retID, retN int64
+	if err := conn.QueryRowContext(ctx, `UPDATE uf_vol SET n = DEFAULT FROM uf_vol_src WHERE uf_vol.id = uf_vol_src.id AND uf_vol.id = 1 RETURNING uf_vol.id, uf_vol.n`).Scan(&retID, &retN); err != nil {
+		t.Fatalf("UPDATE FROM RETURNING volatile DEFAULT: %v", err)
+	}
+	if retID != 1 || retN != 103 {
+		t.Fatalf("UPDATE FROM RETURNING got (%d, %d), want (1, 103)", retID, retN)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 1`).Scan(&n1); err != nil || n1 != retN {
+		t.Fatalf("stored n=%d != returned n=%d (err=%v)", n1, retN, err)
+	}
+
+	// ON CONFLICT DO UPDATE with no conflict must not advance sequence.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (10, 10) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT non-conflicting insert: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after non-conflicting insert: %v", err)
+	}
+	if cur != 103 {
+		t.Fatalf("non-conflicting ON CONFLICT insert consumed sequence: currval=%d, want 103", cur)
+	}
+
+	// ON CONFLICT DO UPDATE on conflict advances sequence exactly once.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO uf_vol (id, n) VALUES (10, 999) ON CONFLICT (id) DO UPDATE SET n = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT volatile DO UPDATE: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('uf_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after conflicting ON CONFLICT DO UPDATE: %v", err)
+	}
+	if cur != 104 {
+		t.Fatalf("conflicting ON CONFLICT DO UPDATE currval=%d, want 104", cur)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM uf_vol WHERE id = 10`).Scan(&n); err != nil || n != 104 {
+		t.Fatalf("uf_vol id=10 after ON CONFLICT DO UPDATE DEFAULT: n=%d err=%v, want 104", n, err)
 	}
 }
 
@@ -1443,20 +1630,43 @@ func TestColumnDefaultsUpdateReturningVolatileRejected(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `INSERT INTO ret_vol (id, n) VALUES (1, 5)`); err != nil {
 		t.Fatalf("INSERT ret_vol: %v", err)
 	}
-	var g int64
-	err = conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING g`).Scan(&g)
-	if err == nil {
-		t.Fatal("expected UPDATE ... RETURNING with volatile DEFAULT to fail closed (#766)")
+	// Zero-row match must not advance sequence.
+	rows, err := conn.QueryContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 999 RETURNING id, n, g`)
+	if err != nil {
+		t.Fatalf("UPDATE RETURNING 0-row: %v", err)
 	}
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) || !strings.Contains(err.Error(), "#766") {
-		t.Fatalf("expected ErrUnsupportedSQL citing #766, got %T: %v", err, err)
+	if rows.Next() {
+		t.Fatal("expected 0 rows from non-matching UPDATE RETURNING")
 	}
+	rows.Close()
 	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
+		t.Fatalf("currval after 0-row: %v", err)
+	}
+	if cur != 20 {
+		t.Fatalf("0-row UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	}
+
+	// Single-row match evaluates volatile default once and returns exact persisted values.
+	var retID, retN, retG int64
+	if err := conn.QueryRowContext(ctx, `UPDATE ret_vol SET n = DEFAULT WHERE id = 1 RETURNING id, n, g`).Scan(&retID, &retN, &retG); err != nil {
+		t.Fatalf("UPDATE RETURNING volatile DEFAULT: %v", err)
+	}
+	if retID != 1 || retN != 21 || retG != 42 {
+		t.Fatalf("UPDATE RETURNING got (%d, %d, %d), want (1, 21, 42)", retID, retN, retG)
+	}
+	var storedN, storedG int64
+	if err := conn.QueryRowContext(ctx, `SELECT n, g FROM ret_vol WHERE id = 1`).Scan(&storedN, &storedG); err != nil {
+		t.Fatalf("SELECT ret_vol: %v", err)
+	}
+	if storedN != retN || storedG != retG {
+		t.Fatalf("stored (%d, %d) != returned (%d, %d)", storedN, storedG, retN, retG)
+	}
 	if err := conn.QueryRowContext(ctx, `SELECT currval('ret_vol_s')`).Scan(&cur); err != nil {
 		t.Fatalf("currval: %v", err)
 	}
-	if cur != 20 {
-		t.Fatalf("rejected UPDATE RETURNING consumed sequence: currval=%d, want 20", cur)
+	if cur != 21 {
+		t.Fatalf("UPDATE RETURNING volatile DEFAULT currval=%d, want 21", cur)
 	}
 }
 
@@ -2040,17 +2250,15 @@ func TestColumnDefaultsDSTWallClockInvalidTemporalCompoundTypeAndZeroMatchNotNul
 	if _, err := db.ExecContext(ctx, `INSERT INTO part_upd_from_src (id) VALUES (1)`); err != nil {
 		t.Fatalf("INSERT part_upd_from_src: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err == nil {
-		t.Fatal("expected partitioned UPDATE ... FROM with parent DEFAULT to fail closed")
-	} else if !strings.Contains(err.Error(), "DEFAULT in UPDATE FROM") {
-		t.Fatalf("expected DEFAULT in UPDATE FROM error, got: %v", err)
+	if _, err := db.ExecContext(ctx, `UPDATE part_upd_from_parent SET v = DEFAULT FROM part_upd_from_src WHERE part_upd_from_parent.id = part_upd_from_src.id`); err != nil {
+		t.Fatalf("partitioned UPDATE ... FROM with parent DEFAULT failed: %v", err)
 	}
 	var gotV int64
 	if err := db.QueryRowContext(ctx, `SELECT v FROM part_upd_from_parent WHERE id = 1`).Scan(&gotV); err != nil {
 		t.Fatalf("SELECT part_upd_from_parent: %v", err)
 	}
-	if gotV != 10 {
-		t.Fatalf("rejected partitioned UPDATE ... FROM mutated row: got v=%d, want 10", gotV)
+	if gotV != 7 {
+		t.Fatalf("partitioned UPDATE ... FROM with parent DEFAULT: got v=%d, want 7", gotV)
 	}
 }
 
@@ -2323,6 +2531,45 @@ func TestColumnDefaultsVolatileUpdateUniqueConflictAtomicity(t *testing.T) {
 	if n1 != 10 || n2 != 20 {
 		t.Fatalf("partial update leaked: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
 	}
+
+	// Same atomicity check for volatile UPDATE ... RETURNING.
+	var retN int64
+	if err := conn.QueryRowContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT RETURNING n`).Scan(&retN); err == nil {
+		t.Fatal("expected UPDATE ... RETURNING with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error on UPDATE RETURNING, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1 after RETURNING: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2 after RETURNING: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked after UPDATE RETURNING: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
+
+	// Same atomicity check for autocommit UPDATE ... FROM with volatile default.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE vol_uniq_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO vol_uniq_src (id) VALUES (1), (2)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE vol_uniq_tbl SET n = DEFAULT FROM vol_uniq_src WHERE vol_uniq_tbl.id = vol_uniq_src.id`); err == nil {
+		t.Fatal("expected UPDATE ... FROM with volatile default causing unique conflict to return an error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error on UPDATE FROM, got: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 1`).Scan(&n1); err != nil {
+		t.Fatalf("SELECT id=1 after UPDATE FROM: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM vol_uniq_tbl WHERE id = 2`).Scan(&n2); err != nil {
+		t.Fatalf("SELECT id=2 after UPDATE FROM: %v", err)
+	}
+	if n1 != 10 || n2 != 20 {
+		t.Fatalf("partial update leaked after UPDATE FROM: got (n1=%d, n2=%d), want original (10, 20)", n1, n2)
+	}
 }
 
 func TestColumnDefaultsTimestampLiteralPreservesWallClock(t *testing.T) {
@@ -2452,7 +2699,7 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	db := colDefOpenDB(t, t.TempDir())
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'))`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE g_tx (id INT PRIMARY KEY, n INT DEFAULT nextval('tx_ret_seq'), g INT GENERATED ALWAYS AS (n * 2) STORED)`); err != nil {
 		t.Fatalf("CREATE TABLE g_tx: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO g_tx (id, n) VALUES (1, 100)`); err != nil {
@@ -2464,29 +2711,54 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	var gotN int64
-	err = tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+	// Zero-row match in tx must not advance sequence.
+	rows, err := tx.QueryContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 999 RETURNING n, g`)
+	if err != nil {
 		_ = tx.Rollback()
-		t.Fatalf("explicit tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+		t.Fatalf("explicit tx UPDATE RETURNING 0-row: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		_ = tx.Rollback()
+		t.Fatal("expected 0 rows for non-matching explicit tx UPDATE RETURNING")
+	}
+	rows.Close()
+
+	var gotN, gotG int64
+	if err := tx.QueryRowContext(ctx, `UPDATE g_tx SET n = DEFAULT WHERE id = 1 RETURNING n, g`).Scan(&gotN, &gotG); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING volatile default: %v", err)
+	}
+	if gotN != 1 || gotG != 2 {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx UPDATE RETURNING got (%d, %d), want (1, 2)", gotN, gotG)
+	}
+	var storedN, storedG int64
+	if err := tx.QueryRowContext(ctx, `SELECT n, g FROM g_tx WHERE id = 1`).Scan(&storedN, &storedG); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SELECT g_tx in tx: %v", err)
+	}
+	if storedN != gotN || storedG != gotG {
+		_ = tx.Rollback()
+		t.Fatalf("explicit tx stored (%d, %d) != returned (%d, %d)", storedN, storedG, gotN, gotG)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
 
-	// Sequence must not have been consumed.
+	// Sequence advanced exactly once; rolled-back row remains 100.
 	var nextVal int64
 	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
-		t.Fatalf("SELECT nextval after explicit tx rejection: %v", err)
+		t.Fatalf("SELECT nextval after explicit tx rollback: %v", err)
 	}
-	if nextVal != 1 {
-		t.Fatalf("explicit tx rejection consumed sequence: got nextval=%d, want 1", nextVal)
+	if nextVal != 2 {
+		t.Fatalf("explicit tx UPDATE RETURNING sequence mismatch: got nextval=%d, want 2", nextVal)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT n FROM g_tx WHERE id = 1`).Scan(&gotN); err != nil {
 		t.Fatalf("SELECT g_tx: %v", err)
 	}
 	if gotN != 100 {
-		t.Fatalf("explicit tx rejection modified row: got n=%d, want 100", gotN)
+		t.Fatalf("explicit tx rollback did not restore row: got n=%d, want 100", gotN)
 	}
 
 	// Implicit constraint transaction path (CHECK constraint forces in-tx execution).
@@ -2496,21 +2768,23 @@ func TestColumnDefaultsUpdateReturningVolatileInTx(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO g_check (id, n) VALUES (1, 200)`); err != nil {
 		t.Fatalf("INSERT g_check: %v", err)
 	}
-	err = db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN)
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: got err=%v, want ErrUnsupportedSQL", err)
+	if err := db.QueryRowContext(ctx, `UPDATE g_check SET n = DEFAULT WHERE id = 1 RETURNING n`).Scan(&gotN); err != nil {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING volatile default: %v", err)
+	}
+	if gotN != 3 {
+		t.Fatalf("implicit constraint tx UPDATE RETURNING got n=%d, want 3", gotN)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT nextval('tx_ret_seq')`).Scan(&nextVal); err != nil {
-		t.Fatalf("SELECT nextval after implicit constraint tx rejection: %v", err)
+		t.Fatalf("SELECT nextval after implicit constraint tx: %v", err)
 	}
-	if nextVal != 2 {
-		t.Fatalf("implicit constraint tx rejection consumed sequence: got nextval=%d, want 2", nextVal)
+	if nextVal != 4 {
+		t.Fatalf("implicit constraint tx sequence mismatch: got nextval=%d, want 4", nextVal)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT n FROM g_check WHERE id = 1`).Scan(&gotN); err != nil {
 		t.Fatalf("SELECT g_check: %v", err)
 	}
-	if gotN != 200 {
-		t.Fatalf("implicit constraint tx rejection modified row: got n=%d, want 200", gotN)
+	if gotN != 3 {
+		t.Fatalf("implicit constraint tx stored n=%d, want 3", gotN)
 	}
 }
 
@@ -3333,4 +3607,1788 @@ func TestColumnDefaultsTemporalDomainsPartitionedUpdate(t *testing.T) {
 		t.Fatalf("Commit: %v", err)
 	}
 	assertRow("tx-update-default-returning", dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow)
+}
+
+func TestColumnDefaultsPartitionedVolatileKeyCheckAndPKRekey(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. CHECK constraint must still be enforced when a partitioned UPDATE touches
+	// the partition key with a volatile DEFAULT (explicit tx + RETURNING).
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_chk_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_chk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_chk (id INT NOT NULL DEFAULT nextval('part_chk_s'), bal INT NOT NULL, CHECK (bal >= 0)) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_chk_c1 PARTITION OF part_chk FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_chk (id, bal) VALUES (50, 10)`); err != nil {
+		t.Fatalf("INSERT part_chk: %v", err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_chk SET id = DEFAULT, bal = -5 WHERE id = 50`); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected CHECK violation on partitioned UPDATE with volatile DEFAULT on partition key")
+	}
+	_ = tx.Rollback()
+
+	var gotID, gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT id, bal FROM part_chk WHERE id = 50`).Scan(&gotID, &gotBal); err != nil || gotID != 50 || gotBal != 10 {
+		t.Fatalf("row should remain untouched at (50, 10), got (%d, %d) err=%v", gotID, gotBal, err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retID, retBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE part_chk SET id = DEFAULT, bal = -5 WHERE id = 50 RETURNING id, bal`).Scan(&retID, &retBal); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected CHECK violation on partitioned UPDATE RETURNING with volatile DEFAULT on partition key")
+	}
+	_ = tx.Rollback()
+
+	if err := conn.QueryRowContext(ctx, `SELECT id, bal FROM part_chk WHERE id = 50`).Scan(&gotID, &gotBal); err != nil || gotID != 50 || gotBal != 10 {
+		t.Fatalf("row should remain untouched at (50, 10) after RETURNING failure, got (%d, %d) err=%v", gotID, gotBal, err)
+	}
+
+	// 2. Partition key that is also PRIMARY KEY must be re-keyed properly on both
+	// non-RETURNING and RETURNING transactional updates (single nextval evaluation).
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_pkrekey_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_pkrekey_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pkrekey (id INT PRIMARY KEY DEFAULT nextval('part_pkrekey_s'), v TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pkrekey: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pkrekey_c1 PARTITION OF part_pkrekey FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pkrekey_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pkrekey (id, v) VALUES (50, 'a')`); err != nil {
+		t.Fatalf("INSERT part_pkrekey: %v", err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_pkrekey SET id = DEFAULT WHERE id = 50`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE PK+partition key to volatile DEFAULT: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	var gotV string
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_pkrekey WHERE id = 50`).Scan(&gotV); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=50 should not exist after re-key, got v=%q err=%v", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM part_pkrekey WHERE id = 1`).Scan(&gotID, &gotV); err != nil || gotID != 1 || gotV != "a" {
+		t.Fatalf("new PK id=1 lookup failed: id=%d v=%q err=%v", gotID, gotV, err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rID int64
+	var rV string
+	if err := tx.QueryRowContext(ctx, `UPDATE part_pkrekey SET id = DEFAULT WHERE id = 1 RETURNING id, v`).Scan(&rID, &rV); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RETURNING PK+partition key to volatile DEFAULT: %v", err)
+	}
+	if rID != 2 || rV != "a" {
+		_ = tx.Rollback()
+		t.Fatalf("RETURNING got (%d, %q), want (2, \"a\")", rID, rV)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit RETURNING: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_pkrekey WHERE id = 1`).Scan(&gotV); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=1 should not exist after RETURNING re-key, got v=%q err=%v", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM part_pkrekey WHERE id = 2`).Scan(&gotID, &gotV); err != nil || gotID != 2 || gotV != "a" {
+		t.Fatalf("new PK id=2 lookup failed: id=%d v=%q err=%v", gotID, gotV, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_pkrekey_s')`).Scan(&cur); err != nil || cur != 2 {
+		t.Fatalf("currval part_pkrekey_s = %d (err=%v), want 2", cur, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedAttachedChildVolatileParentDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_parent_vol_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_parent_vol_s: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_child_other_s', 900)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_child_other_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_parent_vol_s')) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol: %v", err)
+	}
+	// Attached child 1 has NO default on v.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_c1 (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol_c1: %v", err)
+	}
+	// Attached child 2 has a DIFFERENT volatile default on v.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_c2 (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_child_other_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol_c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE part_parent_vol ATTACH PARTITION part_parent_vol_c1 FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("ATTACH c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE part_parent_vol ATTACH PARTITION part_parent_vol_c2 FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("ATTACH c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_parent_vol (id, v) VALUES (1, 1), (11, 2)`); err != nil {
+		t.Fatalf("INSERT part_parent_vol: %v", err)
+	}
+
+	// Plain UPDATE parent SET v = DEFAULT must use parent's volatile sequence on both children.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_parent_vol SET v = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE parent SET v = DEFAULT: %v", err)
+	}
+	var v1, v11 int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatal(err)
+	}
+	if !((v1 == 101 && v11 == 102) || (v1 == 102 && v11 == 101)) {
+		t.Fatalf("expected parent sequence values {101,102}, got v1=%d v11=%d", v1, v11)
+	}
+
+	// UPDATE ... FROM must also use parent's volatile sequence on attached children.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_parent_vol_src (id) VALUES (1), (11)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_parent_vol SET v = DEFAULT FROM part_parent_vol_src WHERE part_parent_vol.id = part_parent_vol_src.id`); err != nil {
+		t.Fatalf("UPDATE parent SET v = DEFAULT FROM: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatal(err)
+	}
+	if !((v1 == 103 && v11 == 104) || (v1 == 104 && v11 == 103)) {
+		t.Fatalf("UPDATE FROM expected parent sequence values {103,104}, got v1=%d v11=%d", v1, v11)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_parent_vol_s')`).Scan(&cur); err != nil || cur != 104 {
+		t.Fatalf("parent seq currval=%d (err=%v), want 104", cur, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateFromReturningAndPKShift(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Captured partitioned UPDATE ... FROM ... RETURNING preserves FROM columns.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_ufr_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_ufr_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr (id INT NOT NULL, k INT NOT NULL DEFAULT nextval('part_ufr_s'), v TEXT) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr_c1 PARTITION OF part_ufr FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr_src (id INT PRIMARY KEY, note TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_ufr (id, k, v) VALUES (50, 50, 'x')`); err != nil {
+		t.Fatalf("INSERT part_ufr: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_ufr_src (id, note) VALUES (50, 'from-note')`); err != nil {
+		t.Fatalf("INSERT part_ufr_src: %v", err)
+	}
+
+	var retK int64
+	var retNote string
+	if err := conn.QueryRowContext(ctx, `UPDATE part_ufr SET k = DEFAULT FROM part_ufr_src s WHERE part_ufr.id = s.id RETURNING part_ufr.k, s.note`).Scan(&retK, &retNote); err != nil {
+		t.Fatalf("UPDATE FROM RETURNING volatile partition key: %v", err)
+	}
+	if retK != 11 || retNote != "from-note" {
+		t.Fatalf("UPDATE FROM RETURNING got (k=%d, note=%q), want (11, \"from-note\")", retK, retNote)
+	}
+
+	// Same inside an explicit transaction.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_ufr_src SET note = 'tx-note' WHERE id = 50`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `UPDATE part_ufr SET k = DEFAULT FROM part_ufr_src s WHERE part_ufr.id = s.id RETURNING part_ufr.k, s.note`).Scan(&retK, &retNote); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE FROM RETURNING volatile partition key: %v", err)
+	}
+	if retK != 12 || retNote != "tx-note" {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE FROM RETURNING got (k=%d, note=%q), want (12, \"tx-note\")", retK, retNote)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Statement-wide PK shift (1 -> 2, 2 -> 3) within one partition.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_shift_s', 1)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_shift_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_shift (id INT PRIMARY KEY DEFAULT nextval('part_shift_s'), tag TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_shift: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_shift_c1 PARTITION OF part_shift FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_shift_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_shift (id, tag) VALUES (1, 'a'), (2, 'b')`); err != nil {
+		t.Fatalf("INSERT part_shift: %v", err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_shift SET id = DEFAULT`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("statement-wide PK shift 1->2, 2->3 failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_shift_s')`).Scan(&cur); err != nil || cur != 3 {
+		t.Fatalf("part_shift_s currval=%d (err=%v), want 3", cur, err)
+	}
+	var oldTag string
+	if err := conn.QueryRowContext(ctx, `SELECT tag FROM part_shift WHERE id = 1`).Scan(&oldTag); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=1 should be gone after shift, got tag=%q err=%v", oldTag, err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_shift WHERE id IN (2, 3)`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("expected 2 shifted rows at ids {2,3}, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestColumnDefaultsOnConflictSharedStatementClock(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE oc_clk (id INT PRIMARY KEY, v TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("CREATE TABLE oc_clk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_clk (id, v) VALUES (1, 'old1'), (2, 'old2')`); err != nil {
+		t.Fatalf("INSERT oc_clk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_clk (id, v) VALUES (1, 'new1'), (2, 'new2') ON CONFLICT (id) DO UPDATE SET updated_at = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE SET updated_at = DEFAULT: %v", err)
+	}
+	var t1, t2 string
+	if err := db.QueryRowContext(ctx, `SELECT updated_at::text FROM oc_clk WHERE id = 1`).Scan(&t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT updated_at::text FROM oc_clk WHERE id = 2`).Scan(&t2); err != nil {
+		t.Fatal(err)
+	}
+	if t1 == "" || t1 != t2 {
+		t.Fatalf("expected identical NOW() timestamp across conflicting rows in one statement, got t1=%q t2=%q", t1, t2)
+	}
+}
+
+func TestColumnDefaultsPartitionedUpdateFromAbsentParentDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_p (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_c (id INT PRIMARY KEY, v INT DEFAULT 42)`); err != nil {
+		t.Fatalf("CREATE TABLE child: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE part_nodef_p ATTACH PARTITION part_nodef_c FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("ATTACH PARTITION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_nodef_s (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nodef_p (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_nodef_s (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_nodef_p SET v = DEFAULT FROM part_nodef_s WHERE part_nodef_p.id = part_nodef_s.id`); err != nil {
+		t.Fatalf("UPDATE FROM DEFAULT with absent parent default: %v", err)
+	}
+	var gotV stdsql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_nodef_p WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT parent: %v", err)
+	}
+	if gotV.Valid {
+		t.Fatalf("expected NULL from absent parent default (not child default 42), got %d", gotV.Int64)
+	}
+}
+
+func TestColumnDefaultsPartitionedDirectExecUpdateCrossPartitionAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_atom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom (id INT NOT NULL, v INT NOT NULL DEFAULT CASE WHEN nextval('part_atom_s') > 0 THEN 1 ELSE 2 END) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom_c1 PARTITION OF part_atom FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_atom_c2 PARTITION OF part_atom FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX part_atom_c2_v_idx ON part_atom_c2 (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_atom (id, v) VALUES (1, 10), (11, 20), (12, 30)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Autocommit UPDATE across 2 partitions must roll back child 1 when child 2 fails unique index.
+	if _, err := db.ExecContext(ctx, `UPDATE part_atom SET v = DEFAULT`); err == nil {
+		t.Fatal("expected UPDATE across partitions with unique conflict to fail")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	var v1, v11, v12 int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatalf("SELECT id=1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatalf("SELECT id=11: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_atom WHERE id = 12`).Scan(&v12); err != nil {
+		t.Fatalf("SELECT id=12: %v", err)
+	}
+	if v1 != 10 || v11 != 20 || v12 != 30 {
+		t.Fatalf("cross-partition partial update leaked: got (v1=%d, v11=%d, v12=%d), want (10, 20, 30)", v1, v11, v12)
+	}
+}
+
+func TestColumnDefaultsPartitionedVolatileKeyTriggerContextIsolation(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_trg_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg (id INT NOT NULL DEFAULT nextval('part_trg_s'), v INT NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg_c1 PARTITION OF part_trg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg_c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_trg_audit (id INT NOT NULL, val INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE part_trg_audit: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION part_trg_fn() RETURNS TRIGGER AS $$ UPDATE part_trg_audit SET val = 99 WHERE id = 1; $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_trg_after AFTER UPDATE ON part_trg FOR EACH ROW EXECUTE FUNCTION part_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_trg (id, v) VALUES (50, 7)`); err != nil {
+		t.Fatalf("INSERT part_trg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_trg_audit (id, val) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT part_trg_audit: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `UPDATE part_trg SET id = DEFAULT WHERE id = 50`); err != nil {
+		t.Fatalf("UPDATE with AFTER UPDATE trigger failed: %v", err)
+	}
+	var gotID, gotAudit int64
+	if err := db.QueryRowContext(ctx, `SELECT id FROM part_trg WHERE v = 7`).Scan(&gotID); err != nil || gotID != 1 {
+		t.Fatalf("parent row id=%d (err=%v), want 1", gotID, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT val FROM part_trg_audit WHERE id = 1`).Scan(&gotAudit); err != nil || gotAudit != 99 {
+		t.Fatalf("audit row val=%d (err=%v), want 99", gotAudit, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedDirectExecUpdateCheckAndConstFromAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	// 1. Direct ExecUpdate with volatile DEFAULT + CHECK violation across 2 partitions
+	// must enforce CHECK and leave both partitions unchanged.
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_chk2_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2 (id INT NOT NULL, v INT NOT NULL DEFAULT nextval('part_chk2_s'), bal INT NOT NULL, CHECK (bal >= 0)) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2_c1 PARTITION OF part_chk2 FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2_c2 PARTITION OF part_chk2 FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_chk2 (id, v, bal) VALUES (1, 100, 10), (11, 200, 20)`); err != nil {
+		t.Fatalf("INSERT part_chk2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_chk2 SET v = DEFAULT, bal = -5`); err == nil {
+		t.Fatal("expected CHECK violation on cross-partition volatile DEFAULT UPDATE")
+	}
+	var v1, v11, b1, b11 int64
+	if err := db.QueryRowContext(ctx, `SELECT v, bal FROM part_chk2 WHERE id = 1`).Scan(&v1, &b1); err != nil || v1 != 100 || b1 != 10 {
+		t.Fatalf("part_chk2 id=1 mutated: got (%d, %d) err=%v, want (100, 10)", v1, b1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v, bal FROM part_chk2 WHERE id = 11`).Scan(&v11, &b11); err != nil || v11 != 200 || b11 != 20 {
+		t.Fatalf("part_chk2 id=11 mutated: got (%d, %d) err=%v, want (200, 20)", v11, b11, err)
+	}
+
+	// 2. Direct ExecUpdate with constant parent DEFAULT in UPDATE ... FROM across
+	// 2 partitions must roll back child 1 when child 2 hits a UNIQUE conflict.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cfrom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_c1 PARTITION OF part_cfrom FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_c2 PARTITION OF part_cfrom FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX part_cfrom_c2_v_idx ON part_cfrom_c2 (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_cfrom (id, v) VALUES (1, 10), (11, 20), (12, 30)`); err != nil {
+		t.Fatalf("INSERT part_cfrom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_cfrom_src (id) VALUES (1), (11), (12)`); err != nil {
+		t.Fatalf("INSERT part_cfrom_src: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_cfrom SET v = DEFAULT FROM part_cfrom_src WHERE part_cfrom.id = part_cfrom_src.id`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	updStmt := parsed.(*tdbsql.UpdateStmt)
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, updStmt, nil, query.QueryOptions{}, 1); err == nil {
+		t.Fatal("expected direct ExecUpdate UPDATE ... FROM with const default unique conflict to fail")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_cfrom WHERE id = 1`).Scan(&v1); err != nil || v1 != 10 {
+		t.Fatalf("child 1 mutated on rollback: v1=%d err=%v, want 10", v1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_cfrom WHERE id = 11`).Scan(&v11); err != nil || v11 != 20 {
+		t.Fatalf("child 2 row 11 mutated on rollback: v11=%d err=%v, want 20", v11, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedTempTxDeferredFKDDLBarrierAndChildTriggers(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	// 1. INITIALLY DEFERRED FK violation must be rejected on commit for multi-partition DEFAULT UPDATE.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_ref (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE ref: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dfk_ref (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ref: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_p (id INT NOT NULL, ref_id INT NOT NULL DEFAULT 999 REFERENCES part_dfk_ref(id) DEFERRABLE INITIALLY DEFERRED) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dfk_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_c1 PARTITION OF part_dfk_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_c2 PARTITION OF part_dfk_p FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dfk_p (id, ref_id) VALUES (1, 1), (11, 1)`); err != nil {
+		t.Fatalf("INSERT part_dfk_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_dfk_p SET ref_id = DEFAULT`); err == nil {
+		t.Fatal("expected deferred FK violation on multi-partition DEFAULT UPDATE commit")
+	}
+	var r1, r11 int64
+	if err := db.QueryRowContext(ctx, `SELECT ref_id FROM part_dfk_p WHERE id = 1`).Scan(&r1); err != nil || r1 != 1 {
+		t.Fatalf("part_dfk_p id=1 mutated: ref_id=%d err=%v, want 1", r1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ref_id FROM part_dfk_p WHERE id = 11`).Scan(&r11); err != nil || r11 != 1 {
+		t.Fatalf("part_dfk_p id=11 mutated: ref_id=%d err=%v, want 1", r11, err)
+	}
+
+	// 2. Subsequent CREATE TABLE after multi-partition DEFAULT UPDATE ... RETURNING
+	// (both failure and success paths) must NOT deadlock on txDDLUnlock.
+	rows, err := db.QueryContext(ctx, `UPDATE part_dfk_p SET ref_id = DEFAULT RETURNING id, ref_id`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected deferred FK violation on multi-partition DEFAULT UPDATE RETURNING")
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ddl_after_fail (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE after failed RETURNING deadlocked/failed: %v", err)
+	}
+
+	// 3. AFTER UPDATE trigger on affected child partitions fires for each updated row.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ctrg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_c1 PARTITION OF part_ctrg FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_c2 PARTITION OF part_ctrg FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION part_ctrg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_ctrg_log (msg) VALUES ('hit'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_ctrg_t1 AFTER UPDATE ON part_ctrg_c1 FOR EACH ROW EXECUTE FUNCTION part_ctrg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_ctrg_t2 AFTER UPDATE ON part_ctrg_c2 FOR EACH ROW EXECUTE FUNCTION part_ctrg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ctrg (id, v) VALUES (1, 10), (11, 20)`); err != nil {
+		t.Fatalf("INSERT part_ctrg: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_ctrg SET v = DEFAULT`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	updStmt := parsed.(*tdbsql.UpdateStmt)
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, updStmt, nil, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("direct ExecUpdate with child triggers failed: %v", err)
+	}
+	var hitCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_ctrg_log`).Scan(&hitCount); err != nil || hitCount != 2 {
+		t.Fatalf("child trigger hitCount=%d (err=%v), want 2", hitCount, err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ddl_after_ok (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE after successful multi-partition DEFAULT UPDATE deadlocked/failed: %v", err)
+	}
+}
+
+func TestColumnDefaultsUpdateReturningVolatileDomainIncCheck(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('dom_inc_vol_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE dom_inc_vol (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('dom_inc_vol_s'), bal pos_bal NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO dom_inc_vol (id, v, bal) VALUES (1, 10, 1), (2, 20, 1)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var gotBal int64
+	if err := conn.QueryRowContext(ctx, `UPDATE dom_inc_vol SET v = DEFAULT, bal = bal - 1 WHERE id = 1 RETURNING bal`).Scan(&gotBal); err == nil {
+		t.Fatal("expected domain CHECK violation on single-row UPDATE RETURNING with volatile DEFAULT")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM dom_inc_vol WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("row id=1 mutated: bal=%d err=%v, want 1", gotBal, err)
+	}
+
+	rows, err := conn.QueryContext(ctx, `UPDATE dom_inc_vol SET v = DEFAULT, bal = bal - 1 RETURNING bal`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected domain CHECK violation on multi-row UPDATE RETURNING with volatile DEFAULT")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM dom_inc_vol WHERE id = 2`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("row id=2 mutated: bal=%d err=%v, want 1", gotBal, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedDirectExecUpdateSingleChildCheckAndBeforeTriggerCount(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	// 1. Direct tdbsql.ExecUpdate on a single pruned partition with random() DEFAULT
+	// and CHECK (bal >= 0) must enforce CHECK and leave bal unchanged.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_sc_chk (id INT NOT NULL, v DOUBLE PRECISION NOT NULL DEFAULT random(), bal INT NOT NULL, CHECK (bal >= 0)) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_sc_chk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_sc_chk_c1 PARTITION OF part_sc_chk FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_sc_chk_c2 PARTITION OF part_sc_chk FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_sc_chk (id, bal) VALUES (1, 10), (11, 20)`); err != nil {
+		t.Fatalf("INSERT part_sc_chk: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_sc_chk SET v = DEFAULT, bal = -5 WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	updStmt := parsed.(*tdbsql.UpdateStmt)
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, updStmt, nil, query.QueryOptions{}, 1); err == nil {
+		t.Fatal("expected CHECK violation on direct single-child partitioned DEFAULT ExecUpdate")
+	}
+	var gotBal int64
+	if err := db.QueryRowContext(ctx, `SELECT bal FROM part_sc_chk WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 10 {
+		t.Fatalf("part_sc_chk id=1 mutated: bal=%d err=%v, want 10", gotBal, err)
+	}
+
+	// 2. Child BEFORE UPDATE trigger fires exact matched row count (0 for 0 matches, 3 for 3 matches).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_bc (id INT NOT NULL, v INT NOT NULL DEFAULT 5) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_bc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_bc_c1 PARTITION OF part_bc FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_bc_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION part_bc_fn() RETURNS TRIGGER AS $$ INSERT INTO part_bc_log (msg) VALUES ('b'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_bc_t1 BEFORE UPDATE ON part_bc_c1 FOR EACH ROW EXECUTE FUNCTION part_bc_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_bc (id, v) VALUES (1, 1), (2, 2), (3, 3)`); err != nil {
+		t.Fatalf("INSERT part_bc: %v", err)
+	}
+
+	// 0 matches -> 0 trigger fires.
+	parsed0, err := tdbsql.Parse(`UPDATE part_bc SET v = DEFAULT WHERE id = 9`)
+	if err != nil {
+		t.Fatalf("Parse 0-match: %v", err)
+	}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed0.(*tdbsql.UpdateStmt), nil, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("ExecUpdate 0-match: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_bc_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("0-match BEFORE trigger count=%d (err=%v), want 0", cnt, err)
+	}
+
+	// 3 matches -> 3 trigger fires.
+	parsed3, err := tdbsql.Parse(`UPDATE part_bc SET v = DEFAULT`)
+	if err != nil {
+		t.Fatalf("Parse 3-match: %v", err)
+	}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed3.(*tdbsql.UpdateStmt), nil, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("ExecUpdate 3-match: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_bc_log`).Scan(&cnt); err != nil || cnt != 3 {
+		t.Fatalf("3-match BEFORE trigger count=%d (err=%v), want 3", cnt, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedDomainIncAndZeroMatchNoReeval(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Direct tdbsql.ExecUpdate on partitioned table with domain CHECK (VALUE > 0)
+	// and SET v = DEFAULT, bal = bal - 1 must fail and leave bal unchanged.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_dominc_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN part_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_dominc (id INT NOT NULL, v INT NOT NULL DEFAULT 1, bal part_pos_bal NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_dominc_c1 PARTITION OF part_dominc FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_dominc (id, v, bal) VALUES (1, 10, 1)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed.(*tdbsql.UpdateStmt), nil, query.QueryOptions{}, 1); err == nil {
+		t.Fatal("expected domain CHECK violation on direct partitioned DEFAULT ExecUpdate")
+	}
+	var gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM part_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("part_dominc bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 2. Zero-row preflight with volatile predicate in UPDATE ... FROM ... RETURNING
+	// must NOT re-evaluate the predicate a second time in the child executor.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_cond_s: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_cond_pk_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_cond_pk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond (id INT NOT NULL DEFAULT nextval('part_cond_pk_s'), v INT NOT NULL) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cond: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond_c1 PARTITION OF part_cond FOR VALUES FROM (10) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond_src (v INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond (id, v) VALUES (50, 7)`); err != nil {
+		t.Fatalf("INSERT part_cond: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond_src (v) VALUES (7)`); err != nil {
+		t.Fatalf("INSERT part_cond_src: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `UPDATE part_cond SET id = DEFAULT FROM part_cond_src WHERE part_cond.v = part_cond_src.v AND nextval('part_cond_s') = 2 RETURNING part_cond.id`)
+	if err != nil {
+		t.Fatalf("UPDATE FROM volatile predicate RETURNING: %v", err)
+	}
+	if rows.Next() {
+		rows.Close()
+		t.Fatal("expected 0 rows from volatile predicate matching 0 rows on first evaluation")
+	}
+	rows.Close()
+	var gotID, condCur int64
+	if err := conn.QueryRowContext(ctx, `SELECT id FROM part_cond WHERE v = 7`).Scan(&gotID); err != nil || gotID != 50 {
+		t.Fatalf("part_cond id=%d (err=%v), want 50 (untouched)", gotID, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_cond_s')`).Scan(&condCur); err != nil || condCur != 1 {
+		t.Fatalf("volatile predicate re-evaluated: currval('part_cond_s')=%d (err=%v), want 1", condCur, err)
+	}
+}
+
+func TestColumnDefaultsTxVisibleDomainIncAndParameterizedBeforeTrigger(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('tx_dominc_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN tx_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE tx_dominc (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('tx_dominc_s'), bal tx_pos_bal NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO tx_dominc (id, v, bal) VALUES (1, 10, 1), (2, 20, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// 1. Explicit tx UPDATE ... RETURNING with singleOps domain CHECK violation must fail.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1 RETURNING bal`).Scan(&gotBal); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected domain CHECK violation on explicit tx UPDATE RETURNING")
+	}
+	_ = tx.Rollback()
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("id=1 bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 2. Same tx: committed bal=1 -> update bal=2 -> update bal=bal-1 must succeed (bal=1).
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 2 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=2: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("expected tx-visible bal=2-1=1 to succeed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 1`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("id=1 post-commit bal=%d (err=%v), want 1", gotBal, err)
+	}
+
+	// 3. Same tx: committed bal=2 -> update bal=1 -> update bal=bal-1 must fail (bal stays 1).
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 1 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=1 on id=1: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET bal = 1 WHERE id = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE bal=1 on id=2: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tx_dominc SET v = DEFAULT, bal = bal - 1 WHERE id = 2`); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected tx-visible bal=1-1=0 to fail domain CHECK")
+	}
+	_ = tx.Rollback()
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM tx_dominc WHERE id = 2`).Scan(&gotBal); err != nil || gotBal != 2 {
+		t.Fatalf("id=2 after rollback bal=%d (err=%v), want 2", gotBal, err)
+	}
+
+	// 4. Parameterized UPDATE parent SET v = DEFAULT WHERE id = $1 with child BEFORE UPDATE trigger.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg (id INT NOT NULL, v INT NOT NULL DEFAULT 5) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_param_trg: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg_c1 PARTITION OF part_param_trg FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_param_trg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_param_trg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_param_trg_log (msg) VALUES ('p'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_param_trg_t1 BEFORE UPDATE ON part_param_trg_c1 FOR EACH ROW EXECUTE FUNCTION part_param_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_param_trg (id, v) VALUES (1, 1), (2, 2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_param_trg SET v = DEFAULT WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	params := []tdbsql.ParamValue{{Val: query.Int64Value(2)}}
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, parsed.(*tdbsql.UpdateStmt), params, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("parameterized ExecUpdate failed: %v", err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_param_trg_log`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("parameterized BEFORE trigger count=%d (err=%v), want 1", cnt, err)
+	}
+}
+
+func TestColumnDefaultsDomainIncNoopAndVolatileNonDefaultPreflight(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. No-op UPDATE t SET bal = bal + 0 RETURNING bal on a numeric domain column
+	// must succeed without crashing on empty patched template-v1 document.
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN noop_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE noop_dom (id INT PRIMARY KEY, bal noop_pos_bal NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO noop_dom (id, bal) VALUES (1, 5)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE noop_dom SET bal = bal + 0 WHERE id = 1 RETURNING bal`).Scan(&gotBal); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("no-op UPDATE bal+0 RETURNING failed: %v", err)
+	}
+	if gotBal != 5 {
+		_ = tx.Rollback()
+		t.Fatalf("no-op UPDATE bal+0 RETURNING got %d, want 5", gotBal)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// 2. Partitioned UPDATE ... FROM with volatile non-DEFAULT expression on partition key
+	// must evaluate nextval('move_s') exactly once during preflight routing.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('move_s', 98)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_move_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol_c1 PARTITION OF part_move_vol FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_move_vol_src (k INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_move_vol (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_move_vol: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_move_vol_src (k) VALUES (50)`); err != nil {
+		t.Fatalf("INSERT part_move_vol_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_move_vol SET k = nextval('move_s'), v = DEFAULT FROM part_move_vol_src WHERE part_move_vol.k = part_move_vol_src.k`); err != nil {
+		t.Fatalf("UPDATE FROM volatile non-DEFAULT on partition key failed: %v", err)
+	}
+	var gotK, gotV, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_move_vol`).Scan(&gotK, &gotV); err != nil {
+		t.Fatalf("SELECT part_move_vol: %v", err)
+	}
+	if gotK != 99 || gotV != 7 {
+		t.Fatalf("expected (k=99, v=7) from single eval, got (k=%d, v=%d)", gotK, gotV)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('move_s')`).Scan(&cur); err != nil || cur != 99 {
+		t.Fatalf("move_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
+	}
+}
+
+func TestColumnDefaultsVolatileWhereAndPreflightedDomainInc(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Constant cross-partition DEFAULT + volatile WHERE predicate must evaluate
+	// the WHERE predicate exactly once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('cond2_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval cond2_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond2 (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cond2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond2_c1 PARTITION OF part_cond2 FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond2 (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_cond2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_cond2 SET k = 51, v = DEFAULT WHERE nextval('cond2_s') = 2`); err != nil {
+		t.Fatalf("UPDATE with volatile WHERE: %v", err)
+	}
+	var gotK, gotV, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_cond2`).Scan(&gotK, &gotV); err != nil || gotK != 50 || gotV != 1 {
+		t.Fatalf("expected row untouched at (50, 1), got (%d, %d) err=%v", gotK, gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('cond2_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("volatile WHERE re-evaluated: currval('cond2_s')=%d (err=%v), want 1", cur, err)
+	}
+
+	// 2. Preflighted partitioned UPDATE with volatile non-DEFAULT on partition key
+	// and domain CHECK (VALUE > 0) inc op must reject violation and leave bal=1.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('dom_preflight_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval dom_preflight_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN pf_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pf_dom (k INT NOT NULL, bal pf_pos_bal NOT NULL) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pf_dom: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pf_dom_c1 PARTITION OF part_pf_dom FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pf_dom (k, bal) VALUES (10, 1)`); err != nil {
+		t.Fatalf("INSERT part_pf_dom: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_pf_dom SET k = nextval('dom_preflight_s'), bal = bal - 1`); err == nil {
+		t.Fatal("expected domain CHECK violation on preflighted partitioned UPDATE")
+	}
+	var gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM part_pf_dom WHERE k = 10`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("expected row untouched with bal=1, got bal=%d err=%v", gotBal, err)
+	}
+
+	// 3. Partitioned UPDATE ... FROM with volatile derived FROM subquery must
+	// evaluate the subquery exactly once during preflight routing.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('from_subq_s', 98)`).Scan(&sv); err != nil {
+		t.Fatalf("setval from_subq_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_subq (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_subq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_subq_c1 PARTITION OF part_subq FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_subq (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_subq: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_subq SET k = s.n, v = DEFAULT FROM (SELECT nextval('from_subq_s') AS n) s`); err != nil {
+		t.Fatalf("UPDATE FROM volatile derived subquery failed: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_subq`).Scan(&gotK, &gotV); err != nil || gotK != 99 || gotV != 7 {
+		t.Fatalf("expected (k=99, v=7) from single eval, got (k=%d, v=%d) err=%v", gotK, gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('from_subq_s')`).Scan(&cur); err != nil || cur != 99 {
+		t.Fatalf("from_subq_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedReturningAndVolatileFromTriggers(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Autocommit and explicit tx UPDATE parent SET v = DEFAULT ... RETURNING
+	// must fire child BEFORE UPDATE and AFTER UPDATE triggers.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_rtrg: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg_c1 PARTITION OF part_rtrg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg_log (phase TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_rtrg_b() RETURNS TRIGGER AS $$ INSERT INTO part_rtrg_log (phase) VALUES ('before'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION before: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_rtrg_a() RETURNS TRIGGER AS $$ INSERT INTO part_rtrg_log (phase) VALUES ('after'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION after: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_rtrg_tb BEFORE UPDATE ON part_rtrg_c1 FOR EACH ROW EXECUTE FUNCTION part_rtrg_b()`); err != nil {
+		t.Fatalf("CREATE TRIGGER before: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_rtrg_ta AFTER UPDATE ON part_rtrg_c1 FOR EACH ROW EXECUTE FUNCTION part_rtrg_a()`); err != nil {
+		t.Fatalf("CREATE TRIGGER after: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_rtrg (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Autocommit RETURNING.
+	rows, err := conn.QueryContext(ctx, `UPDATE part_rtrg SET v = DEFAULT WHERE id = 1 RETURNING v`)
+	if err != nil {
+		t.Fatalf("autocommit UPDATE RETURNING: %v", err)
+	}
+	if !rows.Next() {
+		rows.Close()
+		t.Fatal("expected 1 row from autocommit UPDATE RETURNING")
+	}
+	rows.Close()
+	var bCnt, aCnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 1 {
+		t.Fatalf("autocommit before trigger count=%d (err=%v), want 1", bCnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'after'`).Scan(&aCnt); err != nil || aCnt != 1 {
+		t.Fatalf("autocommit after trigger count=%d (err=%v), want 1", aCnt, err)
+	}
+
+	// Explicit tx RETURNING.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = tx.QueryContext(ctx, `UPDATE part_rtrg SET v = DEFAULT WHERE id = 2 RETURNING v`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RETURNING: %v", err)
+	}
+	if !rows.Next() {
+		rows.Close()
+		_ = tx.Rollback()
+		t.Fatal("expected 1 row from tx UPDATE RETURNING")
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 2 {
+		t.Fatalf("tx before trigger count=%d (err=%v), want 2", bCnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'after'`).Scan(&aCnt); err != nil || aCnt != 2 {
+		t.Fatalf("tx after trigger count=%d (err=%v), want 2", aCnt, err)
+	}
+
+	// 2. Non-key DEFAULT + volatile UPDATE ... FROM predicate + child FOR EACH ROW
+	// BEFORE UPDATE trigger must evaluate the predicate exactly once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('trg_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval trg_cond_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_tcond_src (id INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_tcond_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_rtrg SET v = DEFAULT FROM part_tcond_src WHERE part_rtrg.id = part_tcond_src.id AND nextval('trg_cond_s') = 2`); err != nil {
+		t.Fatalf("UPDATE FROM volatile predicate with child BEFORE trigger: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('trg_cond_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("volatile predicate double-evaluated with child BEFORE trigger: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 2 {
+		t.Fatalf("0-match volatile UPDATE FROM fired BEFORE trigger: count=%d (err=%v), want 2", bCnt, err)
+	}
+}
+
+func TestColumnDefaultsPointMissingBeforeTriggerAndOrdinaryTxFromTrigger(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Missing point-target PK on partitioned table with child BEFORE UPDATE trigger
+	// and volatile DEFAULT must affect 0 rows, fire 0 triggers, and not advance sequence.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_miss_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_miss_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_miss_s'), w DOUBLE PRECISION) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_miss: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss_c1 PARTITION OF part_miss FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_miss_fn() RETURNS TRIGGER AS $$ INSERT INTO part_miss_log (msg) VALUES ('m'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_miss_t1 BEFORE UPDATE ON part_miss_c1 FOR EACH ROW EXECUTE FUNCTION part_miss_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_miss (id, v, w) VALUES (10, 5, 0.5)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	res, err := conn.ExecContext(ctx, `UPDATE part_miss SET v = DEFAULT, w = random() WHERE id = 11`)
+	if err != nil {
+		t.Fatalf("UPDATE missing PK: %v", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected != 0 {
+		t.Fatalf("affected=%d, want 0", affected)
+	}
+	var cnt, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_miss_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("missing PK fired BEFORE trigger: count=%d (err=%v), want 0", cnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_miss_s')`).Scan(&cur); err != nil || cur != 0 {
+		t.Fatalf("missing PK advanced sequence: currval=%d (err=%v), want 0", cur, err)
+	}
+
+	// 2. Ordinary transactional UPDATE ... FROM with volatile predicate and
+	// FOR EACH ROW BEFORE UPDATE trigger must evaluate the predicate exactly once.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('cond_tx_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval cond_tx_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_t (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_t: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_s (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION ord_tx_fn() RETURNS TRIGGER AS $$ INSERT INTO ord_tx_log (msg) VALUES ('o'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION ord_tx_fn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER ord_tx_t1 BEFORE UPDATE ON ord_tx_t FOR EACH ROW EXECUTE FUNCTION ord_tx_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER ord_tx_t1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_tx_t (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatalf("INSERT ord_tx_t: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_tx_s (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ord_tx_s: %v", err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ord_tx_t SET v = DEFAULT FROM ord_tx_s WHERE ord_tx_t.id = ord_tx_s.id AND nextval('cond_tx_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ordinary tx UPDATE FROM volatile predicate: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('cond_tx_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("ordinary tx volatile predicate re-evaluated: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM ord_tx_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("ordinary tx 0-match fired BEFORE trigger: count=%d (err=%v), want 0", cnt, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedZeroMatchStatementTrigger(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_c1 PARTITION OF part_stmt_trg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_stmt_trg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_stmt_trg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_stmt_trg_log (msg) VALUES ('stmt'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_stmt_trg_after AFTER UPDATE ON part_stmt_trg_c1 FOR EACH STATEMENT EXECUTE FUNCTION part_stmt_trg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_stmt_trg (id, v) VALUES (10, 1)`); err != nil {
+		t.Fatalf("INSERT parent: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_stmt_trg_src (id) VALUES (99)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_stmt_trg SET id = id, v = DEFAULT FROM part_stmt_trg_src WHERE part_stmt_trg.id = part_stmt_trg_src.id`); err != nil {
+		t.Fatalf("0-match UPDATE FROM with statement trigger: %v", err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_stmt_trg_log`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected 0-match FOR EACH STATEMENT AFTER UPDATE trigger to fire once, got %d (err=%v)", cnt, err)
+	}
+}
+
+func TestColumnDefaultsFinalBeforeTriggerEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Ordinary non-FROM UPDATE (Exec and RETURNING) with volatile WHERE predicate
+	// and FOR EACH ROW BEFORE UPDATE trigger evaluates predicate once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ord_nofrom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_nf (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_nf_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION ord_nf_fn() RETURNS TRIGGER AS $$ INSERT INTO ord_nf_log (msg) VALUES ('n'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER ord_nf_t1 BEFORE UPDATE ON ord_nf FOR EACH ROW EXECUTE FUNCTION ord_nf_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_nf (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ord_nf SET v = DEFAULT WHERE nextval('ord_nofrom_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("non-FROM Exec volatile WHERE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var cur, cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ord_nofrom_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("non-FROM Exec re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ord_nofrom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.QueryContext(ctx, `UPDATE ord_nf SET v = DEFAULT WHERE nextval('ord_nofrom_s') = 2 RETURNING v`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("non-FROM RETURNING volatile WHERE: %v", err)
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ord_nofrom_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("non-FROM RETURNING re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+
+	// 2. Parent-level FOR EACH ROW BEFORE UPDATE trigger with volatile UPDATE ... FROM predicate.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('p_trg_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_c1 PARTITION OF p_btrg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION p_btrg_fn() RETURNS TRIGGER AS $$ INSERT INTO p_btrg_log (msg) VALUES ('p'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER p_btrg_t1 BEFORE UPDATE ON p_btrg FOR EACH ROW EXECUTE FUNCTION p_btrg_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_btrg (id, v) VALUES (10, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_btrg_src (id) VALUES (10)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE p_btrg SET v = DEFAULT FROM p_btrg_src WHERE p_btrg.id = p_btrg_src.id AND nextval('p_trg_cond_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("parent BEFORE trigger UPDATE FROM volatile WHERE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('p_trg_cond_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("parent BEFORE trigger re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM p_btrg_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("parent BEFORE trigger fired on 0-match: count=%d (err=%v), want 0", cnt, err)
+	}
+
+	// 3. Child BEFORE UPDATE trigger mutating partition key out of bounds must fail cleanly.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_oob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_oob_c1 PARTITION OF p_oob FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION p_oob_fn() RETURNS TRIGGER AS $$ UPDATE p_oob_c1 SET k = 999 WHERE k = 10; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER p_oob_t1 BEFORE UPDATE ON p_oob_c1 FOR EACH ROW EXECUTE FUNCTION p_oob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_oob (k, v) VALUES (10, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE p_oob SET v = DEFAULT WHERE k = 10`); err == nil {
+		t.Fatal("expected out-of-bounds partition key mutation in BEFORE UPDATE trigger to fail")
+	}
+	var gotK int64
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM p_oob`).Scan(&gotK); err != nil || gotK != 10 {
+		t.Fatalf("expected row rolled back to k=10, got k=%d err=%v", gotK, err)
+	}
+}
+
+func TestColumnDefaultsPostTriggerBoundsAndOnConflictUntargetedUnique(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Partition [1,10) with k=4, BEFORE UPDATE OF v trigger setting k=9,
+	// UPDATE pt SET k=k+1, v=DEFAULT -> final k=10 violates [1,10) and must roll back.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_inc_oob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_inc_oob_c1 PARTITION OF pt_inc_oob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_inc_oob_fn() RETURNS TRIGGER AS $$ UPDATE pt_inc_oob_c1 SET k = 9 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_inc_oob_t1 BEFORE UPDATE OF v ON pt_inc_oob_c1 FOR EACH ROW EXECUTE FUNCTION pt_inc_oob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_inc_oob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_inc_oob SET k = k + 1, v = DEFAULT`); err == nil {
+		t.Fatal("expected post-update k=10 out-of-bounds error (Exec)")
+	}
+	var gotK int64
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_inc_oob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("Exec expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+	rows, err := conn.QueryContext(ctx, `UPDATE pt_inc_oob SET k = k + 1, v = DEFAULT RETURNING k`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected post-update k=10 out-of-bounds error (RETURNING)")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_inc_oob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("RETURNING expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+
+	// 2. ON CONFLICT DO UPDATE hitting a unique violation on a DIFFERENT unique index
+	// than the conflict arbiter must NOT retry (so volatile nextval does not advance twice).
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('oc_untarget_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE oc_untarget (id INT PRIMARY KEY, u INT NOT NULL, n INT NOT NULL DEFAULT nextval('oc_untarget_s'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX oc_untarget_u_idx ON oc_untarget (u)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX oc_untarget_n_idx ON oc_untarget (n)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO oc_untarget (id, u, n) VALUES (1, 10, 1), (2, 20, 20)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO oc_untarget (id, u, n) VALUES (3, 20, 99) ON CONFLICT (u) DO UPDATE SET n = DEFAULT`); err == nil {
+		t.Fatal("expected unique violation on untargeted index oc_untarget_n_idx")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique error, got: %v", err)
+	}
+	var cur, n2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('oc_untarget_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("ON CONFLICT retried untargeted unique violation: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT n FROM oc_untarget WHERE id = 2`).Scan(&n2); err != nil || n2 != 20 {
+		t.Fatalf("row id=2 mutated: n=%d (err=%v), want 20", n2, err)
+	}
+}
+
+func TestColumnDefaultsParentBeforeTriggerBoundsAndOnConflictSameIndexUnique(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Parent BEFORE UPDATE OF v trigger mutating k=9 before captured k=k+1
+	// must reject k=10 out of [1,10) and roll back to k=4 (Exec and RETURNING).
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_poob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_poob_c1 PARTITION OF pt_poob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_poob_fn() RETURNS TRIGGER AS $$ UPDATE pt_poob_c1 SET k = 9 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_poob_t1 BEFORE UPDATE OF v ON pt_poob FOR EACH ROW EXECUTE FUNCTION pt_poob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_poob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_poob SET k = k + 1, v = DEFAULT WHERE random() < 2`); err == nil {
+		t.Fatal("expected parent trigger post-update k=10 out-of-bounds error (Exec)")
+	}
+	var gotK int64
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_poob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("Exec expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+	rows, err := conn.QueryContext(ctx, `UPDATE pt_poob SET k = k + 1, v = DEFAULT WHERE random() < 2 RETURNING k`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected parent trigger post-update k=10 out-of-bounds error (RETURNING)")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_poob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("RETURNING expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+
+	// 2. ON CONFLICT (u) DO UPDATE SET u = DEFAULT colliding on the SAME unique
+	// index u must NOT retry (so volatile nextval does not advance twice).
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('rr_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE rr (id INT PRIMARY KEY, u INT NOT NULL DEFAULT nextval('rr_s'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX rr_u_idx ON rr (u)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO rr (id, u) VALUES (1, 1), (2, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO rr (id, u) VALUES (3, 10) ON CONFLICT (u) DO UPDATE SET u = DEFAULT`); err == nil {
+		t.Fatal("expected unique violation on DO UPDATE SET u = DEFAULT")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique error, got: %v", err)
+	}
+	var cur, u2 int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('rr_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("ON CONFLICT retried DO UPDATE unique violation: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT u FROM rr WHERE id = 2`).Scan(&u2); err != nil || u2 != 10 {
+		t.Fatalf("row id=2 mutated: u=%d (err=%v), want 10", u2, err)
+	}
+
+	// 3. Child AFTER UPDATE OF v trigger setting k = 99 on [1,10) partition must be rejected and rolled back.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_aoob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_aoob_c1 PARTITION OF pt_aoob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_aoob_fn() RETURNS TRIGGER AS $$ UPDATE pt_aoob_c1 SET k = 99 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_aoob_t1 AFTER UPDATE OF v ON pt_aoob_c1 FOR EACH ROW EXECUTE FUNCTION pt_aoob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_aoob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_aoob SET v = DEFAULT WHERE k = 4`); err == nil {
+		t.Fatal("expected AFTER UPDATE trigger out-of-bounds error")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_aoob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("AFTER UPDATE trigger expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+
+	// 4. Parent AFTER UPDATE OF v trigger setting k = 99 on [1,10) partition must be rejected and rolled back.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_paoob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_paoob_c1 PARTITION OF pt_paoob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_paoob_fn() RETURNS TRIGGER AS $$ UPDATE pt_paoob_c1 SET k = 99 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_paoob_t1 AFTER UPDATE OF v ON pt_paoob FOR EACH ROW EXECUTE FUNCTION pt_paoob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_paoob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_paoob SET v = DEFAULT WHERE k = 4`); err == nil {
+		t.Fatal("expected parent AFTER UPDATE trigger out-of-bounds error")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_paoob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("parent AFTER UPDATE trigger expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
+}
+
+func TestColumnDefaultsStmtBeforeTriggerSeesSrcMutationInUpdateFrom(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_t (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_s (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_src_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_src_mut() RETURNS TRIGGER AS $$ UPDATE stmt_src_s SET v = 99 WHERE id = 1; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_src_row() RETURNS TRIGGER AS $$ INSERT INTO stmt_src_log (msg) VALUES ('r'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_src_tb_stmt BEFORE UPDATE ON stmt_src_t FOR EACH STATEMENT EXECUTE FUNCTION stmt_src_mut()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_src_tb_row BEFORE UPDATE ON stmt_src_t FOR EACH ROW EXECUTE FUNCTION stmt_src_row()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_src_t (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_src_s (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE stmt_src_t SET v = stmt_src_s.v FROM stmt_src_s WHERE stmt_src_t.id = stmt_src_s.id`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE FROM with stmt+row BEFORE triggers: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var gotV, logCnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM stmt_src_t WHERE id = 1`).Scan(&gotV); err != nil || gotV != 99 {
+		t.Fatalf("expected UPDATE FROM to observe statement trigger mutation src.v=99, got %d (err=%v)", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM stmt_src_log`).Scan(&logCnt); err != nil || logCnt != 1 {
+		t.Fatalf("expected row BEFORE trigger to fire once, got %d (err=%v)", logCnt, err)
+	}
+
+	// Ordinary non-FROM non-volatile UPDATE in explicit tx with statement-level
+	// BEFORE UPDATE counter trigger must fire exactly once (not twice).
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_once_t (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE stmt_once_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION stmt_once_fn() RETURNS TRIGGER AS $$ INSERT INTO stmt_once_log (msg) VALUES ('s'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER stmt_once_tb BEFORE UPDATE ON stmt_once_t FOR EACH STATEMENT EXECUTE FUNCTION stmt_once_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO stmt_once_t (id, v) VALUES (1, 0), (2, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE stmt_once_t SET v = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("UPDATE stmt_once_t: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM stmt_once_log`).Scan(&logCnt); err != nil || logCnt != 1 {
+		t.Fatalf("expected statement BEFORE UPDATE trigger to fire once, got %d (err=%v)", logCnt, err)
+	}
 }

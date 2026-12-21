@@ -681,6 +681,36 @@ func execInsertOnConflictReturningAutocommit(
 	return rows, err
 }
 
+func equalExtractedIndexKeys(a, b [][][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if len(a[i]) != len(b[i]) {
+			return false
+		}
+		for j := range a[i] {
+			if !bytes.Equal(a[i][j], b[i][j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func uniqueIndexConflictMatchesTarget(err error, targetNames []string) bool {
+	if err == nil || len(targetNames) == 0 {
+		return false
+	}
+	msg := err.Error()
+	for _, name := range targetNames {
+		if strings.Contains(msg, fmt.Sprintf("%q", name)) {
+			return true
+		}
+	}
+	return false
+}
+
 func execInsertOnConflictAutocommitCore(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -715,7 +745,7 @@ func execInsertOnConflictAutocommitCore(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexNames) > 0 {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
@@ -850,6 +880,7 @@ func execInsertOnConflictInTxWithTargetInner(
 	if err := ctx.Err(); err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
@@ -1143,6 +1174,10 @@ func execInsertOnConflictInTxWithTargetInner(
 
 		// Evaluate all SET assignments.
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
+		var (
+			defEnumCols       map[string]*persistedUserType
+			defEnumColsLoaded bool
+		)
 		for aIdx, assign := range stmt.OnConflict.Assignments {
 			if meta.Options.RowSchema != nil {
 				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok {
@@ -1154,8 +1189,45 @@ func execInsertOnConflictInTxWithTargetInner(
 						return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
 					}
 					if sc.DefaultExpr != "" && isDefaultKeywordExpr(assign.Value) {
-						rollbackStmt()
-						return 0, target, nil, fmt.Errorf("%w: DEFAULT in ON CONFLICT DO UPDATE is not supported for column %q with DEFAULT expression (see #766)", ErrUnsupportedSQL, sc.Name)
+						defCol := sc
+						if !defEnumColsLoaded {
+							var eErr error
+							defEnumCols, eErr = loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+							if eErr != nil {
+								rollbackStmt()
+								return 0, target, nil, eErr
+							}
+							defEnumColsLoaded = true
+						}
+						if ut, isUT := defEnumCols[defCol.Name]; isUT {
+							defCol = resolveColumnDefaultDomainType(defCol, ut)
+						}
+						expr, pErr := parseColumnDefaultExprCached(defCol.DefaultExpr)
+						if pErr != nil {
+							rollbackStmt()
+							return 0, target, nil, pErr
+						}
+						if vErr := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); vErr != nil {
+							rollbackStmt()
+							return 0, target, nil, vErr
+						}
+						if columnDefaultIsVolatile(expr) {
+							if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+								targetType := rowDeclaredSQLType(defCol)
+								if targetType == "" {
+									targetType = string(defCol.Type)
+								}
+								rollbackStmt()
+								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
+							}
+						}
+						rv, dErr := evalColumnDefaultRowValue(ctx, defCol, mgr)
+						if dErr != nil {
+							rollbackStmt()
+							return 0, target, nil, dErr
+						}
+						evaluatedVals[aIdx] = defaultRowValueToUpdateQueryValue(defCol, rv)
+						continue
 					}
 				}
 			}
@@ -1341,6 +1413,22 @@ func execInsertOnConflictInTxWithTargetInner(
 			replRawJSON = patchedJSON
 			if len(ops) == 0 && len(replRawJSON) == 0 && hasStagedRaw && len(stagedRaw) > 0 {
 				replRawJSON = stagedRaw
+			}
+		}
+
+		if len(target.uniqueIndexNames) > 0 {
+			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, stagedRaw)
+			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, replRawJSON)
+			if okErr != nil || nkErr != nil || !equalExtractedIndexKeys(oldKeys, newKeys) {
+				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
+				if dErr != nil {
+					rollbackStmt()
+					return 0, target, nil, dErr
+				}
+				if dupFound && !bytes.Equal(dupID, conflictID) {
+					rollbackStmt()
+					return 0, target, nil, fmt.Errorf("%w: duplicate key value violates unique constraint in ON CONFLICT DO UPDATE", collections.ErrUniqueIndexConflict)
+				}
 			}
 		}
 

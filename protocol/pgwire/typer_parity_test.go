@@ -226,4 +226,95 @@ func TestPGWire_TyperParity(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "{{public,tp_items}}" {
 		t.Fatalf("ARRAY[parse_ident($1)] binary bind = %v, want [[{{public,tp_items}}]]", rows)
 	}
+
+	// 3. Binary Bind for non-ANY array parameters: INSERT into VARCHAR[] and COALESCE(vc_arr, $1) (PR #889 cross-file HIGH).
+	encodeBinaryVarcharArray := func(vals []string) []byte {
+		if len(vals) == 0 {
+			buf := make([]byte, 12)
+			binary.BigEndian.PutUint32(buf[8:12], OIDVarchar)
+			return buf
+		}
+		total := 12 + 8
+		for _, s := range vals {
+			total += 4 + len(s)
+		}
+		buf := make([]byte, total)
+		binary.BigEndian.PutUint32(buf[0:4], 1)
+		binary.BigEndian.PutUint32(buf[4:8], 0)
+		binary.BigEndian.PutUint32(buf[8:12], OIDVarchar)
+		binary.BigEndian.PutUint32(buf[12:16], uint32(len(vals)))
+		binary.BigEndian.PutUint32(buf[16:20], 1)
+		off := 20
+		for _, s := range vals {
+			binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(s)))
+			copy(buf[off+4:], s)
+			off += 4 + len(s)
+		}
+		return buf
+	}
+
+	c.writeParse("tp_ins_vc_arr", `INSERT INTO tp_items (id, vc_arr) VALUES ($1, $2)`, nil)
+	c.writeDescribe('S', "tp_ins_vc_arr")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 10 {
+		t.Fatalf("Describe(tp_ins_vc_arr) param desc = %q %v %v", typ, payload, err)
+	}
+	insOIDs := []uint32{binary.BigEndian.Uint32(payload[2:6]), binary.BigEndian.Uint32(payload[6:10])}
+	if !slices.Equal(insOIDs, []uint32{OIDInt8, OIDVarcharArray}) {
+		t.Fatalf("tp_ins_vc_arr param OIDs = %v, want [%d %d]", insOIDs, OIDInt8, OIDVarcharArray)
+	}
+	expectMsg(t, c, respNoData)
+	expectMsg(t, c, respReadyForQuery)
+
+	var id2 [8]byte
+	binary.BigEndian.PutUint64(id2[:], 2)
+	c.writeBind("", "tp_ins_vc_arr", []int16{FormatBinary, FormatBinary}, [][]byte{id2[:], encodeBinaryVarcharArray([]string{"x", "y z"})}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err != nil {
+		t.Fatalf("binary INSERT into VARCHAR[] failed: %+v", res.err)
+	}
+	res := c.simpleQuery(`SELECT vc_arr FROM tp_items WHERE id = 2`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != `{x,"y z"}` {
+		t.Fatalf("SELECT inserted VARCHAR[] = (%q, %v), want {x,\"y z\"}", res.rows, res.err)
+	}
+
+	if r := c.simpleQuery(`INSERT INTO tp_items (id, vc_arr) VALUES (3, NULL)`); r.err != nil {
+		t.Fatalf("INSERT NULL vc_arr: %+v", r.err)
+	}
+	gotParams, gotCols := describeStmtOIDs(t, c, "tp_coalesce_vc_null", `SELECT COALESCE(vc_arr, $1) FROM tp_items WHERE id = 3`, nil)
+	if !slices.Equal(gotParams, []uint32{OIDVarcharArray}) || len(gotCols) != 1 || gotCols[0].OID != OIDVarcharArray {
+		t.Fatalf("COALESCE(vc_arr, $1) describe = (params=%v, cols=%+v), want params=[1015] colOID=1015", gotParams, gotCols)
+	}
+	rows = execBoundRows(t, c, "tp_coalesce_vc_null", []int16{FormatBinary}, [][]byte{encodeBinaryVarcharArray([]string{"fallback", "a,b"})})
+	if len(rows) != 1 || rows[0][0] != `{fallback,"a,b"}` {
+		t.Fatalf("binary COALESCE(vc_arr, $1) on NULL = %v, want [[{fallback,\"a,b\"}]]", rows)
+	}
+
+	// Verify temporal binary array decoding (DATE[], TIMESTAMP[], TIMESTAMPTZ[]).
+	var dateArr [12 + 8 + 8]byte
+	binary.BigEndian.PutUint32(dateArr[0:4], 1)
+	binary.BigEndian.PutUint32(dateArr[8:12], 0) // exercise arrayOID fallback
+	binary.BigEndian.PutUint32(dateArr[12:16], 1)
+	binary.BigEndian.PutUint32(dateArr[16:20], 1)
+	binary.BigEndian.PutUint32(dateArr[20:24], 4)
+	binary.BigEndian.PutUint32(dateArr[24:28], 1) // 2000-01-02
+	if txt, err := decodePGArrayBinaryToText(dateArr[:], OIDDateArray); err != nil || string(txt) != "{2000-01-02}" {
+		t.Fatalf("decodePGArrayBinaryToText(OIDDateArray) = (%q, %v), want ({2000-01-02}, nil)", txt, err)
+	}
+	var tsArr [12 + 8 + 12]byte
+	binary.BigEndian.PutUint32(tsArr[0:4], 1)
+	binary.BigEndian.PutUint32(tsArr[8:12], 0)
+	binary.BigEndian.PutUint32(tsArr[12:16], 1)
+	binary.BigEndian.PutUint32(tsArr[16:20], 1)
+	binary.BigEndian.PutUint32(tsArr[20:24], 8)
+	binary.BigEndian.PutUint64(tsArr[24:32], 0) // 2000-01-01 00:00:00
+	if txt, err := decodePGArrayBinaryToText(tsArr[:], OIDTimestampArray); err != nil || string(txt) != `{"2000-01-01 00:00:00"}` {
+		t.Fatalf("decodePGArrayBinaryToText(OIDTimestampArray) = (%q, %v), want ({\"2000-01-01 00:00:00\"}, nil)", txt, err)
+	}
+	if txt, err := decodePGArrayBinaryToText(tsArr[:], OIDTimestamptzArray); err != nil || string(txt) != `{"2000-01-01 00:00:00+00"}` {
+		t.Fatalf("decodePGArrayBinaryToText(OIDTimestamptzArray) = (%q, %v), want ({\"2000-01-01 00:00:00+00\"}, nil)", txt, err)
+	}
 }

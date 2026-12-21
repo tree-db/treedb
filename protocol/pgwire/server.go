@@ -1360,10 +1360,6 @@ func (c *connHandler) handleParse(payload []byte) error {
 			}
 		}
 		var explicitQuantTypes map[int]string
-		var quantCounts []int
-		if len(ps.anyArrayParams) > 0 {
-			quantCounts = countQuantifiedArrayParamUses(ps.ast, len(ps.anyArrayParams))
-		}
 		for i, isQuant := range ps.anyArrayParams {
 			if !isQuant {
 				continue
@@ -1371,7 +1367,7 @@ func (c *connHandler) handleParse(payload []byte) error {
 			var targetOID uint32
 			if i < len(clientOIDs) && clientOIDs[i] != 0 {
 				targetOID = clientOIDs[i]
-			} else if i < len(quantCounts) && quantCounts[i] > 1 && i < len(ps.paramOIDs) && ps.paramOIDs[i] != 0 {
+			} else if i < len(ps.paramOIDs) && ps.paramOIDs[i] != 0 {
 				targetOID = ps.paramOIDs[i]
 			}
 			if targetOID == 0 {
@@ -1545,7 +1541,7 @@ func (c *connHandler) handleBind(payload []byte) error {
 				arena []byte
 				err   error
 			)
-			if fmtCode == FormatBinary && i < len(ps.anyArrayParams) && ps.anyArrayParams[i] && isPGArrayOID(oid) {
+			if fmtCode == FormatBinary && isPGArrayOID(oid) {
 				var txt []byte
 				txt, err = decodePGArrayBinaryToText(payload[off:off+pLen], oid)
 				if err == nil {
@@ -1566,7 +1562,7 @@ func (c *connHandler) handleBind(payload []byte) error {
 				val any
 				err error
 			)
-			if fmtCode == FormatBinary && i < len(ps.anyArrayParams) && ps.anyArrayParams[i] && isPGArrayOID(oid) {
+			if fmtCode == FormatBinary && isPGArrayOID(oid) {
 				var txt []byte
 				txt, err = decodePGArrayBinaryToText(payload[off:off+pLen], oid)
 				if err == nil {
@@ -4948,7 +4944,15 @@ func (c *connHandler) collectExprSubqueryParamOIDs(e tdbsql.Expr, oids []uint32,
 }
 
 func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
-	return sqlTypeToParamOID(tdbsql.InferExprType(e, scope.exprTypeScope(nil)))
+	return inferParamExprOIDWithParams(e, scope, nil)
+}
+
+func inferParamExprOIDWithParams(e tdbsql.Expr, scope *selectSchemaScope, params []uint32) uint32 {
+	t := tdbsql.InferExprType(e, scope.exprTypeScope(params))
+	if t.Kind == tdbsql.SQLTypeUntypedLiteral {
+		return OIDText
+	}
+	return sqlTypeToParamOID(t)
 }
 
 // fixedBinaryOperandOID returns the parameter OID dictated directly by an
@@ -5009,24 +5013,24 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	}
 	switch x := e.(type) {
 	case *tdbsql.BinaryExpr:
+		collectExprParamOIDs(x.Left, scope, out)
+		collectExprParamOIDs(x.Right, scope, out)
 		fixedOID := fixedBinaryOperandOID(x.Op)
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Left, scope)); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOIDWithParams(x.Left, scope, out)); oid != 0 {
 				out[pe.Index] = oid
 			}
 		}
 		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOID(x.Right, scope)); oid != 0 {
+			if oid := resolveBinaryParamOID(x.Op, fixedOID, inferParamExprOIDWithParams(x.Right, scope, out)); oid != 0 {
 				out[pe.Index] = oid
 			}
 		}
 		if pe, ok := quantifiedArrayParamExpr(x.Right); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if arrOID := scalarOIDToArrayOID(inferParamExprOID(x.Left, scope)); arrOID != 0 {
+			if arrOID := scalarOIDToArrayOID(inferParamExprOIDWithParams(x.Left, scope, out)); arrOID != 0 {
 				out[pe.Index] = reconcileQuantifiedArrayOID(out[pe.Index], arrOID)
 			}
 		}
-		collectExprParamOIDs(x.Left, scope, out)
-		collectExprParamOIDs(x.Right, scope, out)
 	case *tdbsql.UnaryExpr:
 		if x.Op == query.OpBitNot {
 			if pe, ok := x.Child.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
@@ -5220,148 +5224,6 @@ func reconcileQuantifiedArrayOID(existing, candidate uint32) uint32 {
 		return OIDInt2Array
 	}
 	return existing
-}
-
-func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
-	if ast == nil || nParams <= 0 {
-		return nil
-	}
-	var counts []int
-	inc := func(idx int) {
-		if idx < 0 || idx >= nParams {
-			return
-		}
-		if counts == nil {
-			counts = make([]int, nParams)
-		}
-		counts[idx]++
-	}
-	var walkSelect func(s *tdbsql.SelectStmt)
-	var walkExpr func(e tdbsql.Expr)
-	walkExpr = func(e tdbsql.Expr) {
-		if e == nil {
-			return
-		}
-		switch x := e.(type) {
-		case *tdbsql.BinaryExpr:
-			if pe, ok := quantifiedArrayParamExpr(x.Right); ok {
-				inc(pe.Index)
-			}
-			walkExpr(x.Left)
-			walkExpr(x.Right)
-		case *tdbsql.UnaryExpr:
-			walkExpr(x.Child)
-		case *tdbsql.BetweenExpr:
-			walkExpr(x.Child)
-			walkExpr(x.Low)
-			walkExpr(x.High)
-		case *tdbsql.InExpr:
-			walkExpr(x.Child)
-			for _, item := range x.List {
-				walkExpr(item)
-			}
-		case *tdbsql.FuncExpr:
-			for _, arg := range x.Args {
-				walkExpr(arg)
-			}
-		case *tdbsql.ArrayExpr:
-			for _, elem := range x.Elements {
-				walkExpr(elem)
-			}
-		case *tdbsql.SubscriptExpr:
-			walkExpr(x.Target)
-			walkExpr(x.Index)
-		case *tdbsql.CastExpr:
-			walkExpr(x.Expr)
-		case *tdbsql.CaseExpr:
-			walkExpr(x.Operand)
-			for _, w := range x.Whens {
-				walkExpr(w.Cond)
-				walkExpr(w.Result)
-			}
-			walkExpr(x.Else)
-		case *tdbsql.InSubqueryExpr:
-			walkExpr(x.Child)
-			walkSelect(x.Query)
-		case *tdbsql.ExistsExpr:
-			walkSelect(x.Query)
-		case *tdbsql.SubqueryExpr:
-			walkSelect(x.Query)
-		}
-	}
-	walkSelect = func(s *tdbsql.SelectStmt) {
-		if s == nil {
-			return
-		}
-		for _, cte := range s.With {
-			if cte != nil {
-				walkSelect(cte.Query)
-			}
-		}
-		walkSelect(s.From.Subquery)
-		if s.Join != nil {
-			walkSelect(s.Join.Subquery)
-			walkExpr(s.Join.OnExpr)
-		}
-		for _, ej := range s.ExtraJoins {
-			if ej != nil {
-				walkSelect(ej.Subquery)
-				walkExpr(ej.OnExpr)
-			}
-		}
-		for _, item := range s.Select {
-			if !item.Star {
-				walkExpr(item.Expr)
-			}
-		}
-		walkExpr(s.Where)
-		for _, ge := range s.GroupBy {
-			walkExpr(ge)
-		}
-		walkExpr(s.Having)
-		for _, ob := range s.OrderBy {
-			walkExpr(ob.Expr)
-		}
-		for _, rhs := range s.SetOpQueries() {
-			walkSelect(rhs)
-		}
-	}
-	switch s := ast.(type) {
-	case *tdbsql.ExplainDMLStmt:
-		return countQuantifiedArrayParamUses(s.Target, nParams)
-	case *tdbsql.SelectStmt:
-		walkSelect(s)
-	case *tdbsql.DeleteStmt:
-		walkExpr(s.Where)
-		for _, item := range s.Returning {
-			if !item.Star {
-				walkExpr(item.Expr)
-			}
-		}
-	case *tdbsql.UpdateStmt:
-		for _, a := range s.Assignments {
-			walkExpr(a.Value)
-		}
-		walkExpr(s.Where)
-		for _, item := range s.Returning {
-			if !item.Star {
-				walkExpr(item.Expr)
-			}
-		}
-	case *tdbsql.InsertStmt:
-		walkSelect(s.Select)
-		for _, row := range s.Rows {
-			for _, expr := range row {
-				walkExpr(expr)
-			}
-		}
-		for _, item := range s.Returning {
-			if !item.Star {
-				walkExpr(item.Expr)
-			}
-		}
-	}
-	return counts
 }
 
 func quantifiedArrayParamExpr(e tdbsql.Expr) (*tdbsql.ParamExpr, bool) {

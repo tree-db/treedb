@@ -99,7 +99,7 @@ func TestPGWire_ArrayToString(t *testing.T) {
 	}
 	expectMsg(t, c, respReadyForQuery)
 
-	// The binary encoding of an empty int4 array has no dimensions or NULLs.
+	// Binary-encoded empty int4 array decodes to "{}" and yields "" from array_to_string.
 	binaryArray := make([]byte, 12)
 	binary.BigEndian.PutUint32(binaryArray[8:], OIDInt4)
 	c.writeBind("", "arr", []int16{FormatBinary, FormatText, FormatText}, [][]byte{binaryArray, []byte(","), nil}, nil)
@@ -107,9 +107,14 @@ func TestPGWire_ArrayToString(t *testing.T) {
 	c.writeSync()
 	expectMsg(t, c, respBindComplete)
 	typ, payload, err = c.readMsg()
-	if err != nil || typ != respError || parseErrorPayload(payload).Code != "42846" {
-		t.Fatalf("unsupported binary-array cast = %q %v %v", typ, payload, err)
+	if err != nil || typ != respDataRow {
+		t.Fatalf("binary empty int4 array bind result = %q %v %v", typ, payload, err)
 	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || len(row[0]) != 0 {
+		t.Fatalf("binary empty int4 array bind returned %q, want empty string", row)
+	}
+	expectMsg(t, c, respCommandComplete)
 	expectMsg(t, c, respReadyForQuery)
 }
 

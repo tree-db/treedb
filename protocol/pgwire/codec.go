@@ -448,8 +448,16 @@ func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
 			elemOID = OIDInt4
 		case OIDTextArray:
 			elemOID = OIDText
+		case OIDBPCharArray:
+			elemOID = 1042
 		case OIDVarcharArray:
 			elemOID = OIDVarchar
+		case OIDDateArray:
+			elemOID = OIDDate
+		case OIDTimestampArray:
+			elemOID = OIDTimestamp
+		case OIDTimestamptzArray:
+			elemOID = OIDTimestamptz
 		case OIDInt8Array:
 			elemOID = OIDInt8
 		case OIDFloat4Array:
@@ -558,6 +566,18 @@ func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
 				buf[23] = '-'
 				hex.Encode(buf[24:36], raw[10:16])
 				out = append(out, buf[:]...)
+			case OIDDate:
+				s, err := decodePGDateBinary(raw)
+				if err != nil {
+					return err
+				}
+				out = append(out, s...)
+			case OIDTimestamp, OIDTimestamptz:
+				s, err := decodePGTimestampBinary(raw, elemOID)
+				if err != nil {
+					return err
+				}
+				out = appendPGTextArrayElem(out, s)
 			case OIDText, OIDVarchar, OIDName, OIDJSON, 1042:
 				out = appendPGTextArrayElem(out, string(raw))
 			default:

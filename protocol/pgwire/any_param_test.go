@@ -604,6 +604,60 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "f" || rows[0][1] != "t" {
 		t.Fatalf("binary repeated wrapped ANY = %v, want [[f t]]", rows)
 	}
+
+	// 25. Untyped string literal LHS in ANY($1) infers OIDTextArray (PR #889 PRRT_kwDOWSOVKs7HLHY2).
+	const qStrLitAny = `SELECT 'abc' = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "str_lit_any", qStrLitAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("string literal ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "str_lit_any", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"abc", "def"})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary 'abc' = ANY({'abc','def'}) = %v, want [[t]]", rows)
+	}
+	rows = execBoundRows(t, c, "str_lit_any", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"xyz"})})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary 'abc' = ANY({'xyz'}) = %v, want [[f]]", rows)
+	}
+
+	// 26. Arithmetic with untyped operand on LHS of ANY($2) / = $2 (PR #889 PRRT_kwDOWSOVKs7HLHY8).
+	const qUntypedIntAddAny = `SELECT ($1 + 1) = ANY($2)`
+	gotOIDs = describeParamOIDs(t, c, "untyped_int_add_any", qUntypedIntAddAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8, OIDInt8Array}) {
+		t.Fatalf("($1 + 1) = ANY($2) param OIDs = %v, want [%d %d]", gotOIDs, OIDInt8, OIDInt8Array)
+	}
+	var binInt4 [8]byte
+	binary.BigEndian.PutUint64(binInt4[:], uint64(4))
+	rows = execBoundRows(t, c, "untyped_int_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binInt4[:], encodeBinaryInt8Array([]int64{5})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary (4 + 1) = ANY({5}) = %v, want [[t]]", rows)
+	}
+	rows = execBoundRows(t, c, "untyped_int_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binInt4[:], encodeBinaryInt8Array([]int64{6})})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary (4 + 1) = ANY({6}) = %v, want [[f]]", rows)
+	}
+
+	const qUntypedFloatAddAny = `SELECT ($1 + 1.5) = ANY($2)`
+	gotOIDs = describeParamOIDs(t, c, "untyped_float_add_any", qUntypedFloatAddAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDFloat8, OIDFloat8Array}) {
+		t.Fatalf("($1 + 1.5) = ANY($2) param OIDs = %v, want [%d %d]", gotOIDs, OIDFloat8, OIDFloat8Array)
+	}
+	var binFloat2 [8]byte
+	binary.BigEndian.PutUint64(binFloat2[:], math.Float64bits(2.0))
+	rows = execBoundRows(t, c, "untyped_float_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binFloat2[:], encodeBinaryFloat8Array([]float64{3.5})})
+	if len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("binary (2.0 + 1.5) = ANY({3.5}) = %v, want [[t]]", rows)
+	}
+	rows = execBoundRows(t, c, "untyped_float_add_any", []int16{FormatBinary, FormatBinary}, [][]byte{binFloat2[:], encodeBinaryFloat8Array([]float64{4.0})})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary (2.0 + 1.5) = ANY({4.0}) = %v, want [[f]]", rows)
+	}
+
+	const qUntypedAddEq = `SELECT (1 + $1) = $2`
+	gotOIDs = describeParamOIDs(t, c, "untyped_add_eq", qUntypedAddEq)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8, OIDInt8}) {
+		t.Fatalf("(1 + $1) = $2 param OIDs = %v, want [%d %d]", gotOIDs, OIDInt8, OIDInt8)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

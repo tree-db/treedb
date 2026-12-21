@@ -1592,9 +1592,14 @@ func execPartitionedUpdate(
 			connector: &Connector{mgr: mgr, cfg: connectorConfig{queryOpts: qOpts}},
 			activeTx:  tx,
 		}
+		defer func() { releaseTxDDLUnlock(tmpConn.detachTxDDLUnlock()) }()
 		var staged map[string]map[string][]byte
 		n, err := execPartitionedUpdateInTx(ctx, tmpConn, mgr, tx, &staged, partMeta, stmt, params, qOpts)
 		if err != nil {
+			_ = tx.Abort()
+			return 0, stats, err
+		}
+		if err := tmpConn.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
 			_ = tx.Abort()
 			return 0, stats, err
 		}
@@ -1667,8 +1672,13 @@ func execPartitionedUpdateReturning(
 			connector: &Connector{mgr: mgr, cfg: connectorConfig{queryOpts: qOpts}},
 			activeTx:  tx,
 		}
+		defer func() { releaseTxDDLUnlock(tmpConn.detachTxDDLUnlock()) }()
 		rows, err := tmpConn.execPartitionedUpdateReturningInTx(ctx, partMeta, stmt, params)
 		if err != nil {
+			_ = tx.Abort()
+			return nil, stats, err
+		}
+		if err := tmpConn.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
 			_ = tx.Abort()
 			return nil, stats, err
 		}
@@ -1752,6 +1762,7 @@ func execPartitionedUpdateInTx(
 	}
 	var total int64
 	if err := withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
+		updCols := updateAssignmentColumns(stmt.Assignments)
 		for _, child := range children {
 			if pfMap != nil && pfMap[child.Name] == nil {
 				continue
@@ -1760,10 +1771,20 @@ func execPartitionedUpdateInTx(
 			if pfMap != nil {
 				childCtx = withPreflightedChildUpdate(ctx, pfMap[child.Name])
 			}
+			if conn != nil {
+				if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, 1); err != nil {
+					return err
+				}
+			}
 			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
 			n, uErr := execUpdateInTx(childCtx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
 			if uErr != nil {
 				return uErr
+			}
+			if conn != nil {
+				if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
+					return err
+				}
 			}
 			total += n
 		}

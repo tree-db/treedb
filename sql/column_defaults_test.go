@@ -4132,3 +4132,94 @@ func TestColumnDefaultsPartitionedDirectExecUpdateCheckAndConstFromAtomicity(t *
 		t.Fatalf("child 2 row 11 mutated on rollback: v11=%d err=%v, want 20", v11, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedTempTxDeferredFKDDLBarrierAndChildTriggers(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	// 1. INITIALLY DEFERRED FK violation must be rejected on commit for multi-partition DEFAULT UPDATE.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_ref (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE ref: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dfk_ref (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ref: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_p (id INT NOT NULL, ref_id INT NOT NULL DEFAULT 999 REFERENCES part_dfk_ref(id) DEFERRABLE INITIALLY DEFERRED) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_dfk_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_c1 PARTITION OF part_dfk_p FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_dfk_c2 PARTITION OF part_dfk_p FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_dfk_p (id, ref_id) VALUES (1, 1), (11, 1)`); err != nil {
+		t.Fatalf("INSERT part_dfk_p: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_dfk_p SET ref_id = DEFAULT`); err == nil {
+		t.Fatal("expected deferred FK violation on multi-partition DEFAULT UPDATE commit")
+	}
+	var r1, r11 int64
+	if err := db.QueryRowContext(ctx, `SELECT ref_id FROM part_dfk_p WHERE id = 1`).Scan(&r1); err != nil || r1 != 1 {
+		t.Fatalf("part_dfk_p id=1 mutated: ref_id=%d err=%v, want 1", r1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT ref_id FROM part_dfk_p WHERE id = 11`).Scan(&r11); err != nil || r11 != 1 {
+		t.Fatalf("part_dfk_p id=11 mutated: ref_id=%d err=%v, want 1", r11, err)
+	}
+
+	// 2. Subsequent CREATE TABLE after multi-partition DEFAULT UPDATE ... RETURNING
+	// (both failure and success paths) must NOT deadlock on txDDLUnlock.
+	rows, err := db.QueryContext(ctx, `UPDATE part_dfk_p SET ref_id = DEFAULT RETURNING id, ref_id`)
+	if err == nil {
+		rows.Close()
+		t.Fatal("expected deferred FK violation on multi-partition DEFAULT UPDATE RETURNING")
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ddl_after_fail (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE after failed RETURNING deadlocked/failed: %v", err)
+	}
+
+	// 3. AFTER UPDATE trigger on affected child partitions fires for each updated row.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ctrg: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_c1 PARTITION OF part_ctrg FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_c2 PARTITION OF part_ctrg FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ctrg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION part_ctrg_fn() RETURNS TRIGGER AS $$ INSERT INTO part_ctrg_log (msg) VALUES ('hit'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_ctrg_t1 AFTER UPDATE ON part_ctrg_c1 FOR EACH ROW EXECUTE FUNCTION part_ctrg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER part_ctrg_t2 AFTER UPDATE ON part_ctrg_c2 FOR EACH ROW EXECUTE FUNCTION part_ctrg_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_ctrg (id, v) VALUES (1, 10), (11, 20)`); err != nil {
+		t.Fatalf("INSERT part_ctrg: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_ctrg SET v = DEFAULT`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	updStmt := parsed.(*tdbsql.UpdateStmt)
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, updStmt, nil, query.QueryOptions{}, 1); err != nil {
+		t.Fatalf("direct ExecUpdate with child triggers failed: %v", err)
+	}
+	var hitCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_ctrg_log`).Scan(&hitCount); err != nil || hitCount != 2 {
+		t.Fatalf("child trigger hitCount=%d (err=%v), want 2", hitCount, err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_ddl_after_ok (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE after successful multi-partition DEFAULT UPDATE deadlocked/failed: %v", err)
+	}
+}

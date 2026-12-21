@@ -255,6 +255,7 @@ func (t *memTable) exprTypeScope() ExprTypeScope {
 			}
 			return SQLType{}, false
 		},
+		LookupParam: declaredParamLookup(declaredParamTypesFromContext(t.catalogCtx)),
 	}
 }
 
@@ -7270,7 +7271,8 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 		var err error
 		if arr, ok := n.Expr.(*ArrayExpr); ok {
 			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
-				v, err = evalValidatedStaticArrayExprShapeOnly(arr, targetElem, ExprTypeScope{}, params, func(elem Expr) (query.Value, error) {
+				scope := ExprTypeScope{LookupParam: declaredParamLookup(declaredParamTypesFromContext(ctx))}
+				v, err = evalValidatedStaticArrayExprShapeOnly(arr, targetElem, scope, params, func(elem Expr) (query.Value, error) {
 					return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
 				})
 			} else {
@@ -7284,7 +7286,8 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 		}
 		return evalSQLCastExprValueWithLookupContext(ctx, n.Expr, v, n.TargetType, lookup)
 	case *ArrayExpr:
-		return evalValidatedStaticArrayExpr(n, ExprTypeScope{}, params, func(elem Expr) (query.Value, error) {
+		scope := ExprTypeScope{LookupParam: declaredParamLookup(declaredParamTypesFromContext(ctx))}
+		return evalValidatedStaticArrayExpr(n, scope, params, func(elem Expr) (query.Value, error) {
 			return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
 		})
 	case *SubscriptExpr:

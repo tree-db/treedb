@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"testing"
@@ -686,6 +687,74 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 	if i, ok := nifDiff.(int64); !ok || i != 1 {
 		t.Fatalf("NULLIF int8[] arithmetic = %#v (%T), want int64(1)", nifDiff, nifDiff)
 	}
+
+	// Nested NULLIF inside COALESCE must infer NULLIF's un-widened first argument (PRRT_kwDOWSOVKs7HMdwI).
+	for _, q := range []string{
+		`SELECT COALESCE(NULLIF(ARRAY[9007199254740993]::int8[], ARRAY[0]::float8[]), ARRAY[0]::float8[])[1] - 9007199254740992`,
+		`SELECT COALESCE(CASE WHEN true THEN NULLIF(ARRAY[9007199254740993]::int8[], ARRAY[0]::float8[]) ELSE NULL END, ARRAY[0]::float8[])[1] - 9007199254740992`,
+	} {
+		var got any
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		if f, ok := got.(float64); !ok || f != 0 {
+			t.Fatalf("%s: got %#v (%T), want float64(0)", q, got, got)
+		}
+	}
+
+	// ARRAY_FILL recognized as array-producing branch (PRRT_kwDOWSOVKs7HMdwS).
+	var af int64
+	if err := db.QueryRow(`SELECT (CASE WHEN false THEN array_fill(1, ARRAY[2]) ELSE '{3,4}' END)[2]`).Scan(&af); err != nil {
+		t.Fatalf("CASE array_fill valid fallback: %v", err)
+	}
+	if af != 4 {
+		t.Fatalf("CASE array_fill valid fallback = %d, want 4", af)
+	}
+	err = db.QueryRow(`SELECT COALESCE(array_fill(1, ARRAY[2]), 'bad')`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(array_fill(1, ARRAY[2]), 'bad')", err, "22P02")
+	err = db.QueryRow(`SELECT COALESCE(array_fill(1, ARRAY[2]), 99)`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(array_fill(1, ARRAY[2]), 99)", err, "42804")
+
+	// Non-literal text expression inside validated scalar constructor rejects with 42804 (PRRT_kwDOWSOVKs7HMdwX).
+	err = db.QueryRow(`SELECT ARRAY['{}'::jsonb, NULLIF('bad', 'x')]`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "ARRAY['{}'::jsonb, NULLIF('bad', 'x')]", err, "42804")
+	err = db.QueryRow(`SELECT ARRAY['2024-01-01'::date, NULLIF('bad', 'x')]`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "ARRAY['2024-01-01'::date, NULLIF('bad', 'x')]", err, "42804")
+
+	// Declared PREPARE parameter types propagate into lowering scopes (PRRT_kwDOWSOVKs7HMdwB).
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `PREPARE p_txt AS SELECT COALESCE(parse_ident(NULL), $1)[2]`); err == nil {
+		// Unannotated prepare without explicit type is allowed; drop it for the typed check below.
+		_, _ = conn.ExecContext(context.Background(), `DEALLOCATE p_txt`)
+	}
+	if _, err := conn.ExecContext(context.Background(), `PREPARE p_typed_txt(text) AS SELECT COALESCE(parse_ident(NULL), $1)[2]`); err != nil {
+		t.Fatalf("PREPARE p_typed_txt(text): %v", err)
+	}
+	err = conn.QueryRowContext(context.Background(), `EXECUTE p_typed_txt('{a,b}')`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "EXECUTE p_typed_txt('{a,b}')", err, "42804")
+	if _, err := conn.ExecContext(context.Background(), `PREPARE p_typed_arr(text[]) AS SELECT COALESCE(parse_ident(NULL), $1)[2]`); err != nil {
+		t.Fatalf("PREPARE p_typed_arr(text[]): %v", err)
+	}
+	var pArr string
+	if err := conn.QueryRowContext(context.Background(), `EXECUTE p_typed_arr('{a,b}')`).Scan(&pArr); err != nil || pArr != "b" {
+		t.Fatalf("EXECUTE p_typed_arr('{a,b}') = (%q, %v), want (b, nil)", pArr, err)
+	}
+	// Table-backed PREPARE/EXECUTE path (sql/compiler.go).
+	if _, err := conn.ExecContext(context.Background(), `CREATE TABLE prep_arr_t (id INT, tags TEXT[])`); err != nil {
+		t.Fatalf("CREATE TABLE prep_arr_t: %v", err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `INSERT INTO prep_arr_t (id, tags) VALUES (1, NULL)`); err != nil {
+		t.Fatalf("INSERT prep_arr_t: %v", err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `PREPARE p_tbl_txt(text) AS SELECT COALESCE(tags, $1) FROM prep_arr_t`); err != nil {
+		t.Fatalf("PREPARE p_tbl_txt(text): %v", err)
+	}
+	err = conn.QueryRowContext(context.Background(), `EXECUTE p_tbl_txt('{a,b}')`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "table-backed EXECUTE p_tbl_txt('{a,b}')", err, "42804")
 
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string

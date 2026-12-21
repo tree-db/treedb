@@ -2275,6 +2275,7 @@ func (c *selectCompiler) exprTypeScope() ExprTypeScope {
 			}
 			return SQLType{}, false
 		},
+		LookupParam: declaredParamLookup(declaredParamTypesFromContext(c.catalogCtx)),
 	}
 }
 

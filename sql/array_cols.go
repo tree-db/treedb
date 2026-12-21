@@ -569,21 +569,28 @@ func withRuntimeParamScope(scope ExprTypeScope, params []ParamValue) ExprTypeSco
 	return scope
 }
 
-// inferArrayBranchType returns InferExprType(e, scope), and when an expression
-// cannot be typed statically (e.g. ARRAY[$1] or CASE/COALESCE/NULLIF wrapping
-// it), preserves its array identity by recursively resolving untyped elements
-// via available runtime parameter values (while respecting LookupParam) and
-// defaulting untyped-only constructors to null[] so sibling coercion and
-// scalar/array mismatch checks still fire.
+func declaredParamLookup(types []SQLType) func(int) (SQLType, bool) {
+	if len(types) == 0 {
+		return nil
+	}
+	return func(idx int) (SQLType, bool) {
+		if idx >= 0 && idx < len(types) && types[idx].Kind != SQLTypeUnknown {
+			return types[idx], true
+		}
+		return SQLType{}, false
+	}
+}
+
+// inferArrayBranchType returns the effective SQLType of e for array branch
+// coercion and widening. It uses runtime parameter kinds (respecting declared
+// LookupParam types), preserves NULLIF's un-widened first array argument type,
+// recognizes ARRAY_FILL as array-producing, and preserves array identity for
+// untyped-only constructors (e.g. ARRAY[$1]) across nested branches.
 func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLType {
 	if e == nil {
 		return SQLType{Kind: SQLTypeUnknown}
 	}
 	pScope := withRuntimeParamScope(scope, params)
-	t := InferExprType(e, pScope)
-	if t.Kind != SQLTypeUnknown {
-		return t
-	}
 	switch x := e.(type) {
 	case *ArrayExpr:
 		if len(x.Elements) == 0 {
@@ -696,19 +703,38 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 			if second.Kind == SQLTypeNull || second.Kind == SQLTypeUntypedLiteral || second.Kind == SQLTypeUntypedParam {
 				return first
 			}
+			// Preserve compatibility check, but return first's actual type because
+			// NULLIF lowering does not widen its first array argument.
 			pair := [2]SQLType{first, second}
-			merged, err := MergeBranchTypes(pair[:])
-			if err != nil {
+			if _, err := MergeBranchTypes(pair[:]); err != nil {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
-			return merged
+			return first
+		case "ARRAY_FILL":
+			if len(x.Args) == 0 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			elem := inferArrayBranchType(x.Args[0], pScope, params)
+			dims := 1
+			if len(x.Args) >= 2 {
+				if arr, ok := x.Args[1].(*ArrayExpr); ok && len(arr.Elements) > 0 {
+					dims = len(arr.Elements)
+				}
+			}
+			if elem.Kind == SQLTypeUnknown || elem.Kind == SQLTypeUntypedLiteral || elem.Kind == SQLTypeUntypedParam || elem.Kind == SQLTypeNull {
+				return SQLType{Kind: SQLTypeArray, ElemKind: SQLTypeNull, ArrayDims: dims}
+			}
+			if elem.Kind == SQLTypeArray {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeArray, ElemKind: elem.Kind, ArrayDims: dims}
 		}
 	case *WindowExpr:
 		if x.Func != nil {
 			return inferArrayBranchType(x.Func, pScope, params)
 		}
 	}
-	return t
+	return InferExprType(e, pScope)
 }
 
 func scalarElementCastTarget(k SQLTypeKind) string {
@@ -798,6 +824,11 @@ func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs
 	}
 	for i, a := range astArgs {
 		t := InferExprType(a, pScope)
+		if (t.Kind == SQLTypeUntypedLiteral || t.Kind == SQLTypeUntypedParam) &&
+			i < len(args) && args[i] != nil &&
+			args[i].Kind != query.ExprLiteral && args[i].Kind != query.ExprParamRef {
+			t = SQLType{Kind: SQLTypeText}
+		}
 		if t.Kind == SQLTypeArray {
 			return nil
 		}
@@ -1011,6 +1042,20 @@ func coerceArrayBranchArgsWithMode(scope ExprTypeScope, params []ParamValue, ast
 	for i, t := range branchTypes {
 		if i >= len(args) || args[i] == nil {
 			continue
+		}
+		if t.Kind == SQLTypeArray && args[i].Kind == query.ExprParamRef {
+			idx := args[i].ParamIndex
+			if idx >= 0 && idx < len(params) && !params[idx].IsVec && params[idx].Val.Kind == query.KindString {
+				paramElem, ok := arrayCoercionElemTarget(t)
+				if !ok {
+					paramElem = elemType
+				}
+				coerced, err := coerceUntypedPGArrayValue(params[idx].Val, paramElem)
+				if err != nil {
+					return err
+				}
+				args[i] = query.Lit(coerced)
+			}
 		}
 		if widenTyped {
 			if target, needsCast := arrayBranchNeedsElementCast(t, merged); needsCast {

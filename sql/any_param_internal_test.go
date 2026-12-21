@@ -30,3 +30,23 @@ func TestLowerQuantifiedArrayParamExpr_PreservesNativeArray(t *testing.T) {
 		t.Fatalf("element mutated = %+v, want float64(1.4)", got.Lit.Elems[0])
 	}
 }
+
+func TestLowerQuantifiedArrayParamExpr_PreservesRuntimeParamRefArray(t *testing.T) {
+	lhs := &IdentExpr{Parts: []string{"id"}}
+	arrArg := &ParamExpr{Index: 0}
+	paramRef := query.Param(0)
+	lookup := func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+		if len(id.Parts) == 1 && id.Parts[0] == "id" {
+			return collections.RowColInt64, false, true
+		}
+		return collections.RowColString, false, false
+	}
+
+	got, err := lowerQuantifiedArrayParamExpr(context.Background(), lhs, arrArg, paramRef, lookup, nil)
+	if err != nil {
+		t.Fatalf("lowerQuantifiedArrayParamExpr(paramRef): %v", err)
+	}
+	if got.Kind != query.ExprFunc || got.FuncName != "QUANT_ARR_PARAM" {
+		t.Fatalf("expected QUANT_ARR_PARAM wrapper for ExprParamRef, got %+v", got)
+	}
+}

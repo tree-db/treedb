@@ -685,7 +685,22 @@ func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExp
 	if target == "" {
 		return arrExpr, nil
 	}
-	return lowerSQLCastExprWithLookupContext(ctx, arrArg, arrExpr, target, sessionLookup)
+	casted, err := lowerSQLCastExprWithLookupContext(ctx, arrArg, arrExpr, target, sessionLookup)
+	if err != nil {
+		return nil, err
+	}
+	if arrExpr != nil && arrExpr.Kind == query.ExprParamRef {
+		return query.CallCustom("QUANT_ARR_PARAM", func(args []query.Value) (query.Value, error) {
+			if len(args) != 2 {
+				return query.NullValue(), nil
+			}
+			if args[0].Kind == query.KindArray {
+				return args[0], nil
+			}
+			return args[1], nil
+		}, arrExpr, casted), nil
+	}
+	return casted, nil
 }
 
 func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *query.Expr) (*query.Expr, error) {

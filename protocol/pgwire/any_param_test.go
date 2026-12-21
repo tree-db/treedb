@@ -479,6 +479,17 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "1" || rows[0][1] != "f" {
 		t.Fatalf("backtick_any = %v, want [[1 f]]", rows)
 	}
+
+	// 22. CTE column alias list: WITH n(x) AS (SELECT id FROM notes) SELECT x FROM n WHERE x = ANY($1).
+	const qCTEAlias = `WITH n(x) AS (SELECT id FROM notes) SELECT x FROM n WHERE x = ANY($1) ORDER BY x`
+	gotOIDs = describeParamOIDs(t, c, "cte_alias_any", qCTEAlias)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("CTE alias ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "cte_alias_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 3})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary CTE alias ANY = %v, want ids=1,3", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

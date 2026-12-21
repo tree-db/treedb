@@ -3475,7 +3475,16 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 			if cte == nil || cte.Query == nil {
 				continue
 			}
-			ctes[cte.Name] = c.describeSelectASTWithContext(cte.Query, nil, false, ctes, nil, nil)
+			cols := c.describeSelectASTWithContext(cte.Query, nil, false, ctes, nil, nil)
+			if len(cte.Columns) > 0 && len(cols) > 0 {
+				aliased := make([]colDesc, len(cols))
+				copy(aliased, cols)
+				for i := 0; i < len(cte.Columns) && i < len(aliased); i++ {
+					aliased[i].Name = cte.Columns[i]
+				}
+				cols = aliased
+			}
+			ctes[cte.Name] = cols
 		}
 	}
 	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, ctes, nil, nil, false)

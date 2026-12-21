@@ -385,6 +385,30 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "it's ANY($1)" || rows[0][1] != "f" {
 		t.Fatalf("escape_str_any = %v, want [[it's ANY($1) f]]", rows)
 	}
+
+	// 15. Quantified ANY($n) inside IN subquery and UNION ALL second branch (PR #836 round-7 finding 1).
+	const qInSubq = `SELECT id FROM notes WHERE id IN (SELECT id FROM notes WHERE id = ANY($1)) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "in_subq_any", qInSubq)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("IN subquery ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "in_subq_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 3})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary IN subquery ANY({1,3}) = %v, want ids=1,3", rows)
+	}
+
+	const qUnionAll = `SELECT id FROM notes WHERE id = ANY($1) UNION ALL SELECT id FROM notes WHERE title = ANY($2)`
+	gotOIDs = describeParamOIDs(t, c, "union_all_any", qUnionAll)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array, OIDTextArray}) {
+		t.Fatalf("UNION ALL ANY param OIDs = %v, want [%d %d]", gotOIDs, OIDInt8Array, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "union_all_any", []int16{FormatBinary, FormatBinary}, [][]byte{
+		encodeBinaryInt8Array([]int64{1}),
+		encodeBinaryTextArray([]string{"gamma note"}),
+	})
+	if len(rows) != 2 {
+		t.Fatalf("binary UNION ALL ANY = %v, want 2 rows", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

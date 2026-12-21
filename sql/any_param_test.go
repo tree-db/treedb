@@ -209,4 +209,16 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qHavingAvg, "{1.0,2.5}"); !slices.Equal(got, []int64{1}) {
 		t.Fatalf("HAVING AVG(id) = ANY('{1.0,2.5}') = %v, want [1]", got)
 	}
+
+	// GCD(id, 1) = ANY($1) (PR #836 round-7 finding 2).
+	const qExprGCD = `SELECT id FROM notes WHERE GCD(id, 1) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprGCD, "{1}"); !slices.Equal(got, []int64{1, 2, 3}) {
+		t.Fatalf("GCD(id, 1) = ANY('{1}') = %v, want [1 2 3]", got)
+	}
+
+	// CAST(id AS INT) = ANY($1) accepts int64 values above int32 max (PR #836 round-7 finding 3).
+	const qCastIntWide = `SELECT id FROM notes WHERE CAST(id AS INT) = ANY($1) ORDER BY id`
+	if got := queryIDs(qCastIntWide, "{4294967296,2}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("CAST(id AS INT) = ANY('{4294967296,2}') = %v, want [2]", got)
+	}
 }

@@ -457,6 +457,9 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 	case *CastExpr:
 		base := stripCastTypeModifier(x.TargetType)
 		if !strings.HasSuffix(base, "[]") && base != "" {
+			if isQuantifiedIntCastTarget(base) {
+				return "INT8[]"
+			}
 			return base + "[]"
 		}
 	case *BinaryExpr:
@@ -530,7 +533,7 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 				}
 			}
 			return out
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "MOD", "DIV", "ASCII":
 			return "INT8[]"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
 			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":

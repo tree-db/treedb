@@ -29,6 +29,21 @@ type valuesSetOp struct {
 	locking  *SelectLockingClause
 }
 
+// SetOpQueries returns the right-hand branch SelectStmts attached to s via
+// UNION / UNION ALL set operations, if any.
+func (s *SelectStmt) SetOpQueries() []*SelectStmt {
+	if s == nil || s.setOp == nil || len(s.setOp.branches) == 0 {
+		return nil
+	}
+	out := make([]*SelectStmt, 0, len(s.setOp.branches))
+	for _, br := range s.setOp.branches {
+		if br.rhs != nil {
+			out = append(out, br.rhs)
+		}
+	}
+	return out
+}
+
 // isPeekValuesQuery reports whether "(" at the cursor begins a parenthesized
 // VALUES (...) query rather than a column list such as "(values)".
 func (p *parser) isPeekValuesQuery() bool {

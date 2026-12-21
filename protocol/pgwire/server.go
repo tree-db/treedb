@@ -4745,21 +4745,78 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 	for _, item := range s.Select {
 		if !item.Star {
 			collectExprParamOIDs(item.Expr, scope, oids)
+			c.collectExprSubqueryParamOIDs(item.Expr, oids)
 		}
 	}
 	collectExprParamOIDs(s.Where, scope, oids)
+	c.collectExprSubqueryParamOIDs(s.Where, oids)
 	for _, ge := range s.GroupBy {
 		collectExprParamOIDs(ge, scope, oids)
+		c.collectExprSubqueryParamOIDs(ge, oids)
 	}
 	collectExprParamOIDs(s.Having, scope, oids)
+	c.collectExprSubqueryParamOIDs(s.Having, oids)
 	for _, ob := range s.OrderBy {
 		collectExprParamOIDs(ob.Expr, scope, oids)
+		c.collectExprSubqueryParamOIDs(ob.Expr, oids)
 	}
 	if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 		oids[pe.Index] = OIDInt8
 	}
 	if pe, ok := s.Offset.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 		oids[pe.Index] = OIDInt8
+	}
+	for _, rhs := range s.SetOpQueries() {
+		c.collectSelectParamOIDs(rhs, oids)
+	}
+}
+
+func (c *connHandler) collectExprSubqueryParamOIDs(e tdbsql.Expr, oids []uint32) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *tdbsql.InSubqueryExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids)
+		c.collectSelectParamOIDs(x.Query, oids)
+	case *tdbsql.ExistsExpr:
+		c.collectSelectParamOIDs(x.Query, oids)
+	case *tdbsql.SubqueryExpr:
+		c.collectSelectParamOIDs(x.Query, oids)
+	case *tdbsql.BinaryExpr:
+		c.collectExprSubqueryParamOIDs(x.Left, oids)
+		c.collectExprSubqueryParamOIDs(x.Right, oids)
+	case *tdbsql.UnaryExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids)
+	case *tdbsql.BetweenExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids)
+		c.collectExprSubqueryParamOIDs(x.Low, oids)
+		c.collectExprSubqueryParamOIDs(x.High, oids)
+	case *tdbsql.InExpr:
+		c.collectExprSubqueryParamOIDs(x.Child, oids)
+		for _, item := range x.List {
+			c.collectExprSubqueryParamOIDs(item, oids)
+		}
+	case *tdbsql.FuncExpr:
+		for _, arg := range x.Args {
+			c.collectExprSubqueryParamOIDs(arg, oids)
+		}
+	case *tdbsql.ArrayExpr:
+		for _, elem := range x.Elements {
+			c.collectExprSubqueryParamOIDs(elem, oids)
+		}
+	case *tdbsql.SubscriptExpr:
+		c.collectExprSubqueryParamOIDs(x.Target, oids)
+		c.collectExprSubqueryParamOIDs(x.Index, oids)
+	case *tdbsql.CastExpr:
+		c.collectExprSubqueryParamOIDs(x.Expr, oids)
+	case *tdbsql.CaseExpr:
+		c.collectExprSubqueryParamOIDs(x.Operand, oids)
+		for _, w := range x.Whens {
+			c.collectExprSubqueryParamOIDs(w.Cond, oids)
+			c.collectExprSubqueryParamOIDs(w.Result, oids)
+		}
+		c.collectExprSubqueryParamOIDs(x.Else, oids)
 	}
 }
 
@@ -5072,6 +5129,7 @@ func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
 		}
 		counts[idx]++
 	}
+	var walkSelect func(s *tdbsql.SelectStmt)
 	var walkExpr func(e tdbsql.Expr)
 	walkExpr = func(e tdbsql.Expr) {
 		if e == nil {
@@ -5115,9 +5173,15 @@ func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
 				walkExpr(w.Result)
 			}
 			walkExpr(x.Else)
+		case *tdbsql.InSubqueryExpr:
+			walkExpr(x.Child)
+			walkSelect(x.Query)
+		case *tdbsql.ExistsExpr:
+			walkSelect(x.Query)
+		case *tdbsql.SubqueryExpr:
+			walkSelect(x.Query)
 		}
 	}
-	var walkSelect func(s *tdbsql.SelectStmt)
 	walkSelect = func(s *tdbsql.SelectStmt) {
 		if s == nil {
 			return
@@ -5148,6 +5212,9 @@ func countQuantifiedArrayParamUses(ast tdbsql.Stmt, nParams int) []int {
 		walkExpr(s.Having)
 		for _, ob := range s.OrderBy {
 			walkExpr(ob.Expr)
+		}
+		for _, rhs := range s.SetOpQueries() {
+			walkSelect(rhs)
 		}
 	}
 	switch s := ast.(type) {
@@ -5234,6 +5301,7 @@ func collectQuantifiedArrayParams(ast tdbsql.Stmt, nParams int) []bool {
 		}
 		flags[idx] = true
 	}
+	var walkSelect func(s *tdbsql.SelectStmt)
 	var walkExpr func(e tdbsql.Expr)
 	walkExpr = func(e tdbsql.Expr) {
 		if e == nil {
@@ -5277,9 +5345,15 @@ func collectQuantifiedArrayParams(ast tdbsql.Stmt, nParams int) []bool {
 				walkExpr(w.Result)
 			}
 			walkExpr(x.Else)
+		case *tdbsql.InSubqueryExpr:
+			walkExpr(x.Child)
+			walkSelect(x.Query)
+		case *tdbsql.ExistsExpr:
+			walkSelect(x.Query)
+		case *tdbsql.SubqueryExpr:
+			walkSelect(x.Query)
 		}
 	}
-	var walkSelect func(s *tdbsql.SelectStmt)
 	walkSelect = func(s *tdbsql.SelectStmt) {
 		if s == nil {
 			return
@@ -5310,6 +5384,9 @@ func collectQuantifiedArrayParams(ast tdbsql.Stmt, nParams int) []bool {
 		walkExpr(s.Having)
 		for _, ob := range s.OrderBy {
 			walkExpr(ob.Expr)
+		}
+		for _, rhs := range s.SetOpQueries() {
+			walkSelect(rhs)
 		}
 	}
 	switch s := ast.(type) {

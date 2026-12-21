@@ -174,7 +174,13 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if len(args)%2 != 0 {
 			return nil, true, schemaErr("22023", "argument list must have even number of elements")
 		}
-		return query.CallCustom(upper, evalJSONBBuildObject, args...), true, nil
+		jsonValMask := make([]bool, len(args)/2)
+		for i := 1; i < len(fn.Args); i += 2 {
+			jsonValMask[i/2] = isSQLJSONTypedExpr(fn.Args[i])
+		}
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
+			return evalJSONBBuildObjectTyped(v, jsonValMask)
+		}, args...), true, nil
 
 	case "CURRENT_SETTING", "PG_CATALOG.CURRENT_SETTING":
 		if len(args) < 1 || len(args) > 2 {
@@ -608,6 +614,24 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 			return query.Value{}, err
 		}
 	}
+	if name == "search_path" {
+		if conn := catalogConn(ctx); conn != nil {
+			stmt, err := parseSetSearchPathValue(val, args[1].IsNullOrMissing(), isLocal)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if _, err := conn.execSetSearchPath(ctx, stmt); err != nil {
+				return query.Value{}, err
+			}
+			effective := conn.formatSearchPath()
+			if setter := SessionParamSetterFromContext(ctx); setter != nil {
+				if _, err := setter(name, effective, isLocal); err != nil {
+					return query.Value{}, err
+				}
+			}
+			return query.StringValue(effective), nil
+		}
+	}
 	if setter := SessionParamSetterFromContext(ctx); setter != nil {
 		got, err := setter(name, val, isLocal)
 		if err != nil {
@@ -618,7 +642,29 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 	return query.StringValue(val), nil
 }
 
-func evalJSONBBuildObject(args []query.Value) (query.Value, error) {
+func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathStmt, error) {
+	if isNull || strings.EqualFold(strings.TrimSpace(raw), "default") {
+		return &SetSearchPathStmt{Local: isLocal, ResetToDefault: true}, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return &SetSearchPathStmt{Local: isLocal}, nil
+	}
+	prefix := "SET search_path TO "
+	if isLocal {
+		prefix = "SET LOCAL search_path TO "
+	}
+	stmt, err := Parse(prefix + raw)
+	if err != nil {
+		return nil, err
+	}
+	spStmt, ok := stmt.(*SetSearchPathStmt)
+	if !ok {
+		return nil, schemaErr("22023", "invalid value for parameter %q: %q", "search_path", raw)
+	}
+	return spStmt, nil
+}
+
+func evalJSONBBuildObjectTyped(args []query.Value, jsonValMask []bool) (query.Value, error) {
 	if len(args)%2 != 0 {
 		return query.Value{}, schemaErr("22023", "argument list must have even number of elements")
 	}
@@ -638,6 +684,16 @@ func evalJSONBBuildObject(args []query.Value) (query.Value, error) {
 		}
 		buf.Write(keyBytes)
 		buf.WriteByte(':')
+		isJSON := jsonValMask != nil && i/2 < len(jsonValMask) && jsonValMask[i/2]
+		if isJSON && !v.IsNullOrMissing() && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
+			raw := []byte(v.AsString())
+			if json.Valid(raw) {
+				if err := json.Compact(&buf, raw); err != nil {
+					return query.Value{}, err
+				}
+				continue
+			}
+		}
 		if err := writeJSONBValue(&buf, v); err != nil {
 			return query.Value{}, err
 		}

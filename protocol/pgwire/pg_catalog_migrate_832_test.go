@@ -78,9 +78,31 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `ROLLBACK`, 'I')
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, "public, pg_catalog")
 
-	// jsonb_build_object (qualified and unqualified)
+	// jsonb_build_object (qualified, unqualified, nested, and ::jsonb vs plain text)
 	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('k', 'v', 'n', 1)`, `{"k":"v","n":1}`)
 	mustScalarEq(t, c, `SELECT jsonb_build_object('ok', true)`, `{"ok":true}`)
+	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('outer', pg_catalog.jsonb_build_object('inner', 1))`, `{"outer":{"inner":1}}`)
+	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('doc', '{"a": 1}'::jsonb, 'raw', '{"a": 1}')`, `{"doc":{"a":1},"raw":"{\"a\": 1}"}`)
+
+	// set_config('search_path', ...) updates sqlConn search_path and respects ROLLBACK/COMMIT for is_local=true
+	mustExecOK(t, c, `CREATE SCHEMA app832`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'app832, public', false)`, "app832, public")
+	mustScalarEq(t, c, `SHOW search_path`, "app832, public")
+	mustExecOK(t, c, `CREATE TABLE scoped_tbl (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`, 'I')
+	mustScalarEq(t, c, `SELECT COUNT(*) FROM app832.scoped_tbl`, "0")
+	mustScalarEq(t, c, `SELECT COUNT(*) FROM scoped_tbl`, "0")
+
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'public', true)`, "public")
+	mustScalarEq(t, c, `SHOW search_path`, "public")
+	mustExecOK(t, c, `ROLLBACK`, 'I')
+	mustScalarEq(t, c, `SHOW search_path`, "app832, public")
+
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'public', true)`, "public")
+	mustScalarEq(t, c, `SHOW search_path`, "public")
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SHOW search_path`, "app832, public")
 
 	// OID inference for extended Describe
 	for _, tc := range []struct {

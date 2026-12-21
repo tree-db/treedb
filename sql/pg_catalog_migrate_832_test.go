@@ -213,6 +213,22 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object()`).Scan(&empty); err != nil || empty != "{}" {
 		t.Fatalf("empty jsonb_build_object = (%q, %v), want ('{}', nil)", empty, err)
 	}
+	var nested string
+	for _, q := range []string{
+		`SELECT jsonb_build_object('outer', jsonb_build_object('inner', 1))`,
+		`SELECT pg_catalog.jsonb_build_object('outer', pg_catalog.jsonb_build_object('inner', 1))`,
+	} {
+		if err := db.QueryRow(q).Scan(&nested); err != nil || nested != `{"outer":{"inner":1}}` {
+			t.Fatalf("%s = (%q, %v), want ('{\"outer\":{\"inner\":1}}', nil)", q, nested, err)
+		}
+	}
+	var mixedJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('doc', '{"a": 1}'::jsonb, 'raw', '{"a": 1}')`).Scan(&mixedJSON); err != nil {
+		t.Fatalf("mixed jsonb_build_object: %v", err)
+	}
+	if mixedJSON != `{"doc":{"a":1},"raw":"{\"a\": 1}"}` {
+		t.Fatalf("mixed jsonb_build_object = %q, want %q", mixedJSON, `{"doc":{"a":1},"raw":"{\"a\": 1}"}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

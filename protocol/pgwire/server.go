@@ -3053,7 +3053,12 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 }
 
 func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string, error) {
-	actualKey, _, _ := c.findSessionKey(strings.ToLower(strings.TrimSpace(name)))
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "search_path" {
+		c.searchPathTouched = true
+		c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
+	}
+	actualKey, _, _ := c.findSessionKey(lower)
 	if isLocal {
 		if c.tx != nil {
 			c.setLocalSessionParam(actualKey, value)

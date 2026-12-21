@@ -70,7 +70,7 @@ func isSQLJSONTypedExpr(e Expr) bool {
 		}
 		return hasJSON
 	case *FuncExpr:
-		switch n.Name {
+		switch strings.ToUpper(n.Name) {
 		case "JSON_QUERY", "JSON_VALUE":
 			if len(n.Args) >= 3 {
 				if lit, ok := n.Args[2].(*LiteralExpr); ok {

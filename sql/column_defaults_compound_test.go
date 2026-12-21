@@ -1,0 +1,140 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"regexp"
+	"strings"
+	"testing"
+
+	"treedb.dev/collections"
+)
+
+func openColDefCompoundTestDB(t *testing.T) *stdsql.DB {
+	t.Helper()
+	db, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestColumnDefaultsCompoundTemporalCoercion(t *testing.T) {
+	sqlDB := openColDefCompoundTestDB(t)
+
+	ctx := context.Background()
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	tsRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$`)
+	tstzRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}(:\d{2})?|Z)$`)
+
+	ddl := `CREATE TABLE compound_temporal_defaults (
+		id INT PRIMARY KEY,
+		d DATE DEFAULT COALESCE(NOW(), NOW()),
+		ts TIMESTAMP DEFAULT COALESCE(NOW(), NOW()),
+		tz TIMESTAMPTZ DEFAULT COALESCE(NOW(), NOW()),
+		d_vol DATE DEFAULT CASE WHEN RANDOM() >= 0 THEN NOW() ELSE NOW() END
+	)`
+	if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO compound_temporal_defaults (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT failed: %v", err)
+	}
+	var d, ts, tz, dVol string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT d, ts, tz, d_vol FROM compound_temporal_defaults WHERE id = 1`).Scan(&d, &ts, &tz, &dVol); err != nil {
+		t.Fatalf("SELECT failed: %v", err)
+	}
+	if !dateRe.MatchString(d) {
+		t.Fatalf("DATE DEFAULT COALESCE(NOW(), NOW()): got %q, want YYYY-MM-DD", d)
+	}
+	if !tsRe.MatchString(ts) {
+		t.Fatalf("TIMESTAMP DEFAULT COALESCE(NOW(), NOW()): got %q, want YYYY-MM-DD HH:MM:SS[.fff] without timezone", ts)
+	}
+	if !tstzRe.MatchString(tz) {
+		t.Fatalf("TIMESTAMPTZ DEFAULT COALESCE(NOW(), NOW()): got %q, want timestamp with timezone suffix", tz)
+	}
+	if !dateRe.MatchString(dVol) {
+		t.Fatalf("DATE volatile CASE/NOW() default: got %q, want YYYY-MM-DD", dVol)
+	}
+}
+
+func TestColumnDefaultsInferVolatileDefaultTypeDelegation(t *testing.T) {
+	cases := []struct {
+		expr    string
+		wantOK  bool
+		wantRow collections.RowColumnType
+		wantDec string
+	}{
+		{"NULL", false, "", ""},
+		{"123", true, collections.RowColInt64, ""},
+		{"1.5", true, collections.RowColFloat64, ""},
+		{"'abc'", true, collections.RowColString, ""},
+		{"true", true, collections.RowColBool, ""},
+		{"NULL IS NULL", true, collections.RowColBool, ""},
+		{"1 IS NULL", true, collections.RowColBool, ""},
+		{"1 IS NOT NULL", true, collections.RowColBool, ""},
+		{"COALESCE(NULL, 'x')", true, collections.RowColString, ""},
+		{"COALESCE(1, 2.5)", true, collections.RowColFloat64, ""},
+		{"COALESCE(NOW(), NOW())", true, collections.RowColString, "TIMESTAMPTZ"},
+		{"COALESCE(CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", true, collections.RowColString, "TIMESTAMPTZ"},
+		{"CURRENT_DATE", true, collections.RowColString, "DATE"},
+		{"GEN_RANDOM_UUID()", true, collections.RowColString, "UUID"},
+		{"RANDOM()", true, collections.RowColFloat64, ""},
+		{"NEXTVAL('seq')", true, collections.RowColInt64, ""},
+		{"TO_REGROLE('postgres')", true, collections.RowColInt64, ""},
+		{"TO_REGROLE(NULL)", true, collections.RowColInt64, ""},
+		{"TO_REGROLE(123)", false, "", ""},
+		{"CAST('2026-01-01' AS DATE)", true, collections.RowColString, "DATE"},
+		{"CAST('2026-01-01 12:00:00' AS TIMESTAMP)", true, collections.RowColString, "TIMESTAMP"},
+		{"CAST('2026-01-01 12:00:00+00' AS TIMESTAMPTZ)", true, collections.RowColString, "TIMESTAMPTZ"},
+		{"CAST('{}' AS JSONB)", true, collections.RowColJSON, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.expr, func(t *testing.T) {
+			parsed, err := parseColumnDefaultExpr(tc.expr)
+			if err != nil {
+				t.Fatalf("parseColumnDefaultExpr(%q): %v", tc.expr, err)
+			}
+			got, ok := inferVolatileDefaultType(parsed)
+			if ok != tc.wantOK {
+				t.Fatalf("inferVolatileDefaultType(%q): ok=%v (%+v), want ok=%v", tc.expr, ok, got, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got.rowType != tc.wantRow || got.declaredType != tc.wantDec {
+				t.Fatalf("inferVolatileDefaultType(%q): got (%q, %q), want (%q, %q)",
+					tc.expr, got.rowType, got.declaredType, tc.wantRow, tc.wantDec)
+			}
+		})
+	}
+}
+
+func TestColumnDefaultsUpdateZeroMatchNotNullDefaultNull(t *testing.T) {
+	sqlDB := openColDefCompoundTestDB(t)
+
+	ctx := context.Background()
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE upd_def_null (id INT PRIMARY KEY, x INT NOT NULL DEFAULT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO upd_def_null (id, x) VALUES (1, 10)`); err != nil {
+		t.Fatalf("INSERT failed: %v", err)
+	}
+
+	res, err := sqlDB.ExecContext(ctx, `UPDATE upd_def_null SET x = DEFAULT WHERE false`)
+	if err != nil {
+		t.Fatalf("zero-match UPDATE SET x = DEFAULT failed: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 0 {
+		t.Fatalf("zero-match UPDATE rows affected: got (%d, %v), want (0, nil)", n, err)
+	}
+
+	_, err = sqlDB.ExecContext(ctx, `UPDATE upd_def_null SET x = DEFAULT WHERE id = 1`)
+	if err == nil {
+		t.Fatal("expected matching UPDATE SET x = DEFAULT to fail with NOT NULL error")
+	}
+	if !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL in error, got: %v", err)
+	}
+}

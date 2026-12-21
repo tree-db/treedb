@@ -3,13 +3,11 @@ package caching
 import (
 	"context"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
 func TestPrivateCOWLeafGCFallbackTimeoutScalesWithEmergencyDebt(t *testing.T) {
-
 	cache, backend := privateCOWPackFixture(t)
 	backend.overrideDebt = true
 	backend.debtGenerations = 2
@@ -25,47 +23,49 @@ func TestPrivateCOWLeafGCFallbackTimeoutScalesWithEmergencyDebt(t *testing.T) {
 }
 
 func TestReportPrivateCOWLeafGCTimeoutRateLimited(t *testing.T) {
-
 	cache, backend := privateCOWPackFixture(t)
 	backend.overrideDebt = true
 	backend.debtGenerations = 12
 	backend.debtBytes = privateCOWLeafPackEmergencyDebtBytes
 
-	var mu sync.Mutex
-	var msgs []string
+	msgCh := make(chan string, 4)
 	cache.notifyError = func(err error) {
-		mu.Lock()
-		msgs = append(msgs, err.Error())
-		mu.Unlock()
+		msgCh <- err.Error()
 	}
 
 	// context.Canceled is ignored (routine shutdown/preemption).
 	cache.reportPrivateCOWLeafGCTimeout("gc_only", 15*time.Second, context.Canceled)
-	if len(msgs) != 0 {
-		t.Fatalf("unexpected log for context.Canceled: %v", msgs)
+	select {
+	case msg := <-msgCh:
+		t.Fatalf("unexpected log for context.Canceled: %q", msg)
+	case <-time.After(20 * time.Millisecond):
 	}
 
 	// First DeadlineExceeded emits; immediate repeat is rate-limited.
 	cache.reportPrivateCOWLeafGCTimeout("pack_followup", 60*time.Second, context.DeadlineExceeded)
 	cache.reportPrivateCOWLeafGCTimeout("pack_followup", 60*time.Second, context.DeadlineExceeded)
-	mu.Lock()
-	if len(msgs) != 1 {
-		t.Fatalf("got %d logs want 1: %v", len(msgs), msgs)
+	var msg string
+	select {
+	case msg = <-msgCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first diagnostic message")
 	}
-	msg := msgs[0]
-	mu.Unlock()
 	if !strings.Contains(msg, "pack_followup") || !strings.Contains(msg, "sealed_gens=12") || !strings.Contains(msg, "1m0s") {
 		t.Fatalf("unexpected diagnostic message: %q", msg)
+	}
+	select {
+	case extra := <-msgCh:
+		t.Fatalf("expected second timeout to be rate-limited, got: %q", extra)
+	case <-time.After(20 * time.Millisecond):
 	}
 
 	// Once throttle window passes, emits again.
 	st := cache.ensurePrivateCOWLeafPackBackoffState()
 	st.lastGCTimeoutLogNS.Store(time.Now().Add(-privateCOWLeafGCTimeoutLogMinInterval - time.Second).UnixNano())
 	cache.reportPrivateCOWLeafGCTimeout("gc_only", 15*time.Second, context.DeadlineExceeded)
-	mu.Lock()
-	got := len(msgs)
-	mu.Unlock()
-	if got != 2 {
-		t.Fatalf("after throttle window got %d logs want 2", got)
+	select {
+	case <-msgCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-window diagnostic message")
 	}
 }

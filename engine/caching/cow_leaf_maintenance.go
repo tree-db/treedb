@@ -133,7 +133,9 @@ func (db *DB) reportPrivateCOWLeafGCTimeout(phase string, timeout time.Duration,
 		}
 	}
 	sealedGens, sealedBytes, _ := db.privateCOWLeafPackSealedDebt()
-	db.notifyError(fmt.Errorf("cachingdb: private COW leaf GC %s timed out/limited after %s (sealed_gens=%d sealed_bytes=%d): %w", phase, timeout, sealedGens, sealedBytes, err))
+	notify := db.notifyError
+	wrapped := fmt.Errorf("cachingdb: private COW leaf GC %s timed out/limited after %s (sealed_gens=%d sealed_bytes=%d): %w", phase, timeout, sealedGens, sealedBytes, err)
+	go notify(wrapped)
 }
 
 func (db *DB) privateCOWLeafPackBackoff() (timeoutShift int, singleGenCap bool) {
@@ -621,7 +623,8 @@ func (db *DB) runPrivateCOWLeafGCOnlyLocked(parentCtx context.Context) (deletedG
 		db.poisonNativeHandoff(err)
 		return 0, 0, 0, err
 	}
-	gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(privateCOWLeafGCFallbackTimeout)
+	gcTimeout := db.privateCOWLeafGCFallbackTimeoutDuration()
+	gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(gcTimeout)
 	defer gcCancel()
 	if parentCtx != nil && parentCtx.Done() != nil {
 		stopGC := context.AfterFunc(parentCtx, gcCancel)
@@ -712,7 +715,7 @@ func (db *DB) runPrivateCOWLeafGCOnlyLocked(parentCtx context.Context) (deletedG
 			return deletedGens, deletedFiles, deletedBytes, gcErr
 		}
 		if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) || errors.Is(gcErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
-			db.reportPrivateCOWLeafGCTimeout("gc_only", db.privateCOWLeafGCFallbackTimeoutDuration(), gcErr)
+			db.reportPrivateCOWLeafGCTimeout("gc_only", gcTimeout, gcErr)
 			return deletedGens, deletedFiles, deletedBytes, nil
 		}
 		return deletedGens, deletedFiles, deletedBytes, gcErr

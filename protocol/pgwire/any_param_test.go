@@ -249,6 +249,46 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatalf("binary CAST(title AS VARCHAR(3)) = ANY({'abc'}) rows = %v, want empty", rows)
 	}
+
+	// 7. UUID cast and CHAR_LENGTH ParameterDescription OIDs (PR #836 round-3 finding 2).
+	const qUUID = `SELECT id FROM notes WHERE CAST('01234567-89ab-cdef-0123-456789abcdef' AS UUID) = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_uuid", qUUID)
+	if !slices.Equal(gotOIDs, []uint32{OIDUUIDArray}) {
+		t.Fatalf("UUID cast ANY param OIDs = %v, want [%d]", gotOIDs, OIDUUIDArray)
+	}
+	const qCharLen = `SELECT id FROM notes WHERE CHAR_LENGTH(title) = ANY($1)`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_charlen", qCharLen)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("CHAR_LENGTH ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+
+	// 8. Explicit FLOAT8[] client OID against integer LHS returns false, not 22P02 (PR #836 round-3 finding 3).
+	c.writeParse("explicit_f8_any", `SELECT 1 = ANY($1)`, []uint32{OIDFloat8Array})
+	c.writeDescribe('S', "explicit_f8_any")
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) != 6 || binary.BigEndian.Uint32(payload[2:6]) != OIDFloat8Array {
+		t.Fatalf("explicit FLOAT8[] Describe = %q %v %v", typ, payload, err)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+
+	bufF8 := make([]byte, 12+8+4+8)
+	binary.BigEndian.PutUint32(bufF8[0:4], 1)
+	binary.BigEndian.PutUint32(bufF8[8:12], OIDFloat8)
+	binary.BigEndian.PutUint32(bufF8[12:16], 1)
+	binary.BigEndian.PutUint32(bufF8[16:20], 1)
+	binary.BigEndian.PutUint32(bufF8[20:24], 8)
+	binary.BigEndian.PutUint64(bufF8[24:32], 0x3ff6666666666666) // 1.4
+	rows = execBoundRows(t, c, "explicit_f8_any", []int16{FormatBinary}, [][]byte{bufF8})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("binary explicit FLOAT8[] {1.4} = %v, want [[f]]", rows)
+	}
+	rows = execBoundRows(t, c, "explicit_f8_any", []int16{FormatText}, [][]byte{[]byte("{1.4}")})
+	if len(rows) != 1 || rows[0][0] != "f" {
+		t.Fatalf("text explicit FLOAT8[] {1.4} = %v, want [[f]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

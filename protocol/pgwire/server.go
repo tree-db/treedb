@@ -1349,6 +1349,22 @@ func (c *connHandler) handleParse(payload []byte) error {
 				}
 			}
 		}
+		var explicitQuantTypes map[int]string
+		for i, isQuant := range ps.anyArrayParams {
+			if !isQuant || i >= len(clientOIDs) || clientOIDs[i] == 0 {
+				continue
+			}
+			if sqlType := pgArrayOIDToSQLType(clientOIDs[i]); sqlType != "" {
+				if explicitQuantTypes == nil {
+					explicitQuantTypes = make(map[int]string)
+				}
+				explicitQuantTypes[i] = sqlType
+			}
+		}
+		if len(explicitQuantTypes) > 0 {
+			execSQL = annotateExplicitQuantifiedArrayParams(execSQL, explicitQuantTypes)
+			ps.rewrittenSQL = execSQL
+		}
 
 		if ps.returnsRows {
 			var views populateViewDescription
@@ -4437,6 +4453,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return 0
 		case "LOWER", "UPPER":
 			return OIDText
+		case "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+			return OIDInt8
 		}
 		return 0
 	case *tdbsql.CastExpr:
@@ -4447,16 +4465,22 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		switch target {
 		case "INT", "INTEGER", "BIGINT", "INT8", "INT64":
 			return OIDInt8
+		case "SMALLINT", "INT2":
+			return OIDInt2
 		case "INT4":
 			return OIDInt4
 		case "OID", "PG_CATALOG.OID":
 			return OIDOID
+		case "REAL", "FLOAT4":
+			return OIDFloat4
 		case "FLOAT", "DOUBLE", "FLOAT8", "FLOAT64":
 			return OIDFloat8
 		case "BOOL", "BOOLEAN":
 			return OIDBool
 		case "BYTEA", "BYTES":
 			return OIDBytea
+		case "UUID":
+			return OIDUUID
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
 		case "_TEXT", "PG_CATALOG._TEXT":
@@ -5140,6 +5164,181 @@ func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
 	if param, ok := arg.(*tdbsql.ParamExpr); ok && oid != 0 && param.Index >= 0 && param.Index < len(out) {
 		out[param.Index] = oid
 	}
+}
+
+func pgArrayOIDToSQLType(oid uint32) string {
+	switch oid {
+	case OIDBoolArray:
+		return "BOOL[]"
+	case OIDByteaArray:
+		return "BYTEA[]"
+	case OIDInt2Array:
+		return "INT2[]"
+	case OIDInt4Array:
+		return "INT4[]"
+	case OIDInt8Array:
+		return "INT8[]"
+	case OIDFloat4Array:
+		return "FLOAT4[]"
+	case OIDFloat8Array:
+		return "FLOAT8[]"
+	case OIDTextArray, OIDVarcharArray, OIDBPCharArray, OIDNameArray:
+		return "TEXT[]"
+	case OIDJSONArray:
+		return "JSON[]"
+	case OIDJSONBArray:
+		return "JSONB[]"
+	case OIDUUIDArray:
+		return "UUID[]"
+	default:
+		return ""
+	}
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// annotateExplicitQuantifiedArrayParams inserts ::<TYPE> casts on bare $n
+// parameters inside ANY($n) / SOME($n) / ALL($n) when the client explicitly
+// supplied an array OID on Parse, skipping SQL string literals and comments.
+func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]string) string {
+	if len(explicit) == 0 {
+		return sqlText
+	}
+	var b strings.Builder
+	n := len(sqlText)
+	i := 0
+	inSingle := false
+	inDouble := false
+	inLineComment := false
+	blockCommentDepth := 0
+	for i < n {
+		ch := sqlText[i]
+		if inLineComment {
+			b.WriteByte(ch)
+			i++
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if blockCommentDepth > 0 {
+			if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+				blockCommentDepth++
+				b.WriteString("/*")
+				i += 2
+				continue
+			}
+			if ch == '*' && i+1 < n && sqlText[i+1] == '/' {
+				blockCommentDepth--
+				b.WriteString("*/")
+				i += 2
+				continue
+			}
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if inSingle {
+			b.WriteByte(ch)
+			i++
+			if ch == '\'' {
+				if i < n && sqlText[i] == '\'' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			i++
+			if ch == '"' {
+				if i < n && sqlText[i] == '"' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			inLineComment = true
+			b.WriteString("--")
+			i += 2
+			continue
+		}
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			blockCommentDepth = 1
+			b.WriteString("/*")
+			i += 2
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '"' {
+			inDouble = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if isIdentChar(ch) && (i == 0 || !isIdentChar(sqlText[i-1])) {
+			start := i
+			for i < n && isIdentChar(sqlText[i]) {
+				i++
+			}
+			word := sqlText[start:i]
+			b.WriteString(word)
+			upper := strings.ToUpper(word)
+			if upper == "ANY" || upper == "SOME" || upper == "ALL" {
+				j := i
+				for j < n && (sqlText[j] == ' ' || sqlText[j] == '\t' || sqlText[j] == '\n' || sqlText[j] == '\r') {
+					j++
+				}
+				if j < n && sqlText[j] == '(' {
+					j++
+					for j < n && (sqlText[j] == ' ' || sqlText[j] == '\t' || sqlText[j] == '\n' || sqlText[j] == '\r') {
+						j++
+					}
+					if j < n && sqlText[j] == '$' {
+						pStart := j + 1
+						pEnd := pStart
+						for pEnd < n && sqlText[pEnd] >= '0' && sqlText[pEnd] <= '9' {
+							pEnd++
+						}
+						if pEnd > pStart {
+							var idx int
+							for k := pStart; k < pEnd; k++ {
+								idx = idx*10 + int(sqlText[k]-'0')
+							}
+							after := pEnd
+							for after < n && (sqlText[after] == ' ' || sqlText[after] == '\t' || sqlText[after] == '\n' || sqlText[after] == '\r') {
+								after++
+							}
+							if castType, ok := explicit[idx-1]; ok && after < n && sqlText[after] == ')' {
+								b.WriteString(sqlText[i:pEnd])
+								b.WriteString("::")
+								b.WriteString(castType)
+								i = pEnd
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }
 
 func arrayCastParamOID(target string) uint32 {

@@ -175,4 +175,14 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qExprBigIntAdd, "{2,4}"); !slices.Equal(got, []int64{1, 3}) {
 		t.Fatalf("(CAST(id AS BIGINT) + CAST(1 AS BIGINT)) = ANY('{2,4}') = %v, want [1 3]", got)
 	}
+
+	// ROUND and CASE LHS expressions (PR #836 round-3 review finding 1).
+	const qExprRound = `SELECT id FROM notes WHERE ROUND(id) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprRound, "{1.0,3.0}"); !slices.Equal(got, []int64{1, 3}) {
+		t.Fatalf("ROUND(id) = ANY('{1.0,3.0}') = %v, want [1 3]", got)
+	}
+	const qExprCase = `SELECT id FROM notes WHERE CASE WHEN id = 1 THEN 1 ELSE 2 END = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprCase, "{1}"); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("CASE ... = ANY('{1}') = %v, want [1]", got)
+	}
 }

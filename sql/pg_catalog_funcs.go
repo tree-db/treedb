@@ -497,6 +497,8 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			if len(x.Args) == 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
 			}
+		case "ROUND":
+			return "FLOAT8[]"
 		case "NULLIF":
 			if len(x.Args) >= 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
@@ -523,6 +525,26 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":
 			return "TEXT[]"
 		}
+	case *CaseExpr:
+		var out string
+		merge := func(expr Expr) {
+			t := quantifiedArrayParamCastTarget(expr, lookup)
+			if t == "" {
+				return
+			}
+			if out == "" {
+				out = t
+				return
+			}
+			if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
+				out = "FLOAT8[]"
+			}
+		}
+		for _, w := range x.Whens {
+			merge(w.Result)
+		}
+		merge(x.Else)
+		return out
 	}
 	return ""
 }

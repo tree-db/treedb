@@ -1647,6 +1647,17 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		_ = tx.Abort()
 		return err
 	}
+	for _, st := range stagedList {
+		if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
+			continue
+		}
+		if err := validateSchemaDefaultUserTypesExist(mgr, st.Meta.Options.RowSchema); err != nil {
+			releaseStagedRefs()
+			cleanupRolledBackSerialSequencesLocked(mgr, tx)
+			_ = tx.Abort()
+			return err
+		}
+	}
 
 	// 2b. Re-check constraint-backed UNIQUE index names on newly staged CREATE
 	// TABLEs (including dropped-and-recreated tables) against the live catalog
@@ -2099,6 +2110,14 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			continue
 		}
 		if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
+			return err
+		}
+	}
+	for _, st := range stagedList {
+		if st.StagedDropped || (!st.StagedCreated && !st.SchemaAltered) {
+			continue
+		}
+		if err := recordTableDefaultUserTypes(ctx, mgr, st.Name, st.Meta.Options.RowSchema); err != nil {
 			return err
 		}
 	}

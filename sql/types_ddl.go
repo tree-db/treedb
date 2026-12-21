@@ -18,10 +18,12 @@ import (
 // Document key layout inside _treedb_sql_types (DocumentFormatJSON):
 //   - "type:<canonical_name>" -> persistedUserType JSON
 //   - "col:<table_name>"      -> persistedTableTypeBindings JSON
+//   - "defdep:<table_name>"   -> persistedTableDefaultTypeDeps JSON
 const (
 	reservedTypesCollection = "_treedb_sql_types"
 	typeLookupPrefix        = "\x00pgtype\x00"
 	typeTxColLookupPrefix   = "\x00pgtype_txcol\x00"
+	typeDefaultDepsPrefix   = "defdep:"
 
 	typeSQLStateInvalidTextRepresentation = "22P02"
 	typeSQLStateDuplicateColumn           = "42701"
@@ -80,6 +82,11 @@ type persistedUserType struct {
 type persistedTableTypeBindings struct {
 	Table   string            `json:"table"`
 	Columns map[string]string `json:"columns"` // column name -> canonical user type name
+}
+
+type persistedTableDefaultTypeDeps struct {
+	Table   string              `json:"table"`
+	Columns map[string][]string `json:"columns"` // column name -> sorted canonical user type names referenced by DEFAULT casts
 }
 
 func typeErr(code, format string, a ...any) error {
@@ -483,6 +490,7 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 	}
 	allTypes := make(map[string]*persistedUserType)
 	var allBindings []*persistedTableTypeBindings
+	var allDefaultDeps []*persistedTableDefaultTypeDeps
 	for _, d := range docs {
 		switch idStr := string(d.ID); {
 		case strings.HasPrefix(idStr, "type:"):
@@ -494,6 +502,11 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 			var b persistedTableTypeBindings
 			if json.Unmarshal(d.Document, &b) == nil {
 				allBindings = append(allBindings, &b)
+			}
+		case strings.HasPrefix(idStr, typeDefaultDepsPrefix):
+			var dd persistedTableDefaultTypeDeps
+			if json.Unmarshal(d.Document, &dd) == nil {
+				allDefaultDeps = append(allDefaultDeps, &dd)
 			}
 		}
 	}
@@ -532,7 +545,9 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 	}
 
 	var deleteBindingTables []string
+	var deleteDefaultDepTables []string
 	tableColsToDrop := make(map[string][]string)
+	tableDefaultsToDrop := make(map[string][]string)
 	for _, b := range allBindings {
 		exists, tErr := tableExists(mgr, b.Table)
 		if tErr != nil {
@@ -551,23 +566,70 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 			}
 		}
 	}
+	for _, dd := range allDefaultDeps {
+		exists, tErr := tableExists(mgr, dd.Table)
+		if tErr != nil {
+			return tErr
+		}
+		if !exists {
+			deleteDefaultDepTables = append(deleteDefaultDepTables, dd.Table)
+			continue
+		}
+		for colName, typeNames := range dd.Columns {
+			for _, typeName := range typeNames {
+				if _, dropping := dropSet[typeName]; dropping {
+					if !cascade {
+						return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", typeName)
+					}
+					tableDefaultsToDrop[dd.Table] = append(tableDefaultsToDrop[dd.Table], colName)
+					break
+				}
+			}
+		}
+	}
 
-	if len(tableColsToDrop) > 0 {
+	if len(tableColsToDrop) > 0 || len(tableDefaultsToDrop) > 0 {
 		// Release the types catalog and DDL barrier locks before invoking
-		// ALTER TABLE DROP COLUMN (which acquires txDDLBarrierLockKey itself).
+		// ALTER TABLE (which acquires txDDLBarrierLockKey itself).
 		locked = false
 		unlock()
 		barrierLocked = false
 		unlockBarrier()
-		for tbl, colNames := range tableColsToDrop {
-			actions := make([]AlterTableAction, len(colNames))
-			for i, colName := range colNames {
-				actions[i] = AlterTableAction{
+		alterTables := make(map[string]struct{}, len(tableColsToDrop)+len(tableDefaultsToDrop))
+		for tbl := range tableColsToDrop {
+			alterTables[tbl] = struct{}{}
+		}
+		for tbl := range tableDefaultsToDrop {
+			alterTables[tbl] = struct{}{}
+		}
+		for tbl := range alterTables {
+			droppingCol := make(map[string]bool, len(tableColsToDrop[tbl]))
+			var actions []AlterTableAction
+			for _, colName := range tableColsToDrop[tbl] {
+				if droppingCol[colName] {
+					continue
+				}
+				droppingCol[colName] = true
+				actions = append(actions, AlterTableAction{
 					Kind:     AlterActionDropColumn,
 					Column:   colName,
 					IfExists: true,
 					Cascade:  true,
+				})
+			}
+			seenDefaultCol := make(map[string]bool, len(tableDefaultsToDrop[tbl]))
+			for _, colName := range tableDefaultsToDrop[tbl] {
+				if droppingCol[colName] || seenDefaultCol[colName] {
+					continue
 				}
+				seenDefaultCol[colName] = true
+				actions = append(actions, AlterTableAction{
+					Kind:   AlterActionDropDefault,
+					Column: colName,
+				})
+			}
+			if len(actions) == 0 {
+				continue
 			}
 			if err := ExecAlterTable(ctx, mgr, &AlterTableStmt{Table: tbl, Actions: actions}); err != nil {
 				return err
@@ -595,6 +657,11 @@ func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, 
 
 	for _, tbl := range deleteBindingTables {
 		if err := col.Delete([]byte("col:" + tbl)); err != nil {
+			return err
+		}
+	}
+	for _, tbl := range deleteDefaultDepTables {
+		if err := col.Delete([]byte(typeDefaultDepsPrefix + tbl)); err != nil {
 			return err
 		}
 	}
@@ -813,7 +880,112 @@ func deleteTableColumnUserTypes(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	defer unlock()
-	return col.Delete([]byte("col:" + tableName))
+	if err := col.Delete([]byte("col:" + tableName)); err != nil {
+		return err
+	}
+	return col.Delete([]byte(typeDefaultDepsPrefix + tableName))
+}
+
+func collectTableDefaultUserTypes(mgr *collections.CollectionManager, schema *collections.RowSchema) (map[string][]string, error) {
+	if mgr == nil || schema == nil || len(schema.Columns) == 0 {
+		return nil, nil
+	}
+	var deps map[string][]string
+	for _, sc := range schema.Columns {
+		if strings.TrimSpace(sc.DefaultExpr) == "" {
+			continue
+		}
+		targets, err := collectDefaultCastTargetTypes(sc.DefaultExpr)
+		if err != nil {
+			return nil, err
+		}
+		var matched []string
+		for _, target := range targets {
+			ut, ok, lErr := lookupUserType(mgr, target)
+			if lErr != nil {
+				return nil, lErr
+			}
+			if ok {
+				matched = append(matched, ut.Name)
+			}
+		}
+		if len(matched) > 0 {
+			if deps == nil {
+				deps = make(map[string][]string)
+			}
+			deps[sc.Name] = matched
+		}
+	}
+	return deps, nil
+}
+
+func validateSchemaDefaultUserTypesExist(mgr *collections.CollectionManager, schema *collections.RowSchema) error {
+	if mgr == nil || schema == nil || len(schema.Columns) == 0 {
+		return nil
+	}
+	checked := make(map[string]bool)
+	for _, sc := range schema.Columns {
+		if strings.TrimSpace(sc.DefaultExpr) == "" {
+			continue
+		}
+		targets, err := collectDefaultCastTargetTypes(sc.DefaultExpr)
+		if err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if checked[target] {
+				continue
+			}
+			_, ok, lErr := lookupUserType(mgr, target)
+			if lErr != nil {
+				return lErr
+			}
+			if !ok {
+				return typeErr(sqlStateUndefinedObject, "type %q does not exist", target)
+			}
+			checked[target] = true
+		}
+	}
+	return nil
+}
+
+func recordTableDefaultUserTypes(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema) error {
+	if mgr == nil || tableName == "" {
+		return nil
+	}
+	deps, err := collectTableDefaultUserTypes(mgr, schema)
+	if err != nil {
+		return err
+	}
+	if len(deps) == 0 {
+		col, err := mgr.OpenCollection(reservedTypesCollection)
+		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				return nil
+			}
+			return err
+		}
+		unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return col.Delete([]byte(typeDefaultDepsPrefix + tableName))
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := openOrCreateTypesCollection(mgr)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(persistedTableDefaultTypeDeps{Table: tableName, Columns: deps})
+	if err != nil {
+		return err
+	}
+	return putTypesDoc(col, []byte(typeDefaultDepsPrefix+tableName), payload)
 }
 
 func lookupUserTypeForColumnDef(mgr *collections.CollectionManager, col ColumnDef) (*persistedUserType, bool, error) {

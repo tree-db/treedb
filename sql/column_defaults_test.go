@@ -2993,3 +2993,234 @@ func TestColumnDefaultsNestedInvalidCastInVolatileDefault(t *testing.T) {
 		t.Fatalf("expected sequence s4 to remain untouched (nextval=11), got %d", got)
 	}
 }
+
+func TestColumnDefaultsUDTCastDeps(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// 1. Default cast on TEXT column is tracked separately from column type bindings,
+	// persists across reopen, blocks DROP TYPE RESTRICT (2BP01), and clears on DROP DEFAULT.
+	db := colDefOpenDB(t, dir)
+	if _, err := db.ExecContext(ctx, `CREATE TYPE mood AS ENUM ('good', 'bad')`); err != nil {
+		db.Close()
+		t.Fatalf("CREATE TYPE mood: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_mood_def (id INT PRIMARY KEY, v TEXT DEFAULT 'good'::mood) ENGINE = row`); err != nil {
+		db.Close()
+		t.Fatalf("CREATE TABLE t_mood_def: %v", err)
+	}
+	// Column v is still TEXT, not bound to mood as a column type.
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_mood_def (id, v) VALUES (1, 'anything')`); err != nil {
+		db.Close()
+		t.Fatalf("INSERT non-enum text into TEXT column with enum default cast: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_mood_def (id) VALUES (2)`); err != nil {
+		db.Close()
+		t.Fatalf("INSERT default row into t_mood_def: %v", err)
+	}
+	var gotV string
+	if err := db.QueryRowContext(ctx, `SELECT v FROM t_mood_def WHERE id = 2`).Scan(&gotV); err != nil {
+		db.Close()
+		t.Fatalf("SELECT default row: %v", err)
+	}
+	if gotV != "good" {
+		db.Close()
+		t.Fatalf("default v = %q, want %q", gotV, "good")
+	}
+	_, err := db.ExecContext(ctx, `DROP TYPE mood`)
+	colDefAssertSQLState(t, err, "2BP01")
+	_, err = db.ExecContext(ctx, `DROP TYPE mood RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db before reopen: %v", err)
+	}
+
+	db = colDefOpenDB(t, dir)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `DROP TYPE mood RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+
+	if _, err := db.ExecContext(ctx, `ALTER TABLE t_mood_def ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("ALTER TABLE DROP DEFAULT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TYPE mood RESTRICT`); err != nil {
+		t.Fatalf("DROP TYPE mood RESTRICT after DROP DEFAULT: %v", err)
+	}
+
+	// 2. DROP TYPE CASCADE drops the default on a TEXT column while keeping the column,
+	// and drops a column whose own type is the dropped enum.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE mood2 AS ENUM ('good', 'bad')`); err != nil {
+		t.Fatalf("CREATE TYPE mood2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_mood_mixed (id INT PRIMARY KEY, m mood2 DEFAULT 'good'::mood2, v TEXT DEFAULT 'good'::mood2) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE t_mood_mixed: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE t_mood_mixed ALTER COLUMN m DROP DEFAULT`); err != nil {
+		t.Fatalf("ALTER TABLE m DROP DEFAULT: %v", err)
+	}
+	// Column m still has column type mood2, and v still has default referencing mood2.
+	_, err = db.ExecContext(ctx, `DROP TYPE mood2 RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+	if _, err := db.ExecContext(ctx, `DROP TYPE mood2 CASCADE`); err != nil {
+		t.Fatalf("DROP TYPE mood2 CASCADE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_mood_mixed (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT after CASCADE: %v", err)
+	}
+	var vNull stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT v FROM t_mood_mixed WHERE id = 1`).Scan(&vNull); err != nil {
+		t.Fatalf("SELECT v after CASCADE: %v", err)
+	}
+	if vNull.Valid {
+		t.Fatalf("expected v to be NULL after DROP TYPE CASCADE dropped its default, got %q", vNull.String)
+	}
+
+	// 3. Nested cast, transactional CREATE TABLE + ALTER DROP DEFAULT, and domain default cast.
+	if _, err := db.ExecContext(ctx, `CREATE TYPE mood3 AS ENUM ('ok', 'err')`); err != nil {
+		t.Fatalf("CREATE TYPE mood3: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx create: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE t_mood_tx (id INT PRIMARY KEY, v TEXT DEFAULT ('ok'::mood3)::text) ENGINE = row`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE t_mood_tx in tx: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit create: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `DROP TYPE mood3 RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx alter: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE t_mood_tx ALTER COLUMN v DROP DEFAULT`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ALTER DROP DEFAULT in tx: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit alter: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TYPE mood3 RESTRICT`); err != nil {
+		t.Fatalf("DROP TYPE mood3 RESTRICT after tx DROP DEFAULT: %v", err)
+	}
+
+	// 4. Domain cast default blocks DROP DOMAIN RESTRICT and clears on DROP TABLE.
+	if _, err := db.ExecContext(ctx, `CREATE DOMAIN pos_i AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN pos_i: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_dom_def (id INT PRIMARY KEY, v INT DEFAULT 5::pos_i) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE t_dom_def: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `DROP DOMAIN pos_i RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+	// LIKE INCLUDING DEFAULTS copies the default cast dependency.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_dom_like (LIKE t_dom_def INCLUDING DEFAULTS) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE t_dom_like: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TABLE t_dom_def`); err != nil {
+		t.Fatalf("DROP TABLE t_dom_def: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `DROP DOMAIN pos_i RESTRICT`)
+	colDefAssertSQLState(t, err, "2BP01")
+	if _, err := db.ExecContext(ctx, `DROP TABLE t_dom_like`); err != nil {
+		t.Fatalf("DROP TABLE t_dom_like: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DROP DOMAIN pos_i RESTRICT`); err != nil {
+		t.Fatalf("DROP DOMAIN pos_i RESTRICT after dropping tables: %v", err)
+	}
+}
+
+func TestColumnDefaultsTemporalDomains(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	dateRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	tsNoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$`)
+	ts3NoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$`)
+	tsMidnightNoTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} 00:00:00$`)
+	tsWithTZRe := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:\d{2})?|Z)$`)
+
+	stmts := []string{
+		`CREATE DOMAIN mydate AS DATE`,
+		`CREATE DOMAIN mydate2 AS mydate`,
+		`CREATE DOMAIN myts AS TIMESTAMP`,
+		`CREATE DOMAIN myts3 AS TIMESTAMP(3)`,
+		`CREATE DOMAIN mytstz AS TIMESTAMPTZ`,
+		`CREATE TABLE dom_temporal (
+			id INT PRIMARY KEY,
+			d_now mydate DEFAULT NOW(),
+			d_ct mydate DEFAULT CURRENT_TIMESTAMP,
+			d_chain mydate2 DEFAULT NOW(),
+			ts_now myts DEFAULT NOW(),
+			ts_cd myts DEFAULT CURRENT_DATE,
+			ts3_now myts3 DEFAULT NOW(),
+			tstz_now mytstz DEFAULT NOW()
+		) ENGINE = row`,
+	}
+	for _, s := range stmts {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+
+	// Incompatible volatile default must be rejected because domain resolves to DATE.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_dom_temporal (id INT PRIMARY KEY, d mydate DEFAULT gen_random_uuid()::text) ENGINE = row`); err == nil {
+		t.Fatal("expected incompatible volatile default on DATE domain to fail")
+	}
+
+	checkRow := func(id int, phase string) {
+		t.Helper()
+		var dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow string
+		if err := db.QueryRowContext(ctx, `SELECT d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now FROM dom_temporal WHERE id = $1`, id).
+			Scan(&dNow, &dCT, &dChain, &tsNow, &tsCD, &ts3Now, &tstzNow); err != nil {
+			t.Fatalf("%s SELECT id=%d: %v", phase, id, err)
+		}
+		if !dateRe.MatchString(dNow) {
+			t.Fatalf("%s d_now = %q, want DATE YYYY-MM-DD", phase, dNow)
+		}
+		if !dateRe.MatchString(dCT) {
+			t.Fatalf("%s d_ct = %q, want DATE YYYY-MM-DD", phase, dCT)
+		}
+		if !dateRe.MatchString(dChain) {
+			t.Fatalf("%s d_chain = %q, want DATE YYYY-MM-DD", phase, dChain)
+		}
+		if !tsNoTZRe.MatchString(tsNow) {
+			t.Fatalf("%s ts_now = %q, want TIMESTAMP without TZ", phase, tsNow)
+		}
+		if !tsMidnightNoTZRe.MatchString(tsCD) {
+			t.Fatalf("%s ts_cd = %q, want midnight TIMESTAMP without TZ", phase, tsCD)
+		}
+		if !ts3NoTZRe.MatchString(ts3Now) {
+			t.Fatalf("%s ts3_now = %q, want TIMESTAMP(3) without TZ", phase, ts3Now)
+		}
+		if !tsWithTZRe.MatchString(tstzNow) {
+			t.Fatalf("%s tstz_now = %q, want TIMESTAMPTZ with TZ offset", phase, tstzNow)
+		}
+	}
+
+	// INSERT omitted columns.
+	if _, err := db.ExecContext(ctx, `INSERT INTO dom_temporal (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT omitted defaults: %v", err)
+	}
+	checkRow(1, "insert-omitted")
+
+	// INSERT explicit DEFAULT keyword.
+	if _, err := db.ExecContext(ctx, `INSERT INTO dom_temporal (id, d_now, d_ct, d_chain, ts_now, ts_cd, ts3_now, tstz_now) VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)`); err != nil {
+		t.Fatalf("INSERT explicit DEFAULT: %v", err)
+	}
+	checkRow(2, "insert-explicit-default")
+
+	// Overwrite with sentinel values, then UPDATE ... SET ... = DEFAULT.
+	if _, err := db.ExecContext(ctx, `UPDATE dom_temporal SET d_now = '1999-01-01', d_ct = '1999-01-01', d_chain = '1999-01-01', ts_now = '1999-01-01 01:02:03', ts_cd = '1999-01-01 01:02:03', ts3_now = '1999-01-01 01:02:03', tstz_now = '1999-01-01 01:02:03+00' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE sentinels: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE dom_temporal SET d_now = DEFAULT, d_ct = DEFAULT, d_chain = DEFAULT, ts_now = DEFAULT, ts_cd = DEFAULT, ts3_now = DEFAULT, tstz_now = DEFAULT WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE = DEFAULT: %v", err)
+	}
+	checkRow(1, "update-default")
+}

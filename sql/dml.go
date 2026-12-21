@@ -565,6 +565,8 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 	ops := make([]compiledUpdateOp, 0, len(assignments))
 	defaultCtx := ctx
 	defaultStmtTimeInit := false
+	var enumCols map[string]*persistedUserType
+	enumColsLoaded := false
 	for _, a := range assignments {
 		if a.Column == "_id" {
 			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
@@ -704,22 +706,34 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			op.DefaultCol = &defCopy
 		} else if isDefaultKeywordExpr(a.Value) {
 			if rowCol != nil && rowCol.DefaultExpr != "" {
-				expr, err := parseColumnDefaultExprCached(rowCol.DefaultExpr)
+				defCol := *rowCol
+				if !enumColsLoaded {
+					var err error
+					enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, table)
+					if err != nil {
+						return nil, err
+					}
+					enumColsLoaded = true
+				}
+				if ut, isUT := enumCols[defCol.Name]; isUT {
+					defCol = resolveColumnDefaultDomainType(defCol, ut)
+				}
+				expr, err := parseColumnDefaultExprCached(defCol.DefaultExpr)
 				if err != nil {
 					return nil, err
 				}
-				if err := validateColumnDefaultExprASTWithMgr(*rowCol, expr, mgr); err != nil {
+				if err := validateColumnDefaultExprASTWithMgr(defCol, expr, mgr); err != nil {
 					return nil, err
 				}
 				if columnDefaultIsVolatile(expr) {
-					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, *rowCol) {
-						targetType := rowDeclaredSQLType(*rowCol)
+					if inferred, ok := inferVolatileDefaultType(expr); ok && !volatileDefaultExprCompatible(inferred, defCol) {
+						targetType := rowDeclaredSQLType(defCol)
 						if targetType == "" {
-							targetType = string(rowCol.Type)
+							targetType = string(defCol.Type)
 						}
-						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", rowCol.Name, inferred, targetType)
+						return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 					}
-					defCopy := *rowCol
+					defCopy := defCol
 					op.DefaultCol = &defCopy
 					op.DefaultVolatile = true
 				} else {
@@ -727,18 +741,18 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 						defaultCtx = ensureColumnDefaultStatementCtx(ctx)
 						defaultStmtTimeInit = true
 					}
-					valCol := *rowCol
+					valCol := defCol
 					valCol.Nullable = true
 					rv, err := evalColumnDefaultRowValue(defaultCtx, valCol, mgr)
 					if err != nil {
 						return nil, err
 					}
-					isJSONNull := rowCol.Type == collections.RowColJSON && rowCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
+					isJSONNull := defCol.Type == collections.RowColJSON && defCol.ArrayElementType == "" && !rv.IsNull && bytes.Equal(bytes.TrimSpace(rv.Bytes), []byte("null"))
 					if (rv.IsNull || isJSONNull) && !rowCol.Nullable {
-						defCopy := *rowCol
+						defCopy := defCol
 						op.DefaultCol = &defCopy
 					} else {
-						op.Val = defaultRowValueToUpdateQueryValue(*rowCol, rv)
+						op.Val = defaultRowValueToUpdateQueryValue(defCol, rv)
 					}
 				}
 			} else {
@@ -3134,13 +3148,17 @@ func prepareInsertRowSchema(
 
 	stmtCtx := ensureColumnDefaultStatementCtx(ctx)
 	evalInsertDefault := func(sc collections.RowColumnDef) (collections.RowValue, error) {
-		rv, err := evalColumnDefaultRowValue(stmtCtx, sc, mgr)
+		evalCol := sc
+		if ut, isEnum := enumCols[sc.Name]; isEnum {
+			evalCol = resolveColumnDefaultDomainType(evalCol, ut)
+		}
+		rv, err := evalColumnDefaultRowValue(stmtCtx, evalCol, mgr)
 		if err != nil {
 			return collections.RowValue{}, err
 		}
 		if ut, isEnum := enumCols[sc.Name]; isEnum {
 			if ut.Kind == UserTypeDomain {
-				rv, err = coerceRowValueForDomainContext(ctx, ut, sc, rv)
+				rv, err = coerceRowValueForDomainContext(ctx, ut, evalCol, rv)
 				if err != nil {
 					return collections.RowValue{}, err
 				}

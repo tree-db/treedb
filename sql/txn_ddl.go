@@ -724,6 +724,12 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if colDef.Name == "_id" {
 				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if isUUIDDeclaredType(colDef.TypeName) {
+				return nil, &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
+				}
+			}
 			if colDef.AutoIncrement {
 				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
@@ -863,11 +869,34 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			return nil, err
 		}
 		newRows := make([][]collections.RowValue, len(oldRows))
+		var seenCanonicalIDs map[string]struct{}
+		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+			seenCanonicalIDs = make(map[string]struct{}, len(oldRows))
+		}
 		for rIdx, oldRow := range oldRows {
 			rv := make([]collections.RowValue, len(newCols))
 			copy(rv, oldRow)
 			if colDef.Name == "_id" {
-				rv[len(oldCols)] = collections.RowString(string(ids[rIdx]))
+				idVal := string(ids[rIdx])
+				if seenCanonicalIDs != nil {
+					norm, ok := query.NormalizeUUID(idVal)
+					if !ok {
+						return nil, &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", idVal),
+						}
+					}
+					if _, dup := seenCanonicalIDs[norm]; dup {
+						return nil, &SQLStateError{
+							Code:    "23505",
+							Message: fmt.Sprintf("duplicate key value violates unique constraint %q: canonical uuid %q", stmt.Table+"_pkey", norm),
+						}
+					}
+					seenCanonicalIDs[norm] = struct{}{}
+					idVal = norm
+					ids[rIdx] = []byte(idVal)
+				}
+				rv[len(oldCols)] = collections.RowString(idVal)
 			} else if colDef.AutoIncrement {
 				rv[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
 			} else if colDef.GeneratedExpr != "" {
@@ -1136,10 +1165,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
+			prevDeclared := colPlan.def.DeclaredType
 			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			colPlan.def.SQLIntegerBits = 0
 			typeChangedCols[colPlan.def.Name] = true
-			if mc.rowType != colPlan.def.Type || act.Using != nil {
+			if mc.rowType != colPlan.def.Type || act.Using != nil || isUUIDDeclaredType(prevDeclared) != isUUIDDeclaredType(colPlan.def.DeclaredType) {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType
 				if act.Using != nil {
@@ -1219,6 +1249,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	ids := make([][]byte, len(res.Rows))
 	newRows := make([][]collections.RowValue, len(res.Rows))
+	changedUUIDCols := map[string]bool{}
 	for rIdx, r := range res.Rows {
 		ids[rIdx] = []byte(r.Values[0].AsString())
 		out := make([]collections.RowValue, len(plan))
@@ -1237,12 +1268,32 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if cErr != nil {
 				return nil, fmt.Errorf("treedb/sql: column %q: %w", p.def.Name, cErr)
 			}
+			if p.def.Type == collections.RowColString && isUUIDDeclaredType(p.def.DeclaredType) {
+				if !rv.IsNull {
+					norm, ok := query.NormalizeUUID(rv.String)
+					if !ok {
+						return nil, &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+						}
+					}
+					rv.String = norm
+					if typeChangedCols[p.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+						changedUUIDCols[p.def.Name] = true
+					}
+				} else if typeChangedCols[p.def.Name] && !v.IsNullOrMissing() {
+					changedUUIDCols[p.def.Name] = true
+				}
+			}
 			if rv.IsNull && !p.def.Nullable {
 				return nil, fmt.Errorf("treedb/sql: column %q of table %q contains null values", p.def.Name, stmt.Table)
 			}
 			out[j] = rv
 		}
 		newRows[rIdx] = out
+	}
+	if err := rejectAlterUUIDFKValueChange(c.connector.mgr, c.activeTx, stmt.Table, newFKs, changedUUIDCols); err != nil {
+		return nil, err
 	}
 
 	checksToValidate := addedChecks

@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
@@ -754,6 +755,11 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 	}
 	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
 		return nil, err
+	}
+	for i := range ops {
+		if err := normalizeUpdateOpUUIDValue(&ops[i]); err != nil {
+			return nil, err
+		}
 	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
@@ -1740,6 +1746,18 @@ func extractPointIDPredicateForSchema(
 		// Only string values match string-typed _id metadata in query evaluation.
 		return nil, false, nil
 	}
+	if schema != nil {
+		if idCol, ok := rowSchemaColumnByName(schema, "_id"); ok && isUUIDDeclaredType(idCol.DeclaredType) {
+			norm, ok := query.NormalizeUUID(v.AsString())
+			if !ok {
+				return nil, false, &SQLStateError{
+					Code:    sqlStateInvalidTextRepr,
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+				}
+			}
+			return []byte(norm), true, nil
+		}
+	}
 	return append([]byte(nil), v.Bytes...), true, nil
 }
 
@@ -2525,6 +2543,16 @@ func nextAutoRowID() []byte {
 	return []byte(bson.NewObjectID().Hex())
 }
 
+func nextAutoUUID() ([]byte, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, fmt.Errorf("treedb/sql: generate UUID: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant 10xx
+	return []byte(query.FormatUUIDBytes(b)), nil
+}
+
 // DeclaredSchemaColumns returns the ordered declared column names for a
 // collection, matching positional INSERT column resolution order.
 func DeclaredSchemaColumns(meta collections.CollectionMeta) []string {
@@ -3261,7 +3289,16 @@ func prepareInsertRowSchema(
 		}
 		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
 		if hasDeclaredIDCol && pkSchemaIdx < 0 && !explicitIDExpr && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
-			genID := nextAutoRowID()
+			var genID []byte
+			if isUUIDDeclaredType(schema.Columns[idSchemaIdx].DeclaredType) {
+				var err error
+				genID, err = nextAutoUUID()
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				genID = nextAutoRowID()
+			}
 			cells[idSchemaIdx] = collections.RowString(string(genID))
 			assigned[idSchemaIdx] = false
 			explicitID = genID
@@ -3402,7 +3439,18 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 		if v.Kind != query.KindString {
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires string", col.Name)
 		}
-		return collections.RowString(v.AsString()), nil
+		s := v.AsString()
+		if isUUIDDeclaredType(col.DeclaredType) {
+			norm, ok := query.NormalizeUUID(s)
+			if !ok {
+				return collections.RowValue{}, &SQLStateError{
+					Code:    "22P02",
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s),
+				}
+			}
+			s = norm
+		}
+		return collections.RowString(s), nil
 	case collections.RowColBytes:
 		switch v.Kind {
 		case query.KindBytes:
@@ -4000,6 +4048,7 @@ func evalMultiDMLJoin(
 
 	joinedTbl := &memTable{
 		columns:       outCols,
+		scalarTypes:   joinColumnMetadata(targetTbl.scalarTypes, fromTbl.scalarTypes, nTarget, nFrom),
 		hidden:        outHidden,
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
@@ -4214,6 +4263,9 @@ func evalMultiUpdateOps(
 				}
 				op.Val = v
 			}
+			if err := normalizeUpdateOpUUIDValue(&op); err != nil {
+				return nil, err
+			}
 			if rowCols[i] != nil {
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 					return nil, err
@@ -4224,4 +4276,28 @@ func evalMultiUpdateOps(
 		allOps = append(allOps, rowOps)
 	}
 	return allOps, nil
+}
+
+func normalizeUpdateOpUUIDValue(op *compiledUpdateOp) error {
+	if op == nil || op.Kind != updateOpSet || op.RowCol == nil || op.DefaultCol != nil || op.Val.IsNullOrMissing() {
+		return nil
+	}
+	if op.RowCol.Type != collections.RowColString || !isUUIDDeclaredType(op.RowCol.DeclaredType) {
+		return nil
+	}
+	if op.Val.Kind != query.KindString {
+		return &SQLStateError{
+			Code:    sqlStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type uuid: %q", op.Val.AsString()),
+		}
+	}
+	norm, ok := query.NormalizeUUID(op.Val.AsString())
+	if !ok {
+		return &SQLStateError{
+			Code:    sqlStateInvalidTextRepr,
+			Message: fmt.Sprintf("invalid input syntax for type uuid: %q", op.Val.AsString()),
+		}
+	}
+	op.Val = query.StringValue(norm)
+	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/buger/jsonparser"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"treedb.dev/collections"
+	"treedb.dev/query"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -1498,6 +1499,14 @@ func decodeCopyBinaryCell(raw []byte, sc collections.RowColumnDef) (collections.
 		}
 		return collections.RowBool(raw[0] != 0), nil
 	case collections.RowColString:
+		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+			if len(raw) != 16 {
+				return collections.RowValue{}, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid binary uuid length %d", len(raw))}
+			}
+			var u [16]byte
+			copy(u[:], raw)
+			return collections.RowString(query.FormatUUIDBytes(u)), nil
+		}
 		return collections.RowString(string(raw)), nil
 	case collections.RowColBytes:
 		cp := make([]byte, len(raw))
@@ -1761,6 +1770,13 @@ func decodeCopyTextCell(raw []byte, sc collections.RowColumnDef) (collections.Ro
 		}
 		return collections.RowBool(b), nil
 	case collections.RowColString:
+		if strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+			norm, ok := query.NormalizeUUID(string(raw))
+			if !ok {
+				return collections.RowValue{}, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type uuid: %q", string(raw))}
+			}
+			return collections.RowString(norm), nil
+		}
 		return collections.RowString(string(raw)), nil
 	case collections.RowColBytes:
 		b, err := decodePGByteaText(raw)

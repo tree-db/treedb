@@ -28,9 +28,32 @@ func (ce *CompiledExpr) evalPGWave7Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalGenRandomUUID(arena)
 	case fnFormatType:
 		return ce.evalFormatTypeW7(tuple, meta, arena, semantics)
+	case fnNormalizeUUID:
+		return ce.evalNormalizeUUID(tuple, meta, arena, semantics)
 	default:
 		return NullValue(), nil
 	}
+}
+
+func (ce *CompiledExpr) evalNormalizeUUID(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 1 {
+		return NullValue(), nil
+	}
+	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if v.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if v.Kind != KindString {
+		return Value{}, pgCastErr("22P02", "invalid input syntax for type uuid: %q", v.AsString())
+	}
+	norm, ok := NormalizeUUID(v.AsString())
+	if !ok {
+		return Value{}, pgCastErr("22P02", "invalid input syntax for type uuid: %q", v.AsString())
+	}
+	return StringValue(norm), nil
 }
 
 func pgIsLeapYearW7(pgYear int) bool {

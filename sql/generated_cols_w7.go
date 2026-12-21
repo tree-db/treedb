@@ -535,10 +535,12 @@ func buildMemTableForRowSchema(tableName string, schema *collections.RowSchema) 
 			colIndex[strings.ToLower(tableName+"."+c.Name)] = i
 		}
 	}
-	return &memTable{
+	tbl := &memTable{
 		columns:  colNames,
 		colIndex: colIndex,
 	}
+	markMemTablePGArrayCols(tbl, schema)
+	return tbl
 }
 
 func evalGeneratedExprToRowValue(tbl *memTable, tuple []query.Value, sc collections.RowColumnDef) (collections.RowValue, error) {

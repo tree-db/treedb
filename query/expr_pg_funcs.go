@@ -820,31 +820,74 @@ func pgHasValidTZOffsetSyntax(s string) bool {
 	return true
 }
 
-func pgIsValidUUID(trimmed string) bool {
+// ParseUUIDBytes parses a PostgreSQL UUID text literal (with optional braces
+// and hyphens after any group of 4 hex digits) into its 16 raw bytes.
+func ParseUUIDBytes(s string) ([16]byte, bool) {
+	var out [16]byte
+	trimmed := strings.TrimSpace(s)
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
 		trimmed = trimmed[1 : len(trimmed)-1]
 	}
+	var hexBuf [32]byte
 	hexCount := 0
 	lastWasHyphen := false
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		if c == '-' {
 			if lastWasHyphen || hexCount == 0 || hexCount >= 32 || hexCount%4 != 0 {
-				return false
+				return out, false
 			}
 			lastWasHyphen = true
 			continue
 		}
 		if !isASCIIHexDigit(c) {
-			return false
+			return out, false
 		}
+		if hexCount >= 32 {
+			return out, false
+		}
+		hexBuf[hexCount] = c
 		hexCount++
-		if hexCount > 32 {
-			return false
-		}
 		lastWasHyphen = false
 	}
-	return hexCount == 32 && !lastWasHyphen
+	if hexCount != 32 || lastWasHyphen {
+		return out, false
+	}
+	if _, err := hex.Decode(out[:], hexBuf[:]); err != nil {
+		return out, false
+	}
+	return out, true
+}
+
+// NormalizeUUID validates a PostgreSQL UUID text literal and returns its
+// canonical lowercase hyphenated form (8-4-4-4-12).
+func NormalizeUUID(s string) (string, bool) {
+	b, ok := ParseUUIDBytes(s)
+	if !ok {
+		return "", false
+	}
+	return FormatUUIDBytes(b), true
+}
+
+// FormatUUIDBytes formats 16 raw UUID bytes as a canonical lowercase hyphenated
+// 36-character string (8-4-4-4-12).
+func FormatUUIDBytes(b [16]byte) string {
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst[:])
+}
+
+func pgIsValidUUID(trimmed string) bool {
+	_, ok := ParseUUIDBytes(trimmed)
+	return ok
 }
 
 func isASCIIHexDigit(c byte) bool {

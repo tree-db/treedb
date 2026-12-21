@@ -1116,6 +1116,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		evalTbl, evalRow := buildOnConflictEvalTable(stmt.Table, existingFields, proposedFields)
 		evalTbl.catalogCtx = ctx
 		evalTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		markMemTablePGArrayCols(evalTbl, meta.Options.RowSchema)
 		if stmt.OnConflict.Where != nil {
 			normWhere := normalizeOnConflictExpr(stmt.OnConflict.Where, stmt.Table)
 			ce, cErr := compileMemExpr(normWhere, evalTbl, params)

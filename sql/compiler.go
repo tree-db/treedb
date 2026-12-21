@@ -1270,6 +1270,12 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		if isComparisonBinaryOp(n.Op) {
+			l, r, err = c.normalizeUUIDComparisonOperands(n.Left, n.Right, l, r)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, c.lookupColumnType)
 
 	case *UnaryExpr:
@@ -1292,7 +1298,15 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
+		chLo, lo, err := c.normalizeUUIDComparisonOperands(n.Child, n.Low, ch, lo)
+		if err != nil {
+			return nil, err
+		}
+		chHi, hi, err := c.normalizeUUIDComparisonOperands(n.Child, n.High, ch, hi)
+		if err != nil {
+			return nil, err
+		}
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, chLo, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, chHi, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -1303,11 +1317,43 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		lhsIsUUID := isUUIDExprAST(c.isUUIDColumn, n.Child)
+		isUUIDIn := lhsIsUUID
+		if !isUUIDIn {
+			for _, item := range n.List {
+				if isUUIDExprAST(c.isUUIDColumn, item) {
+					isUUIDIn = true
+					break
+				}
+			}
+		}
+		if isUUIDIn && !lhsIsUUID {
+			ch, err = normalizeUUIDLitExpr(ch)
+			if err != nil {
+				return nil, err
+			}
+		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
 			if err != nil {
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters: %v", ErrUnsupportedSQL, err)
+			}
+			if isUUIDIn && !v.IsNullOrMissing() {
+				if v.Kind != query.KindString {
+					return nil, &SQLStateError{
+						Code:    "42883",
+						Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+					}
+				}
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, &SQLStateError{
+						Code:    sqlStateInvalidTextRepr,
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+					}
+				}
+				v = query.StringValue(norm)
 			}
 			vals[i] = v
 		}
@@ -1408,11 +1454,21 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				return nil, err
 			}
 			if opExpr != nil {
-				cond = query.Eq(opExpr, cond)
+				lhs, rhs, err := c.normalizeUUIDComparisonOperands(n.Operand, w.Cond, opExpr, cond)
+				if err != nil {
+					return nil, err
+				}
+				cond = query.Eq(lhs, rhs)
 			}
 			res, err := c.lowerExprWithGroup(w.Result, inPostGroup, groupKeyNames)
 			if err != nil {
 				return nil, err
+			}
+			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
+				res, err = normalizeUUIDLitExpr(res)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, cond, res)
 		}
@@ -1420,6 +1476,12 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			el, err := c.lowerExprWithGroup(n.Else, inPostGroup, groupKeyNames)
 			if err != nil {
 				return nil, err
+			}
+			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
+				el, err = normalizeUUIDLitExpr(el)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, el)
 		}
@@ -1577,6 +1639,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				return nil, err
 			}
 			args[i] = qa
+		}
+		if err := normalizeUUIDFuncArgs(c.isUUIDColumn, fn.Name, fn.Args, args); err != nil {
+			return nil, err
 		}
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
@@ -2027,11 +2092,16 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "DATE", "JSON", "JSONB", "UUID":
+	case "TEXT", "STRING", "DATE", "JSON", "JSONB":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "TEXT", nil
+	case "UUID":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "UUID", nil
 	case "NAME":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
@@ -2178,6 +2248,157 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		return col.Type, col.ArrayElementType != "", true
 	}
 	return "", false, false
+}
+
+func (c *selectCompiler) isUUIDColumn(id *IdentExpr) bool {
+	col := c.lookupRowColumn(id)
+	return col != nil && col.Type == collections.RowColString && isUUIDDeclaredType(col.DeclaredType)
+}
+
+func (c *selectCompiler) normalizeUUIDComparisonOperands(leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
+	return normalizeUUIDComparisonOperandsWith(c.isUUIDColumn, leftAST, rightAST, l, r)
+}
+
+func isUUIDCastTarget(target string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(target))
+	return upper == "UUID" || upper == "PG_CATALOG.UUID"
+}
+
+func isStringLiteralExpr(e Expr) bool {
+	lit, ok := e.(*LiteralExpr)
+	return ok && !lit.Val.IsNullOrMissing() && lit.Val.Kind == query.KindString
+}
+
+func isUUIDFallbackExpr(e Expr) bool {
+	if isStringLiteralExpr(e) {
+		return true
+	}
+	_, ok := e.(*ParamExpr)
+	return ok
+}
+
+func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs []Expr, args []*query.Expr) error {
+	switch strings.ToUpper(strings.TrimSpace(fnName)) {
+	case "NULLIF":
+		if len(astArgs) == 2 && len(args) == 2 {
+			l, r, err := normalizeUUIDComparisonOperandsWith(isUUID, astArgs[0], astArgs[1], args[0], args[1])
+			if err != nil {
+				return err
+			}
+			args[0], args[1] = l, r
+		}
+	case "COALESCE":
+		if isUUIDExprAST(isUUID, &FuncExpr{Name: "COALESCE", Args: astArgs}) {
+			for i := range astArgs {
+				if i < len(args) && isUUIDFallbackExpr(astArgs[i]) {
+					norm, err := normalizeUUIDLitExpr(args[i])
+					if err != nil {
+						return err
+					}
+					args[i] = norm
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return isUUID != nil && isUUID(n)
+	case *CastExpr:
+		return isUUIDCastTarget(n.TargetType)
+	case *FuncExpr:
+		switch strings.ToUpper(strings.TrimSpace(n.Name)) {
+		case "COALESCE":
+			sawUUID := false
+			for _, arg := range n.Args {
+				if isNullLiteralExpr(arg) || isUUIDFallbackExpr(arg) {
+					continue
+				}
+				if !isUUIDExprAST(isUUID, arg) {
+					return false
+				}
+				sawUUID = true
+			}
+			return sawUUID
+		case "NULLIF":
+			if len(n.Args) != 2 {
+				return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
+			}
+			a0NullOrFallback := isNullLiteralExpr(n.Args[0]) || isUUIDFallbackExpr(n.Args[0])
+			a1NullOrFallback := isNullLiteralExpr(n.Args[1]) || isUUIDFallbackExpr(n.Args[1])
+			return (isUUIDExprAST(isUUID, n.Args[0]) && (a1NullOrFallback || isUUIDExprAST(isUUID, n.Args[1]))) ||
+				(isUUIDExprAST(isUUID, n.Args[1]) && a0NullOrFallback)
+		case "MIN", "MAX":
+			return len(n.Args) == 1 && isUUIDExprAST(isUUID, n.Args[0])
+		}
+		return false
+	case *CaseExpr:
+		sawUUID := false
+		for _, w := range n.Whens {
+			if isNullLiteralExpr(w.Result) || isUUIDFallbackExpr(w.Result) {
+				continue
+			}
+			if !isUUIDExprAST(isUUID, w.Result) {
+				return false
+			}
+			sawUUID = true
+		}
+		if n.Else != nil && !isNullLiteralExpr(n.Else) && !isUUIDFallbackExpr(n.Else) {
+			if !isUUIDExprAST(isUUID, n.Else) {
+				return false
+			}
+			sawUUID = true
+		}
+		return sawUUID
+	default:
+		return false
+	}
+}
+
+func normalizeUUIDComparisonOperandsWith(isUUID func(*IdentExpr) bool, leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
+	var err error
+	if isUUIDExprAST(isUUID, leftAST) {
+		r, err = normalizeUUIDLitExpr(r)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if isUUIDExprAST(isUUID, rightAST) {
+		l, err = normalizeUUIDLitExpr(l)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return l, r, nil
+}
+
+func normalizeUUIDLitExpr(e *query.Expr) (*query.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if e.Kind == query.ExprLiteral && !e.Lit.IsNullOrMissing() {
+		if e.Lit.Kind != query.KindString {
+			return nil, &SQLStateError{
+				Code:    "42883",
+				Message: fmt.Sprintf("operator does not exist: uuid vs %s", e.Lit.Kind),
+			}
+		}
+		norm, ok := query.NormalizeUUID(e.Lit.AsString())
+		if !ok {
+			return nil, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", e.Lit.AsString()),
+			}
+		}
+		return &query.Expr{Kind: query.ExprLiteral, Lit: query.StringValue(norm)}, nil
+	}
+	if e.Kind == query.ExprParamRef {
+		return query.Call("__TREEDB_NORMALIZE_UUID", e), nil
+	}
+	return e, nil
 }
 
 func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {

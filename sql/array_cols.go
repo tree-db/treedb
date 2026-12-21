@@ -339,6 +339,10 @@ func validateJSONArrayLeaves(v query.Value) error {
 	}
 }
 
+func isUUIDDeclaredType(declared string) bool {
+	return strings.EqualFold(strings.TrimSpace(declared), "UUID")
+}
+
 // queryValueToRowValueForCol converts v to a RowValue for col, validating and
 // coercing array columns via evalArrayColRowValue so row rewrites (ALTER TABLE,
 // ON CONFLICT, FK ON UPDATE CASCADE) enforce element types and re-encode BYTEA[].
@@ -346,7 +350,21 @@ func queryValueToRowValueForCol(v query.Value, col collections.RowColumnDef) (co
 	if col.Type == collections.RowColJSON && col.ArrayElementType != "" {
 		return evalArrayColRowValue(v, col)
 	}
-	return queryValueToRowValue(v, col.Type)
+	rv, err := queryValueToRowValue(v, col.Type)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	if col.Type == collections.RowColString && !rv.IsNull && isUUIDDeclaredType(col.DeclaredType) {
+		norm, ok := query.NormalizeUUID(rv.String)
+		if !ok {
+			return collections.RowValue{}, &SQLStateError{
+				Code:    "22P02",
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+			}
+		}
+		rv.String = norm
+	}
+	return rv, nil
 }
 
 // evalArrayColRowValue validates and converts an INSERT/UPDATE value for a
@@ -513,12 +531,23 @@ func markAsPGArrayCol(flags *[]bool, idx int) {
 }
 
 func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
-	if tbl == nil || schema == nil {
+	if tbl == nil || schema == nil || len(schema.Columns) == 0 || len(tbl.columns) == 0 {
 		return
 	}
+	colByName := make(map[string]collections.RowColumnDef, len(schema.Columns))
+	for _, col := range schema.Columns {
+		colByName[col.Name] = col
+	}
 	for i, cn := range tbl.columns {
-		if rowSchemaHasArrayCol(schema, cn) {
+		sc, ok := colByName[cn]
+		if !ok {
+			continue
+		}
+		if sc.ArrayElementType != "" {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
+		}
+		if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
+			setMemScalarType(&tbl.scalarTypes, i, "UUID")
 		}
 	}
 }
@@ -633,6 +662,9 @@ func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int6
 		default:
 			return 1009, -1, "ARRAY", "_text"
 		}
+	}
+	if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
+		return 2950, 16, "uuid", "uuid"
 	}
 	return rowColTypeToCatalogMeta(sc.Type)
 }

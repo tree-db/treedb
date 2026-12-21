@@ -286,6 +286,17 @@ func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, b
 	return "", false, false
 }
 
+func (t *memTable) isUUIDColumn(id *IdentExpr) bool {
+	if t == nil || id == nil {
+		return false
+	}
+	slot, subPath, ok := t.resolveIdent(id)
+	if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+		return false
+	}
+	return isUUIDDeclaredType(t.scalarTypes[slot])
+}
+
 func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 	if t == nil || id == nil {
 		return "", false
@@ -1303,10 +1314,10 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
 		outItemExprs = append(outItemExprs, item.Expr)
-		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
+		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) && src.scalarTypes[ce.slotIdx] != "" {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
-			setMemScalarType(&outScalarTypes, outIdx, arrayToStringProjectedType(item.Expr))
+			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWith(item.Expr, src.isUUIDColumn))
 		}
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
@@ -1704,10 +1715,18 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 	if stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
 		return
 	}
+	isUUID := func(id *IdentExpr) bool {
+		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
+			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+			return false
+		}
+		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+		return ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType)
+	}
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
-			setMemScalarType(&t.scalarTypes, slot, arrayToStringProjectedType(item.Expr))
+			setMemScalarType(&t.scalarTypes, slot, projectedScalarTypeWith(item.Expr, isUUID))
 			continue
 		}
 		if schema == nil {
@@ -3828,13 +3847,22 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.columns) != 1 {
 			return nil, fmt.Errorf("%w: scalar subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
+		isUUID := len(tbl.scalarTypes) > 0 && isUUIDDeclaredType(tbl.scalarTypes[0])
 		if len(tbl.rows) == 0 {
-			return &LiteralExpr{Val: query.NullValue(), AsPGArray: tbl.isPGArray(0)}, nil
+			lit := &LiteralExpr{Val: query.NullValue(), AsPGArray: tbl.isPGArray(0)}
+			if isUUID {
+				return &CastExpr{Expr: lit, TargetType: "UUID"}, nil
+			}
+			return lit, nil
 		}
 		if len(tbl.rows) > 1 {
 			return nil, fmt.Errorf("treedb/sql: scalar subquery returned more than one row (%d rows)", len(tbl.rows))
 		}
-		return &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}, nil
+		lit := &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}
+		if isUUID {
+			return &CastExpr{Expr: lit, TargetType: "UUID"}, nil
+		}
+		return lit, nil
 
 	case *InSubqueryExpr:
 		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
@@ -3855,6 +3883,16 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.columns) != 1 {
 			return nil, fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
+		subIsUUID := len(tbl.scalarTypes) > 0 && isUUIDDeclaredType(tbl.scalarTypes[0])
+		var outerIsUUID func(*IdentExpr) bool
+		if outerTbl != nil {
+			outerIsUUID = outerTbl.isUUIDColumn
+		}
+		lhsIsUUID := isUUIDExprAST(outerIsUUID, ch)
+		isUUIDIn := subIsUUID || lhsIsUUID
+		if isUUIDIn && !lhsIsUUID {
+			ch = &CastExpr{Expr: ch, TargetType: "UUID"}
+		}
 		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 		if nRows := int64(len(tbl.rows)); nRows > 0 {
 			// Reserve copied Values slice + compileCustomMemExpr hash-bucket lookup storage.
@@ -3868,12 +3906,29 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			if r[0].IsNullOrMissing() {
 				hasNull = true
 			} else {
-				if extra := estimateValueBytes(r[0]) - valSlotBytes; extra > 0 {
+				v := r[0]
+				if isUUIDIn {
+					if v.Kind != query.KindString {
+						return nil, &SQLStateError{
+							Code:    "42883",
+							Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+						}
+					}
+					norm, ok := query.NormalizeUUID(v.AsString())
+					if !ok {
+						return nil, &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+						}
+					}
+					v = query.StringValue(norm)
+				}
+				if extra := estimateValueBytes(v) - valSlotBytes; extra > 0 {
 					if err := ec.budget.addBytes(extra); err != nil {
 						return nil, err
 					}
 				}
-				vals = append(vals, r[0])
+				vals = append(vals, v)
 			}
 		}
 		return &resolvedInSubqueryExpr{
@@ -5518,7 +5573,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 	}
 	for i, a := range aggs {
-		if a.fn != nil && exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
+		if a.fn == nil {
+			continue
+		}
+		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, projectedScalarTypeWith(a.fn, src.isUUIDColumn))
+		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
 			}
@@ -6305,8 +6364,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			return nil, err
 		}
 		var colLookup sqlColTypeLookup
+		var isUUID func(*IdentExpr) bool
 		if tbl != nil {
 			colLookup = tbl.lookupColumnType
+			isUUID = tbl.isUUIDColumn
+		}
+		if isComparisonBinaryOp(n.Op) {
+			l, r, err = normalizeUUIDComparisonOperandsWith(isUUID, n.Left, n.Right, l, r)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, colLookup)
 	case *UnaryExpr:
@@ -6328,7 +6395,19 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		chLo, lo, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Child, n.Low, ch, lo)
+		if err != nil {
+			return nil, err
+		}
+		chHi, hi, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Child, n.High, ch, hi)
+		if err != nil {
+			return nil, err
+		}
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, chLo, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, chHi, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -6337,6 +6416,26 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		lhsIsUUID := isUUIDExprAST(isUUID, n.Child)
+		isUUIDIn := lhsIsUUID
+		if !isUUIDIn {
+			for _, item := range n.List {
+				if isUUIDExprAST(isUUID, item) {
+					isUUIDIn = true
+					break
+				}
+			}
+		}
+		if isUUIDIn && !lhsIsUUID {
+			ch, err = normalizeUUIDLitExpr(ch)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
@@ -6353,6 +6452,22 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 					return nil, err
 				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
+			}
+			if isUUIDIn && !v.IsNullOrMissing() {
+				if v.Kind != query.KindString {
+					return nil, &SQLStateError{
+						Code:    "42883",
+						Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+					}
+				}
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, &SQLStateError{
+						Code:    sqlStateInvalidTextRepr,
+						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+					}
+				}
+				v = query.StringValue(norm)
 			}
 			vals[i] = v
 		}
@@ -6500,11 +6615,25 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, err
 			}
 			if opExpr != nil {
-				cond = query.Eq(opExpr, cond)
+				var isUUID func(*IdentExpr) bool
+				if tbl != nil {
+					isUUID = tbl.isUUIDColumn
+				}
+				lhs, rhs, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Operand, w.Cond, opExpr, cond)
+				if err != nil {
+					return nil, err
+				}
+				cond = query.Eq(lhs, rhs)
 			}
 			res, err := lowerExprForMem(w.Result, tbl, params)
 			if err != nil {
 				return nil, err
+			}
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
+				res, err = normalizeUUIDLitExpr(res)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, cond, res)
 		}
@@ -6512,6 +6641,12 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			el, err := lowerExprForMem(n.Else, tbl, params)
 			if err != nil {
 				return nil, err
+			}
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
+				el, err = normalizeUUIDLitExpr(el)
+				if err != nil {
+					return nil, err
+				}
 			}
 			args = append(args, el)
 		}
@@ -6597,6 +6732,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, err
 			}
 			args[i] = qa
+		}
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		if err := normalizeUUIDFuncArgs(isUUID, n.Name, n.Args, args); err != nil {
+			return nil, err
 		}
 		var sessionLookup func(string) (string, bool)
 		var catalogCtx context.Context

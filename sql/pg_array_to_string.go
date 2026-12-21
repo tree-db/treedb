@@ -361,6 +361,13 @@ func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) strin
 	return ""
 }
 
+func projectedScalarTypeWith(expr Expr, isUUID func(*IdentExpr) bool) string {
+	if isUUIDExprAST(isUUID, expr) {
+		return "UUID"
+	}
+	return arrayToStringProjectedType(expr)
+}
+
 // Projected casts and typed literals have a known type after materialization,
 // including on empty inputs. An uncast parameter still has no type here.
 func arrayToStringProjectedType(expr Expr) string {
@@ -410,6 +417,9 @@ func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	case collections.RowColBool:
 		return "BOOL"
 	case collections.RowColString:
+		if isUUIDDeclaredType(col.DeclaredType) {
+			return "UUID"
+		}
 		return "TEXT"
 	case collections.RowColBytes:
 		return "BYTEA"

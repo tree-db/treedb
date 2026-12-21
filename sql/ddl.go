@@ -471,7 +471,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			rowType: collections.RowColBool,
 			colType: collections.ColumnStoreValueBool,
 		}, nil
-	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "UUID",
 		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
 		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return mappedSQLColumnType{
@@ -1196,6 +1196,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 				return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
 			}
+			if isUUIDDeclaredType(col.TypeName) && engine != collections.EngineRow && engine != collections.EngineHybrid {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is not supported on ENGINE = %s", col.Name, engine),
+				}
+			}
 			if col.PrimaryKey {
 				if mc.isJSON || mc.isVector {
 					return fmt.Errorf("treedb/sql: PRIMARY KEY is not supported on %s column %q", col.TypeName, col.Name)
@@ -1375,6 +1381,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 					for _, col := range stmt.Columns {
 						if col.AutoIncrement {
 							return fmt.Errorf("treedb/sql: SERIAL/auto-increment column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", col.Name, cfg.DocumentFormat)
+						}
+						if isUUIDDeclaredType(col.TypeName) {
+							return &SQLStateError{
+								Code:    "0A000",
+								Message: fmt.Sprintf("UUID column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", col.Name, cfg.DocumentFormat),
+							}
 						}
 					}
 				}
@@ -2313,7 +2325,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR":
+	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID":
 		return t
 	}
 	return ""
@@ -5379,6 +5391,12 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if colDef.Name == "_id" {
 				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if isUUIDDeclaredType(colDef.TypeName) {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
+				}
+			}
 			if colDef.AutoIncrement {
 				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
@@ -5537,6 +5555,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 		savedIDs = make([][]byte, len(res.Rows))
 		savedRows = make([][]collections.RowValue, len(res.Rows))
+		var seenCanonicalIDs map[string]struct{}
+		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+			seenCanonicalIDs = make(map[string]struct{}, len(res.Rows))
+		}
 		for rIdx, r := range res.Rows {
 			idStr := r.Values[0].AsString()
 			savedIDs[rIdx] = []byte(idStr)
@@ -5549,7 +5571,26 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				rowVals[cIdx] = rv
 			}
 			if colDef.Name == "_id" {
-				rowVals[len(oldCols)] = collections.RowString(idStr)
+				idVal := idStr
+				if seenCanonicalIDs != nil {
+					norm, ok := query.NormalizeUUID(idVal)
+					if !ok {
+						return &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", idVal),
+						}
+					}
+					if _, dup := seenCanonicalIDs[norm]; dup {
+						return &SQLStateError{
+							Code:    "23505",
+							Message: fmt.Sprintf("duplicate key value violates unique constraint %q: canonical uuid %q", stmt.Table+"_pkey", norm),
+						}
+					}
+					seenCanonicalIDs[norm] = struct{}{}
+					idVal = norm
+					savedIDs[rIdx] = []byte(idVal)
+				}
+				rowVals[len(oldCols)] = collections.RowString(idVal)
 			} else if colDef.AutoIncrement {
 				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
 			} else if colDef.GeneratedExpr != "" {
@@ -6517,10 +6558,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
+			prevDeclared := c.def.DeclaredType
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			c.def.SQLIntegerBits = 0
 			typeChangedCols[c.def.Name] = true
-			if mc.rowType != c.def.Type || act.Using != nil {
+			if mc.rowType != c.def.Type || act.Using != nil || isUUIDDeclaredType(prevDeclared) != isUUIDDeclaredType(c.def.DeclaredType) {
 				c.retyped = true
 				c.def.Type = mc.rowType
 				if act.Using != nil {
@@ -6588,6 +6630,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		return err
 	}
 	newRows := make([][]collections.RowValue, len(rows))
+	changedUUIDCols := map[string]bool{}
 	for r, vals := range rows {
 		out := make([]collections.RowValue, len(plan))
 		for j, c := range plan {
@@ -6604,6 +6647,23 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)
+			}
+			if c.def.Type == collections.RowColString && isUUIDDeclaredType(c.def.DeclaredType) {
+				if !rv.IsNull {
+					norm, ok := query.NormalizeUUID(rv.String)
+					if !ok {
+						return &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+						}
+					}
+					rv.String = norm
+					if typeChangedCols[c.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+						changedUUIDCols[c.def.Name] = true
+					}
+				} else if typeChangedCols[c.def.Name] && !v.IsNullOrMissing() {
+					changedUUIDCols[c.def.Name] = true
+				}
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
@@ -6622,6 +6682,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			out[j] = rv
 		}
 		newRows[r] = out
+	}
+	if err := rejectAlterUUIDFKValueChange(mgr, nil, stmt.Table, newFKs, changedUUIDCols); err != nil {
+		return err
 	}
 
 	checksToValidate := addedChecks
@@ -6877,6 +6940,66 @@ func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collecti
 	return bad()
 }
 
+func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, tx *collections.Transaction, table string, localFKs []collections.RowForeignKeyConstraint, changedUUIDCols map[string]bool) error {
+	if len(changedUUIDCols) == 0 {
+		return nil
+	}
+	for _, fk := range localFKs {
+		for _, cn := range fk.Columns {
+			if changedUUIDCols[cn] {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it participates in foreign key %q and existing values would change", cn, table, fk.Name),
+				}
+			}
+		}
+		if fk.RefTable == table {
+			for _, cn := range fk.RefColumns {
+				if changedUUIDCols[cn] {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it is referenced by foreign key %q on table %q and existing values would change", cn, table, fk.Name, table),
+					}
+				}
+			}
+		}
+	}
+	if mgr == nil {
+		return nil
+	}
+	var (
+		metas []collections.CollectionMeta
+		err   error
+	)
+	if tx != nil {
+		metas, err = listAllVisibleMetasInTx(mgr, tx)
+	} else {
+		metas, err = mgr.ListCollections()
+	}
+	if err != nil {
+		return err
+	}
+	for _, meta := range metas {
+		if meta.Name == table || meta.Options.RowSchema == nil {
+			continue
+		}
+		for _, fk := range meta.Options.RowSchema.ForeignKeys {
+			if fk.RefTable != table {
+				continue
+			}
+			for _, cn := range fk.RefColumns {
+				if changedUUIDCols[cn] {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it is referenced by foreign key %q on table %q and existing values would change", cn, table, fk.Name, meta.Name),
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func alterIsNumericType(t collections.RowColumnType) bool {
 	return t == collections.RowColInt64 || t == collections.RowColUint64 || t == collections.RowColFloat64
 }
@@ -6896,6 +7019,8 @@ func alterImplicitCast(v query.Value, to collections.RowColumnType) (collections
 	}
 	if to == collections.RowColString {
 		switch v.Kind {
+		case query.KindString:
+			return collections.RowString(v.AsString()), nil
 		case query.KindInt64:
 			return collections.RowString(strconv.FormatInt(v.I64, 10)), nil
 		case query.KindUint64:

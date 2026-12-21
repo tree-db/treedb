@@ -286,6 +286,15 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if after := createTableLikeMeta(t, mgr, "like_dst_chk"); len(after.Indexes) != 1 {
 		t.Fatalf("dropping CHECK must keep copied UNIQUE constraint index, got %+v", after.Indexes)
 	}
+
+	// 21. Inherited CHECK constraint names from LIKE ... INCLUDING ALL are reserved
+	// so copied constraint-backed UNIQUE index names never collide with them.
+	alterMustExec(t, db, `CREATE TABLE like_inh_src (id INT PRIMARY KEY, a INT UNIQUE, CONSTRAINT like_inh_dst_a_idx CHECK (a > 0))`)
+	alterMustExec(t, db, `CREATE TABLE like_inh_dst (LIKE like_inh_src INCLUDING ALL)`)
+	liMeta := createTableLikeMeta(t, mgr, "like_inh_dst")
+	if len(liMeta.Indexes) != 1 || liMeta.Indexes[0].Name == "like_inh_dst_a_idx" || !liMeta.Indexes[0].Constraint {
+		t.Fatalf("expected copied UNIQUE index name distinct from inherited CHECK name, got %+v", liMeta.Indexes)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -423,5 +432,33 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if err := tx6.Commit(); err != nil {
 		t.Fatalf("COMMIT tx6: %v", err)
+	}
+
+	// Two concurrent transactions creating tables with the same explicit UNIQUE
+	// constraint name: first commits, second fails with SQLSTATE 42P07 at COMMIT.
+	c1, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN c1: %v", err)
+	}
+	c2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN c2: %v", err)
+	}
+	if _, err := c1.Exec(`CREATE TABLE race_u1 (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_u_name UNIQUE)`); err != nil {
+		t.Fatalf("c1 CREATE TABLE: %v", err)
+	}
+	if _, err := c2.Exec(`CREATE TABLE race_u2 (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_u_name UNIQUE)`); err != nil {
+		t.Fatalf("c2 CREATE TABLE: %v", err)
+	}
+	if err := c1.Commit(); err != nil {
+		t.Fatalf("c1 COMMIT: %v", err)
+	}
+	if err := c2.Commit(); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 on c2 COMMIT for colliding UNIQUE constraint name")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("c2 COMMIT error = %v, want SQLSTATE 42P07", err)
+		}
 	}
 }

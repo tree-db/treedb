@@ -1610,6 +1610,67 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		return err
 	}
 
+	// 2b. Re-check constraint-backed UNIQUE index names on newly staged CREATE
+	// TABLEs against the live catalog (excluding tables dropped in this commit)
+	// and against each other before publishing any table.
+	hasStagedUniqueConstraint := false
+	for _, st := range stagedList {
+		if !st.StagedCreated || st.ExistedInSnap {
+			continue
+		}
+		if stMeta, mErr := tx.Meta(st.Name); mErr == nil {
+			for _, idx := range stMeta.Indexes {
+				if idx.Constraint {
+					hasStagedUniqueConstraint = true
+					break
+				}
+			}
+		}
+		if hasStagedUniqueConstraint {
+			break
+		}
+	}
+	if hasStagedUniqueConstraint {
+		liveMetas, lErr := mgr.ListCollections()
+		if lErr != nil {
+			releaseStagedRefs()
+			cleanupRolledBackSerialSequencesLocked(mgr, tx)
+			_ = tx.Abort()
+			return lErr
+		}
+		liveTaken := make(map[string]struct{}, len(liveMetas)*2)
+		for _, m := range liveMetas {
+			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] {
+				continue
+			}
+			addMetaRelationNames(liveTaken, m)
+		}
+		for _, st := range stagedList {
+			if !st.StagedCreated || st.ExistedInSnap {
+				continue
+			}
+			stMeta, mErr := tx.Meta(st.Name)
+			if mErr != nil {
+				releaseStagedRefs()
+				cleanupRolledBackSerialSequencesLocked(mgr, tx)
+				_ = tx.Abort()
+				return mErr
+			}
+			for _, idx := range stMeta.Indexes {
+				if !idx.Constraint {
+					continue
+				}
+				if _, dup := liveTaken[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+				liveTaken[idx.Name] = struct{}{}
+			}
+		}
+	}
+
 	// 3. Re-validate pending UNIQUE B-tree indexes on existing non-dropped,
 	// non-early-phase tables against final RYOW state before Phase 1/4 so
 	// duplicates inserted after CREATE UNIQUE INDEX cannot commit partially.

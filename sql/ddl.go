@@ -1862,6 +1862,22 @@ func expandCreateTableLikes(
 				}
 			}
 		}
+		for _, lc := range stmt.Likes {
+			if !lc.IncludeConstraints {
+				continue
+			}
+			srcMeta, err := lookupLikeSourceMeta(ctx, mgr, tx, lc.SourceTable)
+			if err != nil {
+				return err
+			}
+			if srcMeta.Options.RowSchema != nil {
+				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
+					if cc.Name != "" {
+						takenNames[cc.Name] = struct{}{}
+					}
+				}
+			}
+		}
 		return nil
 	}
 

@@ -7023,7 +7023,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		return out, nil
 	case *arrayToStringCastExpr:
-		ch, err := lowerExprForMem(n.Expr, tbl, params)
+		var ch *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			ch, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+				return lowerExprForMem(elem, tbl, params)
+			})
+		} else {
+			ch, err = lowerExprForMem(n.Expr, tbl, params)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -7041,30 +7049,9 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		return lowerSQLCastExprWithLookupContext(catalogCtx, n.Expr, ch, n.TargetType, lookup)
 	case *ArrayExpr:
-		args := make([]*query.Expr, len(n.Elements))
-		allLit := true
-		for i, elem := range n.Elements {
-			le, err := lowerExprForMem(elem, tbl, params)
-			if err != nil {
-				return nil, err
-			}
-			if le == nil || le.Kind != query.ExprLiteral {
-				allLit = false
-			}
-			args[i] = le
-		}
-		if allLit {
-			vals := make([]query.Value, len(args))
-			for i, a := range args {
-				if a.Lit.Kind == query.KindMissing {
-					vals[i] = query.NullValue()
-				} else {
-					vals[i] = a.Lit
-				}
-			}
-			return query.Lit(query.ArrayValue(vals)), nil
-		}
-		return query.Call("MAKE_ARRAY", args...), nil
+		return lowerValidatedArrayExpr(n, tbl.exprTypeScope(), params, func(elem Expr) (*query.Expr, error) {
+			return lowerExprForMem(elem, tbl, params)
+		})
 	case *SubscriptExpr:
 		target, err := lowerExprForMem(n.Target, tbl, params)
 		if err != nil {
@@ -7132,6 +7119,9 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				}
 			}
 			args = append(args, el)
+		}
+		if err := coerceCaseBranchArgs(tbl.exprTypeScope(), params, n, args); err != nil {
+			return nil, err
 		}
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
@@ -7223,6 +7213,9 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err := normalizeUUIDFuncArgs(isUUID, n.Name, n.Args, args); err != nil {
 			return nil, err
 		}
+		if err := coerceFuncArrayBranchArgs(tbl.exprTypeScope(), params, n.Name, n.Args, args); err != nil {
+			return nil, err
+		}
 		var sessionLookup func(string) (string, bool)
 		var catalogCtx context.Context
 		var lookupCol sqlColTypeLookup
@@ -7277,7 +7270,7 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 			}
 			vals[i] = v
 		}
-		return query.ArrayValue(vals), nil
+		return buildValidatedArrayValue(vals)
 	case *SubscriptExpr:
 		arr, err := evalStaticParamExprWithLookupContext(ctx, n.Target, params, lookup)
 		if err != nil {

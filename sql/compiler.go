@@ -1392,7 +1392,15 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return qe, nil
 
 	case *arrayToStringCastExpr:
-		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		var inner *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			inner, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+				return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+			})
+		} else {
+			inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1406,30 +1414,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return lowerSQLCastExprWithLookupContext(c.catalogCtx, n.Expr, inner, n.TargetType, c.sessionLookup)
 
 	case *ArrayExpr:
-		args := make([]*query.Expr, len(n.Elements))
-		allLit := true
-		for i, elem := range n.Elements {
-			le, err := c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
-			if err != nil {
-				return nil, err
-			}
-			if le == nil || le.Kind != query.ExprLiteral {
-				allLit = false
-			}
-			args[i] = le
-		}
-		if allLit {
-			vals := make([]query.Value, len(args))
-			for i, a := range args {
-				if a.Lit.Kind == query.KindMissing {
-					vals[i] = query.NullValue()
-				} else {
-					vals[i] = a.Lit
-				}
-			}
-			return query.Lit(query.ArrayValue(vals)), nil
-		}
-		return query.Call("MAKE_ARRAY", args...), nil
+		return lowerValidatedArrayExpr(n, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
+			return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+		})
 
 	case *SubscriptExpr:
 		target, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
@@ -1495,6 +1482,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 			args = append(args, el)
+		}
+		if err := coerceCaseBranchArgs(c.exprTypeScope(), c.params, n, args); err != nil {
+			return nil, err
 		}
 		return query.Call("CASE", args...), nil
 
@@ -1652,6 +1642,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			args[i] = qa
 		}
 		if err := normalizeUUIDFuncArgs(c.isUUIDColumn, fn.Name, fn.Args, args); err != nil {
+			return nil, err
+		}
+		if err := coerceFuncArrayBranchArgs(c.exprTypeScope(), c.params, fn.Name, fn.Args, args); err != nil {
 			return nil, err
 		}
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx, c.lookupColumnType, func(id *IdentExpr) bool {
@@ -1900,7 +1893,7 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 			}
 			vals[i] = v
 		}
-		return query.ArrayValue(vals), nil
+		return buildValidatedArrayValue(vals)
 	case *SubscriptExpr:
 		arr, err := c.evalStaticValue(n.Target)
 		if err != nil {

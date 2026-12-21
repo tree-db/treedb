@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -367,16 +368,15 @@ func queryValueToRowValueForCol(v query.Value, col collections.RowColumnDef) (co
 	return rv, nil
 }
 
-// evalArrayColRowValue validates and converts an INSERT/UPDATE value for a
-// RowSchema array column (Type == RowColJSON, ArrayElementType != "") into
-// canonical RowColJSON bytes. Accepts ARRAY[...] (KindArray), PG array string
-// literals ('{1,2}', '{"a","b"}', '{}', '{{1,2},{3,4}}'), and NULL.
-func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collections.RowValue, error) {
+// evalArrayColQueryValue validates and converts an array column value into a
+// native query.Value (preserving element ValueKinds such as KindInt64 and
+// KindBytes) while enforcing rectangularity and JSON leaf validity.
+func evalArrayColQueryValue(v query.Value, col collections.RowColumnDef) (query.Value, error) {
 	if v.IsNullOrMissing() {
 		if !col.Nullable {
-			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+			return query.Value{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
 		}
-		return collections.RowNull(), nil
+		return query.NullValue(), nil
 	}
 	in := v
 	if in.Kind == query.KindBytes {
@@ -384,29 +384,44 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 	}
 	if in.Kind == query.KindArray {
 		if err := validateNativeArrayLeafKinds(in, col.ArrayElementType); err != nil {
-			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+			return query.Value{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
 		}
 	}
 	target := arrayCastElementTarget(col.ArrayElementType) + "[]"
 	casted, err := query.EvalCastValue(in, target, nil)
 	if err != nil {
-		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+		return query.Value{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
 	}
 	if casted.Kind != query.KindArray {
-		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
+		return query.Value{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
 	}
 	if in.Kind == query.KindArray {
 		if err := checkNoUnexpectedNullLeaves(in, casted, col.ArrayElementType); err != nil {
-			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+			return query.Value{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
 		}
 	}
 	if _, err := validateRectangularArrayDims(casted); err != nil {
-		return collections.RowValue{}, err
+		return query.Value{}, err
 	}
 	if strings.EqualFold(col.ArrayElementType, "JSON") {
 		if err := validateJSONArrayLeaves(casted); err != nil {
-			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid json array element: %w", col.Name, err)
+			return query.Value{}, fmt.Errorf("treedb/sql: column %q invalid json array element: %w", col.Name, err)
 		}
+	}
+	return casted, nil
+}
+
+// evalArrayColRowValue validates and converts an INSERT/UPDATE value for a
+// RowSchema array column (Type == RowColJSON, ArrayElementType != "") into
+// canonical RowColJSON bytes. Accepts ARRAY[...] (KindArray), PG array string
+// literals ('{1,2}', '{"a","b"}', '{}', '{{1,2},{3,4}}'), and NULL.
+func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collections.RowValue, error) {
+	casted, err := evalArrayColQueryValue(v, col)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	if casted.IsNullOrMissing() {
+		return collections.RowNull(), nil
 	}
 	if strings.EqualFold(col.ArrayElementType, "BYTEA") {
 		casted = encodeByteaArrayLeavesForJSON(casted)
@@ -417,6 +432,248 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 		return collections.RowValue{}, err
 	}
 	return collections.RowJSON(b), nil
+}
+
+// buildValidatedArrayValue normalizes KindMissing elements to NULL and validates
+// rectangularity (SQLSTATE 2202E) and maximum dimensionality (SQLSTATE 54000)
+// via validateSQLPGArrayShape.
+func buildValidatedArrayValue(vals []query.Value) (query.Value, error) {
+	elems := make([]query.Value, len(vals))
+	for i, v := range vals {
+		if v.Kind == query.KindMissing {
+			elems[i] = query.NullValue()
+		} else {
+			elems[i] = v
+		}
+	}
+	if _, err := validateSQLPGArrayShape(elems); err != nil {
+		return query.Value{}, err
+	}
+	return query.ArrayValue(elems), nil
+}
+
+func evalValidatedMakeArray(vals []query.Value) (query.Value, error) {
+	return buildValidatedArrayValue(vals)
+}
+
+// coerceUntypedPGArrayValue parses and validates an untyped string literal or
+// untyped string parameter into an array query.Value with element type elemType,
+// reusing evalArrayColQueryValue and validateSQLPGArrayShape. Non-string values
+// fail with SQLSTATE 42804; malformed array literals fail with SQLSTATE 22P02.
+func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, error) {
+	if v.IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if v.Kind != query.KindString {
+		return query.Value{}, schemaErr("42804", "cannot coerce %s to %s[]", v.Kind, strings.ToLower(elemType))
+	}
+	col := collections.RowColumnDef{
+		Type:             collections.RowColJSON,
+		Nullable:         true,
+		ArrayElementType: elemType,
+	}
+	casted, err := evalArrayColQueryValue(v, col)
+	if err != nil {
+		var stater interface{ SQLState() string }
+		if errors.As(err, &stater) {
+			return query.Value{}, schemaErr(stater.SQLState(), "%s", err.Error())
+		}
+		return query.Value{}, schemaErr("22P02", "%s", err.Error())
+	}
+	if _, err := validateSQLPGArrayShape(casted.Elems); err != nil {
+		return query.Value{}, err
+	}
+	return casted, nil
+}
+
+// coerceArrayBranchArgs enforces PostgreSQL-compatible array branch typing on
+// COALESCE, CASE, NULLIF, and ARRAY[...] expressions using InferExprType and
+// MergeBranchTypes. It is a no-op when no branch is statically array-typed.
+// Incompatible typed branches fail with SQLSTATE 42804; malformed untyped
+// string literals/parameters fail with SQLSTATE 22P02.
+func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
+	if len(astArgs) == 0 || len(args) == 0 {
+		return nil
+	}
+	var stack [8]SQLType
+	var branchTypes []SQLType
+	if len(astArgs) <= len(stack) {
+		branchTypes = stack[:len(astArgs)]
+	} else {
+		branchTypes = make([]SQLType, len(astArgs))
+	}
+	hasArray := false
+	for i, a := range astArgs {
+		t := InferExprType(a, scope)
+		branchTypes[i] = t
+		if t.Kind == SQLTypeArray {
+			hasArray = true
+		}
+	}
+	if !hasArray {
+		return nil
+	}
+	merged, err := MergeBranchTypes(branchTypes)
+	if err != nil {
+		return err
+	}
+	if merged.Kind != SQLTypeArray {
+		return nil
+	}
+	elemType, ok := merged.PGArrayElement()
+	if !ok {
+		elemType = "TEXT"
+	}
+	for i, t := range branchTypes {
+		if i >= len(args) || args[i] == nil {
+			continue
+		}
+		if t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeUntypedParam {
+			continue
+		}
+		switch args[i].Kind {
+		case query.ExprLiteral:
+			if args[i].Lit.IsNullOrMissing() {
+				continue
+			}
+			coerced, err := coerceUntypedPGArrayValue(args[i].Lit, elemType)
+			if err != nil {
+				return err
+			}
+			args[i] = query.Lit(coerced)
+		case query.ExprParamRef:
+			if t.Kind != SQLTypeUntypedParam {
+				continue
+			}
+			idx := args[i].ParamIndex
+			if idx < 0 || idx >= len(params) {
+				continue
+			}
+			pv := params[idx]
+			if pv.IsVec {
+				return schemaErr("42804", "cannot coerce vector parameter to %s[]", strings.ToLower(elemType))
+			}
+			if pv.Val.IsNullOrMissing() || pv.Val.Kind == query.KindArray {
+				continue
+			}
+			coerced, err := coerceUntypedPGArrayValue(pv.Val, elemType)
+			if err != nil {
+				return err
+			}
+			args[i] = query.Lit(coerced)
+		}
+	}
+	return nil
+}
+
+func coerceFuncArrayBranchArgs(scope ExprTypeScope, params []ParamValue, fnName string, astArgs []Expr, args []*query.Expr) error {
+	switch strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(fnName)), "PG_CATALOG.") {
+	case "COALESCE", "NULLIF":
+		return coerceArrayBranchArgs(scope, params, astArgs, args)
+	}
+	return nil
+}
+
+func coerceCaseBranchArgs(scope ExprTypeScope, params []ParamValue, n *CaseExpr, args []*query.Expr) error {
+	count := len(n.Whens)
+	if n.Else != nil {
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	var branchASTStack [8]Expr
+	var branchArgStack [8]*query.Expr
+	var branchASTs []Expr
+	var branchArgs []*query.Expr
+	if count <= len(branchASTStack) {
+		branchASTs = branchASTStack[:0]
+		branchArgs = branchArgStack[:0]
+	} else {
+		branchASTs = make([]Expr, 0, count)
+		branchArgs = make([]*query.Expr, 0, count)
+	}
+	for i, w := range n.Whens {
+		idx := 2*i + 1
+		if idx < len(args) {
+			branchASTs = append(branchASTs, w.Result)
+			branchArgs = append(branchArgs, args[idx])
+		}
+	}
+	if n.Else != nil && len(args)%2 == 1 {
+		branchASTs = append(branchASTs, n.Else)
+		branchArgs = append(branchArgs, args[len(args)-1])
+	}
+	if err := coerceArrayBranchArgs(scope, params, branchASTs, branchArgs); err != nil {
+		return err
+	}
+	bi := 0
+	for i := range n.Whens {
+		idx := 2*i + 1
+		if idx < len(args) {
+			args[idx] = branchArgs[bi]
+			bi++
+		}
+	}
+	if n.Else != nil && len(args)%2 == 1 {
+		args[len(args)-1] = branchArgs[bi]
+	}
+	return nil
+}
+
+// lowerValidatedArrayExpr lowers a SQL ARRAY[...] constructor with shared
+// array-branch coercion and construction-time rectangularity/6D validation via
+// validateSQLPGArrayShape.
+func lowerValidatedArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	return lowerValidatedArrayExprWithMode(n, scope, params, true, lower)
+}
+
+// lowerValidatedArrayExprShapeOnly lowers an already type-resolved ARRAY[...]
+// constructor (e.g. from array_to_string's explicit array cast target) while
+// still enforcing rectangularity (2202E) and 6D max dimensions (54000) via
+// validateSQLPGArrayShape at every nesting level.
+func lowerValidatedArrayExprShapeOnly(n *ArrayExpr, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	return lowerValidatedArrayExprWithMode(n, ExprTypeScope{}, nil, false, func(elem Expr) (*query.Expr, error) {
+		if nested, ok := elem.(*ArrayExpr); ok {
+			return lowerValidatedArrayExprShapeOnly(nested, lower)
+		}
+		return lower(elem)
+	})
+}
+
+func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
+	args := make([]*query.Expr, len(n.Elements))
+	for i, elem := range n.Elements {
+		le, err := lower(elem)
+		if err != nil {
+			return nil, err
+		}
+		args[i] = le
+	}
+	if coerceBranches && len(n.Elements) > 0 {
+		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
+			return nil, err
+		}
+	}
+	allLit := true
+	for _, a := range args {
+		if a == nil || a.Kind != query.ExprLiteral {
+			allLit = false
+			break
+		}
+	}
+	if allLit {
+		vals := make([]query.Value, len(args))
+		for i, a := range args {
+			vals[i] = a.Lit
+		}
+		arr, err := buildValidatedArrayValue(vals)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(arr), nil
+	}
+	return query.CallCustom("MAKE_ARRAY", evalValidatedMakeArray, args...), nil
 }
 
 // queryValueToPGArrayDriverValue formats a query.Value belonging to an array

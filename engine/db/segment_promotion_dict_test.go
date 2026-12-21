@@ -1776,3 +1776,25 @@ func TestBuildLeafPackFrameRanges_CoalescesInterleavedPreservesContiguous(t *tes
 		}
 	})
 }
+
+func TestBuildRewriteLeafDictDoesNotTruncateOffsets(t *testing.T) {
+	samples := make([][]byte, 64)
+	base := bytes.Repeat([]byte("exhaustive-replaceable-owner-leaf-dict|"), 16)
+	for i := range samples {
+		var buf bytes.Buffer
+		for j := 0; j < 6; j++ {
+			buf.Write(base)
+			fmt.Fprintf(&buf, "%06d-%02d|", i, j)
+		}
+		samples[i] = buf.Bytes()
+	}
+	for _, dictBytes := range []int{8 << 10, 16 << 10, 32 << 10} {
+		dict, err := buildRewriteLeafDict(samples, dictBytes)
+		if err != nil || len(dict) == 0 {
+			t.Fatalf("buildRewriteLeafDict(dictBytes=%d): err=%v len=%d", dictBytes, err, len(dict))
+		}
+		if err := validateRewriteLeafDict(dict); err != nil {
+			t.Fatalf("validateRewriteLeafDict(dictBytes=%d, len=%d): %v", dictBytes, len(dict), err)
+		}
+	}
+}

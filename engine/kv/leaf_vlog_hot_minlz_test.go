@@ -91,7 +91,13 @@ func scanLeafVlogCodecsForTest(t *testing.T, rootDir string) leafVlogCodecSummar
 				if _, err := f.ReadAt(frameHdr[:], off+int64(valuelog.HeaderSize)); err == nil &&
 					frameHdr[0] == valuelog.FrameVersion &&
 					frameHdr[1]&valuelog.FrameFlagCompressed != 0 {
-					switch valuelog.BlockCodec(frameHdr[3]) {
+					codec := valuelog.BlockCodec(frameHdr[3])
+					// Per valuelog.FrameHeader, compressed dict frames store
+					// Reserved==0 with DictID!=0 to select ZSTD-dict.
+					if binary.LittleEndian.Uint64(frameHdr[4:12]) != 0 && codec == 0 {
+						codec = valuelog.BlockCodecZSTD
+					}
+					switch codec {
 					case valuelog.BlockCodecLZ4:
 						summary.lz4Frames++
 						fileLZ4 = true

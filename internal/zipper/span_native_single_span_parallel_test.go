@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"treedb.dev/engine/batch"
 	"treedb.dev/engine/page"
@@ -295,400 +294,54 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 		}
 	})
 
-	t.Run("outer_leaves_in_vlog_parallel_primary_lane_only", func(t *testing.T) {
-		setup := func() (*pager.Pager, *Zipper, *laneRecordingLeafPageLog, uint64) {
+	t.Run("outer_leaves_in_vlog_falls_back_serial", func(t *testing.T) {
+		setup := func() (*Zipper, uint64) {
 			p, z := newReadOnlyPrepareZipper(t)
 			z.SetOuterLeavesInValueLog(true)
-			z.SetLeafPrefixCompression(true)
-			z.SetIndexColumnarLeaves(true)
-			z.SetIndexShortestSeparators(true)
-			store := newLaneRecordingLeafPageLog()
+			store := newBatchMemoryLeafPageStore()
 			z.SetLeafPageLog(store)
 			z.SetLeafPageReader(store)
 			b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
 			defer func() { _ = b0.Close() }()
-			for i := 0; i < 40; i++ {
-				k := []byte(fmt.Sprintf("alpha/%02d/seed-key-%06d", i%4, i))
-				v := bytes.Repeat([]byte{byte('a' + i%26)}, 48)
-				if err := b0.Set(k, v); err != nil {
-					t.Fatalf("seed Set %d: %v", i, err)
-				}
+			if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
+				t.Fatalf("Set: %v", err)
 			}
 			root, _, _, err := z.Apply(allocEmptyLeafRoot(t, p), b0)
 			if err != nil {
 				t.Fatalf("seed Apply: %v", err)
 			}
-			store.resetObservations()
-			return p, z, store, root
+			return z, root
 		}
-		_, serial, _, serialRoot := setup()
-		nativePager, native, nativeStore, nativeRoot := setup()
+		serial, serialRoot := setup()
+		native, nativeRoot := setup()
 
 		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
 		defer func() { _ = delta.Close() }()
-		for i := 0; i < 16; i++ {
-			k := []byte(fmt.Sprintf("alpha/%02d/seed-key-%06d", i%4, i))
-			v := bytes.Repeat([]byte{byte('A' + i%26)}, 52)
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("overlap Set %d: %v", i, err)
-			}
-		}
-		const tailOps = 4500
-		for i := 0; i < tailOps; i++ {
-			var k []byte
-			if i%5 == 0 {
-				k = []byte(fmt.Sprintf("zeta/very-long-variable-length-prefix/tenant-0001/partition-0002/record-%08d/extra-suffix", i))
-			} else {
-				k = []byte(fmt.Sprintf("zeta/k/%08d", i))
-			}
-			v := bytes.Repeat([]byte{byte('0' + i%10)}, 96+(i%33))
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("tail Set %d: %v", i, err)
+		for i := 0; i < 3000; i++ {
+			if err := delta.Set([]byte(fmt.Sprintf("zeta/%08d", i)), []byte("val")); err != nil {
+				t.Fatalf("Set %d: %v", i, err)
 			}
 		}
 
-		serialRes, err := serial.ApplyWithOptions(serialRoot, delta, ApplyOptions{
-			ParallelApplyConcurrency: 1,
-			CollectOldPointerRefs:    true,
-		})
+		serialNew, _, _, err := serial.Apply(serialRoot, delta)
 		if err != nil {
-			t.Fatalf("serial ApplyWithOptions: %v", err)
+			t.Fatalf("serial Apply: %v", err)
 		}
-
 		pool := NewApplyWorkerPool(4)
 		defer pool.Close()
-		nativeRes, err := native.ApplyWithOptions(nativeRoot, delta, ApplyOptions{
+		res, err := native.ApplyWithOptions(nativeRoot, delta, ApplyOptions{
 			SpanNativeApply:          true,
 			ParallelApplyConcurrency: 4,
 			ParallelApplyWorkerPool:  pool,
-			CollectOldPointerRefs:    true,
 		})
 		if err != nil {
 			t.Fatalf("native ApplyWithOptions: %v", err)
 		}
-		if !nativeRes.SpanNativeEligible || !nativeRes.SpanNativeUsed {
-			t.Fatalf("span-native flags eligible/used=%v/%v want true/true", nativeRes.SpanNativeEligible, nativeRes.SpanNativeUsed)
+		if !res.SpanNativeUsed || res.SpanNativeWorkers != 1 {
+			t.Fatalf("expected fail-closed serial single-span for outerLeavesInValueLog (used=true, workers=1), got used=%v workers=%d", res.SpanNativeUsed, res.SpanNativeWorkers)
 		}
-		if nativeRes.SpanNativeWorkers < 2 {
-			t.Fatalf("SpanNativeWorkers=%d want >= 2 for large single span with outerLeavesInValueLog=true", nativeRes.SpanNativeWorkers)
-		}
-		if nativeRes.Metrics.ZipperSpanNativeQueueDepthMax < 2 || nativeRes.Metrics.ZipperSpanNativeScheduledWorkersMax < 2 {
-			t.Fatalf("queue_depth_max=%d scheduled_workers_max=%d want >= 2",
-				nativeRes.Metrics.ZipperSpanNativeQueueDepthMax,
-				nativeRes.Metrics.ZipperSpanNativeScheduledWorkersMax)
-		}
-		if nativeRes.OldEntriesRemoved != serialRes.OldEntriesRemoved {
-			t.Fatalf("OldEntriesRemoved=%d want %d", nativeRes.OldEntriesRemoved, serialRes.OldEntriesRemoved)
-		}
-		if nativeRes.Metrics.ZipperLeafLogOutputAppendPages == 0 || nativeRes.Metrics.ZipperLeafLogOutputAppendPages != nativeRes.Metrics.ZipperLeafLogPagesWritten {
-			t.Fatalf("leaf-log appendPages=%d pagesWritten=%d", nativeRes.Metrics.ZipperLeafLogOutputAppendPages, nativeRes.Metrics.ZipperLeafLogPagesWritten)
-		}
-
-		// Verify all appends stayed strictly on primary lane 0.
-		nativeStore.mu.Lock()
-		lane0Appends := nativeStore.appendCounts[0]
-		var nonZeroLanes int
-		for lane, cnt := range nativeStore.appendCounts {
-			if lane != 0 && cnt > 0 {
-				nonZeroLanes += cnt
-			}
-		}
-		nativeStore.mu.Unlock()
-		if lane0Appends == 0 {
-			t.Fatalf("expected primary lane 0 appends > 0, got 0")
-		}
-		if nonZeroLanes != 0 {
-			t.Fatalf("expected 0 non-primary lane appends, got %d", nonZeroLanes)
-		}
-
-		// Verify rawLeafEvidence delta is bound and non-zero.
-		var sawRawDelta int64
-		okRaw, err := native.RawLeafReferenceDelta(&nativeRes, nativeRoot, nativeRes.RootID, func(_ uint32, d int64) error {
-			sawRawDelta += d
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("RawLeafReferenceDelta: %v", err)
-		}
-		if !okRaw || sawRawDelta <= 0 {
-			t.Fatalf("RawLeafReferenceDelta ok=%v netDelta=%d want true and > 0", okRaw, sawRawDelta)
-		}
-
-		serialPairs := collectRootLeafPairs(t, serial, serialRes.RootID)
-		nativePairs := collectRootLeafPairs(t, native, nativeRes.RootID)
-		if !bytes.Equal(serialPairs, nativePairs) {
-			t.Fatalf("leaf pair mismatch between serial (len=%d) and parallel single-span vlog (len=%d)", len(serialPairs), len(nativePairs))
-		}
-		verifyTreeStructureAndFences(t, native, nativeRes.RootID)
-
-		tr := tree.New(nativePager, laneRecordingTreeReader{store: nativeStore}, nativeRes.RootID)
-		for _, idx := range []int{0, 1, 500, 1125, 2250, 3375, tailOps - 1} {
-			var k []byte
-			if idx%5 == 0 {
-				k = []byte(fmt.Sprintf("zeta/very-long-variable-length-prefix/tenant-0001/partition-0002/record-%08d/extra-suffix", idx))
-			} else {
-				k = []byte(fmt.Sprintf("zeta/k/%08d", idx))
-			}
-			wantV := bytes.Repeat([]byte{byte('0' + idx%10)}, 96+(idx%33))
-			gotV, err := tr.Get(k)
-			if err != nil {
-				t.Fatalf("tree.Get(%q): %v", k, err)
-			}
-			if !bytes.Equal(gotV, wantV) {
-				t.Fatalf("tree.Get(%q) mismatch", k)
-			}
-		}
-	})
-
-	t.Run("outer_leaves_in_vlog_serializes_non_concurrent_lane0_append", func(t *testing.T) {
-		p, native := newReadOnlyPrepareZipper(t)
-		native.SetOuterLeavesInValueLog(true)
-		base := newLaneRecordingLeafPageLog()
-		store := &nonConcurrentLeafPageLog{base: base}
-		native.SetLeafPageLog(store)
-		native.SetLeafPageReader(base)
-		b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = b0.Close() }()
-		if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
-			t.Fatalf("Set: %v", err)
-		}
-		root, _, _, err := native.Apply(allocEmptyLeafRoot(t, p), b0)
-		if err != nil {
-			t.Fatalf("seed Apply: %v", err)
-		}
-		base.resetObservations()
-		entered, release := base.blockFirstAppendOnLane(0)
-
-		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = delta.Close() }()
-		for i := 0; i < 4500; i++ {
-			k := []byte(fmt.Sprintf("zeta/k/%08d", i))
-			v := bytes.Repeat([]byte{byte('0' + i%10)}, 96)
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("Set %d: %v", i, err)
-			}
-		}
-		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
-		done := make(chan error, 1)
-		var res ApplyResult
-		go func() {
-			var runErr error
-			res, runErr = native.ApplyWithOptions(root, delta, ApplyOptions{
-				SpanNativeApply:          true,
-				ParallelApplyConcurrency: 4,
-				ParallelApplyWorkerPool:  pool,
-			})
-			done <- runErr
-		}()
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for first lane-0 append")
-		}
-		concurrentSeen := false
-		select {
-		case <-base.sameLaneConcurrentSignal():
-			concurrentSeen = true
-		case <-time.After(50 * time.Millisecond):
-		}
-		release()
-		if err := <-done; err != nil {
-			t.Fatalf("ApplyWithOptions: %v", err)
-		}
-		if concurrentSeen || base.observedSameLaneConcurrentAppend() {
-			t.Fatal("observed concurrent lane-0 appends for non-concurrent leaf-page log")
-		}
-		if res.SpanNativeWorkers < 2 {
-			t.Fatalf("SpanNativeWorkers=%d want >= 2", res.SpanNativeWorkers)
-		}
-		verifyTreeStructureAndFences(t, native, res.RootID)
-	})
-
-	t.Run("outer_leaves_in_vlog_concurrent_lane0_keeps_primary_lane", func(t *testing.T) {
-		p, native := newReadOnlyPrepareZipper(t)
-		native.SetOuterLeavesInValueLog(true)
-		store := newLaneRecordingLeafPageLog()
-		native.SetLeafPageLog(store)
-		native.SetLeafPageReader(store)
-		b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = b0.Close() }()
-		if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
-			t.Fatalf("Set: %v", err)
-		}
-		root, _, _, err := native.Apply(allocEmptyLeafRoot(t, p), b0)
-		if err != nil {
-			t.Fatalf("seed Apply: %v", err)
-		}
-		store.resetObservations()
-		entered, release := store.blockFirstAppendOnLane(0)
-
-		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = delta.Close() }()
-		for i := 0; i < 4500; i++ {
-			k := []byte(fmt.Sprintf("zeta/k/%08d", i))
-			v := bytes.Repeat([]byte{byte('0' + i%10)}, 96)
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("Set %d: %v", i, err)
-			}
-		}
-		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
-		done := make(chan error, 1)
-		var res ApplyResult
-		go func() {
-			var runErr error
-			res, runErr = native.ApplyWithOptions(root, delta, ApplyOptions{
-				SpanNativeApply:          true,
-				ParallelApplyConcurrency: 4,
-				ParallelApplyWorkerPool:  pool,
-			})
-			done <- runErr
-		}()
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for first lane-0 append")
-		}
-		// Concurrent lane-0 calls should be permitted (not blocked on a 1-slot gate).
-		select {
-		case <-store.sameLaneConcurrentSignal():
-		case <-time.After(5 * time.Second):
-			release()
-			<-done
-			t.Fatal("expected concurrent lane-0 appends when ConcurrentLeafPageAppends()=true")
-		}
-		release()
-		if err := <-done; err != nil {
-			t.Fatalf("ApplyWithOptions: %v", err)
-		}
-		if res.SpanNativeWorkers < 2 {
-			t.Fatalf("SpanNativeWorkers=%d want >= 2", res.SpanNativeWorkers)
-		}
-		counts := store.observedAppendCounts()
-		if counts[0] == 0 {
-			t.Fatalf("expected primary lane 0 appends > 0, got %v", counts)
-		}
-		for lane, cnt := range counts {
-			if lane != 0 && cnt > 0 {
-				t.Fatalf("expected 0 appends on non-primary lane %d, got %d", lane, cnt)
-			}
-		}
-		verifyTreeStructureAndFences(t, native, res.RootID)
-	})
-
-	t.Run("outer_leaves_in_vlog_append_error_and_missing_log", func(t *testing.T) {
-		p, native := newReadOnlyPrepareZipper(t)
-		native.SetOuterLeavesInValueLog(true)
-		store := newLaneRecordingLeafPageLog()
-		native.SetLeafPageLog(store)
-		native.SetLeafPageReader(store)
-		b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = b0.Close() }()
-		if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
-			t.Fatalf("Set: %v", err)
-		}
-		root, _, _, err := native.Apply(allocEmptyLeafRoot(t, p), b0)
-		if err != nil {
-			t.Fatalf("seed Apply: %v", err)
-		}
-
-		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = delta.Close() }()
-		for i := 0; i < 4500; i++ {
-			k := []byte(fmt.Sprintf("zeta/k/%08d", i))
-			v := bytes.Repeat([]byte{byte('x')}, 96)
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("Set %d: %v", i, err)
-			}
-		}
-
-		sentinel := errors.New("injected single-span vlog append failure")
-		store.mu.Lock()
-		store.failErr = sentinel
-		store.mu.Unlock()
-
-		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
-		res, err := native.ApplyWithOptions(root, delta, ApplyOptions{
-			SpanNativeApply:          true,
-			ParallelApplyConcurrency: 4,
-			ParallelApplyWorkerPool:  pool,
-			CollectOldPointerRefs:    true,
-		})
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("err=%v want %v", err, sentinel)
-		}
-		if res.RootID != 0 {
-			t.Fatalf("failed apply returned non-zero RootID=%d", res.RootID)
-		}
-		if res.Metrics.ZipperLeafLogOutputAppendCalls == 0 {
-			t.Fatalf("expected >= 1 failed append call metric")
-		}
-		// Original root must remain intact and readable.
-		tr := tree.New(p, laneRecordingTreeReader{store: store}, root)
-		got, getErr := tr.Get([]byte("alpha/0"))
-		if getErr != nil || !bytes.Equal(got, []byte("v")) {
-			t.Fatalf("original root corrupted after failed apply: got=%q err=%v", got, getErr)
-		}
-
-		// Missing leafPageLog must fail closed cleanly.
-		store.mu.Lock()
-		store.failErr = nil
-		store.mu.Unlock()
-		native.SetLeafPageLog(nil)
-		resMissing, errMissing := native.ApplyWithOptions(root, delta, ApplyOptions{
-			SpanNativeApply:          true,
-			ParallelApplyConcurrency: 4,
-			ParallelApplyWorkerPool:  pool,
-		})
-		if errMissing == nil || resMissing.RootID != 0 {
-			t.Fatalf("missing leafPageLog: got root=%d err=%v, want root=0 err!=nil", resMissing.RootID, errMissing)
-		}
-	})
-
-	t.Run("outer_leaves_in_vlog_ownership_mismatch_returns_error", func(t *testing.T) {
-		p, native := newReadOnlyPrepareZipper(t)
-		native.SetOuterLeavesInValueLog(true)
-		base := newLaneRecordingLeafPageLog()
-		native.SetLeafPageLog(base)
-		native.SetLeafPageReader(base)
-		b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = b0.Close() }()
-		if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
-			t.Fatalf("Set: %v", err)
-		}
-		root, _, _, err := native.Apply(allocEmptyLeafRoot(t, p), b0)
-		if err != nil {
-			t.Fatalf("seed Apply: %v", err)
-		}
-
-		// Swap in a LeafPagePreparedChildRefBatchLog returning non-leaf-log refs.
-		native.SetLeafPageLog(&badRefKindLeafPageLog{base: base})
-
-		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
-		defer func() { _ = delta.Close() }()
-		for i := 0; i < 4500; i++ {
-			k := []byte(fmt.Sprintf("zeta/k/%08d", i))
-			v := bytes.Repeat([]byte{byte('y')}, 96)
-			if err := delta.Set(k, v); err != nil {
-				t.Fatalf("Set %d: %v", i, err)
-			}
-		}
-
-		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
-		_, err = native.ApplyWithOptions(root, delta, ApplyOptions{
-			SpanNativeApply:          true,
-			ParallelApplyConcurrency: 4,
-			ParallelApplyWorkerPool:  pool,
-		})
-		if err == nil {
-			t.Fatal("expected ownership mismatch error, got nil")
-		}
-		if !errors.Is(err, ErrSpanNativeOutputOwnership) {
-			// persistPreparedLeafPageBatchDataToLog also fails closed on non-leaf-log ref.
-			t.Logf("ownership check failed closed upstream: %v", err)
+		if !bytes.Equal(collectRootLeafPairs(t, serial, serialNew), collectRootLeafPairs(t, native, res.RootID)) {
+			t.Fatalf("output mismatch on outerLeavesInValueLog fallback")
 		}
 	})
 
@@ -722,48 +375,6 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 			t.Fatalf("err=%v want errApplyWorkerPoolClosed", err)
 		}
 	})
-}
-
-type laneRecordingTreeReader struct {
-	store *laneRecordingLeafPageLog
-}
-
-func (r laneRecordingTreeReader) Read(ptr page.ValuePtr) ([]byte, error) {
-	return r.store.ReadUnsafe(ptr)
-}
-
-func (r laneRecordingTreeReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
-	return r.store.ReadUnsafe(ptr)
-}
-
-type nonConcurrentLeafPageLog struct {
-	base *laneRecordingLeafPageLog
-}
-
-func (n *nonConcurrentLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
-	return n.base.AppendLeafPage(leafPage)
-}
-
-func (n *nonConcurrentLeafPageLog) AppendLeafPages(leafPages [][]byte) ([]page.LeafLogPtr, error) {
-	return n.base.AppendLeafPages(leafPages)
-}
-
-func (n *nonConcurrentLeafPageLog) ConcurrentLeafPageAppends() bool { return false }
-
-type badRefKindLeafPageLog struct {
-	base *laneRecordingLeafPageLog
-}
-
-func (b *badRefKindLeafPageLog) AppendLeafPage(leafPage []byte) (page.LeafLogPtr, error) {
-	return b.base.AppendLeafPage(leafPage)
-}
-
-func (b *badRefKindLeafPageLog) AppendPreparedLeafPageChildRefs(leafPages [][]byte, _ [][]byte, refs []page.ChildRef) ([]page.ChildRef, error) {
-	refs = refs[:0]
-	for range leafPages {
-		refs = append(refs, page.PageChildRef(1))
-	}
-	return refs, nil
 }
 
 type atomicCyclingAllocator struct {

@@ -2495,7 +2495,6 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			c.releaseImplicitAdvScope()
 			c.txOpts = cloneTxOptions(txOpts)
 			c.txHasExecutedQuery = true
-			c.localSessionUndo = nil
 			c.txState = 'T'
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
@@ -2516,7 +2515,6 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.releaseImplicitAdvScope()
 		c.txOpts = cloneTxOptions(txOpts)
 		c.txHasExecutedQuery = hadXactAdv
-		c.localSessionUndo = nil
 		c.txState = 'T'
 		return true, c.wc.writeCommandComplete("BEGIN")
 
@@ -3089,6 +3087,9 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
 	ctx = tdbsql.WithSessionParamLookup(ctx, c.lookupSessionParam)
 	ctx = tdbsql.WithSessionParamSetter(ctx, c.setSessionParam)
+	if c.inImplicitBatch {
+		ctx = tdbsql.WithImplicitBatch(ctx)
+	}
 	return ctx
 }
 
@@ -3175,6 +3176,9 @@ func (c *connHandler) syncHasCustomSearchPath() {
 
 func (c *connHandler) restoreLocalSessionOnCommit() {
 	var nonLocalSeen map[string]struct{}
+	var restoreSearchPath bool
+	var restoreSearchPathVal string
+	var restoreSearchPathHadPrev bool
 	for i := len(c.localSessionUndo) - 1; i >= 0; i-- {
 		e := c.localSessionUndo[i]
 		if !e.local {
@@ -3187,6 +3191,11 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 		if _, skip := nonLocalSeen[e.key]; skip {
 			continue
 		}
+		if e.key == "search_path" {
+			restoreSearchPath = true
+			restoreSearchPathVal = e.prevVal
+			restoreSearchPathHadPrev = e.hadPrev
+		}
 		if e.hadPrev {
 			c.session[e.key] = e.prevVal
 		} else {
@@ -3195,6 +3204,17 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 	}
 	c.localSessionUndo = nil
 	c.syncHasCustomSearchPath()
+	if restoreSearchPath && c.tx == nil && c.sqlConn != nil && c.srv.mgr != nil {
+		target := "DEFAULT"
+		if restoreSearchPathHadPrev {
+			if strings.TrimSpace(restoreSearchPathVal) == "" {
+				target = "''"
+			} else {
+				target = restoreSearchPathVal
+			}
+		}
+		_, _ = c.execDB(c.baseDatabaseCtx(), "SET search_path TO "+target)
+	}
 }
 
 func (c *connHandler) restoreLocalSessionAll() {

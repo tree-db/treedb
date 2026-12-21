@@ -15,6 +15,27 @@ import (
 
 type sessionParamLookupCtxKey struct{}
 type sessionParamSetterCtxKey struct{}
+type implicitBatchCtxKey struct{}
+
+// WithImplicitBatch marks ctx as executing inside a multi-statement simple-query
+// implicit batch so set_config('search_path', ..., true) applies for the batch
+// even before a storage transaction is opened.
+func WithImplicitBatch(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, implicitBatchCtxKey{}, true)
+}
+
+// ImplicitBatchFromContext reports whether ctx is executing inside an implicit
+// multi-statement simple-query batch.
+func ImplicitBatchFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(implicitBatchCtxKey{}).(bool)
+	return v
+}
 
 // WithSessionParamLookup attaches a connection-scoped GUC/setting lookup
 // callback (e.g. from pgwire's active session state) to ctx so SQL
@@ -605,10 +626,14 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 			if err != nil {
 				return query.Value{}, err
 			}
-			conn.setSearchPathWithUndo(stmt)
+			conn.setSearchPathWithUndo(stmt, ImplicitBatchFromContext(ctx))
 			effective := conn.formatSearchPath()
+			setterVal := effective
+			if !stmt.ResetToDefault {
+				setterVal = formatQuotedSearchPath(conn.currentSearchPath())
+			}
 			if setter := SessionParamSetterFromContext(ctx); setter != nil {
-				if _, err := setter(name, effective, isLocal); err != nil {
+				if _, err := setter(name, setterVal, isLocal); err != nil {
 					return query.Value{}, err
 				}
 			}
@@ -630,6 +655,36 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 		return query.StringValue(got), nil
 	}
 	return query.StringValue(val), nil
+}
+
+func formatQuotedSearchPath(schemas []string) string {
+	if len(schemas) == 0 {
+		return ""
+	}
+	parts := make([]string, len(schemas))
+	for i, s := range schemas {
+		needsQuote := s == "" || s == "$user"
+		if !needsQuote {
+			for j := 0; j < len(s); j++ {
+				ch := s[j]
+				if j == 0 {
+					if !((ch >= 'a' && ch <= 'z') || ch == '_') {
+						needsQuote = true
+						break
+					}
+				} else if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$') {
+					needsQuote = true
+					break
+				}
+			}
+		}
+		if needsQuote {
+			parts[i] = `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+		} else {
+			parts[i] = s
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathStmt, error) {

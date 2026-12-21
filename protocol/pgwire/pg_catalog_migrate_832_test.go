@@ -163,6 +163,26 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	}
 	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('scoped_tbl')`, string(pubScopedBatchRes.rows[0][0]))
 
+	// Local search_path applies for the duration of an implicit batch and expires afterwards.
+	localBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', true); SELECT id FROM scoped_tbl`)
+	if localBatchRes.err != nil {
+		t.Fatalf("local search_path batch error: %v", localBatchRes.err)
+	}
+	if len(localBatchRes.rows) < 2 || string(localBatchRes.rows[len(localBatchRes.rows)-1][0]) != "10" {
+		t.Fatalf("local search_path batch rows = %+v, want last row 10", localBatchRes.rows)
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "public")
+
+	// Quoted mixed-case schema search_path is preserved on failed batch rollback.
+	mustExecOK(t, c, `CREATE SCHEMA "MixedApp832"`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', '"MixedApp832", public', false)`, "MixedApp832, public")
+	mixedFailRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'public', false); SELECT * FROM missing_mixed_tbl`)
+	if mixedFailRes.err == nil {
+		t.Fatalf("expected error from failing mixed-case search_path batch")
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "MixedApp832, public")
+	mustExecOK(t, c, `SET search_path TO app832, public`, 'I')
+
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.
 	mustExecOK(t, c, `SET search_path TO DEFAULT`, 'I')
 	mustScalarEq(t, c, `SHOW search_path`, "public")

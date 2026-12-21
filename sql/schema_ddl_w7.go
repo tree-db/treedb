@@ -588,7 +588,7 @@ func (c *sqlConn) hasCustomSearchPath() bool {
 }
 
 func (c *sqlConn) execSetSearchPath(_ context.Context, stmt *SetSearchPathStmt) (driver.Result, error) {
-	c.setSearchPathWithUndo(stmt)
+	c.setSearchPathWithUndo(stmt, false)
 	return driver.RowsAffected(0), nil
 }
 

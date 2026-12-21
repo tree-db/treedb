@@ -1016,8 +1016,8 @@ func (c *sqlConn) restoreLocalSessionParams() {
 	c.rollbackLocalSessionParamsTo(0)
 }
 
-func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt) {
-	if stmt.Local && c.activeTx == nil {
+func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt, allowLocal bool) {
+	if stmt.Local && c.activeTx == nil && !allowLocal {
 		return
 	}
 	if c.activeTx != nil {

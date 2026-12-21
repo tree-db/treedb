@@ -1841,6 +1841,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			if err := c.wc.writeDataRow(c.scanVals, p.cols); err != nil {
 				p.closeRows()
+				var pgErr *PGError
+				if errors.As(err, &pgErr) {
+					return c.failExtended(pgErr)
+				}
 				return err
 			}
 			fetched++
@@ -4631,7 +4635,10 @@ func sqlTypeToWireOID(t tdbsql.SQLType) uint32 {
 }
 
 func sqlTypeToParamOID(t tdbsql.SQLType) uint32 {
-	return sqlTypeToOID(t, false)
+	if oid := sqlTypeToOID(t, false); oid != OIDNumericArray {
+		return oid
+	}
+	return OIDText
 }
 
 func (s *selectSchemaScope) exprTypeScope(params []uint32) tdbsql.ExprTypeScope {

@@ -649,7 +649,7 @@ func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		if t := tdbsql.TypeFromRowColumn(sc); t.Kind == tdbsql.SQLTypeArray {
-			if oid := sqlTypeToParamOID(t); oid != 0 && oid != OIDNumericArray {
+			if oid := sqlTypeToParamOID(t); oid != 0 {
 				return oid
 			}
 		}
@@ -1204,15 +1204,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 }
 
 func isUnsupportedBinaryArrayOID(oid uint32) bool {
-	switch oid {
-	case OIDJSONArray, OIDBoolArray, OIDByteaArray, OIDInt2Array, OIDInt4Array,
-		OIDTextArray, OIDInt8Array, OIDFloat4Array, OIDFloat8Array, OIDArrayOID,
-		OIDNumericArray, OIDJSONBArray, OIDBPCharArray, OIDVarcharArray,
-		OIDTimestampArray, OIDDateArray, OIDTimestamptzArray:
-		return true
-	default:
-		return false
-	}
+	return oid != OIDNameArray && isPGArrayOID(oid)
 }
 
 const (
@@ -1431,9 +1423,13 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return appendEncodedBinary(dst, v.F64, oid)
 	case query.KindBool:
 		return appendEncodedBinary(dst, v.Bool, oid)
-	case query.KindBytes:
-		return append(dst, v.Bytes...), nil
-	case query.KindString:
+	case query.KindBytes, query.KindString:
+		if oid == OIDNameArray {
+			return dst, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
+			}
+		}
 		return append(dst, v.Bytes...), nil
 	case query.KindArray:
 		if oid == OIDNameArray {

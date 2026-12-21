@@ -352,4 +352,46 @@ func TestPGWire_TyperParity(t *testing.T) {
 	if len(gotCols) != 1 || gotCols[0].OID != OIDNumericArray {
 		t.Fatalf("COALESCE(num_arr, '{}') cols = %+v, want colOID=%d", gotCols, OIDNumericArray)
 	}
+	// Derived table and CTE projections must also retain OIDText parameter fallback for NUMERIC[] (PR #889 PRRT_kwDOWSOVKs7HLkTC).
+	if r := c.simpleQuery(`INSERT INTO tp_num_arr (id, num_arr) VALUES (1, NULL)`); r.err != nil {
+		t.Fatalf("INSERT tp_num_arr NULL: %+v", r.err)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"derived_num_arr", `SELECT COALESCE(s.num_arr, $1) FROM (SELECT num_arr FROM tp_num_arr) s`},
+		{"cte_num_arr", `WITH c AS (SELECT num_arr FROM tp_num_arr) SELECT COALESCE(c.num_arr, $1) FROM c`},
+	} {
+		gotParams, _ = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if !slices.Equal(gotParams, []uint32{OIDText}) {
+			t.Fatalf("%s (%s) paramOIDs = %v, want [%d]", tc.name, tc.sql, gotParams, OIDText)
+		}
+		rows = execBoundRows(t, c, "tp_"+tc.name, []int16{FormatText}, [][]byte{[]byte("{1.5,2.5}")})
+		if len(rows) != 1 || rows[0][0] != "{1.5,2.5}" {
+			t.Fatalf("%s bind = %v, want [[{1.5,2.5}]]", tc.name, rows)
+		}
+	}
+	_, gotCols = describeStmtOIDs(t, c, "tp_derived_num_arr_lit", `SELECT COALESCE(s.num_arr, '{}') FROM (SELECT num_arr FROM tp_num_arr) s`, nil)
+	if len(gotCols) != 1 || gotCols[0].OID != OIDNumericArray {
+		t.Fatalf("derived COALESCE(s.num_arr, '{}') cols = %+v, want colOID=%d", gotCols, OIDNumericArray)
+	}
+
+	// 5. Binary result format fails closed (0A000) for all unsupported array OIDs incl. OIDUUIDArray (PR #889 PRRT_kwDOWSOVKs7HLkTL).
+	gotParams, gotCols = describeStmtOIDs(t, c, "tp_coalesce_uuid_arr_bin", `SELECT COALESCE($1, '{}')`, []uint32{OIDUUIDArray})
+	if !slices.Equal(gotParams, []uint32{OIDUUIDArray}) || len(gotCols) != 1 || gotCols[0].OID != OIDUUIDArray {
+		t.Fatalf("COALESCE($1::uuid[], '{}') describe = (params=%v, cols=%+v), want OIDUUIDArray(%d)", gotParams, gotCols, OIDUUIDArray)
+	}
+	c.writeBind("", "tp_coalesce_uuid_arr_bin", []int16{FormatBinary}, [][]byte{nil}, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("COALESCE($1::uuid[], '{}') binary result = %+v, want SQLSTATE %s", res, SQLStateFeatureNotSupported)
+	}
+	// Non-array string payload under OIDNameArray also fails closed in appendEncodedQueryValueBinary.
+	if _, err := appendEncodedQueryValueBinary(nil, query.StringValue("{public}"), OIDNameArray); err == nil {
+		t.Fatalf("expected 0A000 for string payload under OIDNameArray in binary mode")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("OIDNameArray string binary err = %v, want PGError %s", err, SQLStateFeatureNotSupported)
+	}
 }

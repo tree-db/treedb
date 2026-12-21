@@ -570,46 +570,19 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 		t.Fatalf("ok_bitand_round.n: got %d, want 1", gotBitRound)
 	}
 
-	// IN list items and LIKE patterns must be static (reject volatile RHS),
-	// while volatile LHS with static LIKE pattern remains accepted.
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_like_volatile_pat (id INT PRIMARY KEY, b BOOLEAN DEFAULT ('abc' LIKE GEN_RANDOM_UUID()))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_like_volatile_pat to fail for volatile LIKE pattern")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_volatile_item (id INT PRIMARY KEY, b BOOLEAN DEFAULT (1 IN (NEXTVAL('ss'))))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_in_volatile_item to fail for volatile IN list item")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_expr_item (id INT PRIMARY KEY, b BOOLEAN DEFAULT (RANDOM() IN (1 + 2)))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_in_expr_item to fail for non-literal IN list item")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_uuid_invalid (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN ('not-a-uuid')))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_in_uuid_invalid to fail for invalid UUID IN list item")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_in_uuid_int (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN (123)))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_in_uuid_int to fail for non-string UUID IN list item")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_in_uuid_valid (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN ('00000000-0000-0000-0000-000000000000')))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_in_uuid_valid failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_in_uuid_valid (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_in_uuid_valid failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_like_func_pat (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE LOWER('%a%')))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_like_func_pat to fail for non-literal LIKE pattern")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_like_int_pat (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE 1))`); err == nil {
-		t.Fatal("expected CREATE TABLE bad_like_int_pat to fail for non-string LIKE pattern")
-	}
-	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_like_volatile_lhs (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE '%-%'))`); err != nil {
-		t.Fatalf("CREATE TABLE ok_like_volatile_lhs failed: %v", err)
-	}
-	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_like_volatile_lhs (id) VALUES (1)`); err != nil {
-		t.Fatalf("INSERT into ok_like_volatile_lhs failed: %v", err)
-	}
-	var gotLike bool
-	if err := sqlDB.QueryRowContext(ctx, `SELECT b FROM ok_like_volatile_lhs WHERE id = 1`).Scan(&gotLike); err != nil {
-		t.Fatalf("SELECT from ok_like_volatile_lhs failed: %v", err)
-	}
-	if !gotLike {
-		t.Fatal("ok_like_volatile_lhs.b: got false, want true")
+	// Volatile IN, BETWEEN, and LIKE defaults fail closed (not supported on origin/main).
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"in", `CREATE TABLE bad_vol_in (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() IN ('00000000-0000-0000-0000-000000000000')))`},
+		{"between", `CREATE TABLE bad_vol_between (id INT PRIMARY KEY, b BOOLEAN DEFAULT (RANDOM() BETWEEN 0 AND 1))`},
+		{"like", `CREATE TABLE bad_vol_like (id INT PRIMARY KEY, b BOOLEAN DEFAULT (GEN_RANDOM_UUID() LIKE '%-%'))`},
+	} {
+		t.Run("fail_closed_vol_"+tc.name, func(t *testing.T) {
+			if _, err := sqlDB.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail closed", tc.ddl)
+			}
+		})
 	}
 }

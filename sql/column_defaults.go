@@ -540,38 +540,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			// rejection.
 			return InferExprType(e, scope)
 		}
-	case *InExpr:
-		lhsUUID := inferDefaultSQLType(n.Child, scope).Kind == SQLTypeUUID
-		for _, item := range n.List {
-			if lit, ok := item.(*LiteralExpr); ok {
-				if lhsUUID && !lit.Val.IsNullOrMissing() {
-					if lit.Val.Kind != query.KindString {
-						return SQLType{Kind: SQLTypeUnknown}
-					}
-					if _, ok := query.NormalizeUUID(string(lit.Val.Bytes)); !ok {
-						return SQLType{Kind: SQLTypeUnknown}
-					}
-				}
-				continue
-			}
-			if u, ok := item.(*UnaryExpr); ok && u.Op == query.OpNeg {
-				if lit, ok := u.Child.(*LiteralExpr); ok {
-					if lhsUUID && !lit.Val.IsNullOrMissing() {
-						return SQLType{Kind: SQLTypeUnknown}
-					}
-					continue
-				}
-			}
-			return SQLType{Kind: SQLTypeUnknown}
-		}
-		return SQLType{Kind: SQLTypeBool}
-	case *LikeExpr:
-		lit, ok := n.Pattern.(*LiteralExpr)
-		if !ok || lit.Val.Kind != query.KindString {
-			return SQLType{Kind: SQLTypeUnknown}
-		}
-		return SQLType{Kind: SQLTypeBool}
-	case *ArrayExpr, *SubscriptExpr:
+	case *InExpr, *BetweenExpr, *LikeExpr, *ArrayExpr, *SubscriptExpr:
 		return SQLType{Kind: SQLTypeUnknown}
 	default:
 		// Casts, literals, identifiers, etc. delegate directly to InferExprType

@@ -391,4 +391,37 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gotDate != "2026-01-01" {
 		t.Fatalf("ok_date_coalesce_lit.d: got %q, want %q", gotDate, "2026-01-01")
 	}
+
+	// ROUND on integer arg0 with omitted/non-negative int precision preserves
+	// integer type; non-numeric ROUND operand is rejected.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_round_uuid (id INT PRIMARY KEY, f DOUBLE PRECISION NOT NULL DEFAULT ROUND(GEN_RANDOM_UUID()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_round_uuid to fail for non-numeric ROUND operand")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_bitand (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd')) & 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_round_bitand failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_bitand (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_round_bitand failed: %v", err)
+	}
+	var rndN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_bitand WHERE id = 1`).Scan(&rndN); err != nil {
+		t.Fatalf("SELECT from ok_round_bitand failed: %v", err)
+	}
+	if rndN != 1 {
+		t.Fatalf("ok_round_bitand.n: got %d, want 1", rndN)
+	}
+
+	// Deeply nested COALESCE(..., '2026-01-01') must infer in linear time.
+	expr := "NOW()"
+	for i := 0; i < 20; i++ {
+		expr = "COALESCE(" + expr + ", '2026-01-01')"
+	}
+	parsedDeep, err := parseColumnDefaultExpr(expr)
+	if err != nil {
+		t.Fatalf("parseColumnDefaultExpr(deep COALESCE): %v", err)
+	}
+	gotDeep, ok := inferVolatileDefaultType(parsedDeep)
+	if !ok || gotDeep.rowType != collections.RowColString || gotDeep.declaredType != "TIMESTAMPTZ" {
+		t.Fatalf("inferVolatileDefaultType(deep COALESCE): got (%+v, ok=%v), want (string, TIMESTAMPTZ)", gotDeep, ok)
+	}
 }

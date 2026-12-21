@@ -446,8 +446,12 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			}
 			hasFloat := false
 			hasNumeric := false
-			for _, a := range n.Args {
+			var arg0Type SQLType
+			for i, a := range n.Args {
 				at := inferDefaultSQLType(a, scope)
+				if i == 0 {
+					arg0Type = at
+				}
 				switch {
 				case at.Kind == SQLTypeNull:
 					continue
@@ -470,6 +474,9 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":
+				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isNonNegativeIntLiteral(n.Args[1])) {
+					return SQLType{Kind: SQLTypeInt8}
+				}
 				return SQLType{Kind: SQLTypeFloat8}
 			default:
 				return SQLType{Kind: SQLTypeInt8}
@@ -579,6 +586,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	types := make([]SQLType, 0, len(branches))
 	hasUntypedLit := false
+	invalidUntypedTemporalLit := false
 	hasStringRow := false
 	hasNonStringRow := false
 	hasNonTemporalString := false
@@ -596,6 +604,11 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 			return SQLType{Kind: SQLTypeUnknown}
 		case SQLTypeUntypedLiteral:
 			hasUntypedLit = true
+			if lit, ok := b.(*LiteralExpr); !ok || lit.Val.Kind != query.KindString {
+				invalidUntypedTemporalLit = true
+			} else if _, _, ok := query.ParsePGTimestampW7(string(lit.Val.Bytes)); !ok {
+				invalidUntypedTemporalLit = true
+			}
 			types = append(types, t)
 			continue
 		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
@@ -626,7 +639,7 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	// widen mixed string-row kinds (e.g. DATE + TEXT, UUID + TEXT) to TEXT.
 	if hasStringRow && !hasNonStringRow {
 		if !hasNonTemporalString {
-			if hasUntypedLit && !defaultTemporalUntypedLiteralsValid(branches, scope) {
+			if invalidUntypedTemporalLit {
 				return SQLType{Kind: SQLTypeText}
 			}
 			if allSameTypedKind {
@@ -650,23 +663,19 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	return merged
 }
 
-func defaultTemporalUntypedLiteralsValid(branches []Expr, scope ExprTypeScope) bool {
-	for _, b := range branches {
-		if b == nil {
-			continue
-		}
-		if inferDefaultSQLType(b, scope).Kind != SQLTypeUntypedLiteral {
-			continue
-		}
-		lit, ok := b.(*LiteralExpr)
-		if !ok || lit.Val.Kind != query.KindString {
-			return false
-		}
-		if _, _, ok := query.ParsePGTimestampW7(string(lit.Val.Bytes)); !ok {
-			return false
-		}
+func isNonNegativeIntLiteral(e Expr) bool {
+	lit, ok := e.(*LiteralExpr)
+	if !ok {
+		return false
 	}
-	return true
+	switch lit.Val.Kind {
+	case query.KindInt64:
+		return lit.Val.I64 >= 0
+	case query.KindUint64:
+		return true
+	default:
+		return false
+	}
 }
 
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {

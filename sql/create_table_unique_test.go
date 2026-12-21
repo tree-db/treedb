@@ -223,7 +223,8 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 		}
 	}
 
-	// 15. UNIQUE constraints on ENGINE = document fail closed with 0A000.
+	// 15. UNIQUE constraints on ENGINE = document fail closed with 0A000
+	// (both explicit and copied via LIKE ... INCLUDING INDEXES).
 	if _, err := db.Exec(`CREATE TABLE doc_u (email TEXT UNIQUE) ENGINE = document`); err == nil {
 		t.Fatalf("expected SQLSTATE 0A000 for UNIQUE on ENGINE = document")
 	} else {
@@ -231,6 +232,42 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 		if !errors.As(err, &se) || se.Code != "0A000" {
 			t.Fatalf("doc UNIQUE error = %v, want SQLSTATE 0A000", err)
 		}
+	}
+	alterMustExec(t, db, `CREATE TABLE src_u_nopk (code TEXT UNIQUE)`)
+	if _, err := db.Exec(`CREATE TABLE doc_like_u (LIKE src_u_nopk INCLUDING INDEXES) ENGINE = document`); err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for LIKE INCLUDING INDEXES UNIQUE on ENGINE = document")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("doc LIKE UNIQUE error = %v, want SQLSTATE 0A000", err)
+		}
+	}
+
+	// 16. Unquoted UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
+	alterMustExec(t, db, `CREATE TABLE fold_pref (id INT PRIMARY KEY, "A" INT, a INT, UNIQUE(A))`)
+	fpMeta := createTableLikeMeta(t, mgr, "fold_pref")
+	if len(fpMeta.Indexes) != 1 || fpMeta.Indexes[0].Field != "a" || !fpMeta.Indexes[0].Unique || !fpMeta.Indexes[0].Constraint {
+		t.Fatalf("unexpected fold_pref indexes (want field 'a'): %+v", fpMeta.Indexes)
+	}
+
+	// 17. Explicit UNIQUE names are reserved before allocating default names.
+	alterMustExec(t, db, `CREATE TABLE exp_first (id INT PRIMARY KEY, c INT UNIQUE, d INT CONSTRAINT exp_first_c_key UNIQUE)`)
+	efMeta := createTableLikeMeta(t, mgr, "exp_first")
+	if len(efMeta.Indexes) != 2 ||
+		efMeta.Indexes[0].Name != "exp_first_c_key" || efMeta.Indexes[0].Field != "d" ||
+		efMeta.Indexes[1].Name != "exp_first_c_key1" || efMeta.Indexes[1].Field != "c" {
+		t.Fatalf("unexpected exp_first indexes: %+v", efMeta.Indexes)
+	}
+
+	// 18. ALTER TABLE DROP CONSTRAINT followed by DROP COLUMN succeeds in one statement,
+	// and dropping the same constraint twice fails.
+	alterMustExec(t, db, `CREATE TABLE drop_cc (id INT PRIMARY KEY, c INT UNIQUE)`)
+	if _, err := db.Exec(`ALTER TABLE drop_cc DROP CONSTRAINT drop_cc_c_key, DROP CONSTRAINT drop_cc_c_key`); err == nil {
+		t.Fatalf("expected error dropping same UNIQUE constraint twice")
+	}
+	alterMustExec(t, db, `ALTER TABLE drop_cc DROP CONSTRAINT drop_cc_c_key, DROP COLUMN c`)
+	if dcMeta := createTableLikeMeta(t, mgr, "drop_cc"); len(dcMeta.Indexes) != 0 {
+		t.Fatalf("expected no indexes left on drop_cc, got %+v", dcMeta.Indexes)
 	}
 }
 
@@ -323,5 +360,36 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if !foundOrdinary {
 		t.Fatalf("ordinary_idx must remain intact after failed multi-index DROP INDEX; indexes=%+v", afterDropFail.Indexes)
+	}
+
+	// Transactional DROP CONSTRAINT + DROP COLUMN in one statement succeeds,
+	// and dropping the same constraint twice fails.
+	tx4, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN tx4: %v", err)
+	}
+	if _, err := tx4.Exec(`CREATE TABLE tx_drop_cc (id INT PRIMARY KEY, c INT UNIQUE)`); err != nil {
+		t.Fatalf("CREATE TABLE tx_drop_cc: %v", err)
+	}
+	if _, err := tx4.Exec(`ALTER TABLE tx_drop_cc DROP CONSTRAINT tx_drop_cc_c_key, DROP CONSTRAINT tx_drop_cc_c_key`); err == nil {
+		t.Fatalf("expected error dropping same tx UNIQUE constraint twice")
+	}
+	_ = tx4.Rollback()
+
+	tx5, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN tx5: %v", err)
+	}
+	if _, err := tx5.Exec(`CREATE TABLE tx_drop_cc2 (id INT PRIMARY KEY, c INT UNIQUE)`); err != nil {
+		t.Fatalf("CREATE TABLE tx_drop_cc2: %v", err)
+	}
+	if _, err := tx5.Exec(`ALTER TABLE tx_drop_cc2 DROP CONSTRAINT tx_drop_cc2_c_key, DROP COLUMN c`); err != nil {
+		t.Fatalf("tx DROP CONSTRAINT + DROP COLUMN: %v", err)
+	}
+	if err := tx5.Commit(); err != nil {
+		t.Fatalf("COMMIT tx5: %v", err)
+	}
+	if dc2Meta := createTableLikeMeta(t, mgr, "tx_drop_cc2"); len(dc2Meta.Indexes) != 0 {
+		t.Fatalf("expected no indexes left on tx_drop_cc2, got %+v", dc2Meta.Indexes)
 	}
 }

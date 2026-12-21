@@ -1633,13 +1633,13 @@ func buildCreateTableMetaWithTxAndCatalog(
 				Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
 			}
 		}
-		if len(uniqueConstraints) > 0 {
-			if engine == collections.EngineDocument {
-				return &SQLStateError{
-					Code:    "0A000",
-					Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
-				}
+		if engine == collections.EngineDocument && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
 			}
+		}
+		if len(uniqueConstraints) > 0 {
 			var (
 				metas []collections.CollectionMeta
 				lErr  error
@@ -1706,6 +1706,34 @@ func buildCreateTableMetaWithTxAndCatalog(
 				pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
 				taken[pkConstraintName] = struct{}{}
 			}
+			// Pre-register all explicit UNIQUE constraint names before allocating
+			// default names for unnamed constraints so an unnamed constraint never
+			// steals a name explicitly requested by a later constraint.
+			for _, uc := range uniqueConstraints {
+				if uc.Name == "" {
+					continue
+				}
+				if pkConstraintName != "" && uc.Name == pkConstraintName {
+					return schemaErr("42P07", "relation %q already exists", uc.Name)
+				}
+				if _, dup := constraintNames[uc.Name]; dup {
+					return schemaErr("42710", "constraint %q for relation %q already exists", uc.Name, stmt.Name)
+				}
+				if _, dup := taken[uc.Name]; dup {
+					return fmt.Errorf("treedb/sql: index %q already exists on table %q", uc.Name, stmt.Name)
+				}
+				taken[uc.Name] = struct{}{}
+				constraintNames[uc.Name] = struct{}{}
+			}
+			colIdxByFold := make(map[string]int, len(stmt.Columns))
+			for i, col := range stmt.Columns {
+				if col.Name == strings.ToLower(col.Name) || col.foldName {
+					folded := strings.ToLower(col.Name)
+					if _, exists := colIdxByFold[folded]; !exists {
+						colIdxByFold[folded] = i
+					}
+				}
+			}
 			for _, uc := range uniqueConstraints {
 				if len(uc.Columns) == 0 {
 					return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
@@ -1713,20 +1741,14 @@ func buildCreateTableMetaWithTxAndCatalog(
 				idxCols := make([]IndexColumnSpec, len(uc.Columns))
 				for i, colName := range uc.Columns {
 					resolved := ""
-					if idx, ok := colIdxByName[colName]; ok {
-						resolved = stmt.Columns[idx].Name
-					} else if !(i < len(uc.QuotedCols) && uc.QuotedCols[i]) {
-						folded := strings.ToLower(colName)
-						if idx, ok := colIdxByName[folded]; ok {
+					if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
+						// Unquoted table-level column reference: fold first so
+						// UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
+						if idx, ok := colIdxByFold[strings.ToLower(colName)]; ok {
 							resolved = stmt.Columns[idx].Name
-						} else {
-							for _, col := range stmt.Columns {
-								if col.foldName && strings.ToLower(col.Name) == folded {
-									resolved = col.Name
-									break
-								}
-							}
 						}
+					} else if idx, ok := colIdxByName[colName]; ok {
+						resolved = stmt.Columns[idx].Name
 					}
 					if resolved == "" {
 						return &SQLStateError{
@@ -1742,13 +1764,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 						_, ok := taken[n]
 						return ok
 					})
-				} else if pkConstraintName != "" && idxName == pkConstraintName {
-					return schemaErr("42P07", "relation %q already exists", idxName)
-				} else if _, dup := constraintNames[idxName]; dup {
-					return schemaErr("42710", "constraint %q for relation %q already exists", idxName, stmt.Name)
+					taken[idxName] = struct{}{}
+					constraintNames[idxName] = struct{}{}
 				}
-				taken[idxName] = struct{}{}
-				constraintNames[idxName] = struct{}{}
 				nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
 					Name:    idxName,
 					Table:   stmt.Name,
@@ -6235,7 +6253,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if !found {
 				for _, existing := range meta.Indexes {
-					if existing.Name == act.ConstraintName && existing.Constraint {
+					if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
 						dropIdx[existing.Name] = true
 						found = true
 						break
@@ -6270,6 +6288,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix)
 			}
 			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
+				if dropIdx[ix] {
+					continue
+				}
 				if !act.Cascade {
 					return fmt.Errorf("treedb/sql: cannot drop column %q because index %q depends on it (use CASCADE)", c.def.Name, ix)
 				}

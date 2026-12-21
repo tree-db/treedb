@@ -1059,7 +1059,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			if !found {
 				for _, existing := range meta.Indexes {
-					if existing.Name == act.ConstraintName && existing.Constraint {
+					if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
 						dropIdx[existing.Name] = true
 						found = true
 						break
@@ -1094,6 +1094,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 				return nil, fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, colPlan.def.Name, tix)
 			}
 			for _, ix := range alterIndexesOnColumn(meta, colPlan.def.Name) {
+				if dropIdx[ix] {
+					continue
+				}
 				if !act.Cascade {
 					return nil, fmt.Errorf("treedb/sql: cannot drop column %q because index %q depends on it (use CASCADE)", colPlan.def.Name, ix)
 				}

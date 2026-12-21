@@ -596,6 +596,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if joinDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
 		t.Fatalf("jsonb_build_object from JOIN JSONB[] = %q, want %q", joinDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
 	}
+
+	// Explicit ::jsonb[] cast preserves JSON element typing.
+	var castDocsJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', ARRAY['{"a":1}'::jsonb]::jsonb[])`).Scan(&castDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from ::jsonb[] cast: %v", err)
+	}
+	if castDocsJSON != `{"docs":[{"a":1}]}` {
+		t.Fatalf("jsonb_build_object from ::jsonb[] cast = %q, want %q", castDocsJSON, `{"docs":[{"a":1}]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

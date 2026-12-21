@@ -764,6 +764,11 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol fu
 			}
 		}
 	}
+	if c, ok := e.(*CastExpr); ok {
+		if elem, isArr := parseArrayColumnTypeName(c.TargetType); isArr && (strings.EqualFold(elem, "JSON") || strings.EqualFold(elem, "JSONB")) {
+			return jsonbValueShape{isJSON: true, allJSONElems: true}
+		}
+	}
 	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
 		if typ, isArr, found := lookupCol(id); found && typ == collections.RowColJSON {
 			if isArr {

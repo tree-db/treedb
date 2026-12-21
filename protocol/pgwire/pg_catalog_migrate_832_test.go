@@ -216,6 +216,11 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustScalarEq(t, c, `SELECT pg_catalog.set_config('timezone', NULL, false)`, "UTC")
 	mustScalarEq(t, c, `SHOW timezone`, "UTC")
 
+	// set_config('application_name', NULL, false) keeps empty-string default available to SHOW.
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'temp-name', false)`, "temp-name")
+	mustExecOK(t, c, `SELECT pg_catalog.set_config('application_name', NULL, false)`, 'I')
+	mustExecOK(t, c, `SHOW application_name`, 'I')
+
 	// Failed multi-statement simple query batch also reverts SQL search_path state.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')
 	spBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', false); SELECT * FROM missing_batch_tbl`)

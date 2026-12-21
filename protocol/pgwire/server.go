@@ -3108,7 +3108,7 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 				local:          isLocal,
 			})
 		}
-		if lower != "search_path" && value != "" {
+		if lower != "search_path" && (value != "" || lower == "application_name" || lower == "default_tablespace") {
 			c.session[actualKey] = value
 		} else {
 			delete(c.session, actualKey)

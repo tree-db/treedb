@@ -270,6 +270,11 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	if txnIsoRes := c.simpleQuery(`SELECT pg_catalog.set_config('transaction_isolation', 'serializable', false)`); txnIsoRes.err == nil || txnIsoRes.err.Code != SQLStateFeatureNotSupported {
 		t.Fatalf("expected SQLSTATE 0A000 for set_config('transaction_isolation', ...), got %+v", txnIsoRes.err)
 	}
+	for _, modeKey := range []string{"transaction_read_only", "default_transaction_read_only", "transaction_deferrable", "default_transaction_deferrable"} {
+		if r := c.simpleQuery(`SELECT pg_catalog.set_config('` + modeKey + `', 'on', false)`); r.err == nil || r.err.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("expected SQLSTATE 0A000 for set_config(%q, ...), got %+v", modeKey, r.err)
+		}
+	}
 	mustExecOK(t, c, `BEGIN`, 'T')
 	mustScalarEq(t, c, `SELECT pg_catalog.set_config('default_transaction_isolation', 'repeatable read', false)`, "repeatable read")
 	mustScalarEq(t, c, `SHOW default_transaction_isolation`, "repeatable read")

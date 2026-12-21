@@ -3104,6 +3104,9 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 	if lower == "transaction_isolation" {
 		return "", &PGError{Code: SQLStateFeatureNotSupported, Message: `set_config("transaction_isolation", ...) is not supported`}
 	}
+	if mode, unsupported := isUnsupportedSetTxnMode("SET " + lower); unsupported {
+		return "", fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
+	}
 	if lower == "search_path" {
 		c.searchPathTouched = true
 		c.hasCustomSearchPath = !reset && !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")

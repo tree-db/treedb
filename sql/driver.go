@@ -2169,11 +2169,17 @@ func (s *sqlStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	return s.conn.execDMLAST(ctx, s.ast, args)
+	undoActive, prevInStmt, undoStart := s.conn.beginAutocommitSessionUndo(ctx)
+	res, err := s.conn.execDMLAST(ctx, s.ast, args)
+	s.conn.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return res, err
 }
 
 func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	return s.conn.execQueryAST(ctx, s.ast, args)
+	undoActive, prevInStmt, undoStart := s.conn.beginAutocommitSessionUndo(ctx)
+	rows, err := s.conn.execQueryAST(ctx, s.ast, args)
+	s.conn.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
+	return rows, err
 }
 
 func valuesToNamed(args []driver.Value) []driver.NamedValue {

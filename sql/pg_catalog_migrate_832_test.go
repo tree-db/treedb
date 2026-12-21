@@ -688,6 +688,19 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-failed-autocommit application_name = (%q, %v), want ('stable-app', nil)", appName, err)
 	}
 
+	// Prepared statement autocommit failure also rolls back setting mutations.
+	stmtLeak, err := conn.PrepareContext(context.Background(), `SELECT pg_catalog.jsonb_build_object(NULL, pg_catalog.set_config('application_name', 'stmt-leaked', false))`)
+	if err != nil {
+		t.Fatalf("PrepareContext stmtLeak: %v", err)
+	}
+	defer func() { _ = stmtLeak.Close() }()
+	if err := stmtLeak.QueryRowContext(context.Background()).Scan(&appName); err == nil {
+		t.Fatalf("expected error from prepared jsonb_build_object(NULL, set_config(...))")
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
+		t.Fatalf("post-failed-prepared application_name = (%q, %v), want ('stable-app', nil)", appName, err)
+	}
+
 	// Direct database/sql rejects isolation mutation via set_config with SQLSTATE 0A000.
 	for _, isoKey := range []string{"default_transaction_isolation", "transaction_isolation"} {
 		if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('`+isoKey+`', 'serializable', false)`).Scan(&tightOut); err == nil {

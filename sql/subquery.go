@@ -1926,8 +1926,14 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 	name := strings.ToLower(tf.Name)
 	validateArg := func(expr Expr, errPrefix string) error {
 		hasSub := exprHasSubquery(expr)
+		hasInSub := exprHasInSubquery(expr)
 		if hasSub {
 			if err := ec.validateSubqueriesZeroRow(expr, outer); err != nil {
+				return err
+			}
+		}
+		if hasInSub {
+			if err := ec.validateInSubqueriesZeroRow(expr, outer); err != nil {
 				return err
 			}
 		}
@@ -1936,6 +1942,9 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 		}
 		if hasSub {
 			expr = replaceDeferredSubqueriesWithNull(expr)
+		}
+		if hasInSub {
+			expr = replaceDeferredInSubqueriesWithNull(expr)
 		}
 		_, err := compileMemExpr(expr, emptyTbl, ec.params)
 		return err
@@ -4033,24 +4042,125 @@ func replaceDeferredSubqueriesWithNull(e Expr) Expr {
 		case *SubqueryExpr, *ExistsExpr:
 			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
 		case *WindowExpr:
-			if n.Over != nil && n.Over.Frame != nil && (n.Over.Frame.Start.Offset != nil || n.Over.Frame.End.Offset != nil) {
-				startOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.Start.Offset)
-				endOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.End.Offset)
-				if startOff != n.Over.Frame.Start.Offset || endOff != n.Over.Frame.End.Offset {
-					frameCopy := *n.Over.Frame
-					frameCopy.Start.Offset = startOff
-					frameCopy.End.Offset = endOff
-					overCopy := *n.Over
-					overCopy.Frame = &frameCopy
-					winCopy := *n
-					winCopy.Over = &overCopy
-					return &winCopy, true, true, nil
+			changed := false
+			var newFunc *FuncExpr
+			if n.Func != nil {
+				tf := replaceDeferredSubqueriesWithNull(n.Func)
+				if fn, ok := tf.(*FuncExpr); ok && fn != n.Func {
+					newFunc = fn
+					changed = true
 				}
 			}
+			var newOver *WindowSpec
+			if n.Over != nil {
+				overCopy := *n.Over
+				overChanged := false
+				if len(n.Over.PartitionBy) > 0 {
+					pb := make([]Expr, len(n.Over.PartitionBy))
+					for i, p := range n.Over.PartitionBy {
+						np := replaceDeferredSubqueriesWithNull(p)
+						pb[i] = np
+						if np != p {
+							overChanged = true
+						}
+					}
+					if overChanged {
+						overCopy.PartitionBy = pb
+					}
+				}
+				if len(n.Over.OrderBy) > 0 {
+					ob := make([]OrderByItem, len(n.Over.OrderBy))
+					obChanged := false
+					for i, o := range n.Over.OrderBy {
+						no := o
+						no.Expr = replaceDeferredSubqueriesWithNull(o.Expr)
+						ob[i] = no
+						if no.Expr != o.Expr {
+							obChanged = true
+						}
+					}
+					if obChanged {
+						overCopy.OrderBy = ob
+						overChanged = true
+					}
+				}
+				if n.Over.Frame != nil && (n.Over.Frame.Start.Offset != nil || n.Over.Frame.End.Offset != nil) {
+					startOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.Start.Offset)
+					endOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.End.Offset)
+					if startOff != n.Over.Frame.Start.Offset || endOff != n.Over.Frame.End.Offset {
+						frameCopy := *n.Over.Frame
+						frameCopy.Start.Offset = startOff
+						frameCopy.End.Offset = endOff
+						overCopy.Frame = &frameCopy
+						overChanged = true
+					}
+				}
+				if overChanged {
+					newOver = &overCopy
+					changed = true
+				}
+			}
+			if changed {
+				winCopy := *n
+				if newFunc != nil {
+					winCopy.Func = newFunc
+				}
+				if newOver != nil {
+					winCopy.Over = newOver
+				}
+				return &winCopy, true, false, nil
+			}
+			return cur, false, false, nil
 		}
 		return cur, false, true, nil
 	})
 	return out
+}
+
+func replaceDeferredInSubqueriesWithNull(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	out, _, _ := transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if _, ok := cur.(*InSubqueryExpr); ok {
+			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return out
+}
+
+func (ec *extendedExecCtx) validateInSubqueriesZeroRow(e Expr, outer *outerScope) error {
+	if e == nil {
+		return nil
+	}
+	var firstErr error
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if firstErr != nil {
+			return cur, false, false, nil
+		}
+		if s, ok := cur.(*InSubqueryExpr); ok {
+			if err := ec.validateSubqueriesZeroRow(s.Child, outer); err != nil {
+				firstErr = err
+				return cur, false, false, nil
+			}
+			if err := ec.validateInSubqueriesZeroRow(s.Child, outer); err != nil {
+				firstErr = err
+				return cur, false, false, nil
+			}
+			if s.Query != nil {
+				tbl, err := ec.evalSelectWithMode(s.Query, outer, true)
+				if err != nil {
+					firstErr = err
+				} else if len(tbl.columns) != 1 {
+					firstErr = fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
+				}
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return firstErr
 }
 
 func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {

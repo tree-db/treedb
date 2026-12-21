@@ -432,6 +432,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.max_memory_bytes')`).Scan(&maxMem); err != nil || maxMem != "4MB" {
 		t.Fatalf("current_setting treedb.max_memory_bytes = (%q, %v), want ('4MB', nil)", maxMem, err)
 	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('max_memory_bytes', 'garbage', false)`).Scan(&maxMem); err == nil {
+		t.Fatalf("expected validation error for invalid max_memory_bytes")
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('treedb.aggregate_metadata', 'bogus', false)`).Scan(&aggMeta); err == nil {
+		t.Fatalf("expected validation error for invalid treedb.aggregate_metadata")
+	}
 
 	// Resetting built-in setting via set_config(NULL) inside a tx takes effect on COMMIT and reverts on ROLLBACK.
 	if _, err := conn.ExecContext(context.Background(), `SET treedb.aggregate_metadata TO off`); err != nil {
@@ -604,6 +610,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	}
 	if castDocsJSON != `{"docs":[{"a":1}]}` {
 		t.Fatalf("jsonb_build_object from ::jsonb[] cast = %q, want %q", castDocsJSON, `{"docs":[{"a":1}]}`)
+	}
+
+	// CASE expression preserves JSONB[] element typing.
+	var caseDocsJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', CASE WHEN id = 1 THEN docs ELSE ARRAY[]::jsonb[] END) FROM jdocs_arr WHERE id = 1`).Scan(&caseDocsJSON); err != nil {
+		t.Fatalf("jsonb_build_object from CASE JSONB[]: %v", err)
+	}
+	if caseDocsJSON != `{"docs":[{"a":1},{"b":2}]}` {
+		t.Fatalf("jsonb_build_object from CASE JSONB[] = %q, want %q", caseDocsJSON, `{"docs":[{"a":1},{"b":2}]}`)
 	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {

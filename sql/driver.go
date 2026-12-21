@@ -1032,6 +1032,16 @@ func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 
 func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
 	key = canonicalSessionParamKey(key)
+	switch key {
+	case "max_memory_bytes":
+		if _, err := parseMemoryBytesValue(value); err != nil {
+			return "", err
+		}
+	case "treedb.aggregate_metadata":
+		if _, err := parseAggMetaMode(value); err != nil {
+			return "", err
+		}
+	}
 	if isLocal && c.activeTx == nil {
 		return value, nil
 	}

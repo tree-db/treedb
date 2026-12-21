@@ -30,8 +30,16 @@ type GCOptions struct {
 	// to prefix (e.g. "previous_snapshot.json"). When set and present, its
 	// snapshot_id is parsed (accepting explicit {"snapshot_id": null} as no
 	// rollback target; failing closed on malformed JSON, non-object JSON,
-	// invalid/empty non-null snapshot_id, or missing referenced snapshot
-	// manifest) and that snapshot plus all referenced objects are retained.
+	// duplicate snapshot_id keys, invalid/empty non-null snapshot_id, or
+	// missing referenced snapshot manifest) and that snapshot plus all
+	// referenced objects are retained.
+	//
+	// Writers that update RollbackPointerKey must either share the GC
+	// lease/fencing protocol or be externally serialized with
+	// GarbageCollectRemote. As defense in depth, GarbageCollectRemote re-reads
+	// the rollback pointer immediately before deleting any object and fails
+	// closed with ErrPreconditionFailed if it changed or appeared since the
+	// initial read.
 	RollbackPointerKey string
 	// KeepRecentSnapshots retains the N newest valid snapshots in addition to
 	// the live manifest and any pinned/retention-age snapshots. Defaults to 2
@@ -271,12 +279,45 @@ func isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix string) bool {
 
 func parseRollbackPointerSnapshotID(raw []byte) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	var fields map[string]json.RawMessage
-	if err := dec.Decode(&fields); err != nil {
+	tok, err := dec.Token()
+	if err != nil {
 		return "", fmt.Errorf("parse json: %w", err)
 	}
-	if fields == nil {
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
 		return "", errors.New("rollback pointer must be a JSON object")
+	}
+	var (
+		sawSnapshotID bool
+		rawID         json.RawMessage
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("parse object key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", errors.New("rollback pointer object key must be a string")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", fmt.Errorf("parse object value for %q: %w", key, err)
+		}
+		if key == "snapshot_id" {
+			if sawSnapshotID {
+				return "", errors.New("duplicate snapshot_id field")
+			}
+			sawSnapshotID = true
+			rawID = val
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("parse object end: %w", err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return "", errors.New("expected end of JSON object")
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		if err == nil {
@@ -284,8 +325,7 @@ func parseRollbackPointerSnapshotID(raw []byte) (string, error) {
 		}
 		return "", fmt.Errorf("parse trailing json: %w", err)
 	}
-	rawID, ok := fields["snapshot_id"]
-	if !ok {
+	if !sawSnapshotID {
 		return "", errors.New("missing snapshot_id field")
 	}
 	if strings.TrimSpace(string(rawID)) == "null" {
@@ -544,7 +584,11 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}()
 	}
 
-	var rollbackSnapID string
+	var (
+		rollbackSnapID  string
+		rollbackPresent bool
+		rollbackRaw     []byte
+	)
 	if rollbackKey != "" {
 		rawRollback, getErr := authBackend.Get(ctx, rollbackKey)
 		if getErr != nil && !errors.Is(getErr, ErrNotFound) {
@@ -555,6 +599,8 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if parseErr != nil {
 				return GCStats{}, fmt.Errorf("objstore: gc parse rollback pointer %q: %w", rollbackKey, parseErr)
 			}
+			rollbackPresent = true
+			rollbackRaw = rawRollback
 			rollbackSnapID = parsedID
 		}
 	}
@@ -816,6 +862,31 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		unreferencedKeys = append(unreferencedKeys, key)
 	}
 	sort.Strings(unreferencedKeys)
+
+	// Defense in depth: re-read the rollback pointer immediately before any
+	// deletion and fail closed if it appeared, disappeared, or changed since
+	// the initial read.
+	if rollbackKey != "" && (len(expiredManifestCandidates) > 0 || len(unreferencedKeys) > 0) {
+		recheckRaw, recheckErr := authBackend.Get(ctx, rollbackKey)
+		if !rollbackPresent {
+			if recheckErr == nil {
+				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q appeared during sweep: %w", rollbackKey, ErrPreconditionFailed)
+			}
+			if !errors.Is(recheckErr, ErrNotFound) {
+				return GCStats{}, fmt.Errorf("objstore: gc re-verify rollback pointer %q: %w", rollbackKey, recheckErr)
+			}
+		} else {
+			if recheckErr != nil {
+				if errors.Is(recheckErr, ErrNotFound) {
+					return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q removed during sweep: %w", rollbackKey, ErrPreconditionFailed)
+				}
+				return GCStats{}, fmt.Errorf("objstore: gc re-verify rollback pointer %q: %w", rollbackKey, recheckErr)
+			}
+			if !bytes.Equal(recheckRaw, rollbackRaw) {
+				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q changed during sweep: %w", rollbackKey, ErrPreconditionFailed)
+			}
+		}
+	}
 
 	// Delete expired manifests first. If MaxDeletes stops before all expired
 	// manifests are removed, we stop before unreferenced objects so no remaining

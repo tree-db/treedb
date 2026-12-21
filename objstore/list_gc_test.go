@@ -2817,6 +2817,8 @@ func TestGarbageCollectRemote_RollbackPointerRetention(t *testing.T) {
 			{name: "SlashSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":"a/b"}`, setFile: true},
 			{name: "NumericSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":123}`, setFile: true},
 			{name: "TrailingGarbage", key: "previous_snapshot.json", payload: `{"snapshot_id":null} {}`, setFile: true},
+			{name: "DuplicateSnapshotID_NullLast", key: "previous_snapshot.json", payload: `{"snapshot_id":"snap-old","snapshot_id":null}`, setFile: true},
+			{name: "DuplicateSnapshotID_ValueLast", key: "previous_snapshot.json", payload: `{"snapshot_id":null,"snapshot_id":"snap-old"}`, setFile: true},
 			{name: "MissingReferencedManifest", key: "previous_snapshot.json", payload: `{"snapshot_id":"snap-does-not-exist"}`, setFile: true},
 		}
 
@@ -2845,6 +2847,86 @@ func TestGarbageCollectRemote_RollbackPointerRetention(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("RollbackPointerChangedDuringSweepFailsClosed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			initialSet  bool
+			initialBody string
+			mutate      func(mb *objstore.MemoryBackend)
+		}{
+			{
+				name:        "ChangedToPointAtOldSnapshot",
+				initialSet:  true,
+				initialBody: `{"snapshot_id":null}`,
+				mutate: func(mb *objstore.MemoryBackend) {
+					_ = mb.Put(ctx, prefix+"/previous_snapshot.json", []byte(`{"snapshot_id":"snap-old"}`), "application/json")
+				},
+			},
+			{
+				name:       "AppearedDuringSweep",
+				initialSet: false,
+				mutate: func(mb *objstore.MemoryBackend) {
+					_ = mb.Put(ctx, prefix+"/previous_snapshot.json", []byte(`{"snapshot_id":"snap-old"}`), "application/json")
+				},
+			},
+			{
+				name:        "RemovedDuringSweep",
+				initialSet:  true,
+				initialBody: `{"snapshot_id":null}`,
+				mutate: func(mb *objstore.MemoryBackend) {
+					_ = mb.Delete(ctx, prefix+"/previous_snapshot.json")
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mb := objstore.NewMemoryBackend()
+				env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+				mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+					map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")}, nil, false)
+				env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+					map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-live")}, nil, true)
+				if tc.initialSet {
+					env.putAt(t, "previous_snapshot.json", []byte(tc.initialBody), now.Add(-1*time.Hour))
+				}
+
+				hooked := &rollbackMutatingListBackend{
+					MemoryBackend: mb,
+					onListPrefix:  prefix + "/snapshots/",
+					hook: func() {
+						tc.mutate(mb)
+					},
+				}
+
+				_, err := objstore.GarbageCollectRemote(ctx, hooked, prefix, objstore.GCOptions{
+					RollbackPointerKey:  "previous_snapshot.json",
+					KeepRecentSnapshots: 1,
+					Now:                 func() time.Time { return now },
+				})
+				if !errors.Is(err, objstore.ErrPreconditionFailed) {
+					t.Fatalf("%s: expected ErrPreconditionFailed, got %v", tc.name, err)
+				}
+				if !env.exists("snapshots/snap-old/manifest.json") || !env.exists(mOld.RemoteSegments[0].ObjectKey) {
+					t.Fatalf("%s: fail-closed violation: expired snapshot or object was deleted", tc.name)
+				}
+			})
+		}
+	})
+}
+
+type rollbackMutatingListBackend struct {
+	*objstore.MemoryBackend
+	onListPrefix string
+	once         sync.Once
+	hook         func()
+}
+
+func (b *rollbackMutatingListBackend) List(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPage, error) {
+	page, err := b.MemoryBackend.List(ctx, prefix, cursor, maxKeys)
+	if err == nil && prefix == b.onListPrefix && b.hook != nil {
+		b.once.Do(b.hook)
+	}
+	return page, err
 }
 
 func TestGarbageCollectRemote_LiveVsSnapshotManifestDriftFailClosed(t *testing.T) {

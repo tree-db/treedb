@@ -941,6 +941,9 @@ func evalJSONBBuildObjectShaped(args []query.Value, shapes []jsonbValueShape, ma
 		if k.IsNullOrMissing() {
 			return query.Value{}, schemaErr("22004", "argument 1: null value not allowed")
 		}
+		if k.Kind == query.KindArray || k.Kind == query.KindObject {
+			return query.Value{}, schemaErr("22023", "key value must be scalar, not array, composite, or json object")
+		}
 		keyStr := jsonbObjectKeyString(k)
 		var shape jsonbValueShape
 		if shapes != nil && i/2 < len(shapes) {

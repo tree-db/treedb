@@ -776,4 +776,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 			t.Fatalf("expected SQLSTATE 22004 for NULL key, got %v", err)
 		}
 	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object(ARRAY['a'], 1)`).Scan(&ignored); err == nil {
+		t.Fatalf("expected error for array key")
+	} else {
+		var sqlErr *tdbsql.SQLStateError
+		if !errors.As(err, &sqlErr) || sqlErr.Code != "22023" {
+			t.Fatalf("expected SQLSTATE 22023 for array key, got %v", err)
+		}
+	}
 }

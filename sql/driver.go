@@ -1440,7 +1440,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 				stmtArgs = args[argOff : argOff+p.nParams]
 				argOff += p.nParams
 			}
+			undoActive, prevInStmt, undoStart := c.beginAutocommitSessionUndo(ctx)
 			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
+			c.finishAutocommitSessionUndo(undoActive, prevInStmt, undoStart, err)
 			if err != nil {
 				rollbackBatchTx()
 				return nil, err

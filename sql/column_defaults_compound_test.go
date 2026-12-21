@@ -183,3 +183,46 @@ func TestColumnDefaultsNullIfPreservesFirstArgType(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnDefaultsCastAndUUIDFallback(t *testing.T) {
+	sqlDB := openColDefCompoundTestDB(t)
+	ctx := context.Background()
+
+	// Explicit CAST establishes the default's output type even when a nested
+	// CASE mixes untyped string literals with typed numeric branches.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_cast_mixed_case (
+		id INT PRIMARY KEY,
+		t TEXT DEFAULT CAST(CASE WHEN RANDOM() > 0.5 THEN 'x' ELSE 1 END AS TEXT)
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_cast_mixed_case failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_cast_mixed_case (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_cast_mixed_case failed: %v", err)
+	}
+	var gotText string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT t FROM ok_cast_mixed_case WHERE id = 1`).Scan(&gotText); err != nil {
+		t.Fatalf("SELECT from ok_cast_mixed_case failed: %v", err)
+	}
+	if gotText != "x" && gotText != "1" {
+		t.Fatalf("ok_cast_mixed_case.t: got %q, want \"x\" or \"1\"", gotText)
+	}
+
+	// UUID defaults allow untyped string literal fallbacks alongside GEN_RANDOM_UUID().
+	const fallbackUUID = "00000000-0000-0000-0000-000000000000"
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_uuid_coalesce_lit (
+		id INT PRIMARY KEY,
+		u UUID DEFAULT COALESCE(GEN_RANDOM_UUID(), '`+fallbackUUID+`')
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_uuid_coalesce_lit failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_uuid_coalesce_lit (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_uuid_coalesce_lit failed: %v", err)
+	}
+	var gotUUID string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT u FROM ok_uuid_coalesce_lit WHERE id = 1`).Scan(&gotUUID); err != nil {
+		t.Fatalf("SELECT from ok_uuid_coalesce_lit failed: %v", err)
+	}
+	if len(gotUUID) != 36 {
+		t.Fatalf("ok_uuid_coalesce_lit.u: got %q (len %d), want 36-char UUID", gotUUID, len(gotUUID))
+	}
+}

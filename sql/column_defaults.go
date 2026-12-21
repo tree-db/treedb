@@ -541,7 +541,7 @@ func defaultExprHasMixedUntypedBranch(e Expr, scope ExprTypeScope) bool {
 	case *UnaryExpr:
 		return defaultExprHasMixedUntypedBranch(n.Child, scope)
 	case *CastExpr:
-		return defaultExprHasMixedUntypedBranch(n.Expr, scope)
+		return false
 	}
 	return false
 }
@@ -559,7 +559,7 @@ func branchesMixUntypedLiteralAndNonText(branches []Expr, scope ExprTypeScope) b
 			continue
 		case SQLTypeUntypedLiteral:
 			hasUntypedLit = true
-		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName:
+		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
 			continue
 		default:
 			hasNonTextTyped = true

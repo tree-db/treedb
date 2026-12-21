@@ -758,6 +758,28 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	return execCreateTableWithCreated(ctx, mgr, stmt, tempOwnerOut, nil)
 }
 
+func createTableHasUniqueConstraint(stmt *CreateTableStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	if len(stmt.UniqueConstraints) > 0 || len(stmt.Likes) > 0 {
+		return true
+	}
+	for _, col := range stmt.Columns {
+		if len(col.UniqueConstraints) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func constraintNameMatches(existing, want string, quoted bool) bool {
+	if existing == want {
+		return true
+	}
+	return !quoted && strings.EqualFold(existing, want)
+}
+
 func execCreateTableWithCreated(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -773,6 +795,13 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 	}
 	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
+	}
+	if createTableHasUniqueConstraint(stmt) {
+		unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+		if err != nil {
+			return err
+		}
+		defer unlockBarrier()
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
@@ -1639,7 +1668,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 				Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
 			}
 		}
-		if len(uniqueConstraints) > 0 {
+		if len(uniqueConstraints) > 0 || stmt.Name != reservedViewsCollection {
 			var (
 				metas []collections.CollectionMeta
 				lErr  error
@@ -1653,146 +1682,159 @@ func buildCreateTableMetaWithTxAndCatalog(
 				return lErr
 			}
 			targetSchema := relationSchemaQualifier(stmt.Name)
-			taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints)+1)
+			targetBare := bareTableQualifier(stmt.Name)
 			for _, m := range metas {
 				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
 					continue
 				}
-				addMetaConstraintRelationNames(taken, m)
+				for _, idx := range m.Indexes {
+					if idx.Constraint && idx.Name == targetBare {
+						return schemaErr("42P07", "relation %q already exists", targetBare)
+					}
+				}
 			}
-			addMetaConstraintRelationNames(taken, outMeta)
-			constraintNames := make(map[string]struct{})
-			if outMeta.Options.RowSchema != nil {
-				for _, cc := range outMeta.Options.RowSchema.CheckConstraints {
+			if len(uniqueConstraints) > 0 {
+				taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints)+1)
+				for _, m := range metas {
+					if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+						continue
+					}
+					addMetaConstraintRelationNames(taken, m)
+				}
+				addMetaConstraintRelationNames(taken, outMeta)
+				constraintNames := make(map[string]struct{})
+				if outMeta.Options.RowSchema != nil {
+					for _, cc := range outMeta.Options.RowSchema.CheckConstraints {
+						if cc.Name != "" {
+							constraintNames[cc.Name] = struct{}{}
+							taken[cc.Name] = struct{}{}
+						}
+					}
+					for _, fk := range outMeta.Options.RowSchema.ForeignKeys {
+						if fk.Name != "" {
+							constraintNames[fk.Name] = struct{}{}
+							taken[fk.Name] = struct{}{}
+						}
+					}
+				}
+				for _, cc := range stmt.Checks {
 					if cc.Name != "" {
 						constraintNames[cc.Name] = struct{}{}
 						taken[cc.Name] = struct{}{}
 					}
 				}
-				for _, fk := range outMeta.Options.RowSchema.ForeignKeys {
+				for _, fk := range stmt.ForeignKeys {
 					if fk.Name != "" {
 						constraintNames[fk.Name] = struct{}{}
 						taken[fk.Name] = struct{}{}
 					}
 				}
-			}
-			for _, cc := range stmt.Checks {
-				if cc.Name != "" {
-					constraintNames[cc.Name] = struct{}{}
-					taken[cc.Name] = struct{}{}
-				}
-			}
-			for _, fk := range stmt.ForeignKeys {
-				if fk.Name != "" {
-					constraintNames[fk.Name] = struct{}{}
-					taken[fk.Name] = struct{}{}
-				}
-			}
-			for _, col := range stmt.Columns {
-				for _, cc := range col.Checks {
-					if cc.Name != "" {
-						constraintNames[cc.Name] = struct{}{}
-						taken[cc.Name] = struct{}{}
+				for _, col := range stmt.Columns {
+					for _, cc := range col.Checks {
+						if cc.Name != "" {
+							constraintNames[cc.Name] = struct{}{}
+							taken[cc.Name] = struct{}{}
+						}
+					}
+					for _, fk := range col.ForeignKeys {
+						if fk.Name != "" {
+							constraintNames[fk.Name] = struct{}{}
+							taken[fk.Name] = struct{}{}
+						}
 					}
 				}
-				for _, fk := range col.ForeignKeys {
-					if fk.Name != "" {
-						constraintNames[fk.Name] = struct{}{}
-						taken[fk.Name] = struct{}{}
+				var pkConstraintName string
+				if hasPrimaryKey {
+					pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
+					taken[pkConstraintName] = struct{}{}
+				}
+				// Pre-register all explicit UNIQUE constraint names before allocating
+				// default names for unnamed constraints so an unnamed constraint never
+				// steals a name explicitly requested by a later constraint.
+				for _, uc := range uniqueConstraints {
+					if uc.Name == "" {
+						continue
+					}
+					if pkConstraintName != "" && uc.Name == pkConstraintName {
+						return schemaErr("42P07", "relation %q already exists", uc.Name)
+					}
+					if _, dup := constraintNames[uc.Name]; dup {
+						return schemaErr("42710", "constraint %q for relation %q already exists", uc.Name, stmt.Name)
+					}
+					if _, dup := taken[uc.Name]; dup {
+						return schemaErr("42P07", "relation %q already exists", uc.Name)
+					}
+					taken[uc.Name] = struct{}{}
+					constraintNames[uc.Name] = struct{}{}
+				}
+				colIdxByFold := make(map[string]int, len(stmt.Columns))
+				for i, col := range stmt.Columns {
+					if col.Name == strings.ToLower(col.Name) || col.foldName {
+						folded := strings.ToLower(col.Name)
+						if _, exists := colIdxByFold[folded]; !exists {
+							colIdxByFold[folded] = i
+						}
 					}
 				}
-			}
-			var pkConstraintName string
-			if hasPrimaryKey {
-				pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
-				taken[pkConstraintName] = struct{}{}
-			}
-			// Pre-register all explicit UNIQUE constraint names before allocating
-			// default names for unnamed constraints so an unnamed constraint never
-			// steals a name explicitly requested by a later constraint.
-			for _, uc := range uniqueConstraints {
-				if uc.Name == "" {
-					continue
-				}
-				if pkConstraintName != "" && uc.Name == pkConstraintName {
-					return schemaErr("42P07", "relation %q already exists", uc.Name)
-				}
-				if _, dup := constraintNames[uc.Name]; dup {
-					return schemaErr("42710", "constraint %q for relation %q already exists", uc.Name, stmt.Name)
-				}
-				if _, dup := taken[uc.Name]; dup {
-					return schemaErr("42P07", "relation %q already exists", uc.Name)
-				}
-				taken[uc.Name] = struct{}{}
-				constraintNames[uc.Name] = struct{}{}
-			}
-			colIdxByFold := make(map[string]int, len(stmt.Columns))
-			for i, col := range stmt.Columns {
-				if col.Name == strings.ToLower(col.Name) || col.foldName {
-					folded := strings.ToLower(col.Name)
-					if _, exists := colIdxByFold[folded]; !exists {
-						colIdxByFold[folded] = i
+				for _, uc := range uniqueConstraints {
+					if len(uc.Columns) == 0 {
+						return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
 					}
-				}
-			}
-			for _, uc := range uniqueConstraints {
-				if len(uc.Columns) == 0 {
-					return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
-				}
-				idxCols := make([]IndexColumnSpec, len(uc.Columns))
-				nameCols := make([]IndexColumnSpec, len(uc.Columns))
-				for i, colName := range uc.Columns {
-					resolvedIdx := -1
-					if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
-						// Unquoted table-level column reference: fold first so
-						// UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
-						if idx, ok := colIdxByFold[strings.ToLower(colName)]; ok {
+					idxCols := make([]IndexColumnSpec, len(uc.Columns))
+					nameCols := make([]IndexColumnSpec, len(uc.Columns))
+					for i, colName := range uc.Columns {
+						resolvedIdx := -1
+						if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
+							// Unquoted table-level column reference: fold first so
+							// UNIQUE(A) targets unquoted `a`, not quoted `"A"`.
+							if idx, ok := colIdxByFold[strings.ToLower(colName)]; ok {
+								resolvedIdx = idx
+							}
+						} else if idx, ok := colIdxByName[colName]; ok {
 							resolvedIdx = idx
 						}
-					} else if idx, ok := colIdxByName[colName]; ok {
-						resolvedIdx = idx
-					}
-					if resolvedIdx < 0 {
-						return &SQLStateError{
-							Code:    "42703",
-							Message: fmt.Sprintf("column %q named in key does not exist", colName),
+						if resolvedIdx < 0 {
+							return &SQLStateError{
+								Code:    "42703",
+								Message: fmt.Sprintf("column %q named in key does not exist", colName),
+							}
 						}
+						col := stmt.Columns[resolvedIdx]
+						idxCols[i] = IndexColumnSpec{Column: col.Name}
+						nameCol := col.Name
+						if col.foldName {
+							nameCol = strings.ToLower(col.Name)
+						}
+						nameCols[i] = IndexColumnSpec{Column: nameCol}
 					}
-					col := stmt.Columns[resolvedIdx]
-					idxCols[i] = IndexColumnSpec{Column: col.Name}
-					nameCol := col.Name
-					if col.foldName {
-						nameCol = strings.ToLower(col.Name)
+					idxName := uc.Name
+					if idxName == "" {
+						idxName = pgDefaultUniqueConstraintName(stmt.Name, nameCols, func(n string) bool {
+							_, ok := taken[n]
+							return ok
+						})
+						taken[idxName] = struct{}{}
+						constraintNames[idxName] = struct{}{}
 					}
-					nameCols[i] = IndexColumnSpec{Column: nameCol}
-				}
-				idxName := uc.Name
-				if idxName == "" {
-					idxName = pgDefaultUniqueConstraintName(stmt.Name, nameCols, func(n string) bool {
-						_, ok := taken[n]
-						return ok
+					nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
+						Name:    idxName,
+						Table:   stmt.Name,
+						Kind:    IndexKindBTree,
+						Unique:  true,
+						Columns: idxCols,
+						// PostgreSQL UNIQUE defaults to NULLS DISTINCT; Sparse skips
+						// indexing when any key component is NULL/missing while still
+						// enforcing uniqueness across fully non-NULL tuples.
+						Options: []DDLOption{{Key: "sparse", Value: "true"}},
 					})
-					taken[idxName] = struct{}{}
-					constraintNames[idxName] = struct{}{}
+					if idxErr != nil {
+						return idxErr
+					}
+					if len(nextMeta.Indexes) > 0 {
+						nextMeta.Indexes[len(nextMeta.Indexes)-1].Constraint = true
+					}
+					outMeta = nextMeta
 				}
-				nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
-					Name:    idxName,
-					Table:   stmt.Name,
-					Kind:    IndexKindBTree,
-					Unique:  true,
-					Columns: idxCols,
-					// PostgreSQL UNIQUE defaults to NULLS DISTINCT; Sparse skips
-					// indexing when any key component is NULL/missing while still
-					// enforcing uniqueness across fully non-NULL tuples.
-					Options: []DDLOption{{Key: "sparse", Value: "true"}},
-				})
-				if idxErr != nil {
-					return idxErr
-				}
-				if len(nextMeta.Indexes) > 0 {
-					nextMeta.Indexes[len(nextMeta.Indexes)-1].Constraint = true
-				}
-				outMeta = nextMeta
 			}
 		}
 
@@ -6292,7 +6334,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		case AlterActionDropConstraint:
 			found := false
 			for ci, existing := range newChecks {
-				if existing.Name == act.ConstraintName {
+				if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
 					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
 					found = true
 					break
@@ -6300,7 +6342,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if !found {
 				for fi, existing := range newFKs {
-					if existing.Name == act.ConstraintName {
+					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
 						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
 						found = true
 						break
@@ -6309,7 +6351,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if !found {
 				for _, existing := range meta.Indexes {
-					if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
+					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) && existing.Constraint && !dropIdx[existing.Name] {
 						dropIdx[existing.Name] = true
 						found = true
 						break

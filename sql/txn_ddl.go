@@ -1042,7 +1042,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		case AlterActionDropConstraint:
 			found := false
 			for ci, existing := range newChecks {
-				if existing.Name == act.ConstraintName {
+				if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
 					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
 					found = true
 					break
@@ -1050,7 +1050,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			if !found {
 				for fi, existing := range newFKs {
-					if existing.Name == act.ConstraintName {
+					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
 						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
 						found = true
 						break
@@ -1059,7 +1059,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			if !found {
 				for _, existing := range meta.Indexes {
-					if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
+					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) && existing.Constraint && !dropIdx[existing.Name] {
 						dropIdx[existing.Name] = true
 						found = true
 						break
@@ -1636,7 +1636,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			stagedOverlaySet[op.table] = true
 		}
 	}
-	if hasStagedUniqueConstraint {
+	if hasStagedUniqueConstraint || len(stagedCreatedSet) > 0 {
 		liveMetas, lErr := mgr.ListCollections()
 		if lErr != nil {
 			releaseStagedRefs()
@@ -1645,6 +1645,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			return lErr
 		}
 		liveTakenBySchema := make(map[string]map[string]struct{})
+		liveConstraintIdxBySchema := make(map[string]map[string]struct{})
 		addLive := func(m collections.CollectionMeta) {
 			sc := relationSchemaQualifier(m.Name)
 			set := liveTakenBySchema[sc]
@@ -1653,6 +1654,16 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				liveTakenBySchema[sc] = set
 			}
 			addMetaConstraintRelationNames(set, m)
+			cset := liveConstraintIdxBySchema[sc]
+			if cset == nil {
+				cset = make(map[string]struct{})
+				liveConstraintIdxBySchema[sc] = cset
+			}
+			for _, idx := range m.Indexes {
+				if idx.Constraint {
+					cset[idx.Name] = struct{}{}
+				}
+			}
 		}
 		for _, m := range liveMetas {
 			if isReservedInternalCollection(m.Name) || droppedSet[m.Name] || stagedCreatedSet[m.Name] {
@@ -1665,6 +1676,23 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				}
 			}
 			addLive(m)
+		}
+		// Reject staged CREATE TABLE whose own name collides with an existing
+		// constraint-backed UNIQUE index name in the same schema.
+		for _, st := range stagedList {
+			if !st.StagedCreated || st.Name == reservedViewsCollection {
+				continue
+			}
+			sc := relationSchemaQualifier(st.Name)
+			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+				bare := bareTableQualifier(st.Name)
+				if _, dup := cset[bare]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", bare)
+				}
+			}
 		}
 		// First reserve staged-created table names, synthesized <table>_pkey
 		// names, and ordinary (non-constraint) indexes before checking staged

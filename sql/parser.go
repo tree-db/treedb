@@ -4372,11 +4372,16 @@ func (p *parser) parseAlterDropColumn() (AlterTableAction, error) {
 			p.advance()
 			act.IfExists = true
 		}
-		name, err := p.parseConstraintIdent()
+		quotedCName := p.cur.Kind == TokQuotedIdent
+		name, err := p.expectIdent()
 		if err != nil {
 			return act, err
 		}
+		if !quotedCName {
+			name = strings.ToLower(name)
+		}
 		act.ConstraintName = name
+		act.ConstraintQuoted = quotedCName
 		if p.isIdentWord("CASCADE") {
 			p.advance()
 			act.Cascade = true

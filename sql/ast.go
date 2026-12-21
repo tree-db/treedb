@@ -534,6 +534,7 @@ type AlterTableAction struct {
 	VectorDims         int
 	Using              Expr // optional TYPE ... USING expression
 	ConstraintName     string
+	ConstraintQuoted   bool
 	Check              *CheckConstraintDef
 	ForeignKey         *ForeignKeyConstraintDef
 	PartitionName      string

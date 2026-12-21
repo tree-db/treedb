@@ -2,6 +2,7 @@ package sql_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"treedb.dev/collections"
@@ -341,6 +342,60 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if after := createTableLikeMeta(t, mgr, "mixed_def"); len(after.Indexes) != 0 {
 		t.Fatalf("expected mixed_def_email_key dropped, got %+v", after.Indexes)
 	}
+
+	// 27. Reverse-order collision: CREATE TABLE whose own name matches an
+	// existing constraint-backed UNIQUE index name fails with SQLSTATE 42P07.
+	alterMustExec(t, db, `CREATE TABLE occ_holder (id INT PRIMARY KEY, email TEXT CONSTRAINT occupied UNIQUE)`)
+	if _, err := db.Exec(`CREATE TABLE occupied (id INT PRIMARY KEY)`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 for CREATE TABLE occupied colliding with UNIQUE constraint")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("occupied table collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+
+	// 28. Unquoted DROP CONSTRAINT matches mixed-case generated/legacy names case-insensitively.
+	alterMustExec(t, db, `CREATE TABLE mix_chk (id INT PRIMARY KEY, Email INT CHECK (Email > 0))`)
+	alterMustExec(t, db, `ALTER TABLE mix_chk DROP CONSTRAINT mix_chk_Email_check`)
+
+	// 29. Concurrent autocommit CREATE TABLE claiming the same UNIQUE constraint name:
+	// exactly one succeeds and one fails with SQLSTATE 42P07.
+	var (
+		wg      sync.WaitGroup
+		startCh = make(chan struct{})
+		errs    = make([]error, 2)
+		stmts   = []string{
+			`CREATE TABLE conc_auto_1 (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_auto_u UNIQUE)`,
+			`CREATE TABLE conc_auto_2 (id INT PRIMARY KEY, email TEXT CONSTRAINT shared_auto_u UNIQUE)`,
+		}
+	)
+	for i := range stmts {
+		wg.Add(1)
+		go func(idx int, q string) {
+			defer wg.Done()
+			<-startCh
+			_, errs[idx] = db.Exec(q)
+		}(i, stmts[i])
+	}
+	close(startCh)
+	wg.Wait()
+	var okCount, dupCount int
+	for _, err := range errs {
+		if err == nil {
+			okCount++
+			continue
+		}
+		var se *tdbsql.SQLStateError
+		if errors.As(err, &se) && se.Code == "42P07" {
+			dupCount++
+		} else {
+			t.Fatalf("unexpected concurrent CREATE TABLE error: %v", err)
+		}
+	}
+	if okCount != 1 || dupCount != 1 {
+		t.Fatalf("concurrent autocommit UNIQUE collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -549,17 +604,15 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	if _, err := txSameName.Exec(`CREATE TABLE tx_u_holder (id INT PRIMARY KEY, a INT CONSTRAINT txnname UNIQUE)`); err != nil {
 		t.Fatalf("txSameName CREATE TABLE tx_u_holder: %v", err)
 	}
-	if _, err := txSameName.Exec(`CREATE TABLE txnname (id INT PRIMARY KEY)`); err != nil {
-		t.Fatalf("txSameName CREATE TABLE txnname: %v", err)
-	}
-	if err := txSameName.Commit(); err == nil {
-		t.Fatalf("expected SQLSTATE 42P07 on txSameName COMMIT")
+	if _, err := txSameName.Exec(`CREATE TABLE txnname (id INT PRIMARY KEY)`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 on txSameName CREATE TABLE txnname")
 	} else {
 		var se *tdbsql.SQLStateError
 		if !errors.As(err, &se) || se.Code != "42P07" {
-			t.Fatalf("txSameName COMMIT error = %v, want SQLSTATE 42P07", err)
+			t.Fatalf("txSameName CREATE TABLE error = %v, want SQLSTATE 42P07", err)
 		}
 	}
+	_ = txSameName.Rollback()
 
 	// Duplicate INSERT into a table with a UNIQUE constraint inside a transaction
 	// is rejected at COMMIT time (consistent with CREATE UNIQUE INDEX), while

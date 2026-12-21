@@ -188,6 +188,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 		t.Fatalf("expected error from failing ordinary SET search_path batch")
 	}
 	mustScalarEq(t, c, `SHOW search_path`, "MixedApp832")
+	// Quoted "default" schema stays quoted when restored after a failed batch.
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', '"default"', false)`, "default")
+	defSchemaFailRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'public', false); SELECT * FROM missing_def_schema_tbl`)
+	if defSchemaFailRes.err == nil {
+		t.Fatalf("expected error from failing default-schema batch")
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "default")
 	mustExecOK(t, c, `SET search_path TO app832, public`, 'I')
 
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.

@@ -380,6 +380,18 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("to_regclass('user_items') under DEFAULT = (%d, %v), want public.user_items (%d, nil)", gotUserOID, err, wantPubUserOID)
 	}
 
+	// set_config(name, NULL, is_local) resets the setting to its default.
+	var tz string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('timezone', 'America/New_York', false)`).Scan(&tz); err != nil || tz != "America/New_York" {
+		t.Fatalf("set_config timezone = (%q, %v), want ('America/New_York', nil)", tz, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('timezone', NULL, false)`).Scan(&tz); err != nil || tz != "UTC" {
+		t.Fatalf("set_config timezone NULL = (%q, %v), want ('UTC', nil)", tz, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('timezone')`).Scan(&tz); err != nil || tz != "UTC" {
+		t.Fatalf("current_setting timezone after reset = (%q, %v), want ('UTC', nil)", tz, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

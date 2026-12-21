@@ -986,6 +986,25 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 	return plan
 }
 
+func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
+	if isLocal && c.activeTx == nil {
+		return nil
+	}
+	if c.activeTx != nil {
+		prevVal, hadPrev := c.sessionParams[key]
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:     key,
+			prevVal: prevVal,
+			hadPrev: hadPrev,
+			local:   isLocal,
+		})
+	}
+	if c.sessionParams != nil {
+		delete(c.sessionParams, key)
+	}
+	return nil
+}
+
 func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
 	if isLocal && c.activeTx == nil {
 		return value, nil

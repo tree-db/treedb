@@ -3097,16 +3097,29 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string, error) {
+func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (string, error) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "search_path" {
 		c.searchPathTouched = true
-		c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
+		c.hasCustomSearchPath = !reset && !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
 	}
-	actualKey, _, _ := c.findSessionKey(lower)
+	actualKey, prevVal, hadPrev := c.findSessionKey(lower)
 	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 	if isLocal && !inTx {
 		return value, nil
+	}
+	if reset {
+		if inTx {
+			c.localSessionUndo = append(c.localSessionUndo, localSessionUndoEntry{
+				savepointDepth: len(c.savepointNames),
+				key:            actualKey,
+				prevVal:        prevVal,
+				hadPrev:        hadPrev,
+				local:          isLocal,
+			})
+		}
+		delete(c.session, actualKey)
+		return "", nil
 	}
 	if inTx {
 		c.recordSessionParam(actualKey, value, isLocal)

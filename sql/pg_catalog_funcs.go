@@ -62,8 +62,8 @@ func SessionParamLookupFromContext(ctx context.Context) func(string) (string, bo
 
 // WithSessionParamSetter attaches a connection-scoped GUC/setting mutation
 // callback (e.g. from pgwire's active session state) to ctx so SQL
-// set_config(name, value, is_local) updates live session settings.
-func WithSessionParamSetter(ctx context.Context, fn func(name, value string, isLocal bool) (string, error)) context.Context {
+// set_config(name, value, is_local) updates or resets live session settings.
+func WithSessionParamSetter(ctx context.Context, fn func(name, value string, isLocal, reset bool) (string, error)) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -75,11 +75,11 @@ func WithSessionParamSetter(ctx context.Context, fn func(name, value string, isL
 
 // SessionParamSetterFromContext returns the connection-scoped GUC mutation
 // callback attached via WithSessionParamSetter, or nil if unset.
-func SessionParamSetterFromContext(ctx context.Context) func(name, value string, isLocal bool) (string, error) {
+func SessionParamSetterFromContext(ctx context.Context) func(name, value string, isLocal, reset bool) (string, error) {
 	if ctx == nil {
 		return nil
 	}
-	fn, _ := ctx.Value(sessionParamSetterCtxKey{}).(func(name, value string, isLocal bool) (string, error))
+	fn, _ := ctx.Value(sessionParamSetterCtxKey{}).(func(name, value string, isLocal, reset bool) (string, error))
 	return fn
 }
 
@@ -608,8 +608,9 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 	if name == "" {
 		return query.Value{}, schemaErr("42704", "unrecognized configuration parameter \"\"")
 	}
+	isNull := args[1].IsNullOrMissing()
 	var val string
-	if !args[1].IsNullOrMissing() {
+	if !isNull {
 		val = args[1].AsString()
 	}
 	isLocal := false
@@ -622,7 +623,7 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 	}
 	if name == "search_path" {
 		if conn := catalogConn(ctx); conn != nil {
-			stmt, err := parseSetSearchPathValue(val, args[1].IsNullOrMissing(), isLocal)
+			stmt, err := parseSetSearchPathValue(val, isNull, isLocal)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -633,7 +634,7 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 				setterVal = formatQuotedSearchPath(conn.currentSearchPath())
 			}
 			if setter := SessionParamSetterFromContext(ctx); setter != nil {
-				if _, err := setter(name, setterVal, isLocal); err != nil {
+				if _, err := setter(name, setterVal, isLocal, stmt.ResetToDefault); err != nil {
 					return query.Value{}, err
 				}
 			}
@@ -641,18 +642,39 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 		}
 	}
 	if setter := SessionParamSetterFromContext(ctx); setter != nil {
-		got, err := setter(name, val, isLocal)
+		got, err := setter(name, val, isLocal, isNull)
 		if err != nil {
 			return query.Value{}, err
+		}
+		if isNull {
+			if defVal, ok := pgDefaultSettings[name]; ok {
+				return query.StringValue(defVal), nil
+			}
+			return query.NullValue(), nil
 		}
 		return query.StringValue(got), nil
 	}
 	if conn := catalogConn(ctx); conn != nil {
+		if isNull {
+			if err := conn.resetConnSessionParam(name, isLocal); err != nil {
+				return query.Value{}, err
+			}
+			if defVal, ok := pgDefaultSettings[name]; ok {
+				return query.StringValue(defVal), nil
+			}
+			return query.NullValue(), nil
+		}
 		got, err := conn.setConnSessionParam(name, val, isLocal)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return query.StringValue(got), nil
+	}
+	if isNull {
+		if defVal, ok := pgDefaultSettings[name]; ok {
+			return query.StringValue(defVal), nil
+		}
+		return query.NullValue(), nil
 	}
 	return query.StringValue(val), nil
 }
@@ -663,7 +685,7 @@ func formatQuotedSearchPath(schemas []string) string {
 	}
 	parts := make([]string, len(schemas))
 	for i, s := range schemas {
-		needsQuote := s == "" || s == "$user"
+		needsQuote := s == "" || s == "$user" || strings.EqualFold(s, "default")
 		if !needsQuote {
 			for j := 0; j < len(s); j++ {
 				ch := s[j]

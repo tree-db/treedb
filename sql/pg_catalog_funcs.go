@@ -686,7 +686,10 @@ func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExp
 		return arrExpr, nil
 	}
 	if arrExpr != nil && arrExpr.Kind == query.ExprParamRef {
-		targetCopy := target
+		normTarget := target
+		if n, err := normalizeCastTargetType(target); err == nil && n != "" {
+			normTarget = n
+		}
 		return query.CallCustom("QUANT_ARR_PARAM", func(args []query.Value) (query.Value, error) {
 			if len(args) != 1 {
 				return query.NullValue(), nil
@@ -695,7 +698,7 @@ func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExp
 			if raw.Kind == query.KindArray || raw.IsNullOrMissing() {
 				return raw, nil
 			}
-			return query.EvalCastValue(raw, targetCopy, nil)
+			return query.EvalCastValue(raw, normTarget, nil)
 		}, arrExpr), nil
 	}
 	return lowerSQLCastExprWithLookupContext(ctx, arrArg, arrExpr, target, sessionLookup)

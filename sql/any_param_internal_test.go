@@ -69,4 +69,18 @@ func TestLowerQuantifiedArrayParamExpr_PreservesRuntimeParamRefArray(t *testing.
 	if matched.Kind != query.KindBool || !matched.Bool {
 		t.Fatalf("1 = ANY([1, 1e100]) = %+v, want true", matched)
 	}
+
+	// Verify UUID cast target normalizes before capture in QUANT_ARR_PARAM (PR #836 codex P2).
+	uuidLHS := &CastExpr{Expr: &LiteralExpr{Val: query.StringValue("01234567-89ab-cdef-0123-456789abcdef")}, TargetType: "UUID"}
+	uuidExpr, err := lowerQuantifiedArrayParamExpr(context.Background(), uuidLHS, arrArg, paramRef, nil, nil)
+	if err != nil {
+		t.Fatalf("lowerQuantifiedArrayParamExpr(UUID): %v", err)
+	}
+	uuidVal, err := uuidExpr.CustomFunc([]query.Value{query.StringValue("{01234567-89ab-cdef-0123-456789abcdef}")})
+	if err != nil {
+		t.Fatalf("QUANT_ARR_PARAM UUID text cast failed: %v", err)
+	}
+	if uuidVal.Kind != query.KindArray || len(uuidVal.Elems) != 1 || uuidVal.Elems[0].AsString() != "01234567-89ab-cdef-0123-456789abcdef" {
+		t.Fatalf("QUANT_ARR_PARAM UUID result = %+v, want [01234567-89ab-cdef-0123-456789abcdef]", uuidVal)
+	}
 }

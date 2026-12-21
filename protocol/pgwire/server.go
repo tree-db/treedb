@@ -3150,12 +3150,12 @@ func (c *connHandler) findSessionKey(key string) (actualKey, val string, found b
 
 func (c *connHandler) recordSearchPathSetting(rawSQL, val string, isLocal bool) {
 	c.searchPathTouched = true
-	trimmed := strings.TrimSpace(val)
-	isDefault := strings.EqualFold(trimmed, "default")
 	spVal := val
 	if rawRHS, ok := rawSetSearchPathRHS(rawSQL); ok {
 		spVal = rawRHS
 	}
+	trimmed := strings.TrimSpace(spVal)
+	isDefault := strings.EqualFold(trimmed, "default")
 	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 	if isLocal {
 		if inTx {

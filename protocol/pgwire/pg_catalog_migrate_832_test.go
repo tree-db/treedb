@@ -220,6 +220,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 		t.Fatalf("expected error from failing default-schema batch")
 	}
 	mustScalarEq(t, c, `SHOW search_path`, "default")
+	// Ordinary SET search_path TO "default" is not treated as DEFAULT reset.
+	mustExecOK(t, c, `SET search_path TO "default"`, 'I')
+	defOrdinaryFailRes := c.simpleQuery(`SET search_path TO public; SELECT * FROM missing_def_ordinary_tbl`)
+	if defOrdinaryFailRes.err == nil {
+		t.Fatalf("expected error from failing ordinary default-schema batch")
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "default")
 	// Pre-BEGIN batch local search_path is restored after explicit ROLLBACK.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')
 	preBeginRB := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', true); BEGIN; ROLLBACK`)

@@ -560,6 +560,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if docsArrJSON != `{"docs":[[{"a":1}]]}` {
 		t.Fatalf("jsonb_build_object from 2D JSONB[] = %q, want %q", docsArrJSON, `{"docs":[[{"a":1}]]}`)
 	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', COALESCE(docs, ARRAY[]::jsonb[])) FROM jdocs_arr WHERE id = 1`).Scan(&docsArrJSON); err != nil {
+		t.Fatalf("jsonb_build_object from COALESCE(JSONB[]): %v", err)
+	}
+	if docsArrJSON != `{"docs":[{"a":1},{"b":2}]}` {
+		t.Fatalf("jsonb_build_object from COALESCE(JSONB[]) = %q, want %q", docsArrJSON, `{"docs":[{"a":1},{"b":2}]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

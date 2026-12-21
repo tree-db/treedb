@@ -746,6 +746,16 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape
 		}
 		return jsonbValueShape{elems: elems}
 	}
+	if fn, ok := e.(*FuncExpr); ok && strings.EqualFold(fn.Name, "COALESCE") {
+		for _, a := range fn.Args {
+			if isNullLiteralExpr(a) {
+				continue
+			}
+			if s := classifyJSONBValueShape(a, lookupCol); s.allJSONElems {
+				return jsonbValueShape{isJSON: true, allJSONElems: true}
+			}
+		}
+	}
 	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
 		if typ, isArr, found := lookupCol(id); found && typ == collections.RowColJSON {
 			if isArr {

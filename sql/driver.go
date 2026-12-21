@@ -1017,7 +1017,7 @@ func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 	if isUnsupportedDirectTxnSetting(key) {
 		return schemaErr("0A000", "set_config(%q, NULL, ...) is not supported on direct database/sql connections", key)
 	}
-	if isLocal && c.activeTx == nil {
+	if isLocal && c.activeTx == nil && !c.inStmtSessionUndo {
 		return nil
 	}
 	isBuiltin := key == "treedb.aggregate_metadata" || key == "max_memory_bytes"
@@ -1063,7 +1063,7 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 			return "", schemaErr("0A000", "set_config(%q, ...) is not supported on direct database/sql connections", key)
 		}
 	}
-	if isLocal && c.activeTx == nil {
+	if isLocal && c.activeTx == nil && !c.inStmtSessionUndo {
 		return value, nil
 	}
 	if c.activeTx != nil || c.inStmtSessionUndo {

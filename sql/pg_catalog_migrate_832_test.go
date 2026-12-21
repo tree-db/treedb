@@ -688,6 +688,15 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-failed-autocommit application_name = (%q, %v), want ('stable-app', nil)", appName, err)
 	}
 
+	// Autocommit set_config(..., true) applies for the remainder of the statement and then reverts.
+	var localStmtVal string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting(pg_catalog.set_config('application_name', 'application_name', true))`).Scan(&localStmtVal); err != nil || localStmtVal != "application_name" {
+		t.Fatalf("autocommit local set_config intra-statement = (%q, %v), want ('application_name', nil)", localStmtVal, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
+		t.Fatalf("post-autocommit-local application_name = (%q, %v), want ('stable-app', nil)", appName, err)
+	}
+
 	// Prepared statement autocommit failure also rolls back setting mutations.
 	stmtLeak, err := conn.PrepareContext(context.Background(), `SELECT pg_catalog.jsonb_build_object(NULL, pg_catalog.set_config('application_name', 'stmt-leaked', false))`)
 	if err != nil {

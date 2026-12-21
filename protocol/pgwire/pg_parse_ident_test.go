@@ -28,6 +28,7 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT (pg_catalog.parse_ident('public."Notes"'))[1]::pg_catalog.name`, OIDText, `public`},
 		{`SELECT COALESCE(parse_ident('public.Notes'), parse_ident('fallback'))`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), parse_ident('fallback'))`, OIDTextArray, `{fallback}`},
+		{`SELECT COALESCE(parse_ident(NULL), ARRAY[]::text[])`, OIDTextArray, `{}`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
 	}
 	for _, tc := range cases {

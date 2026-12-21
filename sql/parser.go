@@ -4291,6 +4291,14 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.cur.Kind == TokColumn {
 		p.advance()
 	}
+	ifNotExists := false
+	if p.isIdentWord("IF") && p.peekToken().Kind == TokNot {
+		var err error
+		ifNotExists, err = p.parseIfNotExists()
+		if err != nil {
+			return nil, err
+		}
+	}
 	col, err := p.parseColumnDef()
 	if err != nil {
 		return nil, err
@@ -4304,7 +4312,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.cur.Kind == TokComma {
 		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN cannot be combined with other actions", ErrUnsupportedSQL)
 	}
-	return &AlterTableAddColumnStmt{Table: tbl, Column: col}, nil
+	return &AlterTableAddColumnStmt{Table: tbl, IfNotExists: ifNotExists, Column: col}, nil
 }
 
 // parseAlterTableActions parses comma-separated DROP [COLUMN] and ALTER [COLUMN] actions.

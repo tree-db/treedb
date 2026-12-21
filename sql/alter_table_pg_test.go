@@ -314,3 +314,66 @@ func TestAlterTablePG_DottedIndexDependency(t *testing.T) {
 	alterExecErr(t, db, `ALTER TABLE ix ALTER COLUMN j TYPE TEXT USING j::text`, "indexed")
 	alterMustExec(t, db, `ALTER TABLE ix DROP COLUMN j CASCADE`)
 }
+
+func TestAlterTablePG_AddColumnIfNotExists(t *testing.T) {
+	// Parse cases.
+	for _, tc := range []struct {
+		query string
+		want  bool
+		col   string
+	}{
+		{`ALTER TABLE t ADD COLUMN IF NOT EXISTS c TEXT`, true, "c"},
+		{`ALTER TABLE t ADD IF NOT EXISTS c TEXT`, true, "c"},
+		{`ALTER TABLE t ADD COLUMN c TEXT`, false, "c"},
+		{`ALTER TABLE t ADD c TEXT`, false, "c"},
+		{`ALTER TABLE t ADD COLUMN if TEXT`, false, "if"},
+		{`ALTER TABLE t ADD if TEXT`, false, "if"},
+	} {
+		st, err := tdbsql.ParseUncached(tc.query)
+		if err != nil {
+			t.Fatalf("ParseUncached(%q): %v", tc.query, err)
+		}
+		as, ok := st.(*tdbsql.AlterTableAddColumnStmt)
+		if !ok {
+			t.Fatalf("ParseUncached(%q): got %T, want *AlterTableAddColumnStmt", tc.query, st)
+		}
+		if as.IfNotExists != tc.want {
+			t.Fatalf("ParseUncached(%q): IfNotExists=%v, want %v", tc.query, as.IfNotExists, tc.want)
+		}
+		if as.Column.Name != tc.col {
+			t.Fatalf("ParseUncached(%q): Column.Name=%q, want %q", tc.query, as.Column.Name, tc.col)
+		}
+	}
+	if _, err := tdbsql.ParseUncached(`ALTER TABLE t ADD COLUMN IF NOT c TEXT`); !errors.Is(err, tdbsql.ErrSyntax) {
+		t.Fatalf("malformed IF NOT clause err=%v, want ErrSyntax", err)
+	}
+
+	db, cleanup := openAlterNonWALDB(t, t.TempDir())
+	defer cleanup()
+
+	// ENGINE = row: missing column added, existing column no-op (even with NOT NULL
+	// on a non-empty table), and duplicate error preserved without IF NOT EXISTS.
+	alterMustExec(t, db, `CREATE TABLE row_ine (id INT PRIMARY KEY, name TEXT) ENGINE = row`)
+	alterMustExec(t, db, `INSERT INTO row_ine (id, name) VALUES (1, 'a')`)
+	alterMustExec(t, db, `ALTER TABLE row_ine ADD COLUMN IF NOT EXISTS binding JSONB`)
+	alterMustExec(t, db, `ALTER TABLE row_ine ADD COLUMN IF NOT EXISTS binding JSONB`)
+	alterMustExec(t, db, `ALTER TABLE row_ine ADD IF NOT EXISTS binding JSONB NOT NULL`)
+	alterExecErr(t, db, `ALTER TABLE row_ine ADD COLUMN binding JSONB`, "duplicate column")
+	if got := alterColumns(t, db, "row_ine"); got != "id,name,binding" {
+		t.Fatalf("row_ine columns = %q, want id,name,binding", got)
+	}
+	var gotName string
+	if err := db.QueryRow(`SELECT name FROM row_ine WHERE id = 1`).Scan(&gotName); err != nil || gotName != "a" {
+		t.Fatalf("row_ine row = (%q, %v), want (\"a\", nil)", gotName, err)
+	}
+
+	// ENGINE = document: missing column added, existing column no-op, duplicate error preserved.
+	alterMustExec(t, db, `CREATE TABLE doc_ine (id INT, name TEXT) ENGINE = document`)
+	alterMustExec(t, db, `INSERT INTO doc_ine (id, name) VALUES (1, 'd')`)
+	alterMustExec(t, db, `ALTER TABLE doc_ine ADD COLUMN IF NOT EXISTS extra TEXT`)
+	alterMustExec(t, db, `ALTER TABLE doc_ine ADD COLUMN IF NOT EXISTS extra TEXT`)
+	alterExecErr(t, db, `ALTER TABLE doc_ine ADD COLUMN extra TEXT`, "duplicate column")
+	if got := alterColumns(t, db, "doc_ine"); got != "id,name,extra" {
+		t.Fatalf("doc_ine columns = %q, want id,name,extra", got)
+	}
+}

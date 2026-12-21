@@ -711,6 +711,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
 			rowSchema = &collections.RowSchema{}
 		} else {
+			if stmt.IfNotExists && meta.Options.DeclaredColumns != nil && slices.Contains(*meta.Options.DeclaredColumns, colDef.Name) {
+				return driver.RowsAffected(0), nil
+			}
 			if colDef.Name == "_id" {
 				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
@@ -777,6 +780,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}
 	for _, existing := range rowSchema.Columns {
 		if existing.Name == colDef.Name {
+			if stmt.IfNotExists {
+				return driver.RowsAffected(0), nil
+			}
 			return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 		}
 		if colDef.Name == "_id" && existing.PrimaryKey && existing.Name != "_id" {

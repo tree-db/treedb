@@ -3468,7 +3468,17 @@ func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchema
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil, nil, false)
+	var ctes map[string][]colDesc
+	if s != nil && len(s.With) > 0 {
+		ctes = make(map[string][]colDesc, len(s.With))
+		for _, cte := range s.With {
+			if cte == nil || cte.Query == nil {
+				continue
+			}
+			ctes[cte.Name] = c.describeSelectASTWithContext(cte.Query, nil, false, ctes, nil, nil)
+		}
+	}
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, ctes, nil, nil, false)
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
@@ -5281,6 +5291,9 @@ func inferQuantifiedArrayLHSOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 
 			"LEFT", "RIGHT", "LPAD", "RPAD", "REPLACE", "SUBSTR", "SUBSTRING",
 			"TRIM", "BTRIM", "LTRIM", "RTRIM":
 			return OIDText
+		case "ASCII", "GCD", "LCM", "DIV", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH",
+			"OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "WIDTH_BUCKET":
+			return OIDInt8
 		}
 	}
 	return inferParamExprOID(e, scope)

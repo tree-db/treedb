@@ -108,11 +108,12 @@ type memTable struct {
 	colIndex      map[string]int       // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool      // table names/aliases that act as JSON document roots (e.g. t->'x')
 	// Declared scalar types retained for ARRAY_TO_STRING constructors.
-	scalarTypes   []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
-	databaseName  string
-	catalogCtx    context.Context
-	sessionLookup func(string) (string, bool)
-	rows          [][]query.Value
+	scalarTypes       []string // Also retains explicit array cast types for ARRAY_TO_STRING, independent of result format.
+	quantifiedTargets map[int]string
+	databaseName      string
+	catalogCtx        context.Context
+	sessionLookup     func(string) (string, bool)
+	rows              [][]query.Value
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -1247,6 +1248,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	var outAsJSONBCols, outPopulateCols []bool
 	var outScalarTypes []string
 	aliasToOutIdx := make(map[string]int, len(selItems))
+	if src != nil {
+		if qt := collectSelectQuantifiedParamTargets(stmt, memTableQuantifiedColLookup(src)); len(qt) > 0 {
+			src.quantifiedTargets = qt
+		}
+	}
 
 	for i, item := range selItems {
 		if item.Star {
@@ -6273,6 +6279,20 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			var colLookup sqlColTypeLookup
 			if tbl != nil {
 				colLookup = memTableQuantifiedColLookup(tbl)
+			}
+			if tbl != nil && len(tbl.quantifiedTargets) > 0 {
+				if pe, ok := arrArg.(*ParamExpr); ok {
+					if target := tbl.quantifiedTargets[pe.Index]; target != "" {
+						if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
+							return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+						}
+						arrExpr, err = lowerSQLCastExprWithLookupContext(context.Background(), arrArg, arrExpr, target, nil)
+						if err != nil {
+							return nil, err
+						}
+						return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+					}
+				}
 			}
 			arrExpr, err = lowerQuantifiedArrayParamExpr(context.Background(), n.Left, arrArg, arrExpr, colLookup, nil)
 			if err != nil {

@@ -539,7 +539,14 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 				}
 			}
 			return out
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "MOD", "DIV", "ASCII":
+		case "MOD":
+			for _, arg := range x.Args {
+				if isQuantifiedFloatCastTarget(quantifiedArrayParamCastTarget(arg, lookup)) {
+					return "FLOAT8[]"
+				}
+			}
+			return "INT8[]"
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS", "GCD", "LCM", "DIV", "ASCII", "WIDTH_BUCKET":
 			return "INT8[]"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
 			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT",
@@ -568,6 +575,103 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 		return out
 	}
 	return ""
+}
+
+func reconcileQuantifiedCastTarget(existing, candidate string) string {
+	if existing == "" {
+		return candidate
+	}
+	if candidate == "" || existing == candidate {
+		return existing
+	}
+	if (isQuantifiedIntCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) ||
+		(isQuantifiedFloatCastTarget(existing) && isQuantifiedIntCastTarget(candidate)) ||
+		(isQuantifiedFloatCastTarget(existing) && isQuantifiedFloatCastTarget(candidate)) {
+		return "FLOAT8[]"
+	}
+	if isQuantifiedIntCastTarget(existing) && isQuantifiedIntCastTarget(candidate) {
+		if existing == "INT8[]" || candidate == "INT8[]" {
+			return "INT8[]"
+		}
+		if existing == "INT4[]" || candidate == "INT4[]" {
+			return "INT4[]"
+		}
+		return "INT2[]"
+	}
+	return existing
+}
+
+func collectSelectQuantifiedParamTargets(stmt *SelectStmt, lookup sqlColTypeLookup) map[int]string {
+	if stmt == nil {
+		return nil
+	}
+	var out map[int]string
+	var walkExpr func(e Expr)
+	walkExpr = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *BinaryExpr:
+			if _, arrArg, ok := isQuantifiedArrayFunc(x.Right); ok {
+				if pe, ok := arrArg.(*ParamExpr); ok {
+					if target := quantifiedArrayParamCastTarget(x.Left, lookup); target != "" {
+						if out == nil {
+							out = make(map[int]string)
+						}
+						out[pe.Index] = reconcileQuantifiedCastTarget(out[pe.Index], target)
+					}
+				}
+			}
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *UnaryExpr:
+			walkExpr(x.Child)
+		case *BetweenExpr:
+			walkExpr(x.Child)
+			walkExpr(x.Low)
+			walkExpr(x.High)
+		case *InExpr:
+			walkExpr(x.Child)
+			for _, item := range x.List {
+				walkExpr(item)
+			}
+		case *FuncExpr:
+			for _, arg := range x.Args {
+				walkExpr(arg)
+			}
+		case *ArrayExpr:
+			for _, elem := range x.Elements {
+				walkExpr(elem)
+			}
+		case *SubscriptExpr:
+			walkExpr(x.Target)
+			walkExpr(x.Index)
+		case *CastExpr:
+			walkExpr(x.Expr)
+		case *CaseExpr:
+			walkExpr(x.Operand)
+			for _, w := range x.Whens {
+				walkExpr(w.Cond)
+				walkExpr(w.Result)
+			}
+			walkExpr(x.Else)
+		}
+	}
+	for _, item := range stmt.Select {
+		if !item.Star {
+			walkExpr(item.Expr)
+		}
+	}
+	walkExpr(stmt.Where)
+	for _, ge := range stmt.GroupBy {
+		walkExpr(ge)
+	}
+	walkExpr(stmt.Having)
+	for _, ob := range stmt.OrderBy {
+		walkExpr(ob.Expr)
+	}
+	return out
 }
 
 func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, lookup sqlColTypeLookup, sessionLookup func(string) (string, bool)) (*query.Expr, error) {

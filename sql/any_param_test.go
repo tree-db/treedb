@@ -240,4 +240,29 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if err := db.QueryRow(`SELECT CAST(1 AS INT2) = ANY($1)`, "{40000,1}").Scan(&gotBool); err == nil {
 		t.Fatalf("expected INT2 overflow error for CAST(1 AS INT2) = ANY('{40000,1}')")
 	}
+
+	// MOD(1.5, 1) float promotion (PR #836 round-9 codex P2).
+	if err := db.QueryRow(`SELECT MOD(1.5, 1) = ANY($1)`, "{0.5}").Scan(&gotBool); err != nil {
+		t.Fatalf("MOD(1.5, 1) ANY: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("MOD(1.5, 1) = ANY('{0.5}') = %+v, want true", gotBool)
+	}
+
+	// WIDTH_BUCKET -> INT8[] (PR #836 round-9 finding 4).
+	if err := db.QueryRow(`SELECT WIDTH_BUCKET(5, 0, 10, 5) = ANY($1)`, "{3}").Scan(&gotBool); err != nil {
+		t.Fatalf("WIDTH_BUCKET ANY: %v", err)
+	}
+	if !gotBool.Valid || !gotBool.Bool {
+		t.Fatalf("WIDTH_BUCKET(5, 0, 10, 5) = ANY('{3}') = %+v, want true", gotBool)
+	}
+
+	// Direct database/sql reconciliation of repeated $1 (PR #836 round-9 finding 6).
+	var b1, b2 bool
+	if err := db.QueryRow(`SELECT 1 = ANY($1), 1.5 = ANY($1)`, "{1.5}").Scan(&b1, &b2); err != nil {
+		t.Fatalf("reconciled SQL SELECT 1 = ANY($1), 1.5 = ANY($1): %v", err)
+	}
+	if b1 || !b2 {
+		t.Fatalf("SELECT 1 = ANY($1), 1.5 = ANY($1) with {1.5} = (%v, %v), want (false, true)", b1, b2)
+	}
 }

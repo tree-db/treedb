@@ -431,6 +431,28 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "1" {
 		t.Fatalf("binary CONCAT ANY = %v, want [[1]]", rows)
 	}
+
+	// 18. CTE column scope inference (PR #836 round-9 finding 3).
+	const qCTEAny = `WITH n AS (SELECT id FROM notes) SELECT id FROM n WHERE id = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "cte_any", qCTEAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("CTE ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "cte_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 3})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
+		t.Fatalf("binary CTE ANY = %v, want ids=1,3", rows)
+	}
+
+	// 19. ASCII(title) = ANY($1) infers OIDInt8Array (PR #836 round-9 finding 5).
+	const qASCIIAny = `SELECT id FROM notes WHERE ASCII(title) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "ascii_any", qASCIIAny)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("ASCII ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "ascii_any", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{98})}) // 'b'
+	if len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("binary ASCII ANY = %v, want [[2]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

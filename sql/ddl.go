@@ -4527,7 +4527,7 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 			}
 		}
 		if _, err := col.CreateIndex(def); err != nil {
-			return err
+			return mapDuplicateIndexError(def.Name, err)
 		}
 		return nil
 
@@ -4591,7 +4591,7 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 			}
 		}
 		if _, _, err := col.CreateTextIndex(def); err != nil {
-			return err
+			return mapDuplicateIndexError(def.Name, err)
 		}
 		return nil
 
@@ -4708,13 +4708,31 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 			}
 		}
 		if _, err := col.CreateVectorIndex(def); err != nil {
-			return err
+			return mapDuplicateIndexError(def.Name, err)
 		}
 		return nil
 
 	default:
 		return fmt.Errorf("%w: unsupported index kind", ErrUnsupportedSQL)
 	}
+}
+
+// mapDuplicateIndexError maps collections duplicate-index-name errors to
+// PostgreSQL SQLSTATE 42P07 while leaving unique-value violations (23505) and
+// unrelated errors untouched.
+func mapDuplicateIndexError(indexName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, collections.ErrUniqueIndexConflict) ||
+		errors.Is(err, collections.ErrDocumentExists) ||
+		errors.Is(err, collections.ErrDuplicateDocumentID) {
+		return err
+	}
+	if strings.Contains(err.Error(), fmt.Sprintf("collections: duplicate index %q", indexName)) {
+		return schemaErr("42P07", "relation %q already exists", indexName)
+	}
+	return err
 }
 
 // ListTables returns sorted metadata for all collections in mgr for SHOW TABLES.
@@ -6808,7 +6826,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 				if stmt.IfNotExists {
 					return meta, true, nil
 				}
-				return meta, false, fmt.Errorf("treedb/sql: index %q already exists on table %q", stmt.Name, stmt.Table)
+				return meta, false, schemaErr("42P07", "relation %q already exists", stmt.Name)
 			}
 		}
 		meta.Indexes = append(append([]collections.IndexDefinition(nil), meta.Indexes...), def)
@@ -6868,7 +6886,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 				if stmt.IfNotExists {
 					return meta, true, nil
 				}
-				return meta, false, fmt.Errorf("treedb/sql: text index %q already exists on table %q", stmt.Name, stmt.Table)
+				return meta, false, schemaErr("42P07", "relation %q already exists", stmt.Name)
 			}
 		}
 		meta.TextIndexes = append(append([]collections.TextIndexDefinition(nil), meta.TextIndexes...), def)
@@ -6978,7 +6996,7 @@ func stageCreateIndexOnMeta(meta collections.CollectionMeta, stmt *CreateIndexSt
 				if stmt.IfNotExists {
 					return meta, true, nil
 				}
-				return meta, false, fmt.Errorf("treedb/sql: vector index %q already exists on table %q", stmt.Name, stmt.Table)
+				return meta, false, schemaErr("42P07", "relation %q already exists", stmt.Name)
 			}
 		}
 		meta.VectorIndexes = append(append([]collections.VectorIndexDefinition(nil), meta.VectorIndexes...), def)

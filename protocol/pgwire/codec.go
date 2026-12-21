@@ -87,6 +87,7 @@ const (
 	SQLStateInFailedTxn            = "25P02"
 	SQLStateInvalidSavepointSpec   = "3B001"
 	SQLStateUndefinedTable         = "42P01"
+	SQLStateDuplicateTable         = "42P07"
 	SQLStateUndefinedObject        = "42704"
 	SQLStateInvalidColumnReference = "42P10"
 	SQLStateCardinalityViolation   = "21000"
@@ -246,6 +247,9 @@ func MapError(err error) *PGError {
 	}
 	if strings.Contains(lower, "not null") || strings.Contains(lower, "cannot be null") {
 		return &PGError{Code: SQLStateNotNullViolation, Message: msg}
+	}
+	if strings.Contains(lower, "duplicate index") {
+		return &PGError{Code: SQLStateDuplicateTable, Message: msg}
 	}
 	if strings.Contains(lower, "duplicate") || strings.Contains(lower, "already exists") || strings.Contains(lower, "unique") {
 		return &PGError{Code: SQLStateUniqueViolation, Message: msg}

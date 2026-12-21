@@ -5192,12 +5192,15 @@ func (p *parser) parseTableConstraint(stmt *CreateTableStmt, tablePKCol *string)
 			return err
 		}
 		var cols []string
+		var quotedCols []bool
 		for {
+			quoted := p.cur.Kind == TokQuotedIdent
 			colName, err := p.expectIdent()
 			if err != nil {
 				return err
 			}
 			cols = append(cols, colName)
+			quotedCols = append(quotedCols, quoted)
 			if p.cur.Kind == TokComma {
 				p.advance()
 				continue
@@ -5208,8 +5211,9 @@ func (p *parser) parseTableConstraint(stmt *CreateTableStmt, tablePKCol *string)
 			return err
 		}
 		stmt.UniqueConstraints = append(stmt.UniqueConstraints, UniqueConstraintDef{
-			Name:    name,
-			Columns: cols,
+			Name:       name,
+			Columns:    cols,
+			QuotedCols: quotedCols,
 		})
 		return nil
 	}

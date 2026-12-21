@@ -1639,7 +1639,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if lErr != nil {
 				return lErr
 			}
-			taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints))
+			taken := make(map[string]struct{}, len(metas)*2+len(uniqueConstraints)+1)
 			for _, m := range metas {
 				if isReservedInternalCollection(m.Name) {
 					continue
@@ -1647,19 +1647,40 @@ func buildCreateTableMetaWithTxAndCatalog(
 				addMetaRelationNames(taken, m)
 			}
 			addMetaRelationNames(taken, outMeta)
+			var pkConstraintName string
+			if hasPrimaryKey {
+				pkConstraintName = bareTableQualifier(stmt.Name) + "_pkey"
+				taken[pkConstraintName] = struct{}{}
+			}
 			for _, uc := range uniqueConstraints {
 				if len(uc.Columns) == 0 {
 					return fmt.Errorf("%w: UNIQUE constraint on table %q requires at least one column", ErrSyntax, stmt.Name)
 				}
 				idxCols := make([]IndexColumnSpec, len(uc.Columns))
 				for i, colName := range uc.Columns {
-					if _, ok := colIdxByName[colName]; !ok {
+					resolved := ""
+					if idx, ok := colIdxByName[colName]; ok {
+						resolved = stmt.Columns[idx].Name
+					} else if !(i < len(uc.QuotedCols) && uc.QuotedCols[i]) {
+						folded := strings.ToLower(colName)
+						if idx, ok := colIdxByName[folded]; ok {
+							resolved = stmt.Columns[idx].Name
+						} else {
+							for _, col := range stmt.Columns {
+								if col.foldName && strings.ToLower(col.Name) == folded {
+									resolved = col.Name
+									break
+								}
+							}
+						}
+					}
+					if resolved == "" {
 						return &SQLStateError{
 							Code:    "42703",
 							Message: fmt.Sprintf("column %q named in key does not exist", colName),
 						}
 					}
-					idxCols[i] = IndexColumnSpec{Column: colName}
+					idxCols[i] = IndexColumnSpec{Column: resolved}
 				}
 				idxName := uc.Name
 				if idxName == "" {
@@ -1667,6 +1688,8 @@ func buildCreateTableMetaWithTxAndCatalog(
 						_, ok := taken[n]
 						return ok
 					})
+				} else if pkConstraintName != "" && idxName == pkConstraintName {
+					return schemaErr("42P07", "relation %q already exists", idxName)
 				}
 				taken[idxName] = struct{}{}
 				nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
@@ -1682,6 +1705,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 				})
 				if idxErr != nil {
 					return idxErr
+				}
+				if len(nextMeta.Indexes) > 0 {
+					nextMeta.Indexes[len(nextMeta.Indexes)-1].Constraint = true
 				}
 				outMeta = nextMeta
 			}
@@ -4913,6 +4939,12 @@ func execDropIndexWithBarrier(ctx context.Context, mgr *collections.CollectionMa
 	meta := col.Meta()
 	for _, idx := range meta.Indexes {
 		if idx.Name == stmt.Name {
+			if idx.Constraint {
+				return &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, stmt.Table),
+				}
+			}
 			_, err := col.DropIndex(stmt.Name)
 			return err
 		}
@@ -6134,6 +6166,15 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					}
 				}
 			}
+			if !found {
+				for _, existing := range meta.Indexes {
+					if existing.Name == act.ConstraintName && existing.Constraint {
+						dropIdx[existing.Name] = true
+						found = true
+						break
+					}
+				}
+			}
 			if !found && !act.IfExists {
 				return fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}
@@ -7080,6 +7121,12 @@ func stageDropIndexOnMeta(meta collections.CollectionMeta, stmt *DropIndexStmt) 
 	}
 	for i, idx := range meta.Indexes {
 		if idx.Name == stmt.Name {
+			if idx.Constraint {
+				return meta, false, &SQLStateError{
+					Code:    "2BP01",
+					Message: fmt.Sprintf("cannot drop index %q because constraint %q on table %q requires it", idx.Name, idx.Name, stmt.Table),
+				}
+			}
 			next := make([]collections.IndexDefinition, 0, len(meta.Indexes)-1)
 			next = append(next, meta.Indexes[:i]...)
 			next = append(next, meta.Indexes[i+1:]...)

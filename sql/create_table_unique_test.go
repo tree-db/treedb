@@ -149,6 +149,55 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO null_multi_u (a, b) VALUES (1, 2)`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
 		t.Fatalf("duplicate non-NULL null_multi_u(1,2): got %v, want ErrUniqueIndexConflict", err)
 	}
+
+	// 10. Direct DROP INDEX on a UNIQUE constraint backing index fails with 2BP01;
+	// ALTER TABLE DROP CONSTRAINT removes the constraint and backing index.
+	if _, err := db.Exec(`DROP INDEX _migrations_name_key ON public._migrations`); err == nil {
+		t.Fatalf("expected SQLSTATE 2BP01 on DROP INDEX of UNIQUE constraint")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "2BP01" {
+			t.Fatalf("DROP INDEX constraint error = %v, want SQLSTATE 2BP01", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO public._migrations (name, checksum) VALUES ('001_init', 'still_dup')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate after rejected DROP INDEX: got %v, want ErrUniqueIndexConflict", err)
+	}
+	alterMustExec(t, db, `ALTER TABLE public._migrations DROP CONSTRAINT _migrations_name_key`)
+	if after := createTableLikeMeta(t, mgr, "_migrations"); len(after.Indexes) != 0 {
+		t.Fatalf("expected backing index dropped after DROP CONSTRAINT, got %+v", after.Indexes)
+	}
+	alterMustExec(t, db, `INSERT INTO public._migrations (name, checksum) VALUES ('001_init', 'now_allowed')`)
+
+	// 11. Explicit UNIQUE constraint name colliding with <table>_pkey fails with 42P07.
+	if _, err := db.Exec(`CREATE TABLE pk_collide (id SERIAL PRIMARY KEY, email TEXT, CONSTRAINT pk_collide_pkey UNIQUE (email))`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 for UNIQUE name colliding with pkey")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("pkey collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+
+	// 12. Unquoted table-level UNIQUE column names fold to match declared unquoted columns;
+	// quoted column references stay case-sensitive.
+	alterMustExec(t, db, `CREATE TABLE mixed (id SERIAL PRIMARY KEY, Email TEXT, UNIQUE(email))`)
+	mxMeta := createTableLikeMeta(t, mgr, "mixed")
+	if len(mxMeta.Indexes) != 1 || mxMeta.Indexes[0].Field != "Email" || !mxMeta.Indexes[0].Unique || !mxMeta.Indexes[0].Constraint {
+		t.Fatalf("unexpected mixed indexes: %+v", mxMeta.Indexes)
+	}
+	alterMustExec(t, db, `INSERT INTO mixed (Email) VALUES ('m@example.com')`)
+	if _, err := db.Exec(`INSERT INTO mixed (Email) VALUES ('m@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate mixed.Email: got %v, want ErrUniqueIndexConflict", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE mixed_q (id SERIAL PRIMARY KEY, Email TEXT, UNIQUE("email"))`); err == nil {
+		t.Fatalf("expected SQLSTATE 42703 for quoted case-mismatch UNIQUE(\"email\")")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42703" {
+			t.Fatalf("quoted case-mismatch error = %v, want SQLSTATE 42703", err)
+		}
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -188,5 +237,35 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if _, err := db.Exec(`INSERT INTO tx_uniq (email, tag) VALUES ('u@example.com', 'two')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
 		t.Fatalf("duplicate tx_uniq.email after commit: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// Transactional DROP INDEX on constraint index fails with 2BP01;
+	// transactional ALTER TABLE DROP CONSTRAINT removes the backing index.
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN tx2: %v", err)
+	}
+	if _, err := tx2.Exec(`DROP INDEX tx_uniq_email_key ON tx_uniq`); err == nil {
+		t.Fatalf("expected SQLSTATE 2BP01 on tx DROP INDEX of UNIQUE constraint")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "2BP01" {
+			t.Fatalf("tx DROP INDEX constraint error = %v, want SQLSTATE 2BP01", err)
+		}
+	}
+	_ = tx2.Rollback()
+
+	tx3, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN tx3: %v", err)
+	}
+	if _, err := tx3.Exec(`ALTER TABLE tx_uniq DROP CONSTRAINT tx_uniq_email_key`); err != nil {
+		t.Fatalf("tx ALTER TABLE DROP CONSTRAINT: %v", err)
+	}
+	if err := tx3.Commit(); err != nil {
+		t.Fatalf("COMMIT tx3: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tx_uniq (email, tag) VALUES ('u@example.com', 'two')`); err != nil {
+		t.Fatalf("duplicate tx_uniq.email after DROP CONSTRAINT: %v", err)
 	}
 }

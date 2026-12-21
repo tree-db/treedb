@@ -329,8 +329,9 @@ type ForeignKeyConstraintDef struct {
 // UniqueConstraintDef represents an inline column-level or table-level UNIQUE
 // constraint declared inside CREATE TABLE.
 type UniqueConstraintDef struct {
-	Name    string
-	Columns []string
+	Name       string
+	Columns    []string
+	QuotedCols []bool
 }
 
 // ColumnDef declares one typed column in a CREATE TABLE statement.

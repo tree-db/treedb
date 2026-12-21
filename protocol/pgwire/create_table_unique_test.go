@@ -49,4 +49,18 @@ func TestPGWire_CreateTableUniqueConstraints(t *testing.T) {
 	// 5. Unsupported ALTER TABLE ADD COLUMN ... UNIQUE and partitioned parent UNIQUE fail closed with 0A000.
 	mustCode(`ALTER TABLE null_u ADD COLUMN email TEXT UNIQUE`, "0A000")
 	mustCode(`CREATE TABLE part_u (id INT, email TEXT UNIQUE) PARTITION BY RANGE (id)`, "0A000")
+
+	// 6. Direct DROP INDEX on constraint-backed index fails with 2BP01; DROP CONSTRAINT removes it.
+	mustCode(`DROP INDEX "t_email_key"`, "2BP01")
+	mustCode(`INSERT INTO "t" (email) VALUES ('a@example.com')`, SQLStateUniqueViolation)
+	mustTag(`ALTER TABLE "t" DROP CONSTRAINT "t_email_key"`, "ALTER TABLE")
+	mustTag(`INSERT INTO "t" (email) VALUES ('a@example.com')`, "INSERT 0 1")
+
+	// 7. Primary key constraint name collision fails with 42P07.
+	mustCode(`CREATE TABLE pk_collide (id SERIAL PRIMARY KEY, email TEXT, CONSTRAINT pk_collide_pkey UNIQUE (email))`, "42P07")
+
+	// 8. Unquoted identifier folding in table-level UNIQUE.
+	mustTag(`CREATE TABLE mixed (id SERIAL PRIMARY KEY, Email TEXT, UNIQUE(email))`, "CREATE TABLE")
+	mustTag(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, "INSERT 0 1")
+	mustCode(`INSERT INTO mixed (Email) VALUES ('m@example.com')`, SQLStateUniqueViolation)
 }

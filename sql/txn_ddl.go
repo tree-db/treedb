@@ -1047,6 +1047,15 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					}
 				}
 			}
+			if !found {
+				for _, existing := range meta.Indexes {
+					if existing.Name == act.ConstraintName && existing.Constraint {
+						dropIdx[existing.Name] = true
+						found = true
+						break
+					}
+				}
+			}
 			if !found && !act.IfExists {
 				return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}

@@ -1612,6 +1612,10 @@ type IndexDefinition struct {
 	Components []IndexComponent `json:"components,omitempty"`
 	// Sparse skips indexing documents where any indexed component is missing or null.
 	Sparse bool `json:"sparse,omitempty"`
+	// Constraint marks an index created to back a SQL UNIQUE constraint so
+	// direct DROP INDEX fails with SQLSTATE 2BP01 and ALTER TABLE DROP
+	// CONSTRAINT removes the constraint together with this backing index.
+	Constraint bool `json:"constraint,omitempty"`
 	// PartialFilter restricts indexing to documents matching all declared scalar
 	// field conditions (AND conjunction).
 	PartialFilter *IndexPartialFilter `json:"partial_filter,omitempty"`
@@ -32772,7 +32776,7 @@ func collectionMetaValuesEqual(a, b CollectionMeta) bool {
 }
 
 func indexDefinitionValuesEqual(a, b IndexDefinition) bool {
-	if a.Name != b.Name || a.Field != b.Field || a.ValueType != b.ValueType || a.Unique != b.Unique || a.MultiKey != b.MultiKey || a.StoragePolicy != b.StoragePolicy || a.Sparse != b.Sparse || len(a.Components) != len(b.Components) {
+	if a.Name != b.Name || a.Field != b.Field || a.ValueType != b.ValueType || a.Unique != b.Unique || a.MultiKey != b.MultiKey || a.StoragePolicy != b.StoragePolicy || a.Sparse != b.Sparse || a.Constraint != b.Constraint || len(a.Components) != len(b.Components) {
 		return false
 	}
 	if (a.ExpireAfterSeconds == nil) != (b.ExpireAfterSeconds == nil) {

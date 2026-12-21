@@ -317,10 +317,6 @@ func (c *sqlConn) detachTxStagedCreateRefs(tx *collections.Transaction) map[stri
 }
 
 func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
-	c.clearActiveTxWithOutcome(tx, false)
-}
-
-func (c *sqlConn) clearActiveTxWithOutcome(tx *collections.Transaction, committed bool) {
 	if c.activeTx == tx {
 		c.activeTx = nil
 		c.txStartMicros = 0
@@ -338,11 +334,7 @@ func (c *sqlConn) clearActiveTxWithOutcome(tx *collections.Transaction, committe
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
 		c.restoreLocalSearchPath()
-		if committed {
-			c.restoreLocalSessionParamsOnCommit()
-		} else {
-			c.restoreLocalSessionParams()
-		}
+		c.restoreLocalSessionParams()
 	}
 }
 

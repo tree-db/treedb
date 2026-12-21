@@ -1007,15 +1007,34 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 	return value, nil
 }
 
+func (c *sqlConn) detachTxLocalSessionUndo() []sqlLocalSessionUndo {
+	undo := c.txLocalSessionUndo
+	c.txLocalSessionUndo = nil
+	return undo
+}
+
 func (c *sqlConn) restoreLocalSessionParams() {
 	c.rollbackLocalSessionParamsTo(0)
 }
 
-func (c *sqlConn) restoreLocalSessionParamsOnCommit() {
-	for i := len(c.txLocalSessionUndo) - 1; i >= 0; i-- {
-		u := c.txLocalSessionUndo[i]
-		if !u.local {
-			continue
+func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bool) {
+	if len(undo) == 0 {
+		return
+	}
+	var nonLocalSeen map[string]struct{}
+	for i := len(undo) - 1; i >= 0; i-- {
+		u := undo[i]
+		if committed {
+			if !u.local {
+				if nonLocalSeen == nil {
+					nonLocalSeen = make(map[string]struct{})
+				}
+				nonLocalSeen[u.key] = struct{}{}
+				continue
+			}
+			if _, skip := nonLocalSeen[u.key]; skip {
+				continue
+			}
 		}
 		if u.hadPrev {
 			if c.sessionParams == nil {
@@ -1026,7 +1045,6 @@ func (c *sqlConn) restoreLocalSessionParamsOnCommit() {
 			delete(c.sessionParams, u.key)
 		}
 	}
-	c.txLocalSessionUndo = nil
 }
 
 func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {

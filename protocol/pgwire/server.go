@@ -621,6 +621,7 @@ type localSessionUndoEntry struct {
 	key            string
 	prevVal        string
 	hadPrev        bool
+	local          bool
 }
 
 func cloneTxOptions(opts *stdsql.TxOptions) *stdsql.TxOptions {
@@ -2519,10 +2520,10 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		c.closeAllPortals()
 		c.savepointNames = nil
-		c.restoreLocalSessionAll()
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		if c.txState == 'E' {
+			c.restoreLocalSessionAll()
 			c.txAbortedByDeadlock = false
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -2559,9 +2560,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.finishIsolation(commitErr == nil)
 		c.tx = nil
 		if commitErr != nil {
+			c.restoreLocalSessionAll()
 			c.txState = 'I'
 			return true, commitErr
 		}
+		c.restoreLocalSessionOnCommit()
 		if chain {
 			if c.sqlConn == nil {
 				c.txState = 'I'
@@ -3059,10 +3062,11 @@ func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string,
 		c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
 	}
 	actualKey, _, _ := c.findSessionKey(lower)
-	if isLocal {
-		if c.tx != nil {
-			c.setLocalSessionParam(actualKey, value)
-		}
+	if isLocal && c.tx == nil {
+		return value, nil
+	}
+	if c.tx != nil {
+		c.recordSessionParam(actualKey, value, isLocal)
 		return value, nil
 	}
 	c.session[actualKey] = value
@@ -3106,14 +3110,42 @@ func (c *connHandler) findSessionKey(key string) (actualKey, val string, found b
 }
 
 func (c *connHandler) setLocalSessionParam(key, val string) {
+	c.recordSessionParam(key, val, true)
+}
+
+func (c *connHandler) recordSessionParam(key, val string, isLocal bool) {
 	actualKey, prevVal, hadPrev := c.findSessionKey(key)
 	c.localSessionUndo = append(c.localSessionUndo, localSessionUndoEntry{
 		savepointDepth: len(c.savepointNames),
 		key:            actualKey,
 		prevVal:        prevVal,
 		hadPrev:        hadPrev,
+		local:          isLocal,
 	})
 	c.session[actualKey] = val
+}
+
+func (c *connHandler) restoreLocalSessionOnCommit() {
+	var nonLocalSeen map[string]struct{}
+	for i := len(c.localSessionUndo) - 1; i >= 0; i-- {
+		e := c.localSessionUndo[i]
+		if !e.local {
+			if nonLocalSeen == nil {
+				nonLocalSeen = make(map[string]struct{})
+			}
+			nonLocalSeen[e.key] = struct{}{}
+			continue
+		}
+		if _, skip := nonLocalSeen[e.key]; skip {
+			continue
+		}
+		if e.hadPrev {
+			c.session[e.key] = e.prevVal
+		} else {
+			delete(c.session, e.key)
+		}
+	}
+	c.localSessionUndo = nil
 }
 
 func (c *connHandler) restoreLocalSessionAll() {

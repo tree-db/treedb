@@ -78,6 +78,19 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `ROLLBACK`, 'I')
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, "public, pg_catalog")
 
+	// Non-local set_config reverts on ROLLBACK and survives COMMIT (even after an earlier local write).
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'base-app', false)`, "base-app")
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'rb-app', false)`, "rb-app")
+	mustExecOK(t, c, `ROLLBACK`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "base-app")
+
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'temp-app', true)`, "temp-app")
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'keep-app', false)`, "keep-app")
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "keep-app")
+
 	// jsonb_build_object (qualified, unqualified, nested, and ::jsonb vs plain text)
 	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('k', 'v', 'n', 1)`, `{"k":"v","n":1}`)
 	mustScalarEq(t, c, `SELECT jsonb_build_object('ok', true)`, `{"ok":true}`)

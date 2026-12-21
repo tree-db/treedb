@@ -284,6 +284,26 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-commit current_setting = (%q, %v), want ('committed-sess', nil)", appName, err)
 	}
 
+	// Earlier local setting must not overwrite a later non-local setting on COMMIT.
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx local-then-nonlocal: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'temp-local', true)`).Scan(&appName); err != nil || appName != "temp-local" {
+		_ = tx.Rollback()
+		t.Fatalf("tx local set_config = (%q, %v), want ('temp-local', nil)", appName, err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'persist-nonlocal', false)`).Scan(&appName); err != nil || appName != "persist-nonlocal" {
+		_ = tx.Rollback()
+		t.Fatalf("tx nonlocal set_config = (%q, %v), want ('persist-nonlocal', nil)", appName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit local-then-nonlocal: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "persist-nonlocal" {
+		t.Fatalf("post-commit local-then-nonlocal = (%q, %v), want ('persist-nonlocal', nil)", appName, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

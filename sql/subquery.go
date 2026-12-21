@@ -5903,6 +5903,9 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		return liftAndCompileCustomMemExpr(e, tbl, params)
 
 	case *CaseExpr:
+		if exprIsTextArrayForCoalesce(n, tbl.classifyTextCoalesceIdent) {
+			return liftAndCompileCustomMemExpr(e, tbl, params)
+		}
 		var opCE *compiledMemExpr
 		if n.Operand != nil {
 			var err error

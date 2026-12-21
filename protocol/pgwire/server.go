@@ -3292,6 +3292,7 @@ type joinScopeEntry struct {
 	alias    string
 	oids     map[string]uint32
 	populate map[string]bool
+	nonText  map[string]bool
 }
 
 type selectSchemaScope struct {
@@ -3399,18 +3400,22 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
-	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool) {
+	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool, map[string]bool) {
 		if cols, ok := ctes[name]; ok {
-			return colDescOIDMap(cols)
+			oids, pop := colDescOIDMap(cols)
+			return oids, pop, nil
 		}
 		name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
-		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
-			return m, nil
+		if rs := c.lookupRowSchema(name); rs != nil {
+			if m := mapSchema(rs); len(m) > 0 {
+				return m, nil, nonTextRowSchemaMap(rs)
+			}
 		}
 		if describeViewFields {
 			if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
 				(hasPopulate || (views != nil && views.recheck)) {
-				return colDescOIDMap(cols)
+				oids, pop := colDescOIDMap(cols)
+				return oids, pop, nil
 			}
 		}
 		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
@@ -3418,9 +3423,9 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			for _, vc := range vcols {
 				m[vc.Name] = vc.OID
 			}
-			return m, nil
+			return m, nil, nil
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	scope := &selectSchemaScope{
 		primaryTable: s.From.Name,
@@ -3435,8 +3440,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
 	} else {
-		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
-		scope.primaryNonText = c.nonTextRowColMap(s.From.Name)
+		scope.primaryOIDs, scope.primaryPopulate, scope.primaryNonText = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -3453,8 +3457,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
 		} else {
-			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table, false)
-			scope.joinNonText = c.nonTextRowColMap(s.Join.Table)
+			scope.joinOIDs, scope.joinPopulate, scope.joinNonText = lookupOIDs(s.Join.Table, false)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -3474,7 +3477,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids, entry.populate = colDescOIDMap(subCols)
 		} else {
-			entry.oids, entry.populate = lookupOIDs(ej.Table, false)
+			entry.oids, entry.populate, entry.nonText = lookupOIDs(ej.Table, false)
 		}
 		if len(entry.oids) > 0 {
 			scope.extraJoins = append(scope.extraJoins, entry)
@@ -3496,16 +3499,12 @@ func (s *selectSchemaScope) isForeignPrefix(name string) bool {
 	return s.joinTable != "" && name == s.joinTable
 }
 
-func (c *connHandler) nonTextRowColMap(name string) map[string]bool {
-	if c == nil || name == "" {
-		return nil
-	}
-	meta, ok := c.lookupCollectionMeta(name)
-	if !ok || meta.Options.RowSchema == nil {
+func nonTextRowSchemaMap(rs *collections.RowSchema) map[string]bool {
+	if rs == nil {
 		return nil
 	}
 	var out map[string]bool
-	for _, sc := range meta.Options.RowSchema.Columns {
+	for _, sc := range rs.Columns {
 		if sc.DeclaredType != "" && !tdbsql.IsTextFamilyDeclaredType(sc.DeclaredType) {
 			if out == nil {
 				out = make(map[string]bool)
@@ -3527,11 +3526,16 @@ func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {
 	}
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
-		if s.primaryNonText[col] {
-			return true
+		if s.primaryOIDs[col] != 0 {
+			return s.primaryNonText[col]
 		}
-		if s.joinNonText[col] && s.primaryOIDs[col] == 0 {
-			return true
+		if s.joinOIDs[col] != 0 {
+			return s.joinNonText[col]
+		}
+		for _, ej := range s.extraJoins {
+			if ej.oids[col] != 0 {
+				return ej.nonText[col]
+			}
 		}
 		return false
 	}
@@ -3542,6 +3546,11 @@ func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {
 		}
 		if qual == s.joinAlias || qual == s.joinTable {
 			return s.joinNonText[col]
+		}
+		for _, ej := range s.extraJoins {
+			if qual == ej.alias || qual == ej.table {
+				return ej.nonText[col]
+			}
 		}
 	}
 	return false

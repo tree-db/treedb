@@ -181,7 +181,7 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 		}
 		return norm == "JSONPATH"
 	case *BinaryExpr:
-		return n.Op == query.OpConcat
+		return n.Op == query.OpConcat && !isJSONBConcatOperand(n.Left) && !isJSONBConcatOperand(n.Right)
 	case *SubscriptExpr:
 		return exprIsTextArrayForCoalesce(n.Target, lookupCol)
 	case *CaseExpr:
@@ -229,6 +229,29 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 				hasText = true
 			}
 			return hasText
+		}
+	}
+	return false
+}
+
+func isJSONBConcatOperand(e Expr) bool {
+	switch x := e.(type) {
+	case *CastExpr:
+		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.TargetType)), "PG_CATALOG.")
+		return norm == "JSONB" || norm == "JSON"
+	case *JSONPathExpr:
+		return !x.AsText
+	case *BinaryExpr:
+		return x.Op == query.OpConcat && (isJSONBConcatOperand(x.Left) || isJSONBConcatOperand(x.Right))
+	case *FuncExpr:
+		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
+		switch upper {
+		case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
+			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
+			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ",
+			"TO_JSONB", "TO_JSON", "JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY",
+			"JSON_BUILD_OBJECT", "JSON_BUILD_ARRAY":
+			return true
 		}
 	}
 	return false
@@ -560,9 +583,13 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 		if !isCompatibleTextArrayCastTarget(x.TargetType) {
 			return schemaErr("42804", "%s types text[] and %s cannot be matched", ctxName, x.TargetType)
 		}
-		if target != nil && *target != nil && (*target).Kind == query.ExprLiteral && (*target).Lit.Kind == query.KindArray {
-			if _, err := validateSQLPGArrayShape((*target).Lit.Elems); err != nil {
-				return err
+		if target != nil && *target != nil {
+			if (*target).Kind == query.ExprLiteral && (*target).Lit.Kind == query.KindArray {
+				if _, err := validateSQLPGArrayShape((*target).Lit.Elems); err != nil {
+					return err
+				}
+			} else {
+				*target = query.CallCustom("VALIDATE_TEXT_ARRAY_SHAPE", evalValidateTextArrayShape, *target)
 			}
 		}
 	case *ArrayExpr:

@@ -346,6 +346,9 @@ func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) strin
 	case *CastExpr:
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if isTextOrVarcharNormTarget(typ) {
+			if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) {
+				return strings.ToUpper(raw)
+			}
 			return "TEXT"
 		}
 		return typ
@@ -369,7 +372,7 @@ func arrayToStringProjectedType(expr Expr) string {
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if elem, _, array := strings.Cut(typ, "[]"); array {
 			if elem == "TEXT" {
-				if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) {
+				if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) && !isInternalTextArrayAlias(raw) {
 					return strings.ToUpper(raw)
 				}
 			}
@@ -401,6 +404,15 @@ func arrayToStringProjectedType(expr Expr) string {
 		return arrayToStringElementType(x, nil)
 	}
 	return ""
+}
+
+func isInternalTextArrayAlias(raw string) bool {
+	norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(raw)), "PG_CATALOG.")
+	switch norm {
+	case "_TEXT", "_VARCHAR", "_NAME", "_CHAR", "_BPCHAR":
+		return true
+	}
+	return false
 }
 
 func arrayToStringColumnScalarType(col collections.RowColumnDef) string {

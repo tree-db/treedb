@@ -1449,7 +1449,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
-			if isUUIDExprAST(c.isUUIDColumn, n) && isStringLiteralExpr(w.Result) {
+			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
 				res, err = normalizeUUIDLitExpr(res)
 				if err != nil {
 					return nil, err
@@ -1462,7 +1462,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, err
 			}
-			if isUUIDExprAST(c.isUUIDColumn, n) && isStringLiteralExpr(n.Else) {
+			if isUUIDExprAST(c.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
 				el, err = normalizeUUIDLitExpr(el)
 				if err != nil {
 					return nil, err
@@ -2254,6 +2254,14 @@ func isStringLiteralExpr(e Expr) bool {
 	return ok && !lit.Val.IsNullOrMissing() && lit.Val.Kind == query.KindString
 }
 
+func isUUIDFallbackExpr(e Expr) bool {
+	if isStringLiteralExpr(e) {
+		return true
+	}
+	_, ok := e.(*ParamExpr)
+	return ok
+}
+
 func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs []Expr, args []*query.Expr) error {
 	switch strings.ToUpper(strings.TrimSpace(fnName)) {
 	case "NULLIF":
@@ -2267,7 +2275,7 @@ func normalizeUUIDFuncArgs(isUUID func(*IdentExpr) bool, fnName string, astArgs 
 	case "COALESCE":
 		if isUUIDExprAST(isUUID, &FuncExpr{Name: "COALESCE", Args: astArgs}) {
 			for i := range astArgs {
-				if i < len(args) && isStringLiteralExpr(astArgs[i]) {
+				if i < len(args) && isUUIDFallbackExpr(astArgs[i]) {
 					norm, err := normalizeUUIDLitExpr(args[i])
 					if err != nil {
 						return err
@@ -2291,7 +2299,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 		case "COALESCE":
 			sawUUID := false
 			for _, arg := range n.Args {
-				if isNullLiteralExpr(arg) || isStringLiteralExpr(arg) {
+				if isNullLiteralExpr(arg) || isUUIDFallbackExpr(arg) {
 					continue
 				}
 				if !isUUIDExprAST(isUUID, arg) {
@@ -2307,7 +2315,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 	case *CaseExpr:
 		sawUUID := false
 		for _, w := range n.Whens {
-			if isNullLiteralExpr(w.Result) || isStringLiteralExpr(w.Result) {
+			if isNullLiteralExpr(w.Result) || isUUIDFallbackExpr(w.Result) {
 				continue
 			}
 			if !isUUIDExprAST(isUUID, w.Result) {
@@ -2315,7 +2323,7 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 			}
 			sawUUID = true
 		}
-		if n.Else != nil && !isNullLiteralExpr(n.Else) && !isStringLiteralExpr(n.Else) {
+		if n.Else != nil && !isNullLiteralExpr(n.Else) && !isUUIDFallbackExpr(n.Else) {
 			if !isUUIDExprAST(isUUID, n.Else) {
 				return false
 			}

@@ -1262,16 +1262,20 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if cErr != nil {
 				return nil, fmt.Errorf("treedb/sql: column %q: %w", p.def.Name, cErr)
 			}
-			if p.def.Type == collections.RowColString && !rv.IsNull && isUUIDDeclaredType(p.def.DeclaredType) {
-				norm, ok := query.NormalizeUUID(rv.String)
-				if !ok {
-					return nil, &SQLStateError{
-						Code:    sqlStateInvalidTextRepr,
-						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+			if p.def.Type == collections.RowColString && isUUIDDeclaredType(p.def.DeclaredType) {
+				if !rv.IsNull {
+					norm, ok := query.NormalizeUUID(rv.String)
+					if !ok {
+						return nil, &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+						}
 					}
-				}
-				rv.String = norm
-				if typeChangedCols[p.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+					rv.String = norm
+					if typeChangedCols[p.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+						changedUUIDCols[p.def.Name] = true
+					}
+				} else if typeChangedCols[p.def.Name] && !v.IsNullOrMissing() {
 					changedUUIDCols[p.def.Name] = true
 				}
 			}
@@ -1282,7 +1286,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		}
 		newRows[rIdx] = out
 	}
-	if err := rejectAlterUUIDFKValueChange(c.connector.mgr, stmt.Table, newFKs, changedUUIDCols); err != nil {
+	if err := rejectAlterUUIDFKValueChange(c.connector.mgr, c.activeTx, stmt.Table, newFKs, changedUUIDCols); err != nil {
 		return nil, err
 	}
 

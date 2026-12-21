@@ -6566,7 +6566,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isStringLiteralExpr(w.Result) {
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(w.Result) {
 				res, err = normalizeUUIDLitExpr(res)
 				if err != nil {
 					return nil, err
@@ -6579,7 +6579,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
-			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isStringLiteralExpr(n.Else) {
+			if tbl != nil && isUUIDExprAST(tbl.isUUIDColumn, n) && isUUIDFallbackExpr(n.Else) {
 				el, err = normalizeUUIDLitExpr(el)
 				if err != nil {
 					return nil, err

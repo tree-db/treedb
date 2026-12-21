@@ -6321,16 +6321,20 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)
 			}
-			if c.def.Type == collections.RowColString && !rv.IsNull && isUUIDDeclaredType(c.def.DeclaredType) {
-				norm, ok := query.NormalizeUUID(rv.String)
-				if !ok {
-					return &SQLStateError{
-						Code:    sqlStateInvalidTextRepr,
-						Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+			if c.def.Type == collections.RowColString && isUUIDDeclaredType(c.def.DeclaredType) {
+				if !rv.IsNull {
+					norm, ok := query.NormalizeUUID(rv.String)
+					if !ok {
+						return &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+						}
 					}
-				}
-				rv.String = norm
-				if typeChangedCols[c.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+					rv.String = norm
+					if typeChangedCols[c.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+						changedUUIDCols[c.def.Name] = true
+					}
+				} else if typeChangedCols[c.def.Name] && !v.IsNullOrMissing() {
 					changedUUIDCols[c.def.Name] = true
 				}
 			}
@@ -6352,7 +6356,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		}
 		newRows[r] = out
 	}
-	if err := rejectAlterUUIDFKValueChange(mgr, stmt.Table, newFKs, changedUUIDCols); err != nil {
+	if err := rejectAlterUUIDFKValueChange(mgr, nil, stmt.Table, newFKs, changedUUIDCols); err != nil {
 		return err
 	}
 
@@ -6590,7 +6594,7 @@ func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collecti
 	return bad()
 }
 
-func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, table string, localFKs []collections.RowForeignKeyConstraint, changedUUIDCols map[string]bool) error {
+func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, tx *collections.Transaction, table string, localFKs []collections.RowForeignKeyConstraint, changedUUIDCols map[string]bool) error {
 	if len(changedUUIDCols) == 0 {
 		return nil
 	}
@@ -6607,7 +6611,15 @@ func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, table stri
 	if mgr == nil {
 		return nil
 	}
-	metas, err := mgr.ListCollections()
+	var (
+		metas []collections.CollectionMeta
+		err   error
+	)
+	if tx != nil {
+		metas, err = listAllVisibleMetasInTx(mgr, tx)
+	} else {
+		metas, err = mgr.ListCollections()
+	}
 	if err != nil {
 		return err
 	}

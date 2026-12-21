@@ -1152,4 +1152,36 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	}
 	err = db.QueryRowContext(ctx, `SELECT NULLIF("u", 'bad') FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&nullifRes)
 	assertInvalidUUID("SELECT NULLIF(u, 'bad')", err)
+
+	// Regression 27: COALESCE/CASE with fallback $1 param normalizes UUID and rejects invalid with 22P02.
+	var coalParamCnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE COALESCE("u", $1) <> '`+upperID+`'`, upperID).Scan(&coalParamCnt); err != nil {
+		t.Fatalf("SELECT COALESCE(u, $1) <> uppercase: %v", err)
+	}
+	if coalParamCnt != 0 {
+		t.Fatalf("COALESCE(u, $1) <> uppercase count = %d, want 0", coalParamCnt)
+	}
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE COALESCE(NULLIF("u", '`+upperID+`'), $1) <> '`+upperID+`'`, "bad").Scan(&coalParamCnt)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 22P02 for COALESCE(NULLIF(u, upper), $1) with invalid param")
+	}
+	if !errors.As(err, &stater) || stater.SQLState() != "22P02" {
+		t.Fatalf("expected SQLSTATE 22P02 for COALESCE fallback param, got %T: %v", err, err)
+	}
+	var caseParamVal string
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN "id" = 999 THEN "u" ELSE $1 END FROM "t_uuid_cmp" WHERE "id" = 1`, upperID).Scan(&caseParamVal); err != nil {
+		t.Fatalf("SELECT CASE ELSE $1: %v", err)
+	}
+	if caseParamVal != lowerID {
+		t.Fatalf("CASE ELSE $1 = %q, want %q", caseParamVal, lowerID)
+	}
+
+	// Regression 28: ALTER COLUMN ... TYPE UUID USING NULL on a FK column is rejected (0A000).
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_fk_child_u" ALTER COLUMN "pid" TYPE UUID USING NULL`)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for ALTER COLUMN FK TYPE UUID USING NULL")
+	}
+	if !errors.As(err, &fkErr) || fkErr.Code != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for FK USING NULL, got %T: %v", err, err)
+	}
 }

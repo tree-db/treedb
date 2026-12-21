@@ -1299,7 +1299,24 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 							if m.newVals[idx].IsNullOrMissing() && !sc.Nullable {
 								return fmt.Errorf("collections: row_schema column %q is NOT NULL", sc.Name)
 							}
-							newTuple[ci] = m.newVals[idx]
+							newVal := m.newVals[idx]
+							if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) && !newVal.IsNullOrMissing() {
+								if newVal.Kind != query.KindString {
+									return &SQLStateError{
+										Code:    sqlStateInvalidTextRepr,
+										Message: fmt.Sprintf("invalid input syntax for type uuid: %q", newVal.AsString()),
+									}
+								}
+								norm, ok := query.NormalizeUUID(newVal.AsString())
+								if !ok {
+									return &SQLStateError{
+										Code:    sqlStateInvalidTextRepr,
+										Message: fmt.Sprintf("invalid input syntax for type uuid: %q", newVal.AsString()),
+									}
+								}
+								newVal = query.StringValue(norm)
+							}
+							newTuple[ci] = newVal
 							break
 						}
 					}

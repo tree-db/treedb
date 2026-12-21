@@ -4625,3 +4625,66 @@ func TestColumnDefaultsDomainIncNoopAndVolatileNonDefaultPreflight(t *testing.T)
 		t.Fatalf("move_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
 	}
 }
+
+func TestColumnDefaultsVolatileWhereAndPreflightedDomainInc(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Constant cross-partition DEFAULT + volatile WHERE predicate must evaluate
+	// the WHERE predicate exactly once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('cond2_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval cond2_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond2 (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cond2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_cond2_c1 PARTITION OF part_cond2 FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_cond2 (k, v) VALUES (50, 1)`); err != nil {
+		t.Fatalf("INSERT part_cond2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_cond2 SET k = 51, v = DEFAULT WHERE nextval('cond2_s') = 2`); err != nil {
+		t.Fatalf("UPDATE with volatile WHERE: %v", err)
+	}
+	var gotK, gotV, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT k, v FROM part_cond2`).Scan(&gotK, &gotV); err != nil || gotK != 50 || gotV != 1 {
+		t.Fatalf("expected row untouched at (50, 1), got (%d, %d) err=%v", gotK, gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('cond2_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("volatile WHERE re-evaluated: currval('cond2_s')=%d (err=%v), want 1", cur, err)
+	}
+
+	// 2. Preflighted partitioned UPDATE with volatile non-DEFAULT on partition key
+	// and domain CHECK (VALUE > 0) inc op must reject violation and leave bal=1.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('dom_preflight_s', 50)`).Scan(&sv); err != nil {
+		t.Fatalf("setval dom_preflight_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE DOMAIN pf_pos_bal AS INT CHECK (VALUE > 0)`); err != nil {
+		t.Fatalf("CREATE DOMAIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pf_dom (k INT NOT NULL, bal pf_pos_bal NOT NULL) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pf_dom: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pf_dom_c1 PARTITION OF part_pf_dom FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pf_dom (k, bal) VALUES (10, 1)`); err != nil {
+		t.Fatalf("INSERT part_pf_dom: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_pf_dom SET k = nextval('dom_preflight_s'), bal = bal - 1`); err == nil {
+		t.Fatal("expected domain CHECK violation on preflighted partitioned UPDATE")
+	}
+	var gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT bal FROM part_pf_dom WHERE k = 10`).Scan(&gotBal); err != nil || gotBal != 1 {
+		t.Fatalf("expected row untouched with bal=1, got bal=%d err=%v", gotBal, err)
+	}
+}

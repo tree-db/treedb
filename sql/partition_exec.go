@@ -1146,6 +1146,14 @@ func partitionedUpdateHasVolatileExpr(stmt *UpdateStmt) bool {
 			return true
 		}
 	}
+	if stmt.Where != nil && columnDefaultIsVolatile(stmt.Where) {
+		return true
+	}
+	for _, j := range stmt.FromJoins {
+		if j != nil && j.OnExpr != nil && columnDefaultIsVolatile(j.OnExpr) {
+			return true
+		}
+	}
 	return false
 }
 

@@ -333,6 +333,11 @@ func execUpdateCore(
 		if len(pf.matchedIDs) == 0 {
 			return 0, stats, nil
 		}
+		for i, id := range pf.matchedIDs {
+			if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{id}, pf.perRowOps[i]); err != nil {
+				return 0, stats, err
+			}
+		}
 		return applyUpdateMultiRowAtomic(ctx, mgr, col, format, pf.matchedIDs, pf.perRowOps)
 	}
 
@@ -4482,7 +4487,7 @@ func evalMultiUpdateOps(
 			if err := normalizeUpdateOpUUIDValue(&op); err != nil {
 				return nil, err
 			}
-			if rowCols[i] != nil {
+			if rowCols[i] != nil && op.DefaultCol == nil {
 				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
 					return nil, err
 				}

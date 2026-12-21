@@ -1198,4 +1198,30 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_uuid_to_text_chk" ALTER COLUMN "u" TYPE TEXT`); err == nil {
 		t.Fatalf("expected CHECK violation when converting UUID column to TEXT (lowercase != uppercase)")
 	}
+
+	// Regression 30: ON CONFLICT eval table preserves UUID metadata for excluded/existing comparisons.
+	ocDB, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("sql.Open for ON CONFLICT UUID test: %v", err)
+	}
+	defer func() { _ = ocDB.Close() }()
+	if _, err := ocDB.ExecContext(ctx, `CREATE TABLE "t_oc_uuid" ("id" INT PRIMARY KEY, "u" UUID NOT NULL, "note" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_oc_uuid: %v", err)
+	}
+	if _, err := ocDB.ExecContext(ctx, `INSERT INTO "t_oc_uuid" ("id", "u", "note") VALUES (1, '`+lowerID+`', 'orig')`); err != nil {
+		t.Fatalf("INSERT t_oc_uuid: %v", err)
+	}
+	if _, err := ocDB.ExecContext(ctx, `INSERT INTO "t_oc_uuid" ("id", "u", "note") VALUES (1, '`+lowerID+`', 'new') ON CONFLICT ("id") DO UPDATE SET "note" = excluded."note" WHERE excluded."u" = '`+upperID+`'`); err != nil {
+		t.Fatalf("ON CONFLICT WHERE excluded.u = uppercase: %v", err)
+	}
+	var ocNote string
+	if err := ocDB.QueryRowContext(ctx, `SELECT "note" FROM "t_oc_uuid" WHERE "id" = 1`).Scan(&ocNote); err != nil || ocNote != "new" {
+		t.Fatalf("ON CONFLICT note = %q err=%v, want new", ocNote, err)
+	}
+
+	// Regression 31: projected COALESCE(u, NULL) preserves UUID metadata in outer subquery.
+	var projEq bool
+	if err := db.QueryRowContext(ctx, `SELECT x = '`+upperID+`' FROM (SELECT COALESCE("u", NULL) AS x FROM "t_uuid_cmp" WHERE "id" = 1) s`).Scan(&projEq); err != nil || !projEq {
+		t.Fatalf("projected COALESCE UUID eq uppercase = %v err=%v, want true", projEq, err)
+	}
 }

@@ -1317,7 +1317,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
-			setMemScalarType(&outScalarTypes, outIdx, arrayToStringProjectedType(item.Expr))
+			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWith(item.Expr, src.isUUIDColumn))
 		}
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
@@ -1715,10 +1715,18 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 	if stmt.Join != nil || len(stmt.ExtraJoins) != 0 || stmt.Unnest != nil || len(t.columns) != len(stmt.Select) {
 		return
 	}
+	isUUID := func(id *IdentExpr) bool {
+		if schema == nil || id == nil || len(id.Parts) == 0 || len(id.Parts) > 2 ||
+			(len(id.Parts) == 2 && id.Parts[0] != stmt.From.Alias && id.Parts[0] != stmt.From.Name) {
+			return false
+		}
+		sc, ok := rowSchemaColumnByName(schema, id.Parts[len(id.Parts)-1])
+		return ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType)
+	}
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
-			setMemScalarType(&t.scalarTypes, slot, arrayToStringProjectedType(item.Expr))
+			setMemScalarType(&t.scalarTypes, slot, projectedScalarTypeWith(item.Expr, isUUID))
 			continue
 		}
 		if schema == nil {

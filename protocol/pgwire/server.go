@@ -5106,9 +5106,15 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			paramOID = OIDText
 		}
 		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
+		isUUIDCoalesce := upper == "COALESCE" && inferExprOID(x, scope) == OIDUUID
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
+			}
+			if isUUIDCoalesce {
+				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					out[pe.Index] = OIDUUID
+				}
 			}
 			if isParseIdent {
 				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
@@ -5149,10 +5155,21 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
+		isUUIDCase := inferExprOID(x, scope) == OIDUUID
 		collectExprParamOIDs(x.Operand, scope, out)
 		for _, w := range x.Whens {
 			collectExprParamOIDs(w.Cond, scope, out)
+			if isUUIDCase {
+				if pe, ok := w.Result.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+					out[pe.Index] = OIDUUID
+				}
+			}
 			collectExprParamOIDs(w.Result, scope, out)
+		}
+		if isUUIDCase {
+			if pe, ok := x.Else.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+				out[pe.Index] = OIDUUID
+			}
 		}
 		collectExprParamOIDs(x.Else, scope, out)
 	}

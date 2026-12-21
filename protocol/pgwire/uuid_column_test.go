@@ -167,4 +167,36 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 			t.Fatalf("%s binary row = %x, want %x", q, r.rows, wantBytes)
 		}
 	}
+
+	// Describe + binary Bind for COALESCE(u, $1) and CASE ... THEN u ELSE $1 END (with u IS NULL).
+	if res := c.simpleQuery(`INSERT INTO "t_uuid" ("id", "email") VALUES ('` + lowerOwner + `', 'null@example.com')`); res.err != nil {
+		t.Fatalf("INSERT null-owner row: %v", res.err)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"coalesce_param", `SELECT COALESCE("owner_id", $1) FROM "t_uuid" WHERE "email" = 'null@example.com'`},
+		{"case_param", `SELECT CASE WHEN "owner_id" IS NOT NULL THEN "owner_id" ELSE $1 END FROM "t_uuid" WHERE "email" = 'null@example.com'`},
+	} {
+		c.writeParse(tc.name, tc.sql, nil)
+		c.writeDescribe('S', tc.name)
+		c.writeBind(tc.name+"_p", tc.name, []int16{FormatBinary}, [][]byte{wantBytes}, []int16{FormatBinary})
+		c.writeDescribe('P', tc.name+"_p")
+		c.writeExecute(tc.name+"_p", 0)
+		c.writeSync()
+		r := c.readUntilReady(t)
+		if r.err != nil || !r.parsed || !r.bound {
+			t.Fatalf("%s failed: %+v", tc.name, r)
+		}
+		if len(r.paramOIDs) != 1 || r.paramOIDs[0] != OIDUUID {
+			t.Fatalf("%s paramOIDs = %v, want [%d]", tc.name, r.paramOIDs, OIDUUID)
+		}
+		if len(r.cols) != 1 || r.cols[0].OID != OIDUUID {
+			t.Fatalf("%s cols = %+v, want [OIDUUID(%d)]", tc.name, r.cols, OIDUUID)
+		}
+		if len(r.rows) != 1 || !bytes.Equal(r.rows[0][0], wantBytes) {
+			t.Fatalf("%s binary row = %x, want %x", tc.name, r.rows, wantBytes)
+		}
+	}
 }

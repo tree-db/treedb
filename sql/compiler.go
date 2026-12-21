@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -1348,6 +1349,10 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
 			if err != nil {
+				var stater interface{ SQLState() string }
+				if errors.As(err, &stater) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters: %v", ErrUnsupportedSQL, err)
 			}
 			if isUUIDIn && !v.IsNullOrMissing() {
@@ -1882,18 +1887,7 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 		}
 		return evalSQLCastExprValueWithLookupContext(c.catalogCtx, n.Expr, v, n.TargetType, c.sessionLookup)
 	case *ArrayExpr:
-		vals := make([]query.Value, len(n.Elements))
-		for i, elem := range n.Elements {
-			v, err := c.evalStaticValue(elem)
-			if err != nil {
-				return query.Value{}, err
-			}
-			if v.Kind == query.KindMissing {
-				v = query.NullValue()
-			}
-			vals[i] = v
-		}
-		return buildValidatedArrayValue(vals)
+		return evalValidatedStaticArrayExpr(n, c.exprTypeScope(), c.params, c.evalStaticValue)
 	case *SubscriptExpr:
 		arr, err := c.evalStaticValue(n.Target)
 		if err != nil {

@@ -287,3 +287,120 @@ func TestArrayCoercion_TypedParamNotReinterpreted(t *testing.T) {
 	err := coerceArrayBranchArgs(scope, params, astArgs, args)
 	assertArrayCoercionSQLState(t, "typed text param with text[]", err, "42804")
 }
+
+func TestArrayCoercion_StaticINListCoercionAndSQLState(t *testing.T) {
+	db := openArrayCoercionTestDB(t)
+
+	// Matching projection and IN-list expressions must both coerce '{2}' into int8[].
+	var proj int64
+	if err := db.QueryRow(`SELECT ARRAY[ARRAY[1], '{2}'][1][1]`).Scan(&proj); err != nil {
+		t.Fatalf("projection ARRAY[ARRAY[1], '{2}'][1][1]: %v", err)
+	}
+	if proj != 1 {
+		t.Fatalf("projection = %d, want 1", proj)
+	}
+	var proj2 int64
+	if err := db.QueryRow(`SELECT ARRAY[ARRAY[1], '{2}'][2][1]`).Scan(&proj2); err != nil {
+		t.Fatalf("projection ARRAY[ARRAY[1], '{2}'][2][1]: %v", err)
+	}
+	if proj2 != 2 {
+		t.Fatalf("projection [2][1] = %d, want 2", proj2)
+	}
+
+	var inOK bool
+	if err := db.QueryRow(`SELECT 1 IN (ARRAY[ARRAY[1], '{2}'][1][1])`).Scan(&inOK); err != nil {
+		t.Fatalf("FROM-less IN list: %v", err)
+	}
+	if !inOK {
+		t.Fatalf("FROM-less IN list = false, want true")
+	}
+	if err := db.QueryRow(`SELECT 2 IN (ARRAY[ARRAY[1], '{2}'][2][1])`).Scan(&inOK); err != nil {
+		t.Fatalf("FROM-less IN list [2][1]: %v", err)
+	}
+	if !inOK {
+		t.Fatalf("FROM-less IN list [2][1] = false, want true")
+	}
+
+	// Table-backed IN-list path (sql/compiler.go).
+	if _, err := db.Exec(`CREATE TABLE in_arr_t (id INT)`); err != nil {
+		t.Fatalf("CREATE TABLE in_arr_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO in_arr_t (id) VALUES (1), (2)`); err != nil {
+		t.Fatalf("INSERT in_arr_t: %v", err)
+	}
+	var matchID int64
+	if err := db.QueryRow(`SELECT id FROM in_arr_t WHERE id IN (ARRAY[ARRAY[1], '{2}'][1][1])`).Scan(&matchID); err != nil {
+		t.Fatalf("table-backed IN list: %v", err)
+	}
+	if matchID != 1 {
+		t.Fatalf("table-backed IN list id = %d, want 1", matchID)
+	}
+
+	// SQLSTATE must be preserved through both FROM-less and table-backed IN-list wrappers.
+	var ns stdsql.NullString
+	err := db.QueryRow(`SELECT 1 IN (ARRAY[ARRAY[1], '{bad}'][1][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "FROM-less IN malformed array literal", err, "22P02")
+
+	err = db.QueryRow(`SELECT id FROM in_arr_t WHERE id IN (ARRAY[ARRAY[1], '{bad}'][1][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "table-backed IN malformed array literal", err, "22P02")
+
+	err = db.QueryRow(`SELECT id FROM in_arr_t WHERE id IN (ARRAY[ARRAY[1], ARRAY[2, 3]][1][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "table-backed IN ragged array", err, "2202E")
+
+	err = db.QueryRow(`SELECT id FROM in_arr_t WHERE id IN (ARRAY[[[[[[[1]]]]]]][1][1][1][1][1][1][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "table-backed IN 7D array", err, "54000")
+}
+
+func TestArrayCoercion_MixedNumericElementWidening(t *testing.T) {
+	db := openArrayCoercionTestDB(t)
+
+	// 9007199254740993 (2^53 + 1) rounds to 9007199254740992.0 in float8, so
+	// subtracting 9007199254740992 must produce float64(0), not int64(1).
+	queries := []string{
+		`SELECT (COALESCE(ARRAY[9007199254740993]::int8[], ARRAY[0]::float8[]))[1] - 9007199254740992`,
+		`SELECT (CASE WHEN true THEN ARRAY[9007199254740993]::int8[] ELSE ARRAY[0]::float8[] END)[1] - 9007199254740992`,
+		`SELECT (ARRAY[ARRAY[9007199254740993]::int8[], ARRAY[0]::float8[]])[1][1] - 9007199254740992`,
+	}
+	for _, q := range queries {
+		var got any
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		f, ok := got.(float64)
+		if !ok || f != 0 {
+			t.Fatalf("%s: got %#v (%T), want float64(0)", q, got, got)
+		}
+	}
+
+	// Dynamic table-backed branches (COALESCE, CASE, nested ARRAY).
+	if _, err := db.Exec(`CREATE TABLE mix_arr_t (id INT, ia INT8[], fa FLOAT8[], flag BOOL)`); err != nil {
+		t.Fatalf("CREATE TABLE mix_arr_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO mix_arr_t (id, ia, fa, flag) VALUES (1, ARRAY[9007199254740993], ARRAY[0.0], true)`); err != nil {
+		t.Fatalf("INSERT mix_arr_t: %v", err)
+	}
+	dynQueries := []string{
+		`SELECT (COALESCE(ia, fa))[1] - 9007199254740992 FROM mix_arr_t`,
+		`SELECT (CASE WHEN flag THEN ia ELSE fa END)[1] - 9007199254740992 FROM mix_arr_t`,
+		`SELECT (ARRAY[ia, fa])[1][1] - 9007199254740992 FROM mix_arr_t`,
+	}
+	for _, q := range dynQueries {
+		var got any
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		f, ok := got.(float64)
+		if !ok || f != 0 {
+			t.Fatalf("%s: got %#v (%T), want float64(0)", q, got, got)
+		}
+	}
+
+	// Also verify the CTE/in-memory dynamic path (sql/subquery.go).
+	var cteGot any
+	if err := db.QueryRow(`WITH c AS (SELECT ia, fa, flag FROM mix_arr_t) SELECT (COALESCE(ia, fa))[1] - 9007199254740992 FROM c`).Scan(&cteGot); err != nil {
+		t.Fatalf("CTE COALESCE mixed numeric arrays: %v", err)
+	}
+	if f, ok := cteGot.(float64); !ok || f != 0 {
+		t.Fatalf("CTE COALESCE mixed numeric arrays: got %#v (%T), want float64(0)", cteGot, cteGot)
+	}
+}

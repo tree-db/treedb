@@ -486,11 +486,39 @@ func coerceUntypedPGArrayValue(v query.Value, elemType string) (query.Value, err
 	return casted, nil
 }
 
+func arrayBranchNeedsElementCast(branch, merged SQLType) (target string, ok bool) {
+	if branch.Kind != SQLTypeArray || merged.Kind != SQLTypeArray {
+		return "", false
+	}
+	if branch.ElemKind == SQLTypeNull || branch.ElemKind == SQLTypeUnknown {
+		return "", false
+	}
+	if merged.ElemKind == SQLTypeNull || merged.ElemKind == SQLTypeUnknown {
+		return "", false
+	}
+	if branch.ElemKind == merged.ElemKind {
+		return "", false
+	}
+	if branch.IsJSONArray() && merged.IsJSONArray() {
+		return "", false
+	}
+	if isTemporalKind(branch.ElemKind) && isTemporalKind(merged.ElemKind) {
+		return "", false
+	}
+	branchElem, bOK := branch.PGArrayElement()
+	mergedElem, mOK := merged.PGArrayElement()
+	if !bOK || !mOK || branchElem == mergedElem {
+		return "", false
+	}
+	return arrayCastElementTarget(mergedElem) + "[]", true
+}
+
 // coerceArrayBranchArgs enforces PostgreSQL-compatible array branch typing on
 // COALESCE, CASE, NULLIF, and ARRAY[...] expressions using InferExprType and
 // MergeBranchTypes. It is a no-op when no branch is statically array-typed.
 // Incompatible typed branches fail with SQLSTATE 42804; malformed untyped
-// string literals/parameters fail with SQLSTATE 22P02.
+// string literals/parameters fail with SQLSTATE 22P02; compatible typed array
+// branches whose element type differs from the merged type are cast element-wise.
 func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
 	if len(astArgs) == 0 || len(args) == 0 {
 		return nil
@@ -526,6 +554,25 @@ func coerceArrayBranchArgs(scope ExprTypeScope, params []ParamValue, astArgs []E
 	}
 	for i, t := range branchTypes {
 		if i >= len(args) || args[i] == nil {
+			continue
+		}
+		if target, needsCast := arrayBranchNeedsElementCast(t, merged); needsCast {
+			if args[i].Kind == query.ExprLiteral {
+				if args[i].Lit.IsNullOrMissing() {
+					continue
+				}
+				casted, err := query.EvalCastValue(args[i].Lit, target, nil)
+				if err != nil {
+					var stater interface{ SQLState() string }
+					if errors.As(err, &stater) {
+						return schemaErr(stater.SQLState(), "%s", err.Error())
+					}
+					return err
+				}
+				args[i] = query.Lit(casted)
+			} else {
+				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+			}
 			continue
 		}
 		if t.Kind != SQLTypeUntypedLiteral && t.Kind != SQLTypeUntypedParam {
@@ -624,6 +671,33 @@ func coerceCaseBranchArgs(scope ExprTypeScope, params []ParamValue, n *CaseExpr,
 // lowerValidatedArrayExpr lowers a SQL ARRAY[...] constructor with shared
 // array-branch coercion and construction-time rectangularity/6D validation via
 // validateSQLPGArrayShape.
+// evalValidatedStaticArrayExpr evaluates a static ARRAY[...] constructor with
+// the same shared branch coercion (coerceArrayBranchArgs) and shape/6D
+// validation (buildValidatedArrayValue) used by lowered array constructors.
+func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, eval func(Expr) (query.Value, error)) (query.Value, error) {
+	args := make([]*query.Expr, len(n.Elements))
+	for i, elem := range n.Elements {
+		v, err := eval(elem)
+		if err != nil {
+			return query.Value{}, err
+		}
+		if v.Kind == query.KindMissing {
+			v = query.NullValue()
+		}
+		args[i] = query.Lit(v)
+	}
+	if len(n.Elements) > 0 {
+		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
+			return query.Value{}, err
+		}
+	}
+	vals := make([]query.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Lit
+	}
+	return buildValidatedArrayValue(vals)
+}
+
 func lowerValidatedArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {
 	return lowerValidatedArrayExprWithMode(n, scope, params, true, lower)
 }

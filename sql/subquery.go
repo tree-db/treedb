@@ -7259,18 +7259,9 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 		}
 		return evalSQLCastExprValueWithLookupContext(ctx, n.Expr, v, n.TargetType, lookup)
 	case *ArrayExpr:
-		vals := make([]query.Value, len(n.Elements))
-		for i, elem := range n.Elements {
-			v, err := evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
-			if err != nil {
-				return query.Value{}, err
-			}
-			if v.Kind == query.KindMissing {
-				v = query.NullValue()
-			}
-			vals[i] = v
-		}
-		return buildValidatedArrayValue(vals)
+		return evalValidatedStaticArrayExpr(n, ExprTypeScope{}, params, func(elem Expr) (query.Value, error) {
+			return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
+		})
 	case *SubscriptExpr:
 		arr, err := evalStaticParamExprWithLookupContext(ctx, n.Target, params, lookup)
 		if err != nil {

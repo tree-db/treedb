@@ -1162,7 +1162,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 				return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
 			}
-			if isUUIDDeclaredType(col.TypeName) && (engine == collections.EngineColumn || engine == collections.EngineDocument) {
+			if isUUIDDeclaredType(col.TypeName) && engine != collections.EngineRow && engine != collections.EngineHybrid {
 				return &SQLStateError{
 					Code:    "0A000",
 					Message: fmt.Sprintf("UUID column %q is not supported on ENGINE = %s", col.Name, engine),
@@ -1347,6 +1347,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 					for _, col := range stmt.Columns {
 						if col.AutoIncrement {
 							return fmt.Errorf("treedb/sql: SERIAL/auto-increment column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", col.Name, cfg.DocumentFormat)
+						}
+						if isUUIDDeclaredType(col.TypeName) {
+							return &SQLStateError{
+								Code:    "0A000",
+								Message: fmt.Sprintf("UUID column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", col.Name, cfg.DocumentFormat),
+							}
 						}
 					}
 				}
@@ -5056,6 +5062,12 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			}
 			if colDef.Name == "_id" {
 				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
+			}
+			if isUUIDDeclaredType(colDef.TypeName) {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
+				}
 			}
 			if colDef.AutoIncrement {
 				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)

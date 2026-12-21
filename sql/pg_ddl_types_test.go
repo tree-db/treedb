@@ -1068,4 +1068,61 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_chk_uuid" ADD CONSTRAINT chk_case_not_id CHECK (CASE "u" WHEN '`+upperID+`' THEN false ELSE true END)`); err == nil {
 		t.Fatalf("expected CHECK violation for simple CASE matching uppercase UUID")
 	}
+
+	// Regression 21: reject UUID on ENGINE = vector and ALTER TABLE doc ADD COLUMN u UUID (0A000).
+	_, err = db.ExecContext(ctx, `CREATE TABLE "t_vec_uuid" ("id" UUID PRIMARY KEY) ENGINE = vector`)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for UUID column on ENGINE = vector")
+	}
+	var vecErr *tdbsql.SQLStateError
+	if !errors.As(err, &vecErr) || vecErr.Code != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for ENGINE = vector UUID, got %T: %v", err, err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_doc_no_uuid" ("name" TEXT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE t_doc_no_uuid: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_doc_no_uuid" ADD COLUMN "u" UUID`)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for ALTER TABLE doc ADD COLUMN u UUID")
+	}
+	var docAddErr *tdbsql.SQLStateError
+	if !errors.As(err, &docAddErr) || docAddErr.Code != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for doc ADD COLUMN UUID, got %T: %v", err, err)
+	}
+
+	// Regression 22: non-null non-string literals compared with UUID fail with 42883.
+	for _, stmt := range []string{
+		`DELETE FROM "t_uuid_cmp" WHERE "u" <> 123`,
+		`DELETE FROM "t_uuid_cmp" WHERE "u" NOT IN (123)`,
+	} {
+		_, err := db.ExecContext(ctx, stmt)
+		if err == nil {
+			t.Fatalf("expected SQLSTATE 42883 for %s", stmt)
+		}
+		var opErr *tdbsql.SQLStateError
+		if !errors.As(err, &opErr) || opErr.Code != "42883" {
+			t.Fatalf("expected SQLSTATE 42883 for %s, got %T: %v", stmt, err, err)
+		}
+	}
+
+	// Regression 23: recursive UUID AST detection through COALESCE.
+	var coalCnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE COALESCE("u", "u") <> '`+upperID+`'`).Scan(&coalCnt); err != nil {
+		t.Fatalf("SELECT COALESCE(u, u) <> uppercase: %v", err)
+	}
+	if coalCnt != 0 {
+		t.Fatalf("COALESCE(u, u) <> uppercase count = %d, want 0", coalCnt)
+	}
+
+	// Regression 24: generated stored column sees UUID metadata.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_gen_uuid" ("id" INT PRIMARY KEY, "u" UUID NOT NULL, "is_match" BOOL GENERATED ALWAYS AS ("u" = '`+upperID+`') STORED)`); err != nil {
+		t.Fatalf("CREATE TABLE t_gen_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_gen_uuid" ("id", "u") VALUES (1, '`+lowerID+`')`); err != nil {
+		t.Fatalf("INSERT t_gen_uuid: %v", err)
+	}
+	var isMatch bool
+	if err := db.QueryRowContext(ctx, `SELECT "is_match" FROM "t_gen_uuid" WHERE "id" = 1`).Scan(&isMatch); err != nil || !isMatch {
+		t.Fatalf("generated is_match = %v err=%v, want true", isMatch, err)
+	}
 }

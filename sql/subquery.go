@@ -6390,7 +6390,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
 			}
-			if isUUIDIn && !v.IsNullOrMissing() && v.Kind == query.KindString {
+			if isUUIDIn && !v.IsNullOrMissing() {
+				if v.Kind != query.KindString {
+					return nil, &SQLStateError{
+						Code:    "42883",
+						Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+					}
+				}
 				norm, ok := query.NormalizeUUID(v.AsString())
 				if !ok {
 					return nil, &SQLStateError{

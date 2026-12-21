@@ -717,6 +717,12 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if colDef.Name == "_id" {
 				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if isUUIDDeclaredType(colDef.TypeName) {
+				return nil, &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name),
+				}
+			}
 			if colDef.AutoIncrement {
 				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}

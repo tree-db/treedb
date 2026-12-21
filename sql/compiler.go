@@ -1324,7 +1324,13 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			if err != nil {
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters: %v", ErrUnsupportedSQL, err)
 			}
-			if isUUIDIn && !v.IsNullOrMissing() && v.Kind == query.KindString {
+			if isUUIDIn && !v.IsNullOrMissing() {
+				if v.Kind != query.KindString {
+					return nil, &SQLStateError{
+						Code:    "42883",
+						Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+					}
+				}
 				norm, ok := query.NormalizeUUID(v.AsString())
 				if !ok {
 					return nil, &SQLStateError{
@@ -2234,6 +2240,42 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 		return isUUID != nil && isUUID(n)
 	case *CastExpr:
 		return isUUIDCastTarget(n.TargetType)
+	case *FuncExpr:
+		switch strings.ToUpper(strings.TrimSpace(n.Name)) {
+		case "COALESCE":
+			sawUUID := false
+			for _, arg := range n.Args {
+				if isNullLiteralExpr(arg) {
+					continue
+				}
+				if !isUUIDExprAST(isUUID, arg) {
+					return false
+				}
+				sawUUID = true
+			}
+			return sawUUID
+		case "NULLIF":
+			return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
+		}
+		return false
+	case *CaseExpr:
+		sawUUID := false
+		for _, w := range n.Whens {
+			if isNullLiteralExpr(w.Result) {
+				continue
+			}
+			if !isUUIDExprAST(isUUID, w.Result) {
+				return false
+			}
+			sawUUID = true
+		}
+		if n.Else != nil && !isNullLiteralExpr(n.Else) {
+			if !isUUIDExprAST(isUUID, n.Else) {
+				return false
+			}
+			sawUUID = true
+		}
+		return sawUUID
 	default:
 		return false
 	}
@@ -2260,7 +2302,13 @@ func normalizeUUIDLitExpr(e *query.Expr) (*query.Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
-	if e.Kind == query.ExprLiteral && !e.Lit.IsNullOrMissing() && e.Lit.Kind == query.KindString {
+	if e.Kind == query.ExprLiteral && !e.Lit.IsNullOrMissing() {
+		if e.Lit.Kind != query.KindString {
+			return nil, &SQLStateError{
+				Code:    "42883",
+				Message: fmt.Sprintf("operator does not exist: uuid vs %s", e.Lit.Kind),
+			}
+		}
 		norm, ok := query.NormalizeUUID(e.Lit.AsString())
 		if !ok {
 			return nil, &SQLStateError{

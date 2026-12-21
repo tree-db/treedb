@@ -636,6 +636,9 @@ func verifySteadyVacuumRows(t *testing.T, db *DB, v int) {
 }
 
 func TestVacuumWriterRejectsPreviousGeneration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
 	db, err := Open(vacuumSnapshotTestOptions(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)

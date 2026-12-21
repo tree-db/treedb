@@ -426,6 +426,20 @@ func (db *DB) refreshDurableRootFallback() error {
 }
 
 func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner) error {
+	return db.refreshDurableRootFallbackWithOwnerAndHook(owner, nil)
+}
+
+func durableRootFallbackForwardAdvanceAction(commandWAL, hasOwner bool, want uint64, selected, fallback rootpublication.DurableRootRecordV1, rootsEqual bool) (alreadyConverged, shouldRetry bool) {
+	if !commandWAL || hasOwner || selected.AppliedCommandLSN <= want || fallback.AppliedCommandLSN < want {
+		return false, false
+	}
+	if fallback.AppliedCommandLSN == selected.AppliedCommandLSN && rootsEqual {
+		return true, false
+	}
+	return false, true
+}
+
+func (db *DB) refreshDurableRootFallbackWithOwnerAndHook(owner *transactionowner.Owner, afterPublish func()) error {
 	if db == nil {
 		return ErrClosed
 	}
@@ -435,8 +449,10 @@ func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner)
 	// Keep the predicate and same-LSN publication in the raw-publish domain.
 	// The public cached owner holds its operation gate as well, but backend
 	// command-WAL publishers do not use that gate. Holding this existing
-	// backend serialization prevents an intervening command frame from making
-	// the sampled AppliedCommandLSN stale before the fallback is refreshed.
+	// backend serialization prevents new command frames from being appended
+	// while the fallback is refreshed; already-appended relaxed intents may
+	// still publish a strictly forward AppliedCommandLSN across the inner
+	// durablePublishMu release window.
 	var unlockCommandWALPublish func()
 	if db.commandWAL && owner == nil {
 		unlockCommandWALPublish = db.lockCommandWALRawPublishWithTeardown()
@@ -448,78 +464,100 @@ func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner)
 		unlockCommandWALPublish = db.teardownMu.RUnlock
 	}
 	defer unlockCommandWALPublish()
-	// Vacuum replaces the publication runtime while holding writeMu and db.mu.
-	// Keep its cutover out through the matching durable-slot sample.
-	db.writeMu.RLock()
-	db.mu.RLock()
-	runtime := db.rootPublication
-	visible := db.state.Load()
-	db.mu.RUnlock()
-	if visible == nil {
-		db.writeMu.RUnlock()
-		return ErrClosed
-	}
-	if runtime != nil && runtime.coordinator != nil {
-		if err := runtime.coordinator.WaitThrough(context.Background(), visible.CommitSeq); err != nil {
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		// Vacuum replaces the publication runtime while holding writeMu and db.mu.
+		// Keep its cutover out through the matching durable-slot sample.
+		db.writeMu.RLock()
+		db.mu.RLock()
+		runtime := db.rootPublication
+		visible := db.state.Load()
+		db.mu.RUnlock()
+		if visible == nil {
 			db.writeMu.RUnlock()
-			return publicRootPublicationErrorV1(err)
+			return ErrClosed
 		}
-	}
-	db.durablePublishMu.Lock()
-	if db.durableRoot.slot > 1 {
+		if runtime != nil && runtime.coordinator != nil {
+			if err := runtime.coordinator.WaitThrough(context.Background(), visible.CommitSeq); err != nil {
+				db.writeMu.RUnlock()
+				return publicRootPublicationErrorV1(err)
+			}
+		}
+		db.durablePublishMu.Lock()
+		if db.durableRoot.slot > 1 {
+			db.durablePublishMu.Unlock()
+			db.writeMu.RUnlock()
+			return fmt.Errorf("command WAL checkpoint fallback: invalid selected root slot %d", db.durableRoot.slot)
+		}
+		selected := db.durableRoot.slotRecord[db.durableRoot.slot]
+		fallback := db.durableRoot.slotRecord[db.durableRoot.slot^1]
+		state := db.state.Load()
+		needsRefresh := state != nil && db.commandWALCheckpointFallbackNeedsRefreshLocked(state.AppliedCommandLSN, selected, fallback)
+		if !db.commandWAL {
+			needsRefresh = state != nil && selected.AppliedCommandLSN == state.AppliedCommandLSN &&
+				(fallback.AppliedCommandLSN != selected.AppliedCommandLSN || !db.commandWALCheckpointRootsEqualLocked(selected, fallback))
+		}
 		db.durablePublishMu.Unlock()
 		db.writeMu.RUnlock()
-		return fmt.Errorf("command WAL checkpoint fallback: invalid selected root slot %d", db.durableRoot.slot)
-	}
-	selected := db.durableRoot.slotRecord[db.durableRoot.slot]
-	fallback := db.durableRoot.slotRecord[db.durableRoot.slot^1]
-	state := db.state.Load()
-	needsRefresh := state != nil && db.commandWALCheckpointFallbackNeedsRefreshLocked(state.AppliedCommandLSN, selected, fallback)
-	if !db.commandWAL {
-		needsRefresh = state != nil && selected.AppliedCommandLSN == state.AppliedCommandLSN &&
-			(fallback.AppliedCommandLSN != selected.AppliedCommandLSN || !db.commandWALCheckpointRootsEqualLocked(selected, fallback))
-	}
-	db.durablePublishMu.Unlock()
-	db.writeMu.RUnlock()
-	if !needsRefresh {
-		return nil
-	}
-	// Call the inner publisher while retaining the raw-publish guard above;
-	// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
-	// same-root, same-LSN metadata publication and cannot append a WAL frame.
-	if err := db.publishCommandWALRootsWithMode(0, 0, state.AppliedCommandLSN, nil, true, true, true, false, true, owner); err != nil {
-		return err
-	}
-	db.writeMu.RLock()
-	db.mu.RLock()
-	runtime = db.rootPublication
-	refreshed := db.state.Load()
-	db.mu.RUnlock()
-	if refreshed == nil {
-		db.writeMu.RUnlock()
-		return ErrClosed
-	}
-	if runtime != nil && runtime.coordinator != nil {
-		if err := runtime.coordinator.WaitThrough(context.Background(), refreshed.CommitSeq); err != nil {
-			db.writeMu.RUnlock()
-			return publicRootPublicationErrorV1(err)
+		if !needsRefresh {
+			return nil
 		}
-	}
-	db.durablePublishMu.Lock()
-	defer func() {
+		want := state.AppliedCommandLSN
+		// Call the inner publisher while retaining the raw-publish guard above;
+		// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
+		// same-root, same-LSN metadata publication and cannot append a WAL frame.
+		if err := db.publishCommandWALRootsWithMode(0, 0, want, nil, true, true, true, false, true, owner); err != nil {
+			return err
+		}
+		if afterPublish != nil {
+			afterPublish()
+		}
+		db.writeMu.RLock()
+		db.mu.RLock()
+		runtime = db.rootPublication
+		refreshed := db.state.Load()
+		db.mu.RUnlock()
+		if refreshed == nil {
+			db.writeMu.RUnlock()
+			return ErrClosed
+		}
+		if runtime != nil && runtime.coordinator != nil {
+			if err := runtime.coordinator.WaitThrough(context.Background(), refreshed.CommitSeq); err != nil {
+				db.writeMu.RUnlock()
+				return publicRootPublicationErrorV1(err)
+			}
+		}
+		db.durablePublishMu.Lock()
+		if db.durableRoot.slot > 1 {
+			slot := db.durableRoot.slot
+			db.durablePublishMu.Unlock()
+			db.writeMu.RUnlock()
+			return fmt.Errorf("command WAL checkpoint fallback: invalid refreshed root slot %d", slot)
+		}
+		selected = db.durableRoot.slotRecord[db.durableRoot.slot]
+		fallback = db.durableRoot.slotRecord[db.durableRoot.slot^1]
+		rootsEqual := db.commandWALCheckpointRootsEqualLocked(selected, fallback)
+		if selected.AppliedCommandLSN == want && fallback.AppliedCommandLSN == want && rootsEqual {
+			db.durablePublishMu.Unlock()
+			db.writeMu.RUnlock()
+			return nil
+		}
+		alreadyConverged, shouldRetry := durableRootFallbackForwardAdvanceAction(db.commandWAL, owner != nil, want, selected, fallback, rootsEqual)
+		if alreadyConverged {
+			db.durablePublishMu.Unlock()
+			db.writeMu.RUnlock()
+			return nil
+		}
+		if shouldRetry && attempt+1 < maxAttempts {
+			db.durablePublishMu.Unlock()
+			db.writeMu.RUnlock()
+			continue
+		}
 		db.durablePublishMu.Unlock()
 		db.writeMu.RUnlock()
-	}()
-	if db.durableRoot.slot > 1 {
-		return fmt.Errorf("command WAL checkpoint fallback: invalid refreshed root slot %d", db.durableRoot.slot)
+		return fmt.Errorf("%w: selected_lsn=%d fallback_lsn=%d want_lsn=%d selected_roots=%d/%d fallback_roots=%d/%d", errDurableRootFallbackDidNotConverge, selected.AppliedCommandLSN, fallback.AppliedCommandLSN, want, selected.UserRootPageID, selected.SystemRootPageID, fallback.UserRootPageID, fallback.SystemRootPageID)
 	}
-	selected = db.durableRoot.slotRecord[db.durableRoot.slot]
-	fallback = db.durableRoot.slotRecord[db.durableRoot.slot^1]
-	if selected.AppliedCommandLSN != state.AppliedCommandLSN || fallback.AppliedCommandLSN != state.AppliedCommandLSN ||
-		!db.commandWALCheckpointRootsEqualLocked(selected, fallback) {
-		return fmt.Errorf("%w: selected_lsn=%d fallback_lsn=%d want_lsn=%d selected_roots=%d/%d fallback_roots=%d/%d", errDurableRootFallbackDidNotConverge, selected.AppliedCommandLSN, fallback.AppliedCommandLSN, state.AppliedCommandLSN, selected.UserRootPageID, selected.SystemRootPageID, fallback.UserRootPageID, fallback.SystemRootPageID)
-	}
-	return nil
+	return errDurableRootFallbackDidNotConverge
 }
 
 // refreshDurableRootSlotsForDeletedOuterLeafFiles converges durable meta slots

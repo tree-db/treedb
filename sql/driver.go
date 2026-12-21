@@ -1295,12 +1295,14 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 }
 
 func (c *sqlConn) beginAutocommitSessionUndo(ctx context.Context) (active, prevInStmt bool, undoStart int) {
-	if c.activeTx != nil || ImplicitBatchFromContext(ctx) {
+	if ImplicitBatchFromContext(ctx) {
 		return false, false, 0
 	}
 	prev := c.inStmtSessionUndo
 	start := len(c.txLocalSessionUndo)
-	c.inStmtSessionUndo = true
+	if c.activeTx == nil {
+		c.inStmtSessionUndo = true
+	}
 	return true, prev, start
 }
 
@@ -1309,12 +1311,18 @@ func (c *sqlConn) finishAutocommitSessionUndo(active, prevInStmt bool, undoStart
 		return
 	}
 	c.inStmtSessionUndo = prevInStmt
-	if c.activeTx == nil && undoStart <= len(c.txLocalSessionUndo) {
-		undo := append([]sqlLocalSessionUndo(nil), c.txLocalSessionUndo[undoStart:]...)
-		c.txLocalSessionUndo = c.txLocalSessionUndo[:undoStart]
-		if len(undo) > 0 {
-			c.applySessionUndoSlice(undo, err == nil)
+	if c.activeTx == nil {
+		if undoStart <= len(c.txLocalSessionUndo) {
+			undo := append([]sqlLocalSessionUndo(nil), c.txLocalSessionUndo[undoStart:]...)
+			c.txLocalSessionUndo = c.txLocalSessionUndo[:undoStart]
+			if len(undo) > 0 {
+				c.applySessionUndoSlice(undo, err == nil)
+			}
 		}
+		return
+	}
+	if err != nil {
+		c.rollbackLocalSessionParamsTo(undoStart)
 	}
 }
 

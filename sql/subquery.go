@@ -1328,7 +1328,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) && src.scalarTypes[ce.slotIdx] != "" {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
-			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWith(item.Expr, src.isUUIDColumn))
+			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWithJSON(item.Expr, src.isUUIDColumn, src.lookupColumnType, src.isJSONArrayColumn))
 		}
 		if item.Alias == "" && ce.slotOnly && src.isPopulateCol(ce.slotIdx) {
 			markAsPGArrayCol(&outPopulateCols, outIdx)
@@ -1756,16 +1756,7 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 	for slot, item := range stmt.Select {
 		id, ok := item.Expr.(*IdentExpr)
 		if !ok {
-			st := projectedScalarTypeWith(item.Expr, isUUID)
-			if st == "" {
-				shape := classifyJSONBValueShape(item.Expr, lookupCol, isJSONArr)
-				if shapeIsAllJSONElems(shape) {
-					st = "JSONB[]"
-				} else if shape.isJSON {
-					st = "JSONB"
-				}
-			}
-			setMemScalarType(&t.scalarTypes, slot, st)
+			setMemScalarType(&t.scalarTypes, slot, projectedScalarTypeWithJSON(item.Expr, isUUID, lookupCol, isJSONArr))
 			continue
 		}
 		if schema == nil {
@@ -1787,6 +1778,20 @@ func (t *memTable) markNativeProjectionScalarTypes(stmt *SelectStmt, schema *col
 			}
 		}
 	}
+}
+
+func projectedScalarTypeWithJSON(expr Expr, isUUID func(*IdentExpr) bool, lookupCol sqlColTypeLookup, isJSONArr func(*IdentExpr) bool) string {
+	st := projectedScalarTypeWith(expr, isUUID)
+	if st == "" {
+		shape := classifyJSONBValueShape(expr, lookupCol, isJSONArr)
+		if shapeIsAllJSONElems(shape) {
+			return "JSONB[]"
+		}
+		if shape.isJSON {
+			return "JSONB"
+		}
+	}
+	return st
 }
 
 func exprHasIdent(e Expr) bool {

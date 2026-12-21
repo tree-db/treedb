@@ -720,6 +720,22 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
 		t.Fatalf("post-failed-prepared application_name = (%q, %v), want ('stable-app', nil)", appName, err)
 	}
+	// Failing statement inside an explicit transaction also rolls back its own setting mutation.
+	txFailStmt, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx txFailStmt: %v", err)
+	}
+	if err := txFailStmt.QueryRowContext(context.Background(), `SELECT pg_catalog.jsonb_build_object(NULL, pg_catalog.set_config('application_name', 'tx-bad', false))`).Scan(&appName); err == nil {
+		_ = txFailStmt.Rollback()
+		t.Fatalf("expected error from in-tx jsonb_build_object(NULL, set_config(...))")
+	}
+	if err := txFailStmt.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
+		_ = txFailStmt.Rollback()
+		t.Fatalf("post-failed-in-tx-stmt application_name = (%q, %v), want ('stable-app', nil)", appName, err)
+	}
+	if err := txFailStmt.Rollback(); err != nil {
+		t.Fatalf("Rollback txFailStmt: %v", err)
+	}
 
 	// Direct database/sql rejects isolation and unsupported txn mode mutation via set_config with SQLSTATE 0A000.
 	for _, isoKey := range []string{

@@ -2399,9 +2399,6 @@ func buildRewriteLeafDict(samples [][]byte, dictBytes int) ([]byte, error) {
 		return nil, nil
 	}
 	historyCap := compression.DefaultTrainMaxHistoryBytes
-	if dictBytes < historyCap {
-		historyCap = dictBytes
-	}
 	history := make([]byte, 0, historyCap)
 	for _, sample := range samples {
 		if len(history) >= historyCap {
@@ -2420,9 +2417,9 @@ func buildRewriteLeafDict(samples [][]byte, dictBytes int) ([]byte, error) {
 	if err != nil || len(dict) == 0 {
 		return nil, err
 	}
-	// Never truncate a ZSTD dictionary below its header/content size: slicing
-	// off the tail can leave header repeat offsets pointing past content end.
-	if len(dict) < dictBytes {
+	if len(dict) > dictBytes {
+		dict = append([]byte(nil), dict[:dictBytes]...)
+	} else if len(dict) < dictBytes {
 		shaped := make([]byte, dictBytes)
 		copy(shaped, dict)
 		dict = shaped

@@ -517,4 +517,20 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if strings.TrimSpace(gotJSON) != "9223372036854775808" {
 		t.Fatalf("ok_jsonb_uint64_default.j: got %q, want %q", gotJSON, "9223372036854775808")
 	}
+
+	// OpDiv / OpPow return FLOAT8 directly (matching origin/main) even when an
+	// operand is a numeric function outside the top-level allowlist.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_random_div_abs (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT (RANDOM() / ABS(2)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_random_div_abs failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_random_div_abs (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_random_div_abs failed: %v", err)
+	}
+	var gotDivF float64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT f FROM ok_random_div_abs WHERE id = 1`).Scan(&gotDivF); err != nil {
+		t.Fatalf("SELECT from ok_random_div_abs failed: %v", err)
+	}
+	if gotDivF < 0 || gotDivF >= 0.5 {
+		t.Fatalf("ok_random_div_abs.f: got %v, want in [0, 0.5)", gotDivF)
+	}
 }

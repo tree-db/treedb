@@ -1051,4 +1051,21 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if !errors.As(err, &engErr) || engErr.Code != "0A000" {
 		t.Fatalf("expected SQLSTATE 0A000 for ENGINE = column UUID, got %T: %v", err, err)
 	}
+
+	// Regression 19: CastExpr targeting UUID normalizes RHS and rejects invalid with 22P02.
+	var castEqID int64
+	if err := db.QueryRowContext(ctx, `SELECT "id" FROM "t_uuid_cmp" WHERE "u"::uuid = '`+upperID+`'`).Scan(&castEqID); err != nil || castEqID != 1 {
+		t.Fatalf("SELECT u::uuid = uppercase got id=%d err=%v, want 1", castEqID, err)
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM "t_uuid_cmp" WHERE "u"::uuid <> 'bad'`)
+	assertInvalidUUID("DELETE with u::uuid <> invalid", err)
+
+	// Regression 20: simple CASE <uuid> WHEN <UPPER> normalizes in SELECT and CHECK.
+	var caseRes string
+	if err := db.QueryRowContext(ctx, `SELECT CASE "u" WHEN '`+upperID+`' THEN 'hit' ELSE 'miss' END FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&caseRes); err != nil || caseRes != "hit" {
+		t.Fatalf("simple CASE uppercase UUID got %q err=%v, want hit", caseRes, err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_chk_uuid" ADD CONSTRAINT chk_case_not_id CHECK (CASE "u" WHEN '`+upperID+`' THEN false ELSE true END)`); err == nil {
+		t.Fatalf("expected CHECK violation for simple CASE matching uppercase UUID")
+	}
 }

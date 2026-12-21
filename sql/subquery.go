@@ -6369,10 +6369,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		isUUIDIn := tbl != nil && func() bool {
-			id, ok := n.Child.(*IdentExpr)
-			return ok && tbl.isUUIDColumn(id)
-		}()
+		var isUUID func(*IdentExpr) bool
+		if tbl != nil {
+			isUUID = tbl.isUUIDColumn
+		}
+		isUUIDIn := isUUIDExprAST(isUUID, n.Child)
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			var lookup func(string) (string, bool)
@@ -6545,7 +6546,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, err
 			}
 			if opExpr != nil {
-				cond = query.Eq(opExpr, cond)
+				var isUUID func(*IdentExpr) bool
+				if tbl != nil {
+					isUUID = tbl.isUUIDColumn
+				}
+				lhs, rhs, err := normalizeUUIDComparisonOperandsWith(isUUID, n.Operand, w.Cond, opExpr, cond)
+				if err != nil {
+					return nil, err
+				}
+				cond = query.Eq(lhs, rhs)
 			}
 			res, err := lowerExprForMem(w.Result, tbl, params)
 			if err != nil {

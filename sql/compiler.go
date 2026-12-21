@@ -1317,10 +1317,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		isUUIDIn := false
-		if id, ok := n.Child.(*IdentExpr); ok && c.isUUIDColumn(id) {
-			isUUIDIn = true
-		}
+		isUUIDIn := isUUIDExprAST(c.isUUIDColumn, n.Child)
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
@@ -1436,7 +1433,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				return nil, err
 			}
 			if opExpr != nil {
-				cond = query.Eq(opExpr, cond)
+				lhs, rhs, err := c.normalizeUUIDComparisonOperands(n.Operand, w.Cond, opExpr, cond)
+				if err != nil {
+					return nil, err
+				}
+				cond = query.Eq(lhs, rhs)
 			}
 			res, err := c.lowerExprWithGroup(w.Result, inPostGroup, groupKeyNames)
 			if err != nil {
@@ -2222,20 +2223,34 @@ func (c *selectCompiler) normalizeUUIDComparisonOperands(leftAST, rightAST Expr,
 	return normalizeUUIDComparisonOperandsWith(c.isUUIDColumn, leftAST, rightAST, l, r)
 }
 
+func isUUIDCastTarget(target string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(target))
+	return upper == "UUID" || upper == "PG_CATALOG.UUID"
+}
+
+func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return isUUID != nil && isUUID(n)
+	case *CastExpr:
+		return isUUIDCastTarget(n.TargetType)
+	default:
+		return false
+	}
+}
+
 func normalizeUUIDComparisonOperandsWith(isUUID func(*IdentExpr) bool, leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr, error) {
 	var err error
-	if isUUID != nil {
-		if id, ok := leftAST.(*IdentExpr); ok && isUUID(id) {
-			r, err = normalizeUUIDLitExpr(r)
-			if err != nil {
-				return nil, nil, err
-			}
+	if isUUIDExprAST(isUUID, leftAST) {
+		r, err = normalizeUUIDLitExpr(r)
+		if err != nil {
+			return nil, nil, err
 		}
-		if id, ok := rightAST.(*IdentExpr); ok && isUUID(id) {
-			l, err = normalizeUUIDLitExpr(l)
-			if err != nil {
-				return nil, nil, err
-			}
+	}
+	if isUUIDExprAST(isUUID, rightAST) {
+		l, err = normalizeUUIDLitExpr(l)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	return l, r, nil

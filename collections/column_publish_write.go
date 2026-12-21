@@ -12,6 +12,7 @@ import (
 	backenddb "treedb.dev/engine/db"
 	"treedb.dev/internal/commitlog"
 	"treedb.dev/internal/iterator"
+	"treedb.dev/internal/remotecolumn"
 	"treedb.dev/internal/rootpublication"
 	"treedb.dev/internal/typedcolumn"
 )
@@ -1319,16 +1320,30 @@ func (c *Collection) prepareColumnPublishPlanLease(input columnWritePublishInput
 		if selected != nil {
 			marker := *selected
 			if marker.Frontier < uint64(columnPhysicalAssetSegmentTargetBytes) {
-				selector, selectErr := marker.selector()
+				ns, selectErr := columnAssetManagerNamespaceForRoot(c.db.ColumnAssetRootDir(), marker.Ref.Namespace)
 				if selectErr != nil {
 					return nil, selectErr
 				}
-				resources, selectErr := input.selectStableResource(selector)
-				if selectErr != nil {
-					return nil, selectErr
+				segPath := columnAssetReachabilitySegmentPath(ns.SegmentDir, columnAssetSegmentFileName(marker.Ref.FileID))
+				if _, remoteSize, isRemote := remotecolumn.Lookup(segPath); isRemote {
+					// Remote immutable column segments have no local
+					// StableResourceToken; fail closed if truncated, otherwise
+					// skip reuse and write a fresh local segment.
+					if remoteSize < 0 || uint64(remoteSize) < marker.Frontier {
+						return nil, fmt.Errorf("collections: remote segment ownership resource size %d < frontier %d", remoteSize, marker.Frontier)
+					}
+				} else {
+					selector, selectErr := marker.selector()
+					if selectErr != nil {
+						return nil, selectErr
+					}
+					resources, selectErr := input.selectStableResource(selector)
+					if selectErr != nil {
+						return nil, selectErr
+					}
+					defer resources.Release()
+					input.reuseSegment, input.reuseResources = &marker, resources
 				}
-				defer resources.Release()
-				input.reuseSegment, input.reuseResources = &marker, resources
 			}
 		}
 	}

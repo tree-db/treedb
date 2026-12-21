@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -529,6 +530,107 @@ func TestColumnSegmentOwnershipBindingRemoteImmutable(t *testing.T) {
 		}
 		if err == nil {
 			t.Fatal("expected truncated remote segment ownership marker to fail closed")
+		}
+	})
+}
+
+func TestColumnPublishWriteRemoteImmutableActiveSegment(t *testing.T) {
+	requireStandaloneColumnProductionAuthorityTest(t)
+
+	setup := func(t *testing.T) (*backenddb.DB, *Collection, columnManifestSegmentOwnership, string, []columnManifestPartSnapshot) {
+		t.Helper()
+		_, db, col := openTypedMinimaCollection(t)
+		t.Cleanup(func() { _ = db.Close() })
+		insertColumnOwnedSegmentBatch(t, col, "remote")
+		view, closeView, err := col.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecarsAndBudget(context.Background(), columnManifestScanAllSidecars(), 0, 0)
+		if closeView != nil {
+			defer closeView()
+		}
+		if err != nil || len(view.SegmentOwnership) != 1 {
+			t.Fatalf("markers=%v err=%v", view.SegmentOwnership, err)
+		}
+		marker := view.SegmentOwnership[0]
+		if marker.Frontier >= uint64(columnPhysicalAssetSegmentTargetBytes) {
+			t.Fatalf("expected active segment frontier %d < target %d", marker.Frontier, columnPhysicalAssetSegmentTargetBytes)
+		}
+		ns, err := columnAssetManagerNamespaceForRoot(db.ColumnAssetRootDir(), marker.Ref.Namespace)
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		segPath := columnAssetReachabilitySegmentPath(ns.SegmentDir, columnAssetSegmentFileName(marker.Ref.FileID))
+		first := columnManifestAllPartsForCollectionM12C(t, db, col)
+		if len(first) == 0 {
+			t.Fatal("expected initial parts")
+		}
+		return db, col, marker, segPath, first
+	}
+
+	t.Run("skips_valid_remote_and_writes_fresh_local", func(t *testing.T) {
+		db, col, marker, segPath, first := setup(t)
+		raw, err := os.ReadFile(segPath)
+		if err != nil {
+			t.Fatalf("read active segment: %v", err)
+		}
+		unreg := remotecolumn.Register(segPath, int64(len(raw)), bytes.NewReader(raw), nil)
+		defer unreg()
+
+		insertColumnOwnedSegmentBatch(t, col, "fresh")
+
+		all := columnManifestAllPartsForCollectionM12C(t, db, col)
+		if len(all) <= len(first) {
+			t.Fatalf("parts first=%d all=%d", len(first), len(all))
+		}
+		firstGen := first[0].AssetRef.Generation
+		newParts := 0
+		for _, part := range all {
+			if part.AssetRef.Generation <= firstGen {
+				continue
+			}
+			newParts++
+			if part.AssetRef.FileID == marker.Ref.FileID {
+				t.Fatalf("new part %+v reused remote immutable segment %d", part.AssetRef, marker.Ref.FileID)
+			}
+		}
+		if newParts == 0 {
+			t.Fatalf("expected newly written parts after generation %d, got %+v", firstGen, all)
+		}
+	})
+
+	t.Run("rejects_truncated_remote", func(t *testing.T) {
+		_, col, marker, segPath, _ := setup(t)
+		unreg := remotecolumn.Register(segPath, int64(marker.Frontier-1), bytes.NewReader(make([]byte, marker.Frontier-1)), nil)
+		defer unreg()
+
+		ids, retained, columns := typedUpsertRecoveryBatch("owned", 2)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("trunc%d", i))
+			retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		}
+		_, err := col.UpsertTypedBatch(ids, retained, columns)
+		if err == nil {
+			t.Fatal("expected truncated remote active segment to fail closed")
+		}
+		if !strings.Contains(err.Error(), "remote segment ownership resource size") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects_negative_remote_size", func(t *testing.T) {
+		_, col, _, segPath, _ := setup(t)
+		unreg := remotecolumn.Register(segPath, -1, bytes.NewReader(nil), nil)
+		defer unreg()
+
+		ids, retained, columns := typedUpsertRecoveryBatch("owned", 2)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("neg%d", i))
+			retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, ids[i]))
+		}
+		_, err := col.UpsertTypedBatch(ids, retained, columns)
+		if err == nil {
+			t.Fatal("expected negative remote active segment size to fail closed")
+		}
+		if !strings.Contains(err.Error(), "remote segment ownership resource size") {
+			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 }

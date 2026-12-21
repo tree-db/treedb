@@ -396,6 +396,74 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if okCount != 1 || dupCount != 1 {
 		t.Fatalf("concurrent autocommit UNIQUE collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs)
 	}
+
+	// 30. DROP CONSTRAINT exact-match pass runs across all constraint kinds before
+	// case-insensitive fallback.
+	alterMustExec(t, db, `CREATE TABLE exact_drop (id INT PRIMARY KEY, a INT, CONSTRAINT "C" CHECK (a > 0), CONSTRAINT c UNIQUE (a))`)
+	alterMustExec(t, db, `ALTER TABLE exact_drop DROP CONSTRAINT c`)
+	edMeta := createTableLikeMeta(t, mgr, "exact_drop")
+	if len(edMeta.Indexes) != 0 {
+		t.Fatalf("expected UNIQUE constraint c dropped, got indexes=%+v", edMeta.Indexes)
+	}
+	if edMeta.Options.RowSchema == nil || len(edMeta.Options.RowSchema.CheckConstraints) != 1 || edMeta.Options.RowSchema.CheckConstraints[0].Name != "C" {
+		t.Fatalf("expected CHECK constraint \"C\" preserved, got %+v", edMeta.Options.RowSchema)
+	}
+	alterMustExec(t, db, `CREATE TABLE exact_drop_u (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT "Foo" UNIQUE (a), CONSTRAINT foo UNIQUE (b))`)
+	alterMustExec(t, db, `ALTER TABLE exact_drop_u DROP CONSTRAINT foo`)
+	eduMeta := createTableLikeMeta(t, mgr, "exact_drop_u")
+	if len(eduMeta.Indexes) != 1 || eduMeta.Indexes[0].Name != "Foo" {
+		t.Fatalf("expected UNIQUE constraint \"Foo\" preserved and foo dropped, got %+v", eduMeta.Indexes)
+	}
+
+	// 31. Future table's synthesized <table>_pkey collides with existing
+	// constraint-backed UNIQUE index name -> SQLSTATE 42P07.
+	alterMustExec(t, db, `CREATE TABLE pkey_holder (id INT PRIMARY KEY, v INT CONSTRAINT future_pkey UNIQUE)`)
+	if _, err := db.Exec(`CREATE TABLE future (id INT PRIMARY KEY)`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 for future_pkey collision")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("future_pkey collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+
+	// 33. Concurrent autocommit CREATE TABLE holder(CONSTRAINT occupied_race UNIQUE)
+	// vs CREATE TABLE occupied_race(id INT PRIMARY KEY): exactly one succeeds.
+	var (
+		wg2      sync.WaitGroup
+		startCh2 = make(chan struct{})
+		errs2    = make([]error, 2)
+		stmts2   = []string{
+			`CREATE TABLE occ_race_holder (id INT PRIMARY KEY, a INT CONSTRAINT occupied_race UNIQUE)`,
+			`CREATE TABLE occupied_race (id INT PRIMARY KEY)`,
+		}
+	)
+	for i := range stmts2 {
+		wg2.Add(1)
+		go func(idx int, q string) {
+			defer wg2.Done()
+			<-startCh2
+			_, errs2[idx] = db.Exec(q)
+		}(i, stmts2[i])
+	}
+	close(startCh2)
+	wg2.Wait()
+	okCount, dupCount = 0, 0
+	for _, err := range errs2 {
+		if err == nil {
+			okCount++
+			continue
+		}
+		var se *tdbsql.SQLStateError
+		if errors.As(err, &se) && se.Code == "42P07" {
+			dupCount++
+		} else {
+			t.Fatalf("unexpected concurrent holder/table error: %v", err)
+		}
+	}
+	if okCount != 1 || dupCount != 1 {
+		t.Fatalf("concurrent holder/table collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs2)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -646,5 +714,14 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if err := txDup.Commit(); !errors.Is(err, collections.ErrUniqueIndexConflict) {
 		t.Fatalf("txDup COMMIT: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// ON CONFLICT ON CONSTRAINT matches exact named UNIQUE index before
+	// case-insensitive comparison with synthesized <table>_pkey.
+	alterMustExec(t, db, `CREATE TABLE oc_t (id INT PRIMARY KEY, code TEXT, CONSTRAINT "oc_t_PKEY" UNIQUE (code))`)
+	alterMustExec(t, db, `INSERT INTO oc_t (id, code) VALUES (1, 'x')`)
+	alterMustExec(t, db, `INSERT INTO oc_t (id, code) VALUES (2, 'x') ON CONFLICT ON CONSTRAINT "oc_t_PKEY" DO NOTHING`)
+	if _, err := db.Exec(`INSERT INTO oc_t (id, code) VALUES (1, 'y') ON CONFLICT ON CONSTRAINT "oc_t_PKEY" DO NOTHING`); err == nil {
+		t.Fatalf("expected PK conflict when targeting named UNIQUE constraint \"oc_t_PKEY\"")
 	}
 }

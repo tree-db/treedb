@@ -758,26 +758,56 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	return execCreateTableWithCreated(ctx, mgr, stmt, tempOwnerOut, nil)
 }
 
-func createTableHasUniqueConstraint(stmt *CreateTableStmt) bool {
-	if stmt == nil {
+func dropConstraintAction(
+	act AlterTableAction,
+	newChecks *[]collections.RowCheckConstraint,
+	newFKs *[]collections.RowForeignKeyConstraint,
+	indexes []collections.IndexDefinition,
+	dropIdx map[string]bool,
+) bool {
+	// Pass 1: exact match across all constraint kinds.
+	for ci, existing := range *newChecks {
+		if existing.Name == act.ConstraintName {
+			*newChecks = append((*newChecks)[:ci], (*newChecks)[ci+1:]...)
+			return true
+		}
+	}
+	for fi, existing := range *newFKs {
+		if existing.Name == act.ConstraintName {
+			*newFKs = append((*newFKs)[:fi], (*newFKs)[fi+1:]...)
+			return true
+		}
+	}
+	for _, existing := range indexes {
+		if existing.Name == act.ConstraintName && existing.Constraint && !dropIdx[existing.Name] {
+			dropIdx[existing.Name] = true
+			return true
+		}
+	}
+	if act.ConstraintQuoted {
 		return false
 	}
-	if len(stmt.UniqueConstraints) > 0 || len(stmt.Likes) > 0 {
-		return true
+	// Pass 2: case-insensitive fallback for unquoted DROP CONSTRAINT matching
+	// legacy/mixed-case generated constraint names.
+	for ci, existing := range *newChecks {
+		if strings.EqualFold(existing.Name, act.ConstraintName) {
+			*newChecks = append((*newChecks)[:ci], (*newChecks)[ci+1:]...)
+			return true
+		}
 	}
-	for _, col := range stmt.Columns {
-		if len(col.UniqueConstraints) > 0 {
+	for fi, existing := range *newFKs {
+		if strings.EqualFold(existing.Name, act.ConstraintName) {
+			*newFKs = append((*newFKs)[:fi], (*newFKs)[fi+1:]...)
+			return true
+		}
+	}
+	for _, existing := range indexes {
+		if strings.EqualFold(existing.Name, act.ConstraintName) && existing.Constraint && !dropIdx[existing.Name] {
+			dropIdx[existing.Name] = true
 			return true
 		}
 	}
 	return false
-}
-
-func constraintNameMatches(existing, want string, quoted bool) bool {
-	if existing == want {
-		return true
-	}
-	return !quoted && strings.EqualFold(existing, want)
 }
 
 func execCreateTableWithCreated(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
@@ -796,13 +826,11 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
 	}
-	if createTableHasUniqueConstraint(stmt) {
-		unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
-		if err != nil {
-			return err
-		}
-		defer unlockBarrier()
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
 	}
+	defer unlockBarrier()
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
 		return err
@@ -1683,13 +1711,23 @@ func buildCreateTableMetaWithTxAndCatalog(
 			}
 			targetSchema := relationSchemaQualifier(stmt.Name)
 			targetBare := bareTableQualifier(stmt.Name)
+			targetPKName := ""
+			if hasPrimaryKey {
+				targetPKName = targetBare + "_pkey"
+			}
 			for _, m := range metas {
 				if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
 					continue
 				}
 				for _, idx := range m.Indexes {
-					if idx.Constraint && idx.Name == targetBare {
+					if !idx.Constraint {
+						continue
+					}
+					if idx.Name == targetBare {
 						return schemaErr("42P07", "relation %q already exists", targetBare)
+					}
+					if targetPKName != "" && idx.Name == targetPKName {
+						return schemaErr("42P07", "relation %q already exists", targetPKName)
 					}
 				}
 			}
@@ -6332,32 +6370,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			addedFKs = append(addedFKs, rfk)
 			continue
 		case AlterActionDropConstraint:
-			found := false
-			for ci, existing := range newChecks {
-				if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
-					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
-					found = true
-					break
-				}
-			}
-			if !found {
-				for fi, existing := range newFKs {
-					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
-						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
-						found = true
-						break
-					}
-				}
-			}
-			if !found {
-				for _, existing := range meta.Indexes {
-					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) && existing.Constraint && !dropIdx[existing.Name] {
-						dropIdx[existing.Name] = true
-						found = true
-						break
-					}
-				}
-			}
+			found := dropConstraintAction(act, &newChecks, &newFKs, meta.Indexes, dropIdx)
 			if !found && !act.IfExists {
 				return fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}

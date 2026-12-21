@@ -82,19 +82,25 @@ func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc 
 		}
 	}
 	if oc.ConstraintName != "" {
-		if strings.EqualFold(oc.ConstraintName, table+"_pkey") ||
-			(meta.Name != "" && strings.EqualFold(oc.ConstraintName, meta.Name+"_pkey")) {
-			return onConflictTarget{matchPK: true}, nil
-		}
+		// Exact-match named UNIQUE index first so e.g. CONSTRAINT "T_PKEY" UNIQUE
+		// is not shadowed by case-insensitive matching against synthesized <table>_pkey.
 		for _, ui := range allUnique {
 			if ui.name == oc.ConstraintName {
 				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 			}
 		}
+		if oc.ConstraintName == table+"_pkey" ||
+			(meta.Name != "" && (oc.ConstraintName == meta.Name+"_pkey" || oc.ConstraintName == bareTableQualifier(meta.Name)+"_pkey")) {
+			return onConflictTarget{matchPK: true}, nil
+		}
 		for _, ui := range allUnique {
 			if strings.EqualFold(ui.name, oc.ConstraintName) {
 				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 			}
+		}
+		if strings.EqualFold(oc.ConstraintName, table+"_pkey") ||
+			(meta.Name != "" && strings.EqualFold(oc.ConstraintName, meta.Name+"_pkey")) {
+			return onConflictTarget{matchPK: true}, nil
 		}
 		return onConflictTarget{}, fmt.Errorf("%w: constraint %q", ErrInvalidOnConflictTarget, oc.ConstraintName)
 	}

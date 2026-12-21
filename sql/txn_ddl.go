@@ -1040,32 +1040,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			addedFKs = append(addedFKs, rfk)
 			continue
 		case AlterActionDropConstraint:
-			found := false
-			for ci, existing := range newChecks {
-				if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
-					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
-					found = true
-					break
-				}
-			}
-			if !found {
-				for fi, existing := range newFKs {
-					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) {
-						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
-						found = true
-						break
-					}
-				}
-			}
-			if !found {
-				for _, existing := range meta.Indexes {
-					if constraintNameMatches(existing.Name, act.ConstraintName, act.ConstraintQuoted) && existing.Constraint && !dropIdx[existing.Name] {
-						dropIdx[existing.Name] = true
-						found = true
-						break
-					}
-				}
-			}
+			found := dropConstraintAction(act, &newChecks, &newFKs, meta.Indexes, dropIdx)
 			if !found && !act.IfExists {
 				return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
 			}
@@ -1677,8 +1652,9 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 			addLive(m)
 		}
-		// Reject staged CREATE TABLE whose own name collides with an existing
-		// constraint-backed UNIQUE index name in the same schema.
+		// Reject staged CREATE TABLE whose own name or synthesized <table>_pkey
+		// collides with an existing constraint-backed UNIQUE index name in the
+		// same schema.
 		for _, st := range stagedList {
 			if !st.StagedCreated || st.Name == reservedViewsCollection {
 				continue
@@ -1691,6 +1667,20 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)
 					_ = tx.Abort()
 					return schemaErr("42P07", "relation %q already exists", bare)
+				}
+				if stMeta, mErr := tx.Meta(st.Name); mErr == nil && stMeta.Options.RowSchema != nil {
+					for _, col := range stMeta.Options.RowSchema.Columns {
+						if col.PrimaryKey {
+							pkName := bare + "_pkey"
+							if _, dup := cset[pkName]; dup {
+								releaseStagedRefs()
+								cleanupRolledBackSerialSequencesLocked(mgr, tx)
+								_ = tx.Abort()
+								return schemaErr("42P07", "relation %q already exists", pkName)
+							}
+							break
+						}
+					}
 				}
 			}
 		}

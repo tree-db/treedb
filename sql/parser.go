@@ -1966,7 +1966,7 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 			return nil, fmt.Errorf("%w: expected CONSTRAINT after ON CONFLICT ON at offset %d", ErrSyntax, p.cur.Pos)
 		}
 		p.advance()
-		constraintName, err := p.expectIdent()
+		constraintName, err := p.parseConstraintIdent()
 		if err != nil {
 			return nil, err
 		}

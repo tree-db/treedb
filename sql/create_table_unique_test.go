@@ -464,6 +464,13 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if okCount != 1 || dupCount != 1 {
 		t.Fatalf("concurrent holder/table collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs2)
 	}
+
+	// 34. Unquoted DROP CONSTRAINT IF EXISTS emailkey preserves quoted "EmailKey".
+	alterMustExec(t, db, `CREATE TABLE q_email (id INT PRIMARY KEY, email TEXT CONSTRAINT "EmailKey" UNIQUE)`)
+	alterMustExec(t, db, `ALTER TABLE q_email DROP CONSTRAINT IF EXISTS emailkey`)
+	if qeMeta := createTableLikeMeta(t, mgr, "q_email"); len(qeMeta.Indexes) != 1 || qeMeta.Indexes[0].Name != "EmailKey" {
+		t.Fatalf("expected quoted \"EmailKey\" preserved, got %+v", qeMeta.Indexes)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -723,5 +730,25 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	alterMustExec(t, db, `INSERT INTO oc_t (id, code) VALUES (2, 'x') ON CONFLICT ON CONSTRAINT "oc_t_PKEY" DO NOTHING`)
 	if _, err := db.Exec(`INSERT INTO oc_t (id, code) VALUES (1, 'y') ON CONFLICT ON CONSTRAINT "oc_t_PKEY" DO NOTHING`); err == nil {
 		t.Fatalf("expected PK conflict when targeting named UNIQUE constraint \"oc_t_PKEY\"")
+	}
+	// Unquoted ON CONFLICT ON CONSTRAINT oc_t_PKEY folds to oc_t_pkey (PK), not "oc_t_PKEY".
+	alterMustExec(t, db, `INSERT INTO oc_t (id, code) VALUES (1, 'y') ON CONFLICT ON CONSTRAINT oc_t_PKEY DO NOTHING`)
+
+	// Transactional unquoted DROP CONSTRAINT IF EXISTS preserves quoted "EmailKey".
+	txQ, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txQ: %v", err)
+	}
+	if _, err := txQ.Exec(`CREATE TABLE tx_q_email (id INT PRIMARY KEY, email TEXT CONSTRAINT "EmailKey" UNIQUE)`); err != nil {
+		t.Fatalf("CREATE TABLE tx_q_email: %v", err)
+	}
+	if _, err := txQ.Exec(`ALTER TABLE tx_q_email DROP CONSTRAINT IF EXISTS emailkey`); err != nil {
+		t.Fatalf("tx DROP CONSTRAINT IF EXISTS emailkey: %v", err)
+	}
+	if err := txQ.Commit(); err != nil {
+		t.Fatalf("COMMIT txQ: %v", err)
+	}
+	if tqeMeta := createTableLikeMeta(t, mgr, "tx_q_email"); len(tqeMeta.Indexes) != 1 || tqeMeta.Indexes[0].Name != "EmailKey" {
+		t.Fatalf("expected tx quoted \"EmailKey\" preserved, got %+v", tqeMeta.Indexes)
 	}
 }

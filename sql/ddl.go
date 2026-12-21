@@ -788,7 +788,9 @@ func dropConstraintAction(
 		return false
 	}
 	// Pass 2: case-insensitive fallback for unquoted DROP CONSTRAINT matching
-	// legacy/mixed-case generated constraint names.
+	// legacy/mixed-case generated CHECK/FK constraint names. UNIQUE constraint
+	// names are already folded by parseConstraintIdent and require exact match
+	// so unquoted DROP CONSTRAINT emailkey cannot drop quoted "EmailKey".
 	for ci, existing := range *newChecks {
 		if strings.EqualFold(existing.Name, act.ConstraintName) {
 			*newChecks = append((*newChecks)[:ci], (*newChecks)[ci+1:]...)
@@ -798,12 +800,6 @@ func dropConstraintAction(
 	for fi, existing := range *newFKs {
 		if strings.EqualFold(existing.Name, act.ConstraintName) {
 			*newFKs = append((*newFKs)[:fi], (*newFKs)[fi+1:]...)
-			return true
-		}
-	}
-	for _, existing := range indexes {
-		if strings.EqualFold(existing.Name, act.ConstraintName) && existing.Constraint && !dropIdx[existing.Name] {
-			dropIdx[existing.Name] = true
 			return true
 		}
 	}

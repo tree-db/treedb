@@ -295,7 +295,7 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 				}
 			} else if col.Type == collections.RowColString && col.ArrayElementType == "" && col.DeclaredType != "" {
 				d := strings.ToUpper(strings.TrimSpace(col.DeclaredType))
-				if d == "DATE" ||
+				if d == "DATE" || d == "UUID" ||
 					d == "TIMESTAMP" || strings.HasPrefix(d, "TIMESTAMP(") ||
 					d == "TIMESTAMPTZ" || strings.HasPrefix(d, "TIMESTAMPTZ(") {
 					typeStr = d

@@ -755,6 +755,25 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
 		return nil, err
 	}
+	for i := range ops {
+		if ops[i].Kind == updateOpSet && ops[i].RowCol != nil && ops[i].DefaultCol == nil && !ops[i].Val.IsNullOrMissing() &&
+			ops[i].RowCol.Type == collections.RowColString && isUUIDDeclaredType(ops[i].RowCol.DeclaredType) {
+			if ops[i].Val.Kind != query.KindString {
+				return nil, &SQLStateError{
+					Code:    "22P02",
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", ops[i].Val.AsString()),
+				}
+			}
+			norm, ok := query.NormalizeUUID(ops[i].Val.AsString())
+			if !ok {
+				return nil, &SQLStateError{
+					Code:    "22P02",
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", ops[i].Val.AsString()),
+				}
+			}
+			ops[i].Val = query.StringValue(norm)
+		}
+	}
 	for _, op := range ops {
 		if op.Kind == updateOpSet && op.RowCol != nil && op.DefaultCol == nil {
 			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
@@ -3402,7 +3421,18 @@ func evalExprToRowValueContext(ctx context.Context, expr Expr, params []ParamVal
 		if v.Kind != query.KindString {
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires string", col.Name)
 		}
-		return collections.RowString(v.AsString()), nil
+		s := v.AsString()
+		if isUUIDDeclaredType(col.DeclaredType) {
+			norm, ok := query.NormalizeUUID(s)
+			if !ok {
+				return collections.RowValue{}, &SQLStateError{
+					Code:    "22P02",
+					Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s),
+				}
+			}
+			s = norm
+		}
+		return collections.RowString(s), nil
 	case collections.RowColBytes:
 		switch v.Kind {
 		case query.KindBytes:

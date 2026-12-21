@@ -279,6 +279,8 @@ func oidTypeSize(oid uint32) int16 {
 		return 4
 	case OIDInt8, OIDFloat8:
 		return 8
+	case OIDUUID:
+		return 16
 	default:
 		return -1
 	}
@@ -568,12 +570,18 @@ func rowColDefToOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		return arrayElementTypeToOID(sc.ArrayElementType)
 	}
+	if sc.Type == collections.RowColString && strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+		return OIDUUID
+	}
 	return rowColTypeToOID(sc.Type)
 }
 
 func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
 	if sc.ArrayElementType != "" {
 		return OIDText
+	}
+	if sc.Type == collections.RowColString && strings.EqualFold(strings.TrimSpace(sc.DeclaredType), "UUID") {
+		return OIDUUID
 	}
 	return rowColTypeToParamOID(sc.Type)
 }
@@ -1134,6 +1142,16 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 	switch oid {
 	case OIDText, OIDVarchar, OIDJSON:
 		return appendEncodedQueryValueText(dst, v, oid)
+	case OIDUUID:
+		s := v.AsString()
+		b, ok := query.ParseUUIDBytes(s)
+		if !ok {
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s),
+			}
+		}
+		return append(dst, b[:]...), nil
 	case OIDJSONB:
 		dst = append(dst, 1)
 		return appendEncodedQueryValueText(dst, v, oid)
@@ -1243,6 +1261,27 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	switch oid {
 	case OIDText, OIDVarchar, OIDJSON:
 		return appendEncodedText(dst, v, oid)
+	case OIDUUID:
+		var s string
+		switch x := v.(type) {
+		case string:
+			s = x
+		case []byte:
+			s = string(x)
+		default:
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %T", v),
+			}
+		}
+		b, ok := query.ParseUUIDBytes(s)
+		if !ok {
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s),
+			}
+		}
+		return append(dst, b[:]...), nil
 	case OIDJSONB:
 		dst = append(dst, 1) // jsonb binary format version 1
 		return appendEncodedText(dst, v, oid)
@@ -1725,6 +1764,13 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 		return string(data), nil
 	case OIDText, OIDVarchar, OIDJSON:
 		return string(data), nil
+	case OIDUUID:
+		if len(data) != 16 {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid binary uuid length %d", len(data))}
+		}
+		var u [16]byte
+		copy(u[:], data)
+		return query.FormatUUIDBytes(u), nil
 	default:
 		// Unspecified OID in binary format: preserve raw bytes copy.
 		cp := make([]byte, len(data))
@@ -1813,6 +1859,15 @@ func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.Param
 		var cp []byte
 		arena, cp = appendArenaCopy(arena, data)
 		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	case OIDUUID:
+		if len(data) != 16 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid binary uuid length %d", len(data))}
+		}
+		var u [16]byte
+		copy(u[:], data)
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, []byte(query.FormatUUIDBytes(u)))
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
 	default:
 		if len(data) == 0 {
 			return tdbsql.ParamValue{Val: query.BytesValue(emptyNonNilBytes)}, arena, nil
@@ -1878,6 +1933,15 @@ func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamVa
 			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
 		}
 		return tdbsql.ParamValue{Val: query.BoolValue(b)}, arena, nil
+	case OIDUUID:
+		s := string(data)
+		norm, ok := query.NormalizeUUID(s)
+		if !ok {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, []byte(norm))
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
 	case OIDBytea:
 		var out []byte
 		var err error
@@ -1967,6 +2031,13 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
 		}
 		return b, nil
+	case OIDUUID:
+		s := string(data)
+		norm, ok := query.NormalizeUUID(s)
+		if !ok {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type uuid: %q", s)}
+		}
+		return norm, nil
 	case OIDBytea:
 		b, err := decodePGByteaText(data)
 		if err != nil {

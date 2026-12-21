@@ -471,7 +471,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			rowType: collections.RowColBool,
 			colType: collections.ColumnStoreValueBool,
 		}, nil
-	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "UUID",
 		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
 		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return mappedSQLColumnType{
@@ -2008,7 +2008,7 @@ func declaredRowColumnType(typeName, declaredType string) string {
 		return "REAL"
 	case "JSON":
 		return "JSON"
-	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR":
+	case "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "VARCHAR", "UUID":
 		return t
 	}
 	return ""

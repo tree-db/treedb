@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -618,5 +619,82 @@ func TestTableShorthandInSubqueries(t *testing.T) {
 	}
 	if cteID != 1 {
 		t.Fatalf("WITH ... TABLE x got %d, want 1", cteID)
+	}
+}
+
+func TestPGDDLUUIDColumnType(t *testing.T) {
+	db, mgr, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_uuid" ("id" UUID NOT NULL PRIMARY KEY, "email" TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE t_uuid: %v", err)
+	}
+
+	const upperID = "550E8400-E29B-41D4-A716-446655440000"
+	const lowerID = "550e8400-e29b-41d4-a716-446655440000"
+	const upperOwner = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"
+	const lowerOwner = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_uuid" ("id", "email") VALUES ($1, $2)`, upperID, "alice@example.com"); err != nil {
+		t.Fatalf("INSERT valid uppercase uuid: %v", err)
+	}
+
+	var gotID, gotEmail string
+	if err := db.QueryRowContext(ctx, `SELECT "id", "email" FROM "t_uuid"`).Scan(&gotID, &gotEmail); err != nil {
+		t.Fatalf("SELECT t_uuid: %v", err)
+	}
+	if gotID != lowerID || gotEmail != "alice@example.com" {
+		t.Fatalf("SELECT got (%q, %q), want (%q, %q)", gotID, gotEmail, lowerID, "alice@example.com")
+	}
+
+	assertInvalidUUID := func(label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected SQLSTATE 22P02 error, got nil", label)
+		}
+		var stateErr *tdbsql.SQLStateError
+		if !errors.As(err, &stateErr) || stateErr.Code != "22P02" {
+			t.Fatalf("%s: expected SQLSTATE 22P02, got %T: %v", label, err, err)
+		}
+	}
+
+	_, err := db.ExecContext(ctx, `INSERT INTO "t_uuid" ("id", "email") VALUES ('not-a-uuid', 'bad@example.com')`)
+	assertInvalidUUID("INSERT invalid uuid literal", err)
+
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_uuid" ADD COLUMN owner_id uuid`); err != nil {
+		t.Fatalf("ALTER TABLE ADD COLUMN owner_id uuid: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("t_uuid")
+	if err != nil {
+		t.Fatalf("OpenCollection(t_uuid): %v", err)
+	}
+	info := col.Meta()
+	if info.Options.RowSchema == nil || len(info.Options.RowSchema.Columns) != 3 {
+		t.Fatalf("unexpected row schema: %+v", info.Options.RowSchema)
+	}
+	if info.Options.RowSchema.Columns[0].DeclaredType != "UUID" || info.Options.RowSchema.Columns[2].DeclaredType != "UUID" {
+		t.Fatalf("declared types = (%q, %q), want (UUID, UUID)",
+			info.Options.RowSchema.Columns[0].DeclaredType, info.Options.RowSchema.Columns[2].DeclaredType)
+	}
+
+	if _, err := db.ExecContext(ctx, `UPDATE "t_uuid" SET owner_id = $1 WHERE id = $2`, upperOwner, lowerID); err != nil {
+		t.Fatalf("UPDATE valid uppercase owner_id: %v", err)
+	}
+	var gotOwner string
+	if err := db.QueryRowContext(ctx, `SELECT owner_id FROM "t_uuid" WHERE id = $1`, lowerID).Scan(&gotOwner); err != nil {
+		t.Fatalf("SELECT owner_id: %v", err)
+	}
+	if gotOwner != lowerOwner {
+		t.Fatalf("owner_id = %q, want %q", gotOwner, lowerOwner)
+	}
+
+	_, err = db.ExecContext(ctx, `UPDATE "t_uuid" SET owner_id = 'zzz' WHERE id = $1`, lowerID)
+	assertInvalidUUID("UPDATE invalid owner_id", err)
+
+	showDDL := tdbsql.FormatShowCreateTable(info)
+	if !strings.Contains(showDDL, `id UUID`) || !strings.Contains(showDDL, `owner_id UUID`) {
+		t.Fatalf("SHOW CREATE TABLE missing UUID type: %s", showDDL)
 	}
 }

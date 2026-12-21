@@ -1,0 +1,99 @@
+package pgwire
+
+import (
+	"bytes"
+	"encoding/hex"
+	"testing"
+
+	"treedb.dev/query"
+)
+
+func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	const (
+		upperID    = "550E8400-E29B-41D4-A716-446655440000"
+		lowerID    = "550e8400-e29b-41d4-a716-446655440000"
+		upperOwner = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"
+		lowerOwner = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+	)
+
+	if res := c.simpleQuery(`CREATE TABLE "t_uuid" ("id" UUID NOT NULL PRIMARY KEY, "email" TEXT NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE t_uuid: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO "t_uuid" ("id", "email") VALUES ('` + upperID + `', 'alice@example.com')`); res.err != nil {
+		t.Fatalf("INSERT valid uppercase uuid: %v", res.err)
+	}
+
+	sel := c.simpleQuery(`SELECT "id", "email" FROM "t_uuid"`)
+	if sel.err != nil {
+		t.Fatalf("SELECT t_uuid: %v", sel.err)
+	}
+	if len(sel.cols) != 2 || sel.cols[0].OID != OIDUUID || sel.cols[1].OID != OIDText {
+		t.Fatalf("SELECT cols = %+v, want [OIDUUID(%d), OIDText(%d)]", sel.cols, OIDUUID, OIDText)
+	}
+	if len(sel.rows) != 1 || string(sel.rows[0][0]) != lowerID || string(sel.rows[0][1]) != "alice@example.com" {
+		t.Fatalf("SELECT rows = %q, want [[%q, %q]]", sel.rows, lowerID, "alice@example.com")
+	}
+
+	if bad := c.simpleQuery(`INSERT INTO "t_uuid" ("id", "email") VALUES ('not-a-uuid', 'bad@example.com')`); bad.err == nil || bad.err.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid uuid insert: got err=%v, want SQLSTATE %s", bad.err, SQLStateInvalidTextRepr)
+	}
+
+	if res := c.simpleQuery(`ALTER TABLE "t_uuid" ADD COLUMN owner_id UUID`); res.err != nil {
+		t.Fatalf("ALTER TABLE ADD COLUMN owner_id UUID: %v", res.err)
+	}
+	if res := c.simpleQuery(`UPDATE "t_uuid" SET owner_id = '` + upperOwner + `' WHERE id = '` + lowerID + `'`); res.err != nil {
+		t.Fatalf("UPDATE owner_id: %v", res.err)
+	}
+
+	sel2 := c.simpleQuery(`SELECT "id", "owner_id" FROM "t_uuid"`)
+	if sel2.err != nil {
+		t.Fatalf("SELECT id, owner_id: %v", sel2.err)
+	}
+	if len(sel2.cols) != 2 || sel2.cols[0].OID != OIDUUID || sel2.cols[1].OID != OIDUUID {
+		t.Fatalf("SELECT2 cols = %+v, want [OIDUUID(%d), OIDUUID(%d)]", sel2.cols, OIDUUID, OIDUUID)
+	}
+	if len(sel2.rows) != 1 || string(sel2.rows[0][0]) != lowerID || string(sel2.rows[0][1]) != lowerOwner {
+		t.Fatalf("SELECT2 rows = %q, want [[%q, %q]]", sel2.rows, lowerID, lowerOwner)
+	}
+
+	// Binary and text codec round-trips for OIDUUID.
+	wantBytes, err := hex.DecodeString("550e8400e29b41d4a716446655440000")
+	if err != nil {
+		t.Fatalf("hex.DecodeString: %v", err)
+	}
+	gotBin, err := appendEncodedQueryValueBinary(nil, query.StringValue(upperID), OIDUUID)
+	if err != nil {
+		t.Fatalf("appendEncodedQueryValueBinary: %v", err)
+	}
+	if !bytes.Equal(gotBin, wantBytes) {
+		t.Fatalf("binary uuid = %x, want %x", gotBin, wantBytes)
+	}
+	pvBin, _, err := decodeParamValueBinary(gotBin, OIDUUID, nil)
+	if err != nil {
+		t.Fatalf("decodeParamValueBinary: %v", err)
+	}
+	if pvBin.Val.AsString() != lowerID {
+		t.Fatalf("decoded binary uuid = %q, want %q", pvBin.Val.AsString(), lowerID)
+	}
+	pvTxt, _, err := decodeParamValueText([]byte(upperID), OIDUUID, nil)
+	if err != nil {
+		t.Fatalf("decodeParamValueText: %v", err)
+	}
+	if pvTxt.Val.AsString() != lowerID {
+		t.Fatalf("decoded text uuid = %q, want %q", pvTxt.Val.AsString(), lowerID)
+	}
+	if _, _, err := decodeParamValueText([]byte("invalid-uuid"), OIDUUID, nil); err == nil {
+		t.Fatalf("expected error for invalid text uuid")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid text uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
+	}
+	if _, _, err := decodeParamValueBinary([]byte{1, 2, 3}, OIDUUID, nil); err == nil {
+		t.Fatalf("expected error for invalid binary uuid length")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid binary uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
+	}
+}

@@ -5468,6 +5468,16 @@ func pgArrayOIDToSQLType(oid uint32) string {
 		return "FLOAT4[]"
 	case OIDFloat8Array:
 		return "FLOAT8[]"
+	case OIDNumericArray:
+		return "NUMERIC[]"
+	case OIDArrayOID:
+		return "OID[]"
+	case OIDDateArray:
+		return "DATE[]"
+	case OIDTimestampArray:
+		return "TIMESTAMP[]"
+	case OIDTimestamptzArray:
+		return "TIMESTAMPTZ[]"
 	case OIDTextArray, OIDVarcharArray, OIDBPCharArray, OIDNameArray:
 		return "TEXT[]"
 	case OIDJSONArray:

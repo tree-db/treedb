@@ -800,6 +800,7 @@ func TestPGWire_TyperParity(t *testing.T) {
 	}{
 		{"float4_pos_overflow", `SELECT CASE WHEN true THEN '1e50' ELSE 1::float4 END`},
 		{"float4_neg_overflow", `SELECT CASE WHEN true THEN '-1e50' ELSE 1::float4 END`},
+		{"float4_underflow", `SELECT CASE WHEN true THEN '1e-50' ELSE 1::float4 END`},
 	} {
 		for _, fm := range []struct {
 			label string
@@ -834,7 +835,7 @@ func TestPGWire_TyperParity(t *testing.T) {
 		{"float4_pos_inf", `SELECT CASE WHEN true THEN 'Infinity' ELSE 1::float4 END`, "+Inf", 0x7f800000, false},
 		{"float4_neg_inf", `SELECT CASE WHEN true THEN '-Infinity' ELSE 1::float4 END`, "-Inf", 0xff800000, false},
 		{"float4_nan", `SELECT CASE WHEN true THEN 'NaN' ELSE 1::float4 END`, "NaN", 0, true},
-		{"float4_underflow", `SELECT CASE WHEN true THEN '1e-50' ELSE 1::float4 END`, "0", 0x00000000, false},
+		{"float4_zero_exp", `SELECT CASE WHEN true THEN '0e-50' ELSE 1::float4 END`, "0", 0x00000000, false},
 	} {
 		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
 		if len(gotCols) != 1 || gotCols[0].OID != OIDFloat4 {
@@ -1102,6 +1103,121 @@ func TestPGWire_TyperParity(t *testing.T) {
 		}
 		if _, _, err := decodePGByteaTextInto(nil, []byte(bad)); err == nil {
 			t.Fatalf("decodePGByteaTextInto(%q) succeeded, want error", bad)
+		}
+	}
+
+	// 22. Temporal, OID, and NUMERIC array OID mapping parity & subscript tests (PR #889 PRRT_kwDOWSOVKs7HOZv0).
+	for _, oid := range []uint32{
+		OIDBoolArray, OIDByteaArray, OIDNameArray, OIDInt2Array, OIDInt4Array,
+		OIDTextArray, OIDBPCharArray, OIDVarcharArray, OIDDateArray,
+		OIDTimestampArray, OIDTimestamptzArray, OIDInt8Array, OIDFloat4Array,
+		OIDFloat8Array, OIDNumericArray, OIDArrayOID, OIDJSONArray, OIDJSONBArray,
+		OIDUUIDArray,
+	} {
+		if !isPGArrayOID(oid) {
+			t.Fatalf("expected isPGArrayOID(%d) == true", oid)
+		}
+		if pgArrayOIDToSQLType(oid) == "" {
+			t.Fatalf("pgArrayOIDToSQLType(%d) is empty", oid)
+		}
+		if pgArrayOIDToExactSQLType(oid) == "" {
+			t.Fatalf("pgArrayOIDToExactSQLType(%d) is empty", oid)
+		}
+	}
+	var binDateArr [28]byte
+	binary.BigEndian.PutUint32(binDateArr[0:4], 1)
+	binary.BigEndian.PutUint32(binDateArr[8:12], OIDDate)
+	binary.BigEndian.PutUint32(binDateArr[12:16], 1)
+	binary.BigEndian.PutUint32(binDateArr[16:20], 1)
+	binary.BigEndian.PutUint32(binDateArr[20:24], 4)
+	binary.BigEndian.PutUint32(binDateArr[24:28], uint32(daysFromCivil(2025, 1, 2)-daysFromCivil(2000, 1, 1)))
+	var binOIDArr [28]byte
+	binary.BigEndian.PutUint32(binOIDArr[0:4], 1)
+	binary.BigEndian.PutUint32(binOIDArr[8:12], OIDOID)
+	binary.BigEndian.PutUint32(binOIDArr[12:16], 1)
+	binary.BigEndian.PutUint32(binOIDArr[16:20], 1)
+	binary.BigEndian.PutUint32(binOIDArr[20:24], 4)
+	binary.BigEndian.PutUint32(binOIDArr[24:28], 12345)
+	var binTSArr [32]byte
+	binary.BigEndian.PutUint32(binTSArr[0:4], 1)
+	binary.BigEndian.PutUint32(binTSArr[8:12], OIDTimestamp)
+	binary.BigEndian.PutUint32(binTSArr[12:16], 1)
+	binary.BigEndian.PutUint32(binTSArr[16:20], 1)
+	binary.BigEndian.PutUint32(binTSArr[20:24], 8)
+	if _, err := appendEncodedTimestampBinary(binTSArr[24:24], "2025-01-02 03:04:05", OIDTimestamp); err != nil {
+		t.Fatalf("appendEncodedTimestampBinary(ts): %v", err)
+	}
+	var binTSTZArr [32]byte
+	binary.BigEndian.PutUint32(binTSTZArr[0:4], 1)
+	binary.BigEndian.PutUint32(binTSTZArr[8:12], OIDTimestamptz)
+	binary.BigEndian.PutUint32(binTSTZArr[12:16], 1)
+	binary.BigEndian.PutUint32(binTSTZArr[16:20], 1)
+	binary.BigEndian.PutUint32(binTSTZArr[20:24], 8)
+	if _, err := appendEncodedTimestampBinary(binTSTZArr[24:24], "2025-01-02 03:04:05+00", OIDTimestamptz); err != nil {
+		t.Fatalf("appendEncodedTimestampBinary(tstz): %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		clientOID []uint32
+		wantParam uint32
+		textVal   string
+		binVal    []byte
+		wantElem  string
+		wantArr   string
+	}{
+		{"date_arr_inferred", `SELECT $1[1], COALESCE($1, ARRAY['2025-01-01'::date])`, nil, OIDDateArray, `{2025-01-02}`, binDateArr[:], "2025-01-02", "{2025-01-02}"},
+		{"date_arr_client", `SELECT $1[1], $1`, []uint32{OIDDateArray}, OIDDateArray, `{2025-01-02}`, binDateArr[:], "2025-01-02", "{2025-01-02}"},
+		{"ts_arr_inferred", `SELECT $1[1], COALESCE($1, ARRAY['2025-01-01 00:00:00'::timestamp])`, nil, OIDTimestampArray, `{"2025-01-02 03:04:05"}`, binTSArr[:], "2025-01-02 03:04:05", `{"2025-01-02 03:04:05"}`},
+		{"tstz_arr_inferred", `SELECT $1[1], COALESCE($1, ARRAY['2025-01-01 00:00:00+00'::timestamptz])`, nil, OIDTimestamptzArray, `{"2025-01-02 03:04:05+00"}`, binTSTZArr[:], "2025-01-02 03:04:05+00", `{"2025-01-02 03:04:05+00"}`},
+		{"oid_arr_inferred", `SELECT $1[1], COALESCE($1, ARRAY[1::oid])`, nil, OIDArrayOID, `{12345}`, binOIDArr[:], "12345", "{12345}"},
+		{"oid_arr_client", `SELECT $1[1], $1`, []uint32{OIDArrayOID}, OIDArrayOID, `{12345}`, binOIDArr[:], "12345", "{12345}"},
+	} {
+		gotParams, gotCols := describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, tc.clientOID)
+		if len(gotParams) != 1 || gotParams[0] != tc.wantParam {
+			t.Fatalf("%s params = %v, want [%d]", tc.name, gotParams, tc.wantParam)
+		}
+		if len(gotCols) != 2 || gotCols[1].OID != tc.wantParam {
+			t.Fatalf("%s cols = %+v, want col[1].OID=%d", tc.name, gotCols, tc.wantParam)
+		}
+		for _, bm := range []struct {
+			label string
+			fmt   int16
+			val   []byte
+		}{
+			{"text", FormatText, []byte(tc.textVal)},
+			{"binary", FormatBinary, tc.binVal},
+		} {
+			c.writeBind("", "tp_"+tc.name, []int16{bm.fmt}, [][]byte{bm.val}, []int16{FormatText})
+			c.writeExecute("", 0)
+			c.writeSync()
+			r := c.readUntilReady(t)
+			if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != tc.wantElem || string(r.rows[0][1]) != tc.wantArr {
+				t.Fatalf("%s (%s) = (rows=%q, err=%v), want [%q, %q]", tc.name, bm.label, r.rows, r.err, tc.wantElem, tc.wantArr)
+			}
+		}
+	}
+
+	// 23. FLOAT4 underflow rejected with 22003 on both streaming and buffered Bind paths (PR #889 PRRT_kwDOWSOVKs7HOZv-).
+	if _, _, err := decodeParamValueText([]byte("1e-50"), OIDFloat4, nil); err == nil {
+		t.Fatalf("expected 22003 from decodeParamValueText(1e-50, float4)")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != "22003" {
+		t.Fatalf("decodeParamValueText(1e-50, float4) err = %v, want PGError 22003", err)
+	}
+	for _, mode := range []struct {
+		name string
+		sql  string
+	}{
+		{"streaming", `SELECT $1, $1::real FROM tp_f4_stream WHERE id = 1`},
+		{"buffered", `SELECT $1, $1::real`},
+	} {
+		stmtName := "tp_f4_uf_" + mode.name
+		c.parseStmt(t, stmtName, mode.sql, []uint32{OIDFloat4})
+		c.writeBind("", stmtName, []int16{FormatText}, [][]byte{[]byte("1e-50")}, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if r := c.readUntilReady(t); r.err == nil || r.err.Code != "22003" {
+			t.Fatalf("f4 %s underflow = (err=%+v), want SQLSTATE 22003", mode.name, r.err)
 		}
 	}
 }

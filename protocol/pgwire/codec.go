@@ -2620,23 +2620,37 @@ func parseOIDOIDText(s string) (int64, error) {
 	return v, nil
 }
 
+func floatStringHasNonZeroMantissa(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c >= '1' && c <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func parsePGFloatText(data []byte, oid uint32) (float64, error) {
 	s := string(data)
+	trimmed := strings.TrimSpace(s)
 	bitSize := 64
 	typeName := "double precision"
 	if oid == OIDFloat4 {
 		bitSize = 32
 		typeName = "real"
 	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), bitSize)
+	v, err := strconv.ParseFloat(trimmed, bitSize)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) {
-			if math.IsInf(v, 0) {
-				return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type %s", s, typeName)}
-			}
-			return v, nil
+			return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type %s", s, typeName)}
 		}
 		return 0, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, s)}
+	}
+	if ((oid == OIDFloat4 && float32(v) == 0) || (oid == OIDFloat8 && v == 0)) && floatStringHasNonZeroMantissa(trimmed) {
+		return 0, &PGError{Code: "22003", Message: fmt.Sprintf("value %q is out of range for type %s", s, typeName)}
 	}
 	return v, nil
 }

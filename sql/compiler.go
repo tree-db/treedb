@@ -1270,6 +1270,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		if isComparisonBinaryOp(n.Op) {
+			l, r = c.normalizeUUIDComparisonOperands(n.Left, n.Right, l, r)
+		}
 		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, c.lookupColumnType)
 
 	case *UnaryExpr:
@@ -1292,6 +1295,8 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		_, lo = c.normalizeUUIDComparisonOperands(n.Child, n.Low, ch, lo)
+		_, hi = c.normalizeUUIDComparisonOperands(n.Child, n.High, ch, hi)
 		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
 		if n.Negated {
 			return query.Not(expr), nil
@@ -2178,6 +2183,30 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		return col.Type, col.ArrayElementType != "", true
 	}
 	return "", false, false
+}
+
+func (c *selectCompiler) isUUIDColumn(id *IdentExpr) bool {
+	col := c.lookupRowColumn(id)
+	return col != nil && col.Type == collections.RowColString && isUUIDDeclaredType(col.DeclaredType)
+}
+
+func (c *selectCompiler) normalizeUUIDComparisonOperands(leftAST, rightAST Expr, l, r *query.Expr) (*query.Expr, *query.Expr) {
+	if id, ok := leftAST.(*IdentExpr); ok && c.isUUIDColumn(id) {
+		r = normalizeUUIDLitExpr(r)
+	}
+	if id, ok := rightAST.(*IdentExpr); ok && c.isUUIDColumn(id) {
+		l = normalizeUUIDLitExpr(l)
+	}
+	return l, r
+}
+
+func normalizeUUIDLitExpr(e *query.Expr) *query.Expr {
+	if e != nil && e.Kind == query.ExprLiteral && e.Lit.Kind == query.KindString {
+		if norm, ok := query.NormalizeUUID(e.Lit.AsString()); ok {
+			return &query.Expr{Kind: query.ExprLiteral, Lit: query.StringValue(norm)}
+		}
+	}
+	return e
 }
 
 func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {

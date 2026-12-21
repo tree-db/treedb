@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
@@ -95,5 +96,32 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 		t.Fatalf("expected error for invalid binary uuid length")
 	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
 		t.Fatalf("invalid binary uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
+	}
+
+	// COPY text and binary cell decoding for UUID columns.
+	uuidCol := collections.RowColumnDef{Name: "id", Type: collections.RowColString, DeclaredType: "UUID"}
+	copyTxtRV, err := decodeCopyTextCell([]byte(upperID), uuidCol)
+	if err != nil {
+		t.Fatalf("decodeCopyTextCell valid uppercase uuid: %v", err)
+	}
+	if copyTxtRV.String != lowerID {
+		t.Fatalf("decodeCopyTextCell = %q, want %q", copyTxtRV.String, lowerID)
+	}
+	if _, err := decodeCopyTextCell([]byte("not-a-uuid"), uuidCol); err == nil {
+		t.Fatalf("expected error for invalid COPY text uuid")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid COPY text uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
+	}
+	copyBinRV, err := decodeCopyBinaryCell(wantBytes, uuidCol)
+	if err != nil {
+		t.Fatalf("decodeCopyBinaryCell valid binary uuid: %v", err)
+	}
+	if copyBinRV.String != lowerID {
+		t.Fatalf("decodeCopyBinaryCell = %q, want %q", copyBinRV.String, lowerID)
+	}
+	if _, err := decodeCopyBinaryCell([]byte{1, 2, 3}, uuidCol); err == nil {
+		t.Fatalf("expected error for invalid COPY binary uuid length")
+	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid COPY binary uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
 	}
 }

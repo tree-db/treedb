@@ -124,16 +124,22 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 		}
 	case *IdentExpr:
 		if isInsertCurrentTimestamp(n) {
-			if atRoot && col.Type != collections.RowColString {
+			if atRoot && (col.Type != collections.RowColString || isUUIDDeclaredType(col.DeclaredType)) {
 				return fmt.Errorf("treedb/sql: DEFAULT CURRENT_TIMESTAMP on column %q requires a timestamp/timestamptz/text column (got %s)", col.Name, col.Type)
 			}
 			return nil
 		}
 		if isCurrentDateExpr(n) {
-			if atRoot && col.Type != collections.RowColString {
+			if atRoot && (col.Type != collections.RowColString || isUUIDDeclaredType(col.DeclaredType)) {
 				return fmt.Errorf("treedb/sql: DEFAULT CURRENT_DATE on column %q requires a date/text column (got %s)", col.Name, col.Type)
 			}
 			return nil
+		}
+		if len(n.Parts) == 1 && (len(n.quotedParts) == 0 || !n.quotedParts[0]) &&
+			(eqFoldASCII(n.Parts[0], "LOCALTIME") || eqFoldASCII(n.Parts[0], "LOCALTIMESTAMP")) {
+			if atRoot && (col.Type != collections.RowColString || isUUIDDeclaredType(col.DeclaredType)) {
+				return fmt.Errorf("treedb/sql: DEFAULT %s on column %q requires a timestamp/timestamptz/text column (got %s)", n.Parts[0], col.Name, col.Type)
+			}
 		}
 		return fmt.Errorf("treedb/sql: DEFAULT expression for column %q cannot reference column or identifier %q", col.Name, n.Path())
 	case *BinaryExpr:
@@ -178,8 +184,8 @@ func validateColumnDefaultExprASTAt(col collections.RowColumnDef, e Expr, atRoot
 		if isAggregateFuncName(upperFn) {
 			return fmt.Errorf("%w: DEFAULT expression for column %q cannot contain aggregate function %s", ErrUnsupportedSQL, col.Name, n.Name)
 		}
-		if len(n.Args) == 0 && (upperFn == "NOW" || upperFn == "CURRENT_TIMESTAMP") {
-			if atRoot && col.Type != collections.RowColString {
+		if len(n.Args) == 0 && (upperFn == "NOW" || upperFn == "CURRENT_TIMESTAMP" || upperFn == "LOCALTIMESTAMP" || upperFn == "LOCALTIME") {
+			if atRoot && (col.Type != collections.RowColString || isUUIDDeclaredType(col.DeclaredType)) {
 				return fmt.Errorf("treedb/sql: DEFAULT %s() on column %q requires a timestamp/timestamptz/text column (got %s)", n.Name, col.Name, col.Type)
 			}
 			return nil
@@ -1191,6 +1197,12 @@ func evalColumnDefaultRowValue(ctx context.Context, sc collections.RowColumnDef,
 
 func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, expr Expr, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	if isNowOrCurrentTimestampExpr(expr) {
+		if isUUIDDeclaredType(sc.DeclaredType) {
+			return collections.RowValue{}, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: default timestamp on column %q", sc.Name),
+			}
+		}
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
 			return collections.RowValue{}, err
@@ -1198,6 +1210,12 @@ func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, exp
 		return collections.RowString(formatColumnDefaultTimestamp(t, sc)), nil
 	}
 	if isCurrentDateExpr(expr) {
+		if isUUIDDeclaredType(sc.DeclaredType) {
+			return collections.RowValue{}, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: default date on column %q", sc.Name),
+			}
+		}
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
 			return collections.RowValue{}, err
@@ -1211,6 +1229,16 @@ func evalColumnDefaultExpr(ctx context.Context, sc collections.RowColumnDef, exp
 	rv, err := evalExprToRowValueContext(ctx, resolved, nil, sc, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
+	}
+	if sc.Type == collections.RowColString && !rv.IsNull && isUUIDDeclaredType(sc.DeclaredType) {
+		norm, ok := query.NormalizeUUID(rv.String)
+		if !ok {
+			return collections.RowValue{}, &SQLStateError{
+				Code:    sqlStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", rv.String),
+			}
+		}
+		rv.String = norm
 	}
 	return coerceColumnDefaultTemporalRowValue(ctx, sc, rv, defaultExprPreservesLiteralWallClock(expr))
 }

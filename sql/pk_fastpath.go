@@ -355,6 +355,13 @@ func encodePKQueryValueForSeekInto(col collections.RowColumnDef, v query.Value, 
 		return encodeOrderedUint64HexInto(buf, bits), true
 	case collections.RowColString:
 		if v.Kind == query.KindString && len(v.Bytes) > 0 {
+			if isUUIDDeclaredType(col.DeclaredType) {
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, false
+				}
+				return []byte(norm), true
+			}
 			return v.Bytes, true
 		}
 		return nil, false

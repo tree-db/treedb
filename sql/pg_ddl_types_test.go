@@ -697,4 +697,82 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if !strings.Contains(showDDL, `id UUID`) || !strings.Contains(showDDL, `owner_id UUID`) {
 		t.Fatalf("SHOW CREATE TABLE missing UUID type: %s", showDDL)
 	}
+
+	// Regression 1: uppercase, compact, and braced UUID spellings match canonical
+	// lowercase stored UUIDs in SELECT, UPDATE, and DELETE predicates.
+	const compactID = "550e8400e29b41d4a716446655440000"
+	const bracedID = "{550E8400-E29B-41D4-A716-446655440000}"
+	for _, spelling := range []string{upperID, compactID, bracedID} {
+		var email string
+		if err := db.QueryRowContext(ctx, `SELECT "email" FROM "t_uuid" WHERE "id" = '`+spelling+`'`).Scan(&email); err != nil {
+			t.Fatalf("SELECT literal %q: %v", spelling, err)
+		}
+		if email != "alice@example.com" {
+			t.Fatalf("SELECT literal %q got email=%q, want alice@example.com", spelling, email)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT "email" FROM "t_uuid" WHERE "id" = $1`, spelling).Scan(&email); err != nil {
+			t.Fatalf("SELECT param %q: %v", spelling, err)
+		}
+		if email != "alice@example.com" {
+			t.Fatalf("SELECT param %q got email=%q, want alice@example.com", spelling, email)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE "t_uuid" SET "email" = 'updated@example.com' WHERE "id" = '`+compactID+`'`); err != nil {
+		t.Fatalf("UPDATE compact uuid literal: %v", err)
+	}
+	var updatedEmail string
+	if err := db.QueryRowContext(ctx, `SELECT "email" FROM "t_uuid" WHERE "id" = '`+bracedID+`'`).Scan(&updatedEmail); err != nil {
+		t.Fatalf("SELECT after UPDATE with braced uuid literal: %v", err)
+	}
+	if updatedEmail != "updated@example.com" {
+		t.Fatalf("updated email = %q, want updated@example.com", updatedEmail)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM "t_uuid" WHERE "id" = '`+upperID+`'`); err != nil {
+		t.Fatalf("DELETE uppercase uuid literal: %v", err)
+	}
+	var remaining int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid"`).Scan(&remaining); err != nil {
+		t.Fatalf("COUNT after DELETE: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining rows after DELETE = %d, want 0", remaining)
+	}
+
+	// Regression 2: omitted and DEFAULT _id UUID generate canonical UUIDv4.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_auto_uuid" ("_id" UUID, "email" TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE t_auto_uuid: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_auto_uuid" ("email") VALUES ('omit@example.com')`); err != nil {
+		t.Fatalf("INSERT omitted _id UUID: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_auto_uuid" ("_id", "email") VALUES (DEFAULT, 'def@example.com')`); err != nil {
+		t.Fatalf("INSERT DEFAULT _id UUID: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT "_id" FROM "t_auto_uuid"`)
+	if err != nil {
+		t.Fatalf("SELECT t_auto_uuid: %v", err)
+	}
+	defer rows.Close()
+	autoCount := 0
+	for rows.Next() {
+		var autoID string
+		if err := rows.Scan(&autoID); err != nil {
+			t.Fatalf("Scan auto _id: %v", err)
+		}
+		if len(autoID) != 36 || autoID[14] != '4' || !strings.ContainsRune("89ab", rune(autoID[19])) || autoID != strings.ToLower(autoID) {
+			t.Fatalf("generated _id = %q, want canonical lowercase UUIDv4", autoID)
+		}
+		autoCount++
+	}
+	if autoCount != 2 {
+		t.Fatalf("auto uuid rows = %d, want 2", autoCount)
+	}
+
+	// Regression 3: temporal defaults are rejected on UUID columns.
+	for _, expr := range []string{"CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "NOW()"} {
+		ddl := `CREATE TABLE "t_bad_uuid_def" ("id" UUID DEFAULT ` + expr + `)`
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected error for %s", ddl)
+		}
+	}
 }

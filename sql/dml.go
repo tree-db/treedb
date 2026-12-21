@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
@@ -2544,6 +2545,16 @@ func nextAutoRowID() []byte {
 	return []byte(bson.NewObjectID().Hex())
 }
 
+func nextAutoUUID() ([]byte, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, fmt.Errorf("treedb/sql: generate UUID: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant 10xx
+	return []byte(query.FormatUUIDBytes(b)), nil
+}
+
 // DeclaredSchemaColumns returns the ordered declared column names for a
 // collection, matching positional INSERT column resolution order.
 func DeclaredSchemaColumns(meta collections.CollectionMeta) []string {
@@ -3280,7 +3291,16 @@ func prepareInsertRowSchema(
 		}
 		explicitIDExpr := idColIdx >= 0 && idColIdx < len(row) && !isDefaultKeywordExpr(row[idColIdx])
 		if hasDeclaredIDCol && pkSchemaIdx < 0 && !explicitIDExpr && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
-			genID := nextAutoRowID()
+			var genID []byte
+			if isUUIDDeclaredType(schema.Columns[idSchemaIdx].DeclaredType) {
+				var err error
+				genID, err = nextAutoUUID()
+				if err != nil {
+					return nil, nil, err
+				}
+			} else {
+				genID = nextAutoRowID()
+			}
 			cells[idSchemaIdx] = collections.RowString(string(genID))
 			assigned[idSchemaIdx] = false
 			explicitID = genID

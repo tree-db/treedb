@@ -113,6 +113,13 @@ func encodePKQueryValueForSeek(col collections.RowColumnDef, v query.Value) ([]b
 		return nil, false
 	case collections.RowColString:
 		if v.Kind == query.KindString {
+			if isUUIDDeclaredType(col.DeclaredType) {
+				norm, ok := query.NormalizeUUID(v.AsString())
+				if !ok {
+					return nil, false
+				}
+				return []byte(norm), true
+			}
 			return append([]byte(nil), v.Bytes...), true
 		}
 		return nil, false

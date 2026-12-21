@@ -2033,8 +2033,14 @@ func validateChildPartitionBoundsAfterBeforeTrigger(
 	qOpts query.QueryOptions,
 ) error {
 	trigs, err := matchingTriggers(mgr, childName, triggerTimingBefore, triggerEventUpdate, updCols)
-	if err != nil || len(trigs) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(trigs) == 0 {
+		parentTrigs, pErr := matchingTriggers(mgr, partMeta.Table, triggerTimingBefore, triggerEventUpdate, updCols)
+		if pErr != nil || len(parentTrigs) == 0 {
+			return pErr
+		}
 	}
 	meta, err := tx.Meta(childName)
 	if err != nil {

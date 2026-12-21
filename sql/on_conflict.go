@@ -27,6 +27,7 @@ type uniqueIndexTarget struct {
 type onConflictTarget struct {
 	matchPK          bool
 	uniqueIndexNames []string
+	updatedCount     int64
 }
 
 func indexDefinitionFields(idx collections.IndexDefinition) []string {
@@ -728,7 +729,7 @@ func execInsertOnConflictAutocommitCore(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && target.updatedCount == 0 && uniqueIndexConflictMatchesTarget(err, target.uniqueIndexNames) {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
@@ -1450,6 +1451,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 	}
 
+	target.updatedCount = updatedCount
 	if conn != nil {
 		conn.lastOnConflictInserted = insertedCount
 		conn.lastOnConflictUpdated = updatedCount

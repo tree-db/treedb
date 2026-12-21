@@ -3292,7 +3292,6 @@ type joinScopeEntry struct {
 	alias    string
 	oids     map[string]uint32
 	populate map[string]bool
-	nonText  map[string]bool
 }
 
 type selectSchemaScope struct {
@@ -3300,13 +3299,11 @@ type selectSchemaScope struct {
 	primaryAlias    string
 	primaryOIDs     map[string]uint32
 	primaryPopulate map[string]bool
-	primaryNonText  map[string]bool
 
 	joinTable    string
 	joinAlias    string
 	joinOIDs     map[string]uint32
 	joinPopulate map[string]bool
-	joinNonText  map[string]bool
 
 	extraJoins []joinScopeEntry
 
@@ -3330,29 +3327,6 @@ func colDescOIDMap(cols []colDesc) (map[string]uint32, map[string]bool) {
 		}
 	}
 	return m, populated
-}
-
-func colDescNonTextMap(cols []colDesc) map[string]bool {
-	var out map[string]bool
-	for _, col := range cols {
-		if col.nonText {
-			if out == nil {
-				out = make(map[string]bool)
-			}
-			out[col.Name] = true
-		}
-	}
-	return out
-}
-
-func isNonTextProjectedExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	switch x := e.(type) {
-	case *tdbsql.IdentExpr:
-		return scope != nil && scope.isNonTextDeclaredIdent(x)
-	case *tdbsql.CastExpr:
-		return !tdbsql.IsTextFamilyDeclaredType(x.TargetType)
-	}
-	return false
 }
 
 func (c *connHandler) describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
@@ -3423,22 +3397,18 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool, views *populateViewDescription, describeViewFields bool) *selectSchemaScope {
-	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool, map[string]bool) {
+	lookupOIDs := func(name string, explicitSchema bool) (map[string]uint32, map[string]bool) {
 		if cols, ok := ctes[name]; ok {
-			oids, pop := colDescOIDMap(cols)
-			return oids, pop, colDescNonTextMap(cols)
+			return colDescOIDMap(cols)
 		}
 		name = c.resolveDescriptionRelation(name, explicitSchema, seenViews)
-		if rs := c.lookupRowSchema(name); rs != nil {
-			if m := mapSchema(rs); len(m) > 0 {
-				return m, nil, nonTextRowSchemaMap(rs)
-			}
+		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
+			return m, nil
 		}
 		if describeViewFields {
 			if cols, hasPopulate, ok := c.describeViewCols(name, seenViews, views); ok &&
 				(hasPopulate || (views != nil && views.recheck)) {
-				oids, pop := colDescOIDMap(cols)
-				return oids, pop, nil
+				return colDescOIDMap(cols)
 			}
 		}
 		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
@@ -3446,9 +3416,9 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			for _, vc := range vcols {
 				m[vc.Name] = vc.OID
 			}
-			return m, nil, nil
+			return m, nil
 		}
-		return nil, nil, nil
+		return nil, nil
 	}
 	scope := &selectSchemaScope{
 		primaryTable: s.From.Name,
@@ -3462,9 +3432,8 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 	} else if s.From.Subquery != nil {
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
-		scope.primaryNonText = colDescNonTextMap(subCols)
 	} else {
-		scope.primaryOIDs, scope.primaryPopulate, scope.primaryNonText = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
+		scope.primaryOIDs, scope.primaryPopulate = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -3480,9 +3449,8 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		} else if s.Join.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
-			scope.joinNonText = colDescNonTextMap(subCols)
 		} else {
-			scope.joinOIDs, scope.joinPopulate, scope.joinNonText = lookupOIDs(s.Join.Table, false)
+			scope.joinOIDs, scope.joinPopulate = lookupOIDs(s.Join.Table, false)
 		}
 	}
 	for _, ej := range s.ExtraJoins {
@@ -3501,9 +3469,8 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		} else if ej.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids, entry.populate = colDescOIDMap(subCols)
-			entry.nonText = colDescNonTextMap(subCols)
 		} else {
-			entry.oids, entry.populate, entry.nonText = lookupOIDs(ej.Table, false)
+			entry.oids, entry.populate = lookupOIDs(ej.Table, false)
 		}
 		if len(entry.oids) > 0 {
 			scope.extraJoins = append(scope.extraJoins, entry)
@@ -3523,88 +3490,6 @@ func (s *selectSchemaScope) isForeignPrefix(name string) bool {
 		return false
 	}
 	return s.joinTable != "" && name == s.joinTable
-}
-
-func nonTextRowSchemaMap(rs *collections.RowSchema) map[string]bool {
-	if rs == nil {
-		return nil
-	}
-	var out map[string]bool
-	for _, sc := range rs.Columns {
-		if sc.DeclaredType != "" && !tdbsql.IsTextFamilyDeclaredType(sc.DeclaredType) {
-			if out == nil {
-				out = make(map[string]bool)
-			}
-			out[sc.Name] = true
-		}
-	}
-	return out
-}
-
-func isNonTextDeclaredArrayIdent(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	if e == nil || scope == nil {
-		return false
-	}
-	switch x := e.(type) {
-	case *tdbsql.IdentExpr:
-		return scope.isNonTextDeclaredIdent(x)
-	case *tdbsql.FuncExpr:
-		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
-		if upper == "NULLIF" && len(x.Args) > 0 {
-			return isNonTextDeclaredArrayIdent(x.Args[0], scope)
-		}
-		if upper == "COALESCE" {
-			for _, arg := range x.Args {
-				if isNonTextDeclaredArrayIdent(arg, scope) {
-					return true
-				}
-			}
-		}
-	case *tdbsql.CaseExpr:
-		for _, w := range x.Whens {
-			if isNonTextDeclaredArrayIdent(w.Result, scope) {
-				return true
-			}
-		}
-		return isNonTextDeclaredArrayIdent(x.Else, scope)
-	}
-	return false
-}
-
-func (s *selectSchemaScope) isNonTextDeclaredIdent(id *tdbsql.IdentExpr) bool {
-	if s == nil || id == nil || len(id.Parts) == 0 {
-		return false
-	}
-	if len(id.Parts) == 1 {
-		col := id.Parts[0]
-		if s.primaryOIDs[col] != 0 {
-			return s.primaryNonText[col]
-		}
-		if s.joinOIDs[col] != 0 {
-			return s.joinNonText[col]
-		}
-		for _, ej := range s.extraJoins {
-			if ej.oids[col] != 0 {
-				return ej.nonText[col]
-			}
-		}
-		return false
-	}
-	if len(id.Parts) == 2 {
-		qual, col := id.Parts[0], id.Parts[1]
-		if qual == s.primaryAlias || qual == s.primaryTable {
-			return s.primaryNonText[col]
-		}
-		if qual == s.joinAlias || qual == s.joinTable {
-			return s.joinNonText[col]
-		}
-		for _, ej := range s.extraJoins {
-			if qual == ej.alias || qual == ej.table {
-				return ej.nonText[col]
-			}
-		}
-	}
-	return false
 }
 
 func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
@@ -3997,11 +3882,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 							if oid == 0 {
 								oid = OIDText
 							}
-							cols = append(cols, colDesc{
-								Name:    sc.Name,
-								OID:     oid,
-								nonText: sc.DeclaredType != "" && !tdbsql.IsTextFamilyDeclaredType(sc.DeclaredType),
-							})
+							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
 						}
 						continue
 					}
@@ -4043,12 +3924,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if oid == 0 {
 				oid = OIDText
 			}
-			cols = append(cols, colDesc{
-				Name:     name,
-				OID:      oid,
-				populate: populate,
-				nonText:  isNonTextProjectedExpr(item.Expr, scope),
-			})
+			cols = append(cols, colDesc{Name: name, OID: oid, populate: populate})
 		}
 		return cols
 	case *tdbsql.InsertStmt:
@@ -4403,54 +4279,12 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 		return 0
 	case *tdbsql.CaseExpr:
-		n := len(x.Whens)
-		if x.Else != nil {
-			n++
-		}
-		branchOIDs := make([]uint32, n)
-		hasTextArray := false
-		for i, w := range x.Whens {
-			if isNullLiteralExpr(w.Result) {
-				continue
-			}
-			if isStringArrayExpr(w.Result, scope) {
-				branchOIDs[i] = OIDTextArray
-				hasTextArray = true
-				continue
-			}
-			oid := inferExprOID(w.Result, scope)
-			branchOIDs[i] = oid
-			if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(w.Result, scope) {
-				hasTextArray = true
-			}
-		}
-		if x.Else != nil {
-			idx := len(x.Whens)
-			if !isNullLiteralExpr(x.Else) {
-				if isStringArrayExpr(x.Else, scope) {
-					branchOIDs[idx] = OIDTextArray
-					hasTextArray = true
-				} else {
-					oid := inferExprOID(x.Else, scope)
-					branchOIDs[idx] = oid
-					if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Else, scope) {
-						hasTextArray = true
-					}
-				}
-			}
-		}
 		var out uint32
-		sawUntyped := false
-		merge := func(branch tdbsql.Expr, oid uint32) bool {
+		merge := func(branch tdbsql.Expr) bool {
 			if isNullLiteralExpr(branch) {
 				return true
 			}
-			if hasTextArray && isUntypedTextArrayCandidate(branch) && (oid == 0 || oid == OIDText) {
-				if _, isParam := branch.(*tdbsql.ParamExpr); !isParam || oid == 0 {
-					sawUntyped = true
-					return true
-				}
-			}
+			oid := inferExprOID(branch, scope)
 			if oid == 0 {
 				return false
 			}
@@ -4461,28 +4295,21 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			if out == oid {
 				return true
 			}
-			if hasTextArray && (out == OIDTextArray || out == OIDVarcharArray) && (oid == OIDTextArray || oid == OIDVarcharArray) {
-				out = OIDTextArray
-				return true
-			}
 			if (isIntOID(out) && isFloatOID(oid)) || (isFloatOID(out) && isIntOID(oid)) {
 				out = OIDFloat8
 				return true
 			}
 			return false
 		}
-		for i, w := range x.Whens {
-			if !merge(w.Result, branchOIDs[i]) {
+		for _, w := range x.Whens {
+			if !merge(w.Result) {
 				return 0
 			}
 		}
 		if x.Else != nil {
-			if !merge(x.Else, branchOIDs[len(x.Whens)]) {
+			if !merge(x.Else) {
 				return 0
 			}
-		}
-		if hasTextArray && sawUntyped && out == OIDVarcharArray {
-			return OIDTextArray
 		}
 		return out
 	case *tdbsql.FuncExpr:
@@ -4517,59 +4344,6 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDNameArray
 		case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
 			return OIDTextArray
-		case "NULLIF":
-			if len(x.Args) > 0 {
-				if isStringArrayExpr(x.Args[0], scope) {
-					return OIDTextArray
-				}
-				oid := inferExprOID(x.Args[0], scope)
-				if (oid == OIDTextArray || oid == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Args[0], scope) {
-					return oid
-				}
-				if len(x.Args) >= 2 && isUntypedTextArrayCandidate(x.Args[0]) {
-					if isStringArrayExpr(x.Args[1], scope) {
-						return OIDTextArray
-					}
-					if oid2 := inferExprOID(x.Args[1], scope); (oid2 == OIDTextArray || oid2 == OIDVarcharArray) && !isNonTextDeclaredArrayIdent(x.Args[1], scope) {
-						return OIDTextArray
-					}
-				}
-				return oid
-			}
-			return 0
-		case "COALESCE":
-			var out uint32
-			sawUntyped := false
-			for _, arg := range x.Args {
-				if isNullLiteralExpr(arg) {
-					continue
-				}
-				if _, ok := arg.(*tdbsql.ParamExpr); ok {
-					sawUntyped = true
-					continue
-				}
-				if lit, ok := arg.(*tdbsql.LiteralExpr); ok && lit.Val.Kind == query.KindString {
-					sawUntyped = true
-					continue
-				}
-				if isStringArrayExpr(arg, scope) {
-					out = OIDTextArray
-					continue
-				}
-				oid := inferExprOID(arg, scope)
-				if (oid != OIDTextArray && oid != OIDVarcharArray) || isNonTextDeclaredArrayIdent(arg, scope) {
-					return 0
-				}
-				if out == 0 {
-					out = oid
-				} else if out != oid {
-					out = OIDTextArray
-				}
-			}
-			if sawUntyped && out == OIDVarcharArray {
-				return OIDTextArray
-			}
-			return out
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND", "RANDOM":
@@ -4621,15 +4395,6 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBytea
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
-		default:
-			if oid := pgTextOrVarcharArrayCastOID(x.TargetType); oid != 0 {
-				return oid
-			}
-		}
-		return 0
-	case *tdbsql.ArrayExpr:
-		if exprContainsParseIdent(x) && isStringArrayExpr(x, scope) {
-			return OIDTextArray
 		}
 		return 0
 	default:
@@ -4637,185 +4402,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
-func exprContainsParseIdent(e tdbsql.Expr) bool {
-	if e == nil {
-		return false
-	}
-	switch x := e.(type) {
-	case *tdbsql.FuncExpr:
-		upper := strings.ToUpper(strings.TrimSpace(x.Name))
-		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
-			return true
-		}
-		for _, arg := range x.Args {
-			if exprContainsParseIdent(arg) {
-				return true
-			}
-		}
-	case *tdbsql.ArrayExpr:
-		for _, elem := range x.Elements {
-			if exprContainsParseIdent(elem) {
-				return true
-			}
-		}
-	case *tdbsql.CaseExpr:
-		for _, w := range x.Whens {
-			if exprContainsParseIdent(w.Result) {
-				return true
-			}
-		}
-		return exprContainsParseIdent(x.Else)
-	}
-	return false
-}
-
-func isNonTextConcatOperand(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	if tdbsql.IsJSONBConcatOperand(e) || isNonTextDeclaredArrayIdent(e, scope) {
-		return true
-	}
-	if bin, ok := e.(*tdbsql.BinaryExpr); ok && bin.Op == query.OpConcat {
-		return isNonTextConcatOperand(bin.Left, scope) || isNonTextConcatOperand(bin.Right, scope)
-	}
-	return false
-}
-
-func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	if e == nil {
-		return false
-	}
-	switch x := e.(type) {
-	case *tdbsql.LiteralExpr:
-		return x.Val.Kind == query.KindString
-	case *tdbsql.IdentExpr:
-		if scope != nil && scope.isNonTextDeclaredIdent(x) {
-			return false
-		}
-		return inferExprOID(x, scope) == OIDText
-	case *tdbsql.CastExpr:
-		return tdbsql.IsTextScalarCastTarget(x.TargetType)
-	case *tdbsql.BinaryExpr:
-		return x.Op == query.OpConcat && !isNonTextConcatOperand(x.Left, scope) && !isNonTextConcatOperand(x.Right, scope)
-	case *tdbsql.SubscriptExpr:
-		return inferExprOID(x.Target, scope) == OIDTextArray && !isNonTextDeclaredArrayIdent(x.Target, scope)
-	case *tdbsql.CaseExpr:
-		hasText := false
-		for _, w := range x.Whens {
-			if isNullLiteralExpr(w.Result) {
-				continue
-			}
-			if !isProvenTextScalarElem(w.Result, scope) {
-				return false
-			}
-			hasText = true
-		}
-		if x.Else != nil && !isNullLiteralExpr(x.Else) {
-			if !isProvenTextScalarElem(x.Else, scope) {
-				return false
-			}
-			hasText = true
-		}
-		return hasText
-	case *tdbsql.FuncExpr:
-		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
-		if tdbsql.IsProvenTextScalarFunc(upper) {
-			return true
-		}
-		switch upper {
-		case "NULLIF":
-			return len(x.Args) > 0 && isProvenTextScalarElem(x.Args[0], scope)
-		case "MIN", "MAX":
-			return len(x.Args) > 0 && isProvenTextScalarElem(x.Args[0], scope)
-		case "COALESCE":
-			hasText := false
-			for _, arg := range x.Args {
-				if isNullLiteralExpr(arg) {
-					continue
-				}
-				if !isProvenTextScalarElem(arg, scope) {
-					return false
-				}
-				hasText = true
-			}
-			return hasText
-		}
-	}
-	return false
-}
-
-func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
-	arr, ok := e.(*tdbsql.ArrayExpr)
-	if !ok || len(arr.Elements) == 0 {
-		return false
-	}
-	for _, elem := range arr.Elements {
-		if isNullLiteralExpr(elem) {
-			continue
-		}
-		if isProvenTextScalarElem(elem, scope) {
-			continue
-		}
-		if oid := inferExprOID(elem, scope); oid == OIDTextArray && !isNonTextDeclaredArrayIdent(elem, scope) {
-			continue
-		}
-		if isStringArrayExpr(elem, scope) {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func pgTextOrVarcharArrayCastOID(targetType string) uint32 {
-	norm := strings.ToUpper(strings.TrimSpace(targetType))
-	switch strings.TrimPrefix(norm, "PG_CATALOG.") {
-	case "_TEXT", "_NAME", "_CHAR":
-		return OIDTextArray
-	case "_VARCHAR", "_BPCHAR":
-		return OIDVarcharArray
-	}
-	hadArray := false
-	for {
-		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
-		if trimmed == norm {
-			break
-		}
-		hadArray = true
-		norm = trimmed
-	}
-	if strings.HasSuffix(norm, " ARRAY") {
-		hadArray = true
-		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
-	}
-	if !hadArray {
-		return 0
-	}
-	norm = strings.TrimPrefix(norm, "PG_CATALOG.")
-	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
-		norm = strings.TrimSpace(norm[:idx])
-	}
-	switch norm {
-	case "TEXT":
-		return OIDTextArray
-	case "VARCHAR", "CHARACTER VARYING":
-		return OIDVarcharArray
-	}
-	return 0
-}
-
 func isNullLiteralExpr(e tdbsql.Expr) bool {
 	lit, ok := e.(*tdbsql.LiteralExpr)
 	return ok && lit.Val.Kind == query.KindNull
-}
-
-func isUntypedTextArrayCandidate(e tdbsql.Expr) bool {
-	if isNullLiteralExpr(e) {
-		return true
-	}
-	if _, ok := e.(*tdbsql.ParamExpr); ok {
-		return true
-	}
-	lit, ok := e.(*tdbsql.LiteralExpr)
-	return ok && lit.Val.Kind == query.KindString
 }
 
 func isIntOID(oid uint32) bool {
@@ -5221,7 +4810,6 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			paramOID = OIDText
 		}
 		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
-		isTextArrayCoalesce := (upper == "COALESCE" || upper == "NULLIF") && inferExprOID(x, scope) == OIDTextArray
 		for i, arg := range x.Args {
 			if x.Name == "ARRAY_TO_STRING" {
 				collectArrayToStringParamOID(i, arg, out)
@@ -5233,11 +4821,6 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 					} else if i == 1 {
 						out[pe.Index] = OIDBool
 					}
-				}
-			}
-			if isTextArrayCoalesce {
-				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
-					out[pe.Index] = OIDTextArray
 				}
 			}
 			if paramOID != 0 {
@@ -5262,21 +4845,10 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
-		isTextArrayCase := inferExprOID(x, scope) == OIDTextArray
 		collectExprParamOIDs(x.Operand, scope, out)
 		for _, w := range x.Whens {
 			collectExprParamOIDs(w.Cond, scope, out)
-			if isTextArrayCase {
-				if pe, ok := w.Result.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
-					out[pe.Index] = OIDTextArray
-				}
-			}
 			collectExprParamOIDs(w.Result, scope, out)
-		}
-		if isTextArrayCase {
-			if pe, ok := x.Else.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
-				out[pe.Index] = OIDTextArray
-			}
 		}
 		collectExprParamOIDs(x.Else, scope, out)
 	}

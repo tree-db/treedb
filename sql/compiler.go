@@ -1419,9 +1419,6 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			args = append(args, el)
 		}
-		if err := coerceCaseTextArrayBranches(n, args, c.classifyTextCoalesceIdent); err != nil {
-			return nil, err
-		}
 		return query.Call("CASE", args...), nil
 
 	case *FuncExpr:
@@ -1579,9 +1576,6 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx); ok {
 			return qe, err
-		}
-		if err := coerceCoalesceParseIdentLiteralsWithCols(fn, args, c.classifyTextCoalesceIdent); err != nil {
-			return nil, err
 		}
 		return query.Call(fn.Name, args...), nil
 	}
@@ -2194,63 +2188,6 @@ func (c *selectCompiler) lookupArrayToStringColumnType(id *IdentExpr) (string, b
 		return "JSONB", false
 	}
 	return arrayToStringColumnScalarType(*col), false
-}
-
-// IsTextFamilyDeclaredType reports whether declared (with optional schema,
-// length modifier, or array suffix) names a text-family SQL type.
-func IsTextFamilyDeclaredType(declared string) bool {
-	return isTextFamilyDeclaredType(declared)
-}
-
-func isTextFamilyDeclaredType(declared string) bool {
-	norm := strings.ToUpper(strings.TrimSpace(declared))
-	for {
-		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
-		if trimmed == norm {
-			break
-		}
-		norm = trimmed
-	}
-	norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
-	norm = strings.TrimPrefix(norm, "PG_CATALOG.")
-	if idx := strings.IndexByte(norm, '('); idx >= 0 && strings.HasSuffix(norm, ")") {
-		norm = strings.TrimSpace(norm[:idx])
-	}
-	switch norm {
-	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
-		return true
-	}
-	return false
-}
-
-func (c *selectCompiler) classifyTextCoalesceIdent(id *IdentExpr) textCoalesceColClass {
-	col := c.lookupRowColumn(id)
-	if col == nil {
-		return textCoalesceColUnknown
-	}
-	if col.ArrayElementType != "" {
-		if col.DeclaredType != "" && !isTextFamilyDeclaredType(col.DeclaredType) {
-			return textCoalesceColIncompatible
-		}
-		switch strings.ToUpper(strings.TrimSpace(col.ArrayElementType)) {
-		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "NAME", "CHAR", "CHARACTER", "BPCHAR":
-			return textCoalesceColTextArray
-		default:
-			return textCoalesceColIncompatible
-		}
-	}
-	switch col.Type {
-	case collections.RowColString:
-		if col.DeclaredType != "" && !isTextFamilyDeclaredType(col.DeclaredType) {
-			return textCoalesceColIncompatible
-		}
-		return textCoalesceColTextScalar
-	case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64,
-		collections.RowColBool, collections.RowColBytes, collections.RowColJSON:
-		return textCoalesceColIncompatible
-	default:
-		return textCoalesceColUnknown
-	}
 }
 
 func (c *selectCompiler) lookupRowColumn(id *IdentExpr) *collections.RowColumnDef {

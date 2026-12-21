@@ -346,9 +346,6 @@ func arrayToStringElementType(expr Expr, lookup arrayToStringColumnLookup) strin
 	case *CastExpr:
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if isTextOrVarcharNormTarget(typ) {
-			if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) {
-				return strings.ToUpper(raw)
-			}
 			return "TEXT"
 		}
 		return typ
@@ -371,11 +368,6 @@ func arrayToStringProjectedType(expr Expr) string {
 	case *CastExpr:
 		typ, _ := normalizeCastTargetType(x.TargetType)
 		if elem, _, array := strings.Cut(typ, "[]"); array {
-			if elem == "TEXT" {
-				if raw := strings.TrimSpace(x.TargetType); raw != "" && !isTextFamilyDeclaredType(raw) && !isInternalTextArrayAlias(raw) {
-					return strings.ToUpper(raw)
-				}
-			}
 			return elem + "[]"
 		}
 		if typ == "TEXT" {
@@ -392,14 +384,6 @@ func arrayToStringProjectedType(expr Expr) string {
 			return "TEXT"
 		}
 		return typ
-	case *FuncExpr:
-		if exprIsTextArrayForCoalesce(x, nil) {
-			return "TEXT[]"
-		}
-	case *CaseExpr:
-		if exprIsTextArrayForCoalesce(x, nil) {
-			return "TEXT[]"
-		}
 	case *LiteralExpr:
 		if x.Val.Kind == query.KindString {
 			return "TEXT"
@@ -407,15 +391,6 @@ func arrayToStringProjectedType(expr Expr) string {
 		return arrayToStringElementType(x, nil)
 	}
 	return ""
-}
-
-func isInternalTextArrayAlias(raw string) bool {
-	norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(raw)), "PG_CATALOG.")
-	switch norm {
-	case "_TEXT", "_VARCHAR", "_NAME", "_CHAR", "_BPCHAR":
-		return true
-	}
-	return false
 }
 
 func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
@@ -435,9 +410,6 @@ func arrayToStringColumnScalarType(col collections.RowColumnDef) string {
 	case collections.RowColBool:
 		return "BOOL"
 	case collections.RowColString:
-		if decl := rowDeclaredSQLType(col); decl != "" && !isTextFamilyDeclaredType(decl) {
-			return decl
-		}
 		return "TEXT"
 	case collections.RowColBytes:
 		return "BYTEA"

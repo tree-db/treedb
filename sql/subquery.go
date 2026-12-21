@@ -269,34 +269,6 @@ func (t *memTable) lookupArrayToStringColumnType(id *IdentExpr) (string, bool) {
 	return "", false
 }
 
-func (t *memTable) classifyTextCoalesceIdent(id *IdentExpr) textCoalesceColClass {
-	if t == nil || id == nil {
-		return textCoalesceColUnknown
-	}
-	slot, subPath, ok := t.resolveIdent(id)
-	if !ok || subPath != "" {
-		return textCoalesceColUnknown
-	}
-	if slot < len(t.scalarTypes) && t.scalarTypes[slot] != "" {
-		typ := strings.ToUpper(strings.TrimSpace(t.scalarTypes[slot]))
-		isArr := t.isPGArray(slot) || strings.HasSuffix(typ, "[]") || strings.HasSuffix(typ, " ARRAY")
-		if isArr {
-			if isTextFamilyDeclaredType(typ) {
-				return textCoalesceColTextArray
-			}
-			return textCoalesceColIncompatible
-		}
-		if isTextFamilyDeclaredType(typ) {
-			return textCoalesceColTextScalar
-		}
-		return textCoalesceColIncompatible
-	}
-	if t.isJSONB(slot) {
-		return textCoalesceColIncompatible
-	}
-	return textCoalesceColUnknown
-}
-
 func setMemScalarType(types *[]string, slot int, typ string) {
 	if typ == "" {
 		return
@@ -5903,9 +5875,6 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		return liftAndCompileCustomMemExpr(e, tbl, params)
 
 	case *CaseExpr:
-		if exprIsTextArrayForCoalesce(n, tbl.classifyTextCoalesceIdent) {
-			return liftAndCompileCustomMemExpr(e, tbl, params)
-		}
 		var opCE *compiledMemExpr
 		if n.Operand != nil {
 			var err error
@@ -6481,9 +6450,6 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			args = append(args, el)
 		}
-		if err := coerceCaseTextArrayBranches(n, args, tbl.classifyTextCoalesceIdent); err != nil {
-			return nil, err
-		}
 		return query.Call("CASE", args...), nil
 	case *FuncExpr:
 		if n.Name == "ARRAY_TO_STRING" {
@@ -6575,9 +6541,6 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		if qe, ok, err := lowerPGCatalogFunc(n, args, sessionLookup, catalogCtx); ok {
 			return qe, err
-		}
-		if err := coerceCoalesceParseIdentLiteralsWithCols(n, args, tbl.classifyTextCoalesceIdent); err != nil {
-			return nil, err
 		}
 		return query.Call(n.Name, args...), nil
 	default:

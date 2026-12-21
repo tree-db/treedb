@@ -677,6 +677,17 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("jsonb_build_object under tight MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
 	}
 
+	// Direct database/sql autocommit failure rolls back setting mutations made during the statement.
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'stable-app', false)`).Scan(&appName); err != nil || appName != "stable-app" {
+		t.Fatalf("set_config application_name stable-app = (%q, %v)", appName, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.jsonb_build_object(NULL, pg_catalog.set_config('application_name', 'leaked', false))`).Scan(&appName); err == nil {
+		t.Fatalf("expected error from jsonb_build_object(NULL, set_config(...))")
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
+		t.Fatalf("post-failed-autocommit application_name = (%q, %v), want ('stable-app', nil)", appName, err)
+	}
+
 	// Direct database/sql rejects isolation mutation via set_config with SQLSTATE 0A000.
 	for _, isoKey := range []string{"default_transaction_isolation", "transaction_isolation"} {
 		if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('`+isoKey+`', 'serializable', false)`).Scan(&tightOut); err == nil {

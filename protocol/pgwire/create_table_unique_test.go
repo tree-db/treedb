@@ -36,4 +36,17 @@ func TestPGWire_CreateTableUniqueConstraints(t *testing.T) {
 	mustTag(`INSERT INTO multi_u (a, b) VALUES ('x', 1)`, "INSERT 0 1")
 	mustTag(`INSERT INTO multi_u (a, b) VALUES ('x', 2)`, "INSERT 0 1")
 	mustCode(`INSERT INTO multi_u (a, b) VALUES ('x', 1)`, SQLStateUniqueViolation)
+
+	// 4. NULLS DISTINCT default on nullable single-column and composite UNIQUE.
+	mustTag(`CREATE TABLE null_u (id SERIAL PRIMARY KEY, a INT, b INT, UNIQUE (a, b))`, "CREATE TABLE")
+	mustTag(`INSERT INTO null_u (a, b) VALUES (1, NULL)`, "INSERT 0 1")
+	mustTag(`INSERT INTO null_u (a, b) VALUES (1, NULL)`, "INSERT 0 1")
+	mustTag(`INSERT INTO null_u (a, b) VALUES (NULL, NULL)`, "INSERT 0 1")
+	mustTag(`INSERT INTO null_u (a, b) VALUES (NULL, NULL)`, "INSERT 0 1")
+	mustTag(`INSERT INTO null_u (a, b) VALUES (1, 2)`, "INSERT 0 1")
+	mustCode(`INSERT INTO null_u (a, b) VALUES (1, 2)`, SQLStateUniqueViolation)
+
+	// 5. Unsupported ALTER TABLE ADD COLUMN ... UNIQUE and partitioned parent UNIQUE fail closed with 0A000.
+	mustCode(`ALTER TABLE null_u ADD COLUMN email TEXT UNIQUE`, "0A000")
+	mustCode(`CREATE TABLE part_u (id INT, email TEXT UNIQUE) PARTITION BY RANGE (id)`, "0A000")
 }

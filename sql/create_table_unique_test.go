@@ -97,6 +97,58 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 			t.Fatalf("missing column error = %v, want SQLSTATE 42703", err)
 		}
 	}
+
+	// 7. ALTER TABLE ADD COLUMN ... UNIQUE fails closed (ErrUnsupportedSQL).
+	alterMustExec(t, db, `CREATE TABLE alt_u (id INT PRIMARY KEY)`)
+	if _, err := db.Exec(`ALTER TABLE alt_u ADD COLUMN email TEXT UNIQUE`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ALTER TABLE ADD COLUMN UNIQUE: got %v, want ErrUnsupportedSQL", err)
+	}
+
+	// 8. UNIQUE constraints on partitioned parent tables fail closed (SQLSTATE 0A000).
+	if _, err := db.Exec(`CREATE TABLE part_u (id INT, email TEXT UNIQUE) PARTITION BY RANGE (id)`); err == nil {
+		t.Fatalf("expected error for UNIQUE on partitioned parent table")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("partitioned UNIQUE error = %v, want SQLSTATE 0A000", err)
+		}
+	}
+
+	// 9. PostgreSQL NULLS DISTINCT default: multiple NULLs allowed for single
+	// and composite UNIQUE constraints; duplicate non-NULLs still rejected.
+	alterMustExec(t, db, `CREATE TABLE null_u (
+		id SERIAL PRIMARY KEY,
+		email TEXT UNIQUE
+	)`)
+	nuMeta := createTableLikeMeta(t, mgr, "null_u")
+	if len(nuMeta.Indexes) != 1 || !nuMeta.Indexes[0].Sparse || !nuMeta.Indexes[0].Unique {
+		t.Fatalf("expected sparse unique index on null_u, got %+v", nuMeta.Indexes)
+	}
+	alterMustExec(t, db, `INSERT INTO null_u (email) VALUES (NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_u (email) VALUES (NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_u (email) VALUES ('a@example.com')`)
+	if _, err := db.Exec(`INSERT INTO null_u (email) VALUES ('a@example.com')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate non-NULL null_u.email: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	alterMustExec(t, db, `CREATE TABLE null_multi_u (
+		id SERIAL PRIMARY KEY,
+		a INT,
+		b INT,
+		UNIQUE (a, b)
+	)`)
+	nmMeta := createTableLikeMeta(t, mgr, "null_multi_u")
+	if len(nmMeta.Indexes) != 1 || !nmMeta.Indexes[0].Sparse || !nmMeta.Indexes[0].Unique {
+		t.Fatalf("expected sparse unique index on null_multi_u, got %+v", nmMeta.Indexes)
+	}
+	alterMustExec(t, db, `INSERT INTO null_multi_u (a, b) VALUES (1, NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_multi_u (a, b) VALUES (1, NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_multi_u (a, b) VALUES (NULL, NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_multi_u (a, b) VALUES (NULL, NULL)`)
+	alterMustExec(t, db, `INSERT INTO null_multi_u (a, b) VALUES (1, 2)`)
+	if _, err := db.Exec(`INSERT INTO null_multi_u (a, b) VALUES (1, 2)`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate non-NULL null_multi_u(1,2): got %v, want ErrUniqueIndexConflict", err)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {

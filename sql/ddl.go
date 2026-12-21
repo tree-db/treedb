@@ -1621,6 +1621,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 		}
 		uniqueConstraints = append(uniqueConstraints, stmt.UniqueConstraints...)
 		if len(uniqueConstraints) > 0 {
+			if stmt.PartitionBy != nil {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UNIQUE constraints are not supported on partitioned table %q", stmt.Name),
+				}
+			}
 			var (
 				metas []collections.CollectionMeta
 				lErr  error
@@ -1669,6 +1675,10 @@ func buildCreateTableMetaWithTxAndCatalog(
 					Kind:    IndexKindBTree,
 					Unique:  true,
 					Columns: idxCols,
+					// PostgreSQL UNIQUE defaults to NULLS DISTINCT; Sparse skips
+					// indexing when any key component is NULL/missing while still
+					// enforcing uniqueness across fully non-NULL tuples.
+					Options: []DDLOption{{Key: "sparse", Value: "true"}},
 				})
 				if idxErr != nil {
 					return idxErr

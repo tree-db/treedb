@@ -4306,6 +4306,9 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if col.PrimaryKey {
 		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN does not support PRIMARY KEY", ErrUnsupportedSQL)
 	}
+	if len(col.UniqueConstraints) > 0 {
+		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN does not support UNIQUE", ErrUnsupportedSQL)
+	}
 	if col.DefaultExpr != "" {
 		return nil, fmt.Errorf("%w: ALTER TABLE ... ADD COLUMN ... DEFAULT is not supported", ErrUnsupportedSQL)
 	}

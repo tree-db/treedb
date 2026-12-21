@@ -1338,11 +1338,27 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		updCols := updateAssignmentColumns(s.Assignments)
 		var res driver.Result
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			stmtCtx := ctx
+			var capPF *preflightedChildUpdate
+			if s.From != nil {
+				if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && !isPart {
+					var capErr error
+					capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+					if capErr != nil {
+						return capErr
+					}
+				}
+			}
+			if capPF != nil {
+				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
+				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+					return err
+				}
+			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			if len(s.Returning) > 0 {
-				rows, err := c.execUpdateReturningInTx(ctx, s, params)
+				rows, err := c.execUpdateReturningInTx(stmtCtx, s, params)
 				if err != nil {
 					return err
 				}
@@ -1362,7 +1378,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
 				return err
 			}
-			n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
+			n, err := execUpdateInTx(stmtCtx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return err
 			}
@@ -3102,11 +3118,27 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		updCols := updateAssignmentColumns(s.Assignments)
 		var rows driver.Rows
 		err = c.withTriggerStmtSavepoint(s.Table, func() error {
-			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+			stmtCtx := ctx
+			var capPF *preflightedChildUpdate
+			if s.From != nil {
+				if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && !isPart {
+					var capErr error
+					capPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+					if capErr != nil {
+						return capErr
+					}
+				}
+			}
+			if capPF != nil {
+				stmtCtx = withPreflightedChildUpdate(ctx, capPF)
+				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(capPF.matchedIDs))); err != nil {
+					return err
+				}
+			} else if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
 				return err
 			}
 			var rErr error
-			rows, rErr = c.execUpdateReturningInTx(ctx, s, params)
+			rows, rErr = c.execUpdateReturningInTx(stmtCtx, s, params)
 			if rErr != nil {
 				return rErr
 			}

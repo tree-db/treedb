@@ -4818,3 +4818,100 @@ func TestColumnDefaultsPartitionedReturningAndVolatileFromTriggers(t *testing.T)
 		t.Fatalf("0-match volatile UPDATE FROM fired BEFORE trigger: count=%d (err=%v), want 2", bCnt, err)
 	}
 }
+
+func TestColumnDefaultsPointMissingBeforeTriggerAndOrdinaryTxFromTrigger(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Missing point-target PK on partitioned table with child BEFORE UPDATE trigger
+	// and volatile DEFAULT must affect 0 rows, fire 0 triggers, and not advance sequence.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_miss_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_miss_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_miss_s'), w DOUBLE PRECISION) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_miss: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss_c1 PARTITION OF part_miss FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_miss_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_miss_fn() RETURNS TRIGGER AS $$ INSERT INTO part_miss_log (msg) VALUES ('m'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_miss_t1 BEFORE UPDATE ON part_miss_c1 FOR EACH ROW EXECUTE FUNCTION part_miss_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_miss (id, v, w) VALUES (10, 5, 0.5)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	res, err := conn.ExecContext(ctx, `UPDATE part_miss SET v = DEFAULT, w = random() WHERE id = 11`)
+	if err != nil {
+		t.Fatalf("UPDATE missing PK: %v", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected != 0 {
+		t.Fatalf("affected=%d, want 0", affected)
+	}
+	var cnt, cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_miss_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("missing PK fired BEFORE trigger: count=%d (err=%v), want 0", cnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_miss_s')`).Scan(&cur); err != nil || cur != 0 {
+		t.Fatalf("missing PK advanced sequence: currval=%d (err=%v), want 0", cur, err)
+	}
+
+	// 2. Ordinary transactional UPDATE ... FROM with volatile predicate and
+	// FOR EACH ROW BEFORE UPDATE trigger must evaluate the predicate exactly once.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('cond_tx_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval cond_tx_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_t (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_t: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_s (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_tx_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE ord_tx_log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION ord_tx_fn() RETURNS TRIGGER AS $$ INSERT INTO ord_tx_log (msg) VALUES ('o'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION ord_tx_fn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER ord_tx_t1 BEFORE UPDATE ON ord_tx_t FOR EACH ROW EXECUTE FUNCTION ord_tx_fn()`); err != nil {
+		t.Fatalf("CREATE TRIGGER ord_tx_t1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_tx_t (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatalf("INSERT ord_tx_t: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_tx_s (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ord_tx_s: %v", err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ord_tx_t SET v = DEFAULT FROM ord_tx_s WHERE ord_tx_t.id = ord_tx_s.id AND nextval('cond_tx_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ordinary tx UPDATE FROM volatile predicate: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('cond_tx_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("ordinary tx volatile predicate re-evaluated: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM ord_tx_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("ordinary tx 0-match fired BEFORE trigger: count=%d (err=%v), want 0", cnt, err)
+	}
+}

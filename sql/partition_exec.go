@@ -1811,7 +1811,11 @@ func captureChildUpdateForBeforeTriggers(
 	if pointID, ok, err := extractPointIDPredicateForSchema(childStmt.Where, params, schema, childStmt.Table, dmlTargetAlias(childStmt.Table, childStmt.Alias)); err != nil {
 		return nil, err
 	} else if ok {
-		ids = [][]byte{pointID}
+		if _, found, err := tx.GetInto(childStmt.Table, pointID, nil); err != nil {
+			return nil, err
+		} else if found {
+			ids = [][]byte{pointID}
+		}
 	} else {
 		ids, err = resolveMatchingIDsInTx(ctx, childCol, mgr, tx, staged, childStmt.Table, childStmt.Alias, childStmt.Where, params, qOpts)
 		if err != nil {

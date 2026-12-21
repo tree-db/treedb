@@ -2268,6 +2268,258 @@ func TestPrepareReadOnly_CountTouchedOldEntriesRejectsShadowedMalformedPrimaryBa
 	}
 }
 
+func TestPrepareReadOnly_CountTouchedOldEntriesRejectsOversizedBatchPrimaryDirectory(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetPrimaryDirectory(true)
+
+	type internalEntry struct {
+		key   []byte
+		child page.ChildRef
+	}
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	// Separate healthy left subtree ("a" range) and malformed right subtree ("z" range).
+	subA := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"a", "1"}}))}})
+	subB := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"z", "2"}}))},
+		{key: []byte{}, child: page.PageChildRef(buildLeaf([][2]string{{"zz", "3"}}))},
+	})
+	baseRoot := buildInternal([]internalEntry{
+		{key: []byte{}, child: page.PageChildRef(subA)},
+		{key: []byte("m"), child: page.PageChildRef(subB)},
+	})
+
+	// Existing directory entry targets subB, disjoint from the incoming "a..." batch.
+	dirRoot, err := z.RebasePrimaryRoot(baseRoot, 1, []node.PrimaryDirectoryEntry{
+		{Key: []byte("z"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyDirRoot, err := z.RebasePrimaryRoot(subA, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ops := make([]batch.Entry, node.PrimaryDirectoryMaxEntries+1)
+	for i := range ops {
+		ops[i] = batch.Entry{
+			Type:     batch.OpPut,
+			Key:      []byte(fmt.Sprintf("a%03d", i)),
+			Value:    []byte("v"),
+			Revision: page.EntryRevision(i + 2),
+		}
+	}
+
+	if _, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+	}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("expected ErrReadOnlyPrepareProfileLimit for oversized batch on non-empty directory, got %v", err)
+	}
+	if _, err := z.PrepareReadOnlyPlan(emptyDirRoot, ops, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+	}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("expected ErrReadOnlyPrepareProfileLimit for oversized batch on empty directory, got %v", err)
+	}
+
+	oversizedKey := make([]byte, page.PageSize-node.PrimaryDirectoryHeapOffset+1)
+	oversizedKey[0] = 'a'
+	if _, err := z.PrepareReadOnlyPlan(emptyDirRoot, []batch.Entry{
+		{Type: batch.OpPut, Key: oversizedKey, Value: []byte("v"), Revision: 2},
+	}, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+	}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+		t.Fatalf("expected ErrReadOnlyPrepareProfileLimit for oversized key bytes on empty directory, got %v", err)
+	}
+}
+
+func TestPrepareReadOnly_CountTouchedOldEntriesEnforcesLeafBudgetOnShadowedPrimaryBase(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	alloc := &MockAllocator{p: p}
+	z := New(p, alloc)
+	z.SetPrimaryDirectory(true)
+
+	type internalEntry struct {
+		key   []byte
+		child page.ChildRef
+	}
+	buildLeaf := func(kvs [][2]string) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newLeafBuilder(data, nil)
+		b.SetPageID(id)
+		for _, kv := range kvs {
+			if err := b.AddLeafEntry([]byte(kv[0]), []byte(kv[1]), node.FlagInline, page.ValuePtr{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+	buildInternal := func(entries []internalEntry) uint64 {
+		id, err := alloc.Alloc(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := p.GetForWrite(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := z.newBuilderForType(data, page.PageTypeInternal, nil)
+		b.SetPageID(id)
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.child); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.FinishNoNode()
+		return id
+	}
+
+	if _, err := alloc.Alloc(0); err != nil {
+		t.Fatal(err)
+	}
+	leafID := buildLeaf([][2]string{{"a", "1"}, {"b", "2"}, {"c", "3"}})
+	healthyBase := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(leafID)}})
+	dirRoot, err := z.RebasePrimaryRoot(healthyBase, 1, []node.PrimaryDirectoryEntry{
+		{Key: []byte("m"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ops := []batch.Entry{{Type: batch.OpPut, Key: []byte("m"), Value: []byte("new"), Revision: 2}}
+
+	// Directory (depth 1) + healthy internal base (depth 2) fit in (2, 2),
+	// but the depth-3 page-backed leaf must be rejected.
+	for _, tc := range []struct {
+		name  string
+		pages uint64
+		depth uint32
+		ents  uint64
+	}{
+		{name: "pages_and_depth_stop_at_base", pages: 2, depth: 2},
+		{name: "pages_stop_at_base", pages: 2, depth: 3},
+		{name: "depth_stops_at_base", pages: 3, depth: 2},
+		{name: "entries_exclude_leaf", pages: 3, depth: 3, ents: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{
+				CountTouchedOldEntries: true,
+				MaxTouchedPages:        tc.pages,
+				MaxTouchedDepth:        tc.depth,
+				MaxTouchedOldEntries:   tc.ents,
+			}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+				t.Fatalf("got err=%v want ErrReadOnlyPrepareProfileLimit", err)
+			}
+		})
+	}
+
+	res, err := z.PrepareReadOnlyPlan(dirRoot, ops, nil, ReadOnlyPrepareOptions{
+		CountTouchedOldEntries: true,
+		MaxTouchedPages:        3,
+		MaxTouchedDepth:        3,
+		MaxTouchedOldEntries:   5,
+	})
+	if err != nil {
+		t.Fatalf("expected budget (pages=3, depth=3, entries=5) to succeed, got %v", err)
+	}
+	if res.TouchedOldPages != 3 || res.TouchedOldLeafPages != 1 || res.TouchedOldLeafEntries != 3 || res.MaxTouchedDepth != 3 {
+		t.Fatalf("unexpected profile counts: pages=%d leafPages=%d leafEntries=%d maxDepth=%d",
+			res.TouchedOldPages, res.TouchedOldLeafPages, res.TouchedOldLeafEntries, res.MaxTouchedDepth)
+	}
+
+	// Verify budget checks happen BEFORE loading the child page: pointing the
+	// internal base at an unallocated page ID must still return
+	// ErrReadOnlyPrepareProfileLimit instead of a pager read error.
+	oobBase := buildInternal([]internalEntry{{key: []byte{}, child: page.PageChildRef(p.PageCount() + 100)}})
+	oobDir, err := z.RebasePrimaryRoot(oobBase, 1, []node.PrimaryDirectoryEntry{
+		{Key: []byte("m"), Revision: 1, Kind: node.PrimaryAbsence, ClassSlot: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		pages uint64
+		depth uint32
+	}{
+		{name: "oob_pages_and_depth_stop_before_load", pages: 2, depth: 2},
+		{name: "oob_pages_stop_before_load", pages: 2, depth: 3},
+		{name: "oob_depth_stops_before_load", pages: 3, depth: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := z.PrepareReadOnlyPlan(oobDir, ops, nil, ReadOnlyPrepareOptions{
+				CountTouchedOldEntries: true,
+				MaxTouchedPages:        tc.pages,
+				MaxTouchedDepth:        tc.depth,
+			}); !errors.Is(err, ErrReadOnlyPrepareProfileLimit) {
+				t.Fatalf("got err=%v want ErrReadOnlyPrepareProfileLimit before loading child", err)
+			}
+		})
+	}
+}
+
 func TestPrepareReadOnlyAndApply_RepairsLegacyEmptyLeafLogRefAndAccountsRefs(t *testing.T) {
 	dir := t.TempDir()
 	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)

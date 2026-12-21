@@ -5268,4 +5268,27 @@ func TestColumnDefaultsParentBeforeTriggerBoundsAndOnConflictSameIndexUnique(t *
 	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_aoob`).Scan(&gotK); err != nil || gotK != 4 {
 		t.Fatalf("AFTER UPDATE trigger expected rollback to k=4, got k=%d err=%v", gotK, err)
 	}
+
+	// 4. Parent AFTER UPDATE OF v trigger setting k = 99 on [1,10) partition must be rejected and rolled back.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_paoob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE pt_paoob_c1 PARTITION OF pt_paoob FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION pt_paoob_fn() RETURNS TRIGGER AS $$ UPDATE pt_paoob_c1 SET k = 99 WHERE k = 4; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER pt_paoob_t1 AFTER UPDATE OF v ON pt_paoob FOR EACH ROW EXECUTE FUNCTION pt_paoob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO pt_paoob (k, v) VALUES (4, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE pt_paoob SET v = DEFAULT WHERE k = 4`); err == nil {
+		t.Fatal("expected parent AFTER UPDATE trigger out-of-bounds error")
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM pt_paoob`).Scan(&gotK); err != nil || gotK != 4 {
+		t.Fatalf("parent AFTER UPDATE trigger expected rollback to k=4, got k=%d err=%v", gotK, err)
+	}
 }

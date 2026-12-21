@@ -681,6 +681,23 @@ func execInsertOnConflictReturningAutocommit(
 	return rows, err
 }
 
+func equalExtractedIndexKeys(a, b [][][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if len(a[i]) != len(b[i]) {
+			return false
+		}
+		for j := range a[i] {
+			if !bytes.Equal(a[i][j], b[i][j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func uniqueIndexConflictMatchesTarget(err error, targetNames []string) bool {
 	if err == nil || len(targetNames) == 0 {
 		return false
@@ -1400,14 +1417,18 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 
 		if len(target.uniqueIndexNames) > 0 {
-			dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
-			if dErr != nil {
-				rollbackStmt()
-				return 0, target, nil, dErr
-			}
-			if dupFound && !bytes.Equal(dupID, conflictID) {
-				rollbackStmt()
-				return 0, target, nil, fmt.Errorf("%w: duplicate key value violates unique constraint in ON CONFLICT DO UPDATE", collections.ErrUniqueIndexConflict)
+			oldKeys, okErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, existingDoc, stagedRaw)
+			newKeys, nkErr := collections.ExtractIndexKeysForDocument(meta, target.uniqueIndexNames, replDoc, replRawJSON)
+			if okErr != nil || nkErr != nil || !equalExtractedIndexKeys(oldKeys, newKeys) {
+				dupID, _, dupFound, dErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, replDoc, replRawJSON)
+				if dErr != nil {
+					rollbackStmt()
+					return 0, target, nil, dErr
+				}
+				if dupFound && !bytes.Equal(dupID, conflictID) {
+					rollbackStmt()
+					return 0, target, nil, fmt.Errorf("%w: duplicate key value violates unique constraint in ON CONFLICT DO UPDATE", collections.ErrUniqueIndexConflict)
+				}
 			}
 		}
 

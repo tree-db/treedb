@@ -2083,6 +2083,33 @@ func validateChildPartitionBoundsAfterTrigger(
 	return nil
 }
 
+func validatePartitionedUpdateBoundsAfterParentAfterTrigger(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	staged map[string]map[string][]byte,
+	partMeta *TablePartitionMeta,
+	stmt *UpdateStmt,
+	updCols []string,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) error {
+	trigs, err := matchingTriggers(mgr, stmt.Table, triggerTimingAfter, triggerEventUpdate, updCols)
+	if err != nil || len(trigs) == 0 {
+		return err
+	}
+	_, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := validateChildPartitionBoundsAfterTrigger(ctx, mgr, tx, staged, partMeta, colTypes, child.Name, triggerTimingAfter, updCols, qOpts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func execPartitionedUpdateInTx(
 	ctx context.Context,
 	conn *sqlConn,

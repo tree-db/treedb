@@ -1380,6 +1380,11 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
 					return err
 				}
+				if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+					if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+						return err
+					}
+				}
 				res = driver.RowsAffected(n)
 				return nil
 			}
@@ -1395,6 +1400,11 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			}
 			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
 				return err
+			}
+			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+				if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+					return err
+				}
 			}
 			res = driver.RowsAffected(n)
 			return nil
@@ -3168,6 +3178,13 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 				_ = rows.Close()
 				rows = nil
 				return err
+			}
+			if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr == nil && isPart {
+				if err := validatePartitionedUpdateBoundsAfterParentAfterTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, s, updCols, params, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
+					_ = rows.Close()
+					rows = nil
+					return err
+				}
 			}
 			return nil
 		})

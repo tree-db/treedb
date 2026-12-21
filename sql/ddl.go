@@ -799,10 +799,10 @@ func createTableCollectionWithStatus(mgr *collections.CollectionManager, meta co
 }
 
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
-	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
-	// expanding LIKE sources if the destination table already exists (e.g.
-	// when the original LIKE source has since been dropped).
-	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+	// For CREATE TABLE IF NOT EXISTS, short-circuit before expanding LIKE
+	// sources or validating constraint/index name collisions if the destination
+	// table already exists.
+	if stmt.IfNotExists {
 		exists, err := tableExists(mgr, stmt.Name)
 		if err != nil {
 			return err
@@ -1829,6 +1829,38 @@ func expandCreateTableLikes(
 				continue
 			}
 			addMetaRelationNames(takenNames, m)
+		}
+		for _, cc := range stmt.Checks {
+			if cc.Name != "" {
+				takenNames[cc.Name] = struct{}{}
+			}
+		}
+		for _, fk := range stmt.ForeignKeys {
+			if fk.Name != "" {
+				takenNames[fk.Name] = struct{}{}
+			}
+		}
+		for _, uc := range stmt.UniqueConstraints {
+			if uc.Name != "" {
+				takenNames[uc.Name] = struct{}{}
+			}
+		}
+		for _, col := range stmt.Columns {
+			for _, cc := range col.Checks {
+				if cc.Name != "" {
+					takenNames[cc.Name] = struct{}{}
+				}
+			}
+			for _, fk := range col.ForeignKeys {
+				if fk.Name != "" {
+					takenNames[fk.Name] = struct{}{}
+				}
+			}
+			for _, uc := range col.UniqueConstraints {
+				if uc.Name != "" {
+					takenNames[uc.Name] = struct{}{}
+				}
+			}
 		}
 		return nil
 	}

@@ -269,6 +269,23 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if dcMeta := createTableLikeMeta(t, mgr, "drop_cc"); len(dcMeta.Indexes) != 0 {
 		t.Fatalf("expected no indexes left on drop_cc, got %+v", dcMeta.Indexes)
 	}
+
+	// 19. CREATE TABLE IF NOT EXISTS with named UNIQUE constraint is idempotent.
+	alterMustExec(t, db, `CREATE TABLE IF NOT EXISTS ine_named_u (id INT PRIMARY KEY, email TEXT CONSTRAINT email_u UNIQUE)`)
+	alterMustExec(t, db, `CREATE TABLE IF NOT EXISTS ine_named_u (id INT PRIMARY KEY, email TEXT CONSTRAINT email_u UNIQUE)`)
+
+	// 20. Copied constraint-backed index via LIKE ... INCLUDING INDEXES does not
+	// collide with destination CHECK constraint names.
+	alterMustExec(t, db, `CREATE TABLE like_src_u (id INT PRIMARY KEY, a INT UNIQUE)`)
+	alterMustExec(t, db, `CREATE TABLE like_dst_chk (LIKE like_src_u INCLUDING INDEXES, CONSTRAINT like_dst_chk_a_idx CHECK (a > 0))`)
+	ldMeta := createTableLikeMeta(t, mgr, "like_dst_chk")
+	if len(ldMeta.Indexes) != 1 || ldMeta.Indexes[0].Name == "like_dst_chk_a_idx" || !ldMeta.Indexes[0].Constraint {
+		t.Fatalf("expected copied UNIQUE index name distinct from CHECK name, got %+v", ldMeta.Indexes)
+	}
+	alterMustExec(t, db, `ALTER TABLE like_dst_chk DROP CONSTRAINT like_dst_chk_a_idx`)
+	if after := createTableLikeMeta(t, mgr, "like_dst_chk"); len(after.Indexes) != 1 {
+		t.Fatalf("dropping CHECK must keep copied UNIQUE constraint index, got %+v", after.Indexes)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -391,5 +408,20 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if dc2Meta := createTableLikeMeta(t, mgr, "tx_drop_cc2"); len(dc2Meta.Indexes) != 0 {
 		t.Fatalf("expected no indexes left on tx_drop_cc2, got %+v", dc2Meta.Indexes)
+	}
+
+	// Transactional CREATE TABLE IF NOT EXISTS with named UNIQUE constraint is idempotent.
+	tx6, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN tx6: %v", err)
+	}
+	if _, err := tx6.Exec(`CREATE TABLE IF NOT EXISTS tx_ine_named_u (id INT PRIMARY KEY, email TEXT CONSTRAINT tx_email_u UNIQUE)`); err != nil {
+		t.Fatalf("first tx CREATE TABLE IF NOT EXISTS: %v", err)
+	}
+	if _, err := tx6.Exec(`CREATE TABLE IF NOT EXISTS tx_ine_named_u (id INT PRIMARY KEY, email TEXT CONSTRAINT tx_email_u UNIQUE)`); err != nil {
+		t.Fatalf("second tx CREATE TABLE IF NOT EXISTS: %v", err)
+	}
+	if err := tx6.Commit(); err != nil {
+		t.Fatalf("COMMIT tx6: %v", err)
 	}
 }

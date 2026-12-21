@@ -313,7 +313,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if stmt.AsSelect != nil {
 		return c.execCreateTableAsSelectInTx(ctx, stmt, params)
 	}
-	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+	if stmt.IfNotExists {
 		exists, err := c.activeTx.CollectionExistsInTx(stmt.Name)
 		if err != nil {
 			return nil, err

@@ -1230,4 +1230,13 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT (SELECT "u" FROM "t_uuid_cmp" WHERE "id" = 1) = '`+upperID+`'`).Scan(&subqEq); err != nil || !subqEq {
 		t.Fatalf("scalar subquery UUID eq uppercase = %v err=%v, want true", subqEq, err)
 	}
+
+	// Regression 33: IN / NOT IN subquery normalizes UUID probe and member values.
+	var inSubq, notInSubq bool
+	if err := db.QueryRowContext(ctx, `SELECT '`+upperID+`' IN (SELECT "u" FROM "t_uuid_cmp")`).Scan(&inSubq); err != nil || !inSubq {
+		t.Fatalf("uppercase IN (SELECT u ...) = %v err=%v, want true", inSubq, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT '`+upperID+`' NOT IN (SELECT "u" FROM "t_uuid_cmp")`).Scan(&notInSubq); err != nil || notInSubq {
+		t.Fatalf("uppercase NOT IN (SELECT u ...) = %v err=%v, want false", notInSubq, err)
+	}
 }

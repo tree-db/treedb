@@ -3883,6 +3883,16 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.columns) != 1 {
 			return nil, fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
+		subIsUUID := len(tbl.scalarTypes) > 0 && isUUIDDeclaredType(tbl.scalarTypes[0])
+		var outerIsUUID func(*IdentExpr) bool
+		if outerTbl != nil {
+			outerIsUUID = outerTbl.isUUIDColumn
+		}
+		lhsIsUUID := isUUIDExprAST(outerIsUUID, ch)
+		isUUIDIn := subIsUUID || lhsIsUUID
+		if isUUIDIn && !lhsIsUUID {
+			ch = &CastExpr{Expr: ch, TargetType: "UUID"}
+		}
 		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
 		if nRows := int64(len(tbl.rows)); nRows > 0 {
 			// Reserve copied Values slice + compileCustomMemExpr hash-bucket lookup storage.
@@ -3896,12 +3906,29 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			if r[0].IsNullOrMissing() {
 				hasNull = true
 			} else {
-				if extra := estimateValueBytes(r[0]) - valSlotBytes; extra > 0 {
+				v := r[0]
+				if isUUIDIn {
+					if v.Kind != query.KindString {
+						return nil, &SQLStateError{
+							Code:    "42883",
+							Message: fmt.Sprintf("operator does not exist: uuid = %s", v.Kind),
+						}
+					}
+					norm, ok := query.NormalizeUUID(v.AsString())
+					if !ok {
+						return nil, &SQLStateError{
+							Code:    sqlStateInvalidTextRepr,
+							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", v.AsString()),
+						}
+					}
+					v = query.StringValue(norm)
+				}
+				if extra := estimateValueBytes(v) - valSlotBytes; extra > 0 {
 					if err := ec.budget.addBytes(extra); err != nil {
 						return nil, err
 					}
 				}
-				vals = append(vals, r[0])
+				vals = append(vals, v)
 			}
 		}
 		return &resolvedInSubqueryExpr{

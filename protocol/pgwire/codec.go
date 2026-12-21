@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -860,6 +862,9 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			}
 			return appendPGArrayText(dst, elems), nil
 		}
+		if oid == OIDTextArray || oid == OIDVarcharArray {
+			return appendPGQueryValueArrayText(dst, v.Elems)
+		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
 			return dst, err
@@ -1089,6 +1094,11 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 			return appendPGArrayText(dst, elems), nil
 		}
 	}
+	if oid == OIDTextArray || oid == OIDVarcharArray {
+		if elems, ok := decodeAnyArrayValue(v); ok {
+			return appendPGAnyArrayText(dst, elems)
+		}
+	}
 	switch x := v.(type) {
 	case int64:
 		return strconv.AppendInt(dst, x, 10), nil
@@ -1152,11 +1162,234 @@ func pgArrayElemNeedsQuotes(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '{', '}', ',', '"', '\\', ' ', '\t', '\n', '\r':
+		case '{', '}', ',', '"', '\\', ' ', '\t', '\n', '\r', '\v', '\f':
 			return true
 		}
 	}
 	return false
+}
+
+func appendPGTextArrayElem(dst []byte, s string) []byte {
+	if pgArrayElemNeedsQuotes(s) {
+		dst = append(dst, '"')
+		for j := 0; j < len(s); j++ {
+			if s[j] == '"' || s[j] == '\\' {
+				dst = append(dst, '\\')
+			}
+			dst = append(dst, s[j])
+		}
+		return append(dst, '"')
+	}
+	return append(dst, s...)
+}
+
+func pgArrayHasZeroDim(dims []int) bool {
+	for _, d := range dims {
+		if d == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error) {
+	dims, err := validatePGQueryValueArrayRect(elems)
+	if err != nil {
+		return dst, err
+	}
+	if pgArrayHasZeroDim(dims) {
+		return append(dst, "{}"...), nil
+	}
+	dst = append(dst, '{')
+	for i, e := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		switch e.Kind {
+		case query.KindMissing, query.KindNull:
+			dst = append(dst, "NULL"...)
+		case query.KindArray:
+			var err error
+			dst, err = appendPGQueryValueArrayText(dst, e.Elems)
+			if err != nil {
+				return dst, err
+			}
+		case query.KindBool:
+			if e.Bool {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case query.KindInt64:
+			dst = strconv.AppendInt(dst, e.I64, 10)
+		case query.KindUint64:
+			dst = strconv.AppendUint(dst, e.U64, 10)
+		case query.KindFloat64:
+			dst = strconv.AppendFloat(dst, e.F64, 'g', -1, 64)
+		case query.KindString:
+			dst = appendPGTextArrayElem(dst, e.AsString())
+		case query.KindBytes:
+			dst = appendPGTextArrayElem(dst, string(e.Bytes))
+		default:
+			if raw, err := json.Marshal(queryValueToAnyForJSON(e)); err == nil {
+				dst = appendPGTextArrayElem(dst, string(raw))
+			} else {
+				dst = appendPGTextArrayElem(dst, e.AsString())
+			}
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+const pgMaxArrayDimensions = 6
+
+func validatePGArrayDims(n int, firstDims []int) ([]int, error) {
+	dims := make([]int, 1+len(firstDims))
+	dims[0] = n
+	copy(dims[1:], firstDims)
+	if len(dims) > pgMaxArrayDimensions {
+		return nil, &PGError{
+			Code:    "54000",
+			Message: fmt.Sprintf("number of array dimensions exceeds the maximum allowed (%d)", pgMaxArrayDimensions),
+		}
+	}
+	return dims, nil
+}
+
+func validatePGQueryValueArrayRect(elems []query.Value) ([]int, error) {
+	var hasArray, hasScalar bool
+	var firstDims []int
+	for _, e := range elems {
+		if e.Kind == query.KindArray {
+			hasArray = true
+			childDims, err := validatePGQueryValueArrayRect(e.Elems)
+			if err != nil {
+				return nil, err
+			}
+			if firstDims == nil {
+				firstDims = childDims
+			} else if !slices.Equal(childDims, firstDims) {
+				return nil, &PGError{
+					Code:    "2202E",
+					Message: "multidimensional arrays must have array expressions with matching dimensions",
+				}
+			}
+		} else {
+			hasScalar = true
+		}
+		if hasArray && hasScalar {
+			return nil, &PGError{
+				Code:    "2202E",
+				Message: "multidimensional arrays must have array expressions with matching dimensions",
+			}
+		}
+	}
+	return validatePGArrayDims(len(elems), firstDims)
+}
+
+func decodeAnyArrayValue(v any) ([]any, bool) {
+	decodeJSON := func(b []byte) ([]any, bool) {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		var elems []any
+		if err := dec.Decode(&elems); err == nil {
+			return elems, true
+		}
+		return nil, false
+	}
+	switch x := v.(type) {
+	case []any:
+		return x, true
+	case []*string:
+		out := make([]any, len(x))
+		for i, e := range x {
+			if e != nil {
+				out[i] = *e
+			}
+		}
+		return out, true
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out, true
+	case []byte:
+		return decodeJSON(x)
+	case string:
+		return decodeJSON([]byte(x))
+	}
+	return nil, false
+}
+
+func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
+	dims, err := validatePGAnyArrayRect(elems)
+	if err != nil {
+		return dst, err
+	}
+	if pgArrayHasZeroDim(dims) {
+		return append(dst, "{}"...), nil
+	}
+	dst = append(dst, '{')
+	for i, e := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		switch x := e.(type) {
+		case nil:
+			dst = append(dst, "NULL"...)
+		case []any:
+			var err error
+			dst, err = appendPGAnyArrayText(dst, x)
+			if err != nil {
+				return dst, err
+			}
+		case string:
+			dst = appendPGTextArrayElem(dst, x)
+		case json.Number:
+			dst = appendPGTextArrayElem(dst, x.String())
+		case bool:
+			if x {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		default:
+			dst = appendPGTextArrayElem(dst, fmt.Sprint(x))
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+func validatePGAnyArrayRect(elems []any) ([]int, error) {
+	var hasArray, hasScalar bool
+	var firstDims []int
+	for _, e := range elems {
+		if sub, ok := e.([]any); ok {
+			hasArray = true
+			childDims, err := validatePGAnyArrayRect(sub)
+			if err != nil {
+				return nil, err
+			}
+			if firstDims == nil {
+				firstDims = childDims
+			} else if !slices.Equal(childDims, firstDims) {
+				return nil, &PGError{
+					Code:    "2202E",
+					Message: "multidimensional arrays must have array expressions with matching dimensions",
+				}
+			}
+		} else {
+			hasScalar = true
+		}
+		if hasArray && hasScalar {
+			return nil, &PGError{
+				Code:    "2202E",
+				Message: "multidimensional arrays must have array expressions with matching dimensions",
+			}
+		}
+	}
+	return validatePGArrayDims(len(elems), firstDims)
 }
 
 func appendPGArrayText(dst []byte, elems []string) []byte {

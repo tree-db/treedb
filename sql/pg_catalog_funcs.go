@@ -75,6 +75,12 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		}
 		return query.CallCustom(upper, evalCurrentSchemas, args...), true, nil
 
+	case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
+		if len(args) < 1 || len(args) > 2 {
+			return nil, true, fmt.Errorf("%w: PARSE_IDENT requires 1 or 2 arguments", ErrSyntax)
+		}
+		return query.CallCustom(upper, evalParseIdent, args...), true, nil
+
 	case "FORMAT_TYPE":
 		if len(args) != 2 {
 			return nil, true, fmt.Errorf("%w: FORMAT_TYPE requires 2 arguments", ErrSyntax)

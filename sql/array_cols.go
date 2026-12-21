@@ -408,6 +408,15 @@ func queryValueToPGArrayDriverValue(v query.Value) (driver.Value, error) {
 		return nil, nil
 	}
 	if v.Kind == query.KindArray {
+		dims, err := validateSQLPGArrayShape(v.Elems)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range dims {
+			if d == 0 {
+				return "{}", nil
+			}
+		}
 		b, err := query.FormatValueString(v, nil)
 		if err != nil {
 			return nil, err
@@ -415,6 +424,45 @@ func queryValueToPGArrayDriverValue(v query.Value) (driver.Value, error) {
 		return string(b), nil
 	}
 	return queryValueToDriverValue(v)
+}
+
+const sqlPGMaxArrayDimensions = 6
+
+func validateSQLPGArrayShape(elems []query.Value) ([]int, error) {
+	var hasArray, hasScalar bool
+	var firstDims []int
+	for _, e := range elems {
+		if e.Kind == query.KindArray {
+			hasArray = true
+			childDims, err := validateSQLPGArrayShape(e.Elems)
+			if err != nil {
+				return nil, err
+			}
+			if firstDims == nil {
+				firstDims = childDims
+			} else if len(childDims) != len(firstDims) {
+				return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+			} else {
+				for i := range firstDims {
+					if childDims[i] != firstDims[i] {
+						return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+					}
+				}
+			}
+		} else {
+			hasScalar = true
+		}
+		if hasArray && hasScalar {
+			return nil, schemaErr("2202E", "multidimensional arrays must have array expressions with matching dimensions")
+		}
+	}
+	dims := make([]int, 1+len(firstDims))
+	dims[0] = len(elems)
+	copy(dims[1:], firstDims)
+	if len(dims) > sqlPGMaxArrayDimensions {
+		return nil, schemaErr("54000", "number of array dimensions exceeds the maximum allowed (%d)", sqlPGMaxArrayDimensions)
+	}
+	return dims, nil
 }
 
 func rowSchemaHasArrayCol(schema *collections.RowSchema, colName string) bool {
@@ -492,6 +540,13 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 			return exprProducesPGArray(n.Expr, isIdentArray)
 		}
 		return false
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprProducesPGArray(elem, isIdentArray) {
+				return true
+			}
+		}
+		return false
 	case *CaseExpr:
 		for _, w := range n.Whens {
 			if exprProducesPGArray(w.Result, isIdentArray) {
@@ -501,6 +556,8 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 		return exprProducesPGArray(n.Else, isIdentArray)
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
+		case "PARSE_IDENT", "PG_CATALOG.PARSE_IDENT":
+			return true
 		case "COALESCE":
 			for _, arg := range n.Args {
 				if exprProducesPGArray(arg, isIdentArray) {

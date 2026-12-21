@@ -1162,6 +1162,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 				return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
 			}
+			if isUUIDDeclaredType(col.TypeName) && (engine == collections.EngineColumn || engine == collections.EngineDocument) {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("UUID column %q is not supported on ENGINE = %s", col.Name, engine),
+				}
+			}
 			if col.PrimaryKey {
 				if mc.isJSON || mc.isVector {
 					return fmt.Errorf("treedb/sql: PRIMARY KEY is not supported on %s column %q", col.TypeName, col.Name)
@@ -6285,6 +6291,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		return err
 	}
 	newRows := make([][]collections.RowValue, len(rows))
+	changedUUIDCols := map[string]bool{}
 	for r, vals := range rows {
 		out := make([]collections.RowValue, len(plan))
 		for j, c := range plan {
@@ -6311,6 +6318,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					}
 				}
 				rv.String = norm
+				if typeChangedCols[c.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+					changedUUIDCols[c.def.Name] = true
+				}
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
@@ -6329,6 +6339,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			out[j] = rv
 		}
 		newRows[r] = out
+	}
+	if err := rejectAlterUUIDFKValueChange(mgr, stmt.Table, newFKs, changedUUIDCols); err != nil {
+		return err
 	}
 
 	checksToValidate := addedChecks
@@ -6563,6 +6576,48 @@ func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collecti
 		}
 	}
 	return bad()
+}
+
+func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, table string, localFKs []collections.RowForeignKeyConstraint, changedUUIDCols map[string]bool) error {
+	if len(changedUUIDCols) == 0 {
+		return nil
+	}
+	for _, fk := range localFKs {
+		for _, cn := range fk.Columns {
+			if changedUUIDCols[cn] {
+				return &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it participates in foreign key %q and existing values would change", cn, table, fk.Name),
+				}
+			}
+		}
+	}
+	if mgr == nil {
+		return nil
+	}
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		return err
+	}
+	for _, meta := range metas {
+		if meta.Options.RowSchema == nil {
+			continue
+		}
+		for _, fk := range meta.Options.RowSchema.ForeignKeys {
+			if fk.RefTable != table {
+				continue
+			}
+			for _, cn := range fk.RefColumns {
+				if changedUUIDCols[cn] {
+					return &SQLStateError{
+						Code:    "0A000",
+						Message: fmt.Sprintf("cannot alter column %q of table %q to UUID because it is referenced by foreign key %q on table %q and existing values would change", cn, table, fk.Name, meta.Name),
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func alterIsNumericType(t collections.RowColumnType) bool {

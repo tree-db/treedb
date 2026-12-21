@@ -4525,6 +4525,8 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBytea
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
+		case "UUID", "PG_CATALOG.UUID":
+			return OIDUUID
 		case "_TEXT", "PG_CATALOG._TEXT":
 			return OIDTextArray
 		default:
@@ -5085,6 +5087,10 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		if targetUpper == "OID" || targetUpper == "PG_CATALOG.OID" {
 			if pe, ok := x.Expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
 				out[pe.Index] = OIDOID
+			}
+		} else if targetUpper == "UUID" || targetUpper == "PG_CATALOG.UUID" {
+			if pe, ok := x.Expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+				out[pe.Index] = OIDUUID
 			}
 		}
 		collectExprParamOIDs(x.Expr, scope, out)

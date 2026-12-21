@@ -1237,6 +1237,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	ids := make([][]byte, len(res.Rows))
 	newRows := make([][]collections.RowValue, len(res.Rows))
+	changedUUIDCols := map[string]bool{}
 	for rIdx, r := range res.Rows {
 		ids[rIdx] = []byte(r.Values[0].AsString())
 		out := make([]collections.RowValue, len(plan))
@@ -1264,6 +1265,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 					}
 				}
 				rv.String = norm
+				if typeChangedCols[p.def.Name] && (v.Kind != query.KindString || v.AsString() != rv.String) {
+					changedUUIDCols[p.def.Name] = true
+				}
 			}
 			if rv.IsNull && !p.def.Nullable {
 				return nil, fmt.Errorf("treedb/sql: column %q of table %q contains null values", p.def.Name, stmt.Table)
@@ -1271,6 +1275,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			out[j] = rv
 		}
 		newRows[rIdx] = out
+	}
+	if err := rejectAlterUUIDFKValueChange(c.connector.mgr, stmt.Table, newFKs, changedUUIDCols); err != nil {
+		return nil, err
 	}
 
 	checksToValidate := addedChecks

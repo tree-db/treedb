@@ -1016,4 +1016,39 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	assertInvalidUUID("UPDATE point _id invalid literal", err)
 	_, err = db.ExecContext(ctx, `UPDATE "t_add_canon_id" SET "email" = 'bad' WHERE "_id" = $1`, "bad")
 	assertInvalidUUID("UPDATE point _id invalid param", err)
+
+	// Regression 17: ALTER COLUMN ... TYPE UUID rejects FK column changes that alter existing values (0A000).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_fk_parent_u" ("id" TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_parent_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_fk_parent_u" ("id") VALUES ('`+upperID+`')`); err != nil {
+		t.Fatalf("INSERT t_fk_parent_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_fk_child_u" ("id" INT PRIMARY KEY, "pid" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_fk_child_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_fk_child_u" ("id", "pid") VALUES (1, '`+upperID+`')`); err != nil {
+		t.Fatalf("INSERT t_fk_child_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_fk_child_u" ADD CONSTRAINT fk_parent_u FOREIGN KEY ("pid") REFERENCES "t_fk_parent_u"("id")`); err != nil {
+		t.Fatalf("ALTER TABLE ADD CONSTRAINT fk_parent_u: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_fk_child_u" ALTER COLUMN "pid" TYPE UUID`)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 when altering FK child column to UUID changes values")
+	}
+	var fkErr *tdbsql.SQLStateError
+	if !errors.As(err, &fkErr) || fkErr.Code != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for FK child UUID alter, got %T: %v", err, err)
+	}
+
+	// Regression 18: reject UUID columns on ENGINE = column (0A000).
+	_, err = db.ExecContext(ctx, `CREATE TABLE "t_col_uuid" ("id" UUID PRIMARY KEY) ENGINE = column`)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for UUID column on ENGINE = column")
+	}
+	var engErr *tdbsql.SQLStateError
+	if !errors.As(err, &engErr) || engErr.Code != "0A000" {
+		t.Fatalf("expected SQLSTATE 0A000 for ENGINE = column UUID, got %T: %v", err, err)
+	}
 }

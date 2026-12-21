@@ -124,4 +124,25 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 	} else if pgErr, ok := err.(*PGError); !ok || pgErr.Code != SQLStateInvalidTextRepr {
 		t.Fatalf("invalid COPY binary uuid err = %v, want SQLSTATE %s", err, SQLStateInvalidTextRepr)
 	}
+
+	// Extended protocol Describe + binary Bind + binary result for SELECT $1::uuid.
+	c.writeParse("uuid_cast", `SELECT $1::uuid`, nil)
+	c.writeDescribe('S', "uuid_cast")
+	c.writeBind("uuid_portal", "uuid_cast", []int16{FormatBinary}, [][]byte{wantBytes}, []int16{FormatBinary})
+	c.writeDescribe('P', "uuid_portal")
+	c.writeExecute("uuid_portal", 0)
+	c.writeSync()
+	ext := c.readUntilReady(t)
+	if ext.err != nil || !ext.parsed || !ext.bound {
+		t.Fatalf("extended SELECT $1::uuid binary: %+v", ext)
+	}
+	if len(ext.paramOIDs) != 1 || ext.paramOIDs[0] != OIDUUID {
+		t.Fatalf("SELECT $1::uuid paramOIDs = %v, want [%d]", ext.paramOIDs, OIDUUID)
+	}
+	if len(ext.cols) != 1 || ext.cols[0].OID != OIDUUID {
+		t.Fatalf("SELECT $1::uuid cols = %+v, want [OIDUUID(%d)]", ext.cols, OIDUUID)
+	}
+	if len(ext.rows) != 1 || !bytes.Equal(ext.rows[0][0], wantBytes) {
+		t.Fatalf("SELECT $1::uuid binary row = %x, want %x", ext.rows, wantBytes)
+	}
 }

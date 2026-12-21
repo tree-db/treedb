@@ -175,6 +175,35 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	}
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
 
+	// Failed SELECT-only extended-protocol cycle reverts set_config before Sync.
+	c.writeParse("s_ext_set", `SELECT pg_catalog.set_config('application_name', 'ext-leaked', false)`, nil)
+	c.writeBind("p_ext_set", "s_ext_set", nil, nil, nil)
+	c.writeExecute("p_ext_set", 0)
+	c.writeParse("s_ext_fail", `SELECT * FROM missing_ext_tbl`, nil)
+	c.writeBind("p_ext_fail", "s_ext_fail", nil, nil, nil)
+	c.writeExecute("p_ext_fail", 0)
+	c.writeSync()
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush ext failing cycle: %v", err)
+	}
+	sawExtErr := false
+	for {
+		typ, _, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg ext failing cycle: %v", err)
+		}
+		if typ == respError {
+			sawExtErr = true
+		}
+		if typ == respReadyForQuery {
+			break
+		}
+	}
+	if !sawExtErr {
+		t.Fatalf("expected error in failing extended-protocol cycle")
+	}
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
+
 	// Failed multi-statement simple query batch also reverts SQL search_path state.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')
 	spBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', false); SELECT * FROM missing_batch_tbl`)

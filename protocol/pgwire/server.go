@@ -1034,6 +1034,7 @@ func (c *connHandler) runLoop() {
 					return
 				}
 			}
+			c.inImplicitBatch = false
 			if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 				return
 			}
@@ -1060,6 +1061,7 @@ func (c *connHandler) failExtended(err error) error {
 		c.closeAllPortals()
 	}
 	c.rollbackImplicitTx()
+	c.inImplicitBatch = false
 	pgErr := MapError(err)
 	if c.txState == 'T' {
 		c.txState = 'E'
@@ -1677,6 +1679,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		return c.failExtended(&PGError{Code: SQLStateInvalidCursorName, Message: fmt.Sprintf("portal %q does not exist", string(portalNameBytes))})
 	}
 	ps := p.ps
+	if c.tx == nil {
+		c.inImplicitBatch = true
+	}
 
 	ctx, cancel := c.beginActiveCtx()
 	defer c.endActiveCtx(cancel)

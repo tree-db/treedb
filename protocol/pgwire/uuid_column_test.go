@@ -145,4 +145,26 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 	if len(ext.rows) != 1 || !bytes.Equal(ext.rows[0][0], wantBytes) {
 		t.Fatalf("SELECT $1::uuid binary row = %x, want %x", ext.rows, wantBytes)
 	}
+
+	// COALESCE and CASE mixing UUID column with untyped string literal preserve OIDUUID (2950).
+	for _, q := range []string{
+		`SELECT COALESCE("id", '` + lowerID + `') FROM "t_uuid"`,
+		`SELECT CASE WHEN "email" = 'alice@example.com' THEN "id" ELSE '` + lowerID + `' END FROM "t_uuid"`,
+	} {
+		c.writeParse("uuid_expr", q, nil)
+		c.writeBind("uuid_expr_p", "uuid_expr", nil, nil, []int16{FormatBinary})
+		c.writeDescribe('P', "uuid_expr_p")
+		c.writeExecute("uuid_expr_p", 0)
+		c.writeSync()
+		r := c.readUntilReady(t)
+		if r.err != nil || !r.parsed || !r.bound {
+			t.Fatalf("%s failed: %+v", q, r)
+		}
+		if len(r.cols) != 1 || r.cols[0].OID != OIDUUID {
+			t.Fatalf("%s cols = %+v, want [OIDUUID(%d)]", q, r.cols, OIDUUID)
+		}
+		if len(r.rows) != 1 || !bytes.Equal(r.rows[0][0], wantBytes) {
+			t.Fatalf("%s binary row = %x, want %x", q, r.rows, wantBytes)
+		}
+	}
 }

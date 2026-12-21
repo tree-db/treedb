@@ -1184,4 +1184,18 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if !errors.As(err, &fkErr) || fkErr.Code != "0A000" {
 		t.Fatalf("expected SQLSTATE 0A000 for FK USING NULL, got %T: %v", err, err)
 	}
+
+	// Regression 29: converting UUID -> TEXT revalidates existing CHECK constraints.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_uuid_to_text_chk" ("id" INT PRIMARY KEY, "u" UUID NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE t_uuid_to_text_chk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_uuid_to_text_chk" ("id", "u") VALUES (1, '`+lowerID+`')`); err != nil {
+		t.Fatalf("INSERT t_uuid_to_text_chk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_uuid_to_text_chk" ADD CONSTRAINT chk_upper_eq CHECK ("u" = '`+upperID+`')`); err != nil {
+		t.Fatalf("ALTER TABLE ADD CONSTRAINT chk_upper_eq: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_uuid_to_text_chk" ALTER COLUMN "u" TYPE TEXT`); err == nil {
+		t.Fatalf("expected CHECK violation when converting UUID column to TEXT (lowercase != uppercase)")
+	}
 }

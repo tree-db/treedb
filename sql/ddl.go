@@ -6235,7 +6235,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			c.def.SQLIntegerBits = 0
 			typeChangedCols[c.def.Name] = true
-			if mc.rowType != c.def.Type || act.Using != nil || (!isUUIDDeclaredType(prevDeclared) && isUUIDDeclaredType(c.def.DeclaredType)) {
+			if mc.rowType != c.def.Type || act.Using != nil || isUUIDDeclaredType(prevDeclared) != isUUIDDeclaredType(c.def.DeclaredType) {
 				c.retyped = true
 				c.def.Type = mc.rowType
 				if act.Using != nil {

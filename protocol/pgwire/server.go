@@ -4378,8 +4378,17 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return 0
 	case *tdbsql.CaseExpr:
 		var out uint32
+		sawFallback := false
+		allFallbackStrLit := true
 		merge := func(branch tdbsql.Expr) bool {
 			if isNullLiteralExpr(branch) {
+				return true
+			}
+			if isStrLit, isFallback := classifyUntypedFallbackExpr(branch); isFallback {
+				sawFallback = true
+				if !isStrLit {
+					allFallbackStrLit = false
+				}
 				return true
 			}
 			oid := inferExprOID(branch, scope)
@@ -4408,6 +4417,18 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			if !merge(x.Else) {
 				return 0
 			}
+		}
+		if sawFallback {
+			if out == OIDUUID {
+				return OIDUUID
+			}
+			if out == OIDText {
+				return OIDText
+			}
+			if out == 0 && allFallbackStrLit {
+				return OIDText
+			}
+			return 0
 		}
 		return out
 	case *tdbsql.FuncExpr:
@@ -4449,8 +4470,17 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return 0
 		case "COALESCE":
 			var out uint32
+			sawFallback := false
+			allFallbackStrLit := true
 			for _, arg := range x.Args {
 				if isNullLiteralExpr(arg) {
+					continue
+				}
+				if isStrLit, isFallback := classifyUntypedFallbackExpr(arg); isFallback {
+					sawFallback = true
+					if !isStrLit {
+						allFallbackStrLit = false
+					}
 					continue
 				}
 				oid := inferExprOID(arg, scope)
@@ -4462,6 +4492,18 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				} else if out != oid {
 					return 0
 				}
+			}
+			if sawFallback {
+				if out == OIDUUID {
+					return OIDUUID
+				}
+				if out == OIDText {
+					return OIDText
+				}
+				if out == 0 && allFallbackStrLit {
+					return OIDText
+				}
+				return 0
 			}
 			return out
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
@@ -4566,6 +4608,18 @@ func isPGTextArrayCastType(targetType string) bool {
 		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
 	}
 	return hadArray && strings.TrimPrefix(norm, "PG_CATALOG.") == "TEXT"
+}
+
+func classifyUntypedFallbackExpr(e tdbsql.Expr) (isStrLit bool, isFallback bool) {
+	switch x := e.(type) {
+	case *tdbsql.LiteralExpr:
+		if !x.Val.IsNullOrMissing() && x.Val.Kind == query.KindString {
+			return true, true
+		}
+	case *tdbsql.ParamExpr:
+		return false, true
+	}
+	return false, false
 }
 
 func isNullLiteralExpr(e tdbsql.Expr) bool {

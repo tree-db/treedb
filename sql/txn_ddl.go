@@ -1163,7 +1163,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			colPlan.def.SQLIntegerBits = 0
 			typeChangedCols[colPlan.def.Name] = true
-			if mc.rowType != colPlan.def.Type || act.Using != nil || (!isUUIDDeclaredType(prevDeclared) && isUUIDDeclaredType(colPlan.def.DeclaredType)) {
+			if mc.rowType != colPlan.def.Type || act.Using != nil || isUUIDDeclaredType(prevDeclared) != isUUIDDeclaredType(colPlan.def.DeclaredType) {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType
 				if act.Using != nil {

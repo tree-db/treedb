@@ -549,4 +549,24 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gotBitAbs != 1 {
 		t.Fatalf("ok_bitand_abs.n: got %d, want 1", gotBitAbs)
 	}
+
+	// TO_REGROLE preserves origin/main's constant-expression fallback (e.g. SPLIT_PART).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_to_regrole_split_part (id INT PRIMARY KEY, r BIGINT DEFAULT TO_REGROLE(SPLIT_PART('postgres-x', '-', 1)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_to_regrole_split_part failed: %v", err)
+	}
+
+	// Binary bitwise ops match origin/main even with non-allowlisted operands like ROUND(1).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_bitand_round (id INT PRIMARY KEY, n BIGINT DEFAULT (NEXTVAL('seq_bit_round') & ROUND(1)))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_bitand_round failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_bitand_round (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_bitand_round failed: %v", err)
+	}
+	var gotBitRound int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_bitand_round WHERE id = 1`).Scan(&gotBitRound); err != nil {
+		t.Fatalf("SELECT from ok_bitand_round failed: %v", err)
+	}
+	if gotBitRound != 1 {
+		t.Fatalf("ok_bitand_round.n: got %d, want 1", gotBitRound)
+	}
 }

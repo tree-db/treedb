@@ -425,10 +425,21 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			return mergeDefaultBranches(n.Args, scope)
 		}
 		if upper == "TO_REGROLE" || upper == "PG_CATALOG.TO_REGROLE" {
-			if len(n.Args) != 1 || !isToRegRoleTextOrNullKind(inferDefaultSQLType(n.Args[0], scope).Kind) {
+			if len(n.Args) != 1 {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
-			return SQLType{Kind: SQLTypeOID}
+			if isToRegRoleTextOrNullKind(inferDefaultSQLType(n.Args[0], scope).Kind) {
+				return SQLType{Kind: SQLTypeOID}
+			}
+			// Preserve origin/main's constant-expression fallback (e.g.
+			// TO_REGROLE(SPLIT_PART('postgres-x', '-', 1))) without recursing
+			// back through toRegRoleArgIsTextOrNull -> inferVolatileDefaultType.
+			if !columnDefaultIsVolatile(n.Args[0]) && !exprNeedsSession(true, n.Args[0]) {
+				if v, err := evalDMLExpr(n.Args[0], nil); err == nil && (v.IsNullOrMissing() || v.Kind == query.KindString) {
+					return SQLType{Kind: SQLTypeOID}
+				}
+			}
+			return SQLType{Kind: SQLTypeUnknown}
 		}
 		// Only delegate to InferExprType for the explicit allowlist of
 		// functions already supported in volatile DEFAULT expressions (plus
@@ -519,23 +530,9 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		case query.OpDiv, query.OpPow:
 			return SQLType{Kind: SQLTypeFloat8}
 		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
-			l := inferDefaultSQLType(n.Left, scope)
-			if l.Kind == SQLTypeUnknown {
-				l = InferExprType(n.Left, scope)
-			}
-			r := inferDefaultSQLType(n.Right, scope)
-			if r.Kind == SQLTypeUnknown {
-				r = InferExprType(n.Right, scope)
-			}
-			if l.Kind == SQLTypeUnknown || r.Kind == SQLTypeUnknown {
-				return SQLType{Kind: SQLTypeUnknown}
-			}
-			if l.Kind == SQLTypeNull && r.Kind == SQLTypeNull {
-				return SQLType{Kind: SQLTypeNull}
-			}
-			if (!isIntLikeKind(l.Kind) && l.Kind != SQLTypeNull) || (!isIntLikeKind(r.Kind) && r.Kind != SQLTypeNull) {
-				return SQLType{Kind: SQLTypeUnknown}
-			}
+			// Match origin/main: bitwise ops always produce int8 regardless of
+			// whether an operand uses a function outside the default allowlist
+			// (e.g. ABS(1), ROUND(1), SIGN(2)).
 			return SQLType{Kind: SQLTypeInt8}
 		default:
 			// Concat (||), comparisons, logical ops, JSONB ops, etc. delegate

@@ -4417,13 +4417,45 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBytea
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
-		case "TEXT[]", "TEXT ARRAY", "PG_CATALOG.TEXT[]", "_TEXT", "PG_CATALOG._TEXT":
+		case "_TEXT", "PG_CATALOG._TEXT":
 			return OIDTextArray
+		default:
+			if isPGTextArrayCastType(x.TargetType) {
+				return OIDTextArray
+			}
 		}
 		return 0
+	case *tdbsql.ArrayExpr:
+		if len(x.Elements) == 0 {
+			return 0
+		}
+		for _, elem := range x.Elements {
+			if inferExprOID(elem, scope) != OIDTextArray {
+				return 0
+			}
+		}
+		return OIDTextArray
 	default:
 		return 0
 	}
+}
+
+func isPGTextArrayCastType(targetType string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(targetType))
+	hadArray := false
+	for {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))
+		if trimmed == norm {
+			break
+		}
+		hadArray = true
+		norm = trimmed
+	}
+	if strings.HasSuffix(norm, " ARRAY") {
+		hadArray = true
+		norm = strings.TrimSpace(strings.TrimSuffix(norm, " ARRAY"))
+	}
+	return hadArray && strings.TrimPrefix(norm, "PG_CATALOG.") == "TEXT"
 }
 
 func isNullLiteralExpr(e tdbsql.Expr) bool {

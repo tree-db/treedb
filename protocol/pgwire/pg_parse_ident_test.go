@@ -29,6 +29,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT COALESCE(parse_ident('public.Notes'), parse_ident('fallback'))`, OIDTextArray, `{public,notes}`},
 		{`SELECT COALESCE(parse_ident(NULL), parse_ident('fallback'))`, OIDTextArray, `{fallback}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[]::text[])`, OIDTextArray, `{}`},
+		{`SELECT ARRAY[['a','b'],['c','d']]::text[][]`, OIDTextArray, `{{a,b},{c,d}}`},
+		{`SELECT ARRAY[parse_ident('a.b'), parse_ident('c.d')]`, OIDTextArray, `{{a,b},{c,d}}`},
 		{`SELECT NULLIF(parse_ident('a'), parse_ident('b'))`, OIDTextArray, `{a}`},
 	}
 	for _, tc := range cases {
@@ -61,6 +63,10 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 	res = c.simpleQuery(`SELECT parse_ident('public.Notes junk', true)`)
 	if res.err == nil || res.err.Code != "22023" {
 		t.Fatalf("strict_mode trailing junk: got %v, want SQLSTATE 22023", res.err)
+	}
+	res = c.simpleQuery(`SELECT ARRAY[parse_ident('a.b'), parse_ident('c')]`)
+	if res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("ragged ARRAY[parse_ident]: got %v, want SQLSTATE 2202E", res.err)
 	}
 }
 

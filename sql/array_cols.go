@@ -540,6 +540,13 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 			return exprProducesPGArray(n.Expr, isIdentArray)
 		}
 		return false
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprProducesPGArray(elem, isIdentArray) {
+				return true
+			}
+		}
+		return false
 	case *CaseExpr:
 		for _, w := range n.Whens {
 			if exprProducesPGArray(w.Result, isIdentArray) {

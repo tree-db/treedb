@@ -14,6 +14,7 @@ import (
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/pager"
 	"treedb.dev/internal/retainedalloc"
+	"treedb.dev/internal/rootpublication"
 )
 
 func indexGenCloseCompleted(g *indexGen) bool {
@@ -1864,6 +1865,40 @@ func TestIndexGhostManager_ConcurrentCloseDuringPreAdmissionVacuumNoRace(t *test
 	if vacErr != nil && !errors.Is(vacErr, ErrClosed) && !errors.Is(vacErr, ErrVacuumInProgress) && !errors.Is(vacErr, context.Canceled) {
 		// Any teardown-induced error is acceptable; only panics/races fail.
 		t.Logf("VacuumIndexOnline returned during concurrent close: %v", vacErr)
+	}
+}
+
+func TestDrainVacuumPublicationOutsideWriteMuAfterClose(t *testing.T) {
+	d, err := Open(Options{
+		Dir:                    t.TempDir(),
+		ResolvedProfile:        ProfileNoWALFast,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Set([]byte("key"), []byte("v1")); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	_, coordinator := d.loadRootPublicationRuntimeV1()
+	if coordinator == nil {
+		_ = d.Close()
+		t.Fatal("expected active root publication coordinator")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulates a pre-admission vacuum goroutine that sampled coordinator
+	// before DB.Close ran ReleasePhysicalMetadata (which clears c.clock).
+	err = drainVacuumPublicationOutsideWriteMu(context.Background(), coordinator)
+	if !errors.Is(err, rootpublication.ErrClosed) {
+		t.Fatalf("drainVacuumPublicationOutsideWriteMu after close err = %v, want %v", err, rootpublication.ErrClosed)
 	}
 }
 

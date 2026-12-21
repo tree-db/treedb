@@ -574,6 +574,60 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 	err = db.QueryRow(`SELECT 1 IN (ARRAY[1, 'bad'][1])`).Scan(&ns)
 	assertArrayCoercionSQLState(t, "static IN ARRAY[1, 'bad'][1]", err, "22P02")
 
+	// Explicit array cast targets must win before scalar element inference (PRRT_kwDOWSOVKs7HLzQe).
+	var castText string
+	if err := db.QueryRow(`SELECT ARRAY[1, 'abc']::text[]::text`).Scan(&castText); err != nil {
+		t.Fatalf("ARRAY[1, 'abc']::text[]: %v", err)
+	}
+	if castText != `{1,abc}` {
+		t.Fatalf("ARRAY[1, 'abc']::text[] = %q, want {1,abc}", castText)
+	}
+	var castNested string
+	if err := db.QueryRow(`SELECT ARRAY[ARRAY[1, 'abc']]::text[]::text`).Scan(&castNested); err != nil {
+		t.Fatalf("ARRAY[ARRAY[1, 'abc']]::text[]: %v", err)
+	}
+	if castNested != `{{1,abc}}` {
+		t.Fatalf("ARRAY[ARRAY[1, 'abc']]::text[] = %q, want {{1,abc}}", castNested)
+	}
+	var castIn bool
+	if err := db.QueryRow(`SELECT 'abc' IN ((ARRAY[1, 'abc']::text[])[2])`).Scan(&castIn); err != nil || !castIn {
+		t.Fatalf("static IN (ARRAY[1, 'abc']::text[])[2] = (%v, %v), want (true, nil)", castIn, err)
+	}
+
+	// Non-numeric scalar constructor coercion: bool[], date[], uuid[] (PRRT_kwDOWSOVKs7HLzQh).
+	for _, tc := range []struct {
+		query string
+		args  []any
+	}{
+		{`SELECT NULLIF(ARRAY[true, 'false'], '{true,false}')`, nil},
+		{`SELECT NULLIF(ARRAY[true, $1], '{true,false}')`, []any{"false"}},
+	} {
+		if err := db.QueryRow(tc.query, tc.args...).Scan(&ns); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if ns.Valid {
+			t.Fatalf("%s: got %q, want NULL", tc.query, ns.String)
+		}
+	}
+	var boolIn bool
+	if err := db.QueryRow(`SELECT false IN (ARRAY[true, 'false'][2])`).Scan(&boolIn); err != nil || !boolIn {
+		t.Fatalf("static IN ARRAY[true, 'false'][2] = (%v, %v), want (true, nil)", boolIn, err)
+	}
+	for _, tc := range []struct {
+		query string
+		args  []any
+		state string
+	}{
+		{`SELECT ARRAY[true, 'invalid']`, nil, "22P02"},
+		{`SELECT ARRAY[true, $1]`, []any{"invalid"}, "22P02"},
+		{`SELECT true IN (ARRAY[true, 'invalid'][1])`, nil, "22P02"},
+		{`SELECT ARRAY['2024-01-01'::date, 'bad']`, nil, "22007"},
+		{`SELECT ARRAY['01234567-89ab-cdef-0123-456789abcdef'::uuid, 'bad']`, nil, "22P02"},
+	} {
+		err = db.QueryRow(tc.query, tc.args...).Scan(&ns)
+		assertArrayCoercionSQLState(t, tc.query, err, tc.state)
+	}
+
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string
 	if err := db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY['2024-01-01'::date] ELSE '{2024-01-02}' END)[1]`).Scan(&d); err != nil {

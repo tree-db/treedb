@@ -711,7 +711,7 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 	return t
 }
 
-func scalarNumericCastTarget(k SQLTypeKind) string {
+func scalarElementCastTarget(k SQLTypeKind) string {
 	switch k {
 	case SQLTypeInt2:
 		return "INT2"
@@ -725,15 +725,51 @@ func scalarNumericCastTarget(k SQLTypeKind) string {
 		return "FLOAT8"
 	case SQLTypeNumeric:
 		return "NUMERIC"
+	case SQLTypeBool:
+		return "BOOL"
+	case SQLTypeUUID:
+		return "UUID"
+	case SQLTypeBytea:
+		return "BYTEA"
+	case SQLTypeDate:
+		return "DATE"
+	case SQLTypeTimestamp:
+		return "TIMESTAMP"
+	case SQLTypeTimestamptz:
+		return "TIMESTAMPTZ"
 	default:
 		return ""
 	}
 }
 
+func castScalarArrayElemValue(v query.Value, target string) (query.Value, error) {
+	if v.IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if isTemporalCoercionElemType(target) {
+		if v.Kind != query.KindString {
+			return query.Value{}, schemaErr("42804", "cannot coerce %s to %s", v.Kind, strings.ToLower(target))
+		}
+		if err := validateDeclaredScalarType(v.AsString(), target); err != nil {
+			return query.Value{}, err
+		}
+		return v, nil
+	}
+	casted, err := query.EvalCastValue(v, target, nil)
+	if err != nil {
+		var stater interface{ SQLState() string }
+		if errors.As(err, &stater) {
+			return query.Value{}, schemaErr(stater.SQLState(), "%s", err.Error())
+		}
+		return query.Value{}, err
+	}
+	return casted, nil
+}
+
 // coerceScalarArrayElements validates scalar ARRAY[...] element compatibility
 // (propagating SQLSTATE 42804 from MergeBranchTypes) and casts untyped
 // literals/parameters and widened integer elements to the inferred common
-// numeric element type in both static and dynamic lowering.
+// scalar element type in both static and dynamic lowering.
 func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
 	if len(astArgs) < 2 || len(args) < 2 {
 		return nil
@@ -757,10 +793,7 @@ func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs
 	if err != nil {
 		return err
 	}
-	if !isNumericKind(merged.Kind) {
-		return nil
-	}
-	target := scalarNumericCastTarget(merged.Kind)
+	target := scalarElementCastTarget(merged.Kind)
 	if target == "" {
 		return nil
 	}
@@ -778,12 +811,8 @@ func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs
 			if args[i].Lit.IsNullOrMissing() {
 				continue
 			}
-			casted, err := query.EvalCastValue(args[i].Lit, target, nil)
+			casted, err := castScalarArrayElemValue(args[i].Lit, target)
 			if err != nil {
-				var stater interface{ SQLState() string }
-				if errors.As(err, &stater) {
-					return schemaErr(stater.SQLState(), "%s", err.Error())
-				}
 				return err
 			}
 			args[i] = query.Lit(casted)
@@ -797,20 +826,20 @@ func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs
 				if pv.Val.IsNullOrMissing() {
 					continue
 				}
-				casted, err := query.EvalCastValue(pv.Val, target, nil)
+				casted, err := castScalarArrayElemValue(pv.Val, target)
 				if err != nil {
-					var stater interface{ SQLState() string }
-					if errors.As(err, &stater) {
-						return schemaErr(stater.SQLState(), "%s", err.Error())
-					}
 					return err
 				}
 				args[i] = query.Lit(casted)
+			} else if isTemporalCoercionElemType(target) {
+				// Temporal targets require explicit validation via validateDeclaredScalarType.
 			} else {
 				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
 			}
 		default:
-			args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+			if !isTemporalCoercionElemType(target) {
+				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+			}
 		}
 	}
 	return nil
@@ -1008,6 +1037,22 @@ func coerceCaseBranchArgs(scope ExprTypeScope, params []ParamValue, n *CaseExpr,
 // the same shared branch coercion (coerceArrayBranchArgs) and shape/6D
 // validation (buildValidatedArrayValue) used by lowered array constructors.
 func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, eval func(Expr) (query.Value, error)) (query.Value, error) {
+	return evalValidatedStaticArrayExprWithMode(n, scope, params, true, eval)
+}
+
+// evalValidatedStaticArrayExprShapeOnly evaluates a static ARRAY[...] under an
+// explicit array cast target, preserving rectangularity (2202E) and 6D (54000)
+// validation at every nesting level while letting the explicit cast convert elements.
+func evalValidatedStaticArrayExprShapeOnly(n *ArrayExpr, eval func(Expr) (query.Value, error)) (query.Value, error) {
+	return evalValidatedStaticArrayExprWithMode(n, ExprTypeScope{}, nil, false, func(elem Expr) (query.Value, error) {
+		if nested, ok := elem.(*ArrayExpr); ok {
+			return evalValidatedStaticArrayExprShapeOnly(nested, eval)
+		}
+		return eval(elem)
+	})
+}
+
+func evalValidatedStaticArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, coerceBranches bool, eval func(Expr) (query.Value, error)) (query.Value, error) {
 	args := make([]*query.Expr, len(n.Elements))
 	for i, elem := range n.Elements {
 		v, err := eval(elem)
@@ -1019,7 +1064,7 @@ func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []Pa
 		}
 		args[i] = query.Lit(v)
 	}
-	if len(n.Elements) > 0 {
+	if coerceBranches && len(n.Elements) > 0 {
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
@@ -1032,6 +1077,11 @@ func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []Pa
 		vals[i] = a.Lit
 	}
 	return buildValidatedArrayValue(vals)
+}
+
+func isExplicitArrayCastTarget(targetType string) bool {
+	dt, ok := ResolveCastTarget(targetType)
+	return ok && dt.Kind == SQLTypeArray
 }
 
 func lowerValidatedArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []ParamValue, lower func(Expr) (*query.Expr, error)) (*query.Expr, error) {

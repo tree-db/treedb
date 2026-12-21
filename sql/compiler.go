@@ -1412,7 +1412,15 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return lowerArrayToStringCast(inner, n.TargetType)
 
 	case *CastExpr:
-		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		var inner *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
+			inner, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+				return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+			})
+		} else {
+			inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1881,7 +1889,13 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 		}
 		return c.params[n.Index].Val, nil
 	case *CastExpr:
-		v, err := c.evalStaticValue(n.Expr)
+		var v query.Value
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
+			v, err = evalValidatedStaticArrayExprShapeOnly(arr, c.evalStaticValue)
+		} else {
+			v, err = c.evalStaticValue(n.Expr)
+		}
 		if err != nil {
 			return query.Value{}, err
 		}

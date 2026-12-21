@@ -7037,7 +7037,15 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		return lowerArrayToStringCast(ch, n.TargetType)
 	case *CastExpr:
-		ch, err := lowerExprForMem(n.Expr, tbl, params)
+		var ch *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
+			ch, err = lowerValidatedArrayExprShapeOnly(arr, func(elem Expr) (*query.Expr, error) {
+				return lowerExprForMem(elem, tbl, params)
+			})
+		} else {
+			ch, err = lowerExprForMem(n.Expr, tbl, params)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -7253,7 +7261,15 @@ func evalStaticParamExprWithLookupContext(ctx context.Context, e Expr, params []
 		}
 		return params[n.Index].Val, nil
 	case *CastExpr:
-		v, err := evalStaticParamExprWithLookupContext(ctx, n.Expr, params, lookup)
+		var v query.Value
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok && isExplicitArrayCastTarget(n.TargetType) {
+			v, err = evalValidatedStaticArrayExprShapeOnly(arr, func(elem Expr) (query.Value, error) {
+				return evalStaticParamExprWithLookupContext(ctx, elem, params, lookup)
+			})
+		} else {
+			v, err = evalStaticParamExprWithLookupContext(ctx, n.Expr, params, lookup)
+		}
 		if err != nil {
 			return query.Value{}, err
 		}

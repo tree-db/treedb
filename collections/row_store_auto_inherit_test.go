@@ -74,10 +74,17 @@ func inspectRowStoreValueLogFrames(t *testing.T, rootDir string) rowStoreFrameSu
 						frameHdr[0] == valuelog.FrameVersion &&
 						frameHdr[1]&valuelog.FrameFlagCompressed != 0 {
 						summary.compressedFrames++
-						if binary.LittleEndian.Uint64(frameHdr[4:12]) != 0 {
+						dictID := binary.LittleEndian.Uint64(frameHdr[4:12])
+						if dictID != 0 {
 							summary.dictFrames++
 						}
-						switch valuelog.BlockCodec(frameHdr[3]) {
+						codec := valuelog.BlockCodec(frameHdr[3])
+						// Per valuelog.FrameHeader, compressed dict frames store
+						// Reserved==0 with DictID!=0 to select ZSTD-dict.
+						if dictID != 0 && codec == valuelog.BlockCodecNone {
+							codec = valuelog.BlockCodecZSTD
+						}
+						switch codec {
 						case valuelog.BlockCodecLZ4:
 							summary.lz4Frames++
 						case valuelog.BlockCodecMinLZ:
@@ -321,4 +328,124 @@ func TestAutoRowStorageInheritance(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestInspectRowStoreValueLogFrames(t *testing.T) {
+	const recordFlagGrouped byte = 1 << 0
+
+	appendGroupedRecord := func(buf *bytes.Buffer, recFlags, frameFlags byte, reserved uint8, dictID uint64) {
+		var recHdr [valuelog.HeaderSize]byte
+		var frameHdr [valuelog.FrameHeaderSize]byte
+		recHdr[4] = valuelog.Version
+		recHdr[5] = recFlags
+		binary.LittleEndian.PutUint32(recHdr[16:20], uint32(len(frameHdr)))
+		frameHdr[0] = valuelog.FrameVersion
+		frameHdr[1] = frameFlags
+		frameHdr[2] = 1
+		frameHdr[3] = reserved
+		binary.LittleEndian.PutUint64(frameHdr[4:12], dictID)
+		buf.Write(recHdr[:])
+		buf.Write(frameHdr[:])
+	}
+
+	cases := []struct {
+		name       string
+		recFlags   byte
+		frameFlags byte
+		reserved   uint8
+		dictID     uint64
+		want       rowStoreFrameSummary
+	}{
+		{
+			name:       "zstd_dict_reserved_zero",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecNone),
+			dictID:     42,
+			want:       rowStoreFrameSummary{compressedFrames: 1, zstdFrames: 1, dictFrames: 1},
+		},
+		{
+			name:       "lz4_dict",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecLZ4),
+			dictID:     42,
+			want:       rowStoreFrameSummary{compressedFrames: 1, lz4Frames: 1, dictFrames: 1},
+		},
+		{
+			name:       "plain_zstd",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecZSTD),
+			dictID:     0,
+			want:       rowStoreFrameSummary{compressedFrames: 1, zstdFrames: 1},
+		},
+		{
+			name:       "plain_zstd_bytesplit4",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecZSTDByteSplit4),
+			dictID:     0,
+			want:       rowStoreFrameSummary{compressedFrames: 1, zstdFrames: 1},
+		},
+		{
+			name:       "plain_minlz",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecMinLZ),
+			dictID:     0,
+			want:       rowStoreFrameSummary{compressedFrames: 1, minlzFrames: 1},
+		},
+		{
+			name:       "plain_lz4",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecLZ4),
+			dictID:     0,
+			want:       rowStoreFrameSummary{compressedFrames: 1, lz4Frames: 1},
+		},
+		{
+			name:       "compressed_no_dict_reserved_zero_not_zstd",
+			recFlags:   recordFlagGrouped,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecNone),
+			dictID:     0,
+			want:       rowStoreFrameSummary{compressedFrames: 1},
+		},
+		{
+			name:       "uncompressed_dict_ignored",
+			recFlags:   recordFlagGrouped,
+			frameFlags: 0,
+			reserved:   uint8(valuelog.BlockCodecNone),
+			dictID:     42,
+			want:       rowStoreFrameSummary{},
+		},
+		{
+			name:       "ungrouped_ignored",
+			recFlags:   0,
+			frameFlags: valuelog.FrameFlagCompressed,
+			reserved:   uint8(valuelog.BlockCodecNone),
+			dictID:     42,
+			want:       rowStoreFrameSummary{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			vlogDir := backenddb.ValueLogDirPath(rootDir)
+			if err := os.MkdirAll(vlogDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			var buf bytes.Buffer
+			appendGroupedRecord(&buf, tc.recFlags, tc.frameFlags, tc.reserved, tc.dictID)
+			segPath := filepath.Join(vlogDir, "value-l0-000001.log")
+			if err := os.WriteFile(segPath, buf.Bytes(), 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			if got := inspectRowStoreValueLogFrames(t, rootDir); got != tc.want {
+				t.Fatalf("inspectRowStoreValueLogFrames()=%+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }

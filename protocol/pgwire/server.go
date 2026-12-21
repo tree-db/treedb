@@ -5158,8 +5158,21 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
 		isUUIDCase := inferExprOID(x, scope) == OIDUUID
+		opIsUUID := x.Operand != nil && inferExprOID(x.Operand, scope) == OIDUUID
 		collectExprParamOIDs(x.Operand, scope, out)
 		for _, w := range x.Whens {
+			if x.Operand != nil {
+				condIsUUID := inferExprOID(w.Cond, scope) == OIDUUID
+				if opIsUUID {
+					if pe, ok := w.Cond.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+						out[pe.Index] = OIDUUID
+					}
+				} else if condIsUUID {
+					if pe, ok := x.Operand.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+						out[pe.Index] = OIDUUID
+					}
+				}
+			}
 			collectExprParamOIDs(w.Cond, scope, out)
 			if isUUIDCase {
 				if pe, ok := w.Result.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {

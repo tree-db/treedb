@@ -220,4 +220,22 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 	if len(nr.rows) != 1 || nr.rows[0][0] != nil {
 		t.Fatalf("nullif_param binary row = %x, want [[NULL]]", nr.rows)
 	}
+
+	// Describe + binary Bind for simple CASE u WHEN $1 THEN 1 ELSE 0 END.
+	c.writeParse("case_when_param", `SELECT CASE "id" WHEN $1 THEN 1 ELSE 0 END FROM "t_uuid" WHERE "email" = 'alice@example.com'`, nil)
+	c.writeDescribe('S', "case_when_param")
+	c.writeBind("case_when_param_p", "case_when_param", []int16{FormatBinary}, [][]byte{wantBytes}, []int16{FormatText})
+	c.writeDescribe('P', "case_when_param_p")
+	c.writeExecute("case_when_param_p", 0)
+	c.writeSync()
+	cr := c.readUntilReady(t)
+	if cr.err != nil || !cr.parsed || !cr.bound {
+		t.Fatalf("case_when_param failed: %+v", cr)
+	}
+	if len(cr.paramOIDs) != 1 || cr.paramOIDs[0] != OIDUUID {
+		t.Fatalf("case_when_param paramOIDs = %v, want [%d]", cr.paramOIDs, OIDUUID)
+	}
+	if len(cr.rows) != 1 || string(cr.rows[0][0]) != "1" {
+		t.Fatalf("case_when_param row = %q, want [[1]]", cr.rows)
+	}
 }

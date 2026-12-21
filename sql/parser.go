@@ -5109,7 +5109,7 @@ func (p *parser) parseSet() (Stmt, error) {
 		stmt.All = true
 	} else {
 		for {
-			name, err := p.expectIdent()
+			name, err := p.parseConstraintIdent()
 			if err != nil {
 				return nil, err
 			}

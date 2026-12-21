@@ -199,6 +199,27 @@ func addMetaRelationNames(set map[string]struct{}, meta collections.CollectionMe
 	}
 }
 
+func checkIndexNameNotConstraint(stmt *CreateIndexStmt, metas []collections.CollectionMeta) error {
+	if stmt == nil || stmt.Name == "" {
+		return nil
+	}
+	targetSchema := relationSchemaQualifier(stmt.Table)
+	for _, m := range metas {
+		if isReservedInternalCollection(m.Name) || relationSchemaQualifier(m.Name) != targetSchema {
+			continue
+		}
+		for _, idx := range m.Indexes {
+			if idx.Constraint && idx.Name == stmt.Name {
+				if stmt.IfNotExists && m.Name == stmt.Table {
+					continue
+				}
+				return schemaErr("42P07", "relation %q already exists", stmt.Name)
+			}
+		}
+	}
+	return nil
+}
+
 func addMetaConstraintRelationNames(set map[string]struct{}, meta collections.CollectionMeta) {
 	addMetaRelationNames(set, meta)
 	if meta.Options.RowSchema != nil {

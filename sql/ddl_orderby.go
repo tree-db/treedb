@@ -363,6 +363,29 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			}
 			colDefs = append(colDefs, fb.String())
 		}
+		for _, idx := range meta.Indexes {
+			if !idx.Constraint {
+				continue
+			}
+			var ub strings.Builder
+			if idx.Name != "" {
+				ub.WriteString("CONSTRAINT ")
+				ub.WriteString(quoteShowCreateIdent(idx.Name))
+				ub.WriteByte(' ')
+			}
+			ub.WriteString("UNIQUE (")
+			if len(idx.Components) > 0 {
+				qCols := make([]string, len(idx.Components))
+				for i, c := range idx.Components {
+					qCols[i] = quoteShowCreateIdent(c.Field)
+				}
+				ub.WriteString(strings.Join(qCols, ", "))
+			} else {
+				ub.WriteString(quoteShowCreateIdent(idx.Field))
+			}
+			ub.WriteByte(')')
+			colDefs = append(colDefs, ub.String())
+		}
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
 			def := quoteShowCreateIdent(field.Name) + " " + formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)

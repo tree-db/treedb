@@ -535,6 +535,13 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if err != nil {
 		return nil, err
 	}
+	if stmt.Name != "" {
+		if metas, lErr := c.txIndexCatalogMetas(); lErr != nil {
+			return nil, lErr
+		} else if err := checkIndexNameNotConstraint(stmt, metas); err != nil {
+			return nil, err
+		}
+	}
 	if stmt, err = c.withDefaultIndexNameInTx(stmt, meta); err != nil {
 		return nil, err
 	}
@@ -1606,12 +1613,16 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			stagedOverlaySet[st.Name] = true
 		}
 	}
+	hasPendingCreateIndex := false
 	for _, op := range ddlOps {
 		if op.kind == txDDLOpCreateIndex || op.kind == txDDLOpDropIndex {
 			stagedOverlaySet[op.table] = true
 		}
+		if op.kind == txDDLOpCreateIndex && op.createIdx != nil && op.createIdx.Name != "" {
+			hasPendingCreateIndex = true
+		}
 	}
-	if hasStagedUniqueConstraint || len(stagedCreatedSet) > 0 {
+	if hasStagedUniqueConstraint || len(stagedCreatedSet) > 0 || hasPendingCreateIndex {
 		liveMetas, lErr := mgr.ListCollections()
 		if lErr != nil {
 			releaseStagedRefs()
@@ -1745,6 +1756,28 @@ func (c *sqlConn) commitActiveTxWithDDL(
 					return schemaErr("42P07", "relation %q already exists", idx.Name)
 				}
 				taken[idx.Name] = struct{}{}
+				cset := liveConstraintIdxBySchema[sc]
+				if cset == nil {
+					cset = make(map[string]struct{})
+					liveConstraintIdxBySchema[sc] = cset
+				}
+				cset[idx.Name] = struct{}{}
+			}
+		}
+		// Reject pending explicit CREATE INDEX ops whose name collides with a
+		// constraint-backed UNIQUE index in the same schema.
+		for _, op := range ddlOps {
+			if op.kind != txDDLOpCreateIndex || op.createIdx == nil || op.createIdx.Name == "" || droppedSet[op.table] {
+				continue
+			}
+			sc := relationSchemaQualifier(op.table)
+			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+				if _, dup := cset[op.createIdx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", op.createIdx.Name)
+				}
 			}
 		}
 	}

@@ -4706,6 +4706,13 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	meta := col.Meta()
+	if stmt.Name != "" {
+		if metas, lErr := mgr.ListCollections(); lErr != nil {
+			return lErr
+		} else if err := checkIndexNameNotConstraint(stmt, metas); err != nil {
+			return err
+		}
+	}
 	if stmt, err = withDefaultIndexName(mgr, stmt, meta); err != nil {
 		return err
 	}

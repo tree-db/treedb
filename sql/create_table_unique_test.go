@@ -2,6 +2,7 @@ package sql_test
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -797,4 +798,84 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 		t.Fatalf("expected invalid ON CONFLICT target error for folded ocemailkey vs quoted \"OcEmailKey\"")
 	}
 	alterMustExec(t, db, `INSERT INTO oc_q (id, email) VALUES (1, 'a@b.com') ON CONFLICT ON CONSTRAINT "OcEmailKey" DO NOTHING`)
+
+	// SHOW CREATE TABLE preserves named single-column and composite UNIQUE constraints
+	// and round-trips cleanly.
+	srcShowMeta := createTableLikeMeta(t, mgr, "tx_uniq")
+	showDDL := tdbsql.FormatShowCreateTable(srcShowMeta)
+	if !strings.Contains(showDDL, `CONSTRAINT tx_uniq_pair_key UNIQUE (email, tag)`) {
+		t.Fatalf("SHOW CREATE TABLE missing composite UNIQUE constraint: %s", showDDL)
+	}
+	rtDDL := strings.Replace(showDDL, `tx_uniq`, `tx_uniq_rt`, 1)
+	rtDDL = strings.Replace(rtDDL, `tx_uniq_pair_key`, `tx_uniq_rt_pair_key`, 1)
+	alterMustExec(t, db, rtDDL)
+	alterMustExec(t, db, `INSERT INTO tx_uniq_rt (email, tag) VALUES ('rt@example.com', 'a')`)
+	if _, err := db.Exec(`INSERT INTO tx_uniq_rt (email, tag) VALUES ('rt@example.com', 'a')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("SHOW CREATE TABLE round-trip duplicate: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// SET CONSTRAINTS folds unquoted constraint names consistently.
+	alterMustExec(t, db, `CREATE TABLE sc_parent (id INT PRIMARY KEY)`)
+	alterMustExec(t, db, `CREATE TABLE sc_child (id INT PRIMARY KEY, pid INT, CONSTRAINT MyFkName FOREIGN KEY (pid) REFERENCES sc_parent (id) DEFERRABLE INITIALLY IMMEDIATE)`)
+	txSC, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txSC: %v", err)
+	}
+	if _, err := txSC.Exec(`SET CONSTRAINTS MyFkName DEFERRED`); err != nil {
+		t.Fatalf("SET CONSTRAINTS MyFkName DEFERRED: %v", err)
+	}
+	_ = txSC.Rollback()
+
+	// Explicit CREATE INDEX cannot claim an existing UNIQUE constraint name
+	// (autocommit, in-tx, and concurrent commit-time).
+	alterMustExec(t, db, `CREATE TABLE idx_u_owner (id INT PRIMARY KEY, a INT CONSTRAINT u_reserved_name UNIQUE)`)
+	alterMustExec(t, db, `CREATE TABLE idx_u_other (id INT PRIMARY KEY, b INT)`)
+	if _, err := db.Exec(`CREATE INDEX u_reserved_name ON idx_u_other (b)`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 for autocommit CREATE INDEX claiming UNIQUE constraint name")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("autocommit CREATE INDEX collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+	txIdx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txIdx: %v", err)
+	}
+	if _, err := txIdx.Exec(`CREATE INDEX u_reserved_name ON idx_u_other (b)`); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 for tx CREATE INDEX claiming UNIQUE constraint name")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("tx CREATE INDEX collision error = %v, want SQLSTATE 42P07", err)
+		}
+	}
+	_ = txIdx.Rollback()
+
+	// Concurrent commit-time collision: tx1 adds UNIQUE constraint, tx2 adds index with same name.
+	txC1, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txC1: %v", err)
+	}
+	txC2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txC2: %v", err)
+	}
+	if _, err := txC1.Exec(`CREATE TABLE idx_u_conc (id INT PRIMARY KEY, a INT CONSTRAINT u_conc_name UNIQUE)`); err != nil {
+		t.Fatalf("txC1 CREATE TABLE: %v", err)
+	}
+	if _, err := txC2.Exec(`CREATE INDEX u_conc_name ON idx_u_other (b)`); err != nil {
+		t.Fatalf("txC2 CREATE INDEX: %v", err)
+	}
+	if err := txC1.Commit(); err != nil {
+		t.Fatalf("txC1 COMMIT: %v", err)
+	}
+	if err := txC2.Commit(); err == nil {
+		t.Fatalf("expected SQLSTATE 42P07 on txC2 COMMIT for CREATE INDEX claiming UNIQUE constraint name")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "42P07" {
+			t.Fatalf("txC2 COMMIT error = %v, want SQLSTATE 42P07", err)
+		}
+	}
 }

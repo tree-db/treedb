@@ -3462,6 +3462,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 	} else if s.From.Subquery != nil {
 		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews, views), s.From.ColumnAliases)
 		scope.primaryOIDs, scope.primaryPopulate = colDescOIDMap(subCols)
+		scope.primaryNonText = colDescNonTextMap(subCols)
 	} else {
 		scope.primaryOIDs, scope.primaryPopulate, scope.primaryNonText = lookupOIDs(s.From.Name, s.From.HasExplicitSchema())
 	}
@@ -3479,6 +3480,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		} else if s.Join.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews, views), s.Join.ColumnAliases)
 			scope.joinOIDs, scope.joinPopulate = colDescOIDMap(subCols)
+			scope.joinNonText = colDescNonTextMap(subCols)
 		} else {
 			scope.joinOIDs, scope.joinPopulate, scope.joinNonText = lookupOIDs(s.Join.Table, false)
 		}
@@ -3499,6 +3501,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		} else if ej.Subquery != nil {
 			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews, views), ej.ColumnAliases)
 			entry.oids, entry.populate = colDescOIDMap(subCols)
+			entry.nonText = colDescNonTextMap(subCols)
 		} else {
 			entry.oids, entry.populate, entry.nonText = lookupOIDs(ej.Table, false)
 		}
@@ -4604,6 +4607,16 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
+func isNonTextConcatOperand(e tdbsql.Expr, scope *selectSchemaScope) bool {
+	if tdbsql.IsJSONBConcatOperand(e) || isNonTextDeclaredArrayIdent(e, scope) {
+		return true
+	}
+	if bin, ok := e.(*tdbsql.BinaryExpr); ok && bin.Op == query.OpConcat {
+		return isNonTextConcatOperand(bin.Left, scope) || isNonTextConcatOperand(bin.Right, scope)
+	}
+	return false
+}
+
 func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	if e == nil {
 		return false
@@ -4619,7 +4632,7 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.CastExpr:
 		return tdbsql.IsTextScalarCastTarget(x.TargetType)
 	case *tdbsql.BinaryExpr:
-		return x.Op == query.OpConcat && !tdbsql.IsJSONBConcatOperand(x.Left) && !tdbsql.IsJSONBConcatOperand(x.Right)
+		return x.Op == query.OpConcat && !isNonTextConcatOperand(x.Left, scope) && !isNonTextConcatOperand(x.Right, scope)
 	case *tdbsql.SubscriptExpr:
 		return inferExprOID(x.Target, scope) == OIDTextArray
 	case *tdbsql.CaseExpr:

@@ -397,6 +397,20 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
 		t.Fatalf("CASE ARRAY[DATE] via CTE fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
 	}
+	if res := c.simpleQuery(`SELECT CASE WHEN false THEN ARRAY[d] ELSE 'fallback' END FROM (SELECT d FROM t_date_scalar) t`); res.err != nil {
+		t.Fatalf("CASE ARRAY[DATE] via subquery fallback: unexpected err: %v", res.err)
+	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("CASE ARRAY[DATE] via subquery fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
+	}
+	if res := c.simpleQuery(`CREATE TABLE t_jsonb_pi (id INT PRIMARY KEY, j JSONB)`); res.err != nil {
+		t.Fatalf("CREATE TABLE t_jsonb_pi: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO t_jsonb_pi VALUES (1, '{"a":1}')`); res.err != nil {
+		t.Fatalf("INSERT t_jsonb_pi: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(ARRAY[j || j], ARRAY['{}'::jsonb]) FROM t_jsonb_pi`); res.err != nil {
+		t.Fatalf("COALESCE ARRAY[jsonb_col || jsonb_col]: unexpected err: %v", res.err)
+	}
 	if res := c.simpleQuery(`WITH t AS (SELECT '{a}'::_text AS a) SELECT COALESCE(parse_ident(NULL), a) FROM t`); res.err != nil {
 		t.Fatalf("COALESCE parse_ident with _text CTE: unexpected err: %v", res.err)
 	}

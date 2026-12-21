@@ -181,7 +181,7 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 		}
 		return norm == "JSONPATH"
 	case *BinaryExpr:
-		return n.Op == query.OpConcat && !IsJSONBConcatOperand(n.Left) && !IsJSONBConcatOperand(n.Right)
+		return n.Op == query.OpConcat && !isIncompatibleConcatOperand(n.Left, lookupCol) && !isIncompatibleConcatOperand(n.Right, lookupCol)
 	case *SubscriptExpr:
 		return exprIsTextArrayForCoalesce(n.Target, lookupCol)
 	case *CaseExpr:
@@ -230,6 +230,19 @@ func exprIsTextScalarForCoalesce(e Expr, lookupCol textCoalesceColLookup) bool {
 			}
 			return hasText
 		}
+	}
+	return false
+}
+
+func isIncompatibleConcatOperand(e Expr, lookupCol textCoalesceColLookup) bool {
+	if IsJSONBConcatOperand(e) {
+		return true
+	}
+	switch x := e.(type) {
+	case *IdentExpr:
+		return lookupCol != nil && lookupCol(x) == textCoalesceColIncompatible
+	case *BinaryExpr:
+		return x.Op == query.OpConcat && (isIncompatibleConcatOperand(x.Left, lookupCol) || isIncompatibleConcatOperand(x.Right, lookupCol))
 	}
 	return false
 }

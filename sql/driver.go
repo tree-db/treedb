@@ -787,6 +787,7 @@ type sqlLocalSessionUndo struct {
 	key     string
 	prevVal string
 	hadPrev bool
+	local   bool
 }
 
 type sqlSavepoint struct {
@@ -987,15 +988,16 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 }
 
 func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
-	if isLocal {
-		if c.activeTx == nil {
-			return value, nil
-		}
+	if isLocal && c.activeTx == nil {
+		return value, nil
+	}
+	if c.activeTx != nil {
 		prevVal, hadPrev := c.sessionParams[key]
 		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
 			key:     key,
 			prevVal: prevVal,
 			hadPrev: hadPrev,
+			local:   isLocal,
 		})
 	}
 	if c.sessionParams == nil {
@@ -1007,6 +1009,24 @@ func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, 
 
 func (c *sqlConn) restoreLocalSessionParams() {
 	c.rollbackLocalSessionParamsTo(0)
+}
+
+func (c *sqlConn) restoreLocalSessionParamsOnCommit() {
+	for i := len(c.txLocalSessionUndo) - 1; i >= 0; i-- {
+		u := c.txLocalSessionUndo[i]
+		if !u.local {
+			continue
+		}
+		if u.hadPrev {
+			if c.sessionParams == nil {
+				c.sessionParams = make(map[string]string)
+			}
+			c.sessionParams[u.key] = u.prevVal
+		} else {
+			delete(c.sessionParams, u.key)
+		}
+	}
+	c.txLocalSessionUndo = nil
 }
 
 func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {

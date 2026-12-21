@@ -1642,7 +1642,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
-	c.clearActiveTx(tx)
+	c.clearActiveTxWithOutcome(tx, true)
 	if c.beforeCommitTestHook != nil {
 		c.beforeCommitTestHook()
 	}

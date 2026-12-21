@@ -252,6 +252,38 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-rollback current_setting application_name = (%q, %v), want ('worker', nil)", appName, err)
 	}
 
+	// Non-local set_config changes inside a rolled-back transaction are reverted,
+	// while non-local changes inside a committed transaction persist.
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx non-local rollback: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'rolled-back-sess', false)`).Scan(&appName); err != nil || appName != "rolled-back-sess" {
+		_ = tx.Rollback()
+		t.Fatalf("tx non-local set_config = (%q, %v), want ('rolled-back-sess', nil)", appName, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback non-local: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "worker" {
+		t.Fatalf("post-non-local-rollback current_setting = (%q, %v), want ('worker', nil)", appName, err)
+	}
+
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx non-local commit: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'committed-sess', false)`).Scan(&appName); err != nil || appName != "committed-sess" {
+		_ = tx.Rollback()
+		t.Fatalf("tx non-local commit set_config = (%q, %v), want ('committed-sess', nil)", appName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit non-local: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "committed-sess" {
+		t.Fatalf("post-commit current_setting = (%q, %v), want ('committed-sess', nil)", appName, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

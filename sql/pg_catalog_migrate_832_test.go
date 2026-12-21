@@ -407,6 +407,17 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-RESET current_setting treedb.aggregate_metadata = (%q, %v), want ('auto', nil)", aggMeta, err)
 	}
 
+	// RESET ALL clears all set_config overrides (not just built-in settings).
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('application_name', 'before-reset-all', false)`).Scan(&appName); err != nil || appName != "before-reset-all" {
+		t.Fatalf("set_config application_name before RESET ALL = (%q, %v)", appName, err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `RESET ALL`); err != nil {
+		t.Fatalf("RESET ALL: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "" {
+		t.Fatalf("post-RESET-ALL current_setting application_name = (%q, %v), want ('', nil)", appName, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

@@ -262,11 +262,22 @@ func (c *sqlConn) effectiveQueryOpts() query.QueryOptions {
 
 func (c *sqlConn) effectiveQueryOptsWithCtx(ctx context.Context) query.QueryOptions {
 	qopts := c.connector.cfg.queryOpts
+	if c.sessionParams != nil {
+		for _, k := range []string{"max_memory_bytes", "treedb.max_memory_bytes"} {
+			if raw, ok := c.sessionParams[k]; ok {
+				if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && n > 0 {
+					qopts.MaxMemoryBytes = n
+					goto gotMaxMem
+				}
+			}
+		}
+	}
 	if c.sessionMaxMemBytes > 0 {
 		qopts.MaxMemoryBytes = c.sessionMaxMemBytes
 	} else {
 		qopts.MaxMemoryBytes = effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	}
+gotMaxMem:
 	if c.effectiveAggMetaMode(ctx) == aggMetaOff {
 		qopts.DisableAggregateMetadata = true
 	}
@@ -274,6 +285,13 @@ func (c *sqlConn) effectiveQueryOptsWithCtx(ctx context.Context) query.QueryOpti
 }
 
 func (c *sqlConn) effectiveAggMetaMode(ctx context.Context) aggregateMetadataMode {
+	if c != nil && c.sessionParams != nil {
+		if raw, ok := c.sessionParams["treedb.aggregate_metadata"]; ok {
+			if m, err := parseAggMetaMode(raw); err == nil {
+				return m
+			}
+		}
+	}
 	if c != nil && c.aggMetaModeSet {
 		return c.aggMetaMode
 	}
@@ -571,9 +589,15 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
 		c.sessionMaxMemBytes = 0
 	case sqlSessionSettingResetAll:
-		_ = c.resetConnSessionParam("treedb.aggregate_metadata", false)
-		_ = c.resetConnSessionParam("max_memory_bytes", false)
-		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
+		if len(c.sessionParams) > 0 {
+			keys := make([]string, 0, len(c.sessionParams))
+			for k := range c.sessionParams {
+				keys = append(keys, k)
+			}
+			for _, k := range keys {
+				_ = c.resetConnSessionParam(k, false)
+			}
+		}
 		c.aggMetaMode = aggMetaAuto
 		c.aggMetaModeSet = false
 		c.sessionMaxMemBytes = 0

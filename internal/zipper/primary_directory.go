@@ -372,15 +372,43 @@ func (z *Zipper) primaryBasePathHasEmptyInternalKeyWithProfile(baseRef page.Chil
 }
 
 func (z *Zipper) primaryBaseSubtreeHasEmptyInternalKey(ref page.ChildRef, n node.Node, ops []batch.Entry, seenHealthy, curDepth map[uint64]struct{}, metrics *adaptive.Metrics, scratch *mergeScratch, profile *ReadOnlyPrepareResult, depth uint32) (bool, error) {
-	if n.Type() != page.PageTypeInternal || len(ops) == 0 {
+	if len(ops) == 0 {
+		return false, nil
+	}
+	if n.Type() != page.PageTypeInternal {
+		if profile != nil && ref.Kind == page.ChildRefPage {
+			if profile.maxTouchedDepth != 0 && depth > profile.maxTouchedDepth {
+				return false, fmt.Errorf("%w: depth %d exceeds %d", ErrReadOnlyPrepareProfileLimit, depth, profile.maxTouchedDepth)
+			}
+			if _, ok := seenHealthy[ref.Page]; !ok {
+				if profile.TouchedOldPages == math.MaxUint64 || profile.maxTouchedPages != 0 && profile.TouchedOldPages >= profile.maxTouchedPages {
+					return false, fmt.Errorf("%w: touched pages exceed %d", ErrReadOnlyPrepareProfileLimit, profile.maxTouchedPages)
+				}
+				if n.Type() == page.PageTypeLeaf || n.Type() == 0 {
+					if profile.TouchedOldLeafPages == math.MaxUint64 {
+						return false, ErrReadOnlyPrepareProfileLimit
+					}
+					if profile.maxTouchedOldEntries != 0 && uint64(n.Count()) > profile.maxTouchedOldEntries-profile.TouchedOldLeafEntries-profile.TouchedOldInternalChildren {
+						return false, fmt.Errorf("%w: touched leaf entries exceed %d", ErrReadOnlyPrepareProfileLimit, profile.maxTouchedOldEntries)
+					}
+					profile.TouchedOldLeafPages++
+					profile.TouchedOldLeafEntries += uint64(n.Count())
+				}
+				profile.TouchedOldPages++
+				seenHealthy[ref.Page] = struct{}{}
+			}
+			if depth > profile.MaxTouchedDepth {
+				profile.MaxTouchedDepth = depth
+			}
+		}
 		return false, nil
 	}
 	if ref.Kind == page.ChildRefPage {
+		if profile != nil && profile.maxTouchedDepth != 0 && depth > profile.maxTouchedDepth {
+			return false, fmt.Errorf("%w: depth %d exceeds %d", ErrReadOnlyPrepareProfileLimit, depth, profile.maxTouchedDepth)
+		}
 		if _, ok := seenHealthy[ref.Page]; !ok {
 			if profile != nil {
-				if profile.maxTouchedDepth != 0 && depth > profile.maxTouchedDepth {
-					return false, fmt.Errorf("%w: depth %d exceeds %d", ErrReadOnlyPrepareProfileLimit, depth, profile.maxTouchedDepth)
-				}
 				if profile.TouchedOldPages == math.MaxUint64 || profile.maxTouchedPages != 0 && profile.TouchedOldPages >= profile.maxTouchedPages {
 					return false, fmt.Errorf("%w: touched pages exceed %d", ErrReadOnlyPrepareProfileLimit, profile.maxTouchedPages)
 				}
@@ -389,15 +417,15 @@ func (z *Zipper) primaryBaseSubtreeHasEmptyInternalKey(ref page.ChildRef, n node
 				}
 				profile.TouchedOldPages++
 				profile.TouchedOldInternalChildren += uint64(n.Count())
-				if depth > profile.MaxTouchedDepth {
-					profile.MaxTouchedDepth = depth
-				}
 			}
 			malformed, err := n.HasEmptyNonFirstInternalKey()
 			if err != nil || malformed {
 				return malformed, err
 			}
 			seenHealthy[ref.Page] = struct{}{}
+		}
+		if profile != nil && depth > profile.MaxTouchedDepth {
+			profile.MaxTouchedDepth = depth
 		}
 		curDepth[ref.Page] = struct{}{}
 		defer delete(curDepth, ref.Page)
@@ -419,12 +447,23 @@ func (z *Zipper) primaryBaseSubtreeHasEmptyInternalKey(ref page.ChildRef, n node
 			if _, cyc := curDepth[childRef.Page]; cyc {
 				return false, fmt.Errorf("%w: cycle in primary base internal pages", ErrSpanNativeReducerValidation)
 			}
+			childDepth := depth + 1
+			if profile != nil {
+				if profile.maxTouchedDepth != 0 && childDepth > profile.maxTouchedDepth {
+					return false, fmt.Errorf("%w: depth %d exceeds %d", ErrReadOnlyPrepareProfileLimit, childDepth, profile.maxTouchedDepth)
+				}
+				if _, ok := seenHealthy[childRef.Page]; !ok {
+					if profile.TouchedOldPages == math.MaxUint64 || profile.maxTouchedPages != 0 && profile.TouchedOldPages >= profile.maxTouchedPages {
+						return false, fmt.Errorf("%w: touched pages exceed %d", ErrReadOnlyPrepareProfileLimit, profile.maxTouchedPages)
+					}
+				}
+			}
 			childNode, _, childScratch, childScratchRef, loadSource, loadErr := z.loadNodeRef(childRef, scratch)
 			if loadErr != nil {
 				return false, loadErr
 			}
 			recordZipperNodeLoad(metrics, childRef, childNode, loadSource)
-			malformed, subErr := z.primaryBaseSubtreeHasEmptyInternalKey(childRef, childNode, ops[opIdx:end], seenHealthy, curDepth, metrics, scratch, profile, depth+1)
+			malformed, subErr := z.primaryBaseSubtreeHasEmptyInternalKey(childRef, childNode, ops[opIdx:end], seenHealthy, curDepth, metrics, scratch, profile, childDepth)
 			if childScratchRef {
 				releaseLeafPageScratch(scratch, childScratch)
 			}

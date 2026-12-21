@@ -1362,7 +1362,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 				return ErrReadOnlyPrepareProfileLimit
 			}
 			result.TouchedOldInternalChildren += uint64(directory.Count())
-			if len(ranges) == 0 && primaryEntriesFitKeys(ops) {
+			if len(ranges) == 0 {
 				if pathErr := z.prepareReadOnlyCheckPrimaryDirectoryBase(directory, base.Ref, baseNode, ops, scratch, result, depth+1); pathErr != nil {
 					return pathErr
 				}
@@ -1750,8 +1750,8 @@ func (z *Zipper) prepareReadOnlyCheckPrimaryDirectoryBase(directory node.Primary
 	// Match applyPrimaryDirectory's malformed-base preflight across
 	// directory hits and inline absences so shadowed keys over a
 	// malformed or ambiguous base cannot bypass pre-WAL admission.
-	// Enforce the caller's page/depth/entry budget on every visited
-	// internal page during preflight.
+	// Enforce the caller's page/depth/entry budget on every visited page
+	// during preflight.
 	baseMalformed, pathErr := z.primaryBasePathHasEmptyInternalKeyWithProfile(baseRef, baseNode, ops, &result.Metrics, scratch, result, depth)
 	if pathErr != nil {
 		return pathErr

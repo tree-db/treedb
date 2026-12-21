@@ -497,6 +497,9 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":
+				if arg0Type.Kind == SQLTypeUint64 {
+					return SQLType{Kind: SQLTypeUint64}
+				}
 				if isIntLikeKind(arg0Type.Kind) {
 					return SQLType{Kind: SQLTypeInt8}
 				}
@@ -894,7 +897,7 @@ func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target co
 	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" {
 		switch inferred {
-		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool:
+		case collections.RowColInt64, collections.RowColUint64, collections.RowColFloat64, collections.RowColBool:
 			return true
 		}
 	}

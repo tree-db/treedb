@@ -628,4 +628,23 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// Scalar JSONB accepts RowColUint64, and ROUND preserves SQLTypeUint64 so
+	// BIGINT rejects uint64 results instead of silently widening through int8.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_jsonb_uint64_default (id INT PRIMARY KEY, j JSONB DEFAULT CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_jsonb_uint64_default failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_jsonb_uint64_default (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_jsonb_uint64_default failed: %v", err)
+	}
+	var gotJSON string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT j FROM ok_jsonb_uint64_default WHERE id = 1`).Scan(&gotJSON); err != nil {
+		t.Fatalf("SELECT from ok_jsonb_uint64_default failed: %v", err)
+	}
+	if strings.TrimSpace(gotJSON) != "9223372036854775808" {
+		t.Fatalf("ok_jsonb_uint64_default.j: got %q, want %q", gotJSON, "9223372036854775808")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_round_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_bigint_round_uint64 to fail for uint64 ROUND result on BIGINT column")
+	}
 }

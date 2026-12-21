@@ -4712,3 +4712,109 @@ func TestColumnDefaultsVolatileWhereAndPreflightedDomainInc(t *testing.T) {
 		t.Fatalf("from_subq_s double-evaluated: currval=%d (err=%v), want 99", cur, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedReturningAndVolatileFromTriggers(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Autocommit and explicit tx UPDATE parent SET v = DEFAULT ... RETURNING
+	// must fire child BEFORE UPDATE and AFTER UPDATE triggers.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_rtrg: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg_c1 PARTITION OF part_rtrg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_rtrg_log (phase TEXT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_rtrg_b() RETURNS TRIGGER AS $$ INSERT INTO part_rtrg_log (phase) VALUES ('before'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION before: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION part_rtrg_a() RETURNS TRIGGER AS $$ INSERT INTO part_rtrg_log (phase) VALUES ('after'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION after: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_rtrg_tb BEFORE UPDATE ON part_rtrg_c1 FOR EACH ROW EXECUTE FUNCTION part_rtrg_b()`); err != nil {
+		t.Fatalf("CREATE TRIGGER before: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER part_rtrg_ta AFTER UPDATE ON part_rtrg_c1 FOR EACH ROW EXECUTE FUNCTION part_rtrg_a()`); err != nil {
+		t.Fatalf("CREATE TRIGGER after: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_rtrg (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Autocommit RETURNING.
+	rows, err := conn.QueryContext(ctx, `UPDATE part_rtrg SET v = DEFAULT WHERE id = 1 RETURNING v`)
+	if err != nil {
+		t.Fatalf("autocommit UPDATE RETURNING: %v", err)
+	}
+	if !rows.Next() {
+		rows.Close()
+		t.Fatal("expected 1 row from autocommit UPDATE RETURNING")
+	}
+	rows.Close()
+	var bCnt, aCnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 1 {
+		t.Fatalf("autocommit before trigger count=%d (err=%v), want 1", bCnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'after'`).Scan(&aCnt); err != nil || aCnt != 1 {
+		t.Fatalf("autocommit after trigger count=%d (err=%v), want 1", aCnt, err)
+	}
+
+	// Explicit tx RETURNING.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = tx.QueryContext(ctx, `UPDATE part_rtrg SET v = DEFAULT WHERE id = 2 RETURNING v`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RETURNING: %v", err)
+	}
+	if !rows.Next() {
+		rows.Close()
+		_ = tx.Rollback()
+		t.Fatal("expected 1 row from tx UPDATE RETURNING")
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 2 {
+		t.Fatalf("tx before trigger count=%d (err=%v), want 2", bCnt, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'after'`).Scan(&aCnt); err != nil || aCnt != 2 {
+		t.Fatalf("tx after trigger count=%d (err=%v), want 2", aCnt, err)
+	}
+
+	// 2. Non-key DEFAULT + volatile UPDATE ... FROM predicate + child FOR EACH ROW
+	// BEFORE UPDATE trigger must evaluate the predicate exactly once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('trg_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval trg_cond_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_tcond_src (id INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_tcond_src (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_rtrg SET v = DEFAULT FROM part_tcond_src WHERE part_rtrg.id = part_tcond_src.id AND nextval('trg_cond_s') = 2`); err != nil {
+		t.Fatalf("UPDATE FROM volatile predicate with child BEFORE trigger: %v", err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('trg_cond_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("volatile predicate double-evaluated with child BEFORE trigger: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_rtrg_log WHERE phase = 'before'`).Scan(&bCnt); err != nil || bCnt != 2 {
+		t.Fatalf("0-match volatile UPDATE FROM fired BEFORE trigger: count=%d (err=%v), want 2", bCnt, err)
+	}
+}

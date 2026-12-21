@@ -1752,6 +1752,94 @@ func execPartitionedUpdateReturning(
 	return rows, stats, err
 }
 
+func captureChildUpdateForBeforeTriggers(
+	ctx context.Context,
+	conn *sqlConn,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	staged map[string]map[string][]byte,
+	childStmt *UpdateStmt,
+	updCols []string,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	txLoadTable extendedTableLoader,
+) (*preflightedChildUpdate, error) {
+	if conn == nil || mgr == nil || childStmt == nil {
+		return nil, nil
+	}
+	if childStmt.From == nil && !partitionedUpdateHasVolatileExpr(childStmt) {
+		return nil, nil
+	}
+	trigs, err := matchingTriggers(mgr, childStmt.Table, triggerTimingBefore, triggerEventUpdate, updCols)
+	if err != nil || len(trigs) == 0 {
+		return nil, err
+	}
+	needRowCount := false
+	for _, def := range trigs {
+		if def.ForEachRow {
+			needRowCount = true
+			break
+		}
+	}
+	if !needRowCount {
+		return nil, nil
+	}
+	meta, err := tx.Meta(childStmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	schema := meta.Options.RowSchema
+	childCol := openCollectionOptionalInTx(mgr, tx, childStmt.Table)
+	budget := newMemBudget(qOpts)
+	if childStmt.From != nil {
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, childStmt.Table, childStmt.Alias, childStmt.From, childStmt.FromJoins, childStmt.Where, params, qOpts, budget, txLoadTable)
+		if err != nil {
+			return nil, err
+		}
+		perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+		if err != nil {
+			return nil, err
+		}
+		return &preflightedChildUpdate{
+			targetTable: childStmt.Table,
+			matchedIDs:  joinRes.matchedIDs,
+			perRowOps:   perRowOps,
+			joinRes:     joinRes,
+		}, nil
+	}
+	var ids [][]byte
+	if pointID, ok, err := extractPointIDPredicateForSchema(childStmt.Where, params, schema, childStmt.Table, dmlTargetAlias(childStmt.Table, childStmt.Alias)); err != nil {
+		return nil, err
+	} else if ok {
+		ids = [][]byte{pointID}
+	} else {
+		ids, err = resolveMatchingIDsInTx(ctx, childCol, mgr, tx, staged, childStmt.Table, childStmt.Alias, childStmt.Where, params, qOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, childStmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	perRowOps := make([][]compiledUpdateOp, len(ids))
+	for i := range ids {
+		rowOps := ops
+		if hasDeferredDefaultOps(ops) {
+			rowOps, err = materializeDeferredDefaultOps(ctx, mgr, childStmt.Table, ops)
+			if err != nil {
+				return nil, err
+			}
+		}
+		perRowOps[i] = rowOps
+	}
+	return &preflightedChildUpdate{
+		targetTable: childStmt.Table,
+		matchedIDs:  ids,
+		perRowOps:   perRowOps,
+	}, nil
+}
+
 func execPartitionedUpdateInTx(
 	ctx context.Context,
 	conn *sqlConn,
@@ -1806,12 +1894,22 @@ func execPartitionedUpdateInTx(
 			}
 			childCtx := ctx
 			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
+			var childPF *preflightedChildUpdate
 			if pfMap != nil {
-				childCtx = withPreflightedChildUpdate(ctx, pfMap[child.Name])
+				childPF = pfMap[child.Name]
+			} else if conn != nil {
+				var capErr error
+				childPF, capErr = captureChildUpdateForBeforeTriggers(ctx, conn, mgr, tx, staged, &childStmt, updCols, params, qOpts, loader)
+				if capErr != nil {
+					return capErr
+				}
+			}
+			if childPF != nil {
+				childCtx = withPreflightedChildUpdate(ctx, childPF)
 			}
 			if conn != nil {
-				if pfMap != nil {
-					if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(pfMap[child.Name].matchedIDs))); err != nil {
+				if childPF != nil {
+					if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
 						return err
 					}
 				} else {
@@ -1869,17 +1967,42 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	}
 	var out driver.Rows
 	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
+		updCols := updateAssignmentColumns(stmt.Assignments)
 		var rErr error
 		out, rErr = collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
 			if pfMap != nil && pfMap[childName] == nil {
 				return nil, nil
 			}
 			childCtx := ctx
-			if pfMap != nil {
-				childCtx = withPreflightedChildUpdate(ctx, pfMap[childName])
-			}
 			childStmt := rewriteChildUpdateStmt(stmt, childName)
-			return c.execUpdateReturningInTx(childCtx, &childStmt, params)
+			var childPF *preflightedChildUpdate
+			if pfMap != nil {
+				childPF = pfMap[childName]
+			} else {
+				var capErr error
+				childPF, capErr = captureChildUpdateForBeforeTriggers(ctx, c, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, &childStmt, updCols, params, c.connector.cfg.queryOpts, c.txTableLoader())
+				if capErr != nil {
+					return nil, capErr
+				}
+			}
+			if childPF != nil {
+				childCtx = withPreflightedChildUpdate(ctx, childPF)
+				if err := c.fireTriggersInTx(ctx, childName, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(childPF.matchedIDs))); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := c.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
+					return nil, err
+				}
+			}
+			r, err := c.execUpdateReturningInTx(childCtx, &childStmt, params)
+			if err != nil {
+				return nil, err
+			}
+			if err := c.fireTriggersInTx(ctx, childName, triggerTimingAfter, triggerEventUpdate, updCols, returningRowCount(r)); err != nil {
+				return nil, err
+			}
+			return r, nil
 		})
 		return rErr
 	}); err != nil {

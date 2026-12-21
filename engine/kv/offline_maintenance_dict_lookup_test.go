@@ -3,6 +3,8 @@ package kv
 import (
 	"fmt"
 	mrand "math/rand"
+	"os"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -10,6 +12,14 @@ import (
 
 func TestVacuumIndexOffline_WithDictFrames_WiresDictLookup(t *testing.T) {
 	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		// Go's t.TempDir creates per-test subdirs under the process umask;
+		// under Linux default umask 0002 the subdir is 0775 (group-writable),
+		// causing Open's warnInsecureDir to emit a NotifyError.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatalf("chmod temp dir: %v", err)
+		}
+	}
 	bgErrCh := make(chan error, 16)
 
 	opts := Options{

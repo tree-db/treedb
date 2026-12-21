@@ -428,7 +428,8 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			if len(n.Args) != 1 {
 				return SQLType{Kind: SQLTypeUnknown}
 			}
-			if isToRegRoleTextOrNullKind(inferDefaultSQLType(n.Args[0], scope).Kind) {
+			arg0 := inferDefaultSQLType(n.Args[0], scope)
+			if isToRegRoleTextOrNullKind(arg0.Kind) || arg0.RowColType() == collections.RowColString {
 				return SQLType{Kind: SQLTypeOID}
 			}
 			// Preserve origin/main's constant-expression fallback (e.g.

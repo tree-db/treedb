@@ -554,6 +554,20 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_to_regrole_split_part (id INT PRIMARY KEY, r BIGINT DEFAULT TO_REGROLE(SPLIT_PART('postgres-x', '-', 1)))`); err != nil {
 		t.Fatalf("CREATE TABLE ok_to_regrole_split_part failed: %v", err)
 	}
+	// TO_REGROLE also accepts any RowColString-backed expression (e.g. GEN_RANDOM_UUID()).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_to_regrole_uuid (id INT PRIMARY KEY, r BIGINT DEFAULT TO_REGROLE(GEN_RANDOM_UUID()))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_to_regrole_uuid failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_to_regrole_uuid (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_to_regrole_uuid failed: %v", err)
+	}
+	var gotRole *int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT r FROM ok_to_regrole_uuid WHERE id = 1`).Scan(&gotRole); err != nil {
+		t.Fatalf("SELECT from ok_to_regrole_uuid failed: %v", err)
+	}
+	if gotRole != nil {
+		t.Fatalf("ok_to_regrole_uuid.r: got %v, want NULL", *gotRole)
+	}
 
 	// Binary bitwise ops match origin/main even with non-allowlisted operands like ROUND(1).
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_bitand_round (id INT PRIMARY KEY, n BIGINT DEFAULT (NEXTVAL('seq_bit_round') & ROUND(1)))`); err != nil {

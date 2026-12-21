@@ -1,17 +1,20 @@
 package objstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"path"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -24,6 +27,21 @@ type GCOptions struct {
 	// ManifestKey optionally overrides the live pointer manifest key relative
 	// to prefix (defaults to "manifest.json").
 	ManifestKey string
+	// RollbackPointerKey optionally names a rollback pointer JSON key relative
+	// to prefix (e.g. "previous_snapshot.json"). When set and present, its
+	// snapshot_id is parsed (accepting explicit {"snapshot_id": null} as no
+	// rollback target; failing closed on malformed JSON, non-object JSON,
+	// duplicate snapshot_id keys, invalid/empty non-null snapshot_id, or
+	// missing referenced snapshot manifest) and that snapshot plus all
+	// referenced objects are retained.
+	//
+	// Writers that update RollbackPointerKey must either share the GC
+	// lease/fencing protocol or be externally serialized with
+	// GarbageCollectRemote. As defense in depth, GarbageCollectRemote re-reads
+	// the rollback pointer immediately before deleting any object and fails
+	// closed with ErrPreconditionFailed if it changed or appeared since the
+	// initial read.
+	RollbackPointerKey string
 	// KeepRecentSnapshots retains the N newest valid snapshots in addition to
 	// the live manifest and any pinned/retention-age snapshots. Defaults to 2
 	// when <= 0.
@@ -69,7 +87,9 @@ type GCStats struct {
 	ExpiredManifestsDeleted    int
 	UnreferencedObjectsDeleted int
 	BytesReclaimed             int64
+	BytesRetained              int64
 	SkippedTooNew              int
+	SkippedTooNewBytes         int64
 }
 
 func listAllObjects(ctx context.Context, lb ListBackend, prefix string) ([]ObjectEntry, error) {
@@ -258,6 +278,118 @@ func isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix string) bool {
 	return false
 }
 
+func parseRollbackPointerSnapshotID(raw []byte) (string, error) {
+	if !utf8.Valid(raw) {
+		return "", errors.New("rollback pointer is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("parse json: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return "", errors.New("rollback pointer must be a JSON object")
+	}
+	var (
+		sawSnapshotID bool
+		rawID         json.RawMessage
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("parse object key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", errors.New("rollback pointer object key must be a string")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", fmt.Errorf("parse object value for %q: %w", key, err)
+		}
+		if key == "snapshot_id" {
+			if sawSnapshotID {
+				return "", errors.New("duplicate snapshot_id field")
+			}
+			sawSnapshotID = true
+			rawID = val
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("parse object end: %w", err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return "", errors.New("expected end of JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return "", errors.New("unexpected trailing JSON content")
+		}
+		return "", fmt.Errorf("parse trailing json: %w", err)
+	}
+	if !sawSnapshotID {
+		return "", errors.New("missing snapshot_id field")
+	}
+	if strings.TrimSpace(string(rawID)) == "null" {
+		return "", nil
+	}
+	var snapID string
+	if err := json.Unmarshal(rawID, &snapID); err != nil {
+		return "", fmt.Errorf("snapshot_id must be a string or null: %w", err)
+	}
+	if snapID == "" || strings.TrimSpace(snapID) != snapID {
+		return "", fmt.Errorf("invalid snapshot_id %q", snapID)
+	}
+	if _, err := validateSafeRelPath(snapID); err != nil || strings.Contains(snapID, "/") {
+		return "", fmt.Errorf("invalid snapshot_id %q", snapID)
+	}
+	return snapID, nil
+}
+
+func remoteObjectRefsEqual(a, b []RemoteObjectRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path ||
+			a[i].ObjectKey != b[i].ObjectKey ||
+			a[i].Bytes != b[i].Bytes ||
+			a[i].SHA256 != b[i].SHA256 ||
+			a[i].ETag != b[i].ETag ||
+			a[i].ModTimeUnixNano != b[i].ModTimeUnixNano {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyLiveMatchesSnapshotManifest(live, snap *SnapshotManifest) error {
+	if live == nil || snap == nil {
+		return errors.New("nil manifest")
+	}
+	if live.SnapshotID != snap.SnapshotID {
+		return fmt.Errorf("snapshot_id mismatch: live=%q snapshot=%q", live.SnapshotID, snap.SnapshotID)
+	}
+	if live.MetaFile != snap.MetaFile {
+		return fmt.Errorf("meta_file mismatch: live=%q snapshot=%q", live.MetaFile, snap.MetaFile)
+	}
+	if live.MetaSHA256 != snap.MetaSHA256 {
+		return fmt.Errorf("meta_sha256 mismatch: live=%q snapshot=%q", live.MetaSHA256, snap.MetaSHA256)
+	}
+	if live.MetaBytes != snap.MetaBytes {
+		return fmt.Errorf("meta_bytes mismatch: live=%d snapshot=%d", live.MetaBytes, snap.MetaBytes)
+	}
+	if !remoteObjectRefsEqual(live.RemoteSegments, snap.RemoteSegments) {
+		return errors.New("remote_segments mismatch between live pointer and snapshot manifest")
+	}
+	if !remoteObjectRefsEqual(live.RemoteColumnAssets, snap.RemoteColumnAssets) {
+		return errors.New("remote_column_assets mismatch between live pointer and snapshot manifest")
+	}
+	return nil
+}
+
 func isObjectTooNew(now time.Time, lastModified time.Time, minAge time.Duration) bool {
 	if minAge <= 0 {
 		return false
@@ -371,6 +503,14 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	if err != nil {
 		return GCStats{}, fmt.Errorf("objstore: gc invalid ManifestKey %q: %w", opts.ManifestKey, err)
 	}
+	var rollbackKey string
+	if rawRollbackRel := strings.TrimSpace(opts.RollbackPointerKey); rawRollbackRel != "" {
+		cleanRollbackRel, err := validateSafeRelPath(rawRollbackRel)
+		if err != nil {
+			return GCStats{}, fmt.Errorf("objstore: gc invalid RollbackPointerKey %q: %w", opts.RollbackPointerKey, err)
+		}
+		rollbackKey = joinPrefixKey(canonicalPrefix, cleanRollbackRel)
+	}
 	liveManifestKey := joinPrefixKey(canonicalPrefix, cleanManifestRel)
 	needFence := !opts.DryRun && okCond && okGetWithETag
 	rawLive, liveETag, err := readAuthoritativeManifestWithETag(ctx, authBackend, liveManifestKey, needFence)
@@ -446,6 +586,27 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)
 			}
 		}()
+	}
+
+	var (
+		rollbackSnapID  string
+		rollbackPresent bool
+		rollbackRaw     []byte
+	)
+	if rollbackKey != "" {
+		rawRollback, getErr := authBackend.Get(ctx, rollbackKey)
+		if getErr != nil && !errors.Is(getErr, ErrNotFound) {
+			return GCStats{}, fmt.Errorf("objstore: gc fetch rollback pointer %q: %w", rollbackKey, getErr)
+		}
+		if getErr == nil {
+			parsedID, parseErr := parseRollbackPointerSnapshotID(rawRollback)
+			if parseErr != nil {
+				return GCStats{}, fmt.Errorf("objstore: gc parse rollback pointer %q: %w", rollbackKey, parseErr)
+			}
+			rollbackPresent = true
+			rollbackRaw = rawRollback
+			rollbackSnapID = parsedID
+		}
 	}
 
 	var snapshotsPrefix, objectsPrefix string
@@ -554,6 +715,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		fetchedSnapIDs[effectiveID] = struct{}{}
 		if effectiveID == liveManifest.SnapshotID || snapID == liveManifest.SnapshotID {
 			sawLiveInSnapshots = true
+			if err := verifyLiveMatchesSnapshotManifest(&liveManifest, &m); err != nil {
+				return GCStats{}, fmt.Errorf("objstore: gc live manifest %q drifted from snapshot manifest %q: %w", liveManifestKey, mKey, err)
+			}
 		}
 		rec := snapshotRecord{
 			snapID:       effectiveID,
@@ -565,6 +729,13 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		}
 		validSnaps = append(validSnaps, rec)
 		validSnapByKey[mKey] = rec
+	}
+
+	// Verify rollback pointer target (if present and non-null) resolved to a fetched manifest.
+	if rollbackSnapID != "" {
+		if _, ok := fetchedSnapIDs[rollbackSnapID]; !ok {
+			return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q snapshot %q manifest not found under %q", rollbackKey, rollbackSnapID, snapshotsPrefix)
+		}
 	}
 
 	// Verify every pinned snapshot ID resolved to a fetched manifest before sweeping.
@@ -585,8 +756,11 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return validSnaps[i].snapID > validSnaps[j].snapID
 	})
 
-	retainedIDs := make(map[string]struct{}, keepRecent+len(pinnedSet)+1)
+	retainedIDs := make(map[string]struct{}, keepRecent+len(pinnedSet)+2)
 	retainedIDs[liveManifest.SnapshotID] = struct{}{}
+	if rollbackSnapID != "" {
+		retainedIDs[rollbackSnapID] = struct{}{}
+	}
 	for id := range pinnedSet {
 		retainedIDs[id] = struct{}{}
 	}
@@ -604,6 +778,9 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	// Step 5: Build exact live key set using canonicalPrefix.
 	liveKeys := make(map[string]struct{})
 	liveKeys[liveManifestKey] = struct{}{}
+	if rollbackKey != "" {
+		liveKeys[rollbackKey] = struct{}{}
+	}
 
 	markManifestLive := func(m *SnapshotManifest, manifestKey string) {
 		if manifestKey != "" {
@@ -643,6 +820,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 	// unreferenced objects. Any expired valid manifest skipped due to
 	// MinObjectAge keeps its referenced objects live so it never dangles.
 	var expiredManifestCandidates []ObjectEntry
+	skippedManifestKeys := make(map[string]struct{})
 	for _, mKey := range manifestKeys {
 		if _, live := liveKeys[mKey]; live {
 			continue
@@ -650,6 +828,8 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		entry := objectsByKey[mKey]
 		if isObjectTooNew(now, entry.LastModified, opts.MinObjectAge) {
 			stats.SkippedTooNew++
+			stats.SkippedTooNewBytes += entry.Size
+			skippedManifestKeys[mKey] = struct{}{}
 			if rec, ok := validSnapByKey[mKey]; ok {
 				markManifestLive(rec.manifest, rec.manifestKey)
 			} else {
@@ -658,6 +838,14 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			continue
 		}
 		expiredManifestCandidates = append(expiredManifestCandidates, entry)
+	}
+
+	for key, entry := range objectsByKey {
+		if _, live := liveKeys[key]; live {
+			if _, skipped := skippedManifestKeys[key]; !skipped {
+				stats.BytesRetained += entry.Size
+			}
+		}
 	}
 
 	// Collect eligible unreferenced candidates strictly within TreeDB-managed
@@ -678,6 +866,31 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		unreferencedKeys = append(unreferencedKeys, key)
 	}
 	sort.Strings(unreferencedKeys)
+
+	// Defense in depth: re-read the rollback pointer immediately before any
+	// deletion and fail closed if it appeared, disappeared, or changed since
+	// the initial read.
+	if rollbackKey != "" && (len(expiredManifestCandidates) > 0 || len(unreferencedKeys) > 0) {
+		recheckRaw, recheckErr := authBackend.Get(ctx, rollbackKey)
+		if !rollbackPresent {
+			if recheckErr == nil {
+				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q appeared during sweep: %w", rollbackKey, ErrPreconditionFailed)
+			}
+			if !errors.Is(recheckErr, ErrNotFound) {
+				return GCStats{}, fmt.Errorf("objstore: gc re-verify rollback pointer %q: %w", rollbackKey, recheckErr)
+			}
+		} else {
+			if recheckErr != nil {
+				if errors.Is(recheckErr, ErrNotFound) {
+					return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q removed during sweep: %w", rollbackKey, ErrPreconditionFailed)
+				}
+				return GCStats{}, fmt.Errorf("objstore: gc re-verify rollback pointer %q: %w", rollbackKey, recheckErr)
+			}
+			if !bytes.Equal(recheckRaw, rollbackRaw) {
+				return GCStats{}, fmt.Errorf("objstore: gc rollback pointer %q changed during sweep: %w", rollbackKey, ErrPreconditionFailed)
+			}
+		}
+	}
 
 	// Delete expired manifests first. If MaxDeletes stops before all expired
 	// manifests are removed, we stop before unreferenced objects so no remaining
@@ -707,6 +920,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		entry := objectsByKey[key]
 		if isObjectTooNew(now, entry.LastModified, opts.MinObjectAge) {
 			stats.SkippedTooNew++
+			stats.SkippedTooNewBytes += entry.Size
 			continue
 		}
 		if !opts.DryRun {

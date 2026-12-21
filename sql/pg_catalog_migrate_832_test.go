@@ -676,6 +676,27 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := tightConn.QueryRowContext(context.Background(), `SELECT pg_catalog.jsonb_build_object('k', '0123456789012345678901234567890123456789')`).Scan(&tightOut); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 		t.Fatalf("jsonb_build_object under tight MaxMemoryBytes err = %v, want ErrMemoryLimitExceeded", err)
 	}
+
+	// Direct database/sql rejects isolation mutation via set_config with SQLSTATE 0A000.
+	for _, isoKey := range []string{"default_transaction_isolation", "transaction_isolation"} {
+		if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('`+isoKey+`', 'serializable', false)`).Scan(&tightOut); err == nil {
+			t.Fatalf("expected 0A000 error for set_config(%q, ...)", isoKey)
+		} else {
+			var sqlErr *tdbsql.SQLStateError
+			if !errors.As(err, &sqlErr) || sqlErr.Code != "0A000" {
+				t.Fatalf("expected SQLSTATE 0A000 for set_config(%q, ...), got %v", isoKey, err)
+			}
+		}
+	}
+
+	// bytea values serialize in PostgreSQL hex format with JSON-escaped backslash.
+	var byteaJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('b', '\xff'::bytea)`).Scan(&byteaJSON); err != nil {
+		t.Fatalf("jsonb_build_object from bytea: %v", err)
+	}
+	if byteaJSON != `{"b":"\\xff"}` {
+		t.Fatalf("jsonb_build_object from bytea = %q, want %q", byteaJSON, `{"b":"\\xff"}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

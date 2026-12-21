@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -1108,6 +1109,11 @@ func writeJSONBValue(buf *bytes.Buffer, v query.Value, maxBytes int64) error {
 		}
 		buf.WriteByte('}')
 		return nil
+	case v.Kind == query.KindBytes:
+		if maxBytes > 0 && int64(buf.Len())+int64(len(v.Bytes))*2+4 > maxBytes {
+			return query.ErrMemoryLimitExceeded
+		}
+		return writeJSONBStringBounded(buf, `\x`+hex.EncodeToString(v.Bytes), maxBytes)
 	default:
 		return writeJSONBStringBounded(buf, v.AsString(), maxBytes)
 	}

@@ -469,4 +469,89 @@ func TestPGWire_TyperParity(t *testing.T) {
 			t.Fatalf("%s binary = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
 		}
 	}
+
+	// 8. Text-format validation/coercion for mixed untyped CASE and COALESCE branches (PR #889 PRRT_kwDOWSOVKs7HMSq7).
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"case_text_int_ok", `SELECT CASE WHEN true THEN '42' ELSE 1 END`, "42"},
+		{"case_text_bool_ok", `SELECT CASE WHEN true THEN 'true' ELSE false END`, "t"},
+		{"case_text_bytea_ok", `SELECT CASE WHEN true THEN '\x4142' ELSE 'fallback'::bytea END`, `\x4142`},
+		{"coalesce_text_int_ok", `SELECT COALESCE(NULL::int, '42')`, "42"},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		res := c.readUntilReady(t)
+		if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != tc.want {
+			t.Fatalf("%s text = (rows=%q, err=%v), want [[%q]]", tc.name, res.rows, res.err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"case_text_int_bad", `SELECT CASE WHEN true THEN 'not_an_int' ELSE 1 END`},
+		{"case_text_bool_bad", `SELECT CASE WHEN true THEN 'not_a_bool' ELSE false END`},
+		{"case_text_bytea_bad", `SELECT CASE WHEN true THEN '\xzz' ELSE 'fallback'::bytea END`},
+		{"coalesce_text_int_bad", `SELECT COALESCE(NULL::int, 'not_an_int')`},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("%s text = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		}
+	}
+
+	// 9. BYTEA[] preserves hex-encoded elements without base64 corruption (PR #889 PRRT_kwDOWSOVKs7HMSrF).
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"array_bytea_single", `SELECT ARRAY['abc'::bytea]`, `{"\\x616263"}`},
+		{"array_bytea_nested", `SELECT ARRAY[ARRAY['abc'::bytea], ARRAY['def'::bytea]]`, `{{"\\x616263"},{"\\x646566"}}`},
+		{"array_bytea_null", `SELECT ARRAY['abc'::bytea, NULL]`, `{"\\x616263",NULL}`},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != OIDByteaArray {
+			t.Fatalf("%s cols = %+v, want OIDByteaArray(%d)", tc.name, gotCols, OIDByteaArray)
+		}
+		rows = execBoundRows(t, c, "tp_"+tc.name, nil, nil)
+		if len(rows) != 1 || rows[0][0] != tc.want {
+			t.Fatalf("%s rows = %v, want [[%q]]", tc.name, rows, tc.want)
+		}
+	}
+	if got, err := appendEncodedQueryValueText(nil, query.ArrayValue([]query.Value{query.BytesValue([]byte("abc"))}), OIDByteaArray); err != nil || string(got) != `{"\\x616263"}` {
+		t.Fatalf("appendEncodedQueryValueText(BYTEA[]) = (%q, %v), want ({\"\\\\x616263\"}, nil)", got, err)
+	}
+
+	// 10. Overflow-boundary array inference preserves OIDText in Describe mode while keeping OIDInt8Array in param mode (PR #889 PRRT_kwDOWSOVKs7HMSrN).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+	}{
+		{"array_overflow_add", `SELECT ARRAY[9223372036854775807 + 1]`, OIDText},
+		{"array_overflow_nested", `SELECT ARRAY[ARRAY[9223372036854775807 + 1]]`, OIDText},
+		{"array_overflow_u64", `SELECT ARRAY[18446744073709551615]`, OIDText},
+		{"array_safe_int", `SELECT ARRAY[1, 2]`, OIDInt8Array},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s (%s) cols = %+v, want OID %d", tc.name, tc.sql, gotCols, tc.wantOID)
+		}
+	}
+	overflowArrExpr := &tdbsql.ArrayExpr{Elements: []tdbsql.Expr{addExpr}}
+	if got := inferExprOID(overflowArrExpr, nil); got != OIDText {
+		t.Fatalf("inferExprOID(ARRAY[1+0]) = %d, want OIDText(%d)", got, OIDText)
+	}
+	if got := inferParamExprOID(overflowArrExpr, nil); got != OIDInt8Array {
+		t.Fatalf("inferParamExprOID(ARRAY[1+0]) = %d, want OIDInt8Array(%d)", got, OIDInt8Array)
+	}
 }

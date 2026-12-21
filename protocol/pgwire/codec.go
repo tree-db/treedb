@@ -1159,21 +1159,10 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 	case query.KindFloat64:
 		return strconv.AppendFloat(dst, v.F64, 'g', -1, 64), nil
 	case query.KindString:
-		return append(dst, v.Bytes...), nil
+		return appendEncodedTextCoerced(dst, v.Bytes, oid, true)
 	case query.KindBytes:
 		if oid == OIDBytea {
-			dst = append(dst, '\\', 'x')
-			encLen := hex.EncodedLen(len(v.Bytes))
-			start := len(dst)
-			if cap(dst)-start < encLen {
-				grown := make([]byte, start+encLen)
-				copy(grown, dst)
-				dst = grown
-			} else {
-				dst = dst[:start+encLen]
-			}
-			hex.Encode(dst[start:], v.Bytes)
-			return dst, nil
+			return appendHexBytea(dst, v.Bytes), nil
 		}
 		return append(dst, v.Bytes...), nil
 	case query.KindArray:
@@ -1185,7 +1174,7 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			return appendPGArrayText(dst, elems), nil
 		}
 		if isPGArrayOID(oid) {
-			return appendPGQueryValueArrayText(dst, v.Elems)
+			return appendPGQueryValueArrayText(dst, v.Elems, oid)
 		}
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
@@ -1694,6 +1683,46 @@ func appendEncodedBinaryTextCoerced(dst []byte, raw []byte, oid uint32, isText b
 	}
 }
 
+func appendHexBytea(dst, raw []byte) []byte {
+	dst = append(dst, '\\', 'x')
+	encLen := hex.EncodedLen(len(raw))
+	start := len(dst)
+	if cap(dst)-start < encLen {
+		grown := make([]byte, start+encLen)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+encLen]
+	}
+	hex.Encode(dst[start:], raw)
+	return dst
+}
+
+func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) ([]byte, error) {
+	switch oid {
+	case OIDInt2, OIDInt4, OIDInt8, OIDOID, OIDFloat4, OIDFloat8, OIDBool:
+		decoded, err := decodeParamText(raw, oid)
+		if err != nil {
+			return dst, err
+		}
+		return appendEncodedText(dst, decoded, oid)
+	case OIDBytea:
+		if isText {
+			decoded, err := decodePGByteaText(raw)
+			if err != nil {
+				return dst, &PGError{
+					Code:    SQLStateInvalidTextRepr,
+					Message: err.Error(),
+				}
+			}
+			return appendHexBytea(dst, decoded), nil
+		}
+		return appendHexBytea(dst, raw), nil
+	default:
+		return append(dst, raw...), nil
+	}
+}
+
 func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	if oid == OIDNameArray {
 		if elems, ok := decodeStringArrayValue(v); ok {
@@ -1702,7 +1731,7 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	}
 	if isPGArrayOID(oid) {
 		if elems, ok := decodeAnyArrayValue(v); ok {
-			return appendPGAnyArrayText(dst, elems)
+			return appendPGAnyArrayText(dst, elems, oid)
 		}
 	}
 	switch x := v.(type) {
@@ -1723,22 +1752,11 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 		return append(dst, 'f'), nil
 	case []byte:
 		if oid == OIDBytea || oid == 0 {
-			dst = append(dst, '\\', 'x')
-			encLen := hex.EncodedLen(len(x))
-			start := len(dst)
-			if cap(dst)-start < encLen {
-				grown := make([]byte, start+encLen)
-				copy(grown, dst)
-				dst = grown
-			} else {
-				dst = dst[:start+encLen]
-			}
-			hex.Encode(dst[start:], x)
-			return dst, nil
+			return appendHexBytea(dst, x), nil
 		}
-		return append(dst, x...), nil
+		return appendEncodedTextCoerced(dst, x, oid, false)
 	case string:
-		return append(dst, x...), nil
+		return appendEncodedTextCoerced(dst, []byte(x), oid, true)
 	default:
 		return append(dst, fmt.Sprint(x)...), nil
 	}
@@ -1798,7 +1816,7 @@ func pgArrayHasZeroDim(dims []int) bool {
 	return false
 }
 
-func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error) {
+func appendPGQueryValueArrayText(dst []byte, elems []query.Value, oid uint32) ([]byte, error) {
 	dims, err := validatePGQueryValueArrayRect(elems)
 	if err != nil {
 		return dst, err
@@ -1816,7 +1834,7 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error
 			dst = append(dst, "NULL"...)
 		case query.KindArray:
 			var err error
-			dst, err = appendPGQueryValueArrayText(dst, e.Elems)
+			dst, err = appendPGQueryValueArrayText(dst, e.Elems, oid)
 			if err != nil {
 				return dst, err
 			}
@@ -1835,7 +1853,11 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value) ([]byte, error
 		case query.KindString:
 			dst = appendPGTextArrayElem(dst, e.AsString())
 		case query.KindBytes:
-			dst = appendPGTextArrayElem(dst, string(e.Bytes))
+			if oid == OIDByteaArray {
+				dst = appendPGTextArrayElem(dst, string(appendHexBytea(nil, e.Bytes)))
+			} else {
+				dst = appendPGTextArrayElem(dst, string(e.Bytes))
+			}
 		default:
 			if raw, err := json.Marshal(queryValueToAnyForJSON(e)); err == nil {
 				dst = appendPGTextArrayElem(dst, string(raw))
@@ -1928,7 +1950,7 @@ func decodeAnyArrayValue(v any) ([]any, bool) {
 	return nil, false
 }
 
-func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
+func appendPGAnyArrayText(dst []byte, elems []any, oid uint32) ([]byte, error) {
 	dims, err := validatePGAnyArrayRect(elems)
 	if err != nil {
 		return dst, err
@@ -1946,9 +1968,15 @@ func appendPGAnyArrayText(dst []byte, elems []any) ([]byte, error) {
 			dst = append(dst, "NULL"...)
 		case []any:
 			var err error
-			dst, err = appendPGAnyArrayText(dst, x)
+			dst, err = appendPGAnyArrayText(dst, x, oid)
 			if err != nil {
 				return dst, err
+			}
+		case []byte:
+			if oid == OIDByteaArray {
+				dst = appendPGTextArrayElem(dst, string(appendHexBytea(nil, x)))
+			} else {
+				dst = appendPGTextArrayElem(dst, string(x))
 			}
 		case string:
 			dst = appendPGTextArrayElem(dst, x)

@@ -6678,6 +6678,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	tempMeta.Indexes = nil
 	for _, ix := range meta.Indexes {
 		if !dropIdx[ix.Name] {
+			if ix.Constraint && ix.Unique && !ix.Sparse && indexHasNullableColumn(ix, newCols) {
+				ix.Sparse = true
+			}
 			tempMeta.Indexes = append(tempMeta.Indexes, ix)
 		}
 	}
@@ -6691,6 +6694,22 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		return err
 	}
 	return nil
+}
+
+func indexHasNullableColumn(idx collections.IndexDefinition, cols []collections.RowColumnDef) bool {
+	nullable := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		nullable[c.Name] = c.Nullable
+	}
+	if len(idx.Components) > 0 {
+		for _, comp := range idx.Components {
+			if nullable[comp.Field] {
+				return true
+			}
+		}
+		return false
+	}
+	return nullable[idx.Field]
 }
 
 // alterFieldMatches reports whether an index field is the column or a dotted subpath of it.

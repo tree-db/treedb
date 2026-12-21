@@ -1326,6 +1326,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	newMeta.Indexes = nil
 	for _, ix := range meta.Indexes {
 		if !dropIdx[ix.Name] {
+			if ix.Constraint && ix.Unique && !ix.Sparse && indexHasNullableColumn(ix, newCols) {
+				ix.Sparse = true
+			}
 			newMeta.Indexes = append(newMeta.Indexes, ix)
 		}
 	}
@@ -1728,13 +1731,37 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			}
 			for _, idx := range stMeta.Indexes {
 				if !idx.Constraint {
+					if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+						if _, dup := cset[idx.Name]; dup {
+							releaseStagedRefs()
+							cleanupRolledBackSerialSequencesLocked(mgr, tx)
+							_ = tx.Abort()
+							return schemaErr("42P07", "relation %q already exists", idx.Name)
+						}
+					}
 					taken[idx.Name] = struct{}{}
 				}
 			}
 			for _, idx := range stMeta.TextIndexes {
+				if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+					if _, dup := cset[idx.Name]; dup {
+						releaseStagedRefs()
+						cleanupRolledBackSerialSequencesLocked(mgr, tx)
+						_ = tx.Abort()
+						return schemaErr("42P07", "relation %q already exists", idx.Name)
+					}
+				}
 				taken[idx.Name] = struct{}{}
 			}
 			for _, idx := range stMeta.VectorIndexes {
+				if cset := liveConstraintIdxBySchema[sc]; cset != nil {
+					if _, dup := cset[idx.Name]; dup {
+						releaseStagedRefs()
+						cleanupRolledBackSerialSequencesLocked(mgr, tx)
+						_ = tx.Abort()
+						return schemaErr("42P07", "relation %q already exists", idx.Name)
+					}
+				}
 				taken[idx.Name] = struct{}{}
 			}
 		}
@@ -1785,6 +1812,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				if idx.Constraint {
 					continue
 				}
+				if _, dup := cset[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+			for _, idx := range effMeta.TextIndexes {
+				if _, dup := cset[idx.Name]; dup {
+					releaseStagedRefs()
+					cleanupRolledBackSerialSequencesLocked(mgr, tx)
+					_ = tx.Abort()
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
+				}
+			}
+			for _, idx := range effMeta.VectorIndexes {
 				if _, dup := cset[idx.Name]; dup {
 					releaseStagedRefs()
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)

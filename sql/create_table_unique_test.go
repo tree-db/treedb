@@ -532,6 +532,23 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	alterMustExec(t, db, `CREATE TABLE fk_f_parent (id INT PRIMARY KEY)`)
 	alterMustExec(t, db, `CREATE TABLE fk_f_child (id INT PRIMARY KEY, Pid INT REFERENCES fk_f_parent(id))`)
 	alterMustExec(t, db, `ALTER TABLE fk_f_child DROP CONSTRAINT fk_f_child_Pid_fkey`)
+
+	// 39. ALTER TABLE ALTER COLUMN DROP NOT NULL on a non-sparse UNIQUE constraint
+	// flips Sparse=true so PostgreSQL NULLS DISTINCT semantics are preserved.
+	alterMustExec(t, db, `CREATE TABLE nn_drop_u (id SERIAL PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b))`)
+	if before := createTableLikeMeta(t, mgr, "nn_drop_u"); len(before.Indexes) != 1 || before.Indexes[0].Sparse {
+		t.Fatalf("expected non-sparse UNIQUE before DROP NOT NULL, got %+v", before.Indexes)
+	}
+	alterMustExec(t, db, `ALTER TABLE nn_drop_u ALTER COLUMN b DROP NOT NULL`)
+	if after := createTableLikeMeta(t, mgr, "nn_drop_u"); len(after.Indexes) != 1 || !after.Indexes[0].Sparse {
+		t.Fatalf("expected sparse UNIQUE after DROP NOT NULL, got %+v", after.Indexes)
+	}
+	alterMustExec(t, db, `INSERT INTO nn_drop_u (a, b) VALUES (1, NULL)`)
+	alterMustExec(t, db, `INSERT INTO nn_drop_u (a, b) VALUES (1, NULL)`)
+	alterMustExec(t, db, `INSERT INTO nn_drop_u (a, b) VALUES (1, 2)`)
+	if _, err := db.Exec(`INSERT INTO nn_drop_u (a, b) VALUES (1, 2)`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate non-NULL after DROP NOT NULL: got %v, want ErrUniqueIndexConflict", err)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -937,5 +954,30 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if err := txDropReuse.Commit(); err != nil {
 		t.Fatalf("txDropReuse COMMIT: %v", err)
+	}
+
+	// Transactional ALTER TABLE DROP NOT NULL on a non-sparse UNIQUE constraint
+	// flips Sparse=true so repeated (1, NULL) rows commit cleanly.
+	txNN, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txNN: %v", err)
+	}
+	if _, err := txNN.Exec(`CREATE TABLE tx_nn_drop_u (id SERIAL PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, UNIQUE (a, b))`); err != nil {
+		t.Fatalf("txNN CREATE TABLE: %v", err)
+	}
+	if _, err := txNN.Exec(`ALTER TABLE tx_nn_drop_u ALTER COLUMN b DROP NOT NULL`); err != nil {
+		t.Fatalf("txNN DROP NOT NULL: %v", err)
+	}
+	if _, err := txNN.Exec(`INSERT INTO tx_nn_drop_u (a, b) VALUES (1, NULL)`); err != nil {
+		t.Fatalf("txNN first (1, NULL): %v", err)
+	}
+	if _, err := txNN.Exec(`INSERT INTO tx_nn_drop_u (a, b) VALUES (1, NULL)`); err != nil {
+		t.Fatalf("txNN second (1, NULL): %v", err)
+	}
+	if err := txNN.Commit(); err != nil {
+		t.Fatalf("txNN COMMIT: %v", err)
+	}
+	if after := createTableLikeMeta(t, mgr, "tx_nn_drop_u"); len(after.Indexes) != 1 || !after.Indexes[0].Sparse {
+		t.Fatalf("expected sparse UNIQUE after tx DROP NOT NULL, got %+v", after.Indexes)
 	}
 }

@@ -577,21 +577,22 @@ func TestPGWire_TyperParity(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name string
-		sql  string
+		name     string
+		sql      string
+		wantCode string
 	}{
-		{"arr_bad_int_str", `SELECT ARRAY[1, 'bad']`},
-		{"arr_bad_bool_str", `SELECT ARRAY[true, 'bad']`},
-		{"arr_bad_date_str", `SELECT ARRAY['bad', '2025-01-01'::date]`},
-		{"arr_bad_jsonb_str", `SELECT ARRAY['bad', jsonb_build_object('a', 1)]`},
-		{"arr_bad_uuid_str", `SELECT ARRAY['bad', '01234567-89ab-cdef-0123-456789abcdef'::uuid]`},
+		{"arr_bad_int_str", `SELECT ARRAY[1, 'bad']`, SQLStateInvalidTextRepr},
+		{"arr_bad_bool_str", `SELECT ARRAY[true, 'bad']`, SQLStateInvalidTextRepr},
+		{"arr_bad_date_str", `SELECT ARRAY['bad', '2025-01-01'::date]`, "22007"},
+		{"arr_bad_jsonb_str", `SELECT ARRAY['bad', jsonb_build_object('a', 1)]`, SQLStateInvalidTextRepr},
+		{"arr_bad_uuid_str", `SELECT ARRAY['bad', '01234567-89ab-cdef-0123-456789abcdef'::uuid]`, SQLStateInvalidTextRepr},
 	} {
 		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
 		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
 		c.writeExecute("", 0)
 		c.writeSync()
-		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
-			t.Fatalf("%s = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != tc.wantCode {
+			t.Fatalf("%s = %+v, want SQLSTATE %s", tc.name, res, tc.wantCode)
 		}
 	}
 	// Direct query.Value array path also validates element leaves.

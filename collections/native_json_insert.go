@@ -438,6 +438,10 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 	return next, replacement, nil
 }
 
+func nativeKnownBrandNewDomain(name string) bool {
+	return name == "primary" || nativeIndexDomain(name)
+}
+
 func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJSONPrimaryChange, named []nativeNamedCollectionChange, reportProjection bool) (*nativeEngineVersion, error) {
 	count := len(changes) + len(named)
 	if base == nil || base.inventory != nil || count == 0 || (len(changes) != 0 && len(named) != 0) {
@@ -674,7 +678,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		}
 
 		// Each domain has an independent COWWriter and distinct sorted mutation
-		// slice. For large multi-domain bulk batches (e.g. primary + index_state
+		// slice. For large multi-domain bulk batches (e.g. primary + index-state
 		// + secondary indexes), prepare domains concurrently to slash the serial
 		// critical section under nativeBulkInsertMu while adopting all prepared
 		// domains and checking errors in deterministic index order.
@@ -699,7 +703,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 						return
 					}
 					in := &inputs[idx]
-					knownBrandNew := change.knownBrandNewKeys && (in.name == "primary" || in.name == "index_state" || strings.HasPrefix(in.name, "index/"))
+					knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(in.name)
 					preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
 						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt,
 					)
@@ -744,7 +748,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			if preparedDomains != nil {
 				domain = preparedDomains[i]
 			} else {
-				knownBrandNew := change.knownBrandNewKeys && (name == "primary" || name == "index_state" || strings.HasPrefix(name, "index/"))
+				knownBrandNew := change.knownBrandNewKeys && nativeKnownBrandNewDomain(name)
 				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
 				if domain != nil {
 					p.ownedDomains = append(p.ownedDomains, domain)

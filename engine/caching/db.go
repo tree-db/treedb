@@ -6511,9 +6511,12 @@ func (db *DB) revalidateUnreferencedObservedValueLogSources(ctx context.Context,
 	if db == nil || gcer == nil || len(observed) == 0 {
 		return nil, nil
 	}
+	var refIDs, unrefIDs []uint32
 	opts := db.valueLogGCOptions(false)
 	opts.DryRun = true
 	opts.ObservedSourceFileIDs = observed
+	opts.ObservedSourceReferencedOut = &refIDs
+	opts.ObservedSourceUnreferencedOut = &unrefIDs
 	audit, err := gcer.ValueLogGC(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -6521,8 +6524,14 @@ func (db *DB) revalidateUnreferencedObservedValueLogSources(ctx context.Context,
 	if audit.ObservedSourceSegmentsReferenced == 0 {
 		return observed, nil
 	}
+	if len(unrefIDs) > 0 || len(refIDs) > 0 {
+		return unrefIDs, nil
+	}
 	out := make([]uint32, 0, len(observed))
 	for _, id := range observed {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		opts := db.valueLogGCOptions(false)
 		opts.DryRun = true
 		opts.ObservedSourceFileIDs = []uint32{id}

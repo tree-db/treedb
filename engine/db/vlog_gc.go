@@ -70,7 +70,11 @@ type ValueLogGCOptions struct {
 	// ObservedSourceFileIDs enables per-classification probe counters for a
 	// caller-provided subset of segment IDs (for example, rewrite-selected
 	// source segments). IDs not present in the current set are ignored.
-	ObservedSourceFileIDs []uint32
+	ObservedSourceFileIDs          []uint32
+	// When non-nil with DryRun, ValueLogGC records referenced and local
+	// unreferenced observed source file IDs from the single scan.
+	ObservedSourceReferencedOut    *[]uint32
+	ObservedSourceUnreferencedOut  *[]uint32
 	// ObservedSourceAssumeUnreferenced indicates ObservedSourceFileIDs are
 	// already known to be unreferenced. When true, ValueLogGC skips the
 	// reachability scan and only classifies (and, if !DryRun, zombifies) the
@@ -482,7 +486,13 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				stats.BytesReferenced += size
 				stats.ObservedSourceSegmentsReferenced++
 				stats.ObservedSourceBytesReferenced += size
+				if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
+					*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
+				}
 				continue
+			}
+			if opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
+				*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
 			}
 
 			if _, ok := pendingAppendIDs[id]; ok {
@@ -576,8 +586,14 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				if observed {
 					stats.ObservedSourceSegmentsReferenced++
 					stats.ObservedSourceBytesReferenced += size
+					if opts.DryRun && opts.ObservedSourceReferencedOut != nil {
+						*opts.ObservedSourceReferencedOut = append(*opts.ObservedSourceReferencedOut, id)
+					}
 				}
 				continue
+			}
+			if observed && opts.DryRun && opts.ObservedSourceUnreferencedOut != nil {
+				*opts.ObservedSourceUnreferencedOut = append(*opts.ObservedSourceUnreferencedOut, id)
 			}
 			if _, ok := keptIDs[id]; ok {
 				stats.SegmentsActive++

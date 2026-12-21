@@ -1490,15 +1490,25 @@ func (c *Coordinator) notifyLocked() {
 }
 
 func (c *Coordinator) resourceStatsLocked() []ResourceKindStats {
+	// ReleasePhysicalMetadata clears c.clock, c.pending, and pin telemetry maps
+	// while concurrent callers holding a sampled *Coordinator may still call
+	// Stats() before observing ErrClosed from WaitThrough/etc.
+	if c.physicalMetadataDone {
+		return nil
+	}
 	sets := make([]*StableResourceSet, 0, len(c.pending))
 	for _, entry := range c.pending {
 		if set := entry.candidate.resourceSet(); set != nil {
 			sets = append(sets, set)
 		}
 	}
-	current, err := StableResourceTelemetryStats(c.clock.Now(), true, sets...)
-	if err != nil {
-		return nil
+	var current []ResourceKindStats
+	if len(sets) != 0 && c.clock != nil {
+		var err error
+		current, err = StableResourceTelemetryStats(c.clock.Now(), true, sets...)
+		if err != nil {
+			return nil
+		}
 	}
 	byKind := make(map[ResourceKind]ResourceKindStats, len(current)+len(c.resourcePinHighWater))
 	for _, stats := range current {

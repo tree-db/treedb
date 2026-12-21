@@ -486,10 +486,11 @@ type TruncateTableStmt struct {
 
 func (*TruncateTableStmt) stmtNode() {}
 
-// AlterTableAddColumnStmt represents ALTER TABLE table ADD [COLUMN] col_def.
+// AlterTableAddColumnStmt represents ALTER TABLE table ADD [COLUMN] [IF NOT EXISTS] col_def.
 type AlterTableAddColumnStmt struct {
-	Table  string
-	Column ColumnDef
+	Table       string
+	IfNotExists bool
+	Column      ColumnDef
 }
 
 func (*AlterTableAddColumnStmt) stmtNode() {}

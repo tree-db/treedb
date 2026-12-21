@@ -61,10 +61,13 @@ func TestConformance(t *testing.T) {
 				return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 			}
 			var verified atomic.Int64
-			srv := newConformanceS3Server(t, func(t *testing.T, r *http.Request) {
+			srv := newConformanceS3Server(t, func(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
 				t.Helper()
-				verifyConformanceSigV4Request(t, r, accessKey, secretKey, region, service, fixedNow())
+				if !verifyConformanceSigV4Request(t, w, r, accessKey, secretKey, region, service, fixedNow()) {
+					return false
+				}
 				verified.Add(1)
+				return true
 			})
 			t.Cleanup(func() {
 				if verified.Load() == 0 {
@@ -111,7 +114,9 @@ func TestConformance(t *testing.T) {
 					if got := r.Header.Get("x-amz-create-session-mode"); got != "ReadWrite" {
 						t.Errorf("CreateSession x-amz-create-session-mode = %q, want ReadWrite", got)
 					}
-					verifyConformanceSigV4Request(t, r, baseAK, baseSK, region, "s3express", fixedNow())
+					if !verifyConformanceSigV4Request(t, w, r, baseAK, baseSK, region, "s3express", fixedNow()) {
+						return
+					}
 					exp := fixedNow().Add(5 * time.Minute).Format(time.RFC3339)
 					w.Header().Set("Content-Type", "application/xml")
 					w.WriteHeader(http.StatusOK)
@@ -120,7 +125,7 @@ func TestConformance(t *testing.T) {
 						sessionAK, sessionSK, sessionTok, exp,
 					)
 				},
-				func(t *testing.T, r *http.Request) {
+				func(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
 					t.Helper()
 					objectCalls.Add(1)
 					if got := r.Header.Get("x-amz-s3session-token"); got != sessionTok {
@@ -129,7 +134,7 @@ func TestConformance(t *testing.T) {
 					if got := r.Header.Get("X-Amz-Security-Token"); got != "" {
 						t.Errorf("S3Express must not send X-Amz-Security-Token, got %q", got)
 					}
-					verifyConformanceSigV4Request(t, r, sessionAK, sessionSK, region, "s3express", fixedNow())
+					return verifyConformanceSigV4Request(t, w, r, sessionAK, sessionSK, region, "s3express", fixedNow())
 				},
 			)
 			t.Cleanup(func() {
@@ -678,7 +683,7 @@ type conformanceS3Object struct {
 	lastModified time.Time
 }
 
-func newConformanceS3Server(t *testing.T, inspect func(t *testing.T, r *http.Request)) *httptest.Server {
+func newConformanceS3Server(t *testing.T, inspect func(t *testing.T, w http.ResponseWriter, r *http.Request) bool) *httptest.Server {
 	t.Helper()
 	return newConformanceS3ServerWithCreateSession(t, nil, inspect)
 }
@@ -686,7 +691,7 @@ func newConformanceS3Server(t *testing.T, inspect func(t *testing.T, r *http.Req
 func newConformanceS3ServerWithCreateSession(
 	t *testing.T,
 	createSession func(t *testing.T, w http.ResponseWriter, r *http.Request),
-	inspect func(t *testing.T, r *http.Request),
+	inspect func(t *testing.T, w http.ResponseWriter, r *http.Request) bool,
 ) *httptest.Server {
 	t.Helper()
 	var (
@@ -698,8 +703,8 @@ func newConformanceS3ServerWithCreateSession(
 			createSession(t, w, r)
 			return
 		}
-		if inspect != nil {
-			inspect(t, r)
+		if inspect != nil && !inspect(t, w, r) {
+			return
 		}
 
 		// ListObjectsV2.
@@ -883,33 +888,48 @@ func parseConformanceRangeHeader(hdr string, size int64) (start, end int64, ok b
 	return s, e, true
 }
 
-func verifyConformanceSigV4Request(t *testing.T, r *http.Request, accessKey, secretKey, region, service string, now time.Time) {
+func verifyConformanceSigV4Request(t *testing.T, w http.ResponseWriter, r *http.Request, accessKey, secretKey, region, service string, now time.Time) bool {
 	t.Helper()
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
-		t.Fatalf("%s %s: missing/invalid Authorization header: %q", r.Method, r.URL.RequestURI(), auth)
+		msg := fmt.Sprintf("%s %s: missing/invalid Authorization header: %q", r.Method, r.URL.RequestURI(), auth)
+		t.Error(msg)
+		http.Error(w, msg, http.StatusBadRequest)
+		return false
 	}
 	amzDate := now.UTC().Format(sigV4TimeFormat)
 	dateStamp := now.UTC().Format(sigV4DateFormat)
 	if got := r.Header.Get("X-Amz-Date"); got != amzDate {
-		t.Fatalf("%s %s: X-Amz-Date = %q, want %q", r.Method, r.URL.RequestURI(), got, amzDate)
+		msg := fmt.Sprintf("%s %s: X-Amz-Date = %q, want %q", r.Method, r.URL.RequestURI(), got, amzDate)
+		t.Error(msg)
+		http.Error(w, msg, http.StatusBadRequest)
+		return false
 	}
 
 	payloadHash := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
 	if payloadHash == "" {
-		t.Fatalf("%s %s: missing X-Amz-Content-Sha256 header", r.Method, r.URL.RequestURI())
+		msg := fmt.Sprintf("%s %s: missing X-Amz-Content-Sha256 header", r.Method, r.URL.RequestURI())
+		t.Error(msg)
+		http.Error(w, msg, http.StatusBadRequest)
+		return false
 	}
 	// Verify payload hash matches the request body bytes when not unsigned.
 	if payloadHash != unsignedPayloadSHA256 && r.Body != nil {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			t.Fatalf("%s %s: read body for SigV4 check: %v", r.Method, r.URL.RequestURI(), err)
+			msg := fmt.Sprintf("%s %s: read body for SigV4 check: %v", r.Method, r.URL.RequestURI(), err)
+			t.Error(msg)
+			http.Error(w, msg, http.StatusBadRequest)
+			return false
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		sum := sha256.Sum256(body)
 		wantHash := hex.EncodeToString(sum[:])
 		if payloadHash != wantHash {
-			t.Fatalf("%s %s: X-Amz-Content-Sha256 = %q, want %q", r.Method, r.URL.RequestURI(), payloadHash, wantHash)
+			msg := fmt.Sprintf("%s %s: X-Amz-Content-Sha256 = %q, want %q", r.Method, r.URL.RequestURI(), payloadHash, wantHash)
+			t.Error(msg)
+			http.Error(w, msg, http.StatusBadRequest)
+			return false
 		}
 	}
 
@@ -950,8 +970,12 @@ func verifyConformanceSigV4Request(t *testing.T, r *http.Request, accessKey, sec
 		wantSig,
 	)
 	if auth != wantAuth {
-		t.Fatalf("%s %s: Authorization mismatch\n got: %s\nwant: %s\ncanonicalRequest:\n%s", r.Method, r.URL.RequestURI(), auth, wantAuth, canonicalRequest)
+		msg := fmt.Sprintf("%s %s: Authorization mismatch\n got: %s\nwant: %s\ncanonicalRequest:\n%s", r.Method, r.URL.RequestURI(), auth, wantAuth, canonicalRequest)
+		t.Error(msg)
+		http.Error(w, msg, http.StatusBadRequest)
+		return false
 	}
+	return true
 }
 
 func objectEntryKeys(entries []ObjectEntry) []string {

@@ -3136,3 +3136,27 @@ func TestPGAdvisoryLock_LimitZeroTableFuncDoesNotExecuteArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestPGAdvisoryLock_ZeroRowGroupByDeferredSubquery(t *testing.T) {
+	_, db, cleanup := advLockOpenDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer c1.Close()
+
+	rows, err := c1.QueryContext(ctx, `SELECT count(*) FROM generate_series(1,1) AS g(i) WHERE i = 2 GROUP BY (SELECT 99)`)
+	if err != nil {
+		t.Fatalf("zero-row GROUP BY scalar subquery failed: %v", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatalf("expected 0 rows for zero-row GROUP BY scalar subquery")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+}

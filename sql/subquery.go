@@ -4003,6 +4003,22 @@ func exprHasInSubquery(e Expr) bool {
 	return found
 }
 
+func exprHasDeferredSubquery(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		switch cur.(type) {
+		case *SubqueryExpr, *ExistsExpr:
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
 func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {
 	if e == nil {
 		return nil
@@ -5470,9 +5486,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	// Compile each key once with its consumers known, so any custom nodes are
 	// lifted normally and array casts run before hashing the group key.
+	// When no input rows exist, no groups are built, so skip compiling deferred
+	// subquery grouping expressions that were already validated in zero-row mode.
 	for i := range grpKeys {
 		key := &grpKeys[i]
 		expr := key.expr
+		if len(src.rows) == 0 && exprHasDeferredSubquery(expr) {
+			continue
+		}
 		if key.arrayToStringOperand {
 			var err error
 			expr, err = prepareArrayToStringOperand(expr, src.lookupArrayToStringColumnType)

@@ -585,4 +585,31 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if gotTextNowUUID == "" {
 		t.Fatal("ok_text_coalesce_now_uuid.t: got empty string")
 	}
+
+	// RowColUint64 widens to RowColFloat64 for volatile defaults.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_uint64_to_float_default (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_uint64_to_float_default failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_uint64_to_float_default (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_uint64_to_float_default failed: %v", err)
+	}
+	var gotF float64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT f FROM ok_uint64_to_float_default WHERE id = 1`).Scan(&gotF); err != nil {
+		t.Fatalf("SELECT from ok_uint64_to_float_default failed: %v", err)
+	}
+	if gotF != 9223372036854775808.0 {
+		t.Fatalf("ok_uint64_to_float_default.f: got %v, want 9223372036854775808", gotF)
+	}
+
+	// Mixed temporal + invalid-temporal untyped literal (e.g. UUID literal) must
+	// preserve hasTemporalBranch so UUID columns still reject it while TEXT accepts.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_uuid_case_now_lit (id INT PRIMARY KEY, u UUID DEFAULT CASE WHEN RANDOM() >= 0 THEN NOW() ELSE '00000000-0000-0000-0000-000000000000' END)`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_uuid_case_now_lit to fail for temporal branch in UUID default")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_text_case_now_lit (id INT PRIMARY KEY, t TEXT DEFAULT CASE WHEN RANDOM() >= 0 THEN NOW() ELSE '00000000-0000-0000-0000-000000000000' END)`); err != nil {
+		t.Fatalf("CREATE TABLE ok_text_case_now_lit failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_text_case_now_lit (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_text_case_now_lit failed: %v", err)
+	}
 }

@@ -688,7 +688,7 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 	if hasStringRow && !hasNonStringRow {
 		if !hasNonTemporalString {
 			if invalidUntypedTemporalLit {
-				return SQLType{Kind: SQLTypeText}
+				return SQLType{Kind: SQLTypeText, RawDeclared: mixedTemporalTextTag}
 			}
 			if allSameTypedKind {
 				return SQLType{Kind: firstTypedKind}
@@ -875,6 +875,9 @@ func volatileDefaultTypeCompatible(inferred collections.RowColumnType, target co
 	if inferred == collections.RowColInt64 && (target.Type == collections.RowColUint64 || target.Type == collections.RowColFloat64) {
 		return true
 	}
+	if inferred == collections.RowColUint64 && target.Type == collections.RowColFloat64 {
+		return true
+	}
 	if target.Type == collections.RowColJSON && target.ArrayElementType == "" {
 		switch inferred {
 		case collections.RowColInt64, collections.RowColFloat64, collections.RowColBool:
@@ -1042,14 +1045,20 @@ func resolveColumnDefaultTemporalExpr(ctx context.Context, sc collections.RowCol
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))}, nil
+		return &CastExpr{
+			TargetType: "TIMESTAMPTZ",
+			Expr:       &LiteralExpr{Val: query.StringValue(query.FormatPGTimestampW7(t, true))},
+		}, nil
 	}
 	if isCurrentDateExpr(e) {
 		t, err := columnDefaultTimestampTime(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))}, nil
+		return &CastExpr{
+			TargetType: "DATE",
+			Expr:       &LiteralExpr{Val: query.StringValue(t.Format("2006-01-02"))},
+		}, nil
 	}
 	switch n := e.(type) {
 	case *BinaryExpr:

@@ -252,6 +252,35 @@ func quoteShowCreateIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// quotePGUniqueIdent double-quotes name when it is not a plain lowercase
+// ASCII identifier (preserving case-sensitive quoted names in SHOW CREATE TABLE).
+func quotePGUniqueIdent(name string) string {
+	if name == "" {
+		return `""`
+	}
+	needsQuote := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z' || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLower {
+			needsQuote = true
+			break
+		}
+		if !isLower && !isDigit {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote && lookupKeyword(strings.ToUpper(name)) != TokIdent {
+		needsQuote = true
+	}
+	if !needsQuote {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 func quoteShowCreateTableName(name string) string {
 	if !strings.Contains(name, ".") {
 		return quoteShowCreateIdent(name)
@@ -370,18 +399,18 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			var ub strings.Builder
 			if idx.Name != "" {
 				ub.WriteString("CONSTRAINT ")
-				ub.WriteString(quoteShowCreateIdent(idx.Name))
+				ub.WriteString(quotePGUniqueIdent(idx.Name))
 				ub.WriteByte(' ')
 			}
 			ub.WriteString("UNIQUE (")
 			if len(idx.Components) > 0 {
 				qCols := make([]string, len(idx.Components))
 				for i, c := range idx.Components {
-					qCols[i] = quoteShowCreateIdent(c.Field)
+					qCols[i] = quotePGUniqueIdent(c.Field)
 				}
 				ub.WriteString(strings.Join(qCols, ", "))
 			} else {
-				ub.WriteString(quoteShowCreateIdent(idx.Field))
+				ub.WriteString(quotePGUniqueIdent(idx.Field))
 			}
 			ub.WriteByte(')')
 			colDefs = append(colDefs, ub.String())

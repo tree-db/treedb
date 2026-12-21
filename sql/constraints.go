@@ -287,7 +287,11 @@ func resolveForeignKeyDef(
 		}
 		usedNames[name] = struct{}{}
 	} else {
-		base := fmt.Sprintf("%s_%s_fkey", tableName, fk.Columns[0])
+		nameCol := fk.Columns[0]
+		if ci, ok := colByName[fk.Columns[0]]; ok && ci >= 0 && ci < len(selfSchema.Columns) && selfSchema.Columns[ci].FoldName {
+			nameCol = strings.ToLower(nameCol)
+		}
+		base := fmt.Sprintf("%s_%s_fkey", tableName, nameCol)
 		name = allocateConstraintName(usedNames, base)
 	}
 	return collections.RowForeignKeyConstraint{

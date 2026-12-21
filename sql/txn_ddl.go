@@ -1764,19 +1764,32 @@ func (c *sqlConn) commitActiveTxWithDDL(
 				cset[idx.Name] = struct{}{}
 			}
 		}
-		// Reject pending explicit CREATE INDEX ops whose name collides with a
-		// constraint-backed UNIQUE index in the same schema.
-		for _, op := range ddlOps {
-			if op.kind != txDDLOpCreateIndex || op.createIdx == nil || op.createIdx.Name == "" || droppedSet[op.table] {
+		// Reject final non-constraint indexes on altered/existing tables whose
+		// name collides with a constraint-backed UNIQUE index in the same schema.
+		// Using final tx.Meta skips indexes created and subsequently dropped
+		// within the same transaction.
+		for tblName := range stagedOverlaySet {
+			if droppedSet[tblName] || stagedCreatedSet[tblName] {
 				continue
 			}
-			sc := relationSchemaQualifier(op.table)
-			if cset := liveConstraintIdxBySchema[sc]; cset != nil {
-				if _, dup := cset[op.createIdx.Name]; dup {
+			effMeta, mErr := tx.Meta(tblName)
+			if mErr != nil {
+				continue
+			}
+			sc := relationSchemaQualifier(tblName)
+			cset := liveConstraintIdxBySchema[sc]
+			if cset == nil {
+				continue
+			}
+			for _, idx := range effMeta.Indexes {
+				if idx.Constraint {
+					continue
+				}
+				if _, dup := cset[idx.Name]; dup {
 					releaseStagedRefs()
 					cleanupRolledBackSerialSequencesLocked(mgr, tx)
 					_ = tx.Abort()
-					return schemaErr("42P07", "relation %q already exists", op.createIdx.Name)
+					return schemaErr("42P07", "relation %q already exists", idx.Name)
 				}
 			}
 		}
@@ -1955,7 +1968,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		switch op.kind {
 		case txDDLOpCreateIndex:
-			if err := execCreateIndexWithBarrier(ctx, mgr, op.createIdx, false); err != nil {
+			if err := execCreateIndexWithBarrierAndCheck(ctx, mgr, op.createIdx, false, false); err != nil {
 				return err
 			}
 		case txDDLOpDropIndex:

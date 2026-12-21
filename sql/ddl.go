@@ -1673,6 +1673,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 				Message: fmt.Sprintf("UNIQUE constraints are not supported on ENGINE = document table %q", stmt.Name),
 			}
 		}
+		if outMeta.Options.RowSchema == nil && (len(uniqueConstraints) > 0 || hasCopiedUniqueConstraint) {
+			return &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("UNIQUE constraints require a row schema on table %q", stmt.Name),
+			}
+		}
 		if len(uniqueConstraints) > 0 || stmt.Name != reservedViewsCollection {
 			var (
 				metas []collections.CollectionMeta
@@ -1797,6 +1803,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					}
 					idxCols := make([]IndexColumnSpec, len(uc.Columns))
 					nameCols := make([]IndexColumnSpec, len(uc.Columns))
+					hasNullableCol := false
 					for i, colName := range uc.Columns {
 						resolvedIdx := -1
 						if i < len(uc.QuotedCols) && !uc.QuotedCols[i] {
@@ -1815,6 +1822,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 							}
 						}
 						col := stmt.Columns[resolvedIdx]
+						if col.Nullable {
+							hasNullableCol = true
+						}
 						idxCols[i] = IndexColumnSpec{Column: col.Name}
 						nameCol := col.Name
 						if col.foldName {
@@ -1831,16 +1841,21 @@ func buildCreateTableMetaWithTxAndCatalog(
 						taken[idxName] = struct{}{}
 						constraintNames[idxName] = struct{}{}
 					}
+					var idxOpts []DDLOption
+					if hasNullableCol {
+						// PostgreSQL UNIQUE defaults to NULLS DISTINCT; only mark
+						// the index sparse when at least one key column is nullable
+						// so all-NOT-NULL UNIQUE indexes stay eligible for planner
+						// index lookups.
+						idxOpts = []DDLOption{{Key: "sparse", Value: "true"}}
+					}
 					nextMeta, _, idxErr := stageCreateIndexOnMeta(outMeta, &CreateIndexStmt{
 						Name:    idxName,
 						Table:   stmt.Name,
 						Kind:    IndexKindBTree,
 						Unique:  true,
 						Columns: idxCols,
-						// PostgreSQL UNIQUE defaults to NULLS DISTINCT; Sparse skips
-						// indexing when any key component is NULL/missing while still
-						// enforcing uniqueness across fully non-NULL tuples.
-						Options: []DDLOption{{Key: "sparse", Value: "true"}},
+						Options: idxOpts,
 					})
 					if idxErr != nil {
 						return idxErr
@@ -4676,6 +4691,10 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 }
 
 func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier bool) error {
+	return execCreateIndexWithBarrierAndCheck(ctx, mgr, stmt, acquireBarrier, true)
+}
+
+func execCreateIndexWithBarrierAndCheck(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt, acquireBarrier, checkConstraintNames bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -4706,7 +4725,7 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	meta := col.Meta()
-	if stmt.Name != "" {
+	if checkConstraintNames && stmt.Name != "" {
 		if metas, lErr := mgr.ListCollections(); lErr != nil {
 			return lErr
 		} else if err := checkIndexNameNotConstraint(stmt, metas); err != nil {

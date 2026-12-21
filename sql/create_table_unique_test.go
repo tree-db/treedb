@@ -24,8 +24,8 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`)
 	migMeta := createTableLikeMeta(t, mgr, "_migrations")
-	if len(migMeta.Indexes) != 1 || !migMeta.Indexes[0].Unique || migMeta.Indexes[0].Name != "_migrations_name_key" || migMeta.Indexes[0].Field != "name" {
-		t.Fatalf("unexpected _migrations indexes: %+v", migMeta.Indexes)
+	if len(migMeta.Indexes) != 1 || !migMeta.Indexes[0].Unique || migMeta.Indexes[0].Sparse || migMeta.Indexes[0].Name != "_migrations_name_key" || migMeta.Indexes[0].Field != "name" {
+		t.Fatalf("unexpected _migrations indexes (want non-sparse unique): %+v", migMeta.Indexes)
 	}
 	alterMustExec(t, db, `INSERT INTO public._migrations (name, checksum) VALUES ('001_init', 'abc')`)
 	if _, err := db.Exec(`INSERT INTO public._migrations (name, checksum) VALUES ('001_init', 'def')`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
@@ -510,6 +510,28 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if okCount != 1 || dupCount != 1 {
 		t.Fatalf("concurrent CTAS/UNIQUE collision: ok=%d dup=%d errs=%v, want ok=1 dup=1", okCount, dupCount, errs3)
 	}
+
+	// 36. SHOW CREATE TABLE preserves quoted case-sensitive UNIQUE constraint and column names.
+	alterMustExec(t, db, `CREATE TABLE show_q (id INT PRIMARY KEY, "A" INT, CONSTRAINT "ShowFoo" UNIQUE ("A"))`)
+	sqShow := tdbsql.FormatShowCreateTable(createTableLikeMeta(t, mgr, "show_q"))
+	if !strings.Contains(sqShow, `CONSTRAINT "ShowFoo" UNIQUE ("A")`) {
+		t.Fatalf("SHOW CREATE TABLE missing quoted UNIQUE identifiers: %s", sqShow)
+	}
+
+	// 37. UNIQUE constraints on non-row-schema engines (e.g. ENGINE = column) fail with 0A000.
+	if _, err := db.Exec(`CREATE TABLE col_u (email TEXT UNIQUE) ENGINE = column`); err == nil {
+		t.Fatalf("expected SQLSTATE 0A000 for UNIQUE on ENGINE = column without row schema")
+	} else {
+		var se *tdbsql.SQLStateError
+		if !errors.As(err, &se) || se.Code != "0A000" {
+			t.Fatalf("ENGINE = column UNIQUE error = %v, want SQLSTATE 0A000", err)
+		}
+	}
+
+	// 38. Generated FK constraint names fold unquoted column names so unquoted DROP CONSTRAINT matches.
+	alterMustExec(t, db, `CREATE TABLE fk_f_parent (id INT PRIMARY KEY)`)
+	alterMustExec(t, db, `CREATE TABLE fk_f_child (id INT PRIMARY KEY, Pid INT REFERENCES fk_f_parent(id))`)
+	alterMustExec(t, db, `ALTER TABLE fk_f_child DROP CONSTRAINT fk_f_child_Pid_fkey`)
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -877,5 +899,43 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 		if !errors.As(err, &se) || se.Code != "42P07" {
 			t.Fatalf("txC2 COMMIT error = %v, want SQLSTATE 42P07", err)
 		}
+	}
+
+	// Creating an ordinary index, dropping it, and reusing its name for a UNIQUE
+	// constraint in the same transaction succeeds.
+	txIdxReuse, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txIdxReuse: %v", err)
+	}
+	if _, err := txIdxReuse.Exec(`CREATE INDEX reused_i_u ON idx_u_other (b)`); err != nil {
+		t.Fatalf("txIdxReuse CREATE INDEX: %v", err)
+	}
+	if _, err := txIdxReuse.Exec(`DROP INDEX reused_i_u ON idx_u_other`); err != nil {
+		t.Fatalf("txIdxReuse DROP INDEX: %v", err)
+	}
+	if _, err := txIdxReuse.Exec(`CREATE TABLE idx_reuse_tbl (id INT PRIMARY KEY, a INT CONSTRAINT reused_i_u UNIQUE)`); err != nil {
+		t.Fatalf("txIdxReuse CREATE TABLE: %v", err)
+	}
+	if err := txIdxReuse.Commit(); err != nil {
+		t.Fatalf("txIdxReuse COMMIT: %v", err)
+	}
+
+	// Dropping a table with a UNIQUE constraint and creating an ordinary index with
+	// that name on another table in the same transaction (with DML) commits cleanly.
+	txDropReuse, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txDropReuse: %v", err)
+	}
+	if _, err := txDropReuse.Exec(`DROP TABLE idx_reuse_tbl`); err != nil {
+		t.Fatalf("txDropReuse DROP TABLE: %v", err)
+	}
+	if _, err := txDropReuse.Exec(`INSERT INTO idx_u_other (id, b) VALUES (10, 20)`); err != nil {
+		t.Fatalf("txDropReuse INSERT: %v", err)
+	}
+	if _, err := txDropReuse.Exec(`CREATE INDEX reused_i_u ON idx_u_other (b)`); err != nil {
+		t.Fatalf("txDropReuse CREATE INDEX: %v", err)
+	}
+	if err := txDropReuse.Commit(); err != nil {
+		t.Fatalf("txDropReuse COMMIT: %v", err)
 	}
 }

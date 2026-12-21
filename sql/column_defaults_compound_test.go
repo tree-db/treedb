@@ -612,4 +612,20 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_text_case_now_lit (id) VALUES (1)`); err != nil {
 		t.Fatalf("INSERT into ok_text_case_now_lit failed: %v", err)
 	}
+
+	// Unlisted catalog functions (not in default allowlist) fail closed.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+	}{
+		{"split_part", `CREATE TABLE bad_split_part_default (id INT PRIMARY KEY, t TEXT DEFAULT SPLIT_PART(GEN_RANDOM_UUID(), '-'))`},
+		{"pg_input_is_valid", `CREATE TABLE bad_pg_input_is_valid_default (id INT PRIMARY KEY, b BOOLEAN DEFAULT PG_INPUT_IS_VALID(GEN_RANDOM_UUID()))`},
+		{"ascii", `CREATE TABLE bad_ascii_default (id INT PRIMARY KEY, n INT DEFAULT ASCII(GEN_RANDOM_UUID(), 1))`},
+	} {
+		t.Run("disallowed_"+tc.name, func(t *testing.T) {
+			if _, err := sqlDB.ExecContext(ctx, tc.ddl); err == nil {
+				t.Fatalf("expected %s to fail for non-allowlisted function", tc.ddl)
+			}
+		})
+	}
 }

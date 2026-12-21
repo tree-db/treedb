@@ -400,10 +400,6 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			if isCurrentDateExpr(id) {
 				return SQLType{Kind: SQLTypeDate}, true
 			}
-			if len(id.Parts) == 1 && (len(id.quotedParts) == 0 || !id.quotedParts[0]) &&
-				(eqFoldASCII(id.Parts[0], "LOCALTIME") || eqFoldASCII(id.Parts[0], "LOCALTIMESTAMP")) {
-				return SQLType{Kind: SQLTypeTimestamp}, true
-			}
 			return SQLType{}, false
 		},
 	}
@@ -517,9 +513,27 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			}
 			return SQLType{Kind: SQLTypeOID}
 		}
-		// Fixed-return functions (e.g., CONCAT, CONCAT_WS) determine their own
-		// output type independent of any nested branch mismatch.
-		return InferExprType(e, scope)
+		// Only delegate to InferExprType for the explicit allowlist of
+		// functions already supported in volatile DEFAULT expressions (plus
+		// temporal clock functions); fail closed for all other catalog functions.
+		switch upper {
+		case "NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE",
+			"NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+			"TXID_CURRENT", "PG_CURRENT_XACT_ID", "PG_BACKEND_PID",
+			"LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS",
+			"RANDOM",
+			"GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+			"CURRENT_DATABASE", "CURRENT_SCHEMA", "CURRENT_USER", "SESSION_USER",
+			"CURRENT_SETTING", "SET_CONFIG", "VERSION", "TIMEOFDAY",
+			"LOWER", "UPPER", "TRIM", "BTRIM", "LTRIM", "RTRIM",
+			"SUBSTR", "SUBSTRING", "REPLACE", "CONCAT", "CONCAT_WS",
+			"QUOTE_IDENT", "QUOTE_LITERAL", "QUOTE_NULLABLE",
+			"LEFT", "RIGHT", "LPAD", "RPAD", "INITCAP",
+			"REPEAT", "REVERSE", "MD5", "FORMAT":
+			return InferExprType(e, scope)
+		default:
+			return SQLType{Kind: SQLTypeUnknown}
+		}
 	case *CaseExpr:
 		branches := make([]Expr, 0, len(n.Whens)+1)
 		for _, w := range n.Whens {

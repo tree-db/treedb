@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -469,8 +471,17 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 			}
 		}
 		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
 		done := make(chan error, 1)
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(release) }
+		waited := false
+		defer func() {
+			releaseFn()
+			if !waited {
+				<-done
+			}
+			pool.Close()
+		}()
 		var res ApplyResult
 		go func() {
 			var runErr error
@@ -492,8 +503,10 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 			concurrentSeen = true
 		case <-time.After(50 * time.Millisecond):
 		}
-		release()
-		if err := <-done; err != nil {
+		releaseFn()
+		err = <-done
+		waited = true
+		if err != nil {
 			t.Fatalf("ApplyWithOptions: %v", err)
 		}
 		if concurrentSeen || base.observedSameLaneConcurrentAppend() {
@@ -533,8 +546,17 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 			}
 		}
 		pool := NewApplyWorkerPool(4)
-		defer pool.Close()
 		done := make(chan error, 1)
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(release) }
+		waited := false
+		defer func() {
+			releaseFn()
+			if !waited {
+				<-done
+			}
+			pool.Close()
+		}()
 		var res ApplyResult
 		go func() {
 			var runErr error
@@ -554,12 +576,12 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 		select {
 		case <-store.sameLaneConcurrentSignal():
 		case <-time.After(5 * time.Second):
-			release()
-			<-done
 			t.Fatal("expected concurrent lane-0 appends when ConcurrentLeafPageAppends()=true")
 		}
-		release()
-		if err := <-done; err != nil {
+		releaseFn()
+		err = <-done
+		waited = true
+		if err != nil {
 			t.Fatalf("ApplyWithOptions: %v", err)
 		}
 		if res.SpanNativeWorkers < 2 {
@@ -686,9 +708,8 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected ownership mismatch error, got nil")
 		}
-		if !errors.Is(err, ErrSpanNativeOutputOwnership) {
-			// persistPreparedLeafPageBatchDataToLog also fails closed on non-leaf-log ref.
-			t.Logf("ownership check failed closed upstream: %v", err)
+		if !errors.Is(err, ErrSpanNativeOutputOwnership) && !strings.Contains(err.Error(), "non-leaf-log ref") {
+			t.Fatalf("unexpected error: %v (want ErrSpanNativeOutputOwnership or non-leaf-log ref rejection)", err)
 		}
 	})
 

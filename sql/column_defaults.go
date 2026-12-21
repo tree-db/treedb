@@ -404,168 +404,100 @@ func inferVolatileDefaultType(e Expr) (volatileDefaultType, bool) {
 			return SQLType{}, false
 		},
 	}
-	// query/expr.go returns NULLIF's first argument unchanged when operands
-	// differ (without coercing to a merged type). Unwrap NULLIF to arg0 so
-	// default validation matches the evaluator's actual return type.
-	e = unwrapDefaultNullIf(e)
-	if defaultExprHasMixedUntypedBranch(e, scope) {
-		return volatileDefaultType{}, false
-	}
-	return sqlTypeToVolatileDefaultType(InferExprType(e, scope))
+	return sqlTypeToVolatileDefaultType(inferDefaultSQLType(e, scope))
 }
 
-func unwrapDefaultNullIf(e Expr) Expr {
+func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 	if e == nil {
-		return nil
+		return SQLType{Kind: SQLTypeUnknown}
 	}
 	switch n := e.(type) {
 	case *FuncExpr:
-		if strings.EqualFold(n.Name, "NULLIF") && len(n.Args) == 2 {
-			return unwrapDefaultNullIf(n.Args[0])
+		upper := strings.ToUpper(n.Name)
+		// query/expr.go returns NULLIF's first argument unchanged when operands
+		// differ (without coercing to a merged type).
+		if upper == "NULLIF" && len(n.Args) == 2 {
+			return inferDefaultSQLType(n.Args[0], scope)
 		}
-		if len(n.Args) == 0 {
-			return e
+		if upper == "COALESCE" || upper == "IFNULL" {
+			return mergeDefaultBranches(n.Args, scope)
 		}
-		var args []Expr
-		changed := false
-		for i, a := range n.Args {
-			u := unwrapDefaultNullIf(a)
-			if u != a {
-				changed = true
-			}
-			if changed && args == nil {
-				args = make([]Expr, len(n.Args))
-				copy(args[:i], n.Args[:i])
-			}
-			if args != nil {
-				args[i] = u
-			}
-		}
-		if !changed {
-			return e
-		}
-		cp := *n
-		cp.Args = args
-		return &cp
-	case *BinaryExpr:
-		l := unwrapDefaultNullIf(n.Left)
-		r := unwrapDefaultNullIf(n.Right)
-		if l == n.Left && r == n.Right {
-			return e
-		}
-		cp := *n
-		cp.Left = l
-		cp.Right = r
-		return &cp
-	case *UnaryExpr:
-		c := unwrapDefaultNullIf(n.Child)
-		if c == n.Child {
-			return e
-		}
-		cp := *n
-		cp.Child = c
-		return &cp
-	case *CastExpr:
-		inner := unwrapDefaultNullIf(n.Expr)
-		if inner == n.Expr {
-			return e
-		}
-		cp := *n
-		cp.Expr = inner
-		return &cp
-	case *CaseExpr:
-		op := unwrapDefaultNullIf(n.Operand)
-		el := unwrapDefaultNullIf(n.Else)
-		changed := op != n.Operand || el != n.Else
-		var whens []CaseWhen
-		for i, w := range n.Whens {
-			c := unwrapDefaultNullIf(w.Cond)
-			res := unwrapDefaultNullIf(w.Result)
-			if c != w.Cond || res != w.Result {
-				changed = true
-			}
-			if changed && whens == nil {
-				whens = make([]CaseWhen, len(n.Whens))
-				copy(whens[:i], n.Whens[:i])
-			}
-			if whens != nil {
-				whens[i] = CaseWhen{Cond: c, Result: res}
-			}
-		}
-		if !changed {
-			return e
-		}
-		cp := *n
-		cp.Operand = op
-		cp.Else = el
-		if whens != nil {
-			cp.Whens = whens
-		}
-		return &cp
-	default:
-		return e
-	}
-}
-
-func defaultExprHasMixedUntypedBranch(e Expr, scope ExprTypeScope) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
+		// Fixed-return functions (e.g., CONCAT, CONCAT_WS) determine their own
+		// output type independent of any nested branch mismatch.
+		return InferExprType(e, scope)
 	case *CaseExpr:
 		branches := make([]Expr, 0, len(n.Whens)+1)
 		for _, w := range n.Whens {
-			if defaultExprHasMixedUntypedBranch(w.Cond, scope) || defaultExprHasMixedUntypedBranch(w.Result, scope) {
-				return true
-			}
 			branches = append(branches, w.Result)
 		}
 		if n.Else != nil {
-			if defaultExprHasMixedUntypedBranch(n.Else, scope) {
-				return true
-			}
 			branches = append(branches, n.Else)
 		}
-		return branchesMixUntypedLiteralAndNonText(branches, scope)
-	case *FuncExpr:
-		for _, arg := range n.Args {
-			if defaultExprHasMixedUntypedBranch(arg, scope) {
-				return true
-			}
-		}
-		if strings.EqualFold(n.Name, "COALESCE") {
-			return branchesMixUntypedLiteralAndNonText(n.Args, scope)
-		}
-	case *BinaryExpr:
-		return defaultExprHasMixedUntypedBranch(n.Left, scope) || defaultExprHasMixedUntypedBranch(n.Right, scope)
+		return mergeDefaultBranches(branches, scope)
 	case *UnaryExpr:
-		return defaultExprHasMixedUntypedBranch(n.Child, scope)
-	case *CastExpr:
-		return false
+		if n.Op == query.OpNot {
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind != SQLTypeBool && child.Kind != SQLTypeNull {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeBool}
+		}
+		return InferExprType(e, scope)
+	default:
+		// Casts, binary operators (including ||), literals, identifiers, etc.
+		// delegate directly to InferExprType without propagating nested
+		// mixed-branch rejection.
+		return InferExprType(e, scope)
 	}
-	return false
 }
 
-func branchesMixUntypedLiteralAndNonText(branches []Expr, scope ExprTypeScope) bool {
+func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
+	types := make([]SQLType, 0, len(branches))
 	hasUntypedLit := false
-	hasNonTextTyped := false
+	hasUUID := false
+	hasTextFamily := false
+	hasNonTextNonUUID := false
 	for _, b := range branches {
 		if b == nil {
 			continue
 		}
-		t := InferExprType(b, scope)
+		t := inferDefaultSQLType(b, scope)
 		switch t.Kind {
-		case SQLTypeNull, SQLTypeUnknown, SQLTypeUntypedParam:
+		case SQLTypeNull:
+			continue
+		case SQLTypeUnknown:
+			return SQLType{Kind: SQLTypeUnknown}
+		case SQLTypeUntypedParam:
 			continue
 		case SQLTypeUntypedLiteral:
 			hasUntypedLit = true
-		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName, SQLTypeUUID:
-			continue
+		case SQLTypeUUID:
+			hasUUID = true
+		case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName:
+			hasTextFamily = true
 		default:
-			hasNonTextTyped = true
+			hasNonTextNonUUID = true
 		}
+		types = append(types, t)
 	}
-	return hasUntypedLit && hasNonTextTyped
+	if len(types) == 0 {
+		return SQLType{Kind: SQLTypeNull}
+	}
+	if hasUntypedLit && hasNonTextNonUUID {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	// UUID and text-family / untyped string literals both store as RowColString.
+	if hasUUID && !hasNonTextNonUUID {
+		if hasTextFamily {
+			return SQLType{Kind: SQLTypeText}
+		}
+		return SQLType{Kind: SQLTypeUUID}
+	}
+	merged, err := MergeBranchTypes(types)
+	if err != nil {
+		return SQLType{Kind: SQLTypeUnknown}
+	}
+	return merged
 }
 
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {

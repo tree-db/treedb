@@ -226,3 +226,58 @@ func TestColumnDefaultsCastAndUUIDFallback(t *testing.T) {
 		t.Fatalf("ok_uuid_coalesce_lit.u: got %q (len %d), want 36-char UUID", gotUUID, len(gotUUID))
 	}
 }
+
+func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
+	sqlDB := openColDefCompoundTestDB(t)
+	ctx := context.Background()
+
+	// Fixed-return operators/functions (||, CONCAT) determine their own output
+	// type regardless of nested mixed CASE branches.
+	for _, tc := range []struct {
+		name string
+		ddl  string
+		tbl  string
+	}{
+		{
+			name: "concat_op",
+			ddl:  `CREATE TABLE ok_concat_op_case (id INT PRIMARY KEY, t TEXT DEFAULT ((CASE WHEN RANDOM() > 0.5 THEN 'x' ELSE 1 END) || ''))`,
+			tbl:  "ok_concat_op_case",
+		},
+		{
+			name: "concat_func",
+			ddl:  `CREATE TABLE ok_concat_func_case (id INT PRIMARY KEY, t TEXT DEFAULT CONCAT('prefix-', CASE WHEN RANDOM() > 0.5 THEN 'x' ELSE 1 END))`,
+			tbl:  "ok_concat_func_case",
+		},
+		{
+			name: "uuid_coalesce_cast_text",
+			ddl:  `CREATE TABLE ok_uuid_coalesce_text (id INT PRIMARY KEY, t TEXT DEFAULT COALESCE(GEN_RANDOM_UUID(), CAST('fallback' AS TEXT)))`,
+			tbl:  "ok_uuid_coalesce_text",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := sqlDB.ExecContext(ctx, tc.ddl); err != nil {
+				t.Fatalf("CREATE TABLE %s failed: %v", tc.tbl, err)
+			}
+			if _, err := sqlDB.ExecContext(ctx, `INSERT INTO `+tc.tbl+` (id) VALUES (1)`); err != nil {
+				t.Fatalf("INSERT into %s failed: %v", tc.tbl, err)
+			}
+			var got string
+			if err := sqlDB.QueryRowContext(ctx, `SELECT t FROM `+tc.tbl+` WHERE id = 1`).Scan(&got); err != nil {
+				t.Fatalf("SELECT from %s failed: %v", tc.tbl, err)
+			}
+			if got == "" {
+				t.Fatalf("%s.t: got empty string", tc.tbl)
+			}
+		})
+	}
+
+	// Unary NOT requires a boolean/NULL operand; NOT RANDOM() must be rejected.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_not_random (id INT PRIMARY KEY, b BOOLEAN DEFAULT (NOT RANDOM()))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_not_random to fail for non-boolean NOT operand")
+	}
+
+	// Top-level mixed untyped string literal + numeric CASE must still be rejected.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_top_case_mixed (id INT PRIMARY KEY, n INT DEFAULT CASE WHEN RANDOM() > 0.5 THEN 'x' ELSE 1 END)`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_top_case_mixed to fail for mixed CASE branches")
+	}
+}

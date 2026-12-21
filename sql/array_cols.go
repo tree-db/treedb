@@ -711,11 +711,30 @@ func inferArrayBranchType(e Expr, scope ExprTypeScope, params []ParamValue) SQLT
 	return t
 }
 
-// coerceNumericArrayElements converts integer elements of a scalar ARRAY[...]
-// constructor to FLOAT8/NUMERIC when mixed with floating-point/numeric siblings
-// (including bound runtime parameters) so the materialized element ValueKinds
-// match the widened array type.
-func coerceNumericArrayElements(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
+func scalarNumericCastTarget(k SQLTypeKind) string {
+	switch k {
+	case SQLTypeInt2:
+		return "INT2"
+	case SQLTypeInt4:
+		return "INT4"
+	case SQLTypeInt8, SQLTypeOID, SQLTypeUint64:
+		return "INT8"
+	case SQLTypeFloat4:
+		return "FLOAT4"
+	case SQLTypeFloat8:
+		return "FLOAT8"
+	case SQLTypeNumeric:
+		return "NUMERIC"
+	default:
+		return ""
+	}
+}
+
+// coerceScalarArrayElements validates scalar ARRAY[...] element compatibility
+// (propagating SQLSTATE 42804 from MergeBranchTypes) and casts untyped
+// literals/parameters and widened integer elements to the inferred common
+// numeric element type in both static and dynamic lowering.
+func coerceScalarArrayElements(scope ExprTypeScope, params []ParamValue, astArgs []Expr, args []*query.Expr) error {
 	if len(astArgs) < 2 || len(args) < 2 {
 		return nil
 	}
@@ -727,45 +746,70 @@ func coerceNumericArrayElements(scope ExprTypeScope, params []ParamValue, astArg
 	} else {
 		elemTypes = make([]SQLType, len(astArgs))
 	}
-	hasFloatOrNumeric := false
-	hasInt := false
 	for i, a := range astArgs {
 		t := InferExprType(a, pScope)
-		elemTypes[i] = t
 		if t.Kind == SQLTypeArray {
 			return nil
 		}
-		if isFloatOrNumericKind(t.Kind) {
-			hasFloatOrNumeric = true
-		} else if isIntLikeKind(t.Kind) {
-			hasInt = true
-		}
-	}
-	if !hasFloatOrNumeric || !hasInt {
-		return nil
+		elemTypes[i] = t
 	}
 	merged, err := MergeBranchTypes(elemTypes)
-	if err != nil || !isFloatOrNumericKind(merged.Kind) {
+	if err != nil {
+		return err
+	}
+	if !isNumericKind(merged.Kind) {
 		return nil
 	}
-	target := "FLOAT8"
-	if merged.Kind == SQLTypeNumeric {
-		target = "NUMERIC"
+	target := scalarNumericCastTarget(merged.Kind)
+	if target == "" {
+		return nil
 	}
 	for i, t := range elemTypes {
-		if i >= len(args) || args[i] == nil || !isIntLikeKind(t.Kind) {
+		if i >= len(args) || args[i] == nil {
 			continue
 		}
-		if args[i].Kind == query.ExprLiteral {
+		needsCast := (isFloatOrNumericKind(merged.Kind) && isIntLikeKind(t.Kind)) ||
+			t.Kind == SQLTypeUntypedLiteral || t.Kind == SQLTypeUntypedParam
+		if !needsCast {
+			continue
+		}
+		switch args[i].Kind {
+		case query.ExprLiteral:
 			if args[i].Lit.IsNullOrMissing() {
 				continue
 			}
 			casted, err := query.EvalCastValue(args[i].Lit, target, nil)
 			if err != nil {
+				var stater interface{ SQLState() string }
+				if errors.As(err, &stater) {
+					return schemaErr(stater.SQLState(), "%s", err.Error())
+				}
 				return err
 			}
 			args[i] = query.Lit(casted)
-		} else {
+		case query.ExprParamRef:
+			idx := args[i].ParamIndex
+			if idx >= 0 && idx < len(params) {
+				pv := params[idx]
+				if pv.IsVec {
+					return schemaErr("42804", "cannot coerce vector parameter to %s", strings.ToLower(target))
+				}
+				if pv.Val.IsNullOrMissing() {
+					continue
+				}
+				casted, err := query.EvalCastValue(pv.Val, target, nil)
+				if err != nil {
+					var stater interface{ SQLState() string }
+					if errors.As(err, &stater) {
+						return schemaErr(stater.SQLState(), "%s", err.Error())
+					}
+					return err
+				}
+				args[i] = query.Lit(casted)
+			} else {
+				args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
+			}
+		default:
 			args[i] = query.Call("CAST", args[i], query.Lit(query.StringValue(target)))
 		}
 	}
@@ -979,7 +1023,7 @@ func evalValidatedStaticArrayExpr(n *ArrayExpr, scope ExprTypeScope, params []Pa
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
-		if err := coerceNumericArrayElements(scope, params, n.Elements, args); err != nil {
+		if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
 			return query.Value{}, err
 		}
 	}
@@ -1020,7 +1064,7 @@ func lowerValidatedArrayExprWithMode(n *ArrayExpr, scope ExprTypeScope, params [
 		if err := coerceArrayBranchArgs(scope, params, n.Elements, args); err != nil {
 			return nil, err
 		}
-		if err := coerceNumericArrayElements(scope, params, n.Elements, args); err != nil {
+		if err := coerceScalarArrayElements(scope, params, n.Elements, args); err != nil {
 			return nil, err
 		}
 	}

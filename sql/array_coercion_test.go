@@ -158,10 +158,10 @@ func TestArrayCoercion_StandaloneShapeAndMaxDims(t *testing.T) {
 	}
 
 	// Dynamic untyped array mixed with scalar hits validateSQLPGArrayShape -> 2202E.
-	if _, err := db.Exec(`CREATE TABLE arr_shape_t (a JSON, b INT)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE arr_shape_t (a JSON, b JSON)`); err != nil {
 		t.Fatalf("CREATE TABLE arr_shape_t: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO arr_shape_t (a, b) VALUES (ARRAY[1, 2], 3)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO arr_shape_t (a, b) VALUES (ARRAY[1, 2], '3'::json)`); err != nil {
 		t.Fatalf("INSERT arr_shape_t: %v", err)
 	}
 	var shapeNS stdsql.NullString
@@ -545,6 +545,34 @@ func TestArrayCoercion_UntypedParamConstructorAndTemporalLiterals(t *testing.T) 
 	}
 	err = db.QueryRow(`SELECT (CASE WHEN false THEN ARRAY[ARRAY[$1]][1] ELSE 'bad' END)[2]`, "x").Scan(&ns)
 	assertArrayCoercionSQLState(t, "ARRAY[ARRAY[$1]][1] malformed fallback", err, "22P02")
+
+	// Incompatible scalar constructor inside COALESCE must fail with 42804 (PRRT_kwDOWSOVKs7HLmWJ).
+	err = db.QueryRow(`SELECT COALESCE(ARRAY[1, true], 'bad')`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "COALESCE(ARRAY[1, true], 'bad')", err, "42804")
+	err = db.QueryRow(`SELECT 1 IN (ARRAY[1, true][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "static IN ARRAY[1, true][1]", err, "42804")
+
+	// Untyped literals/params in numeric constructors coerce to the common numeric type (PRRT_kwDOWSOVKs7HLmWN).
+	for _, tc := range []struct {
+		query string
+		args  []any
+	}{
+		{`SELECT NULLIF(ARRAY[1, '2'], '{1,2}')`, nil},
+		{`SELECT NULLIF(ARRAY[1, $1], '{1,2}')`, []any{"2"}},
+	} {
+		if err := db.QueryRow(tc.query, tc.args...).Scan(&ns); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if ns.Valid {
+			t.Fatalf("%s: got %q, want NULL", tc.query, ns.String)
+		}
+	}
+	err = db.QueryRow(`SELECT ARRAY[1, 'bad']`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "ARRAY[1, 'bad']", err, "22P02")
+	err = db.QueryRow(`SELECT ARRAY[1, $1]`, "bad").Scan(&ns)
+	assertArrayCoercionSQLState(t, "ARRAY[1, $1='bad']", err, "22P02")
+	err = db.QueryRow(`SELECT 1 IN (ARRAY[1, 'bad'][1])`).Scan(&ns)
+	assertArrayCoercionSQLState(t, "static IN ARRAY[1, 'bad'][1]", err, "22P02")
 
 	// Temporal fallback literals validate against DATE/TIMESTAMP/TIMESTAMPTZ (PRRT_kwDOWSOVKs7HLKEe).
 	var d string

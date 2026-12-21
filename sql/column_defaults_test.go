@@ -4959,3 +4959,141 @@ func TestColumnDefaultsPartitionedZeroMatchStatementTrigger(t *testing.T) {
 		t.Fatalf("expected 0-match FOR EACH STATEMENT AFTER UPDATE trigger to fire once, got %d (err=%v)", cnt, err)
 	}
 }
+
+func TestColumnDefaultsFinalBeforeTriggerEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Ordinary non-FROM UPDATE (Exec and RETURNING) with volatile WHERE predicate
+	// and FOR EACH ROW BEFORE UPDATE trigger evaluates predicate once.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ord_nofrom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_nf (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 9)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE ord_nf_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION ord_nf_fn() RETURNS TRIGGER AS $$ INSERT INTO ord_nf_log (msg) VALUES ('n'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER ord_nf_t1 BEFORE UPDATE ON ord_nf FOR EACH ROW EXECUTE FUNCTION ord_nf_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ord_nf (id, v) VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ord_nf SET v = DEFAULT WHERE nextval('ord_nofrom_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("non-FROM Exec volatile WHERE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var cur, cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ord_nofrom_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("non-FROM Exec re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('ord_nofrom_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.QueryContext(ctx, `UPDATE ord_nf SET v = DEFAULT WHERE nextval('ord_nofrom_s') = 2 RETURNING v`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("non-FROM RETURNING volatile WHERE: %v", err)
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('ord_nofrom_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("non-FROM RETURNING re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+
+	// 2. Parent-level FOR EACH ROW BEFORE UPDATE trigger with volatile UPDATE ... FROM predicate.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('p_trg_cond_s', 0)`).Scan(&sv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_c1 PARTITION OF p_btrg FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_btrg_log (msg TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION p_btrg_fn() RETURNS TRIGGER AS $$ INSERT INTO p_btrg_log (msg) VALUES ('p'); $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER p_btrg_t1 BEFORE UPDATE ON p_btrg FOR EACH ROW EXECUTE FUNCTION p_btrg_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_btrg (id, v) VALUES (10, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_btrg_src (id) VALUES (10)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE p_btrg SET v = DEFAULT FROM p_btrg_src WHERE p_btrg.id = p_btrg_src.id AND nextval('p_trg_cond_s') = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("parent BEFORE trigger UPDATE FROM volatile WHERE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT currval('p_trg_cond_s')`).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("parent BEFORE trigger re-evaluated WHERE: currval=%d (err=%v), want 1", cur, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM p_btrg_log`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("parent BEFORE trigger fired on 0-match: count=%d (err=%v), want 0", cnt, err)
+	}
+
+	// 3. Child BEFORE UPDATE trigger mutating partition key out of bounds must fail cleanly.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_oob (k INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE p_oob_c1 PARTITION OF p_oob FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION p_oob_fn() RETURNS TRIGGER AS $$ UPDATE p_oob_c1 SET k = 999 WHERE k = 10; $$ LANGUAGE SQL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER p_oob_t1 BEFORE UPDATE ON p_oob_c1 FOR EACH ROW EXECUTE FUNCTION p_oob_fn()`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO p_oob (k, v) VALUES (10, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE p_oob SET v = DEFAULT WHERE k = 10`); err == nil {
+		t.Fatal("expected out-of-bounds partition key mutation in BEFORE UPDATE trigger to fail")
+	}
+	var gotK int64
+	if err := conn.QueryRowContext(ctx, `SELECT k FROM p_oob`).Scan(&gotK); err != nil || gotK != 10 {
+		t.Fatalf("expected row rolled back to k=10, got k=%d err=%v", gotK, err)
+	}
+}

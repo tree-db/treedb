@@ -1862,6 +1862,220 @@ func captureChildUpdateForBeforeTriggers(
 	}, nil
 }
 
+type preflightedChildMapKey struct{}
+
+type preflightedChildUpdateMap struct {
+	parentTable string
+	byChild     map[string]*preflightedChildUpdate
+}
+
+func withPreflightedChildUpdateMap(ctx context.Context, parentTable string, m map[string]*preflightedChildUpdate) context.Context {
+	if m == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preflightedChildMapKey{}, &preflightedChildUpdateMap{
+		parentTable: parentTable,
+		byChild:     m,
+	})
+}
+
+func withoutPreflightedChildUpdateMap(ctx context.Context) context.Context {
+	if ctx == nil || ctx.Value(preflightedChildMapKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preflightedChildMapKey{}, (*preflightedChildUpdateMap)(nil))
+}
+
+func preflightedChildUpdateMapFromCtx(ctx context.Context, parentTable string) map[string]*preflightedChildUpdate {
+	if ctx == nil {
+		return nil
+	}
+	pm, _ := ctx.Value(preflightedChildMapKey{}).(*preflightedChildUpdateMap)
+	if pm == nil || !strings.EqualFold(pm.parentTable, parentTable) {
+		return nil
+	}
+	return pm.byChild
+}
+
+func capturePartitionedUpdateForParentBeforeTriggers(
+	ctx context.Context,
+	conn *sqlConn,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	staged map[string]map[string][]byte,
+	partMeta *TablePartitionMeta,
+	stmt *UpdateStmt,
+	updCols []string,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	txLoadTable extendedTableLoader,
+) (map[string]*preflightedChildUpdate, int64, error) {
+	if conn == nil || mgr == nil || partMeta == nil || stmt == nil {
+		return nil, 0, nil
+	}
+	if stmt.From == nil && !partitionedUpdateHasVolatileExpr(stmt) {
+		return nil, 0, nil
+	}
+	trigs, err := matchingTriggers(mgr, stmt.Table, triggerTimingBefore, triggerEventUpdate, updCols)
+	if err != nil || len(trigs) == 0 {
+		return nil, 0, err
+	}
+	needRowCount := false
+	for _, def := range trigs {
+		if def.ForEachRow {
+			needRowCount = true
+			break
+		}
+	}
+	if !needRowCount {
+		return nil, 0, nil
+	}
+	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return nil, 0, err
+	}
+	rewritten, err := rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
+	if err != nil {
+		return nil, 0, err
+	}
+	pfMap := make(map[string]*preflightedChildUpdate, len(children))
+	var totalMatched int64
+	if updateTouchesPartitionKey(partMeta.Spec, parentMeta.Options.RowSchema, rewritten.Assignments) {
+		pfChildren, err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, rewritten, params, qOpts, children, tx, staged, txLoadTable)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, pc := range pfChildren {
+			pfMap[pc.name] = pc.pf
+			totalMatched += int64(len(pc.pf.matchedIDs))
+		}
+		return pfMap, totalMatched, nil
+	}
+	budget := newMemBudget(qOpts)
+	for _, child := range children {
+		childStmt := rewriteChildUpdateStmt(rewritten, child.Name)
+		meta, err := tx.Meta(child.Name)
+		if err != nil {
+			return nil, 0, err
+		}
+		schema := meta.Options.RowSchema
+		childCol := openCollectionOptionalInTx(mgr, tx, child.Name)
+		if childStmt.From != nil {
+			joinRes, err := evalMultiDMLJoin(ctx, mgr, childStmt.Table, childStmt.Alias, childStmt.From, childStmt.FromJoins, childStmt.Where, params, qOpts, budget, txLoadTable)
+			if err != nil {
+				return nil, 0, err
+			}
+			perRowOps, err := evalMultiUpdateOps(joinRes, childStmt.Assignments, params, schema)
+			if err != nil {
+				return nil, 0, err
+			}
+			pfMap[child.Name] = &preflightedChildUpdate{
+				targetTable: child.Name,
+				matchedIDs:  joinRes.matchedIDs,
+				perRowOps:   perRowOps,
+				joinRes:     joinRes,
+			}
+			totalMatched += int64(len(joinRes.matchedIDs))
+		} else {
+			var ids [][]byte
+			if pointID, ok, err := extractPointIDPredicateForSchema(childStmt.Where, params, schema, childStmt.Table, dmlTargetAlias(childStmt.Table, childStmt.Alias)); err != nil {
+				return nil, 0, err
+			} else if ok {
+				if _, found, err := tx.GetInto(child.Name, pointID, nil); err != nil {
+					return nil, 0, err
+				} else if found {
+					ids = [][]byte{pointID}
+				}
+			} else {
+				ids, err = resolveMatchingIDsInTx(ctx, childCol, mgr, tx, staged, childStmt.Table, childStmt.Alias, childStmt.Where, params, qOpts)
+				if err != nil {
+					return nil, 0, err
+				}
+			}
+			ops, err := compileUpdateOpsWithMgr(ctx, childStmt.Assignments, params, schema, mgr, child.Name)
+			if err != nil {
+				return nil, 0, err
+			}
+			perRowOps := make([][]compiledUpdateOp, len(ids))
+			for i := range ids {
+				rowOps := ops
+				if hasDeferredDefaultOps(ops) {
+					rowOps, err = materializeDeferredDefaultOps(ctx, mgr, child.Name, ops)
+					if err != nil {
+						return nil, 0, err
+					}
+				}
+				perRowOps[i] = rowOps
+			}
+			pfMap[child.Name] = &preflightedChildUpdate{
+				targetTable: child.Name,
+				matchedIDs:  ids,
+				perRowOps:   perRowOps,
+			}
+			totalMatched += int64(len(ids))
+		}
+	}
+	return pfMap, totalMatched, nil
+}
+
+func validateChildPartitionBoundsAfterBeforeTrigger(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	staged map[string]map[string][]byte,
+	partMeta *TablePartitionMeta,
+	colTypes []collections.RowColumnType,
+	childName string,
+	updCols []string,
+	qOpts query.QueryOptions,
+) error {
+	trigs, err := matchingTriggers(mgr, childName, triggerTimingBefore, triggerEventUpdate, updCols)
+	if err != nil || len(trigs) == 0 {
+		return err
+	}
+	meta, err := tx.Meta(childName)
+	if err != nil {
+		return err
+	}
+	childCol := openCollectionOptionalInTx(mgr, tx, childName)
+	format := normalizeDocFormat(meta.Options.DocumentFormat)
+	if childCol != nil {
+		format = normalizeDocFormat(childCol.StorageLayoutSummary().DocumentFormat)
+	}
+	budget := newMemBudget(qOpts)
+	tbl, err := loadCollectionToMemTableInTx(ctx, childCol, tx, staged, childName, childName, qOpts, budget)
+	if err != nil {
+		return err
+	}
+	keyDatums := make([]PartitionBoundDatum, len(partMeta.Spec.Columns))
+	for _, row := range tbl.rows {
+		for ki, colName := range partMeta.Spec.Columns {
+			slot, ok := tbl.colIndex[colName]
+			qv := query.NullValue()
+			if ok && slot < len(row) {
+				qv = row[slot]
+			}
+			d, err := queryValueToPartitionDatum(qv, colName, colTypes[ki])
+			if err != nil {
+				return err
+			}
+			keyDatums[ki] = d
+		}
+		targetChild, ok := routeRowToPartition(partMeta, keyDatums, colTypes)
+		if !ok {
+			return partErr("23514", "no partition of relation %q found for row", partMeta.Table)
+		}
+		if targetChild != childName {
+			return fmt.Errorf("%w: moving row across partitions on UPDATE of %q is not supported", ErrUnsupportedSQL, partMeta.Table)
+		}
+	}
+	_ = format
+	return nil
+}
+
 func execPartitionedUpdateInTx(
 	ctx context.Context,
 	conn *sqlConn,
@@ -1896,15 +2110,20 @@ func execPartitionedUpdateInTx(
 	if conn != nil {
 		loader = conn.txTableLoader()
 	}
-	pfChildren, err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, tx, staged, loader)
-	if err != nil {
-		return 0, err
-	}
 	var pfMap map[string]*preflightedChildUpdate
-	if pfChildren != nil {
-		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
-		for _, pc := range pfChildren {
-			pfMap[pc.name] = pc.pf
+	if existing := preflightedChildUpdateMapFromCtx(ctx, stmt.Table); existing != nil {
+		ctx = withoutPreflightedChildUpdateMap(ctx)
+		pfMap = existing
+	} else {
+		pfChildren, err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, tx, staged, loader)
+		if err != nil {
+			return 0, err
+		}
+		if pfChildren != nil {
+			pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
+			for _, pc := range pfChildren {
+				pfMap[pc.name] = pc.pf
+			}
 		}
 	}
 	var total int64
@@ -1938,6 +2157,9 @@ func execPartitionedUpdateInTx(
 					if err := conn.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 						return err
 					}
+				}
+				if err := validateChildPartitionBoundsAfterBeforeTrigger(ctx, mgr, tx, staged, partMeta, colTypes, child.Name, updCols, qOpts); err != nil {
+					return err
 				}
 			}
 			n, uErr := execUpdateInTx(childCtx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
@@ -1976,15 +2198,20 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	pfChildren, err := preflightPartitionedUpdateNoMove(ctx, c.connector.mgr, partMeta, colTypes, stmt, params, c.connector.cfg.queryOpts, children, c.activeTx, c.stagedTemplateJSON, c.txTableLoader())
-	if err != nil {
-		return nil, err
-	}
 	var pfMap map[string]*preflightedChildUpdate
-	if pfChildren != nil {
-		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
-		for _, pc := range pfChildren {
-			pfMap[pc.name] = pc.pf
+	if existing := preflightedChildUpdateMapFromCtx(ctx, stmt.Table); existing != nil {
+		ctx = withoutPreflightedChildUpdateMap(ctx)
+		pfMap = existing
+	} else {
+		pfChildren, err := preflightPartitionedUpdateNoMove(ctx, c.connector.mgr, partMeta, colTypes, stmt, params, c.connector.cfg.queryOpts, children, c.activeTx, c.stagedTemplateJSON, c.txTableLoader())
+		if err != nil {
+			return nil, err
+		}
+		if pfChildren != nil {
+			pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
+			for _, pc := range pfChildren {
+				pfMap[pc.name] = pc.pf
+			}
 		}
 	}
 	var out driver.Rows
@@ -2016,6 +2243,9 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 				if err := c.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, paramsToNamedValues(params), 0); err != nil {
 					return nil, err
 				}
+			}
+			if err := validateChildPartitionBoundsAfterBeforeTrigger(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, partMeta, colTypes, childName, updCols, c.connector.cfg.queryOpts); err != nil {
+				return nil, err
 			}
 			r, err := c.execUpdateReturningInTx(childCtx, &childStmt, params)
 			if err != nil {

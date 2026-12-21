@@ -465,6 +465,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 			}
 			hasFloat := false
+			hasUint64 := false
 			hasNumeric := false
 			var arg0Type SQLType
 			for i, a := range n.Args {
@@ -481,6 +482,9 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 					}
 					hasFloat = true
 					hasNumeric = true
+				case at.Kind == SQLTypeUint64:
+					hasUint64 = true
+					hasNumeric = true
 				case isNumericKind(at.Kind):
 					hasNumeric = true
 				default:
@@ -494,6 +498,14 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			case "MOD":
 				if hasFloat {
 					return SQLType{Kind: SQLTypeFloat8}
+				}
+				if hasUint64 {
+					return SQLType{Kind: SQLTypeUint64}
+				}
+				return SQLType{Kind: SQLTypeInt8}
+			case "DIV":
+				if arg0Type.Kind == SQLTypeUint64 {
+					return SQLType{Kind: SQLTypeUint64}
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":

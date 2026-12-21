@@ -647,4 +647,13 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_round_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT ROUND(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END))`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_bigint_round_uint64 to fail for uint64 ROUND result on BIGINT column")
 	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_div_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT DIV(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 1))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_bigint_div_uint64 to fail for uint64 DIV dividend on BIGINT column")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_float_div_uint64 (id INT PRIMARY KEY, f DOUBLE PRECISION DEFAULT DIV(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_float_div_uint64 failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_bigint_mod_uint64 (id INT PRIMARY KEY, n BIGINT DEFAULT MOD(CASE WHEN RANDOM() >= 0 THEN 9223372036854775808 ELSE 0 END, 18446744073709551615))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_bigint_mod_uint64 to fail for uint64 MOD result on BIGINT column")
+	}
 }

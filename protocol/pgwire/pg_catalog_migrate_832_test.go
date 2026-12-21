@@ -186,23 +186,35 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	if err := c.w.Flush(); err != nil {
 		t.Fatalf("flush ext failing cycle: %v", err)
 	}
+	sawSetComplete := false
 	sawExtErr := false
 	for {
 		typ, _, err := c.readMsg()
 		if err != nil {
 			t.Fatalf("readMsg ext failing cycle: %v", err)
 		}
+		if typ == respCommandComplete && !sawExtErr {
+			sawSetComplete = true
+		}
 		if typ == respError {
+			if !sawSetComplete {
+				t.Fatalf("expected s_ext_set CommandComplete before ErrorResponse")
+			}
 			sawExtErr = true
 		}
 		if typ == respReadyForQuery {
 			break
 		}
 	}
-	if !sawExtErr {
-		t.Fatalf("expected error in failing extended-protocol cycle")
+	if !sawSetComplete || !sawExtErr {
+		t.Fatalf("expected s_ext_set completion and subsequent error (complete=%v err=%v)", sawSetComplete, sawExtErr)
 	}
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
+
+	// set_config('timezone', NULL, false) keeps default 'UTC' available to SHOW.
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('timezone', 'America/New_York', false)`, "America/New_York")
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('timezone', NULL, false)`, "UTC")
+	mustScalarEq(t, c, `SHOW timezone`, "UTC")
 
 	// Failed multi-statement simple query batch also reverts SQL search_path state.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')

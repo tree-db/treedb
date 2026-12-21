@@ -587,14 +587,19 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 		_ = c.resetConnSessionParam("treedb.max_memory_bytes", false)
 		c.sessionMaxMemBytes = 0
 	case sqlSessionSettingResetAll:
-		if len(c.sessionParams) > 0 {
-			keys := make([]string, 0, len(c.sessionParams))
-			for k := range c.sessionParams {
+		seen := map[string]bool{
+			"treedb.aggregate_metadata": true,
+			"max_memory_bytes":          true,
+		}
+		keys := []string{"treedb.aggregate_metadata", "max_memory_bytes"}
+		for k := range c.sessionParams {
+			if !seen[k] {
+				seen[k] = true
 				keys = append(keys, k)
 			}
-			for _, k := range keys {
-				_ = c.resetConnSessionParam(k, false)
-			}
+		}
+		for _, k := range keys {
+			_ = c.resetConnSessionParam(k, false)
 		}
 		c.aggMetaMode = aggMetaAuto
 		c.aggMetaModeSet = false

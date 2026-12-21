@@ -86,7 +86,7 @@ func SessionParamSetterFromContext(ctx context.Context) func(name, value string,
 // lowerPGCatalogFunc lowers PostgreSQL catalog and introspection scalar
 // functions to query.CallCustom expressions. It returns (nil, false, nil) if
 // name is not handled here.
-func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(string) (string, bool), ctx context.Context, lookupCol sqlColTypeLookup) (*query.Expr, bool, error) {
+func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(string) (string, bool), ctx context.Context, lookupCol sqlColTypeLookup, isJSONArrCol ...func(*IdentExpr) bool) (*query.Expr, bool, error) {
 	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
 	switch upper {
 	case "PG_GET_VIEWDEF":
@@ -195,9 +195,13 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 		if len(args)%2 != 0 {
 			return nil, true, schemaErr("22023", "argument list must have even number of elements")
 		}
+		var jsonArrFn func(*IdentExpr) bool
+		if len(isJSONArrCol) > 0 {
+			jsonArrFn = isJSONArrCol[0]
+		}
 		shapes := make([]jsonbValueShape, len(args)/2)
 		for i := 1; i < len(fn.Args); i += 2 {
-			shapes[i/2] = classifyJSONBValueShape(fn.Args[i], lookupCol)
+			shapes[i/2] = classifyJSONBValueShape(fn.Args[i], lookupCol, jsonArrFn)
 		}
 		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
 			return evalJSONBBuildObjectShaped(v, shapes)
@@ -643,7 +647,11 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 		}
 	}
 	if setter := SessionParamSetterFromContext(ctx); setter != nil {
-		got, err := setter(name, val, isLocal, isNull)
+		resetVal := val
+		if isNull {
+			resetVal = pgDefaultSettings[name]
+		}
+		got, err := setter(name, resetVal, isLocal, isNull)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -738,11 +746,11 @@ type jsonbValueShape struct {
 	elems        []jsonbValueShape
 }
 
-func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape {
+func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup, isJSONArrCol func(*IdentExpr) bool) jsonbValueShape {
 	if arr, ok := e.(*ArrayExpr); ok {
 		elems := make([]jsonbValueShape, len(arr.Elements))
 		for i, elem := range arr.Elements {
-			elems[i] = classifyJSONBValueShape(elem, lookupCol)
+			elems[i] = classifyJSONBValueShape(elem, lookupCol, isJSONArrCol)
 		}
 		return jsonbValueShape{elems: elems}
 	}
@@ -751,7 +759,7 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape
 			if isNullLiteralExpr(a) {
 				continue
 			}
-			if s := classifyJSONBValueShape(a, lookupCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
+			if s := classifyJSONBValueShape(a, lookupCol, isJSONArrCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
 				return s
 			}
 		}
@@ -759,7 +767,10 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape
 	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
 		if typ, isArr, found := lookupCol(id); found && typ == collections.RowColJSON {
 			if isArr {
-				return jsonbValueShape{allJSONElems: true}
+				if isJSONArrCol != nil && isJSONArrCol(id) {
+					return jsonbValueShape{allJSONElems: true}
+				}
+				return jsonbValueShape{}
 			}
 			return jsonbValueShape{isJSON: true}
 		}

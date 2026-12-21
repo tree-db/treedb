@@ -1139,6 +1139,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		return c.failSimple(sqlErr)
 	}
 	for _, stmt := range rest {
+		c.inImplicitBatch = c.tx == nil
 		if sqlErr, wireErr := c.execSimpleStatement(ctx, stmt); wireErr != nil {
 			return wireErr
 		} else if sqlErr != nil {
@@ -3107,8 +3108,12 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 				local:          isLocal,
 			})
 		}
-		delete(c.session, actualKey)
-		return "", nil
+		if lower != "search_path" && value != "" {
+			c.session[actualKey] = value
+		} else {
+			delete(c.session, actualKey)
+		}
+		return value, nil
 	}
 	if inTx {
 		c.recordSessionParam(actualKey, value, isLocal)

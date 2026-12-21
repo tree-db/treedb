@@ -572,6 +572,21 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if docsArrJSON != `{"arr":[{"a":1}]}` {
 		t.Fatalf("jsonb_build_object from COALESCE(ARRAY[jsonb_build_object]) = %q, want %q", docsArrJSON, `{"arr":[{"a":1}]}`)
 	}
+
+	// TEXT[] columns keep element strings quoted even when they look like JSON literals.
+	if _, err := db.Exec(`CREATE TABLE tdocs_arr (id BIGINT NOT NULL PRIMARY KEY, tags TEXT[]) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE tdocs_arr: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tdocs_arr (id, tags) VALUES (1, ARRAY['1', 'true'])`); err != nil {
+		t.Fatalf("INSERT tdocs_arr: %v", err)
+	}
+	var tagsArrJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('tags', tags) FROM tdocs_arr WHERE id = 1`).Scan(&tagsArrJSON); err != nil {
+		t.Fatalf("jsonb_build_object from TEXT[]: %v", err)
+	}
+	if tagsArrJSON != `{"tags":["1","true"]}` {
+		t.Fatalf("jsonb_build_object from TEXT[] = %q, want %q", tagsArrJSON, `{"tags":["1","true"]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

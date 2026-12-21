@@ -1813,11 +1813,11 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 
 		// 4826293437: constant in-range index on ARRAY[...] infers that element's type on ENGINE = row.
-		if _, err := db.Exec(`CREATE TABLE const_idx_row ENGINE = row AS SELECT (ARRAY[42, 'other'])[1] AS n WITH NO DATA`); err != nil {
-			t.Fatalf("CTAS ENGINE=row (ARRAY[42,'other'])[1] WITH NO DATA: %v", err)
+		if _, err := db.Exec(`CREATE TABLE const_idx_row ENGINE = row AS SELECT (ARRAY[42, '99'])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row (ARRAY[42,'99'])[1] WITH NO DATA: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO const_idx_row SELECT (ARRAY[42, 'other'])[1]`); err != nil {
-			t.Fatalf("INSERT (ARRAY[42,'other'])[1]: %v", err)
+		if _, err := db.Exec(`INSERT INTO const_idx_row SELECT (ARRAY[42, '99'])[1]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[42,'99'])[1]: %v", err)
 		}
 		var ci int64
 		if err := db.QueryRow(`SELECT n FROM const_idx_row`).Scan(&ci); err != nil {
@@ -1825,6 +1825,21 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		if ci != 42 {
 			t.Fatalf("const_idx_row n = %d, want 42", ci)
+		}
+
+		// Selecting a coerced second element must infer the constructor's common type (PRRT_kwDOWSOVKs7HMdv6).
+		if _, err := db.Exec(`CREATE TABLE const_idx_coerced_row ENGINE = row AS SELECT (ARRAY[1, '2'])[2] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row (ARRAY[1,'2'])[2] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO const_idx_coerced_row SELECT (ARRAY[1, '2'])[2]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[1,'2'])[2]: %v", err)
+		}
+		var cic int64
+		if err := db.QueryRow(`SELECT n FROM const_idx_coerced_row`).Scan(&cic); err != nil {
+			t.Fatalf("SELECT const_idx_coerced_row: %v", err)
+		}
+		if cic != 2 {
+			t.Fatalf("const_idx_coerced_row n = %d, want 2", cic)
 		}
 
 		// 4826640732: IF NOT EXISTS on an existing destination must short-circuit

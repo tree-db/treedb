@@ -4210,6 +4210,26 @@ func normCastScalarToCTASName(norm string) string {
 	}
 }
 
+func sqlTypeKindToCTASName(k SQLTypeKind) string {
+	switch k {
+	case SQLTypeInt2, SQLTypeInt4, SQLTypeInt8, SQLTypeOID:
+		return "BIGINT"
+	case SQLTypeUint64:
+		return "UINT64"
+	case SQLTypeFloat4, SQLTypeFloat8, SQLTypeNumeric:
+		return "DOUBLE"
+	case SQLTypeBool:
+		return "BOOL"
+	case SQLTypeBytea:
+		return "BYTEA"
+	case SQLTypeText, SQLTypeVarchar, SQLTypeBPChar, SQLTypeName,
+		SQLTypeDate, SQLTypeTimestamp, SQLTypeTimestamptz, SQLTypeUUID:
+		return "TEXT"
+	default:
+		return ""
+	}
+}
+
 func inferCTASSubscriptType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -4238,6 +4258,30 @@ func inferCTASSubscriptType(
 		switch arr := cur.(type) {
 		case *ArrayExpr:
 			if idx <= int64(len(arr.Elements)) {
+				if _, isNested := arr.Elements[idx-1].(*ArrayExpr); isNested {
+					cur = arr.Elements[idx-1]
+					continue
+				}
+				if i == 0 {
+					scope := ExprTypeScope{
+						LookupIdent: func(id *IdentExpr) (SQLType, bool) {
+							if t, ok := sourceTypes[id.Path()]; ok && t != "" {
+								return ResolveCastTarget(t)
+							}
+							if len(id.Parts) > 0 {
+								if t, ok := sourceTypes[id.Parts[len(id.Parts)-1]]; ok && t != "" {
+									return ResolveCastTarget(t)
+								}
+							}
+							return SQLType{}, false
+						},
+					}
+					if arrType := inferArrayBranchType(arr, scope, params); arrType.Kind == SQLTypeArray && arrType.ElemKind != SQLTypeUnknown && arrType.ElemKind != SQLTypeNull {
+						if ctas := sqlTypeKindToCTASName(arrType.ElemKind); ctas != "" {
+							return ctas
+						}
+					}
+				}
 				cur = arr.Elements[idx-1]
 				continue
 			}

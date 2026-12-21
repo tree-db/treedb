@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -1348,6 +1349,10 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		for i, item := range n.List {
 			v, err := c.evalStaticValue(item)
 			if err != nil {
+				var stater interface{ SQLState() string }
+				if errors.As(err, &stater) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters: %v", ErrUnsupportedSQL, err)
 			}
 			if isUUIDIn && !v.IsNullOrMissing() {
@@ -1392,44 +1397,44 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return qe, nil
 
 	case *arrayToStringCastExpr:
-		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		var inner *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			targetElem, _ := explicitArrayCastElemTarget(n.TargetType)
+			inner, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
+				return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+			})
+		} else {
+			inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		}
 		if err != nil {
 			return nil, err
 		}
 		return lowerArrayToStringCast(inner, n.TargetType)
 
 	case *CastExpr:
-		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		var inner *query.Expr
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				inner, err = lowerValidatedArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
+					return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+				})
+			} else {
+				inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+			}
+		} else {
+			inner, err = c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		}
 		if err != nil {
 			return nil, err
 		}
 		return lowerSQLCastExprWithLookupContext(c.catalogCtx, n.Expr, inner, n.TargetType, c.sessionLookup)
 
 	case *ArrayExpr:
-		args := make([]*query.Expr, len(n.Elements))
-		allLit := true
-		for i, elem := range n.Elements {
-			le, err := c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
-			if err != nil {
-				return nil, err
-			}
-			if le == nil || le.Kind != query.ExprLiteral {
-				allLit = false
-			}
-			args[i] = le
-		}
-		if allLit {
-			vals := make([]query.Value, len(args))
-			for i, a := range args {
-				if a.Lit.Kind == query.KindMissing {
-					vals[i] = query.NullValue()
-				} else {
-					vals[i] = a.Lit
-				}
-			}
-			return query.Lit(query.ArrayValue(vals)), nil
-		}
-		return query.Call("MAKE_ARRAY", args...), nil
+		return lowerValidatedArrayExpr(n, c.exprTypeScope(), c.params, func(elem Expr) (*query.Expr, error) {
+			return c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+		})
 
 	case *SubscriptExpr:
 		target, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
@@ -1495,6 +1500,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 			args = append(args, el)
+		}
+		if err := coerceCaseBranchArgs(c.exprTypeScope(), c.params, n, args); err != nil {
+			return nil, err
 		}
 		return query.Call("CASE", args...), nil
 
@@ -1652,6 +1660,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			args[i] = qa
 		}
 		if err := normalizeUUIDFuncArgs(c.isUUIDColumn, fn.Name, fn.Args, args); err != nil {
+			return nil, err
+		}
+		if err := coerceFuncArrayBranchArgs(c.exprTypeScope(), c.params, fn.Name, fn.Args, args); err != nil {
 			return nil, err
 		}
 		if qe, ok, err := lowerPGCatalogFunc(fn, args, c.sessionLookup, c.catalogCtx, c.lookupColumnType, func(id *IdentExpr) bool {
@@ -1883,24 +1894,23 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 		}
 		return c.params[n.Index].Val, nil
 	case *CastExpr:
-		v, err := c.evalStaticValue(n.Expr)
+		var v query.Value
+		var err error
+		if arr, ok := n.Expr.(*ArrayExpr); ok {
+			if targetElem, isArrCast := explicitArrayCastElemTarget(n.TargetType); isArrCast {
+				v, err = evalValidatedStaticArrayExprShapeOnly(arr, targetElem, c.exprTypeScope(), c.params, c.evalStaticValue)
+			} else {
+				v, err = c.evalStaticValue(n.Expr)
+			}
+		} else {
+			v, err = c.evalStaticValue(n.Expr)
+		}
 		if err != nil {
 			return query.Value{}, err
 		}
 		return evalSQLCastExprValueWithLookupContext(c.catalogCtx, n.Expr, v, n.TargetType, c.sessionLookup)
 	case *ArrayExpr:
-		vals := make([]query.Value, len(n.Elements))
-		for i, elem := range n.Elements {
-			v, err := c.evalStaticValue(elem)
-			if err != nil {
-				return query.Value{}, err
-			}
-			if v.Kind == query.KindMissing {
-				v = query.NullValue()
-			}
-			vals[i] = v
-		}
-		return query.ArrayValue(vals), nil
+		return evalValidatedStaticArrayExpr(n, c.exprTypeScope(), c.params, c.evalStaticValue)
 	case *SubscriptExpr:
 		arr, err := c.evalStaticValue(n.Target)
 		if err != nil {
@@ -2265,6 +2275,7 @@ func (c *selectCompiler) exprTypeScope() ExprTypeScope {
 			}
 			return SQLType{}, false
 		},
+		LookupParam: declaredParamLookup(declaredParamTypesFromContext(c.catalogCtx)),
 	}
 }
 

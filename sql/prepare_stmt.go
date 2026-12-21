@@ -233,36 +233,59 @@ func (c *sqlConn) lookupPrepared(name string) (*PrepareStmt, error) {
 	return ps, nil
 }
 
+type declaredParamTypesCtxKey struct{}
+
+func withDeclaredParamTypes(ctx context.Context, rawTypes []string) context.Context {
+	if len(rawTypes) == 0 {
+		return ctx
+	}
+	resolved := make([]SQLType, len(rawTypes))
+	for i, raw := range rawTypes {
+		if dt, ok := ResolveCastTarget(raw); ok {
+			resolved[i] = dt
+		}
+	}
+	return context.WithValue(ctx, declaredParamTypesCtxKey{}, resolved)
+}
+
+func declaredParamTypesFromContext(ctx context.Context) []SQLType {
+	if ctx == nil {
+		return nil
+	}
+	types, _ := ctx.Value(declaredParamTypesCtxKey{}).([]SQLType)
+	return types
+}
+
 // execPreparedCommand runs PREPARE / DEALLOCATE (returning nil rows) or
-// resolves EXECUTE into its inner statement plus evaluated arguments.
-func (c *sqlConn) execPreparedCommand(ctx context.Context, stmt Stmt, args []driver.NamedValue) (inner Stmt, innerArgs []driver.NamedValue, err error) {
+// resolves EXECUTE into its inner statement, evaluated arguments, and declared parameter types.
+func (c *sqlConn) execPreparedCommand(ctx context.Context, stmt Stmt, args []driver.NamedValue) (inner Stmt, innerArgs []driver.NamedValue, paramTypes []string, err error) {
 	if len(args) != 0 {
-		return nil, nil, fmt.Errorf("%w: PREPARE/EXECUTE/DEALLOCATE take no bind arguments, got %d", ErrSyntax, len(args))
+		return nil, nil, nil, fmt.Errorf("%w: PREPARE/EXECUTE/DEALLOCATE take no bind arguments, got %d", ErrSyntax, len(args))
 	}
 	switch s := stmt.(type) {
 	case *PrepareStmt:
 		if _, exists := c.prepared[s.Name]; exists {
-			return nil, nil, fmt.Errorf("prepared statement %q already exists", s.Name)
+			return nil, nil, nil, fmt.Errorf("prepared statement %q already exists", s.Name)
 		}
 		if c.prepared == nil {
 			c.prepared = make(map[string]*PrepareStmt)
 		}
 		c.prepared[s.Name] = s
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	case *DeallocateStmt:
 		if s.All {
 			c.prepared = nil
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
 		if _, err := c.lookupPrepared(s.Name); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		delete(c.prepared, s.Name)
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	case *ExecuteStmt:
 		ps, err := c.lookupPrepared(s.Name)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		innerParams := stmtNumParams(ps.Query)
 		want := len(ps.ParamTypes)
@@ -270,18 +293,18 @@ func (c *sqlConn) execPreparedCommand(ctx context.Context, stmt Stmt, args []dri
 			want = innerParams
 		}
 		if len(s.Args) != want {
-			return nil, nil, fmt.Errorf("%w: wrong number of parameters for prepared statement %q: expected %d parameters but got %d", ErrSyntax, s.Name, want, len(s.Args))
+			return nil, nil, nil, fmt.Errorf("%w: wrong number of parameters for prepared statement %q: expected %d parameters but got %d", ErrSyntax, s.Name, want, len(s.Args))
 		}
 		vals, err := c.evalExecuteArgs(ctx, ps, s.Args)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if innerParams < 0 {
 			innerParams = 0
 		}
-		return ps.Query, vals[:innerParams], nil
+		return ps.Query, vals[:innerParams], ps.ParamTypes, nil
 	}
-	return nil, nil, fmt.Errorf("%w: unexpected prepared-statement command %T", ErrUnsupportedSQL, stmt)
+	return nil, nil, nil, fmt.Errorf("%w: unexpected prepared-statement command %T", ErrUnsupportedSQL, stmt)
 }
 
 // evalExecuteArgs evaluates EXECUTE argument expressions (coerced to the
@@ -297,7 +320,11 @@ func (c *sqlConn) evalExecuteArgs(ctx context.Context, ps *PrepareStmt, args []s
 			b.WriteString(", ")
 		}
 		if i < len(ps.ParamTypes) {
-			fmt.Fprintf(&b, "CAST((%s) AS %s)", a, ps.ParamTypes[i])
+			if dt, ok := ResolveCastTarget(ps.ParamTypes[i]); ok && dt.Kind == SQLTypeArray {
+				fmt.Fprintf(&b, "CAST(CAST((%s) AS %s) AS text)", a, ps.ParamTypes[i])
+			} else {
+				fmt.Fprintf(&b, "CAST((%s) AS %s)", a, ps.ParamTypes[i])
+			}
 		} else {
 			fmt.Fprintf(&b, "(%s)", a)
 		}
@@ -339,26 +366,27 @@ func (c *sqlConn) evalExecuteArgs(ctx context.Context, ps *PrepareStmt, args []s
 }
 
 func (c *sqlConn) queryPreparedCommand(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
-	inner, innerArgs, err := c.execPreparedCommand(ctx, stmt, args)
+	inner, innerArgs, paramTypes, err := c.execPreparedCommand(ctx, stmt, args)
 	if err != nil {
 		return nil, err
 	}
 	if inner == nil {
 		return preparedCmdRows{}, nil
 	}
-	return c.execQueryAST(ctx, inner, innerArgs)
+	return c.execQueryAST(withDeclaredParamTypes(ctx, paramTypes), inner, innerArgs)
 }
 
 func (c *sqlConn) execPreparedCommandResult(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
-	inner, innerArgs, err := c.execPreparedCommand(ctx, stmt, args)
+	inner, innerArgs, paramTypes, err := c.execPreparedCommand(ctx, stmt, args)
 	if err != nil {
 		return nil, err
 	}
 	if inner == nil {
 		return driver.RowsAffected(0), nil
 	}
+	execCtx := withDeclaredParamTypes(ctx, paramTypes)
 	if _, ok := inner.(*SelectStmt); ok {
-		rows, err := c.execQueryAST(ctx, inner, innerArgs)
+		rows, err := c.execQueryAST(execCtx, inner, innerArgs)
 		if err != nil {
 			return nil, err
 		}
@@ -368,7 +396,7 @@ func (c *sqlConn) execPreparedCommandResult(ctx context.Context, stmt Stmt, args
 		}
 		return driver.RowsAffected(n), nil
 	}
-	return c.execDMLAST(ctx, inner, innerArgs)
+	return c.execDMLAST(execCtx, inner, innerArgs)
 }
 
 // preparedCmdRows is the empty result of PREPARE / DEALLOCATE via Query.

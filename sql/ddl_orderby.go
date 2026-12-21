@@ -346,7 +346,7 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			var cb strings.Builder
 			if cc.Name != "" {
 				cb.WriteString("CONSTRAINT ")
-				cb.WriteString(quoteShowCreateIdent(cc.Name))
+				cb.WriteString(quotePGUniqueIdent(cc.Name))
 				cb.WriteByte(' ')
 			}
 			cb.WriteString("CHECK (")
@@ -358,7 +358,7 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			var fb strings.Builder
 			if fk.Name != "" {
 				fb.WriteString("CONSTRAINT ")
-				fb.WriteString(quoteShowCreateIdent(fk.Name))
+				fb.WriteString(quotePGUniqueIdent(fk.Name))
 				fb.WriteByte(' ')
 			}
 			qCols := make([]string, len(fk.Columns))

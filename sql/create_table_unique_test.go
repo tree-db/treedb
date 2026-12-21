@@ -517,6 +517,13 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if !strings.Contains(sqShow, `CONSTRAINT "ShowFoo" UNIQUE ("A")`) {
 		t.Fatalf("SHOW CREATE TABLE missing quoted UNIQUE identifiers: %s", sqShow)
 	}
+	// Preserve quoted uppercase CHECK and FK constraint names in SHOW CREATE TABLE.
+	alterMustExec(t, db, `CREATE TABLE show_cf_parent (id INT PRIMARY KEY)`)
+	alterMustExec(t, db, `CREATE TABLE show_cf_child (id INT PRIMARY KEY, pid INT, CONSTRAINT "ChkUp" CHECK (id > 0), CONSTRAINT "FkUp" FOREIGN KEY (pid) REFERENCES show_cf_parent(id))`)
+	cfShow := tdbsql.FormatShowCreateTable(createTableLikeMeta(t, mgr, "show_cf_child"))
+	if !strings.Contains(cfShow, `CONSTRAINT "ChkUp" CHECK`) || !strings.Contains(cfShow, `CONSTRAINT "FkUp" FOREIGN KEY`) {
+		t.Fatalf("SHOW CREATE TABLE missing quoted CHECK/FK constraint names: %s", cfShow)
+	}
 
 	// 37. UNIQUE constraints on non-row-schema engines (e.g. ENGINE = column) fail with 0A000.
 	if _, err := db.Exec(`CREATE TABLE col_u (email TEXT UNIQUE) ENGINE = column`); err == nil {

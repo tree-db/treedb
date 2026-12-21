@@ -1745,10 +1745,11 @@ func TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001(t *testing.T) {
 	d, mgr, col := openNonScalarVectorCollectionForSeg1Test(t, dir)
 	ctx := context.Background()
 
-	// Seed an unreferenced dead prefix in segment-000001.tca (simulating a
-	// prior compaction before the isolated-output fix), then insert one
-	// insert-only batch (appends after dead prefix) and build the vector index.
-	// Now live_parts=1, mutation_parts=0, unknown_segments=1.
+	// Simulate a pre-fix store where segment-000001.tca holds an unreferenced
+	// dead prefix followed by live refs (live_parts=1, mutation_parts=0,
+	// unknown_segments=1). Normal writes now use isolated segments (#804), so
+	// relocate the inserted batch's live refs into segment-000001.tca after the
+	// dead prefix explicitly to keep testing self-healing of pre-poisoned stores.
 	cfg := *col.Meta().Options.ColumnStore
 	if _, err := writeColumnAssetToManagerSegment(
 		d.ColumnAssetRootDir(),
@@ -1762,6 +1763,7 @@ func TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001(t *testing.T) {
 		t.Fatalf("seed dead prefix in segment-000001.tca: %v", err)
 	}
 	insertNonScalarVectorBatch(t, col, 0, 30, 1)
+	relocateLiveColumnAssetsToSegment000001(t, d, col)
 	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
 	}
@@ -1817,6 +1819,76 @@ func TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001(t *testing.T) {
 	}
 	if len(resp.Results) == 0 || string(resp.Results[0].ID) != "doc-0007" {
 		t.Fatalf("SearchVectorIndex after self-heal top-1 = %+v, want doc-0007", resp.Results)
+	}
+}
+
+func relocateLiveColumnAssetsToSegment000001(t *testing.T, d *backenddb.DB, col *Collection) {
+	t.Helper()
+	state, err := col.loadColumnAssetRewriteManifestState()
+	if err != nil {
+		t.Fatalf("loadColumnAssetRewriteManifestState: %v", err)
+	}
+	snap, err := decodeColumnManifestRecords(state.records)
+	if err != nil {
+		t.Fatalf("decodeColumnManifestRecords: %v", err)
+	}
+	root := d.ColumnAssetRootDir()
+	session := newColumnPhysicalAssetAppendSessionWithStableResources(root, state.cfg, d.StableResourceIdentityPinRegistry())
+	closed := false
+	defer func() {
+		if !closed {
+			_ = session.abort()
+		}
+	}()
+	byOld := make(map[ColumnAssetRef]ColumnAssetRef, len(snap.Parts))
+	for _, part := range snap.Parts {
+		payload, err := readColumnPhysicalAssetFromManager(root, part.AssetRef)
+		if err != nil {
+			t.Fatalf("read live asset %+v: %v", part.AssetRef, err)
+		}
+		refs, err := session.appendKinds(columnAssetM12ASegmentFileID, []columnPhysicalAssetAppendItem{{
+			payload:    payload,
+			kind:       part.AssetRef.Kind,
+			generation: part.AssetRef.Generation,
+			partID:     part.AssetRef.PartID,
+		}})
+		if err != nil {
+			t.Fatalf("append live asset to seg 1: %v", err)
+		}
+		byOld[part.AssetRef] = refs[0]
+	}
+	_, resources, err := session.closeWithStableResources()
+	closed = true
+	if err != nil {
+		t.Fatalf("close session for seg 1: %v", err)
+	}
+	defer resources.Release()
+	patched, count, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, byOld, state.cfg.AssetManager.Namespace, true, columnAssetCipherForRoot(root) != nil)
+	if err != nil {
+		t.Fatalf("patchColumnAssetRewriteManifestRecordsWithMode: %v", err)
+	}
+	if count != len(byOld) {
+		t.Fatalf("patched=%d want %d", count, len(byOld))
+	}
+	patched, err = normalizeColumnManifestSegmentOwnership(patched, nil, state.manifest.Generation, state.cfg.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("normalizeColumnManifestSegmentOwnership: %v", err)
+	}
+	sortColumnManifestRecords(patched)
+	updatedIdentity, err := columnAssetRewriteUpdatedIdentity(state, patched)
+	if err != nil {
+		t.Fatalf("columnAssetRewriteUpdatedIdentity: %v", err)
+	}
+	updatedMeta, err := columnAssetRewriteUpdatedMeta(state.meta, updatedIdentity)
+	if err != nil {
+		t.Fatalf("columnAssetRewriteUpdatedMeta: %v", err)
+	}
+	reqs, err := stableColumnManifestDurableRequirements(patched, state.manifest.Generation, state.cfg.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("stableColumnManifestDurableRequirements: %v", err)
+	}
+	if _, _, err := col.publishColumnAssetRewriteManifestStateWithDurableClosure(state, updatedMeta, updatedIdentity, patched, resources, reqs); err != nil {
+		t.Fatalf("publishColumnAssetRewriteManifestStateWithDurableClosure: %v", err)
 	}
 }
 

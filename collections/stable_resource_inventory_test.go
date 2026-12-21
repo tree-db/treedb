@@ -310,7 +310,13 @@ func testColumnAssetGCRejectsCompletedCrossManagerPublicationAfterPlan(t *testin
 	if err != nil {
 		t.Fatalf("published segment removed: %v", err)
 	}
-	if info.Size() <= int64(len(candidatePayload)) {
+	if ordinaryColumnStableAuthorityEnabled() {
+		// With isolated per-attempt output (#804), colB.Insert writes to a fresh
+		// low-band segment rather than appending into the candidate segment.
+		if info.Size() != int64(len(candidatePayload)) {
+			t.Fatalf("candidate segment size=%d want unchanged frontier=%d", info.Size(), len(candidatePayload))
+		}
+	} else if info.Size() <= int64(len(candidatePayload)) {
 		t.Fatalf("published segment size=%d want greater than candidate frontier=%d", info.Size(), len(candidatePayload))
 	}
 	got, err := colB.Get(key)
@@ -326,7 +332,14 @@ func testColumnAssetGCRejectsCompletedCrossManagerPublicationAfterPlan(t *testin
 	}
 	var publishedRef ColumnAssetRef
 	for _, entry := range freshPlan.Entries {
-		if entry.Ref.FileID != directFileID || entry.Status != ColumnAssetReachabilityProtected {
+		if entry.Status != ColumnAssetReachabilityProtected {
+			continue
+		}
+		if ordinaryColumnStableAuthorityEnabled() {
+			if entry.Ref.FileID == directFileID || entry.Ref.FileID == columnAssetM12ASegmentFileID || columnAssetSegmentFileIDIsDirectView(entry.Ref.FileID) || entry.Ref.Generation != 2 {
+				continue
+			}
+		} else if entry.Ref.FileID != directFileID {
 			continue
 		}
 		for _, source := range entry.Sources {
@@ -340,7 +353,7 @@ func testColumnAssetGCRejectsCompletedCrossManagerPublicationAfterPlan(t *testin
 		}
 	}
 	if publishedRef.FileID == 0 {
-		t.Fatalf("fresh plan has no protected active-manifest ref for direct file_id=%d: %+v", directFileID, freshPlan.Entries)
+		t.Fatalf("fresh plan has no protected active-manifest ref for published generation 2: %+v", freshPlan.Entries)
 	}
 	if raw, err := readColumnPhysicalAssetFromManager(d.ColumnAssetRootDir(), publishedRef); err != nil {
 		t.Fatalf("read checksum-valid published direct-view ref %+v: %v", publishedRef, err)

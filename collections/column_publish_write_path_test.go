@@ -2,10 +2,12 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1745,6 +1747,71 @@ func TestPrepareColumnPhysicalAssetRowsCountsDirectViewTypedColumnSync3151(t *te
 	var sharedSegmentCount int
 	var directViewSegmentBytes int64
 	var directViewSegmentCount int
+	if ordinaryColumnStableAuthorityEnabled() {
+		if len(prepared.Assets) == 0 {
+			t.Fatal("prepared assets empty")
+		}
+		fileID := prepared.Assets[0].Ref.FileID
+		if fileID == 0 || fileID == columnAssetM12ASegmentFileID || columnAssetSegmentFileIDIsDirectView(fileID) {
+			t.Fatalf("prepared isolated file_id=%d want fresh non-shared low-band segment", fileID)
+		}
+		if prepared.Assets[0].Ref.Offset != 0 {
+			t.Fatalf("prepared isolated first offset=%d want 0", prepared.Assets[0].Ref.Offset)
+		}
+		if _, ok := prepared.ownedSegmentFileIDs[fileID]; !ok {
+			t.Fatalf("prepared ownedSegmentFileIDs=%v missing file_id=%d", prepared.ownedSegmentFileIDs, fileID)
+		}
+		for _, asset := range prepared.Assets {
+			if asset.Ref.FileID != fileID {
+				t.Fatalf("prepared asset ref=%+v want co-located file_id=%d", asset.Ref, fileID)
+			}
+			sharedSegmentBytes = saturatingAddNonNegativeInt64(sharedSegmentBytes, asset.Ref.Length)
+			sharedSegmentCount++
+			switch {
+			case asset.Ref.Kind == ColumnAssetKindTCS1PartImage && asset.Ref.PartID == columnPhysicalRowAssetPartID:
+				sawRowAsset = true
+			case asset.Ref.Kind == ColumnAssetKindTCS1TypedColumnPart && asset.Ref.PartID == typedColumnPartAssetPartID:
+				sawDirectTypedColumn = true
+				if asset.Ref.Offset%typedColumnPartDirectViewAssetAlignment != 0 {
+					t.Fatalf("typed-column offset=%d want %d-byte alignment", asset.Ref.Offset, typedColumnPartDirectViewAssetAlignment)
+				}
+			}
+		}
+		if !sawRowAsset || !sawDirectTypedColumn {
+			t.Fatalf("prepared assets missing row=%t direct typed=%t: %+v", sawRowAsset, sawDirectTypedColumn, prepared.Assets)
+		}
+		if prepared.AssetMetrics.SharedAppendCount != 3 || sharedSegmentCount != 3 || directViewSegmentCount != 0 {
+			t.Fatalf("prepared counts total=%d shared=%d direct=%d want 3/3/0", prepared.AssetMetrics.SharedAppendCount, sharedSegmentCount, directViewSegmentCount)
+		}
+		if prepared.AssetMetrics.SharedAppendCloseCount != 1 || prepared.AssetMetrics.SharedAppendFileSyncCount != 1 || prepared.AssetMetrics.SharedAppendSyncEpochCount != 1 {
+			t.Fatalf("isolated append close/file-sync/sync-epoch=%d/%d/%d want 1/1/1",
+				prepared.AssetMetrics.SharedAppendCloseCount,
+				prepared.AssetMetrics.SharedAppendFileSyncCount,
+				prepared.AssetMetrics.SharedAppendSyncEpochCount)
+		}
+		if prepared.AssetMetrics.SharedSegmentAppendBytes != sharedSegmentBytes || prepared.AssetMetrics.SharedSegmentAppendCount != sharedSegmentCount {
+			t.Fatalf("shared-band append bytes/count=%d/%d want %d/%d", prepared.AssetMetrics.SharedSegmentAppendBytes, prepared.AssetMetrics.SharedSegmentAppendCount, sharedSegmentBytes, sharedSegmentCount)
+		}
+		if prepared.AssetMetrics.DirectViewSegmentAppendBytes != 0 || prepared.AssetMetrics.DirectViewSegmentAppendCount != 0 {
+			t.Fatalf("direct-view append bytes/count=%d/%d want 0/0", prepared.AssetMetrics.DirectViewSegmentAppendBytes, prepared.AssetMetrics.DirectViewSegmentAppendCount)
+		}
+		if prepared.AssetMetrics.SharedSegmentAppendCloseCount != 1 || prepared.AssetMetrics.SharedSegmentAppendFileSyncCount != 1 || prepared.AssetMetrics.SharedSegmentAppendSyncEpochCount != 1 {
+			t.Fatalf("shared-band close/file-sync/sync-epoch=%d/%d/%d want 1/1/1",
+				prepared.AssetMetrics.SharedSegmentAppendCloseCount,
+				prepared.AssetMetrics.SharedSegmentAppendFileSyncCount,
+				prepared.AssetMetrics.SharedSegmentAppendSyncEpochCount)
+		}
+		if prepared.AssetMetrics.DirectViewSegmentAppendCloseCount != 0 || prepared.AssetMetrics.DirectViewSegmentAppendFileSyncCount != 0 || prepared.AssetMetrics.DirectViewSegmentAppendSyncEpochCount != 0 {
+			t.Fatalf("direct-view close/file-sync/sync-epoch=%d/%d/%d want 0/0/0",
+				prepared.AssetMetrics.DirectViewSegmentAppendCloseCount,
+				prepared.AssetMetrics.DirectViewSegmentAppendFileSyncCount,
+				prepared.AssetMetrics.DirectViewSegmentAppendSyncEpochCount)
+		}
+		if prepared.AssetMetrics.RowAssetCount != 1 || prepared.AssetMetrics.TypedColumnPartCount != 1 {
+			t.Fatalf("asset metrics=%+v want row=1 typed=1", prepared.AssetMetrics)
+		}
+		return
+	}
 	for _, asset := range prepared.Assets {
 		if columnAssetSegmentFileIDIsDirectView(asset.Ref.FileID) {
 			directViewSegmentBytes = saturatingAddNonNegativeInt64(directViewSegmentBytes, asset.Ref.Length)
@@ -1854,9 +1921,22 @@ func TestPrepareColumnPhysicalAssetRowsDoesNotAllocateDirectViewAfterSharedClose
 		t.Fatalf("direct path before prepare stat=%v want not exist", err)
 	}
 	syncErr := errors.New("forced shared segment close sync failure")
+	sharedBefore, err := os.ReadFile(sharedPath)
+	if err != nil {
+		t.Fatalf("read shared path before prepare: %v", err)
+	}
+	var syncedPaths []string
 	withColumnAssetSegmentFileSyncForTest(t, func(file *os.File) error {
 		if file == nil {
 			t.Fatalf("syncColumnAssetSegmentFileForPublish called with nil file")
+		}
+		syncedPaths = append(syncedPaths, file.Name())
+		if ordinaryColumnStableAuthorityEnabled() {
+			// Isolated output never opens sharedPath; fail its fresh segment sync.
+			if file.Name() != sharedPath {
+				return syncErr
+			}
+			return nil
 		}
 		if file.Name() == sharedPath {
 			return syncErr
@@ -1889,6 +1969,16 @@ func TestPrepareColumnPhysicalAssetRowsDoesNotAllocateDirectViewAfterSharedClose
 	if _, err := os.Stat(sharedPath); err != nil {
 		t.Fatalf("shared path after failed prepare stat=%v want preserved existing segment", err)
 	}
+	if sharedAfter, readErr := os.ReadFile(sharedPath); readErr != nil || !bytes.Equal(sharedAfter, sharedBefore) {
+		t.Fatalf("shared path mutated by failed prepare readErr=%v got=%q want=%q", readErr, sharedAfter, sharedBefore)
+	}
+	if ordinaryColumnStableAuthorityEnabled() {
+		for _, path := range syncedPaths {
+			if path == sharedPath || path == directPath {
+				t.Fatalf("isolated output unexpectedly synced %s (synced=%v)", path, syncedPaths)
+			}
+		}
+	}
 	if _, err := os.Stat(directPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("direct path after shared close failure stat=%v want never allocated", err)
 	}
@@ -1897,6 +1987,177 @@ func TestPrepareColumnPhysicalAssetRowsDoesNotAllocateDirectViewAfterSharedClose
 	}
 	if got := registry.ActiveIdentities(); got != baselineIdentities {
 		t.Fatalf("stable identities after prepare failure=%d want baseline %d", got, baselineIdentities)
+	}
+}
+
+func TestColumnWriteFailureAfterPrepareDoesNotPoisonSharedSegment804(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() || !ordinaryColumnStableAuthorityEnabled() {
+		t.Skip("exact column-asset reclamation requires stable relative namespace authority")
+	}
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	cfg, err := normalizeColumnStoreConfig("events_804", &ColumnStoreConfig{
+		Enabled: true,
+		Columns: []ColumnStoreColumn{
+			{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64},
+			{Name: "score", Path: "score", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart, FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian},
+			{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
+		},
+		SortKey: []ColumnSortKey{{Column: "score"}},
+	})
+	if err != nil {
+		t.Fatalf("normalizeColumnStoreConfig: %v", err)
+	}
+	if !columnStoreConfigNeedsDirectViewTypedColumnAlignment(*cfg) {
+		t.Fatal("test config does not use direct-view typed-column alignment")
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "events_804",
+		Options: CollectionOptions{ColumnStore: cfg},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_804")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ctx := context.Background()
+	sharedName := columnAssetSegmentFileName(columnAssetM12ASegmentFileID)
+	assertNoSharedSeg1 := func(phase string) {
+		t.Helper()
+		for _, name := range listSegmentFilesForCollection(t, d, col) {
+			if name == sharedName {
+				t.Fatalf("%s: unexpected shared %s created on disk", phase, sharedName)
+			}
+		}
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("e1"), []byte("e2")},
+		[][]byte{[]byte(`{"time_us":10,"score":1,"kind":"a"}`), []byte(`{"time_us":20,"score":2,"kind":"b"}`)},
+	); err != nil {
+		t.Fatalf("initial InsertBatch: %v", err)
+	}
+	assertNoSharedSeg1("after initial insert")
+	afterInitial := listSegmentFilesForCollection(t, d, col)
+	if len(afterInitial) != 1 {
+		t.Fatalf("segments after initial insert=%v want 1 isolated segment", afterInitial)
+	}
+
+	injected := errors.New("injected failure after prepareRows")
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	var failedInsertFileID uint32
+	restore := setColumnPhysicalAssetPreparationAfterPrepareTestHook(func(prepared ColumnPublishPreparedAssets) error {
+		if failOnce.CompareAndSwap(true, false) {
+			if len(prepared.Assets) == 0 {
+				t.Fatal("prepared assets empty in after-prepare hook")
+			}
+			failedInsertFileID = prepared.Assets[0].Ref.FileID
+			return injected
+		}
+		return nil
+	})
+	_, err = col.InsertBatch(
+		[][]byte{[]byte("e3")},
+		[][]byte{[]byte(`{"time_us":30,"score":3,"kind":"c"}`)},
+	)
+	restore()
+	if !errors.Is(err, injected) {
+		t.Fatalf("failed InsertBatch err=%v want %v", err, injected)
+	}
+	if failedInsertFileID == 0 || failedInsertFileID == columnAssetM12ASegmentFileID || columnAssetSegmentFileIDIsDirectView(failedInsertFileID) {
+		t.Fatalf("failed InsertBatch file_id=%d want fresh isolated low-band segment", failedInsertFileID)
+	}
+	assertNoSharedSeg1("after failed insert")
+
+	// Reopen to recover/replay the command WAL entry at the same generation:
+	// the replay must allocate a new isolated segment instead of appending
+	// after the failed attempt's orphaned bytes.
+	if err := d.Close(); err != nil {
+		t.Fatalf("close after failed insert: %v", err)
+	}
+	d = openCollectionCommandWALDB(t, dir)
+	mgr = NewCollectionManager(d)
+	col, err = mgr.OpenCollection("events_804")
+	if err != nil {
+		t.Fatalf("reopen after failed insert: %v", err)
+	}
+	assertNoSharedSeg1("after reopen/replay insert")
+
+	// Also verify a failed Update after prepareRows + reopen/replay never poisons seg 1.
+	failOnce.Store(true)
+	var failedUpdateFileID uint32
+	restore = setColumnPhysicalAssetPreparationAfterPrepareTestHook(func(prepared ColumnPublishPreparedAssets) error {
+		if failOnce.CompareAndSwap(true, false) {
+			if len(prepared.Assets) == 0 {
+				t.Fatal("prepared assets empty in after-prepare update hook")
+			}
+			failedUpdateFileID = prepared.Assets[0].Ref.FileID
+			return injected
+		}
+		return nil
+	})
+	updateFn := func(current []byte) ([]byte, bool, error) {
+		return []byte(`{"time_us":11,"score":10,"kind":"a2"}`), true, nil
+	}
+	if _, _, err := col.Update([]byte("e1"), updateFn); !errors.Is(err, injected) {
+		restore()
+		t.Fatalf("failed Update err=%v want %v", err, injected)
+	}
+	restore()
+	if failedUpdateFileID == 0 || failedUpdateFileID == columnAssetM12ASegmentFileID || columnAssetSegmentFileIDIsDirectView(failedUpdateFileID) {
+		t.Fatalf("failed Update file_id=%d want fresh isolated low-band segment", failedUpdateFileID)
+	}
+	assertNoSharedSeg1("after failed update")
+	if err := d.Close(); err != nil {
+		t.Fatalf("close after failed update: %v", err)
+	}
+	d = openCollectionCommandWALDB(t, dir)
+	mgr = NewCollectionManager(d)
+	col, err = mgr.OpenCollection("events_804")
+	if err != nil {
+		t.Fatalf("reopen after failed update: %v", err)
+	}
+	assertNoSharedSeg1("after reopen/replay update")
+
+	// ColumnAssetGC without CandidateRefs and without compaction must report
+	// complete reachability (unknown=0) and delete both orphaned segments.
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	gcStats, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+	if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 {
+		t.Fatalf("ColumnAssetGC plan complete=%t unknown=%d want true/0", gcStats.Plan.Complete, gcStats.Plan.Segments.Unknown)
+	}
+	if gcStats.SegmentsDeleted != 2 {
+		t.Fatalf("ColumnAssetGC deleted=%d want 2 orphaned segments", gcStats.SegmentsDeleted)
+	}
+	remaining := listSegmentFilesForCollection(t, d, col)
+	failedInsertName := columnAssetSegmentFileName(failedInsertFileID)
+	failedUpdateName := columnAssetSegmentFileName(failedUpdateFileID)
+	for _, name := range remaining {
+		if name == sharedName || name == failedInsertName || name == failedUpdateName {
+			t.Fatalf("unexpected segment %s survived GC (remaining=%v)", name, remaining)
+		}
+	}
+	for id, want := range map[string]string{
+		"e1": `{"time_us":11,"score":10,"kind":"a2"}`,
+		"e2": `{"time_us":20,"score":2,"kind":"b"}`,
+		"e3": `{"time_us":30,"score":3,"kind":"c"}`,
+	} {
+		got, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		if string(got) != want {
+			t.Fatalf("Get(%q)=%s want %s", id, got, want)
+		}
 	}
 }
 

@@ -1613,7 +1613,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 	if rowSource != nil {
 		rowCount = rowSource.Len()
 	}
-	isolatedTypedOutput := context.singleOutput || (columnStoreTypedScalarIndexesSupported(input.meta) && columnStoreConfigNeedsDirectViewTypedColumnAlignment(hookInput.ColumnStore))
+	isolatedTypedOutput := context.singleOutput ||
+		(columnStoreConfigNeedsDirectViewTypedColumnAlignment(hookInput.ColumnStore) &&
+			(columnStoreTypedScalarIndexesSupported(input.meta) || ordinaryColumnStableAuthorityEnabled()))
 	cleanupAssets := make([]ColumnPreparedAsset, 0, 8)
 	defer func() {
 		if retErr != nil {

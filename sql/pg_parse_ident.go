@@ -408,6 +408,9 @@ func evalCoerceTextArrayParam(vals []query.Value) (query.Value, error) {
 }
 
 func isCompatibleTextArrayCastTarget(targetType string) bool {
+	if isInternalTextArrayAlias(targetType) {
+		return true
+	}
 	norm := strings.ToUpper(strings.TrimSpace(targetType))
 	hadArray := false
 	for {
@@ -484,6 +487,7 @@ func hasProvenIncompatibleArrayElem(arr *ArrayExpr, lookupCol textCoalesceColLoo
 				case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow,
 					query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight,
 					query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+					query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
 					query.OpAnd, query.OpOr:
 					return true
 				}
@@ -548,7 +552,12 @@ func exprIsNonTextScalarFuncForCoalesce(e Expr) bool {
 		"COUNT", "SUM", "AVG", "ARRAY_LENGTH", "CARDINALITY",
 		"NOW", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
 		"EXTRACT", "DATE_PART", "BOOL_AND", "BOOL_OR",
-		"PG_MY_TEMP_SCHEMA", "PG_IS_OTHER_TEMP_SCHEMA", "TO_REGROLE":
+		"PG_MY_TEMP_SCHEMA", "PG_IS_OTHER_TEMP_SCHEMA", "TO_REGROLE",
+		"PG_TABLE_IS_VISIBLE", "PG_TYPE_IS_VISIBLE", "PG_FUNCTION_IS_VISIBLE",
+		"PG_OPERATOR_IS_VISIBLE", "PG_OPCLASS_IS_VISIBLE", "PG_OPFAMILY_IS_VISIBLE",
+		"PG_TS_CONFIG_IS_VISIBLE", "PG_TS_DICT_IS_VISIBLE", "PG_TS_PARSER_IS_VISIBLE",
+		"PG_TS_TEMPLATE_IS_VISIBLE", "PG_COLLATION_IS_VISIBLE", "PG_CONVERSION_IS_VISIBLE",
+		"PG_STATISTICS_OBJ_IS_VISIBLE":
 		return true
 	}
 	return false
@@ -566,7 +575,13 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 			}
 		}
 	case *LiteralExpr:
-		if x.Val.IsNullOrMissing() || x.Val.Kind == query.KindArray || x.AsPGArray {
+		if x.Val.Kind == query.KindArray {
+			if hasNonStringArrayElem(x.Val.Elems) {
+				return schemaErr("42804", "%s types text[] and non-text array cannot be matched", ctxName)
+			}
+			return nil
+		}
+		if x.Val.IsNullOrMissing() || x.AsPGArray {
 			return nil
 		}
 		if x.Val.Kind != query.KindString {
@@ -653,12 +668,31 @@ func coerceTextArrayArg(a Expr, target **query.Expr, ctxName string, lookupCol t
 			case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod, query.OpPow,
 				query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight,
 				query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+				query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
 				query.OpAnd, query.OpOr, query.OpConcat:
 				return schemaErr("42804", "%s types text[] and scalar expression cannot be matched", ctxName)
 			}
 		}
 	}
 	return nil
+}
+
+func hasNonStringArrayElem(elems []query.Value) bool {
+	for _, e := range elems {
+		if e.IsNullOrMissing() {
+			continue
+		}
+		if e.Kind == query.KindArray {
+			if hasNonStringArrayElem(e.Elems) {
+				return true
+			}
+			continue
+		}
+		if e.Kind != query.KindString {
+			return true
+		}
+	}
+	return false
 }
 
 func checkNonArrayScalarBranch(branch Expr, ctxName string, lookupCol textCoalesceColLookup) error {

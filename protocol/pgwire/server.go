@@ -4627,9 +4627,46 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			}
 		}
 		return 0
+	case *tdbsql.ArrayExpr:
+		if exprContainsParseIdent(x) && isStringArrayExpr(x, scope) {
+			return OIDTextArray
+		}
+		return 0
 	default:
 		return 0
 	}
+}
+
+func exprContainsParseIdent(e tdbsql.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *tdbsql.FuncExpr:
+		upper := strings.ToUpper(strings.TrimSpace(x.Name))
+		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
+			return true
+		}
+		for _, arg := range x.Args {
+			if exprContainsParseIdent(arg) {
+				return true
+			}
+		}
+	case *tdbsql.ArrayExpr:
+		for _, elem := range x.Elements {
+			if exprContainsParseIdent(elem) {
+				return true
+			}
+		}
+	case *tdbsql.CaseExpr:
+		for _, w := range x.Whens {
+			if exprContainsParseIdent(w.Result) {
+				return true
+			}
+		}
+		return exprContainsParseIdent(x.Else)
+	}
+	return false
 }
 
 func isNonTextConcatOperand(e tdbsql.Expr, scope *selectSchemaScope) bool {
@@ -4659,7 +4696,7 @@ func isProvenTextScalarElem(e tdbsql.Expr, scope *selectSchemaScope) bool {
 	case *tdbsql.BinaryExpr:
 		return x.Op == query.OpConcat && !isNonTextConcatOperand(x.Left, scope) && !isNonTextConcatOperand(x.Right, scope)
 	case *tdbsql.SubscriptExpr:
-		return inferExprOID(x.Target, scope) == OIDTextArray
+		return inferExprOID(x.Target, scope) == OIDTextArray && !isNonTextDeclaredArrayIdent(x.Target, scope)
 	case *tdbsql.CaseExpr:
 		hasText := false
 		for _, w := range x.Whens {
@@ -4730,6 +4767,12 @@ func isStringArrayExpr(e tdbsql.Expr, scope *selectSchemaScope) bool {
 
 func pgTextOrVarcharArrayCastOID(targetType string) uint32 {
 	norm := strings.ToUpper(strings.TrimSpace(targetType))
+	switch strings.TrimPrefix(norm, "PG_CATALOG.") {
+	case "_TEXT", "_NAME", "_CHAR":
+		return OIDTextArray
+	case "_VARCHAR", "_BPCHAR":
+		return OIDVarcharArray
+	}
 	hadArray := false
 	for {
 		trimmed := strings.TrimSpace(strings.TrimSuffix(norm, "[]"))

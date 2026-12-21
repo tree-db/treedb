@@ -58,6 +58,8 @@ func TestPGWire_ParseIdentTextArray(t *testing.T) {
 		{`SELECT CASE WHEN false THEN ARRAY[concat('a', 'b')] ELSE '{fallback}' END`, OIDTextArray, `{fallback}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[NULLIF('x', 'y')])`, OIDTextArray, `{x}`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('x'), ARRAY['y']])`, OIDTextArray, `{{x},{y}}`},
+		{`SELECT COALESCE(parse_ident(NULL), '{a}'::_text)`, OIDTextArray, `{a}`},
+		{`SELECT ARRAY[parse_ident('a.b'), parse_ident('c.d')]`, OIDTextArray, `{{a,b},{c,d}}`},
 		{`WITH t AS (SELECT parse_ident(NULL) AS a) SELECT (COALESCE(a, '{fallback}'))[1] FROM t`, OIDText, `fallback`},
 		{`SELECT COALESCE(parse_ident(NULL), ARRAY[parse_ident('a.b')])`, OIDTextArray, `{{a,b}}`},
 		{`SELECT COALESCE(parse_ident('public.notes'), ARRAY['fallback'])`, OIDTextArray, `{public,notes}`},
@@ -388,6 +390,26 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 		t.Fatalf("CASE NULLIF(DATE[], NULL) fallback: unexpected err: %v", res.err)
 	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
 		t.Fatalf("CASE NULLIF(DATE[], NULL) fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
+	}
+	if res := c.simpleQuery(`SELECT CASE WHEN false THEN ARRAY[a[1]] ELSE 'fallback' END FROM t_date_arr2`); res.err != nil {
+		t.Fatalf("CASE ARRAY[DATE[][1]] fallback: unexpected err: %v", res.err)
+	} else if len(res.cols) != 1 || res.cols[0].OID == OIDTextArray || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("CASE ARRAY[DATE[][1]] fallback = (cols=%+v rows=%q), want non-OIDTextArray and fallback", res.cols, res.rows)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), (SELECT ARRAY[1, 2]::int[]))`); res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE int[] subquery: got %v, want SQLSTATE 42804", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), 1 IS DISTINCT FROM 2)`); res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE IS DISTINCT FROM: got %v, want SQLSTATE 42804", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), ARRAY[1 IS DISTINCT FROM 2])`); res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE ARRAY[IS DISTINCT FROM]: got %v, want SQLSTATE 42804", res.err)
+	}
+	if res := c.simpleQuery(`SELECT COALESCE(parse_ident(NULL), pg_table_is_visible(1))`); res.err == nil || res.err.Code != "42804" {
+		t.Fatalf("COALESCE pg_table_is_visible: got %v, want SQLSTATE 42804", res.err)
+	}
+	if res := c.simpleQuery(`SELECT ARRAY[parse_ident('a.b'), parse_ident('c')]`); res.err == nil || res.err.Code != "2202E" {
+		t.Fatalf("standalone ragged ARRAY[parse_ident]: got %v, want SQLSTATE 2202E", res.err)
 	}
 	if res := c.simpleQuery(`SELECT COALESCE(ARRAY['{"a":1}'::jsonb || '{"b":2}'::jsonb], ARRAY['{}'::jsonb])`); res.err != nil {
 		t.Fatalf("COALESCE ARRAY[jsonb || jsonb]: unexpected err: %v", res.err)

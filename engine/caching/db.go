@@ -28634,7 +28634,19 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 			return nil
 		}
 		db.checkpointAutoVacuumLastCheckRun.Store(runs)
-		report, err := frag.FragmentationReport()
+		var report map[string]string
+		var err error
+		if prefix, ok := db.backend.(interface {
+			CheckpointSparseDecision(uint64) (map[string]string, bool, error)
+		}); ok {
+			var dense bool
+			report, dense, err = prefix.CheckpointSparseDecision(uint64(indexFileSize))
+			if dense {
+				return err
+			}
+		} else {
+			report, err = frag.FragmentationReport()
+		}
 		if err != nil {
 			return err
 		}

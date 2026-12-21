@@ -195,6 +195,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 		t.Fatalf("expected error from failing default-schema batch")
 	}
 	mustScalarEq(t, c, `SHOW search_path`, "default")
+	// Pre-BEGIN batch local search_path is restored after explicit ROLLBACK.
+	mustExecOK(t, c, `SET search_path TO public`, 'I')
+	preBeginRB := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', true); BEGIN; ROLLBACK`)
+	if preBeginRB.err != nil {
+		t.Fatalf("pre-BEGIN ROLLBACK batch error: %v", preBeginRB.err)
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "public")
 	mustExecOK(t, c, `SET search_path TO app832, public`, 'I')
 
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.

@@ -2538,7 +2538,6 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		if c.txState == 'E' {
-			c.restoreLocalSessionAll()
 			c.txAbortedByDeadlock = false
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -2652,7 +2651,6 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		}
 		c.closeAllPortals()
 		c.savepointNames = nil
-		c.restoreLocalSessionAll()
 		c.txOpts = nil
 		c.txHasExecutedQuery = false
 		c.txAbortedByDeadlock = false

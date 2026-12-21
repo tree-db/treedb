@@ -393,8 +393,11 @@ func arrayToStringProjectedType(expr Expr) string {
 		}
 		return typ
 	case *FuncExpr:
-		upper := strings.ToUpper(strings.TrimSpace(x.Name))
-		if upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT" {
+		if exprIsTextArrayForCoalesce(x, nil) {
+			return "TEXT[]"
+		}
+	case *CaseExpr:
+		if exprIsTextArrayForCoalesce(x, nil) {
 			return "TEXT[]"
 		}
 	case *LiteralExpr:

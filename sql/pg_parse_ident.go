@@ -250,24 +250,12 @@ func isIncompatibleConcatOperand(e Expr, lookupCol textCoalesceColLookup) bool {
 // IsJSONBConcatOperand reports whether e is a JSON/JSONB expression such that
 // e || other performs JSONB concatenation rather than text concatenation.
 func IsJSONBConcatOperand(e Expr) bool {
-	switch x := e.(type) {
-	case *CastExpr:
+	if classifySQLJSONBExpr(e, nil) == sqlJSONBYes {
+		return true
+	}
+	if x, ok := e.(*CastExpr); ok {
 		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.TargetType)), "PG_CATALOG.")
 		return norm == "JSONB" || norm == "JSON"
-	case *JSONPathExpr:
-		return !x.AsText
-	case *BinaryExpr:
-		return x.Op == query.OpConcat && (IsJSONBConcatOperand(x.Left) || IsJSONBConcatOperand(x.Right))
-	case *FuncExpr:
-		upper := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(x.Name)), "PG_CATALOG.")
-		switch upper {
-		case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
-			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
-			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ",
-			"TO_JSONB", "TO_JSON", "JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY",
-			"JSON_BUILD_OBJECT", "JSON_BUILD_ARRAY":
-			return true
-		}
 	}
 	return false
 }

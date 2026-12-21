@@ -411,6 +411,14 @@ func TestPGWire_ParseIdentParamOIDsAndBinaryBind(t *testing.T) {
 	if res := c.simpleQuery(`SELECT COALESCE(ARRAY[j || j], ARRAY['{}'::jsonb]) FROM t_jsonb_pi`); res.err != nil {
 		t.Fatalf("COALESCE ARRAY[jsonb_col || jsonb_col]: unexpected err: %v", res.err)
 	}
+	if res := c.simpleQuery(`SELECT COALESCE(ARRAY[jsonb_set('{}'::jsonb, '{a}', '1'::jsonb) || '{}'], ARRAY['{}'::jsonb])`); res.err != nil {
+		t.Fatalf("COALESCE ARRAY[jsonb_set || '{}']: unexpected err: %v", res.err)
+	}
+	if res := c.simpleQuery(`WITH t AS (SELECT COALESCE(parse_ident(NULL), NULL) AS a) SELECT (COALESCE(a, '{fallback}'))[1] FROM t`); res.err != nil {
+		t.Fatalf("COALESCE(parse_ident(NULL), NULL) via CTE: unexpected err: %v", res.err)
+	} else if len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != `fallback` {
+		t.Fatalf("COALESCE(parse_ident(NULL), NULL) via CTE = %q, want fallback", res.rows)
+	}
 	if res := c.simpleQuery(`WITH t AS (SELECT '{a}'::_text AS a) SELECT COALESCE(parse_ident(NULL), a) FROM t`); res.err != nil {
 		t.Fatalf("COALESCE parse_ident with _text CTE: unexpected err: %v", res.err)
 	}

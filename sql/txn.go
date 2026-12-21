@@ -328,6 +328,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txDDLOps = nil
 		c.txTempTables = nil
 		c.txStagedCreateRefs = nil
+		c.txStagedSerial = nil
 		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
@@ -546,6 +547,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txDDLOpsLen:             len(c.txDDLOps),
 			txTempTables:            cloneStringBoolMap(c.txTempTables),
 			txStagedCreateRefs:      cloneStringSet(c.txStagedCreateRefs),
+			txStagedSerial:          cloneStagedSerialMap(c.txStagedSerial),
 			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
@@ -594,6 +596,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 					}
 				}
 				c.txStagedCreateRefs = restoredRefs
+				c.txStagedSerial = cloneStagedSerialMap(c.savepoints[i].txStagedSerial)
 				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
 				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
@@ -1506,7 +1509,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		if docColIdx >= 0 {
 			return nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, effectiveStmt.Columns[docColIdx], effectiveStmt.Table)
 		}
-		ids, rowValues, err := prepareInsertRowSchema(ctx, c.connector.mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
+		ids, rowValues, err := prepareInsertRowSchema(c.withStagedSerialCtx(ctx, c.activeTx, effectiveStmt.Table), c.connector.mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 		if err != nil {
 			return nil, err
 		}
@@ -2170,7 +2173,7 @@ func execInsertInTx(
 		if docColIdx >= 0 {
 			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
 		}
-		ids, rowValues, err := prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
+		ids, rowValues, err := prepareInsertRowSchema(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
 		if err != nil {
 			return 0, err
 		}

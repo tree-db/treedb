@@ -917,7 +917,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		if docColIdx >= 0 {
 			return 0, target, nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
 		}
-		ids, rowValues, err = prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
+		ids, rowValues, err = prepareInsertRowSchema(conn.withStagedSerialCtx(ctx, tx, stmt.Table), mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
 		if err != nil {
 			return 0, target, nil, err
 		}

@@ -2819,6 +2819,7 @@ func TestGarbageCollectRemote_RollbackPointerRetention(t *testing.T) {
 			{name: "TrailingGarbage", key: "previous_snapshot.json", payload: `{"snapshot_id":null} {}`, setFile: true},
 			{name: "DuplicateSnapshotID_NullLast", key: "previous_snapshot.json", payload: `{"snapshot_id":"snap-old","snapshot_id":null}`, setFile: true},
 			{name: "DuplicateSnapshotID_ValueLast", key: "previous_snapshot.json", payload: `{"snapshot_id":null,"snapshot_id":"snap-old"}`, setFile: true},
+			{name: "InvalidUTF8InSnapshotID", key: "previous_snapshot.json", payload: "{\"snapshot_id\":\"snap-\xff\"}", setFile: true},
 			{name: "MissingReferencedManifest", key: "previous_snapshot.json", payload: `{"snapshot_id":"snap-does-not-exist"}`, setFile: true},
 		}
 

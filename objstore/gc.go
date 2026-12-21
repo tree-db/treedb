@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -278,6 +279,9 @@ func isTreeDBManagedGCKey(key, snapshotsPrefix, objectsPrefix string) bool {
 }
 
 func parseRollbackPointerSnapshotID(raw []byte) (string, error) {
+	if !utf8.Valid(raw) {
+		return "", errors.New("rollback pointer is not valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {

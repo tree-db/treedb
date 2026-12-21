@@ -542,13 +542,20 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		}
 	case *InExpr:
 		for _, item := range n.List {
-			if columnDefaultIsVolatile(item) {
-				return SQLType{Kind: SQLTypeUnknown}
+			if _, ok := item.(*LiteralExpr); ok {
+				continue
 			}
+			if u, ok := item.(*UnaryExpr); ok && u.Op == query.OpNeg {
+				if _, ok := u.Child.(*LiteralExpr); ok {
+					continue
+				}
+			}
+			return SQLType{Kind: SQLTypeUnknown}
 		}
 		return SQLType{Kind: SQLTypeBool}
 	case *LikeExpr:
-		if columnDefaultIsVolatile(n.Pattern) {
+		lit, ok := n.Pattern.(*LiteralExpr)
+		if !ok || lit.Val.Kind != query.KindString {
 			return SQLType{Kind: SQLTypeUnknown}
 		}
 		return SQLType{Kind: SQLTypeBool}

@@ -263,12 +263,10 @@ func (c *sqlConn) effectiveQueryOpts() query.QueryOptions {
 func (c *sqlConn) effectiveQueryOptsWithCtx(ctx context.Context) query.QueryOptions {
 	qopts := c.connector.cfg.queryOpts
 	if c.sessionParams != nil {
-		for _, k := range []string{"max_memory_bytes", "treedb.max_memory_bytes"} {
-			if raw, ok := c.sessionParams[k]; ok {
-				if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && n > 0 {
-					qopts.MaxMemoryBytes = n
-					goto gotMaxMem
-				}
+		if raw, ok := c.sessionParams["max_memory_bytes"]; ok {
+			if n, err := parseMemoryBytesValue(raw); err == nil && n > 0 {
+				qopts.MaxMemoryBytes = n
+				goto gotMaxMem
 			}
 		}
 	}
@@ -338,7 +336,7 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 	}
 	prev := SessionParamLookupFromContext(ctx)
 	return WithSessionParamLookup(ctx, func(key string) (string, bool) {
-		lower := strings.ToLower(strings.TrimSpace(key))
+		lower := canonicalSessionParamKey(key)
 		if lower != "search_path" && c.sessionParams != nil {
 			if v, ok := c.sessionParams[lower]; ok {
 				return v, true

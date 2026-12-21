@@ -418,6 +418,21 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-RESET-ALL current_setting application_name = (%q, %v), want ('', nil)", appName, err)
 	}
 
+	// max_memory_bytes and treedb.max_memory_bytes share one canonical override key.
+	var maxMem string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('treedb.max_memory_bytes', '2MB', false)`).Scan(&maxMem); err != nil || maxMem != "2MB" {
+		t.Fatalf("set_config treedb.max_memory_bytes = (%q, %v), want ('2MB', nil)", maxMem, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('max_memory_bytes')`).Scan(&maxMem); err != nil || maxMem != "2MB" {
+		t.Fatalf("current_setting max_memory_bytes = (%q, %v), want ('2MB', nil)", maxMem, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('max_memory_bytes', '4MB', false)`).Scan(&maxMem); err != nil || maxMem != "4MB" {
+		t.Fatalf("set_config max_memory_bytes = (%q, %v), want ('4MB', nil)", maxMem, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.max_memory_bytes')`).Scan(&maxMem); err != nil || maxMem != "4MB" {
+		t.Fatalf("current_setting treedb.max_memory_bytes = (%q, %v), want ('4MB', nil)", maxMem, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

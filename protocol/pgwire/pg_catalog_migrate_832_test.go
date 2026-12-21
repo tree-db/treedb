@@ -142,6 +142,31 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `COMMIT`, 'I')
 	mustScalarEq(t, c, `SELECT id FROM scoped_tbl`, "10")
 
+	// Extended-protocol SET search_path also updates c.session so BEGIN/COMMIT preserves hasCustomSearchPath.
+	mustExecOK(t, c, `SET search_path TO public`, 'I')
+	c.writeParse("s_ext_sp", `SET search_path TO app832, public`, nil)
+	c.writeBind("p_ext_sp", "s_ext_sp", nil, nil, nil)
+	c.writeExecute("p_ext_sp", 0)
+	c.writeSync()
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush ext SET search_path: %v", err)
+	}
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg ext SET search_path: %v", err)
+		}
+		if typ == respError {
+			t.Fatalf("ext SET search_path error: %v", parseErrorPayload(payload))
+		}
+		if typ == respReadyForQuery {
+			break
+		}
+	}
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SELECT id FROM scoped_tbl`, "10")
+
 	// Failed multi-statement simple query batch reverts set_config even without a storage tx.
 	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'pre-batch', false)`, "pre-batch")
 	batchRes := c.simpleQuery(`SELECT pg_catalog.set_config('application_name', 'leaked-batch', false); SELECT * FROM missing_batch_tbl`)

@@ -986,7 +986,16 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 	return plan
 }
 
+func canonicalSessionParamKey(key string) string {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "treedb.max_memory_bytes" {
+		return "max_memory_bytes"
+	}
+	return lower
+}
+
 func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
+	key = canonicalSessionParamKey(key)
 	if isLocal && c.activeTx == nil {
 		return nil
 	}
@@ -1002,10 +1011,20 @@ func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 	if c.sessionParams != nil {
 		delete(c.sessionParams, key)
 	}
+	if !isLocal && c.activeTx == nil {
+		switch key {
+		case "treedb.aggregate_metadata":
+			c.aggMetaMode = aggMetaAuto
+			c.aggMetaModeSet = false
+		case "max_memory_bytes":
+			c.sessionMaxMemBytes = 0
+		}
+	}
 	return nil
 }
 
 func (c *sqlConn) setConnSessionParam(key, value string, isLocal bool) (string, error) {
+	key = canonicalSessionParamKey(key)
 	if isLocal && c.activeTx == nil {
 		return value, nil
 	}

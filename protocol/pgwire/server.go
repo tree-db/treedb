@@ -1883,9 +1883,8 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
-		if key, val, _, ok := parseSetSessionCmd(ps.rawSQL); ok && key == "search_path" {
-			c.searchPathTouched = true
-			c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
+		if key, val, isLocal, ok := parseSetSessionCmd(ps.rawSQL); ok && key == "search_path" {
+			c.recordSearchPathSetting(ps.rawSQL, val, isLocal)
 		}
 		p.completed = true
 		if ps.tagHasCount {
@@ -2889,29 +2888,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
 		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
 			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
-				c.searchPathTouched = true
-				trimmed := strings.TrimSpace(val)
-				isDefault := strings.EqualFold(trimmed, "default")
-				spVal := val
-				if rawRHS, ok := rawSetSearchPathRHS(s); ok {
-					spVal = rawRHS
-				}
-				inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
-				if isLocal {
-					if inTx {
-						c.recordSessionParam("search_path", spVal, true)
-					}
-				} else if inTx {
-					c.recordSessionParam("search_path", spVal, false)
-				} else if isDefault {
-					if actualKey, _, found := c.findSessionKey("search_path"); found {
-						delete(c.session, actualKey)
-					}
-				} else {
-					actualKey, _, _ := c.findSessionKey("search_path")
-					c.session[actualKey] = spVal
-				}
-				c.hasCustomSearchPath = !isDefault && !strings.EqualFold(trimmed, "public")
+				c.recordSearchPathSetting(s, val, isLocal)
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
 			inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
@@ -3161,6 +3138,32 @@ func (c *connHandler) findSessionKey(key string) (actualKey, val string, found b
 		}
 	}
 	return key, "", false
+}
+
+func (c *connHandler) recordSearchPathSetting(rawSQL, val string, isLocal bool) {
+	c.searchPathTouched = true
+	trimmed := strings.TrimSpace(val)
+	isDefault := strings.EqualFold(trimmed, "default")
+	spVal := val
+	if rawRHS, ok := rawSetSearchPathRHS(rawSQL); ok {
+		spVal = rawRHS
+	}
+	inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
+	if isLocal {
+		if inTx {
+			c.recordSessionParam("search_path", spVal, true)
+		}
+	} else if inTx {
+		c.recordSessionParam("search_path", spVal, false)
+	} else if isDefault {
+		if actualKey, _, found := c.findSessionKey("search_path"); found {
+			delete(c.session, actualKey)
+		}
+	} else {
+		actualKey, _, _ := c.findSessionKey("search_path")
+		c.session[actualKey] = spVal
+	}
+	c.hasCustomSearchPath = !isDefault && !strings.EqualFold(trimmed, "public")
 }
 
 func rawSetSearchPathRHS(s string) (string, bool) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -198,14 +199,26 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				return
 			}
 
-			// Seed live + pinned + orphan objects and a valid live pointer manifest.
-			liveObjKey := prefix + "/objects/live-obj-1"
-			orphanObjKey := prefix + "/objects/orphan-obj-1"
-			if err := store.inner.Put(ctx, liveObjKey, []byte("live-data"), "application/octet-stream"); err != nil {
+			// Seed live + orphan objects using valid TreeDB content-addressed GC keys
+			// (objects/<sha[:2]>/<sha>/<filename>) and prefix-relative manifest refs.
+			liveBytes := []byte("live-data")
+			liveSum := sha256.Sum256(liveBytes)
+			liveSHA := hex.EncodeToString(liveSum[:])
+			liveRel := "value_vlog/value-l0-000001.log"
+			liveObjRel := fmt.Sprintf("objects/%s/%s/value-l0-000001.log", liveSHA[:2], liveSHA)
+			liveObjKey := prefix + "/" + liveObjRel
+
+			orphanBytes := []byte("orphan-data")
+			orphanSum := sha256.Sum256(orphanBytes)
+			orphanSHA := hex.EncodeToString(orphanSum[:])
+			orphanObjRel := fmt.Sprintf("objects/%s/%s/value-l0-000002.log", orphanSHA[:2], orphanSHA)
+			orphanObjKey := prefix + "/" + orphanObjRel
+
+			if err := store.inner.Put(ctx, liveObjKey, liveBytes, "application/octet-stream"); err != nil {
 				h.Failf("seed live obj: %v", err)
 				return
 			}
-			if err := store.inner.Put(ctx, orphanObjKey, []byte("orphan-data"), "application/octet-stream"); err != nil {
+			if err := store.inner.Put(ctx, orphanObjKey, orphanBytes, "application/octet-stream"); err != nil {
 				h.Failf("seed orphan obj: %v", err)
 				return
 			}
@@ -213,27 +226,26 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 			snapID := "snap-0001"
 			metaBytes := []byte("meta-tar-zst-stub")
 			metaHash := sha256.Sum256(metaBytes)
-			metaKey := prefix + "/snapshots/" + snapID + "/meta.tar.zst"
+			metaRel := "snapshots/" + snapID + "/meta.tar.zst"
+			metaKey := prefix + "/" + metaRel
 			if err := store.inner.Put(ctx, metaKey, metaBytes, "application/zstd"); err != nil {
 				h.Failf("seed meta: %v", err)
 				return
 			}
-			liveBytes := []byte("live-data")
-			liveHash := sha256.Sum256(liveBytes)
 			m := objstore.SnapshotManifest{
 				SchemaVersion: objstore.SnapshotManifestSchemaVersion,
 				SnapshotID:    snapID,
 				CreatedAtUTC:  baseTime.Format(time.RFC3339Nano),
-				MetaFile:      "meta.tar.zst",
+				MetaFile:      metaRel,
 				MetaSHA256:    hex.EncodeToString(metaHash[:]),
 				MetaBytes:     int64(len(metaBytes)),
-				BlockSize:     4096,
+				BlockSize:     objstore.DefaultBlockSize,
 				RemoteSegments: []objstore.RemoteObjectRef{
 					{
-						Path:      "maindb/00001.vlog",
-						ObjectKey: liveObjKey,
+						Path:      liveRel,
+						ObjectKey: liveObjRel,
 						Bytes:     int64(len(liveBytes)),
-						SHA256:    hex.EncodeToString(liveHash[:]),
+						SHA256:    liveSHA,
 					},
 				},
 			}
@@ -276,6 +288,12 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 						})
 						if gcErr == nil {
 							h.Mark("gc_succeeded")
+						} else if !errors.Is(gcErr, errObjStoreDST503) &&
+							!errors.Is(gcErr, objstore.ErrPreconditionFailed) &&
+							!strings.Contains(gcErr.Error(), "lease") &&
+							!strings.Contains(gcErr.Error(), "precondition") {
+							h.Failf("unexpected GarbageCollectRemote error: %v", gcErr)
+							return
 						}
 						// Observe monotonic GCGeneration whenever manifest is readable.
 						if raw, gerr := store.inner.Get(ctx, manifestKey); gerr == nil {
@@ -323,7 +341,7 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 			}
 			// Advance past any stranded GC lease TTL and run one clean GC pass.
 			afterLease := w.Now().UTC().Add(10 * time.Minute)
-			_, _ = objstore.GarbageCollectRemote(ctx, store.inner, prefix, objstore.GCOptions{
+			stats, finalErr := objstore.GarbageCollectRemote(ctx, store.inner, prefix, objstore.GCOptions{
 				KeepRecentSnapshots: 1,
 				MinRetentionAge:     30 * time.Minute,
 				MinObjectAge:        30 * time.Minute,
@@ -331,13 +349,46 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 				Now:                 func() time.Time { return afterLease },
 				World:               w,
 			})
-			// Live object and WAL object MUST still exist.
+			if finalErr != nil {
+				h.Failf("final fault-free GarbageCollectRemote failed: %v", finalErr)
+				return
+			}
+			_ = stats
+			// Orphan object MUST be deleted by GC.
+			if _, err := store.inner.Get(ctx, orphanObjKey); !errors.Is(err, objstore.ErrNotFound) {
+				h.Failf("expected orphan object %q to be deleted (ErrNotFound), got err=%v", orphanObjKey, err)
+				return
+			}
+			// Live object, metadata object, and WAL object MUST still exist.
 			if _, err := store.inner.Get(ctx, walKey); err != nil {
 				h.Failf("WAL object missing after final GC: %v", err)
 				return
 			}
 			if _, err := store.inner.Get(ctx, liveObjKey); err != nil {
 				h.Failf("live object missing after final GC: %v", err)
+				return
+			}
+			if _, err := store.inner.Get(ctx, metaKey); err != nil {
+				h.Failf("manifest metadata object missing after final GC: %v", err)
+				return
+			}
+			// Reread manifest: GCGeneration must have advanced (> 0) and lease fields must be cleared.
+			rawAfter, _, err := store.inner.GetWithETag(ctx, manifestKey)
+			if err != nil {
+				h.Failf("final GetWithETag(manifest): %v", err)
+				return
+			}
+			var afterManifest objstore.SnapshotManifest
+			if err := json.Unmarshal(rawAfter, &afterManifest); err != nil {
+				h.Failf("unmarshal final manifest: %v", err)
+				return
+			}
+			if afterManifest.GCGeneration == 0 || afterManifest.GCGeneration < maxGCGen.Load() {
+				h.Failf("invalid final GCGeneration=%d (maxObserved=%d)", afterManifest.GCGeneration, maxGCGen.Load())
+				return
+			}
+			if afterManifest.GCLeaseID != "" || afterManifest.GCLeaseExpiresAtUTC != "" {
+				h.Failf("GC lease not cleared after final GC: id=%q exp=%q", afterManifest.GCLeaseID, afterManifest.GCLeaseExpiresAtUTC)
 				return
 			}
 		})
@@ -379,20 +430,36 @@ func TestObjStore_DST_MemoryBackendCASContention(t *testing.T) {
 				return
 			}
 
-			// 2. Concurrent PutIfMatch increments with zero lost updates.
+			// 2. Concurrent PutIfMatch increments with a deterministic barrier on the
+			// first round so all workers read the same ETag before attempting writes,
+			// proving real CAS contention (ErrPreconditionFailed) and zero lost updates.
 			const goroutines = 3
 			const perG = 5
-			var totalUpdates atomic.Int64
+			var (
+				totalUpdates atomic.Int64
+				casConflicts atomic.Int64
+				barrierRead  atomic.Int32
+				barrierOpen  = dst.MakeChan[struct{}](w, 0)
+			)
 			done2 := dst.MakeChan[struct{}](w, goroutines)
 			for i := 0; i < goroutines; i++ {
 				w.Go(func() {
 					defer done2.Send(struct{}{})
 					for u := 0; u < perG; u++ {
-						for {
+						for firstAttempt := true; ; firstAttempt = false {
 							raw, etag, err := store.GetWithETag(ctx, key)
 							if err != nil {
 								h.Failf("GetWithETag: %v", err)
 								return
+							}
+							if u == 0 && firstAttempt {
+								if barrierRead.Add(1) == goroutines {
+									barrierOpen.Close()
+								} else {
+									_, _ = barrierOpen.Recv()
+								}
+							} else {
+								w.Gosched()
 							}
 							var cur int
 							_, _ = fmt.Sscanf(string(raw), "%d", &cur)
@@ -400,7 +467,9 @@ func TestObjStore_DST_MemoryBackendCASContention(t *testing.T) {
 							if _, perr := store.PutIfMatch(ctx, key, []byte(next), "text/plain", etag); perr == nil {
 								totalUpdates.Add(1)
 								break
-							} else if !errors.Is(perr, objstore.ErrPreconditionFailed) {
+							} else if errors.Is(perr, objstore.ErrPreconditionFailed) {
+								casConflicts.Add(1)
+							} else {
 								h.Failf("unexpected PutIfMatch error: %v", perr)
 								return
 							}
@@ -411,6 +480,11 @@ func TestObjStore_DST_MemoryBackendCASContention(t *testing.T) {
 			for i := 0; i < goroutines; i++ {
 				done2.Recv()
 			}
+			if casConflicts.Load() == 0 {
+				h.Failf("expected real PutIfMatch CAS contention (ErrPreconditionFailed > 0)")
+				return
+			}
+			h.Mark("cas_contention_observed")
 
 			raw, _, err := store.GetWithETag(ctx, key)
 			if err != nil {

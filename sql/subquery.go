@@ -825,7 +825,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			src.rows = [][]query.Value{{}}
 		}
 	} else if stmt.From.TableFunc != nil {
-		src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
+		if zeroRowMode {
+			src, err = ec.evalTableFuncZeroRow(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
+		} else {
+			src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -909,7 +913,11 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 			}
 		}
 		if j.TableFunc != nil {
-			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, outer)
+			if zeroRowMode {
+				rightTbl, jErr = ec.evalTableFuncZeroRow(j.TableFunc, j.Alias, j.ColumnAliases, outer)
+			} else {
+				rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, outer)
+			}
 			if jErr != nil {
 				return jErr
 			}
@@ -1043,6 +1051,40 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 
+	// When WHERE (or an empty FROM source) eliminates all outer rows and the
+	// query cannot emit a row from an ungrouped aggregate/HAVING, defer scalar
+	// and EXISTS subqueries in SELECT/GROUP BY/HAVING/ORDER BY to zero-row
+	// validation so volatile subqueries are never executed.
+	zeroRowOutput := zeroRowMode
+	if !zeroRowOutput && len(src.rows) == 0 {
+		hasUngroupedAgg := false
+		if len(stmt.GroupBy) == 0 {
+			hasUngroupedAgg = stmt.Having != nil
+			if !hasUngroupedAgg {
+				for _, item := range stmt.Select {
+					if !item.Star && containsNonWindowAggregate(item.Expr) {
+						hasUngroupedAgg = true
+						break
+					}
+				}
+			}
+			if !hasUngroupedAgg {
+				for _, ob := range stmt.OrderBy {
+					if containsNonWindowAggregate(ob.Expr) {
+						hasUngroupedAgg = true
+						break
+					}
+				}
+			}
+		}
+		if !hasUngroupedAgg {
+			zeroRowOutput = true
+		}
+	}
+	shouldValidateZeroRow := func(e Expr) bool {
+		return zeroRowMode || (zeroRowOutput && !exprHasInSubquery(e))
+	}
+
 	// 5. Resolve subqueries in SELECT, GROUP BY, HAVING, ORDER BY.
 	selectList := stmt.Select
 	var qualStarLabels map[int]string
@@ -1056,7 +1098,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	for i, item := range selectList {
 		selItems[i] = item
 		if !item.Star && item.Expr != nil {
-			if zeroRowMode {
+			if shouldValidateZeroRow(item.Expr) {
 				if err := ec.validateSubqueriesZeroRow(item.Expr, curScope); err != nil {
 					return nil, err
 				}
@@ -1075,7 +1117,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			groupByPositional[i] = true
 		}
-		if zeroRowMode {
+		if shouldValidateZeroRow(ge) {
 			if err := ec.validateSubqueriesZeroRow(ge, curScope); err != nil {
 				return nil, err
 			}
@@ -1090,7 +1132,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	}
 	var having Expr
 	if stmt.Having != nil {
-		if zeroRowMode {
+		if shouldValidateZeroRow(stmt.Having) {
 			if err := ec.validateSubqueriesZeroRow(stmt.Having, curScope); err != nil {
 				return nil, err
 			}
@@ -1109,7 +1151,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			orderByPositional[i] = true
 		}
-		if zeroRowMode {
+		if shouldValidateZeroRow(ob.Expr) {
 			if err := ec.validateSubqueriesZeroRow(ob.Expr, curScope); err != nil {
 				return nil, err
 			}
@@ -1211,6 +1253,26 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 
+	// On zero-row paths, deferred scalar/EXISTS subqueries have already been
+	// validated by validateSubqueriesZeroRow and will never be evaluated on a row.
+	// Replace them with NULL after capturing display names and ORDER BY aliases so
+	// GROUP BY, HAVING, aggregate, window, and ORDER BY compilers never see
+	// unresolved subquery AST nodes.
+	if zeroRowMode || zeroRowOutput {
+		for i := range selItems {
+			if !selItems[i].Star && selItems[i].Expr != nil {
+				selItems[i].Expr = replaceDeferredSubqueriesWithNull(selItems[i].Expr)
+			}
+		}
+		for i := range groupBy {
+			groupBy[i] = replaceDeferredSubqueriesWithNull(groupBy[i])
+		}
+		having = replaceDeferredSubqueriesWithNull(having)
+		for i := range orderBy {
+			orderBy[i].Expr = replaceDeferredSubqueriesWithNull(orderBy[i].Expr)
+		}
+	}
+
 	if hasAgg {
 		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, groupByPositional, having, orderBy, orderByPositional)
 		if err != nil {
@@ -1296,7 +1358,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		if colName == "" {
 			colName = src.defaultProjectionName(item.Expr, fmt.Sprintf("col%d", i))
 		}
-		if zeroRowMode && exprHasSubquery(item.Expr) {
+		if zeroRowOutput && exprHasSubquery(item.Expr) {
 			outIdx := len(outCols)
 			outCols = append(outCols, colName)
 			projExprs = append(projExprs, nil)
@@ -1337,7 +1399,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		}
 	}
 
-	if zeroRowMode {
+	if zeroRowOutput {
 		for _, ob := range stmt.OrderBy {
 			if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(outCols)) {
@@ -1387,7 +1449,8 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		return evals, nil
 	}
 
-	// For ungrouped, non-DISTINCT, non-window queries with a positive LIMIT,
+	// For ungrouped, non-DISTINCT queries with a positive LIMIT (including
+	// window queries after evalWindows has materialized __win_* columns),
 	// apply LIMIT (and ORDER BY when no sort key references an advisory-lock
 	// expression or alias) before projecting so volatile advisory lock
 	// projections are never evaluated for rows excluded by ORDER BY / LIMIT.
@@ -1395,7 +1458,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 	preSortedOrder := false
 	var preSortedOrderKeys [][]query.Value
 	var projKeyIdx []int
-	if hasLimit && !stmt.Distinct && !hasAgg && len(groupBy) == 0 && having == nil && len(winPlan.exprs) == 0 {
+	if hasLimit && !stmt.Distinct && !hasAgg && len(groupBy) == 0 && having == nil {
 		if len(orderBy) == 0 {
 			preSlicedLimit = true
 			if offset >= len(src.rows) {
@@ -1850,6 +1913,164 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
 	return out, nil
+}
+
+func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, colAliases []string, outer *outerScope) (*memTable, error) {
+	if tf == nil {
+		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
+	}
+	emptyTbl := newMemTable(nil)
+	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
+	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
+	emptyTbl.catalogCtx = ec.ctx
+	name := strings.ToLower(tf.Name)
+	validateArg := func(expr Expr, errPrefix string) error {
+		hasSub := exprHasSubquery(expr)
+		hasInSub := exprHasInSubquery(expr)
+		if hasSub {
+			if err := ec.validateSubqueriesZeroRow(expr, outer); err != nil {
+				return err
+			}
+		}
+		if hasInSub {
+			if err := ec.validateInSubqueriesZeroRow(expr, emptyTbl, outer); err != nil {
+				return err
+			}
+		}
+		if exprHasIdent(expr) {
+			return fmt.Errorf("%w: %s", ErrUnsupportedSQL, errPrefix)
+		}
+		if hasSub {
+			expr = replaceDeferredSubqueriesWithNull(expr)
+		}
+		if hasInSub {
+			expr = replaceDeferredInSubqueriesWithNull(expr)
+		}
+		_, err := compileMemExpr(expr, emptyTbl, ec.params)
+		return err
+	}
+	makeEmpty := func(cols []string, tblAlias string) *memTable {
+		tbl := newMemTable(cols)
+		tbl.databaseName = emptyTbl.databaseName
+		tbl.sessionLookup = emptyTbl.sessionLookup
+		tbl.catalogCtx = emptyTbl.catalogCtx
+		return tbl.cloneWithAlias(tblAlias, "")
+	}
+	if tf.Name == "JSON_TABLE" {
+		if tf.JSONTable == nil {
+			return nil, fmt.Errorf("%w: invalid JSON_TABLE specification", ErrSyntax)
+		}
+		spec := tf.JSONTable
+		cols := jsonTableColumnNames(tf, colAliases)
+		if len(colAliases) > len(cols) {
+			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, "json_table", len(cols), len(colAliases))
+		}
+		errPrefix := "json_table arguments cannot reference columns (correlated lateral table functions are not supported)"
+		if err := validateArg(spec.CtxExpr, errPrefix); err != nil {
+			return nil, err
+		}
+		if err := validateArg(spec.PathExpr, errPrefix); err != nil {
+			return nil, err
+		}
+		for _, ve := range spec.VarExprs {
+			if err := validateArg(ve, errPrefix); err != nil {
+				return nil, err
+			}
+		}
+		for _, col := range spec.Cols {
+			if col.EmpDefExpr != nil {
+				if err := validateArg(col.EmpDefExpr, errPrefix); err != nil {
+					return nil, err
+				}
+			}
+			if col.ErrDefExpr != nil {
+				if err := validateArg(col.ErrDefExpr, errPrefix); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if alias == "" {
+			alias = "json_table"
+		}
+		return makeEmpty(cols, alias), nil
+	}
+	if isPGTableFunc(tf.Name) {
+		if isPopulateRecordFunc(tf.Name) {
+			binding := lateralOuterBinding{ec: ec, scope: outer, validateOnly: true}
+			tf = binding.rewriteTableFunc(tf, nil, nil, ec.ctes)
+			if binding.err != nil {
+				return nil, binding.err
+			}
+			if err := validatePopulateRecordArgs(tf); err != nil {
+				return nil, err
+			}
+			schema, err := ec.populateRecordSchema(tf, colAliases)
+			if err != nil {
+				return nil, err
+			}
+			cast := tf.Args[0].(*CastExpr)
+			row, err := populateRecordRowBase(cast, schema)
+			if err != nil {
+				return nil, err
+			}
+			errPrefix := name + " arguments cannot reference unresolved columns"
+			if row != nil {
+				for _, arg := range row.Args {
+					if err := validateArg(arg, errPrefix); err != nil {
+						return nil, err
+					}
+				}
+			} else if err := validateArg(cast.Expr, errPrefix); err != nil {
+				return nil, err
+			}
+			if err := validateArg(tf.Args[1], errPrefix); err != nil {
+				return nil, err
+			}
+			if alias == "" {
+				alias = name
+			}
+			tbl := schema.table(alias)
+			tbl.databaseName = emptyTbl.databaseName
+			tbl.sessionLookup = emptyTbl.sessionLookup
+			tbl.catalogCtx = emptyTbl.catalogCtx
+			return tbl, nil
+		}
+		cols := tableFuncColumnNames(tf, alias, colAliases)
+		if len(colAliases) > len(cols) {
+			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
+		}
+		errPrefix := name + " arguments cannot reference unresolved columns"
+		for _, argExpr := range tf.Args {
+			if err := validateArg(argExpr, errPrefix); err != nil {
+				return nil, err
+			}
+		}
+		if alias == "" {
+			alias = name
+		}
+		return makeEmpty(cols, alias), nil
+	}
+	if tf.Name != "GENERATE_SERIES" {
+		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
+	}
+	if len(tf.Args) < 2 || len(tf.Args) > 4 {
+		return nil, fmt.Errorf("%w: generate_series requires 2 to 4 arguments, got %d", ErrSyntax, len(tf.Args))
+	}
+	cols := generateSeriesColumnNamesW7(tf, alias, colAliases)
+	tableAlias := alias
+	if tableAlias == "" {
+		tableAlias = "generate_series"
+	}
+	if len(colAliases) > len(cols) {
+		return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, tableAlias, len(cols), len(colAliases))
+	}
+	errPrefix := "generate_series arguments cannot reference columns (lateral table functions are not supported)"
+	for _, argExpr := range tf.Args {
+		if err := validateArg(argExpr, errPrefix); err != nil {
+			return nil, err
+		}
+	}
+	return makeEmpty(cols, tableAlias), nil
 }
 
 func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases []string, outer *outerScope) (*memTable, error) {
@@ -3797,6 +4018,158 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 	return innerAliases, cols, nil
 }
 
+func exprHasInSubquery(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		if _, ok := cur.(*InSubqueryExpr); ok {
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
+func replaceDeferredSubqueriesWithNull(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	out, _, _ := transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		switch n := cur.(type) {
+		case *SubqueryExpr, *ExistsExpr:
+			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
+		case *WindowExpr:
+			changed := false
+			var newFunc *FuncExpr
+			if n.Func != nil {
+				tf := replaceDeferredSubqueriesWithNull(n.Func)
+				if fn, ok := tf.(*FuncExpr); ok && fn != n.Func {
+					newFunc = fn
+					changed = true
+				}
+			}
+			var newOver *WindowSpec
+			if n.Over != nil {
+				overCopy := *n.Over
+				overChanged := false
+				if len(n.Over.PartitionBy) > 0 {
+					pb := make([]Expr, len(n.Over.PartitionBy))
+					for i, p := range n.Over.PartitionBy {
+						np := replaceDeferredSubqueriesWithNull(p)
+						pb[i] = np
+						if np != p {
+							overChanged = true
+						}
+					}
+					if overChanged {
+						overCopy.PartitionBy = pb
+					}
+				}
+				if len(n.Over.OrderBy) > 0 {
+					ob := make([]OrderByItem, len(n.Over.OrderBy))
+					obChanged := false
+					for i, o := range n.Over.OrderBy {
+						no := o
+						no.Expr = replaceDeferredSubqueriesWithNull(o.Expr)
+						ob[i] = no
+						if no.Expr != o.Expr {
+							obChanged = true
+						}
+					}
+					if obChanged {
+						overCopy.OrderBy = ob
+						overChanged = true
+					}
+				}
+				if n.Over.Frame != nil && (n.Over.Frame.Start.Offset != nil || n.Over.Frame.End.Offset != nil) {
+					startOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.Start.Offset)
+					endOff := replaceDeferredSubqueriesWithNull(n.Over.Frame.End.Offset)
+					if startOff != n.Over.Frame.Start.Offset || endOff != n.Over.Frame.End.Offset {
+						frameCopy := *n.Over.Frame
+						frameCopy.Start.Offset = startOff
+						frameCopy.End.Offset = endOff
+						overCopy.Frame = &frameCopy
+						overChanged = true
+					}
+				}
+				if overChanged {
+					newOver = &overCopy
+					changed = true
+				}
+			}
+			if changed {
+				winCopy := *n
+				if newFunc != nil {
+					winCopy.Func = newFunc
+				}
+				if newOver != nil {
+					winCopy.Over = newOver
+				}
+				return &winCopy, true, false, nil
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return out
+}
+
+func replaceDeferredInSubqueriesWithNull(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	out, _, _ := transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if _, ok := cur.(*InSubqueryExpr); ok {
+			return &LiteralExpr{Val: query.NullValue()}, true, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return out
+}
+
+func (ec *extendedExecCtx) validateInSubqueriesZeroRow(e Expr, emptyTbl *memTable, outer *outerScope) error {
+	if e == nil {
+		return nil
+	}
+	var firstErr error
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if firstErr != nil {
+			return cur, false, false, nil
+		}
+		if s, ok := cur.(*InSubqueryExpr); ok {
+			if err := ec.validateSubqueriesZeroRow(s.Child, outer); err != nil {
+				firstErr = err
+				return cur, false, false, nil
+			}
+			if err := ec.validateInSubqueriesZeroRow(s.Child, emptyTbl, outer); err != nil {
+				firstErr = err
+				return cur, false, false, nil
+			}
+			if s.Child != nil {
+				child := replaceDeferredInSubqueriesWithNull(replaceDeferredSubqueriesWithNull(s.Child))
+				if _, err := compileMemExpr(child, emptyTbl, ec.params); err != nil {
+					firstErr = err
+					return cur, false, false, nil
+				}
+			}
+			if s.Query != nil {
+				tbl, err := ec.evalSelectWithMode(s.Query, outer, true)
+				if err != nil {
+					firstErr = err
+				} else if len(tbl.columns) != 1 {
+					firstErr = fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
+				}
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return firstErr
+}
+
 func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) error {
 	if e == nil {
 		return nil
@@ -3809,8 +4182,11 @@ func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) 
 		switch s := cur.(type) {
 		case *SubqueryExpr:
 			if s.Query != nil {
-				if _, err := ec.evalSelectWithMode(s.Query, outer, true); err != nil {
+				tbl, err := ec.evalSelectWithMode(s.Query, outer, true)
+				if err != nil {
 					firstErr = err
+				} else if len(tbl.columns) != 1 {
+					firstErr = fmt.Errorf("%w: scalar subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 				}
 			}
 			return cur, false, false, nil
@@ -3821,6 +4197,21 @@ func (ec *extendedExecCtx) validateSubqueriesZeroRow(e Expr, outer *outerScope) 
 				}
 			}
 			return cur, false, false, nil
+		case *WindowExpr:
+			if s.Over != nil && s.Over.Frame != nil {
+				if s.Over.Frame.Start.Offset != nil {
+					if err := ec.validateSubqueriesZeroRow(s.Over.Frame.Start.Offset, outer); err != nil {
+						firstErr = err
+						return cur, false, false, nil
+					}
+				}
+				if s.Over.Frame.End.Offset != nil {
+					if err := ec.validateSubqueriesZeroRow(s.Over.Frame.End.Offset, outer); err != nil {
+						firstErr = err
+						return cur, false, false, nil
+					}
+				}
+			}
 		}
 		return cur, false, true, nil
 	})

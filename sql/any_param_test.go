@@ -185,4 +185,16 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if got := queryIDs(qExprCase, "{1}"); !slices.Equal(got, []int64{1}) {
 		t.Fatalf("CASE ... = ANY('{1}') = %v, want [1]", got)
 	}
+
+	// Subquery scalarTypes fallback (PR #836 round-4 codex P2).
+	const qSubquery = `SELECT id FROM (SELECT id FROM notes) AS n WHERE id = ANY($1) ORDER BY id`
+	if got := queryIDs(qSubquery, "{1}"); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("subquery id = ANY('{1}') = %v, want [1]", got)
+	}
+
+	// Boolean predicate LHS: IN / BETWEEN / LIKE (PR #836 round-4 finding 4).
+	const qExprInBool = `SELECT id FROM notes WHERE (id IN (1, 2)) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprInBool, "{true}"); !slices.Equal(got, []int64{1, 2}) {
+		t.Fatalf("(id IN (1, 2)) = ANY('{true}') = %v, want [1 2]", got)
+	}
 }

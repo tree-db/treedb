@@ -289,6 +289,28 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "f" {
 		t.Fatalf("text explicit FLOAT8[] {1.4} = %v, want [[f]]", rows)
 	}
+
+	// 9. Explicit FLOAT8[] with redundant parens and inline comment inside ANY(...) (PR #836 round-4 finding 3).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"explicit_f8_parens", `SELECT 1 = ANY(($1))`},
+		{"explicit_f8_comment", `SELECT 1 = ANY(/*c*/ $1)`},
+	} {
+		c.writeParse(tc.name, tc.sql, []uint32{OIDFloat8Array})
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respReadyForQuery)
+		rows = execBoundRows(t, c, tc.name, []int16{FormatBinary}, [][]byte{bufF8})
+		if len(rows) != 1 || rows[0][0] != "f" {
+			t.Fatalf("%s binary {1.4} = %v, want [[f]]", tc.name, rows)
+		}
+		rows = execBoundRows(t, c, tc.name, []int16{FormatText}, [][]byte{[]byte("{1.4}")})
+		if len(rows) != 1 || rows[0][0] != "f" {
+			t.Fatalf("%s text {1.4} = %v, want [[f]]", tc.name, rows)
+		}
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

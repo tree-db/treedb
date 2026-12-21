@@ -4479,8 +4479,6 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBool
 		case "BYTEA", "BYTES":
 			return OIDBytea
-		case "UUID":
-			return OIDUUID
 		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
 		case "_TEXT", "PG_CATALOG._TEXT":
@@ -4805,6 +4803,15 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		default:
 			return 0
 		}
+	case *tdbsql.CastExpr:
+		target := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if idx := strings.IndexByte(target, '('); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		if target == "UUID" {
+			return OIDUUID
+		}
+		return inferExprOID(x, scope)
 	case *tdbsql.FuncExpr:
 		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
 			if inner := inferParamExprOID(x.Args[0], scope); inner == OIDOID {
@@ -5199,6 +5206,44 @@ func isIdentChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func skipSQLTrivia(s string, pos int) int {
+	n := len(s)
+	for pos < n {
+		ch := s[pos]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
+			pos++
+			continue
+		}
+		if ch == '-' && pos+1 < n && s[pos+1] == '-' {
+			pos += 2
+			for pos < n && s[pos] != '\n' {
+				pos++
+			}
+			continue
+		}
+		if ch == '/' && pos+1 < n && s[pos+1] == '*' {
+			depth := 1
+			pos += 2
+			for pos < n && depth > 0 {
+				if s[pos] == '/' && pos+1 < n && s[pos+1] == '*' {
+					depth++
+					pos += 2
+					continue
+				}
+				if s[pos] == '*' && pos+1 < n && s[pos+1] == '/' {
+					depth--
+					pos += 2
+					continue
+				}
+				pos++
+			}
+			continue
+		}
+		break
+	}
+	return pos
+}
+
 // annotateExplicitQuantifiedArrayParams inserts ::<TYPE> casts on bare $n
 // parameters inside ANY($n) / SOME($n) / ALL($n) when the client explicitly
 // supplied an array OID on Parse, skipping SQL string literals and comments.
@@ -5299,14 +5344,18 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 			b.WriteString(word)
 			upper := strings.ToUpper(word)
 			if upper == "ANY" || upper == "SOME" || upper == "ALL" {
-				j := i
-				for j < n && (sqlText[j] == ' ' || sqlText[j] == '\t' || sqlText[j] == '\n' || sqlText[j] == '\r') {
-					j++
-				}
+				j := skipSQLTrivia(sqlText, i)
 				if j < n && sqlText[j] == '(' {
 					j++
-					for j < n && (sqlText[j] == ' ' || sqlText[j] == '\t' || sqlText[j] == '\n' || sqlText[j] == '\r') {
-						j++
+					parens := 1
+					for {
+						j = skipSQLTrivia(sqlText, j)
+						if j < n && sqlText[j] == '(' {
+							parens++
+							j++
+							continue
+						}
+						break
 					}
 					if j < n && sqlText[j] == '$' {
 						pStart := j + 1
@@ -5320,10 +5369,17 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 								idx = idx*10 + int(sqlText[k]-'0')
 							}
 							after := pEnd
-							for after < n && (sqlText[after] == ' ' || sqlText[after] == '\t' || sqlText[after] == '\n' || sqlText[after] == '\r') {
-								after++
+							matched := 0
+							for matched < parens {
+								after = skipSQLTrivia(sqlText, after)
+								if after < n && sqlText[after] == ')' {
+									matched++
+									after++
+									continue
+								}
+								break
 							}
-							if castType, ok := explicit[idx-1]; ok && after < n && sqlText[after] == ')' {
+							if castType, ok := explicit[idx-1]; ok && matched == parens {
 								b.WriteString(sqlText[i:pEnd])
 								b.WriteString("::")
 								b.WriteString(castType)

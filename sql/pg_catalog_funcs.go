@@ -482,6 +482,8 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			query.OpTextSearchMatch:
 			return "BOOL[]"
 		}
+	case *InExpr, *BetweenExpr, *LikeExpr:
+		return "BOOL[]"
 	case *UnaryExpr:
 		switch x.Op {
 		case query.OpNeg:

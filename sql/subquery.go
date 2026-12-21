@@ -231,6 +231,43 @@ func joinColumnMetadata[T any](left, right []T, nLeft, nRight int) []T {
 	return out
 }
 
+func memTableQuantifiedColLookup(t *memTable) sqlColTypeLookup {
+	if t == nil {
+		return nil
+	}
+	return func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+		if ct, isArr, ok := t.lookupColumnType(id); ok {
+			return ct, isArr, true
+		}
+		slot, subPath, ok := t.resolveIdent(id)
+		if !ok || subPath != "" || slot >= len(t.scalarTypes) {
+			return "", false, false
+		}
+		typ := strings.ToUpper(strings.TrimSpace(t.scalarTypes[slot]))
+		if typ == "" {
+			return "", false, false
+		}
+		isArr := strings.HasSuffix(typ, "[]")
+		base := stripCastTypeModifier(strings.TrimSuffix(typ, "[]"))
+		switch base {
+		case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT", "OID":
+			return collections.RowColInt64, isArr, true
+		case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
+			return collections.RowColFloat64, isArr, true
+		case "BOOL", "BOOLEAN":
+			return collections.RowColBool, isArr, true
+		case "BYTEA", "BYTES":
+			return collections.RowColBytes, isArr, true
+		case "JSON", "JSONB":
+			return collections.RowColJSON, isArr, true
+		case "TEXT", "STRING", "VARCHAR", "CHAR", "BPCHAR", "UUID", "NAME":
+			return collections.RowColString, isArr, true
+		default:
+			return "", false, false
+		}
+	}
+}
+
 func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if t == nil || id == nil {
 		return "", false, false
@@ -6235,7 +6272,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			var colLookup sqlColTypeLookup
 			if tbl != nil {
-				colLookup = tbl.lookupColumnType
+				colLookup = memTableQuantifiedColLookup(tbl)
 			}
 			arrExpr, err = lowerQuantifiedArrayParamExpr(context.Background(), n.Left, arrArg, arrExpr, colLookup, nil)
 			if err != nil {

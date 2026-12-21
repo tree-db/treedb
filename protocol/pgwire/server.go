@@ -3072,8 +3072,16 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+func canonicalPGSessionParamKey(key string) string {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "treedb.max_memory_bytes" {
+		return "max_memory_bytes"
+	}
+	return lower
+}
+
 func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (string, error) {
-	lower := strings.ToLower(strings.TrimSpace(name))
+	lower := canonicalPGSessionParamKey(name)
 	if lower == "search_path" {
 		c.searchPathTouched = true
 		c.hasCustomSearchPath = !reset && !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")
@@ -3187,7 +3195,7 @@ func (c *connHandler) setLocalSessionParam(key, val string) {
 }
 
 func (c *connHandler) recordSessionParam(key, val string, isLocal bool) {
-	actualKey, prevVal, hadPrev := c.findSessionKey(key)
+	actualKey, prevVal, hadPrev := c.findSessionKey(canonicalPGSessionParamKey(key))
 	c.localSessionUndo = append(c.localSessionUndo, localSessionUndoEntry{
 		savepointDepth: len(c.savepointNames),
 		key:            actualKey,

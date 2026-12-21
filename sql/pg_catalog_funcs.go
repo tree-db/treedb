@@ -362,6 +362,7 @@ var pgDefaultSettings = map[string]string{
 	"max_identifier_length":         "63",
 	"application_name":              "",
 	"default_tablespace":            "",
+	"treedb.aggregate_metadata":     "auto",
 	"bytea_output":                  "hex",
 	"lc_ctype":                      "C.UTF-8",
 	"lc_collate":                    "C.UTF-8",

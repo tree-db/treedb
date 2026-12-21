@@ -433,6 +433,39 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("current_setting treedb.max_memory_bytes = (%q, %v), want ('4MB', nil)", maxMem, err)
 	}
 
+	// Resetting built-in setting via set_config(NULL) inside a tx takes effect on COMMIT and reverts on ROLLBACK.
+	if _, err := conn.ExecContext(context.Background(), `SET treedb.aggregate_metadata TO off`); err != nil {
+		t.Fatalf("SET treedb.aggregate_metadata TO off: %v", err)
+	}
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx reset builtin rollback: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('treedb.aggregate_metadata', NULL, false)`).Scan(&aggMeta); err != nil || aggMeta != "auto" {
+		_ = tx.Rollback()
+		t.Fatalf("tx reset treedb.aggregate_metadata = (%q, %v), want ('auto', nil)", aggMeta, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback reset builtin: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.aggregate_metadata')`).Scan(&aggMeta); err != nil || aggMeta != "off" {
+		t.Fatalf("post-rollback treedb.aggregate_metadata = (%q, %v), want ('off', nil)", aggMeta, err)
+	}
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx reset builtin commit: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('treedb.aggregate_metadata', NULL, false)`).Scan(&aggMeta); err != nil || aggMeta != "auto" {
+		_ = tx.Rollback()
+		t.Fatalf("tx commit reset treedb.aggregate_metadata = (%q, %v), want ('auto', nil)", aggMeta, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit reset builtin: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('treedb.aggregate_metadata')`).Scan(&aggMeta); err != nil || aggMeta != "auto" {
+		t.Fatalf("post-commit treedb.aggregate_metadata = (%q, %v), want ('auto', nil)", aggMeta, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

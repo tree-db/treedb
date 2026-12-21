@@ -784,13 +784,17 @@ func isASCIIAlpha(b byte) bool {
 // --- Connection ---
 
 type sqlLocalSessionUndo struct {
-	key               string
-	prevVal           string
-	hadPrev           bool
-	local             bool
-	isSearchPath      bool
-	prevSearchPath    []string
-	prevSearchPathSet bool
+	key                string
+	prevVal            string
+	hadPrev            bool
+	local              bool
+	isSearchPath       bool
+	prevSearchPath     []string
+	prevSearchPathSet  bool
+	isBuiltin          bool
+	prevAggMetaMode    aggregateMetadataMode
+	prevAggMetaModeSet bool
+	prevMaxMemBytes    int64
 }
 
 type sqlSavepoint struct {
@@ -999,26 +1003,29 @@ func (c *sqlConn) resetConnSessionParam(key string, isLocal bool) error {
 	if isLocal && c.activeTx == nil {
 		return nil
 	}
+	isBuiltin := key == "treedb.aggregate_metadata" || key == "max_memory_bytes"
 	if c.activeTx != nil {
 		prevVal, hadPrev := c.sessionParams[key]
 		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
-			key:     key,
-			prevVal: prevVal,
-			hadPrev: hadPrev,
-			local:   isLocal,
+			key:                key,
+			prevVal:            prevVal,
+			hadPrev:            hadPrev,
+			local:              isLocal,
+			isBuiltin:          isBuiltin,
+			prevAggMetaMode:    c.aggMetaMode,
+			prevAggMetaModeSet: c.aggMetaModeSet,
+			prevMaxMemBytes:    c.sessionMaxMemBytes,
 		})
 	}
 	if c.sessionParams != nil {
 		delete(c.sessionParams, key)
 	}
-	if !isLocal && c.activeTx == nil {
-		switch key {
-		case "treedb.aggregate_metadata":
-			c.aggMetaMode = aggMetaAuto
-			c.aggMetaModeSet = false
-		case "max_memory_bytes":
-			c.sessionMaxMemBytes = 0
-		}
+	switch key {
+	case "treedb.aggregate_metadata":
+		c.aggMetaMode = aggMetaAuto
+		c.aggMetaModeSet = false
+	case "max_memory_bytes":
+		c.sessionMaxMemBytes = 0
 	}
 	return nil
 }
@@ -1099,6 +1106,15 @@ func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bo
 			c.searchPathSet = u.prevSearchPathSet
 			continue
 		}
+		if u.isBuiltin {
+			switch u.key {
+			case "treedb.aggregate_metadata":
+				c.aggMetaMode = u.prevAggMetaMode
+				c.aggMetaModeSet = u.prevAggMetaModeSet
+			case "max_memory_bytes":
+				c.sessionMaxMemBytes = u.prevMaxMemBytes
+			}
+		}
 		if u.hadPrev {
 			if c.sessionParams == nil {
 				c.sessionParams = make(map[string]string)
@@ -1120,6 +1136,15 @@ func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
 			c.searchPath = append([]string(nil), u.prevSearchPath...)
 			c.searchPathSet = u.prevSearchPathSet
 			continue
+		}
+		if u.isBuiltin {
+			switch u.key {
+			case "treedb.aggregate_metadata":
+				c.aggMetaMode = u.prevAggMetaMode
+				c.aggMetaModeSet = u.prevAggMetaModeSet
+			case "max_memory_bytes":
+				c.sessionMaxMemBytes = u.prevMaxMemBytes
+			}
 		}
 		if u.hadPrev {
 			if c.sessionParams == nil {

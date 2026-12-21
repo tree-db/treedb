@@ -732,6 +732,12 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if byteaJSON != `{"b":"\\xff"}` {
 		t.Fatalf("jsonb_build_object from bytea = %q, want %q", byteaJSON, `{"b":"\\xff"}`)
 	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('\xff'::bytea, 1)`).Scan(&byteaJSON); err != nil {
+		t.Fatalf("jsonb_build_object bytea key: %v", err)
+	}
+	if byteaJSON != `{"\\xff":1}` {
+		t.Fatalf("jsonb_build_object bytea key = %q, want %q", byteaJSON, `{"\\xff":1}`)
+	}
 
 	// TIMESTAMP/TIMESTAMPTZ (query.KindDateTime) values serialize as UTC RFC3339Nano strings.
 	var tsJSON string

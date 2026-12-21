@@ -1057,6 +1057,12 @@ func jsonbObjectKeyString(v query.Value) string {
 			return "true"
 		}
 		return "false"
+	case query.KindBytes:
+		return `\x` + hex.EncodeToString(v.Bytes)
+	case query.KindDateTime:
+		return time.UnixMilli(v.I64).UTC().Format(time.RFC3339Nano)
+	case query.KindObjectID:
+		return hex.EncodeToString(v.Bytes)
 	default:
 		return v.AsString()
 	}

@@ -294,7 +294,10 @@ func exprNeedsSession(includeCatalog bool, e Expr) bool {
 			return true
 		case "PG_GET_VIEWDEF", "PG_CATALOG.PG_GET_VIEWDEF",
 			"PG_GET_INDEXDEF", "PG_CATALOG.PG_GET_INDEXDEF",
-			"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+			"TO_REGROLE", "PG_CATALOG.TO_REGROLE",
+			"TO_REGCLASS", "PG_CATALOG.TO_REGCLASS",
+			"TO_REGNAMESPACE", "PG_CATALOG.TO_REGNAMESPACE",
+			"SET_CONFIG", "PG_CATALOG.SET_CONFIG":
 			if includeCatalog {
 				return true
 			}

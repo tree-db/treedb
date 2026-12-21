@@ -1,0 +1,136 @@
+package pgwire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+func TestPGWire_CatalogMigrate832(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	mustExecOK(t, c, `CREATE TABLE mig_items (id BIGINT NOT NULL PRIMARY KEY, name TEXT) ENGINE = row`, 'I')
+
+	// Virtual tables (qualified and unqualified)
+	mustScalarEq(t, c, `SELECT datname FROM pg_catalog.pg_database WHERE dattablespace = 1663`, "treedb")
+	mustScalarEq(t, c, `SELECT datname FROM pg_database WHERE datallowconn = true`, "treedb")
+	mustScalarEq(t, c, `SELECT oid FROM pg_catalog.pg_tablespace WHERE spcname = 'pg_default'`, "1663")
+	mustScalarEq(t, c, `SELECT oid FROM pg_tablespace WHERE spcname = 'pg_global'`, "1664")
+	mustScalarEq(t, c, `SELECT COUNT(*) FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid WHERE t.relname = 'mig_items' AND c.contype = 'p'`, "1")
+	mustScalarEq(t, c, `SELECT COUNT(*) FROM pg_catalog.pg_inherits`, "0")
+
+	// to_regclass / to_regnamespace (qualified and unqualified)
+	oidRes := c.simpleQuery(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'mig_items'`)
+	if oidRes.err != nil || len(oidRes.rows) != 1 || len(oidRes.rows[0]) != 1 {
+		t.Fatalf("pg_class mig_items: %+v", oidRes)
+	}
+	wantRelOID := string(oidRes.rows[0][0])
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('mig_items')`, wantRelOID)
+	mustScalarEq(t, c, `SELECT to_regclass('public.mig_items')`, wantRelOID)
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regnamespace('public')`, "2200")
+	mustScalarEq(t, c, `SELECT to_regnamespace('pg_catalog')`, "11")
+
+	// default_tablespace & set_config session persistence
+	// Verify wire DataRow sends length 0 (empty string), not -1 (NULL).
+	// (Note: shared parseDataRow test helper returns nil for 0-length slices.)
+	for _, q := range []string{
+		`SELECT pg_catalog.current_setting('default_tablespace')`,
+		`SELECT current_setting('default_tablespace')`,
+	} {
+		body := append([]byte(q), 0)
+		if err := c.writeMsg(msgQuery, body); err != nil {
+			t.Fatalf("%s write: %v", q, err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("%s flush: %v", q, err)
+		}
+		var gotLen int32 = -2
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("%s readMsg: %v", q, err)
+			}
+			switch typ {
+			case respDataRow:
+				gotLen = int32(binary.BigEndian.Uint32(payload[2:6]))
+			case respError:
+				t.Fatalf("%s error: %v", q, parseErrorPayload(payload))
+			case respReadyForQuery:
+				goto tsDone
+			}
+		}
+	tsDone:
+		if gotLen != 0 {
+			t.Fatalf("%s wire length = %d, want 0 (empty string, not NULL)", q, gotLen)
+		}
+	}
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', false)`, "public, pg_catalog")
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, "public, pg_catalog")
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('default_tablespace', 'pg_default', false)`, "pg_default")
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('default_tablespace')`, "pg_default")
+
+	// Local set_config reverts on ROLLBACK
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'pg_catalog', true)`, "pg_catalog")
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, "pg_catalog")
+	mustExecOK(t, c, `ROLLBACK`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, "public, pg_catalog")
+
+	// jsonb_build_object (qualified and unqualified)
+	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('k', 'v', 'n', 1)`, `{"k":"v","n":1}`)
+	mustScalarEq(t, c, `SELECT jsonb_build_object('ok', true)`, `{"ok":true}`)
+
+	// OID inference for extended Describe
+	for _, tc := range []struct {
+		query   string
+		wantOID uint32
+	}{
+		{`SELECT pg_catalog.to_regclass('mig_items')`, OIDOID},
+		{`SELECT pg_catalog.to_regnamespace('public')`, OIDOID},
+		{`SELECT pg_catalog.current_setting('default_tablespace')`, OIDText},
+		{`SELECT pg_catalog.set_config('default_tablespace', '', false)`, OIDText},
+		{`SELECT pg_catalog.jsonb_build_object('k', 'v')`, OIDJSONB},
+	} {
+		c.parseStmt(t, "s_desc_832", tc.query, nil)
+		descPayload := append(append([]byte{'S'}, "s_desc_832"...), 0)
+		if err := c.writeMsg(msgDescribe, descPayload); err != nil {
+			t.Fatalf("write Describe: %v", err)
+		}
+		if err := c.writeMsg(msgSync, nil); err != nil {
+			t.Fatalf("write Sync: %v", err)
+		}
+		if err := c.w.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		var cols []colDesc
+		for {
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			switch typ {
+			case respRowDescription:
+				n := int(binary.BigEndian.Uint16(payload[:2]))
+				pos := 2
+				cols = make([]colDesc, n)
+				for i := 0; i < n; i++ {
+					end := bytes.IndexByte(payload[pos:], 0)
+					cols[i].Name = string(payload[pos : pos+end])
+					pos += end + 1 + 4 + 2 // skip tableOID + attnum
+					cols[i].OID = binary.BigEndian.Uint32(payload[pos : pos+4])
+					pos += 4 + 2 + 4 + 2 // skip typeOID + typlen + typmod + fmt
+				}
+			case respReadyForQuery:
+				goto descDone
+			case respError:
+				t.Fatalf("Describe(%q) error: %v", tc.query, parseErrorPayload(payload))
+			}
+		}
+	descDone:
+		if len(cols) != 1 || cols[0].OID != tc.wantOID {
+			t.Fatalf("Describe(%q) cols = %+v, want single col OID=%d", tc.query, cols, tc.wantOID)
+		}
+	}
+}

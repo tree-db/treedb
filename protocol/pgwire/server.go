@@ -3046,7 +3046,22 @@ func (c *connHandler) execSessionSQL(s string) error {
 }
 
 func (c *connHandler) queryContext(ctx context.Context) context.Context {
-	return tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(ctx, c.databaseName()), c.lookupSessionParam)
+	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
+	ctx = tdbsql.WithSessionParamLookup(ctx, c.lookupSessionParam)
+	ctx = tdbsql.WithSessionParamSetter(ctx, c.setSessionParam)
+	return ctx
+}
+
+func (c *connHandler) setSessionParam(name, value string, isLocal bool) (string, error) {
+	actualKey, _, _ := c.findSessionKey(strings.ToLower(strings.TrimSpace(name)))
+	if isLocal {
+		if c.tx != nil {
+			c.setLocalSessionParam(actualKey, value)
+		}
+		return value, nil
+	}
+	c.session[actualKey] = value
+	return value, nil
 }
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
@@ -4452,8 +4467,12 @@ func inferExprOIDWithParams(e tdbsql.Expr, scope *selectSchemaScope, params []ui
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
 		case "PG_MY_TEMP_SCHEMA", "PG_CATALOG.PG_MY_TEMP_SCHEMA",
-			"TO_REGROLE", "PG_CATALOG.TO_REGROLE":
+			"TO_REGROLE", "PG_CATALOG.TO_REGROLE",
+			"TO_REGCLASS", "PG_CATALOG.TO_REGCLASS",
+			"TO_REGNAMESPACE", "PG_CATALOG.TO_REGNAMESPACE":
 			return OIDOID
+		case "JSONB_BUILD_OBJECT", "PG_CATALOG.JSONB_BUILD_OBJECT":
+			return OIDJSONB
 		case "PG_ADVISORY_LOCK", "PG_CATALOG.PG_ADVISORY_LOCK",
 			"PG_ADVISORY_LOCK_SHARED", "PG_CATALOG.PG_ADVISORY_LOCK_SHARED",
 			"PG_ADVISORY_XACT_LOCK", "PG_CATALOG.PG_ADVISORY_XACT_LOCK",
@@ -4462,6 +4481,8 @@ func inferExprOIDWithParams(e tdbsql.Expr, scope *selectSchemaScope, params []ui
 			return OIDVoid
 		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT", "ARRAY_TO_STRING",
 			"PG_GET_INDEXDEF", "PG_CATALOG.PG_GET_INDEXDEF",
+			"CURRENT_SETTING", "PG_CATALOG.CURRENT_SETTING",
+			"SET_CONFIG", "PG_CATALOG.SET_CONFIG",
 			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
 			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
 			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":

@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	pgNamespaceCatalogOID int64 = 11
-	pgNamespacePublicOID  int64 = 2200
-	pgNamespaceInfoOID    int64 = 13405
+	pgNamespaceCatalogOID  int64 = 11
+	pgNamespacePublicOID   int64 = 2200
+	pgNamespaceInfoOID     int64 = 13405
+	pgTablespaceDefaultOID int64 = 1663
+	pgTablespaceGlobalOID  int64 = 1664
 )
 
 type pgCatalogTypeDef struct {
@@ -77,6 +79,14 @@ func normalizeVirtualCatalogName(name string) string {
 		return "pg_catalog.pg_attribute"
 	case "pg_catalog.pg_index", "pg_index":
 		return "pg_catalog.pg_index"
+	case "pg_catalog.pg_database", "pg_database":
+		return "pg_catalog.pg_database"
+	case "pg_catalog.pg_constraint", "pg_constraint":
+		return "pg_catalog.pg_constraint"
+	case "pg_catalog.pg_inherits", "pg_inherits":
+		return "pg_catalog.pg_inherits"
+	case "pg_catalog.pg_tablespace", "pg_tablespace":
+		return "pg_catalog.pg_tablespace"
 	case "information_schema.tables":
 		return "information_schema.tables"
 	case "information_schema.columns":
@@ -232,6 +242,8 @@ func buildCatalogOIDAllocator(cols []collections.CollectionMeta, views []catalog
 			for _, sc := range meta.Options.RowSchema.Columns {
 				if sc.PrimaryKey {
 					assign("pkey", meta.Name)
+					_, relName := splitCatalogRelationName(meta.Name)
+					assign("constraint", meta.Name+"."+relName+"_pkey")
 					break
 				}
 			}
@@ -321,6 +333,14 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 		tbl, err = buildPGAttributeTable(ec)
 	case "pg_catalog.pg_index":
 		tbl, err = buildPGIndexTable(ec.ctx, ec.mgr)
+	case "pg_catalog.pg_database":
+		tbl = buildPGDatabaseTable(dbName)
+	case "pg_catalog.pg_constraint":
+		tbl, err = buildPGConstraintTable(ec.ctx, ec.mgr)
+	case "pg_catalog.pg_inherits":
+		tbl = buildPGInheritsTable()
+	case "pg_catalog.pg_tablespace":
+		tbl = buildPGTablespaceTable()
 	case "information_schema.tables":
 		tbl, err = buildInfoSchemaTables(ec.ctx, ec.mgr, dbName)
 	case "information_schema.columns":
@@ -672,6 +692,25 @@ func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
 		return []catalogColumnInfo{
 			int8Col("indexrelid"), int8Col("indrelid"), int8Col("indnatts"),
 			boolCol("indisunique"), boolCol("indisprimary"), boolCol("indisvalid"),
+		}
+	case "pg_catalog.pg_database":
+		return []catalogColumnInfo{
+			int8Col("oid"), textCol("datname", true), int8Col("datdba"),
+			int8Col("encoding"), int8Col("dattablespace"),
+			boolCol("datistemplate"), boolCol("datallowconn"),
+		}
+	case "pg_catalog.pg_constraint":
+		return []catalogColumnInfo{
+			int8Col("oid"), textCol("conname", true), int8Col("connamespace"),
+			textCol("contype", true), int8Col("conrelid"), int8Col("conindid"),
+		}
+	case "pg_catalog.pg_inherits":
+		return []catalogColumnInfo{
+			int8Col("inhrelid"), int8Col("inhparent"), int8Col("inhseqno"),
+		}
+	case "pg_catalog.pg_tablespace":
+		return []catalogColumnInfo{
+			int8Col("oid"), textCol("spcname", true), int8Col("spcowner"),
 		}
 	case "information_schema.tables":
 		return []catalogColumnInfo{
@@ -1439,6 +1478,75 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 	}
 	return tbl, nil
+}
+
+func buildPGDatabaseTable(dbName string) *memTable {
+	tbl := newMemTable([]string{
+		"oid", "datname", "datdba", "encoding", "dattablespace",
+		"datistemplate", "datallowconn",
+	})
+	tbl.rows = [][]query.Value{
+		{
+			query.Int64Value(stableCatalogOID("database", dbName)),
+			query.StringValue(dbName),
+			query.Int64Value(10),
+			query.Int64Value(6), // UTF8
+			query.Int64Value(pgTablespaceDefaultOID),
+			query.BoolValue(false),
+			query.BoolValue(true),
+		},
+	}
+	return tbl
+}
+
+func buildPGConstraintTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+	tbl := newMemTable([]string{
+		"oid", "conname", "connamespace", "contype", "conrelid", "conindid",
+	})
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	oids := buildCatalogOIDAllocator(cols, views)
+	for _, meta := range cols {
+		if meta.Options.RowSchema == nil {
+			continue
+		}
+		hasPK := false
+		for _, sc := range meta.Options.RowSchema.Columns {
+			if sc.PrimaryKey {
+				hasPK = true
+				break
+			}
+		}
+		if !hasPK {
+			continue
+		}
+		schema, relName := splitCatalogRelationName(meta.Name)
+		conName := relName + "_pkey"
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.Int64Value(oids.get("constraint", meta.Name+"."+conName)),
+			query.StringValue(conName),
+			query.Int64Value(oids.get("namespace", schema)),
+			query.StringValue("p"),
+			query.Int64Value(oids.get("table", meta.Name)),
+			query.Int64Value(oids.get("pkey", meta.Name)),
+		})
+	}
+	return tbl, nil
+}
+
+func buildPGInheritsTable() *memTable {
+	return newMemTable([]string{"inhrelid", "inhparent", "inhseqno"})
+}
+
+func buildPGTablespaceTable() *memTable {
+	tbl := newMemTable([]string{"oid", "spcname", "spcowner"})
+	tbl.rows = [][]query.Value{
+		{query.Int64Value(pgTablespaceDefaultOID), query.StringValue("pg_default"), query.Int64Value(10)},
+		{query.Int64Value(pgTablespaceGlobalOID), query.StringValue("pg_global"), query.Int64Value(10)},
+	}
+	return tbl
 }
 
 func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManager, dbName string) (*memTable, error) {

@@ -1,7 +1,9 @@
 package sql
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -12,6 +14,7 @@ import (
 )
 
 type sessionParamLookupCtxKey struct{}
+type sessionParamSetterCtxKey struct{}
 
 // WithSessionParamLookup attaches a connection-scoped GUC/setting lookup
 // callback (e.g. from pgwire's active session state) to ctx so SQL
@@ -33,6 +36,29 @@ func SessionParamLookupFromContext(ctx context.Context) func(string) (string, bo
 		return nil
 	}
 	fn, _ := ctx.Value(sessionParamLookupCtxKey{}).(func(string) (string, bool))
+	return fn
+}
+
+// WithSessionParamSetter attaches a connection-scoped GUC/setting mutation
+// callback (e.g. from pgwire's active session state) to ctx so SQL
+// set_config(name, value, is_local) updates live session settings.
+func WithSessionParamSetter(ctx context.Context, fn func(name, value string, isLocal bool) (string, error)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionParamSetterCtxKey{}, fn)
+}
+
+// SessionParamSetterFromContext returns the connection-scoped GUC mutation
+// callback attached via WithSessionParamSetter, or nil if unset.
+func SessionParamSetterFromContext(ctx context.Context) func(name, value string, isLocal bool) (string, error) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(sessionParamSetterCtxKey{}).(func(name, value string, isLocal bool) (string, error))
 	return fn
 }
 
@@ -120,7 +146,37 @@ func lowerPGCatalogFunc(fn *FuncExpr, args []*query.Expr, sessionLookup func(str
 			return evalToRegRole(ctx, v)
 		}, args...), true, nil
 
-	case "CURRENT_SETTING":
+	case "TO_REGCLASS", "PG_CATALOG.TO_REGCLASS":
+		if len(args) != 1 {
+			return nil, true, schemaErr("42883", "to_regclass(text) requires 1 argument")
+		}
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
+			return evalToRegClass(ctx, sessionLookup, v)
+		}, args...), true, nil
+
+	case "TO_REGNAMESPACE", "PG_CATALOG.TO_REGNAMESPACE":
+		if len(args) != 1 {
+			return nil, true, schemaErr("42883", "to_regnamespace(text) requires 1 argument")
+		}
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
+			return evalToRegNamespace(ctx, v)
+		}, args...), true, nil
+
+	case "SET_CONFIG", "PG_CATALOG.SET_CONFIG":
+		if len(args) != 3 {
+			return nil, true, schemaErr("42883", "set_config(text, text, boolean) requires 3 arguments")
+		}
+		return query.CallCustom(upper, func(v []query.Value) (query.Value, error) {
+			return evalSetConfig(ctx, v)
+		}, args...), true, nil
+
+	case "JSONB_BUILD_OBJECT", "PG_CATALOG.JSONB_BUILD_OBJECT":
+		if len(args)%2 != 0 {
+			return nil, true, schemaErr("22023", "argument list must have even number of elements")
+		}
+		return query.CallCustom(upper, evalJSONBBuildObject, args...), true, nil
+
+	case "CURRENT_SETTING", "PG_CATALOG.CURRENT_SETTING":
 		if len(args) < 1 || len(args) > 2 {
 			return nil, true, fmt.Errorf("%w: CURRENT_SETTING requires 1 or 2 arguments", ErrSyntax)
 		}
@@ -278,6 +334,7 @@ var pgDefaultSettings = map[string]string{
 	"intervalstyle":                 "postgres",
 	"max_identifier_length":         "63",
 	"application_name":              "",
+	"default_tablespace":            "",
 	"bytea_output":                  "hex",
 	"lc_ctype":                      "C.UTF-8",
 	"lc_collate":                    "C.UTF-8",
@@ -379,6 +436,279 @@ func evalToRegType(args []query.Value) (query.Value, error) {
 	default:
 		// PostgreSQL to_regtype() returns NULL (not an error) for unknown/uninstalled types (e.g. hstore).
 		return query.NullValue(), nil
+	}
+}
+
+func evalToRegNamespace(ctx context.Context, args []query.Value) (query.Value, error) {
+	if len(args) != 1 {
+		return query.Value{}, schemaErr("42883", "to_regnamespace(text) requires 1 argument")
+	}
+	if args[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if args[0].Kind != query.KindString {
+		return query.Value{}, fmt.Errorf("%w: invalid input syntax for type regnamespace: got %s", ErrSyntax, args[0].Kind)
+	}
+	name, ok := parseRegRoleName(args[0].AsString())
+	if !ok {
+		return query.NullValue(), nil
+	}
+	switch name {
+	case "pg_catalog":
+		return query.Int64Value(pgNamespaceCatalogOID), nil
+	case "public":
+		return query.Int64Value(pgNamespacePublicOID), nil
+	case "information_schema":
+		return query.Int64Value(pgNamespaceInfoOID), nil
+	}
+	conn := catalogConn(ctx)
+	if conn == nil || conn.connector == nil || conn.connector.mgr == nil {
+		return query.NullValue(), nil
+	}
+	mgr := conn.connector.mgr
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return query.Value{}, err
+	}
+	allSchemas, _, err := mergeCatalogUserSchemas(mgr, cols, views)
+	if err != nil {
+		return query.Value{}, err
+	}
+	oids := buildCatalogOIDAllocator(cols, views)
+	for _, s := range allSchemas {
+		if s == name {
+			return query.Int64Value(oids.get("namespace", s)), nil
+		}
+	}
+	return query.NullValue(), nil
+}
+
+func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, bool), args []query.Value) (query.Value, error) {
+	if len(args) != 1 {
+		return query.Value{}, schemaErr("42883", "to_regclass(text) requires 1 argument")
+	}
+	if args[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if args[0].Kind != query.KindString {
+		return query.Value{}, fmt.Errorf("%w: invalid input syntax for type regclass: got %s", ErrSyntax, args[0].Kind)
+	}
+	parts, err := parsePGIdentString(args[0].AsString(), true)
+	if err != nil || len(parts) == 0 || len(parts) > 2 {
+		return query.NullValue(), nil
+	}
+	var wantSchema, wantRel string
+	if len(parts) == 2 {
+		wantSchema, wantRel = parts[0], parts[1]
+	} else {
+		wantRel = parts[0]
+	}
+	conn := catalogConn(ctx)
+	if conn == nil || conn.connector == nil || conn.connector.mgr == nil {
+		return query.NullValue(), nil
+	}
+	cols, views, err := listCatalogUserCollections(ctx, conn.connector.mgr)
+	if err != nil {
+		return query.Value{}, err
+	}
+	oids := buildCatalogOIDAllocator(cols, views)
+	lookupInSchema := func(schema string) (int64, bool) {
+		for _, meta := range cols {
+			s, rel := splitCatalogRelationName(meta.Name)
+			if s != schema {
+				continue
+			}
+			if rel == wantRel {
+				return oids.get("table", meta.Name), true
+			}
+			if meta.Options.RowSchema != nil {
+				for _, c := range meta.Options.RowSchema.Columns {
+					if c.PrimaryKey && rel+"_pkey" == wantRel {
+						return oids.get("pkey", meta.Name), true
+					}
+				}
+			}
+			for _, idx := range meta.Indexes {
+				if idx.Name == wantRel {
+					return oids.get("index", meta.Name+"."+idx.Name), true
+				}
+			}
+			for _, idx := range meta.TextIndexes {
+				if idx.Name == wantRel {
+					return oids.get("index", meta.Name+"."+idx.Name), true
+				}
+			}
+			for _, idx := range meta.VectorIndexes {
+				if idx.Name == wantRel {
+					return oids.get("index", meta.Name+"."+idx.Name), true
+				}
+			}
+		}
+		for _, v := range views {
+			s, rel := splitCatalogRelationName(v.name)
+			if s == schema && rel == wantRel {
+				return oids.get("view", v.name), true
+			}
+		}
+		return 0, false
+	}
+	if wantSchema != "" {
+		if oid, ok := lookupInSchema(wantSchema); ok {
+			return query.Int64Value(oid), nil
+		}
+		return query.NullValue(), nil
+	}
+	searchSchemas := []string{"public"}
+	if sessionLookup != nil {
+		if sp, ok := sessionLookup("search_path"); ok && strings.TrimSpace(sp) != "" {
+			searchSchemas = searchSchemas[:0]
+			for _, raw := range strings.Split(sp, ",") {
+				name, ok := parseRegRoleName(raw)
+				if !ok || name == "$user" {
+					continue
+				}
+				searchSchemas = append(searchSchemas, name)
+			}
+			if len(searchSchemas) == 0 {
+				searchSchemas = []string{"public"}
+			}
+		}
+	}
+	for _, s := range searchSchemas {
+		if oid, ok := lookupInSchema(s); ok {
+			return query.Int64Value(oid), nil
+		}
+	}
+	return query.NullValue(), nil
+}
+
+func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error) {
+	if len(args) != 3 {
+		return query.Value{}, schemaErr("42883", "set_config(text, text, boolean) requires 3 arguments")
+	}
+	if args[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	if args[0].Kind != query.KindString {
+		return query.Value{}, fmt.Errorf("invalid configuration parameter name type: %s", args[0].Kind)
+	}
+	name := strings.ToLower(strings.TrimSpace(args[0].AsString()))
+	if name == "" {
+		return query.Value{}, schemaErr("42704", "unrecognized configuration parameter \"\"")
+	}
+	var val string
+	if !args[1].IsNullOrMissing() {
+		val = args[1].AsString()
+	}
+	isLocal := false
+	if !args[2].IsNullOrMissing() {
+		var err error
+		isLocal, err = pgCatalogArgAsBool(args[2])
+		if err != nil {
+			return query.Value{}, err
+		}
+	}
+	if setter := SessionParamSetterFromContext(ctx); setter != nil {
+		got, err := setter(name, val, isLocal)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringValue(got), nil
+	}
+	return query.StringValue(val), nil
+}
+
+func evalJSONBBuildObject(args []query.Value) (query.Value, error) {
+	if len(args)%2 != 0 {
+		return query.Value{}, schemaErr("22023", "argument list must have even number of elements")
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i := 0; i < len(args); i += 2 {
+		k, v := args[i], args[i+1]
+		if k.IsNullOrMissing() {
+			return query.Value{}, schemaErr("22004", "argument 1: null value not allowed")
+		}
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyBytes, err := json.Marshal(jsonbObjectKeyString(k))
+		if err != nil {
+			return query.Value{}, err
+		}
+		buf.Write(keyBytes)
+		buf.WriteByte(':')
+		if err := writeJSONBValue(&buf, v); err != nil {
+			return query.Value{}, err
+		}
+	}
+	buf.WriteByte('}')
+	return query.StringValue(buf.String()), nil
+}
+
+func jsonbObjectKeyString(v query.Value) string {
+	switch v.Kind {
+	case query.KindString:
+		return v.AsString()
+	case query.KindInt64:
+		return strconv.FormatInt(v.I64, 10)
+	case query.KindUint64:
+		return strconv.FormatUint(v.U64, 10)
+	case query.KindFloat64:
+		return strconv.FormatFloat(v.F64, 'g', -1, 64)
+	case query.KindBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	default:
+		return v.AsString()
+	}
+}
+
+func writeJSONBValue(buf *bytes.Buffer, v query.Value) error {
+	switch {
+	case v.IsNullOrMissing():
+		buf.WriteString("null")
+		return nil
+	case v.Kind == query.KindBool:
+		if v.Bool {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case v.Kind == query.KindInt64:
+		buf.WriteString(strconv.FormatInt(v.I64, 10))
+		return nil
+	case v.Kind == query.KindUint64:
+		buf.WriteString(strconv.FormatUint(v.U64, 10))
+		return nil
+	case v.Kind == query.KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return schemaErr("22023", "NaN and Infinity are not supported in jsonb")
+		}
+		buf.WriteString(strconv.FormatFloat(v.F64, 'g', -1, 64))
+		return nil
+	case v.Kind == query.KindArray:
+		buf.WriteByte('[')
+		for i, elem := range v.Elems {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeJSONBValue(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	default:
+		b, err := json.Marshal(v.AsString())
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		return nil
 	}
 }
 

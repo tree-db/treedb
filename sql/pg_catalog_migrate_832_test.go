@@ -1,0 +1,233 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	tdbsql "treedb.dev/sql"
+)
+
+func TestSQLPGCatalogMigrate832Tables(t *testing.T) {
+	dir := t.TempDir()
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_items_name ON items (name)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+
+	// pg_database (qualified and unqualified)
+	for _, tbl := range []string{"pg_catalog.pg_database", "pg_database"} {
+		var oid, datdba, encoding, dattablespace int64
+		var datname string
+		var datistemplate, datallowconn bool
+		err := db.QueryRow(`SELECT oid, datname, datdba, encoding, dattablespace, datistemplate, datallowconn FROM `+tbl).
+			Scan(&oid, &datname, &datdba, &encoding, &dattablespace, &datistemplate, &datallowconn)
+		if err != nil {
+			t.Fatalf("%s query: %v", tbl, err)
+		}
+		if oid < 16384 || datname == "" || datdba != 10 || encoding != 6 || dattablespace != 1663 || datistemplate || !datallowconn {
+			t.Fatalf("%s unexpected row: oid=%d name=%q dba=%d enc=%d ts=%d tmpl=%v allow=%v",
+				tbl, oid, datname, datdba, encoding, dattablespace, datistemplate, datallowconn)
+		}
+	}
+
+	// pg_tablespace (qualified and unqualified)
+	for _, tbl := range []string{"pg_catalog.pg_tablespace", "pg_tablespace"} {
+		var defOID, globOID, owner int64
+		if err := db.QueryRow(`SELECT oid, spcowner FROM `+tbl+` WHERE spcname = 'pg_default'`).Scan(&defOID, &owner); err != nil {
+			t.Fatalf("%s pg_default: %v", tbl, err)
+		}
+		if defOID != 1663 || owner != 10 {
+			t.Fatalf("%s pg_default = (%d, %d), want (1663, 10)", tbl, defOID, owner)
+		}
+		if err := db.QueryRow(`SELECT oid FROM ` + tbl + ` WHERE spcname = 'pg_global'`).Scan(&globOID); err != nil || globOID != 1664 {
+			t.Fatalf("%s pg_global = (%d, %v), want (1664, nil)", tbl, globOID, err)
+		}
+	}
+
+	// pg_constraint (qualified and unqualified)
+	for _, tbl := range []string{"pg_catalog.pg_constraint", "pg_constraint"} {
+		var conName, conType string
+		var conOID, conNS, conRelID, conIndID int64
+		err := db.QueryRow(`SELECT c.oid, c.conname, c.connamespace, c.contype, c.conrelid, c.conindid
+			FROM `+tbl+` c
+			JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+			JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid AND i.indrelid = t.oid
+			WHERE t.relname = 'items' AND c.contype = 'p'`).
+			Scan(&conOID, &conName, &conNS, &conType, &conRelID, &conIndID)
+		if err != nil {
+			t.Fatalf("%s join query: %v", tbl, err)
+		}
+		if conOID < 16384 || conName != "items_pkey" || conNS != 2200 || conType != "p" || conRelID < 16384 || conIndID < 16384 {
+			t.Fatalf("%s unexpected row: oid=%d name=%q ns=%d type=%q rel=%d ind=%d",
+				tbl, conOID, conName, conNS, conType, conRelID, conIndID)
+		}
+		var nonPKCount int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` c
+			JOIN pg_catalog.pg_class x ON x.oid = c.conindid
+			WHERE x.relname = 'idx_items_name'`).Scan(&nonPKCount); err != nil || nonPKCount != 0 {
+			t.Fatalf("%s secondary index constraint count = (%d, %v), want (0, nil)", tbl, nonPKCount, err)
+		}
+	}
+
+	// pg_inherits (qualified and unqualified)
+	for _, tbl := range []string{"pg_catalog.pg_inherits", "pg_inherits"} {
+		var count int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + tbl + ` WHERE inhrelid = 0 AND inhparent = 0 AND inhseqno = 0`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s count = (%d, %v), want (0, nil)", tbl, count, err)
+		}
+	}
+}
+
+func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
+	dir := t.TempDir()
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE SCHEMA app`); err != nil {
+		t.Fatalf("CREATE SCHEMA app: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, name TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE app.notes (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE app.notes: %v", err)
+	}
+
+	// to_regnamespace (qualified and unqualified)
+	var nsOID int64
+	for _, q := range []string{
+		`SELECT to_regnamespace('public')`,
+		`SELECT pg_catalog.to_regnamespace('public')`,
+	} {
+		if err := db.QueryRow(q).Scan(&nsOID); err != nil || nsOID != 2200 {
+			t.Fatalf("%s = (%d, %v), want (2200, nil)", q, nsOID, err)
+		}
+	}
+	if err := db.QueryRow(`SELECT pg_catalog.to_regnamespace('pg_catalog')`).Scan(&nsOID); err != nil || nsOID != 11 {
+		t.Fatalf("to_regnamespace(pg_catalog) = (%d, %v), want (11, nil)", nsOID, err)
+	}
+	var wantAppNS, gotAppNS int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'app'`).Scan(&wantAppNS); err != nil {
+		t.Fatalf("pg_namespace app: %v", err)
+	}
+	if err := db.QueryRow(`SELECT pg_catalog.to_regnamespace('app')`).Scan(&gotAppNS); err != nil || gotAppNS != wantAppNS {
+		t.Fatalf("to_regnamespace(app) = (%d, %v), want (%d, nil)", gotAppNS, err, wantAppNS)
+	}
+	var nullOID stdsql.NullInt64
+	for _, q := range []string{
+		`SELECT pg_catalog.to_regnamespace('does_not_exist')`,
+		`SELECT pg_catalog.to_regnamespace(NULL)`,
+		`SELECT to_regnamespace('does_not_exist')`,
+	} {
+		if err := db.QueryRow(q).Scan(&nullOID); err != nil || nullOID.Valid {
+			t.Fatalf("%s = (%+v, %v), want (NULL, nil)", q, nullOID, err)
+		}
+	}
+
+	// to_regclass (qualified and unqualified)
+	var wantItemsOID, wantNotesOID int64
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'items'`).Scan(&wantItemsOID); err != nil {
+		t.Fatalf("pg_class items: %v", err)
+	}
+	if err := db.QueryRow(`SELECT oid FROM pg_catalog.pg_class WHERE relname = 'notes'`).Scan(&wantNotesOID); err != nil {
+		t.Fatalf("pg_class notes: %v", err)
+	}
+	for _, tc := range []struct {
+		q    string
+		want int64
+	}{
+		{`SELECT to_regclass('items')`, wantItemsOID},
+		{`SELECT pg_catalog.to_regclass('items')`, wantItemsOID},
+		{`SELECT pg_catalog.to_regclass('public.items')`, wantItemsOID},
+		{`SELECT pg_catalog.to_regclass('app.notes')`, wantNotesOID},
+		{`SELECT pg_catalog.to_regclass('"app"."notes"')`, wantNotesOID},
+	} {
+		var got int64
+		if err := db.QueryRow(tc.q).Scan(&got); err != nil || got != tc.want {
+			t.Fatalf("%s = (%d, %v), want (%d, nil)", tc.q, got, err, tc.want)
+		}
+	}
+	for _, q := range []string{
+		`SELECT pg_catalog.to_regclass('missing_table')`,
+		`SELECT pg_catalog.to_regclass('app.missing')`,
+		`SELECT pg_catalog.to_regclass(NULL)`,
+	} {
+		if err := db.QueryRow(q).Scan(&nullOID); err != nil || nullOID.Valid {
+			t.Fatalf("%s = (%+v, %v), want (NULL, nil)", q, nullOID, err)
+		}
+	}
+
+	// current_setting('default_tablespace') (qualified and unqualified)
+	for _, q := range []string{
+		`SELECT current_setting('default_tablespace')`,
+		`SELECT pg_catalog.current_setting('default_tablespace')`,
+	} {
+		var val string
+		if err := db.QueryRow(q).Scan(&val); err != nil || val != "" {
+			t.Fatalf("%s = (%q, %v), want ('', nil)", q, val, err)
+		}
+	}
+
+	// set_config (qualified and unqualified)
+	for _, q := range []string{
+		`SELECT set_config('search_path', 'app, public', false)`,
+		`SELECT pg_catalog.set_config('search_path', 'app, public', false)`,
+	} {
+		var val string
+		if err := db.QueryRow(q).Scan(&val); err != nil || val != "app, public" {
+			t.Fatalf("%s = (%q, %v), want ('app, public', nil)", q, val, err)
+		}
+	}
+
+	// jsonb_build_object (qualified and unqualified)
+	for _, q := range []string{
+		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,
+		`SELECT pg_catalog.jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,
+	} {
+		var raw string
+		if err := db.QueryRow(q).Scan(&raw); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			t.Fatalf("%s invalid json %q: %v", q, raw, err)
+		}
+		if obj["a"] != float64(1) || obj["b"] != "hi" || obj["c"] != true || obj["d"] != nil {
+			t.Fatalf("%s got %v", q, obj)
+		}
+	}
+	var empty string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object()`).Scan(&empty); err != nil || empty != "{}" {
+		t.Fatalf("empty jsonb_build_object = (%q, %v), want ('{}', nil)", empty, err)
+	}
+	var ignored string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
+		t.Fatalf("expected error for odd argument count")
+	} else {
+		var sqlErr *tdbsql.SQLStateError
+		if !errors.As(err, &sqlErr) || sqlErr.Code != "22023" {
+			t.Fatalf("expected SQLSTATE 22023 for odd args, got %v", err)
+		}
+	}
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object(NULL, 1)`).Scan(&ignored); err == nil {
+		t.Fatalf("expected error for NULL key")
+	} else {
+		var sqlErr *tdbsql.SQLStateError
+		if !errors.As(err, &sqlErr) || sqlErr.Code != "22004" {
+			t.Fatalf("expected SQLSTATE 22004 for NULL key, got %v", err)
+		}
+	}
+}

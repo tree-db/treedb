@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"treedb.dev/collections"
 	tdbsql "treedb.dev/sql"
 )
 
@@ -322,4 +323,72 @@ func TestDuplicateCreateTable(t *testing.T) {
 			t.Fatalf("seq_rb next id after losing rollback = %d, want 4 (sequence was reset!)", rbNextID)
 		}
 	})
+}
+
+func TestDuplicateCreateIndex(t *testing.T) {
+	db, cleanup := dupTblOpenDB(t)
+	defer cleanup()
+
+	dupTblMustExec(t, db, `CREATE TABLE accounts (id BIGINT PRIMARY KEY, email TEXT)`)
+	dupTblMustExec(t, db, `CREATE TABLE notes (id BIGINT PRIMARY KEY, owner_id BIGINT, body TEXT)`)
+
+	// Autocommit duplicate CREATE UNIQUE INDEX -> 42P07.
+	dupTblMustExec(t, db, `CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`)
+	_, err := db.Exec(`CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`)
+	dupTblWant42P07(t, err, "accounts_email_key")
+	dupTblMustExec(t, db, `CREATE UNIQUE INDEX IF NOT EXISTS "accounts_email_key" ON "accounts" ("email")`)
+
+	// Autocommit duplicate CREATE INDEX -> 42P07.
+	dupTblMustExec(t, db, `CREATE INDEX "idx_notes_owner_id" ON "notes" ("owner_id")`)
+	_, err = db.Exec(`CREATE INDEX "idx_notes_owner_id" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_notes_owner_id")
+	dupTblMustExec(t, db, `CREATE INDEX IF NOT EXISTS "idx_notes_owner_id" ON "notes" ("owner_id")`)
+
+	// Duplicate row insert violating unique index must still surface ErrUniqueIndexConflict (not 42P07).
+	dupTblMustExec(t, db, `INSERT INTO accounts (id, email) VALUES (1, 'a@example.com')`)
+	_, err = db.Exec(`INSERT INTO accounts (id, email) VALUES (2, 'a@example.com')`)
+	if !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("duplicate row insert err = %v, want ErrUniqueIndexConflict", err)
+	}
+	var se *tdbsql.SQLStateError
+	if errors.As(err, &se) && se.SQLState() == "42P07" {
+		t.Fatalf("duplicate row insert returned 42P07 instead of unique conflict: %v", err)
+	}
+
+	// Transactional duplicate of pre-existing and same-tx staged indexes -> 42P07.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	_, err = tx.Exec(`CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`)
+	dupTblWant42P07(t, err, "accounts_email_key")
+	_, err = tx.Exec(`CREATE INDEX "idx_notes_owner_id" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_notes_owner_id")
+	if _, err := tx.Exec(`CREATE INDEX "idx_notes_tx_dup" ON "notes" ("owner_id")`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("stage idx_notes_tx_dup: %v", err)
+	}
+	_, err = tx.Exec(`CREATE INDEX "idx_notes_tx_dup" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_notes_tx_dup")
+
+	// Cross-kind index-name collision in a transaction (text index then B-tree index).
+	if _, err := tx.Exec(`CREATE TEXT INDEX "idx_cross_tx" ON "notes" ("body")`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("stage text idx_cross_tx: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS "idx_cross_tx" ON "notes" ("owner_id")`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("cross-kind IF NOT EXISTS idx_cross_tx in tx: %v", err)
+	}
+	_, err = tx.Exec(`CREATE INDEX "idx_cross_tx" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_cross_tx")
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// Cross-kind index-name collision in autocommit (text index then B-tree index).
+	dupTblMustExec(t, db, `CREATE TEXT INDEX "idx_cross_auto" ON "notes" ("body")`)
+	dupTblMustExec(t, db, `CREATE INDEX IF NOT EXISTS "idx_cross_auto" ON "notes" ("owner_id")`)
+	_, err = db.Exec(`CREATE INDEX "idx_cross_auto" ON "notes" ("owner_id")`)
+	dupTblWant42P07(t, err, "idx_cross_auto")
 }

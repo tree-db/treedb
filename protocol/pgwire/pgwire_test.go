@@ -433,6 +433,7 @@ func TestPGWire_MapErrorSQLState(t *testing.T) {
 		{collections.ErrDocumentExists, SQLStateUniqueViolation},
 		{collections.ErrDuplicateDocumentID, SQLStateUniqueViolation},
 		{collections.ErrUniqueIndexConflict, SQLStateUniqueViolation},
+		{errors.New(`collections: duplicate index "idx_dup"`), SQLStateDuplicateTable},
 		{errors.New("treedb: txn conflict on key"), SQLStateSerializationFailure},
 		{ErrInFailedTxn, SQLStateInFailedTxn},
 		{context.Canceled, SQLStateQueryCanceled},
@@ -443,6 +444,37 @@ func TestPGWire_MapErrorSQLState(t *testing.T) {
 			t.Errorf("MapError(%v) = %s, want %s", tc.err, got.Code, tc.want)
 		}
 	}
+}
+
+func TestPGWire_DuplicateCreateIndexSQLState(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	mustExecOK(t, c, `CREATE TABLE "accounts" (id BIGINT PRIMARY KEY, email TEXT)`, 'I')
+	mustExecOK(t, c, `CREATE TABLE "notes" (id BIGINT PRIMARY KEY, owner_id BIGINT)`, 'I')
+
+	mustExecOK(t, c, `CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`, 'I')
+	res := c.simpleQuery(`CREATE UNIQUE INDEX "accounts_email_key" ON "accounts" ("email")`)
+	if res.err == nil || res.err.Code != SQLStateDuplicateTable {
+		t.Fatalf("duplicate CREATE UNIQUE INDEX err = %v, want SQLSTATE %s", res.err, SQLStateDuplicateTable)
+	}
+	if !strings.Contains(res.err.Message, "already exists") {
+		t.Fatalf("duplicate CREATE UNIQUE INDEX msg = %q, want substring %q", res.err.Message, "already exists")
+	}
+
+	mustExecOK(t, c, `CREATE INDEX "idx_notes_owner_id" ON "notes" ("owner_id")`, 'I')
+	res = c.simpleQuery(`CREATE INDEX "idx_notes_owner_id" ON "notes" ("owner_id")`)
+	if res.err == nil || res.err.Code != SQLStateDuplicateTable {
+		t.Fatalf("duplicate CREATE INDEX err = %v, want SQLSTATE %s", res.err, SQLStateDuplicateTable)
+	}
+	if !strings.Contains(res.err.Message, "already exists") {
+		t.Fatalf("duplicate CREATE INDEX msg = %q, want substring %q", res.err.Message, "already exists")
+	}
+
+	// Duplicate row insert violating unique index must still return SQLSTATE 23505.
+	mustExecOK(t, c, `INSERT INTO "accounts" (id, email) VALUES (1, 'a@example.com')`, 'I')
+	mustExecErrCode(t, c, `INSERT INTO "accounts" (id, email) VALUES (2, 'a@example.com')`, SQLStateUniqueViolation, 'I')
 }
 
 func TestPGWire_MaxFrameGuard(t *testing.T) {

@@ -1105,7 +1105,6 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	seenHistory := make(map[int]struct{}, len(historyCandidates))
 	prepared := make([]preparedDictCandidate, 0, len(historyCandidates)*len(dictCandidates))
 	sawZeroLiterals := false
-	zeroLitHistoryMin := 0
 	for _, historyBytes := range historyCandidates {
 		if historyBytes <= 0 {
 			continue
@@ -1120,9 +1119,6 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			continue
 		}
 		seenHistory[historyBytes] = struct{}{}
-		if zeroLitHistoryMin > 0 && historyBytes >= zeroLitHistoryMin {
-			continue
-		}
 		cacheKey := dictCacheKey(samplesHash, historyBytes)
 		dict, dictHash, ok := t.lookupCachedDict(cacheKey)
 		fromCache := ok
@@ -1132,9 +1128,6 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			if err != nil || len(dict) == 0 {
 				if isZeroLiteralsErr(err) {
 					sawZeroLiterals = true
-					if zeroLitHistoryMin == 0 || historyBytes < zeroLitHistoryMin {
-						zeroLitHistoryMin = historyBytes
-					}
 				}
 				continue
 			}

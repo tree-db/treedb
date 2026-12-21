@@ -655,8 +655,9 @@ func parseSetSearchPathValue(raw string, isNull, isLocal bool) (*SetSearchPathSt
 }
 
 type jsonbValueShape struct {
-	isJSON bool
-	elems  []jsonbValueShape
+	isJSON       bool
+	allJSONElems bool
+	elems        []jsonbValueShape
 }
 
 func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape {
@@ -666,6 +667,14 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape
 			elems[i] = classifyJSONBValueShape(elem, lookupCol)
 		}
 		return jsonbValueShape{elems: elems}
+	}
+	if id, ok := e.(*IdentExpr); ok && lookupCol != nil {
+		if typ, isArr, found := lookupCol(id); found && typ == collections.RowColJSON {
+			if isArr {
+				return jsonbValueShape{allJSONElems: true}
+			}
+			return jsonbValueShape{isJSON: true}
+		}
 	}
 	if lookupCol != nil {
 		return jsonbValueShape{isJSON: classifySQLJSONBExpr(e, lookupCol) == sqlJSONBYes || isSQLJSONTypedExpr(e)}
@@ -728,14 +737,16 @@ func writeJSONBValueWithShape(buf *bytes.Buffer, v query.Value, shape jsonbValue
 			return json.Compact(buf, raw)
 		}
 	}
-	if len(shape.elems) > 0 && v.Kind == query.KindArray {
+	if (shape.allJSONElems || len(shape.elems) > 0) && v.Kind == query.KindArray {
 		buf.WriteByte('[')
 		for i, elem := range v.Elems {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
 			var es jsonbValueShape
-			if i < len(shape.elems) {
+			if shape.allJSONElems {
+				es = jsonbValueShape{isJSON: true}
+			} else if i < len(shape.elems) {
 				es = shape.elems[i]
 			}
 			if err := writeJSONBValueWithShape(buf, elem, es); err != nil {

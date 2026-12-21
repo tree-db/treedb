@@ -450,6 +450,21 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if arrJSON != `{"arr":[{"a":1}]}` {
 		t.Fatalf("array of jsonb_build_object = %q, want %q", arrJSON, `{"arr":[{"a":1}]}`)
 	}
+
+	// Stored JSONB[] array columns embed elements as raw JSON objects.
+	if _, err := db.Exec(`CREATE TABLE jdocs_arr (id BIGINT NOT NULL PRIMARY KEY, docs JSONB[]) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE jdocs_arr: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO jdocs_arr (id, docs) VALUES (1, ARRAY['{"a":1}'::jsonb, '{"b":2}'::jsonb])`); err != nil {
+		t.Fatalf("INSERT jdocs_arr: %v", err)
+	}
+	var docsArrJSON string
+	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('docs', docs) FROM jdocs_arr WHERE id = 1`).Scan(&docsArrJSON); err != nil {
+		t.Fatalf("jsonb_build_object from JSONB[]: %v", err)
+	}
+	if docsArrJSON != `{"docs":[{"a":1},{"b":2}]}` {
+		t.Fatalf("jsonb_build_object from JSONB[] = %q, want %q", docsArrJSON, `{"docs":[{"a":1},{"b":2}]}`)
+	}
 	var ignored string
 	if err := db.QueryRow(`SELECT pg_catalog.jsonb_build_object('only_key')`).Scan(&ignored); err == nil {
 		t.Fatalf("expected error for odd argument count")

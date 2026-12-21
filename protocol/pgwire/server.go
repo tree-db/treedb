@@ -3198,8 +3198,16 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 }
 
 func (c *connHandler) restoreLocalSessionAll() {
+	var restoreSearchPath bool
+	var restoreSearchPathVal string
+	var restoreSearchPathHadPrev bool
 	for i := len(c.localSessionUndo) - 1; i >= 0; i-- {
 		e := c.localSessionUndo[i]
+		if e.key == "search_path" {
+			restoreSearchPath = true
+			restoreSearchPathVal = e.prevVal
+			restoreSearchPathHadPrev = e.hadPrev
+		}
 		if e.hadPrev {
 			c.session[e.key] = e.prevVal
 		} else {
@@ -3208,6 +3216,17 @@ func (c *connHandler) restoreLocalSessionAll() {
 	}
 	c.localSessionUndo = nil
 	c.syncHasCustomSearchPath()
+	if restoreSearchPath && c.tx == nil && c.sqlConn != nil && c.srv.mgr != nil {
+		target := "DEFAULT"
+		if restoreSearchPathHadPrev {
+			if strings.TrimSpace(restoreSearchPathVal) == "" {
+				target = "''"
+			} else {
+				target = restoreSearchPathVal
+			}
+		}
+		_, _ = c.execDB(c.baseDatabaseCtx(), "SET search_path TO "+target)
+	}
 }
 
 func (c *connHandler) rollbackLocalSessionAfterSavepoint(targetDepth int) {

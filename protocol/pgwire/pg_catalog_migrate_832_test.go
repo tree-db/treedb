@@ -150,6 +150,19 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	}
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "pre-batch")
 
+	// Failed multi-statement simple query batch also reverts SQL search_path state.
+	mustExecOK(t, c, `SET search_path TO public`, 'I')
+	spBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', false); SELECT * FROM missing_batch_tbl`)
+	if spBatchRes.err == nil {
+		t.Fatalf("expected error from failing search_path batch")
+	}
+	mustScalarEq(t, c, `SHOW search_path`, "public")
+	pubScopedBatchRes := c.simpleQuery(`SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'scoped_tbl'`)
+	if pubScopedBatchRes.err != nil || len(pubScopedBatchRes.rows) != 1 {
+		t.Fatalf("public.scoped_tbl oid lookup: %+v", pubScopedBatchRes)
+	}
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('scoped_tbl')`, string(pubScopedBatchRes.rows[0][0]))
+
 	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.
 	mustExecOK(t, c, `SET search_path TO DEFAULT`, 'I')
 	mustScalarEq(t, c, `SHOW search_path`, "public")

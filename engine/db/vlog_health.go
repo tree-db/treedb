@@ -13,10 +13,15 @@ import (
 const valueLogHealthFileName = "vlog_health.json"
 
 type valueLogSegmentHealth struct {
-	SegmentBytes int64  `json:"segment_bytes"`
-	LiveBytes    int64  `json:"live_bytes"`
-	AgeSeconds   int64  `json:"age_seconds"`
-	RewriteCount uint64 `json:"rewrite_count"`
+	SegmentBytes int64 `json:"segment_bytes"`
+	LiveBytes    int64 `json:"live_bytes"`
+	// LiveBytesKnown distinguishes a measured LiveBytes value (including 0)
+	// from an unmeasured segment whose live bytes have not yet been scanned.
+	// Pre-fix files omit this field and are treated as unknown until refreshed
+	// by an audit or rewrite.
+	LiveBytesKnown bool   `json:"live_bytes_known,omitempty"`
+	AgeSeconds     int64  `json:"age_seconds"`
+	RewriteCount   uint64 `json:"rewrite_count"`
 	// ReadHotness is reserved for future per-segment read-frequency tracking.
 	// It is persisted for schema stability but not actively updated yet.
 	ReadHotness         uint64 `json:"read_hotness"`
@@ -112,6 +117,107 @@ func advanceSegmentAgeSeconds(h valueLogSegmentHealth, now time.Time) int64 {
 	return age + delta
 }
 
+func listValueOnlyValueLogSegments(dbDir string) ([]logSegment, error) {
+	segments, err := listSegmentsInDir(resolveStorageLayout(dbDir).valueVLogDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]logSegment, 0, len(segments))
+	for _, seg := range segments {
+		if !seg.valueLog {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out, nil
+}
+
+func clampSegmentLiveBytes(h *valueLogSegmentHealth, size int64) {
+	if !h.LiveBytesKnown {
+		h.LiveBytes = 0
+		return
+	}
+	if h.LiveBytes < 0 {
+		h.LiveBytes = 0
+	} else if size > 0 && h.LiveBytes > size {
+		h.LiveBytes = size
+	}
+}
+
+func (db *DB) updateValueLogHealthFromLiveBytes(set *valuelog.Set, fileSizes map[uint32]int64, liveByID map[uint32]int64, referenced map[uint32]struct{}) error {
+	if db == nil || db.dir == "" || set == nil || liveByID == nil {
+		return nil
+	}
+	path := valueLogHealthPath(db.dir)
+	health, err := loadValueLogHealth(path)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	changed := false
+
+	for id := range health {
+		if db.isLeafLogValueFile(id, set.Files[id]) {
+			delete(health, id)
+			changed = true
+		}
+	}
+
+	files := db.valueOnlyValueLogFiles(set.Files)
+	for id, f := range files {
+		if f == nil {
+			continue
+		}
+		prev, existed := health[id]
+		h := prev
+		size, okSize := fileSizes[id]
+		if !okSize {
+			size = fileSize(f)
+		}
+		h.SegmentBytes = size
+		if live, ok := liveByID[id]; ok {
+			if live < 0 {
+				live = 0
+			} else if size > 0 && live > size {
+				live = size
+			}
+			h.LiveBytes = live
+			h.LiveBytesKnown = true
+		} else if referenced != nil {
+			if _, isRef := referenced[id]; !isRef {
+				h.LiveBytes = 0
+				h.LiveBytesKnown = true
+			} else {
+				h.LiveBytes = 0
+				h.LiveBytesKnown = false
+			}
+		} else {
+			h.LiveBytes = 0
+			h.LiveBytesKnown = false
+		}
+		if existed &&
+			prev.SegmentBytes == h.SegmentBytes &&
+			prev.LiveBytes == h.LiveBytes &&
+			prev.LiveBytesKnown == h.LiveBytesKnown &&
+			prev.LastUpdatedUnixNano > 0 {
+			continue
+		}
+		if h.LastUpdatedUnixNano == 0 {
+			h.AgeSeconds = segmentAgeSeconds(f.Path, now)
+		} else {
+			h.AgeSeconds = advanceSegmentAgeSeconds(h, now)
+		}
+		h.LastUpdatedUnixNano = now.UnixNano()
+		health[id] = h
+		changed = true
+	}
+
+	if !changed {
+		return nil
+	}
+	return saveValueLogHealth(path, health)
+}
+
 func updateValueLogHealthAfterGC(dbDir string, set *valuelog.Set, referenced map[uint32]struct{}) error {
 	path := valueLogHealthPath(dbDir)
 	health, err := loadValueLogHealth(path)
@@ -128,14 +234,14 @@ func updateValueLogHealthAfterGC(dbDir string, set *valuelog.Set, referenced map
 			size := fileSize(f)
 			h.SegmentBytes = size
 			// GC currently tracks referenced-vs-unreferenced membership, not exact
-			// per-segment live bytes. Keep any previously-computed live byte estimate
-			// for referenced segments, and clear only when a segment is unreferenced.
+			// per-segment live bytes. Keep any previously-measured live byte count
+			// for referenced segments, clear to a known zero when unreferenced, and
+			// leave unmeasured referenced segments marked unknown.
 			if _, ok := referenced[id]; !ok {
 				h.LiveBytes = 0
-			} else if h.LiveBytes < 0 {
-				h.LiveBytes = 0
-			} else if size > 0 && h.LiveBytes > size {
-				h.LiveBytes = size
+				h.LiveBytesKnown = true
+			} else {
+				clampSegmentLiveBytes(&h, size)
 			}
 			// Avoid repeated per-segment stat calls on the GC fast path. For new
 			// segments initialize from filesystem metadata once; thereafter preserve
@@ -150,14 +256,11 @@ func updateValueLogHealthAfterGC(dbDir string, set *valuelog.Set, referenced map
 		}
 	}
 
-	segments, err := listValueLogSegments(dbDir)
+	segments, err := listValueOnlyValueLogSegments(dbDir)
 	if err != nil {
 		return err
 	}
 	for _, seg := range segments {
-		if !seg.valueLog {
-			continue
-		}
 		id := seg.fileID
 		if _, ok := present[id]; ok {
 			continue
@@ -168,10 +271,9 @@ func updateValueLogHealthAfterGC(dbDir string, set *valuelog.Set, referenced map
 		}
 		if _, ok := referenced[id]; !ok {
 			h.LiveBytes = 0
-		} else if h.LiveBytes < 0 {
-			h.LiveBytes = 0
-		} else if h.SegmentBytes > 0 && h.LiveBytes > h.SegmentBytes {
-			h.LiveBytes = h.SegmentBytes
+			h.LiveBytesKnown = true
+		} else {
+			clampSegmentLiveBytes(&h, h.SegmentBytes)
 		}
 		h.AgeSeconds = segmentAgeSeconds(seg.path, now)
 		h.LastUpdatedUnixNano = now.UnixNano()
@@ -188,6 +290,14 @@ func updateValueLogHealthAfterGC(dbDir string, set *valuelog.Set, referenced map
 }
 
 func updateValueLogHealthAfterRewrite(dbDir string, oldValueIDs map[uint32]struct{}, set *valuelog.Set) error {
+	return updateValueLogHealthAfterRewriteWithDetails(dbDir, oldValueIDs, nil, nil, nil, true, set)
+}
+
+func updateValueLogHealthAfterOnlineRewrite(dbDir string, oldValueIDs, createdIDs, invalidatedIDs, referenced map[uint32]struct{}, set *valuelog.Set) error {
+	return updateValueLogHealthAfterRewriteWithDetails(dbDir, oldValueIDs, createdIDs, invalidatedIDs, referenced, false, set)
+}
+
+func updateValueLogHealthAfterRewriteWithDetails(dbDir string, oldValueIDs, createdIDs, invalidatedIDs, referenced map[uint32]struct{}, treatNonOldAsCreated bool, set *valuelog.Set) error {
 	path := valueLogHealthPath(dbDir)
 	health, err := loadValueLogHealth(path)
 	if err != nil {
@@ -201,6 +311,49 @@ func updateValueLogHealthAfterRewrite(dbDir string, oldValueIDs map[uint32]struc
 		}
 	}
 
+	applySegment := func(id uint32, size int64, segPath string, hasSize bool, useDeltaAge bool) valueLogSegmentHealth {
+		h := health[id]
+		if hasSize {
+			h.SegmentBytes = size
+		}
+		var isCreated bool
+		if treatNonOldAsCreated {
+			_, wasOld := oldValueIDs[id]
+			isCreated = !wasOld
+		} else {
+			_, isCreated = createdIDs[id]
+		}
+		if isCreated {
+			if h.RewriteCount < nextRewriteCount {
+				h.RewriteCount = nextRewriteCount
+			}
+			if referenced != nil {
+				if _, isRef := referenced[id]; isRef {
+					h.LiveBytes = h.SegmentBytes
+					h.LiveBytesKnown = true
+				} else {
+					h.LiveBytes = 0
+					h.LiveBytesKnown = true
+				}
+			} else if hasSize {
+				h.LiveBytes = h.SegmentBytes
+				h.LiveBytesKnown = true
+			}
+		} else if _, invalidated := invalidatedIDs[id]; invalidated {
+			h.LiveBytes = 0
+			h.LiveBytesKnown = false
+		} else {
+			clampSegmentLiveBytes(&h, h.SegmentBytes)
+		}
+		if useDeltaAge && h.LastUpdatedUnixNano != 0 {
+			h.AgeSeconds = advanceSegmentAgeSeconds(h, now)
+		} else {
+			h.AgeSeconds = segmentAgeSeconds(segPath, now)
+		}
+		h.LastUpdatedUnixNano = now.UnixNano()
+		return h
+	}
+
 	// Online rewrite callers can provide a current manager set and avoid an
 	// expensive directory rescan on the hot path.
 	if set != nil {
@@ -209,53 +362,24 @@ func updateValueLogHealthAfterRewrite(dbDir string, oldValueIDs map[uint32]struc
 			if f == nil {
 				continue
 			}
-			h := health[id]
-			if _, wasOld := oldValueIDs[id]; !wasOld {
-				if h.RewriteCount < nextRewriteCount {
-					h.RewriteCount = nextRewriteCount
-				}
-			}
-			size := fileSize(f)
-			h.SegmentBytes = size
-			h.LiveBytes = size
-			// Online rewrite callers pass a manager set; keep age monotonic from
-			// prior timestamps when available, but initialize from filesystem
-			// metadata when health metadata is missing/corrupt.
-			if h.LastUpdatedUnixNano == 0 {
-				h.AgeSeconds = segmentAgeSeconds(f.Path, now)
-			} else {
-				h.AgeSeconds = advanceSegmentAgeSeconds(h, now)
-			}
-			h.LastUpdatedUnixNano = now.UnixNano()
-			out[id] = h
+			out[id] = applySegment(id, fileSize(f), f.Path, true, true)
 		}
 		return saveValueLogHealth(path, out)
 	}
 
-	segments, err := listValueLogSegments(dbDir)
+	segments, err := listValueOnlyValueLogSegments(dbDir)
 	if err != nil {
 		return err
 	}
 	out := make(map[uint32]valueLogSegmentHealth, len(segments))
 	for _, seg := range segments {
-		if !seg.valueLog {
-			continue
+		info, statErr := os.Stat(seg.path)
+		var size int64
+		hasSize := statErr == nil
+		if hasSize {
+			size = info.Size()
 		}
-		id := seg.fileID
-		h := health[id]
-		if _, wasOld := oldValueIDs[id]; !wasOld {
-			if h.RewriteCount < nextRewriteCount {
-				h.RewriteCount = nextRewriteCount
-			}
-		}
-		info, err := os.Stat(seg.path)
-		if err == nil {
-			h.SegmentBytes = info.Size()
-			h.LiveBytes = info.Size()
-		}
-		h.AgeSeconds = segmentAgeSeconds(seg.path, now)
-		h.LastUpdatedUnixNano = now.UnixNano()
-		out[id] = h
+		out[seg.fileID] = applySegment(seg.fileID, size, seg.path, hasSize, false)
 	}
 	return saveValueLogHealth(path, out)
 }

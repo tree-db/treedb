@@ -2891,6 +2891,7 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 				c.recordSearchPathSetting(s, val, isLocal)
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
+			key = canonicalPGSessionParamKey(key)
 			inTx := c.tx != nil || c.implicitTx != nil || c.inImplicitBatch
 			if isLocal {
 				if inTx {

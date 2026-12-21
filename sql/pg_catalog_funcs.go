@@ -751,8 +751,8 @@ func classifyJSONBValueShape(e Expr, lookupCol sqlColTypeLookup) jsonbValueShape
 			if isNullLiteralExpr(a) {
 				continue
 			}
-			if s := classifyJSONBValueShape(a, lookupCol); s.allJSONElems {
-				return jsonbValueShape{isJSON: true, allJSONElems: true}
+			if s := classifyJSONBValueShape(a, lookupCol); s.isJSON || s.allJSONElems || len(s.elems) > 0 {
+				return s
 			}
 		}
 	}

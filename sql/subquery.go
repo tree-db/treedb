@@ -1933,7 +1933,7 @@ func (ec *extendedExecCtx) evalTableFuncZeroRow(tf *TableFunc, alias string, col
 			}
 		}
 		if hasInSub {
-			if err := ec.validateInSubqueriesZeroRow(expr, outer); err != nil {
+			if err := ec.validateInSubqueriesZeroRow(expr, emptyTbl, outer); err != nil {
 				return err
 			}
 		}
@@ -4130,7 +4130,7 @@ func replaceDeferredInSubqueriesWithNull(e Expr) Expr {
 	return out
 }
 
-func (ec *extendedExecCtx) validateInSubqueriesZeroRow(e Expr, outer *outerScope) error {
+func (ec *extendedExecCtx) validateInSubqueriesZeroRow(e Expr, emptyTbl *memTable, outer *outerScope) error {
 	if e == nil {
 		return nil
 	}
@@ -4144,9 +4144,16 @@ func (ec *extendedExecCtx) validateInSubqueriesZeroRow(e Expr, outer *outerScope
 				firstErr = err
 				return cur, false, false, nil
 			}
-			if err := ec.validateInSubqueriesZeroRow(s.Child, outer); err != nil {
+			if err := ec.validateInSubqueriesZeroRow(s.Child, emptyTbl, outer); err != nil {
 				firstErr = err
 				return cur, false, false, nil
+			}
+			if s.Child != nil {
+				child := replaceDeferredInSubqueriesWithNull(replaceDeferredSubqueriesWithNull(s.Child))
+				if _, err := compileMemExpr(child, emptyTbl, ec.params); err != nil {
+					firstErr = err
+					return cur, false, false, nil
+				}
 			}
 			if s.Query != nil {
 				tbl, err := ec.evalSelectWithMode(s.Query, outer, true)

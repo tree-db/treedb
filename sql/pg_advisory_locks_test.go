@@ -3128,6 +3128,7 @@ func TestPGAdvisoryLock_LimitZeroTableFuncDoesNotExecuteArgs(t *testing.T) {
 		`SELECT * FROM unnest(ARRAY[1]) AS u(a, b) LIMIT 0`,
 		`SELECT * FROM unnest(ARRAY[(SELECT 1, 2)]) LIMIT 0`,
 		`SELECT * FROM unnest(ARRAY[(SELECT 1), pg_advisory_lock()]) LIMIT 0`,
+		`SELECT * FROM unnest(ARRAY[pg_advisory_lock() IN (SELECT 1)]) LIMIT 0`,
 		`SELECT * FROM generate_series(1) LIMIT 0`,
 		`SELECT * FROM generate_series(1, 2) AS g(a, b) LIMIT 0`,
 	} {

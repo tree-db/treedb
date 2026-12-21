@@ -4908,7 +4908,28 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, err
 	}
 	postSet := db.valueLogManager.CurrentSetNoRefresh()
-	healthErr := updateValueLogHealthAfterRewrite(db.dir, oldValueIDs, postSet)
+	var healthSet *valuelog.Set
+	if postSet != nil {
+		healthSet = &valuelog.Set{Files: db.valueOnlyValueLogFiles(postSet.Files)}
+	}
+	createdIDs := make(map[uint32]struct{}, len(newValueIDs))
+	for _, id := range newValueIDs {
+		createdIDs[id] = struct{}{}
+	}
+	var invalidatedIDs map[uint32]struct{}
+	if stats.RecordsCopied > 0 {
+		if sourceSegmentCount > 0 {
+			if len(stats.SourceFileIDsStillReferenced) > 0 {
+				invalidatedIDs = make(map[uint32]struct{}, len(stats.SourceFileIDsStillReferenced))
+				for _, id := range stats.SourceFileIDsStillReferenced {
+					invalidatedIDs[id] = struct{}{}
+				}
+			}
+		} else {
+			invalidatedIDs = oldValueIDs
+		}
+	}
+	healthErr := updateValueLogHealthAfterOnlineRewrite(db.dir, oldValueIDs, createdIDs, invalidatedIDs, referencedAfter, healthSet)
 	var segmentsAfter int
 	var bytesAfter int64
 	if postSet != nil {

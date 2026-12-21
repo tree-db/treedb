@@ -416,7 +416,10 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 		upper := strings.ToUpper(n.Name)
 		// query/expr.go returns NULLIF's first argument unchanged when operands
 		// differ (without coercing to a merged type).
-		if upper == "NULLIF" && len(n.Args) == 2 {
+		if upper == "NULLIF" {
+			if len(n.Args) != 2 {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
 			return inferDefaultSQLType(n.Args[0], scope)
 		}
 		if upper == "COALESCE" || upper == "IFNULL" {
@@ -464,13 +467,11 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			}
 			hasFloat := false
 			hasNumeric := false
-			var arg0Type, arg1Type SQLType
+			var arg0Type SQLType
 			for i, a := range n.Args {
 				at := inferDefaultSQLType(a, scope)
 				if i == 0 {
 					arg0Type = at
-				} else if i == 1 {
-					arg1Type = at
 				}
 				switch {
 				case at.Kind == SQLTypeNull:
@@ -497,7 +498,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				}
 				return SQLType{Kind: SQLTypeInt8}
 			case "ROUND":
-				if isIntLikeKind(arg0Type.Kind) && (len(n.Args) == 1 || isIntLikeKind(arg1Type.Kind) || arg1Type.Kind == SQLTypeNull) {
+				if isIntLikeKind(arg0Type.Kind) {
 					return SQLType{Kind: SQLTypeInt8}
 				}
 				return SQLType{Kind: SQLTypeFloat8}
@@ -554,6 +555,12 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 				return SQLType{Kind: SQLTypeInt8}
 			}
 			return SQLType{Kind: SQLTypeUnknown}
+		case query.OpIsNull, query.OpIsNotNull:
+			child := inferDefaultSQLType(n.Child, scope)
+			if child.Kind == SQLTypeUnknown {
+				return SQLType{Kind: SQLTypeUnknown}
+			}
+			return SQLType{Kind: SQLTypeBool}
 		default:
 			return InferExprType(e, scope)
 		}
@@ -607,7 +614,7 @@ func inferDefaultSQLType(e Expr, scope ExprTypeScope) SQLType {
 			// rejection.
 			return InferExprType(e, scope)
 		}
-	case *ArrayExpr:
+	case *ArrayExpr, *SubscriptExpr:
 		return SQLType{Kind: SQLTypeUnknown}
 	default:
 		// Casts, literals, identifiers, etc. delegate directly to InferExprType
@@ -699,6 +706,9 @@ func mergeDefaultBranches(branches []Expr, scope ExprTypeScope) SQLType {
 func sqlTypeToVolatileDefaultType(t SQLType) (volatileDefaultType, bool) {
 	if t.Kind == SQLTypeUntypedLiteral {
 		return volatileDefaultType{rowType: collections.RowColString}, true
+	}
+	if t.Kind == SQLTypeArray {
+		return volatileDefaultType{}, false
 	}
 	rt := t.RowColType()
 	if rt == "" {

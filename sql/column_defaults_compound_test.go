@@ -527,4 +527,40 @@ func TestColumnDefaultsFixedReturnAndNotOperandValidation(t *testing.T) {
 	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_volatile_array (id INT PRIMARY KEY, b BOOLEAN[] DEFAULT ARRAY[RANDOM()])`); err == nil {
 		t.Fatal("expected CREATE TABLE bad_volatile_array to fail for volatile ArrayExpr default")
 	}
+
+	// Array-returning functions and subscript expressions remain fail-closed.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_array_func_default (id INT PRIMARY KEY, j JSONB DEFAULT CURRENT_SCHEMAS(true))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_array_func_default to fail for SQLTypeArray default")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_subscript_default (id INT PRIMARY KEY, t TEXT DEFAULT (ARRAY['a', 'b'])[CASE WHEN RANDOM() >= 0 THEN 1 ELSE 2 END])`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_subscript_default to fail for volatile SubscriptExpr default")
+	}
+
+	// ABS and NULLIF enforce exact arity (including volatile operands).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_abs_nextval_arity (id INT PRIMARY KEY, n BIGINT DEFAULT ABS(NEXTVAL('seq_abs_arity'), 1))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_abs_nextval_arity to fail for wrong ABS arity")
+	}
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_nullif_arity (id INT PRIMARY KEY, n BIGINT DEFAULT NULLIF(NEXTVAL('seq_nullif_arity')))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_nullif_arity to fail for wrong NULLIF arity")
+	}
+
+	// IS NULL / IS NOT NULL propagate unknown operand type (fail closed).
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE bad_is_null_unknown (id INT PRIMARY KEY, b BOOLEAN DEFAULT (ABS(GEN_RANDOM_UUID()) IS NULL))`); err == nil {
+		t.Fatal("expected CREATE TABLE bad_is_null_unknown to fail when operand type is unknown")
+	}
+
+	// ROUND on integer arg0 with float precision (e.g. 1.0) still preserves integer type.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE ok_round_float_prec (id INT PRIMARY KEY, n BIGINT DEFAULT (ROUND(NEXTVAL('seq_rnd_flt'), 1.0) & 1))`); err != nil {
+		t.Fatalf("CREATE TABLE ok_round_float_prec failed: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO ok_round_float_prec (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT into ok_round_float_prec failed: %v", err)
+	}
+	var rndFltN int64
+	if err := sqlDB.QueryRowContext(ctx, `SELECT n FROM ok_round_float_prec WHERE id = 1`).Scan(&rndFltN); err != nil {
+		t.Fatalf("SELECT from ok_round_float_prec failed: %v", err)
+	}
+	if rndFltN != 1 {
+		t.Fatalf("ok_round_float_prec.n: got %d, want 1", rndFltN)
+	}
 }

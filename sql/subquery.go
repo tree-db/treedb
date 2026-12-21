@@ -5630,7 +5630,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, projectedScalarTypeWith(a.fn, src.isUUIDColumn))
 		if strings.EqualFold(a.fn.Name, "ARRAY_AGG") && len(a.fn.Args) == 1 {
-			if isSQLJSONTypedExpr(a.fn.Args[0]) || classifySQLJSONBExpr(a.fn.Args[0], src.lookupColumnType) == sqlJSONBYes {
+			if shape := classifyJSONBValueShape(a.fn.Args[0], src.lookupColumnType, src.isJSONArrayColumn); shape.isJSON || shapeIsAllJSONElems(shape) {
 				setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, "JSONB[]")
 			}
 		}

@@ -2752,7 +2752,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 		session.selectionActiveIDsValid = selectionActiveIDsValid
 	}
 	if !db.readOnly && !opts.DryRun && revalidated && raw.valueLogLiveBytesBySegment != nil && set != nil {
-		if healthErr := db.updateValueLogHealthFromLiveBytes(set, raw.valueLogLiveBytesBySegment, raw.valueLogReferencedSegments); healthErr != nil && db.notifyError != nil {
+		if healthErr := db.updateValueLogHealthFromLiveBytes(set, selectionFileSizes, raw.valueLogLiveBytesBySegment, raw.valueLogReferencedSegments); healthErr != nil && db.notifyError != nil {
 			db.notifyError(fmt.Errorf("value-log health update after audit: %w", healthErr))
 		}
 	}

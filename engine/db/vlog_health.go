@@ -144,7 +144,7 @@ func clampSegmentLiveBytes(h *valueLogSegmentHealth, size int64) {
 	}
 }
 
-func (db *DB) updateValueLogHealthFromLiveBytes(set *valuelog.Set, liveByID map[uint32]int64, referenced map[uint32]struct{}) error {
+func (db *DB) updateValueLogHealthFromLiveBytes(set *valuelog.Set, fileSizes map[uint32]int64, liveByID map[uint32]int64, referenced map[uint32]struct{}) error {
 	if db == nil || db.dir == "" || set == nil || liveByID == nil {
 		return nil
 	}
@@ -170,7 +170,10 @@ func (db *DB) updateValueLogHealthFromLiveBytes(set *valuelog.Set, liveByID map[
 		}
 		prev, existed := health[id]
 		h := prev
-		size := fileSize(f)
+		size, okSize := fileSizes[id]
+		if !okSize {
+			size = fileSize(f)
+		}
 		h.SegmentBytes = size
 		if live, ok := liveByID[id]; ok {
 			if live < 0 {

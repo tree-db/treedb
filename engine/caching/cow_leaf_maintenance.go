@@ -50,6 +50,8 @@ const (
 	privateCOWCheckpointLeafPackMaxGenerations   = 12
 	privateCOWCheckpointLeafPackMaxPasses        = 8
 	privateCOWLeafGCFallbackTimeout              = 15 * time.Second
+	privateCOWLeafGCEmergencyFallbackTimeout     = 60 * time.Second
+	privateCOWLeafGCTimeoutLogMinInterval        = time.Minute
 )
 
 func privateCOWLeafPackWriteBurstGrace() time.Duration {
@@ -90,6 +92,7 @@ type privateCOWLeafPackBackoffState struct {
 	codecUpgradeDeferred atomic.Bool
 	deferredSealedGens   atomic.Int64
 	deferredSealedBytes  atomic.Int64
+	lastGCTimeoutLogNS   atomic.Int64
 }
 
 var privateCOWLeafPackBackoffs sync.Map // map[weak.Pointer[DB]]*privateCOWLeafPackBackoffState
@@ -102,6 +105,37 @@ func (db *DB) privateCOWLeafPackBackoffState() *privateCOWLeafPackBackoffState {
 		return v.(*privateCOWLeafPackBackoffState)
 	}
 	return nil
+}
+
+func (db *DB) privateCOWLeafGCFallbackTimeoutDuration() time.Duration {
+	if _, sealedBytes, ok := db.privateCOWLeafPackSealedDebt(); ok && sealedBytes >= privateCOWLeafPackEmergencyDebtBytes {
+		return privateCOWLeafGCEmergencyFallbackTimeout
+	}
+	return privateCOWLeafGCFallbackTimeout
+}
+
+func (db *DB) reportPrivateCOWLeafGCTimeout(phase string, timeout time.Duration, err error) {
+	if db == nil || db.notifyError == nil || err == nil {
+		return
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, backenddb.ErrLeafGenerationMaintenanceLimit) {
+		return
+	}
+	nowNS := time.Now().UnixNano()
+	st := db.ensurePrivateCOWLeafPackBackoffState()
+	for {
+		prev := st.lastGCTimeoutLogNS.Load()
+		if prev != 0 && nowNS-prev < int64(privateCOWLeafGCTimeoutLogMinInterval) {
+			return
+		}
+		if st.lastGCTimeoutLogNS.CompareAndSwap(prev, nowNS) {
+			break
+		}
+	}
+	sealedGens, sealedBytes, _ := db.privateCOWLeafPackSealedDebt()
+	notify := db.notifyError
+	wrapped := fmt.Errorf("cachingdb: private COW leaf GC %s timed out/limited after %s (sealed_gens=%d sealed_bytes=%d): %w", phase, timeout, sealedGens, sealedBytes, err)
+	go notify(wrapped)
 }
 
 func (db *DB) privateCOWLeafPackBackoff() (timeoutShift int, singleGenCap bool) {
@@ -589,7 +623,8 @@ func (db *DB) runPrivateCOWLeafGCOnlyLocked(parentCtx context.Context) (deletedG
 		db.poisonNativeHandoff(err)
 		return 0, 0, 0, err
 	}
-	gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(privateCOWLeafGCFallbackTimeout)
+	gcTimeout := db.privateCOWLeafGCFallbackTimeoutDuration()
+	gcCtx, gcCancel := db.leafGenerationPackMaintenanceContext(gcTimeout)
 	defer gcCancel()
 	if parentCtx != nil && parentCtx.Done() != nil {
 		stopGC := context.AfterFunc(parentCtx, gcCancel)
@@ -680,6 +715,7 @@ func (db *DB) runPrivateCOWLeafGCOnlyLocked(parentCtx context.Context) (deletedG
 			return deletedGens, deletedFiles, deletedBytes, gcErr
 		}
 		if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) || errors.Is(gcErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
+			db.reportPrivateCOWLeafGCTimeout("gc_only", gcTimeout, gcErr)
 			return deletedGens, deletedFiles, deletedBytes, nil
 		}
 		return deletedGens, deletedFiles, deletedBytes, gcErr
@@ -924,10 +960,12 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 		db.vlogCodecUpgrade.leafPackDrainPending.Store(len(stats.Plan.Candidates) > len(stats.Selection.GenerationIDs))
 	}
 	gcCtx := ctx
+	gcFallbackTimeout := timeout
 	var gcCancel context.CancelFunc
 	if packTimedOut || ctx.Err() != nil {
 		if parentCtx == nil || parentCtx.Err() == nil {
-			gcCtx, gcCancel = db.leafGenerationPackMaintenanceContext(privateCOWLeafGCFallbackTimeout)
+			gcFallbackTimeout = db.privateCOWLeafGCFallbackTimeoutDuration()
+			gcCtx, gcCancel = db.leafGenerationPackMaintenanceContext(gcFallbackTimeout)
 			defer gcCancel()
 			if parentCtx != nil && parentCtx.Done() != nil {
 				stopGC := context.AfterFunc(parentCtx, gcCancel)
@@ -1042,6 +1080,7 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 			return true, sliceCapped, gcErr
 		}
 		if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) || errors.Is(gcErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
+			db.reportPrivateCOWLeafGCTimeout("pack_followup", gcFallbackTimeout, gcErr)
 			db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
 			return true, sliceCapped, nil
 		}

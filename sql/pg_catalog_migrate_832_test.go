@@ -304,6 +304,30 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-commit local-then-nonlocal = (%q, %v), want ('persist-nonlocal', nil)", appName, err)
 	}
 
+	// Direct database/sql search_path reflects set_config in current_setting('search_path')
+	// and reverts non-local changes on ROLLBACK.
+	var curSP string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('search_path', 'app, public', false)`).Scan(&curSP); err != nil || curSP != "app, public" {
+		t.Fatalf("set_config search_path = (%q, %v), want ('app, public', nil)", curSP, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('search_path')`).Scan(&curSP); err != nil || curSP != "app, public" {
+		t.Fatalf("current_setting search_path = (%q, %v), want ('app, public', nil)", curSP, err)
+	}
+	tx, err = conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx search_path rollback: %v", err)
+	}
+	if err := tx.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('search_path', 'public', false)`).Scan(&curSP); err != nil || curSP != "public" {
+		_ = tx.Rollback()
+		t.Fatalf("tx set_config search_path = (%q, %v), want ('public', nil)", curSP, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback search_path: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('search_path')`).Scan(&curSP); err != nil || curSP != "app, public" {
+		t.Fatalf("post-rollback current_setting search_path = (%q, %v), want ('app, public', nil)", curSP, err)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

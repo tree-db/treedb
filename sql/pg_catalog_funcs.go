@@ -626,9 +626,7 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 			if err != nil {
 				return query.Value{}, err
 			}
-			if _, err := conn.execSetSearchPath(ctx, stmt); err != nil {
-				return query.Value{}, err
-			}
+			conn.setSearchPathWithUndo(stmt)
 			effective := conn.formatSearchPath()
 			if setter := SessionParamSetterFromContext(ctx); setter != nil {
 				if _, err := setter(name, effective, isLocal); err != nil {

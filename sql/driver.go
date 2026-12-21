@@ -784,10 +784,13 @@ func isASCIIAlpha(b byte) bool {
 // --- Connection ---
 
 type sqlLocalSessionUndo struct {
-	key     string
-	prevVal string
-	hadPrev bool
-	local   bool
+	key               string
+	prevVal           string
+	hadPrev           bool
+	local             bool
+	isSearchPath      bool
+	prevSearchPath    []string
+	prevSearchPathSet bool
 }
 
 type sqlSavepoint struct {
@@ -1017,6 +1020,27 @@ func (c *sqlConn) restoreLocalSessionParams() {
 	c.rollbackLocalSessionParamsTo(0)
 }
 
+func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt) {
+	if stmt.Local && c.activeTx == nil {
+		return
+	}
+	if c.activeTx != nil {
+		c.txLocalSessionUndo = append(c.txLocalSessionUndo, sqlLocalSessionUndo{
+			key:               "search_path",
+			local:             stmt.Local,
+			isSearchPath:      true,
+			prevSearchPath:    append([]string(nil), c.searchPath...),
+			prevSearchPathSet: c.searchPathSet,
+		})
+	}
+	if stmt.ResetToDefault {
+		c.searchPath, c.searchPathSet = nil, false
+		return
+	}
+	c.searchPath = append([]string(nil), stmt.Schemas...)
+	c.searchPathSet = true
+}
+
 func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bool) {
 	if len(undo) == 0 {
 		return
@@ -1036,6 +1060,11 @@ func (c *sqlConn) applySessionUndoSlice(undo []sqlLocalSessionUndo, committed bo
 				continue
 			}
 		}
+		if u.isSearchPath {
+			c.searchPath = append([]string(nil), u.prevSearchPath...)
+			c.searchPathSet = u.prevSearchPathSet
+			continue
+		}
 		if u.hadPrev {
 			if c.sessionParams == nil {
 				c.sessionParams = make(map[string]string)
@@ -1053,6 +1082,11 @@ func (c *sqlConn) rollbackLocalSessionParamsTo(undoLen int) {
 	}
 	for i := len(c.txLocalSessionUndo) - 1; i >= undoLen; i-- {
 		u := c.txLocalSessionUndo[i]
+		if u.isSearchPath {
+			c.searchPath = append([]string(nil), u.prevSearchPath...)
+			c.searchPathSet = u.prevSearchPathSet
+			continue
+		}
 		if u.hadPrev {
 			if c.sessionParams == nil {
 				c.sessionParams = make(map[string]string)

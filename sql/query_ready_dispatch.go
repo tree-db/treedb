@@ -321,6 +321,10 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 	prev := SessionParamLookupFromContext(ctx)
 	return WithSessionParamLookup(ctx, func(key string) (string, bool) {
 		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "search_path":
+			if c.searchPathSet {
+				return c.formatSearchPath(), true
+			}
 		case "treedb.aggregate_metadata":
 			if c.aggMetaModeSet {
 				return c.aggMetaMode.String(), true

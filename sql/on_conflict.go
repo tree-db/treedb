@@ -850,6 +850,7 @@ func execInsertOnConflictInTxWithTargetInner(
 	if err := ctx.Err(); err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
+	ctx = ensureColumnDefaultStatementCtx(ctx)
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
@@ -1146,7 +1147,6 @@ func execInsertOnConflictInTxWithTargetInner(
 		var (
 			defEnumCols       map[string]*persistedUserType
 			defEnumColsLoaded bool
-			defStmtCtx        context.Context
 		)
 		for aIdx, assign := range stmt.OnConflict.Assignments {
 			if meta.Options.RowSchema != nil {
@@ -1191,10 +1191,7 @@ func execInsertOnConflictInTxWithTargetInner(
 								return 0, target, nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 							}
 						}
-						if defStmtCtx == nil {
-							defStmtCtx = ensureColumnDefaultStatementCtx(ctx)
-						}
-						rv, dErr := evalColumnDefaultRowValue(defStmtCtx, defCol, mgr)
+						rv, dErr := evalColumnDefaultRowValue(ctx, defCol, mgr)
 						if dErr != nil {
 							rollbackStmt()
 							return 0, target, nil, dErr

@@ -1072,50 +1072,32 @@ func rewriteChildDeleteStmt(stmt *DeleteStmt, childName string) DeleteStmt {
 	return copied
 }
 
-type preflightedPartitionRow struct {
-	id  []byte
-	ops []compiledUpdateOp
+type preflightedUpdateOpsKey struct{}
+
+type preflightedChildUpdate struct {
+	matchedIDs [][]byte
+	perRowOps  [][]compiledUpdateOp
+	joinRes    *multiDMLJoinResult
+}
+
+func withPreflightedChildUpdate(ctx context.Context, pf *preflightedChildUpdate) context.Context {
+	if pf == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, preflightedUpdateOpsKey{}, pf)
+}
+
+func preflightedChildUpdateFromCtx(ctx context.Context) *preflightedChildUpdate {
+	if ctx == nil {
+		return nil
+	}
+	pf, _ := ctx.Value(preflightedUpdateOpsKey{}).(*preflightedChildUpdate)
+	return pf
 }
 
 type preflightedPartitionChild struct {
 	name string
-	rows []preflightedPartitionRow
-}
-
-func buildMaterializedChildRowUpdate(
-	stmt *UpdateStmt,
-	childName string,
-	row preflightedPartitionRow,
-	params []ParamValue,
-) (UpdateStmt, []ParamValue) {
-	childStmt := rewriteChildUpdateStmt(stmt, childName)
-	childStmt.From = nil
-	childStmt.FromJoins = nil
-	childStmt.Assignments = make([]Assignment, len(stmt.Assignments))
-	opIdx := 0
-	for i, a := range stmt.Assignments {
-		childStmt.Assignments[i] = a
-		childStmt.Assignments[i].parentDefaultCol = nil
-		childStmt.Assignments[i].deferredNullDefault = false
-		if opIdx < len(row.ops) {
-			op := row.ops[opIdx]
-			if strings.EqualFold(op.Path, a.Column) {
-				opIdx++
-				if op.Kind == updateOpSet && !op.IsVec {
-					childStmt.Assignments[i].Value = &LiteralExpr{Val: op.Val}
-				}
-			}
-		}
-	}
-	rowParams := make([]ParamValue, len(params)+1)
-	copy(rowParams, params)
-	rowParams[len(params)] = ParamValue{Val: query.StringValue(string(row.id))}
-	childStmt.Where = &BinaryExpr{
-		Op:    query.OpEq,
-		Left:  &IdentExpr{Parts: []string{"_id"}},
-		Right: &ParamExpr{Index: len(params)},
-	}
-	return childStmt, rowParams
+	pf   *preflightedChildUpdate
 }
 
 func partitionedUpdateHasVolatileDefault(schema *collections.RowSchema, stmt *UpdateStmt) bool {
@@ -1206,9 +1188,11 @@ func preflightPartitionedUpdateNoMove(
 			matchedIDs [][]byte
 			perRowOps  [][]compiledUpdateOp
 			sharedOps  []compiledUpdateOp
+			joinRes    *multiDMLJoinResult
 		)
 		if stmt.From != nil {
-			joinRes, err := evalMultiDMLJoin(ctx, mgr, childStmt.Table, childStmt.Alias, childStmt.From, childStmt.FromJoins, childStmt.Where, params, qOpts, budget, txLoadTable)
+			var err error
+			joinRes, err = evalMultiDMLJoin(ctx, mgr, childStmt.Table, childStmt.Alias, childStmt.From, childStmt.FromJoins, childStmt.Where, params, qOpts, budget, txLoadTable)
 			if err != nil {
 				return nil, err
 			}
@@ -1243,12 +1227,14 @@ func preflightPartitionedUpdateNoMove(
 		}
 
 		var (
-			postIDs      [][]byte
-			postDocs     [][]byte
-			capturedRows []preflightedPartitionRow
+			postIDs     [][]byte
+			postDocs    [][]byte
+			capturedIDs [][]byte
+			capturedOps [][]compiledUpdateOp
 		)
 		if capturePreflight {
-			capturedRows = make([]preflightedPartitionRow, 0, len(matchedIDs))
+			capturedIDs = make([][]byte, 0, len(matchedIDs))
+			capturedOps = make([][]compiledUpdateOp, 0, len(matchedIDs))
 		}
 		for i, id := range matchedIDs {
 			var (
@@ -1294,10 +1280,8 @@ func preflightPartitionedUpdateNoMove(
 			postIDs = append(postIDs, id)
 			postDocs = append(postDocs, post)
 			if capturePreflight {
-				capturedRows = append(capturedRows, preflightedPartitionRow{
-					id:  id,
-					ops: ops,
-				})
+				capturedIDs = append(capturedIDs, id)
+				capturedOps = append(capturedOps, ops)
 			}
 		}
 		if len(postIDs) == 0 {
@@ -1334,7 +1318,11 @@ func preflightPartitionedUpdateNoMove(
 		if capturePreflight {
 			captured = append(captured, preflightedPartitionChild{
 				name: child.Name,
-				rows: capturedRows,
+				pf: &preflightedChildUpdate{
+					matchedIDs: capturedIDs,
+					perRowOps:  capturedOps,
+					joinRes:    joinRes,
+				},
 			})
 		}
 	}
@@ -1570,28 +1558,24 @@ func execPartitionedUpdate(
 	if err != nil {
 		return 0, stats, err
 	}
+	var pfMap map[string]*preflightedChildUpdate
 	if pfChildren != nil {
-		var total int64
+		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
 		for _, pc := range pfChildren {
-			for _, r := range pc.rows {
-				if err := ctx.Err(); err != nil {
-					return total, stats, err
-				}
-				rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, r, params)
-				n, st, err := ExecUpdate(ctx, mgr, &rowStmt, rowParams, qOpts, chunkSize)
-				stats.add(st)
-				total += n
-				if err != nil {
-					return total, stats, err
-				}
-			}
+			pfMap[pc.name] = pc.pf
 		}
-		return total, stats, nil
 	}
 	var total int64
 	for _, child := range children {
+		if pfMap != nil && pfMap[child.Name] == nil {
+			continue
+		}
+		childCtx := ctx
+		if pfMap != nil {
+			childCtx = withPreflightedChildUpdate(ctx, pfMap[child.Name])
+		}
 		childStmt := rewriteChildUpdateStmt(stmt, child.Name)
-		n, st, err := ExecUpdate(ctx, mgr, &childStmt, params, qOpts, chunkSize)
+		n, st, err := ExecUpdate(childCtx, mgr, &childStmt, params, qOpts, chunkSize)
 		stats.add(st)
 		total += n
 		if err != nil {
@@ -1627,44 +1611,23 @@ func execPartitionedUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
+	var pfMap map[string]*preflightedChildUpdate
 	if pfChildren != nil {
-		pfMap := make(map[string]preflightedPartitionChild, len(pfChildren))
+		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
 		for _, pc := range pfChildren {
-			pfMap[pc.name] = pc
+			pfMap[pc.name] = pc.pf
 		}
-		rows, err := collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, qOpts, children, func(childName string) (driver.Rows, error) {
-			pc, ok := pfMap[childName]
-			if !ok || len(pc.rows) == 0 {
-				return nil, nil
-			}
-			var outCols []string
-			var outRows [][]query.Value
-			for _, row := range pc.rows {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, row, params)
-				r, st, err := execUpdateReturning(ctx, mgr, &rowStmt, rowParams, qOpts, chunkSize)
-				stats.add(st)
-				if err != nil {
-					return nil, err
-				}
-				cols, rows, err := drainReturningMemTableRows(r)
-				if err != nil {
-					return nil, err
-				}
-				if len(outCols) == 0 {
-					outCols = cols
-				}
-				outRows = append(outRows, rows...)
-			}
-			return &memTableRows{cols: outCols, rows: outRows}, nil
-		})
-		return rows, stats, err
 	}
 	rows, err := collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, qOpts, children, func(childName string) (driver.Rows, error) {
+		if pfMap != nil && pfMap[childName] == nil {
+			return nil, nil
+		}
+		childCtx := ctx
+		if pfMap != nil {
+			childCtx = withPreflightedChildUpdate(ctx, pfMap[childName])
+		}
 		childStmt := rewriteChildUpdateStmt(stmt, childName)
-		r, st, rErr := execUpdateReturning(ctx, mgr, &childStmt, params, qOpts, chunkSize)
+		r, st, rErr := execUpdateReturning(childCtx, mgr, &childStmt, params, qOpts, chunkSize)
 		stats.add(st)
 		return r, rErr
 	})
@@ -1709,24 +1672,25 @@ func execPartitionedUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
+	var pfMap map[string]*preflightedChildUpdate
+	if pfChildren != nil {
+		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
+		for _, pc := range pfChildren {
+			pfMap[pc.name] = pc.pf
+		}
+	}
 	var total int64
 	if err := withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
-		if pfChildren != nil {
-			for _, pc := range pfChildren {
-				for _, r := range pc.rows {
-					rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, r, params)
-					n, uErr := execUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &rowStmt, rowParams, qOpts)
-					if uErr != nil {
-						return uErr
-					}
-					total += n
-				}
-			}
-			return nil
-		}
 		for _, child := range children {
+			if pfMap != nil && pfMap[child.Name] == nil {
+				continue
+			}
+			childCtx := ctx
+			if pfMap != nil {
+				childCtx = withPreflightedChildUpdate(ctx, pfMap[child.Name])
+			}
 			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
-			n, uErr := execUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
+			n, uErr := execUpdateInTx(childCtx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
 			if uErr != nil {
 				return uErr
 			}
@@ -1761,44 +1725,26 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
+	var pfMap map[string]*preflightedChildUpdate
+	if pfChildren != nil {
+		pfMap = make(map[string]*preflightedChildUpdate, len(pfChildren))
+		for _, pc := range pfChildren {
+			pfMap[pc.name] = pc.pf
+		}
+	}
 	var out driver.Rows
 	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
-		if pfChildren != nil {
-			pfMap := make(map[string]preflightedPartitionChild, len(pfChildren))
-			for _, pc := range pfChildren {
-				pfMap[pc.name] = pc
-			}
-			var rErr error
-			out, rErr = collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
-				pc, ok := pfMap[childName]
-				if !ok || len(pc.rows) == 0 {
-					return nil, nil
-				}
-				var outCols []string
-				var outRows [][]query.Value
-				for _, row := range pc.rows {
-					rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, row, params)
-					r, err := c.execUpdateReturningInTx(ctx, &rowStmt, rowParams)
-					if err != nil {
-						return nil, err
-					}
-					cols, rows, err := drainReturningMemTableRows(r)
-					if err != nil {
-						return nil, err
-					}
-					if len(outCols) == 0 {
-						outCols = cols
-					}
-					outRows = append(outRows, rows...)
-				}
-				return &memTableRows{cols: outCols, rows: outRows}, nil
-			})
-			return rErr
-		}
 		var rErr error
 		out, rErr = collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
+			if pfMap != nil && pfMap[childName] == nil {
+				return nil, nil
+			}
+			childCtx := ctx
+			if pfMap != nil {
+				childCtx = withPreflightedChildUpdate(ctx, pfMap[childName])
+			}
 			childStmt := rewriteChildUpdateStmt(stmt, childName)
-			return c.execUpdateReturningInTx(ctx, &childStmt, params)
+			return c.execUpdateReturningInTx(childCtx, &childStmt, params)
 		})
 		return rErr
 	}); err != nil {

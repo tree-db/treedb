@@ -1785,13 +1785,23 @@ func execUpdateReturning(
 
 	// Multi-table UPDATE ... FROM ... RETURNING execution.
 	if stmt.From != nil {
-		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
-		if err != nil {
-			return nil, stats, err
-		}
-		allOps, err := evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
-		if err != nil {
-			return nil, stats, err
+		var (
+			joinRes *multiDMLJoinResult
+			allOps  [][]compiledUpdateOp
+			err     error
+		)
+		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+			joinRes = pf.joinRes
+			allOps = pf.perRowOps
+		} else {
+			joinRes, err = evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
+			if err != nil {
+				return nil, stats, err
+			}
+			allOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+			if err != nil {
+				return nil, stats, err
+			}
 		}
 		for _, rowOps := range allOps {
 			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
@@ -1852,6 +1862,59 @@ func execUpdateReturning(
 
 	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, stats, err
+	}
+
+	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		matchedIDs := make([][]byte, 0, len(pf.matchedIDs))
+		postDocs := make([][]byte, 0, len(pf.matchedIDs))
+		rowOpsList := make([][]compiledUpdateOp, 0, len(pf.matchedIDs))
+		for i, id := range pf.matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			cur, found, err := col.GetInto(id, nil)
+			if err != nil {
+				return nil, stats, err
+			}
+			if !found {
+				continue
+			}
+			rowOps := pf.perRowOps[i]
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, schema, stmt.Table, id, format, cur, nil, false, rowOps)
+			if err != nil {
+				return nil, stats, err
+			}
+			postDoc := cur
+			if changed {
+				postDoc = repl
+			}
+			if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+				return nil, stats, err
+			}
+			matchedIDs = append(matchedIDs, id)
+			postDocs = append(postDocs, postDoc)
+			rowOpsList = append(rowOpsList, rowOps)
+		}
+		src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
+		if err != nil {
+			return nil, stats, err
+		}
+		registerReturningTableAlias(src, stmt.Alias)
+		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+		if err != nil {
+			return nil, stats, err
+		}
+		for i, id := range matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
+			stats.add(st)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
+		return rows, stats, nil
 	}
 
 	ctx = ensureColumnDefaultStatementCtx(ctx)

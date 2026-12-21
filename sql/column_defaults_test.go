@@ -3760,3 +3760,128 @@ func TestColumnDefaultsPartitionedAttachedChildVolatileParentDefault(t *testing.
 		t.Fatalf("parent seq currval=%d (err=%v), want 104", cur, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedUpdateFromReturningAndPKShift(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Captured partitioned UPDATE ... FROM ... RETURNING preserves FROM columns.
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_ufr_s', 10)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_ufr_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr (id INT NOT NULL, k INT NOT NULL DEFAULT nextval('part_ufr_s'), v TEXT) PARTITION BY RANGE (k)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr_c1 PARTITION OF part_ufr FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_ufr_src (id INT PRIMARY KEY, note TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE part_ufr_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_ufr (id, k, v) VALUES (50, 50, 'x')`); err != nil {
+		t.Fatalf("INSERT part_ufr: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_ufr_src (id, note) VALUES (50, 'from-note')`); err != nil {
+		t.Fatalf("INSERT part_ufr_src: %v", err)
+	}
+
+	var retK int64
+	var retNote string
+	if err := conn.QueryRowContext(ctx, `UPDATE part_ufr SET k = DEFAULT FROM part_ufr_src s WHERE part_ufr.id = s.id RETURNING part_ufr.k, s.note`).Scan(&retK, &retNote); err != nil {
+		t.Fatalf("UPDATE FROM RETURNING volatile partition key: %v", err)
+	}
+	if retK != 11 || retNote != "from-note" {
+		t.Fatalf("UPDATE FROM RETURNING got (k=%d, note=%q), want (11, \"from-note\")", retK, retNote)
+	}
+
+	// Same inside an explicit transaction.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_ufr_src SET note = 'tx-note' WHERE id = 50`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRowContext(ctx, `UPDATE part_ufr SET k = DEFAULT FROM part_ufr_src s WHERE part_ufr.id = s.id RETURNING part_ufr.k, s.note`).Scan(&retK, &retNote); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE FROM RETURNING volatile partition key: %v", err)
+	}
+	if retK != 12 || retNote != "tx-note" {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE FROM RETURNING got (k=%d, note=%q), want (12, \"tx-note\")", retK, retNote)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Statement-wide PK shift (1 -> 2, 2 -> 3) within one partition.
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_shift_s', 1)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_shift_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_shift (id INT PRIMARY KEY DEFAULT nextval('part_shift_s'), tag TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_shift: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_shift_c1 PARTITION OF part_shift FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_shift_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_shift (id, tag) VALUES (1, 'a'), (2, 'b')`); err != nil {
+		t.Fatalf("INSERT part_shift: %v", err)
+	}
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_shift SET id = DEFAULT`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("statement-wide PK shift 1->2, 2->3 failed: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_shift_s')`).Scan(&cur); err != nil || cur != 3 {
+		t.Fatalf("part_shift_s currval=%d (err=%v), want 3", cur, err)
+	}
+	var oldTag string
+	if err := conn.QueryRowContext(ctx, `SELECT tag FROM part_shift WHERE id = 1`).Scan(&oldTag); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=1 should be gone after shift, got tag=%q err=%v", oldTag, err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM part_shift WHERE id IN (2, 3)`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("expected 2 shifted rows at ids {2,3}, got cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestColumnDefaultsOnConflictSharedStatementClock(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE oc_clk (id INT PRIMARY KEY, v TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("CREATE TABLE oc_clk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_clk (id, v) VALUES (1, 'old1'), (2, 'old2')`); err != nil {
+		t.Fatalf("INSERT oc_clk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO oc_clk (id, v) VALUES (1, 'new1'), (2, 'new2') ON CONFLICT (id) DO UPDATE SET updated_at = DEFAULT`); err != nil {
+		t.Fatalf("ON CONFLICT DO UPDATE SET updated_at = DEFAULT: %v", err)
+	}
+	var t1, t2 string
+	if err := db.QueryRowContext(ctx, `SELECT updated_at::text FROM oc_clk WHERE id = 1`).Scan(&t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT updated_at::text FROM oc_clk WHERE id = 2`).Scan(&t2); err != nil {
+		t.Fatal(err)
+	}
+	if t1 == "" || t1 != t2 {
+		t.Fatalf("expected identical NOW() timestamp across conflicting rows in one statement, got t1=%q t2=%q", t1, t2)
+	}
+}

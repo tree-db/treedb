@@ -1669,42 +1669,53 @@ func (c *sqlConn) execUpdateReturningInTx(
 		rowIndices []int
 	)
 	if stmt.From != nil {
-		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
-			return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
-		}
-		var err error
-		joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
-		if err != nil {
-			return nil, err
-		}
-		perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
-		if err != nil {
-			return nil, err
+		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+			joinRes = pf.joinRes
+			perRowOps = pf.perRowOps
+			ids = pf.matchedIDs
+		} else {
+			txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+				return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
+			}
+			var err error
+			joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
+			if err != nil {
+				return nil, err
+			}
+			perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+			if err != nil {
+				return nil, err
+			}
+			ids = joinRes.matchedIDs
 		}
 		for _, rowOps := range perRowOps {
 			if err := validateUpdateOpsEnumColumns(ctx, c.connector.mgr, stmt.Table, rowOps); err != nil {
 				return nil, err
 			}
 		}
-		ids = joinRes.matchedIDs
 	} else {
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
-		ctx = ensureColumnDefaultStatementCtx(ctx)
-		var err error
-		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
-		if err != nil {
-			return nil, err
-		}
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
-			return nil, err
-		} else if ok {
-			ids = [][]byte{pointID}
+		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+			perRowOps = pf.perRowOps
+			ids = pf.matchedIDs
 		} else {
-			ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+			ctx = ensureColumnDefaultStatementCtx(ctx)
+			var err error
+			singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 			if err != nil {
 				return nil, err
+			}
+			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+				return nil, err
+			} else if ok {
+				ids = [][]byte{pointID}
+			} else {
+				ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1737,7 +1748,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			continue
 		}
 		rowOps := singleOps
-		if joinRes != nil {
+		if perRowOps != nil {
 			rowOps = perRowOps[i]
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
@@ -2409,7 +2420,15 @@ func execUpdateInTx(
 		singleOps []compiledUpdateOp
 		perRowOps [][]compiledUpdateOp
 	)
-	if stmt.From != nil {
+	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		perRowOps = pf.perRowOps
+		ids = pf.matchedIDs
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+				return 0, err
+			}
+		}
+	} else if stmt.From != nil {
 		budget := newMemBudget(qOpts)
 		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
 			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)

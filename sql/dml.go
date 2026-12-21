@@ -295,13 +295,23 @@ func execUpdateCore(
 	// Multi-table UPDATE ... FROM execution.
 	if stmt.From != nil {
 		budget := newMemBudget(qOpts)
-		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
-		if err != nil {
-			return 0, stats, err
-		}
-		allOps, err := evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
-		if err != nil {
-			return 0, stats, err
+		var (
+			joinRes *multiDMLJoinResult
+			allOps  [][]compiledUpdateOp
+			err     error
+		)
+		if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+			joinRes = pf.joinRes
+			allOps = pf.perRowOps
+		} else {
+			joinRes, err = evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
+			if err != nil {
+				return 0, stats, err
+			}
+			allOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+			if err != nil {
+				return 0, stats, err
+			}
 		}
 		for _, rowOps := range allOps {
 			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
@@ -321,6 +331,25 @@ func execUpdateCore(
 				return totalAffected, stats, err
 			}
 			affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, allOps[i])
+			stats.add(st)
+			totalAffected += affected
+			if err != nil {
+				return totalAffected, stats, err
+			}
+		}
+		return totalAffected, stats, nil
+	}
+
+	if pf := preflightedChildUpdateFromCtx(ctx); pf != nil {
+		if len(pf.matchedIDs) == 0 {
+			return 0, stats, nil
+		}
+		var totalAffected int64
+		for i, id := range pf.matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return totalAffected, stats, err
+			}
+			affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, pf.perRowOps[i])
 			stats.add(st)
 			totalAffected += affected
 			if err != nil {

@@ -241,10 +241,24 @@ func TestVacuumIndexOnlineConcurrentWritesLeafGenerationStateVersionRace(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// Ensure foreground writers are actively committing before VacuumIndexOnline starts.
+	for warmDeadline := time.Now().Add(5 * time.Second); written.Load() == 0 && time.Now().Before(warmDeadline); {
+		select {
+		case err := <-errCh:
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	warmupWrites := written.Load()
+
 	// Run online vacuums concurrently with foreground writers; bounded catch-up
 	// aborts under heavy concurrent writes are expected and retried.
 	succeeded := 0
-	for attempt := 0; attempt < 10 && succeeded < 2; attempt++ {
+	for attempt := 0; attempt < 20 && (succeeded < 2 || written.Load() == warmupWrites); attempt++ {
 		err := d.VacuumIndexOnline(ctx)
 		if errors.Is(err, ErrVacuumConcurrentMutation) {
 			continue
@@ -263,8 +277,8 @@ func TestVacuumIndexOnlineConcurrentWritesLeafGenerationStateVersionRace(t *test
 	for err := range errCh {
 		t.Fatal(err)
 	}
-	if written.Load() == 0 {
-		t.Fatal("expected concurrent foreground writes during VacuumIndexOnline")
+	if written.Load() <= warmupWrites {
+		t.Fatalf("expected concurrent foreground writes during VacuumIndexOnline (warmup=%d final=%d)", warmupWrites, written.Load())
 	}
 	if succeeded == 0 {
 		t.Fatal("expected at least one VacuumIndexOnline pass to complete")

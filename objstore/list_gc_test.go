@@ -2690,3 +2690,312 @@ func TestPublishManifestConditional_VersionedWriteFencedAgainstGC(t *testing.T) 
 		}
 	})
 }
+
+func TestGarbageCollectRemote_RollbackPointerRetention(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	const prefix = "rb-gc"
+
+	t.Run("RetainsRollbackTargetAndReferencedObjects", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+
+		mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")},
+			map[string][]byte{"column_assets/t/000001.tca": []byte("col-old")}, false)
+		mRollback := env.publishSyntheticSnapshot(t, "snap-prev", now.Add(-4*time.Hour), now.Add(-4*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-prev")},
+			map[string][]byte{"column_assets/t/000002.tca": []byte("col-prev")}, false)
+		mLive := env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000003.log": []byte("seg-live")},
+			map[string][]byte{"column_assets/t/000003.tca": []byte("col-live")}, true)
+
+		env.putAt(t, "previous_snapshot.json", []byte(`{"snapshot_id":"snap-prev"}`), now.Add(-1*time.Hour))
+
+		stats, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			RollbackPointerKey:  "previous_snapshot.json",
+			KeepRecentSnapshots: 1,
+			Now:                 func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("GarbageCollectRemote: %v", err)
+		}
+		if stats.SnapshotsRetained != 2 {
+			t.Fatalf("SnapshotsRetained=%d want 2", stats.SnapshotsRetained)
+		}
+		if stats.ExpiredManifestsDeleted != 1 || stats.UnreferencedObjectsDeleted != 3 {
+			t.Fatalf("unexpected deletion stats: %+v", stats)
+		}
+		// Rollback snapshot and all referenced objects must survive.
+		for _, keep := range []string{
+			"previous_snapshot.json",
+			"snapshots/snap-prev/manifest.json",
+			mRollback.MetaFile,
+			mRollback.RemoteSegments[0].ObjectKey,
+			mRollback.RemoteColumnAssets[0].ObjectKey,
+			"snapshots/snap-live/manifest.json",
+			mLive.MetaFile,
+			mLive.RemoteSegments[0].ObjectKey,
+			mLive.RemoteColumnAssets[0].ObjectKey,
+		} {
+			if !env.exists(keep) {
+				t.Fatalf("expected retained object %q to exist", keep)
+			}
+		}
+		// Unreferenced older snapshot and its objects must be deleted.
+		for _, gone := range []string{
+			"snapshots/snap-old/manifest.json",
+			mOld.MetaFile,
+			mOld.RemoteSegments[0].ObjectKey,
+			mOld.RemoteColumnAssets[0].ObjectKey,
+		} {
+			if env.exists(gone) {
+				t.Fatalf("expected expired object %q to be deleted", gone)
+			}
+		}
+	})
+
+	t.Run("MissingRollbackPointerAllowed", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")}, nil, false)
+		env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-live")}, nil, true)
+
+		stats, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			RollbackPointerKey:  "previous_snapshot.json",
+			KeepRecentSnapshots: 1,
+			Now:                 func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("GarbageCollectRemote with missing rollback pointer: %v", err)
+		}
+		if stats.ExpiredManifestsDeleted != 1 || env.exists(mOld.RemoteSegments[0].ObjectKey) {
+			t.Fatalf("expected snap-old deleted, stats=%+v", stats)
+		}
+	})
+
+	t.Run("ExplicitNullSnapshotIDMeansNoRollbackTarget", func(t *testing.T) {
+		mb := objstore.NewMemoryBackend()
+		env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+		mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")}, nil, false)
+		env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+			map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-live")}, nil, true)
+		env.putAt(t, "previous_snapshot.json", []byte(`{"snapshot_id": null}`), now.Add(-1*time.Hour))
+
+		stats, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+			RollbackPointerKey:  "previous_snapshot.json",
+			KeepRecentSnapshots: 1,
+			Now:                 func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("GarbageCollectRemote with null rollback snapshot_id: %v", err)
+		}
+		if stats.SnapshotsRetained != 1 || stats.ExpiredManifestsDeleted != 1 || env.exists(mOld.RemoteSegments[0].ObjectKey) {
+			t.Fatalf("expected snap-old collected when rollback snapshot_id is null, stats=%+v", stats)
+		}
+	})
+
+	t.Run("MalformedAndInvalidRollbackPointerFailClosed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			key     string
+			payload string
+			setFile bool
+		}{
+			{name: "InvalidKeyTraversal", key: "../previous_snapshot.json", setFile: false},
+			{name: "MalformedJSON", key: "previous_snapshot.json", payload: `{bad`, setFile: true},
+			{name: "NullRootJSON", key: "previous_snapshot.json", payload: `null`, setFile: true},
+			{name: "ArrayRootJSON", key: "previous_snapshot.json", payload: `["snap-old"]`, setFile: true},
+			{name: "StringRootJSON", key: "previous_snapshot.json", payload: `"snap-old"`, setFile: true},
+			{name: "MissingSnapshotIDField", key: "previous_snapshot.json", payload: `{}`, setFile: true},
+			{name: "EmptySnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":""}`, setFile: true},
+			{name: "WhitespaceSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":" snap-old "}`, setFile: true},
+			{name: "TraversalSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":"../evil"}`, setFile: true},
+			{name: "SlashSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":"a/b"}`, setFile: true},
+			{name: "NumericSnapshotID", key: "previous_snapshot.json", payload: `{"snapshot_id":123}`, setFile: true},
+			{name: "TrailingGarbage", key: "previous_snapshot.json", payload: `{"snapshot_id":null} {}`, setFile: true},
+			{name: "MissingReferencedManifest", key: "previous_snapshot.json", payload: `{"snapshot_id":"snap-does-not-exist"}`, setFile: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mb := objstore.NewMemoryBackend()
+				env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+				mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+					map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")}, nil, false)
+				env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+					map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-live")}, nil, true)
+				if tc.setFile {
+					env.putAt(t, tc.key, []byte(tc.payload), now.Add(-1*time.Hour))
+				}
+
+				if _, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+					RollbackPointerKey:  tc.key,
+					KeepRecentSnapshots: 1,
+					Now:                 func() time.Time { return now },
+				}); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if !env.exists("snapshots/snap-old/manifest.json") || !env.exists(mOld.RemoteSegments[0].ObjectKey) {
+					t.Fatalf("fail-closed violation for %s: expired snapshot or object was deleted", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestGarbageCollectRemote_LiveVsSnapshotManifestDriftFailClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	const prefix = "drift-gc"
+
+	cases := []struct {
+		name   string
+		mutate func(m *objstore.SnapshotManifest)
+	}{
+		{
+			name: "MetaFileDrift",
+			mutate: func(m *objstore.SnapshotManifest) {
+				m.MetaFile = "snapshots/snap-live/other-meta.tar.zst"
+			},
+		},
+		{
+			name: "MetaSHA256Drift",
+			mutate: func(m *objstore.SnapshotManifest) {
+				m.MetaSHA256 = strings.Repeat("a", 64)
+			},
+		},
+		{
+			name: "MetaBytesDrift",
+			mutate: func(m *objstore.SnapshotManifest) {
+				m.MetaBytes++
+			},
+		},
+		{
+			name: "RemoteSegmentsDrift",
+			mutate: func(m *objstore.SnapshotManifest) {
+				m.RemoteSegments[0].Bytes++
+			},
+		},
+		{
+			name: "RemoteColumnAssetsDrift",
+			mutate: func(m *objstore.SnapshotManifest) {
+				m.RemoteColumnAssets[0].SHA256 = strings.Repeat("b", 64)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := objstore.NewMemoryBackend()
+			env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+			mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-5*time.Hour), now.Add(-5*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000001.log": []byte("seg-old")}, nil, false)
+			mLive := env.publishSyntheticSnapshot(t, "snap-live", now.Add(-1*time.Hour), now.Add(-1*time.Hour),
+				map[string][]byte{"value_vlog/value-l0-000002.log": []byte("seg-live")},
+				map[string][]byte{"column_assets/t/000002.tca": []byte("col-live")}, true)
+
+			drifted := *mLive
+			drifted.RemoteSegments = append([]objstore.RemoteObjectRef(nil), mLive.RemoteSegments...)
+			drifted.RemoteColumnAssets = append([]objstore.RemoteObjectRef(nil), mLive.RemoteColumnAssets...)
+			tc.mutate(&drifted)
+			rawDrifted, err := json.Marshal(&drifted)
+			if err != nil {
+				t.Fatalf("marshal drifted manifest: %v", err)
+			}
+			env.putAt(t, "manifest.json", rawDrifted, now.Add(-30*time.Minute))
+
+			if _, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+				KeepRecentSnapshots: 1,
+				Now:                 func() time.Time { return now },
+			}); err == nil || !strings.Contains(err.Error(), "drifted") {
+				t.Fatalf("expected drift error for %s, got %v", tc.name, err)
+			}
+			if !env.exists("snapshots/snap-old/manifest.json") || !env.exists(mOld.RemoteSegments[0].ObjectKey) {
+				t.Fatalf("fail-closed violation for %s: deleted objects despite live/snapshot drift", tc.name)
+			}
+		})
+	}
+}
+
+func TestGarbageCollectRemote_ByteAccounting(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	const prefix = "acct-gc"
+
+	mb := objstore.NewMemoryBackend()
+	env := &gcTestEnv{mb: mb, prefix: prefix, now: now}
+
+	// Expired old snapshot (manifest + meta + seg) -> deleted (BytesReclaimed).
+	mOld := env.publishSyntheticSnapshot(t, "snap-old", now.Add(-6*time.Hour), now.Add(-6*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000001.log": []byte("old-segment-bytes-12345")}, nil, false)
+	// Expired-by-retention snapshot whose manifest is TOO NEW -> manifest skipped
+	// (SkippedTooNewBytes); its meta & seg stay retained (BytesRetained).
+	mTooNew := env.publishSyntheticSnapshot(t, "snap-too-new", now.Add(-5*time.Hour), now.Add(-5*time.Minute),
+		map[string][]byte{"value_vlog/value-l0-000002.log": []byte("toonew-seg")}, nil, false)
+	// Live snapshot -> all retained (BytesRetained).
+	mLive := env.publishSyntheticSnapshot(t, "snap-live", now.Add(-2*time.Hour), now.Add(-2*time.Hour),
+		map[string][]byte{"value_vlog/value-l0-000003.log": []byte("live-seg-payload")},
+		map[string][]byte{"column_assets/t/000003.tca": []byte("live-col")}, true)
+
+	// Unreferenced old object -> deleted (BytesReclaimed).
+	oldOrphanData := []byte("orphan-old-data")
+	oldOrphanSHA := testSHA256(oldOrphanData)
+	oldOrphanKey := fmt.Sprintf("objects/%s/%s/orphan-old.log", oldOrphanSHA[:2], oldOrphanSHA)
+	env.putAt(t, oldOrphanKey, oldOrphanData, now.Add(-6*time.Hour))
+
+	// Unreferenced too-new object -> skipped (SkippedTooNewBytes).
+	newOrphanData := []byte("orphan-new-data-987654")
+	newOrphanSHA := testSHA256(newOrphanData)
+	newOrphanKey := fmt.Sprintf("objects/%s/%s/orphan-new.log", newOrphanSHA[:2], newOrphanSHA)
+	env.putAt(t, newOrphanKey, newOrphanData, now.Add(-2*time.Minute))
+
+	sizeOf := func(relKey string) int64 {
+		meta, err := mb.Stat(ctx, prefix+"/"+relKey)
+		if err != nil {
+			t.Fatalf("Stat(%q): %v", relKey, err)
+		}
+		return meta.Size
+	}
+
+	wantReclaimed := sizeOf("snapshots/snap-old/manifest.json") +
+		sizeOf(mOld.MetaFile) +
+		sizeOf(mOld.RemoteSegments[0].ObjectKey) +
+		sizeOf(oldOrphanKey)
+
+	wantSkippedBytes := sizeOf("snapshots/snap-too-new/manifest.json") +
+		sizeOf(newOrphanKey)
+
+	wantRetained := sizeOf("snapshots/snap-live/manifest.json") +
+		sizeOf(mLive.MetaFile) +
+		sizeOf(mLive.RemoteSegments[0].ObjectKey) +
+		sizeOf(mLive.RemoteColumnAssets[0].ObjectKey) +
+		sizeOf(mTooNew.MetaFile) +
+		sizeOf(mTooNew.RemoteSegments[0].ObjectKey)
+
+	stats, err := objstore.GarbageCollectRemote(ctx, mb, prefix, objstore.GCOptions{
+		KeepRecentSnapshots: 1,
+		MinObjectAge:        30 * time.Minute,
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("GarbageCollectRemote: %v", err)
+	}
+	if stats.BytesReclaimed != wantReclaimed {
+		t.Fatalf("BytesReclaimed=%d want %d (stats=%+v)", stats.BytesReclaimed, wantReclaimed, stats)
+	}
+	if stats.SkippedTooNew != 2 || stats.SkippedTooNewBytes != wantSkippedBytes {
+		t.Fatalf("SkippedTooNew=%d/%d want 2/%d (stats=%+v)", stats.SkippedTooNew, stats.SkippedTooNewBytes, wantSkippedBytes, stats)
+	}
+	if stats.BytesRetained != wantRetained {
+		t.Fatalf("BytesRetained=%d want %d (stats=%+v)", stats.BytesRetained, wantRetained, stats)
+	}
+	// Conservation invariant across all scanned managed objects.
+	wantTotal := wantReclaimed + wantSkippedBytes + wantRetained
+	if stats.BytesReclaimed+stats.SkippedTooNewBytes+stats.BytesRetained != wantTotal {
+		t.Fatalf("byte conservation failed: %+v != %d", stats, wantTotal)
+	}
+}

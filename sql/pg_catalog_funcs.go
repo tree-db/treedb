@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
@@ -391,6 +392,60 @@ func isQuantifiedArrayFunc(e Expr) (string, Expr, bool) {
 		return "", nil, false
 	}
 	return upper, fn.Args[0], true
+}
+
+func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
+	switch x := lhs.(type) {
+	case *IdentExpr:
+		if lookup != nil {
+			if colType, isArr, ok := lookup(x); ok && !isArr {
+				switch colType {
+				case collections.RowColInt64, collections.RowColUint64:
+					return "INT8[]"
+				case collections.RowColFloat64:
+					return "FLOAT8[]"
+				case collections.RowColBool:
+					return "BOOL[]"
+				case collections.RowColString:
+					return "TEXT[]"
+				case collections.RowColBytes:
+					return "BYTEA[]"
+				case collections.RowColJSON:
+					return "JSON[]"
+				}
+			}
+		}
+	case *LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return "INT8[]"
+		case query.KindFloat64:
+			return "FLOAT8[]"
+		case query.KindBool:
+			return "BOOL[]"
+		case query.KindString:
+			return "TEXT[]"
+		case query.KindBytes:
+			return "BYTEA[]"
+		}
+	case *CastExpr:
+		base := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if !strings.HasSuffix(base, "[]") && base != "" {
+			return base + "[]"
+		}
+	}
+	return ""
+}
+
+func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, lookup sqlColTypeLookup, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
+	if _, ok := arrArg.(*ParamExpr); !ok {
+		return arrExpr, nil
+	}
+	target := quantifiedArrayParamCastTarget(lhs, lookup)
+	if target == "" {
+		return arrExpr, nil
+	}
+	return lowerSQLCastExprWithLookupContext(ctx, arrArg, arrExpr, target, sessionLookup)
 }
 
 func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *query.Expr) (*query.Expr, error) {

@@ -6233,6 +6233,14 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if err != nil {
 				return nil, err
 			}
+			var colLookup sqlColTypeLookup
+			if tbl != nil {
+				colLookup = tbl.lookupColumnType
+			}
+			arrExpr, err = lowerQuantifiedArrayParamExpr(context.Background(), n.Left, arrArg, arrExpr, colLookup, nil)
+			if err != nil {
+				return nil, err
+			}
 			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
 		}
 		r, err := lowerExprForMem(n.Right, tbl, params)

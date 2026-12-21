@@ -1,0 +1,243 @@
+package pgwire
+
+import (
+	"encoding/binary"
+	"slices"
+	"testing"
+)
+
+func encodeBinaryInt8Array(vals []int64) []byte {
+	if len(vals) == 0 {
+		buf := make([]byte, 12)
+		binary.BigEndian.PutUint32(buf[8:12], OIDInt8)
+		return buf
+	}
+	buf := make([]byte, 12+8+len(vals)*12)
+	binary.BigEndian.PutUint32(buf[0:4], 1) // ndim
+	binary.BigEndian.PutUint32(buf[4:8], 0) // hasNull
+	binary.BigEndian.PutUint32(buf[8:12], OIDInt8)
+	binary.BigEndian.PutUint32(buf[12:16], uint32(len(vals)))
+	binary.BigEndian.PutUint32(buf[16:20], 1) // lowerBound
+	off := 20
+	for _, v := range vals {
+		binary.BigEndian.PutUint32(buf[off:off+4], 8)
+		binary.BigEndian.PutUint64(buf[off+4:off+12], uint64(v))
+		off += 12
+	}
+	return buf
+}
+
+func encodeBinaryInt4Array(vals []int32) []byte {
+	if len(vals) == 0 {
+		buf := make([]byte, 12)
+		binary.BigEndian.PutUint32(buf[8:12], OIDInt4)
+		return buf
+	}
+	buf := make([]byte, 12+8+len(vals)*8)
+	binary.BigEndian.PutUint32(buf[0:4], 1)
+	binary.BigEndian.PutUint32(buf[4:8], 0)
+	binary.BigEndian.PutUint32(buf[8:12], OIDInt4)
+	binary.BigEndian.PutUint32(buf[12:16], uint32(len(vals)))
+	binary.BigEndian.PutUint32(buf[16:20], 1)
+	off := 20
+	for _, v := range vals {
+		binary.BigEndian.PutUint32(buf[off:off+4], 4)
+		binary.BigEndian.PutUint32(buf[off+4:off+8], uint32(v))
+		off += 8
+	}
+	return buf
+}
+
+func encodeBinaryTextArray(vals []string) []byte {
+	if len(vals) == 0 {
+		buf := make([]byte, 12)
+		binary.BigEndian.PutUint32(buf[8:12], OIDText)
+		return buf
+	}
+	total := 12 + 8
+	for _, s := range vals {
+		total += 4 + len(s)
+	}
+	buf := make([]byte, total)
+	binary.BigEndian.PutUint32(buf[0:4], 1)
+	binary.BigEndian.PutUint32(buf[4:8], 0)
+	binary.BigEndian.PutUint32(buf[8:12], OIDText)
+	binary.BigEndian.PutUint32(buf[12:16], uint32(len(vals)))
+	binary.BigEndian.PutUint32(buf[16:20], 1)
+	off := 20
+	for _, s := range vals {
+		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(s)))
+		copy(buf[off+4:], s)
+		off += 4 + len(s)
+	}
+	return buf
+}
+
+func describeParamOIDs(t *testing.T, c *pgClient, name, query string) []uint32 {
+	t.Helper()
+	c.writeParse(name, query, nil)
+	c.writeDescribe('S', name)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respParamDescription || len(payload) < 2 {
+		t.Fatalf("Describe(%s) param description = %q %v %v", name, typ, payload, err)
+	}
+	n := int(binary.BigEndian.Uint16(payload[0:2]))
+	if len(payload) != 2+4*n {
+		t.Fatalf("Describe(%s) param payload len = %d, want %d", name, len(payload), 2+4*n)
+	}
+	oids := make([]uint32, n)
+	for i := range oids {
+		oids[i] = binary.BigEndian.Uint32(payload[2+4*i:])
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respReadyForQuery)
+	return oids
+}
+
+func execBoundRows(t *testing.T, c *pgClient, stmtName string, paramFmts []int16, paramVals [][]byte) [][]string {
+	t.Helper()
+	c.writeBind("", stmtName, paramFmts, paramVals, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	res := c.readUntilReady(t)
+	if res.err != nil {
+		t.Fatalf("Bind+Execute(%s) failed: %+v", stmtName, res.err)
+	}
+	out := make([][]string, len(res.rows))
+	for i, r := range res.rows {
+		row := make([]string, len(r))
+		for j, cell := range r {
+			row[j] = string(cell)
+		}
+		out[i] = row
+	}
+	return out
+}
+
+func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	for _, q := range []string{
+		`CREATE TABLE notes (id BIGINT PRIMARY KEY, notebook_id BIGINT NOT NULL, title TEXT NOT NULL, done BOOLEAN NOT NULL, pinned BOOLEAN NOT NULL)`,
+		`INSERT INTO notes (id, notebook_id, title, done, pinned) VALUES (1, 1, 'alpha note', false, true)`,
+		`INSERT INTO notes (id, notebook_id, title, done, pinned) VALUES (2, 2, 'beta, note', true, false)`,
+		`INSERT INTO notes (id, notebook_id, title, done, pinned) VALUES (3, 3, 'gamma note', false, false)`,
+		`CREATE TABLE notes_i4 (id INT PRIMARY KEY, grp INT NOT NULL, label TEXT NOT NULL)`,
+		`INSERT INTO notes_i4 (id, grp, label) VALUES (10, 100, 'x'), (20, 200, 'y')`,
+	} {
+		if res := c.simpleQuery(q); res.err != nil {
+			t.Fatalf("%s: %+v", q, res.err)
+		}
+	}
+
+	// 1. BIGINT column: notebook_id = ANY($1)
+	const qBigInt = `SELECT id, notebook_id, title, done, pinned FROM notes WHERE notebook_id = ANY($1) ORDER BY id`
+	gotOIDs := describeParamOIDs(t, c, "notes_any_i8", qBigInt)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("BIGINT ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+
+	// Binary binds (matches pgx/v5 default for typed OIDInt8Array)
+	rows := execBoundRows(t, c, "notes_any_i8", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1})})
+	if len(rows) != 1 || rows[0][0] != "1" || rows[0][2] != "alpha note" {
+		t.Fatalf("binary []int64{1} rows = %v, want id=1", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array([]int64{1, 2})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "2" {
+		t.Fatalf("binary []int64{1,2} rows = %v, want ids=1,2", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatBinary}, [][]byte{encodeBinaryInt8Array(nil)})
+	if len(rows) != 0 {
+		t.Fatalf("binary []int64{} rows = %v, want empty", rows)
+	}
+
+	// Text binds
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatText}, [][]byte{[]byte("{1}")})
+	if len(rows) != 1 || rows[0][0] != "1" {
+		t.Fatalf("text {1} rows = %v, want id=1", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatText}, [][]byte{[]byte("{1,2}")})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "2" {
+		t.Fatalf("text {1,2} rows = %v, want ids=1,2", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_i8", []int16{FormatText}, [][]byte{[]byte("{}")})
+	if len(rows) != 0 {
+		t.Fatalf("text {} rows = %v, want empty", rows)
+	}
+
+	// 2. INT column: grp = ANY($1) (TreeDB stores INT columns as RowColInt64 / OIDInt8,
+	// so inferred array OID is OIDInt8Array while binary bind respects header elemOID).
+	const qInt4 = `SELECT id, label FROM notes_i4 WHERE grp = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_i4", qInt4)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+		t.Fatalf("INT ANY param OIDs = %v, want [%d]", gotOIDs, OIDInt8Array)
+	}
+	rows = execBoundRows(t, c, "notes_any_i4", []int16{FormatBinary}, [][]byte{encodeBinaryInt4Array([]int32{200})})
+	if len(rows) != 1 || rows[0][0] != "20" {
+		t.Fatalf("binary []int32{200} rows = %v, want id=20", rows)
+	}
+
+	// 3. TEXT column: title = ANY($1)
+	const qText = `SELECT id, title FROM notes WHERE title = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_text", qText)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("TEXT ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "notes_any_text", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"alpha note", "beta, note"})})
+	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "2" {
+		t.Fatalf("binary text[] rows = %v, want ids=1,2", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_text", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray(nil)})
+	if len(rows) != 0 {
+		t.Fatalf("binary empty text[] rows = %v, want empty", rows)
+	}
+}
+
+func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {
+	if got := scalarOIDToArrayOID(OIDUUID); got != OIDUUIDArray {
+		t.Fatalf("scalarOIDToArrayOID(OIDUUID) = %d, want %d", got, OIDUUIDArray)
+	}
+	// 1-element UUID array
+	uuidBytes := []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}
+	buf := make([]byte, 12+8+4+16)
+	binary.BigEndian.PutUint32(buf[0:4], 1)
+	binary.BigEndian.PutUint32(buf[8:12], OIDUUID)
+	binary.BigEndian.PutUint32(buf[12:16], 1)
+	binary.BigEndian.PutUint32(buf[16:20], 1)
+	binary.BigEndian.PutUint32(buf[20:24], 16)
+	copy(buf[24:], uuidBytes)
+	txt, err := decodePGArrayBinaryToText(buf, OIDUUIDArray)
+	if err != nil {
+		t.Fatalf("decode uuid array: %v", err)
+	}
+	if want := "{01234567-89ab-cdef-0123-456789abcdef}"; string(txt) != want {
+		t.Fatalf("uuid array text = %q, want %q", txt, want)
+	}
+
+	// NULL element in int8 array
+	nullBuf := make([]byte, 12+8+4+8+4)
+	binary.BigEndian.PutUint32(nullBuf[0:4], 1)
+	binary.BigEndian.PutUint32(nullBuf[4:8], 1)
+	binary.BigEndian.PutUint32(nullBuf[8:12], OIDInt8)
+	binary.BigEndian.PutUint32(nullBuf[12:16], 2)
+	binary.BigEndian.PutUint32(nullBuf[16:20], 1)
+	binary.BigEndian.PutUint32(nullBuf[20:24], 8)
+	binary.BigEndian.PutUint64(nullBuf[24:32], 42)
+	binary.BigEndian.PutUint32(nullBuf[32:36], 0xffffffff)
+	txt, err = decodePGArrayBinaryToText(nullBuf, OIDInt8Array)
+	if err != nil {
+		t.Fatalf("decode nullable int8 array: %v", err)
+	}
+	if string(txt) != "{42,NULL}" {
+		t.Fatalf("nullable int8 array text = %q, want {42,NULL}", txt)
+	}
+
+	// Truncated header
+	if _, err := decodePGArrayBinaryToText([]byte{0, 0, 0}, OIDInt8Array); err == nil {
+		t.Fatalf("expected error on truncated header")
+	}
+}

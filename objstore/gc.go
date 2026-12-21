@@ -3,7 +3,6 @@ package objstore
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -76,6 +77,11 @@ type GCOptions struct {
 	AllowUnfenced bool
 	// Now optionally overrides the wall clock (UTC). Defaults to time.Now.
 	Now func() time.Time
+	// World optionally supplies a go-dst-kit simulation World for default wall
+	// clock, lease-ID randomness, and lease-release timeout. Nil defaults to
+	// dst.Or(nil) (standard library in production, active simulated World
+	// under dsttest).
+	World *dst.World
 }
 
 // GCStats summarizes objects scanned, retained, skipped, and deleted by
@@ -222,13 +228,17 @@ func validateListedGCKey(key, requiredPrefix string) error {
 }
 
 func newLeaseID(prefix string, now time.Time) string {
+	return newLeaseIDWithWorld(nil, prefix, now)
+}
+
+func newLeaseIDWithWorld(w *dst.World, prefix string, now time.Time) string {
 	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
+	_, _ = io.ReadFull(dst.CryptoReader(dst.Or(w)), rnd[:])
 	return fmt.Sprintf("%s-%d-%s", prefix, now.UTC().UnixNano(), hex.EncodeToString(rnd[:]))
 }
 
-func newGCLeaseID(now time.Time) string {
-	return newLeaseID("gc", now)
+func newGCLeaseID(w *dst.World, now time.Time) string {
+	return newLeaseIDWithWorld(w, "gc", now)
 }
 
 func newPublishLeaseID(now time.Time) string {
@@ -477,11 +487,12 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		return GCStats{}, err
 	}
 
+	world := dst.Or(opts.World)
 	nowFn := func() time.Time {
 		if opts.Now != nil {
 			return opts.Now().UTC()
 		}
-		return time.Now().UTC()
+		return world.Now().UTC()
 	}
 	now := nowFn()
 	keepRecent := opts.KeepRecentSnapshots
@@ -545,7 +556,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 		if liveManifest.GCGeneration == math.MaxUint64 {
 			return GCStats{}, errors.New("objstore: gc live manifest gc_generation overflow")
 		}
-		leaseID = newGCLeaseID(leaseNow)
+		leaseID = newGCLeaseID(world, leaseNow)
 		leaseExpires = leaseNow.Add(leaseTTL)
 		nextGCGen := liveManifest.GCGeneration + 1
 
@@ -580,7 +591,7 @@ func GarbageCollectRemote(ctx context.Context, backend Backend, prefix string, o
 			if !fenced {
 				return
 			}
-			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			releaseCtx, cancel := dst.WithTimeout(world, context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			if _, relErr := cb.PutIfMatch(releaseCtx, liveManifestKey, unfencedJSON, "application/json", fencedETag); relErr != nil && retErr == nil {
 				retErr = fmt.Errorf("objstore: gc release lease on %q: %w", liveManifestKey, relErr)

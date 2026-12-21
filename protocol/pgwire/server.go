@@ -2883,7 +2883,14 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
 			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
 				c.searchPathTouched = true
-				c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
+				trimmed := strings.TrimSpace(val)
+				if strings.EqualFold(trimmed, "default") && c.tx == nil && c.implicitTx == nil {
+					actualKey, _, found := c.findSessionKey("search_path")
+					if found {
+						delete(c.session, actualKey)
+					}
+				}
+				c.hasCustomSearchPath = !strings.EqualFold(trimmed, "default") && !strings.EqualFold(trimmed, "public")
 				return false, nil // Forward SET search_path to TreeDB/sql.
 			}
 			if isLocal {
@@ -2891,6 +2898,8 @@ func (c *connHandler) tryHandleSession(s string, simpleQuery bool, format int16)
 					c.setLocalSessionParam(key, val)
 				}
 				// Outside an active transaction, SET LOCAL is a no-op per PG semantics.
+			} else if c.tx != nil || c.implicitTx != nil {
+				c.recordSessionParam(key, val, false)
 			} else {
 				actualKey, _, _ := c.findSessionKey(key)
 				c.session[actualKey] = val
@@ -3132,6 +3141,16 @@ func (c *connHandler) recordSessionParam(key, val string, isLocal bool) {
 	c.session[actualKey] = val
 }
 
+func (c *connHandler) syncHasCustomSearchPath() {
+	val, ok := c.lookupSessionParam("search_path")
+	if !ok {
+		c.hasCustomSearchPath = false
+		return
+	}
+	trimmed := strings.TrimSpace(val)
+	c.hasCustomSearchPath = !strings.EqualFold(trimmed, "default") && !strings.EqualFold(trimmed, "public")
+}
+
 func (c *connHandler) restoreLocalSessionOnCommit() {
 	var nonLocalSeen map[string]struct{}
 	for i := len(c.localSessionUndo) - 1; i >= 0; i-- {
@@ -3153,6 +3172,7 @@ func (c *connHandler) restoreLocalSessionOnCommit() {
 		}
 	}
 	c.localSessionUndo = nil
+	c.syncHasCustomSearchPath()
 }
 
 func (c *connHandler) restoreLocalSessionAll() {
@@ -3165,6 +3185,7 @@ func (c *connHandler) restoreLocalSessionAll() {
 		}
 	}
 	c.localSessionUndo = nil
+	c.syncHasCustomSearchPath()
 }
 
 func (c *connHandler) rollbackLocalSessionAfterSavepoint(targetDepth int) {
@@ -3179,6 +3200,7 @@ func (c *connHandler) rollbackLocalSessionAfterSavepoint(targetDepth int) {
 		}
 	}
 	c.localSessionUndo = c.localSessionUndo[:i]
+	c.syncHasCustomSearchPath()
 }
 
 func (c *connHandler) promoteLocalSessionForRelease(targetDepth int) {

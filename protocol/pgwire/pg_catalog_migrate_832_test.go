@@ -91,6 +91,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `COMMIT`, 'I')
 	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "keep-app")
 
+	// Ordinary SET inside a tx participates in the same undo log as set_config.
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('application_name', 'temp-set', true)`, "temp-set")
+	mustExecOK(t, c, `SET application_name = 'persist-set'`, 'T')
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('application_name')`, "persist-set")
+
 	// jsonb_build_object (qualified, unqualified, nested, and ::jsonb vs plain text)
 	mustScalarEq(t, c, `SELECT pg_catalog.jsonb_build_object('k', 'v', 'n', 1)`, `{"k":"v","n":1}`)
 	mustScalarEq(t, c, `SELECT jsonb_build_object('ok', true)`, `{"ok":true}`)
@@ -116,6 +123,28 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustScalarEq(t, c, `SHOW search_path`, "public")
 	mustExecOK(t, c, `COMMIT`, 'I')
 	mustScalarEq(t, c, `SHOW search_path`, "app832, public")
+
+	// hasCustomSearchPath is restored after local search_path expires so unqualified
+	// SELECT does not take the public fast path.
+	mustExecOK(t, c, `SET search_path TO public`, 'I')
+	mustExecOK(t, c, `CREATE TABLE scoped_tbl (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`, 'I')
+	mustExecOK(t, c, `INSERT INTO scoped_tbl (id) VALUES (99)`, 'I')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'app832, public', false)`, "app832, public")
+	mustExecOK(t, c, `INSERT INTO app832.scoped_tbl (id) VALUES (10)`, 'I')
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('search_path', 'public', true)`, "public")
+	mustExecOK(t, c, `COMMIT`, 'I')
+	mustScalarEq(t, c, `SELECT id FROM scoped_tbl`, "10")
+
+	// SET search_path TO DEFAULT agrees across SHOW, current_setting, and to_regclass.
+	mustExecOK(t, c, `SET search_path TO DEFAULT`, 'I')
+	mustScalarEq(t, c, `SHOW search_path`, "public")
+	mustScalarEq(t, c, `SELECT pg_catalog.current_setting('search_path')`, `"$user", public`)
+	pubScopedRes := c.simpleQuery(`SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'scoped_tbl'`)
+	if pubScopedRes.err != nil || len(pubScopedRes.rows) != 1 {
+		t.Fatalf("public.scoped_tbl oid lookup: %+v", pubScopedRes)
+	}
+	mustScalarEq(t, c, `SELECT pg_catalog.to_regclass('scoped_tbl')`, string(pubScopedRes.rows[0][0]))
 
 	// Explicitly empty search_path resolves no unqualified relations in to_regclass
 	// (returns NULL), while schema-qualified lookup still resolves.

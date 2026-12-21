@@ -325,6 +325,7 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 			if c.searchPathSet {
 				return c.formatSearchPath(), true
 			}
+			return pgDefaultSettings["search_path"], true
 		case "treedb.aggregate_metadata":
 			if c.aggMetaModeSet {
 				return c.aggMetaMode.String(), true

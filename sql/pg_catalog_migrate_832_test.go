@@ -348,6 +348,27 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 		t.Fatalf("post-commit unified search_path = (%q, %v), want ('app, public', nil)", curSP, err)
 	}
 
+	// to_regclass expands $user to postgres.
+	if _, err := db.Exec(`CREATE SCHEMA postgres`); err != nil {
+		t.Fatalf("CREATE SCHEMA postgres: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE postgres.user_items (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE postgres.user_items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE public.user_items (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE public.user_items: %v", err)
+	}
+	var wantPGUserOID, gotUserOID int64
+	if err := db.QueryRow(`SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'postgres' AND c.relname = 'user_items'`).Scan(&wantPGUserOID); err != nil {
+		t.Fatalf("postgres.user_items oid: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.set_config('search_path', '"$user", public', false)`).Scan(&curSP); err != nil {
+		t.Fatalf("set_config $user search_path: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.to_regclass('user_items')`).Scan(&gotUserOID); err != nil || gotUserOID != wantPGUserOID {
+		t.Fatalf("to_regclass('user_items') with $user = (%d, %v), want postgres.user_items (%d, nil)", gotUserOID, err, wantPGUserOID)
+	}
+
 	// jsonb_build_object (qualified and unqualified)
 	for _, q := range []string{
 		`SELECT jsonb_build_object('a', 1, 'b', 'hi', 'c', true, 'd', NULL)`,

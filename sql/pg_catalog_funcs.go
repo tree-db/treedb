@@ -579,7 +579,7 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 			searchSchemas = searchSchemas[:0]
 			for _, raw := range strings.Split(sp, ",") {
 				name, ok := parseRegRoleName(raw)
-				if !ok || name == "$user" {
+				if !ok {
 					continue
 				}
 				searchSchemas = append(searchSchemas, name)
@@ -587,7 +587,7 @@ func evalToRegClass(ctx context.Context, sessionLookup func(string) (string, boo
 		}
 	}
 	for _, s := range searchSchemas {
-		if oid, ok := lookupInSchema(s); ok {
+		if oid, ok := lookupInSchema(expandSearchPathEntry(s)); ok {
 			return query.Int64Value(oid), nil
 		}
 	}

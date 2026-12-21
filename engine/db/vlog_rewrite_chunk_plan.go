@@ -52,20 +52,6 @@ type ValueLogRewriteChunkPlan struct {
 	AgeBlockedBytesLive       int64
 	AgeBlockedBytesStale      int64
 	AgeBlockedMinRemainingAge time.Duration
-
-	// SegmentFallbackPossible reports that although no individual chunk met
-	// chunk-level stale thresholds, segment-level planning may still select
-	// work (such as >=2 small sealed rewrite-lane peers eligible for coalescing
-	// or a mature non-active segment whose aggregate stale bytes meet segment
-	// thresholds). Callers can skip a fallback ValueLogRewritePlan scan when
-	// this is false.
-	SegmentFallbackPossible bool
-	// SegmentFallbackPlan carries the precomputed segment plan when segment
-	// selection was already evaluated from the chunk scan's live-byte totals,
-	// avoiding a second full reachability scan. It may be nil when
-	// SegmentFallbackPossible is set conservatively (for example,
-	// CodecUpgradeToZSTD).
-	SegmentFallbackPlan *ValueLogRewritePlan
 }
 
 type valueLogChunkKey struct {
@@ -148,17 +134,12 @@ func (db *DB) collectValueLogPtrLiveBytes(ptr page.ValuePtr, seenGroupedRecords 
 	return observe(ptr, recordLen)
 }
 
-func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes int64) (map[valueLogChunkKey]int64, error) {
-	liveByChunk, _, err := db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
-	return liveByChunk, err
-}
-
-func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunkBytes int64) (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
+func (db *DB) estimateValueLogLiveBytesByChunk(ctx context.Context, chunkBytes int64) (_ map[valueLogChunkKey]int64, err error) {
 	if db == nil {
-		return nil, nil, fmt.Errorf("missing db")
+		return nil, fmt.Errorf("missing db")
 	}
 	chunkBytes = normalizeValueLogRewriteChunkBytes(chunkBytes)
-	estimate := func() (_ map[valueLogChunkKey]int64, _ map[uint32]int64, err error) {
+	estimate := func() (_ map[valueLogChunkKey]int64, err error) {
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -166,47 +147,42 @@ func (db *DB) estimateValueLogLiveAndCopyBytesByChunk(ctx context.Context, chunk
 		snap := db.AcquireSnapshot()
 		if snap == nil || snap.state == nil || snap.idx == nil {
 			closeRewriteSnapshot(&err, snap)
-			return nil, nil, fmt.Errorf("missing snapshot state")
+			return nil, fmt.Errorf("missing snapshot state")
 		}
 		defer closeRewriteSnapshot(&err, snap)
 
 		liveByChunk := make(map[valueLogChunkKey]int64)
-		copyByFile := make(map[uint32]int64)
 		var seenGroupedRecords map[groupedRecordKey]struct{}
 
 		roots, err := maintenanceRootsForSnapshot(snap)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		roots = dedupeMaintenanceRootsByRootID(roots)
 		for _, root := range roots {
 			iter := tree.New(snap.idx.pager, &snap.reader, root.rootID).
 				IteratorWithOptions(nil, nil, tree.IteratorOptions{Mode: tree.IteratorModePointerProjection})
-			if err := db.collectValueLogLiveBytesByChunkWithCopy(ctx, iter, liveByChunk, copyByFile, &seenGroupedRecords, snap.state.ValueLogSet, chunkBytes); err != nil {
+			if err := db.collectValueLogLiveBytesByChunk(ctx, iter, liveByChunk, &seenGroupedRecords, snap.state.ValueLogSet, chunkBytes); err != nil {
 				_ = iter.Close()
-				return nil, nil, err
+				return nil, err
 			}
 			_ = iter.Close()
 		}
 
-		return liveByChunk, copyByFile, nil
+		return liveByChunk, nil
 	}
 
-	liveByChunk, copyByFile, err := estimate()
+	liveByChunk, err := estimate()
 	if err != nil && errors.Is(err, valuelog.ErrFileNotFound) {
 		if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
-			return nil, nil, refreshErr
+			return nil, refreshErr
 		}
 		return estimate()
 	}
-	return liveByChunk, copyByFile, err
+	return liveByChunk, err
 }
 
 func (db *DB) collectValueLogLiveBytesByChunk(ctx context.Context, it iterator.UnsafeIterator, liveByChunk map[valueLogChunkKey]int64, seenGroupedRecords *map[groupedRecordKey]struct{}, set *valuelog.Set, chunkBytes int64) error {
-	return db.collectValueLogLiveBytesByChunkWithCopy(ctx, it, liveByChunk, nil, seenGroupedRecords, set, chunkBytes)
-}
-
-func (db *DB) collectValueLogLiveBytesByChunkWithCopy(ctx context.Context, it iterator.UnsafeIterator, liveByChunk map[valueLogChunkKey]int64, copyByFile map[uint32]int64, seenGroupedRecords *map[groupedRecordKey]struct{}, set *valuelog.Set, chunkBytes int64) error {
 	for it.Valid() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -221,12 +197,8 @@ func (db *DB) collectValueLogLiveBytesByChunkWithCopy(ctx context.Context, it it
 			if err != nil {
 				return err
 			}
-			// Chunk/file byte budgets include the CRC preceding ptr.Offset;
-			// copyByFile excludes it to match execution MaxCopiedBytes accounting.
+			// Chunk/file byte budgets include the CRC preceding ptr.Offset.
 			liveByChunk[valueLogChunkKey{fileID: ptr.FileID, chunkOffset: chunkOffset}] += int64(recordLen) + 4
-			if copyByFile != nil {
-				copyByFile[ptr.FileID] += int64(recordLen)
-			}
 			return nil
 		}); err != nil {
 			return err
@@ -291,10 +263,9 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 	}
 
 	var liveByChunk map[valueLogChunkKey]int64
-	var copyByFile map[uint32]int64
 	var err error
 	if rewritePlanNeedsLiveEstimate(opts) {
-		liveByChunk, copyByFile, err = db.estimateValueLogLiveAndCopyBytesByChunk(ctx, chunkBytes)
+		liveByChunk, err = db.estimateValueLogLiveBytesByChunk(ctx, chunkBytes)
 		if err != nil {
 			return plan, err
 		}
@@ -335,152 +306,7 @@ func (db *DB) ValueLogRewriteChunkPlan(ctx context.Context, opts ValueLogRewrite
 		plan.SelectedBytesLive += chunk.BytesLive
 		plan.SelectedBytesStale += chunk.BytesStale
 	}
-	if len(selectedChunks) == 0 && opts.CodecUpgradeToZSTD && db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier) {
-		// Codec promotion is evaluated only at segment granularity; signal
-		// fallback conservatively so callers never skip eligible upgrades.
-		plan.SegmentFallbackPossible = true
-	} else if len(selectedChunks) == 0 && liveByChunk != nil {
-		// Sum raw per-chunk live counts (a single record crossing a chunk
-		// boundary is attributed to its starting chunk) and clamp only the
-		// final per-file total to physical file size.
-		liveByFile := make(map[uint32]int64, len(fileIDs))
-		for key, live := range liveByChunk {
-			if live > 0 {
-				liveByFile[key.fileID] += live
-			}
-		}
-		for _, id := range fileIDs {
-			size := fileSize(files[id])
-			if size <= 0 {
-				continue
-			}
-			if liveByFile[id] > size {
-				liveByFile[id] = size
-			}
-		}
-		segFiles := files
-		var remoteSegs int
-		var remoteBytes int64
-		if !opts.AllowRemoteRehydration {
-			segFiles, remoteSegs, remoteBytes = splitLocalAndRemoteValueLogFiles(files)
-		}
-		if len(segFiles) > 0 {
-			segOpts := opts
-			segOpts.CodecUpgradeToZSTD = false
-			segOpts.reservedRewriteLanes = db.valueLogManager.ReservedRewriteLanes()
-			segOpts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(segOpts)
-			segOpts.coalesceSkipGroups, segOpts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
-			segOpts.coalesceCopyBytesByID = copyByFile
-			segIDs, segStats, segErr := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, segOpts, segFiles, active, liveByFile, false, nil)
-			if segErr != nil {
-				return plan, segErr
-			}
-			if len(segIDs) > 0 {
-				segPlan := buildValueLogRewritePlanFromSelection(segFiles, liveByFile, segIDs, segStats)
-				segPlan.RemoteImmutableSkippedSegments = remoteSegs
-				segPlan.RemoteImmutableSkippedBytes = remoteBytes
-				plan.SegmentFallbackPlan = &segPlan
-				plan.SegmentFallbackPossible = true
-			}
-		}
-	}
 	return plan, nil
-}
-
-func buildValueLogRewritePlanFromSelection(
-	files map[uint32]*valuelog.File,
-	liveByID map[uint32]int64,
-	sourceIDs map[uint32]struct{},
-	selectionStats rewriteSourceSelectionStats,
-) ValueLogRewritePlan {
-	var plan ValueLogRewritePlan
-	plan.SegmentsTotal = len(files)
-	for id, f := range files {
-		if f == nil {
-			continue
-		}
-		size := fileSize(f)
-		if size <= 0 {
-			continue
-		}
-		plan.BytesTotal += size
-		if liveByID != nil {
-			live := liveByID[id]
-			if live < 0 {
-				live = 0
-			}
-			if live > size {
-				live = size
-			}
-			plan.BytesLive += live
-			plan.BytesStale += size - live
-		}
-	}
-	plan.AgeBlockedSegments = selectionStats.ageBlockedSegments
-	plan.AgeBlockedBytesTotal = selectionStats.ageBlockedBytesTotal
-	plan.AgeBlockedBytesLive = selectionStats.ageBlockedBytesLive
-	plan.AgeBlockedBytesStale = selectionStats.ageBlockedBytesStale
-	plan.AgeBlockedMinRemainingAge = selectionStats.ageBlockedMinRemainingAge
-	plan.CodecUpgradeSkippedPareto = selectionStats.codecUpgradeSkippedPareto
-	plan.CodecUpgradeSkippedIncompressible = selectionStats.codecUpgradeSkippedIncompressible
-	if len(sourceIDs) == 0 {
-		return plan
-	}
-	plan.SourceFileIDs = make([]uint32, 0, len(sourceIDs))
-	for id := range sourceIDs {
-		plan.SourceFileIDs = append(plan.SourceFileIDs, id)
-	}
-	sort.Slice(plan.SourceFileIDs, func(i, j int) bool { return plan.SourceFileIDs[i] < plan.SourceFileIDs[j] })
-	plan.SegmentsSelected = len(plan.SourceFileIDs)
-	if liveByID != nil {
-		plan.SelectedSegments = make([]ValueLogRewritePlanSegment, 0, len(plan.SourceFileIDs))
-	}
-	for _, id := range plan.SourceFileIDs {
-		f := files[id]
-		if f == nil {
-			continue
-		}
-		size := fileSize(f)
-		if size <= 0 {
-			continue
-		}
-		plan.SelectedBytesTotal += size
-		_, codecUpgradeEligible := selectionStats.codecUpgradeIDs[id]
-		if codecUpgradeEligible {
-			plan.CodecUpgradeSegments++
-			plan.CodecUpgradeBytes += size
-		}
-		if liveByID == nil {
-			continue
-		}
-		live := liveByID[id]
-		if live < 0 {
-			live = 0
-		}
-		if live > size {
-			live = size
-		}
-		plan.SelectedBytesLive += live
-		stale := size - live
-		plan.SelectedBytesStale += stale
-		staleRatio := float64(0)
-		if size > 0 && stale > 0 {
-			staleRatio = float64(stale) / float64(size)
-		}
-		_, coalesceOnly := selectionStats.coalesceOnlyIDs[id]
-		_, coalescePeer := selectionStats.coalescePeerIDs[id]
-		plan.SelectedSegments = append(plan.SelectedSegments, ValueLogRewritePlanSegment{
-			FileID:               id,
-			BytesTotal:           size,
-			BytesLive:            live,
-			BytesStale:           stale,
-			StaleRatio:           staleRatio,
-			CodecUpgradeEligible: codecUpgradeEligible,
-			CoalesceOnly:         coalesceOnly,
-			CoalescePeer:         coalescePeer,
-		})
-	}
-	return plan
 }
 
 func selectRewriteSourceChunksWithStats(opts ValueLogRewriteOnlineOptions, files map[uint32]*valuelog.File, active map[uint32]struct{}, liveByChunk map[valueLogChunkKey]int64, chunkBytes int64) ([]ValueLogRewritePlanChunk, rewriteSourceSelectionStats) {

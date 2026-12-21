@@ -61,7 +61,6 @@ type maintenanceReachabilityResult struct {
 	valueLogReferencedSegmentsByRoot map[uint64]map[uint32]struct{}
 	rootUsesAllOuterLeafRefs         map[uint64]bool
 	valueLogLiveBytesBySegment       map[uint32]int64
-	valueLogLiveCopyBytesBySegment   map[uint32]int64
 	leafGenerationLive               leafGenerationLiveScanStats
 	leafFileIDs                      map[uint32]struct{}
 	counters                         CompactStorageAuditStats
@@ -172,7 +171,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	if collectLive {
 		result.valueLogLiveBytesBySegment = make(map[uint32]int64)
-		result.valueLogLiveCopyBytesBySegment = make(map[uint32]int64)
 	}
 	if collectValueLog {
 		result.valueLogReferencedSegmentsByRoot = make(map[uint64]map[uint32]struct{})
@@ -271,10 +269,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			(streamDirectWithShared && valueLogRootCount > 0))
 
 	type valueLogSegmentTally struct {
-		references  uint64
-		liveBytes   int64
-		liveRecords int64
-		pointers    uint64
+		references uint64
+		liveBytes  int64
+		pointers   uint64
 	}
 	type memoEntry struct {
 		leafTotals        leafGenerationSubtreeStats
@@ -430,7 +427,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					}
 					// Pointer lengths begin after the CRC; file sizes include it.
 					tally.liveBytes += int64(recordLen) + 4
-					tally.liveRecords++
 				}
 				if collectLive {
 					segmentTallies[ptr.FileID] = tally
@@ -492,7 +488,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					result.counters.PhysicalBytesRead += valuelog.HeaderSize
 				}
 				tally.liveBytes += int64(recordLen) + 4
-				tally.liveRecords++
 			}
 			entry.valueLogTallies[ptr.FileID] = tally
 		}
@@ -745,7 +740,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 			if collectLive {
 				tally.liveBytes += local.liveBytes
-				tally.liveRecords += local.liveRecords
 				tally.pointers += local.pointers
 				segmentTallies[fileID] = tally
 			}
@@ -766,7 +760,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 					lengths[start] = -recordLen
 					tally := segmentTallies[fileID]
 					tally.liveBytes += recordLen
-					tally.liveRecords++
 					segmentTallies[fileID] = tally
 				}
 			}
@@ -1287,7 +1280,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 								result.counters.PhysicalBytesRead += valuelog.HeaderSize
 							}
 							tally.liveBytes += int64(recordLen) + 4
-							tally.liveRecords++
 							segmentTallies[ptr.FileID] = tally
 						}
 						continue
@@ -1346,7 +1338,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 							result.counters.PhysicalBytesRead += valuelog.HeaderSize
 						}
 						tally.liveBytes += int64(recordLen) + 4
-						tally.liveRecords++
 					}
 					entry.valueLogTallies[ptr.FileID] = tally
 					memo[sp.pageID] = entry
@@ -1393,11 +1384,6 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 		if collectLive {
 			result.valueLogLiveBytesBySegment[fileID] = tally.liveBytes
-			copyBytes := tally.liveBytes - 4*tally.liveRecords
-			if copyBytes < 0 {
-				copyBytes = 0
-			}
-			result.valueLogLiveCopyBytesBySegment[fileID] = copyBytes
 		}
 	}
 	result.counters.SharedScans = 1

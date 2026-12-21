@@ -684,6 +684,34 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 1 || rows[0][0] != "f" {
 		t.Fatalf("binary client_f8_add_any (2.5 + 1) = ANY({3.0}) = %v, want [[f]]", rows)
 	}
+
+	// 28. INT / INTEGER casts widen to OIDInt8Array for quantified ANY($1), while explicit INT4 stays strict (PR #889 PRRT_kwDOWSOVKs7HMuFt).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"cast_int_any", `SELECT CAST(2 AS INT) = ANY($1)`},
+		{"cast_integer_any", `SELECT CAST(2 AS INTEGER) = ANY($1)`},
+	} {
+		gotOIDs = describeParamOIDs(t, c, tc.name, tc.sql)
+		if !slices.Equal(gotOIDs, []uint32{OIDInt8Array}) {
+			t.Fatalf("%s (%s) param OIDs = %v, want [%d]", tc.name, tc.sql, gotOIDs, OIDInt8Array)
+		}
+		rows = execBoundRows(t, c, tc.name, []int16{FormatText}, [][]byte{[]byte("{4294967296,2}")})
+		if len(rows) != 1 || rows[0][0] != "t" {
+			t.Fatalf("%s text {4294967296,2} = %v, want [[t]]", tc.name, rows)
+		}
+	}
+	gotOIDs = describeParamOIDs(t, c, "cast_int4_any", `SELECT CAST(2 AS INT4) = ANY($1)`)
+	if !slices.Equal(gotOIDs, []uint32{OIDInt4Array}) {
+		t.Fatalf("cast_int4_any param OIDs = %v, want [%d]", gotOIDs, OIDInt4Array)
+	}
+	c.writeBind("", "cast_int4_any", []int16{FormatText}, [][]byte{[]byte("{4294967296,2}")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	if res := c.readUntilReady(t); res.err == nil || res.err.Code != "22003" {
+		t.Fatalf("cast_int4_any text {4294967296,2} = %+v, want SQLSTATE 22003", res)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

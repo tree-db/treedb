@@ -554,4 +554,116 @@ func TestPGWire_TyperParity(t *testing.T) {
 	if got := inferParamExprOID(overflowArrExpr, nil); got != OIDInt8Array {
 		t.Fatalf("inferParamExprOID(ARRAY[1+0]) = %d, want OIDInt8Array(%d)", got, OIDInt8Array)
 	}
+
+	// 11. Array element validation rejects invalid string leaves on both driver and direct query.Value paths (PR #889 PRRT_kwDOWSOVKs7HMuGM).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		want    string
+	}{
+		{"arr_valid_int_str", `SELECT ARRAY[1, '2']`, OIDInt8Array, "{1,2}"},
+		{"arr_valid_bool_str", `SELECT ARRAY[true, 'false']`, OIDBoolArray, "{true,false}"},
+		{"arr_valid_date_str", `SELECT ARRAY['2025-01-01', '2025-01-02'::date]`, OIDDateArray, "{2025-01-01,2025-01-02}"},
+		{"arr_valid_jsonb_str", `SELECT ARRAY['{"a":1}', jsonb_build_object('b', 2)]`, OIDJSONBArray, `{"{\"a\":1}","{\"b\":2}"}`},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, tc.wantOID)
+		}
+		rows = execBoundRows(t, c, "tp_"+tc.name, nil, nil)
+		if len(rows) != 1 || rows[0][0] != tc.want {
+			t.Fatalf("%s rows = %v, want [[%q]]", tc.name, rows, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"arr_bad_int_str", `SELECT ARRAY[1, 'bad']`},
+		{"arr_bad_bool_str", `SELECT ARRAY[true, 'bad']`},
+		{"arr_bad_date_str", `SELECT ARRAY['bad', '2025-01-01'::date]`},
+		{"arr_bad_jsonb_str", `SELECT ARRAY['bad', jsonb_build_object('a', 1)]`},
+		{"arr_bad_uuid_str", `SELECT ARRAY['bad', '01234567-89ab-cdef-0123-456789abcdef'::uuid]`},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("%s = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		}
+	}
+	// Direct query.Value array path also validates element leaves.
+	badIntQV := query.ArrayValue([]query.Value{query.Int64Value(1), query.StringValue("bad")})
+	if _, err := appendEncodedQueryValueText(nil, badIntQV, OIDInt8Array); err == nil {
+		t.Fatalf("expected 22P02 for direct query.Value ARRAY[1, 'bad'] under OIDInt8Array")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("direct query.Value ARRAY[1, 'bad'] err = %v, want PGError %s", err, SQLStateInvalidTextRepr)
+	}
+	badJSONQV := query.ArrayValue([]query.Value{query.StringValue("bad")})
+	if _, err := appendEncodedQueryValueText(nil, badJSONQV, OIDJSONBArray); err == nil {
+		t.Fatalf("expected 22P02 for direct query.Value invalid JSON under OIDJSONBArray")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("direct query.Value invalid JSON err = %v, want PGError %s", err, SQLStateInvalidTextRepr)
+	}
+
+	// 12. Temporal, UUID, JSON/JSONB, and NUMERIC CASE/COALESCE text validation (PR #889 PRRT_kwDOWSOVKs7HMuGQ).
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantOID uint32
+		want    string
+	}{
+		{"case_date_ok", `SELECT CASE WHEN true THEN '2025-01-01' ELSE '2025-01-02'::date END`, OIDDate, "2025-01-01"},
+		{"case_ts_ok", `SELECT CASE WHEN true THEN '2025-01-01 12:34:56' ELSE '2025-01-02 00:00:00'::timestamp END`, OIDTimestamp, "2025-01-01 12:34:56"},
+		{"case_tstz_ok", `SELECT CASE WHEN true THEN '2025-01-01 12:34:56+00' ELSE '2025-01-02 00:00:00+00'::timestamptz END`, OIDTimestamptz, "2025-01-01 12:34:56+00"},
+		{"case_uuid_ok", `SELECT CASE WHEN true THEN '01234567-89ab-cdef-0123-456789abcdef' ELSE 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid END`, OIDUUID, "01234567-89ab-cdef-0123-456789abcdef"},
+		{"case_json_ok", `SELECT CASE WHEN true THEN '{"x":1}' ELSE '{"y":2}'::json END`, OIDJSON, `{"x":1}`},
+		{"case_jsonb_ok", `SELECT CASE WHEN true THEN '{"x":1}' ELSE jsonb_build_object('a', 1) END`, OIDJSONB, `{"x":1}`},
+		{"coalesce_date_ok", `SELECT COALESCE(NULL::date, '2025-01-01')`, OIDDate, "2025-01-01"},
+		{"coalesce_jsonb_ok", `SELECT COALESCE(NULL::jsonb, '{"k":1}')`, OIDJSONB, `{"k":1}`},
+	} {
+		_, gotCols = describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotCols) != 1 || gotCols[0].OID != tc.wantOID {
+			t.Fatalf("%s cols = %+v, want OID %d", tc.name, gotCols, tc.wantOID)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		res := c.readUntilReady(t)
+		if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != tc.want {
+			t.Fatalf("%s text = (rows=%q, err=%v), want [[%q]]", tc.name, res.rows, res.err, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"case_date_bad", `SELECT CASE WHEN true THEN 'bad' ELSE '2025-01-01'::date END`},
+		{"case_ts_bad", `SELECT CASE WHEN true THEN 'bad' ELSE '2025-01-01 00:00:00'::timestamp END`},
+		{"case_tstz_bad", `SELECT CASE WHEN true THEN 'bad' ELSE '2025-01-01 00:00:00+00'::timestamptz END`},
+		{"case_uuid_bad", `SELECT CASE WHEN true THEN 'bad' ELSE '01234567-89ab-cdef-0123-456789abcdef'::uuid END`},
+		{"case_json_bad", `SELECT CASE WHEN true THEN 'bad' ELSE '{"a":1}'::json END`},
+		{"case_jsonb_bad", `SELECT CASE WHEN true THEN 'bad' ELSE jsonb_build_object('a', 1) END`},
+		{"coalesce_date_bad", `SELECT COALESCE(NULL::date, 'bad')`},
+		{"coalesce_jsonb_bad", `SELECT COALESCE(NULL::jsonb, 'bad')`},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if res := c.readUntilReady(t); res.err == nil || res.err.Code != SQLStateInvalidTextRepr {
+			t.Fatalf("%s text = %+v, want SQLSTATE %s", tc.name, res, SQLStateInvalidTextRepr)
+		}
+	}
+	// Direct numeric validation check (OID 1700).
+	if got, err := appendEncodedTextCoerced(nil, []byte("12.34e-2"), 1700, true); err != nil || string(got) != "12.34e-2" {
+		t.Fatalf("numeric valid = (%q, %v), want (12.34e-2, nil)", got, err)
+	}
+	if _, err := appendEncodedTextCoerced(nil, []byte("bad_num"), 1700, true); err == nil {
+		t.Fatalf("expected 22P02 for invalid numeric text")
+	} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("invalid numeric err = %v, want PGError %s", err, SQLStateInvalidTextRepr)
+	}
 }

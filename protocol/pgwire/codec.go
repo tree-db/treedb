@@ -388,17 +388,53 @@ func scalarOIDToArrayOID(oid uint32) uint32 {
 	}
 }
 
-func isPGArrayOID(oid uint32) bool {
-	switch oid {
-	case OIDBoolArray, OIDByteaArray, OIDNameArray, OIDInt2Array, OIDInt4Array,
-		OIDTextArray, OIDBPCharArray, OIDVarcharArray, OIDInt8Array,
-		OIDFloat4Array, OIDFloat8Array, OIDArrayOID, OIDTimestampArray,
-		OIDDateArray, OIDTimestamptzArray, OIDNumericArray, OIDJSONArray,
-		OIDJSONBArray, OIDUUIDArray:
-		return true
+func arrayOIDToElemOID(arrayOID uint32) uint32 {
+	switch arrayOID {
+	case OIDBoolArray:
+		return OIDBool
+	case OIDByteaArray:
+		return OIDBytea
+	case OIDNameArray:
+		return OIDName
+	case OIDInt2Array:
+		return OIDInt2
+	case OIDInt4Array:
+		return OIDInt4
+	case OIDTextArray:
+		return OIDText
+	case OIDBPCharArray:
+		return 1042
+	case OIDVarcharArray:
+		return OIDVarchar
+	case OIDDateArray:
+		return OIDDate
+	case OIDTimestampArray:
+		return OIDTimestamp
+	case OIDTimestamptzArray:
+		return OIDTimestamptz
+	case OIDInt8Array:
+		return OIDInt8
+	case OIDFloat4Array:
+		return OIDFloat4
+	case OIDFloat8Array:
+		return OIDFloat8
+	case OIDNumericArray:
+		return 1700
+	case OIDArrayOID:
+		return OIDOID
+	case OIDJSONArray:
+		return OIDJSON
+	case OIDJSONBArray:
+		return OIDJSONB
+	case OIDUUIDArray:
+		return OIDUUID
 	default:
-		return false
+		return 0
 	}
+}
+
+func isPGArrayOID(oid uint32) bool {
+	return arrayOIDToElemOID(oid) != 0
 }
 
 func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
@@ -435,44 +471,7 @@ func decodePGArrayBinaryToText(data []byte, arrayOID uint32) ([]byte, error) {
 	}
 	// Format elements using exact element OID from header (falling back to arrayOID if 0).
 	if elemOID == 0 {
-		switch arrayOID {
-		case OIDBoolArray:
-			elemOID = OIDBool
-		case OIDByteaArray:
-			elemOID = OIDBytea
-		case OIDNameArray:
-			elemOID = OIDName
-		case OIDInt2Array:
-			elemOID = OIDInt2
-		case OIDInt4Array:
-			elemOID = OIDInt4
-		case OIDTextArray:
-			elemOID = OIDText
-		case OIDBPCharArray:
-			elemOID = 1042
-		case OIDVarcharArray:
-			elemOID = OIDVarchar
-		case OIDDateArray:
-			elemOID = OIDDate
-		case OIDTimestampArray:
-			elemOID = OIDTimestamp
-		case OIDTimestamptzArray:
-			elemOID = OIDTimestamptz
-		case OIDInt8Array:
-			elemOID = OIDInt8
-		case OIDFloat4Array:
-			elemOID = OIDFloat4
-		case OIDFloat8Array:
-			elemOID = OIDFloat8
-		case OIDArrayOID:
-			elemOID = OIDOID
-		case OIDJSONArray:
-			elemOID = OIDJSON
-		case OIDJSONBArray:
-			elemOID = OIDJSONB
-		case OIDUUIDArray:
-			elemOID = OIDUUID
-		}
+		elemOID = arrayOIDToElemOID(arrayOID)
 	}
 	var out []byte
 	var writeDim func(depth int) error
@@ -1698,6 +1697,50 @@ func appendHexBytea(dst, raw []byte) []byte {
 	return dst
 }
 
+func isValidPGNumericText(s string) bool {
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if lower == "nan" || isPGInfinityLiteral(lower) {
+		return true
+	}
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		digits++
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			digits++
+			i++
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			expDigits++
+			i++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == len(s)
+}
+
 func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) ([]byte, error) {
 	switch oid {
 	case OIDInt2, OIDInt4, OIDInt8, OIDOID, OIDFloat4, OIDFloat8, OIDBool:
@@ -1706,6 +1749,15 @@ func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) (
 			return dst, err
 		}
 		return appendEncodedText(dst, decoded, oid)
+	case 1700: // numeric
+		trimmed := strings.TrimSpace(string(raw))
+		if !isValidPGNumericText(trimmed) {
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type numeric: %q", string(raw)),
+			}
+		}
+		return append(dst, trimmed...), nil
 	case OIDBytea:
 		if isText {
 			decoded, err := decodePGByteaText(raw)
@@ -1718,8 +1770,73 @@ func appendEncodedTextCoerced(dst []byte, raw []byte, oid uint32, isText bool) (
 			return appendHexBytea(dst, decoded), nil
 		}
 		return appendHexBytea(dst, raw), nil
+	case OIDUUID:
+		s := strings.TrimSpace(string(raw))
+		b, ok := query.ParseUUIDBytes(s)
+		if !ok {
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type uuid: %q", string(raw)),
+			}
+		}
+		return append(dst, query.FormatUUIDBytes(b)...), nil
+	case OIDDate:
+		s := string(raw)
+		trimmed := strings.TrimSpace(s)
+		if !isPGInfinityLiteral(trimmed) {
+			var scratch [8]byte
+			if _, err := appendEncodedDateBinary(scratch[:0], s); err != nil {
+				return dst, err
+			}
+		}
+		return append(dst, trimmed...), nil
+	case OIDTimestamp, OIDTimestamptz:
+		s := string(raw)
+		trimmed := strings.TrimSpace(s)
+		if !isPGInfinityLiteral(trimmed) {
+			var scratch [16]byte
+			if _, err := appendEncodedTimestampBinary(scratch[:0], s, oid); err != nil {
+				return dst, err
+			}
+		}
+		return append(dst, trimmed...), nil
+	case OIDJSON, OIDJSONB:
+		if !json.Valid(raw) {
+			typeName := "json"
+			if oid == OIDJSONB {
+				typeName = "jsonb"
+			}
+			return dst, &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, string(raw)),
+			}
+		}
+		return append(dst, raw...), nil
 	default:
 		return append(dst, raw...), nil
+	}
+}
+
+func appendPGArrayCoercedElem(dst []byte, raw []byte, elemOID uint32, isText bool) ([]byte, error) {
+	switch elemOID {
+	case 0, OIDText, OIDVarchar, OIDName, 1042:
+		return appendPGTextArrayElem(dst, string(raw)), nil
+	case OIDBool:
+		decoded, err := decodeParamText(raw, OIDBool)
+		if err != nil {
+			return dst, err
+		}
+		if decoded.(bool) {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
+	default:
+		var scratch [64]byte
+		validated, err := appendEncodedTextCoerced(scratch[:0], raw, elemOID, isText)
+		if err != nil {
+			return dst, err
+		}
+		return appendPGTextArrayElem(dst, string(validated)), nil
 	}
 }
 
@@ -1824,6 +1941,7 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value, oid uint32) ([
 	if pgArrayHasZeroDim(dims) {
 		return append(dst, "{}"...), nil
 	}
+	elemOID := arrayOIDToElemOID(oid)
 	dst = append(dst, '{')
 	for i, e := range elems {
 		if i > 0 {
@@ -1851,12 +1969,16 @@ func appendPGQueryValueArrayText(dst []byte, elems []query.Value, oid uint32) ([
 		case query.KindFloat64:
 			dst = strconv.AppendFloat(dst, e.F64, 'g', -1, 64)
 		case query.KindString:
-			dst = appendPGTextArrayElem(dst, e.AsString())
+			var err error
+			dst, err = appendPGArrayCoercedElem(dst, e.Bytes, elemOID, true)
+			if err != nil {
+				return dst, err
+			}
 		case query.KindBytes:
-			if oid == OIDByteaArray {
-				dst = appendPGTextArrayElem(dst, string(appendHexBytea(nil, e.Bytes)))
-			} else {
-				dst = appendPGTextArrayElem(dst, string(e.Bytes))
+			var err error
+			dst, err = appendPGArrayCoercedElem(dst, e.Bytes, elemOID, false)
+			if err != nil {
+				return dst, err
 			}
 		default:
 			if raw, err := json.Marshal(queryValueToAnyForJSON(e)); err == nil {
@@ -1958,6 +2080,7 @@ func appendPGAnyArrayText(dst []byte, elems []any, oid uint32) ([]byte, error) {
 	if pgArrayHasZeroDim(dims) {
 		return append(dst, "{}"...), nil
 	}
+	elemOID := arrayOIDToElemOID(oid)
 	dst = append(dst, '{')
 	for i, e := range elems {
 		if i > 0 {
@@ -1973,15 +2096,23 @@ func appendPGAnyArrayText(dst []byte, elems []any, oid uint32) ([]byte, error) {
 				return dst, err
 			}
 		case []byte:
-			if oid == OIDByteaArray {
-				dst = appendPGTextArrayElem(dst, string(appendHexBytea(nil, x)))
-			} else {
-				dst = appendPGTextArrayElem(dst, string(x))
+			var err error
+			dst, err = appendPGArrayCoercedElem(dst, x, elemOID, false)
+			if err != nil {
+				return dst, err
 			}
 		case string:
-			dst = appendPGTextArrayElem(dst, x)
+			var err error
+			dst, err = appendPGArrayCoercedElem(dst, []byte(x), elemOID, true)
+			if err != nil {
+				return dst, err
+			}
 		case json.Number:
-			dst = appendPGTextArrayElem(dst, x.String())
+			var err error
+			dst, err = appendPGArrayCoercedElem(dst, []byte(x.String()), elemOID, true)
+			if err != nil {
+				return dst, err
+			}
 		case bool:
 			if x {
 				dst = append(dst, "true"...)

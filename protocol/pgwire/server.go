@@ -5051,7 +5051,14 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			}
 		}
 		if pe, ok := quantifiedArrayParamExpr(x.Right); ok && pe.Index >= 0 && pe.Index < len(out) && !isClientParamOID(scope, pe.Index) {
-			if arrOID := scalarOIDToArrayOID(inferParamExprOIDWithParams(x.Left, scope, out)); arrOID != 0 {
+			t := tdbsql.QuantifiedArrayElemType(x.Left, scope.exprTypeScope(out))
+			var elemOID uint32
+			if t.Kind == tdbsql.SQLTypeUntypedLiteral {
+				elemOID = OIDText
+			} else {
+				elemOID = sqlTypeToParamOID(t)
+			}
+			if arrOID := scalarOIDToArrayOID(elemOID); arrOID != 0 {
 				out[pe.Index] = reconcileQuantifiedArrayOID(out[pe.Index], arrOID)
 			}
 		}

@@ -1145,7 +1145,10 @@ func exprTypeScopeForQuantified(lookup sqlColTypeLookup) ExprTypeScope {
 	}
 }
 
-func quantifiedArrayElemType(lhs Expr, scope ExprTypeScope) SQLType {
+// QuantifiedArrayElemType returns the element SQLType for the left-hand side of
+// a quantified array comparison (= ANY($1), etc.), preserving INT/INTEGER
+// widening to INT8 while keeping explicit INT2/INT4 bounds strict.
+func QuantifiedArrayElemType(lhs Expr, scope ExprTypeScope) SQLType {
 	// Keep existing widening behavior for explicit INT/INTEGER casts while
 	// preserving strict INT2[]/INT4[] overflow checks.
 	if c, ok := lhs.(*CastExpr); ok {
@@ -1203,7 +1206,7 @@ func collectSelectQuantifiedParamTargets(stmt *SelectStmt, scope ExprTypeScope) 
 		case *BinaryExpr:
 			if _, arrArg, ok := isQuantifiedArrayFunc(x.Right); ok {
 				if pe, ok := arrArg.(*ParamExpr); ok {
-					cand := quantifiedArrayElemType(x.Left, scope)
+					cand := QuantifiedArrayElemType(x.Left, scope)
 					if cand.Kind != SQLTypeUnknown && cand.Kind != SQLTypeNull &&
 						cand.Kind != SQLTypeUntypedParam && cand.Kind != SQLTypeArray {
 						if typesByParam == nil {
@@ -1301,7 +1304,7 @@ func lowerQuantifiedArrayParamExprWithTarget(ctx context.Context, lhs, arrArg Ex
 	}
 	target := reconciledTarget
 	if target == "" {
-		target = sqlTypeToQuantifiedArrayTarget(quantifiedArrayElemType(lhs, scope))
+		target = sqlTypeToQuantifiedArrayTarget(QuantifiedArrayElemType(lhs, scope))
 	}
 	if target == "" {
 		return arrExpr, nil

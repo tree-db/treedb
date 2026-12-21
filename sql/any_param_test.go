@@ -155,4 +155,24 @@ func TestSQLUntypedAnyParamArray(t *testing.T) {
 	if !gotBool.Valid || !gotBool.Bool {
 		t.Fatalf("CAST('a' AS VARCHAR(1)) = ANY('{a,ab}') = %+v, want true", gotBool)
 	}
+
+	// LENGTH / COALESCE / NULLIF LHS expressions (PR #836 review finding 2).
+	const qExprLen = `SELECT id FROM notes WHERE LENGTH(title) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprLen, "{4}"); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("LENGTH(title) = ANY('{4}') = %v, want [2]", got)
+	}
+	const qExprCoalesce = `SELECT id FROM notes WHERE COALESCE(id, 1) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprCoalesce, "{1,3}"); !slices.Equal(got, []int64{1, 3}) {
+		t.Fatalf("COALESCE(id, 1) = ANY('{1,3}') = %v, want [1 3]", got)
+	}
+
+	// Numeric cast aliases in arithmetic promotion (PR #836 review finding 3).
+	const qExprFloatAdd = `SELECT id FROM notes WHERE (CAST(id AS FLOAT) + 1) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprFloatAdd, "{2.0,4.5}"); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("(CAST(id AS FLOAT) + 1) = ANY('{2.0,4.5}') = %v, want [1]", got)
+	}
+	const qExprBigIntAdd = `SELECT id FROM notes WHERE (CAST(id AS BIGINT) + CAST(1 AS BIGINT)) = ANY($1) ORDER BY id`
+	if got := queryIDs(qExprBigIntAdd, "{2,4}"); !slices.Equal(got, []int64{1, 3}) {
+		t.Fatalf("(CAST(id AS BIGINT) + CAST(1 AS BIGINT)) = ANY('{2,4}') = %v, want [1 3]", got)
+	}
 }

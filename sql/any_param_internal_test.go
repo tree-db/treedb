@@ -1,0 +1,32 @@
+package sql
+
+import (
+	"context"
+	"testing"
+
+	"treedb.dev/collections"
+	"treedb.dev/query"
+)
+
+func TestLowerQuantifiedArrayParamExpr_PreservesNativeArray(t *testing.T) {
+	lhs := &IdentExpr{Parts: []string{"id"}}
+	arrArg := &ParamExpr{Index: 0}
+	nativeArr := query.Lit(query.ArrayValue([]query.Value{query.Float64Value(1.4)}))
+	lookup := func(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+		if len(id.Parts) == 1 && id.Parts[0] == "id" {
+			return collections.RowColInt64, false, true
+		}
+		return collections.RowColString, false, false
+	}
+
+	got, err := lowerQuantifiedArrayParamExpr(context.Background(), lhs, arrArg, nativeArr, lookup, nil)
+	if err != nil {
+		t.Fatalf("lowerQuantifiedArrayParamExpr: %v", err)
+	}
+	if got != nativeArr {
+		t.Fatalf("expected native KindArray literal to be returned unchanged (no INT8[] rounding)")
+	}
+	if got.Lit.Elems[0].Kind != query.KindFloat64 || got.Lit.Elems[0].F64 != 1.4 {
+		t.Fatalf("element mutated = %+v, want float64(1.4)", got.Lit.Elems[0])
+	}
+}

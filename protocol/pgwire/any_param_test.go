@@ -234,6 +234,21 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
 		t.Fatalf("2D text {{1,3},{9,10}} rows = %v, want ids=1,3", rows)
 	}
+
+	// 6. CastExpr with type modifier: CAST(title AS VARCHAR(3)) = ANY($1) reports OIDTextArray.
+	const qCastMod = `SELECT id FROM notes WHERE CAST(title AS VARCHAR(3)) = ANY($1) ORDER BY id`
+	gotOIDs = describeParamOIDs(t, c, "notes_any_cast_mod", qCastMod)
+	if !slices.Equal(gotOIDs, []uint32{OIDTextArray}) {
+		t.Fatalf("CAST(title AS VARCHAR(3)) ANY param OIDs = %v, want [%d]", gotOIDs, OIDTextArray)
+	}
+	rows = execBoundRows(t, c, "notes_any_cast_mod", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"alp"})})
+	if len(rows) != 1 || rows[0][0] != "1" {
+		t.Fatalf("binary CAST(title AS VARCHAR(3)) = ANY({'alp'}) rows = %v, want id=1", rows)
+	}
+	rows = execBoundRows(t, c, "notes_any_cast_mod", []int16{FormatBinary}, [][]byte{encodeBinaryTextArray([]string{"abc"})})
+	if len(rows) != 0 {
+		t.Fatalf("binary CAST(title AS VARCHAR(3)) = ANY({'abc'}) rows = %v, want empty", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

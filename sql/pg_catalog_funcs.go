@@ -402,6 +402,24 @@ func stripCastTypeModifier(target string) string {
 	return base
 }
 
+func isQuantifiedIntCastTarget(target string) bool {
+	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
+	case "INT", "INTEGER", "INT2", "INT4", "INT8", "INT64", "SMALLINT", "BIGINT":
+		return true
+	default:
+		return false
+	}
+}
+
+func isQuantifiedFloatCastTarget(target string) bool {
+	switch stripCastTypeModifier(strings.TrimSuffix(target, "[]")) {
+	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
+		return true
+	default:
+		return false
+	}
+}
+
 func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 	switch x := lhs.(type) {
 	case *IdentExpr:
@@ -452,10 +470,10 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
 			l := quantifiedArrayParamCastTarget(x.Left, lookup)
 			r := quantifiedArrayParamCastTarget(x.Right, lookup)
-			if l == "FLOAT8[]" || r == "FLOAT8[]" {
+			if isQuantifiedFloatCastTarget(l) || isQuantifiedFloatCastTarget(r) {
 				return "FLOAT8[]"
 			}
-			if l == "INT8[]" || r == "INT8[]" {
+			if isQuantifiedIntCastTarget(l) || isQuantifiedIntCastTarget(r) {
 				return "INT8[]"
 			}
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
@@ -479,6 +497,28 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 			if len(x.Args) == 1 {
 				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
 			}
+		case "NULLIF":
+			if len(x.Args) >= 1 {
+				return quantifiedArrayParamCastTarget(x.Args[0], lookup)
+			}
+		case "COALESCE":
+			var out string
+			for _, arg := range x.Args {
+				t := quantifiedArrayParamCastTarget(arg, lookup)
+				if t == "" {
+					continue
+				}
+				if out == "" {
+					out = t
+					continue
+				}
+				if isQuantifiedFloatCastTarget(out) || isQuantifiedFloatCastTarget(t) {
+					out = "FLOAT8[]"
+				}
+			}
+			return out
+		case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "STRPOS":
+			return "INT8[]"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "LTRIM", "RTRIM", "BTRIM",
 			"SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT":
 			return "TEXT[]"
@@ -489,6 +529,9 @@ func quantifiedArrayParamCastTarget(lhs Expr, lookup sqlColTypeLookup) string {
 
 func lowerQuantifiedArrayParamExpr(ctx context.Context, lhs, arrArg Expr, arrExpr *query.Expr, lookup sqlColTypeLookup, sessionLookup func(string) (string, bool)) (*query.Expr, error) {
 	if _, ok := arrArg.(*ParamExpr); !ok {
+		return arrExpr, nil
+	}
+	if arrExpr != nil && arrExpr.Kind == query.ExprLiteral && arrExpr.Lit.Kind == query.KindArray {
 		return arrExpr, nil
 	}
 	target := quantifiedArrayParamCastTarget(lhs, lookup)

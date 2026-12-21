@@ -4440,7 +4440,11 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 		return 0
 	case *tdbsql.CastExpr:
-		switch strings.ToUpper(x.TargetType) {
+		target := strings.ToUpper(strings.TrimSpace(x.TargetType))
+		if idx := strings.IndexByte(target, '('); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		switch target {
 		case "INT", "INTEGER", "BIGINT", "INT8", "INT64":
 			return OIDInt8
 		case "INT4":
@@ -5139,12 +5143,17 @@ func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
 }
 
 func arrayCastParamOID(target string) uint32 {
-	base := target
+	trimmed := strings.ToUpper(strings.TrimSpace(target))
+	isArray := strings.HasSuffix(trimmed, "[]") || strings.HasPrefix(trimmed, "_")
+	if !isArray {
+		return 0
+	}
+	base := trimmed
 	for strings.HasSuffix(base, "[]") {
 		base = strings.TrimSuffix(base, "[]")
 	}
-	if len(base) == len(target) && !strings.HasPrefix(base, "_") {
-		return 0
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
 	}
 	switch base {
 	case "_INT2", "INT2", "SMALLINT":

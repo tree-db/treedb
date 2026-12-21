@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -744,6 +745,7 @@ func materializeDeferredDefaultOps(ctx context.Context, mgr *collections.Collect
 }
 
 func validateAlterColumnDefault(ctx context.Context, col collections.RowColumnDef, mgr *collections.CollectionManager, targetUT *persistedUserType) error {
+	col = resolveColumnDefaultDomainType(col, targetUT)
 	targetType := rowDeclaredSQLType(col)
 	if targetType == "" {
 		targetType = string(col.Type)
@@ -1377,6 +1379,123 @@ func isNowOrCurrentTimestampExpr(expr Expr) bool {
 	}
 	fn, ok := expr.(*FuncExpr)
 	return ok && len(fn.Args) == 0 && (eqFoldASCII(fn.Name, "NOW") || eqFoldASCII(fn.Name, "CURRENT_TIMESTAMP"))
+}
+
+func resolveEffectiveDomainTemporalDeclaredType(ut *persistedUserType) string {
+	for cur, depth := ut, 0; cur != nil && depth < maxDomainChainDepth; cur, depth = cur.resolvedParent, depth+1 {
+		if cur.Kind != UserTypeDomain {
+			return ""
+		}
+		if cur.resolvedParent != nil {
+			continue
+		}
+		base, precSuffix := splitCastTargetTypeModifier(cur.BaseType)
+		switch base {
+		case "DATE":
+			return "DATE"
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+			return "TIMESTAMP" + precSuffix
+		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+			return "TIMESTAMPTZ" + precSuffix
+		}
+		st, stPrec := splitCastTargetTypeModifier(cur.StorageType)
+		switch st {
+		case "DATE":
+			return "DATE"
+		case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE":
+			return "TIMESTAMP" + stPrec
+		case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+			return "TIMESTAMPTZ" + stPrec
+		}
+		return ""
+	}
+	return ""
+}
+
+func resolveColumnDefaultDomainType(col collections.RowColumnDef, ut *persistedUserType) collections.RowColumnDef {
+	if ut == nil || ut.Kind != UserTypeDomain || isTemporalDeclaredType(col) {
+		return col
+	}
+	if decl := resolveEffectiveDomainTemporalDeclaredType(ut); decl != "" {
+		col.DeclaredType = decl
+	}
+	return col
+}
+
+// collectDefaultCastTargetTypes returns the sorted, deduplicated canonical names
+// of non-builtin cast target types referenced anywhere in defaultExpr.
+func collectDefaultCastTargetTypes(defaultExpr string) ([]string, error) {
+	if strings.TrimSpace(defaultExpr) == "" {
+		return nil, nil
+	}
+	expr, err := parseColumnDefaultExprCached(defaultExpr)
+	if err != nil {
+		return nil, err
+	}
+	var seen map[string]struct{}
+	var walk func(Expr)
+	walk = func(e Expr) {
+		if e == nil {
+			return
+		}
+		switch n := e.(type) {
+		case *CastExpr:
+			if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+				if name := normalizeUserTypeName(n.TargetType); name != "" {
+					if seen == nil {
+						seen = make(map[string]struct{})
+					}
+					seen[name] = struct{}{}
+				}
+			}
+			walk(n.Expr)
+		case *BinaryExpr:
+			walk(n.Left)
+			walk(n.Right)
+		case *UnaryExpr:
+			walk(n.Child)
+		case *InExpr:
+			walk(n.Child)
+			for _, item := range n.List {
+				walk(item)
+			}
+		case *BetweenExpr:
+			walk(n.Child)
+			walk(n.Low)
+			walk(n.High)
+		case *LikeExpr:
+			walk(n.Child)
+			walk(n.Pattern)
+		case *FuncExpr:
+			for _, arg := range n.Args {
+				walk(arg)
+			}
+		case *ArrayExpr:
+			for _, el := range n.Elements {
+				walk(el)
+			}
+		case *SubscriptExpr:
+			walk(n.Target)
+			walk(n.Index)
+		case *CaseExpr:
+			walk(n.Operand)
+			for _, w := range n.Whens {
+				walk(w.Cond)
+				walk(w.Result)
+			}
+			walk(n.Else)
+		}
+	}
+	walk(expr)
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func isCurrentDateExpr(expr Expr) bool {

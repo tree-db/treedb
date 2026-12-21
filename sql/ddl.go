@@ -896,6 +896,9 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 	if err := recordCreateTableUserTypes(ctx, mgr, stmt); err != nil {
 		return err
 	}
+	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Name, meta.Options.RowSchema); err != nil {
+		return err
+	}
 	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
 		if err := persistCreateTablePartitionMeta(ctx, mgr, stmt); err != nil {
 			_, _ = mgr.DropCollection(stmt.Name)
@@ -1600,7 +1603,13 @@ func buildCreateTableMetaWithTxAndCatalog(
 				if col.DefaultExpr == "" {
 					continue
 				}
-				if err := validateColumnDefaultExpr(ctx, mgr, cfg.RowSchema.Columns[i], col.DefaultAST); err != nil {
+				valCol := cfg.RowSchema.Columns[i]
+				if ut, isUT, uErr := lookupUserTypeForColumnDef(mgr, col); uErr != nil {
+					return uErr
+				} else if isUT {
+					valCol = resolveColumnDefaultDomainType(valCol, ut)
+				}
+				if err := validateColumnDefaultExpr(ctx, mgr, valCol, col.DefaultAST); err != nil {
 					return err
 				}
 			}
@@ -6783,6 +6792,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
 	}
 	if err := updateTableColumnUserTypesAfterAlter(ctx, mgr, stmt.Table, droppedUserTypeCols, retypedUserTypes); err != nil {
+		return err
+	}
+	if err := recordTableDefaultUserTypes(ctx, mgr, stmt.Table, newSchema); err != nil {
 		return err
 	}
 	return nil

@@ -464,6 +464,21 @@ func TestPGWire_UntypedAnyParamArrayOIDInference(t *testing.T) {
 	if len(rows) != 2 || rows[0][0] != "1" || rows[1][0] != "3" {
 		t.Fatalf("binary JOIN ON ANY = %v, want ids=1,3", rows)
 	}
+
+	// 21. Backtick-quoted identifiers containing ANY($1) are preserved verbatim (PR #836 codex P2).
+	const qBacktick = "SELECT 1 AS `ANY($1)`, 1 = ANY($1)"
+	annotated := annotateExplicitQuantifiedArrayParams(qBacktick, map[int]string{0: "FLOAT8[]"})
+	if want := "SELECT 1 AS `ANY($1)`, 1 = ANY($1::FLOAT8[])"; annotated != want {
+		t.Fatalf("annotateExplicitQuantifiedArrayParams backtick = %q, want %q", annotated, want)
+	}
+	c.writeParse("backtick_any", qBacktick, []uint32{OIDFloat8Array})
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respReadyForQuery)
+	rows = execBoundRows(t, c, "backtick_any", []int16{FormatText}, [][]byte{[]byte("{1.4}")})
+	if len(rows) != 1 || rows[0][0] != "1" || rows[0][1] != "f" {
+		t.Fatalf("backtick_any = %v, want [[1 f]]", rows)
+	}
 }
 
 func TestDecodePGArrayBinaryToText_TypesAndErrors(t *testing.T) {

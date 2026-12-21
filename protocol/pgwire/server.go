@@ -5565,6 +5565,7 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 	inSingle := false
 	inEscapeSingle := false
 	inDouble := false
+	inBacktick := false
 	inLineComment := false
 	blockCommentDepth := 0
 	for i < n {
@@ -5626,6 +5627,19 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 			}
 			continue
 		}
+		if inBacktick {
+			b.WriteByte(ch)
+			i++
+			if ch == '`' {
+				if i < n && sqlText[i] == '`' {
+					b.WriteByte(sqlText[i])
+					i++
+				} else {
+					inBacktick = false
+				}
+			}
+			continue
+		}
 		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
 			inLineComment = true
 			b.WriteString("--")
@@ -5655,6 +5669,12 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 		}
 		if ch == '"' {
 			inDouble = true
+			b.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '`' {
+			inBacktick = true
 			b.WriteByte(ch)
 			i++
 			continue

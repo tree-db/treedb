@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1101,6 +1102,7 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 	samplesHash := hashSamples(trainSamples)
 	seenHistory := make(map[int]struct{}, len(historyCandidates))
 	prepared := make([]preparedDictCandidate, 0, len(historyCandidates)*len(dictCandidates))
+	sawZeroLiterals := false
 	for _, historyBytes := range historyCandidates {
 		if historyBytes <= 0 {
 			continue
@@ -1122,6 +1124,9 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 			var err error
 			dict, err = buildAndValidateDict(dictID, trainSamples, historyMax[:historyBytes], level, &t.buildDictWS, &t.dictEncodeWS)
 			if err != nil || len(dict) == 0 {
+				if isZeroLiteralsErr(err) {
+					sawZeroLiterals = true
+				}
 				continue
 			}
 			dictHash = xxhash.Sum64(dict)
@@ -1148,6 +1153,9 @@ func (t *Trainer) train(samples [][]byte, dictBytes int, level zstd.EncoderLevel
 		}
 	}
 	if len(prepared) == 0 {
+		if sawZeroLiterals {
+			t.recordHoldoutReject("dict_build_no_literals")
+		}
 		return
 	}
 	buildNs := time.Since(trainStarted).Nanoseconds()
@@ -1634,7 +1642,17 @@ func shortlistProbedCandidates(probed []probedDictCandidate, ioNsPerStoredByte, 
 	return []preparedDictCandidate{probed[bestIdx].cand}
 }
 
+func isZeroLiteralsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "0 literals found")
+}
+
 func buildAndValidateDict(dictID uint32, samples [][]byte, history []byte, level zstd.EncoderLevel, buildWS *zstd.BuildDictWorkspace, encodeWS *zstd.DictEncodeWorkspace) (dict []byte, err error) {
+	if len(history) < 8 || len(samples) == 0 {
+		return nil, fmt.Errorf("invalid dict training input (history=%d samples=%d)", len(history), len(samples))
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			dict = nil
@@ -1654,7 +1672,7 @@ func buildAndValidateDict(dictID uint32, samples [][]byte, history []byte, level
 		Workspace: buildWS,
 	})
 	if err != nil || len(dict) == 0 {
-		if err != nil {
+		if err != nil && !isZeroLiteralsErr(err) {
 			log.Printf("treedb: dict training failed stream=%d err=%v", dictID-1, err)
 		}
 		return nil, err

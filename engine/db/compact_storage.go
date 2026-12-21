@@ -1709,11 +1709,12 @@ func retryCompactStorageDurableRootCandidateStale(ctx context.Context, fn func()
 
 func (db *DB) runCompactStoragePostVacuumCheckpoint(ctx context.Context, stats *CompactStorageStats, name string, maintenanceLocked bool, owner *transactionowner.Owner) error {
 	return db.runCompactStoragePhase(ctx, stats, name, func() error {
+		lsnRegressionRetried := false
 		return retryCompactStorageDurableRootCandidateStale(ctx, func() error {
 			if err := db.checkpoint(maintenanceLocked); err != nil {
 				return err
 			}
-			if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
+			if err := db.refreshCompactStorageFallbackWithOwnerOnce(ctx, owner, &lsnRegressionRetried); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
 				return err
 			}
 			return nil
@@ -1871,7 +1872,7 @@ func (db *DB) compactStorageVacuumIndexOnlineWithOwner(ctx context.Context, lock
 					return err
 				}
 			}
-			if err := db.refreshDurableRootFallback(); err != nil && !compactStorageFallbackRefreshNonConvergence(err) {
+			if err := db.refreshCompactStorageFallback(ctx); err != nil && !compactStorageFallbackRefreshNonConvergence(err) {
 				return err
 			}
 		}
@@ -1883,6 +1884,48 @@ func (db *DB) compactStorageVacuumIndexOnlineWithOwner(ctx context.Context, lock
 		return errVacuumRequiresTwoSlots
 	}
 	return err
+}
+
+// A previously assigned command can install newer roots between the
+// fallback sample and publication. Allow one fresh observation at a vacuum
+// boundary. Never replay a write or retry an accepted or joined failure.
+func compactStorageRetryableCommandWALAppliedLSNRegression(err error) bool {
+	failure, ok := err.(*finalizeCommitError)
+	return ok && failure.cleanupCreatedSegmentsSafe && errors.Unwrap(failure.err) == ErrCommandWALAppliedLSNRegression
+}
+
+func compactStorageShouldRetryCommandWALFallback(before, after *DBState, err error, alreadyRetried bool) bool {
+	if alreadyRetried || !compactStorageRetryableCommandWALAppliedLSNRegression(err) {
+		return false
+	}
+	return before != nil && after != nil && after.AppliedCommandLSN > before.AppliedCommandLSN
+}
+
+func (db *DB) refreshCompactStorageFallback(ctx context.Context) error {
+	return db.refreshCompactStorageFallbackWithOwner(ctx, nil)
+}
+
+func (db *DB) refreshCompactStorageFallbackWithOwner(ctx context.Context, owner *transactionowner.Owner) error {
+	retried := false
+	return db.refreshCompactStorageFallbackWithOwnerOnce(ctx, owner, &retried)
+}
+
+func (db *DB) refreshCompactStorageFallbackWithOwnerOnce(ctx context.Context, owner *transactionowner.Owner, retried *bool) error {
+	if db == nil || !db.commandWAL {
+		return db.refreshDurableRootFallbackWithOwner(owner)
+	}
+	before := db.state.Load()
+	err := db.refreshDurableRootFallbackWithOwner(owner)
+	if !compactStorageShouldRetryCommandWALFallback(before, db.state.Load(), err, retried != nil && *retried) {
+		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if retried != nil {
+		*retried = true
+	}
+	return db.refreshDurableRootFallbackWithOwner(owner)
 }
 
 func compactStorageCompactionFlags(opts CompactStorageOptions, debt CompactStorageDebt) (fullyCompacted bool, policyFullyCompacted bool, byteMinimized bool) {

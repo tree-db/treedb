@@ -993,4 +993,115 @@ func TestPGWire_TyperParity(t *testing.T) {
 	if r := c.readUntilReady(t); r.err == nil || r.err.Code != SQLStateFeatureNotSupported {
 		t.Fatalf("nested NAME[] binary = %+v, want SQLSTATE %s", r, SQLStateFeatureNotSupported)
 	}
+
+	// 20. Inferred array parameters remain usable in subscript expressions (PR #889 PRRT_kwDOWSOVKs7HOCwN).
+	binI8Arr42 := []byte{
+		0, 0, 0, 1, // ndim = 1
+		0, 0, 0, 0, // has_null = 0
+		0, 0, 0, 20, // elemOID = int8 (20)
+		0, 0, 0, 1, // dim length = 1
+		0, 0, 0, 1, // lower bound = 1
+		0, 0, 0, 8, // elem 0 len = 8
+		0, 0, 0, 0, 0, 0, 0, 42, // elem 0 = 42
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"arr_sub_paren", `SELECT ($1)[1], COALESCE($1, ARRAY[1])`},
+		{"arr_sub_bare", `SELECT $1[1], COALESCE($1, ARRAY[1])`},
+	} {
+		gotParams, gotCols := describeStmtOIDs(t, c, "tp_"+tc.name, tc.sql, nil)
+		if len(gotParams) != 1 || gotParams[0] != OIDInt8Array {
+			t.Fatalf("%s paramOIDs = %v, want [%d]", tc.name, gotParams, OIDInt8Array)
+		}
+		if len(gotCols) != 2 || gotCols[0].OID != OIDInt8 || gotCols[1].OID != OIDInt8Array {
+			t.Fatalf("%s cols = %+v, want [int8, int8[]]", tc.name, gotCols)
+		}
+		// Binary int8[] {42}
+		c.writeBind("", "tp_"+tc.name, []int16{FormatBinary}, [][]byte{binI8Arr42}, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		r := c.readUntilReady(t)
+		if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "42" || string(r.rows[0][1]) != "{42}" {
+			t.Fatalf("%s binary = (rows=%q, err=%v), want [42, {42}]", tc.name, r.rows, r.err)
+		}
+		// Text "{42}"
+		c.writeBind("", "tp_"+tc.name, []int16{FormatText}, [][]byte{[]byte("{42}")}, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		r = c.readUntilReady(t)
+		if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "42" || string(r.rows[0][1]) != "{42}" {
+			t.Fatalf("%s text = (rows=%q, err=%v), want [42, {42}]", tc.name, r.rows, r.err)
+		}
+		// NULL
+		c.writeBind("", "tp_"+tc.name, []int16{FormatText}, [][]byte{nil}, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		r = c.readUntilReady(t)
+		if r.err != nil || len(r.rows) != 1 || r.rows[0][0] != nil || string(r.rows[0][1]) != "{1}" {
+			t.Fatalf("%s null = (rows=%q, err=%v), want [nil, {1}]", tc.name, r.rows, r.err)
+		}
+	}
+	// Explicit casts must not be double-wrapped.
+	if got := annotateExplicitArrayParams(`SELECT $1::INT4[], CAST($1 AS INT4[]), $1[1]`, nil, map[int]string{0: "INT8[]"}); got != `SELECT $1::INT4[], CAST($1 AS INT4[]), ($1::INT8[])[1]` {
+		t.Fatalf("annotateExplicitArrayParams = %q", got)
+	}
+
+	// 21. Strict BYTEA octal and escape validation matching query/expr.go (PR #889 PRRT_kwDOWSOVKs7HOCwT).
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"bytea_octal_400", `SELECT CASE WHEN true THEN '\400' ELSE 'fallback'::bytea END`},
+		{"bytea_bad_escape_q", `SELECT CASE WHEN true THEN '\q' ELSE 'fallback'::bytea END`},
+		{"bytea_trunc_octal", `SELECT CASE WHEN true THEN '\12' ELSE 'fallback'::bytea END`},
+	} {
+		for _, fm := range []struct {
+			label string
+			code  int16
+		}{
+			{"text", FormatText},
+			{"binary", FormatBinary},
+		} {
+			c.parseStmt(t, "tp_"+tc.name+"_"+fm.label, tc.sql, nil)
+			c.writeBind("", "tp_"+tc.name+"_"+fm.label, nil, nil, []int16{fm.code})
+			c.writeExecute("", 0)
+			c.writeSync()
+			if r := c.readUntilReady(t); r.err == nil || r.err.Code != SQLStateInvalidTextRepr {
+				t.Fatalf("%s (%s) = (err=%+v), want SQLSTATE %s", tc.name, fm.label, r.err, SQLStateInvalidTextRepr)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantText string
+		wantBin  []byte
+	}{
+		{"bytea_octal_377", `SELECT CASE WHEN true THEN '\377' ELSE 'fallback'::bytea END`, `\xff`, []byte{0xff}},
+		{"bytea_escaped_bs", `SELECT CASE WHEN true THEN '\\' ELSE 'fallback'::bytea END`, `\x5c`, []byte{'\\'}},
+	} {
+		c.parseStmt(t, "tp_"+tc.name, tc.sql, nil)
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatText})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if r := c.readUntilReady(t); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != tc.wantText {
+			t.Fatalf("%s text = (rows=%q, err=%v), want %q", tc.name, r.rows, r.err, tc.wantText)
+		}
+		c.writeBind("", "tp_"+tc.name, nil, nil, []int16{FormatBinary})
+		c.writeExecute("", 0)
+		c.writeSync()
+		if r := c.readUntilReady(t); r.err != nil || len(r.rows) != 1 || !slices.Equal(r.rows[0][0], tc.wantBin) {
+			t.Fatalf("%s binary = (rows=%x, err=%v), want %x", tc.name, r.rows, r.err, tc.wantBin)
+		}
+	}
+	for _, bad := range []string{`\400`, `\q`, `\12`} {
+		if _, err := decodePGByteaText([]byte(bad)); err == nil {
+			t.Fatalf("decodePGByteaText(%q) succeeded, want error", bad)
+		}
+		if _, _, err := decodePGByteaTextInto(nil, []byte(bad)); err == nil {
+			t.Fatalf("decodePGByteaTextInto(%q) succeeded, want error", bad)
+		}
+	}
 }

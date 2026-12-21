@@ -1380,9 +1380,21 @@ func (c *connHandler) handleParse(payload []byte) error {
 				explicitQuantTypes[i] = sqlType
 			}
 		}
+		var explicitArrayTypes map[int]string
+		for i, targetOID := range ps.paramOIDs {
+			if targetOID == 0 {
+				continue
+			}
+			if sqlType := pgArrayOIDToExactSQLType(targetOID); sqlType != "" {
+				if explicitArrayTypes == nil {
+					explicitArrayTypes = make(map[int]string)
+				}
+				explicitArrayTypes[i] = sqlType
+			}
+		}
 		disableStreamSelect := false
-		if len(explicitQuantTypes) > 0 {
-			execSQL = annotateExplicitQuantifiedArrayParams(execSQL, explicitQuantTypes)
+		if len(explicitQuantTypes) > 0 || len(explicitArrayTypes) > 0 {
+			execSQL = annotateExplicitArrayParams(execSQL, explicitQuantTypes, explicitArrayTypes)
 			ps.rewrittenSQL = execSQL
 			if reparsed, err := tdbsql.Parse(execSQL); err == nil {
 				ps.ast = reparsed
@@ -5427,6 +5439,19 @@ func collectArrayToStringParamOID(index int, arg tdbsql.Expr, out []uint32) {
 	}
 }
 
+func pgArrayOIDToExactSQLType(oid uint32) string {
+	switch oid {
+	case OIDVarcharArray:
+		return "VARCHAR[]"
+	case OIDBPCharArray:
+		return "BPCHAR[]"
+	case OIDNameArray:
+		return "NAME[]"
+	default:
+		return pgArrayOIDToSQLType(oid)
+	}
+}
+
 func pgArrayOIDToSQLType(oid uint32) string {
 	switch oid {
 	case OIDBoolArray:
@@ -5502,7 +5527,11 @@ func skipSQLTrivia(s string, pos int) int {
 // parameters inside ANY($n) / SOME($n) / ALL($n) when the client explicitly
 // supplied an array OID on Parse, skipping SQL string literals and comments.
 func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]string) string {
-	if len(explicit) == 0 {
+	return annotateExplicitArrayParams(sqlText, explicit, nil)
+}
+
+func annotateExplicitArrayParams(sqlText string, explicitQuant, explicitArr map[int]string) string {
+	if len(explicitQuant) == 0 && len(explicitArr) == 0 {
 		return sqlText
 	}
 	var b strings.Builder
@@ -5642,6 +5671,40 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 				b.WriteString(sqlText[i:])
 				break
 			}
+			// Annotate non-quantified array parameter placeholders unless already cast.
+			if len(explicitArr) > 0 && i+1 < n && sqlText[i+1] >= '0' && sqlText[i+1] <= '9' && (i == 0 || !isIdentChar(sqlText[i-1])) {
+				pStart := i + 1
+				pEnd := pStart
+				for pEnd < n && sqlText[pEnd] >= '0' && sqlText[pEnd] <= '9' {
+					pEnd++
+				}
+				if pEnd == n || !isIdentChar(sqlText[pEnd]) {
+					var idx int
+					for k := pStart; k < pEnd; k++ {
+						idx = idx*10 + int(sqlText[k]-'0')
+					}
+					if castType, ok := explicitArr[idx-1]; ok {
+						after := skipSQLTrivia(sqlText, pEnd)
+						alreadyCast := (after+1 < n && sqlText[after] == ':' && sqlText[after+1] == ':') ||
+							(isPrevCastKeyword(sqlText, i) && startsWithSQLKeyword(sqlText, after, "AS"))
+						if !alreadyCast {
+							if after < n && sqlText[after] == '[' {
+								b.WriteByte('(')
+								b.WriteString(sqlText[i:pEnd])
+								b.WriteString("::")
+								b.WriteString(castType)
+								b.WriteByte(')')
+							} else {
+								b.WriteString(sqlText[i:pEnd])
+								b.WriteString("::")
+								b.WriteString(castType)
+							}
+							i = pEnd
+							continue
+						}
+					}
+				}
+			}
 		}
 		if isIdentChar(ch) && (i == 0 || !isIdentChar(sqlText[i-1])) {
 			start := i
@@ -5687,7 +5750,7 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 								}
 								break
 							}
-							if castType, ok := explicit[idx-1]; ok && matched == parens {
+							if castType, ok := explicitQuant[idx-1]; ok && matched == parens {
 								b.WriteString(sqlText[i:pEnd])
 								b.WriteString("::")
 								b.WriteString(castType)
@@ -5703,6 +5766,34 @@ func annotateExplicitQuantifiedArrayParams(sqlText string, explicit map[int]stri
 		i++
 	}
 	return b.String()
+}
+
+func isPrevCastKeyword(s string, pos int) bool {
+	j := pos
+	for j > 0 {
+		ch := s[j-1]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' || ch == '(' {
+			j--
+			continue
+		}
+		break
+	}
+	end := j
+	for j > 0 && isIdentChar(s[j-1]) {
+		j--
+	}
+	return end-j == 4 && strings.EqualFold(s[j:end], "CAST")
+}
+
+func startsWithSQLKeyword(s string, pos int, kw string) bool {
+	end := pos + len(kw)
+	if end > len(s) {
+		return false
+	}
+	if !strings.EqualFold(s[pos:end], kw) {
+		return false
+	}
+	return end == len(s) || !isIdentChar(s[end])
 }
 
 func arrayCastParamOID(target string) uint32 {

@@ -2875,54 +2875,26 @@ func decodePGByteaTextInto(dst, data []byte) ([]byte, []byte, error) {
 			i++
 			continue
 		}
-		if i+3 < len(data) && isOctal(data[i+1]) && isOctal(data[i+2]) && isOctal(data[i+3]) {
+		if i+3 < len(data) &&
+			data[i+1] >= '0' && data[i+1] <= '3' &&
+			isOctal(data[i+2]) && isOctal(data[i+3]) {
 			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
 			dst = append(dst, v)
 			i += 3
 			continue
 		}
-		dst = append(dst, data[i])
+		return dst[:start], nil, fmt.Errorf("invalid input syntax for type bytea")
 	}
 	return dst, dst[start:len(dst):len(dst)], nil
 }
 
 // decodePGByteaText decodes PostgreSQL bytea text input (hex `\x...` or escape/plain format).
 func decodePGByteaText(data []byte) ([]byte, error) {
-	if len(data) >= 2 && data[0] == '\\' && (data[1] == 'x' || data[1] == 'X') {
-		hexPart := data[2:]
-		if len(hexPart)%2 != 0 {
-			return nil, fmt.Errorf("invalid hexadecimal data: odd number of digits")
-		}
-		out := make([]byte, hex.DecodedLen(len(hexPart)))
-		if _, err := hex.Decode(out, hexPart); err != nil {
-			return nil, fmt.Errorf("invalid hexadecimal data: %w", err)
-		}
-		return out, nil
+	if len(data) == 0 {
+		return []byte{}, nil
 	}
-	// Escape format or raw literal.
-	out := make([]byte, 0, len(data))
-	for i := 0; i < len(data); i++ {
-		if data[i] != '\\' {
-			out = append(out, data[i])
-			continue
-		}
-		if i+1 >= len(data) {
-			return nil, fmt.Errorf("invalid bytea escape sequence at end of input")
-		}
-		if data[i+1] == '\\' {
-			out = append(out, '\\')
-			i++
-			continue
-		}
-		if i+3 < len(data) && isOctal(data[i+1]) && isOctal(data[i+2]) && isOctal(data[i+3]) {
-			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
-			out = append(out, v)
-			i += 3
-			continue
-		}
-		out = append(out, data[i])
-	}
-	return out, nil
+	_, out, err := decodePGByteaTextInto(make([]byte, 0, len(data)), data)
+	return out, err
 }
 
 func isOctal(b byte) bool {

@@ -4269,10 +4269,17 @@ func inferExprName(e tdbsql.Expr, idx int) string {
 }
 
 func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	return inferExprOIDWithParams(e, scope, nil)
+}
+
+func inferExprOIDWithParams(e tdbsql.Expr, scope *selectSchemaScope, params []uint32) uint32 {
 	switch x := e.(type) {
 	case *tdbsql.IdentExpr:
 		return scope.lookupIdentOID(x)
 	case *tdbsql.ParamExpr:
+		if params != nil && x.Index >= 0 && x.Index < len(params) && params[x.Index] != 0 {
+			return params[x.Index]
+		}
 		if scope != nil && x.Index >= 0 && x.Index < len(scope.paramOIDs) {
 			return scope.paramOIDs[x.Index]
 		}
@@ -4384,14 +4391,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			if isNullLiteralExpr(branch) {
 				return true
 			}
-			if isStrLit, isFallback := classifyUntypedFallbackExpr(branch); isFallback {
+			if isStrLit, isFallback := classifyUntypedFallbackExpr(branch, scope, params); isFallback {
 				sawFallback = true
 				if !isStrLit {
 					allFallbackStrLit = false
 				}
 				return true
 			}
-			oid := inferExprOID(branch, scope)
+			oid := inferExprOIDWithParams(branch, scope, params)
 			if oid == 0 {
 				return false
 			}
@@ -4476,14 +4483,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				if isNullLiteralExpr(arg) {
 					continue
 				}
-				if isStrLit, isFallback := classifyUntypedFallbackExpr(arg); isFallback {
+				if isStrLit, isFallback := classifyUntypedFallbackExpr(arg, scope, params); isFallback {
 					sawFallback = true
 					if !isStrLit {
 						allFallbackStrLit = false
 					}
 					continue
 				}
-				oid := inferExprOID(arg, scope)
+				oid := inferExprOIDWithParams(arg, scope, params)
 				if oid == 0 {
 					return 0
 				}
@@ -4610,13 +4617,19 @@ func isPGTextArrayCastType(targetType string) bool {
 	return hadArray && strings.TrimPrefix(norm, "PG_CATALOG.") == "TEXT"
 }
 
-func classifyUntypedFallbackExpr(e tdbsql.Expr) (isStrLit bool, isFallback bool) {
+func classifyUntypedFallbackExpr(e tdbsql.Expr, scope *selectSchemaScope, params []uint32) (isStrLit bool, isFallback bool) {
 	switch x := e.(type) {
 	case *tdbsql.LiteralExpr:
 		if !x.Val.IsNullOrMissing() && x.Val.Kind == query.KindString {
 			return true, true
 		}
 	case *tdbsql.ParamExpr:
+		if params != nil && x.Index >= 0 && x.Index < len(params) && params[x.Index] != 0 {
+			return false, false
+		}
+		if scope != nil && x.Index >= 0 && x.Index < len(scope.paramOIDs) && scope.paramOIDs[x.Index] != 0 {
+			return false, false
+		}
 		return false, true
 	}
 	return false, false
@@ -5092,6 +5105,13 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 					out[pe.Index] = colOID
 				}
 			}
+		} else if pe, ok := x.Child.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) && out[pe.Index] == 0 {
+			for _, item := range x.List {
+				if inferExprOID(item, scope) == OIDUUID {
+					out[pe.Index] = OIDUUID
+					break
+				}
+			}
 		}
 		collectExprParamOIDs(x.Child, scope, out)
 		for _, item := range x.List {
@@ -5106,7 +5126,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 			paramOID = OIDText
 		}
 		isParseIdent := upper == "PARSE_IDENT" || upper == "PG_CATALOG.PARSE_IDENT"
-		isUUIDCoalesce := upper == "COALESCE" && inferExprOID(x, scope) == OIDUUID
+		isUUIDCoalesce := upper == "COALESCE" && inferExprOIDWithParams(x, scope, out) == OIDUUID
 		isUUIDNullIf := upper == "NULLIF" && len(x.Args) == 2 &&
 			(inferExprOID(x.Args[0], scope) == OIDUUID || inferExprOID(x.Args[1], scope) == OIDUUID)
 		for i, arg := range x.Args {
@@ -5157,7 +5177,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		}
 		collectExprParamOIDs(x.Expr, scope, out)
 	case *tdbsql.CaseExpr:
-		isUUIDCase := inferExprOID(x, scope) == OIDUUID
+		isUUIDCase := inferExprOIDWithParams(x, scope, out) == OIDUUID
 		opIsUUID := x.Operand != nil && inferExprOID(x.Operand, scope) == OIDUUID
 		collectExprParamOIDs(x.Operand, scope, out)
 		for _, w := range x.Whens {

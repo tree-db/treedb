@@ -531,14 +531,22 @@ func markAsPGArrayCol(flags *[]bool, idx int) {
 }
 
 func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
-	if tbl == nil || schema == nil {
+	if tbl == nil || schema == nil || len(schema.Columns) == 0 || len(tbl.columns) == 0 {
 		return
 	}
+	colByName := make(map[string]collections.RowColumnDef, len(schema.Columns))
+	for _, col := range schema.Columns {
+		colByName[col.Name] = col
+	}
 	for i, cn := range tbl.columns {
-		if rowSchemaHasArrayCol(schema, cn) {
+		sc, ok := colByName[cn]
+		if !ok {
+			continue
+		}
+		if _, isArr := parseArrayColumnTypeName(sc.DeclaredType); isArr {
 			markAsPGArrayCol(&tbl.asPGArrayCols, i)
 		}
-		if sc, ok := rowSchemaColumnByName(schema, cn); ok && sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
+		if sc.Type == collections.RowColString && isUUIDDeclaredType(sc.DeclaredType) {
 			setMemScalarType(&tbl.scalarTypes, i, "UUID")
 		}
 	}

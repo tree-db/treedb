@@ -2324,7 +2324,13 @@ func isUUIDExprAST(isUUID func(*IdentExpr) bool, e Expr) bool {
 			}
 			return sawUUID
 		case "NULLIF":
-			return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
+			if len(n.Args) != 2 {
+				return len(n.Args) >= 1 && isUUIDExprAST(isUUID, n.Args[0])
+			}
+			a0NullOrFallback := isNullLiteralExpr(n.Args[0]) || isUUIDFallbackExpr(n.Args[0])
+			a1NullOrFallback := isNullLiteralExpr(n.Args[1]) || isUUIDFallbackExpr(n.Args[1])
+			return (isUUIDExprAST(isUUID, n.Args[0]) && (a1NullOrFallback || isUUIDExprAST(isUUID, n.Args[1]))) ||
+				(isUUIDExprAST(isUUID, n.Args[1]) && a0NullOrFallback)
 		case "MIN", "MAX":
 			return len(n.Args) == 1 && isUUIDExprAST(isUUID, n.Args[0])
 		}

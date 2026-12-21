@@ -1257,4 +1257,20 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT MAX("u") = '`+upperID+`' FROM "t_uuid_cmp"`).Scan(&maxEq); err != nil || !maxEq {
 		t.Fatalf("MAX(u) = uppercase got %v err=%v, want true", maxEq, err)
 	}
+
+	// Regression 36: NULLIF(upper, u) infers UUID typing from its second operand.
+	var nullIfRevVal stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT NULLIF('`+upperID+`', "u") FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&nullIfRevVal); err != nil || nullIfRevVal.Valid {
+		t.Fatalf("NULLIF(upper, u) = %+v err=%v, want NULL", nullIfRevVal, err)
+	}
+	var nullIfRevEq bool
+	if err := db.QueryRowContext(ctx, `SELECT NULLIF('00000000-0000-0000-0000-000000000000', "u") = '00000000000000000000000000000000' FROM "t_uuid_cmp" WHERE "id" = 1`).Scan(&nullIfRevEq); err != nil || !nullIfRevEq {
+		t.Fatalf("NULLIF(zero, u) = compact zero got %v err=%v, want true", nullIfRevEq, err)
+	}
+
+	// Regression 37: materialized MIN(u) aggregate output slot preserves UUID typing.
+	var minSlotEq bool
+	if err := db.QueryRowContext(ctx, `SELECT m = '`+upperID+`' FROM (SELECT MIN("u") AS m FROM "t_uuid_cmp") s`).Scan(&minSlotEq); err != nil || !minSlotEq {
+		t.Fatalf("subquery MIN(u) slot = uppercase got %v err=%v, want true", minSlotEq, err)
+	}
 }

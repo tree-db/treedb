@@ -238,4 +238,22 @@ func TestPGWire_UUIDColumnTypeAndCodec(t *testing.T) {
 	if len(cr.rows) != 1 || string(cr.rows[0][0]) != "1" {
 		t.Fatalf("case_when_param row = %q, want [[1]]", cr.rows)
 	}
+
+	// Describe + binary Bind for $1 IN ('<lower>'::uuid).
+	c.writeParse("in_list_probe_param", `SELECT $1 IN ('`+lowerID+`'::uuid)`, nil)
+	c.writeDescribe('S', "in_list_probe_param")
+	c.writeBind("in_list_probe_param_p", "in_list_probe_param", []int16{FormatBinary}, [][]byte{wantBytes}, []int16{FormatText})
+	c.writeDescribe('P', "in_list_probe_param_p")
+	c.writeExecute("in_list_probe_param_p", 0)
+	c.writeSync()
+	ir := c.readUntilReady(t)
+	if ir.err != nil || !ir.parsed || !ir.bound {
+		t.Fatalf("in_list_probe_param failed: %+v", ir)
+	}
+	if len(ir.paramOIDs) != 1 || ir.paramOIDs[0] != OIDUUID {
+		t.Fatalf("in_list_probe_param paramOIDs = %v, want [%d]", ir.paramOIDs, OIDUUID)
+	}
+	if len(ir.rows) != 1 || string(ir.rows[0][0]) != "t" {
+		t.Fatalf("in_list_probe_param row = %q, want [[t]]", ir.rows)
+	}
 }

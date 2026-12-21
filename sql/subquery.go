@@ -1314,7 +1314,7 @@ func (ec *extendedExecCtx) evalSelectWithMode(stmt *SelectStmt, outer *outerScop
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
 		outItemExprs = append(outItemExprs, item.Expr)
-		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) {
+		if ce.slotOnly && ce.slotIdx < len(src.scalarTypes) && src.scalarTypes[ce.slotIdx] != "" {
 			setMemScalarType(&outScalarTypes, outIdx, src.scalarTypes[ce.slotIdx])
 		} else {
 			setMemScalarType(&outScalarTypes, outIdx, projectedScalarTypeWith(item.Expr, src.isUUIDColumn))
@@ -5573,7 +5573,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 	}
 	for i, a := range aggs {
-		if a.fn != nil && exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
+		if a.fn == nil {
+			continue
+		}
+		setMemScalarType(&grpTbl.scalarTypes, len(grpKeys)+i, projectedScalarTypeWith(a.fn, src.isUUIDColumn))
+		if exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
 			if slot, subPath, ok := src.resolveIdent(id); ok && subPath == "" {
 				return src.isPGArray(slot)
 			}

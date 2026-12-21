@@ -6624,7 +6624,7 @@ func rejectAlterUUIDFKValueChange(mgr *collections.CollectionManager, tx *collec
 		return err
 	}
 	for _, meta := range metas {
-		if meta.Options.RowSchema == nil {
+		if meta.Name == table || meta.Options.RowSchema == nil {
 			continue
 		}
 		for _, fk := range meta.Options.RowSchema.ForeignKeys {

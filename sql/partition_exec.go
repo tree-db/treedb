@@ -1583,7 +1583,7 @@ func execPartitionedUpdate(
 	if len(children) == 0 {
 		return 0, stats, nil
 	}
-	if len(children) > 1 && hasAnyDefault {
+	if hasAnyDefault {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return 0, stats, err
@@ -1663,7 +1663,7 @@ func execPartitionedUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
-	if len(children) > 1 && hasAnyDefault {
+	if hasAnyDefault {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return nil, stats, err
@@ -1768,15 +1768,21 @@ func execPartitionedUpdateInTx(
 				continue
 			}
 			childCtx := ctx
+			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
 			if pfMap != nil {
 				childCtx = withPreflightedChildUpdate(ctx, pfMap[child.Name])
 			}
 			if conn != nil {
-				if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, 1); err != nil {
-					return err
+				if pfMap != nil {
+					if err := conn.fireTriggersInTx(ctx, child.Name, triggerTimingBefore, triggerEventUpdate, updCols, int64(len(pfMap[child.Name].matchedIDs))); err != nil {
+						return err
+					}
+				} else {
+					if err := conn.fireBeforeMutationTriggersInTx(ctx, childStmt.Table, childStmt.Alias, triggerEventUpdate, updCols, childStmt.From, childStmt.FromJoins, childStmt.Where, params, nil, 0); err != nil {
+						return err
+					}
 				}
 			}
-			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
 			n, uErr := execUpdateInTx(childCtx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
 			if uErr != nil {
 				return uErr

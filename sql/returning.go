@@ -1930,6 +1930,11 @@ func execUpdateReturning(
 				return nil, stats, err
 			}
 		}
+		if len(ids) > 0 {
+			if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+				return nil, stats, err
+			}
+		}
 		matchedIDs := make([][]byte, 0, len(ids))
 		postDocs := make([][]byte, 0, len(ids))
 		rowOpsList := make([][]compiledUpdateOp, 0, len(ids))

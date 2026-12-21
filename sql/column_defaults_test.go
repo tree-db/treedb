@@ -3560,3 +3560,203 @@ func TestColumnDefaultsTemporalDomainsPartitionedUpdate(t *testing.T) {
 	}
 	assertRow("tx-update-default-returning", dNow, dCT, dChain, tsNow, tsCD, ts3Now, tstzNow)
 }
+
+func TestColumnDefaultsPartitionedVolatileKeyCheckAndPKRekey(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. CHECK constraint must still be enforced when a partitioned UPDATE touches
+	// the partition key with a volatile DEFAULT (explicit tx + RETURNING).
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_chk_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_chk_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_chk (id INT NOT NULL DEFAULT nextval('part_chk_s'), bal INT NOT NULL, CHECK (bal >= 0)) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_chk_c1 PARTITION OF part_chk FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_chk (id, bal) VALUES (50, 10)`); err != nil {
+		t.Fatalf("INSERT part_chk: %v", err)
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_chk SET id = DEFAULT, bal = -5 WHERE id = 50`); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected CHECK violation on partitioned UPDATE with volatile DEFAULT on partition key")
+	}
+	_ = tx.Rollback()
+
+	var gotID, gotBal int64
+	if err := conn.QueryRowContext(ctx, `SELECT id, bal FROM part_chk WHERE id = 50`).Scan(&gotID, &gotBal); err != nil || gotID != 50 || gotBal != 10 {
+		t.Fatalf("row should remain untouched at (50, 10), got (%d, %d) err=%v", gotID, gotBal, err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retID, retBal int64
+	if err := tx.QueryRowContext(ctx, `UPDATE part_chk SET id = DEFAULT, bal = -5 WHERE id = 50 RETURNING id, bal`).Scan(&retID, &retBal); err == nil {
+		_ = tx.Rollback()
+		t.Fatal("expected CHECK violation on partitioned UPDATE RETURNING with volatile DEFAULT on partition key")
+	}
+	_ = tx.Rollback()
+
+	if err := conn.QueryRowContext(ctx, `SELECT id, bal FROM part_chk WHERE id = 50`).Scan(&gotID, &gotBal); err != nil || gotID != 50 || gotBal != 10 {
+		t.Fatalf("row should remain untouched at (50, 10) after RETURNING failure, got (%d, %d) err=%v", gotID, gotBal, err)
+	}
+
+	// 2. Partition key that is also PRIMARY KEY must be re-keyed properly on both
+	// non-RETURNING and RETURNING transactional updates (single nextval evaluation).
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_pkrekey_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_pkrekey_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pkrekey (id INT PRIMARY KEY DEFAULT nextval('part_pkrekey_s'), v TEXT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pkrekey: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_pkrekey_c1 PARTITION OF part_pkrekey FOR VALUES FROM (1) TO (100)`); err != nil {
+		t.Fatalf("CREATE TABLE part_pkrekey_c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_pkrekey (id, v) VALUES (50, 'a')`); err != nil {
+		t.Fatalf("INSERT part_pkrekey: %v", err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE part_pkrekey SET id = DEFAULT WHERE id = 50`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE PK+partition key to volatile DEFAULT: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	var gotV string
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_pkrekey WHERE id = 50`).Scan(&gotV); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=50 should not exist after re-key, got v=%q err=%v", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM part_pkrekey WHERE id = 1`).Scan(&gotID, &gotV); err != nil || gotID != 1 || gotV != "a" {
+		t.Fatalf("new PK id=1 lookup failed: id=%d v=%q err=%v", gotID, gotV, err)
+	}
+
+	tx, err = conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rID int64
+	var rV string
+	if err := tx.QueryRowContext(ctx, `UPDATE part_pkrekey SET id = DEFAULT WHERE id = 1 RETURNING id, v`).Scan(&rID, &rV); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RETURNING PK+partition key to volatile DEFAULT: %v", err)
+	}
+	if rID != 2 || rV != "a" {
+		_ = tx.Rollback()
+		t.Fatalf("RETURNING got (%d, %q), want (2, \"a\")", rID, rV)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit RETURNING: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_pkrekey WHERE id = 1`).Scan(&gotV); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("old PK id=1 should not exist after RETURNING re-key, got v=%q err=%v", gotV, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT id, v FROM part_pkrekey WHERE id = 2`).Scan(&gotID, &gotV); err != nil || gotID != 2 || gotV != "a" {
+		t.Fatalf("new PK id=2 lookup failed: id=%d v=%q err=%v", gotID, gotV, err)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_pkrekey_s')`).Scan(&cur); err != nil || cur != 2 {
+		t.Fatalf("currval part_pkrekey_s = %d (err=%v), want 2", cur, err)
+	}
+}
+
+func TestColumnDefaultsPartitionedAttachedChildVolatileParentDefault(t *testing.T) {
+	ctx := context.Background()
+	db := colDefOpenDB(t, t.TempDir())
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var sv int64
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_parent_vol_s', 100)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_parent_vol_s: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT setval('part_child_other_s', 900)`).Scan(&sv); err != nil {
+		t.Fatalf("setval part_child_other_s: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_parent_vol_s')) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol: %v", err)
+	}
+	// Attached child 1 has NO default on v.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_c1 (id INT PRIMARY KEY, v INT NOT NULL)`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol_c1: %v", err)
+	}
+	// Attached child 2 has a DIFFERENT volatile default on v.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_c2 (id INT PRIMARY KEY, v INT NOT NULL DEFAULT nextval('part_child_other_s'))`); err != nil {
+		t.Fatalf("CREATE TABLE part_parent_vol_c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE part_parent_vol ATTACH PARTITION part_parent_vol_c1 FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("ATTACH c1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE part_parent_vol ATTACH PARTITION part_parent_vol_c2 FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("ATTACH c2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_parent_vol (id, v) VALUES (1, 1), (11, 2)`); err != nil {
+		t.Fatalf("INSERT part_parent_vol: %v", err)
+	}
+
+	// Plain UPDATE parent SET v = DEFAULT must use parent's volatile sequence on both children.
+	if _, err := conn.ExecContext(ctx, `UPDATE part_parent_vol SET v = DEFAULT`); err != nil {
+		t.Fatalf("UPDATE parent SET v = DEFAULT: %v", err)
+	}
+	var v1, v11 int64
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatal(err)
+	}
+	if !((v1 == 101 && v11 == 102) || (v1 == 102 && v11 == 101)) {
+		t.Fatalf("expected parent sequence values {101,102}, got v1=%d v11=%d", v1, v11)
+	}
+
+	// UPDATE ... FROM must also use parent's volatile sequence on attached children.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE part_parent_vol_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO part_parent_vol_src (id) VALUES (1), (11)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE part_parent_vol SET v = DEFAULT FROM part_parent_vol_src WHERE part_parent_vol.id = part_parent_vol_src.id`); err != nil {
+		t.Fatalf("UPDATE parent SET v = DEFAULT FROM: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 1`).Scan(&v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM part_parent_vol WHERE id = 11`).Scan(&v11); err != nil {
+		t.Fatal(err)
+	}
+	if !((v1 == 103 && v11 == 104) || (v1 == 104 && v11 == 103)) {
+		t.Fatalf("UPDATE FROM expected parent sequence values {103,104}, got v1=%d v11=%d", v1, v11)
+	}
+	var cur int64
+	if err := conn.QueryRowContext(ctx, `SELECT currval('part_parent_vol_s')`).Scan(&cur); err != nil || cur != 104 {
+		t.Fatalf("parent seq currval=%d (err=%v), want 104", cur, err)
+	}
+}

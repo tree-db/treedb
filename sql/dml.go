@@ -705,7 +705,11 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			defCopy.DefaultExpr = "NULL"
 			op.DefaultCol = &defCopy
 		} else if isDefaultKeywordExpr(a.Value) {
-			if rowCol != nil && rowCol.DefaultExpr != "" {
+			if a.parentDefaultCol != nil {
+				defCopy := *a.parentDefaultCol
+				op.DefaultCol = &defCopy
+				op.DefaultVolatile = true
+			} else if rowCol != nil && rowCol.DefaultExpr != "" {
 				defCol := *rowCol
 				if !enumColsLoaded {
 					var err error
@@ -4237,7 +4241,19 @@ func evalMultiUpdateOps(
 				}
 				scCopy := sc
 				rowCols[i] = &scCopy
-				if sc.DefaultExpr != "" && isDefaultKeywordExpr(a.Value) {
+				if isDefaultKeywordExpr(a.Value) && (a.parentDefaultCol != nil || sc.DefaultExpr != "") {
+					if a.parentDefaultCol != nil {
+						if defaultCols == nil {
+							defaultCols = make([]*collections.RowColumnDef, len(assignments))
+							defaultVolatile = make([]bool, len(assignments))
+							defaultVals = make([]query.Value, len(assignments))
+							hasDefaultVal = make([]bool, len(assignments))
+						}
+						defCopy := *a.parentDefaultCol
+						defaultCols[i] = &defCopy
+						defaultVolatile[i] = true
+						continue
+					}
 					defCol := sc
 					if !enumColsLoaded && res.ec != nil && res.ec.mgr != nil && res.targetTable != "" {
 						var eErr error

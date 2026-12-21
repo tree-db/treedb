@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"treedb.dev/collections"
 	"treedb.dev/query"
 )
 
@@ -292,6 +293,7 @@ type Assignment struct {
 	Column              string
 	Value               Expr
 	deferredNullDefault bool
+	parentDefaultCol    *collections.RowColumnDef
 }
 
 // DeleteStmt represents DELETE FROM table [[AS] alias] [USING ...] [WHERE expr] [RETURNING ...].

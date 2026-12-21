@@ -1073,20 +1073,49 @@ func rewriteChildDeleteStmt(stmt *DeleteStmt, childName string) DeleteStmt {
 }
 
 type preflightedPartitionRow struct {
-	id         []byte
-	cur        []byte
-	post       []byte
-	newRawJSON []byte
-	changed    bool
-	ops        []compiledUpdateOp
+	id  []byte
+	ops []compiledUpdateOp
 }
 
 type preflightedPartitionChild struct {
-	name   string
-	col    *collections.Collection
-	meta   collections.CollectionMeta
-	format collections.DocumentFormat
-	rows   []preflightedPartitionRow
+	name string
+	rows []preflightedPartitionRow
+}
+
+func buildMaterializedChildRowUpdate(
+	stmt *UpdateStmt,
+	childName string,
+	row preflightedPartitionRow,
+	params []ParamValue,
+) (UpdateStmt, []ParamValue) {
+	childStmt := rewriteChildUpdateStmt(stmt, childName)
+	childStmt.From = nil
+	childStmt.FromJoins = nil
+	childStmt.Assignments = make([]Assignment, len(stmt.Assignments))
+	opIdx := 0
+	for i, a := range stmt.Assignments {
+		childStmt.Assignments[i] = a
+		childStmt.Assignments[i].parentDefaultCol = nil
+		childStmt.Assignments[i].deferredNullDefault = false
+		if opIdx < len(row.ops) {
+			op := row.ops[opIdx]
+			if strings.EqualFold(op.Path, a.Column) {
+				opIdx++
+				if op.Kind == updateOpSet && !op.IsVec {
+					childStmt.Assignments[i].Value = &LiteralExpr{Val: op.Val}
+				}
+			}
+		}
+	}
+	rowParams := make([]ParamValue, len(params)+1)
+	copy(rowParams, params)
+	rowParams[len(params)] = ParamValue{Val: query.StringValue(string(row.id))}
+	childStmt.Where = &BinaryExpr{
+		Op:    query.OpEq,
+		Left:  &IdentExpr{Parts: []string{"_id"}},
+		Right: &ParamExpr{Index: len(params)},
+	}
+	return childStmt, rowParams
 }
 
 func partitionedUpdateHasVolatileDefault(schema *collections.RowSchema, stmt *UpdateStmt) bool {
@@ -1094,6 +1123,9 @@ func partitionedUpdateHasVolatileDefault(schema *collections.RowSchema, stmt *Up
 		return false
 	}
 	for _, a := range stmt.Assignments {
+		if a.parentDefaultCol != nil {
+			return true
+		}
 		if !isDefaultKeywordExpr(a.Value) {
 			continue
 		}
@@ -1251,7 +1283,7 @@ func preflightPartitionedUpdateNoMove(
 					stagedRaw, hasStaged = m[string(id)]
 				}
 			}
-			repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, childCol, schema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, childCol, schema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
 			if err != nil {
 				return nil, err
 			}
@@ -1263,12 +1295,8 @@ func preflightPartitionedUpdateNoMove(
 			postDocs = append(postDocs, post)
 			if capturePreflight {
 				capturedRows = append(capturedRows, preflightedPartitionRow{
-					id:         id,
-					cur:        cur,
-					post:       post,
-					newRawJSON: patchedJSON,
-					changed:    changed,
-					ops:        ops,
+					id:  id,
+					ops: ops,
 				})
 			}
 		}
@@ -1305,11 +1333,8 @@ func preflightPartitionedUpdateNoMove(
 		}
 		if capturePreflight {
 			captured = append(captured, preflightedPartitionChild{
-				name:   child.Name,
-				col:    childCol,
-				meta:   meta,
-				format: format,
-				rows:   capturedRows,
+				name: child.Name,
+				rows: capturedRows,
 			})
 		}
 	}
@@ -1417,6 +1442,8 @@ func rewritePartitionedUpdateDefaults(
 					}
 					return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 				}
+				defCopy := defCol
+				cp.Assignments[i].parentDefaultCol = &defCopy
 				continue
 			}
 			valCol := defCol
@@ -1485,8 +1512,11 @@ func rewritePartitionedUpdateDefaults(
 				}
 				return nil, fmt.Errorf("treedb/sql: default for column %q produces %s which is incompatible with %s", defCol.Name, inferred, targetType)
 			}
-			// Keep DEFAULT keyword so volatile defaults evaluate once per matched row
-			// (and zero times on 0-row match).
+			// Carry the parent column's volatile default metadata so attached
+			// partitions with no/different defaults evaluate the parent's
+			// expression once per matched row (and zero times on 0-row match).
+			defCopy := defCol
+			cp.Assignments[i].parentDefaultCol = &defCopy
 			continue
 		}
 		valCol := defCol
@@ -1547,7 +1577,8 @@ func execPartitionedUpdate(
 				if err := ctx.Err(); err != nil {
 					return total, stats, err
 				}
-				n, st, err := applyUpdateSingle(ctx, mgr, pc.col, pc.format, r.id, r.ops)
+				rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, r, params)
+				n, st, err := ExecUpdate(ctx, mgr, &rowStmt, rowParams, qOpts, chunkSize)
 				stats.add(st)
 				total += n
 				if err != nil {
@@ -1597,7 +1628,6 @@ func execPartitionedUpdateReturning(
 		return nil, stats, err
 	}
 	if pfChildren != nil {
-		budget := newMemBudget(qOpts)
 		pfMap := make(map[string]preflightedPartitionChild, len(pfChildren))
 		for _, pc := range pfChildren {
 			pfMap[pc.name] = pc
@@ -1607,32 +1637,28 @@ func execPartitionedUpdateReturning(
 			if !ok || len(pc.rows) == 0 {
 				return nil, nil
 			}
-			ids := make([][]byte, len(pc.rows))
-			postDocs := make([][]byte, len(pc.rows))
-			for i, r := range pc.rows {
-				ids[i] = r.id
-				postDocs[i] = r.post
-			}
-			src, err := buildReturningMemTableFromStoredDocs(ctx, pc.col, pc.meta, pc.name, ids, postDocs, pc.format, budget)
-			if err != nil {
-				return nil, err
-			}
-			registerReturningTableAlias(src, stmt.Alias)
-			r, err := projectReturningMemTable(src, stmt.Returning, params, budget)
-			if err != nil {
-				return nil, err
-			}
+			var outCols []string
+			var outRows [][]query.Value
 			for _, row := range pc.rows {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				_, st, err := applyUpdateSingle(ctx, mgr, pc.col, pc.format, row.id, row.ops)
+				rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, row, params)
+				r, st, err := execUpdateReturning(ctx, mgr, &rowStmt, rowParams, qOpts, chunkSize)
 				stats.add(st)
 				if err != nil {
 					return nil, err
 				}
+				cols, rows, err := drainReturningMemTableRows(r)
+				if err != nil {
+					return nil, err
+				}
+				if len(outCols) == 0 {
+					outCols = cols
+				}
+				outRows = append(outRows, rows...)
 			}
-			return r, nil
+			return &memTableRows{cols: outCols, rows: outRows}, nil
 		})
 		return rows, stats, err
 	}
@@ -1688,15 +1714,12 @@ func execPartitionedUpdateInTx(
 		if pfChildren != nil {
 			for _, pc := range pfChildren {
 				for _, r := range pc.rows {
-					if r.changed {
-						if _, rErr := tx.Replace(pc.name, r.id, r.post); rErr != nil {
-							return rErr
-						}
-						if pc.format == collections.DocumentFormatTemplateV1 && len(r.newRawJSON) > 0 {
-							setStagedTemplateJSON(stagedTemplateJSON, pc.name, r.id, r.newRawJSON)
-						}
+					rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, r, params)
+					n, uErr := execUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &rowStmt, rowParams, qOpts)
+					if uErr != nil {
+						return uErr
 					}
-					total++
+					total += n
 				}
 			}
 			return nil
@@ -1741,7 +1764,6 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	var out driver.Rows
 	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
 		if pfChildren != nil {
-			budget := newMemBudget(c.connector.cfg.queryOpts)
 			pfMap := make(map[string]preflightedPartitionChild, len(pfChildren))
 			for _, pc := range pfChildren {
 				pfMap[pc.name] = pc
@@ -1752,32 +1774,24 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 				if !ok || len(pc.rows) == 0 {
 					return nil, nil
 				}
-				ids := make([][]byte, len(pc.rows))
-				postDocs := make([][]byte, len(pc.rows))
-				for i, r := range pc.rows {
-					ids[i] = r.id
-					postDocs[i] = r.post
-				}
-				src, err := buildReturningMemTableFromStoredDocs(ctx, pc.col, pc.meta, pc.name, ids, postDocs, pc.format, budget)
-				if err != nil {
-					return nil, err
-				}
-				registerReturningTableAlias(src, stmt.Alias)
-				r, err := projectReturningMemTable(src, stmt.Returning, params, budget)
-				if err != nil {
-					return nil, err
-				}
+				var outCols []string
+				var outRows [][]query.Value
 				for _, row := range pc.rows {
-					if row.changed {
-						if _, repErr := c.activeTx.Replace(pc.name, row.id, row.post); repErr != nil {
-							return nil, repErr
-						}
-						if pc.format == collections.DocumentFormatTemplateV1 && len(row.newRawJSON) > 0 {
-							setStagedTemplateJSON(&c.stagedTemplateJSON, pc.name, row.id, row.newRawJSON)
-						}
+					rowStmt, rowParams := buildMaterializedChildRowUpdate(stmt, pc.name, row, params)
+					r, err := c.execUpdateReturningInTx(ctx, &rowStmt, rowParams)
+					if err != nil {
+						return nil, err
 					}
+					cols, rows, err := drainReturningMemTableRows(r)
+					if err != nil {
+						return nil, err
+					}
+					if len(outCols) == 0 {
+						outCols = cols
+					}
+					outRows = append(outRows, rows...)
 				}
-				return r, nil
+				return &memTableRows{cols: outCols, rows: outRows}, nil
 			})
 			return rErr
 		}

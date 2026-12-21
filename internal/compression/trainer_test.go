@@ -3,7 +3,6 @@ package compression
 import (
 	"bytes"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -314,20 +313,11 @@ func TestBuildAndValidateDict_ZeroLiteralsEarlyGuard(t *testing.T) {
 	if len(dict) != 0 {
 		t.Fatalf("expected nil dict, got len=%d", len(dict))
 	}
-	if !errors.Is(err, errDictZeroLiterals) {
-		t.Fatalf("expected errDictZeroLiterals, got %v", err)
+	if !isZeroLiteralsErr(err) {
+		t.Fatalf("expected zero-literals error, got %v", err)
 	}
 	if logBuf.Len() != 0 {
 		t.Fatalf("expected no log spam on zero literals, got %q", logBuf.String())
-	}
-
-	// Verify the early guard allocates no ZSTD build buffers (0 allocs/op).
-	samples := [][]byte{sample}
-	allocs := testing.AllocsPerRun(50, func() {
-		_, _ = buildAndValidateDict(1, samples, hist, zstd.SpeedFastest, nil, nil)
-	})
-	if allocs != 0 {
-		t.Fatalf("expected 0 allocs on zero-literals early guard, got %.2f", allocs)
 	}
 }
 

@@ -1,9 +1,7 @@
 package compression
 
 import (
-	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -1644,54 +1642,16 @@ func shortlistProbedCandidates(probed []probedDictCandidate, ioNsPerStoredByte, 
 	return []preparedDictCandidate{probed[bestIdx].cand}
 }
 
-const zstdMaxCompressedBlockSize = 128 << 10
-
-var errDictZeroLiterals = errors.New("0 literals found")
-
 func isZeroLiteralsErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, errDictZeroLiterals) || strings.Contains(err.Error(), "0 literals found")
-}
-
-// samplesIdenticalInHistory reports whether every sample eligible for
-// zstd.BuildDict (len >= 8, truncated to zstdMaxCompressedBlockSize) is
-// byte-for-byte identical and already contained verbatim within a single
-// zstd block window of history. Such degenerate batches have zero distinct
-// samples to train a dictionary from and produce 0 literals in BuildDict.
-func samplesIdenticalInHistory(samples [][]byte, history []byte) bool {
-	if len(history) < 8 || len(history) > zstdMaxCompressedBlockSize || len(samples) == 0 {
-		return false
-	}
-	var first []byte
-	for _, s := range samples {
-		if len(s) < 8 {
-			continue
-		}
-		if len(s) > zstdMaxCompressedBlockSize {
-			s = s[:zstdMaxCompressedBlockSize]
-		}
-		if first == nil {
-			if len(s) > len(history) || !bytes.Contains(history, s) {
-				return false
-			}
-			first = s
-			continue
-		}
-		if !bytes.Equal(s, first) {
-			return false
-		}
-	}
-	return first != nil
+	return strings.Contains(err.Error(), "0 literals found")
 }
 
 func buildAndValidateDict(dictID uint32, samples [][]byte, history []byte, level zstd.EncoderLevel, buildWS *zstd.BuildDictWorkspace, encodeWS *zstd.DictEncodeWorkspace) (dict []byte, err error) {
 	if len(history) < 8 || len(samples) == 0 {
 		return nil, fmt.Errorf("invalid dict training input (history=%d samples=%d)", len(history), len(samples))
-	}
-	if samplesIdenticalInHistory(samples, history) {
-		return nil, errDictZeroLiterals
 	}
 	defer func() {
 		if r := recover(); r != nil {

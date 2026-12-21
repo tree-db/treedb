@@ -856,12 +856,16 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			return nil, err
 		}
 		newRows := make([][]collections.RowValue, len(oldRows))
+		var seenCanonicalIDs map[string]struct{}
+		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+			seenCanonicalIDs = make(map[string]struct{}, len(oldRows))
+		}
 		for rIdx, oldRow := range oldRows {
 			rv := make([]collections.RowValue, len(newCols))
 			copy(rv, oldRow)
 			if colDef.Name == "_id" {
 				idVal := string(ids[rIdx])
-				if isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+				if seenCanonicalIDs != nil {
 					norm, ok := query.NormalizeUUID(idVal)
 					if !ok {
 						return nil, &SQLStateError{
@@ -869,7 +873,15 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", idVal),
 						}
 					}
+					if _, dup := seenCanonicalIDs[norm]; dup {
+						return nil, &SQLStateError{
+							Code:    "23505",
+							Message: fmt.Sprintf("duplicate key value violates unique constraint %q: canonical uuid %q", stmt.Table+"_pkey", norm),
+						}
+					}
+					seenCanonicalIDs[norm] = struct{}{}
 					idVal = norm
+					ids[rIdx] = []byte(idVal)
 				}
 				rv[len(oldCols)] = collections.RowString(idVal)
 			} else if colDef.AutoIncrement {
@@ -1141,10 +1153,11 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if act.Using == nil && mc.rowType != colPlan.def.Type && !alterCanImplicitCast(colPlan.def.Type, mc.rowType) {
 				return nil, fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", colPlan.def.Name, act.TypeName)
 			}
+			prevDeclared := colPlan.def.DeclaredType
 			colPlan.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			colPlan.def.SQLIntegerBits = 0
 			typeChangedCols[colPlan.def.Name] = true
-			if mc.rowType != colPlan.def.Type || act.Using != nil {
+			if mc.rowType != colPlan.def.Type || act.Using != nil || (!isUUIDDeclaredType(prevDeclared) && isUUIDDeclaredType(colPlan.def.DeclaredType)) {
 				colPlan.retyped = true
 				colPlan.def.Type = mc.rowType
 				if act.Using != nil {

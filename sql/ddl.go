@@ -5209,6 +5209,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 		savedIDs = make([][]byte, len(res.Rows))
 		savedRows = make([][]collections.RowValue, len(res.Rows))
+		var seenCanonicalIDs map[string]struct{}
+		if colDef.Name == "_id" && isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+			seenCanonicalIDs = make(map[string]struct{}, len(res.Rows))
+		}
 		for rIdx, r := range res.Rows {
 			idStr := r.Values[0].AsString()
 			savedIDs[rIdx] = []byte(idStr)
@@ -5222,7 +5226,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			}
 			if colDef.Name == "_id" {
 				idVal := idStr
-				if isUUIDDeclaredType(newCols[len(oldCols)].DeclaredType) {
+				if seenCanonicalIDs != nil {
 					norm, ok := query.NormalizeUUID(idVal)
 					if !ok {
 						return &SQLStateError{
@@ -5230,7 +5234,15 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 							Message: fmt.Sprintf("invalid input syntax for type uuid: %q", idVal),
 						}
 					}
+					if _, dup := seenCanonicalIDs[norm]; dup {
+						return &SQLStateError{
+							Code:    "23505",
+							Message: fmt.Sprintf("duplicate key value violates unique constraint %q: canonical uuid %q", stmt.Table+"_pkey", norm),
+						}
+					}
+					seenCanonicalIDs[norm] = struct{}{}
 					idVal = norm
+					savedIDs[rIdx] = []byte(idVal)
 				}
 				rowVals[len(oldCols)] = collections.RowString(idVal)
 			} else if colDef.AutoIncrement {
@@ -6201,10 +6213,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
 				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
 			}
+			prevDeclared := c.def.DeclaredType
 			c.def.DeclaredType = declaredRowColumnType(act.TypeName, act.declaredType)
 			c.def.SQLIntegerBits = 0
 			typeChangedCols[c.def.Name] = true
-			if mc.rowType != c.def.Type || act.Using != nil {
+			if mc.rowType != c.def.Type || act.Using != nil || (!isUUIDDeclaredType(prevDeclared) && isUUIDDeclaredType(c.def.DeclaredType)) {
 				c.retyped = true
 				c.def.Type = mc.rowType
 				if act.Using != nil {
@@ -6571,6 +6584,8 @@ func alterImplicitCast(v query.Value, to collections.RowColumnType) (collections
 	}
 	if to == collections.RowColString {
 		switch v.Kind {
+		case query.KindString:
+			return collections.RowString(v.AsString()), nil
 		case query.KindInt64:
 			return collections.RowString(strconv.FormatInt(v.I64, 10)), nil
 		case query.KindUint64:

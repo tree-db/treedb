@@ -1298,15 +1298,15 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		_, lo, err = c.normalizeUUIDComparisonOperands(n.Child, n.Low, ch, lo)
+		chLo, lo, err := c.normalizeUUIDComparisonOperands(n.Child, n.Low, ch, lo)
 		if err != nil {
 			return nil, err
 		}
-		_, hi, err = c.normalizeUUIDComparisonOperands(n.Child, n.High, ch, hi)
+		chHi, hi, err := c.normalizeUUIDComparisonOperands(n.Child, n.High, ch, hi)
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, chLo, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, chHi, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -2231,7 +2231,10 @@ func (c *selectCompiler) normalizeUUIDComparisonOperands(leftAST, rightAST Expr,
 }
 
 func normalizeUUIDLitExpr(e *query.Expr) (*query.Expr, error) {
-	if e != nil && e.Kind == query.ExprLiteral && !e.Lit.IsNullOrMissing() && e.Lit.Kind == query.KindString {
+	if e == nil {
+		return nil, nil
+	}
+	if e.Kind == query.ExprLiteral && !e.Lit.IsNullOrMissing() && e.Lit.Kind == query.KindString {
 		norm, ok := query.NormalizeUUID(e.Lit.AsString())
 		if !ok {
 			return nil, &SQLStateError{
@@ -2240,6 +2243,9 @@ func normalizeUUIDLitExpr(e *query.Expr) (*query.Expr, error) {
 			}
 		}
 		return &query.Expr{Kind: query.ExprLiteral, Lit: query.StringValue(norm)}, nil
+	}
+	if e.Kind == query.ExprParamRef {
+		return query.Call("__TREEDB_NORMALIZE_UUID", e), nil
 	}
 	return e, nil
 }

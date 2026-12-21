@@ -871,4 +871,84 @@ func TestPGDDLUUIDColumnType(t *testing.T) {
 	}
 	_, err = db.ExecContext(ctx, `ALTER TABLE "t_add_bad_id" ADD COLUMN "_id" UUID`)
 	assertInvalidUUID("ALTER TABLE ADD COLUMN _id UUID with non-UUID row", err)
+
+	// Regression 9: ALTER TABLE ... ALTER COLUMN ... TYPE UUID revalidates existing CHECK
+	// constraints after canonicalization (e.g., compact 32-char value becomes 36 chars).
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_alter_uuid_chk" ("id" INT PRIMARY KEY, "u" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_alter_uuid_chk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_alter_uuid_chk" ("id", "u") VALUES (1, '`+compactID+`')`); err != nil {
+		t.Fatalf("INSERT t_alter_uuid_chk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_alter_uuid_chk" ADD CONSTRAINT chk_uuid_len CHECK (length("u") = 32)`); err != nil {
+		t.Fatalf("ALTER TABLE ADD CONSTRAINT chk_uuid_len: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_alter_uuid_chk" ALTER COLUMN "u" TYPE UUID`); err == nil {
+		t.Fatalf("expected CHECK violation when canonical UUID (36 chars) fails length(u) = 32")
+	}
+
+	// Regression 10: non-PK bound parameter comparison normalizes UUID spellings and rejects invalid with 22P02.
+	for _, spelling := range []string{upperID, compactID, bracedID} {
+		var gotID int64
+		if err := db.QueryRowContext(ctx, `SELECT "id" FROM "t_uuid_cmp" WHERE "u" = $1`, spelling).Scan(&gotID); err != nil {
+			t.Fatalf("SELECT non-PK param %q: %v", spelling, err)
+		}
+		if gotID != 1 {
+			t.Fatalf("SELECT non-PK param %q got id=%d, want 1", spelling, gotID)
+		}
+	}
+	var badParamID int64
+	err = db.QueryRowContext(ctx, `SELECT "id" FROM "t_uuid_cmp" WHERE "u" = $1`, "bad").Scan(&badParamID)
+	if err == nil {
+		t.Fatalf("expected SQLSTATE 22P02 for invalid non-PK UUID param, got nil")
+	}
+	var stater interface{ SQLState() string }
+	if !errors.As(err, &stater) || stater.SQLState() != "22P02" {
+		t.Fatalf("expected SQLSTATE 22P02 for invalid non-PK UUID param, got %T: %v", err, err)
+	}
+
+	// Regression 11: literal BETWEEN with uppercase/compact/braced UUID spellings.
+	for _, spelling := range []string{upperID, compactID, bracedID} {
+		var cnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "t_uuid_cmp" WHERE '`+spelling+`' BETWEEN "u" AND "u"`).Scan(&cnt); err != nil {
+			t.Fatalf("SELECT literal BETWEEN %q: %v", spelling, err)
+		}
+		if cnt != 1 {
+			t.Fatalf("SELECT literal BETWEEN %q count = %d, want 1", spelling, cnt)
+		}
+	}
+
+	// Regression 12: ALTER TABLE ADD COLUMN _id UUID canonicalizes physical row keys
+	// and rejects duplicate canonical collisions.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_add_canon_id" ("email" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_add_canon_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_add_canon_id" ("_id", "email") VALUES ('`+upperID+`', 'canon@example.com')`); err != nil {
+		t.Fatalf("INSERT t_add_canon_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE "t_add_canon_id" ADD COLUMN "_id" UUID`); err != nil {
+		t.Fatalf("ALTER TABLE t_add_canon_id ADD COLUMN _id UUID: %v", err)
+	}
+	var canonID string
+	if err := db.QueryRowContext(ctx, `SELECT "_id" FROM "t_add_canon_id" WHERE "_id" = '`+lowerID+`'`).Scan(&canonID); err != nil {
+		t.Fatalf("SELECT canonical _id after ALTER TABLE ADD COLUMN _id UUID: %v", err)
+	}
+	if canonID != lowerID {
+		t.Fatalf("canonical _id = %q, want %q", canonID, lowerID)
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "t_add_dup_id" ("email" TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE t_add_dup_id: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO "t_add_dup_id" ("_id", "email") VALUES ('`+upperID+`', 'a@example.com'), ('`+compactID+`', 'b@example.com')`); err != nil {
+		t.Fatalf("INSERT t_add_dup_id: %v", err)
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE "t_add_dup_id" ADD COLUMN "_id" UUID`)
+	if err == nil {
+		t.Fatalf("expected duplicate canonical UUID error on ADD COLUMN _id UUID")
+	}
+	var dupErr *tdbsql.SQLStateError
+	if !errors.As(err, &dupErr) || dupErr.Code != "23505" {
+		t.Fatalf("expected SQLSTATE 23505 on duplicate canonical UUID, got %T: %v", err, err)
+	}
 }

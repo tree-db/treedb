@@ -372,6 +372,7 @@ const (
 	fnRegexpCount
 	fnGenRandomUUID
 	fnFormatType
+	fnNormalizeUUID
 )
 
 type dateTruncUnit uint8
@@ -689,6 +690,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnGenRandomUUID, true
 	case "FORMAT_TYPE":
 		return fnFormatType, true
+	case "__TREEDB_NORMALIZE_UUID":
+		return fnNormalizeUUID, true
 	default:
 		return 0, false
 	}
@@ -2833,7 +2836,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		return ce.evalPGFTSFunc(tuple, meta, arena, semantics)
 
 	case fnMakeDate, fnMakeTime, fnMakeTimestamp, fnMakeTimestamptz, fnMakeInterval,
-		fnRegexpCount, fnGenRandomUUID, fnFormatType:
+		fnRegexpCount, fnGenRandomUUID, fnFormatType, fnNormalizeUUID:
 		return ce.evalPGWave7Func(tuple, meta, arena, semantics)
 
 	case fnFromUnixTimestamp64Micro:

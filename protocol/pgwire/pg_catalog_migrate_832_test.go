@@ -260,6 +260,24 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `SET treedb.max_memory_bytes TO 2097152`, 'I')
 	mustScalarEq(t, c, `SHOW treedb.max_memory_bytes`, "2097152")
 
+	// set_config('default_transaction_isolation', ...) updates authoritative isolation state
+	// (with validation and tx rollback/reset); transaction_isolation fails closed with 0A000.
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('default_transaction_isolation', 'serializable', false)`, "serializable")
+	mustScalarEq(t, c, `SHOW default_transaction_isolation`, "serializable")
+	if badIsoRes := c.simpleQuery(`SELECT pg_catalog.set_config('default_transaction_isolation', 'bogus', false)`); badIsoRes.err == nil || badIsoRes.err.Code != "22023" {
+		t.Fatalf("expected SQLSTATE 22023 for invalid default_transaction_isolation, got %+v", badIsoRes.err)
+	}
+	if txnIsoRes := c.simpleQuery(`SELECT pg_catalog.set_config('transaction_isolation', 'serializable', false)`); txnIsoRes.err == nil || txnIsoRes.err.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("expected SQLSTATE 0A000 for set_config('transaction_isolation', ...), got %+v", txnIsoRes.err)
+	}
+	mustExecOK(t, c, `BEGIN`, 'T')
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('default_transaction_isolation', 'repeatable read', false)`, "repeatable read")
+	mustScalarEq(t, c, `SHOW default_transaction_isolation`, "repeatable read")
+	mustExecOK(t, c, `ROLLBACK`, 'I')
+	mustScalarEq(t, c, `SHOW default_transaction_isolation`, "serializable")
+	mustScalarEq(t, c, `SELECT pg_catalog.set_config('default_transaction_isolation', NULL, false)`, "read committed")
+	mustScalarEq(t, c, `SHOW default_transaction_isolation`, "read committed")
+
 	// Failed multi-statement simple query batch also reverts SQL search_path state.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')
 	spBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', false); SELECT * FROM missing_batch_tbl`)

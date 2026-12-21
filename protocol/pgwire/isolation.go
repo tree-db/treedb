@@ -78,6 +78,21 @@ func (c *connHandler) beginPGTx(opts *stdsql.TxOptions) (*stdsql.Tx, error) {
 	return c.sqlConn.BeginTx(c.srv.baseCtx, opts)
 }
 
+func parseIsolationLevelValue(value string) (stdsql.IsolationLevel, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "read committed":
+		return stdsql.LevelReadCommitted, nil
+	case "read uncommitted":
+		return stdsql.LevelReadUncommitted, nil
+	case "repeatable read":
+		return stdsql.LevelSnapshot, nil
+	case "serializable":
+		return stdsql.LevelSerializable, nil
+	default:
+		return stdsql.LevelDefault, &PGError{Code: "22023", Message: "invalid transaction isolation level"}
+	}
+}
+
 func isolationName(level stdsql.IsolationLevel) string {
 	switch level {
 	case stdsql.LevelSnapshot, stdsql.LevelRepeatableRead:
@@ -177,16 +192,9 @@ func (c *connHandler) handleIsolation(sql string) (bool, error) {
 				level = c.defaultIsolation()
 			}
 		} else {
-			switch value {
-			case "read committed":
-			case "read uncommitted":
-				level = stdsql.LevelReadUncommitted
-			case "repeatable read":
-				level = stdsql.LevelSnapshot
-			case "serializable":
-				level = stdsql.LevelSerializable
-			default:
-				return true, &PGError{Code: "22023", Message: "invalid transaction isolation level"}
+			level, err = parseIsolationLevelValue(value)
+			if err != nil {
+				return true, err
 			}
 		}
 	default:

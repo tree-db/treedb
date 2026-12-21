@@ -3089,6 +3089,21 @@ func canonicalPGSessionParamKey(key string) string {
 
 func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (string, error) {
 	lower := canonicalPGSessionParamKey(name)
+	if lower == "default_transaction_isolation" {
+		level := stdsql.LevelReadCommitted
+		if !reset {
+			var err error
+			level, err = parseIsolationLevelValue(value)
+			if err != nil {
+				return "", err
+			}
+		}
+		c.stageIsolationDefault(level, isLocal)
+		return isolationName(level), nil
+	}
+	if lower == "transaction_isolation" {
+		return "", &PGError{Code: SQLStateFeatureNotSupported, Message: `set_config("transaction_isolation", ...) is not supported`}
+	}
 	if lower == "search_path" {
 		c.searchPathTouched = true
 		c.hasCustomSearchPath = !reset && !strings.EqualFold(strings.TrimSpace(value), "default") && !strings.EqualFold(strings.TrimSpace(value), "public")

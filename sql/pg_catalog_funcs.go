@@ -668,6 +668,9 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 			return query.Value{}, err
 		}
 		if isNull {
+			if got != "" {
+				return query.StringValue(got), nil
+			}
 			if defVal, ok := pgDefaultSettings[name]; ok {
 				return query.StringValue(defVal), nil
 			}

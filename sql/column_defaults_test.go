@@ -4054,3 +4054,81 @@ func TestColumnDefaultsPartitionedVolatileKeyTriggerContextIsolation(t *testing.
 		t.Fatalf("audit row val=%d (err=%v), want 99", gotAudit, err)
 	}
 }
+
+func TestColumnDefaultsPartitionedDirectExecUpdateCheckAndConstFromAtomicity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	// 1. Direct ExecUpdate with volatile DEFAULT + CHECK violation across 2 partitions
+	// must enforce CHECK and leave both partitions unchanged.
+	var sv int64
+	if err := db.QueryRowContext(ctx, `SELECT setval('part_chk2_s', 0)`).Scan(&sv); err != nil {
+		t.Fatalf("setval: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2 (id INT NOT NULL, v INT NOT NULL DEFAULT nextval('part_chk2_s'), bal INT NOT NULL, CHECK (bal >= 0)) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_chk2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2_c1 PARTITION OF part_chk2 FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_chk2_c2 PARTITION OF part_chk2 FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_chk2 (id, v, bal) VALUES (1, 100, 10), (11, 200, 20)`); err != nil {
+		t.Fatalf("INSERT part_chk2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE part_chk2 SET v = DEFAULT, bal = -5`); err == nil {
+		t.Fatal("expected CHECK violation on cross-partition volatile DEFAULT UPDATE")
+	}
+	var v1, v11, b1, b11 int64
+	if err := db.QueryRowContext(ctx, `SELECT v, bal FROM part_chk2 WHERE id = 1`).Scan(&v1, &b1); err != nil || v1 != 100 || b1 != 10 {
+		t.Fatalf("part_chk2 id=1 mutated: got (%d, %d) err=%v, want (100, 10)", v1, b1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v, bal FROM part_chk2 WHERE id = 11`).Scan(&v11, &b11); err != nil || v11 != 200 || b11 != 20 {
+		t.Fatalf("part_chk2 id=11 mutated: got (%d, %d) err=%v, want (200, 20)", v11, b11, err)
+	}
+
+	// 2. Direct ExecUpdate with constant parent DEFAULT in UPDATE ... FROM across
+	// 2 partitions must roll back child 1 when child 2 hits a UNIQUE conflict.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom (id INT NOT NULL, v INT NOT NULL DEFAULT 7) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("CREATE TABLE part_cfrom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_c1 PARTITION OF part_cfrom FOR VALUES FROM (1) TO (10)`); err != nil {
+		t.Fatalf("CREATE TABLE c1: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_c2 PARTITION OF part_cfrom FOR VALUES FROM (10) TO (20)`); err != nil {
+		t.Fatalf("CREATE TABLE c2: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX part_cfrom_c2_v_idx ON part_cfrom_c2 (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE part_cfrom_src (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_cfrom (id, v) VALUES (1, 10), (11, 20), (12, 30)`); err != nil {
+		t.Fatalf("INSERT part_cfrom: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO part_cfrom_src (id) VALUES (1), (11), (12)`); err != nil {
+		t.Fatalf("INSERT part_cfrom_src: %v", err)
+	}
+	parsed, err := tdbsql.Parse(`UPDATE part_cfrom SET v = DEFAULT FROM part_cfrom_src WHERE part_cfrom.id = part_cfrom_src.id`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	updStmt := parsed.(*tdbsql.UpdateStmt)
+	if _, _, err := tdbsql.ExecUpdate(ctx, mgr, updStmt, nil, query.QueryOptions{}, 1); err == nil {
+		t.Fatal("expected direct ExecUpdate UPDATE ... FROM with const default unique conflict to fail")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Fatalf("expected unique constraint error, got: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_cfrom WHERE id = 1`).Scan(&v1); err != nil || v1 != 10 {
+		t.Fatalf("child 1 mutated on rollback: v1=%d err=%v, want 10", v1, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM part_cfrom WHERE id = 11`).Scan(&v11); err != nil || v11 != 20 {
+		t.Fatalf("child 2 row 11 mutated on rollback: v11=%d err=%v, want 20", v11, err)
+	}
+}

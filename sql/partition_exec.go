@@ -1111,6 +1111,18 @@ type preflightedPartitionChild struct {
 	pf   *preflightedChildUpdate
 }
 
+func partitionedUpdateHasDefault(stmt *UpdateStmt) bool {
+	if stmt == nil {
+		return false
+	}
+	for _, a := range stmt.Assignments {
+		if isDefaultKeywordExpr(a.Value) || a.parentDefaultCol != nil || a.deferredNullDefault {
+			return true
+		}
+	}
+	return false
+}
+
 func partitionedUpdateHasVolatileDefault(schema *collections.RowSchema, stmt *UpdateStmt) bool {
 	if schema == nil || stmt == nil {
 		return false
@@ -1563,6 +1575,7 @@ func execPartitionedUpdate(
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
 		return 0, stats, err
 	}
+	hasAnyDefault := partitionedUpdateHasDefault(stmt)
 	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
 	if err != nil {
 		return 0, stats, err
@@ -1570,13 +1583,17 @@ func execPartitionedUpdate(
 	if len(children) == 0 {
 		return 0, stats, nil
 	}
-	if len(children) > 1 && partitionedUpdateHasVolatileDefault(parentMeta.Options.RowSchema, stmt) {
+	if len(children) > 1 && hasAnyDefault {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return 0, stats, err
 		}
+		tmpConn := &sqlConn{
+			connector: &Connector{mgr: mgr, cfg: connectorConfig{queryOpts: qOpts}},
+			activeTx:  tx,
+		}
 		var staged map[string]map[string][]byte
-		n, err := execPartitionedUpdateInTx(ctx, nil, mgr, tx, &staged, partMeta, stmt, params, qOpts)
+		n, err := execPartitionedUpdateInTx(ctx, tmpConn, mgr, tx, &staged, partMeta, stmt, params, qOpts)
 		if err != nil {
 			_ = tx.Abort()
 			return 0, stats, err
@@ -1636,11 +1653,12 @@ func execPartitionedUpdateReturning(
 	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
 		return nil, stats, err
 	}
+	hasAnyDefault := partitionedUpdateHasDefault(stmt)
 	stmt, err = rewritePartitionedUpdateDefaults(ctx, mgr, parentMeta.Options.RowSchema, stmt)
 	if err != nil {
 		return nil, stats, err
 	}
-	if len(children) > 1 && partitionedUpdateHasVolatileDefault(parentMeta.Options.RowSchema, stmt) {
+	if len(children) > 1 && hasAnyDefault {
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
 			return nil, stats, err

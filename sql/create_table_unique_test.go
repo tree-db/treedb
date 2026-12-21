@@ -556,6 +556,13 @@ func TestCreateTableUniqueConstraints(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO nn_drop_u (a, b) VALUES (1, 2)`); !errors.Is(err, collections.ErrUniqueIndexConflict) {
 		t.Fatalf("duplicate non-NULL after DROP NOT NULL: got %v, want ErrUniqueIndexConflict", err)
 	}
+
+	// 40. ALTER TABLE DROP CONSTRAINT followed by ALTER COLUMN TYPE succeeds in one statement.
+	alterMustExec(t, db, `CREATE TABLE drop_retype_u (id INT PRIMARY KEY, a INT UNIQUE)`)
+	alterMustExec(t, db, `ALTER TABLE drop_retype_u DROP CONSTRAINT drop_retype_u_a_key, ALTER COLUMN a TYPE TEXT`)
+	if drMeta := createTableLikeMeta(t, mgr, "drop_retype_u"); len(drMeta.Indexes) != 0 {
+		t.Fatalf("expected drop_retype_u_a_key dropped, got %+v", drMeta.Indexes)
+	}
 }
 
 func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
@@ -986,5 +993,23 @@ func TestCreateTableUniqueConstraintsInTx(t *testing.T) {
 	}
 	if after := createTableLikeMeta(t, mgr, "tx_nn_drop_u"); len(after.Indexes) != 1 || !after.Indexes[0].Sparse {
 		t.Fatalf("expected sparse UNIQUE after tx DROP NOT NULL, got %+v", after.Indexes)
+	}
+
+	// Transactional ALTER TABLE DROP CONSTRAINT + ALTER COLUMN TYPE succeeds in one statement.
+	txDR, err := db.Begin()
+	if err != nil {
+		t.Fatalf("BEGIN txDR: %v", err)
+	}
+	if _, err := txDR.Exec(`CREATE TABLE tx_drop_retype_u (id INT PRIMARY KEY, a INT UNIQUE)`); err != nil {
+		t.Fatalf("txDR CREATE TABLE: %v", err)
+	}
+	if _, err := txDR.Exec(`ALTER TABLE tx_drop_retype_u DROP CONSTRAINT tx_drop_retype_u_a_key, ALTER COLUMN a TYPE TEXT`); err != nil {
+		t.Fatalf("txDR DROP CONSTRAINT + ALTER TYPE: %v", err)
+	}
+	if err := txDR.Commit(); err != nil {
+		t.Fatalf("txDR COMMIT: %v", err)
+	}
+	if tdrMeta := createTableLikeMeta(t, mgr, "tx_drop_retype_u"); len(tdrMeta.Indexes) != 0 {
+		t.Fatalf("expected tx_drop_retype_u_a_key dropped, got %+v", tdrMeta.Indexes)
 	}
 }

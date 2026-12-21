@@ -1115,8 +1115,10 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if colPlan.retyped {
 				return nil, fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, colPlan.def.Name)
 			}
-			if len(alterIndexesOnColumn(meta, colPlan.def.Name)) > 0 {
-				return nil, fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, colPlan.def.Name)
+			for _, ix := range alterIndexesOnColumn(meta, colPlan.def.Name) {
+				if !dropIdx[ix] {
+					return nil, fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, colPlan.def.Name)
+				}
 			}
 			mc, mErr := mapSQLColumnType(ColumnDef{Name: colPlan.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
 			if mErr != nil {

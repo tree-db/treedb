@@ -6453,8 +6453,10 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.retyped {
 				return fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, c.def.Name)
 			}
-			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
-				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
+			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
+				if !dropIdx[ix] {
+					return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
+				}
 			}
 			colDef := ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims}
 			mc, mErr := mapSQLColumnTypeWithMgr(mgr, colDef)

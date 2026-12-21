@@ -1240,6 +1240,7 @@ func (db *DB) applySystemOpsDirectWithCommitSeqGuardOptions(ops []SystemKVOp, sy
 
 		var finalizeOpts finalizeCommitOptions
 		finalizeOpts.maintenanceCommit = maintenanceCommit
+		finalizeOpts.negativeCoverage = db.prepareNegativeCoverage(db.idx.Load(), baseSeq, userRoot, userRoot, nil)
 		if db.privateCOWOwner != nil {
 			finalizeOpts.privateCOWRewrite = newPrivateCOWRewriteFinalization(db.privateCOWOwner, nil)
 		}

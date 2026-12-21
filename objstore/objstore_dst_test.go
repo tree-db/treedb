@@ -291,7 +291,6 @@ func TestObjStore_DST_ConcurrentGCAndManifestFencing(t *testing.T) {
 							MinRetentionAge:     30 * time.Minute,
 							MinObjectAge:        30 * time.Minute,
 							LeaseTTL:            5 * time.Minute,
-							Now:                 func() time.Time { return w.Now().UTC() },
 							World:               w,
 						})
 						if gcErr == nil {

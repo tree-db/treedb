@@ -1093,7 +1093,7 @@ func (c *sqlConn) restoreLocalSessionParams() {
 }
 
 func (c *sqlConn) setSearchPathWithUndo(stmt *SetSearchPathStmt, allowLocal bool) {
-	if stmt.Local && c.activeTx == nil && !allowLocal {
+	if stmt.Local && c.activeTx == nil && !allowLocal && !c.inStmtSessionUndo {
 		return
 	}
 	if c.activeTx != nil || c.inStmtSessionUndo {

@@ -696,6 +696,17 @@ func TestSQLPGCatalogMigrate832Funcs(t *testing.T) {
 	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('application_name')`).Scan(&appName); err != nil || appName != "stable-app" {
 		t.Fatalf("post-autocommit-local application_name = (%q, %v), want ('stable-app', nil)", appName, err)
 	}
+	// Autocommit set_config('search_path', ..., true) applies for the remainder of the statement and then reverts.
+	var prevSP, localSP, afterSP string
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('search_path')`).Scan(&prevSP); err != nil {
+		t.Fatalf("current_setting search_path before local: %v", err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT CASE WHEN pg_catalog.set_config('search_path', 'app', true) = 'app' THEN pg_catalog.current_setting('search_path') END`).Scan(&localSP); err != nil || localSP != "app" {
+		t.Fatalf("autocommit local search_path intra-statement = (%q, %v), want ('app', nil)", localSP, err)
+	}
+	if err := conn.QueryRowContext(context.Background(), `SELECT pg_catalog.current_setting('search_path')`).Scan(&afterSP); err != nil || afterSP != prevSP {
+		t.Fatalf("post-autocommit-local search_path = (%q, %v), want (%q, nil)", afterSP, err, prevSP)
+	}
 
 	// Prepared statement autocommit failure also rolls back setting mutations.
 	stmtLeak, err := conn.PrepareContext(context.Background(), `SELECT pg_catalog.jsonb_build_object(NULL, pg_catalog.set_config('application_name', 'stmt-leaked', false))`)

@@ -177,14 +177,22 @@ func (db *DB) acquireRootPublicationBuilderV1() (*rootpublication.BuilderToken, 
 }
 
 func (db *DB) acquireRootPublicationBuilderForRuntimeV1() (*rootPublicationRuntimeV1, *rootpublication.BuilderToken, error) {
-	if db == nil || db.rootPublication == nil {
+	if db == nil {
 		return nil, nil, nil
 	}
+	db.mu.RLock()
 	runtime := db.rootPublication
-	if runtime.coordinator == nil {
+	db.mu.RUnlock()
+	if runtime == nil {
+		return nil, nil, nil
+	}
+	runtime.mu.Lock()
+	coordinator := runtime.coordinator
+	runtime.mu.Unlock()
+	if coordinator == nil {
 		return runtime, nil, nil
 	}
-	builder, err := runtime.coordinator.AcquireBuilder(context.Background())
+	builder, err := coordinator.AcquireBuilder(context.Background())
 	if err != nil {
 		return nil, nil, fmt.Errorf("acquire root-publication builder: %w", publicRootPublicationErrorV1(err))
 	}

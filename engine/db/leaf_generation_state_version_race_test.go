@@ -241,6 +241,18 @@ func TestVacuumIndexOnlineConcurrentWritesLeafGenerationStateVersionRace(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
+	// Ensure foreground writers are actively committing before VacuumIndexOnline starts.
+	for warmDeadline := time.Now().Add(5 * time.Second); written.Load() == 0 && time.Now().Before(warmDeadline); {
+		select {
+		case err := <-errCh:
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
 	// Run online vacuums concurrently with foreground writers; bounded catch-up
 	// aborts under heavy concurrent writes are expected and retried.
 	succeeded := 0

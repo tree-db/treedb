@@ -646,6 +646,18 @@ func evalSetConfig(ctx context.Context, args []query.Value) (query.Value, error)
 			return query.StringValue(effective), nil
 		}
 	}
+	if !isNull {
+		switch canonicalSessionParamKey(name) {
+		case "max_memory_bytes":
+			if _, err := parseMemoryBytesValue(val); err != nil {
+				return query.Value{}, err
+			}
+		case "treedb.aggregate_metadata":
+			if _, err := parseAggMetaMode(val); err != nil {
+				return query.Value{}, err
+			}
+		}
+	}
 	if setter := SessionParamSetterFromContext(ctx); setter != nil {
 		resetVal := val
 		if isNull {

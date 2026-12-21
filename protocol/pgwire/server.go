@@ -3124,6 +3124,7 @@ func (c *connHandler) setSessionParam(name, value string, isLocal, reset bool) (
 }
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
+	param = canonicalPGSessionParamKey(param)
 	if strings.EqualFold(param, "default_transaction_isolation") {
 		return isolationName(c.defaultIsolation()), true
 	}

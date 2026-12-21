@@ -221,6 +221,13 @@ func TestPGWire_CatalogMigrate832(t *testing.T) {
 	mustExecOK(t, c, `SELECT pg_catalog.set_config('application_name', NULL, false)`, 'I')
 	mustExecOK(t, c, `SHOW application_name`, 'I')
 
+	// Validation runs before the pgwire setter, and lookupSessionParam canonicalizes aliases.
+	if badMemRes := c.simpleQuery(`SELECT pg_catalog.set_config('max_memory_bytes', 'garbage', false)`); badMemRes.err == nil {
+		t.Fatalf("expected validation error for invalid max_memory_bytes via pgwire")
+	}
+	mustExecOK(t, c, `SET treedb.max_memory_bytes TO 2097152`, 'I')
+	mustScalarEq(t, c, `SHOW treedb.max_memory_bytes`, "2097152")
+
 	// Failed multi-statement simple query batch also reverts SQL search_path state.
 	mustExecOK(t, c, `SET search_path TO public`, 'I')
 	spBatchRes := c.simpleQuery(`SELECT pg_catalog.set_config('search_path', 'app832, public', false); SELECT * FROM missing_batch_tbl`)

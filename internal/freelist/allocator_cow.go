@@ -3,6 +3,7 @@ package freelist
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -33,6 +34,67 @@ type allocatorCOWStateV1 struct {
 	hasLastReuseCap bool
 	lastReuseCap    ReuseCapability
 	lastReuseLag    uint64
+	postPin         *PostPinTracker
+}
+
+// ConfigurePostPinTracker attaches or disables the ephemeral Option C post-pin
+// interval tracker on this COW allocator. Zero disk-format change: reopening
+// the database starts with a fresh tracker and safely treats pre-existing pages
+// as unknown birth (bornSeq == 0).
+func (a *Allocator) ConfigurePostPinTracker(opts PostPinTrackerOptions) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow == nil {
+		return
+	}
+	if !opts.Enabled {
+		if a.cow.postPin != nil {
+			a.cow.postPin.Reset()
+		}
+		a.cow.postPin = nil
+		return
+	}
+	a.cow.postPin = NewPostPinTracker(opts)
+}
+
+// ResetPostPinTracker discards all ephemeral post-pin birth and retired-ring
+// state on this allocator, matching the crash/reopen fallback.
+func (a *Allocator) ResetPostPinTracker() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow != nil && a.cow.postPin != nil {
+		a.cow.postPin.Reset()
+	}
+}
+
+// PostPinTrackerStats returns ephemeral Option C post-pin tracker telemetry.
+func (a *Allocator) PostPinTrackerStats() PostPinTrackerStats {
+	if a == nil {
+		return PostPinTrackerStats{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cow == nil || a.cow.postPin == nil {
+		return PostPinTrackerStats{}
+	}
+	return a.cow.postPin.Stats()
+}
+
+func (a *Allocator) currentPostPinAllocSeqLocked() uint64 {
+	if a.cow == nil || a.cow.generation == nil {
+		return 0
+	}
+	seq := a.cow.generation.CommitSeq()
+	if seq == math.MaxUint64 {
+		return 0
+	}
+	return seq + 1
 }
 
 // ReuseFloorStats exposes the latest COW freelist reuse horizon and
@@ -239,14 +301,28 @@ type COWRetirementV1 struct {
 // durable-root publisher. Auxiliary page IDs are reserved as ordinary data
 // pages in the same generation so manifest and root-record pages cannot race
 // allocator metadata or later index allocation.
+const (
+	// Bound lock-held deep copies of the ephemeral post-pin tracker during
+	// limited prepares. Exceeding either bound degrades rollback to O(1)
+	// PostPinTracker.Reset() (safe single-watermark fallback) instead of
+	// blocking other allocator operations on a large copy under a.mu.
+	maxPostPinLimitedSnapshotChunks = 64
+	maxPostPinLimitedSnapshotRing   = 1024
+)
+
 type PreparedCOWCandidateV1 struct {
-	candidate     *FreelistCandidateV1
-	candidateID   CandidateIDV1
-	auxiliary     []uint64
-	rollbackTxn   *FreelistTxn
-	rollbackStats Stats
-	activated     bool
-	published     bool
+	candidate                  *FreelistCandidateV1
+	candidateID                CandidateIDV1
+	auxiliary                  []uint64
+	rollbackTxn                *FreelistTxn
+	rollbackStats              Stats
+	rollbackPostPin            *postPinSnapshot
+	rollbackPostPinReset       bool
+	rollbackPostPinRingOnly    bool
+	rollbackPostPinRingLen     int
+	rollbackPostPinRingDropped uint64
+	activated                  bool
+	published                  bool
 }
 
 func (prepared *PreparedCOWCandidateV1) Candidate() *FreelistCandidateV1 {
@@ -333,6 +409,9 @@ func (a *Allocator) allocCOWLocked(hint uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if a.cow.postPin != nil && a.cow.postPin.Active() {
+		a.cow.postPin.RecordAlloc(id, a.currentPostPinAllocSeqLocked())
+	}
 	if id >= a.pager.PageCount() {
 		if err := a.pager.Truncate(id + 1); err != nil {
 			return 0, err
@@ -382,6 +461,9 @@ func (a *Allocator) AllocAppend() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if a.cow.postPin != nil && a.cow.postPin.Active() {
+		a.cow.postPin.RecordAlloc(id, a.currentPostPinAllocSeqLocked())
+	}
 	if id >= a.pager.PageCount() {
 		if err := a.pager.Truncate(id + 1); err != nil {
 			return 0, err
@@ -413,6 +495,11 @@ func (a *Allocator) retireCOWLocked(ids []uint64, lastReachableCommitSeq uint64)
 			retired[i] = retiredPage{id: id, lastReachableCommitSeq: lastReachableCommitSeq}
 		}
 		a.cow.txn.retireMany(retired)
+	}
+	if a.cow.postPin != nil && a.cow.postPin.Active() {
+		for _, id := range ids {
+			a.cow.postPin.RecordRetire(id, lastReachableCommitSeq)
+		}
 	}
 	a.stats.FreePages += uint64(len(ids))
 	if TestHookRetireCOWBeforeUnlock != nil {
@@ -448,6 +535,19 @@ func (a *Allocator) PrepareCOWCandidateRetiringV1(generationID, commitSeq uint64
 // profile while holding the same allocator lock used by the subsequent clone.
 // This prevents concurrent allocator growth between admission and allocation.
 func (a *Allocator) PrepareCOWCandidateRetiringWithLimitsV1(generationID, commitSeq uint64, candidateID CandidateIDV1, capability ReuseCapability, retirements []COWRetirementV1, auxiliaryPageCount int, sink AppendPageSink, limits *COWPrepareLimitsV1) (*PreparedCOWCandidateV1, error) {
+	return a.prepareCOWCandidateRetiringWithLimitsV1(generationID, commitSeq, candidateID, false, IntervalCapability{}, capability, retirements, auxiliaryPageCount, sink, limits)
+}
+
+// PrepareCOWCandidateRetiringWithIntervalLimitsV1 is the Option C variant of
+// PrepareCOWCandidateRetiringWithLimitsV1 using an IntervalCapability and the
+// allocator's optional PostPinTracker. Snapshot/rollback/prune preserve all
+// single-watermark safety guarantees when the tracker is disabled, inactive,
+// or falls back on pin-set overflow.
+func (a *Allocator) PrepareCOWCandidateRetiringWithIntervalLimitsV1(generationID, commitSeq uint64, candidateID CandidateIDV1, capability IntervalCapability, retirements []COWRetirementV1, auxiliaryPageCount int, sink AppendPageSink, limits *COWPrepareLimitsV1) (*PreparedCOWCandidateV1, error) {
+	return a.prepareCOWCandidateRetiringWithLimitsV1(generationID, commitSeq, candidateID, true, capability, capability.ToReuseCapability(), retirements, auxiliaryPageCount, sink, limits)
+}
+
+func (a *Allocator) prepareCOWCandidateRetiringWithLimitsV1(generationID, commitSeq uint64, candidateID CandidateIDV1, useInterval bool, intervalCap IntervalCapability, capability ReuseCapability, retirements []COWRetirementV1, auxiliaryPageCount int, sink AppendPageSink, limits *COWPrepareLimitsV1) (*PreparedCOWCandidateV1, error) {
 	if auxiliaryPageCount < 0 || sink == nil {
 		return nil, ErrGenerationFormat
 	}
@@ -472,6 +572,36 @@ func (a *Allocator) PrepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	}
 	rollbackTxn := a.cow.txn
 	rollbackStats := a.stats
+	var (
+		rollbackPostPin            *postPinSnapshot
+		rollbackPostPinReset       bool
+		rollbackPostPinRingOnly    bool
+		rollbackPostPinRingLen     int
+		rollbackPostPinRingDropped uint64
+	)
+	if a.cow.postPin != nil {
+		if !useInterval {
+			rollbackPostPinRingOnly = true
+			rollbackPostPinRingLen, rollbackPostPinRingDropped = a.cow.postPin.ringCheckpoint()
+		} else if a.cow.postPin.ExceedsSnapshotBudget(maxPostPinLimitedSnapshotChunks, maxPostPinLimitedSnapshotRing) {
+			rollbackPostPinReset = true
+		} else {
+			rollbackPostPin = a.cow.postPin.Snapshot()
+		}
+	}
+	restorePostPin := func() {
+		if a.cow.postPin == nil {
+			return
+		}
+		switch {
+		case rollbackPostPinReset:
+			a.cow.postPin.Reset()
+		case rollbackPostPinRingOnly:
+			a.cow.postPin.truncateRing(rollbackPostPinRingLen, rollbackPostPinRingDropped)
+		default:
+			a.cow.postPin.Restore(rollbackPostPin)
+		}
+	}
 	staged, err := rollbackTxn.cloneForPrivateAllocatorPrepare()
 	if err != nil {
 		return nil, err
@@ -480,6 +610,7 @@ func (a *Allocator) PrepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	rollback := func(cause error) (*PreparedCOWCandidateV1, error) {
 		a.cow.txn = rollbackTxn
 		a.stats = rollbackStats
+		restorePostPin()
 		if rollbackErr := a.cow.ledger.RollbackPreVisible(candidateID); rollbackErr != nil {
 			return nil, errors.Join(cause, fmt.Errorf("rollback COW reservation: %w", rollbackErr))
 		}
@@ -497,10 +628,26 @@ func (a *Allocator) PrepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	// free in this exact durable generation. A prepared candidate is immutable;
 	// retry returns it above instead of applying a fresher capability after the
 	// caller releases its reader-admission gate.
-	a.cow.txn.PruneWithCapability(capability)
+	if useInterval {
+		if a.cow.postPin != nil && !intervalCap.blockAll && !intervalCap.fallbackWatermark {
+			a.cow.postPin.UpdateActivation(commitSeq, intervalCap.minPointPin)
+		}
+		a.cow.postPin.PruneTxnWithIntervalCapability(a.cow.txn, intervalCap)
+	} else {
+		a.cow.txn.PruneWithCapability(capability)
+	}
 	auxiliary, err := a.cow.txn.allocateContiguousRange(auxiliaryPageCount)
 	if err != nil {
 		return rollback(err)
+	}
+	if a.cow.postPin != nil && a.cow.postPin.Active() {
+		auxSeq := a.currentPostPinAllocSeqLocked()
+		if commitSeq != 0 && (auxSeq == 0 || commitSeq < auxSeq) {
+			auxSeq = commitSeq
+		}
+		for _, id := range auxiliary {
+			a.cow.postPin.RecordAlloc(id, auxSeq)
+		}
 	}
 	candidate, err := a.cow.txn.MaterializeCandidate(generationID, commitSeq, candidateID, sink)
 	if err != nil {
@@ -509,6 +656,9 @@ func (a *Allocator) PrepareCOWCandidateRetiringWithLimitsV1(generationID, commit
 	prepared := &PreparedCOWCandidateV1{
 		candidate: candidate, candidateID: candidateID, auxiliary: auxiliary,
 		rollbackTxn: rollbackTxn, rollbackStats: rollbackStats,
+		rollbackPostPin: rollbackPostPin, rollbackPostPinReset: rollbackPostPinReset,
+		rollbackPostPinRingOnly: rollbackPostPinRingOnly, rollbackPostPinRingLen: rollbackPostPinRingLen,
+		rollbackPostPinRingDropped: rollbackPostPinRingDropped,
 	}
 	a.cow.prepared = prepared
 	return prepared, nil
@@ -539,8 +689,21 @@ func (a *Allocator) AbortCOWCandidateV1(prepared *PreparedCOWCandidateV1) error 
 	}
 	a.cow.txn = prepared.rollbackTxn
 	a.stats = prepared.rollbackStats
+	if a.cow.postPin != nil {
+		switch {
+		case prepared.rollbackPostPinReset:
+			a.cow.postPin.Reset()
+		case prepared.rollbackPostPinRingOnly:
+			a.cow.postPin.truncateRing(prepared.rollbackPostPinRingLen, prepared.rollbackPostPinRingDropped)
+		default:
+			a.cow.postPin.Restore(prepared.rollbackPostPin)
+		}
+	}
 	a.cow.prepared = nil
 	prepared.rollbackTxn = nil
+	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	a.cow.ready.Broadcast()
 	return nil
 }
@@ -575,10 +738,30 @@ func (a *Allocator) ActivateCOWCandidateV1(prepared *PreparedCOWCandidateV1) err
 	a.cow.prepared = nil
 	a.cow.activated = append(a.cow.activated, prepared)
 	prepared.rollbackTxn = nil
+	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	prepared.activated = true
+	a.recordGenerationMetadataPostPinLocked(generation)
 	a.stats.FreeIDs = generation.FreeCount()
 	a.cow.ready.Broadcast()
 	return nil
+}
+
+func (a *Allocator) recordGenerationMetadataPostPinLocked(generation *FreelistGenerationV1) {
+	if a.cow == nil || a.cow.postPin == nil || !a.cow.postPin.Active() || generation == nil {
+		return
+	}
+	for _, item := range generation.record.pendingMetadata() {
+		a.cow.postPin.RecordRetire(item.id, item.lastReachableCommitSeq)
+	}
+	genSeq := generation.CommitSeq()
+	if genSeq == 0 {
+		return
+	}
+	for _, id := range generation.metadataPages {
+		a.cow.postPin.RecordAlloc(id, genSeq)
+	}
 }
 
 // PublishActivatedCOWPrefixV1 consumes exactly the caller-proven ordered
@@ -591,10 +774,21 @@ func (a *Allocator) PublishActivatedCOWPrefixV1(prefix []*PreparedCOWCandidateV1
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.publishActivatedCOWPrefixLockedV1(prefix, nextCapability)
+	return a.publishActivatedCOWPrefixLockedV1(prefix, false, IntervalCapability{}, nextCapability)
 }
 
-func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandidateV1, nextCapability ReuseCapability) error {
+// PublishActivatedCOWPrefixWithIntervalV1 is the Option C variant of
+// PublishActivatedCOWPrefixV1.
+func (a *Allocator) PublishActivatedCOWPrefixWithIntervalV1(prefix []*PreparedCOWCandidateV1, nextCapability IntervalCapability) error {
+	if a == nil || len(prefix) == 0 {
+		return ErrGenerationFormat
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.publishActivatedCOWPrefixLockedV1(prefix, true, nextCapability, nextCapability.ToReuseCapability())
+}
+
+func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandidateV1, useInterval bool, intervalCap IntervalCapability, nextCapability ReuseCapability) error {
 	if a.cow == nil {
 		return ErrCandidateConsumed
 	}
@@ -636,7 +830,18 @@ func (a *Allocator) publishActivatedCOWPrefixLockedV1(prefix []*PreparedCOWCandi
 	// The live transaction may already be based on a newer visible generation.
 	// Pruning it with the newly advanced recovery horizon is conservative and
 	// does not alter any immutable activated generation.
-	a.cow.txn.PruneWithCapability(nextCapability)
+	if useInterval {
+		if a.cow.postPin != nil && !intervalCap.blockAll && !intervalCap.fallbackWatermark {
+			curSeq := generation.CommitSeq()
+			if a.cow.generation != nil && a.cow.generation.CommitSeq() > curSeq {
+				curSeq = a.cow.generation.CommitSeq()
+			}
+			a.cow.postPin.UpdateActivation(curSeq, intervalCap.minPointPin)
+		}
+		a.cow.postPin.PruneTxnWithIntervalCapability(a.cow.txn, intervalCap)
+	} else {
+		a.cow.txn.PruneWithCapability(nextCapability)
+	}
 	a.cow.hasLastReuseCap = true
 	a.cow.lastReuseCap = nextCapability
 	a.cow.lastReuseLag = a.cow.txn.stats.ReuseLag
@@ -693,7 +898,7 @@ func (a *Allocator) PublishActivatedCOWThroughV1(prepared *PreparedCOWCandidateV
 	if through < 0 {
 		return ErrCandidateConsumed
 	}
-	return a.publishActivatedCOWPrefixLockedV1(a.cow.activated[:through+1], nextCapability)
+	return a.publishActivatedCOWPrefixLockedV1(a.cow.activated[:through+1], false, IntervalCapability{}, nextCapability)
 }
 
 // FailCOWCandidateV1 preserves the exact prepared candidate for close/reopen
@@ -729,6 +934,16 @@ func (a *Allocator) FailCOWCandidateV1(prepared *PreparedCOWCandidateV1, cause e
 }
 
 func (a *Allocator) PublishCOWCandidateV1(prepared *PreparedCOWCandidateV1, nextCapability ReuseCapability) error {
+	return a.publishCOWCandidateV1(prepared, false, IntervalCapability{}, nextCapability)
+}
+
+// PublishCOWCandidateWithIntervalV1 is the Option C variant of
+// PublishCOWCandidateV1.
+func (a *Allocator) PublishCOWCandidateWithIntervalV1(prepared *PreparedCOWCandidateV1, nextCapability IntervalCapability) error {
+	return a.publishCOWCandidateV1(prepared, true, nextCapability, nextCapability.ToReuseCapability())
+}
+
+func (a *Allocator) publishCOWCandidateV1(prepared *PreparedCOWCandidateV1, useInterval bool, intervalCap IntervalCapability, nextCapability ReuseCapability) error {
 	if prepared == nil || prepared.candidate == nil || prepared.candidate.Generation() == nil {
 		return ErrGenerationFormat
 	}
@@ -754,7 +969,14 @@ func (a *Allocator) PublishCOWCandidateV1(prepared *PreparedCOWCandidateV1, next
 	if err != nil {
 		return err
 	}
-	next.PruneWithCapability(nextCapability)
+	if useInterval {
+		if a.cow.postPin != nil && !intervalCap.blockAll && !intervalCap.fallbackWatermark {
+			a.cow.postPin.UpdateActivation(generation.CommitSeq(), intervalCap.minPointPin)
+		}
+		a.cow.postPin.PruneTxnWithIntervalCapability(next, intervalCap)
+	} else {
+		next.PruneWithCapability(nextCapability)
+	}
 	a.cow.hasLastReuseCap = true
 	a.cow.lastReuseCap = nextCapability
 	a.cow.lastReuseLag = next.stats.ReuseLag
@@ -762,8 +984,12 @@ func (a *Allocator) PublishCOWCandidateV1(prepared *PreparedCOWCandidateV1, next
 	a.cow.txn = next
 	a.cow.prepared = nil
 	prepared.rollbackTxn = nil
+	prepared.rollbackPostPin = nil
+	prepared.rollbackPostPinReset = false
+	prepared.rollbackPostPinRingOnly = false
 	prepared.activated = true
 	prepared.published = true
+	a.recordGenerationMetadataPostPinLocked(generation)
 	a.cow.waitErr = nil
 	a.stats.FreeIDs = a.cow.generation.FreeCount()
 	a.cow.ready.Broadcast()

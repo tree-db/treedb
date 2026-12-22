@@ -138,3 +138,106 @@ func TestReaderRegistry_AppendPinnedSeqsCapAndOverflow(t *testing.T) {
 		r.Unregister(h)
 	}
 }
+
+func TestReaderRegistry_AppendPointAndRayPinnedSeqsOwners(t *testing.T) {
+	r := NewReaderRegistry()
+
+	// Empty registry.
+	pts, ray, hasZero, overflow := r.AppendPointAndRayPinnedSeqs(nil)
+	if len(pts) != 0 || ray != 0 || hasZero || overflow {
+		t.Fatalf("empty: pts=%v ray=%d hasZero=%v overflow=%v", pts, ray, hasZero, overflow)
+	}
+
+	// Exact single-commit point pins go into pointSeqs only.
+	hSnap, err := r.RegisterWithOwner(10, PinOwnerSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hBuild, err := r.RegisterWithOwner(20, PinOwnerBuildGroup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hOpt, err := r.RegisterWithOwner(30, PinOwnerOptimisticWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hRewrite, err := r.RegisterWithOwner(40, PinOwnerVlogRewrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// RecoverableRoot sharing the same seq as Snapshot MUST route into rayFloor
+	// (even when coalesced onto the same fast shard cohort).
+	hRec, err := r.RegisterWithOwner(10, PinOwnerRecoverableRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hRecLow, err := r.RegisterWithOwner(15, PinOwnerRecoverableRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hPageRet, err := r.RegisterPageRetentionWithOwner(12, PinOwnerPageRetention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hUnknown, err := r.RegisterWithOwner(50, PinOwnerUnknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pts, ray, hasZero, overflow = r.AppendPointAndRayPinnedSeqs(nil)
+	if hasZero || overflow {
+		t.Fatalf("unexpected hasZero=%v overflow=%v", hasZero, overflow)
+	}
+	if ray != 10 {
+		t.Fatalf("rayFloor=%d, want 10", ray)
+	}
+	for _, p := range pts {
+		if p == 15 || p == 12 || p == 50 {
+			t.Fatalf("ray owner seq %d leaked into pointSeqs=%v", p, pts)
+		}
+	}
+	// Release the seq=10 recoverable root; rayFloor should move to min(12, 15, 50) = 12.
+	r.Unregister(hRec)
+	pts, ray, hasZero, overflow = r.AppendPointAndRayPinnedSeqs(nil)
+	if hasZero || overflow || ray != 12 {
+		t.Fatalf("after releasing seq=10 recoverable root: ray=%d hasZero=%v overflow=%v", ray, hasZero, overflow)
+	}
+	for _, p := range pts {
+		if p == 12 || p == 15 || p == 50 {
+			t.Fatalf("ray owner seq %d leaked into pointSeqs=%v", p, pts)
+		}
+	}
+
+	// Zero seq fails closed with hasZero=true.
+	hZero, err := r.RegisterWithOwner(0, PinOwnerSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, hasZero, _ = r.AppendPointAndRayPinnedSeqs(nil)
+	if !hasZero {
+		t.Fatal("expected hasZero=true when seq=0 pin is active")
+	}
+	r.Unregister(hZero)
+
+	for _, h := range []int64{hSnap, hBuild, hOpt, hRewrite, hRecLow, hPageRet, hUnknown} {
+		r.Unregister(h)
+	}
+
+	// Overflow on distinct point pins signals overflow=true.
+	var overHandles []int64
+	for i := 1; i <= MaxPinnedSeqs+1; i++ {
+		h, err := r.RegisterWithOwner(uint64(100+i), PinOwnerSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		overHandles = append(overHandles, h)
+	}
+	_, _, hasZero, overflow = r.AppendPointAndRayPinnedSeqs(nil)
+	if hasZero || !overflow {
+		t.Fatalf("expected overflow=true with %d distinct point pins, got hasZero=%v overflow=%v", MaxPinnedSeqs+1, hasZero, overflow)
+	}
+	for _, h := range overHandles {
+		r.Unregister(h)
+	}
+}

@@ -175,6 +175,7 @@ type Stats struct {
 	Head             uint64
 	Pages            uint64
 	FreeIDs          uint64
+	RetiredIDs       uint64
 	AllocPages       uint64
 	AppendAllocPages uint64
 	ReuseAllocPages  uint64
@@ -1017,7 +1018,15 @@ func (a *Allocator) Counters() Stats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cow != nil {
-		return Stats{Head: a.cow.generation.GenerationRef().HeaderPageID, FreeIDs: a.cow.generation.FreeCount(), AllocPages: a.stats.AllocPages, AppendAllocPages: a.stats.AppendAllocPages, ReuseAllocPages: a.stats.ReuseAllocPages, FreePages: a.stats.FreePages}
+		return Stats{
+			Head:             a.cow.generation.GenerationRef().HeaderPageID,
+			FreeIDs:          a.cow.generation.FreeCount(),
+			RetiredIDs:       a.cow.generation.RetiredCount(),
+			AllocPages:       a.stats.AllocPages,
+			AppendAllocPages: a.stats.AppendAllocPages,
+			ReuseAllocPages:  a.stats.ReuseAllocPages,
+			FreePages:        a.stats.FreePages,
+		}
 	}
 	return Stats{
 		Head:             a.head,

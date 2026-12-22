@@ -2329,6 +2329,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			cleanupNewPager()
 			return errors.Join(fmt.Errorf("vacuum: enable replacement COW freelist: %w", err), cleanupErr)
 		}
+		db.configurePostPinTracker(newAlloc)
 		nextMeta.TotalPages = selected.Record.TotalPages
 		nextMeta.UserRootPageID = selected.Record.UserRootPageID
 		runStats.ReplacementPagerPages = selected.Record.TotalPages

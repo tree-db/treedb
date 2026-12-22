@@ -246,7 +246,7 @@ func (runtime *rootPublicationRuntimeV1) prepareCapsuleSealV6(member *rootPublic
 	seal.metadata = runtime.idx.primary.MetadataOwner()
 	seal.disposalFailure.payload = seal
 	runtime.seals = append(runtime.seals, seal)
-	runtime.activeSeal = seal
+	runtime.setActiveSealLocked(seal)
 	transferred = true
 	return nil
 }

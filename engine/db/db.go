@@ -219,6 +219,10 @@ type DB struct {
 	preferAppendAlloc       bool
 	freelistRegionPages     uint64
 	freelistRegionRadius    int
+	postPinReuseEnabled     bool
+	postPinLagThreshold     uint64
+	postPinRetiredRingCap   int
+	activeSealPin           atomic.Pointer[activeSealPinV1]
 
 	readOnly                       bool
 	allowHybridRemoteReadWrite     bool
@@ -1731,6 +1735,19 @@ type Options struct {
 	// new pages instead. This can improve scan locality under churn at the cost
 	// of file growth (space is reclaimed later via vacuum).
 	PreferAppendAlloc bool
+	// EnablePostPinReuse enables the lazy ephemeral Option C post-pin interval
+	// page reuse tracker (zero disk-format change). When enabled, pages both
+	// allocated and retired strictly after lagging point pins can be recycled
+	// while the lagging snapshot remains open; multi-commit range floors such
+	// as PinOwnerRecoverableRoot (PhysicalSnapshotCutV1) are always routed into
+	// rayFloor and never into pointPins.
+	EnablePostPinReuse bool
+	// PostPinLagThreshold configures the commit lag before the ephemeral
+	// post-pin tracker activates (0 uses freelist.DefaultPostPinLagThreshold).
+	PostPinLagThreshold uint64
+	// PostPinRetiredRingCap bounds the in-memory ring of tracked post-pin
+	// retired pages (0 uses freelist.DefaultPostPinRetiredRingCap).
+	PostPinRetiredRingCap int
 	// FreelistRegionPages and FreelistRegionRadius bias freelist reuse toward
 	// nearby page regions to improve locality. Leave both at 0 to disable the
 	// bias (default). If either is set, missing values will use defaults.
@@ -3604,6 +3621,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		preferAppendAlloc:              opts.PreferAppendAlloc,
 		freelistRegionPages:            opts.FreelistRegionPages,
 		freelistRegionRadius:           opts.FreelistRegionRadius,
+		postPinReuseEnabled:            opts.EnablePostPinReuse,
+		postPinLagThreshold:            opts.PostPinLagThreshold,
+		postPinRetiredRingCap:          opts.PostPinRetiredRingCap,
 		durability:                     opts.Durability,
 		resolvedProfile:                opts.ResolvedProfile,
 		deprecatedProfileAlias:         opts.DeprecatedProfileAlias,
@@ -5059,9 +5079,21 @@ func (db *DB) recover() error {
 	if err := idx.allocator.EnableCOWV1(selected.Freelist, freelist.NewReservationLedger()); err != nil {
 		return fmt.Errorf("enable recovered COW freelist: %w", err)
 	}
+	db.configurePostPinTracker(idx.allocator)
 	db.installDurableRootSelectionV1(selected)
 	selectionInstalled = true
 	return nil
+}
+
+func (db *DB) configurePostPinTracker(alloc *freelist.Allocator) {
+	if db == nil || alloc == nil || !db.postPinReuseEnabled {
+		return
+	}
+	alloc.ConfigurePostPinTracker(freelist.PostPinTrackerOptions{
+		Enabled:        true,
+		LagThreshold:   db.postPinLagThreshold,
+		RetiredRingCap: db.postPinRetiredRingCap,
+	})
 }
 
 func (db *DB) rootPageValid(p *pager.Pager, pageID uint64) bool {

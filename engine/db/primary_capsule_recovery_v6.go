@@ -273,6 +273,7 @@ func (db *DB) recoverPrimaryCapsuleV6(idx *indexGen) (retErr error) {
 	if e = idx.allocator.EnableCOWV1(selected.Freelist, freelist.NewReservationLedger()); e != nil {
 		return e
 	}
+	db.configurePostPinTracker(idx.allocator)
 	if e = finishPrimaryRuntimeConstructionRootsV5(runtime); e != nil {
 		return e
 	}

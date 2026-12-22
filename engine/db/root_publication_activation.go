@@ -61,6 +61,44 @@ type rootPublicationRuntimeV1 struct {
 	primaryDataCertificateV6 *rootpublication.PrimaryDataCertificateV6
 }
 
+type activeSealPinV1 struct {
+	owner         *rootPublicationRuntimeV1
+	commitSeq     uint64
+	dataCommitSeq uint64
+}
+
+func (runtime *rootPublicationRuntimeV1) setActiveSealLocked(seal *rootPublicationSealV1) {
+	runtime.activeSeal = seal
+	db := runtime.db
+	if db == nil {
+		return
+	}
+	if seal == nil {
+		for {
+			cur := db.activeSealPin.Load()
+			if cur == nil || cur.owner != runtime {
+				return
+			}
+			if db.activeSealPin.CompareAndSwap(cur, nil) {
+				return
+			}
+		}
+	}
+	seq := seal.record.CommitSeq
+	if seq == 0 {
+		seq = seal.latestSequence
+	}
+	var dataSeq uint64
+	if seal.primary != nil {
+		dataSeq = seal.primary.projection.DataCommitSeq
+	}
+	db.activeSealPin.Store(&activeSealPinV1{
+		owner:         runtime,
+		commitSeq:     seq,
+		dataCommitSeq: dataSeq,
+	})
+}
+
 // rootPublicationVisibleMemberV1 contains only precomputed, non-fallible
 // activation state. It is installed by the transaction Activate callback
 // before the coordinator advances its visible frontier.
@@ -864,7 +902,7 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 	if dataChanged {
 		// Derive the reuse capability under durablePublishMu without taking
 		// rootReuseMu.Lock(), avoiding reader stalls during candidate prep.
-		capability, err := runtime.db.durableRootReuseCapabilityForPublishV1(runtime.db.durableRoot)
+		reusePlan, err := runtime.db.durableRootReusePlanForPublishV1(runtime.db.durableRoot)
 		if err != nil {
 			return nil, false, err
 		}
@@ -883,16 +921,29 @@ func (runtime *rootPublicationRuntimeV1) prepareVisibleCandidate(
 		if limits != nil {
 			cowLimits = &limits.FreelistCOW
 		}
-		prepared, err = runtime.idx.allocator.PrepareCOWCandidateRetiringWithLimitsV1(
-			generationID,
-			next.CommitSeq,
-			rootPublicationLogicalCandidateIDV1(runtime.lineage, generationID, next),
-			capability,
-			retirements,
-			0,
-			freelist.NewCandidatePageSinkV1(),
-			cowLimits,
-		)
+		if reusePlan.useInterval {
+			prepared, err = runtime.idx.allocator.PrepareCOWCandidateRetiringWithIntervalLimitsV1(
+				generationID,
+				next.CommitSeq,
+				rootPublicationLogicalCandidateIDV1(runtime.lineage, generationID, next),
+				reusePlan.interval,
+				retirements,
+				0,
+				freelist.NewCandidatePageSinkV1(),
+				cowLimits,
+			)
+		} else {
+			prepared, err = runtime.idx.allocator.PrepareCOWCandidateRetiringWithLimitsV1(
+				generationID,
+				next.CommitSeq,
+				rootPublicationLogicalCandidateIDV1(runtime.lineage, generationID, next),
+				reusePlan.single,
+				retirements,
+				0,
+				freelist.NewCandidatePageSinkV1(),
+				cowLimits,
+			)
+		}
 		if timing != nil {
 			timing.FinalizeCandidateCOWPrepare += time.Since(cowPrepareStart)
 		}
@@ -2033,7 +2084,7 @@ func (runtime *rootPublicationRuntimeV1) Prepare(ctx context.Context, candidate 
 	seal.disposalFailure.payload = seal
 	runtime.debt = append(runtime.debt, prepared)
 	runtime.seals = append(runtime.seals, seal)
-	runtime.activeSeal = seal
+	runtime.setActiveSealLocked(seal)
 	sealTransferred = true
 	releaseResources = false
 	releaseToken = false
@@ -2345,7 +2396,7 @@ func (runtime *rootPublicationRuntimeV1) commitPublishedSeal(seal *rootPublicati
 	// Sample the post-publication reuse capability under durablePublishMu
 	// without taking rootReuseMu.Lock(), keeping readers unblocked across seal
 	// commit and allocator prefix publication.
-	nextCapability, err := db.durableRootReuseCapabilityForPublishV1(current)
+	nextPlan, err := db.durableRootReusePlanForPublishV1(current)
 	if err != nil {
 		db.durablePublishMu.Unlock()
 		return 0, fmt.Errorf("derive post-publication reuse capability: %w", err)
@@ -2353,9 +2404,15 @@ func (runtime *rootPublicationRuntimeV1) commitPublishedSeal(seal *rootPublicati
 	// This is the final fallible transition. Validate every runtime invariant
 	// above before consuming the allocator prefix so no error can leave the
 	// allocator published while db.durableRoot still names the older slot.
-	if err := seal.idx.allocator.PublishActivatedCOWPrefixV1(seal.prefix, nextCapability); err != nil {
+	var publishErr error
+	if nextPlan.useInterval {
+		publishErr = seal.idx.allocator.PublishActivatedCOWPrefixWithIntervalV1(seal.prefix, nextPlan.interval)
+	} else {
+		publishErr = seal.idx.allocator.PublishActivatedCOWPrefixV1(seal.prefix, nextPlan.single)
+	}
+	if publishErr != nil {
 		db.durablePublishMu.Unlock()
-		return 0, fmt.Errorf("publish activated root COW prefix: %w", err)
+		return 0, fmt.Errorf("publish activated root COW prefix: %w", publishErr)
 	}
 	runtime.mu.Lock()
 	db.durableRoot = current
@@ -2376,7 +2433,7 @@ func (runtime *rootPublicationRuntimeV1) commitPublishedSeal(seal *rootPublicati
 	}
 	clear(runtime.seals[len(keptSeals):])
 	runtime.seals = keptSeals
-	runtime.activeSeal = nil
+	runtime.setActiveSealLocked(nil)
 	runtime.mu.Unlock()
 	db.durablePublishMu.Unlock()
 
@@ -2480,7 +2537,7 @@ func (runtime *rootPublicationRuntimeV1) release() error {
 	runtime.visibleResources = nil
 	clear(runtime.seals)
 	runtime.seals = nil
-	runtime.activeSeal = nil
+	runtime.setActiveSealLocked(nil)
 	clear(runtime.visibleMembers)
 	runtime.visibleMembers = nil
 	runtime.visibleHead = 0

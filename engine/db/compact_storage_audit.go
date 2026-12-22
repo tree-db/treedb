@@ -759,6 +759,7 @@ func (db *DB) compactStorageIndexVacuumMetadataReport(snap *Snapshot) (IndexVacu
 		report.FreelistHead = fs.Head
 		report.FreelistPages = fs.Pages
 		report.FreelistFreeIDs = fs.FreeIDs
+		report.FreelistRetiredIDs = fs.RetiredIDs
 		freelistReclaimable = fs.ReclaimablePages()
 		if gen := snap.idx.allocator.COWGenerationV1(); gen != nil {
 			if hw := gen.HighWater(); hw > report.TotalPages {
@@ -769,11 +770,15 @@ func (db *DB) compactStorageIndexVacuumMetadataReport(snap *Snapshot) (IndexVacu
 	if report.FreelistHead == 0 && record.Freelist.HeaderPageID != 0 {
 		report.FreelistHead = record.Freelist.HeaderPageID
 		report.FreelistFreeIDs = record.FreelistFreeCount
+		report.FreelistRetiredIDs = record.FreelistRetiredCount
 		freelistReclaimable = record.FreelistFreeCount
 	} else if record.CommitSeq >= snap.state.CommitSeq && record.Freelist.HeaderPageID != 0 {
 		if record.FreelistFreeCount > freelistReclaimable {
 			freelistReclaimable = record.FreelistFreeCount
 			report.FreelistFreeIDs = record.FreelistFreeCount
+		}
+		if record.FreelistRetiredCount > report.FreelistRetiredIDs {
+			report.FreelistRetiredIDs = record.FreelistRetiredCount
 		}
 	}
 	report.FreelistReclaimablePages = freelistReclaimable

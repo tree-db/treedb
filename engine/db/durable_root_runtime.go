@@ -261,6 +261,7 @@ type durableRootPublishCandidateV1 struct {
 	manifest           *rootpublication.DependencyManifestV1
 	prepared           *freelist.PreparedCOWCandidateV1
 	capability         freelist.ReuseCapability
+	reusePlan          durableRootReusePlanV1
 	token              *rootpublication.StableResourceToken
 	record             rootpublication.DurableRootRecordV1
 	meta               page.DurableMetaV1
@@ -370,6 +371,71 @@ func reuseCapabilityForMinPinnedV1(oldest, minPinned uint64) (freelist.ReuseCapa
 	return freelist.NewReuseCapability(oldest, minPinned, 0)
 }
 
+type durableRootReusePlanV1 struct {
+	useInterval bool
+	interval    freelist.IntervalCapability
+	single      freelist.ReuseCapability
+}
+
+func (p durableRootReusePlanV1) toReuseCapability() freelist.ReuseCapability {
+	if p.useInterval {
+		return p.interval.ToReuseCapability()
+	}
+	return p.single
+}
+
+func (db *DB) activeSealProtectedCommitsV1() (commitSeq, dataCommitSeq uint64) {
+	if db == nil {
+		return 0, 0
+	}
+	pin := db.activeSealPin.Load()
+	if pin == nil {
+		return 0, 0
+	}
+	return pin.commitSeq, pin.dataCommitSeq
+}
+
+func (db *DB) durableRootReuseOldestAndPointPinsV1(current durableRootRuntimeV1, dst []uint64) (uint64, []uint64, error) {
+	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
+	if err != nil {
+		return 0, nil, err
+	}
+	for _, seq := range current.slotCommit {
+		if seq != 0 {
+			dst = append(dst, seq)
+		}
+	}
+	if current.primary != nil {
+		for _, seq := range current.primary.dataFloor {
+			if seq != 0 {
+				if seq < oldest {
+					oldest = seq
+				}
+				dst = append(dst, seq)
+			}
+		}
+	}
+	// Protect any in-flight durable seal commit (and PRIMARY DATA commit)
+	// while publication I/O runs outside durablePublishMu.
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 {
+			if seq < oldest {
+				oldest = seq
+			}
+			dst = append(dst, seq)
+		}
+	}
+	return oldest, dst, nil
+}
+
+func mergeRayFloorV1(cur, candidate uint64) uint64 {
+	if candidate != 0 && (cur == 0 || candidate < cur) {
+		return candidate
+	}
+	return cur
+}
+
 func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freelist.ReuseCapability, error) {
 	oldest, err := oldestRecoverableSlotCommitV1(current.slotCommit)
 	if err != nil {
@@ -382,7 +448,99 @@ func (db *DB) durableRootReuseCapabilityV1(current durableRootRuntimeV1) (freeli
 			}
 		}
 	}
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 && seq < oldest {
+			oldest = seq
+		}
+	}
 	return reuseCapabilityForMinPinnedV1(oldest, db.MinPinnedSnapshotCommitSeq())
+}
+
+// durableRootReusePlanV1 builds an Option C IntervalCapability when
+// postPinReuseEnabled is true, falling back cleanly to single-watermark
+// ReuseCapability when disabled, when an in-flight acquisition exists, when
+// any pin has seq == 0, or when distinct point pins exceed MaxPinnedSeqs.
+//
+// PinOwnerRecoverableRoot (PhysicalSnapshotCutV1 / RecoverableRootSet) and
+// unknown/page-retention owners are ALWAYS routed into rayFloor — never into
+// pointPins.
+func (db *DB) durableRootReusePlanV1(current durableRootRuntimeV1) (durableRootReusePlanV1, error) {
+	if !db.postPinReuseEnabled {
+		single, err := db.durableRootReuseCapabilityV1(current)
+		return durableRootReusePlanV1{single: single}, err
+	}
+	var stackPoints [32]uint64
+	oldest, basePoints, err := db.durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
+	if err != nil {
+		return durableRootReusePlanV1{}, err
+	}
+	if db == nil {
+		interval, err := freelist.NewIntervalCapability(oldest, basePoints, 0, false, false)
+		return durableRootReusePlanV1{useInterval: true, interval: interval}, err
+	}
+	for attempts := 0; attempts < minPinnedSnapshotCommitSeqMaxAttempts; attempts++ {
+		if db.snapshotAcquireInFlight() > 0 {
+			single, err := freelist.NewBlockingReuseCapability(oldest)
+			return durableRootReusePlanV1{single: single}, err
+		}
+		acquireEpoch := db.snapshotAcquireEpochTotal()
+		pointPins := append([]uint64(nil), basePoints...)
+		rayFloor := uint64(0)
+		hasZero := false
+		overflow := false
+
+		db.idxMu.Lock()
+		curIdx := db.idx.Load()
+		seenCur := false
+		scanGen := func(gen *indexGen) {
+			if gen == nil || gen.registry == nil || hasZero || overflow {
+				return
+			}
+			var genRay uint64
+			pointPins, genRay, hasZero, overflow = gen.registry.AppendPointAndRayPinnedSeqs(pointPins)
+			rayFloor = mergeRayFloorV1(rayFloor, genRay)
+		}
+		for _, gen := range db.idxAll {
+			if gen == curIdx {
+				seenCur = true
+			}
+			scanGen(gen)
+		}
+		if !seenCur {
+			scanGen(curIdx)
+		}
+		db.idxMu.Unlock()
+
+		minPinnedSnapshotCommitSeqAfterScanForTestingMu.RLock()
+		hook := minPinnedSnapshotCommitSeqAfterScanForTesting
+		minPinnedSnapshotCommitSeqAfterScanForTestingMu.RUnlock()
+		if hook != nil {
+			hook()
+		}
+		if db.snapshotAcquireInFlight() > 0 {
+			single, err := freelist.NewBlockingReuseCapability(oldest)
+			return durableRootReusePlanV1{single: single}, err
+		}
+		if db.snapshotAcquireEpochTotal() != acquireEpoch {
+			runtime.Gosched()
+			continue
+		}
+		if hasZero {
+			single, err := freelist.NewBlockingReuseCapability(oldest)
+			return durableRootReusePlanV1{single: single}, err
+		}
+		if overflow {
+			// Fall back cleanly to a complete single-watermark scan instead of
+			// passing overflow=true to NewIntervalCapability (which fails closed).
+			single, err := reuseCapabilityForMinPinnedV1(oldest, db.MinPinnedSnapshotCommitSeq())
+			return durableRootReusePlanV1{single: single}, err
+		}
+		interval, err := freelist.NewIntervalCapability(oldest, pointPins, rayFloor, false, false)
+		return durableRootReusePlanV1{useInterval: true, interval: interval}, err
+	}
+	single, err := freelist.NewBlockingReuseCapability(oldest)
+	return durableRootReusePlanV1{single: single}, err
 }
 
 // durableRootReuseCapabilityForPublishV1 derives the reuse capability while
@@ -400,11 +558,113 @@ func (db *DB) durableRootReuseCapabilityForPublishV1(current durableRootRuntimeV
 			}
 		}
 	}
+	sealCommit, sealDataCommit := db.activeSealProtectedCommitsV1()
+	for _, seq := range [2]uint64{sealCommit, sealDataCommit} {
+		if seq != 0 && seq < oldest {
+			oldest = seq
+		}
+	}
 	var visibleFloor uint64
 	if state := db.state.Load(); state != nil {
 		visibleFloor = state.primaryRetentionCommitV5()
 	}
 	return reuseCapabilityForMinPinnedV1(oldest, db.minPinnedSnapshotCommitSeqForDurablePublish(visibleFloor))
+}
+
+// durableRootReusePlanForPublishV1 is the Option C counterpart to
+// durableRootReuseCapabilityForPublishV1. Callers must hold durablePublishMu.
+// visibleFloor and in-flight snapshotAcquirePhaseFloor[0..1] are ray bounds,
+// never point pins. On overflow it falls back cleanly to
+// minPinnedSnapshotCommitSeqForDurablePublish(visibleFloor).
+func (db *DB) durableRootReusePlanForPublishV1(current durableRootRuntimeV1) (durableRootReusePlanV1, error) {
+	if !db.postPinReuseEnabled {
+		single, err := db.durableRootReuseCapabilityForPublishV1(current)
+		return durableRootReusePlanV1{single: single}, err
+	}
+	var visibleFloor uint64
+	if state := db.state.Load(); state != nil {
+		visibleFloor = state.primaryRetentionCommitV5()
+	}
+	if visibleFloor == 0 {
+		db.rootReuseMu.Lock()
+		plan, err := db.durableRootReusePlanV1(current)
+		db.rootReuseMu.Unlock()
+		return plan, err
+	}
+	var stackPoints [32]uint64
+	oldest, pointPins, err := db.durableRootReuseOldestAndPointPinsV1(current, stackPoints[:0])
+	if err != nil {
+		return durableRootReusePlanV1{}, err
+	}
+	rayFloor := visibleFloor
+	hasZero := false
+	db.snapshotAcquirePhaseMu.Lock()
+	epochBefore := db.snapshotAcquireEpochTotal()
+	if !db.snapshotAcquireZeroEpochValid || epochBefore != db.snapshotAcquireLastZeroEpoch {
+		inFlight0 := db.snapshotAcquirePhaseInFlight(0)
+		inFlight1 := db.snapshotAcquirePhaseInFlight(1)
+		if inFlight0 > 0 {
+			floor := db.snapshotAcquirePhaseFloor[0].Load()
+			if floor == 0 {
+				hasZero = true
+			} else {
+				rayFloor = mergeRayFloorV1(rayFloor, floor)
+			}
+		}
+		if inFlight1 > 0 {
+			floor := db.snapshotAcquirePhaseFloor[1].Load()
+			if floor == 0 {
+				hasZero = true
+			} else {
+				rayFloor = mergeRayFloorV1(rayFloor, floor)
+			}
+		}
+		if inFlight0 == 0 && inFlight1 == 0 && db.snapshotAcquireEpochTotal() == epochBefore {
+			db.snapshotAcquireLastZeroEpoch = epochBefore
+			db.snapshotAcquireZeroEpochValid = true
+		} else {
+			db.snapshotAcquireZeroEpochValid = false
+		}
+	}
+	db.snapshotAcquirePhaseMu.Unlock()
+	if hasZero {
+		single, err := freelist.NewBlockingReuseCapability(oldest)
+		return durableRootReusePlanV1{single: single}, err
+	}
+
+	overflow := false
+	db.idxMu.Lock()
+	curIdx := db.idx.Load()
+	seenCur := false
+	scanGen := func(gen *indexGen) {
+		if gen == nil || gen.registry == nil || hasZero || overflow {
+			return
+		}
+		var genRay uint64
+		pointPins, genRay, hasZero, overflow = gen.registry.AppendPointAndRayPinnedSeqs(pointPins)
+		rayFloor = mergeRayFloorV1(rayFloor, genRay)
+	}
+	for _, gen := range db.idxAll {
+		if gen == curIdx {
+			seenCur = true
+		}
+		scanGen(gen)
+	}
+	if !seenCur {
+		scanGen(curIdx)
+	}
+	db.idxMu.Unlock()
+
+	if hasZero {
+		single, err := freelist.NewBlockingReuseCapability(oldest)
+		return durableRootReusePlanV1{single: single}, err
+	}
+	if overflow {
+		single, err := reuseCapabilityForMinPinnedV1(oldest, db.minPinnedSnapshotCommitSeqForDurablePublish(visibleFloor))
+		return durableRootReusePlanV1{single: single}, err
+	}
+	interval, err := freelist.NewIntervalCapability(oldest, pointPins, rayFloor, false, false)
+	return durableRootReusePlanV1{useInterval: true, interval: interval}, err
 }
 
 func durableManifestFromResourcesV1(resources *rootpublication.StableResourceSet) (*rootpublication.DependencyManifestV1, error) {
@@ -2044,10 +2304,11 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 	if next.UserRootPageID < 2 || next.SystemRootPageID < 2 {
 		return nil, errors.New("durable-root candidate has invalid roots")
 	}
-	capability, err := db.durableRootReuseCapabilityV1(current)
+	reusePlan, err := db.durableRootReusePlanV1(current)
 	if err != nil {
 		return nil, err
 	}
+	capability := reusePlan.toReuseCapability()
 	if current.record.Directory.RootPageID != 0 {
 		bound, directoryRetired, buildErr := db.prepareDependencyDirectoryV2(idx, next.CommitSeq, current.slotResources[current.slot], resources)
 		if buildErr != nil {
@@ -2113,15 +2374,29 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 	if manifest != nil {
 		auxiliaryCount += int(manifest.PageCount())
 	}
-	prepared, err := idx.allocator.PrepareCOWCandidateRetiringV1(
-		current.record.Freelist.GenerationID+1,
-		next.CommitSeq,
-		durableRootCandidateIDV1(current, next),
-		capability,
-		append(retirements, freelist.COWRetirementV1{PageIDs: retired, LastReachableCommitSeq: current.record.CommitSeq}),
-		auxiliaryCount,
-		freelist.NewCandidatePageSinkV1(),
-	)
+	var prepared *freelist.PreparedCOWCandidateV1
+	if reusePlan.useInterval {
+		prepared, err = idx.allocator.PrepareCOWCandidateRetiringWithIntervalLimitsV1(
+			current.record.Freelist.GenerationID+1,
+			next.CommitSeq,
+			durableRootCandidateIDV1(current, next),
+			reusePlan.interval,
+			append(retirements, freelist.COWRetirementV1{PageIDs: retired, LastReachableCommitSeq: current.record.CommitSeq}),
+			auxiliaryCount,
+			freelist.NewCandidatePageSinkV1(),
+			nil,
+		)
+	} else {
+		prepared, err = idx.allocator.PrepareCOWCandidateRetiringV1(
+			current.record.Freelist.GenerationID+1,
+			next.CommitSeq,
+			durableRootCandidateIDV1(current, next),
+			capability,
+			append(retirements, freelist.COWRetirementV1{PageIDs: retired, LastReachableCommitSeq: current.record.CommitSeq}),
+			auxiliaryCount,
+			freelist.NewCandidatePageSinkV1(),
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("prepare COW generation: %w", err)
 	}
@@ -2194,7 +2469,7 @@ func (db *DB) prepareDurableRootCandidateV1(idx *indexGen, next page.MetaPageBod
 	candidate = &durableRootPublishCandidateV1{
 		metadata: metadata, metadataCharge: charge, generationBorrowed: true, db: db,
 		idx: idx, base: current, next: next, resources: resources, manifest: manifest,
-		prepared: prepared, capability: capability, token: token, record: record, meta: meta, target: target,
+		prepared: prepared, capability: capability, reusePlan: reusePlan, token: token, record: record, meta: meta, target: target,
 	}
 	candidate.disposalFailure.payload = candidate
 	idx.retainWrapperBorrow()
@@ -2673,8 +2948,14 @@ func (db *DB) executeDurableRootCandidateV1(candidate *durableRootPublishCandida
 		}
 		return db.retainDurableRootRetryV1(candidate, err)
 	}
-	if err := candidate.idx.allocator.PublishCOWCandidateV1(candidate.prepared, candidate.capability); err != nil {
-		return db.poisonDurableRootCandidateV1(candidate, fmt.Errorf("publish COW generation: %w", err))
+	var publishErr error
+	if candidate.reusePlan.useInterval {
+		publishErr = candidate.idx.allocator.PublishCOWCandidateWithIntervalV1(candidate.prepared, candidate.reusePlan.interval)
+	} else {
+		publishErr = candidate.idx.allocator.PublishCOWCandidateV1(candidate.prepared, candidate.capability)
+	}
+	if publishErr != nil {
+		return db.poisonDurableRootCandidateV1(candidate, fmt.Errorf("publish COW generation: %w", publishErr))
 	}
 
 	current := candidate.base
@@ -2866,6 +3147,7 @@ func (db *DB) initializeDurableRootV1(idx *indexGen) error {
 	if err := idx.allocator.EnableCOWV1(base, ledger); err != nil {
 		return err
 	}
+	db.configurePostPinTracker(idx.allocator)
 	capability, err := freelist.NewReuseCapability(1, 1, 0)
 	if err != nil {
 		return err

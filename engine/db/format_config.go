@@ -2,6 +2,8 @@ package db
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +64,12 @@ type FormatConfig struct {
 	ValueLogBlockCodec  string `json:"vlog_block_codec"`
 	ValueLogAutoPolicy  string `json:"vlog_auto_policy"`
 	AllowOuterLeafZSTD  bool   `json:"allow_outer_leaf_zstd,omitempty"`
+
+	// IntegritySHA256 holds an optional SHA-256 hex digest of the canonical
+	// JSON encoding of this struct with IntegritySHA256 cleared. It is always
+	// populated on write and verified on read when present (cleared after
+	// verification so callers compare logical configs).
+	IntegritySHA256 string `json:"integrity_sha256,omitempty"`
 }
 
 func (cfg FormatConfig) RequiresCommandWALV1() bool {
@@ -358,10 +366,40 @@ func decodeStrictJSON(data []byte, dst any) error {
 	return nil
 }
 
+func computeCanonicalJSONSHA256(v any) (string, error) {
+	canonical, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func marshalFormatConfigWithIntegrity(cfg FormatConfig) ([]byte, error) {
+	cfg.IntegritySHA256 = ""
+	digest, err := computeCanonicalJSONSHA256(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.IntegritySHA256 = digest
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
 func decodeFormatConfigBytes(data []byte, diagnosticName string) (FormatConfig, error) {
 	var cfg FormatConfig
 	if err := decodeStrictJSON(data, &cfg); err != nil {
 		return FormatConfig{}, fmt.Errorf("treedb: decode %s: %w", diagnosticName, err)
+	}
+	if cfg.IntegritySHA256 != "" {
+		recorded := cfg.IntegritySHA256
+		cfg.IntegritySHA256 = ""
+		want, err := computeCanonicalJSONSHA256(cfg)
+		if err != nil {
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: compute integrity digest: %w", diagnosticName, err)
+		}
+		if recorded != want {
+			return FormatConfig{}, fmt.Errorf("treedb: decode %s: integrity_sha256 mismatch (got %q want %q)", diagnosticName, recorded, want)
+		}
 	}
 	switch cfg.Version {
 	case formatConfigVersion:
@@ -760,7 +798,7 @@ func writeFormatConfig(dir string, cfg FormatConfig) error {
 	} else if cfg.Version == 0 {
 		cfg.Version = formatConfigVersion
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := marshalFormatConfigWithIntegrity(cfg)
 	if err != nil {
 		return err
 	}

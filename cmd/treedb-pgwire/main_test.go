@@ -371,11 +371,11 @@ func TestPGWireLegacyUnprofiledDirReturnsMigrationGuidance(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				// Remove the "durability_profile" field so format.json has no persisted durability_profile.
+				// Remove "durability_profile" and "integrity_sha256" to emulate a legacy unprofiled format.json.
 				lines := strings.Split(string(raw), "\n")
 				kept := make([]string, 0, len(lines))
 				for _, line := range lines {
-					if strings.Contains(line, `"durability_profile"`) {
+					if strings.Contains(line, `"durability_profile"`) || strings.Contains(line, `"integrity_sha256"`) {
 						continue
 					}
 					kept = append(kept, line)

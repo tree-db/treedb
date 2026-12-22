@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -35,6 +36,11 @@ type leafGenerationManifest struct {
 	CurrentGenerationID uint64                 `json:"current_generation_id"`
 	NextGenerationID    uint64                 `json:"next_generation_id"`
 	Generations         []leafGenerationRecord `json:"generations"`
+	// IntegritySHA256 holds an optional SHA-256 hex digest of the canonical
+	// JSON encoding of this manifest with IntegritySHA256 cleared. It is always
+	// populated on write and verified on read when present (cleared after
+	// verification so callers compare logical manifests).
+	IntegritySHA256 string `json:"integrity_sha256,omitempty"`
 }
 
 type leafGenerationRecord struct {
@@ -875,6 +881,20 @@ func loadLeafGenerationManifest(leafDir string) (*leafGenerationManifest, bool, 
 	return loadCompatibilityLeafGenerationManifest(leafDir)
 }
 
+func marshalLeafGenerationManifestWithIntegrity(m *leafGenerationManifest) ([]byte, error) {
+	if m == nil {
+		return nil, errors.New("treedb: leaf generation manifest is nil")
+	}
+	cp := m.clone()
+	cp.IntegritySHA256 = ""
+	digest, err := computeCanonicalJSONSHA256(cp)
+	if err != nil {
+		return nil, err
+	}
+	cp.IntegritySHA256 = digest
+	return json.MarshalIndent(cp, "", "  ")
+}
+
 func decodeLeafGenerationManifest(data []byte, diagnosticName string) (*leafGenerationManifest, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("%w: decode %s: empty file", ErrLeafGenerationManifestIncompatible, diagnosticName)
@@ -882,6 +902,17 @@ func decodeLeafGenerationManifest(data []byte, diagnosticName string) (*leafGene
 	var manifest leafGenerationManifest
 	if err := decodeStrictJSON(data, &manifest); err != nil {
 		return nil, fmt.Errorf("%w: decode %s: %w", ErrLeafGenerationManifestIncompatible, diagnosticName, err)
+	}
+	if manifest.IntegritySHA256 != "" {
+		recorded := manifest.IntegritySHA256
+		manifest.IntegritySHA256 = ""
+		want, err := computeCanonicalJSONSHA256(&manifest)
+		if err != nil {
+			return nil, fmt.Errorf("%w: decode %s: compute integrity digest: %w", ErrLeafGenerationManifestIncompatible, diagnosticName, err)
+		}
+		if recorded != want {
+			return nil, fmt.Errorf("%w: decode %s: integrity_sha256 mismatch (got %q want %q)", ErrLeafGenerationManifestIncompatible, diagnosticName, recorded, want)
+		}
 	}
 	if err := validatePersistedLeafGenerationManifest(&manifest); err != nil {
 		return nil, fmt.Errorf("%w: decode %s: %w", ErrLeafGenerationManifestIncompatible, diagnosticName, err)

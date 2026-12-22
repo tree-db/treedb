@@ -381,8 +381,8 @@ func (db *DB) privateCOWLeafPackPolicyForDebt(sealedGenerations int, sealedBytes
 			useDebtInterval = true
 		case outcome == privateCOWLeafPackOutcomeBackoff && isPrivateCOWLeafPackAdmissionSkipReason(lastSkipReason):
 			useDebtInterval = false
-		case indexVacuumPriority && outcome == privateCOWLeafPackOutcomeNoCandidates:
-			useDebtInterval = false
+		case outcome == privateCOWLeafPackOutcomeNoCandidates:
+			useDebtInterval = !indexVacuumPriority
 		default:
 			useDebtInterval = lastSkipReason == "" ||
 				(!indexVacuumPriority &&
@@ -607,14 +607,6 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if last != 0 && time.Since(time.Unix(0, last)) < privateCOWLeafPackDebtInterval {
 		return false, nil
 	}
-	sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
-	interval, maxGenerations, maxCopyBytes := db.privateCOWLeafPackPolicyForDebt(sealedGenerations, sealedBytes, hasSealedDebt)
-	if last != 0 && time.Since(time.Unix(0, last)) < interval {
-		return false, nil
-	}
-	if db.indexVacuumPriorityActive() && !db.privateCOWLeafPackEmergencyDebtForSealedGenerations(sealedGenerations, hasSealedDebt) {
-		return false, nil
-	}
 	if !db.vlogGenerationMaintenanceActive.CompareAndSwap(false, true) {
 		return false, nil
 	}
@@ -627,7 +619,24 @@ func (db *DB) runPrivateCOWLeafPackSlice() (attempted bool, retErr error) {
 	if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() {
 		return false, nil
 	}
-	inDebt := db.privateCOWLeafPackInDebtMode()
+	// Reload last-attempt timestamp, sealed debt, and vacuum priority under both
+	// guards so a concurrent checkpoint completing between the unlocked fast-path
+	// check and lock acquisition cannot bypass the retry cooldown.
+	last = db.vlogGenerationPrivateCOWPackLastAttemptNS.Load()
+	if last != 0 && time.Since(time.Unix(0, last)) < privateCOWLeafPackDebtInterval {
+		return false, nil
+	}
+	sealedGenerations, sealedBytes, hasSealedDebt := db.privateCOWLeafPackSealedDebt()
+	interval, maxGenerations, maxCopyBytes := db.privateCOWLeafPackPolicyForDebt(sealedGenerations, sealedBytes, hasSealedDebt)
+	if last != 0 && time.Since(time.Unix(0, last)) < interval {
+		return false, nil
+	}
+	if db.indexVacuumPriorityActive() && !db.privateCOWLeafPackEmergencyDebtForSealedGenerations(sealedGenerations, hasSealedDebt) {
+		return false, nil
+	}
+	inDebt := hasSealedDebt && (db.vlogCodecUpgrade.leafPackDrainPending.Load() ||
+		sealedGenerations >= privateCOWLeafPackDebtGenerations ||
+		sealedBytes >= privateCOWLeafPackDebtBytes)
 	if !inDebt {
 		db.resetPrivateCOWLeafPackDebtTimeout()
 	}

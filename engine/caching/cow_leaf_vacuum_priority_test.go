@@ -119,7 +119,8 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 			cache.vlogGenerationLeafPackLastPlanReclaimBytes.Store(tc.lastPlanReclaimBytes)
 			cache.vlogGenerationLeafPackLastAttemptErrored.Store(false)
 			cache.vlogGenerationPrivateCOWPackLastAttemptNS.Store(0)
-			cache.SetIndexVacuumPriorityCheck(func() bool { return true })
+			priority := true
+			cache.SetIndexVacuumPriorityCheck(func() bool { return priority })
 
 			if ok, reason := cache.shouldRunPeriodicPrivateCOWLeafPack(time.Now()); !ok || reason != "" {
 				t.Fatalf("shouldRunPeriodicPrivateCOWLeafPack() = (%v, %q), want (true, \"\")", ok, reason)
@@ -150,6 +151,17 @@ func TestPrivateCOWLeafPackEmergencyDebtOverridesIndexVacuumPriority(t *testing.
 				t.Fatalf("runPrivateCOWLeafPackSlice bypassed 30s no-candidate backoff after admission skip overwrite: attempted=%v err=%v calls=%d",
 					attempted, err, backend.packCalls)
 			}
+
+			// Simulate a denied tick overwriting skip text with index_vacuum_priority,
+			// then clear vacuum priority and confirm the 3s no-candidate cadence is
+			// restored immediately instead of staying stuck at 30s.
+			cache.observeVlogGenerationLeafPackAdmissionSkip("index_vacuum_priority")
+			priority = false
+			if interval, _, _ := cache.privateCOWLeafPackPolicy(); interval != privateCOWLeafPackDebtInterval {
+				t.Fatalf("policy interval after clearing vacuum priority on no_candidates = %s, want %s",
+					interval, privateCOWLeafPackDebtInterval)
+			}
+			priority = true
 
 			// Once the 30s retry interval expires, direct runPrivateCOWLeafPackSlice
 			// reaches the planner again under emergency debt.

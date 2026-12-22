@@ -89,6 +89,10 @@ func (m *leafGenerationManifest) currentGenerationIndex() int {
 }
 
 func (m *leafGenerationManifest) registerCurrentGenerationFileID(fileID uint32, commitSeq uint64) (bool, error) {
+	return m.registerCurrentGenerationFileIDWithOptions(fileID, commitSeq, true)
+}
+
+func (m *leafGenerationManifest) registerCurrentGenerationFileIDWithOptions(fileID uint32, commitSeq uint64, cogroupSameCommit bool) (bool, error) {
 	if m == nil {
 		return false, errors.New("treedb: leaf generation manifest is nil")
 	}
@@ -113,7 +117,7 @@ func (m *leafGenerationManifest) registerCurrentGenerationFileID(fileID uint32, 
 			}
 		}
 	}
-	if len(gen.FileIDs) == 0 || (commitSeq > 0 && gen.PublishedCommitSeq == commitSeq) {
+	if len(gen.FileIDs) == 0 || (cogroupSameCommit && commitSeq > 0 && gen.PublishedCommitSeq == commitSeq) {
 		gen.FileIDs = append(gen.FileIDs, fileID)
 		if commitSeq > gen.PublishedCommitSeq {
 			gen.PublishedCommitSeq = commitSeq
@@ -1347,7 +1351,10 @@ func reconcileLeafGenerationManifestWithFiles(manifest *leafGenerationManifest, 
 		changed := false
 		var err error
 		if file.seq > currentSeq {
-			changed, err = reconciled.registerCurrentGenerationFileID(file.rawFileID, commitSeq)
+			// Recovery walks unknown on-disk tail files with a single reopen
+			// commitSeq, which is not a shared live flush epoch; keep one
+			// generation per recovered file matching bootstrapLeafGenerationManifestFromFiles.
+			changed, err = reconciled.registerCurrentGenerationFileIDWithOptions(file.rawFileID, commitSeq, false)
 			if err == nil && file.seq > currentSeq {
 				currentSeq = file.seq
 			}

@@ -933,14 +933,15 @@ func buildInterleavedOuterLeafFixture(t *testing.T, opts Options, numSealedGens 
 		p, fid := currentLeafSegmentOrFatal(t, leafLog)
 		segPaths[g] = p
 		rawFileIDs[g] = page.ValueLogSegmentID(fid)
-		// Register this generation's segment via a minimal manifest registration
-		// so each generation seals cleanly in order.
+		// Register this generation's segment with a distinct commit epoch so
+		// same-epoch co-grouping (#930) seals each generation cleanly in order.
 		db.writeMu.Lock()
 		state := db.State()
-		commitSeq := uint64(1)
+		baseCommitSeq := uint64(0)
 		if state != nil {
-			commitSeq = state.CommitSeq + 1
+			baseCommitSeq = state.CommitSeq
 		}
+		commitSeq := baseCommitSeq + uint64(g+1)
 		if err := db.noteCreatedLeafGenerationFileIDs(commitSeq, []uint32{fid}); err != nil {
 			db.writeMu.Unlock()
 			t.Fatalf("noteCreatedLeafGenerationFileIDs(gen=%d): %v", g, err)

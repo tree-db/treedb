@@ -120,6 +120,12 @@ func TestOrdinaryLeafPublicationAfterUnreachableGenerationGC(t *testing.T) {
 	}
 	packed, err := func() (_ uint32, err error) {
 		defer func() { err = errors.Join(err, closeMaintenance()) }()
+		// Same-epoch co-grouping (#930) places all files from update(0, true)
+		// into one writable generation; split to exercise legacy 1-file sealed
+		// generation pack/GC rollover semantics.
+		if err := maintenance.SplitLeafGenerationManifestForTest(true); err != nil {
+			t.Fatalf("SplitLeafGenerationManifestForTest: %v", err)
+		}
 		plan, err := maintenance.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1})
 		if err != nil || len(plan.CandidateGenerationIDs) == 0 {
 			t.Fatalf("plan real pack: %+v, %v", plan, err)
@@ -404,6 +410,12 @@ func TestOrdinaryLeafPublicationAfterUnreachableRawGenerationGC(t *testing.T) {
 	}
 	if err := func() (err error) {
 		defer func() { err = errors.Join(err, closeMaintenance()) }()
+		// Same-epoch co-grouping (#930) places all files from update(0, true)
+		// into one writable generation; split to exercise legacy 1-file sealed
+		// generation pack/GC rollover semantics.
+		if err := maintenance.SplitLeafGenerationManifestForTest(true); err != nil {
+			t.Fatalf("SplitLeafGenerationManifestForTest: %v", err)
+		}
 		plan, err := maintenance.LeafGenerationPlan(ctx, LeafGenerationPlanOptions{Force: true, MinPublishedAgeCommits: 1, MinCandidateGenerations: 1})
 		if err != nil || len(plan.CandidateGenerationIDs) == 0 {
 			t.Fatalf("plan real pack: %+v, %v", plan, err)

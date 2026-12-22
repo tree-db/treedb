@@ -28,15 +28,17 @@ func TestValueLogGC_OuterLeafSingleCombinedScan(t *testing.T) {
 	}
 	oldPath := filepath.Join(ValueLogDirPath(db.dir), "value-l0-000001.log")
 
-	var scans int
-	restore := registerScanValueLogRefCountsHook(func() { scans++ })
+	var reachabilityScans int
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		reachabilityScans++
+	})
 	stats, err := db.ValueLogGC(context.Background(), ValueLogGCOptions{})
 	restore()
 	if err != nil {
 		t.Fatalf("ValueLogGC: %v", err)
 	}
-	if scans != 1 {
-		t.Fatalf("outer-leaf ValueLogGC scans=%d want=1 (single combined recoverable-root scan)", scans)
+	if reachabilityScans != 1 {
+		t.Fatalf("outer-leaf ValueLogGC reachability scans=%d want=1 (single combined recoverable-root scan)", reachabilityScans)
 	}
 	if stats.AbortedStaleScan {
 		t.Fatalf("unexpected AbortedStaleScan on quiescent GC: %+v", stats)
@@ -46,6 +48,48 @@ func TestValueLogGC_OuterLeafSingleCombinedScan(t *testing.T) {
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatalf("expected dead segment %s to be deleted, stat err=%v", oldPath, err)
+	}
+}
+
+func TestValueLogGC_TrackerMissRepairsTrackerCounts(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	livePtr := appendPointersInNewSegment(t, db.dir, 0, 1, 14_000, 1, func(int) []byte { return []byte("live") })[0]
+	appendPointersInNewSegment(t, db.dir, 0, 2, 15_000, 1, func(int) []byte { return []byte("active") })
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("refresh value-log set: %v", err)
+	}
+	setValueLogPointer(t, db, []byte("live-key"), livePtr)
+
+	db.valueLogRefTracker.invalidate()
+	var firstScans int
+	restore := setMaintenanceReachabilityScanHookForTesting(func(maintenanceReachabilityResult) {
+		firstScans++
+	})
+	if _, err := db.ValueLogGC(context.Background(), ValueLogGCOptions{DryRun: true}); err != nil {
+		restore()
+		t.Fatalf("first ValueLogGC: %v", err)
+	}
+	restore()
+	if firstScans != 1 {
+		t.Fatalf("first ValueLogGC scans=%d want=1", firstScans)
+	}
+	seq, gen := db.currentValueLogRefView()
+	refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, gen)
+	if !ok {
+		t.Fatalf("expected tracker to be repaired after GC cache miss")
+	}
+	if _, found := refs[livePtr.FileID]; !found {
+		t.Fatalf("repaired tracker missing live fileID %d: %v", livePtr.FileID, refs)
 	}
 }
 

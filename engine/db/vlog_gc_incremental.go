@@ -947,16 +947,45 @@ func (db *DB) scanValueLogRefCountsOwnedWithBasis(ctx context.Context) (valueLog
 }
 
 func (db *DB) referencedValueLogSegmentsForRecoverableRootSet(ctx context.Context, roots *RecoverableRootSet) (map[uint32]struct{}, error) {
+	referenced, _, _, err := db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, roots, false)
+	return referenced, err
+}
+
+func (db *DB) referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx context.Context, roots *RecoverableRootSet, countVisible bool) (map[uint32]struct{}, valueLogRefCounts, valueLogRefScanBasis, error) {
 	if roots == nil {
-		return nil, ErrRecoverableRootSetStale
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
 	}
 	captured := roots.Roots()
 	if len(captured) == 0 {
-		return nil, ErrRecoverableRootSetStale
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
 	}
-	snap := roots.AcquireSnapshotForRoot(captured[0])
+	baseRoot := captured[0]
+	for _, root := range captured[1:] {
+		if root.Visible && (!baseRoot.Visible || root.CommitSeq > baseRoot.CommitSeq) {
+			baseRoot = root
+		}
+	}
+	snap := roots.AcquireSnapshotForRoot(baseRoot)
 	if snap == nil {
-		return nil, ErrRecoverableRootSetStale
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, ErrRecoverableRootSetStale
+	}
+	var basis valueLogRefScanBasis
+	var scanOpts maintenanceReachabilityScanOptions
+	scanOpts.Collectors = maintenanceReachabilityValueLogRefCounts
+	scanOpts.ProjectProtectedValueLog = true
+	if countVisible {
+		incarnation, captureErr := captureValueLogRefIncarnation(snap.idx)
+		if captureErr != nil {
+			return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, errors.Join(captureErr, snap.Close())
+		}
+		basis = valueLogRefScanBasis{
+			commitSeq:    snap.state.CommitSeq,
+			incarnation:  incarnation,
+			userRootID:   snap.state.RootPageID,
+			systemRootID: snap.state.SystemRootPageID,
+		}
+		scanOpts.CountMetadata = db.valueLogIdentityPins.MetadataOwner()
+		scanOpts.CountVisibleRootsOnly = true
 	}
 	protectedRootIDs := make([]uint64, 0, len(captured))
 	protectedSystemRootIDs := make([]uint64, 0, len(captured))
@@ -964,20 +993,23 @@ func (db *DB) referencedValueLogSegmentsForRecoverableRootSet(ctx context.Contex
 		protectedRootIDs = append(protectedRootIDs, root.UserRootPageID)
 		protectedSystemRootIDs = append(protectedSystemRootIDs, root.SystemRootPageID)
 	}
-	result, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
-		Collectors:               maintenanceReachabilityValueLogRefCounts,
-		ProtectedRootIDs:         protectedRootIDs,
-		ProtectedSystemRootIDs:   protectedSystemRootIDs,
-		ProjectProtectedValueLog: true,
-	})
+	scanOpts.ProtectedRootIDs = protectedRootIDs
+	scanOpts.ProtectedSystemRootIDs = protectedSystemRootIDs
+	result, err := db.maintenanceReachabilityScan(ctx, snap, scanOpts)
 	closeErr := snap.Close()
 	if err != nil {
-		return nil, err
+		result.countRecords.close()
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, err
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		result.countRecords.close()
+		return nil, valueLogRefCounts{}, valueLogRefScanBasis{}, closeErr
 	}
-	return result.valueLogReferencedSegments, nil
+	var counts valueLogRefCounts
+	if countVisible {
+		counts = result.countRecords.take()
+	}
+	return result.valueLogReferencedSegments, counts, basis, nil
 }
 
 func scanValueLogRefCountRootIterator(snap *Snapshot, root maintenanceRoot) iterator.UnsafeIterator {

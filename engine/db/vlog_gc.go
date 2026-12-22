@@ -358,9 +358,16 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 				}
 			}
 			scannedSeq = visibleSeq
+			var trackerRevisionBeforeScan uint64
+			if useTracker {
+				trackerRevisionBeforeScan = db.valueLogRefTracker.revisionSnapshot()
+			}
 			runScanValueLogRefCountsHook()
-			referenced, err = db.referencedValueLogSegmentsForRecoverableRootSet(ctx, recoverableRoots)
+			var visibleCounts valueLogRefCounts
+			var scanBasis valueLogRefScanBasis
+			referenced, visibleCounts, scanBasis, err = db.referencedValueLogSegmentsAndVisibleCountsForRecoverableRootSet(ctx, recoverableRoots, useTracker)
 			if err != nil {
+				visibleCounts.close()
 				recoverableRoots.Release()
 				recoverableRoots = nil
 				if !opts.DryRun && errors.Is(err, ErrRecoverableRootSetStale) {
@@ -371,6 +378,20 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					continue
 				}
 				return stats, err
+			}
+			if useTracker {
+				if db.durablePublishMu.TryLock() {
+					view := db.snapshotViewRO.Load()
+					if view != nil && view.state != nil && view.idx != nil &&
+						view.idx.id == scanBasis.incarnation.indexID &&
+						view.state.CommitSeq == scanBasis.commitSeq &&
+						view.state.RootPageID == scanBasis.userRootID &&
+						view.state.SystemRootPageID == scanBasis.systemRootID {
+						db.valueLogRefTracker.replaceUnlessAdvancedOwnedWithBasis(&visibleCounts, scanBasis.commitSeq, scanBasis.incarnation, true, trackerRevisionBeforeScan, &scanBasis)
+					}
+					db.durablePublishMu.Unlock()
+				}
+				visibleCounts.close()
 			}
 			runValueLogGCPostScanHook()
 			if opts.DryRun {

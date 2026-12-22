@@ -62,7 +62,8 @@ with treedb.open(
     assert db.get(b"hello") == b"world"
 
     col = db.create_collection('{"name":"events"}')
-    col.ingest_files(["data/*.parquet"], format="auto")
+    # Optional bulk ingest (requires existing Parquet/JSONL files):
+    # col.ingest_files(["data/*.parquet"], format="auto")
 
     db.execute("CREATE TABLE notes (_id TEXT PRIMARY KEY, body TEXT NOT NULL) ENGINE = row;")
     db.execute("INSERT INTO notes (_id, body) VALUES ($1, $2)", ["n1", "hello sql"])
@@ -89,4 +90,5 @@ with treedb.open(
 ## Building From Source
 
 See [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations)
-for `cabi/build.sh`, `rust/`, `python/treedb/`, and CI workflows.
+for `cabi/build.sh`, `rust/`, `python/treedb/`, and CI workflows (tracked in
+[`tree-db/treedb-integrations#7`](https://github.com/tree-db/treedb-integrations/issues/7)).

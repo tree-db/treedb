@@ -240,15 +240,17 @@ func TestExternalRecoveryLeafMaintenanceRetainsAndReclaimsExactCuts(t *testing.T
 		t.Fatalf("wrong selected certificate: %+v", selected)
 	}
 	checkValues(o.DB().Get, 1)
-	// Three new certified cuts release old owner cuts and advance both ordinary
-	// durable slots. Subsequent fixed churn creates sealed, wholly obsolete files.
+	// Advance certified cuts far enough to release old owner cuts and any
+	// intermediate durable manifests that retain co-grouped initial files
+	// (#930) as retiring, then run subsequent fixed churn.
 	var latest ExternalRecoveryCheckpoint
-	for round := 6; round <= 8; round++ {
+	const latestRound = 10
+	for round := 6; round <= latestRound; round++ {
 		write(round)
 		latest, _ = checkpoint(round)
 		collect()
 	}
-	for round := 9; round <= 11; round++ {
+	for round := latestRound + 1; round <= latestRound+2; round++ {
 		write(round)
 		collect()
 	}
@@ -295,5 +297,5 @@ func TestExternalRecoveryLeafMaintenanceRetainsAndReclaimsExactCuts(t *testing.T
 	if !ok || selected.Digest != latest.Digest || selected.Generation != latest.Generation {
 		t.Fatalf("latest certificate lost: %+v", selected)
 	}
-	checkValues(o.DB().Get, 8)
+	checkValues(o.DB().Get, latestRound)
 }

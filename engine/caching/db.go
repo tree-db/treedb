@@ -11138,6 +11138,8 @@ type DB struct {
 	vlogGenerationRewriteDeadlineFreshPlanRuns                   atomic.Uint64
 	vlogGenerationRewriteDeadlineQueuedDebtRuns                  atomic.Uint64
 	vlogGenerationRewriteDeadlineLastNS                          atomic.Int64
+	vlogGenerationRewriteDeadlineStreak                          atomic.Uint64
+	vlogGenerationRewriteDeadlineBackoffUntilNS                  atomic.Int64
 	vlogGenerationRewriteQueuePruneRuns                          atomic.Uint64
 	vlogGenerationRewriteQueuePruneIDs                           atomic.Uint64
 	vlogGenerationGCSegmentsDeleted                              atomic.Uint64
@@ -11551,15 +11553,17 @@ const (
 	// The confirmation wake must be short enough that end-to-end benchmarks can
 	// actually exercise rewrite execution, but long enough to filter transient
 	// stale-ratio spikes.
-	vlogGenerationRewriteStageConfirmDelay  = 15 * time.Second
-	vlogGenerationGCMinInterval             = 90 * time.Second
-	vlogGenerationGCNoopMinInterval         = 3 * time.Minute
-	vlogGenerationCheckpointKickMinInterval = 5 * time.Second
-	vlogGenerationCheckpointKickRetryWindow = 5 * time.Second
-	vlogGenerationDeferredRetryWindow       = 30 * time.Second
-	vlogGenerationRewritePlanCancelBackoff  = 5 * time.Second
-	vlogGenerationRewriteCancelBackoff      = 20 * time.Second
-	vlogGenerationRewriteIneffectiveBackoff = 2 * time.Minute
+	vlogGenerationRewriteStageConfirmDelay   = 15 * time.Second
+	vlogGenerationGCMinInterval              = 90 * time.Second
+	vlogGenerationGCNoopMinInterval          = 3 * time.Minute
+	vlogGenerationCheckpointKickMinInterval  = 5 * time.Second
+	vlogGenerationCheckpointKickRetryWindow  = 5 * time.Second
+	vlogGenerationDeferredRetryWindow        = 30 * time.Second
+	vlogGenerationRewritePlanCancelBackoff   = 5 * time.Second
+	vlogGenerationRewriteCancelBackoff       = 20 * time.Second
+	vlogGenerationRewriteDeadlineBackoffBase = 30 * time.Second
+	vlogGenerationRewriteDeadlineBackoffMax  = 5 * time.Minute
+	vlogGenerationRewriteIneffectiveBackoff  = 2 * time.Minute
 	// Keep rewrite planning cancelable, but allow a short grace window so
 	// sub-second plan scans can complete under light foreground jitter.
 	vlogGenerationRewritePlanResumeGrace = 350 * time.Millisecond
@@ -23076,6 +23080,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 				}
 			}
 		}
+		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	decision.maxSegments = queueLen
@@ -23089,6 +23094,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 		decision.maxSegments = 1
 	}
 	if !decision.budgetEnabled {
+		decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 		return decision
 	}
 	if budgetTokens <= 0 {
@@ -23115,6 +23121,7 @@ func (db *DB) vlogGenerationRewriteSegmentCapForRunWithHint(queueLen int, budget
 	if decision.maxSegments < 1 {
 		decision.maxSegments = 1
 	}
+	decision.maxSegments = db.applyVlogGenerationRewriteDeadlineSegmentCap(decision.maxSegments)
 	return decision
 }
 
@@ -23444,6 +23451,9 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	}
 	if execErr != nil {
 		db.debugVlogMaintf("rewrite_followup_coalesce_err err=%v", execErr)
+		if errors.Is(execErr, context.DeadlineExceeded) {
+			db.observeVlogGenerationRewriteDeadline(false)
+		}
 		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
 	}
 	db.debugVlogMaintf("rewrite_followup_coalesce_done confirmed=%v records=%d unref=%v aborted=%t", confirmed, followStats.RecordsCopied, followStats.SourceFileIDsUnreferenced, followStats.SegmentCountReductionAborted)
@@ -24068,6 +24078,59 @@ func (db *DB) observeVlogGenerationRewriteCanceled(queuedDebt bool) {
 	db.vlogGenerationRewriteCanceledLastNS.Store(time.Now().UnixNano())
 }
 
+func vlogGenerationRewriteDeadlineBackoffDuration(streak uint64) time.Duration {
+	if streak <= 1 {
+		return vlogGenerationRewriteDeadlineBackoffBase
+	}
+	shift := streak - 1
+	if shift > 4 {
+		shift = 4
+	}
+	d := vlogGenerationRewriteDeadlineBackoffBase << shift
+	if d > vlogGenerationRewriteDeadlineBackoffMax {
+		return vlogGenerationRewriteDeadlineBackoffMax
+	}
+	return d
+}
+
+func (db *DB) vlogGenerationRewriteDeadlineBackoffActive(now time.Time) bool {
+	if db == nil {
+		return false
+	}
+	until := db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load()
+	if until <= 0 {
+		return false
+	}
+	return now.UnixNano() < until
+}
+
+func (db *DB) resetVlogGenerationRewriteDeadlineBackoff() {
+	if db == nil {
+		return
+	}
+	db.vlogGenerationRewriteDeadlineStreak.Store(0)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(0)
+}
+
+func (db *DB) applyVlogGenerationRewriteDeadlineSegmentCap(maxSegments int) int {
+	if db == nil || maxSegments <= 1 {
+		return maxSegments
+	}
+	streak := db.vlogGenerationRewriteDeadlineStreak.Load()
+	if streak == 0 {
+		return maxSegments
+	}
+	shift := streak
+	if shift > 8 {
+		shift = 8
+	}
+	shrunk := maxSegments >> shift
+	if shrunk < 1 {
+		return 1
+	}
+	return shrunk
+}
+
 func (db *DB) observeVlogGenerationRewriteDeadline(queuedDebt bool) {
 	if db == nil {
 		return
@@ -24078,7 +24141,10 @@ func (db *DB) observeVlogGenerationRewriteDeadline(queuedDebt bool) {
 	} else {
 		db.vlogGenerationRewriteDeadlineFreshPlanRuns.Add(1)
 	}
-	db.vlogGenerationRewriteDeadlineLastNS.Store(time.Now().UnixNano())
+	now := time.Now()
+	db.vlogGenerationRewriteDeadlineLastNS.Store(now.UnixNano())
+	streak := db.vlogGenerationRewriteDeadlineStreak.Add(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(now.Add(vlogGenerationRewriteDeadlineBackoffDuration(streak)).UnixNano())
 }
 
 func (db *DB) observeVlogGenerationRewriteQueuePrune(dropped int) {
@@ -25645,6 +25711,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		rewriteLedgerEligible = prioritizeVlogGenerationRewriteLedger(rewriteLedgerEligible, db.vlogGenerationRewriteHistory, rewritePenalties)
 	}
 	rewriteQueueFollowupBlocked := len(rewriteQueue) > 0 && !stagePending && db.vlogGenerationRewriteQueueFollowupBlockedActive(now)
+	rewriteDeadlineBackoff := !opts.deferredVectorFinalize && db.vlogGenerationRewriteDeadlineBackoffActive(now)
 	ageBlockedDue := db.vlogGenerationRewriteAgeBlockedDue(now)
 	stageConfirmDue := db.vlogGenerationRewriteStageConfirmDue(now)
 	if stagePending {
@@ -25671,7 +25738,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		return
 	}
 	hasExecutableRewriteQueue := len(rewriteQueueEligible) > 0 && !stagePending && !rewriteQueueFollowupBlocked
-	if hasExecutableRewriteQueue && !vlogGenerationIsQueueSource(opts) && !vlogGenerationIsStageConfirmSource(opts) {
+	if hasExecutableRewriteQueue && !rewriteDeadlineBackoff && !vlogGenerationIsQueueSource(opts) && !vlogGenerationIsStageConfirmSource(opts) {
 		db.queueVlogGenerationRewriteQueue(opts.automatic)
 		db.vlogGenerationMaintenanceSkipPriority.Add(1)
 		return
@@ -25796,6 +25863,10 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		shouldRewrite = false
 		reason = vlogGenerationReasonNone
 	}
+	if rewriteDeadlineBackoff {
+		shouldRewrite = false
+		reason = vlogGenerationReasonNone
+	}
 	// Periodic "runGC" passes can run during foreground activity, but rewrite
 	// planning/execution should remain quiet-window-bound unless explicitly
 	// bypassed (checkpoint-kick).
@@ -25815,6 +25886,9 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 			goto planned
 		}
 		if ineffectiveBackoff {
+			goto planned
+		}
+		if rewriteDeadlineBackoff {
 			goto planned
 		}
 		if !quiet && !opts.bypassQuiet && !ageBlockedRetryDue {
@@ -27101,19 +27175,24 @@ planned:
 				}
 				db.debugVlogMaintf("rewrite_err reason=%s err=%v dur_ms=%.3f", vlogGenerationReasonString(reason), err, float64(rewriteDur.Microseconds())/1000)
 				queuedDebt := hadRewriteQueue && len(processedRewriteIDs) > 0
-				if queuedDebt {
-					db.queueVlogGenerationRewriteQueue(opts.automatic)
-				}
-				if errors.Is(err, context.Canceled) {
-					db.observeVlogGenerationRewriteCanceled(queuedDebt)
-					if len(processedRewriteIDs) > 0 {
-						// A canceled rewrite that already selected a queued chunk should
-						// immediately queue a checkpoint-kick retry. The retry executes
-						// as resumable debt with bounded non-cancel semantics.
-						db.queueVlogGenerationCheckpointKick(opts.automatic)
-					}
-				} else if errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.DeadlineExceeded) {
 					db.observeVlogGenerationRewriteDeadline(queuedDebt)
+					// Leave the persisted queue intact without immediately
+					// re-triggering startVlogGenerationRewriteQueueMaintenance;
+					// periodic maintenance will re-admit it after backoff.
+				} else {
+					if queuedDebt {
+						db.queueVlogGenerationRewriteQueue(opts.automatic)
+					}
+					if errors.Is(err, context.Canceled) {
+						db.observeVlogGenerationRewriteCanceled(queuedDebt)
+						if len(processedRewriteIDs) > 0 {
+							// A canceled rewrite that already selected a queued chunk should
+							// immediately queue a checkpoint-kick retry. The retry executes
+							// as resumable debt with bounded non-cancel semantics.
+							db.queueVlogGenerationCheckpointKick(opts.automatic)
+						}
+					}
 				}
 				chargeAttemptedCopyWork()
 				return fmt.Errorf("generational rewrite: %w", err)
@@ -27126,6 +27205,7 @@ planned:
 					return handleMixedCoalesceAbort("mixed_coalesce_aborted")
 				}
 			}
+			db.resetVlogGenerationRewriteDeadlineBackoff()
 			db.observeVlogGenerationRewriteExecDuration(rewriteDur)
 			db.debugVlogMaintf(
 				"rewrite_done reason=%s segments_before=%d segments_after=%d bytes_before=%d bytes_after=%d records=%d dur_ms=%.3f",
@@ -27711,7 +27791,7 @@ planned:
 	// two-pass coalescing/consolidation of small spilled rewrite lanes and
 	// small primary (lane 0) segments during quiet windows so they do not wait
 	// indefinitely for an unrelated stale rewrite pass.
-	if !shouldRewrite && !opts.deferredVectorFinalize && (quiet || opts.bypassQuiet) &&
+	if !shouldRewrite && !rewriteDeadlineBackoff && !opts.deferredVectorFinalize && (quiet || opts.bypassQuiet) &&
 		hasPlanner && hasRewriter &&
 		!stagePending && db.vlogGenerationRewriteAgeBlockedUntilNS.Load() == 0 &&
 		!envBool(envDisableVlogGenerationRewrite) {
@@ -39157,6 +39237,8 @@ func (db *DB) Stats() map[string]string {
 	stats["treedb.cache.vlog_generation.rewrite.deadline_runs.fresh_plan"] = fmt.Sprintf("%d", db.vlogGenerationRewriteDeadlineFreshPlanRuns.Load())
 	stats["treedb.cache.vlog_generation.rewrite.deadline_runs.queued_debt"] = fmt.Sprintf("%d", db.vlogGenerationRewriteDeadlineQueuedDebtRuns.Load())
 	stats["treedb.cache.vlog_generation.rewrite.deadline_last_unix_nano"] = fmt.Sprintf("%d", db.vlogGenerationRewriteDeadlineLastNS.Load())
+	stats["treedb.cache.vlog_generation.rewrite.deadline_streak"] = fmt.Sprintf("%d", db.vlogGenerationRewriteDeadlineStreak.Load())
+	stats["treedb.cache.vlog_generation.rewrite.deadline_backoff_until_unix_nano"] = fmt.Sprintf("%d", db.vlogGenerationRewriteDeadlineBackoffUntilNS.Load())
 	stats["treedb.cache.vlog_generation.rewrite.queue_prune_runs"] = fmt.Sprintf("%d", db.vlogGenerationRewriteQueuePruneRuns.Load())
 	stats["treedb.cache.vlog_generation.rewrite.queue_prune_ids"] = fmt.Sprintf("%d", db.vlogGenerationRewriteQueuePruneIDs.Load())
 	stats["treedb.cache.vlog_generation.rewrite.ineffective_runs"] = fmt.Sprintf("%d", db.vlogGenerationRewriteIneffectiveRuns.Load())

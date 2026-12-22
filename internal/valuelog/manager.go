@@ -2917,8 +2917,8 @@ func (m *Manager) refreshDiscover() error {
 				}
 			}
 		}
-		hidden := m.hiddenUnpublished
 		for _, seg := range segments {
+			hidden := m.hiddenUnpublished
 			if hidden != nil {
 				// Hold the shared hidden-set read lock from membership check
 				// through discovery registration so a concurrent Hide + create

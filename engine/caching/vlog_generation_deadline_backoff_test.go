@@ -796,3 +796,44 @@ func TestVlogGenerationRewriteDeadline_FollowUpCoalesceWakeConfirmsAndExecutesWi
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestVlogGenerationRewriteDeadline_FollowUpCoalesceKeepsRetryPendingWhenGated(t *testing.T) {
+	t.Setenv(envDisableVlogGenerationLoop, "1")
+	prepareDirectSchedulerTest(t)
+
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{DB: backend}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	t.Cleanup(cleanup)
+	forceVlogMaintenanceIdle(db)
+	if err := db.setVlogGenerationRewriteQueue(nil); err != nil {
+		t.Fatalf("clear queue: %v", err)
+	}
+	// Empty rewrite budget gates off follow-up coalescing while still acquiring maintenance.
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(0)
+	db.valueLogRewriteTriggerBytes = 1 << 40
+	db.valueLogRewriteTriggerRatioPPM = 0
+
+	wakeAt := time.Now().Add(20 * time.Millisecond).UnixNano()
+	db.vlogGenerationRewriteDeadlineStreak.Store(1)
+	db.vlogGenerationRewriteDeadlineBackoffUntilNS.Store(wakeAt)
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
+	db.scheduleVlogGenerationRewriteDeadlineWake(wakeAt, true)
+
+	// Wait for the wake goroutine to finish its gated pass; retry must remain pending.
+	deadline := time.Now().Add(schedulerTestWait(t))
+	for db.vlogGenerationRewriteDeadlineWakeUntilNS.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("wake timer did not fire")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !db.vlogGenerationFollowUpCoalesceRetryPending.Load() {
+		t.Fatal("expected coalesce retry to remain pending when maintenance pass was budget-gated")
+	}
+}

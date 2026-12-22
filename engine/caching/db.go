@@ -23336,6 +23336,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 		db.vlogGenerationCoalesceRejectedMu.Lock()
 		db.vlogGenerationFollowUpCoalescePending = nil
 		db.vlogGenerationCoalesceRejectedMu.Unlock()
+		db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
 	}
 
 	protectedPaths := db.valueLogProtectedPaths()
@@ -23461,6 +23462,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 	}
 	if execErr == backenddb.ErrDeferredRewriteSwapCapExceeded || (execErr == nil && followStats.SegmentCountReductionAborted) {
 		db.recordVlogGenerationCoalesceRejected(confirmed)
+		db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
 		return nil
 	}
 	if execErr != nil {
@@ -23469,10 +23471,13 @@ func (db *DB) runVlogGenerationFollowUpCoalesce(
 			db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Store(true)
 			db.vlogGenerationFollowUpCoalesceRetryPending.Store(true)
 			db.recordVlogGenerationRewriteDeadlineAndWake(false, opts.automatic)
+		} else {
+			db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
 		}
 		return fmt.Errorf("generational follow-up coalesce rewrite: %w", execErr)
 	}
 	db.vlogGenerationFollowUpCoalesceDeadlineShrunk.Store(false)
+	db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
 	db.resetVlogGenerationRewriteDeadlineBackoff()
 	db.debugVlogMaintf("rewrite_followup_coalesce_done confirmed=%v records=%d unref=%v aborted=%t", confirmed, followStats.RecordsCopied, followStats.SourceFileIDsUnreferenced, followStats.SegmentCountReductionAborted)
 	if followStats.RecordsCopied > 0 {
@@ -24284,17 +24289,35 @@ func (db *DB) scheduleVlogGenerationRewriteDeadlineWake(untilNS int64, automatic
 					}
 					return false
 				}
-				// Keep retry pending until maintenance acquires and finishes
-				// both passes (or a new deadline backoff takes over).
-				if runCoalescePass() {
+				// Keep retry pending until runVlogGenerationFollowUpCoalesce
+				// itself reaches a terminal outcome (never clear solely on
+				// slot acquisition). If admission collides past the retry
+				// window, hand off to checkpoint-kick so the active holder's
+				// release hook resumes it without stranding.
+				if !runCoalescePass() {
 					if !db.closing.Load() &&
-						db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+						db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
 						!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-						if runCoalescePass() && !db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-							db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
+						db.queueVlogGenerationCheckpointKick(auto)
+						if !db.vlogGenerationMaintenanceActive.Load() {
+							db.schedulePendingVlogGenerationCheckpointKick()
 						}
-					} else if !db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
-						db.vlogGenerationFollowUpCoalesceRetryPending.Store(false)
+					}
+					return
+				}
+				if !db.closing.Load() &&
+					db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+					db.vlogGenerationFollowUpCoalescePendingLen() >= 2 &&
+					!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+					if !runCoalescePass() {
+						if !db.closing.Load() &&
+							db.vlogGenerationFollowUpCoalesceRetryPending.Load() &&
+							!db.vlogGenerationRewriteDeadlineBackoffActive(time.Now()) {
+							db.queueVlogGenerationCheckpointKick(auto)
+							if !db.vlogGenerationMaintenanceActive.Load() {
+								db.schedulePendingVlogGenerationCheckpointKick()
+							}
+						}
 					}
 				}
 			}

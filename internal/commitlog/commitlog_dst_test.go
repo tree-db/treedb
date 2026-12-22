@@ -268,6 +268,17 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 			}
 
 			got, readErr := readAllCommitlogDSTBatches(w, commitlogDSTPath)
+			// Verify any overlapping recovered prefix even if a later read hits EIO.
+			prefix := len(got)
+			if len(acked) < prefix {
+				prefix = len(acked)
+			}
+			for i := 0; i < prefix; i++ {
+				if err := commitlogRecordsEqual(got[i], acked[i].records); err != nil {
+					h.Failf("acked batch %d mismatch under disk errors: %v", i, err)
+					return
+				}
+			}
 			if readErr != nil && !errors.Is(readErr, io.EOF) {
 				if errors.Is(readErr, os.ErrNotExist) {
 					h.Failf("commitlog file missing after %d acked batches: %v", len(acked), readErr)
@@ -283,12 +294,6 @@ func TestCommitLog_DST_DiskErrors(t *testing.T) {
 			if len(got) < len(acked) {
 				h.Failf("recovered %d < acked %d batches under disk errors", len(got), len(acked))
 				return
-			}
-			for i := range acked {
-				if err := commitlogRecordsEqual(got[i], acked[i].records); err != nil {
-					h.Failf("acked batch %d mismatch under disk errors: %v", i, err)
-					return
-				}
 			}
 			verified()
 		})

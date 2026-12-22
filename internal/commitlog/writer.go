@@ -905,6 +905,9 @@ func (w *Writer) pendingAppendBatchLimit(recLen int) int {
 }
 
 func (w *Writer) appendPendingRecord(record Record, keyLen uint16, valLen uint32) error {
+	if w != nil && w.world != nil && w.dstFile == nil {
+		return errors.New("commitlog: writer closed")
+	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
@@ -1271,6 +1274,9 @@ func syncDir(path string) (err error) {
 }
 
 func (w *Writer) Append(record Record) error {
+	if w != nil && w.world != nil && w.dstFile == nil {
+		return errors.New("commitlog: writer closed")
+	}
 	if err := validateRecord(&record); err != nil {
 		return err
 	}
@@ -1340,6 +1346,9 @@ func (w *Writer) Append(record Record) error {
 }
 
 func (w *Writer) AppendBatch(records []Record) error {
+	if w != nil && w.world != nil && w.dstFile == nil {
+		return errors.New("commitlog: writer closed")
+	}
 	if len(records) == 0 {
 		return nil
 	}

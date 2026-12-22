@@ -415,6 +415,11 @@ func (tx *Transaction) RefreshSnapshot() error {
 		}
 	}
 
+	// Hold txnCommitMu across txnSeq.Load() and snapshot capture so the
+	// sequence number matches the captured state atomically against concurrent
+	// writers recording committed keys. On the native durable path without an
+	// active change stream, txnCommitMu is released before the durable WAL wait
+	// so RefreshSnapshot does not block on fsync.
 	m.txnCommitMu.Lock()
 	if m.isClosing() {
 		m.txnCommitMu.Unlock()
@@ -1152,7 +1157,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	}
 
 	if m.nativeJSON != nil {
-		return tx.commitNativeLocked(ctx, true)
+		return tx.commitNativeLocked(ctx, true, nil, nil)
 	}
 	return tx.commitLegacyLocked(ctx, nil, true)
 }
@@ -1375,32 +1380,42 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	}
 
 	m.txnCommitMu.Lock()
-	defer m.txnCommitMu.Unlock()
+	commitMuLocked := true
+	unlockCommitMu := func() {
+		if commitMuLocked {
+			commitMuLocked = false
+			m.txnCommitMu.Unlock()
+		}
+	}
+	defer unlockCommitMu()
 
 	if m.isClosing() {
-		_ = tx.closeLocked(true)
+		_ = tx.closeLocked(commitMuLocked)
 		return backenddb.ErrClosed
 	}
 
+	recorded := false
 	var err error
 	if m.nativeJSON != nil {
 		if replayIntent != nil {
 			err = backenddb.ErrNativeSemanticUnsupported
 		} else {
-			err = tx.commitNativeLocked(ctx, false)
+			err = tx.commitNativeLocked(ctx, false, unlockCommitMu, &recorded)
 		}
 	} else {
 		err = tx.commitLegacyLocked(ctx, replayIntent, false)
 	}
 
 	if err != nil {
-		_ = tx.closeLocked(true)
+		_ = tx.closeLocked(commitMuLocked)
 		return err
 	}
 
-	newSeq := m.txnSeq.Add(1)
-	tx.recordCommittedKeysLocked(newSeq)
-	if closeErr := tx.closeLocked(true); closeErr != nil {
+	if !recorded {
+		newSeq := m.txnSeq.Add(1)
+		tx.recordCommittedKeysLocked(newSeq)
+	}
+	if closeErr := tx.closeLocked(commitMuLocked); closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
 	return nil
@@ -1932,7 +1947,7 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	return nil
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool) error {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool, unlockCommitMu func(), recorded *bool) error {
 	writeColNames := make([]string, 0, len(tx.collections))
 	boundColNames := make([]string, 0, len(tx.collections))
 	boundCols := make(map[string]struct{}, len(tx.collections))
@@ -2154,6 +2169,31 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
 	defer tx.manager.exitChangeStreamCommit(csExclusive)
+	if !validateOnly && !csCaptured && unlockCommitMu != nil && recorded != nil && ntx.db != nil && ntx.db.NativeCommandWALGroupCommitActive() {
+		probeIdx := -1
+		for i := 0; i < ntx.count; i++ {
+			if ntx.bindings[i].typed == nil {
+				probeIdx = i
+				break
+			}
+		}
+		if probeIdx >= 0 {
+			ntx.beforeDurableWait = func() {
+				// releaseStageBuffersBeforeDurableWait zeroes non-typed bindings
+				// only inside native.BeforeDurableWait (after logical install).
+				// Skip fallback invocations from early error exits.
+				if ntx.bindings[probeIdx].incarnation != 0 {
+					return
+				}
+				if !*recorded {
+					*recorded = true
+					newSeq := tx.manager.txnSeq.Add(1)
+					tx.recordCommittedKeysLocked(newSeq)
+				}
+				unlockCommitMu()
+			}
+		}
+	}
 	err = ntx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 		tx.emitChangeStreamEventsLocked()

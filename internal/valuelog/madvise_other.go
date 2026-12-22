@@ -2,4 +2,4 @@
 
 package valuelog
 
-func madviseReleaseFilePages(_ []byte) {}
+func madviseReleaseFilePages(_ []byte) bool { return false }

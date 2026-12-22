@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"treedb.dev/engine/page"
 	"treedb.dev/internal/crc"
@@ -460,22 +461,27 @@ func (f *File) takeReusableDeadMappingLocked(minSize int) (ownedMmapV6, bool) {
 }
 
 func (f *File) retirePersistentMmapToDeadLocked() bool {
+	retired, _ := f.retirePersistentMmapToDeadLockedTracked()
+	return retired
+}
+
+func (f *File) retirePersistentMmapToDeadLockedTracked() (retired bool, madvised bool) {
 	if f == nil {
-		return false
+		return false, false
 	}
 	data, _ := f.mmapData.Load().([]byte)
 	if len(data) == 0 {
-		return false
+		return false, false
 	}
 	if deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 		// Keep the existing mapping live as a sealed mapping once the dead-mapping
 		// budget is exhausted. That preserves reader safety without allowing the
 		// dead-mapping list to grow without bound.
-		return false
+		return false, false
 	}
 	eff := effectiveMappedFileBytes(f, data)
 	if eff > 0 && eff <= uint64(len(data)) {
-		madviseReleaseFilePages(data[:eff])
+		madvised = madviseReleaseFilePages(data[:eff])
 	}
 	owner := f.detachMmapOwnerV6Locked(data)
 	if !owner.constructor {
@@ -485,7 +491,7 @@ func (f *File) retirePersistentMmapToDeadLocked() bool {
 	f.deadMappingsCount.Add(1)
 	f.deadMappedBytes.Add(uint64(len(data)))
 	f.mmapData.Store([]byte(nil))
-	return true
+	return true, madvised
 }
 
 func (f *File) maybeScheduleRemap() {
@@ -606,6 +612,11 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 			return false
 		}
 	}
+	if m != nil && !f.currentWritable.Load() && m.sealedMmapEvictCooldownEnabled.Load() &&
+		m.isSealedMmapEvictCooldownActive(f, time.Now()) {
+		m.sealedMmapCooldownSkips.Add(1)
+		return false
+	}
 	if m != nil {
 		// Match demotion and Manager.Close lock order. Current files also
 		// take this lock because they may become sealed while awaiting remap.
@@ -635,6 +646,11 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 		if f.sealedLazyMmapDeniedCountCap.Load() == countCap && f.sealedLazyMmapDeniedBytesCap.Load() == bytesCap {
 			return false
 		}
+	}
+	if m != nil && !f.currentWritable.Load() && m.sealedMmapEvictCooldownEnabled.Load() &&
+		m.isSealedMmapEvictCooldownActive(f, time.Now()) {
+		m.sealedMmapCooldownSkips.Add(1)
+		return false
 	}
 
 	info, err := file.Stat()
@@ -667,6 +683,11 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 	if m != nil && !f.currentWritable.Load() {
 		allow, reason := m.allowSealedLazyMmapLocked(f, mapSize)
 		if !allow {
+			if reason == sealedLazyMmapDenyNone {
+				// Temporary eviction cooldown or pacing limit: fall back to
+				// ReadAt without memoizing a permanent budget denial.
+				return false
+			}
 			wasDenied := f.sealedLazyMmapDenied.Load()
 			f.storeSealedLazyMmapBudgetSnapshot()
 			f.sealedLazyMmapDenied.Store(true)

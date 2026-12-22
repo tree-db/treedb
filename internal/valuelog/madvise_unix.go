@@ -14,20 +14,20 @@ import (
 // address range for any concurrent lock-free readers. File-backed MAP_SHARED
 // MADV_DONTNEED is safe with racing zero-copy readers because the kernel
 // cleanly re-faults pages from the page cache on demand.
-func madviseReleaseFilePages(data []byte) {
+func madviseReleaseFilePages(data []byte) bool {
 	if len(data) == 0 {
-		return
+		return false
 	}
 	pageSize := os.Getpagesize()
 	if pageSize <= 0 {
-		return
+		return false
 	}
 	addr := uintptr(unsafe.Pointer(unsafe.SliceData(data)))
 	ps := uintptr(pageSize)
 	if rem := addr % ps; rem != 0 {
 		skip := int(ps - rem)
 		if skip >= len(data) {
-			return
+			return false
 		}
 		data = data[skip:]
 	}
@@ -39,10 +39,11 @@ func madviseReleaseFilePages(data []byte) {
 		} else {
 			n -= rem
 			if n <= 0 {
-				return
+				return false
 			}
 			data = data[:n]
 		}
 	}
 	_ = unix.Madvise(data, unix.MADV_DONTNEED)
+	return true
 }

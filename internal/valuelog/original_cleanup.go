@@ -120,6 +120,7 @@ func (m *Manager) finishTerminalFile(f *File) error {
 		m.retainOriginalFileFailureLocked(f)
 	} else if m.files[f.ID] == f {
 		delete(m.files, f.ID)
+		m.clearSealedMmapCooldownLocked(f.ID)
 		f.producerDetached.Store(true)
 		if f.IsZombie.Load() {
 			m.retiredCount--

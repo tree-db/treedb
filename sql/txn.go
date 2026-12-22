@@ -4265,6 +4265,17 @@ func executeSelectInTx(
 						if !matched {
 							return true, nil
 						}
+						rowBytes := int64(len(row.ID)) + 64
+						for _, v := range row.Values {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						for _, v := range orderVals {
+							rowBytes += query.ValueApproxBytes(v)
+						}
+						memUsed += rowBytes
+						if maxMem > 0 && memUsed > maxMem {
+							return false, query.ErrMemoryLimitExceeded
+						}
 						refill = append(refill, stagedRow{row: row, orderVals: orderVals})
 						if len(refill) >= need {
 							refillStoppedEarly = true
@@ -4284,6 +4295,10 @@ func executeSelectInTx(
 							}
 							if bytes.Compare(rec.ID, lastID) <= 0 {
 								return true, nil
+							}
+							memUsed += int64(len(rec.ID)+len(rec.Document)) + 128
+							if maxMem > 0 && memUsed > maxMem {
+								return false, query.ErrMemoryLimitExceeded
 							}
 							records = append(records, collections.DocumentRecord{ID: append([]byte(nil), rec.ID...), Document: append([]byte(nil), rec.Document...)})
 							return true, nil

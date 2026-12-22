@@ -15,6 +15,7 @@ import (
 
 type Reader struct {
 	f                      *os.File
+	dstFile                dstFile
 	input                  io.ReadSeeker
 	fixed                  *fixedWAL
 	validatedFrameIdx      int
@@ -37,6 +38,9 @@ func NewReader(path string) (*Reader, error) {
 }
 
 func NewReaderWithOptions(path string, opts Options) (*Reader, error) {
+	if opts.World != nil {
+		return openReaderWithWorld(path, opts)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -511,7 +515,7 @@ func (r *Reader) ReadBatch() ([]Record, error) {
 }
 
 func (r *Reader) Offset() (int64, error) {
-	if r == nil || r.f == nil {
+	if r == nil || (r.f == nil && r.dstFile == nil) {
 		return 0, os.ErrInvalid
 	}
 	return r.input.Seek(0, io.SeekCurrent)
@@ -808,7 +812,7 @@ func decodeZeroInlineBatch(payload []byte) ([]Record, error) {
 }
 
 func (r *Reader) Close() error {
-	if r == nil || r.f == nil {
+	if r == nil || (r.f == nil && r.dstFile == nil) {
 		return nil
 	}
 	if r.dec != nil {
@@ -830,6 +834,11 @@ func (r *Reader) Close() error {
 	r.input = nil
 	if !r.ownsFile {
 		return nil
+	}
+	if r.dstFile != nil {
+		err := closeWorldFile(r.dstFile)
+		r.dstFile = nil
+		return err
 	}
 	err := r.f.Close()
 	r.f = nil

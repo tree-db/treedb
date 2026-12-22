@@ -216,6 +216,8 @@ func sameNonEmptyBytesData(a, b []byte) bool {
 
 type Writer struct {
 	f                      *os.File
+	world                  *dstWorld
+	dstFile                dstFile
 	fixed                  *fixedWAL
 	fixedBudget            int64
 	fixedIncomingBytes     int64
@@ -282,16 +284,28 @@ type Writer struct {
 }
 
 type writerFileSink struct {
-	owner *Writer
-	file  *os.File
+	owner   *Writer
+	file    *os.File
+	dstFile dstFile
 }
 
 func (s *writerFileSink) Write(p []byte) (int, error) {
-	if s == nil || s.file == nil {
+	if s == nil || (s.file == nil && s.dstFile == nil) {
 		return 0, os.ErrInvalid
 	}
 	if s.owner != nil {
 		s.owner.cleanEmptySynced = false
+	}
+	if s.dstFile != nil {
+		start := time.Now()
+		n, err := writeWorldFile(s.dstFile, p)
+		if s.owner != nil {
+			s.owner.observeWriteSyscalls(1, uint64(max(n, 0)), time.Since(start), err)
+			if err == nil && n > 0 {
+				s.owner.writtenFileBytes += int64(n)
+			}
+		}
+		return n, err
 	}
 	if s.owner != nil && s.owner.fixed != nil {
 		s.owner.fixed.pending = append(s.owner.fixed.pending, p...)
@@ -388,6 +402,9 @@ func NewFixedWriterWithCapacity(path string, capacity int64) (*Writer, error) {
 }
 
 func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
+	if opts.World != nil {
+		return openWriterWithWorld(path, opts)
+	}
 	if opts.fixedCapacity > 0 {
 		capacity, err := fixedWALCapacity(opts.fixedCapacity)
 		if err != nil {
@@ -693,8 +710,11 @@ func (w *Writer) waitPendingMmapSync() error {
 }
 
 func (w *Writer) syncFile() error {
-	if w == nil || w.f == nil {
+	if w == nil || (w.f == nil && w.dstFile == nil) {
 		return nil
+	}
+	if w.dstFile != nil {
+		return syncWorldFile(w)
 	}
 	if err := w.waitPendingMmapSync(); err != nil {
 		return err
@@ -2758,7 +2778,11 @@ func (w *Writer) poisonCommandBuffer(err error) error {
 		return err
 	}
 	if w.commandErr == nil {
-		if w.f != nil && w.fixed == nil {
+		if w.dstFile != nil {
+			if truncErr := truncateWorldFile(w.dstFile, w.size); truncErr != nil {
+				err = errors.Join(err, truncErr)
+			}
+		} else if w.f != nil && w.fixed == nil {
 			if truncErr := w.f.Truncate(w.size); truncErr != nil {
 				err = errors.Join(err, truncErr)
 			}
@@ -3003,7 +3027,7 @@ func (w *Writer) Size() int64 {
 }
 
 func (w *Writer) Flush() error {
-	if w == nil || w.f == nil {
+	if w == nil || (w.f == nil && w.dstFile == nil) {
 		return nil
 	}
 	if w.pendingBatchRecs != 0 {
@@ -3034,8 +3058,28 @@ func isDefaultCommitlogSyncFn(fn func(*os.File) error) bool {
 }
 
 func (w *Writer) Sync() error {
-	if w == nil || w.f == nil {
+	if w == nil || (w.f == nil && w.dstFile == nil) {
 		return nil
+	}
+	if w.dstFile != nil {
+		if w.pendingBatchRecs != 0 {
+			if err := w.flushPendingBatch(); err != nil {
+				return err
+			}
+		}
+		if err := w.flushBufferedCommandFrames(); err != nil {
+			return err
+		}
+		if err := w.bw.Flush(); err != nil {
+			return err
+		}
+		if w.dirSyncPending {
+			if err := syncWorldDir(w, filepath.Dir(worldFileName(w.dstFile))); err != nil {
+				return err
+			}
+			w.dirSyncPending = false
+		}
+		return syncWorldFile(w)
 	}
 	if w.pendingBatchRecs != 0 {
 		if err := w.flushPendingBatch(); err != nil {
@@ -3078,12 +3122,36 @@ func (w *Writer) Close() (retErr error) {
 		}
 		retErr = errors.Join(retErr, w.waitPendingMmapSync())
 	}()
-	if w.f == nil {
+	if w.f == nil && w.dstFile == nil {
 		return nil
 	}
 	if w.enc != nil {
 		w.enc.Close()
 		w.enc = nil
+	}
+	if w.dstFile != nil {
+		if err := w.flushPendingBatch(); err != nil {
+			_ = closeWorldFile(w.dstFile)
+			return err
+		}
+		if err := w.flushBufferedCommandFrames(); err != nil {
+			_ = closeWorldFile(w.dstFile)
+			return err
+		}
+		if w.bw != nil {
+			if err := w.bw.Flush(); err != nil {
+				_ = closeWorldFile(w.dstFile)
+				return err
+			}
+		}
+		err := closeWorldFile(w.dstFile)
+		w.dstFile = nil
+		if w.bw != nil && w.bwPooledSize > 0 {
+			releaseWriterBufio(w.bw, w.bwPooledSize)
+			w.bw = nil
+			w.bwPooledSize = 0
+		}
+		return err
 	}
 	if err := w.flushPendingBatch(); err != nil {
 		_ = w.f.Close()

@@ -1,0 +1,145 @@
+//go:build !wasm
+
+package commitlog
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/prince776/go-dst-kit/dst"
+)
+
+// dstWorld aliases dst.World on non-wasm targets. On wasm (js/wasm and
+// wasip1/wasm), go-dst-kit/dst does not compile because syscall.EWOULDBLOCK
+// is undefined; see dst_world_wasm.go.
+type dstWorld = dst.World
+
+type dstFile = dst.File
+
+func openWorldLogFile(w *dstWorld, path string, flags int) (dstFile, bool, error) {
+	fsys := w.FS()
+	created, err := fsys.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		return created, true, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, false, err
+	}
+	existing, err := fsys.OpenFile(path, flags, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	return existing, false, nil
+}
+
+func openWriterWithWorld(path string, opts Options) (*Writer, error) {
+	f, created, err := openWorldLogFile(opts.World, path, os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	w := &Writer{
+		world:          opts.World,
+		dstFile:        f,
+		dirSyncPending: created,
+	}
+	w.fileSink = writerFileSink{owner: w, dstFile: f}
+	if created {
+		if err := syncWorldDir(w, filepath.Dir(path)); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		w.dirSyncPending = false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(info.Size(), io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	commandBufLimit := 0
+	if opts.DeferredCommandBufferSize > 0 {
+		commandBufLimit = opts.DeferredCommandBufferSize
+	}
+	configuredBufSize := normalizeBufferSize(opts.BufferSize)
+	w.bwConfiguredSize = configuredBufSize
+	w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, initialStreamBufioSizeFor(configuredBufSize))
+	w.commandBufLimit = commandBufLimit
+	w.commandBufRetain = normalizeCommandBufferRetainSize(opts.DeferredCommandBufferRetainSize, commandBufLimit)
+	w.size = info.Size()
+	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
+	w.compress = opts.Compress
+	w.cipher = opts.Cipher
+	w.laneID = opts.LaneID
+	w.segmentID = opts.SegmentID
+	w.storeID = opts.StoreID
+	return w, nil
+}
+
+func openReaderWithWorld(path string, opts Options) (*Reader, error) {
+	f, err := dst.Open(opts.World.FS(), path)
+	if err != nil {
+		return nil, err
+	}
+	r := &Reader{
+		input:          f,
+		dstFile:        f,
+		ownsFile:       true,
+		maxSegmentSize: normalizeMaxSegmentSize(opts.MaxSegmentSize),
+		cipher:         opts.Cipher,
+		laneID:         opts.LaneID,
+		segmentID:      opts.SegmentID,
+	}
+	if err := r.initStoreID(); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func writeWorldFile(f dstFile, p []byte) (int, error) {
+	return f.Write(p)
+}
+
+func syncWorldFile(w *Writer) error {
+	start := time.Now()
+	err := w.dstFile.Sync()
+	w.fileSyncCalls.Add(1)
+	if ns := time.Since(start).Nanoseconds(); ns > 0 {
+		w.fileSyncNs.Add(uint64(ns))
+	}
+	if err != nil {
+		w.fileSyncErrors.Add(1)
+	}
+	return err
+}
+
+func syncWorldDir(w *Writer, path string) error {
+	start := time.Now()
+	err := dst.SyncDir(w.world.FS(), path)
+	w.directorySyncCalls.Add(1)
+	if ns := time.Since(start).Nanoseconds(); ns > 0 {
+		w.directorySyncNs.Add(uint64(ns))
+	}
+	if err != nil {
+		w.directorySyncErrors.Add(1)
+	}
+	return err
+}
+
+func truncateWorldFile(f dstFile, size int64) error {
+	return f.Truncate(size)
+}
+
+func closeWorldFile(f dstFile) error {
+	return f.Close()
+}
+
+func worldFileName(f dstFile) string {
+	return f.Name()
+}

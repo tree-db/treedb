@@ -408,3 +408,66 @@ func TestSelectRewriteSourceSegments_AdaptiveInventorySkippedAndCancelable(t *te
 		t.Fatalf("expected 0 fileSize calls after cancellation, got %d", calls)
 	}
 }
+
+func TestSelectRewriteSourceSegments_CoalesceOnlyPassUsesAdaptiveCeiling(t *testing.T) {
+	origCap := valuelog.MaxMappedSealedSegments
+	t.Cleanup(func() { valuelog.MaxMappedSealedSegments = origCap })
+	valuelog.MaxMappedSealedSegments = 64
+
+	dir := t.TempDir()
+	mk := func(name string) *valuelog.File {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &valuelog.File{Path: p}
+	}
+	id := func(lane, seq uint32) uint32 {
+		fid, err := valuelog.EncodeFileID(lane, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fid
+	}
+
+	// Fragmented >4 GiB DB (>64 files) where the ONLY remaining rewrite-lane
+	// peers are 16 MiB (above baseline 8 MiB, below adaptive 32 MiB ceiling).
+	// The backend's internal coalesceOnlyPass must compute adaptive inventory
+	// so those peers stay eligible while primary/stale candidates stay excluded.
+	files := make(map[uint32]*valuelog.File, 68)
+	live := make(map[uint32]int64, 68)
+	sizes := make(map[uint32]int64, 68)
+	for i := uint32(1); i <= 66; i++ {
+		fid := id(0, i)
+		files[fid] = mk(fmt.Sprintf("l0-%d.log", i))
+		live[fid] = 64 << 20
+		sizes[fid] = 64 << 20
+	}
+	rl1, rl2 := id(125, 1), id(126, 1)
+	files[rl1] = mk("rl-125.log")
+	files[rl2] = mk("rl-126.log")
+	live[rl1], live[rl2] = 16<<20, 16<<20
+	sizes[rl1], sizes[rl2] = 16<<20, 16<<20
+
+	opts := ValueLogRewriteOnlineOptions{
+		MaxSegmentBytes:               256 << 20,
+		MinSegmentStaleBytes:          math.MaxInt64,
+		AllowSmallRewriteLaneCoalesce: true,
+		coalesceOnlyPass:              true,
+	}
+	sel, _, err := selectRewriteSourceSegmentsWithStatsForCodecWithSizes(
+		context.Background(), opts, files, map[uint32]struct{}{}, live, false, sizes,
+	)
+	if err != nil {
+		t.Fatalf("coalesceOnlyPass select: %v", err)
+	}
+	if len(sel) != 2 {
+		t.Fatalf("expected 2 adaptive-eligible 16MiB rewrite-lane peers selected in coalesceOnlyPass, got %d (%v)", len(sel), sel)
+	}
+	if _, ok := sel[rl1]; !ok {
+		t.Fatalf("missing rl1 in %v", sel)
+	}
+	if _, ok := sel[rl2]; !ok {
+		t.Fatalf("missing rl2 in %v", sel)
+	}
+}

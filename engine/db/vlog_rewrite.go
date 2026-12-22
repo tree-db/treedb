@@ -3279,8 +3279,13 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 	}
 
 	plan.SegmentsTotal = len(files)
-	for _, f := range files {
-		plan.BytesTotal += fileSize(f)
+	knownSizes := make(map[uint32]int64, len(files))
+	for id, f := range files {
+		sz := fileSize(f)
+		if sz > 0 {
+			knownSizes[id] = sz
+			plan.BytesTotal += sz
+		}
 	}
 
 	var liveByID map[uint32]int64
@@ -3312,7 +3317,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		opts.coalesceTargetSegmentBytes = db.effectiveValueLogRewriteMaxSegmentBytes(opts)
 		opts.coalesceSkipGroups, opts.coalesceSaturated = db.snapshotRewriteCoalesceSkipState()
 		opts.coalesceCopyBytesByID = liveCopyByID
-		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodec(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier))
+		sourceIDs, selectionStats, err = selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx, opts, files, active, liveByID, db.valueLogRewriteTargetCodecIsZSTDForTier(opts.compressionTier), knownSizes)
 		if err != nil {
 			return plan, err
 		}
@@ -3327,8 +3332,8 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 
 	// Populate live/stale totals when we have a live-byte estimate.
 	if liveByID != nil {
-		for id, f := range files {
-			size := fileSize(f)
+		for id := range files {
+			size := knownSizes[id]
 			if size <= 0 {
 				continue
 			}
@@ -3356,11 +3361,7 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 			plan.SelectedSegments = make([]ValueLogRewritePlanSegment, 0, len(plan.SourceFileIDs))
 		}
 		for _, id := range plan.SourceFileIDs {
-			f := files[id]
-			if f == nil {
-				continue
-			}
-			size := fileSize(f)
+			size := knownSizes[id]
 			if size <= 0 {
 				continue
 			}
@@ -4433,7 +4434,7 @@ func selectRewriteSourceSegmentsWithStatsForCodecWithSizes(ctx context.Context, 
 	coalesceAllowed := !opts.disableSmallRewriteLaneCoalesce && (opts.AllowSmallRewriteLaneCoalesce || (minStaleRatio <= 0 && minStaleBytes <= 0))
 	targetSegBytes := effectiveRewriteCoalesceTargetBytes(opts)
 	followUpCoalesceOnly := isFollowUpCoalesceOnlyOptions(opts, minStaleBytes)
-	needsAdaptiveInventory := !opts.coalesceOnlyPass && !explicitSources && !explicitChunks &&
+	needsAdaptiveInventory := !explicitSources && !explicitChunks &&
 		(coalesceAllowed || (opts.AllowSmallPrimarySegmentConsolidation && opts.consolidateSmallPrimarySegmentsMaxBytes == 0))
 	var (
 		totalVlogBytes int64

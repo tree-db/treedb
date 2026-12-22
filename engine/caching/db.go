@@ -23319,6 +23319,17 @@ func vlogRewriteStatsAttemptedCopyBytes(stats backenddb.ValueLogRewriteStats) in
 	return completed + stats.DiscardedValueBytesCopied
 }
 
+func clampAdaptiveFollowUpMaxSegmentBytes(baseMax, totalBytes int64) int64 {
+	if totalBytes <= 0 {
+		return baseMax
+	}
+	adaptiveTarget := backenddb.AdaptiveValueLogTargetSegmentBytes(totalBytes)
+	if baseMax <= 0 || adaptiveTarget < baseMax {
+		return adaptiveTarget
+	}
+	return baseMax
+}
+
 func (db *DB) runVlogGenerationFollowUpCoalesce(
 	planner backendValueLogRewritePlanner,
 	rewriter backendValueLogRewriter,
@@ -23500,12 +23511,7 @@ func (db *DB) runVlogGenerationFollowUpCoalesceWithPrecheck(
 	db.vlogGenerationCoalesceRejectedMu.Unlock()
 	sort.Slice(confirmed, func(i, j int) bool { return confirmed[i] < confirmed[j] })
 
-	execMaxSegmentBytes := db.valueLogGenerationWarmTarget
-	if followPlan.BytesTotal > 0 {
-		if adaptiveTarget := backenddb.AdaptiveValueLogTargetSegmentBytes(followPlan.BytesTotal); execMaxSegmentBytes <= 0 || adaptiveTarget < execMaxSegmentBytes {
-			execMaxSegmentBytes = adaptiveTarget
-		}
-	}
+	execMaxSegmentBytes := clampAdaptiveFollowUpMaxSegmentBytes(db.valueLogGenerationWarmTarget, followPlan.BytesTotal)
 	execCtx, execCancel := db.vlogGenerationMaintenanceContext(vlogGenerationRewriteBoundedExecTimeout, opts)
 	followStats, execErr := rewriter.ValueLogRewriteOnline(execCtx, backenddb.ValueLogRewriteOnlineOptions{
 		BatchSize:                            db.valueLogRewriteBatchSize(),
@@ -27481,6 +27487,7 @@ planned:
 				if vlogGenerationIDsAreCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireSegmentCountReduction = true
 					rewriteOpts.MinSegmentAge = db.valueLogRewriteMinSegmentAge
+					rewriteOpts.MaxSegmentBytes = clampAdaptiveFollowUpMaxSegmentBytes(rewriteOpts.MaxSegmentBytes, totalBytes)
 				} else if vlogGenerationIDsIncludeCoalesceOnly(ledger, processedRewriteIDs) {
 					rewriteOpts.RequireMultipleContributingSources = true
 					rewriteOpts.RequiredContributingPeerIDs = vlogGenerationCoalescePeerIDs(ledger, processedRewriteIDs)

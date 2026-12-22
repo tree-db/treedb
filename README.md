@@ -11,7 +11,7 @@
 
 - **Website & Verification:** [treedb.dev](https://treedb.dev) · [treedb.dev/benchmarks](https://treedb.dev/benchmarks) · [treedb.dev/verification](https://treedb.dev/verification)
 - **Cross-Engine Benchmarks:** [`tree-db/treedb-bench`](https://github.com/tree-db/treedb-bench)
-- **Integrations (PG17 FDW, go-ethereum, Python):** [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations)
+- **Integrations (PG17 FDW, go-ethereum, embedded Rust/Python, Python client):** [`tree-db/treedb-integrations`](https://github.com/tree-db/treedb-integrations) ([guide](docs/guides/embedded-bindings.md))
 - **AI Agent MCP Server:** [`tree-db/treedb-repo-mcp`](https://github.com/tree-db/treedb-repo-mcp) ([treedb.ai](https://treedb.ai))
 
 ## Install

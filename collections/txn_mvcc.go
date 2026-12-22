@@ -2655,7 +2655,10 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			}
 		}
 	}()
+	var intent *backenddb.CommandWALIntent
+	var preCommitSeq uint64
 	buildSystemDelta := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		preCommitSeq = 0
 		if len(rootIDs) != len(allRootNames) {
 			return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
 		}
@@ -2669,9 +2672,16 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 				return nil, err
 			}
 		}
+		// Only serialized Command-WAL publishes hold writeMu + commitMu
+		// exclusively from buildSystemDelta through commit finalization.
+		// Non-WAL optimistic publishes may rebase CommitSeq concurrently.
+		if intent != nil && m.db != nil {
+			if state, ok := m.db.StateToken(); ok && state.CommitSeq != 0 {
+				preCommitSeq = state.CommitSeq
+			}
+		}
 		return buildSystemDeltaIterator(updates)
 	}
-	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replayIntent != nil {
 		intent = replayIntent
 		if intent == nil {
@@ -2729,16 +2739,24 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 	published = true
 
 	// 4. Refresh cached catalogs on all touched collections.
+	var publishedCommitSeq uint64
+	if intent != nil {
+		publishedCommitSeq = publishedCommitSeqFromPreCommit(preCommitSeq)
+	}
+	var resolvedCommitSeq uint64
+	if len(commits) > 0 {
+		resolvedCommitSeq = commits[0].col.commitSeqForPublishedSystemRoot(newSystemRoot, publishedCommitSeq)
+	}
 	for _, c := range commits {
 		cRootNames := allRootNames[c.startIndex:c.endIndex]
 		cRootIDs := newRootIDs[c.startIndex:c.endIndex]
 		nextCatalog := cloneCatalogWithRootUpdates(c.catalog, c.meta, cRootNames, cRootIDs)
-		c.col.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+		c.col.rememberCatalogAtSystemRootWithCommitSeq(newSystemRoot, resolvedCommitSeq, nextCatalog)
 		if domain := c.col.writeDomain; domain != nil {
 			domain.loaded = true
 			domain.meta = c.meta
 			domain.catalog = nextCatalog
-			domain.baseCommitSeq = c.col.commitSeqForSystemRoot(newSystemRoot)
+			domain.baseCommitSeq = resolvedCommitSeq
 			domain.baseSystemRoot = newSystemRoot
 			domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(c.meta.Name))
 			domain.publishCatalogCacheLocked()

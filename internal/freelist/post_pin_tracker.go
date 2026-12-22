@@ -417,6 +417,10 @@ func (p *PostPinTracker) PruneTxnWithIntervalCapability(txn *FreelistTxn, cap In
 			p.staleDropped++
 			continue
 		}
+		if curBorn := p.BornSeq(entry.pageID); curBorn == 0 || curBorn != entry.bornSeq {
+			p.staleDropped++
+			continue
+		}
 		if cap.PermitsInterval(entry.bornSeq, entry.lastReachableCommitSeq) {
 			promote = append(promote, retiredPage{id: entry.pageID, lastReachableCommitSeq: curSeq})
 			p.ResetBorn(entry.pageID)

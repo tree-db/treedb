@@ -40,28 +40,36 @@ func FuzzFreelistGenerationV1_Model(f *testing.F) {
 	f.Add([]byte{1, 2, 3, 4, 5})
 	f.Add([]byte{255, 0, 17, 3, 91, 22})
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+	// Seed reaching active tracking (seq=5 >= oldPin+lag), allocating/retiring at
+	// latePin (seq=6), committing an interval prune (action=3 -> (3/6)&1==0), and
+	// asserting the safety oracle (action=4).
+	f.Add([]byte{0, 0, 0, 0, 0, 3, 4, 3, 4})
 	f.Fuzz(func(t *testing.T, actions []byte) {
 		if len(actions) > 512 {
 			actions = actions[:512]
 		}
 		g := MustNewFreelistGenerationV1(1, 64, []uint64{2, 3, 4, 5}, nil)
 		tr := NewPostPinTracker(PostPinTrackerOptions{Enabled: true, LagThreshold: 2, RetiredRingCap: 128})
-		const pinned = uint64(3)
-		// Track born/retired intervals for pages allocated while tracker is active,
-		// ensuring no page spanning pinned commit 3 is ever promoted while pinned.
+		const (
+			oldPin  = uint64(3)
+			latePin = uint64(6)
+		)
+		// Track born/retired intervals overlapping oldPin (3) and latePin (6).
+		// oldPin activates birth tracking at commit 5 so latePin intersects
+		// pages whose births are tracked in PostPinTracker.
 		liveAtPin := make(map[uint64]struct{})
 		pageBorn := make(map[uint64]uint64)
 		for step, action := range actions {
 			txn := NewFreelistTxn(g, NewReservationLedger())
 			seq := uint64(step + 2)
-			tr.UpdateActivation(seq, pinned)
+			tr.UpdateActivation(seq, oldPin)
 			switch action % 6 {
 			case 0:
 				id, err := txn.Allocate(uint64(action) << 8)
 				if err == nil {
 					tr.RecordAlloc(id, seq)
 					pageBorn[id] = seq
-					if seq == pinned {
+					if seq == oldPin || seq == latePin {
 						liveAtPin[id] = struct{}{}
 					}
 					txn.Retire(id, seq)
@@ -71,13 +79,13 @@ func FuzzFreelistGenerationV1_Model(f *testing.F) {
 				id := uint64(action)%60 + 2
 				if txn.rootAllocatable(id) {
 					delete(pageBorn, id)
-				} else if b := pageBorn[id]; b != 0 && b <= pinned && seq >= pinned {
+				} else if b := pageBorn[id]; b != 0 && ((b <= oldPin && seq >= oldPin) || (b <= latePin && seq >= latePin)) {
 					liveAtPin[id] = struct{}{}
 				}
 				txn.Retire(id, seq)
 				tr.RecordRetire(id, seq)
 			case 2:
-				capability, _ := NewReuseCapability(pinned, pinned, 0)
+				capability, _ := NewReuseCapability(oldPin, oldPin, 0)
 				txn.PruneWithCapability(capability)
 			case 3:
 				snap := tr.Snapshot()
@@ -85,22 +93,23 @@ func FuzzFreelistGenerationV1_Model(f *testing.F) {
 				if err != nil {
 					t.Fatalf("step=%d cloneForPrivateAllocatorPrepare: %v", step, err)
 				}
-				cap, err := NewIntervalCapability(pinned, []uint64{pinned}, 0, false, false)
+				cap, err := NewIntervalCapability(oldPin, []uint64{oldPin, latePin}, 0, false, false)
 				if err != nil {
 					t.Fatalf("step=%d NewIntervalCapability: %v", step, err)
 				}
 				tr.PruneTxnWithIntervalCapability(staged, cap)
-				if action&1 != 0 {
+				// Use a bit orthogonal to action%6 so both commit and rollback paths run.
+				if (action/6)&1 != 0 {
 					// Simulate AbortCOWCandidateV1 rollback.
 					tr.Restore(snap)
 				} else {
 					txn = staged
 				}
 			case 4:
-				// Verify safety oracle: no page born <= pinned and retired >= pinned is free.
+				// Verify safety oracle: no page live at oldPin or latePin is free.
 				for id := range liveAtPin {
 					if txn.rootAllocatable(id) {
-						t.Fatalf("step=%d: page %d (born=%d) live at pin %d became allocatable", step, id, pageBorn[id], pinned)
+						t.Fatalf("step=%d: page %d (born=%d) live at pin (%d/%d) became allocatable", step, id, pageBorn[id], oldPin, latePin)
 					}
 				}
 			case 5:

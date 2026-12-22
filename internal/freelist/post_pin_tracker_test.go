@@ -306,6 +306,47 @@ func TestPostPinTracker_PruneRollbackAndSnapshotPageUnused(t *testing.T) {
 	}
 }
 
+func TestPostPinTracker_ClearedBirthBlocksIntervalReuse(t *testing.T) {
+	tr := NewPostPinTracker(PostPinTrackerOptions{Enabled: true, LagThreshold: 10})
+	tr.UpdateActivation(100, 10)
+
+	g := MustNewFreelistGenerationV1(100, 64, nil, nil)
+	txn := NewFreelistTxn(g, NewReservationLedger())
+
+	id1, err := txn.Allocate(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := txn.Allocate(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.RecordAlloc(id1, 101)
+	tr.RecordAlloc(id2, 101)
+	txn.Retire(id1, 105)
+	txn.Retire(id2, 105)
+	tr.RecordRetire(id1, 105)
+	tr.RecordRetire(id2, 105)
+
+	// Clear births after enqueue via both ResetBorn and RecordAlloc(id, 0).
+	tr.ResetBorn(id1)
+	tr.RecordAlloc(id2, 0)
+
+	cap, err := NewIntervalCapability(10, []uint64{10}, 0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted := tr.PruneTxnWithIntervalCapability(txn, cap); promoted != 0 {
+		t.Fatalf("expected 0 promoted after birth cleared, got %d", promoted)
+	}
+	if txn.rootAllocatable(id1) || txn.rootAllocatable(id2) {
+		t.Fatalf("pages with cleared birth must remain retired under post-pin pruning")
+	}
+	if st := tr.Stats(); st.StaleDropped != 2 || st.RingLen != 0 {
+		t.Fatalf("expected 2 stale entries dropped and empty ring, got %+v", st)
+	}
+}
+
 func TestPostPinTracker_BloatComparison(t *testing.T) {
 	const (
 		pinnedCommit = uint64(10)
